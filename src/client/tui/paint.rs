@@ -17,9 +17,13 @@ pub(super) fn scrollbar(
     palette: &crate::client::theme::Palette,
 ) {
     let viewport = area.height as usize;
-    if area.is_empty() || content_length <= viewport {
+    if area.is_empty() || area.width <= 1 || content_length <= viewport {
         return;
     }
+    let bar_area = Rect {
+        width: area.width.saturating_sub(1),
+        ..area
+    };
     // Ratatui 0.29 adds the viewport when calculating the thumb's size.
     let mut state = ScrollbarState::new(content_length - viewport + 1)
         .position(position.min(content_length - viewport))
@@ -32,7 +36,7 @@ pub(super) fn scrollbar(
             .track_style(Style::default().fg(palette.dim))
             .thumb_symbol("│")
             .thumb_style(Style::default().fg(palette.accent)),
-        area,
+        bar_area,
         &mut state,
     );
 }

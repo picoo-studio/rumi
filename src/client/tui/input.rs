@@ -399,6 +399,14 @@ fn room_key_tracked(
     inflight: &mut Option<Inflight>,
     one_shot: &mut OneShotKeys,
 ) -> bool {
+    let refresh_task_pages = |ui: &mut UiState| {
+        if let Some(net) = net_tx {
+            if net.try_send(ClientMsg::Tasks).is_err() {
+                ui.toast = "任务页数据请求没发出去".into();
+            }
+            let _ = net.try_send(ClientMsg::Crons);
+        }
+    };
     if ui.tasks.page == tasks::Page::Tasks && tasks::merge_key(ui, key, net_tx) {
         return false;
     }
@@ -420,16 +428,22 @@ fn room_key_tracked(
         match key.code {
             KeyCode::BackTab => {
                 tasks::toggle_back(ui);
+                refresh_task_pages(ui);
                 return false;
             }
             KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle(ui);
+                refresh_task_pages(ui);
                 return false;
             }
             code @ (KeyCode::Up | KeyCode::Down)
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
                 cron::key(ui, code);
+                return false;
+            }
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                cron::key(ui, key.code);
                 return false;
             }
             KeyCode::Enter => {
@@ -465,10 +479,12 @@ fn room_key_tracked(
         match key.code {
             KeyCode::BackTab => {
                 tasks::toggle_back(ui);
+                refresh_task_pages(ui);
                 return false;
             }
             KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle(ui);
+                refresh_task_pages(ui);
                 return false;
             }
             KeyCode::Char('n' | 'N') => {
@@ -538,6 +554,7 @@ fn room_key_tracked(
                 && hits(ui).is_empty() =>
         {
             tasks::toggle(ui);
+            refresh_task_pages(ui);
         }
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
             paste_text(ui, "\n");

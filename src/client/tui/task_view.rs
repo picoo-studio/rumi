@@ -69,6 +69,8 @@ pub(super) enum Detail {
     Head(String),
     Title(String),
     Goal(String),
+    Markdown(String),
+    Result(String),
     Addition {
         source: String,
         job_id: String,
@@ -162,9 +164,37 @@ fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active:
 
 fn visible_step_line(line: &str) -> bool {
     let line = line.replace(['*', '`'], "");
-    !["acceptance_done", "闭环继续", "验收结论", "验收通过"]
+    !["acceptance_done", "闭环继续"]
         .iter()
         .any(|forbidden| line.contains(forbidden))
+}
+
+fn normalize_goal_markdown(text: &str) -> String {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let normalize = |title: &str, raw: &str, out: &mut Vec<String>| {
+            out.push(format!("### {title}"));
+            let rest = raw[title.len() + '：'.len_utf8()..].trim();
+            if !rest.is_empty() {
+                out.push(rest.to_string());
+            }
+        };
+        if trimmed.starts_with("目标：") {
+            normalize("目标", trimmed, &mut out);
+        } else if trimmed.starts_with("范围：") {
+            normalize("范围", trimmed, &mut out);
+        } else if trimmed.starts_with("验收：") {
+            normalize("验收", trimmed, &mut out);
+        } else if trimmed.starts_with("禁区：") {
+            normalize("禁区", trimmed, &mut out);
+        } else if trimmed.starts_with("步骤：") {
+            normalize("步骤", trimmed, &mut out);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n").trim().to_string()
 }
 
 fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
@@ -283,7 +313,7 @@ fn goal(out: &mut Vec<Detail>, title: &str, text: &str) {
     let body = without_title(main, title);
     if !body.is_empty() {
         out.push(Detail::Blank);
-        out.push(Detail::Goal(body.to_string()));
+        out.push(Detail::Goal(normalize_goal_markdown(body)));
     }
 
     while let Some((offset, job_id, round, start)) = addition {
@@ -324,6 +354,16 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
     let (id, round) = head.rsplit_once(" 第 ")?;
     let round = round.strip_suffix(" 轮")?.parse::<u32>().ok()?;
     (!id.trim().is_empty() && round > 0).then(|| ((id.to_string(), round), body.to_string()))
+}
+
+fn append_result(out: &mut Vec<Detail>, result: &str) {
+    let result = result.trim();
+    if result.is_empty() {
+        return;
+    }
+    out.push(Detail::Blank);
+    out.push(Detail::Head("结果".into()));
+    out.push(Detail::Result(result.to_string()));
 }
 
 fn extract_aide_sessions(text: &mut String) -> Vec<Detail> {
@@ -454,17 +494,7 @@ pub(super) fn detail(
                 .map(|s| s.n)
         })
         .or_else(|| steps.last().map(|s| s.n));
-    const FRONT_VISIBLE_STEPS: usize = 8;
-    const TAIL_VISIBLE_STEPS: usize = 12;
-    const MAX_VISIBLE_STEPS: usize = FRONT_VISIBLE_STEPS + TAIL_VISIBLE_STEPS;
-    let folded = steps.len().saturating_sub(MAX_VISIBLE_STEPS);
-    let step_visible = |index: usize| {
-        folded == 0 || index < FRONT_VISIBLE_STEPS || index >= steps.len() - TAIL_VISIBLE_STEPS
-    };
-    let target_visible = steps
-        .iter()
-        .enumerate()
-        .any(|(index, step)| step_visible(index) && Some(step.n) == target);
+    let target_visible = true;
     let title = task.title.trim();
     let mut out = Vec::new();
     let display_title = if task.status.trim().is_empty() {
@@ -521,7 +551,7 @@ pub(super) fn detail(
     out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
     out.extend(aide_details);
     if !task.acceptance.is_empty() {
-        let mut checks = Vec::new();
+        let mut lines = Vec::new();
         let mut done = 0;
         for result in
             rumi_core::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
@@ -532,40 +562,33 @@ pub(super) fn detail(
             if passed {
                 done += 1;
             }
-            checks.push(Detail::Body(format!(
-                "[{}]: {}",
+            lines.push(format!(
+                "- [{}] {}",
                 if passed { "x" } else { " " },
                 result.text
-            )));
+            ));
             if result.result != "unverified" {
-                checks.push(Detail::Meta(format!(
-                    "  {}；{}",
-                    result.label(),
-                    result.evidence
-                )));
+                lines.push(format!("  - {}；{}", result.label(), result.evidence));
             }
         }
+        let total = lines.iter().filter(|line| line.starts_with("- [")).count();
         out.push(Detail::Blank);
-        out.push(Detail::Head(format!(
-            "Todos {done}/{}",
-            checks
-                .iter()
-                .filter(|row| matches!(row, Detail::Body(_)))
-                .count()
+        out.push(Detail::Markdown(format!(
+            "### 验收 Todos {done}/{total}\n{}",
+            lines.join("\n")
         )));
-        out.extend(checks);
     }
-    if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
-        out.push(Detail::Blank);
-        out.push(Detail::Head("范围与禁区".into()));
+    if !task.no_go.is_empty() || !task.scope_note.is_empty() {
+        let mut lines = Vec::new();
         if !task.scope_note.is_empty() {
-            out.push(Detail::Body(format!("范围：{}", task.scope_note)));
+            lines.push(format!("- 范围：{}", task.scope_note));
         }
-        out.extend(
-            task.no_go
-                .iter()
-                .map(|x| Detail::Body(format!("· 不做：{x}"))),
-        );
+        lines.extend(task.no_go.iter().map(|x| format!("- 不做：{x}")));
+        out.push(Detail::Blank);
+        out.push(Detail::Markdown(format!(
+            "### 范围与禁区\n{}",
+            lines.join("\n")
+        )));
     }
     if matches!(task.status.as_str(), "blocked" | "failed" | "error") {
         let pending = task
@@ -591,12 +614,6 @@ pub(super) fn detail(
         out.push(Detail::Blank);
         out.push(Detail::StepsStart);
         for (index, s) in steps.iter().enumerate() {
-            if !step_visible(index) {
-                if index == FRONT_VISIBLE_STEPS {
-                    out.push(Detail::FoldedSteps(folded));
-                }
-                continue;
-            }
             let agent = if s.agent.is_empty() {
                 task.runner.as_str()
             } else {
@@ -674,9 +691,6 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
-            if folded > 0 && active_running.is_some() {
-                out.push(Detail::Head("进展（步骤已折叠）".into()));
-            }
             let status = if active_running.is_some() {
                 StepStatus::Running
             } else {
@@ -701,6 +715,7 @@ pub(super) fn detail(
             decision(&mut out, confirmation);
         }
     }
+    append_result(&mut out, &task.result);
     out.push(Detail::Blank);
     out.push(Detail::Meta(priority_meta(task.priority)));
     out.push(Detail::Meta(format!(
@@ -824,6 +839,19 @@ old fictional note"
                 "https://fictional.example/project/pull/12".into()
             )]
         );
+    }
+
+    #[test]
+    fn detail_shows_result_section() {
+        let mut task = sample_task();
+        task.result = "结论：已完成\n\n后续：观察 24h".into();
+        let rows = detail(&task, &[], None, "just-now");
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, Detail::Head(t) if t == "结果")));
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, Detail::Result(t) if t.contains("结论：已完成"))));
     }
 }
 

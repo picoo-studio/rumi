@@ -220,6 +220,24 @@ fn render_card_text(def: &CronDef, run: &CronRun, dry: bool) -> String {
 }
 
 impl Inner {
+    pub(super) fn run_data_prune(&mut self, now: i64) {
+        if self.last_prune_ms > 0 && now.saturating_sub(self.last_prune_ms) < 24 * 3600 * 1000 {
+            return;
+        }
+        match super::prune::run(&self.data, now as u64) {
+            Ok(summary) => {
+                self.last_prune_ms = now;
+                if summary.changed() {
+                    crate::log_err(&self.data, &format!("数据清理完成：{}", summary.describe()));
+                }
+            }
+            Err(error) => {
+                self.last_prune_ms = now;
+                crate::log_err(&self.data, &format!("数据清理失败：{error}"));
+            }
+        }
+    }
+
     fn cron_log(&self) -> PathBuf {
         self.data.join("log")
     }
@@ -295,7 +313,7 @@ impl Inner {
             }
             run.status = status;
             run.ended_at = now;
-            run.reason = crate::agent::prompt::clip_head(rec.result.trim(), 200);
+            run.reason = rec.result.trim().to_string();
             self.cron_record(def, run);
             changed = true;
         }
@@ -303,6 +321,7 @@ impl Inner {
     }
 
     pub(super) fn cron_tick(&mut self, now: i64) {
+        self.run_data_prune(now);
         let mut touched = false;
         for mut def in cron::load_all(&self.cron_log()) {
             let mut changed = self.cron_refresh(&mut def, now);
@@ -644,9 +663,6 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
         runs: def
             .runs
             .iter()
-            .rev()
-            .take(5)
-            .rev()
             .map(|run| rumi_core::protocol::CronRunItem {
                 run_id: run.run_id.clone(),
                 status: snake(&run.status),

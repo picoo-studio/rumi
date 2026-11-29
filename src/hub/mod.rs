@@ -78,6 +78,8 @@ pub(super) struct Inner {
     route_epoch: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
     machine: Vec<String>,
+    /// 最近一次数据清理时间（ms）。
+    last_prune_ms: i64,
 }
 
 pub struct Hub {
@@ -235,6 +237,7 @@ pub async fn start_hub(
         seq,
         route_epoch: 0,
         machine: cron::machine_names(),
+        last_prune_ms: 0,
     }));
     {
         let mut state = inner.lock().await;
@@ -242,6 +245,7 @@ pub async fn start_hub(
         state.settle_answered_confirmations();
         crate::dispatch_log::task::reconcile(&state.data)?;
         state.reconcile_running_task_liveness(None, now_ms());
+        state.run_data_prune(now_ms() as i64);
     }
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
@@ -473,6 +477,7 @@ mod link_mcp;
 mod mount;
 mod outbox;
 mod presence;
+mod prune;
 mod scheduler;
 mod task_pool;
 mod types;

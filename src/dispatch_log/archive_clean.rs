@@ -94,13 +94,18 @@ pub fn eligible(rec: &TaskRecord, phases: &HashMap<String, String>) -> Result<()
     Ok(())
 }
 
-/// 任务自己的文件（相对 log/）：t/<ts>-<job>、out/<ts>-<job>-<n>.txt、task/<id>.json。
+/// 任务自己的文件（相对 log/）：t/<ts>-<job>、out/<ts>-<job>-<n>.txt、task/<id>.*。
 fn own_files(data: &Path, rec: &TaskRecord) -> Vec<String> {
     let mut jobs = rec.jobs.clone();
     if !jobs.contains(&rec.id) {
         jobs.push(rec.id.clone());
     }
-    let mut out = vec![format!("task/{}.json", rec.id)];
+    let mut out = vec![
+        format!("task/{}.json", rec.id),
+        format!("task/{}.log", rec.id),
+        format!("task/{}.filing.jsonl", rec.id),
+        format!("task/{}.lock", rec.id),
+    ];
     let mut stems = Vec::new();
     if let Ok(dir) = std::fs::read_dir(log(data).join("t")) {
         let mut names: Vec<String> = dir
@@ -211,7 +216,11 @@ pub fn archive(data: &Path, date: &str, plan: &Plan) -> Result<PathBuf, String> 
         let mut files = Vec::new();
         for f in &entry.files {
             let src = log(data).join(&f.src);
-            let bytes = std::fs::read(&src).map_err(|e| format!("读 {} 失败：{e}", f.src))?;
+            let bytes = match std::fs::read(&src) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("读 {} 失败：{e}", f.src)),
+            };
             let dst = format!("{}/{}", entry.id, f.src.replace('/', "__"));
             std::fs::write(root.join(&dst), &bytes).map_err(|e| format!("写 {dst} 失败：{e}"))?;
             files.push(FileEntry {
@@ -293,7 +302,7 @@ pub fn remove(data: &Path, root: &Path) -> Result<usize, String> {
             continue;
         }
         for f in &entry.files {
-            if f.excerpt || f.src.starts_with("task/") {
+            if f.excerpt {
                 continue;
             }
             let _ = std::fs::remove_file(log(data).join(&f.src));

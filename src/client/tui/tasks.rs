@@ -188,7 +188,6 @@ enum Action {
     MergeSubmit,
     MergeCancel,
     ExternalLink(String),
-    ExternalLinkCopy(String),
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -1047,12 +1046,33 @@ fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
     Some(format!("{owner}({device})"))
 }
 
-fn task_one_line_status(task: &Task) -> String {
-    if task.result.trim().is_empty() {
-        task.status.clone()
-    } else {
-        crate::agent::llm::one_line(task.result.trim())
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .trim_start_matches('#')
+        .trim()
+        .to_string()
+}
+
+fn fit_plain(text: &str, max: usize) -> String {
+    if unicode_width::UnicodeWidthStr::width(text) <= max {
+        return text.to_string();
     }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in text.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch)
+            .unwrap_or(0)
+            .max(1);
+        if width + cw > max {
+            break;
+        }
+        out.push(ch);
+        width += cw;
+    }
+    out
 }
 
 fn task_runner_agent(task: &Task) -> String {
@@ -1495,7 +1515,7 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 "{} #{} {}",
                 if form.choice == index { "›" } else { " " },
                 index + 1,
-                crate::agent::llm::one_line(title)
+                first_line(title)
             ),
             row_style(&ui.palette, form.choice == index, ""),
         ));
@@ -1784,25 +1804,20 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if let Some(executor) = task_execution_label(ui, task) {
                 suffix.push(executor);
             }
-            suffix.push(task_one_line_status(task));
             if let Some(link) = task.external_links.first() {
                 suffix.push(super::task_view::external_link_label(link));
             }
             let row_body = if suffix.is_empty() {
-                crate::agent::llm::one_line(&task.title)
+                first_line(&task.title)
             } else {
-                format!(
-                    "{} · {}",
-                    crate::agent::llm::one_line(&task.title),
-                    suffix.join(" · ")
-                )
+                format!("{} · {}", first_line(&task.title), suffix.join(" · "))
             };
             let text = format!(
                 "{}{} {}",
                 if prefix_width == 0 {
                     String::new()
                 } else {
-                    paint::fit(&prefix, prefix_width)
+                    fit_plain(&prefix, prefix_width)
                 },
                 context,
                 row_body
@@ -2100,7 +2115,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .into_iter()
                 .enumerate()
                 {
-                    let mut line = vec![Span::raw(paint::fit(
+                    let mut line = vec![Span::raw(fit_plain(
                         if row == 0 { "- " } else { "  " },
                         indent,
                     ))];
@@ -2108,6 +2123,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     all_lines.push(Line::from(line));
                 }
                 all_answer_hits.push((start, all_lines.len(), Action::ExternalLink(open.clone())));
+                continue;
+            }
+            if let Detail::Goal(text) | Detail::Markdown(text) | Detail::Result(text) = line {
+                for line in super::markdown::paint_markdown(
+                    ui,
+                    text,
+                    Style::default().fg(ui.palette.mist),
+                    width.max(1),
+                ) {
+                    if line.spans.is_empty() {
+                        all_lines.push(Line::default());
+                        continue;
+                    }
+                    for row in super::paint::wrap_spans_hanging(line.spans, width.max(1), line.hang)
+                    {
+                        all_lines.push(Line::from(row));
+                    }
+                }
                 continue;
             }
             let mut action = None;
@@ -2143,8 +2176,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     rendered = sanitize_detail_title(t, task);
                     (&rendered, Style::default().add_modifier(Modifier::BOLD))
                 }
-                Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
-                Detail::Addition { .. } | Detail::ExternalLink { .. } => {
+                Detail::Goal(_)
+                | Detail::Markdown(_)
+                | Detail::Result(_)
+                | Detail::Addition { .. }
+                | Detail::ExternalLink { .. } => {
                     unreachable!()
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
@@ -2393,33 +2429,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 all_answer_hits.push((start, all_lines.len(), action));
             }
         }
-        let goal_rows = goal_end.saturating_sub(goal_start);
+        let _goal_rows = goal_end.saturating_sub(goal_start);
         let title_height = title_end.min(detail_area.height as usize);
         let body_area = Rect {
             y: detail_area.y + title_height as u16,
             height: detail_area.height.saturating_sub(title_height as u16),
             ..detail_area
         };
-        let height = body_area.height as usize;
-        let preview = (height / 3).clamp(1, 6).min(
-            height
-                .saturating_sub(all_lines.len().saturating_sub(title_end + goal_rows))
-                .max(1),
-        );
-        goal_toggle = goal_rows > preview;
-        if goal_toggle && !expanded {
-            let removed = goal_rows - preview;
-            all_lines.drain(goal_start + preview..goal_end);
-            if preview > 1 {
-                all_lines[goal_start + preview - 1] =
-                    Line::styled("…", Style::default().fg(ui.palette.dim));
-            }
-            for (start, end, _) in &mut all_answer_hits {
-                *start = start.saturating_sub(removed);
-                *end = end.saturating_sub(removed);
-            }
-            all_focused_row = all_focused_row.map(|row| row.saturating_sub(removed));
-        }
+        let _ = expanded;
+        let _ = body_area;
+        let _ = goal_start;
+        let _ = goal_end;
+        goal_toggle = false;
         let mut built_title = all_lines;
         let built_body = built_title.split_off(title_end);
         let built_hits = all_answer_hits
@@ -2455,27 +2476,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     let height = body_area.height as usize;
     let mut controls = Vec::new();
-    let command_link = task
-        .external_links
-        .iter()
-        .find(|link| !super::term_links::is_external_url(&link.open))
-        .map(|link| link.open.clone());
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
-    }
-    if let Some(open) = command_link {
-        controls.push((Action::ExternalLinkCopy(open), "复制命令"));
     }
     let mut spans = Vec::new();
     let mut x = 0u16;
     for (action, name) in controls {
         let label = format!("  [{name}]");
         let w = Line::raw(label.as_str()).width() as u16;
-        spans.push(if matches!(action, Action::ExternalLinkCopy(_)) {
-            Span::styled(label, Style::default().fg(ui.palette.dim))
-        } else {
-            Span::raw(label)
-        });
+        spans.push(Span::raw(label));
         if x < parts[1].width {
             ui.tasks.hits.push((
                 Rect {
@@ -3285,11 +3294,6 @@ pub(super) fn click_modified(
                 ui.toast = error;
             }
         }
-        Some(Action::ExternalLinkCopy(open)) => {
-            if let Err(error) = super::term_links::copy_task_external(ui, &open) {
-                ui.toast = error;
-            }
-        }
         Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }
@@ -3297,6 +3301,9 @@ pub(super) fn click_modified(
 }
 
 pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> bool {
+    if ui.tasks.page == Page::Cron {
+        return super::cron::wheel(ui, x, y, kind);
+    }
     if ui.tasks.page != Page::Tasks {
         return false;
     }
@@ -3526,20 +3533,6 @@ mod tests {
                     click_modified(&mut ui, None, rect.right(), rect.y, KeyModifiers::NONE);
                 });
                 assert!(events.is_empty());
-            }
-            if mode != PaneMode::ListOnly {
-                let rect = ui
-                    .tasks
-                    .hits
-                    .iter()
-                    .find_map(|(rect, action)| {
-                        matches!(action, Action::ExternalLinkCopy(_)).then_some(*rect)
-                    })
-                    .unwrap();
-                let events = super::super::term_links::tests::with_mock_external_ops(|| {
-                    click_modified(&mut ui, None, rect.x, rect.y, KeyModifiers::NONE);
-                });
-                assert_eq!(events, vec![format!("copy:{command}")]);
             }
         }
     }

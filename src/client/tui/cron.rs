@@ -3,7 +3,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use tokio::sync::mpsc;
 
@@ -24,6 +24,9 @@ pub(super) struct State {
     pub(super) wizard: Option<crate::agent::cron_wizard::Wizard>,
     offset: usize,
     list: Rect,
+    detail: Rect,
+    detail_scroll: usize,
+    detail_max: usize,
     hits: Vec<(Rect, String)>,
 }
 
@@ -66,6 +69,25 @@ fn hhmm(ms: i64) -> String {
     ts
 }
 
+fn due_in(next_run: i64, now: i64) -> String {
+    let mins = ((next_run - now).max(0) / 60_000).max(1);
+    if mins < 60 {
+        format!("{mins}min后")
+    } else {
+        format!("{}h后", (mins + 59) / 60)
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .trim_start_matches('#')
+        .trim()
+        .to_string()
+}
+
 /// Tasks「待开始」里的只读预约行：启用中、24 小时内要跑的。
 pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
     items
@@ -88,7 +110,7 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
             } else {
                 c.runner.clone()
             },
-            title: format!("预约 {} · {}", hhmm(c.next_run), c.name),
+            title: format!("预约 {} · {}", due_in(c.next_run, now), c.name),
             execution_device: String::new(),
             context_bytes: None,
             status: "scheduled".into(),
@@ -173,6 +195,48 @@ fn list_status(c: &CronItem) -> &'static str {
     }
 }
 
+fn append_markdown(
+    out: &mut Vec<Line<'static>>,
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    width: usize,
+) {
+    for line in super::markdown::paint_markdown(ui, text, base, width.max(1)) {
+        if line.spans.is_empty() {
+            out.push(Line::default());
+            continue;
+        }
+        for row in super::paint::wrap_spans_hanging(line.spans, width.max(1), line.hang) {
+            out.push(Line::from(row));
+        }
+    }
+}
+
+fn append_markdown_indented(
+    out: &mut Vec<Line<'static>>,
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    width: usize,
+    indent: usize,
+) {
+    let inner = width.saturating_sub(indent).max(1);
+    let pad = " ".repeat(indent);
+    for line in super::markdown::paint_markdown(ui, text, base, inner) {
+        if line.spans.is_empty() {
+            out.push(Line::from(Span::raw(pad.clone())));
+            continue;
+        }
+        for row in super::paint::wrap_spans_hanging(line.spans, inner, line.hang) {
+            let mut spans = Vec::with_capacity(row.len() + 1);
+            spans.push(Span::raw(pad.clone()));
+            spans.extend(row);
+            out.push(Line::from(spans));
+        }
+    }
+}
+
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let shell = Layout::default()
         .direction(Direction::Vertical)
@@ -196,11 +260,18 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         width: cols[0].width.saturating_sub(3),
         height: cols[0].height.saturating_sub(2),
     };
-    let st = &mut ui.tasks.cron;
-    st.list = list_area;
-    st.hits.clear();
-    if st.items.is_empty() {
-        st.offset = 0;
+    let detail_area = Rect {
+        width: cols[2].width.saturating_sub(2),
+        ..cols[2]
+    };
+    {
+        let st = &mut ui.tasks.cron;
+        st.list = list_area;
+        st.detail = detail_area;
+        st.hits.clear();
+    }
+    if ui.tasks.cron.items.is_empty() {
+        ui.tasks.cron.offset = 0;
         frame.render_widget(
             Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
                 .style(Style::default().fg(ui.palette.dim))
@@ -210,24 +281,31 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         return;
     }
     let height = list_area.height as usize;
-    let index = st
+    let index = ui
+        .tasks
+        .cron
         .items
         .iter()
-        .position(|c| Some(&c.id) == st.selected.as_ref())
+        .position(|c| Some(&c.id) == ui.tasks.cron.selected.as_ref())
         .unwrap_or(0);
-    let statuses: Vec<_> = st.items.iter().map(list_status).collect();
+    let statuses: Vec<_> = ui.tasks.cron.items.iter().map(list_status).collect();
     let (rows, at) = super::task_view::list_rows(&statuses);
     let selected_row = at[index];
-    if selected_row <= st.offset {
-        st.offset = selected_row.saturating_sub(1);
-    } else if selected_row >= st.offset + height {
-        st.offset = (selected_row + 1).saturating_sub(height);
+    {
+        let st = &mut ui.tasks.cron;
+        if selected_row <= st.offset {
+            st.offset = selected_row.saturating_sub(1);
+        } else if selected_row >= st.offset + height {
+            st.offset = (selected_row + 1).saturating_sub(height);
+        }
+        st.offset = st.offset.min(rows.len().saturating_sub(height));
     }
-    st.offset = st.offset.min(rows.len().saturating_sub(height));
+    let offset = ui.tasks.cron.offset;
+    let selected = ui.tasks.cron.selected.clone();
     let mut lines = Vec::new();
-    for (i, row) in rows.iter().skip(st.offset).take(height).enumerate() {
+    for (i, row) in rows.iter().skip(offset).take(height).enumerate() {
         let row = if i == 0 {
-            rows[..=st.offset]
+            rows[..=offset]
                 .iter()
                 .rev()
                 .find(|row| matches!(row, super::task_view::ListRow::Header(_)))
@@ -247,10 +325,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 )));
                 continue;
             }
-            super::task_view::ListRow::Task(index) => &st.items[*index],
+            super::task_view::ListRow::Task(index) => &ui.tasks.cron.items[*index],
         };
-        let selected = Some(&c.id) == st.selected.as_ref();
-        let style = if selected {
+        let is_selected = selected.as_deref() == Some(c.id.as_str());
+        let style = if is_selected {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(if c.enabled {
@@ -260,22 +338,22 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             })
         };
         lines.push(Line::from(vec![
-            Span::styled(if selected { "› " } else { "  " }, style),
+            Span::styled(if is_selected { "› " } else { "  " }, style),
             Span::styled(
                 if c.enabled { "●  " } else { "○  " },
                 style.patch(status_style(c, &ui.palette)),
             ),
-            Span::styled(format!(" {}", crate::agent::llm::one_line(&c.name)), style),
+            Span::styled(format!(" {}", first_line(&c.name)), style),
             Span::styled(
-                format!(" · {}", crate::agent::llm::one_line(&c.human)),
-                if selected {
+                format!(" · {}", first_line(&c.human)),
+                if is_selected {
                     style
                 } else {
                     Style::default().fg(ui.palette.dim)
                 },
             ),
         ]));
-        st.hits.push((
+        ui.tasks.cron.hits.push((
             Rect {
                 y: list_area.y + i as u16,
                 height: 1,
@@ -291,8 +369,14 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             ..list_area
         },
     );
-    super::paint::scrollbar(frame, list_area, rows.len(), st.offset, &ui.palette);
-    let Some(c) = st.current() else { return };
+    super::paint::scrollbar(frame, list_area, rows.len(), offset, &ui.palette);
+    let current = ui.tasks.cron.current().cloned();
+    let detail_content_area = Rect {
+        width: detail_area.width.saturating_sub(3).max(1),
+        ..detail_area
+    };
+    let detail_width = detail_content_area.width as usize;
+    let Some(c) = current.as_ref() else { return };
     let head = Style::default()
         .fg(ui.palette.mist)
         .add_modifier(Modifier::BOLD);
@@ -349,7 +433,13 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if !c.goal.is_empty() {
         out.push(Line::from(""));
         out.push(Line::from(Span::styled("目标", head)));
-        out.push(Line::from(c.goal.clone()));
+        append_markdown(
+            &mut out,
+            ui,
+            &c.goal,
+            Style::default().fg(ui.palette.mist),
+            detail_width,
+        );
     }
     if !c.steps.is_empty() {
         out.push(Line::from(""));
@@ -362,7 +452,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         for r in c.runs.iter().rev() {
             out.push(Line::from(Span::styled(
                 format!(
-                    "  {} {} {}{}{}",
+                    "  {} {} {}{}",
                     hhmm(if r.fired_at > 0 { r.fired_at } else { r.due_at }),
                     r.trigger,
                     r.status,
@@ -371,11 +461,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                     } else {
                         format!(" #{}", r.task_id)
                     },
-                    if r.reason.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", r.reason)
-                    }
                 ),
                 match r.status.as_str() {
                     "failed" => Style::default().fg(ui.palette.err),
@@ -384,6 +469,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                     _ => meta,
                 },
             )));
+            if !r.reason.is_empty() {
+                append_markdown_indented(
+                    &mut out,
+                    ui,
+                    &r.reason,
+                    Style::default().fg(ui.palette.mist),
+                    detail_width,
+                    4,
+                );
+            }
         }
     }
     out.push(Line::from(""));
@@ -391,7 +486,26 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         "↑↓ 选择 · ␣ 停用/继续 · Enter 看任务 · Tab/BackTab 切页 · 其他管理请用对话 /cron",
         meta,
     )));
-    frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), cols[2]);
+    let detail_h = detail_area.height as usize;
+    {
+        let st = &mut ui.tasks.cron;
+        st.detail_max = out.len().saturating_sub(detail_h);
+        st.detail_scroll = st.detail_scroll.min(st.detail_max);
+    }
+    let detail_scroll = ui.tasks.cron.detail_scroll;
+    let detail_lines: Vec<_> = out.into_iter().skip(detail_scroll).take(detail_h).collect();
+    frame.render_widget(Clear, cols[2]);
+    frame.render_widget(
+        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
+        detail_content_area,
+    );
+    super::paint::scrollbar(
+        frame,
+        detail_area,
+        ui.tasks.cron.detail_max + detail_h,
+        detail_scroll,
+        &ui.palette,
+    );
 }
 
 pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
@@ -408,6 +522,7 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
         .unwrap_or(0) as isize;
     let next = ((cur + delta) % len + len) % len;
     st.selected = Some(st.items[next as usize].id.clone());
+    st.detail_scroll = 0;
 }
 
 fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAction, target: &str) {
@@ -464,6 +579,21 @@ pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     match code {
         KeyCode::Up => move_selection(ui, -1),
         KeyCode::Down => move_selection(ui, 1),
+        KeyCode::PageUp => {
+            let st = &mut ui.tasks.cron;
+            st.detail_scroll = st
+                .detail_scroll
+                .saturating_sub((st.detail.height.saturating_sub(2) as usize).max(1));
+        }
+        KeyCode::PageDown => {
+            let st = &mut ui.tasks.cron;
+            st.detail_scroll = st
+                .detail_scroll
+                .saturating_add((st.detail.height.saturating_sub(2) as usize).max(1))
+                .min(st.detail_max);
+        }
+        KeyCode::Home => ui.tasks.cron.detail_scroll = 0,
+        KeyCode::End => ui.tasks.cron.detail_scroll = ui.tasks.cron.detail_max,
         KeyCode::Enter => {
             let task = ui
                 .tasks
@@ -492,6 +622,38 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
         .find(|(rect, _)| rect.contains((x, y).into()))
     {
         st.selected = Some(id.clone());
+        st.detail_scroll = 0;
+    }
+    true
+}
+
+pub(super) fn wheel(
+    ui: &mut UiState,
+    x: u16,
+    y: u16,
+    kind: crossterm::event::MouseEventKind,
+) -> bool {
+    use crossterm::event::MouseEventKind;
+    let st = &mut ui.tasks.cron;
+    if st.list.contains((x, y).into()) {
+        match kind {
+            MouseEventKind::ScrollUp => move_selection(ui, -1),
+            MouseEventKind::ScrollDown => move_selection(ui, 1),
+            _ => return true,
+        }
+        return true;
+    }
+    if !st.detail.contains((x, y).into()) {
+        return false;
+    }
+    match kind {
+        MouseEventKind::ScrollDown => {
+            st.detail_scroll = st.detail_scroll.saturating_add(3).min(st.detail_max);
+        }
+        MouseEventKind::ScrollUp => {
+            st.detail_scroll = st.detail_scroll.saturating_sub(3);
+        }
+        _ => return true,
     }
     true
 }

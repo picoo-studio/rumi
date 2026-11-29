@@ -1214,9 +1214,6 @@ async fn reload_hub_ex(
     if launch.port != port {
         return Err("hub.json 端口与当前连接不符，未重启".into());
     }
-    if hub_reload_deferred_reason(active_running_jobs(data)).is_some() {
-        return Ok(false);
-    }
     stop_hub(meta.pid, host, port).await;
     if can_connect(host, port).await {
         return Err("hub 停不掉，未重启 TUI".into());

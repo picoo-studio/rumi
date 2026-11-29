@@ -256,20 +256,15 @@ pub(crate) fn reload(
     token: &str,
     running_build: std::time::SystemTime,
 ) -> Result<(String, bool), String> {
-    let binary = path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
-    let hub = request_hub(&binary, data, Some((host, port, token)))?;
-    let reload_tui = newer_binary(&binary, running_build);
-    Ok((
-        format!(
-            "hub={hub} TUI={}",
-            if reload_tui {
-                "延后（空闲后重载）"
-            } else {
-                "无需"
-            }
-        ),
-        reload_tui,
-    ))
+    let _ = running_build;
+    if !crate::cli::is_loopback(host) {
+        return Err("/reload 只支持本机 hub".into());
+    }
+    if reload_hub_force_now(port, token, data)? {
+        Ok(("hub=已重启 TUI=延后（空闲后重载）".into(), true))
+    } else {
+        Ok(("hub=重启请求已提交 TUI=延后（空闲后重载）".into(), true))
+    }
 }
 
 pub(crate) fn path_binary() -> Option<PathBuf> {

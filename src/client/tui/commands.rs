@@ -84,6 +84,15 @@ fn send_stop(
     tx.try_send(msg).map_err(|_| "中断请求没发出去")
 }
 
+fn request_task_pages(net_tx: Option<&mpsc::Sender<ClientMsg>>) -> bool {
+    let Some(tx) = net_tx else {
+        return false;
+    };
+    let tasks_ok = tx.try_send(ClientMsg::Tasks).is_ok();
+    let crons_ok = tx.try_send(ClientMsg::Crons).is_ok();
+    tasks_ok || crons_ok
+}
+
 pub(super) fn request_stop(
     ui: &mut UiState,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
@@ -185,8 +194,16 @@ pub(super) fn handle_cmd(
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
-            "tasks" => tasks::toggle(ui),
-            "cron" => cron::command(ui, net_tx, arg),
+            "tasks" => {
+                tasks::toggle(ui);
+                if !request_task_pages(net_tx) {
+                    ui.toast = "页面已切换，但任务/定时数据请求没发出去".into();
+                }
+            }
+            "cron" => {
+                let _ = request_task_pages(net_tx);
+                cron::command(ui, net_tx, arg);
+            }
             "task" | "chat" => {
                 ui.manual_continue_task_id = None;
                 if arg.is_empty() {
@@ -566,6 +583,16 @@ mod tests {
         let quit = super::handle_cmd(&mut ui, "/update", None, &mut inflight);
         assert!(!quit);
         assert!(ui.want_update);
+    }
+
+    #[test]
+    fn tasks_command_requests_tasks_and_crons() {
+        let mut ui = crate::client::tui::tests::sample();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut inflight = None;
+        assert!(!handle_cmd(&mut ui, "/tasks", Some(&tx), &mut inflight));
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::Tasks));
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::Crons));
     }
 
     #[test]

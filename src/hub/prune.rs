@@ -1,0 +1,400 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use serde::Deserialize;
+
+const DAY_MS: u64 = 24 * 3600 * 1000;
+const OUTBOX_TTL_MS: u64 = 7 * DAY_MS;
+const AIDE_TRANSPORT_TTL_MS: u64 = 30 * DAY_MS;
+const CHAT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
+const SPAWN_STDERR_TTL_MS: u64 = DAY_MS;
+
+#[derive(Default)]
+pub(super) struct Summary {
+    pub runtime_dead: usize,
+    pub spawn_stderr: usize,
+    pub outbox: usize,
+    pub outbox_lock: usize,
+    pub rotated_logs: usize,
+    pub chat_truncated: usize,
+    pub jobs_pruned_lines: usize,
+    pub task_cleaned: usize,
+    pub aide_transports: usize,
+    pub legacy_files: usize,
+}
+
+impl Summary {
+    pub(super) fn changed(&self) -> bool {
+        self.runtime_dead
+            + self.spawn_stderr
+            + self.outbox
+            + self.outbox_lock
+            + self.rotated_logs
+            + self.chat_truncated
+            + self.jobs_pruned_lines
+            + self.task_cleaned
+            + self.aide_transports
+            + self.legacy_files
+            > 0
+    }
+
+    pub(super) fn describe(&self) -> String {
+        format!(
+            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} aide={} legacy={}",
+            self.runtime_dead,
+            self.spawn_stderr,
+            self.outbox,
+            self.outbox_lock,
+            self.rotated_logs,
+            self.chat_truncated,
+            self.jobs_pruned_lines,
+            self.task_cleaned,
+            self.aide_transports,
+            self.legacy_files
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct OutboxRecord {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    updated_ms: u64,
+}
+
+pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
+    let mut summary = Summary::default();
+    summary.runtime_dead += cleanup_runtime(data);
+    summary.spawn_stderr += cleanup_spawn_stderr(data, now_ms);
+    let (outbox, locks) = cleanup_outbox(data, now_ms);
+    summary.outbox += outbox;
+    summary.outbox_lock += locks;
+    summary.rotated_logs += rotate_file(data, "error.log");
+    summary.rotated_logs += rotate_file(data, "reload.log");
+    summary.chat_truncated += truncate_chat(data)?;
+    summary.jobs_pruned_lines += prune_jobs(data)?;
+    summary.task_cleaned += cleanup_task_artifacts(data);
+    summary.aide_transports +=
+        cleanup_dir_older_than(data, "aide-transports", now_ms, AIDE_TRANSPORT_TTL_MS);
+    summary.legacy_files += cleanup_legacy_files(data);
+    Ok(summary)
+}
+
+fn modified_ms(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis() as u64)
+}
+
+fn cleanup_runtime(data: &Path) -> usize {
+    let dir = data.join("runtime");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let pid = value
+            .get("pid")
+            .and_then(serde_json::Value::as_u64)
+            .map(|pid| pid as u32);
+        let started_at = value
+            .get("started_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let dead = match pid {
+            Some(pid) if !started_at.is_empty() => {
+                !crate::device_state::process_start(pid).is_ok_and(|start| start == started_at)
+            }
+            Some(pid) => crate::device_state::process_start(pid).is_err(),
+            None => false,
+        };
+        if dead && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_spawn_stderr(data: &Path, now_ms: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("hub-spawn-") || !name.ends_with(".stderr") {
+            continue;
+        }
+        let age_ms =
+            modified_ms(&path).map_or(u64::MAX, |modified| now_ms.saturating_sub(modified));
+        if age_ms < SPAWN_STDERR_TTL_MS {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_outbox(data: &Path, now_ms: u64) -> (usize, usize) {
+    let outbox = data.join("notify/outbox");
+    let Ok(entries) = std::fs::read_dir(&outbox) else {
+        return (0, 0);
+    };
+    let mut removed_json = 0usize;
+    let mut removed_lock = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        if ext == "lock" {
+            let empty = std::fs::metadata(&path)
+                .map(|meta| meta.len() == 0)
+                .unwrap_or(false);
+            if empty && std::fs::remove_file(&path).is_ok() {
+                removed_lock += 1;
+            }
+            continue;
+        }
+        if ext != "json" {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(delivery) = serde_json::from_str::<OutboxRecord>(&text) else {
+            continue;
+        };
+        let terminal = matches!(delivery.state.as_str(), "delivered" | "failed");
+        if !terminal {
+            continue;
+        }
+        let updated_ms = if delivery.updated_ms > 0 {
+            delivery.updated_ms
+        } else {
+            modified_ms(&path).unwrap_or(now_ms)
+        };
+        if now_ms.saturating_sub(updated_ms) < OUTBOX_TTL_MS {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed_json += 1;
+        }
+        let lock = path.with_extension("lock");
+        if lock.exists() && std::fs::remove_file(lock).is_ok() {
+            removed_lock += 1;
+        }
+    }
+    (removed_json, removed_lock)
+}
+
+fn rotate_file(data: &Path, name: &str) -> usize {
+    let path = data.join(name);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return 0;
+    };
+    if meta.len() <= LOG_ROTATE_BYTES {
+        return 0;
+    }
+    let one = data.join(format!("{name}.1"));
+    let two = data.join(format!("{name}.2"));
+    let _ = std::fs::remove_file(&two);
+    if one.exists() {
+        let _ = std::fs::rename(&one, &two);
+    }
+    if std::fs::rename(&path, &one).is_ok() && std::fs::write(&path, b"").is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+fn truncate_chat(data: &Path) -> Result<usize, String> {
+    let path = data.join("log/chat");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Ok(0);
+    };
+    if meta.len() <= CHAT_MAX_BYTES {
+        return Ok(0);
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("读取 log/chat 失败：{error}"))?;
+    let keep = CHAT_MAX_BYTES as usize;
+    if bytes.len() <= keep {
+        return Ok(0);
+    }
+    let mut start = bytes.len().saturating_sub(keep);
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    if let Some(pos) = bytes[start..].iter().position(|byte| *byte == b'\n') {
+        start += pos.saturating_add(1);
+    }
+    std::fs::write(&path, &bytes[start..])
+        .map_err(|error| format!("写回 log/chat 失败：{error}"))?;
+    Ok(1)
+}
+
+fn active_job_ids(data: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for rec in crate::dispatch_log::task::list(data) {
+        if rec.deleted || !rec.archived.is_empty() {
+            continue;
+        }
+        ids.insert(rec.id.clone());
+        ids.extend(rec.jobs.into_iter());
+    }
+    let queue_path = data.join("log/queue.json");
+    if let Ok(text) = std::fs::read_to_string(queue_path) {
+        if let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+            for value in values {
+                if let Some(id) = value.get("id").and_then(serde_json::Value::as_str) {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn job_line_id(line: &str) -> Option<&str> {
+    let mut parts = line.splitn(3, '\t');
+    let _ts = parts.next()?;
+    parts.next()
+}
+
+fn prune_jobs(data: &Path) -> Result<usize, String> {
+    let path = data.join("log/jobs");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(0);
+    };
+    let keep_ids = active_job_ids(data);
+    if keep_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let mut kept = Vec::new();
+    for line in text.lines() {
+        if let Some(id) = job_line_id(line) {
+            if keep_ids.contains(id) {
+                kept.push(line);
+            } else {
+                removed += 1;
+            }
+        } else {
+            kept.push(line);
+        }
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|error| format!("写回 log/jobs 失败：{error}"))?;
+    Ok(removed)
+}
+
+fn cleanup_task_artifacts(data: &Path) -> usize {
+    let dir = data.join("log/task");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut active = HashSet::new();
+    for rec in crate::dispatch_log::task::list(data) {
+        if rec.deleted || !rec.archived.is_empty() {
+            continue;
+        }
+        active.insert(rec.id);
+    }
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !(name.ends_with(".log") || name.ends_with(".filing.jsonl") || name.ends_with(".lock")) {
+            continue;
+        }
+        let task_id = name
+            .strip_suffix(".filing.jsonl")
+            .or_else(|| name.strip_suffix(".log"))
+            .or_else(|| name.strip_suffix(".lock"))
+            .unwrap_or_default();
+        if task_id.is_empty() || active.contains(task_id) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_dir_older_than(data: &Path, dir: &str, now_ms: u64, ttl_ms: u64) -> usize {
+    let root = data.join(dir);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let age_ms = modified_ms(&path).map_or(0, |modified| now_ms.saturating_sub(modified));
+        if age_ms < ttl_ms {
+            continue;
+        }
+        let deleted = if path.is_dir() {
+            std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if deleted {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_legacy_files(data: &Path) -> usize {
+    let mut removed = 0usize;
+    let restart = data.join("hub.restart.log");
+    if restart.exists() && std::fs::remove_file(restart).is_ok() {
+        removed += 1;
+    }
+    let Ok(entries) = std::fs::read_dir(data) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("llm.json.bak-") && std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
