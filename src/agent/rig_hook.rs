@@ -523,7 +523,7 @@ pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
             field(&["session_id", "title", "query"]),
         ),
         "rumi_task" => join_action_target(field(&["action"]), field(&["task_id", "id"])),
-        "rumi_note" => join_action_target(field(&["action"]), field(&["name", "path"])),
+        "rumi_note" => join_action_target(field(&["action"]), field(&["name", "new_name", "target", "path"])),
         "rumi_cron" | "rumi_bot" | "rumi_devices" | "rumi_reach" => {
             join_action_target(field(&["action"]), field(&["id", "name", "device"]))
         }
