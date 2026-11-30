@@ -1799,7 +1799,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     " "
                 },
                 if task.queue_order > 0 {
-                    format!("#{} ", task.queue_order)
+                    format!(" #{} ", task.queue_order)
                 } else {
                     String::new()
                 },
