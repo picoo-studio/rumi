@@ -37,6 +37,11 @@ pub(super) enum Slot {
         start: usize,
         end: usize,
     },
+    Hash {
+        typed: String,
+        start: usize,
+        end: usize,
+    },
 }
 
 pub(super) const CMDS: &[(&str, &str, bool)] = &[
@@ -81,7 +86,22 @@ pub(super) fn hits_for(ui: &UiState, slot: &Slot) -> Vec<Hit> {
             hits
         }
         Slot::Name { typed, start, end } => name_arg_hits(ui, typed, *start, *end),
+        Slot::Hash { typed, start, end } => hash_hits(ui, typed, *start, *end),
     }
+}
+
+pub(super) fn hash_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
+    ui.dictionary
+        .completions(typed)
+        .into_iter()
+        .map(|entry| Hit {
+            show: format!("【{}】", entry.term),
+            hint: entry.definition.clone(),
+            replace: format!("【{}】 ", entry.term),
+            start,
+            end,
+        })
+        .collect()
 }
 
 pub(super) fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
@@ -226,6 +246,8 @@ pub(super) fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
             rumi_core::protocol::is_rumi(typed) || found[0].show.trim_start_matches('@') == typed
         }
         Slot::Name { typed, .. } => found[0].show == *typed,
+        // `#词条` 不是最终插入形态，即使唯一精确匹配也要等选中后再换成【词条】。
+        Slot::Hash { .. } => false,
     }
 }
 
@@ -262,6 +284,7 @@ pub(super) fn sync_comp(ui: &mut UiState) {
         Some(Slot::Cmd { typed, .. }) => format!("/{typed}"),
         Some(Slot::At { typed, bare, .. }) => format!("@{typed}:{bare}"),
         Some(Slot::Name { typed, .. }) => format!("n:{typed}"),
+        Some(Slot::Hash { typed, .. }) => format!("#{typed}"),
         None => String::new(),
     };
     if ui.comp_key != key {
@@ -300,6 +323,13 @@ pub(super) fn slot(input: &str, cursor: usize) -> Option<Slot> {
             start,
             end,
             bare,
+        });
+    }
+    if let Some(typed) = word.strip_prefix('#') {
+        return Some(Slot::Hash {
+            typed: typed.to_string(),
+            start,
+            end,
         });
     }
     if bare {
@@ -402,5 +432,62 @@ mod tests {
         assert!(!ch.iter().any(|show| show == "/chat"));
         let ag = shows("/ag");
         assert!(!ag.iter().any(|show| show == "/agent"));
+    }
+
+    fn dict_ui(input: &str) -> crate::client::tui::UiState {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.dictionary = crate::client::tui::dictionary::Dictionary::parse(
+            r#"
+| 词条 | 定义 |
+| --- | --- |
+| 【银杏茶】 | 虚构茶饮 |
+| 【星图仪】 | 虚构仪器 |
+| 【北风草】 | 虚构植物 |
+| 【Nimbus Oak】 | 虚构乔木 |
+"#,
+        );
+        ui.input = input.into();
+        ui.cursor = input.chars().count();
+        ui
+    }
+
+    fn shows(input: &str) -> Vec<String> {
+        let ui = dict_ui(input);
+        hits(&ui).into_iter().map(|hit| hit.show).collect()
+    }
+
+    #[test]
+    fn hash_opens_all_dictionary_terms() {
+        assert_eq!(
+            shows("#"),
+            ["【Nimbus Oak】", "【北风草】", "【星图仪】", "【银杏茶】"]
+        );
+    }
+
+    #[test]
+    fn hash_filters_by_case_insensitive_prefix() {
+        assert_eq!(shows("#星"), ["【星图仪】"]);
+        assert_eq!(shows("#nimb"), ["【Nimbus Oak】"]);
+        assert_eq!(shows("#银杏"), ["【银杏茶】"]);
+        assert!(shows("#不存在的词").is_empty());
+    }
+
+    #[test]
+    fn hash_exact_match_stays_pending_until_applied() {
+        let ui = dict_ui("#银杏茶");
+        let slot = slot(&ui.input, ui.cursor).expect("hash slot");
+        let found = hits_for(&ui, &slot);
+        assert_eq!(found.len(), 1);
+        assert!(!already_complete(&slot, &found));
+        assert_eq!(found[0].replace, "【银杏茶】 ");
+    }
+
+    #[test]
+    fn hash_apply_replaces_trigger_with_term_marker() {
+        let mut ui = dict_ui("看一眼 #星");
+        let hit = pending_completion(&ui).expect("filtered hit");
+        apply_hit(&mut ui, &hit);
+        assert_eq!(ui.input, "看一眼 【星图仪】 ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
     }
 }

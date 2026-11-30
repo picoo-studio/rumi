@@ -84,6 +84,21 @@ impl Dictionary {
         &self.entries
     }
 
+    /// `#` 补全：忽略大小写按词条名前缀过滤；空前缀返回全部，按词条名排序。
+    pub(super) fn completions(&self, typed: &str) -> Vec<&DictEntry> {
+        let mut found: Vec<&DictEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                !entry.term.is_empty()
+                    && (typed.is_empty()
+                        || starts_with_ignore_case(&entry.term, typed).is_some())
+            })
+            .collect();
+        found.sort_by(|a, b| a.term.cmp(&b.term));
+        found
+    }
+
     pub(super) fn lookup(&self, name: &str) -> Option<&DictEntry> {
         let name = strip_term_brackets(name);
         self.entries
@@ -446,5 +461,44 @@ mod tests {
     fn rejects_control_characters_in_link_targets() {
         assert!(parse_link("url:https://example.com/\u{0007}").is_none());
         assert!(parse_link("url:https://example.com/ok").is_some());
+    }
+
+    #[test]
+    fn completions_list_all_and_filter_by_prefix() {
+        let dict = Dictionary::parse(
+            r#"
+| 词条 | 定义 |
+| --- | --- |
+| 【银杏茶】 | 虚构茶饮 |
+| 【星图仪】 | 虚构仪器 |
+| 【北风草】 | 虚构植物 |
+"#,
+        );
+        let all: Vec<_> = dict
+            .completions("")
+            .into_iter()
+            .map(|entry| entry.term.as_str())
+            .collect();
+        assert_eq!(all, ["北风草", "星图仪", "银杏茶"]);
+        let filtered: Vec<_> = dict
+            .completions("星")
+            .into_iter()
+            .map(|entry| entry.term.as_str())
+            .collect();
+        assert_eq!(filtered, ["星图仪"]);
+        let mixed = Dictionary::parse(
+            r#"
+| 词条 | 定义 |
+| --- | --- |
+| 【Nimbus Oak】 | 虚构乔木 |
+| 【nimbus】 | 虚构云 |
+"#,
+        );
+        let folded: Vec<_> = mixed
+            .completions("nimb")
+            .into_iter()
+            .map(|entry| entry.term.as_str())
+            .collect();
+        assert_eq!(folded, ["Nimbus Oak", "nimbus"]);
     }
 }
