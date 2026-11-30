@@ -323,8 +323,8 @@ fn push_coding_tool<T>(
     let adapter = Arc::new(ToolAdapter::new(tool));
     let description = if T::NAME == "shell" {
         shell_tool_description(shell_timeout)
-    } else if T::NAME == "read" {
-        read_tool_description(&adapter.tool().description())
+    } else if matches!(T::NAME, "read" | "write" | "edit" | "search" | "list") {
+        scoped_tool_description(&adapter.tool().description())
     } else {
         adapter.tool().description()
     };
@@ -335,6 +335,7 @@ fn push_coding_tool<T>(
             let adapter = Arc::clone(&adapter);
             Box::pin(async move {
                 if T::NAME == "shell" {
+                    let args = normalize_shell_args(args).map_err(ToolExecutionError::invalid_args)?;
                     let args = apply_shell_timeout(
                         args,
                         shell_timeout.default_secs,
@@ -357,15 +358,58 @@ fn push_coding_tool<T>(
     dst.push(tool);
 }
 
-fn read_tool_description(base: &str) -> String {
+/// 路径类工具只能在进程工作目录内操作；把目录写进描述，避免模型拿目录外的路径（如其他 worktree）试错。
+fn scoped_tool_description(base: &str) -> String {
+    let root = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|_| "当前工作目录".into());
     format!(
-        "{base} Paths are resolved under the current workspace directory; this directory limit is not a security guarantee."
+        "{base} 只能访问 {root} 内的路径（绝对路径也必须在这个目录里）；这个目录之外的文件（例如其他 git worktree）请用 shell 读写。这个目录限制不是安全边界。"
     )
+}
+
+/// shell 只认字符串 `command`。模型常见的写法（cmd/script、argv 数组）在这里归一，
+/// 仍没有可用命令时给出能照着改的报错。
+pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
+    let Value::Object(mut map) = args else {
+        return Err("shell 参数必须是 JSON 对象，例如 {\"command\":\"git status\"}".into());
+    };
+    let command = ["command", "cmd", "script"].iter().find_map(|key| match map.get(*key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+        Some(Value::Array(items)) if !items.is_empty() => items
+            .iter()
+            .map(|item| item.as_str().map(shell_quote))
+            .collect::<Option<Vec<_>>>()
+            .map(|words| words.join(" ")),
+        _ => None,
+    });
+    let Some(command) = command else {
+        return Err(
+            "shell 需要非空字符串参数 command（整条命令行，按 sh -c 执行），例如 {\"command\":\"git status\"}；可选 cwd、timeout_secs"
+                .into(),
+        );
+    };
+    map.remove("cmd");
+    map.remove("script");
+    map.insert("command".into(), Value::String(command));
+    Ok(Value::Object(map))
+}
+
+fn shell_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "-_./=:,@%+".contains(ch));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 fn shell_tool_description(timeout: ShellTimeoutSettings) -> String {
     format!(
-        "Run shell commands in the local workspace. Default timeout is {}s; pass timeout_secs for longer commands (max {}s).",
+        "Run shell commands in the local workspace. Pass the whole command line as the string `command` (run with sh -c); optional `cwd` and `timeout_secs`. Default timeout is {}s; pass timeout_secs for longer commands (max {}s).",
         timeout.default_secs, timeout.max_secs
     )
 }

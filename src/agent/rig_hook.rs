@@ -189,7 +189,7 @@ impl AgentHook for ObservabilityHook {
                 let original_bytes = raw.len();
                 let (clipped, truncated) = clip_tool_result(&raw, TOOL_RESULT_MAX_CHARS);
 
-                self.log_event(json!({
+                let mut entry = json!({
                     "type": "rig.tool",
                     "phase": "end",
                     "turn": turn,
@@ -199,7 +199,16 @@ impl AgentHook for ObservabilityHook {
                     "truncated": truncated,
                     "elapsed_ms": elapsed_ms,
                     "success": !failed,
-                }));
+                });
+                if failed {
+                    // 失败时留下脱敏后的报错和参数字段名（不含参数值），事后能直接定位原因。
+                    entry["error"] = json!(clip_chars(
+                        sanitize_log_text(&raw).trim(),
+                        TOOL_FAILURE_LOG_MAX_CHARS
+                    ));
+                    entry["arg_keys"] = json!(tool_arg_keys(args));
+                }
+                self.log_event(entry);
 
                 let result = tool_event_result(failed, truncated, elapsed_ms);
                 let action = tool_action_name(&name);
@@ -493,6 +502,17 @@ fn format_thinking_body(raw: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+const TOOL_FAILURE_LOG_MAX_CHARS: usize = 300;
+
+/// 工具入参的顶层字段名；不是 JSON 对象时标出类型，便于区分“参数缺失”和“JSON 坏了”。
+fn tool_arg_keys(args: &str) -> Vec<String> {
+    match serde_json::from_str::<Value>(args) {
+        Ok(Value::Object(map)) => map.keys().cloned().collect(),
+        Ok(_) => vec!["<非对象>".into()],
+        Err(_) => vec!["<不是合法 JSON>".into()],
+    }
 }
 
 /// 从工具入参 JSON 中提取脱敏后的短目标，写入任务事件标题以便追溯。
