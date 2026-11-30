@@ -37,6 +37,7 @@ impl State {
 
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
+        sort_entries(&mut self.entries);
         self.frozen = true;
         self.reconcile_selected();
     }
@@ -62,9 +63,16 @@ pub(super) fn same_note(left: &str, right: &str) -> bool {
     stem(left) == stem(right)
 }
 
-/// 文件名在第一个 `-` 之前若全是 ASCII 字母，则作为前缀标记。
+/// 前缀与主题之间的分隔符，如 `P-主题`、`Archive-主题`。
+const PREFIX_SEP: char = '-';
+
+/// PARA 列表顺序：Projects → Areas → Resources → Archives。
+/// 识别时忽略大小写；无法归入这些前缀的排在最后。
+const PARA_PREFIXES: &[&str] = &["P", "A", "R", "Archive"];
+
+/// 文件名在第一个分隔符之前若全是 ASCII 字母，则作为前缀标记。
 pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
-    let (head, rest) = stem.split_once('-')?;
+    let (head, rest) = stem.split_once(PREFIX_SEP)?;
     if rest.is_empty() {
         return None;
     }
@@ -73,6 +81,26 @@ pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn para_group(name: &str) -> usize {
+    match prefix_badge(stem(name)) {
+        Some(badge) => PARA_PREFIXES
+            .iter()
+            .position(|prefix| prefix.eq_ignore_ascii_case(badge))
+            .unwrap_or(PARA_PREFIXES.len()),
+        None => PARA_PREFIXES.len(),
+    }
+}
+
+/// 先按 PARA 分组，组内按修改时间新→旧，再按文件名。
+fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by(|a, b| {
+        para_group(&a.name)
+            .cmp(&para_group(&b.name))
+            .then(b.mtime.cmp(&a.mtime))
+            .then(stem(&a.name).cmp(stem(&b.name)))
+    });
 }
 
 pub(super) fn format_local(secs: i64) -> String {
@@ -431,6 +459,61 @@ mod tests {
         assert_eq!(prefix_badge("PARA"), None);
         assert_eq!(prefix_badge("12-fictional"), None);
         assert_eq!(prefix_badge("fictional"), None);
+    }
+
+    #[test]
+    fn notes_sort_in_para_order_then_mtime() {
+        let mut entries = vec![
+            Entry {
+                name: "fictional-loose.md".into(),
+                bytes: 1,
+                mtime: 30,
+            },
+            Entry {
+                name: "R-fictional-old.md".into(),
+                bytes: 1,
+                mtime: 10,
+            },
+            Entry {
+                name: "P-fictional-new.md".into(),
+                bytes: 1,
+                mtime: 20,
+            },
+            Entry {
+                name: "Archive-fictional.md".into(),
+                bytes: 1,
+                mtime: 40,
+            },
+            Entry {
+                name: "A-fictional.md".into(),
+                bytes: 1,
+                mtime: 15,
+            },
+            Entry {
+                name: "P-fictional-old.md".into(),
+                bytes: 1,
+                mtime: 5,
+            },
+            Entry {
+                name: "X-fictional.md".into(),
+                bytes: 1,
+                mtime: 50,
+            },
+        ];
+        sort_entries(&mut entries);
+        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "P-fictional-new.md",
+                "P-fictional-old.md",
+                "A-fictional.md",
+                "R-fictional-old.md",
+                "Archive-fictional.md",
+                "X-fictional.md",
+                "fictional-loose.md",
+            ]
+        );
     }
 
     #[test]

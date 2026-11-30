@@ -24,12 +24,6 @@ pub(super) struct State {
     bookings: Vec<Task>,
     plans: Vec<Plan>,
     pub page: Page,
-    agent: Option<String>,
-    agents: Vec<String>,
-    agent_bar: Rect,
-    device: Option<String>,
-    devices: Vec<String>,
-    device_bar: Rect,
     pending_filter: usize,
     pending_bar: Rect,
     selected: Option<String>,
@@ -189,8 +183,6 @@ struct DetailLayoutCache {
 
 #[derive(Clone)]
 pub(super) enum Action {
-    Filter(Option<String>),
-    DeviceFilter(Option<String>),
     PendingFilter(usize),
     Select(String),
     AnswerChoice(usize),
@@ -216,6 +208,15 @@ const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
     ("已取消", Some("cancelled")),
 ];
 
+/// 左栏约占内容宽度的比例，再夹在最小/最大列数之间。
+const LIST_PERCENT: u16 = 30;
+const LIST_MIN_COLS: u16 = 24;
+const LIST_MAX_COLS: u16 = 42;
+/// 列表与详情之间的空白列数。
+const PANE_GAP: u16 = 3;
+/// 详情至少保留的列数；空间不够时优先压缩列表。
+const DETAIL_MIN_COLS: u16 = 36;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListRow {
     Header(&'static str),
@@ -224,10 +225,6 @@ enum ListRow {
 }
 
 impl State {
-    fn clear_detail_cache(&mut self) {
-        self.detail_cache = None;
-    }
-
     fn pending_filters(records: &[&Task]) -> Vec<usize> {
         PENDING_FILTERS
             .iter()
@@ -274,23 +271,6 @@ impl State {
             }
         }
         out
-    }
-
-    fn set_agent(&mut self, agent: Option<String>) {
-        self.agent = agent;
-        self.selected = None;
-        self.marked.clear();
-        self.merge = None;
-        self.delete_confirm = None;
-        self.offset = 0;
-        self.detail_scroll = 0;
-        self.expanded_goal = None;
-        self.goal_toggle = false;
-        self.expanded_thinking = None;
-        self.thinking_toggle = false;
-        self.hits.clear();
-        self.answer_focus = None;
-        self.clear_detail_cache();
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
@@ -929,62 +909,25 @@ fn row_hit(ui: &mut UiState, area: Rect, row: u16, action: Action) {
 }
 
 fn device_dimension_enabled(ui: &UiState) -> bool {
-    if ui.linked_device_count > 1 || ui.tasks.devices.len() > 1 {
+    if ui.linked_device_count > 1 {
         return true;
     }
-    let live: BTreeSet<&str> = ui
+    let devices: BTreeSet<String> = ui
         .devices
         .iter()
-        .map(|d| d.device.trim())
-        .filter(|label| !label.is_empty())
+        .map(|seat| seat.device.trim().to_string())
+        .chain(
+            ui.tasks
+                .records
+                .iter()
+                .map(|task| task.execution_device.trim().to_string()),
+        )
+        .chain(ui.tasks.records.iter().filter_map(|task| {
+            rumi_core::protocol::device_agent_parts(&task.runner).map(|(_, device, _)| device)
+        }))
+        .filter(|device| !device.is_empty())
         .collect();
-    live.len() > 1
-}
-
-fn device_roles(ui: &UiState, device: &str) -> Vec<String> {
-    let mut roles: Vec<String> = ui
-        .devices
-        .iter()
-        .filter(|seat| seat.device == device)
-        .flat_map(|seat| seat.roles.iter().cloned())
-        .collect();
-    roles.sort();
-    roles.dedup();
-    roles
-}
-
-fn device_label_with_roles(ui: &UiState, device: &str) -> String {
-    let roles = device_roles(ui, device);
-    let base = if roles.is_empty() {
-        device.to_string()
-    } else {
-        format!("{device}[{}]", roles.join(","))
-    };
-    let status = ui
-        .devices
-        .iter()
-        .find(|seat| seat.device == device)
-        .map(|seat| {
-            let mut parts = Vec::new();
-            if let Some(deployment) = &seat.deployment {
-                parts.push(deployment.summary());
-            } else if !seat.sha.is_empty() {
-                parts.push(format!("sha {}", seat.sha));
-            }
-            if !seat.update_state.is_empty() && seat.update_state != "idle" {
-                parts.push(seat.update_state.clone());
-            }
-            if !seat.update_error.is_empty() {
-                parts.push(format!("失败 {}", seat.update_error));
-            }
-            parts
-        })
-        .unwrap_or_default();
-    if status.is_empty() {
-        base
-    } else {
-        format!("{base}·{}", status.join("·"))
-    }
+    devices.len() > 1
 }
 
 fn task_execution_name_device(ui: &UiState, task: &Task) -> Option<(String, String)> {
@@ -1079,26 +1022,6 @@ fn fit_plain(text: &str, max: usize) -> String {
     out
 }
 
-fn task_runner_agent(task: &Task) -> String {
-    rumi_core::protocol::device_agent_parts(&task.runner)
-        .map(|(_, _, agent)| agent.trim().to_string())
-        .filter(|agent| !agent.is_empty())
-        .unwrap_or_else(|| task.runner.clone())
-}
-
-fn matches_target(ui: &UiState, task: &Task) -> bool {
-    ui.tasks
-        .agent
-        .as_ref()
-        .is_none_or(|agent| task.runner == *agent || task_runner_agent(task) == *agent)
-        && ui.tasks.device.as_deref().is_none_or(|device| {
-            task.execution_device == device
-                || task.execution_device.is_empty()
-                    && rumi_core::protocol::device_agent_parts(&task.runner)
-                        .is_some_and(|(_, selected, _)| selected == device)
-        })
-}
-
 fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
     let mut start = 0;
     let mut width = titles[..=selected]
@@ -1111,100 +1034,6 @@ fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
         start += 1;
     }
     start
-}
-
-fn draw_target_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, devices: bool) {
-    if devices {
-        ui.tasks.device_bar = area;
-    } else {
-        ui.tasks.agent_bar = area;
-    }
-    if area.is_empty() {
-        return;
-    }
-    let label = if devices { "设备:" } else { "Bot:" };
-    let padding = 1;
-    let label_width = Line::from(label).width() as u16;
-    let label_area = Rect {
-        x: area.x + padding,
-        width: label_width.min(area.width.saturating_sub(padding)),
-        ..area
-    };
-    let tabs_area = Rect {
-        x: label_area.right() + padding,
-        width: area
-            .right()
-            .saturating_sub(label_area.right() + padding)
-            .min(
-                area.width
-                    .saturating_sub(label_area.width + padding + padding),
-            ),
-        ..area
-    };
-    frame.render_widget(
-        Paragraph::new(label).style(Style::default().fg(ui.palette.dim)),
-        label_area,
-    );
-    let labels: Vec<String> = std::iter::once("全部".to_string())
-        .chain(if devices {
-            ui.tasks
-                .devices
-                .iter()
-                .map(|device| device_label_with_roles(ui, device))
-                .collect::<Vec<_>>()
-                .into_iter()
-        } else {
-            ui.tasks.agents.clone().into_iter()
-        })
-        .collect();
-    let titles: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let (targets, active) = if devices {
-        (&ui.tasks.devices, &ui.tasks.device)
-    } else {
-        (&ui.tasks.agents, &ui.tasks.agent)
-    };
-    let selected = targets
-        .iter()
-        .position(|target| Some(target) == active.as_ref())
-        .map_or(0, |index| index + 1);
-    let start = tab_start(&titles, selected, tabs_area.width as usize);
-    frame.render_widget(
-        Tabs::new(titles[start..].iter().map(|title| format!(" {title} ")))
-            .padding("", "")
-            .divider(" ")
-            .select(selected - start)
-            .style(tab_style(ui, false))
-            .highlight_style(tab_style(ui, true)),
-        tabs_area,
-    );
-    let mut x = tabs_area.x;
-    for (index, title) in titles.iter().enumerate().skip(start) {
-        if x >= tabs_area.right() {
-            break;
-        }
-        let width = (Line::from(*title).width() + 2).min((tabs_area.right() - x) as usize) as u16;
-        ui.tasks.hits.push((
-            Rect {
-                x,
-                width,
-                ..tabs_area
-            },
-            if devices {
-                Action::DeviceFilter(
-                    index
-                        .checked_sub(1)
-                        .map(|index| ui.tasks.devices[index].clone()),
-                )
-            } else {
-                Action::Filter(
-                    index
-                        .checked_sub(1)
-                        .map(|index| ui.tasks.agents[index].clone()),
-                )
-            },
-        ));
-        x = x.saturating_add(width).saturating_add(1);
-    }
 }
 
 fn draw_pending_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, filters: &[usize]) {
@@ -1283,23 +1112,6 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
         ui.toast = "current 有草稿，先发送或清空".into();
         return;
     }
-    let runner = ui
-        .tasks
-        .device
-        .as_deref()
-        .map(|device| {
-            let agent = rumi_core::protocol::device_agent_parts(&runner)
-                .map(|(_, _, agent)| agent)
-                .unwrap_or_else(|| {
-                    if runner.is_empty() {
-                        RUMI.into()
-                    } else {
-                        runner.clone()
-                    }
-                });
-            rumi_core::protocol::device_agent_target("*", device, &agent)
-        })
-        .unwrap_or(runner);
     ui.input = if runner.is_empty() {
         String::new()
     } else {
@@ -1821,81 +1633,42 @@ fn draw_dividers(frame: &mut Frame, ui: &UiState, column: Rect, sections: &[Rect
     }
 }
 
+fn list_column_width(total: u16) -> u16 {
+    if total <= PANE_GAP {
+        return total;
+    }
+    let remaining = total.saturating_sub(PANE_GAP);
+    let desired = total.saturating_mul(LIST_PERCENT) / 100;
+    let max_for_detail = remaining.saturating_sub(DETAIL_MIN_COLS.min(remaining.saturating_sub(1)));
+    desired
+        .clamp(LIST_MIN_COLS, LIST_MAX_COLS)
+        .min(max_for_detail.max(1))
+        .min(remaining)
+}
+
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
     let previous_list = ui.tasks.list;
     ui.tasks.list = Rect::default();
     ui.tasks.detail = Rect::default();
-    ui.tasks.agent_bar = Rect::default();
-    ui.tasks.device_bar = Rect::default();
     ui.tasks.pending_bar = Rect::default();
     if inner.is_empty() {
         return;
     }
-    ui.tasks.agents = records.iter().map(task_runner_agent).collect();
-    ui.tasks.agents.sort();
-    ui.tasks.agents.dedup();
-    ui.tasks.devices = ui
-        .devices
-        .iter()
-        .map(|seat| seat.device.trim().to_string())
-        .chain(
-            records
-                .iter()
-                .map(|task| task.execution_device.trim().to_string()),
-        )
-        .chain(records.iter().filter_map(|task| {
-            rumi_core::protocol::device_agent_parts(&task.runner).map(|(_, device, _)| device)
-        }))
-        .filter(|device| !device.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let show_devices = ui.tasks.devices.len() > 1;
-    if ui
-        .tasks
-        .device
-        .as_ref()
-        .is_some_and(|device| !show_devices || !ui.tasks.devices.contains(device))
-    {
-        set_device_filter(ui, None);
-    }
-    if ui.tasks.agent.as_ref().is_some_and(|agent| {
-        !ui.tasks.agents.contains(agent) && !records.iter().any(|task| task.runner == *agent)
-    }) {
-        ui.tasks.set_agent(None);
-    }
-    let records: Vec<_> = records
-        .iter()
-        .filter(|task| matches_target(ui, task))
-        .collect();
+    let records: Vec<_> = records.iter().collect();
     if !State::pending_filters(&records).contains(&ui.tasks.pending_filter) {
         ui.tasks.pending_filter = 0;
     }
     reconcile_ruminations(ui, &records);
-    let content = if ui.tasks.pane_mode == PaneMode::DetailOnly {
-        inner
-    } else {
-        let shell = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(u16::from(show_devices)),
-                Constraint::Min(0),
-            ])
-            .split(inner);
-        draw_target_filters(frame, ui, shell[0], false);
-        if show_devices {
-            draw_target_filters(frame, ui, shell[1], true);
-        }
-        shell[2]
-    };
+    let content = inner;
     let (list_column, detail_column) = match ui.tasks.pane_mode {
         PaneMode::Split => {
+            let list_width = list_column_width(content.width);
+            let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
             let columns = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
-                    Constraint::Percentage(38),
-                    Constraint::Length(2),
+                    Constraint::Length(list_width),
+                    Constraint::Length(gap),
                     Constraint::Min(0),
                 ])
                 .split(content);
@@ -3512,7 +3285,6 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-        .filter(|task| matches_target(ui, task))
         .filter(|task| ui.tasks.matches_pending(task))
         .collect();
     let next = records
@@ -3579,8 +3351,6 @@ pub(super) fn open_external_in_terminal_key(ui: &mut UiState) {
 /// 跳到 Ruminations 的任务段并选中任务（定时详情 Enter）。
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
-    ui.tasks.set_agent(None);
-    ui.tasks.device = None;
     ui.tasks.pending_filter = 0;
     ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id.to_string());
@@ -3622,7 +3392,6 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-        .filter(|task| matches_target(ui, task))
         .collect();
     if !records
         .iter()
@@ -3650,11 +3419,6 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
         "待开始 · {}（点击 Tab 筛选，全部恢复本组）",
         PENDING_FILTERS[ui.tasks.pending_filter].0
     );
-}
-
-fn set_device_filter(ui: &mut UiState, device: Option<String>) {
-    ui.tasks.device = device;
-    ui.tasks.set_agent(ui.tasks.agent.clone());
 }
 
 pub(super) fn click_modified(
@@ -3702,8 +3466,6 @@ pub(super) fn click_modified(
         .find(|(rect, _)| rect.contains((x, y).into()))
         .map(|(_, action)| action.clone());
     match action {
-        Some(Action::Filter(agent)) => ui.tasks.set_agent(agent),
-        Some(Action::DeviceFilter(device)) => set_device_filter(ui, device),
         Some(Action::PendingFilter(index)) => set_pending_filter(ui, index),
         Some(Action::Select(id)) => {
             if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
@@ -3780,38 +3542,11 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
     if !ui.tasks.page_area.contains((x, y).into()) {
         return true;
     }
-    let device_bar = ui.tasks.device_bar.contains((x, y).into());
-    if device_bar || ui.tasks.agent_bar.contains((x, y).into()) {
-        let (targets, active) = if device_bar {
-            (&ui.tasks.devices, &ui.tasks.device)
-        } else {
-            (&ui.tasks.agents, &ui.tasks.agent)
-        };
-        let selected = targets
-            .iter()
-            .position(|target| Some(target) == active.as_ref())
-            .map_or(0, |index| index + 1);
-        let next = match kind {
-            MouseEventKind::ScrollDown => (selected + 1).min(targets.len()),
-            MouseEventKind::ScrollUp => selected.saturating_sub(1),
-            _ => return true,
-        };
-        if next != selected {
-            let target = next.checked_sub(1).map(|index| targets[index].clone());
-            if device_bar {
-                set_device_filter(ui, target);
-            } else {
-                ui.tasks.set_agent(target);
-            }
-        }
-        return true;
-    }
     if ui.tasks.pending_bar.contains((x, y).into()) {
         let shown = ui.tasks.shown();
         let records: Vec<_> = shown
             .iter()
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-            .filter(|task| matches_target(ui, task))
             .collect();
         let filters = State::pending_filters(&records);
         let selected = filters
@@ -3858,7 +3593,6 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-        .filter(|task| matches_target(ui, task))
         .collect();
     let task_ids: Vec<String> = {
         let rows = ui.tasks.list_rows(&records);
