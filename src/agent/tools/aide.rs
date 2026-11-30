@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；create 只收 title；在任务里创建会自动挂到当前任务，否则用 rumi_task.link(kind=aide, session_id) 关联。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {
@@ -71,9 +71,6 @@ impl Tool for Aide {
                 "title":{"type":"string"},
                 "session_id":{"type":"string"},
                 "since":{"type":"integer","minimum":0},
-                "task_id":{"type":"string"},
-                "conclusion":{"type":"string"},
-                "document_paths":{"type":"array","items":{"type":"string"}},
                 "text":{"type":"string"}
             },
             "required":["action"],

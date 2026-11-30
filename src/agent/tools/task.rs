@@ -187,7 +187,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify。start 用于启动计划中、排队、暂停、阻塞或已取消的任务；resume 从首个未完成步骤继续暂停、阻塞、失败或已完成的任务（已取消任务须用 start）。stop 结束任务，cancel 是 stop 的别名。verify 写入带证据的正式验收结论。handoff 用于执行者发起的中途转交；reassign 用于重新分派排队、暂停、阻塞、失败或卡住的任务。运行中的任务须先停止才能 reassign；已完成任务不能 reassign。"
+        "管理跨会话持久任务：create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify。start 用于启动计划中、排队、暂停、阻塞或已取消的任务；resume 从首个未完成步骤继续暂停、阻塞、失败或已完成的任务（已取消任务须用 start）。stop 结束任务，cancel 是 stop 的别名。verify 写入带证据的正式验收结论。handoff 用于执行者发起的中途转交；reassign 用于重新分派排队、暂停、阻塞、失败或卡住的任务。运行中的任务须先停止才能 reassign；已完成任务不能 reassign。没有 continue action；正在执行的任务不要对自己 resume/start。"
     }
 
     fn parameters(&self) -> Value {
@@ -209,17 +209,17 @@ impl Tool for Task {
                 "limit":{"type":"integer","minimum":1},
                 "done_limit":{"type":"integer","minimum":1,"description":"Optional done rows limit for board"},
                 "kind":{"type":"string","description":"Link kind for action=link: aide|note|pr 等；note 的 reference 为笔记名"},
-                "reference":{"type":"string","description":"Link reference for action=link"},
+                "reference":{"type":"string","description":"Link reference for action=link；kind=aide 时可填 session_id"},
                 "open":{"type":"string","description":"Open command/url for action=link"},
                 "label":{"type":"string","description":"Link label for action=link"},
-                "session_id":{"type":"string","description":"AIDE session ID for action=link with kind=aide"},
+                "session_id":{"type":"string","description":"AIDE session ID for action=link with kind=aide（也可放在 reference）"},
                 "conclusion":{"type":"string","description":"Optional AIDE session association conclusion"},
                 "document_paths":{"type":"array","items":{"type":"string"},"description":"Optional AIDE document paths to associate"},
                 "choice":{"type":"string","description":"action=answer 可选"},
                 "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
                 "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
                 "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
-                "from":{"type":"string","description":"Optional requester identity for handoff/reassign/answer/update/control/verify"}
+                "from":{"type":"string","description":"通常省略：默认取任务提出人。只在代他人操作时填人名，不能填执行者名，不能含 /"}
             },
             "required":["action"]
         });
@@ -775,12 +775,12 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         .filter(|value| !value.is_empty())
         .ok_or("link 需要 kind")?;
     if kind.eq_ignore_ascii_case("aide") {
-        let session_id = args
-            .session_id
-            .as_deref()
+        let session_id = [args.session_id.as_deref(), args.reference.as_deref()]
+            .into_iter()
+            .flatten()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or("link kind=aide 需要 session_id")?;
+            .find(|value| !value.is_empty())
+            .ok_or("link kind=aide 需要 session_id（或 reference）")?;
         let session = crate::aide::AideSession {
             session_id: session_id.to_string(),
             conclusion: args.conclusion.clone().unwrap_or_default(),
