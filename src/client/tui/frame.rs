@@ -13,6 +13,7 @@ use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript,
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     term_links::expire_confirmation(ui);
     ui.term_links.hits.clear();
+    ui.dictionary.refresh_from_data_dir(crate::data_dir());
     ui.progress.clear_frame_marks();
     sync_comp(ui);
     let area = frame.area();

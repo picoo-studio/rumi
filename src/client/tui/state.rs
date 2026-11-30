@@ -125,6 +125,7 @@ pub(super) struct UiState {
     pub(super) ask_marks: Vec<AskHit>,
     pub(super) reply_marks: Vec<ReplyHit>,
     pub(super) name_marks: Vec<NameHit>,
+    pub(super) dictionary: super::dictionary::Dictionary,
     pub(super) tasks: tasks::State,
     pub(super) term_links: super::term_links::State,
     pub(super) progress: super::progress::State,

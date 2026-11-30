@@ -75,6 +75,7 @@ pub(super) fn sample() -> UiState {
         ask_marks: Vec::new(),
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
+        dictionary: super::dictionary::Dictionary::default(),
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: super::progress::State::default(),

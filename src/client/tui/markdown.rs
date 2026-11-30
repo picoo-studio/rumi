@@ -7,19 +7,52 @@ use unicode_width::UnicodeWidthStr;
 
 use rumi_core::protocol::{valid_name, RUMI};
 
+use super::dictionary::DictLink;
 use super::paint::{span_width, wrap_spans, wrap_spans_hanging};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
 
 pub(super) struct MdLine {
     pub spans: Vec<Span<'static>>,
     pub hang: usize,
+    /// 与 `spans` 平行：词条解析出的可选 link，本层只带出，不动作。
+    pub links: Vec<Option<DictLink>>,
+}
+
+impl MdLine {
+    pub(super) fn new(hang: usize) -> Self {
+        Self {
+            spans: Vec::new(),
+            hang,
+            links: Vec::new(),
+        }
+    }
+
+    pub(super) fn push_span(&mut self, span: Span<'static>) {
+        self.push_linked(span, None);
+    }
+
+    fn push_linked(&mut self, span: Span<'static>, link: Option<DictLink>) {
+        self.spans.push(span);
+        self.links.push(link);
+    }
+
+    fn extend_linked(
+        &mut self,
+        pieces: impl IntoIterator<Item = (Span<'static>, Option<DictLink>)>,
+    ) {
+        for (span, link) in pieces {
+            self.push_linked(span, link);
+        }
+    }
+
+    fn set_spans(&mut self, spans: Vec<Span<'static>>) {
+        self.links = vec![None; spans.len()];
+        self.spans = spans;
+    }
 }
 
 pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<MdLine> {
-    let mut lines: Vec<MdLine> = vec![MdLine {
-        spans: Vec::new(),
-        hang: 0,
-    }];
+    let mut lines: Vec<MdLine> = vec![MdLine::new(0)];
     let mut styles = vec![base];
     let mut list_stack: Vec<ListState> = Vec::new();
     let mut quote_depth = 0usize;
@@ -251,7 +284,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
                     let style = Style::default().fg(ui.palette.dim);
                     if let Some(line) = lines.last_mut() {
-                        line.spans.push(Span::styled("─".repeat(12), style));
+                        line.push_span(Span::styled("─".repeat(12), style));
                     }
                     ensure_newline(&mut lines, &mut at_line_start, 0);
                 }
@@ -327,10 +360,7 @@ fn current_hang(list_stack: &[ListState]) -> usize {
 
 fn ensure_line_start(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize) {
     if !*at_line_start || lines.last().is_none_or(|line| !line.spans.is_empty()) {
-        lines.push(MdLine {
-            spans: Vec::new(),
-            hang,
-        });
+        lines.push(MdLine::new(hang));
     } else if let Some(line) = lines.last_mut() {
         line.hang = hang;
     }
@@ -339,10 +369,7 @@ fn ensure_line_start(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: us
 
 fn ensure_newline(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize) {
     if lines.last().is_none_or(|line| !line.spans.is_empty()) {
-        lines.push(MdLine {
-            spans: Vec::new(),
-            hang,
-        });
+        lines.push(MdLine::new(hang));
     } else if let Some(line) = lines.last_mut() {
         line.hang = hang;
     }
@@ -357,10 +384,7 @@ fn ensure_heading_gap(lines: &mut Vec<MdLine>) {
         .count()
         < 2
     {
-        lines.push(MdLine {
-            spans: Vec::new(),
-            hang: 0,
-        });
+        lines.push(MdLine::new(0));
     }
 }
 
@@ -382,8 +406,7 @@ fn write_line_prefix(
     if quote_depth > 0 {
         let text = "│ ".repeat(quote_depth);
         hang += UnicodeWidthStr::width(text.as_str());
-        line.spans
-            .push(Span::styled(text, Style::default().fg(ui.palette.dim)));
+        line.push_span(Span::styled(text, Style::default().fg(ui.palette.dim)));
     }
     if emit_marker {
         let depth = list_stack.len().saturating_sub(1);
@@ -391,7 +414,7 @@ fn write_line_prefix(
             if depth > 0 {
                 let indent = "  ".repeat(depth);
                 hang += indent.len();
-                line.spans.push(Span::raw(indent));
+                line.push_span(Span::raw(indent));
             }
             let marker = if list.ordered.is_some() {
                 let number = list.next;
@@ -403,7 +426,7 @@ fn write_line_prefix(
                 "• ".to_string()
             };
             hang += UnicodeWidthStr::width(marker.as_str());
-            line.spans.push(Span::styled(
+            line.push_span(Span::styled(
                 marker,
                 Style::default().fg(ui.palette.summary),
             ));
@@ -412,7 +435,7 @@ fn write_line_prefix(
     } else if item_depth > 0 {
         let target = list_stack.last().map(|list| list.item_hang).unwrap_or(hang);
         if target > hang {
-            line.spans.push(Span::raw(" ".repeat(target - hang)));
+            line.push_span(Span::raw(" ".repeat(target - hang)));
             hang = target;
         }
     }
@@ -489,7 +512,7 @@ fn append_text_line(
         *at_line_start = false;
     }
     if let Some(line) = lines.last_mut() {
-        line.spans.extend(paint_mentions(ui, text, style));
+        line.extend_linked(paint_inline(ui, text, style, true));
     }
 }
 
@@ -530,7 +553,7 @@ fn append_inline_code(
         *at_line_start = false;
     }
     if let Some(line) = lines.last_mut() {
-        line.spans.extend(spans);
+        line.extend_linked(spans.into_iter().map(|span| (span, None)));
     }
 }
 
@@ -544,17 +567,30 @@ fn inline_code_style(ui: &UiState, base: Style) -> Style {
 }
 
 fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
+    paint_inline(ui, text, base, false)
+        .into_iter()
+        .map(|(span, _)| span)
+        .collect()
+}
+
+fn paint_inline(
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    autolink: bool,
+) -> Vec<(Span<'static>, Option<DictLink>)> {
     let mut spans = Vec::new();
     let mut i = 0;
     let mut plain = 0;
+    let term_style = base.fg(ui.palette.term).add_modifier(Modifier::UNDERLINED);
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap();
         if ch == '@' && lead_boundary(text, i) {
             if let Some((end, color)) = mention_at(ui, text, i) {
                 if plain < i {
-                    spans.push(Span::styled(text[plain..i].to_string(), base));
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
                 }
-                spans.push(Span::styled(text[i..end].to_string(), base.fg(color)));
+                spans.push((Span::styled(text[i..end].to_string(), base.fg(color)), None));
                 i = end;
                 plain = end;
                 continue;
@@ -563,13 +599,29 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         if ch == '【' {
             if let Some(close) = term_at(text, i) {
                 if plain < i {
-                    spans.push(Span::styled(text[plain..i].to_string(), base));
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
                 }
-                spans.push(Span::styled(
-                    text[i + '【'.len_utf8()..close].to_string(),
-                    base.fg(ui.palette.term).add_modifier(Modifier::UNDERLINED),
-                ));
+                let name = &text[i + '【'.len_utf8()..close];
+                let link = ui
+                    .dictionary
+                    .lookup(name)
+                    .and_then(|entry| entry.link.clone());
+                spans.push((Span::styled(name.to_string(), term_style), link));
                 i = close + '】'.len_utf8();
+                plain = i;
+                continue;
+            }
+        }
+        if autolink {
+            if let Some((end, entry)) = ui.dictionary.match_at(text, i) {
+                if plain < i {
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
+                }
+                spans.push((
+                    Span::styled(text[i..end].to_string(), term_style),
+                    entry.link.clone(),
+                ));
+                i = end;
                 plain = i;
                 continue;
             }
@@ -577,10 +629,10 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         i += ch.len_utf8();
     }
     if plain < text.len() {
-        spans.push(Span::styled(text[plain..].to_string(), base));
+        spans.push((Span::styled(text[plain..].to_string(), base), None));
     }
     if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
+        spans.push((Span::styled(String::new(), base), None));
     }
     spans
 }
@@ -686,7 +738,7 @@ fn flush_table(
     for spans in rendered {
         ensure_line_start(lines, at_line_start, 0);
         if let Some(line) = lines.last_mut() {
-            line.spans = spans;
+            line.set_spans(spans);
             line.hang = 0;
         }
         *at_line_start = false;
@@ -1287,23 +1339,25 @@ mod tests {
     fn markdown_term_invalid_markup_stays_plain() {
         let (lines, rows, ui) = render("未闭合【词条与空【】括号", 80);
         assert!(
-            lines.iter().any(|line| line.contains("未闭合【词条与空【】括号")),
+            lines
+                .iter()
+                .any(|line| line.contains("未闭合【词条与空【】括号")),
             "非法标记应原样显示：{lines:?}"
         );
-        assert!(!rows
-            .iter()
-            .flatten()
-            .any(|span| span.style.fg == Some(ui.palette.term)),
-            "非法标记不应上词条色：{rows:?}");
+        assert!(
+            !rows
+                .iter()
+                .flatten()
+                .any(|span| span.style.fg == Some(ui.palette.term)),
+            "非法标记不应上词条色：{rows:?}"
+        );
     }
 
     #[test]
     fn markdown_term_next_to_mention_both_styled() {
         let (lines, rows, ui) = render("看【词条】和 @bob 各占一个色", 80);
         assert!(
-            lines
-                .iter()
-                .any(|line| line == "看词条和 @bob 各占一个色"),
+            lines.iter().any(|line| line == "看词条和 @bob 各占一个色"),
             "{lines:?}"
         );
         let term = rows
@@ -1319,5 +1373,151 @@ mod tests {
             .expect("mention span");
         assert_eq!(mention.style.fg, Some(ui.palette.mention));
         assert!(!mention.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    fn dict_table() -> &'static str {
+        r#"
+| 【词条】 | 定义 | 来源 | 登记日 | link |
+|---|---|---|---|---|
+| 【Magic AI】 | 产品线 | 官网 | 2026-11-29 | link: url:https://example.com/magic-ai |
+| 【AI】 | 泛称 | 旧条 | 2026-11-29 | |
+| 【rumi】 | 工作台 | 自述 | 2026-11-29 | url:https://example.com/rumi |
+| 【追问】 | 同轮追问 | 笔记 | 2026-11-29 | link: note:P-followup-attach |
+| 【AIDE】 | 开发智能体 | 官网 | 2026-11-29 | link: session:SES_demo |
+| 【Inbox】 | 收件 tab | 对话 | 2026-11-29 | link: task:t-inbox |
+"#
+    }
+
+    fn render_dict(text: &str, width: usize) -> (Vec<MdLine>, UiState) {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.dictionary = super::super::dictionary::Dictionary::parse(dict_table());
+        let base = Style::default().fg(ui.palette.self_corner);
+        (paint_markdown(&ui, text, base, width), ui)
+    }
+
+    fn line_text(line: &MdLine) -> String {
+        line_plain(&line.spans)
+    }
+
+    fn linked_spans(lines: &[MdLine]) -> Vec<(String, Option<DictLink>)> {
+        lines
+            .iter()
+            .flat_map(|line| {
+                line.spans
+                    .iter()
+                    .zip(line.links.iter())
+                    .map(|(span, link)| (span.content.to_string(), link.clone()))
+            })
+            .collect()
+    }
+
+    fn link_of(lines: &[MdLine], text: &str) -> Option<DictLink> {
+        linked_spans(lines)
+            .into_iter()
+            .find(|(content, _)| content == text)
+            .and_then(|(_, link)| link)
+    }
+
+    #[test]
+    fn markdown_url_link_is_carried_and_old_entries_stay_unlinked() {
+        let (lines, ui) = render_dict("见【rumi】与【AI】", 80);
+        assert!(
+            lines.iter().any(|line| line_text(line) == "见rumi与AI"),
+            "{:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
+        );
+        let rumi = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref() == "rumi")
+            .expect("rumi");
+        assert_eq!(rumi.style.fg, Some(ui.palette.term));
+        assert_eq!(
+            link_of(&lines, "rumi"),
+            Some(DictLink {
+                kind: super::super::dictionary::LinkKind::Url,
+                target: "https://example.com/rumi".into(),
+            })
+        );
+        assert_eq!(link_of(&lines, "AI"), None, "无 link 的旧词条不应带出链接");
+    }
+
+    #[test]
+    fn markdown_autolink_is_longest_first_and_ascii_bounded() {
+        let (lines, ui) = render_dict("See Magic AI in rumi_task and rumi.", 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line_text(line).contains("See Magic AI in rumi_task and rumi.")),
+            "{:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
+        );
+        let magic = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref() == "Magic AI")
+            .expect("Magic AI span");
+        assert_eq!(magic.style.fg, Some(ui.palette.term));
+        assert_eq!(
+            link_of(&lines, "Magic AI"),
+            Some(DictLink {
+                kind: super::super::dictionary::LinkKind::Url,
+                target: "https://example.com/magic-ai".into(),
+            })
+        );
+        let rumi_task = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref().contains("rumi_task"));
+        assert!(
+            rumi_task.is_some_and(|span| span.style.fg != Some(ui.palette.term)),
+            "rumi 不应吃掉 rumi_task：{:?}",
+            linked_spans(&lines)
+        );
+        assert_eq!(
+            link_of(&lines, "rumi"),
+            Some(DictLink {
+                kind: super::super::dictionary::LinkKind::Url,
+                target: "https://example.com/rumi".into(),
+            })
+        );
+        assert!(
+            !linked_spans(&lines)
+                .iter()
+                .any(|(text, link)| text.contains("rumi_task") && link.is_some()),
+            "rumi_task 不应带出 rumi 的 link"
+        );
+        let _ = ui;
+    }
+
+    #[test]
+    fn markdown_note_task_session_links_are_carried_without_action() {
+        let (lines, ui) = render_dict("【追问】【AIDE】【Inbox】", 80);
+        assert!(
+            lines.iter().any(|line| line_text(line) == "追问AIDEInbox"),
+            "{:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
+        );
+        use super::super::dictionary::LinkKind;
+        for (name, kind, target) in [
+            ("追问", LinkKind::Note, "P-followup-attach"),
+            ("AIDE", LinkKind::Session, "SES_demo"),
+            ("Inbox", LinkKind::Task, "t-inbox"),
+        ] {
+            let span = lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.as_ref() == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(span.style.fg, Some(ui.palette.term), "{name}");
+            assert_eq!(
+                link_of(&lines, name),
+                Some(DictLink {
+                    kind,
+                    target: target.into(),
+                }),
+                "{name} 应带出解析后的 link，但不动作"
+            );
+        }
     }
 }
