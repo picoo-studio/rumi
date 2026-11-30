@@ -121,6 +121,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     };
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
+    let note_hint = "笔记只读";
     if tasks {
         labels.push(pending.as_str());
     }
@@ -143,7 +144,22 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             }
         }
     }
-    if tasks {
+    if tasks && super::tasks::note_focused(ui) {
+        actions.extend([
+            ("↑↓", "选择"),
+            ("pgup/dn", "滚详情"),
+            ("tab", "切页"),
+        ]);
+        labels.insert(0, note_hint);
+    } else if tasks && super::tasks::cron_focused(ui) {
+        actions.extend([
+            ("␣", "停用/继续"),
+            ("↑↓", "选择"),
+            ("enter", "看任务"),
+            ("tab", "切页"),
+            ("/cron", "对话管理"),
+        ]);
+    } else if tasks {
         actions.extend([
             ("n", "新任务"),
             ("c", "继续原会话"),
@@ -151,14 +167,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             ("␣", toggle),
             ("dd", "删除"),
             ("tab", "切页"),
-        ]);
-    } else if ui.tasks.page == super::tasks::Page::Cron {
-        actions.extend([
-            ("␣", "停用/继续"),
-            ("↑↓", "选择"),
-            ("enter", "看任务"),
-            ("tab", "切页"),
-            ("/cron", "对话管理"),
         ]);
     } else if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);

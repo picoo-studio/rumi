@@ -1,4 +1,4 @@
-//! 任务页（按职责分段）：
+//! Ruminations 页（原 Tasks 页）：左栏任务 / 定时 / 笔记，右侧共用详情。
 //! - 列表筛选与导航；
 //! - 详情与抽屉渲染；
 //! - 操作提交与状态回写。
@@ -44,11 +44,13 @@ pub(super) struct State {
     goal_toggle: bool,
     expanded_thinking: Option<String>,
     thinking_toggle: bool,
-    tabs: [Rect; 3],
+    tabs: [Rect; 2],
     page_area: Rect,
     list: Rect,
     detail: Rect,
     pane_mode: PaneMode,
+    pub(super) focus: ListFocus,
+    pub(super) notes: super::notes::State,
     hits: Vec<(Rect, Action)>,
     external_links: Vec<(Rect, String)>,
     answers: HashMap<(String, String), AnswerDraft>,
@@ -130,7 +132,14 @@ pub(super) enum Page {
     #[default]
     Current,
     Tasks,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListFocus {
+    #[default]
+    Tasks,
     Cron,
+    Notes,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +188,7 @@ struct DetailLayoutCache {
 }
 
 #[derive(Clone)]
-enum Action {
+pub(super) enum Action {
     Filter(Option<String>),
     DeviceFilter(Option<String>),
     PendingFilter(usize),
@@ -193,6 +202,9 @@ enum Action {
     MergeSubmit,
     MergeCancel,
     ExternalLink(String),
+    JumpNote(String),
+    JumpTask(String),
+    JumpCron(String),
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -781,8 +793,7 @@ pub(super) fn toggle(ui: &mut UiState) {
         ui,
         match ui.tasks.page {
             Page::Current => Page::Tasks,
-            Page::Tasks => Page::Cron,
-            Page::Cron => Page::Current,
+            Page::Tasks => Page::Current,
         },
     );
 }
@@ -792,9 +803,8 @@ pub(super) fn toggle_back(ui: &mut UiState) {
     set_page(
         ui,
         match ui.tasks.page {
-            Page::Current => Page::Cron,
+            Page::Current => Page::Tasks,
             Page::Tasks => Page::Current,
-            Page::Cron => Page::Tasks,
         },
     );
 }
@@ -825,7 +835,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         height: areas[0].height.min(1),
         ..areas[0]
     };
-    let tab_titles = [" Current ", " Tasks ", " Cron "];
+    let tab_titles = [" Current ", " Ruminations "];
     let widths = tab_titles
         .iter()
         .map(|title| Line::from(*title).width() as u16)
@@ -843,14 +853,6 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
                 .min(widths[1]),
             ..header
         },
-        Rect {
-            x: header.x + (widths[0] + widths[1] + 2).min(header.width),
-            width: header
-                .width
-                .saturating_sub(widths[0] + widths[1] + 2)
-                .min(widths[2]),
-            ..header
-        },
     ];
     frame.render_widget(
         Tabs::new(tab_titles)
@@ -859,13 +861,12 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .select(match ui.tasks.page {
                 Page::Current => 0,
                 Page::Tasks => 1,
-                Page::Cron => 2,
             })
             .style(tab_style(ui, false))
             .highlight_style(tab_style(ui, true)),
         header,
     );
-    let tabs_width = widths.iter().sum::<u16>() + 2;
+    let tabs_width = widths.iter().sum::<u16>() + 1;
     let version_area = Rect {
         x: header.x + tabs_width.min(header.width),
         width: header.width.saturating_sub(tabs_width),
@@ -878,10 +879,6 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         version_area,
     );
     ui.tasks.page_area = areas[2];
-    if ui.tasks.page == Page::Cron {
-        super::cron::draw(frame, ui, areas[2]);
-        return None;
-    }
     if ui.tasks.page == Page::Tasks {
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
@@ -1586,6 +1583,238 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
 }
 
+
+const SECTION_MIN: u16 = 6;
+const EMPTY_SECTION: u16 = 2;
+const SECTION_DIVIDER: u16 = 1;
+
+pub(super) fn task_focused(ui: &UiState) -> bool {
+    ui.tasks.page == Page::Tasks && ui.tasks.focus == ListFocus::Tasks
+}
+
+pub(super) fn cron_focused(ui: &UiState) -> bool {
+    ui.tasks.page == Page::Tasks && ui.tasks.focus == ListFocus::Cron
+}
+
+pub(super) fn note_focused(ui: &UiState) -> bool {
+    ui.tasks.page == Page::Tasks && ui.tasks.focus == ListFocus::Notes
+}
+
+pub(super) fn select_note(ui: &mut UiState, name: &str) {
+    super::notes::refresh(&mut ui.tasks.notes);
+    if !ui
+        .tasks
+        .notes
+        .entries
+        .iter()
+        .any(|entry| super::notes::same_note(&entry.name, name))
+    {
+        ui.toast = "笔记不存在".into();
+        return;
+    }
+    let stored = ui
+        .tasks
+        .notes
+        .entries
+        .iter()
+        .find(|entry| super::notes::same_note(&entry.name, name))
+        .map(|entry| entry.name.clone())
+        .unwrap_or_else(|| name.to_string());
+    ui.tasks.focus = ListFocus::Notes;
+    ui.tasks.notes.selected = Some(stored);
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.answer_focus = None;
+    ui.tasks.marked.clear();
+    ui.tasks.delete_confirm = None;
+}
+
+pub(super) fn select_cron(ui: &mut UiState, id: &str) {
+    if !ui.tasks.cron.items.iter().any(|item| item.id == id) {
+        ui.toast = "找不到这条定时".into();
+        return;
+    }
+    ui.tasks.focus = ListFocus::Cron;
+    ui.tasks.cron.selected = Some(id.to_string());
+    ui.tasks.cron.detail_scroll = 0;
+    ui.tasks.answer_focus = None;
+    ui.tasks.marked.clear();
+}
+
+fn select_task_row(ui: &mut UiState, id: String) {
+    ui.tasks.focus = ListFocus::Tasks;
+    ui.tasks.selected = Some(id);
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.answer_focus = None;
+    ui.tasks.delete_confirm = None;
+    ui.tasks.expanded_goal = None;
+    ui.tasks.goal_toggle = false;
+    ui.tasks.expanded_thinking = None;
+    ui.tasks.thinking_toggle = false;
+}
+
+fn pending_task_refs<'a>(ui: &UiState, records: &'a [&Task]) -> Vec<&'a Task> {
+    records
+        .iter()
+        .copied()
+        .filter(|task| ui.tasks.matches_pending(task))
+        .collect()
+}
+
+fn reconcile_ruminations(ui: &mut UiState, records: &[&Task]) {
+    super::notes::refresh(&mut ui.tasks.notes);
+    let has_tasks = records.iter().any(|task| ui.tasks.matches_pending(task));
+    let has_cron = !ui.tasks.cron.items.is_empty();
+    let has_notes = !ui.tasks.notes.entries.is_empty();
+    if ui.tasks.selected.as_ref().is_none_or(|id| {
+        !records
+            .iter()
+            .any(|task| task.id == *id && ui.tasks.matches_pending(task))
+    }) {
+        ui.tasks.selected = records
+            .iter()
+            .find(|task| ui.tasks.matches_pending(task))
+            .map(|task| task.id.clone());
+        if ui.tasks.focus == ListFocus::Tasks {
+            ui.tasks.detail_scroll = 0;
+        }
+    }
+    let fallback = |prefer: ListFocus| {
+        if prefer == ListFocus::Tasks && has_tasks
+            || prefer == ListFocus::Cron && has_cron
+            || prefer == ListFocus::Notes && has_notes
+        {
+            prefer
+        } else if has_tasks {
+            ListFocus::Tasks
+        } else if has_cron {
+            ListFocus::Cron
+        } else {
+            ListFocus::Notes
+        }
+    };
+    ui.tasks.focus = match ui.tasks.focus {
+        ListFocus::Tasks if has_tasks => ListFocus::Tasks,
+        ListFocus::Cron if has_cron => ListFocus::Cron,
+        ListFocus::Notes if has_notes => ListFocus::Notes,
+        current => fallback(current),
+    };
+}
+
+fn section_heights(total: u16, tasks_empty: bool, cron_empty: bool, notes_empty: bool) -> [u16; 3] {
+    let height = |empty: bool| -> u16 { if empty { EMPTY_SECTION } else { SECTION_MIN } };
+    let mut heights = [height(tasks_empty), height(cron_empty), height(notes_empty)];
+    let dividers = SECTION_DIVIDER.saturating_mul(2);
+    let used = heights[0]
+        .saturating_add(heights[1])
+        .saturating_add(heights[2])
+        .saturating_add(dividers);
+    if used <= total {
+        let extra = total - used;
+        if !tasks_empty {
+            heights[0] = heights[0].saturating_add(extra);
+        } else if !cron_empty && !notes_empty {
+            heights[1] = heights[1].saturating_add(extra / 2);
+            heights[2] = heights[2].saturating_add(extra - extra / 2);
+        } else if !cron_empty {
+            heights[1] = heights[1].saturating_add(extra);
+        } else if !notes_empty {
+            heights[2] = heights[2].saturating_add(extra);
+        } else {
+            heights[0] = heights[0].saturating_add(extra);
+        }
+        return heights;
+    }
+    let mut overflow = used - total;
+    while overflow > 0 {
+        let Some((index, _)) = heights
+            .iter()
+            .enumerate()
+            .filter(|(_, height)| **height > 1)
+            .max_by_key(|(_, height)| *height)
+        else {
+            break;
+        };
+        heights[index] -= 1;
+        overflow -= 1;
+    }
+    heights
+}
+
+fn split_left_sections(
+    area: Rect,
+    tasks_empty: bool,
+    cron_empty: bool,
+    notes_empty: bool,
+) -> [Rect; 3] {
+    if area.height == 0 {
+        return [Rect::default(); 3];
+    }
+    let heights = section_heights(area.height, tasks_empty, cron_empty, notes_empty);
+    let mut y = area.y;
+    let mut out = [Rect::default(); 3];
+    for (index, height) in heights.into_iter().enumerate() {
+        out[index] = Rect {
+            y,
+            height: height.min(area.bottom().saturating_sub(y)),
+            ..area
+        };
+        y = y.saturating_add(out[index].height).saturating_add(SECTION_DIVIDER);
+        y = y.min(area.bottom());
+    }
+    out
+}
+
+fn draw_section_chrome(
+    frame: &mut Frame,
+    ui: &UiState,
+    area: Rect,
+    title: &str,
+    focused: bool,
+) -> Rect {
+    if area.is_empty() {
+        return area;
+    }
+    let style = if focused {
+        Style::default()
+            .fg(ui.palette.mist)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ui.palette.dim)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(format!("  {title}"), style))),
+        Rect {
+            height: 1,
+            ..area
+        },
+    );
+    Rect {
+        x: area.x.saturating_add(2),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(1),
+    }
+}
+
+fn draw_dividers(frame: &mut Frame, ui: &UiState, column: Rect, sections: &[Rect; 3]) {
+    for pair in sections.windows(2) {
+        let below = pair[0].bottom();
+        if below < pair[1].y && below < column.bottom() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "─".repeat(column.width as usize),
+                    Style::default().fg(ui.palette.dim),
+                ))),
+                Rect {
+                    y: below,
+                    height: 1,
+                    ..column
+                },
+            );
+        }
+    }
+}
+
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
     let previous_list = ui.tasks.list;
     ui.tasks.list = Rect::default();
@@ -1636,16 +1865,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if !State::pending_filters(&records).contains(&ui.tasks.pending_filter) {
         ui.tasks.pending_filter = 0;
     }
-    if !records
-        .iter()
-        .any(|task| Some(&task.id) == ui.tasks.selected.as_ref() && ui.tasks.matches_pending(task))
-    {
-        ui.tasks.selected = records
-            .iter()
-            .find(|task| ui.tasks.matches_pending(task))
-            .map(|task| task.id.clone());
-        ui.tasks.detail_scroll = 0;
-    }
+    reconcile_ruminations(ui, &records);
     let content = if ui.tasks.pane_mode == PaneMode::DetailOnly {
         inner
     } else {
@@ -1683,15 +1903,27 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         height: detail_column.height.saturating_sub(1),
         ..detail_column
     };
-    let rows = ui.tasks.list_rows(&records);
+    let tasks_empty = pending_task_refs(ui, &records).is_empty();
+    let cron_empty = ui.tasks.cron.items.is_empty();
+    let notes_empty = ui.tasks.notes.entries.is_empty();
+    let sections = if list_column.is_empty() {
+        [Rect::default(); 3]
+    } else {
+        split_left_sections(list_column, tasks_empty, cron_empty, notes_empty)
+    };
     if !list_column.is_empty() {
-        let list_area = Rect {
-            x: list_column.x.saturating_add(2),
-            y: list_column.y + list_column.height.min(1),
-            width: list_column.width.saturating_sub(2),
-            height: list_column.height.saturating_sub(2),
-            ..list_column
-        };
+        draw_dividers(frame, ui, list_column, &sections);
+    }
+    let task_section = sections[0];
+    let rows = ui.tasks.list_rows(&records);
+    if !task_section.is_empty() {
+        let list_area = draw_section_chrome(
+            frame,
+            ui,
+            task_section,
+            "Tasks",
+            ui.tasks.focus == ListFocus::Tasks,
+        );
         ui.tasks.list = list_area;
         if list_area.height > 1
             && (previous_list.width != list_area.width || previous_list.height != list_area.height)
@@ -1772,7 +2004,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 ListRow::Task(index) => records[*index],
             };
-            let selected = Some(&task.id) == ui.tasks.selected.as_ref();
+            let selected = ui.tasks.focus == ListFocus::Tasks
+                && Some(&task.id) == ui.tasks.selected.as_ref();
             let marked = ui.tasks.marked.contains(&task.id);
             let prefix = format!(
                 "{} {} {}{}",
@@ -1865,10 +2098,61 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             draw_pending_filters(frame, ui, area, &pending_filters);
         }
         paint::scrollbar(frame, list_area, list_len, ui.tasks.offset, &ui.palette);
+        if tasks_empty && !list_area.is_empty() {
+            frame.render_widget(
+                Paragraph::new("暂无任务").style(Style::default().fg(ui.palette.dim)),
+                list_area,
+            );
+        }
     } else {
         ui.tasks.list = Rect::default();
         ui.tasks.list_max = 0;
         ui.tasks.offset = 0;
+    }
+    if !sections[1].is_empty() {
+        let cron_list = draw_section_chrome(
+            frame,
+            ui,
+            sections[1],
+            "Cron",
+            ui.tasks.focus == ListFocus::Cron,
+        );
+        super::cron::draw_list(
+            frame,
+            ui,
+            cron_list,
+            ui.tasks.focus == ListFocus::Cron,
+        );
+    }
+    if !sections[2].is_empty() {
+        let notes_list = draw_section_chrome(
+            frame,
+            ui,
+            sections[2],
+            "Notes",
+            ui.tasks.focus == ListFocus::Notes,
+        );
+        super::notes::draw_list(
+            frame,
+            ui,
+            notes_list,
+            ui.tasks.focus == ListFocus::Notes,
+        );
+    }
+    ui.tasks.detail = detail_column;
+    if !detail_column.is_empty() {
+        match ui.tasks.focus {
+            ListFocus::Notes => {
+                let related = ui.tasks.records().to_vec();
+                super::notes::draw_detail(frame, ui, detail_column, &related);
+                return;
+            }
+            ListFocus::Cron => {
+                super::cron::draw_detail(frame, ui, detail_column);
+                return;
+            }
+            ListFocus::Tasks => {}
+        }
     }
     let Some(task) = records
         .iter()
@@ -1883,7 +2167,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
         if !detail_column.is_empty() {
-            frame.render_widget(Paragraph::new("暂无任务"), detail_column);
+            let empty = if tasks_empty && cron_empty && notes_empty {
+                "暂无内容"
+            } else {
+                "暂无任务"
+            };
+            frame.render_widget(
+                Paragraph::new(empty).style(Style::default().fg(ui.palette.dim)),
+                detail_column,
+            );
         }
         return;
     };
@@ -1934,7 +2226,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .to_string();
         detail.insert(
             detail.len(),
-            super::task_view::Detail::Meta(format!("来自定时：{name}（Enter 打开定时页）")),
+            super::task_view::Detail::Meta(format!("来自定时：{name}（Enter 查看定时）")),
         );
     }
 
@@ -2605,6 +2897,25 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
     ui.tasks.detail = detail_column;
+    let note_line_start = lines.len();
+    let linked = super::notes::linked_notes(task);
+    if !linked.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "相关笔记",
+            Style::default()
+                .fg(ui.palette.mist)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for link in linked {
+            lines.push(Line::from(Span::styled(
+                format!("› {}", super::notes::note_label(link)),
+                Style::default()
+                    .fg(ui.palette.mention)
+                    .add_modifier(Modifier::UNDERLINED),
+            )));
+        }
+    }
     let content_length = lines.len();
     ui.tasks.detail_max = if height == 0 {
         0
@@ -2633,6 +2944,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 },
                 action,
             ));
+        }
+    }
+    if !linked.is_empty() {
+        let mut row = note_line_start + 2; // skip blank + header
+        for link in linked {
+            if row >= ui.tasks.detail_scroll && row < ui.tasks.detail_scroll + height {
+                let y = row - ui.tasks.detail_scroll;
+                ui.tasks.hits.push((
+                    Rect {
+                        x: body_area.x,
+                        y: body_area.y + y as u16,
+                        width: body_area.width,
+                        height: 1,
+                    },
+                    Action::JumpNote(link.r#ref.clone()),
+                ));
+            }
+            row += 1;
         }
     }
     let visible_lines: Vec<Line> = title_lines
@@ -2875,7 +3204,7 @@ pub(super) fn withdraw_key(
         || !key.modifiers.is_empty()
         || !ui.input.is_empty()
         || !ui.images.is_empty()
-        || ui.tasks.page == Page::Cron
+        || (ui.tasks.page == Page::Tasks && ui.tasks.focus != ListFocus::Tasks)
         || ui.tasks.answer_focus.is_some()
     {
         return false;
@@ -3080,7 +3409,7 @@ fn selected_task_control(ui: &mut UiState) -> Option<(String, String)> {
         return None;
     };
     if super::cron::is_booking(&task.id) {
-        ui.toast = "预约行只读，Enter 打开定时页".into();
+        ui.toast = "预约行只读，Enter 查看定时".into();
         return None;
     }
     Some((task.id.clone(), task.status.clone()))
@@ -3190,7 +3519,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     ui.toast = "已删除任务".into();
 }
 
-/// Tasks 页 Enter：预约行或定时来源的任务 → 打开 Cron 页。返回 true = 已处理。
+/// Ruminations 中任务段 Enter：预约行或定时来源的任务 → 跳到定时段。返回 true = 已处理。
 pub(super) fn enter_key(ui: &mut UiState) -> bool {
     if let Some(open) = ui
         .tasks
@@ -3230,12 +3559,13 @@ pub(super) fn open_external_in_terminal_key(ui: &mut UiState) {
     }
 }
 
-/// 跳到 Tasks 页并选中任务（Cron 页 Enter）。
+/// 跳到 Ruminations 的任务段并选中任务（定时详情 Enter）。
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
     ui.tasks.set_agent(None);
     ui.tasks.device = None;
     ui.tasks.pending_filter = 0;
+    ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id.to_string());
     if !ui.tasks.records.iter().any(|task| task.id == id) {
         ui.toast = "任务记录已清理".into();
@@ -3342,15 +3672,11 @@ pub(super) fn click_modified(
                 ui,
                 match index {
                     0 => Page::Current,
-                    1 => Page::Tasks,
-                    _ => Page::Cron,
+                    _ => Page::Tasks,
                 },
             );
             return true;
         }
-    }
-    if ui.tasks.page == Page::Cron {
-        return super::cron::click(ui, x, y) || ui.tasks.page_area.contains((x, y).into());
     }
     let action = ui
         .tasks
@@ -3387,15 +3713,14 @@ pub(super) fn click_modified(
             } else {
                 ui.tasks.marked.clear();
             }
-            ui.tasks.answer_focus = None;
-            ui.tasks.selected = Some(id);
-            ui.tasks.delete_confirm = None;
-            ui.tasks.detail_scroll = 0;
-            ui.tasks.expanded_goal = None;
-            ui.tasks.goal_toggle = false;
-            ui.tasks.expanded_thinking = None;
-            ui.tasks.thinking_toggle = false;
+            select_task_row(ui, id);
         }
+        Some(Action::JumpNote(name)) => select_note(ui, &name),
+        Some(Action::JumpTask(id)) => {
+            ui.tasks.marked.clear();
+            select_task_row(ui, id);
+        }
+        Some(Action::JumpCron(id)) => select_cron(ui, &id),
         Some(Action::ToggleGoal) => toggle_goal(ui),
         Some(Action::ToggleThinking) => toggle_thinking(ui),
         Some(Action::AnswerChoice(index)) => {
@@ -3423,9 +3748,6 @@ pub(super) fn click_modified(
 }
 
 pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> bool {
-    if ui.tasks.page == Page::Cron {
-        return super::cron::wheel(ui, x, y, kind);
-    }
     if ui.tasks.page != Page::Tasks {
         return false;
     }
@@ -3488,7 +3810,15 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         return true;
     }
     let (value, max) = if ui.tasks.detail.contains((x, y).into()) {
-        (&mut ui.tasks.detail_scroll, ui.tasks.detail_max)
+        if ui.tasks.focus == ListFocus::Cron {
+            (&mut ui.tasks.cron.detail_scroll, ui.tasks.cron.detail_max)
+        } else {
+            (&mut ui.tasks.detail_scroll, ui.tasks.detail_max)
+        }
+    } else if ui.tasks.notes.list.contains((x, y).into()) {
+        (&mut ui.tasks.notes.offset, ui.tasks.notes.list_max)
+    } else if ui.tasks.cron.list.contains((x, y).into()) {
+        (&mut ui.tasks.cron.offset, ui.tasks.cron.list_max)
     } else if ui.tasks.list.contains((x, y).into()) {
         (&mut ui.tasks.offset, ui.tasks.list_max)
     } else {
@@ -3503,16 +3833,137 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
 }
 
 pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
-    if ui.tasks.page != Page::Tasks {
+    if ui.tasks.page != Page::Tasks || delta == 0 {
         return;
     }
+    super::notes::refresh(&mut ui.tasks.notes);
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
         .filter(|task| matches_target(ui, task))
         .collect();
-    let rows = ui.tasks.list_rows(&records);
+    let task_ids: Vec<String> = {
+        let rows = ui.tasks.list_rows(&records);
+        rows.iter()
+            .filter_map(|item| match item {
+                ListRow::Task(index) => Some(records[*index].id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let cron_ids: Vec<String> = ui.tasks.cron.items.iter().map(|item| item.id.clone()).collect();
+    let note_names: Vec<String> = ui.tasks.notes.entries.iter().map(|entry| entry.name.clone()).collect();
+    let has = [
+        !task_ids.is_empty(),
+        !cron_ids.is_empty(),
+        !note_names.is_empty(),
+    ];
+    let focus_index = match ui.tasks.focus {
+        ListFocus::Tasks => 0,
+        ListFocus::Cron => 1,
+        ListFocus::Notes => 2,
+    };
+    let ids = [task_ids.as_slice(), cron_ids.as_slice(), note_names.as_slice()];
+    let current_ids = ids[focus_index];
+    let current_pos = match ui.tasks.focus {
+        ListFocus::Tasks => current_ids
+            .iter()
+            .position(|id| Some(id) == ui.tasks.selected.as_ref()),
+        ListFocus::Cron => current_ids
+            .iter()
+            .position(|id| Some(id) == ui.tasks.cron.selected.as_ref()),
+        ListFocus::Notes => current_ids.iter().position(|id| {
+            ui.tasks
+                .notes
+                .selected
+                .as_deref()
+                .is_some_and(|name| super::notes::same_note(id, name))
+        }),
+    };
+    let at_boundary = match (delta > 0, current_pos, current_ids.len()) {
+        (_, None, _) => true,
+        (true, Some(pos), len) => pos + 1 == len,
+        (false, Some(pos), _) => pos == 0,
+    };
+    if at_boundary {
+        if let Some(next_focus) = next_focus(ui.tasks.focus, delta > 0, has) {
+            enter_focus(ui, next_focus, delta > 0, &task_ids, &cron_ids, &note_names);
+            return;
+        }
+    }
+    if current_ids.is_empty() {
+        return;
+    }
+    let len = current_ids.len() as isize;
+    let cur = current_pos.unwrap_or(0) as isize;
+    let next = ((cur + delta) % len + len) % len;
+    let id = current_ids[next as usize].clone();
+    match ui.tasks.focus {
+        ListFocus::Tasks => {
+            select_task_row(ui, id);
+            ensure_task_visible(ui, &records);
+        }
+        ListFocus::Cron => {
+            select_cron(ui, &id);
+        }
+        ListFocus::Notes => select_note(ui, &id),
+    }
+}
+
+fn next_focus(from: ListFocus, down: bool, has: [bool; 3]) -> Option<ListFocus> {
+    let order = [ListFocus::Tasks, ListFocus::Cron, ListFocus::Notes];
+    let start = match from {
+        ListFocus::Tasks => 0,
+        ListFocus::Cron => 1,
+        ListFocus::Notes => 2,
+    };
+    let step: isize = if down { 1 } else { -1 };
+    for offset in 1..3 {
+        let index = (start as isize + step * offset + 3) % 3;
+        if has[index as usize] {
+            return Some(order[index as usize]);
+        }
+    }
+    None
+}
+
+fn enter_focus(
+    ui: &mut UiState,
+    focus: ListFocus,
+    down: bool,
+    task_ids: &[String],
+    cron_ids: &[String],
+    note_names: &[String],
+) {
+    let pick = |ids: &[String]| {
+        if down {
+            ids.first().cloned()
+        } else {
+            ids.last().cloned()
+        }
+    };
+    match focus {
+        ListFocus::Tasks => {
+            if let Some(id) = pick(task_ids) {
+                select_task_row(ui, id);
+            }
+        }
+        ListFocus::Cron => {
+            if let Some(id) = pick(cron_ids) {
+                select_cron(ui, &id);
+            }
+        }
+        ListFocus::Notes => {
+            if let Some(name) = pick(note_names) {
+                select_note(ui, &name);
+            }
+        }
+    }
+}
+
+fn ensure_task_visible(ui: &mut UiState, records: &[&Task]) {
+    let rows = ui.tasks.list_rows(records);
     let at: Vec<_> = rows
         .iter()
         .enumerate()
@@ -3521,27 +3972,16 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
             _ => None,
         })
         .collect();
-    if at.is_empty() {
-        ui.tasks.selected = None;
-        return;
-    }
-    let current = at
+    let Some((_, next_index)) = at
         .iter()
-        .position(|(index, _)| Some(&records[*index].id) == ui.tasks.selected.as_ref())
-        .unwrap_or(0);
-    let len = at.len() as isize;
-    let next = ((current as isize + delta) % len + len) % len;
-    let (task_index, next_index) = at[next as usize];
-    ui.tasks.selected = Some(records[task_index].id.clone());
-    ui.tasks.expanded_goal = None;
-    ui.tasks.goal_toggle = false;
-    ui.tasks.expanded_thinking = None;
-    ui.tasks.thinking_toggle = false;
-    ui.tasks.delete_confirm = None;
+        .find(|(index, _)| Some(&records[*index].id) == ui.tasks.selected.as_ref())
+        .copied()
+    else {
+        return;
+    };
     let visible = ui.tasks.list.height.max(1) as usize;
-    // 首行留给吸顶标题，选中任务不能滚到标题下面。
     if next_index <= ui.tasks.offset {
-        ui.tasks.offset = if next == 0 && next_index < visible {
+        ui.tasks.offset = if next_index < visible {
             0
         } else {
             next_index.saturating_sub(1)
@@ -3549,31 +3989,40 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     } else if next_index >= ui.tasks.offset.saturating_add(visible) {
         ui.tasks.offset = next_index.saturating_sub(visible.saturating_sub(1));
     }
-    ui.tasks.detail_scroll = 0;
 }
 
 pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
-    if ui.tasks.list.is_empty() && !ui.tasks.detail.is_empty() {
-        let amount = (ui.tasks.detail.height.saturating_sub(2) as usize).max(1);
-        ui.tasks.detail_scroll = if back {
-            ui.tasks.detail_scroll.saturating_sub(amount)
-        } else {
-            ui.tasks
-                .detail_scroll
-                .saturating_add(amount)
-                .min(ui.tasks.detail_max)
-        };
-    } else {
-        let amount = (ui.tasks.list.height as usize).max(1);
-        ui.tasks.offset = if back {
-            ui.tasks.offset.saturating_sub(amount)
-        } else {
-            ui.tasks
-                .offset
-                .saturating_add(amount)
-                .min(ui.tasks.list_max)
-        };
+    if ui.tasks.page != Page::Tasks {
+        return;
     }
+    let (value, max, amount) = if ui.tasks.focus == ListFocus::Notes
+        || (ui.tasks.focus == ListFocus::Tasks
+            && ui.tasks.list.is_empty()
+            && !ui.tasks.detail.is_empty())
+    {
+        (
+            &mut ui.tasks.detail_scroll,
+            ui.tasks.detail_max,
+            (ui.tasks.detail.height.saturating_sub(2) as usize).max(1),
+        )
+    } else if ui.tasks.focus == ListFocus::Cron {
+        (
+            &mut ui.tasks.cron.detail_scroll,
+            ui.tasks.cron.detail_max,
+            (ui.tasks.cron.detail.height.saturating_sub(2) as usize).max(1),
+        )
+    } else {
+        (
+            &mut ui.tasks.offset,
+            ui.tasks.list_max,
+            (ui.tasks.list.height as usize).max(1),
+        )
+    };
+    *value = if back {
+        value.saturating_sub(amount)
+    } else {
+        value.saturating_add(amount).min(max)
+    };
 }
 
 #[cfg(test)]
@@ -4099,4 +4548,197 @@ fn manual_continue_tui_command_preserves_input_and_task_id() {
         && result == "fictional multi word input")
     );
     assert!(ui.manual_continue_task_id.is_none());
+}
+
+
+#[cfg(test)]
+mod ruminations_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use rumi_core::protocol::CronItem;
+
+    fn fictional_cron() -> CronItem {
+        CronItem {
+            id: "fictional-cron".into(),
+            name: "fictional-daily".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            machine: String::new(),
+            runner: String::new(),
+            owner: "alice".into(),
+            enabled: true,
+            dry_run: false,
+            confirm_first: false,
+            next_run: 0,
+            fail_streak: 0,
+            paused_reason: String::new(),
+            goal: "fictional goal".into(),
+            steps: Vec::new(),
+            acceptance: Vec::new(),
+            runs: Vec::new(),
+        }
+    }
+
+    fn fictional_task() -> Task {
+        Task {
+            id: "fictional-task".into(),
+            job_id: "fictional-task".into(),
+            jobs: Vec::new(),
+            scope: Scope::Room,
+            peer: None,
+            from: "alice".into(),
+            runner: "worker".into(),
+            execution_device: String::new(),
+            context_bytes: Some(410),
+            title: "goal-fictional-task".into(),
+            status: "queued".into(),
+            result: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            queue_order: 0,
+            todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: String::new(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
+            external_links: Vec::new(),
+            cron: String::new(),
+            confirmation: None,
+        }
+    }
+
+    fn seed(ui: &mut UiState) {
+        ui.tasks.records = vec![fictional_task()];
+        ui.tasks.cron.items = vec![fictional_cron()];
+        ui.tasks.cron.selected = Some("fictional-cron".into());
+        ui.tasks.notes.set_entries(vec![super::super::notes::Entry {
+            name: "fictional-note.md".into(),
+            bytes: 12,
+            mtime: 1_700_000_000,
+        }]);
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = ListFocus::Tasks;
+        ui.tasks.selected = Some("fictional-task".into());
+    }
+
+    fn render(ui: &mut UiState) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, ui, frame.area());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn tab_bar_has_current_and_ruminations_only() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        render(&mut ui);
+        assert_eq!(ui.tasks.tabs.len(), 2);
+        let titles: Vec<_> = ui
+            .tasks
+            .tabs
+            .iter()
+            .map(|rect| (rect.x, rect.width))
+            .collect();
+        assert!(titles[0].1 > 0 && titles[1].1 > 0);
+        assert!(ui.tasks.tabs[1].x > ui.tasks.tabs[0].x);
+    }
+
+    #[test]
+    fn cron_and_notes_sections_keep_min_height() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        render(&mut ui);
+        assert!(
+            ui.tasks.cron.list.height >= SECTION_MIN.saturating_sub(1),
+            "cron list {:?}",
+            ui.tasks.cron.list
+        );
+        assert!(
+            ui.tasks.notes.list.height >= SECTION_MIN.saturating_sub(1),
+            "notes list {:?}",
+            ui.tasks.notes.list
+        );
+        assert!(ui.tasks.cron.list.y > ui.tasks.list.y);
+        assert!(ui.tasks.notes.list.y > ui.tasks.cron.list.y);
+    }
+
+    #[test]
+    fn selection_crosses_tasks_cron_notes() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        render(&mut ui);
+        assert_eq!(ui.tasks.focus, ListFocus::Tasks);
+        move_selection(&mut ui, 1);
+        assert_eq!(ui.tasks.focus, ListFocus::Cron);
+        assert_eq!(ui.tasks.cron.selected.as_deref(), Some("fictional-cron"));
+        move_selection(&mut ui, 1);
+        assert_eq!(ui.tasks.focus, ListFocus::Notes);
+        assert!(
+            super::super::notes::same_note(
+                ui.tasks.notes.selected.as_deref().unwrap(),
+                "fictional-note.md"
+            )
+        );
+        move_selection(&mut ui, 1);
+        assert_eq!(ui.tasks.focus, ListFocus::Tasks);
+        assert_eq!(ui.tasks.selected.as_deref(), Some("fictional-task"));
+        move_selection(&mut ui, -1);
+        assert_eq!(ui.tasks.focus, ListFocus::Notes);
+    }
+
+    #[test]
+    fn empty_cron_is_skipped_when_crossing() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        ui.tasks.cron.items.clear();
+        ui.tasks.cron.selected = None;
+        render(&mut ui);
+        move_selection(&mut ui, 1);
+        assert_eq!(ui.tasks.focus, ListFocus::Notes);
+    }
+
+    #[test]
+    fn page_keys_scroll_note_detail() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        ui.tasks.focus = ListFocus::Notes;
+        render(&mut ui);
+        ui.tasks.detail_max = 20;
+        ui.tasks.detail_scroll = 0;
+        scroll_page(&mut ui, false);
+        assert!(ui.tasks.detail_scroll > 0);
+    }
+
+    #[test]
+    fn related_notes_on_task_use_note_kind_only() {
+        let mut card = fictional_task();
+        card.external_links.push(rumi_core::protocol::TaskExternalLink {
+            kind: "note".into(),
+            r#ref: "fictional-note".into(),
+            open: String::new(),
+            label: String::new(),
+        });
+        card.external_links.push(rumi_core::protocol::TaskExternalLink {
+            kind: "pr".into(),
+            r#ref: "42".into(),
+            open: String::new(),
+            label: String::new(),
+        });
+        let notes = super::super::notes::linked_notes(&card);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].r#ref, "fictional-note");
+    }
 }

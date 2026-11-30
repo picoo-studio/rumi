@@ -1,4 +1,4 @@
-//! Cron 页与对话命令。数据来自 hub 的 `ServerMsg::Crons`。
+//! Ruminations 中的定时段，以及对话里的 `/cron` 命令。数据来自 hub 的 `ServerMsg::Crons`。
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -22,11 +22,12 @@ pub(super) struct State {
     pub(super) selected: Option<String>,
     /// 对话创建进行中（`/cron new`）。
     pub(super) wizard: Option<crate::agent::cron_wizard::Wizard>,
-    offset: usize,
-    list: Rect,
-    detail: Rect,
-    detail_scroll: usize,
-    detail_max: usize,
+    pub(super) offset: usize,
+    pub(super) list: Rect,
+    pub(super) list_max: usize,
+    pub(super) detail: Rect,
+    pub(super) detail_scroll: usize,
+    pub(super) detail_max: usize,
     hits: Vec<(Rect, String)>,
 }
 
@@ -127,7 +128,7 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
             cursor: 0,
             steps: Vec::new(),
             goal: format!(
-                "定时任务「{}」{}，{} 开始；只读，Enter 打开定时页",
+                "定时任务「{}」{}，{} 开始；只读，Enter 查看定时",
                 c.name,
                 c.human,
                 hhmm(c.next_run)
@@ -147,11 +148,13 @@ pub(super) fn is_booking(id: &str) -> bool {
     id.starts_with(BOOKING_PREFIX)
 }
 
-/// 打开 Cron 页并选中某条（空 = 保持）。
+/// 打开 Ruminations 并选中某条定时（空 = 只切到定时段）。
 pub(super) fn open(ui: &mut UiState, id: Option<&str>) {
-    set_page(ui, Page::Cron);
+    set_page(ui, Page::Tasks);
+    ui.tasks.focus = super::tasks::ListFocus::Cron;
     if let Some(id) = id.filter(|id| !id.is_empty()) {
         ui.tasks.cron.selected = Some(id.to_string());
+        ui.tasks.cron.detail_scroll = 0;
     }
 }
 
@@ -237,49 +240,28 @@ fn append_markdown_indented(
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let shell = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(area);
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(38),
-            Constraint::Length(2),
-            Constraint::Min(0),
-        ])
-        .split(shell[2]);
-    let list_area = Rect {
-        x: cols[0].x.saturating_add(2),
-        y: cols[0].y + cols[0].height.min(1),
-        width: cols[0].width.saturating_sub(2),
-        height: cols[0].height.saturating_sub(2),
-    };
-    let detail_area = cols[2];
+pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused: bool) {
     {
         let st = &mut ui.tasks.cron;
-        st.list = list_area;
-        st.detail = detail_area;
+        st.list = area;
         st.hits.clear();
+    }
+    if area.is_empty() {
+        ui.tasks.cron.list_max = 0;
+        ui.tasks.cron.offset = 0;
+        return;
     }
     if ui.tasks.cron.items.is_empty() {
         ui.tasks.cron.offset = 0;
-        ui.transcript_size = (0, 0);
-        ui.selectable_lines.clear();
+        ui.tasks.cron.list_max = 0;
         frame.render_widget(
-            Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
-                .style(Style::default().fg(ui.palette.dim))
-                .wrap(Wrap { trim: false }),
+            Paragraph::new("暂无定时")
+                .style(Style::default().fg(ui.palette.dim)),
             area,
         );
         return;
     }
-    let height = list_area.height as usize;
+    let height = area.height as usize;
     let index = ui
         .tasks
         .cron
@@ -289,15 +271,18 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         .unwrap_or(0);
     let statuses: Vec<_> = ui.tasks.cron.items.iter().map(list_status).collect();
     let (rows, at) = super::task_view::list_rows(&statuses);
-    let selected_row = at[index];
+    let selected_row = at.get(index).copied().unwrap_or(0);
     {
         let st = &mut ui.tasks.cron;
-        if selected_row <= st.offset {
-            st.offset = selected_row.saturating_sub(1);
-        } else if selected_row >= st.offset + height {
-            st.offset = (selected_row + 1).saturating_sub(height);
+        if focused {
+            if selected_row <= st.offset {
+                st.offset = selected_row.saturating_sub(1);
+            } else if selected_row >= st.offset + height {
+                st.offset = (selected_row + 1).saturating_sub(height);
+            }
         }
-        st.offset = st.offset.min(rows.len().saturating_sub(height));
+        st.list_max = rows.len().saturating_sub(height);
+        st.offset = st.offset.min(st.list_max);
     }
     let offset = ui.tasks.cron.offset;
     let selected = ui.tasks.cron.selected.clone();
@@ -326,7 +311,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             }
             super::task_view::ListRow::Task(index) => &ui.tasks.cron.items[*index],
         };
-        let is_selected = selected.as_deref() == Some(c.id.as_str());
+        let is_selected = focused && selected.as_deref() == Some(c.id.as_str());
         let style = if is_selected {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
@@ -352,33 +337,53 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 },
             ),
         ]));
-        ui.tasks.cron.hits.push((
+        ui.tasks.hits.push((
             Rect {
-                y: list_area.y + i as u16,
+                y: area.y + i as u16,
                 height: 1,
-                ..list_area
+                ..area
             },
-            c.id.clone(),
+            super::tasks::Action::JumpCron(c.id.clone()),
         ));
     }
     frame.render_widget(
         Paragraph::new(lines),
         Rect {
-            width: list_area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
-            ..list_area
+            width: area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
+            ..area
         },
     );
-    super::paint::scrollbar(frame, list_area, rows.len(), offset, &ui.palette);
-    let current = ui.tasks.cron.current().cloned();
+    super::paint::scrollbar(frame, area, rows.len(), offset, &ui.palette);
+}
+
+pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    ui.tasks.cron.detail = area;
+    ui.tasks.detail = area;
+    if area.is_empty() {
+        return;
+    }
+    if ui.tasks.cron.items.is_empty() {
+        ui.transcript_size = (0, 0);
+        ui.selectable_lines.clear();
+        frame.render_widget(
+            Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
+                .style(Style::default().fg(ui.palette.dim))
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
     let detail_content_area = Rect {
-        width: detail_area
+        width: area
             .width
             .saturating_sub(super::paint::SCROLLBAR_RESERVE)
             .max(1),
-        ..detail_area
+        ..area
     };
     let detail_width = detail_content_area.width as usize;
-    let Some(c) = current.as_ref() else { return };
+    let Some(c) = ui.tasks.cron.current().cloned() else {
+        return;
+    };
     let head = Style::default()
         .fg(ui.palette.mist)
         .add_modifier(Modifier::BOLD);
@@ -394,7 +399,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         field("计划：", format!("{}（{}，{}）", c.human, c.expr, c.tz)),
         Line::from(vec![
             Span::styled("状态：", Style::default().fg(ui.palette.mist)),
-            Span::styled(status_text(c), status_style(c, &ui.palette)),
+            Span::styled(status_text(&c), status_style(&c, &ui.palette)),
         ]),
         field(
             "下次：",
@@ -485,10 +490,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
-        "↑↓ 选择 · ␣ 停用/继续 · Enter 看任务 · Tab/BackTab 切页 · 其他管理请用对话 /cron",
+        "↑↓ 选择 · ␣ 停用/继续 · Enter 看任务 · Tab 回对话 · 其他管理请用对话 /cron",
         meta,
     )));
-    let detail_h = detail_area.height as usize;
+    let detail_h = area.height as usize;
     {
         let st = &mut ui.tasks.cron;
         st.detail_max = out.len().saturating_sub(detail_h);
@@ -512,14 +517,14 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         .enumerate()
         .map(|(row, line)| super::frame::highlight_selection(ui, row, line))
         .collect::<Vec<_>>();
-    frame.render_widget(Clear, cols[2]);
+    frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
         detail_content_area,
     );
     super::paint::scrollbar(
         frame,
-        detail_area,
+        area,
         ui.tasks.cron.detail_max + detail_h,
         detail_scroll,
         &ui.palette,
@@ -591,7 +596,7 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     send(ui, net, action, &id);
 }
 
-/// Cron 页按键。返回 true = 已处理（不再走输入框）。
+/// 定时段按键（停用/继续、Enter 看任务、详情滚动）。返回 true = 已处理。
 pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     use crossterm::event::KeyCode;
     match code {
@@ -676,7 +681,7 @@ pub(super) fn wheel(
     true
 }
 
-/// `/cron` 打开定时页；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
+/// `/cron` 打开 Ruminations 的定时段；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
 pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     use crate::agent::cron_wizard::{Step, Wizard};
     let arg = arg.trim();
@@ -707,7 +712,7 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         arg
     };
     let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
-        ui.toast = "用法：/cron 打开定时页 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|approve|delete <名称或id>".into();
+        ui.toast = "用法：/cron 查看定时 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|approve|delete <名称或id>".into();
         return;
     };
     // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
@@ -794,14 +799,19 @@ mod tests {
         ui.tasks.cron.items = vec![item];
         ui.tasks.cron.selected = Some("fictional-cron".into());
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = super::tasks::ListFocus::Cron;
         terminal
             .draw(|frame| {
-                draw(frame, &mut ui, frame.area());
+                super::tasks::layout(frame, &mut ui, frame.area());
             })
             .unwrap();
+        let detail = ui.tasks.cron.detail;
+        assert!(!detail.is_empty());
         let buf = terminal.backend().buffer();
-        assert_eq!(buf[(78, 3)].symbol(), "│");
-        assert_eq!(buf[(79, 3)].symbol(), " ");
+        let bar_x = detail.right().saturating_sub(2);
+        assert_eq!(buf[(bar_x, detail.y)].symbol(), "│");
+        assert_eq!(buf[(detail.right().saturating_sub(1), detail.y)].symbol(), " ");
     }
 
     #[test]
@@ -830,9 +840,11 @@ mod tests {
         ui.tasks.cron.items = vec![item];
         ui.tasks.cron.selected = Some("fictional-cron".into());
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = super::tasks::ListFocus::Cron;
         terminal
             .draw(|frame| {
-                draw(frame, &mut ui, frame.area());
+                super::tasks::layout(frame, &mut ui, frame.area());
             })
             .unwrap();
         let (ox, oy) = ui.transcript_origin;
@@ -840,7 +852,7 @@ mod tests {
         ui.selection_end = Some((ox + 5, oy));
         terminal
             .draw(|frame| {
-                draw(frame, &mut ui, frame.area());
+                super::tasks::layout(frame, &mut ui, frame.area());
             })
             .unwrap();
         let buf = terminal.backend().buffer();

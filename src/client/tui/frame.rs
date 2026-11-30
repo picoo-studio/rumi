@@ -400,7 +400,7 @@ mod tests {
         assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 2);
         assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
 
-        // 3. Cron page
+        // 3. Ruminations · Cron 段
         let item = CronItem {
             id: "fictional-cron".into(),
             name: "fictional".into(),
@@ -423,7 +423,8 @@ mod tests {
         };
         ui.tasks.cron.items = vec![item];
         ui.tasks.cron.selected = Some("fictional-cron".into());
-        ui.tasks.page = tasks::Page::Cron;
+        ui.tasks.page = tasks::Page::Tasks;
+        ui.tasks.focus = tasks::ListFocus::Cron;
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 1);
         assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
