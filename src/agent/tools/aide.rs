@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；create 只收 title；在任务里创建会自动挂到当前任务，否则用 rumi_task.link(kind=aide, session_id) 关联。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话只在还没有任何消息时允许 send 一次（发第一条指令）；之后不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；create 只收 title；在任务里创建会自动挂到当前任务，否则用 rumi_task.link(kind=aide, session_id) 关联。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {
@@ -169,7 +169,20 @@ pub(crate) async fn execute_with_task(
             text,
         } => {
             if let Some(session_id) = non_empty(session_id.clone()) {
-                refuse_interaction_if_bound(data, &session_id, "send")?;
+                // 挂到任务的会话只放行第一条指令：会话里还没有任何消息时才允许 send。
+                if let Some(task_id) = bound_task_or_refuse(data, &session_id, "send")? {
+                    let history = client
+                        .get_chat_message_history(&session_id, 1, 1)
+                        .await
+                        .map_err(|error| {
+                            crate::aide::Error::Rejected(format!(
+                                "无法确认 AIDE 会话是否已有消息：{error}；拒绝 rumi_aide.send"
+                            ))
+                        })?;
+                    if history.total > 0 || !history.messages.is_empty() {
+                        return Err(bound_refusal(&task_id, "send"));
+                    }
+                }
             }
             let session_id = match non_empty(session_id) {
                 Some(session_id) => {
@@ -232,18 +245,32 @@ fn refuse_interaction_if_bound(
     session_id: &str,
     action: &str,
 ) -> Result<(), crate::aide::Error> {
-    let Some(data) = data else {
-        return Ok(());
-    };
-    match crate::dispatch_log::task::aide_bound_task(data, session_id) {
-        Ok(Some(task_id)) => Err(crate::aide::Error::Rejected(format!(
-            "AIDE 会话已挂到任务 {task_id}，不能用 rumi_aide.{action}；任务待确认项用 rumi_task.answer，AIDE 追问请由用户在 Ruminations 回复"
-        ))),
-        Ok(None) => Ok(()),
-        Err(error) => Err(crate::aide::Error::Rejected(format!(
-            "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 rumi_aide.{action}，请在 Ruminations 确认任务关联状态"
-        ))),
+    match bound_task_or_refuse(data, session_id, action)? {
+        Some(task_id) => Err(bound_refusal(&task_id, action)),
+        None => Ok(()),
     }
+}
+
+/// 会话挂在哪个任务上；查不清时直接拒绝，避免误放行。
+fn bound_task_or_refuse(
+    data: Option<&std::path::Path>,
+    session_id: &str,
+    action: &str,
+) -> Result<Option<String>, crate::aide::Error> {
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    crate::dispatch_log::task::aide_bound_task(data, session_id).map_err(|error| {
+        crate::aide::Error::Rejected(format!(
+            "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 rumi_aide.{action}，请在 Ruminations 确认任务关联状态"
+        ))
+    })
+}
+
+fn bound_refusal(task_id: &str, action: &str) -> crate::aide::Error {
+    crate::aide::Error::Rejected(format!(
+        "AIDE 会话已挂到任务 {task_id}，不能用 rumi_aide.{action}；第一条指令已发出后，任务待确认项用 rumi_task.answer，AIDE 追问请由用户在 Ruminations 回复"
+    ))
 }
 
 fn attach_created_session_to_task(

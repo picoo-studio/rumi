@@ -1708,6 +1708,61 @@ impl Inner {
         who.to_string()
     }
 
+    /// 静默连接（任务执行中的 rumi_task 工具）建任务；成功回执由 start_independent 发出。
+    #[allow(clippy::too_many_arguments)]
+    fn create_task_from_silent(
+        &mut self,
+        text: String,
+        runner: String,
+        to: Option<String>,
+        priority: i32,
+        resources: Vec<String>,
+        depends_on: Vec<String>,
+        name: &str,
+    ) -> Result<(), String> {
+        let who = self
+            .editor
+            .clone()
+            .filter(|editor| valid_source(editor))
+            .ok_or("工作区没有主人，任务里不能新建任务")?;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err("任务或对话不能为空".into());
+        }
+        let resources = super::scheduler::normalize_resources(resources)?;
+        let raw = runner.trim().to_string();
+        let (runner, fallback_reason) = if raw.is_empty() {
+            (
+                self.resolve_runner_for_resources(None, &resources)
+                    .unwrap_or_else(|_| RUMI.to_string()),
+                None,
+            )
+        } else {
+            (
+                self.resolve_runner_for_resources(Some(&raw), &resources)?,
+                None,
+            )
+        };
+        if let Some(message) = self.identity_runner_rejection(&runner, &text) {
+            return Err(message);
+        }
+        match self.start_independent(
+            name,
+            &who,
+            text,
+            runner,
+            to,
+            false,
+            priority,
+            resources,
+            depends_on,
+            fallback_reason,
+        )? {
+            Some(_) => Ok(()),
+            None => Err("任务已并入现有任务，未新建任务".into()),
+        }
+    }
+
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
             ClientMsg::TaskEvent {
@@ -1859,6 +1914,24 @@ impl Inner {
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
+                name.to_string()
+            }
+            // 在任务里执行的 rumi 经 rumi_task.create 新建任务：静默连接没有登录身份，
+            // 提出人记为工作区主人（第一个 --edit 连接），没有主人时拒绝。
+            ClientMsg::Task {
+                text,
+                runner,
+                to,
+                priority,
+                resources,
+                depends_on,
+            } => {
+                let reply = self.create_task_from_silent(
+                    text, runner, to, priority, resources, depends_on, name,
+                );
+                if let Err(message) = reply {
+                    self.send_to(name, &ServerMsg::Err { message });
+                }
                 name.to_string()
             }
             _ => {
