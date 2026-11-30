@@ -488,6 +488,11 @@ impl Inner {
         if self.task_job(id)?.is_some() {
             return Err("任务仍在执行或排队；未重复发送".into());
         }
+        if let Some(target) = crate::agent::tools::task::handoff_target(text) {
+            if let Some(why) = self.assignee_rejection(target) {
+                return Err(why);
+            }
+        }
         let request = crate::cli::task::continue_request(&record, Some(text))?;
         if self.runner_host(&record.runner).is_none() {
             return Err("原执行器不在线；未改派、未新建会话".into());
@@ -2038,8 +2043,12 @@ impl Inner {
                 name
             }
         });
-        if let Some(name) = explicit {
-            if !name.is_empty() && !name.contains('/') {
+        if let Some(name) = explicit.filter(|name| !name.is_empty() && !name.contains('/')) {
+            if let Some(why) = self.assignee_rejection(name) {
+                return Err(why);
+            }
+            // rumi 与已配置的 bot 即使暂时离线也照常排队；其余名字须在线。
+            if rumi_core::protocol::is_rumi(name) || self.is_configured_bot(name) {
                 return Ok(name.to_string());
             }
         }

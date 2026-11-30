@@ -534,13 +534,21 @@ fn require_handoff_to_bot(args: &TaskArgs) -> Result<String, String> {
     Ok(bot)
 }
 
+const HANDOFF_MARK: &str = "请接手任务 ";
+
 fn handoff_text(task_id: &str, to_bot: &str, note: Option<&str>) -> String {
     let tail = note.map(str::trim).unwrap_or_default();
     if tail.is_empty() {
-        format!("@{to_bot} 请接手任务 {task_id}")
+        format!("@{to_bot} {HANDOFF_MARK}{task_id}")
     } else {
-        format!("@{to_bot} 请接手任务 {task_id}：{tail}")
+        format!("@{to_bot} {HANDOFF_MARK}{task_id}：{tail}")
     }
+}
+
+/// Target named by a `handoff_text` line, so the hub can check it before continuing.
+pub(crate) fn handoff_target(text: &str) -> Option<&str> {
+    let (head, rest) = text.trim_start().strip_prefix('@')?.split_once(' ')?;
+    rest.starts_with(HANDOFF_MARK).then_some(head)
 }
 
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {

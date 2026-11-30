@@ -10,6 +10,35 @@ impl Inner {
                 .any(|bot| bot == runner)
     }
 
+    /// Assignable names: rumi (or an alias), a configured bot, or something online
+    /// now (a device target, a peer agent, or a connected peer). `None` means it may
+    /// be assigned; otherwise the reason it cannot. Empty means "let the hub pick".
+    pub(super) fn assignee_rejection(&self, runner: &str) -> Option<String> {
+        let name = runner.trim();
+        if name.is_empty()
+            || rumi_core::protocol::is_rumi(name)
+            || self.is_configured_bot(name)
+            || self.runner_host(name).is_some()
+        {
+            return None;
+        }
+        if name.contains('/') {
+            return Some(format!(
+                "无法指派给 {name}：该设备目标不在线或不存在。只能指派给 rumi、已配置的 bot 或在线设备"
+            ));
+        }
+        let mut bots = crate::agent::tools::bot::list_active_names(&self.data);
+        bots.sort();
+        let bots = if bots.is_empty() {
+            "暂无".to_string()
+        } else {
+            bots.join("、")
+        };
+        Some(format!(
+            "无法指派给 {name}：它不是 rumi，不是已配置的 bot，也不是在线设备。只能指派给 rumi、已配置的 bot（{bots}）或在线设备"
+        ))
+    }
+
     pub(super) fn peers(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .clients

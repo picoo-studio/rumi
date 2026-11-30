@@ -1109,27 +1109,28 @@ impl Inner {
             }
         };
         let error = if text.is_empty() {
-            Some("任务或对话不能为空")
+            Some("任务或对话不能为空".to_string())
         } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
-            Some("私信只能交给当前对方")
+            Some("私信只能交给当前对方".to_string())
         } else if runner.contains('/')
             && self.runner_host(runner).is_none()
             && self.resolve_runner(Some(runner)).is_err()
         {
-            Some("执行者不在线")
+            self.assignee_rejection(runner)
+                .or_else(|| Some("执行者不在线".to_string()))
         } else if !runner.contains('/') && !rumi_core::protocol::valid_runner(runner) {
-            Some("执行者名称不合法")
+            Some("执行者名称不合法".to_string())
         } else {
-            None
+            self.assignee_rejection(runner)
         };
         if let Some(message) = error {
             self.send_to(
                 name,
                 &ServerMsg::Err {
-                    message: message.into(),
+                    message: message.clone(),
                 },
             );
-            return Err(message.into());
+            return Err(message);
         }
         let depends_on = match self.validate_dependencies(who, "", depends_on) {
             Ok(dependencies) => dependencies,
@@ -2396,14 +2397,14 @@ impl Inner {
             {
                 String::new()
             }
-            None if !runner.contains('/') && rumi_core::protocol::valid_name(runner) => {
+            None if !runner.contains('/') && self.assignee_rejection(runner).is_none() => {
                 String::new()
             }
             None => {
-                self.review_error(
-                    asker,
-                    &format!("无法解析执行 agent 或机器：{runner}；任务未入队"),
-                );
+                let why = self
+                    .assignee_rejection(runner)
+                    .unwrap_or_else(|| format!("无法解析执行 agent 或机器：{runner}"));
+                self.review_error(asker, &format!("{why}；任务未入队"));
                 return None;
             }
         };
@@ -4138,7 +4139,7 @@ mod progress_query_tests {
     }
 
     #[tokio::test]
-    async fn assign_accepts_offline_named_bot_target() {
+    async fn assign_rejects_unknown_name() {
         let hub = hub().await;
         let data;
         {
@@ -4146,26 +4147,23 @@ mod progress_query_tests {
             data = inner.data.clone();
             let mut flags = AskFlags::task(None);
             flags.chat = true;
-            let id = inner
-                .assign(
-                    "testbot",
-                    Scope::Room,
-                    "fiction-owner",
-                    None,
-                    "帮我整理".into(),
-                    flags,
-                )
-                .expect("offline named bot should still enqueue");
-            let job = inner.jobs.get(&id).expect("queued job");
-            assert_eq!(job.runner, "testbot");
-            assert!(matches!(job.life, Life::Queued | Life::Inflight));
+            let id = inner.assign(
+                "fiction-ghost",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "帮我整理".into(),
+                flags,
+            );
+            assert!(id.is_none(), "unknown name must not enqueue");
+            assert!(inner.jobs.values().all(|job| job.runner != "fiction-ghost"));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
-    async fn start_independent_chat_accepts_offline_named_bot_target() {
+    async fn start_independent_rejects_unknown_name_with_reason() {
         let hub = hub().await;
         let data;
         {
@@ -4178,23 +4176,18 @@ mod progress_query_tests {
                 "fiction-dialogue",
                 "fiction-owner",
                 "帮我整理".into(),
-                "testbot".into(),
+                "fiction-ghost".into(),
                 None,
-                true,
+                false,
                 0,
                 Vec::new(),
                 Vec::new(),
                 None,
             );
-            assert!(created.is_ok(), "{created:?}");
-            let id = created
-                .ok()
-                .flatten()
-                .map(|(id, _)| id)
-                .expect("chat dispatch should create job");
-            let job = inner.jobs.get(&id).expect("queued job");
-            assert_eq!(job.runner, "testbot");
-            assert!(matches!(job.life, Life::Queued | Life::Inflight));
+            let error = created.expect_err("unknown name must be rejected");
+            assert!(error.contains("fiction-ghost"), "{error}");
+            assert!(error.contains("已配置的 bot"), "{error}");
+            assert!(inner.jobs.values().all(|job| job.runner != "fiction-ghost"));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
