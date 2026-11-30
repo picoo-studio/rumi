@@ -953,7 +953,7 @@ mod tests {
             res["result"]["textResultForLlm"]
                 .as_str()
                 .unwrap_or("")
-                .contains("rumi_task.continue")
+                .contains("rumi_task.handoff")
         );
 
         unregister_session_task(&sid);

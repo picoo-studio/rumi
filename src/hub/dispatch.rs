@@ -500,6 +500,10 @@ impl Inner {
             if let Some(why) = self.assignee_rejection(target) {
                 return Err(why);
             }
+            // 转交不是追问：任务还在跑或排队时不插入，保持原来的拒绝。
+            if self.task_job(id)?.is_some() {
+                return Err("任务仍在执行或排队；未转交".into());
+            }
         }
         if let Some(job_id) = self.task_job(id)? {
             return self.follow_running(who, id, &job_id, text);
@@ -727,7 +731,7 @@ impl Inner {
                     "note": "已创建后台任务并开始排队/执行，尚未完成"
                 }))
             }
-            crate::agent::tools::task::TaskToolRequest::Continue {
+            crate::agent::tools::task::TaskToolRequest::Handoff {
                 task_id,
                 text,
                 from,
@@ -735,8 +739,8 @@ impl Inner {
                 self.continue_task(&from, &task_id, &text)?;
                 Ok(serde_json::json!({
                     "task_id": task_id,
-                    "phase": "continue",
-                    "note": "已向该任务追加指令，尚未完成"
+                    "phase": "handoff",
+                    "note": "已发起转交，等待目标接手"
                 }))
             }
             crate::agent::tools::task::TaskToolRequest::Answer { answer, from } => {

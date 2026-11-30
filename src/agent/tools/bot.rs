@@ -161,7 +161,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused, and task-related communication must go through rumi_task.continue. start_session only opens a plain session, never starts task work (use rumi_task.create/continue). Use rumi_plan for in-session steps, rumi_aide for AIDE sessions, and rumi_cron for schedules."
+        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused. Task work goes through rumi_task (create, or handoff to another executor); follow-up questions on a task come only from the user in Ruminations. start_session only opens a plain session, never starts task work (use rumi_task.create). Use rumi_plan for in-session steps, rumi_aide for AIDE sessions, and rumi_cron for schedules."
     }
 
     fn parameters(&self) -> Value {
@@ -218,12 +218,12 @@ fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, S
         Action::StartSession | Action::Send => {
             if args.task_id.is_some() {
                 return Err(format!(
-                    "start_session/send 不再接受 task_id；任务相关沟通走 rumi_task.continue"
+                    "start_session/send 不再接受 task_id；任务相关工作走 rumi_task（create 或 handoff）"
                 ));
             }
             if action == Action::Send && task_ctx.is_some() {
                 return Err(
-                    "任务会话里 bot 间沟通必须走 rumi_task.continue；rumi_bot.send 只接非任务通知"
+                    "任务会话里不能用 rumi_bot.send；转交任务用 rumi_task.handoff，rumi_bot.send 只接非任务通知"
                         .into(),
                 );
             }
@@ -628,7 +628,7 @@ mod tests {
             Some("task-1"),
         )
         .unwrap_err();
-        assert!(err.contains("rumi_task.continue"));
+        assert!(err.contains("rumi_task.handoff"));
 
         let err = execute(
             &root,

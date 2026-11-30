@@ -222,58 +222,6 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::prot
     tasks
 }
 
-pub(crate) fn room_tasks(
-    rows: &[JobRecord],
-    asker: &str,
-    related: Option<&str>,
-) -> Vec<serde_json::Value> {
-    let related_root = related.and_then(|id| root(rows, id));
-    let related_source = related_root.and_then(|_| {
-        std::iter::successors(
-            rows.iter().find(|row| Some(row.id.as_str()) == related),
-            |row| rows.iter().find(|parent| parent.id == row.parent),
-        )
-        .take(rows.len())
-        .take_while(|row| {
-            row.phase != "cleared"
-                && row.phase != "paused"
-                && !matches!(row.result.as_str(), "已停止" | "断线取消")
-        })
-        .find(|row| {
-            !row.result.is_empty() && matches!(row.phase.as_str(), "blocked" | "error" | "done")
-        })
-        .map(|row| row.id.as_str())
-    });
-    let parents: HashSet<_> = rows.iter().map(|row| row.parent.as_str()).collect();
-    rows.iter()
-        .filter_map(|row| {
-            if row.scope != "room"
-                || !matches!(row.kind.as_str(), "task" | "review" | "managed_task")
-                || !matches!(
-                    row.phase.as_str(),
-                    "queued" | "inflight" | "blocked" | "error" | "done"
-                )
-                || matches!(row.result.as_str(), "已停止" | "断线取消")
-                || (parents.contains(row.id.as_str()) && related_source != Some(row.id.as_str()))
-            {
-                return None;
-            }
-            let origin = root(rows, &row.id)?;
-            if origin.from != asker {
-                return None;
-            }
-            let detail = related_root.is_some_and(|related| related.id == origin.id);
-            Some(serde_json::json!({
-                "id": row.id, "root": origin.id, "from": origin.from,
-                "runner": row.runner, "status": row.phase, "detail": detail,
-                "goal": if detail { origin.task.clone() } else { crate::clip_ends(&origin.task, 160) },
-                "task": if detail { row.task.clone() } else { crate::clip_ends(&row.task, 160) },
-                "result": if detail { row.result.clone() } else { crate::clip_ends(&row.result, 240) },
-            }))
-        })
-        .collect()
-}
-
 /// Only unfinished leaves with a known room scope may wake a room agent.
 pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> {
     let rows = load_all(data);

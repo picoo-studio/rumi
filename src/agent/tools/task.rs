@@ -46,7 +46,8 @@ pub(crate) enum TaskToolRequest {
         depends_on: Vec<String>,
         from: String,
     },
-    Continue {
+    /// 转交给另一个执行者（仅 action=handoff 使用）。
+    Handoff {
         task_id: String,
         text: String,
         from: String,
@@ -75,7 +76,6 @@ enum Action {
     List,
     Board,
     Show,
-    Continue,
     Handoff,
     Update,
     Link,
@@ -95,7 +95,6 @@ impl Action {
             "list" => Ok(Self::List),
             "board" => Ok(Self::Board),
             "show" => Ok(Self::Show),
-            "continue" | "send" => Ok(Self::Continue),
             "handoff" => Ok(Self::Handoff),
             "update" => Ok(Self::Update),
             "link" => Ok(Self::Link),
@@ -169,7 +168,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage persistent task lifecycle across sessions: create/list/board/show/continue/send/handoff/answer/update/link/pause/stop/cancel/delete/resume/start. cancel maps to stop. Use rumi_plan for in-session checklist and progress display only; use rumi_bot.send for bot-to-bot messages that are not task continuation. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
+        "Manage persistent task lifecycle across sessions: create/list/board/show/handoff/answer/update/link/pause/stop/cancel/delete/resume/start. cancel maps to stop. Follow-up questions on a task are sent only by the user from the Ruminations page; this tool cannot send them. Use rumi_plan for in-session checklist and progress display only; use rumi_bot.send for bot-to-bot notices. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
     }
 
     fn parameters(&self) -> Value {
@@ -177,9 +176,9 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","continue","send","handoff","update","link","answer","pause","stop","cancel","delete","resume","start"]},
+                "action":{"type":"string","enum":["create","list","board","show","handoff","update","link","answer","pause","stop","cancel","delete","resume","start"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
-                "text":{"type":"string","description":"Task text for create/continue"},
+                "text":{"type":"string","description":"Task text for create; optional note for handoff"},
                 "runner":{"type":"string","description":"Deprecated alias of assignee_bot"},
                 "assignee_bot":{"type":"string","description":"Optional assignee for create: rumi or a bot name (preferred over runner). Omit to let the hub pick; rumi when nobody is online"},
                 "handoff_to_bot":{"type":"string","description":"Required by action=handoff; bot target to take over"},
@@ -200,7 +199,7 @@ impl Tool for Task {
                 "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
                 "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
                 "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
-                "from":{"type":"string","description":"Optional requester identity for continue/answer/update/control"}
+                "from":{"type":"string","description":"Optional requester identity for handoff/answer/update/control"}
             },
             "required":["action"]
         })
@@ -270,19 +269,6 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                 },
             )
         }
-        Action::Continue => {
-            let text = require_continue_text(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from)?;
-            request_mutating(
-                data,
-                TaskToolRequest::Continue {
-                    task_id,
-                    text,
-                    from,
-                },
-            )
-        }
         Action::Handoff => {
             let to_bot = require_handoff_to_bot(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
@@ -290,7 +276,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
             let text = handoff_text(&task_id, &to_bot, args.text.as_deref());
             request_mutating(
                 data,
-                TaskToolRequest::Continue {
+                TaskToolRequest::Handoff {
                     task_id: task_id.clone(),
                     text,
                     from,
@@ -380,20 +366,6 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             )
             .await
         }
-        Action::Continue => {
-            let text = require_continue_text(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from)?;
-            request_mutating_async(
-                data,
-                TaskToolRequest::Continue {
-                    task_id,
-                    text,
-                    from,
-                },
-            )
-            .await
-        }
         Action::Handoff => {
             let to_bot = require_handoff_to_bot(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
@@ -401,7 +373,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             let text = handoff_text(&task_id, &to_bot, args.text.as_deref());
             request_mutating_async(
                 data,
-                TaskToolRequest::Continue {
+                TaskToolRequest::Handoff {
                     task_id: task_id.clone(),
                     text,
                     from,
@@ -485,20 +457,6 @@ fn require_create_text(args: &TaskArgs) -> Result<String, String> {
         .filter(|text| !text.is_empty())
         .ok_or("create 需要非空 text")?;
     Ok(text.to_string())
-}
-
-fn require_continue_text(args: &TaskArgs) -> Result<String, String> {
-    match args.text.as_deref() {
-        None => Ok("继续".into()),
-        Some(text) => {
-            let text = text.trim();
-            if text.is_empty() {
-                Err("continue/send 的 text 不能为空".into())
-            } else {
-                Ok(text.to_string())
-            }
-        }
-    }
 }
 
 fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
@@ -807,7 +765,7 @@ impl TaskToolRequest {
         }
         match &mut self {
             TaskToolRequest::Create { from, .. }
-            | TaskToolRequest::Continue { from, .. }
+            | TaskToolRequest::Handoff { from, .. }
             | TaskToolRequest::Answer { from, .. }
             | TaskToolRequest::Update { from, .. }
             | TaskToolRequest::Control { from, .. } => {
@@ -1006,7 +964,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 }
             }
         }
-        TaskToolRequest::Continue {
+        TaskToolRequest::Handoff {
             task_id,
             text,
             from,
@@ -1014,8 +972,8 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             client
                 .send(crate::cli::task::continue_message(&task_id, &from, &text))
                 .await
-                .map_err(|error| format!("续跑写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "continue").await
+                .map_err(|error| format!("转交写出失败：{error}"))?;
+            wait_simple_sys(client, &task_id, "handoff").await
         }
         TaskToolRequest::Answer { answer, from } => {
             client
@@ -1151,12 +1109,12 @@ mod tests {
             (json!({"action":"show"}), "task_id 不能为空"),
             (json!({"action":"stop"}), "task_id 不能为空"),
             (
-                json!({"action":"continue","task_id":"fictional-task","text":" "}),
-                "text 不能为空",
+                json!({"action":"continue","task_id":"fictional-task","text":"补充"}),
+                "未知 action",
             ),
             (
-                json!({"action":"send","task_id":"fictional-task","text":" "}),
-                "text 不能为空",
+                json!({"action":"send","task_id":"fictional-task","text":"补充"}),
+                "未知 action",
             ),
             (
                 json!({"action":"handoff","task_id":"fictional-task"}),
@@ -1247,7 +1205,7 @@ mod tests {
                     }
                 }))
             }
-            TaskToolRequest::Continue { .. } => unreachable!(),
+            TaskToolRequest::Handoff { .. } => unreachable!(),
             TaskToolRequest::Answer { .. } => unreachable!(),
             TaskToolRequest::Update { .. } => unreachable!(),
         }));
@@ -1314,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_routes_to_continue_with_bot_mention() {
+    fn handoff_routes_with_bot_mention() {
         let _guard = dispatch_lock();
         let data = crate::test_util::scratch();
         task::save(
@@ -1330,7 +1288,7 @@ mod tests {
         )
         .unwrap();
         install_hub_dispatch(Arc::new(move |request| match request {
-            TaskToolRequest::Continue {
+            TaskToolRequest::Handoff {
                 task_id,
                 text,
                 from,
@@ -1339,7 +1297,7 @@ mod tests {
                 assert_eq!(from, "fiction-asker");
                 assert!(text.contains("@buffet"));
                 assert!(text.contains("接手任务"));
-                Ok(json!({"task_id":"fictional-task","phase":"continue"}))
+                Ok(json!({"task_id":"fictional-task","phase":"handoff"}))
             }
             _ => unreachable!(),
         }));

@@ -25,6 +25,6 @@ pub(crate) use cache::enable as enable_cache;
 pub use persist::persist_meta;
 pub(crate) use plan::{load_plan, save_plan};
 pub(crate) use query::{
-    find, format_ts, is_live_phase, pending_tasks, phase_name, room_tasks, root, task_list, Found,
+    find, format_ts, is_live_phase, pending_tasks, phase_name, root, task_list, Found,
 };
 pub use query::{query, JobQuery, JobRecord};

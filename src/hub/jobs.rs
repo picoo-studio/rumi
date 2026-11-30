@@ -2646,14 +2646,13 @@ impl Inner {
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
                 })
                 .collect();
-            let mut tasks = crate::dispatch_log::room_tasks(&rows, owner, Some(&job.parent));
-            tasks.retain(|task| task["id"] != id);
+            // 只交代本任务自己，不附带同一个人的其他任务，避免执行时串到别的任务。
             transcript.push(Line {
                 from: crate::hub::TASK_FROM.into(),
                 text: serde_json::json!({
                     "request_id": id, "from": owner,
                     "related_task": job.parent, "goal": job.goal,
-                    "tasks": tasks, "agents": agents,
+                    "agents": agents,
                 })
                 .to_string(),
             });
