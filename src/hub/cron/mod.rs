@@ -501,11 +501,12 @@ impl Inner {
         Ok(())
     }
 
-    /// 谁能管这条定时任务：创建人本人，或工作区主人本人；rumi 可代主人管理主人创建的规则。
+    /// 谁能管这条定时任务：创建人本人；工作区主人本人和代主人执行的 rumi 可以管所有人建的。
+    /// 其他普通用户之间互相隔离。
     fn may_manage_cron(&self, who: &str, creator: &str) -> bool {
         self.same_identity(creator, who)
             || self.is_workspace_owner_identity(who)
-            || self.acts_for_owner(who, creator)
+            || (rumi_core::protocol::is_rumi(who) && self.editor.is_some())
     }
 
     /// 新建或覆盖（`ClientMsg::CronSave`）。发起人固定为 who；校验表达式与时区，算好下次运行。
@@ -566,7 +567,7 @@ impl Inner {
 
 fn cron_owner_refusal(creator: &str, who: &str) -> String {
     format!(
-        "定时任务由「{creator}」创建，「{who}」不能操作：只有创建人、工作区主人，或代工作区主人执行的 rumi，可以更新、运行、试跑、放行、暂停、恢复、删除"
+        "定时任务由「{creator}」创建，「{who}」不能操作：只有创建人、工作区主人或代主人执行的 rumi 可以更新、运行、试跑、放行、暂停、恢复、删除；其他用户只能管自己建的"
     )
 }
 
@@ -651,7 +652,7 @@ mod permission_tests {
             assert!(inner.may_manage_cron("another-user", "another-user"));
             assert!(!inner.may_manage_cron("third-user", "another-user"));
             assert!(inner.may_manage_cron("rumi", "workspace-owner"));
-            assert!(!inner.may_manage_cron("rumi", "another-user"));
+            assert!(inner.may_manage_cron("rumi", "another-user"));
         }
         hub.shutdown().await;
     }

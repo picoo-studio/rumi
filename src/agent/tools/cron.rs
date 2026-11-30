@@ -81,7 +81,7 @@ impl Tool for Cron {
     }
 
     fn description(&self) -> &'static str {
-        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/approve/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人可以管理所有创建者的定时任务；rumi 可以代主人管理主人创建的定时任务。其他用户仍只能管理自己创建的规则。"
+        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/approve/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人和代主人执行的 rumi 可以对任何人建的定时任务做全部动作（update/run/dry/approve/pause/resume/delete）；其他用户只能管理自己创建的。"
     }
 
     fn parameters(&self) -> Value {
