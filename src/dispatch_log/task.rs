@@ -468,12 +468,6 @@ pub struct TaskRecord {
     pub depends_on: Vec<String>,
     pub queue_seq: u64,
     pub result: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub progress_status: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub progress_headline: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub progress_conclusion: String,
     /// 范围与落点（rumi_plan.scope）。`scope` 字段是 room/dm。
     pub scope_note: String,
     pub no_go: Vec<String>,
