@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话只在还没有任何消息时允许 send 一次（发第一条指令）；之后不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；create 只收 title；在任务里创建会自动挂到当前任务，否则用 rumi_task.link(kind=aide, session_id) 关联。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话只在我们这边还没发过消息时允许 send 一次（发第一条指令；AIDE 自己的欢迎语不算）；之后不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；create 只收 title；在任务里创建会自动挂到当前任务，否则用 rumi_task.link(kind=aide, session_id) 关联。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {
@@ -169,18 +169,26 @@ pub(crate) async fn execute_with_task(
             text,
         } => {
             if let Some(session_id) = non_empty(session_id.clone()) {
-                // 挂到任务的会话只放行第一条指令：会话里还没有任何消息时才允许 send。
+                // 挂到任务的会话只放行第一条指令：我们这边还没发过消息，且本进程没放行过。
                 if let Some(task_id) = bound_task_or_refuse(data, &session_id, "send")? {
-                    let history = client
-                        .get_chat_message_history(&session_id, 1, 1)
-                        .await
-                        .map_err(|error| {
-                            crate::aide::Error::Rejected(format!(
-                                "无法确认 AIDE 会话是否已有消息：{error}；拒绝 rumi_aide.send"
-                            ))
-                        })?;
-                    if history.total > 0 || !history.messages.is_empty() {
-                        return Err(bound_refusal(&task_id, "send"));
+                    let claim = FirstPromptClaim::take(&session_id)
+                        .ok_or_else(|| bound_refusal(&task_id, "send"))?;
+                    let sent = client.has_user_message(&session_id).await.map_err(|error| {
+                        crate::aide::Error::Rejected(format!(
+                            "无法确认 AIDE 会话里是否已发过指令：{error}；拒绝 rumi_aide.send"
+                        ))
+                    });
+                    match sent {
+                        Ok(false) => {
+                            client.send_prompt(&session_id, &text).await?;
+                            claim.keep();
+                            return Ok(send_result(Some(&session_id)));
+                        }
+                        Ok(true) => {
+                            claim.keep();
+                            return Err(bound_refusal(&task_id, "send"));
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
             }
@@ -236,6 +244,43 @@ pub(crate) async fn execute_with_task(
                 }
             };
             Ok(stop_result(session_id.as_deref()))
+        }
+    }
+}
+
+/// 本进程内每个挂任务的会话只放行一次首条指令；发送失败或查不清时释放，允许重试。
+struct FirstPromptClaim {
+    session_id: String,
+    keep: bool,
+}
+
+fn first_prompt_claims() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static CLAIMS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    CLAIMS.get_or_init(Default::default)
+}
+
+impl FirstPromptClaim {
+    fn take(session_id: &str) -> Option<Self> {
+        let mut claims = first_prompt_claims().lock().unwrap_or_else(|e| e.into_inner());
+        claims.insert(session_id.to_string()).then(|| Self {
+            session_id: session_id.to_string(),
+            keep: false,
+        })
+    }
+
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for FirstPromptClaim {
+    fn drop(&mut self) {
+        if !self.keep {
+            first_prompt_claims()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.session_id);
         }
     }
 }

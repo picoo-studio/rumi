@@ -35,6 +35,31 @@ impl Client {
         }
         summarize(session, &messages, since, caught_up)
     }
+
+    /// 会话里我们这边是否发过消息：history 行解析出的事件里有 `type == "user_message"`
+    /// （send/answer 发出的就是这种事件）。翻不完或格式认不出时返回错误，由调用方按拒绝处理。
+    pub async fn has_user_message(&self, session_id: &str) -> Result<bool, Error> {
+        let mut read = 0u64;
+        for page in 1..=50 {
+            let history = self.get_chat_message_history(session_id, page, 200).await?;
+            let empty = history.messages.is_empty();
+            read += history.messages.len() as u64;
+            let mut events = Vec::new();
+            for message in &history.messages {
+                collect(message, &mut events)?;
+            }
+            if events.iter().any(|event| event["type"] == "user_message") {
+                return Ok(true);
+            }
+            if read >= history.total {
+                return Ok(false);
+            }
+            if empty {
+                return Err(Error::Response);
+            }
+        }
+        Err(Error::Response)
+    }
 }
 
 fn collect(value: &Value, events: &mut Vec<Value>) -> Result<(), Error> {
