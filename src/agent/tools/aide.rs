@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::Tool;
 use crate::aide::Client;
@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {
@@ -172,7 +172,7 @@ pub(crate) async fn execute_with_task(
             text,
         } => {
             if let Some(session_id) = non_empty(session_id.clone()) {
-                refuse_send_if_bound(data, &session_id)?;
+                refuse_interaction_if_bound(data, &session_id, "send")?;
             }
             let session_id = match non_empty(session_id) {
                 Some(session_id) => {
@@ -196,6 +196,7 @@ pub(crate) async fn execute_with_task(
         } => {
             let session_id = match non_empty(session_id) {
                 Some(session_id) => {
+                    refuse_interaction_if_bound(data, &session_id, "answer")?;
                     client.send_answer(&session_id, &text).await?;
                     Some(session_id)
                 }
@@ -229,20 +230,21 @@ pub(crate) async fn execute_with_task(
     }
 }
 
-fn refuse_send_if_bound(
+fn refuse_interaction_if_bound(
     data: Option<&std::path::Path>,
     session_id: &str,
+    action: &str,
 ) -> Result<(), crate::aide::Error> {
     let Some(data) = data else {
         return Ok(());
     };
     match crate::dispatch_log::task::aide_bound_task(data, session_id) {
         Ok(Some(task_id)) => Err(crate::aide::Error::Rejected(format!(
-            "AIDE 会话已挂到任务 {task_id}，不能用 rumi_aide.send；追问请在 Ruminations 发"
+            "AIDE 会话已挂到任务 {task_id}，不能用 rumi_aide.{action}；任务待确认项用 rumi_task.answer，AIDE 追问请由用户在 Ruminations 回复"
         ))),
         Ok(None) => Ok(()),
         Err(error) => Err(crate::aide::Error::Rejected(format!(
-            "无法确认 AIDE 会话是否已挂任务：{error}；追问请在 Ruminations 发"
+            "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 rumi_aide.{action}，请在 Ruminations 确认任务关联状态"
         ))),
     }
 }
@@ -585,19 +587,23 @@ mod tests {
         assert_eq!(ok_body["bound_task_id"], "fictional-task");
         assert!(ok_body.get("bind_warning").is_none());
         let reloaded = crate::dispatch_log::task::load(&data, "fictional-task").unwrap();
-        assert!(reloaded
-            .aide_sessions
-            .iter()
-            .any(|s| s.session_id == "aide-sess-1"));
+        assert!(
+            reloaded
+                .aide_sessions
+                .iter()
+                .any(|s| s.session_id == "aide-sess-1")
+        );
 
         let mut warn_body = json!({"session_id": "aide-sess-2"});
         attach_created_session_to_task(&data, "missing-task", "aide-sess-2", &mut warn_body);
         assert_eq!(warn_body["session_id"], "aide-sess-2");
         assert!(warn_body.get("bound_task_id").is_none());
-        assert!(warn_body["bind_warning"]
-            .as_str()
-            .unwrap_or("")
-            .contains("自动绑定任务 missing-task 失败"));
+        assert!(
+            warn_body["bind_warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("自动绑定任务 missing-task 失败")
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -613,12 +619,23 @@ mod tests {
             ..Default::default()
         };
         crate::dispatch_log::task::save(&data, &record).unwrap();
-        let error =
-            refuse_send_if_bound(Some(data.as_path()), "fictional-aide-session").unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("fictional-task"), "{message}");
-        assert!(message.contains("追问请在 Ruminations 发"), "{message}");
-        assert!(refuse_send_if_bound(Some(data.as_path()), "unbound-session").is_ok());
+        for action in ["send", "answer"] {
+            let error =
+                refuse_interaction_if_bound(Some(data.as_path()), "fictional-aide-session", action)
+                    .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("fictional-task"), "{message}");
+            assert!(
+                message.contains(&format!("rumi_aide.{action}")),
+                "{message}"
+            );
+        }
+        assert!(
+            refuse_interaction_if_bound(Some(data.as_path()), "unbound-session", "send").is_ok()
+        );
+        assert!(
+            refuse_interaction_if_bound(Some(data.as_path()), "unbound-session", "answer").is_ok()
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 }
