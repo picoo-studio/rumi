@@ -66,6 +66,7 @@ impl TaskPublication {
             }
             task.todos = crate::dispatch_log::load_plan(&self.data, &task.job_id);
             crate::dispatch_log::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
+            apply_missing_assignee(&self.data, task);
         }
         ServerMsg::Tasks {
             tasks,
@@ -80,6 +81,35 @@ fn queued_waiting_from_status(status: &str) -> Option<String> {
     let marker = "（排队中：";
     let (_, rest) = status.split_once(marker)?;
     Some(rest.trim_end_matches('）').to_string())
+}
+
+fn apply_missing_assignee(data: &std::path::Path, task: &mut rumi_core::protocol::Task) {
+    if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
+        return;
+    }
+    if !crate::agent::tools::bot::is_archived_name(data, &task.runner) {
+        return;
+    }
+    let marker = crate::dispatch_log::task::MISSING_ASSIGNEE;
+    if task.result.contains(marker) {
+        return;
+    }
+    let waiting = task.result.contains("执行者不")
+        || task.result.contains("等待执行者")
+        || task.result.starts_with("排队：")
+        || task.result.trim().is_empty();
+    task.result = if waiting {
+        if task.status == "queued" && !task.result.starts_with("排队：") {
+            format!("排队：{marker}")
+        } else if task.result.starts_with("排队：") {
+            format!("排队：{marker}")
+        } else {
+            marker.to_string()
+        }
+    } else {
+        format!("{}
+{marker}", task.result.trim())
+    };
 }
 
 fn queue_task_publication(snapshot: TaskPublication) {
@@ -1981,6 +2011,179 @@ impl Inner {
         Ok(())
     }
 
+    pub(super) fn reassign_task(
+        &mut self,
+        who: &str,
+        id: &str,
+        runner: &str,
+    ) -> Result<(), String> {
+        let runner = runner.trim();
+        if runner.is_empty() {
+            return Err("请指定要改派的执行者".into());
+        }
+        if let Some(why) = self.assignee_rejection(runner) {
+            return Err(why);
+        }
+        let rows = crate::dispatch_log::query(
+            &self.data,
+            &crate::dispatch_log::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let tasks = crate::dispatch_log::task::view(&self.data, &rows, who);
+        let mut task = tasks
+            .iter()
+            .find(|task| {
+                task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id)
+            })
+            .cloned()
+            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
+        if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
+            return Err("已完成的任务不能改派".into());
+        }
+        let live = self.task_job(if self.jobs.contains_key(id) {
+            id
+        } else {
+            &task.id
+        })?;
+        let held = live.as_ref().is_some_and(|id| self.jobs[id].held);
+        if let Some(id) = live.as_ref() {
+            task.job_id = id.clone();
+            task.status = if held {
+                "paused"
+            } else if self.jobs[id].life == Life::Inflight {
+                "inflight"
+            } else {
+                "queued"
+            }
+            .into();
+        }
+        let alive = live.is_some() && !held;
+        if alive
+            && live
+                .as_ref()
+                .is_some_and(|id| self.jobs[id].life == Life::Inflight)
+        {
+            return Err("请先停止任务再改派".into());
+        }
+        if !held
+            && matches!(
+                task.status.as_str(),
+                "inflight" | "running" | "tool-wait"
+            )
+        {
+            return Err("请先停止任务再改派".into());
+        }
+        let rec = crate::dispatch_log::task::load(&self.data, &task.id);
+        let current = rec
+            .as_ref()
+            .map(|record| record.runner.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(task.runner.as_str());
+        if current == runner && !self.assignee_missing(current) {
+            return Err("已经是这个执行者".into());
+        }
+        if !self.is_workspace_owner(who)
+            && !crate::dispatch_log::control::same_requester_identity(&task.from, who)
+        {
+            return Err("只有工作区主人或任务发起人可以改派".into());
+        }
+
+        let queued: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Queued
+                    && (job.id == task.job_id
+                        || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
+                            == Some(task.id.as_str()))
+            })
+            .cloned()
+            .collect();
+        for job in &queued {
+            self.jobs.remove(&job.id);
+        }
+        if let Err(error) = self.save_queue() {
+            for job in queued {
+                self.jobs.insert(job.id.clone(), job);
+            }
+            return Err(error);
+        }
+
+        if let Some(mut record) = rec.clone() {
+            let previous = record.runner.clone();
+            record.runner = runner.to_string();
+            record.pause_req = false;
+            record.empty_continue_streak = 0;
+            record.technical_continue_streak = 0;
+            record.technical_continue_error.clear();
+            if record.status != crate::dispatch_log::task::TaskStatus::Running {
+                record.status = crate::dispatch_log::task::TaskStatus::Queued;
+            }
+            record.updated_ms = now_ms();
+            if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+                for job in queued {
+                    self.jobs.insert(job.id.clone(), job);
+                }
+                let _ = self.save_queue();
+                return Err(format!("任务记录保存失败：{error}"));
+            }
+            crate::dispatch_log::task::append_log(
+                &self.data,
+                &task.id,
+                "control:reassign",
+                (record.cursor > 0).then_some(record.cursor),
+                &task.job_id,
+                &format!("{who} 将执行者从 {previous} 改为 {runner}"),
+            );
+        }
+
+        let origin = crate::dispatch_log::root(&rows, &task.job_id);
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        flags.parent = if task.job_id.is_empty() {
+            task.id.clone()
+        } else {
+            task.job_id.clone()
+        };
+        let goal = rec
+            .as_ref()
+            .map(|record| record.goal.as_str())
+            .filter(|goal| !goal.is_empty())
+            .or_else(|| origin.as_ref().map(|row| row.task.as_str()))
+            .unwrap_or(task.title.as_str());
+        flags.goal = Some(goal.to_string());
+        if let Some(record) = &rec {
+            flags.priority = record.priority;
+            flags.resources = record.resources.clone();
+            flags.depends_on = record.depends_on.clone();
+        }
+        flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who);
+        let last = if task.result.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+            || task.result.contains("执行者不在")
+            || task.result.contains("等待执行者")
+            || task.result.starts_with("排队：")
+        {
+            ""
+        } else {
+            task.result.as_str()
+        };
+        let text = crate::dispatch_log::control::resume_prompt(&task.id, goal, last, rec.as_ref());
+        let (scope, peer) = (task.scope, task.peer.clone());
+        if self
+            .assign(runner, scope, who, peer, text, flags)
+            .is_none()
+        {
+            self.publish_tasks();
+            return Err("任务已改派，但新执行者尚未入队".into());
+        }
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
+    }
+
     pub(super) fn resume_context(
         &self,
         asker: &str,
@@ -3270,8 +3473,13 @@ impl Inner {
             && !(rumi_core::protocol::is_device_agent_target(&runner)
                 && self.resolve_runner(Some(&runner)).is_ok())
         {
-            self.mark_blocked(job, "执行者不在，没法继续");
-            self.queue_review(job, Phase::Blocked, "执行者不在，没法继续");
+            let reason = if self.assignee_missing(&runner) {
+                crate::dispatch_log::task::MISSING_ASSIGNEE
+            } else {
+                "执行者不在，没法继续"
+            };
+            self.mark_blocked(job, reason);
+            self.queue_review(job, Phase::Blocked, reason);
             self.ack_review(job);
             return;
         }

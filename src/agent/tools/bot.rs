@@ -549,6 +549,16 @@ pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
         .collect()
 }
 
+/// True when this name is a configured bot that has been archived (deleted).
+pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && load_json::<BotRecord>(&bots_path(data))
+            .unwrap_or_default()
+            .into_iter()
+            .any(|entry| entry.archived && entry.bot == name)
+}
+
 fn save_json<T>(path: &Path, rows: &[T]) -> Result<(), String>
 where
     T: Serialize,

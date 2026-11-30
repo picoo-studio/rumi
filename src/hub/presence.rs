@@ -39,6 +39,19 @@ impl Inner {
         ))
     }
 
+    /// True when the runner is a bot that has been archived, so the task cannot
+    /// wait for it to come back and must be reassigned.
+    pub(super) fn assignee_missing(&self, runner: &str) -> bool {
+        let name = runner.trim();
+        if name.is_empty()
+            || rumi_core::protocol::is_rumi(name)
+            || self.is_configured_bot(name)
+        {
+            return false;
+        }
+        crate::agent::tools::bot::is_archived_name(&self.data, name)
+    }
+
     pub(super) fn peers(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .clients

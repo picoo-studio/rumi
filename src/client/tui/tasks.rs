@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
@@ -29,6 +30,7 @@ pub(super) struct State {
     selected: Option<String>,
     marked: Vec<String>,
     merge: Option<MergeForm>,
+    reassign: Option<ReassignForm>,
     delete_confirm: Option<String>,
     offset: usize,
     list_max: usize,
@@ -63,7 +65,7 @@ fn external_link_style(palette: &crate::client::theme::Palette, base: Style) -> 
 }
 
 pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
-    if ui.tasks.page != Page::Tasks || ui.tasks.merge.is_some() {
+    if ui.tasks.page != Page::Tasks || ui.tasks.merge.is_some() || ui.tasks.reassign.is_some() {
         return Vec::new();
     }
     ui.tasks
@@ -105,6 +107,12 @@ struct MergeForm {
     choice: usize,
     text: String,
     cursor: usize,
+}
+
+struct ReassignForm {
+    task_id: String,
+    candidates: Vec<String>,
+    choice: usize,
 }
 
 #[derive(Default, Clone)]
@@ -193,6 +201,9 @@ pub(super) enum Action {
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
+    ReassignPick(usize),
+    ReassignSubmit,
+    ReassignCancel,
     ExternalLink(String),
     JumpNote(String),
     JumpTask(String),
@@ -738,6 +749,7 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
     if ui.tasks.page != page {
         ui.tasks.marked.clear();
         ui.tasks.merge = None;
+        ui.tasks.reassign = None;
     }
     ui.tasks.page = page;
     ui.tasks.delete_confirm = None;
@@ -863,7 +875,9 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
             .collect();
         draw_tasks(frame, ui, areas[2], &records);
-        if ui.tasks.merge.is_some() {
+        if ui.tasks.reassign.is_some() {
+            draw_reassign(frame, ui, areas[2]);
+        } else if ui.tasks.merge.is_some() {
             draw_merge(frame, ui, areas[2]);
         }
         return None;
@@ -1387,6 +1401,212 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
 }
 
+fn task_data_dir() -> PathBuf {
+    crate::data_dir()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::cli::data_dir(None))
+}
+
+fn assignee_is_missing(task: &Task) -> bool {
+    if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
+        return false;
+    }
+    task.result.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+        || crate::agent::tools::bot::is_archived_name(&task_data_dir(), &task.runner)
+}
+
+fn missing_assignee_label(task: &Task) -> Option<String> {
+    assignee_is_missing(task).then(|| crate::dispatch_log::task::MISSING_ASSIGNEE.to_string())
+}
+
+fn reassign_candidates(ui: &UiState) -> Vec<String> {
+    let mut names = vec![RUMI.to_string()];
+    names.extend(super::agents::configured_bots());
+    for device in &ui.devices {
+        if device.device.trim().is_empty() {
+            continue;
+        }
+        names.push(rumi_core::protocol::device_agent_target(
+            &device.name,
+            &device.device,
+            RUMI,
+        ));
+    }
+    for name in ui.agents.iter().chain(ui.peers.iter()) {
+        let name = name.trim();
+        if !name.is_empty() && !rumi_core::protocol::is_rumi(name) {
+            names.push(name.to_string());
+        }
+    }
+    let mut rest = names.split_off(1);
+    rest.sort();
+    rest.dedup();
+    rest.retain(|name| name != RUMI);
+    names.extend(rest);
+    names
+}
+
+pub(super) fn begin_reassign(ui: &mut UiState) {
+    ui.tasks.delete_confirm = None;
+    let Some((task_id, status)) = ui
+        .tasks
+        .selected_task()
+        .map(|task| (task.id.clone(), task.status.clone()))
+    else {
+        ui.toast = "先选中任务再改派".into();
+        return;
+    };
+    if super::cron::is_booking(&task_id) {
+        ui.toast = "预约行只读，不能改派".into();
+        return;
+    }
+    if matches!(status.as_str(), "done" | "accepted" | "cleared") {
+        ui.toast = "已完成的任务不能改派".into();
+        return;
+    }
+    if matches!(status.as_str(), "inflight" | "running" | "tool-wait") {
+        ui.toast = "请先停止任务再改派".into();
+        return;
+    }
+    let candidates = reassign_candidates(ui);
+    if candidates.is_empty() {
+        ui.toast = "没有可指派的执行者".into();
+        return;
+    }
+    ui.tasks.merge = None;
+    ui.tasks.reassign = Some(ReassignForm {
+        task_id,
+        candidates,
+        choice: 0,
+    });
+    ui.toast = "选择新的执行者，回车确认，Esc 取消".into();
+}
+
+pub(super) fn reassign_key(
+    ui: &mut UiState,
+    key: KeyEvent,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
+    let Some(form) = &mut ui.tasks.reassign else {
+        return false;
+    };
+    if key.kind != KeyEventKind::Press {
+        return true;
+    }
+    match key.code {
+        KeyCode::Esc => ui.tasks.reassign = None,
+        KeyCode::Enter => submit_reassign(ui, net),
+        KeyCode::Up | KeyCode::BackTab => {
+            form.choice = form.choice.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            if form.choice + 1 < form.candidates.len() {
+                form.choice += 1;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn submit_reassign(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(form) = ui.tasks.reassign.as_ref() else {
+        return;
+    };
+    let Some(runner) = form.candidates.get(form.choice).cloned() else {
+        ui.toast = "请选择执行者".into();
+        return;
+    };
+    let id = form.task_id.clone();
+    let msg = ClientMsg::TaskReassign {
+        id,
+        runner: runner.clone(),
+        from: None,
+    };
+    ui.toast = if net.is_some_and(|net| net.try_send(msg).is_ok()) {
+        ui.tasks.reassign = None;
+        format!("已发送改派请求：{runner}")
+    } else {
+        "改派请求没发出去，请检查连接".into()
+    };
+}
+
+fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    let Some(form) = &ui.tasks.reassign else {
+        return;
+    };
+    ui.tasks.hits.clear();
+    ui.transcript_size = (0, 0);
+    ui.selectable_lines.clear();
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("改派任务 · 选择执行者");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "任务 {}；↑↓ 选择，Enter 确认，Esc 取消",
+            form.task_id
+        )),
+        parts[0],
+    );
+    let start = form
+        .choice
+        .min(form.candidates.len().saturating_sub(1))
+        .saturating_sub(parts[1].height.saturating_sub(1) as usize);
+    let mut lines = Vec::new();
+    for (index, name) in form
+        .candidates
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(parts[1].height as usize)
+    {
+        let selected = form.choice == index;
+        lines.push(Line::styled(
+            format!("{} {name}", if selected { "›" } else { " " }),
+            row_style(&ui.palette, selected, ""),
+        ));
+        ui.tasks.hits.push((
+            Rect::new(
+                parts[1].x,
+                parts[1].y + lines.len() as u16 - 1,
+                parts[1].width,
+                1,
+            ),
+            Action::ReassignPick(index),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), parts[1]);
+    frame.render_widget(Paragraph::new("Enter 改派    Esc 取消"), parts[2]);
+    let submit_width = 12.min(parts[2].width);
+    ui.tasks.hits.push((
+        Rect {
+            width: submit_width,
+            ..parts[2]
+        },
+        Action::ReassignSubmit,
+    ));
+    if parts[2].width > submit_width {
+        ui.tasks.hits.push((
+            Rect::new(
+                parts[2].x + submit_width,
+                parts[2].y,
+                parts[2].width - submit_width,
+                parts[2].height,
+            ),
+            Action::ReassignCancel,
+        ));
+    }
+}
+
 
 const SECTION_MIN: u16 = 6;
 const EMPTY_SECTION: u16 = 2;
@@ -1811,6 +2031,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if let Some(executor) = task_execution_label(ui, task) {
                 suffix.push(executor);
             }
+            if let Some(missing) = missing_assignee_label(task) {
+                suffix.push(missing);
+            }
             if let Some(link) = task.external_links.first() {
                 suffix.push(super::task_view::external_link_label(link));
             }
@@ -1955,7 +2178,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             && rumi_core::protocol::is_device_agent_target(&task.runner)
             && !task.result.is_empty())
         .then(|| task.result.clone())
-    });
+    }).or_else(|| missing_assignee_label(task).or_else(|| {
+        task.result
+            .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+            .then(|| task.result.clone())
+    }));
     let plan = ui
         .tasks
         .plans
@@ -1980,6 +2207,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             0,
             super::task_view::Detail::Meta(format!("Bot：{executor}")),
         );
+    }
+    if live
+        .as_deref()
+        .map_or(true, |text| !text.contains(crate::dispatch_log::task::MISSING_ASSIGNEE))
+    {
+        if let Some(missing) = missing_assignee_label(task) {
+            detail.insert(0, super::task_view::Detail::Meta(missing));
+        }
     }
     if !task.cron.is_empty() && !super::cron::is_booking(&task.id) {
         let name = ui
@@ -3396,6 +3631,25 @@ pub(super) fn click_modified(
     y: u16,
     modifiers: KeyModifiers,
 ) -> bool {
+    if ui.tasks.reassign.is_some() {
+        let action = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(rect, _)| rect.contains((x, y).into()))
+            .map(|(_, action)| action.clone());
+        match action {
+            Some(Action::ReassignPick(index)) => {
+                if let Some(form) = &mut ui.tasks.reassign {
+                    form.choice = index;
+                }
+            }
+            Some(Action::ReassignSubmit) => submit_reassign(ui, net),
+            Some(Action::ReassignCancel) => ui.tasks.reassign = None,
+            _ => {}
+        }
+        return true;
+    }
     if ui.tasks.merge.is_some() {
         let action = ui
             .tasks
@@ -3489,6 +3743,7 @@ pub(super) fn click_modified(
             }
         }
         Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
+        Some(Action::ReassignPick(_) | Action::ReassignSubmit | Action::ReassignCancel) => {}
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }
     true
@@ -3497,6 +3752,15 @@ pub(super) fn click_modified(
 pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> bool {
     if ui.tasks.page != Page::Tasks {
         return false;
+    }
+    if ui.tasks.reassign.is_some() {
+        let code = match kind {
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            _ => return true,
+        };
+        reassign_key(ui, KeyEvent::new(code, KeyModifiers::NONE), None);
+        return true;
     }
     if ui.tasks.merge.is_some() {
         let code = match kind {

@@ -1163,6 +1163,21 @@ impl Inner {
                     self.send_tasks(name);
                 }
             }
+            ClientMsg::TaskReassign { id, runner, .. } => {
+                match self.reassign_task(&who, &id, &runner) {
+                    Ok(()) => self.send_to(
+                        name,
+                        &ServerMsg::Sys {
+                            text: format!("任务 {id} 已改派给 {runner}"),
+                            ts: now_ms(),
+                        },
+                    ),
+                    Err(message) => {
+                        self.send_to(name, &ServerMsg::Err { message });
+                        self.send_tasks(name);
+                    }
+                }
+            }
             ClientMsg::Plan {
                 job_id,
                 items,
@@ -1776,6 +1791,24 @@ impl Inner {
                 let msg = match reply {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("任务 {id} 已{}", crate::dispatch_log::control::verb(action)),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
+                name.to_string()
+            }
+            // `rumi task reassign`：同样以 from 的身份。
+            ClientMsg::TaskReassign { id, runner, from } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                let reply = if who.is_empty() {
+                    Err("缺少 --from".to_string())
+                } else {
+                    self.reassign_task(&who, &id, &runner)
+                };
+                let msg = match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("任务 {id} 已改派给 {runner}"),
                         ts: now_ms(),
                     },
                     Err(message) => ServerMsg::Err { message },

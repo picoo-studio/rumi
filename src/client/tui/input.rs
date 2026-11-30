@@ -448,6 +448,9 @@ fn room_key_tracked(
             let _ = net.try_send(ClientMsg::Crons);
         }
     };
+    if ui.tasks.page == tasks::Page::Tasks && tasks::reassign_key(ui, key, net_tx) {
+        return false;
+    }
     if ui.tasks.page == tasks::Page::Tasks && tasks::merge_key(ui, key, net_tx) {
         return false;
     }
@@ -526,14 +529,14 @@ fn room_key_tracked(
                         KeyCode::Enter => {
                             cron::key(ui, KeyCode::Enter);
                         }
-                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D') => {
+                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R') => {
                             ui.toast = "请先选中任务".into();
                         }
                         _ => {}
                     }
                 } else if tasks::note_focused(ui) {
                     match key.code {
-                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D')
+                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
                         | KeyCode::Char(' ') => {
                             ui.toast = "笔记只读".into();
                         }
@@ -560,6 +563,10 @@ fn room_key_tracked(
             }
             KeyCode::Char('d' | 'D') => {
                 tasks::delete_key(ui, net_tx);
+                return false;
+            }
+            KeyCode::Char('r' | 'R') if key.modifiers.is_empty() => {
+                tasks::begin_reassign(ui);
                 return false;
             }
             KeyCode::Char('e') if key.modifiers.is_empty() => {

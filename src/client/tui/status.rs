@@ -163,6 +163,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         actions.extend([
             ("n", "新任务"),
             ("c", "追问"),
+            ("r", "改派"),
             ("↑↓", "选择"),
             ("␣", toggle),
             ("dd", "删除"),

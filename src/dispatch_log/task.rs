@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 pub use rumi_core::protocol::{StepStatus, TaskStep};
 use rumi_core::protocol::{Todo, TodoStatus};
 
+/// Shown when a task's assignee is an archived / deleted bot and work cannot start.
+pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {

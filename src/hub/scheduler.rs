@@ -552,7 +552,7 @@ impl Inner {
         self.is_workspace_owner(who) || self.is_task_assignee(who, &record.runner)
     }
 
-    fn is_workspace_owner(&self, who: &str) -> bool {
+    pub(super) fn is_workspace_owner(&self, who: &str) -> bool {
         self.editor
             .as_deref()
             .is_some_and(|editor| self.same_identity(editor, who))
@@ -688,6 +688,9 @@ impl Inner {
             }
             if self.runner_host(runner).is_some() && self.execution_job_host(job).is_none() {
                 return Some("等待同设备带工具执行席位（已排除无工具连接）".into());
+            }
+            if self.assignee_missing(runner) {
+                return Some(crate::dispatch_log::task::MISSING_ASSIGNEE.to_string());
             }
             if let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(runner) {
                 let reason = self

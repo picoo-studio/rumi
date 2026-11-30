@@ -1,4 +1,4 @@
-//! `rumi task`：列出 / 查看任务记录，停止 / 暂停 / 启动 / 续跑。
+//! `rumi task`：列出 / 查看任务记录，停止 / 暂停 / 启动 / 续跑 / 改派。
 //!
 //! list / show 共享只读事件投影；控制动作走 hub（静默连接 + `TaskControl{from}`），不改进程。
 //! 依赖方向：此层依赖 `dispatch_log::task`；上层工具入口 `agent::tools::task` 复用本层能力。
@@ -159,6 +159,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         }
         ["answer", id] => answer(&data, &opts, id).await,
         ["continue", id] => continue_task(&data, &opts, id).await,
+        ["reassign", id, runner] => reassign_task(&data, &opts, id, runner).await,
         ["update", id] => control(&data, &opts, id, None).await,
         [verb, id] => {
             let action = match *verb {
@@ -212,7 +213,7 @@ fn list(
         return 0;
     }
     for rec in recs {
-        println!("{}", render_list_record(&rec));
+        println!("{}", render_list_record(data, &rec));
     }
     0
 }
@@ -225,7 +226,7 @@ fn display_steps(rec: &task::TaskRecord) -> &[task::TaskStep] {
     }
 }
 
-pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
+pub(crate) fn render_list_record(data: &Path, rec: &task::TaskRecord) -> String {
     let steps = display_steps(rec);
     let progress = if steps.is_empty() {
         String::new()
@@ -236,13 +237,21 @@ pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
             .count();
         format!(" {done}/{}", steps.len())
     };
+    let missing = if crate::agent::tools::bot::is_archived_name(data, &rec.runner)
+        && rec.status != task::TaskStatus::Done
+    {
+        format!("  {}", task::MISSING_ASSIGNEE)
+    } else {
+        String::new()
+    };
     format!(
-        "{}  {:<9} {} {}  {}",
+        "{}  {:<9} {} {}  {}{}",
         rec.id,
         crate::dispatch_log::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
         execution_label(rec),
         progress,
-        rec.title
+        rec.title,
+        missing
     )
 }
 
@@ -274,7 +283,7 @@ fn progress_status(rec: &task::TaskRecord) -> String {
     }
 }
 
-pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
+pub(crate) fn render_record(data: &Path, rec: &task::TaskRecord) -> String {
     let mut out = format!(
         "任务 {}  [{}]\n优先级：{}（{}）\n上下文：{}\n资源：{}\n目标：{}\n",
         rec.id,
@@ -298,8 +307,13 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
             filing.closed_at
         ));
     }
-    if !rec.execution_device.is_empty() {
+    if !rec.execution_device.is_empty() || !rec.runner.is_empty() {
         out.push_str(&format!("执行者：{}\n", execution_label(rec)));
+    }
+    if crate::agent::tools::bot::is_archived_name(data, &rec.runner)
+        && rec.status != task::TaskStatus::Done
+    {
+        out.push_str(&format!("{}\n", task::MISSING_ASSIGNEE));
     }
     if !rec.depends_on.is_empty() {
         out.push_str(&format!("依赖：{}\n", rec.depends_on.join(", ")));
@@ -405,7 +419,7 @@ fn show(data: &Path, id: &str, json: bool) -> i32 {
     if json {
         return print_json(&record_json(&rec));
     }
-    print!("{}", render_record(&rec));
+    print!("{}", render_record(data, &rec));
     for line in task::read_log(data, &task_id)
         .iter()
         .rev()
@@ -746,7 +760,56 @@ async fn continue_task(data: &Path, opts: &Opts, id: &str) -> i32 {
         .unwrap_or_else(|_| fail("hub 没有回应；发送结果未知，请核对任务记录，勿盲目重发"))
 }
 
+async fn reassign_task(data: &Path, opts: &Opts, id: &str, runner: &str) -> i32 {
+    let Some(task_id) = resolve_task_id(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
+    let runner = runner.trim();
+    if runner.is_empty() {
+        return fail("请指定要改派的执行者");
+    }
+    let from = opts
+        .from
+        .clone()
+        .or_else(|| task::load(data, &task_id).map(|r| r.source.from))
+        .filter(|s| !s.trim().is_empty());
+    let Some(from) = from else {
+        return fail("缺少 --from（找不到任务发起人）");
+    };
+    let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    match tokio::time::timeout(WAIT, client.recv()).await {
+        Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
+        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(format!("进不去: {message}")),
+        _ => return fail("登录没有回应"),
+    }
+    if let Err(e) = client
+        .send(ClientMsg::TaskReassign {
+            id: task_id.clone(),
+            runner: runner.to_string(),
+            from: Some(from),
+        })
+        .await
+    {
+        return fail(e);
+    }
+    loop {
+        match tokio::time::timeout(WAIT, client.recv()).await {
+            Ok(Some(Ok(ServerMsg::Sys { text, .. }))) => {
+                println!("{text}");
+                return 0;
+            }
+            Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
+            Ok(Some(Ok(_))) => continue,
+            _ => return fail("hub 没有回应"),
+        }
+    }
+}
+
 async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
+
     let Some(task_id) = resolve_task_id(data, id) else {
         return fail(format!("没有任务 {id}"));
     };
@@ -933,9 +996,11 @@ fn print_help() {
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task continue <id> [--text 文本] [--from 名字] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
+         rumi task reassign <id> <bot> [--from 名字] [--host H --port P --token T]\n\
          \n\
          continue 仅向已登记的原执行器会话发送文本（默认「继续」）与上一轮结论，结果回写同卡，不自动续跑；无可用链接时报错。\n\
-         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 可直接删除 planned（待开始），或删除已结束、已暂停、阻塞且没有存活 job 的任务。"
+         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 可直接删除 planned（待开始），或删除已结束、已暂停、阻塞且没有存活 job 的任务。\n\
+         reassign 把排队、暂停、阻塞或失败的任务改派给 rumi、已配置的 bot 或在线设备；进行中的任务须先停止，已完成的不能改派；改派后回到排队，在原任务线程里接着跑。"
     );
 }
 
@@ -1059,7 +1124,7 @@ mod tests {
         running = task::load(&data, "fiction-running").unwrap();
         assert_eq!(running.external_links.len(), 1);
         assert_eq!(running.external_links[0].kind, "pr");
-        assert!(render_record(&running).contains("PR-42"));
+        assert!(render_record(Path::new("/tmp"), &running).contains("PR-42"));
         assert_eq!(
             entry(&[
                 "--data".into(),

@@ -321,6 +321,14 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// 把任务改派给另一个执行者。进行中的任务须先停止。
+    TaskReassign {
+        id: String,
+        runner: String,
+        /// 只给静默连接（`rumi task`）用：以谁的身份操作。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     TaskUpdate {
         id: String,
         #[serde(default)]
