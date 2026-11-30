@@ -22,7 +22,6 @@ pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
     let online = hit.mine
         || ui.peers.iter().any(|p| p == &hit.token)
         || ui.agents.iter().any(|a| a == &hit.token)
-        || ui.mounts.iter().any(|a| a == &hit.token)
         || ui
             .backends
             .iter()
@@ -50,7 +49,6 @@ pub(super) fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
     ];
     names.extend(ui.peers.iter().cloned());
     names.extend(ui.agents.iter().cloned());
-    names.extend(ui.mounts.iter().cloned());
     names.extend(ui.backends.iter().map(|b| b.name.clone()));
     names.extend(super::agents::configured_bots());
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));

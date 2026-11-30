@@ -111,11 +111,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         peers: Vec::new(),
         devices: Vec::new(),
         agents: Vec::new(),
-        mounts: Vec::new(),
         backends: Vec::new(),
-        places: HashMap::new(),
-        drop_voice: None,
-        rewarm: None,
         view: View::Room,
         bubbles: Vec::new(),
         task_pool: None,
@@ -185,7 +181,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut side_gen = 0u64;
     let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
     let mut voice_gen = 0u64;
-    let mut voice_rx = llm::subscribe_voices();
     let bin = llm::which_bin();
     let cwd = llm::cwd();
     let warm_bin = bin.clone();
@@ -249,18 +244,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             request = link_rx.recv(), if link_bridge.is_some() && !link_rx.is_closed() => {
                 request.map(Note::TermOpen)
-            }
-            _ = voice_rx.changed() => {
-                let pulse = voice_rx.borrow().clone();
-                if !pulse.name.is_empty() {
-                    if let Some(net) = &net_tx {
-                        let _ = net.try_send(ClientMsg::Ready {
-                            name: pulse.name,
-                            on: pulse.ready,
-                        });
-                    }
-                }
-                continue;
             }
             _ = tokio::time::sleep(Duration::from_millis(80)), if thinking => {
                 ui.spin = ui.spin.wrapping_add(1);
@@ -326,17 +309,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 .and_then(|result| result);
                         let _ = notes.send(Note::Update(result));
                     });
-                }
-                if let Some(name) = ui.drop_voice.take() {
-                    if let Some((_, _, cancel)) = voices.remove(&name) {
-                        let _ = cancel.send(true);
-                    }
-                    llm::drop_voice(&name);
-                    if ui.rewarm.as_deref() == Some(name.as_str()) {
-                        ui.rewarm = None;
-                        let dir = voice_dir(&ui, &name, &cwd);
-                        warm_mounted(&name, &dir);
-                    }
                 }
                 if ui.stop_side {
                     if let Some(job) = side.take() {
@@ -509,11 +481,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             voice_gen = voice_gen.wrapping_add(1);
                             let gen = voice_gen;
                             let name = voice_job_key(&req);
-                            let dir = voice_dir(&ui, &req.voice, &cwd);
-                            let role = voice_context(&ui, &req.voice);
                             let kept = req.clone();
-                            let cancel =
-                                start_voice(req, net, tx.clone(), &bin, &dir, role, true, gen);
+                            let cancel = start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
                             voices.insert(name, (gen, kept, cancel));
                         }
                     } else if req.scope == Scope::Dm && !ui.accept_dm {
@@ -670,19 +639,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 ui.toast = "任务列表请求没发出去".into();
                             }
                             let _ = net.try_send(ClientMsg::Crons);
-                            for name in &ui.mounts {
-                                if name == RUMI {
-                                    continue;
-                                }
-                                let _ = net.try_send(ClientMsg::Mount {
-                                    name: name.clone(),
-                                    on: true,
-                                    cwd: None,
-                                    context: None,
-                                });
-                                let dir = voice_dir(&ui, name, &cwd);
-                                warm_mounted(name, &dir);
-                            }
                         }
                     }
                 }

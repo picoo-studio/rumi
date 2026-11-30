@@ -253,7 +253,6 @@ pub(super) fn handle_cmd(
             },
             "reconnect" => ui.want_reconnect = true,
             "name" | "名称" => set_name(ui, net_tx, arg),
-            "agent" => ui.toast = "/agent 已移除；请用 @bot 直接发起".into(),
             "help" => {
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
@@ -550,11 +549,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_command_is_removed() {
+    fn agent_command_is_unknown() {
         let mut ui = crate::client::tui::tests::sample();
         let mut inflight = None;
         assert!(!handle_cmd(&mut ui, "/agent test", None, &mut inflight));
-        assert_eq!(ui.toast, "/agent 已移除；请用 @bot 直接发起");
+        assert_eq!(ui.toast, "未知命令 /agent");
     }
 
     #[test]

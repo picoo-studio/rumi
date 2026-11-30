@@ -31,10 +31,6 @@ pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>,
     Ok(keys)
 }
 
-pub(super) fn is_rumi_repo_edit_request(text: &str) -> bool {
-    crate::repo_policy::is_repository_card(text)
-}
-
 pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
     let path = data.join("log/queue.json");
     let bytes = match std::fs::read(path) {
@@ -634,22 +630,13 @@ impl Inner {
                     .map(str::to_string)
                     .unwrap_or_else(|| {
                         format!(
-                            "仓库卡：连续离线满 {}ms 后尝试改派在线同仓设备；无合格挂载则继续等待",
+                            "仓库卡：连续离线满 {}ms 后尝试改派在线同仓设备；无合格设备则继续等待",
                             self.offline_queue_reroute_ms()
                         )
                     });
                 return Some(format!("等待设备 {device}（执行者 {runner}；{reason}）"));
             }
-            let owner = self
-                .mounts
-                .get(runner.as_str())
-                .map(|mount| mount.owner.as_str());
-            return Some(match owner {
-                Some(owner) => {
-                    format!("等待执行者 {runner} 接通（宿主 {owner}；需在线且有执行定义）")
-                }
-                None => format!("等待执行者 {runner} 接通（需在线且有执行定义）"),
-            });
+            return Some(format!("等待执行者 {runner} 接通（需在线且有执行定义）"));
         }
         let foreground = job.foreground || job.chat;
         let active: Vec<_> = self

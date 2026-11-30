@@ -1,366 +1,19 @@
-//! Named copilot backends for one room.
+//! Agent duty files and execution targets for one room.
 //!
-//! `agents.json` is the mount table (name → owner, plus an optional working
-//! directory and context-file path). It survives disconnect and hub restart.
-//! Process liveness is not stored: the owner reports it with `ClientMsg::Ready`,
-//! and it drops when that client leaves. The context file body is never stored
-//! or written into the room; only the path is.
+//! The duty body lives in `agents/{name}.md`; `agents/rumi.md` is rumi's own
+//! duty. rumi is the executor. Peer agents are clients that joined with their
+//! own copilot; they are listed only while connected.
 //!
-//! A name counts as an agent only when that row and `agents/{name}.md` both
-//! exist. The markdown body is the duty. Missing either side is not that agent.
-//! The json row stays; this does not change what the mount table stores.
-//!
-//! `mounted` — saved, owner away. Assign / @name will not run.
-//! `online` — owner is here, process not confirmed yet (or it has exited).
-//! Work still routes to that machine; the process is started on demand.
-//! `ready` — the copilot process has answered. Assign / @name land on it.
+//! `online` — the client is here, process not confirmed yet.
+//! `ready` — the process has answered. Assign / @name land on it.
 
-use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
 
 use rumi_core::protocol::{is_rumi, valid_name, Backend, RUMI};
 
-pub const MOUNTED: &str = "mounted";
 pub const ONLINE: &str = "online";
 pub const READY: &str = "ready";
-
-pub const AGENT_USAGE: &str = "用法 /agent 名字 [--cwd 目录] [--context 文件]，卸下用 /agent -名字";
-
-/// How much of a role file is read.
-const CONTEXT_BYTES: u64 = 64 * 1024;
-
-/// One saved mount. `cwd` and `context` empty means "not set".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Mount {
-    pub owner: String,
-    pub cwd: String,
-    pub context: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum AgentCmd {
-    List,
-    Unmount {
-        name: String,
-    },
-    Mount {
-        name: String,
-        cwd: Option<String>,
-        context: Option<String>,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-struct MountRow {
-    name: String,
-    owner: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    cwd: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    context: String,
-}
-
-pub fn load(dir: &Path) -> HashMap<String, Mount> {
-    let path = dir.join("agents.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return HashMap::new();
-    };
-    if text.trim().is_empty() {
-        return HashMap::new();
-    }
-    let rows: Vec<MountRow> = match serde_json::from_str(&text) {
-        Ok(rows) => rows,
-        Err(_) => {
-            let _ = std::fs::rename(&path, dir.join("agents.json.bak"));
-            return HashMap::new();
-        }
-    };
-    let mut out = HashMap::new();
-    for row in rows {
-        if !keep_name(&row.name) || !valid_name(&row.owner) {
-            continue;
-        }
-        let name = if row.name == "rumi" {
-            RUMI.to_string()
-        } else {
-            row.name
-        };
-        out.entry(name).or_insert(Mount {
-            owner: row.owner,
-            cwd: row.cwd,
-            context: row.context,
-        });
-    }
-    out
-}
-
-pub fn save(dir: &Path, mounts: &HashMap<String, Mount>) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let mut rows: Vec<MountRow> = mounts
-        .iter()
-        .map(|(name, mount)| MountRow {
-            name: name.clone(),
-            owner: mount.owner.clone(),
-            cwd: mount.cwd.clone(),
-            context: mount.context.clone(),
-        })
-        .collect();
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    let Ok(bytes) = serde_json::to_vec(&rows) else {
-        return;
-    };
-    let path = dir.join("agents.json");
-    let tmp = dir.join("agents.json.tmp");
-    if std::fs::write(&tmp, &bytes).is_err() {
-        return;
-    }
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(&path, bytes);
-    }
-}
-
-/// `None` leaves the stored path. Returns whether anything changed.
-pub fn merge_place(mount: &mut Mount, cwd: Option<String>, context: Option<String>) -> bool {
-    let mut changed = false;
-    if let Some(cwd) = cwd {
-        if mount.cwd != cwd {
-            mount.cwd = cwd;
-            changed = true;
-        }
-    }
-    if let Some(context) = context {
-        if mount.context != context {
-            mount.context = context;
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// Room line for a mount. Paths only; this does not read the context file.
-pub fn mounted_note(who: &str, name: &str, mount: &Mount, fresh: bool) -> String {
-    let verb = if fresh { "挂上" } else { "更新" };
-    let detail = place_detail(mount);
-    if detail.is_empty() {
-        format!("{who} {verb} {name}")
-    } else {
-        format!("{who} {verb} {name}（{detail}）")
-    }
-}
-
-fn place_detail(mount: &Mount) -> String {
-    let mut parts = Vec::new();
-    if !mount.cwd.is_empty() {
-        parts.push(crate::short_path(Path::new(&mount.cwd)));
-    }
-    if !mount.context.is_empty() {
-        parts.push(format!(
-            "上下文 {}",
-            crate::short_path(Path::new(&mount.context))
-        ));
-    }
-    parts.join("，")
-}
-
-/// Parse `/agent` arguments. Paths are not checked here.
-pub fn parse_agent(arg: &str) -> Result<AgentCmd, String> {
-    let tokens = split_words(arg)?;
-    if tokens.is_empty() {
-        return Ok(AgentCmd::List);
-    }
-    let head = &tokens[0];
-    if let Some(name) = head.strip_prefix('-') {
-        if name.is_empty() || tokens.len() != 1 || !keep_name(name) || is_rumi(name) {
-            return Err("用法 /agent -名字".into());
-        }
-        return Ok(AgentCmd::Unmount {
-            name: name.to_string(),
-        });
-    }
-    if !keep_name(head) || is_rumi(head) {
-        return Err(AGENT_USAGE.into());
-    }
-    let mut cwd = None;
-    let mut context = None;
-    let mut i = 1;
-    while i < tokens.len() {
-        let flag = tokens[i].as_str();
-        let value = tokens.get(i + 1).map(String::as_str);
-        match flag {
-            "--cwd" => {
-                let Some(value) = value.filter(|v| !v.starts_with("--")) else {
-                    return Err("缺少 --cwd 的目录".into());
-                };
-                if cwd.is_some() {
-                    return Err("重复的 --cwd".into());
-                }
-                cwd = Some(value.to_string());
-                i += 2;
-            }
-            "--context" => {
-                let Some(value) = value.filter(|v| !v.starts_with("--")) else {
-                    return Err("缺少 --context 的文件".into());
-                };
-                if context.is_some() {
-                    return Err("重复的 --context".into());
-                }
-                context = Some(value.to_string());
-                i += 2;
-            }
-            other => return Err(format!("未知参数 {other}")),
-        }
-    }
-    Ok(AgentCmd::Mount {
-        name: head.clone(),
-        cwd,
-        context,
-    })
-}
-
-/// Expand `~`, then require a directory and/or a file. Returns canonical paths.
-/// `None` stays `None`. Errors name the path and never include file contents.
-pub fn check_paths(
-    cwd: Option<&str>,
-    context: Option<&str>,
-) -> Result<(Option<String>, Option<String>), String> {
-    let cwd = match cwd {
-        Some(raw) => Some(check_dir(raw)?),
-        None => None,
-    };
-    let context = match context {
-        Some(raw) => Some(check_file(raw)?),
-        None => None,
-    };
-    Ok((cwd, context))
-}
-
-fn check_dir(raw: &str) -> Result<String, String> {
-    let path = expand_tilde(raw)?;
-    let shown = shown_place(&path, current_home().as_deref());
-    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
-    if !meta.is_dir() {
-        return Err(format!("工作目录不是文件夹：{shown}"));
-    }
-    let canon =
-        std::fs::canonicalize(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
-    Ok(shown_place(&canon, current_home().as_deref()))
-}
-
-fn check_file(raw: &str) -> Result<String, String> {
-    let path = expand_tilde(raw)?;
-    let shown = shown_place(&path, current_home().as_deref());
-    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("上下文文件", &shown))?;
-    if !meta.is_file() {
-        return Err(format!("上下文不是文件：{shown}"));
-    }
-    let canon =
-        std::fs::canonicalize(&path).map_err(|_| missing_place_error("上下文文件", &shown))?;
-    Ok(shown_place(&canon, current_home().as_deref()))
-}
-
-pub fn resolve_place_dir(raw: &str) -> Result<PathBuf, String> {
-    resolve_place_dir_with_home(raw, current_home().as_deref())
-}
-
-fn resolve_place_dir_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let path = expand_tilde_with_home(raw, home)?;
-    let shown = shown_place(&path, home);
-    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
-    if !meta.is_dir() {
-        return Err(format!("工作目录不是文件夹：{shown}"));
-    }
-    std::fs::canonicalize(&path).map_err(|_| missing_place_error("工作目录", &shown))
-}
-
-pub fn resolve_place_file(raw: &str) -> Result<PathBuf, String> {
-    resolve_place_file_with_home(raw, current_home().as_deref())
-}
-
-fn resolve_place_file_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let path = expand_tilde_with_home(raw, home)?;
-    let shown = shown_place(&path, home);
-    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("上下文文件", &shown))?;
-    if !meta.is_file() {
-        return Err(format!("上下文不是文件：{shown}"));
-    }
-    std::fs::canonicalize(&path).map_err(|_| missing_place_error("上下文文件", &shown))
-}
-
-pub fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
-    expand_tilde_with_home(raw, current_home().as_deref())
-}
-
-fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("路径是空的".into());
-    }
-    if raw == "~" || raw.starts_with("~/") {
-        let Some(home) = home else {
-            return Err("无法展开 ~".into());
-        };
-        let home = home.to_path_buf();
-        if raw == "~" {
-            return Ok(home);
-        }
-        return Ok(home.join(&raw[2..]));
-    }
-    Ok(PathBuf::from(raw))
-}
-
-/// Role text for one session. The error names the path, not the file body.
-pub fn read_context(path: &str) -> Result<String, String> {
-    let resolved = resolve_place_file(path)?;
-    let label = shown_place(&resolved, current_home().as_deref());
-    let file = std::fs::File::open(&resolved).map_err(|_| format!("上下文读不了：{label}"))?;
-    let mut limited = file.take(CONTEXT_BYTES);
-    let mut buf = Vec::new();
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|_| format!("上下文读不了：{label}"))?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-fn current_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-fn shown_place(path: &Path, home: Option<&Path>) -> String {
-    if let Some(home) = home {
-        if let Some(text) = tilde_path(path, home) {
-            return text;
-        }
-        if let Ok(canon_home) = std::fs::canonicalize(home) {
-            if let Some(text) = tilde_path(path, &canon_home) {
-                return text;
-            }
-        }
-    }
-    path.display().to_string()
-}
-
-fn tilde_path(path: &Path, home: &Path) -> Option<String> {
-    let rest = path.strip_prefix(home).ok()?;
-    Some(if rest.as_os_str().is_empty() {
-        "~".into()
-    } else {
-        format!("~/{}", rest.display())
-    })
-}
-
-fn missing_place_error(kind: &str, shown: &str) -> String {
-    format!(
-        "{kind}不存在：{shown}。请在执行设备上确认路径；若这是其他设备的绝对路径，请改用 ~/... 重新挂载"
-    )
-}
 
 fn keep_name(name: &str) -> bool {
     name == RUMI || name == "rumi" || valid_name(name)
@@ -530,81 +183,21 @@ fn sync_authority_duty(dir: &Path, name: &str) -> Result<String, String> {
     read_duty_file(&target).ok_or_else(|| format!("agent {name} 为空"))
 }
 
-/// Mount rows that already have a local duty file. This check is read-only.
-pub fn paired(dir: &Path, mounts: &HashMap<String, Mount>) -> HashMap<String, Mount> {
-    mounts
-        .iter()
-        .filter(|(name, _)| local_duty(dir, name).is_some())
-        .map(|(name, mount)| (name.clone(), mount.clone()))
-        .collect()
-}
-
-fn split_words(arg: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for ch in arg.chars() {
-        match ch {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if quoted {
-        return Err("引号没有成对".into());
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    Ok(out)
-}
-
 /// `peer_agents` are clients that joined with a copilot. `online` is "this
-/// client is connected". `voice_ready` is mount names whose process answered.
-pub fn classify(
-    mounts: &HashMap<String, Mount>,
-    peer_agents: &HashSet<String>,
-    online: impl Fn(&str) -> bool,
-    voice_ready: &HashSet<String>,
-) -> Vec<Backend> {
-    let mut rows = Vec::new();
-    let mut names: Vec<&str> = mounts.keys().map(String::as_str).collect();
-    names.extend(peer_agents.iter().map(String::as_str));
+/// client is connected".
+pub fn classify(peer_agents: &HashSet<String>, online: impl Fn(&str) -> bool) -> Vec<Backend> {
+    let mut names: Vec<&str> = peer_agents.iter().map(String::as_str).collect();
     names.sort_unstable();
     names.dedup();
-    for name in names {
-        if let Some(mount) = mounts.get(name) {
-            let state = if !online(&mount.owner) {
-                MOUNTED
-            } else if voice_ready.contains(name) {
-                READY
-            } else {
-                ONLINE
-            };
-            rows.push(Backend {
-                name: name.to_string(),
-                owner: mount.owner.clone(),
-                state: state.to_string(),
-                cwd: mount.cwd.clone(),
-                context: mount.context.clone(),
-            });
-            continue;
-        }
-        if online(name) {
-            rows.push(Backend {
-                name: name.to_string(),
-                owner: name.to_string(),
-                state: READY.to_string(),
-                cwd: String::new(),
-                context: String::new(),
-            });
-        }
-    }
-    rows
+    names
+        .into_iter()
+        .filter(|name| online(name))
+        .map(|name| Backend {
+            name: name.to_string(),
+            owner: name.to_string(),
+            state: READY.to_string(),
+        })
+        .collect()
 }
 
 pub fn accepts(state: &str) -> bool {
@@ -617,14 +210,13 @@ pub fn choose_runner(
     explicit: Option<&str>,
     names: &[String],
     reachable: impl Fn(&str) -> bool,
-    mounted: impl Fn(&str) -> bool,
     load: impl Fn(&str) -> Option<usize>,
 ) -> Result<String, String> {
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         if reachable(name) {
             return Ok(name.to_string());
         }
-        return Err(offline_reason(name, mounted(name)));
+        return Err(offline_reason(name));
     }
     let mut live: Vec<&str> = names
         .iter()
@@ -634,20 +226,7 @@ pub fn choose_runner(
     live.sort_unstable();
     live.dedup();
     match live.as_slice() {
-        [] => {
-            let mut away: Vec<&str> = names
-                .iter()
-                .map(String::as_str)
-                .filter(|n| mounted(n))
-                .collect();
-            away.sort_unstable();
-            away.dedup();
-            match away.as_slice() {
-                [] => Err("没有在线 runner".into()),
-                [one] => Err(offline_reason(one, true)),
-                many => Err(format!("已挂的 agent 主人都不在: {}", many.join(", "))),
-            }
-        }
+        [] => Err("没有在线 runner".into()),
         _ => live
             .iter()
             .filter_map(|name| load(name).map(|load| (load, *name)))
@@ -657,46 +236,8 @@ pub fn choose_runner(
     }
 }
 
-pub fn offline_reason(name: &str, mounted: bool) -> String {
-    if mounted {
-        format!("{name} 已挂，主人不在")
-    } else {
-        format!("{name} 不在线")
-    }
-}
-
-/// One line for `/agent`. `me` is the local user; their mounts omit the owner.
-pub fn summary(rows: &[Backend], me: &str) -> String {
-    if rows.is_empty() {
-        return "还没挂 agent。/agent 名字 挂上，/agent -名字 卸下".into();
-    }
-    let mut rows = rows.to_vec();
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    let parts: Vec<String> = rows
-        .iter()
-        .map(|row| {
-            let label = match row.state.as_str() {
-                READY => "就绪",
-                ONLINE => "在线",
-                MOUNTED => "已挂",
-                other => other,
-            };
-            let mut text = if !row.owner.is_empty() && row.owner != me && row.owner != row.name {
-                format!("{} {label}（{}）", row.name, row.owner)
-            } else {
-                format!("{} {label}", row.name)
-            };
-            if !row.cwd.is_empty() {
-                text.push(' ');
-                text.push_str(&crate::short_path(Path::new(&row.cwd)));
-            }
-            if !row.context.is_empty() {
-                text.push_str(" 有上下文");
-            }
-            text
-        })
-        .collect();
-    parts.join("，")
+pub fn offline_reason(name: &str) -> String {
+    format!("{name} 不在线")
 }
 
 #[cfg(test)]
@@ -746,68 +287,13 @@ mod tests {
         );
         let data = repo.join("data");
         std::fs::create_dir_all(data.join("agents")).unwrap();
-        let mounts = HashMap::from([(
-            "coder".to_string(),
-            Mount {
-                owner: "alice".into(),
-                ..Mount::default()
-            },
-        )]);
-        assert!(paired(&data, &mounts).is_empty());
         assert!(!data.join("agents/coder.md").exists());
         assert_eq!(duty(&data, "coder").as_deref(), Some("修代码"));
-        assert_eq!(paired(&data, &mounts), mounts);
         std::fs::remove_file(data.join("agents").join("coder.md")).unwrap();
-        assert!(paired(&data, &mounts).is_empty());
         assert!(!data.join("agents/coder.md").exists());
         let restored = sync_authority_duty(&data, "coder").unwrap();
         assert_eq!(restored, "修代码");
         assert_eq!(duty(&data, "coder").as_deref(), Some("修代码"));
-        assert_eq!(paired(&data, &mounts), mounts);
         std::fs::remove_dir_all(repo).unwrap();
-    }
-
-    #[test]
-    fn place_resolve_uses_execution_home_and_rejects_foreign_absolute_path() {
-        let root = dir();
-        let mount_home = root.join("fiction-home-mount");
-        let run_home = root.join("fiction-home-run");
-        let rel_repo = std::path::PathBuf::from("workspace/repo");
-        let rel_role = std::path::PathBuf::from("roles/max-restaurant.md");
-        std::fs::create_dir_all(mount_home.join(&rel_repo)).unwrap();
-        if let Some(parent) = mount_home.join(&rel_role).parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(mount_home.join(&rel_role), "role").unwrap();
-        std::fs::create_dir_all(run_home.join(&rel_repo)).unwrap();
-        if let Some(parent) = run_home.join(&rel_role).parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(run_home.join(&rel_role), "role-run").unwrap();
-
-        let canonical_repo = std::fs::canonicalize(mount_home.join(&rel_repo)).unwrap();
-        let canonical_role = std::fs::canonicalize(mount_home.join(&rel_role)).unwrap();
-        let saved_repo = shown_place(&canonical_repo, Some(&mount_home));
-        let saved_role = shown_place(&canonical_role, Some(&mount_home));
-        assert_eq!(saved_repo, "~/workspace/repo");
-        assert_eq!(saved_role, "~/roles/max-restaurant.md");
-
-        let resolved_repo = resolve_place_dir_with_home(&saved_repo, Some(&run_home)).unwrap();
-        let resolved_role = resolve_place_file_with_home(&saved_role, Some(&run_home)).unwrap();
-        assert_eq!(
-            resolved_repo,
-            std::fs::canonicalize(run_home.join("workspace/repo")).unwrap()
-        );
-        assert_eq!(
-            resolved_role,
-            std::fs::canonicalize(run_home.join("roles/max-restaurant.md")).unwrap()
-        );
-
-        let foreign_abs = canonical_repo.display().to_string();
-        let _ = std::fs::remove_dir_all(&mount_home);
-        let err = resolve_place_dir_with_home(&foreign_abs, Some(&run_home)).unwrap_err();
-        assert!(err.contains("工作目录不存在"), "{err}");
-        assert!(err.contains("改用 ~/... 重新挂载"), "{err}");
-        assert!(err.contains(&foreign_abs), "{err}");
     }
 }

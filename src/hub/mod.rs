@@ -51,12 +51,6 @@ pub(super) struct Inner {
     draining_runners: HashSet<String>,
     toolless_seats: HashMap<String, u64>,
     agents: HashSet<String>,
-    /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
-    mounts: HashMap<String, crate::agent::backends::Mount>,
-    /// Runtime registrations preserve which physical device owns each local mount.
-    device_mounts: HashMap<(String, String, String), crate::agent::backends::Mount>,
-    /// Mounted names whose copilot process has answered. Not persisted.
-    ready: HashSet<String>,
     editor: Option<String>,
     editors: HashSet<String>,
     room: VecDeque<Hist>,
@@ -70,7 +64,6 @@ pub(super) struct Inner {
     task_subscribers: HashSet<String>,
     cron_subscribers: HashSet<String>,
     turn_chunk_seq: HashMap<String, u64>,
-    main_repo_guards: HashMap<String, jobs::MainRepoGuard>,
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
     data: PathBuf,
@@ -190,7 +183,6 @@ pub async fn start_hub(
     let notify = crate::notify::start(data.clone())?;
     let (room, dms, contexts, reviews) = load_disk(&data);
     let editors = load_editors(&data);
-    let mounts = load_mounts(&data);
     let jobs = scheduler::load_queue(&data)?;
     let mcp_configs = load_mcp_configs(&data);
     let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
@@ -212,9 +204,6 @@ pub async fn start_hub(
         draining_runners: HashSet::new(),
         toolless_seats: HashMap::new(),
         agents: HashSet::new(),
-        mounts,
-        device_mounts: HashMap::new(),
-        ready: HashSet::new(),
         editor: None,
         editors,
         room,
@@ -227,7 +216,6 @@ pub async fn start_hub(
         task_subscribers: HashSet::new(),
         cron_subscribers: HashSet::new(),
         turn_chunk_seq: HashMap::new(),
-        main_repo_guards: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
         data,
@@ -439,11 +427,11 @@ mod clear;
 mod cron;
 mod devices;
 mod dispatch;
+mod editors;
 mod history;
 mod jobs;
 mod join;
 mod link_mcp;
-mod mount;
 mod outbox;
 mod presence;
 mod prune;
@@ -455,8 +443,8 @@ mod util;
 #[cfg(test)]
 mod tests;
 
+use editors::*;
 use history::*;
-use mount::*;
 use outbox::*;
 use types::*;
 use util::*;

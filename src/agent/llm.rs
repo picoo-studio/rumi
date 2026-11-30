@@ -1496,21 +1496,6 @@ pub async fn run_voice(
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
-pub async fn warm_voice(voice: &str, bin: PathBuf, cwd: &Path) -> Result<(), String> {
-    if load_gateway_config_if_present()?.is_some() {
-        return Ok(());
-    }
-    engine_for_key(
-        &voice_key(voice, &bin, cwd, None),
-        &bin,
-        true,
-        Some(cwd),
-        None,
-    )
-    .await
-    .map(|_| ())
-}
-
 fn gateway_error(error: ModelError) -> String {
     match error {
         ModelError::GatewayTimedOut { .. } => "LLM 网关超时".into(),
@@ -1782,6 +1767,7 @@ async fn run_gateway_turn(
     Ok(answer)
 }
 
+#[cfg(test)]
 pub fn drop_voice(voice: &str) {
     let prefix = format!("voice\0{voice}\0");
     let chat_prefix = format!("chat\0{voice}\0");
@@ -1850,85 +1836,6 @@ fn voice_name(key: &str) -> Option<String> {
     }
 }
 
-fn next_epoch() -> u64 {
-    static EPOCH: AtomicU64 = AtomicU64::new(1);
-    EPOCH.fetch_add(1, Ordering::SeqCst)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VoicePulse {
-    pub name: String,
-    pub ready: bool,
-    pub seq: u64,
-}
-
-fn pulse_tx() -> &'static watch::Sender<VoicePulse> {
-    static TX: OnceLock<watch::Sender<VoicePulse>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, _rx) = watch::channel(VoicePulse {
-            name: String::new(),
-            ready: false,
-            seq: 0,
-        });
-        tx
-    })
-}
-
-pub fn subscribe_voices() -> watch::Receiver<VoicePulse> {
-    pulse_tx().subscribe()
-}
-
-#[derive(Default)]
-struct VoiceMark {
-    epoch: u64,
-    ready: bool,
-    dead: bool,
-}
-
-fn voice_marks() -> &'static Mutex<HashMap<String, VoiceMark>> {
-    static MARKS: OnceLock<Mutex<HashMap<String, VoiceMark>>> = OnceLock::new();
-    MARKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn publish_voice(name: &str, ready: bool, epoch: u64) {
-    let seq = {
-        let mut map = voice_marks().lock().unwrap();
-        let slot = map.entry(name.to_string()).or_default();
-        if epoch < slot.epoch || (epoch == slot.epoch && slot.dead && ready) {
-            return;
-        }
-        if epoch > slot.epoch {
-            let was = slot.ready;
-            *slot = VoiceMark {
-                epoch,
-                ready: was,
-                dead: false,
-            };
-        }
-        if !ready {
-            slot.dead = true;
-        }
-        if slot.ready == ready {
-            return;
-        }
-        slot.ready = ready;
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        SEQ.fetch_add(1, Ordering::SeqCst)
-    };
-    let _ = pulse_tx().send(VoicePulse {
-        name: name.to_string(),
-        ready,
-        seq,
-    });
-}
-
-/// Process is up and has not exited. False when this name has no process.
-pub fn voice_ready(name: &str) -> bool {
-    let pool = pool().lock().unwrap();
-    pool.iter()
-        .any(|(key, engine)| voice_name(key).as_deref() == Some(name) && engine.healthy())
-}
-
 async fn engine_for(
     bin: &Path,
     full: bool,
@@ -1945,7 +1852,6 @@ async fn engine_for_key(
     mcp_config: Option<&str>,
 ) -> Result<Arc<Engine>, String> {
     let voice = voice_name(key);
-    let epoch = next_epoch();
     let gate = key_lock(key);
     let _g = gate.lock().await;
     if let Some(existing) = pool().lock().unwrap().get(key).cloned() {
@@ -1956,28 +1862,16 @@ async fn engine_for_key(
         existing.kill();
     }
     let bin = resolve_spawn_bin(bin)?;
-    let engine = match Engine::spawn(&bin, full, voice.clone(), epoch, cwd, mcp_config).await {
-        Ok(engine) => engine,
-        Err(err) => {
-            if let Some(name) = &voice {
-                publish_voice(name, false, epoch);
-            }
-            return Err(err);
-        }
-    };
+    let engine = Engine::spawn(&bin, full, voice.clone(), cwd, mcp_config).await?;
     let healthy = engine.healthy();
     pool()
         .lock()
         .unwrap()
         .insert(key.to_string(), engine.clone());
-    if let Some(name) = voice {
-        if healthy {
-            publish_voice(&name, true, epoch);
-        } else {
-            pool().lock().unwrap().remove(key);
-            engine.kill();
-            return Err("llm 已退出".into());
-        }
+    if voice.is_some() && !healthy {
+        pool().lock().unwrap().remove(key);
+        engine.kill();
+        return Err("llm 已退出".into());
     }
     Ok(engine)
 }
@@ -2008,7 +1902,6 @@ struct Engine {
     rpc: Arc<Rpc>,
     stderr: Arc<Mutex<String>>,
     voice: Option<String>,
-    epoch: u64,
     exited: AtomicBool,
 }
 
@@ -2073,7 +1966,7 @@ fn write_spawn_mcp_config(config: &str) -> Result<PathBuf, String> {
 
 fn missing_workdir_error(path: &Path) -> String {
     format!(
-        "工作目录不存在：{}。请在执行设备上确认路径；若这是其他设备的绝对路径，请改用 ~/... 重新挂载",
+        "工作目录不存在：{}。请在执行设备上确认路径；若这是其他设备的绝对路径，请改用 ~/... 路径",
         crate::short_path(path)
     )
 }
@@ -2108,7 +2001,6 @@ impl Engine {
         bin: &Path,
         full: bool,
         voice: Option<String>,
-        epoch: u64,
         cwd: Option<&Path>,
         mcp_config: Option<&str>,
     ) -> Result<Arc<Engine>, String> {
@@ -2162,7 +2054,6 @@ impl Engine {
             rpc: rpc.clone(),
             stderr: stderr_buf,
             voice,
-            epoch,
             exited: AtomicBool::new(false),
         });
         let reader = rpc.clone();
@@ -2217,13 +2108,6 @@ impl Engine {
         }
     }
 
-    fn note_down(&self) {
-        let Some(name) = &self.voice else {
-            return;
-        };
-        publish_voice(name, false, self.epoch);
-    }
-
     fn healthy(&self) -> bool {
         if self.rpc.dead.load(Ordering::SeqCst) || self.exited.load(Ordering::SeqCst) {
             return false;
@@ -2250,7 +2134,6 @@ impl Engine {
 
     fn kill(&self) {
         self.rpc.fail_all("llm 已退出");
-        self.note_down();
         kill_pid(self.pid);
         if let Ok(mut child) = self.child.lock() {
             if let Some(child) = child.as_mut() {
@@ -3590,7 +3473,7 @@ process.stdin.on("data", c => {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let engine = Engine::spawn(&path, true, None, 0, Some(&dir), None)
+        let engine = Engine::spawn(&path, true, None, Some(&dir), None)
             .await
             .unwrap();
         let opts = Opts {
@@ -3689,7 +3572,7 @@ process.stdin.on("data", c => {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let engine = Engine::spawn(&path, true, None, 0, Some(&dir), None)
+        let engine = Engine::spawn(&path, true, None, Some(&dir), None)
             .await
             .unwrap();
         let opts = Opts {

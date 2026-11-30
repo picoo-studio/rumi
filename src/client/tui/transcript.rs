@@ -20,7 +20,7 @@ pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// 当前动作和转圈只在底部任务池指示展示，不进入会话记录。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
-/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息；完成通知前置绿色 ✓。
+/// 系统行为单行、灰字：进入、离开、改名、授权、断线、收到消息；完成通知前置绿色 ✓。
 /// 待决记录首行用黄色 ? 标记，续行保持原缩进。
 /// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
 /// 名字（含 rumi）可点。点了往输入框补 @名字，光标留在后面。
@@ -225,7 +225,7 @@ fn is_record(b: &Bubble) -> bool {
         && (b.phase == Phase::Accepted || system_action(&b.text) || stop_record(&b.text))
 }
 
-/// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、挂上卸下、授权、断线、收到消息。
+/// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、授权、断线、收到消息。
 /// 跟 rumi 对话的原话不是。
 fn system_action(text: &str) -> bool {
     let t = text.trim();
@@ -239,8 +239,6 @@ fn system_action(text: &str) -> bool {
         return true;
     }
     t.contains(" 改名为 ")
-        || t.ends_with(" 已卸下")
-        || t.contains(" 挂上 ")
         || t.starts_with("已授权 ")
         || t.starts_with("已收回 ")
         || t == "rumi 的工作空间不在线"

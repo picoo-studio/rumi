@@ -76,12 +76,6 @@ impl TaskPublication {
 
 type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
 
-#[derive(Clone)]
-pub(super) struct MainRepoGuard {
-    repo: PathBuf,
-    status: String,
-}
-
 fn queued_waiting_from_status(status: &str) -> Option<String> {
     let marker = "（排队中：";
     let (_, rest) = status.split_once(marker)?;
@@ -244,104 +238,7 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
     }
 }
 
-fn is_main_repo_edit_job(job: &Job) -> bool {
-    job.edit
-        && job.rumi
-        && !job.chat
-        && job.review_of.is_empty()
-        && super::scheduler::is_rumi_repo_edit_request(&job.goal)
-}
-
 impl Inner {
-    fn prepare_main_repo_guard(&self, job: &Job) -> Result<Option<MainRepoGuard>, String> {
-        if !is_main_repo_edit_job(job) {
-            return Ok(None);
-        }
-        let Some(repo) = self
-            .mounts
-            .get(&job.runner)
-            .filter(|mount| !mount.cwd.is_empty())
-            .map(|mount| PathBuf::from(&mount.cwd))
-        else {
-            return Ok(None);
-        };
-        let branch = self
-            .repo_git_guard(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .ok_or("读取主仓分支失败".to_string())?;
-        let branch = String::from_utf8_lossy(&branch).trim().to_string();
-        if branch != "main" {
-            return Err(format!(
-                "主仓目录守卫拒绝执行：{} 当前分支是 {branch}，要求为 main",
-                repo.display()
-            ));
-        }
-        let status = self
-            .repo_git_guard(&repo, &["status", "--porcelain", "--untracked-files=all"])
-            .ok_or("读取主仓工作区状态失败".to_string())?;
-        Ok(Some(MainRepoGuard {
-            repo,
-            status: String::from_utf8_lossy(&status).into_owned(),
-        }))
-    }
-
-    fn main_repo_guard_violation(&self, guard: &MainRepoGuard) -> Option<String> {
-        let branch =
-            self.repo_git_guard(&guard.repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-        let branch = String::from_utf8_lossy(&branch).trim().to_string();
-        if branch != "main" {
-            return Some(format!(
-                "{} 分支由 main 变为 {branch}",
-                guard.repo.display()
-            ));
-        }
-        let status = self.repo_git_guard(
-            &guard.repo,
-            &["status", "--porcelain", "--untracked-files=all"],
-        )?;
-        let status = String::from_utf8_lossy(&status).into_owned();
-        if status != guard.status {
-            return Some(format!("{} 工作区在执行前后发生变化", guard.repo.display()));
-        }
-        None
-    }
-
-    fn runner_repo(&self, job: &Job) -> Option<PathBuf> {
-        self.mounts
-            .get(&job.runner)
-            .filter(|mount| !mount.cwd.is_empty())
-            .map(|mount| PathBuf::from(&mount.cwd))
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .map(|cwd| crate::client::device::resolved_update_repo(&cwd))
-            })
-    }
-
-    fn repo_git_guard(&self, repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
-        match std::process::Command::new("git")
-            .current_dir(repo)
-            .args(args)
-            .output()
-        {
-            Ok(output) if output.status.success() => Some(output.stdout),
-            Ok(output) => {
-                crate::log_err(
-                    &self.data,
-                    &format!(
-                        "主仓守卫 Git 核验未通过：{}（{}）",
-                        args.join(" "),
-                        output.status
-                    ),
-                );
-                None
-            }
-            Err(error) => {
-                crate::log_err(&self.data, &format!("主仓守卫 Git 核验无法执行：{error}"));
-                None
-            }
-        }
-    }
-
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
         self.jobs.values().any(|job| {
             if !matches!(job.life, Life::Inflight | Life::Queued) || job.foreground || job.chat {
@@ -1220,10 +1117,7 @@ impl Inner {
             && self.resolve_runner(Some(runner)).is_err()
         {
             Some("执行者不在线")
-        } else if !runner.contains('/')
-            && !rumi_core::protocol::is_rumi(runner)
-            && !rumi_core::protocol::valid_name(runner)
-        {
+        } else if !runner.contains('/') && !rumi_core::protocol::valid_runner(runner) {
             Some("执行者名称不合法")
         } else {
             None
@@ -2613,22 +2507,6 @@ impl Inner {
                 return;
             }
         };
-        if let Some(job) = self.jobs.get(id) {
-            match self.prepare_main_repo_guard(job) {
-                Ok(Some(guard)) => {
-                    self.main_repo_guards.insert(id.to_string(), guard);
-                }
-                Ok(None) => {}
-                Err(message) => {
-                    let Some(job) = self.jobs.remove(id) else {
-                        return;
-                    };
-                    self.main_repo_guards.remove(id);
-                    self.settle(job, Phase::Error, message, None);
-                    return;
-                }
-            }
-        }
         let job = self.jobs.get_mut(id).unwrap();
         job.life = Life::Inflight;
         job.host = host.clone();
@@ -2949,7 +2827,6 @@ impl Inner {
         };
         let runner = job.runner.clone();
         if stop && !job.chat && !job.submission_id.starts_with("manual-continue:") {
-            self.main_repo_guards.remove(job_id);
             self.emit_terminal(&job, phase, text);
             self.ack_review(&job);
             self.promote(&runner);
@@ -2962,14 +2839,13 @@ impl Inner {
         &mut self,
         mut job: Job,
         phase: Phase,
-        mut full: String,
+        full: String,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         let gateway_archive_detail = gateway_diag
             .as_ref()
             .filter(|_| phase == Phase::Error)
             .map(|diag| gateway_diag_archive_detail(&full, diag));
-        let repo_guard = self.main_repo_guards.remove(&job.id);
         if job.submission_id.starts_with("manual-continue:") {
             let request = crate::cli::task::ContinueRequest::decode(&job.text);
             match request {
@@ -3130,17 +3006,6 @@ impl Inner {
             review: !job.review_of.is_empty(),
             source_status: source_status.as_deref(),
         });
-        let mut verdict = verdict;
-        if phase == Phase::Done {
-            if let Some(guard) = repo_guard.as_ref() {
-                if let Some(reason) = self.main_repo_guard_violation(guard) {
-                    full = format!("{full}\n\n主仓目录守卫失败：{reason}");
-                    verdict = crate::agent::job_loop::Verdict::Blocked {
-                        reason: format!("主仓目录守卫失败：{reason}"),
-                    };
-                }
-            }
-        }
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. });
@@ -3495,7 +3360,7 @@ impl Inner {
             );
             if streak >= 2 {
                 let blocked_reason = format!(
-                    "停止自动续跑：{reason}；目标执行者 {runner} 需在其挂载设备上执行（离线则等待，不改派）",
+                    "停止自动续跑：{reason}；目标执行者 {runner} 需在原设备上执行（离线则等待，不改派）",
                     runner = shown_runner(source)
                 );
                 record.status = crate::dispatch_log::task::TaskStatus::Blocked;
@@ -3827,7 +3692,7 @@ impl Inner {
             return;
         }
         if self.runner_host(&target).is_none() {
-            let why = crate::agent::backends::offline_reason(&target, self.counts(&target));
+            let why = crate::agent::backends::offline_reason(&target);
             self.mark_blocked(job, &why);
             self.queue_review(job, Phase::Blocked, &why);
             return;
@@ -3901,7 +3766,6 @@ impl Inner {
         };
         let mut names = self.agents();
         names.extend(["rumi".to_string(), "llm".to_string()]);
-        names.extend(self.mounts.keys().cloned());
         names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         names.dedup();
         let separator = |c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c);
@@ -3938,7 +3802,7 @@ impl Inner {
         if self.runner_host(&target).is_none() {
             self.note(&format!(
                 "{sender} → {target} 未派发：{}",
-                crate::agent::backends::offline_reason(&target, self.counts(&target))
+                crate::agent::backends::offline_reason(&target)
             ));
             return false;
         }

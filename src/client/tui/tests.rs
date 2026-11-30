@@ -8,11 +8,7 @@ pub(super) fn sample() -> UiState {
         peers: vec!["alice".into(), "bob".into()],
         devices: Vec::new(),
         agents: Vec::new(),
-        mounts: Vec::new(),
         backends: Vec::new(),
-        places: HashMap::new(),
-        drop_voice: None,
-        rewarm: None,
         view: View::Room,
         bubbles: vec![
             Bubble {

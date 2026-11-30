@@ -180,8 +180,8 @@ impl Tool for Task {
                 "action":{"type":"string","enum":["create","list","board","show","continue","send","handoff","update","link","answer","pause","stop","cancel","delete","resume","start"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create/continue"},
-                "runner":{"type":"string","description":"Deprecated alias of assignee_bot; defaults to hub resolver"},
-                "assignee_bot":{"type":"string","description":"Optional bot assignee for create (preferred over runner)"},
+                "runner":{"type":"string","description":"Deprecated alias of assignee_bot"},
+                "assignee_bot":{"type":"string","description":"Optional assignee for create: rumi or a bot name (preferred over runner). Omit to let the hub pick; rumi when nobody is online"},
                 "handoff_to_bot":{"type":"string","description":"Required by action=handoff; bot target to take over"},
                 "to":{"type":"string","description":"Optional DM target"},
                 "priority":{"type":"integer","description":"Optional task priority"},
@@ -512,7 +512,7 @@ fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
-    if !rumi_core::protocol::valid_name(&raw) {
+    if !rumi_core::protocol::valid_runner(&raw) {
         return Err("assignee_bot/runner 非法（需 1-24 字符，不能含空白或 /）".into());
     }
     Ok(raw)
@@ -528,7 +528,7 @@ fn require_handoff_to_bot(args: &TaskArgs) -> Result<String, String> {
         .filter(|value| !value.is_empty())
         .ok_or("handoff 需要 handoff_to_bot")?
         .to_string();
-    if !rumi_core::protocol::valid_name(&bot) {
+    if !rumi_core::protocol::valid_runner(&bot) {
         return Err("handoff_to_bot 非法（需 1-24 字符，不能含空白或 /）".into());
     }
     Ok(bot)

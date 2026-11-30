@@ -148,7 +148,7 @@ pub(super) fn start_job(
             )
             .await;
         } else {
-            run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None, None).await;
+            run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None).await;
         }
         let _ = notes.send(Note::JobIdle(gen));
     });
@@ -194,7 +194,6 @@ pub(super) fn start_voice(
     notes: mpsc::UnboundedSender<Note>,
     bin: &std::path::Path,
     cwd: &std::path::Path,
-    context: Option<String>,
     allow_tools: bool,
     gen: u64,
 ) -> watch::Sender<bool> {
@@ -205,7 +204,7 @@ pub(super) fn start_voice(
     let cwd = cwd.to_path_buf();
     let voice = voice_job_key(&job);
     tokio::spawn(async move {
-        run_plain(job, net, bin, cwd, allow_tools, cancel_rx, context, None).await;
+        run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None).await;
         let _ = notes.send(Note::VoiceIdle(voice, gen));
     });
     cancel

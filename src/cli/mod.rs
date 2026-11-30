@@ -843,7 +843,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
                         配置白名单后监听 0.0.0.0，仅放行指定 IP
 
 无界面执行（rumi runner）
-  --name NAME          使用已有登录名和本机 agents.json，无须终端
+  --name NAME          使用已有登录名，无须终端
   --service KIND       输出 launchd / systemd 用户级配置，不安装、不启动
                         运行路径动态解析；连接沿用设备的权威 Hub 配置
   runner 只连接已有 Hub；与同设备 TUI 共用一个执行端，断线任务回池。
@@ -859,18 +859,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   /help                显示房间命令提示
   /quit                退出客户端（别名 /q）
 
-房间：agent
-  /agent               列出挂载
-  /agent 名字          在本机挂载独立 LLM
-  /agent 名字 --cwd 目录 --context 文件
-                        指定工作目录和角色文件；均须存在，支持 ~
-  /agent -名字         卸载 agent
-
-  挂载写入 agents.json，断线、重启后保留；agents/名字.md 须有职责正文。
-  角色正文不进房间，列表只显示目录和上下文状态。
-  状态：就绪 = 进程已启动；在线 = 主人在、进程拉起中；已挂 = 主人不在。
-  也可对 rumi 说「建一个叫名字的 agent」，未提供名字时会询问。
-  rumi 及其别名共用执行池；工具按修改授权和 permissions.json 放行。
+  rumi 是唯一执行者，及其别名共用执行池；工具按修改授权和 permissions.json 放行。
 
 房间：连接与更新
   /reconnect           手动重连
@@ -916,7 +905,7 @@ HTTP 派发
   {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
   rumi device role set --device NAME --roles ROLE[,ROLE...]
   可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。
-  同仓库沿用同名 agent 的设备挂载；rumi 随工作空间自动挂载，不要求设备角色标签。
+  仓库卡只改派给 rumi，rumi 随工作空间在各设备可用，不要求设备角色标签。
   未声明仓库或身份约束的卡保留离线排队提醒，不自动改派。"
     );
 }

@@ -48,7 +48,7 @@ impl Inner {
         }
         // The name key is the dispatch address. A second device or a second
         // session only branches off when that key is already held. Reclaiming
-        // a free name keeps mounts and assign pointed at the same person.
+        // a free name keeps assign pointed at the same person.
         // A different session does not replace the socket that is already live.
         if self.clients.contains_key(&name) || (device.is_empty() && self.live(&name)) {
             if device.is_empty() {
@@ -219,17 +219,9 @@ impl Inner {
             return false;
         }
         // 多设备共享执行池：不同人各自的 edit 执行端都能领本设备的任务，不再互相挤占。
-        // rumi 挂载归属只在无人持有、或挂载登记的主人回来时更新，避免谁先连上谁抢走。
-        let take = match self.editor.as_deref() {
-            None => true,
-            Some(cur) => cur != name && self.mounts.get(RUMI).is_some_and(|m| m.owner == name),
-        };
-        if take {
+        // 工作空间主人只在无人持有时更新，避免后连上的抢走。
+        if self.editor.is_none() {
             self.editor = Some(name.to_string());
-            let mut mount = self.mounts.get(RUMI).cloned().unwrap_or_default();
-            mount.owner = name.to_string();
-            self.mounts.insert(RUMI.to_string(), mount);
-            save_mounts(&self.data, &self.mounts);
         }
         self.editors.insert(name.to_string());
         save_editors(&self.data, &self.editors);
@@ -253,7 +245,7 @@ impl Inner {
         {
             self.reconcile_running_task_liveness(Some(&device), now_ms());
         }
-        self.deliver_ok(tx, key, person);
+        self.deliver_ok(tx, person);
         self.fanout(&self.presence(), None);
         self.publish_tasks();
         self.schedule();
@@ -268,7 +260,7 @@ impl Inner {
         Ok((key.to_string(), gen))
     }
 
-    pub(super) fn deliver_ok(&mut self, tx: &Outbox, key: &str, person: &str) {
+    pub(super) fn deliver_ok(&mut self, tx: &Outbox, person: &str) {
         let mut dm = Vec::new();
         for (pair_key, log) in &self.dms {
             let mut parts = pair_key.split('\0');
@@ -279,11 +271,6 @@ impl Inner {
             }
         }
         dm.sort_by_key(hist_ts);
-        let owned = if key == person {
-            self.owned_by(person)
-        } else {
-            Vec::new()
-        };
         let mut room: Vec<_> = self.room.iter().cloned().collect();
         if room.is_empty() {
             room = super::history::fallback_room_from_chat(&self.data, HISTORY)
@@ -326,7 +313,6 @@ impl Inner {
                 agents: self.agents(),
                 room,
                 dm,
-                owned,
                 devices: self.device_list(),
                 backends: self.backend_rows(),
             },
@@ -353,7 +339,6 @@ impl Inner {
                     self.room.iter().cloned().collect()
                 },
                 dm: vec![],
-                owned: vec![],
                 devices: self.device_list(),
                 backends: self.backend_rows(),
             },
@@ -408,14 +393,6 @@ impl Inner {
                 self.cancel_host(name);
             } else {
                 self.cancel_runner(name);
-            }
-            if !runner_pair && !still_agent {
-                self.drop_owned(name);
-            } else if !still_agent {
-                let owned = self.owned_by(name);
-                for agent in owned {
-                    self.ready.remove(&agent);
-                }
             }
         } else {
             let still_agent = self.seats.get(&person).is_some_and(|s| s.agent)
@@ -499,16 +476,6 @@ impl Inner {
         self.clients.insert(new.clone(), tx);
         if self.agents.remove(old) {
             self.agents.insert(new.clone());
-        }
-        let mut moved = false;
-        for mount in self.mounts.values_mut() {
-            if mount.owner == old {
-                mount.owner = new.clone();
-                moved = true;
-            }
-        }
-        if moved {
-            save_mounts(&self.data, &self.mounts);
         }
         if self.editor.as_deref() == Some(old) {
             self.editor = Some(new.clone());
@@ -615,11 +582,6 @@ impl Inner {
         if self.agents.remove(old) {
             self.agents.insert(new.to_string());
         }
-        for mount in self.mounts.values_mut() {
-            if mount.owner == old {
-                mount.owner = new.to_string();
-            }
-        }
         if self.editor.as_deref() == Some(old) {
             self.editor = Some(new.to_string());
         }
@@ -656,29 +618,7 @@ impl Inner {
             }
             event.runner = rename_device_target(&event.runner, old, new);
         }
-        let device_mounts = std::mem::take(&mut self.device_mounts);
-        self.device_mounts = device_mounts
-            .into_iter()
-            .map(|((agent, person, device), mut mount)| {
-                if mount.owner == old {
-                    mount.owner = new.to_string();
-                }
-                (
-                    (
-                        if agent == old { new.to_string() } else { agent },
-                        if person == old {
-                            new.to_string()
-                        } else {
-                            person
-                        },
-                        device,
-                    ),
-                    mount,
-                )
-            })
-            .collect();
         self.rekey_dms(old, new);
-        crate::agent::backends::save(&self.data, &self.mounts);
         if let Err(error) = self.save_queue() {
             crate::log_err(&self.data, &format!("改名后的任务队列保存失败：{error}"));
             self.note(&error);

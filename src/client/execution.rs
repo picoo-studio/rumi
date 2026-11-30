@@ -123,7 +123,6 @@ pub(super) async fn run_plain(
     cwd: std::path::PathBuf,
     allow_tools: bool,
     cancel: watch::Receiver<bool>,
-    context: Option<String>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
@@ -164,7 +163,6 @@ pub(super) async fn run_plain(
         }
     };
     let prompt_log = None;
-    let _ = context;
     let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;

@@ -34,12 +34,6 @@ pub(super) struct PendingSend {
     pub(super) text: String,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Place {
-    pub(super) cwd: String,
-    pub(super) context: String,
-}
-
 pub(super) struct Inflight {
     pub(super) cancel: watch::Sender<bool>,
     pub(super) job: JobReq,
@@ -77,13 +71,7 @@ pub(super) struct UiState {
     /// Live clients behind `peers`. Empty when the hub is old and sent none.
     pub(super) devices: Vec<Device>,
     pub(super) agents: Vec<String>,
-    pub(super) mounts: Vec<String>,
     pub(super) backends: Vec<Backend>,
-    /// Working directory and context path for mounts this client owns.
-    pub(super) places: HashMap<String, Place>,
-    pub(super) drop_voice: Option<String>,
-    /// After `drop_voice`, start this mount again in its saved directory.
-    pub(super) rewarm: Option<String>,
     pub(super) view: View,
     pub(super) bubbles: Vec<Bubble>,
     pub(super) task_pool: Option<rumi_core::protocol::TaskPool>,

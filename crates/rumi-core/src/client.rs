@@ -206,7 +206,7 @@ impl Client {
         self.send(ClientMsg::Rename { name: name.into() }).await
     }
 
-    /// Any client message, including `Prog`, `Grant`, `Mount`, and `Rumi`.
+    /// Any client message, including `Prog`, `Grant`, and `Rumi`.
     /// Phone UIs should not send those. LLM stays on the desktop client.
     pub async fn send(&self, msg: ClientMsg) -> io::Result<()> {
         self.tx.send(msg).await.map_err(|_| closed())

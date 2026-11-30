@@ -155,12 +155,9 @@ impl Inner {
             .filter(|n| self.live(n))
             .cloned()
             .collect();
-        names.extend(
-            self.mounts
-                .keys()
-                .filter(|n| crate::agent::backends::duty(&self.data, n).is_some())
-                .cloned(),
-        );
+        if crate::agent::backends::duty(&self.data, RUMI).is_some() {
+            names.push(RUMI.to_string());
+        }
         names.sort();
         names.dedup();
         names
@@ -174,7 +171,7 @@ impl Inner {
     }
 
     /// Silent dispatch sees names that can take a job. If nobody is reachable,
-    /// the saved mounts stay so the hub can answer「已挂」instead of「没有 runner」.
+    /// rumi stays listed so the hub can say who is offline.
 
     pub(super) fn dispatch_agents(&self) -> Vec<String> {
         let live = self.reachable_agents();
@@ -186,22 +183,8 @@ impl Inner {
     }
 
     pub(super) fn backend_rows(&self) -> Vec<rumi_core::protocol::Backend> {
-        let mut rows = crate::agent::backends::classify(
-            &crate::agent::backends::paired(&self.data, &self.mounts),
-            &self.agents,
-            |name| self.clients.contains_key(name),
-            &self.ready,
-        );
-        for row in &mut rows {
-            if let Some(host) = self.registered_mount_host(&row.name) {
-                row.state = match host {
-                    Some(_) if self.ready.contains(&row.name) => crate::agent::backends::READY,
-                    Some(_) => crate::agent::backends::ONLINE,
-                    None => crate::agent::backends::MOUNTED,
-                }
-                .into();
-            }
-        }
+        let mut rows =
+            crate::agent::backends::classify(&self.agents, |name| self.clients.contains_key(name));
         rows.extend(self.device_backends());
         rows
     }
@@ -234,23 +217,6 @@ impl Inner {
                     }
                     self.idle_runner_host(hosts, true)
                 });
-        }
-        if let Some(mount) = self.mounts.get(runner) {
-            if crate::agent::backends::duty(&self.data, runner).is_none() {
-                return None;
-            }
-            if let Some(host) = self.registered_mount_host(runner) {
-                return host;
-            }
-            let mut hosts: Vec<_> = self
-                .keys_of(&mount.owner)
-                .into_iter()
-                .filter(|key| self.seats.get(key).is_some_and(|seat| seat.agent))
-                .collect();
-            if self.clients.contains_key(&mount.owner) && !self.seats.contains_key(&mount.owner) {
-                hosts.push(mount.owner.clone());
-            }
-            return self.idle_runner_host(hosts, false);
         }
         if self.is_configured_bot(runner) {
             return self.runner_host_unselected(RUMI);

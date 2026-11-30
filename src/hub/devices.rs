@@ -275,32 +275,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_tools_list_real_mounts_and_probe_chat_only_devices() {
+    async fn device_tools_probe_chat_only_devices() {
         let (hub, dir) = hub().await;
         {
             let mut inner = hub.inner.lock().await;
-            let (host, out_host) = join(&mut inner, "desk @a%", true, "");
             let (chat, out_chat) = join(&mut inner, "chat", false, "");
             let (requester, out) = join(&mut inner, "control", false, "");
-            std::fs::write(dir.join("agents/worker.md"), "worker duty").unwrap();
-            inner.mount(&host, "worker", true, None, None);
-            let target = device_agent_target("alice", "desk @a%", "worker");
-            assert_eq!(target, "alice/desk%20%40a%25/worker");
-            assert_eq!(inner.runner_host(&target), Some(host.clone()));
-            inner.devices_request(
-                &requester,
-                "mount".into(),
-                DeviceAction::Assign,
-                target,
-                "worker only".into(),
-                String::new(),
-            );
-            let id = reply(&out, "mount").unwrap()["job_id"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            assert!(frames(&out_host).iter().any(|msg| matches!(msg,
-                ServerMsg::Job { job_id, voice, .. } if job_id == &id && voice == "worker")));
             inner.devices_request(
                 &requester,
                 "chat".into(),
@@ -386,41 +366,6 @@ impl Inner {
                     agent: RUMI.into(),
                 });
             }
-            let mut owned = self.owned_by(host);
-            owned.extend(self.owned_by(&seat.person));
-            owned.sort();
-            owned.dedup();
-            for agent in owned {
-                if agent == RUMI {
-                    continue;
-                }
-                if self
-                    .registered_mount_host(&agent)
-                    .and_then(|registered| registered)
-                    .as_deref()
-                    == Some(host.as_str())
-                {
-                    continue;
-                }
-                endpoints.push(Endpoint {
-                    target: device_agent_target(&seat.person, &seat.device, &agent),
-                    host: host.clone(),
-                    agent,
-                });
-            }
-            for ((agent, person, device), _) in &self.device_mounts {
-                if person == &seat.person
-                    && device == &seat.device
-                    && seat.agent
-                    && crate::agent::backends::duty(&self.data, agent).is_some()
-                {
-                    endpoints.push(Endpoint {
-                        target: device_agent_target(person, device, agent),
-                        host: host.clone(),
-                        agent: agent.clone(),
-                    });
-                }
-            }
         }
         for endpoint in &mut endpoints {
             endpoint.host = self.execution_host(endpoint.host.clone(), endpoint.agent == RUMI);
@@ -492,20 +437,10 @@ impl Inner {
     pub(super) fn device_backends(&self) -> Vec<rumi_core::protocol::Backend> {
         self.device_endpoints()
             .into_iter()
-            .map(|endpoint| {
-                let seat = &self.seats[&endpoint.host];
-                let place = self.device_mounts.get(&(
-                    endpoint.agent.clone(),
-                    seat.person.clone(),
-                    seat.device.clone(),
-                ));
-                rumi_core::protocol::Backend {
-                    name: endpoint.target,
-                    owner: seat.person.clone(),
-                    state: crate::agent::backends::ONLINE.into(),
-                    cwd: place.map(|mount| mount.cwd.clone()).unwrap_or_default(),
-                    context: place.map(|mount| mount.context.clone()).unwrap_or_default(),
-                }
+            .map(|endpoint| rumi_core::protocol::Backend {
+                name: endpoint.target,
+                owner: self.seats[&endpoint.host].person.clone(),
+                state: crate::agent::backends::ONLINE.into(),
             })
             .collect()
     }

@@ -42,42 +42,6 @@ impl Inner {
         }
     }
 
-    fn runner_workdir_issue(&self, runner: &str) -> Option<String> {
-        let (_, device, agent) = rumi_core::protocol::device_agent_parts(runner)?;
-        if agent.trim().is_empty() {
-            return None;
-        }
-        // rumi 随工作空间自动挂载：由该设备上的 runner/TUI 在自身仓库目录执行，
-        // 不登记 device_mounts，且目录按设备各自解析，hub 无需（也不能）预检。
-        if rumi_core::protocol::is_rumi(&agent) {
-            return None;
-        }
-        let mount = self
-            .device_mounts
-            .iter()
-            .find_map(|((name, owner, mounted_device), mount)| {
-                if mounted_device != &device || !name.eq_ignore_ascii_case(&agent) {
-                    return None;
-                }
-                let Some((target_owner, _, _)) = rumi_core::protocol::device_agent_parts(runner)
-                else {
-                    return None;
-                };
-                if target_owner != "*" && !owner.eq_ignore_ascii_case(&target_owner) {
-                    return None;
-                }
-                Some(mount)
-            });
-        let Some(mount) = mount else {
-            return Some(format!("设备 {device} 的执行者 {agent} 缺少工作目录挂载"));
-        };
-        let cwd = mount.cwd.trim();
-        if cwd.is_empty() {
-            return Some(format!("设备 {device} 的执行者 {agent} 未设置工作目录"));
-        }
-        None
-    }
-
     fn is_repository_card(text: &str) -> bool {
         crate::repo_policy::is_repository_card(text)
     }
@@ -113,13 +77,7 @@ impl Inner {
     }
 
     fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
-        self.identity_runner_rejection(runner, text).or_else(|| {
-            if Self::is_repository_card(text) {
-                self.runner_workdir_issue(runner)
-            } else {
-                None
-            }
-        })
+        self.identity_runner_rejection(runner, text)
     }
 
     fn maybe_capture_preference_candidate(
@@ -366,26 +324,19 @@ impl Inner {
         else {
             return;
         };
-        // 同名挂载是现有路由的逻辑仓库绑定；路径由各设备自行解析。
-        // rumi 随工作空间自动挂载，不要求额外的角色标签或 device_mounts 条目。
+        // 只有 rumi 任务改派：rumi 随工作空间在每台设备上可用，路径由各设备自行解析。
+        if !job.rumi {
+            return;
+        }
         let mut candidates: Vec<_> = self
             .device_backends()
             .into_iter()
             .filter_map(|row| {
-                let (owner, device, name) = rumi_core::protocol::device_agent_parts(&row.name)?;
+                let (_, device, name) = rumi_core::protocol::device_agent_parts(&row.name)?;
                 if device == original_device
                     || !(name == agent
                         || rumi_core::protocol::is_rumi(&name)
                             && rumi_core::protocol::is_rumi(&agent))
-                {
-                    return None;
-                }
-                if !job.rumi
-                    && (!self
-                        .device_mounts
-                        .keys()
-                        .any(|(name, _, device)| name == &agent && device == &original_device)
-                        || !self.device_mounts.contains_key(&(name, owner, device)))
                 {
                     return None;
                 }
@@ -417,7 +368,7 @@ impl Inner {
             return;
         };
         let reason = format!(
-            "原设备 {original_device} 离线超过 {}，仓库卡自动改派到 {runner}（同仓库挂载，预检通过）",
+            "原设备 {original_device} 离线超过 {}，仓库卡自动改派到 {runner}（预检通过）",
             Self::format_wait_window(timeout_ms)
         );
         let current = self.jobs.get_mut(&job.id).unwrap();
@@ -617,6 +568,12 @@ impl Inner {
                 } else {
                     from
                 };
+                let runner = if runner.trim().is_empty() {
+                    self.resolve_runner_for_resources(None, &resources)
+                        .unwrap_or_else(|_| RUMI.to_string())
+                } else {
+                    runner
+                };
                 let (task_id, _) = self
                     .start_independent(
                         super::types::HUB_CHAT_HOST,
@@ -800,25 +757,10 @@ impl Inner {
         if self.silent.contains(name) {
             return self.on_dispatch(name, msg);
         }
-        if self
-            .seats
-            .get(name)
-            .is_some_and(|seat| seat.agent && seat.session == crate::client::runner::SESSION)
-        {
-            if let ClientMsg::Mount {
-                name: agent,
-                on: true,
-                cwd,
-                context,
-            } = &msg
-            {
-                return self.mount(name, agent, true, cwd.clone(), context.clone());
-            }
-        }
 
         if self.is_extra(name) {
             match &msg {
-                ClientMsg::Grant { .. } | ClientMsg::Mount { .. } | ClientMsg::Rumi { .. } => {
+                ClientMsg::Grant { .. } | ClientMsg::Rumi { .. } => {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -989,7 +931,7 @@ impl Inner {
                 let resolved = if raw.is_empty() {
                     self.resolve_unqualified_room_runner(name, &text, &resources)
                 } else {
-                    self.resolve_runner_for_sender(name, &text, Some(&raw), &resources)
+                    self.resolve_runner_for_resources(Some(&raw), &resources)
                         .map(|runner| (runner, None))
                 };
                 let (runner, fallback_reason) = match resolved {
@@ -1178,13 +1120,6 @@ impl Inner {
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
-            ClientMsg::Mount {
-                name: who,
-                on,
-                cwd,
-                context,
-            } => return self.mount(name, &who, on, cwd, context),
-            ClientMsg::Ready { name: who, on } => return self.voice_ready(name, &who, on),
             ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
             ClientMsg::Clear { to } => return self.clear(name, to),
             ClientMsg::Compact { to } => {
@@ -1230,7 +1165,7 @@ impl Inner {
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let (runner, fallback_reason) = if ask {
                     if let Some(explicit) = raw.as_deref() {
-                        match self.resolve_runner_for_sender(name, &text, Some(explicit), &[]) {
+                        match self.resolve_runner_for_resources(Some(explicit), &[]) {
                             Ok(runner) => (runner, None),
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
@@ -1911,7 +1846,7 @@ impl Inner {
         host: &str,
         text: &str,
     ) -> Result<(Option<String>, bool), String> {
-        if let Some(explicit) = self.explicit_runner_hint_from_text(host, text)? {
+        if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
             return Ok((Some(explicit), false));
         }
         if let Some(device) = self.link_device_hint(host, text)? {
@@ -1942,11 +1877,7 @@ impl Inner {
         ))
     }
 
-    fn explicit_runner_hint_from_text(
-        &self,
-        host: &str,
-        text: &str,
-    ) -> Result<Option<String>, String> {
+    fn explicit_runner_hint_from_text(&self, text: &str) -> Result<Option<String>, String> {
         let Some(address) = text.trim_start().strip_prefix('@') else {
             return Ok(None);
         };
@@ -1962,7 +1893,7 @@ impl Inner {
         if token.contains('/') {
             return Err("@ 目标暂只支持 bot 名，不支持设备/路径目标".into());
         }
-        if !valid_name(token) {
+        if !rumi_core::protocol::valid_runner(token) {
             return Err("@ 目标须为有效 bot 名（1-24，不能含空白或 /）".into());
         }
         let candidate = if rumi_core::protocol::is_rumi(token) {
@@ -1970,7 +1901,7 @@ impl Inner {
         } else {
             token.to_string()
         };
-        self.resolve_runner_for_sender(host, text, Some(&candidate), &[])
+        self.resolve_runner_for_resources(Some(&candidate), &[])
             .map(Some)
     }
 
@@ -2085,9 +2016,6 @@ impl Inner {
         explicit: Option<&str>,
         resources: &[String],
     ) -> Result<String, String> {
-        if let Some(mounted) = self.resolve_explicit_mount_runner(explicit, None)? {
-            return Ok(mounted);
-        }
         if let Some((owner, device, agent)) =
             explicit.and_then(rumi_core::protocol::device_agent_parts)
         {
@@ -2137,7 +2065,6 @@ impl Inner {
             explicit,
             &names,
             |name| self.runner_host(name).is_some(),
-            |name| self.counts(name),
             |name| {
                 let host = self.runner_host(name)?;
                 if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
@@ -2157,89 +2084,6 @@ impl Inner {
         )
     }
 
-    fn resolve_runner_for_sender(
-        &self,
-        host: &str,
-        text: &str,
-        explicit: Option<&str>,
-        resources: &[String],
-    ) -> Result<String, String> {
-        let explicit = explicit.map(str::trim);
-        if explicit.is_some_and(|name| {
-            !name.contains('/')
-                && !rumi_core::protocol::is_rumi(name)
-                && self.mounts.contains_key(name)
-        }) {
-            let identity = match self.link_device_hint(host, text)? {
-                Some(device) => Some(device),
-                None => self.identity_device_hint(host, text)?,
-            };
-            let preferred = identity
-                .as_deref()
-                .or_else(|| self.seats.get(host).map(|seat| seat.device.as_str()));
-            if let Some(mounted) = self.resolve_explicit_mount_runner(explicit, preferred)? {
-                return Ok(mounted);
-            }
-        }
-        self.resolve_runner_for_resources(explicit, resources)
-    }
-
-    fn resolve_explicit_mount_runner(
-        &self,
-        explicit: Option<&str>,
-        preferred_device: Option<&str>,
-    ) -> Result<Option<String>, String> {
-        let Some(name) = explicit
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && !name.contains('/'))
-        else {
-            return Ok(None);
-        };
-        if rumi_core::protocol::is_rumi(name) || !self.mounts.contains_key(name) {
-            return Ok(None);
-        }
-        let mut devices: Vec<String> = self
-            .device_mounts
-            .keys()
-            .filter(|(agent, _, _)| agent == name)
-            .map(|(_, _, device)| device.clone())
-            .collect();
-        devices.sort();
-        devices.dedup();
-        if let Some(device) = preferred_device.filter(|device| devices.iter().any(|d| d == device))
-        {
-            return self.resolve_device_runner(device, name).map(Some);
-        }
-        let backends = self.device_backends();
-        let online: Vec<_> = devices
-            .iter()
-            .filter(|device| {
-                backends.iter().any(|backend| {
-                    rumi_core::protocol::device_agent_parts(&backend.name)
-                        .is_some_and(|(_, candidate, agent)| candidate == **device && agent == name)
-                })
-            })
-            .collect();
-        if let [device] = online.as_slice() {
-            return self.resolve_device_runner(device, name).map(Some);
-        }
-        match devices.as_slice() {
-            [] => Ok(None),
-            [device] => self.resolve_device_runner(device, name).map(Some),
-            _ => Err(format!(
-                "执行者 {name} 挂载在多个设备；请显式指定：{}",
-                devices
-                    .iter()
-                    .map(|device| format!(
-                        "@{}",
-                        rumi_core::protocol::device_agent_target("*", device, name)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        }
-    }
-
     fn resolve_device_runner(&self, requested: &str, agent: &str) -> Result<String, String> {
         let mut online: Vec<_> = self
             .device_list()
@@ -2251,11 +2095,6 @@ impl Inner {
         online.dedup();
         let mut known = online.clone();
         known.extend(crate::client::device::load_linked_devices(&self.data).devices);
-        known.extend(
-            self.device_mounts
-                .keys()
-                .map(|(_, _, device)| device.clone()),
-        );
         known.extend(self.jobs.values().filter_map(|job| {
             rumi_core::protocol::device_agent_parts(&job.runner).map(|(_, device, _)| device)
         }));

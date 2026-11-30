@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use rumi_core::client::Client;
 
 use rumi_core::protocol::{
-    received_prefix, valid_name, valid_source, Phase, Scope, ServerMsg, DEFAULT_SOURCE,
+    received_prefix, valid_name, valid_runner, valid_source, Phase, Scope, ServerMsg,
+    DEFAULT_SOURCE,
 };
 
 const LOGIN_WAIT: Duration = Duration::from_secs(10);
@@ -158,7 +159,7 @@ where
         if target.contains('/') {
             return Err("--to 暂只支持 bot 名，不支持设备/路径目标".into());
         }
-        if !valid_name(target) {
+        if !valid_runner(target) {
             return Err("--to 目标须为有效 bot 名（1-24，不能含空白或 /）".into());
         }
     }

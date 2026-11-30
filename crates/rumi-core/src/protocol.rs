@@ -452,26 +452,6 @@ pub enum ClientMsg {
         name: String,
         on: bool,
     },
-    /// This client owns a named agent. Each name is its own copilot process.
-    /// Kept across disconnect. Removed only by `/agent -名字`.
-    /// `cwd` and `context` are optional paths on the owner machine. Omit them
-    /// to leave a saved place unchanged. The context value is a file path,
-    /// never the file body.
-    Mount {
-        name: String,
-        on: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        context: Option<String>,
-    },
-    /// Owner reports whether that mounted copilot process can take work.
-    /// Not written to agents.json. Cleared when the owner disconnects.
-    Ready {
-        name: String,
-        #[serde(default)]
-        on: bool,
-    },
     /// Editor speaking as rumi. `to` is the asker being answered or notified.
     Rumi {
         to: String,
@@ -521,8 +501,7 @@ pub struct GatewayDiag {
     pub request_id: String,
 }
 
-/// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.
-/// `ready` and `online` can take Assign and `@name`. `mounted` is saved, owner away.
+/// One peer agent or device target in the room. `state` is `online` or `ready`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Backend {
     pub name: String,
@@ -530,12 +509,6 @@ pub struct Backend {
     #[serde(default)]
     pub owner: String,
     pub state: String,
-    /// Working directory on the owner machine. Empty means the owner's current directory.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub cwd: String,
-    /// Path of the role file. Empty means none. The file body is not on the wire.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub context: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,19 +640,15 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_jobs: Option<usize>,
         peers: Vec<String>,
-        /// Peer agents and counted mounts. A mount counts only with `agents/{name}.md`.
-        /// A counted name stays listed when its owner is away.
+        /// Peer agents that are connected now.
         #[serde(default)]
         agents: Vec<String>,
         room: Vec<Hist>,
         dm: Vec<Hist>,
-        /// Counted mounts this client owns. Restored after reconnect.
-        #[serde(default)]
-        owned: Vec<String>,
         /// Live clients. The same `name` may appear more than once. Old hubs omit this.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         devices: Vec<Device>,
-        /// mounted / online / ready for each named backend. Empty on older hubs.
+        /// online / ready for each peer agent or device target. Empty on older hubs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backends: Vec<Backend>,
     },
@@ -1412,9 +1381,15 @@ pub fn nid() -> String {
     format!("{:x}-{:x}", now_ms(), N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Peer or seat name. rumi and its aliases are reserved, so no client can take them.
 pub fn valid_name(name: &str) -> bool {
     let n = name.chars().count();
     !is_rumi(name) && (1..=24).contains(&n) && !name.chars().any(|c| c.is_whitespace() || c == '/')
+}
+
+/// Name a task can be assigned to: rumi (or an alias) or any valid peer/bot name.
+pub fn valid_runner(name: &str) -> bool {
+    is_rumi(name) || valid_name(name)
 }
 
 /// Label on a dispatched task. Not a peer name: spaces are allowed. `rumi` is allowed.

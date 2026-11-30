@@ -1,17 +1,17 @@
 # rumi
 
-**多客户端协作聊天室**：一台机器跑 Hub，桌面端挂载本地 agent（LLM + rig + 内置工具构成的执行体）负责执行与编辑，其他客户端只聊天。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
+**多客户端协作聊天室**：一台机器跑 Hub，桌面端运行 rumi（LLM + rig + 内置工具构成的执行体）负责执行与编辑，其他客户端只聊天。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
 
 ## 一句话架构
 
 ```
 [桌面 TUI/runner] ──TCP──> [Hub (rumi serve)] <──HTTP── [外部调用方]
         │                         │
-        └── 本地 agent 进程 ──>  [挂载的 agent 们]
+        └── 本地 rumi 执行端
 ```
 
 - **Hub**：权威中心，管路由、任务队列、设备注册、AIDE 会话桥。
-- **桌面端**：可挂载 agent（执行者），可挂多个 named agent。
+- **桌面端**：带 rumi 执行端，接任务并编辑。
 - **Runner**：无界面执行端，同机多端只一个持执行权。
 - **rumi-core crate**：线协议 + TCP 客户端，被 `rumi` 二进制复用。
 
@@ -35,10 +35,9 @@ rumi runner
 
 | 概念 | 说明 |
 |---|---|
-| **Hub** | 单点权威，管任务调度、设备、agent 路由 |
-| **Agent** | 挂载在桌面/runner 上的本地执行体（LLM + rig + 内置工具），按名字路由任务 |
+| **Hub** | 单点权威，管任务调度、设备、执行路由 |
 | **Task** | `/task` 或 `rumi send` 创建，持久化到 `log/queue.json`，支持优先级与资源锁 |
-| **rumi** | 内置统一 agent，自动挂在编辑工作区，别名 `@rumi` |
+| **rumi** | 唯一执行者（LLM + rig + 内置工具），随编辑工作区在桌面/runner 上运行，别名 `@rumi` |
 | **AIDE** | 原生 HTTP/WS 桥接 MaxIOT AIDE 会话，由 `rumi_aide` 工具调用 |
 | **rumi_plan** | 结构化 todo 上报工具，桌面显示步骤与完成比例 |
 | **Custom tools** | `src/agent/tools/` 注册的本地工具，模型可调用（含 `rumi_bot` / `rumi_task` / `rumi_plan` / `rumi_cron` / `rumi_note` / `rumi_aide`） |
@@ -92,7 +91,7 @@ cargo test --lib agent  # agent 模块测试
 
 ## 数据目录
 
-默认 `~/.rumi/`，含：`agents.json`、`mcp.json`、`aide.json`、`notify.json`、`permissions.json`、`log/`（任务、聊天、轮次日志）。
+默认 `~/.rumi/`，含：`mcp.json`、`aide.json`、`notify.json`、`permissions.json`、`log/`（任务、聊天、轮次日志）。
 
 ## 版本
 

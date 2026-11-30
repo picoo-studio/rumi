@@ -153,7 +153,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             agents,
             room,
             dm,
-            owned,
             devices,
             backends,
             ..
@@ -165,9 +164,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.peers = peers;
             ui.devices = devices;
             ui.agents = agents;
-            ui.mounts = owned;
             ui.backends = backends;
-            sync_places(ui);
             for item in room {
                 if !seen_hist(ui, &item) {
                     apply_hist(ui, item);
@@ -194,7 +191,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.agents = agents;
             ui.devices = devices;
             ui.backends = backends;
-            sync_places(ui);
         }
         ServerMsg::Name { name } => {
             crate::agent::tools::devices::set_owner(&name);

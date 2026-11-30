@@ -1,7 +1,7 @@
 //! Headless transport for the shared execution engine; never starts a hub.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,8 @@ use super::execution::{finish, job_in_clear, run_plain, run_rumi, JobReq};
 use super::handshake::{send_join_and_confirm, write_msg_with_timeout, CONNECT_TIMEOUT};
 use super::run_log::RunLog;
 use super::ClientOpts;
-use crate::agent::{backends, llm};
-use rumi_core::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
+use crate::agent::llm;
+use rumi_core::protocol::{ClientKind, ClientMsg, Scope, ServerMsg};
 use rumi_core::wire::{read_msg, skippable_frame};
 
 pub(crate) const SESSION: &str = "headless-runner";
@@ -34,31 +34,6 @@ fn instance_lock(data: &Path) -> Result<std::fs::File, Box<dyn std::error::Error
     lock.try_lock()
         .map_err(|e| format!("已有 runner，或无法取得 runner.lock：{e}"))?;
     Ok(lock)
-}
-
-fn place_error_for_device(error: String, device: &str) -> String {
-    format!("{error}（执行设备：{device}）")
-}
-
-fn available_mounts(
-    data: &Path,
-    owner: &str,
-    mounts: &HashMap<String, backends::Mount>,
-) -> HashMap<String, backends::Mount> {
-    mounts
-        .iter()
-        .filter(|(agent, mount)| agent.as_str() != RUMI && mount.owner == owner)
-        .filter_map(|(agent, mount)| {
-            if backends::duty(data, agent).is_some() {
-                Some((agent.clone(), mount.clone()))
-            } else {
-                let message = format!("本机缺少 agents/{agent}.md 职责正文，暂不启用该 agent");
-                eprintln!("{message}");
-                crate::log_err(data, &message);
-                None
-            }
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,7 +227,6 @@ impl Running {
         source_device: &str,
         bin: &Path,
         cwd: &Path,
-        context: Option<String>,
         seat_can_edit: bool,
         allow_tools: bool,
     ) {
@@ -375,7 +349,7 @@ impl Running {
                 )
                 .await;
             } else {
-                run_plain(job, net, bin, cwd, allow_tools, rx, context, Some(relay_tx)).await;
+                run_plain(job, net, bin, cwd, allow_tools, rx, Some(relay_tx)).await;
             }
             let _ = chunk_task.await;
             id
@@ -399,7 +373,7 @@ pub(crate) async fn connection_once(
     rumi_core::tcp::tune_socket(&sock);
     let (mut read, mut write) = sock.into_split();
     let device = super::device::stable_device(&opts.data);
-    let rows = send_join_and_confirm(
+    send_join_and_confirm(
         &mut read,
         &mut write,
         &ClientMsg::Join {
@@ -433,67 +407,9 @@ pub(crate) async fn connection_once(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let mut all_mounts = backends::load(&opts.data);
-    let mut mounts = available_mounts(&opts.data, &name, &all_mounts);
-    let mut sync_rows = Vec::new();
-    let mut changed = false;
-    for (agent, mount) in mounts.iter_mut() {
-        let (cwd, context) = backends::check_paths(
-            (!mount.cwd.is_empty()).then_some(mount.cwd.as_str()),
-            (!mount.context.is_empty()).then_some(mount.context.as_str()),
-        )?;
-        let cwd = cwd.map(|value| crate::client::device::normalize_home_path(&value));
-        if mount.cwd != cwd.clone().unwrap_or_default() {
-            mount.cwd = cwd.clone().unwrap_or_default();
-            changed = true;
-        }
-        if mount.context != context.clone().unwrap_or_default() {
-            mount.context = context.clone().unwrap_or_default();
-            changed = true;
-        }
-        sync_rows.push((agent.clone(), cwd, context));
-    }
-    if changed {
-        all_mounts.extend(mounts.clone());
-        backends::save(&opts.data, &all_mounts);
-    }
-
-    for (agent, cwd, context) in sync_rows {
-        write_msg_with_timeout(
-            &mut write,
-            &ClientMsg::Mount {
-                name: agent,
-                on: true,
-                cwd,
-                context,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    let mut places: HashMap<String, (String, String)> = rows
-        .into_iter()
-        .map(|row| (row.name, (row.cwd, row.context)))
-        .collect();
-    let local_agents: HashSet<_> = mounts.keys().cloned().collect();
-    places.extend(
-        mounts
-            .into_iter()
-            .map(|(agent, mount)| (agent, (mount.cwd, mount.context))),
-    );
-    let mut local_targets: HashMap<_, _> = local_agents
-        .iter()
-        .map(|agent| {
-            (
-                rumi_core::protocol::device_agent_target(&name, &device, agent),
-                agent.clone(),
-            )
-        })
-        .collect();
     let (net, mut outgoing) = mpsc::channel(64);
     let _reporter = crate::device_state::report(opts.data.clone(), cwd.to_path_buf(), net.clone());
     let mut running = Running::new();
-    let mut pulses = llm::subscribe_voices();
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
     heartbeat_tick.tick().await;
     let mut probe = None;
@@ -520,18 +436,6 @@ pub(crate) async fn connection_once(
                         Some(Ok(id)) => { running.jobs.remove(&id); },
                         Some(Err(error)) => break 'connection Err(format!("执行任务退出：{error}")),
                         None => {},
-                    }
-                }
-                changed = pulses.changed() => {
-                    if changed.is_ok() {
-                        let pulse = pulses.borrow().clone();
-                        if local_agents.contains(&pulse.name) {
-                            if let Err(error) = write_msg_with_timeout(&mut write, &ClientMsg::Ready {
-                                name: pulse.name, on: pulse.ready,
-                            }).await {
-                                break 'connection Err(error.to_string());
-                            }
-                        }
                     }
                 }
                 _ = heartbeat_tick.tick() => {
@@ -586,26 +490,8 @@ pub(crate) async fn connection_once(
                             {
                                 break 'connection Err("hub 返回了无效 runner 登录名".into());
                             }
-                            let old = std::mem::replace(&mut name, renamed);
+                            name = renamed;
                             opts.name = Some(name.clone());
-                            let mut saved = backends::load(&opts.data);
-                            let mut changed = false;
-                            for mount in saved.values_mut() {
-                                if mount.owner == old {
-                                    mount.owner = name.clone();
-                                    changed = true;
-                                }
-                            }
-                            if changed {
-                                backends::save(&opts.data, &saved);
-                            }
-                            local_targets = local_agents
-                                .iter()
-                                .map(|agent| (
-                                    rumi_core::protocol::device_agent_target(&name, &device, agent),
-                                    agent.clone(),
-                                ))
-                                .collect();
                         }
                         ServerMsg::McpConfig { config: Some(config) } => {
                             if let Err(error) = crate::client::device::import_mcp_config_if_missing(
@@ -620,19 +506,7 @@ pub(crate) async fn connection_once(
                             if job.scope == Scope::Dm && !opts.accept_dm {
                                 finish(&net, &job, Err("未接受私信任务".into())).await;
                             } else {
-                                let place = places.get(&job.voice);
-                                let mut dir =
-                                    match place.map(|p| p.0.as_str()).filter(|p| !p.is_empty()) {
-                                    Some(raw) => match backends::resolve_place_dir(raw) {
-                                        Ok(dir) => dir,
-                                        Err(error) => {
-                                            finish(&net, &job, Err(place_error_for_device(error, &device)))
-                                            .await;
-                                            continue 'connection;
-                                        }
-                                    },
-                                    None => cwd.to_path_buf(),
-                                };
+                                let mut dir = cwd.to_path_buf();
                                 if should_isolate_repo_edit_task(&job) {
                                     match prepare_repo_task_dir(&job, &dir) {
                                         Ok(task_dir) => dir = task_dir,
@@ -642,7 +516,6 @@ pub(crate) async fn connection_once(
                                         }
                                     }
                                 }
-                                let context = place.map(|p| p.1.clone()).filter(|p| !p.is_empty());
                                 running.start(
                                     job,
                                     net.clone(),
@@ -650,7 +523,6 @@ pub(crate) async fn connection_once(
                                     &device,
                                     bin,
                                     &dir,
-                                    context,
                                     opts.edit,
                                     opts.allow_tools,
                                 );
@@ -663,15 +535,6 @@ pub(crate) async fn connection_once(
                             for (cancel, job) in running.jobs.values() {
                                 if !job.task && job_in_clear(job, scope, &a, &b, &name) {
                                     let _ = cancel.send(true);
-                                }
-                            }
-                        }
-                        ServerMsg::Presence { backends, .. } => {
-                            for row in backends {
-                                if let Some(agent) = local_targets.get(&row.name) {
-                                    places.insert(agent.clone(), (row.cwd, row.context));
-                                } else if !local_agents.contains(&row.name) {
-                                    places.insert(row.name, (row.cwd, row.context));
                                 }
                             }
                         }
@@ -829,7 +692,6 @@ mod tests {
             agents: Vec::new(),
             room: Vec::new(),
             dm: Vec::new(),
-            owned: Vec::new(),
             devices: Vec::new(),
             backends: Vec::new(),
         }
