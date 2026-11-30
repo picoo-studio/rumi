@@ -1676,8 +1676,15 @@ async fn run_gateway_turn(
         return result;
     }
     let request_time = rumi_core::protocol::stamp();
+    let mut system = String::from("你是 rumi 的执行助手。输出可读结论，必要时给出下一步。");
+    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
+    let block = crate::agent::rule_notes::preamble_block(cap);
+    if !block.is_empty() {
+        system.push('\n');
+        system.push_str(&block);
+    }
     let messages = json!([
-        {"role":"system","content":"你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"},
+        {"role":"system","content":system},
         {"role":"user","content":opts.prompt}
     ]);
     let (result, http) = match chat_completion_with_http(&config, messages).await {

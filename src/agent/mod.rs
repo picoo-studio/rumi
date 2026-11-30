@@ -13,6 +13,7 @@ pub(crate) mod rig_hook;
 pub(crate) mod rig_loop;
 pub(crate) mod rig_memory;
 pub(crate) mod rig_rmcp;
+pub(crate) mod rule_notes;
 pub(crate) mod task_thread;
 pub(crate) mod tools;
 pub(crate) mod turn_stats;

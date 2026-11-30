@@ -82,6 +82,9 @@ pub(crate) struct ChatConfig {
     /// Newest history kept as original text when compacting.
     #[serde(default = "default_keep_recent_tokens")]
     pub keep_recent_tokens: u64,
+    /// Max characters of R- rule-note summaries injected into the session preamble.
+    #[serde(default = "default_rule_notes_preamble_max_chars")]
+    pub rule_notes_preamble_max_chars: u64,
     pub timeout_ms: u64,
     #[serde(default = "default_turn_log_active_max_bytes")]
     pub turn_log_active_max_bytes: u64,
@@ -126,6 +129,12 @@ fn default_reserve_tokens() -> u64 {
 
 fn default_keep_recent_tokens() -> u64 {
     DEFAULT_KEEP_RECENT_TOKENS
+}
+
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_000;
+
+fn default_rule_notes_preamble_max_chars() -> u64 {
+    DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS
 }
 
 fn default_turn_log_active_max_bytes() -> u64 {
@@ -175,6 +184,7 @@ impl Default for ChatConfig {
             context_window_tokens: default_context_window_tokens(),
             reserve_tokens: default_reserve_tokens(),
             keep_recent_tokens: default_keep_recent_tokens(),
+            rule_notes_preamble_max_chars: default_rule_notes_preamble_max_chars(),
             timeout_ms: default_gateway_timeout_ms(),
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),

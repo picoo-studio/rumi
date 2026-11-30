@@ -25,7 +25,7 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|| crate::cli::data_dir(None))
 }
 
-fn notes_dir() -> PathBuf {
+pub(crate) fn notes_dir() -> PathBuf {
     data_dir().join("notes")
 }
 

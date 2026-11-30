@@ -28,6 +28,19 @@ pub(crate) const RIG_PREAMBLE: &str = concat!(
     include_str!("../../agents/rumi.md")
 );
 
+fn session_preamble(config: &ChatConfig) -> String {
+    let mut text = RIG_PREAMBLE.to_string();
+    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
+    let block = crate::agent::rule_notes::preamble_block(cap);
+    if !block.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&block);
+    }
+    text
+}
+
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     json!({
         "chat_template_kwargs": {
@@ -154,8 +167,9 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
+        let preamble = session_preamble(config);
         let agent = AgentBuilder::new(model.clone())
-            .preamble(RIG_PREAMBLE)
+            .preamble(&preamble)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools.clone())
             .add_hook(brakes.hook())
@@ -178,7 +192,7 @@ pub(crate) async fn run(
         let started = Instant::now();
         let mut prepared = plan_context(
             settings,
-            RIG_PREAMBLE,
+            &preamble,
             &tools_blob,
             &turns,
             &opts.prompt,
