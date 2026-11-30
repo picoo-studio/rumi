@@ -193,7 +193,7 @@ card:
       check: 每个文件 sha256 一致；失败则不进入第 3 步
     3 分析: target=只读 archive 内容，按 agent 策略 / rumi 机制 / 噪声分类，引用 id+时间戳，脱敏
       check: analysis.md 存在；每条结论有引用
-    4 去重与选题: target=对比 data/cron/cron-proposals.jsonl（提案/已合入/已拒绝），选 ≤3 条，写任务卡格式
+    4 去重与选题: target=人工形成 ≤3 条改进建议并给出证据；不写入自动建卡协议
       check: 无重复；每条有落点/改动/验收
     5 移除: target=从活跃列表移除（复用 TaskAction::Delete 语义，标记 archived 指向归档路径）
       check: 验收第 2 条
@@ -201,7 +201,7 @@ card:
       check: 已知 6 个失败不变；agents/*.md 建议只写进 PR 描述
       deps: [4]  parallel: [5]
     7 开 PR: target=gh pr create --draft，模板：证据 / 问题归类 / 改动点 / 验收 / 风险
-      check: PR 为 draft，链接回写 run 记录与 cron-proposals.jsonl
+      check: PR 为 draft，链接回写 run 记录
 dry_run 时：只做 1、3、4，输出清单与分析，不归档、不移除、不开 PR。
 ```
 
@@ -216,7 +216,7 @@ dry_run 时：只做 1、3、4，输出清单与分析，不归档、不移除�
 | S3 调度器 | hub tick、补跑一次、防重、overlap、机器归属、结果回写、自动暂停 | 新 `src/hub/cron.rs`；`src/hub/mod.rs`（挂载 tick）；`src/hub/jobs.rs`（终态回调一行） | S1 S2 | S4 | hub 测试（假时钟） |
 | S4 协议+TUI | `ClientMsg::Cron{list,toggle,run,dry,delete}`、Cron 页、按键；Tasks「待开始」只读预约行（24h 内，回车跳 Cron）、Cron 回车跳上次运行任务、任务详情「来自定时：<名称>」跳转；协议需下发每条 Cron 的 `next_run`/`name`/`last.task_id` 预约数据（新字段带 serde 默认）；`SourceKind::Cron` 也在本 slice 加（会进任务协议） | `src/client/tui/cron.rs`（新）；`tasks.rs`（Page/toggle）；`input.rs`（分发）；`commands.rs`（/cron）；protocol | S1 | S3 | TUI 渲染/按键单测 |
 | S5 对话创建 | 槽位机、确认卡片、落库 | 新 `src/agent/cron_wizard.rs`；prompt.rs 一段 | S1 S2 | S3 S4 | 单测：规则填槽、缺槽追问、确认后才落库 |
-| S6 内置示例 | F 节模板 + 归档/移除工具 + 提案去重表 | 新 `src/dispatch_log/archive_clean.rs`；`data/cron/cron-proposals.jsonl` | S1 S3 | — | 集成测试：dry-run 不动数据；正式运行 sha256 一致 |
+| S6 内置示例 | F 节模板 + 归档/移除工具 | 新 `src/dispatch_log/archive_clean.rs` | S1 S3 | — | 集成测试：dry-run 不动数据；正式运行 sha256 一致 |
 
 S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不代为重启）；S1–S3、S5、S6 不改已有协议字段。
 
@@ -252,28 +252,6 @@ S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不
 
 无。（默认值如保留期 90 天、连续失败 3 次、每日 03:00 沿用对话引导；Cron 页支持空格停用/继续，其余管理走对话。）
 
-## 复盘产物自动建卡（已实现）
+## 复盘行为
 
-cron 普通运行完成时，Hub 读取终稿中的 `RUMI_PROPOSALS <单行 JSON 数组>`，
-复用 `jobs::task::save` 原子保存独立修复任务。无该标记不建卡；dry-run、失败、
-取消、blocked 不建卡也不恢复原业务任务。此节替代 F 节「复盘后直接实施」：
-复盘单次收口，不自行生成只读核对／续审链，不自动合入代码。
-
-```json
-[{"action":"fix","card":{"title":"修复虚构计数","goal":"虚构灯塔不重复计数","kind":"code","scope_note":"fiction/lighthouse","no_go":[],"acceptance":["虚构计数正确"],"steps":[]},"files":["fiction/lighthouse.rs"],"territories":["fiction/lighthouse"],"checks":[{"type":"test","text":"虚构计数正确","how":"cargo test fictional_counter"}],"product_decision":false,"large_change":false}]
-```
-
-完整输出行须以前述 `RUMI_PROPOSALS ` 开头。`action=fix` 才建卡，`review` 只记录
-在原终稿，不建后续任务；未知 action 或损坏 JSON 明确通知并把本次运行记失败，
-不自动重试。先校验全部提案再保存；保存失败明确报错，已成功保存的卡由稳定 ID
-去重，不覆盖。后续人工再次运行也不会恢复已删除、已结束或已被人工修改的同卡。
-
-G1 为单领地且 1–2 个文件，或纯 `agents/*.md` 文案；每条验收均须有对应的
-`cmd/test` 和非空 `how`。产品取舍、大改、其余跨模块／范围不清／非自动验收均归 G2。
-本期两类均创建 **planned**（不自动 queued）；G2 在结果和禁区／执行正文中标记
-「待人审，未经明确授权不得启动实施」。任务保留原验收、范围、禁区、决策、步骤、
-逐项验收方式、来源 task/run 引用，文件作为资源领地；执行者继承实际运行任务。
-去重键为提出人、规范空白后的目标和排序去重的相对文件路径，不绑定人名、
-机器名、cron ID、运行 ID 或具体业务词。修复卡不携带生成提案契约，避免递归产卡。
-
-定向验收：`cargo test --lib hub::cron::improve::tests::cron_improve`。
+Cron 运行只执行任务卡定义的工作，并按运行状态记录结果。Hub 不解析终稿中的提案标记，不从复盘输出自动建任务或派发 G1 修复。self-heal 仅汇总符合阈值且尚未复盘、尚未在仓库修复的失败签名，并将摘要交给配置的执行者；后续修复由正常任务流程处理。
