@@ -3,7 +3,8 @@
 //! 职责单一：只管笔记的写入、列表、读取。
 //! - 不做删除：破坏性操作走 `shell`，须显式授权。
 //! - 不碰其他路径：任意文件读写是 `read`/`write` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
-//! - 不做任务/记忆状态：那是 `rumi_task` / `rumi_bot` 的地盘。
+//! - 这也是用户要求记下的规则或长期约定的入口；不要写进 rumi_bot 或某个 agent。
+//! - 不做任务状态：那是 `rumi_task` 的地盘。
 //! 更新即覆盖：先 `get` 全文，改完再 `write` 同名。
 
 use std::path::{Path, PathBuf};
@@ -148,7 +149,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "Persistent notes anchored to the data directory ({data}/notes/, default ~/.rumi/notes/); the tool fixes the root so relative-path writes can never land in a repo. Actions: write (upsert markdown note by name), get (read full text), list (name/bytes/mtime, newest first). To update, get then write the full replacement under the same name. It never deletes (destructive removal is shell with approval), never touches paths outside notes/ (use read/write for that), and never stores task or bot state (use rumi_task / rumi_bot)."
+        "Persistent notes and long-lived rules the user asks you to remember, anchored to {data}/notes/ (default ~/.rumi/notes/). This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (upsert markdown by name), get (read full text), list (name/bytes/mtime, newest first). To update, get then write the full replacement under the same name. It never deletes (destructive removal is shell with approval), never touches paths outside notes/ (use read/write for that), and never stores task state (use rumi_task)."
     }
 
     fn parameters(&self) -> Value {

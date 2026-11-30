@@ -18,8 +18,6 @@ struct Args {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
-    memory: Option<String>,
-    #[serde(default)]
     include_archived: bool,
     #[serde(default)]
     session_id: Option<String>,
@@ -46,8 +44,6 @@ enum Action {
     Get,
     Update,
     Archive,
-    SetMemory,
-    GetMemory,
     StartSession,
     StopSession,
     ListSessions,
@@ -63,8 +59,6 @@ impl Action {
             "get" => Ok(Self::Get),
             "update" => Ok(Self::Update),
             "archive" => Ok(Self::Archive),
-            "set_memory" => Ok(Self::SetMemory),
-            "get_memory" => Ok(Self::GetMemory),
             "start_session" => Ok(Self::StartSession),
             "stop_session" => Ok(Self::StopSession),
             "list_sessions" => Ok(Self::ListSessions),
@@ -161,7 +155,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused. Task work goes through rumi_task (create, or handoff to another executor); follow-up questions on a task come only from the user in Ruminations. start_session only opens a plain session, never starts task work (use rumi_task.create). Use rumi_plan for in-session checklists, rumi_task.verify for official acceptance, rumi_aide for unbound AIDE sessions, rumi_reach for devices, and rumi_cron for schedules."
+        "Manage configured bot identities and bot-to-bot messaging: create/list/get/update/archive, start/stop/list sessions, and send/list_messages. This is not a memory or rules store for rumi or the current assistant; persistent notes and long-lived rules go to rumi_note. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused. Task work goes through rumi_task (create, or handoff to another executor); follow-up questions on a task come only from the user in Ruminations. start_session only opens a plain session, never starts task work (use rumi_task.create). Use rumi_plan for in-session checklists, rumi_task.verify for official acceptance, rumi_aide for unbound AIDE sessions, rumi_reach for devices, and rumi_cron for schedules."
     }
 
     fn parameters(&self) -> Value {
@@ -169,11 +163,10 @@ impl Tool for Bot {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","get","update","archive","set_memory","get_memory","start_session","stop_session","list_sessions","send","list_messages"]},
+                "action":{"type":"string","enum":["create","list","get","update","archive","start_session","stop_session","list_sessions","send","list_messages"]},
                 "bot":{"type":"string","description":"bot 名（1-24，不含空白和 /）"},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
-                "memory":{"type":"string","description":"bot 初始记忆模板"},
                 "include_archived":{"type":"boolean","description":"list 是否包含已归档 bot"},
                 "session_id":{"type":"string","description":"会话 ID（stop_session）"},
                 "title":{"type":"string","description":"会话标题（start_session）"},
@@ -239,14 +232,24 @@ fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, S
         Action::Get => get_bot(&bots, &args),
         Action::Update => update_bot(data, &mut bots, &args),
         Action::Archive => archive_bot(data, &mut bots, &args),
-        Action::SetMemory => set_memory(data, &mut bots, &args),
-        Action::GetMemory => get_memory(&bots, &args),
         Action::StartSession => start_session(data, &bots, &mut sessions, &args),
         Action::StopSession => stop_session(data, &mut sessions, &args),
         Action::ListSessions => list_sessions(&sessions, &args),
         Action::Send => send_between_bots(data, &bots, &mut messages, &args),
         Action::ListMessages => list_messages(&messages, &args),
     }
+}
+
+
+fn bot_view(entry: &BotRecord) -> Value {
+    json!({
+        "bot": entry.bot,
+        "display_name": entry.display_name,
+        "description": entry.description,
+        "archived": entry.archived,
+        "created_ms": entry.created_ms,
+        "updated_ms": entry.updated_ms,
+    })
 }
 
 fn create_bot(data: &Path, bots: &mut Vec<BotRecord>, args: &Args) -> Result<Value, String> {
@@ -269,14 +272,14 @@ fn create_bot(data: &Path, bots: &mut Vec<BotRecord>, args: &Args) -> Result<Val
             .unwrap_or_default()
             .trim()
             .to_string(),
-        memory: args.memory.clone().unwrap_or_default().trim().to_string(),
+        memory: String::new(),
         archived: false,
         created_ms: now,
         updated_ms: now,
     };
     bots.push(record.clone());
     save_json(&bots_path(data), bots)?;
-    Ok(json!({"ok":true,"bot":record}))
+    Ok(json!({"ok":true,"bot":bot_view(&record)}))
 }
 
 fn list_bots(
@@ -290,10 +293,11 @@ fn list_bots(
         .cloned()
         .collect();
     rows.sort_by_key(|entry| std::cmp::Reverse(entry.updated_ms));
-    let capped = rows
-        .into_iter()
+    let capped: Vec<Value> = rows
+        .iter()
         .take(limit.unwrap_or(200))
-        .collect::<Vec<_>>();
+        .map(bot_view)
+        .collect();
     Ok(json!({"count":capped.len(),"items":capped}))
 }
 
@@ -301,7 +305,7 @@ fn get_bot(bots: &[BotRecord], args: &Args) -> Result<Value, String> {
     let bot = required_bot(args.bot.clone(), "get")?;
     let found = bots.iter().find(|entry| entry.bot == bot);
     match found {
-        Some(entry) => Ok(json!({"bot":entry})),
+        Some(entry) => Ok(json!({"bot":bot_view(entry)})),
         None => Err(format!("bot 不存在：{bot}")),
     }
 }
@@ -318,11 +322,8 @@ fn update_bot(data: &Path, bots: &mut [BotRecord], args: &Args) -> Result<Value,
     if let Some(description) = &args.description {
         entry.description = description.trim().to_string();
     }
-    if let Some(memory) = &args.memory {
-        entry.memory = memory.trim().to_string();
-    }
     entry.updated_ms = rumi_core::protocol::now_ms();
-    let updated = entry.clone();
+    let updated = bot_view(entry);
     save_json(&bots_path(data), bots)?;
     Ok(json!({"ok":true,"bot":updated}))
 }
@@ -335,38 +336,9 @@ fn archive_bot(data: &Path, bots: &mut [BotRecord], args: &Args) -> Result<Value
         .ok_or_else(|| format!("bot 不存在：{bot}"))?;
     entry.archived = true;
     entry.updated_ms = rumi_core::protocol::now_ms();
-    let archived = entry.clone();
+    let archived = bot_view(entry);
     save_json(&bots_path(data), bots)?;
     Ok(json!({"ok":true,"bot":archived}))
-}
-
-fn set_memory(data: &Path, bots: &mut [BotRecord], args: &Args) -> Result<Value, String> {
-    let bot = required_bot(args.bot.clone(), "set_memory")?;
-    let memory = args
-        .memory
-        .clone()
-        .ok_or("set_memory 需要 memory")?
-        .trim()
-        .to_string();
-    let entry = bots
-        .iter_mut()
-        .find(|entry| entry.bot == bot)
-        .ok_or_else(|| format!("bot 不存在：{bot}"))?;
-    entry.memory = memory;
-    entry.updated_ms = rumi_core::protocol::now_ms();
-    let result_bot = entry.bot.clone();
-    let result_memory = entry.memory.clone();
-    save_json(&bots_path(data), bots)?;
-    Ok(json!({"ok":true,"bot":result_bot,"memory":result_memory}))
-}
-
-fn get_memory(bots: &[BotRecord], args: &Args) -> Result<Value, String> {
-    let bot = required_bot(args.bot.clone(), "get_memory")?;
-    let entry = bots
-        .iter()
-        .find(|entry| entry.bot == bot)
-        .ok_or_else(|| format!("bot 不存在：{bot}"))?;
-    Ok(json!({"bot":entry.bot,"memory":entry.memory}))
 }
 
 fn start_session(
@@ -601,14 +573,34 @@ mod tests {
         let root = temp_data_dir("create-get");
         let created = execute(
             &root,
-            &json!({"action":"create","bot":"buffet","memory":"first memory"}),
+            &json!({"action":"create","bot":"buffet"}),
             None,
         )
         .unwrap();
         assert_eq!(created["ok"], true);
         let got = execute(&root, &json!({"action":"get","bot":"buffet"}), None).unwrap();
         assert_eq!(got["bot"]["bot"], "buffet");
-        assert_eq!(got["bot"]["memory"], "first memory");
+        assert!(got["bot"].get("memory").is_none());
+    }
+
+    #[test]
+    fn memory_actions_and_fields_are_rejected() {
+        let root = temp_data_dir("no-memory");
+        execute(&root, &json!({"action":"create","bot":"buffet"}), None).unwrap();
+        let err = execute(
+            &root,
+            &json!({"action":"set_memory","bot":"buffet","memory":"rule"}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("未知 action"), "{err}");
+        let err = execute(
+            &root,
+            &json!({"action":"create","bot":"other","memory":"rule"}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("rumi_bot 参数无效"), "{err}");
     }
 
     #[test]
