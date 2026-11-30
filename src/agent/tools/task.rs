@@ -52,6 +52,12 @@ pub(crate) enum TaskToolRequest {
         text: String,
         from: String,
     },
+    /// 改派卡住或排队的任务（仅 action=reassign 使用）。
+    Reassign {
+        task_id: String,
+        runner: String,
+        from: String,
+    },
     Answer {
         answer: rumi_core::protocol::TaskAnswer,
         from: String,
@@ -82,6 +88,7 @@ enum Action {
     Board,
     Show,
     Handoff,
+    Reassign,
     Update,
     Link,
     Answer,
@@ -102,6 +109,7 @@ impl Action {
             "board" => Ok(Self::Board),
             "show" => Ok(Self::Show),
             "handoff" => Ok(Self::Handoff),
+            "reassign" => Ok(Self::Reassign),
             "update" => Ok(Self::Update),
             "link" => Ok(Self::Link),
             "answer" => Ok(Self::Answer),
@@ -131,6 +139,8 @@ struct TaskArgs {
     assignee_bot: Option<String>,
     #[serde(default)]
     handoff_to_bot: Option<String>,
+    #[serde(default)]
+    reassign_to_bot: Option<String>,
     #[serde(default)]
     to: Option<String>,
     #[serde(default)]
@@ -177,7 +187,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage persistent task lifecycle across sessions: create/list/board/show/handoff/answer/update/link/pause/stop/delete/resume/start/verify. start starts a planned, queued, paused, blocked, or cancelled task and keeps progress. resume continues a paused, blocked, failed, or completed task from the first unfinished step; a cancelled task must use start, not resume. stop ends the task; cancel is accepted only as an alias of stop and is not a separate action. verify writes the official acceptance conclusions (pass/fail/unverified with evidence) used by the completion gate. Follow-up questions on a task are sent only by the user from the Ruminations page; this tool cannot send them. Use rumi_plan for in-session checklist and the to-check list only; official acceptance goes through verify. Use rumi_bot.send for bot-to-bot notices. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
+        "Manage persistent task lifecycle across sessions: create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify. start starts a planned, queued, paused, blocked, or cancelled task and keeps progress. resume continues a paused, blocked, failed, or completed task from the first unfinished step; a cancelled task must use start, not resume. stop ends the task; cancel is accepted only as an alias of stop and is not a separate action. verify writes the official acceptance conclusions (pass/fail/unverified with evidence) used by the completion gate. handoff is a mid-run transfer initiated by the current executor; reassign reassigns a queued, paused, blocked, failed, or stuck task (including one whose executor was removed) to rumi, a configured bot, or an online device, then queues it on the original task thread. A running task must be stopped before reassign; a completed task cannot be reassigned. Follow-up questions on a task are sent only by the user from the Ruminations page; this tool cannot send them. Use rumi_plan for in-session checklist and the to-check list only; official acceptance goes through verify. Use rumi_bot.send for bot-to-bot notices. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
     }
 
     fn parameters(&self) -> Value {
@@ -185,12 +195,13 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","handoff","update","link","answer","pause","stop","delete","resume","start","verify"]},
+                "action":{"type":"string","enum":["create","list","board","show","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create; optional note for handoff"},
                 "runner":{"type":"string","description":"Deprecated alias of assignee_bot"},
                 "assignee_bot":{"type":"string","description":"Optional assignee for create: rumi or a bot name (preferred over runner). Omit to let the hub pick; rumi when nobody is online"},
-                "handoff_to_bot":{"type":"string","description":"Required by action=handoff; bot target to take over"},
+                "handoff_to_bot":{"type":"string","description":"Required by action=handoff; bot target to take over mid-run"},
+                "reassign_to_bot":{"type":"string","description":"Required by action=reassign; the new assignee (rumi, a configured bot, or an online device). assignee_bot/runner are accepted aliases"},
                 "to":{"type":"string","description":"Optional DM target"},
                 "priority":{"type":"integer","description":"Optional task priority"},
                 "resources":{"type":"array","items":{"type":"string"}},
@@ -208,7 +219,7 @@ impl Tool for Task {
                 "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
                 "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
                 "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
-                "from":{"type":"string","description":"Optional requester identity for handoff/answer/update/control/verify"}
+                "from":{"type":"string","description":"Optional requester identity for handoff/reassign/answer/update/control/verify"}
             },
             "required":["action"]
         });
@@ -311,6 +322,25 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                 "phase": "handoff",
                 "to_bot": to_bot,
                 "note": "已发起 handoff 指令，等待目标 bot 接手"
+            }))
+        }
+        Action::Reassign => {
+            let runner = require_reassign_target(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_reassign_from(data, &task_id, args.from.clone())?;
+            request_mutating(
+                data,
+                TaskToolRequest::Reassign {
+                    task_id: task_id.clone(),
+                    runner: runner.clone(),
+                    from,
+                },
+            )?;
+            Ok(json!({
+                "task_id": task_id,
+                "phase": "reassign",
+                "runner": runner,
+                "note": "已改派，任务回到排队并在原任务线程里接着跑"
             }))
         }
         Action::Update => {
@@ -422,6 +452,26 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                 "phase": "handoff",
                 "to_bot": to_bot,
                 "note": "已发起 handoff 指令，等待目标 bot 接手"
+            }))
+        }
+        Action::Reassign => {
+            let runner = require_reassign_target(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_reassign_from(data, &task_id, args.from.clone())?;
+            request_mutating_async(
+                data,
+                TaskToolRequest::Reassign {
+                    task_id: task_id.clone(),
+                    runner: runner.clone(),
+                    from,
+                },
+            )
+            .await?;
+            Ok(json!({
+                "task_id": task_id,
+                "phase": "reassign",
+                "runner": runner,
+                "note": "已改派，任务回到排队并在原任务线程里接着跑"
             }))
         }
         Action::Update => {
@@ -551,6 +601,24 @@ fn require_handoff_to_bot(args: &TaskArgs) -> Result<String, String> {
     Ok(bot)
 }
 
+fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
+    let bot = args
+        .reassign_to_bot
+        .as_deref()
+        .or(args.assignee_bot.as_deref())
+        .or(args.runner.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("reassign 需要 reassign_to_bot")?
+        .to_string();
+    if !(rumi_core::protocol::valid_runner(&bot)
+        || rumi_core::protocol::is_device_agent_target(&bot))
+    {
+        return Err("reassign_to_bot 非法（需 rumi、已配置的 bot 名称，或在线设备目标）".into());
+    }
+    Ok(bot)
+}
+
 const HANDOFF_MARK: &str = "请接手任务 ";
 
 fn handoff_text(task_id: &str, to_bot: &str, note: Option<&str>) -> String {
@@ -590,6 +658,44 @@ fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<Stri
         .ok_or("控制/续跑缺少 from，且任务记录里没有 source.from")?;
     if !rumi_core::protocol::valid_source(&from) {
         return Err("from 非法（长度需 1-24，且不能含 /）".into());
+    }
+    Ok(from)
+}
+
+/// When the model is rumi acting for the user, do not keep rumi as the
+/// requester if a human initiator or session owner is available.
+fn resolve_reassign_from(
+    data: &Path,
+    task_id: &str,
+    from: Option<String>,
+) -> Result<String, String> {
+    let from = resolve_from(data, task_id, from)?;
+    if !rumi_core::protocol::is_rumi(&from) {
+        return Ok(from);
+    }
+    if let Some(source) = crate::dispatch_log::task::load(data, task_id)
+        .map(|record| record.source.from)
+        .filter(|source| {
+            !source.trim().is_empty()
+                && !rumi_core::protocol::is_rumi(source)
+                && rumi_core::protocol::valid_source(source)
+        })
+    {
+        return Ok(source);
+    }
+    if let Some(owner) = CONNECTION.get().and_then(|connection| {
+        connection
+            .owner
+            .lock()
+            .ok()
+            .map(|owner| owner.trim().to_string())
+            .filter(|owner| {
+                !owner.is_empty()
+                    && !rumi_core::protocol::is_rumi(owner)
+                    && rumi_core::protocol::valid_source(owner)
+            })
+    }) {
+        return Ok(owner);
     }
     Ok(from)
 }
@@ -825,6 +931,7 @@ impl TaskToolRequest {
         match &mut self {
             TaskToolRequest::Create { from, .. }
             | TaskToolRequest::Handoff { from, .. }
+            | TaskToolRequest::Reassign { from, .. }
             | TaskToolRequest::Answer { from, .. }
             | TaskToolRequest::Update { from, .. }
             | TaskToolRequest::Control { from, .. }
@@ -1034,6 +1141,21 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 .await
                 .map_err(|error| format!("转交写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "handoff").await
+        }
+        TaskToolRequest::Reassign {
+            task_id,
+            runner,
+            from,
+        } => {
+            client
+                .send(ClientMsg::TaskReassign {
+                    id: task_id.clone(),
+                    runner,
+                    from: Some(from),
+                })
+                .await
+                .map_err(|error| format!("改派写出失败：{error}"))?;
+            wait_simple_sys(client, &task_id, "reassign").await
         }
         TaskToolRequest::Answer { answer, from } => {
             client

@@ -743,6 +743,19 @@ impl Inner {
                     "note": "已发起转交，等待目标接手"
                 }))
             }
+            crate::agent::tools::task::TaskToolRequest::Reassign {
+                task_id,
+                runner,
+                from,
+            } => {
+                self.reassign_task(&from, &task_id, &runner)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "reassign",
+                    "runner": runner,
+                    "note": "已改派，任务回到排队并在原任务线程里接着跑"
+                }))
+            }
             crate::agent::tools::task::TaskToolRequest::Answer { answer, from } => {
                 let reply = self.answer_task(&from, &answer);
                 if let Err(error) = reply {

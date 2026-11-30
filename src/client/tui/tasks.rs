@@ -201,6 +201,7 @@ pub(super) enum Action {
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
+    BeginReassign,
     ReassignPick(usize),
     ReassignSubmit,
     ReassignCancel,
@@ -2855,6 +2856,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     let height = body_area.height as usize;
     let mut controls = Vec::new();
+    if !super::cron::is_booking(&task.id) {
+        controls.push((Action::BeginReassign, "改派 r"));
+    }
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
     }
@@ -3724,6 +3728,7 @@ pub(super) fn click_modified(
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
         Some(Action::ToggleGoal) => toggle_goal(ui),
         Some(Action::ToggleThinking) => toggle_thinking(ui),
+        Some(Action::BeginReassign) => begin_reassign(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);

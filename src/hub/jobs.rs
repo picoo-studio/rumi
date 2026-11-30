@@ -2086,8 +2086,9 @@ impl Inner {
         }
         if !self.is_workspace_owner(who)
             && !crate::dispatch_log::control::same_requester_identity(&task.from, who)
+            && !rumi_core::protocol::is_rumi(who)
         {
-            return Err("只有工作区主人或任务发起人可以改派".into());
+            return Err("只有工作区主人、任务发起人或 rumi 可以改派".into());
         }
 
         let queued: Vec<_> = self
