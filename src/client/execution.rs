@@ -713,6 +713,16 @@ pub(super) async fn drive(
                 let _ = net2.send(prog(&meta, Phase::Pulse, text)).await;
                 continue;
             }
+            if let Ev::PromotePlan(update) = &ev {
+                let _ = net2
+                    .send(ClientMsg::PromoteTask {
+                        job_id: meta.job_id.clone(),
+                        items: update.items.clone(),
+                        meta: update.meta.clone(),
+                    })
+                    .await;
+                continue;
+            }
             if let Ev::Plan(update) = &ev {
                 let _ = net2
                     .send(ClientMsg::Plan {

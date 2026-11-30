@@ -357,6 +357,12 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         meta_only: bool,
     },
+    PromoteTask {
+        job_id: String,
+        items: Vec<Todo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<PlanMeta>,
+    },
     TaskEvent {
         job_id: String,
         action: String,
