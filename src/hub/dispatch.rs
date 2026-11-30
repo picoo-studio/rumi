@@ -905,7 +905,13 @@ impl Inner {
                 update_error,
                 deployment,
             } => {
+                let mut warning = None;
                 if let Some(seat) = self.seats.get_mut(name) {
+                    let previous = std::mem::take(&mut seat.sha);
+                    let reported = sha.trim();
+                    if reported != previous {
+                        warning = build_mismatch_warning(reported);
+                    }
                     if matches!(
                         update_state.as_str(),
                         "ci_pending" | "ci_red" | "activation_pending"
@@ -920,6 +926,10 @@ impl Inner {
                         seat.deployment = Some(deployment);
                     }
                     self.fanout(&self.presence(), None);
+                }
+                if let Some(text) = warning {
+                    let ts = now_ms();
+                    self.send_to(name, &ServerMsg::Sys { text, ts });
                 }
                 return name.into();
             }
@@ -2469,4 +2479,19 @@ impl Inner {
     }
 
     // Archive this dispatch without publishing room/history chat.
+}
+
+/// 客户端上报的构建版本和本 Hub 不一致时的提示；版本未知时不提示。
+fn build_mismatch_warning(client: &str) -> Option<String> {
+    let hub = env!("RUMI_BUILD_COMMIT").trim();
+    let client = client.trim();
+    if client.is_empty() || client == "unknown" || hub.is_empty() {
+        return None;
+    }
+    if client.starts_with(hub) || hub.starts_with(client) {
+        return None;
+    }
+    Some(format!(
+        "版本不一致：这台客户端是 {client}，Hub 是 {hub}。请重新安装最新版并重启客户端和 Hub，否则新功能和工具参数可能对不上。"
+    ))
 }
