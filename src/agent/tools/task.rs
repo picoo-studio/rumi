@@ -187,7 +187,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage persistent task lifecycle across sessions: create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify. start starts a planned, queued, paused, blocked, or cancelled task and keeps progress. resume continues a paused, blocked, failed, or completed task from the first unfinished step; a cancelled task must use start, not resume. stop ends the task; cancel is accepted only as an alias of stop and is not a separate action. verify writes the official acceptance conclusions (pass/fail/unverified with evidence) used by the completion gate. handoff is a mid-run transfer initiated by the current executor; reassign reassigns a queued, paused, blocked, failed, or stuck task (including one whose executor was removed) to rumi, a configured bot, or an online device, then queues it on the original task thread. A running task must be stopped before reassign; a completed task cannot be reassigned. Follow-up questions on a task are sent only by the user from the Ruminations page; this tool cannot send them. Use rumi_plan for in-session checklist and the to-check list only; official acceptance goes through verify. Use rumi_bot.send for bot-to-bot notices. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
+        "管理跨会话持久任务：create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify。start 用于启动计划中、排队、暂停、阻塞或已取消的任务；resume 从首个未完成步骤继续暂停、阻塞、失败或已完成的任务（已取消任务须用 start）。stop 结束任务，cancel 是 stop 的别名。verify 写入带证据的正式验收结论。handoff 用于执行者发起的中途转交；reassign 用于重新分派排队、暂停、阻塞、失败或卡住的任务。运行中的任务须先停止才能 reassign；已完成任务不能 reassign。"
     }
 
     fn parameters(&self) -> Value {

@@ -109,7 +109,7 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "Current-session plan and checklist only. It maintains an in-memory planning view (goal, scope, steps, progress and a to-check acceptance list) for the current working session; it does not create, schedule or close persistent tasks or sessions, and it does not accept official acceptance results (no pass/fail). Write official acceptance conclusions with rumi_task.verify. Use rumi_task for any task lifecycle or cross-session state. Tool arguments are the source of truth for the session snapshot."
+        "维护当前工作会话的内存计划：目标、范围、步骤、进度和待检查清单。"
     }
 
     fn parameters(&self) -> Value {
@@ -122,7 +122,7 @@ impl super::Tool for Plan {
                 "acceptance": {"type": "array", "items": {"type": "string"}, "description": "待验清单，不含通过或失败结论"},
                 "items": {
                     "type": "array", "maxItems": 32,
-                    "description": "当前会话步骤快照：1..N 的完整列表；最多一个 running；步骤完成不等于官方验收结论，结论请用 rumi_task.verify 写入。",
+                    "description": "当前会话步骤快照；最多一个 running。完成步骤只表示计划进度。",
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {

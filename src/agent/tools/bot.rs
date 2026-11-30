@@ -155,7 +155,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "Manage configured bot identities and bot-to-bot messaging: create/list/get/update/archive, start/stop/list sessions, and send/list_messages. This is not a memory or rules store for rumi or the current assistant; persistent notes and long-lived rules go to rumi_note. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused. Task work goes through rumi_task (create, or handoff to another executor); follow-up questions on a task come only from the user in Ruminations. start_session only opens a plain session, never starts task work (use rumi_task.create). Use rumi_plan for in-session checklists, rumi_task.verify for official acceptance, rumi_aide for unbound AIDE sessions, rumi_reach for devices, and rumi_cron for schedules."
+        "管理已配置的 bot 身份、普通会话和 bot 间消息：create/list/get/update/archive、start_session/stop_session/list_sessions、send/list_messages。start_session 只打开普通会话。send 仅用于非任务会话中的 bot 间通知；任务会话中拒绝发送。"
     }
 
     fn parameters(&self) -> Value {

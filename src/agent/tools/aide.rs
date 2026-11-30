@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "Manage AIDE sessions only: list/create/get/history/send/answer/stop using local aide state and MCP sessions. Identify sessions by session_id. Report only returned state and success semantics; send/answer/stop acceptance is not proof of completion or a final reply. If a session is already bound to a task, send is refused and follow-up questions must come from the user in Ruminations. Use rumi_task.link(kind=aide, reference=session_id) to associate a session with a task."
+        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {

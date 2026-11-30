@@ -2856,9 +2856,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     let height = body_area.height as usize;
     let mut controls = Vec::new();
-    if !super::cron::is_booking(&task.id) {
-        controls.push((Action::BeginReassign, "改派 r"));
-    }
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
     }

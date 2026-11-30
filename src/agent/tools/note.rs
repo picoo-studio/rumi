@@ -2,9 +2,8 @@
 //!
 //! 职责单一：只管笔记（含日记）的写入、修改、列表、读取。
 //! - 不做删除、不改名：不能靠本工具删笔记或改笔记名（日期若在文件名里也不会被改掉）。
-//! - 不碰其他路径：任意文件读写是工作区 `read`/`write`/`edit` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
-//! - 这也是用户要求记下的规则或长期约定的入口；不要写进 rumi_bot 或某个 agent。
-//! - 不做任务状态：那是 `rumi_task` 的地盘。
+//! - 笔记限定在 notes 根目录内；名称不得包含路径分隔符。
+//! - 本工具管理持久笔记，不处理任务状态。
 //! 整篇替换用 `write`（同名覆盖）；改一段用 `edit`（`old_text` 必须在文中恰好出现一次，不猜测）。
 
 use std::path::{Path, PathBuf};
@@ -205,7 +204,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if the old text is missing or appears more than once — it does not guess), get (read full text), list (name/bytes/mtime, newest first). It never deletes, never renames (so a date in the filename cannot be changed), never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
+        "持久笔记存储：用于记录长期规则、约定、项目资料和日记。所有持久笔记统一存放于 {data}/notes/（默认 ~/.rumi/notes/），日记也使用此目录。新建笔记名称必须使用 PARA 前缀：P-（项目）、A-（领域）、R-（资源）、Archive-（归档）。操作：write 新建或按名称整篇替换 Markdown；edit 精确替换唯一一处原文，原文缺失或重复时返回错误；get 读取全文；list 按最近修改时间列出名称、字节数和修改时间。本工具只管理 notes/ 内的持久笔记；不删除、不重命名，也不保存任务状态。"
     }
 
     fn parameters(&self) -> Value {
