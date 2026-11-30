@@ -3203,15 +3203,14 @@ pub(super) fn continue_key(ui: &mut UiState) {
         ui.toast = "先选中任务".into();
         return;
     };
-    if task.external_links.is_empty() {
-        ui.toast = "任务没有执行器会话外部链接".into();
-        return;
-    }
-    ui.manual_continue_task_id = Some(task.id.clone());
+    let task_id = task.id.clone();
+    ui.manual_continue_task_id = Some(task_id.clone());
     ui.input = "继续".into();
     ui.cursor = ui.input.chars().count();
     set_page(ui, Page::Current);
-    ui.toast = "继续原会话：可直接改写这句话，回车发送；不自动续跑".into();
+    ui.toast = format!(
+        "追问任务 {task_id}：改写这句话后回车，只发给这个任务；在跑会插入当前这一轮"
+    );
 }
 
 /// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。

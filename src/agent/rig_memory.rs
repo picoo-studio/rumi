@@ -195,14 +195,44 @@ pub(crate) fn load_turns(
             .map(|dm| dm.log)
             .unwrap_or_default()
     };
-    turns_from_hist(&items, runner)
+    let data = hist_path.parent();
+    turns_from_hist(&items, runner, &|job_id, text| {
+        data.and_then(|dir| task_result_line(dir, job_id, text))
+    })
+}
+
+/// 聊天线里任务结果只留一行摘要：全文在任务线里，不灌进聊天上下文。
+fn task_result_line(data: &Path, job_id: &str, text: &str) -> Option<String> {
+    let task_id = crate::dispatch_log::task::owner(data, job_id)?;
+    let title = crate::dispatch_log::task::load(data, &task_id)
+        .map(|record| record.title)
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| task_id.clone());
+    Some(summary_line(&task_id, &title, text))
+}
+
+pub(crate) fn summary_line(task_id: &str, title: &str, text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    format!(
+        "任务 {task_id}「{}」有结果：{}（全文在该任务里，追问请在 Ruminations 选中该任务）",
+        crate::clip_head(title.trim(), 40),
+        crate::clip_head(first, 80)
+    )
 }
 
 fn same_pair(a: &str, b: &str, c: &str, d: &str) -> bool {
     (a == c && b == d) || (a == d && b == c)
 }
 
-fn turns_from_hist(items: &[Hist], runner: &str) -> Vec<HistoryTurn> {
+fn turns_from_hist(
+    items: &[Hist],
+    runner: &str,
+    task_line: &dyn Fn(&str, &str) -> Option<String>,
+) -> Vec<HistoryTurn> {
     items
         .iter()
         .filter_map(|item| match item {
@@ -227,11 +257,12 @@ fn turns_from_hist(items: &[Hist], runner: &str) -> Vec<HistoryTurn> {
                 } else {
                     job_runner.clone()
                 };
+                let text = task_line(job_id, text).unwrap_or_else(|| text.clone());
                 Some(HistoryTurn {
                     id: job_id.clone(),
                     ts: *ts,
                     from,
-                    text: text.clone(),
+                    text,
                 })
             }
             _ => None,

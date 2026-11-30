@@ -2,6 +2,10 @@
 //!
 //! RequestPatch.history only applies to the current completion, so a compacted
 //! view is reused on later calls and merged with messages added since.
+//!
+//! 追问也在这里插入（同一个 hook 独占 history 补丁，避免两个 hook 互相覆盖）：
+//! 顺序固定为“先按需压缩原历史，再把追问原文插回去”。压缩只看原历史，
+//! 追问永远以原文保留在压缩结果之后，不会被摘要吞掉。
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -25,6 +29,7 @@ use crate::agent::turn_stats::TurnStats;
 use rumi_core::protocol::STOPPED;
 
 pub(crate) struct MidCompactHook {
+    followups: Followups,
     config: ChatConfig,
     settings: MemorySettings,
     cancel: watch::Receiver<bool>,
@@ -64,8 +69,10 @@ impl MidCompactHook {
         tx: mpsc::Sender<Ev>,
         rec: Option<Arc<Rec>>,
         stats: TurnStats,
+        followups: Followups,
     ) -> Self {
         Self {
+            followups,
             config,
             settings,
             cancel,
@@ -88,31 +95,64 @@ impl AgentHook for MidCompactHook {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
+        let fresh = self.followups.absorb(event.history);
+        for item in &fresh {
+            let _ = self
+                .tx
+                .send(Ev::ToolEvent {
+                    action: crate::agent::followup::INJECTED_ACTION.into(),
+                    target: item.id.clone(),
+                    result: String::new(),
+                })
+                .await;
+            let _ = self
+                .tx
+                .send(Ev::Milestone(format!(
+                    "已插入追问：{}",
+                    crate::clip_head(item.text.trim(), 60)
+                )))
+                .await;
+        }
+        let extra = self.followups.tokens();
         let plan = {
-            let mut state = self.state.lock().unwrap();
-            let plan = state.plan(event, self.settings);
-            match &plan {
-                MidPlan::Continue => {
-                    state.pending_sent_len = event.history.len();
-                }
-                MidPlan::Reuse(history) | MidPlan::Compact { history, .. } => {
-                    state.pending_sent_len = history.len();
-                }
-            }
-            plan
+            let state = self.state.lock().unwrap();
+            state.plan(event, self.settings, extra)
         };
-
-        match plan {
-            MidPlan::Continue => CompletionCallAction::Continue,
+        let (action, view) = match plan {
+            MidPlan::Continue => {
+                let base: Vec<Message> = event
+                    .history
+                    .iter()
+                    .map(|message| (**message).clone())
+                    .collect();
+                if self.followups.is_empty() {
+                    self.state.lock().unwrap().pending_sent_len = base.len();
+                    return CompletionCallAction::Continue;
+                }
+                (Some(base), None)
+            }
             MidPlan::Reuse(history) => {
-                CompletionCallAction::Patch(RequestPatch::new().history(history))
+                let view = self.state.lock().unwrap().view_bounds();
+                (Some(history), view)
             }
             MidPlan::Compact {
                 history,
                 tokens,
                 source_len,
-            } => self.compact_and_patch(history, tokens, source_len).await,
-        }
+            } => match self.compact(history, tokens, source_len).await {
+                Ok(history) => {
+                    let view = self.state.lock().unwrap().view_bounds();
+                    (Some(history), view)
+                }
+                Err(action) => return action,
+            },
+        };
+        let Some(history) = action else {
+            return CompletionCallAction::Continue;
+        };
+        let history = self.followups.splice(history, view);
+        self.state.lock().unwrap().pending_sent_len = history.len();
+        CompletionCallAction::Patch(RequestPatch::new().history(history))
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -131,12 +171,14 @@ impl AgentHook for MidCompactHook {
 }
 
 impl MidCompactHook {
-    async fn compact_and_patch(
+    /// 压缩原历史（不含追问）。成功返回压缩后的视图；失败时有旧视图就沿用，
+    /// 否则原样继续；取消则停止。
+    async fn compact(
         &self,
         history: Vec<Message>,
         tokens: u64,
         source_len: usize,
-    ) -> CompletionCallAction {
+    ) -> Result<Vec<Message>, CompletionCallAction> {
         let _ = self
             .tx
             .send(Ev::Milestone("正在压缩会话上下文".into()))
@@ -150,20 +192,20 @@ impl MidCompactHook {
                 self.stats.record_compact(elapsed_ms);
                 self.log_compact(tokens, after, elapsed_ms, compacted.len());
                 let mut state = self.state.lock().unwrap();
-                state.pending_sent_len = compacted.len();
                 state.last_real_input_tokens = None;
                 state.view = Some(CompactedView {
                     history: compacted.clone(),
                     source_len,
                 });
-                CompletionCallAction::Patch(RequestPatch::new().history(compacted))
+                Ok(compacted)
             }
-            Err(error) if error == STOPPED => CompletionCallAction::Stop(STOPPED.into()),
+            Err(error) if error == STOPPED => Err(CompletionCallAction::Stop(STOPPED.into())),
             Err(_) => {
-                if self.state.lock().unwrap().view.is_some() {
-                    CompletionCallAction::Patch(RequestPatch::new().history(history))
+                if self.state.lock().unwrap().view.is_some() || !self.followups.is_empty() {
+                    Ok(history)
                 } else {
-                    CompletionCallAction::Continue
+                    self.state.lock().unwrap().pending_sent_len = history.len();
+                    Err(CompletionCallAction::Continue)
                 }
             }
         }
@@ -187,7 +229,14 @@ impl MidCompactHook {
 }
 
 impl MidCompactState {
-    fn plan(&self, event: CompletionCallEvent<'_>, settings: MemorySettings) -> MidPlan {
+    /// 当前压缩视图覆盖的原历史范围：(视图条数, 被替换的原历史条数)。
+    fn view_bounds(&self) -> Option<(usize, usize)> {
+        self.view
+            .as_ref()
+            .map(|view| (view.history.len(), view.source_len))
+    }
+
+    fn plan(&self, event: CompletionCallEvent<'_>, settings: MemorySettings, extra: u64) -> MidPlan {
         let effective = self.effective_history(event.history);
         let must_patch = self.view.is_some();
         if event.turn <= 1 {
@@ -197,7 +246,9 @@ impl MidCompactState {
                 MidPlan::Continue
             };
         }
-        let tokens = self.context_tokens(&effective, event.prompt);
+        let tokens = self
+            .context_tokens(&effective, event.prompt)
+            .saturating_add(extra);
         let should = settings
             .compaction()
             .should_compact(tokens, settings.context_window_tokens);
@@ -253,6 +304,138 @@ fn crate_estimate_one(message: &Message) -> u64 {
     estimate_tokens_of_messages(std::slice::from_ref(message))
 }
 
+/// 本轮已收到的追问。跨步骤保留：rig 的 history 补丁只对当次调用生效，
+/// 所以每次模型调用前都按插入位置把追问原文放回去，直到本轮结束。
+#[derive(Clone, Default)]
+pub(crate) struct Followups {
+    inner: Arc<Mutex<FollowupsInner>>,
+}
+
+#[derive(Default)]
+struct FollowupsInner {
+    job_id: Option<String>,
+    injected: Vec<Injected>,
+}
+
+struct Injected {
+    /// 插入时在原历史里的位置（之后的原历史条目排在它后面）。
+    anchor: usize,
+    message: Message,
+}
+
+impl Followups {
+    /// 只有任务线的 job 会收追问；`None` 表示本轮不接收。
+    pub(crate) fn for_job(job_id: Option<String>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FollowupsInner {
+                job_id: job_id.filter(|id| !id.trim().is_empty()),
+                injected: Vec::new(),
+            })),
+        }
+    }
+
+    pub(crate) fn job_id(&self) -> Option<String> {
+        self.inner.lock().unwrap().job_id.clone()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().injected.is_empty()
+    }
+
+    fn tokens(&self) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        let messages: Vec<Message> = inner
+            .injected
+            .iter()
+            .map(|item| item.message.clone())
+            .collect();
+        estimate_tokens_of_messages(&messages)
+    }
+
+    /// 取走收件箱里的新追问，记下插入位置。
+    fn absorb(
+        &self,
+        history: &[std::sync::Arc<Message>],
+    ) -> Vec<crate::agent::followup::Followup> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(job_id) = inner.job_id.clone() else {
+            return Vec::new();
+        };
+        let fresh = crate::agent::followup::drain(&job_id);
+        if fresh.is_empty() {
+            return fresh;
+        }
+        let mut anchor = history.len();
+        while anchor > 0 && has_tool_calls(&history[anchor - 1]) {
+            anchor -= 1;
+        }
+        for item in &fresh {
+            inner.injected.push(Injected {
+                anchor,
+                message: Message::user(crate::agent::followup::message_text(&item.text)),
+            });
+        }
+        fresh
+    }
+
+    /// 把追问原文插回本次请求的历史。`view` 是压缩视图（视图条数, 被替换的原历史条数）：
+    /// 被压缩覆盖的追问统一排在压缩结果之后，其余按原位置；
+    /// 永远不插在 assistant 工具调用和它的结果之间。
+    fn splice(&self, base: Vec<Message>, view: Option<(usize, usize)>) -> Vec<Message> {
+        let inner = self.inner.lock().unwrap();
+        splice_messages(
+            base,
+            inner
+                .injected
+                .iter()
+                .map(|item| (item.anchor, item.message.clone())),
+            view,
+        )
+    }
+
+    /// 本轮要整体重来（上下文溢出、未知工具重试）时，把已插入的追问交给新一轮的起始历史。
+    pub(crate) fn take_messages(&self) -> Vec<Message> {
+        let mut inner = self.inner.lock().unwrap();
+        std::mem::take(&mut inner.injected)
+            .into_iter()
+            .map(|item| item.message)
+            .collect()
+    }
+}
+
+fn splice_messages(
+    base: Vec<Message>,
+    injected: impl Iterator<Item = (usize, Message)>,
+    view: Option<(usize, usize)>,
+) -> Vec<Message> {
+    let mut items: Vec<(usize, Message)> = injected
+        .map(|(anchor, message)| {
+            let at = match view {
+                Some((view_len, source_len)) if anchor <= source_len => view_len,
+                Some((view_len, source_len)) => view_len + (anchor - source_len),
+                None => anchor,
+            };
+            (at, message)
+        })
+        .collect();
+    items.sort_by_key(|(at, _)| *at);
+    let mut out = base;
+    let mut shift = 0usize;
+    for (at, message) in items {
+        let mut pos = (at + shift).min(out.len());
+        while pos > 0 && has_tool_calls(&out[pos - 1]) {
+            pos -= 1;
+        }
+        out.insert(pos, message);
+        shift += 1;
+    }
+    out
+}
+
+fn has_tool_calls(message: &Message) -> bool {
+    matches!(message, Message::Assistant(turn) if turn.tool_calls().next().is_some())
+}
+
 pub(crate) async fn summarize_or_cancel(
     config: &ChatConfig,
     cancel: &mut watch::Receiver<bool>,
@@ -304,4 +487,40 @@ async fn compact_messages(
     };
     apply_message_compact(&mut conversation, &preparation, summary, prefix)
         .ok_or_else(|| "摘要为空或应用失败".into())
+}
+
+#[cfg(test)]
+mod followup_tests {
+    use super::*;
+
+    fn texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| message.rag_text().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn followup_stays_verbatim_after_compacted_view() {
+        let compacted = vec![Message::user("摘要：之前做了三步"), Message::assistant("继续第四步")];
+        let out = splice_messages(
+            compacted,
+            std::iter::once((3, Message::user("追问：改成只看甲"))),
+            Some((2, 5)),
+        );
+        let out = texts(&out);
+        assert_eq!(out.len(), 3);
+        assert!(out[2].contains("改成只看甲"));
+    }
+
+    #[test]
+    fn followup_keeps_original_position_without_view() {
+        let base = vec![
+            Message::user("任务卡"),
+            Message::assistant("第一步"),
+            Message::user("中间结果"),
+        ];
+        let out = splice_messages(base, std::iter::once((2, Message::user("追问"))), None);
+        assert_eq!(texts(&out)[2], "追问");
+    }
 }

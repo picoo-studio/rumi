@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch};
 use crate::agent::brakes::{BrakeController, BrakeReason, BrakeSettings, close_fallback_text};
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::ChatConfig;
-use crate::agent::mid_compact::{MidCompactHook, summarize_or_cancel};
+use crate::agent::mid_compact::{Followups, MidCompactHook, summarize_or_cancel};
 use crate::agent::rig_memory::{
     MemorySettings, apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint,
     load_turns, log_memory, plan_context, summary_prompts,
@@ -94,8 +94,15 @@ pub(crate) async fn run(
     let _rmcp_connections = rmcp_connections;
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
-    let turns = match data {
-        Some(dir) if !opts.asker.is_empty() || !opts.history_key.is_empty() => load_turns(
+    let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
+    let turns = match (data, thread_task.as_deref()) {
+        (Some(dir), Some(task_id)) => crate::agent::task_thread::load_turns(
+            dir,
+            task_id,
+            &opts.asker,
+            opts.source_job_id.as_deref(),
+        ),
+        (Some(dir), None) if !opts.asker.is_empty() || !opts.history_key.is_empty() => load_turns(
             &dir.join("hist.json"),
             if opts.history_key.is_empty() {
                 "room"
@@ -108,6 +115,13 @@ pub(crate) async fn run(
         ),
         _ => Vec::new(),
     };
+    // 只有任务线接收执行途中的追问；聊天线不接。
+    let followups = Followups::for_job(
+        thread_task
+            .as_ref()
+            .and(opts.source_job_id.clone()),
+    );
+    let _inbox = InboxGuard(followups.job_id());
     let checkpoint = data.and_then(|dir| {
         if opts.history_key.is_empty() && opts.asker.is_empty() {
             None
@@ -152,6 +166,7 @@ pub(crate) async fn run(
                 tx.clone(),
                 opts.rec.clone(),
                 stats.clone(),
+                followups.clone(),
             ))
             .add_hook(stats.hook())
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
@@ -173,6 +188,8 @@ pub(crate) async fn run(
             checkpoint.clone(),
             overflowed,
         );
+        // 整轮重来时，已插入的追问并入新一轮起始历史，不丢、不重复。
+        prepared.history.extend(followups.take_messages());
         if let Some(feedback) = pending_feedback.take() {
             prepared
                 .history
@@ -232,6 +249,17 @@ pub(crate) async fn run(
                 }
                 return Err(message);
             }
+        }
+    }
+}
+
+/// 本轮结束时清掉该 job 的追问收件箱；没来得及插入的由 hub 另行续跑。
+struct InboxGuard(Option<String>);
+
+impl Drop for InboxGuard {
+    fn drop(&mut self) {
+        if let Some(job_id) = &self.0 {
+            crate::agent::followup::clear(job_id);
         }
     }
 }

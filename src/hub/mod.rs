@@ -37,6 +37,15 @@ const WRITE_TRIES: u32 = 3;
 /// presence interval and middleboxes closed the socket.
 const SESSION_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// 一条投给在跑任务的追问。
+#[derive(Clone, Debug)]
+pub(super) struct PendingFollowup {
+    id: String,
+    task_id: String,
+    who: String,
+    text: String,
+}
+
 pub(super) struct Inner {
     token: String,
     clients: HashMap<String, Outbox>,
@@ -66,6 +75,8 @@ pub(super) struct Inner {
     turn_chunk_seq: HashMap<String, u64>,
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
+    /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
+    followups: HashMap<String, Vec<PendingFollowup>>,
     data: PathBuf,
     seq: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
@@ -218,6 +229,7 @@ pub async fn start_hub(
         turn_chunk_seq: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
+        followups: HashMap::new(),
         data,
         seq,
         machine: cron::machine_names(),

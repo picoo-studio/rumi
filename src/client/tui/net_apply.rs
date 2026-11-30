@@ -147,6 +147,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.tasks.plan(job_id, scope, peer, runner, items);
         }
         ServerMsg::Cancel { .. } => {}
+        ServerMsg::Followup { .. } => {}
         ServerMsg::Ok {
             name,
             peers,

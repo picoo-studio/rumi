@@ -174,7 +174,7 @@ pub(super) fn handle_cmd(
             let msg = crate::cli::task::continue_message(&task_id, "", plain);
             ui.toast = match net_tx {
                 Some(tx) if tx.try_send(msg).is_ok() => {
-                    format!("已向任务 {task_id} 追加续跑指令")
+                    format!("追问已发给任务 {task_id}，不进聊天")
                 }
                 _ => {
                     ui.manual_continue_task_id = Some(task_id);

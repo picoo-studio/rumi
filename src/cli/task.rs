@@ -649,6 +649,9 @@ impl ContinueRequest {
     }
 }
 
+/// 没有可续接的执行器会话时，追问直接在任务线上开新一轮。
+pub(crate) const THREAD_KIND: &str = "thread";
+
 pub(crate) fn continue_request(
     record: &task::TaskRecord,
     text: Option<&str>,
@@ -667,16 +670,20 @@ pub(crate) fn continue_request(
                     _ => false,
                 }
         })
-        .ok_or("任务没有可用的执行器会话外部链接；未新建会话或任务")?;
+        .cloned();
     let text = text.unwrap_or("继续").trim();
     if text.is_empty() {
         return Err("继续文本不能为空".into());
     }
+    let (kind, session_id, open) = match link {
+        Some(link) => (link.kind, link.r#ref, link.open),
+        None => (THREAD_KIND.to_string(), String::new(), String::new()),
+    };
     Ok(ContinueRequest {
         task_id: record.id.clone(),
-        kind: link.kind.clone(),
-        session_id: link.r#ref.clone(),
-        open: link.open.clone(),
+        kind,
+        session_id,
+        open,
         text: text.into(),
         previous: record.result.clone(),
     })
@@ -975,7 +982,10 @@ mod tests {
                 open: "rumi task show fictional-job".into(),
                 label: "LLM 续看".into(),
             });
-        assert!(continue_request(&record, Some("fictional input")).is_err());
+        assert_eq!(
+            continue_request(&record, Some("fictional input")).unwrap().kind,
+            THREAD_KIND
+        );
         for kind in ["llm", "aide"] {
             record
                 .external_links

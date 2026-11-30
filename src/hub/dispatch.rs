@@ -420,8 +420,8 @@ impl Inner {
             self.send_to(
                 name,
                 &match reply {
-                    Ok(()) => ServerMsg::Sys {
-                        text: format!("任务 {job_id} 已发送到原会话；结果将回写同卡"),
+                    Ok(text) => ServerMsg::Sys {
+                        text,
                         ts: now_ms(),
                     },
                     Err(message) => ServerMsg::Err { message },
@@ -433,6 +433,10 @@ impl Inner {
             return name.to_string();
         };
         if job_host(job) != name || !matches!(job.life, Life::Inflight | Life::Queued) {
+            return name.to_string();
+        }
+        if action == crate::agent::followup::INJECTED_ACTION {
+            self.followup_injected(job_id, target);
             return name.to_string();
         }
         if action == RUNNER_HEARTBEAT_ACTION {
@@ -480,18 +484,25 @@ impl Inner {
         name.to_string()
     }
 
-    pub(super) fn continue_task(&mut self, who: &str, id: &str, text: &str) -> Result<(), String> {
+    /// 追问一个任务：只挂在这个任务自己的任务线上。
+    /// 任务在跑：插进正在执行的这一轮；在排队：起跑时带上；已结束：在任务线上续跑一轮。
+    pub(super) fn continue_task(
+        &mut self,
+        who: &str,
+        id: &str,
+        text: &str,
+    ) -> Result<String, String> {
         let record = crate::dispatch_log::task::load(&self.data, id).ok_or("任务不存在")?;
         if !crate::dispatch_log::control::same_requester_identity(&record.source.from, who) {
             return Err("只能由原任务提出人继续".into());
-        }
-        if self.task_job(id)?.is_some() {
-            return Err("任务仍在执行或排队；未重复发送".into());
         }
         if let Some(target) = crate::agent::tools::task::handoff_target(text) {
             if let Some(why) = self.assignee_rejection(target) {
                 return Err(why);
             }
+        }
+        if let Some(job_id) = self.task_job(id)? {
+            return self.follow_running(who, id, &job_id, text);
         }
         let request = crate::cli::task::continue_request(&record, Some(text))?;
         if self.runner_host(&record.runner).is_none() {
@@ -547,7 +558,123 @@ impl Inner {
             &job_id,
             &request.text,
         );
-        Ok(())
+        Ok(format!(
+            "任务 {id} 已收到追问：在这个任务自己的上下文里续跑，结果回写同卡"
+        ))
+    }
+
+    /// 任务还有在跑或排队的 job：追问写进任务线；在跑的同时投给执行端，下一次模型调用前插入。
+    fn follow_running(
+        &mut self,
+        who: &str,
+        task_id: &str,
+        job_id: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("追问内容不能为空".into());
+        }
+        let Some(job) = self.jobs.get(job_id) else {
+            return Err("任务的执行项已不在；请稍后再追问".into());
+        };
+        let running = job.life == Life::Inflight && job_host(job) != HUB_CHAT_HOST;
+        let host = job_host(job).to_string();
+        let followup_id = format!("fu-{}", nid());
+        crate::dispatch_log::task::append_log(
+            &self.data,
+            task_id,
+            "followup_input",
+            None,
+            &followup_id,
+            text,
+        );
+        let reply = if running {
+            self.followups
+                .entry(job_id.to_string())
+                .or_default()
+                .push(PendingFollowup {
+                    id: followup_id.clone(),
+                    task_id: task_id.to_string(),
+                    who: who.to_string(),
+                    text: text.to_string(),
+                });
+            self.send_to(
+                &host,
+                &ServerMsg::Followup {
+                    job_id: job_id.to_string(),
+                    id: followup_id,
+                    text: text.to_string(),
+                },
+            );
+            format!("任务 {task_id} 正在执行：追问会在它下一次模型调用前插入这一轮")
+        } else {
+            format!("任务 {task_id} 在排队：开始执行时会带上这条追问")
+        };
+        self.publish_tasks();
+        Ok(reply)
+    }
+
+    /// 执行端确认追问已插入。
+    fn followup_injected(&mut self, job_id: &str, followup_id: &str) {
+        let Some(list) = self.followups.get_mut(job_id) else {
+            return;
+        };
+        let Some(pos) = list.iter().position(|item| item.id == followup_id) else {
+            return;
+        };
+        let item = list.remove(pos);
+        if list.is_empty() {
+            self.followups.remove(job_id);
+        }
+        crate::dispatch_log::task::append_log(
+            &self.data,
+            &item.task_id,
+            "followup_injected",
+            None,
+            &item.id,
+            "",
+        );
+    }
+
+    /// 本轮结束前没来得及插入的追问：在同一任务线上再续跑一轮，不丢。
+    pub(super) fn requeue_followups(&mut self, leftovers: Vec<PendingFollowup>) {
+        let mut groups: Vec<(String, String, Vec<PendingFollowup>)> = Vec::new();
+        for item in leftovers {
+            match groups
+                .iter_mut()
+                .find(|(task, who, _)| *task == item.task_id && *who == item.who)
+            {
+                Some((_, _, items)) => items.push(item),
+                None => groups.push((item.task_id.clone(), item.who.clone(), vec![item])),
+            }
+        }
+        for (task_id, who, items) in groups {
+            for item in &items {
+                crate::dispatch_log::task::append_log(
+                    &self.data,
+                    &task_id,
+                    "followup_requeued",
+                    None,
+                    &item.id,
+                    &item.text,
+                );
+            }
+            let text = items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if let Err(message) = self.continue_task(&who, &task_id, &text) {
+                crate::log_err(&self.data, &format!("追问续跑失败（任务 {task_id}）：{message}"));
+                self.send_person(
+                    &who,
+                    &ServerMsg::Err {
+                        message: format!("任务 {task_id} 的追问没能续跑：{message}"),
+                    },
+                );
+            }
+        }
     }
 
     pub(super) fn task_tool_local(

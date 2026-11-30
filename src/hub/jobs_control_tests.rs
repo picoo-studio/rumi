@@ -63,10 +63,6 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             let id = format!("fictional-manual-{kind}");
             snapshot(&data, &id, task::TaskStatus::Done, "room");
             row(&data, &id, "", "done", "task", 1);
-            assert!(inner
-                .continue_task("fiction-owner", &id, "fictional input")
-                .is_err());
-            assert!(inner.jobs.is_empty());
             assert_eq!(task::list(&data).len(), if kind == "llm" { 1 } else { 2 });
             let mut record = task::load(&data, &id).unwrap();
             record.result = "fictional previous".into();
@@ -109,9 +105,14 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
                     .session_id,
                 "fictional-session"
             );
+            // 任务仍在排队：追问不再被拒，写进任务线，起跑时带上。
             assert!(inner
                 .continue_task("fiction-owner", &id, "duplicate")
-                .is_err());
+                .is_ok());
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(task::read_log(&data, &id)
+                .iter()
+                .any(|event| event["event"] == "followup_input" && event["note"] == "duplicate"));
             let request = crate::cli::task::ContinueRequest::decode(&job.text)
                 .unwrap()
                 .unwrap();

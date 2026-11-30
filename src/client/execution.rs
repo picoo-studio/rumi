@@ -255,6 +255,8 @@ async fn run_manual_continue(
     attach_session(&mut opts, &job);
     opts.mcp_config = job.mcp_config.clone();
     opts.task_id = Some(request.task_id.clone());
+    opts.source_job_id = (!job.job_id.is_empty()).then(|| job.job_id.clone());
+    prepare_task_context(&mut opts, job);
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
         while let Some(event) = rx.recv().await {
@@ -292,6 +294,8 @@ async fn run_manual_continue(
     let work = async {
         match request.kind.as_str() {
             "llm" => llm::resume(&job.voice, &request.session_id, opts, tx, cancel).await,
+            // 没有可续接的执行器会话：在任务线上新开一轮，上下文来自任务线本身。
+            crate::cli::task::THREAD_KIND => llm::run(opts, tx, cancel).await,
             "aide" => {
                 let client = match crate::aide::Client::configured() {
                     Ok(client) => client,
@@ -579,15 +583,32 @@ pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
 }
 
 fn attach_session(opts: &mut Opts, job: &JobReq) {
-    opts.history_key = crate::agent::rig_memory::history_key(
-        job.scope,
-        &job.asker,
-        job.to.as_deref(),
-        &job.runner,
-    );
+    opts.history_key = match job_task_id(job) {
+        // 任务（含追问续跑、评审）走自己的任务线，不读房间聊天。
+        Some(task_id) => crate::agent::task_thread::key(&task_id),
+        None => crate::agent::rig_memory::history_key(
+            job.scope,
+            &job.asker,
+            job.to.as_deref(),
+            &job.runner,
+        ),
+    };
     opts.history_peer = job.to.clone().unwrap_or_default();
     opts.asker = job.asker.clone();
     opts.runner = job.runner.clone();
+}
+
+/// 这个 job 属于哪个任务。聊天和前台对话不算任务。
+fn job_task_id(job: &JobReq) -> Option<String> {
+    if job.chat || job.foreground {
+        return None;
+    }
+    if let Ok(Some(request)) = crate::cli::task::ContinueRequest::decode(&job.text) {
+        return Some(request.task_id);
+    }
+    crate::repo_policy::task_id_from_state(job.context_state.as_deref()).or_else(|| {
+        crate::data_dir().and_then(|data| crate::dispatch_log::task::owner(data, &job.job_id))
+    })
 }
 
 pub(super) fn packed(

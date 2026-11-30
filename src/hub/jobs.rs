@@ -2593,7 +2593,11 @@ impl Inner {
         let task = job.managed || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
         let progress_query = self.is_progress_job(job);
-        let mut transcript = if chat {
+        // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。
+        let task_owned = !chat
+            && !foreground
+            && (task || crate::dispatch_log::task::owner(&self.data, id).is_some());
+        let mut transcript = if chat || task_owned {
             Vec::new()
         } else {
             self.transcript(scope, &asker, &runner)
@@ -2826,6 +2830,8 @@ impl Inner {
         let Some(job) = self.jobs.remove(job_id) else {
             return;
         };
+        // 没确认插入的追问：被停止的轮次留在任务线里不再续跑，正常结束的在同一任务线上续跑一轮。
+        let leftovers = self.followups.remove(job_id).unwrap_or_default();
         let runner = job.runner.clone();
         if stop && !job.chat && !job.submission_id.starts_with("manual-continue:") {
             self.emit_terminal(&job, phase, text);
@@ -2834,6 +2840,9 @@ impl Inner {
             return;
         }
         self.settle(job, phase, text, gateway_diag);
+        if !stop && !leftovers.is_empty() {
+            self.requeue_followups(leftovers);
+        }
     }
 
     pub(super) fn settle(

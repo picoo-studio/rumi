@@ -531,6 +531,11 @@ pub(crate) async fn connection_once(
                         ServerMsg::Cancel { job_id } => {
                             if let Some((cancel, _)) = running.jobs.get(&job_id) { let _ = cancel.send(true); }
                         }
+                        ServerMsg::Followup { job_id, id, text } => {
+                            if running.jobs.contains_key(&job_id) {
+                                crate::agent::followup::push(&job_id, &id, &text);
+                            }
+                        }
                         ServerMsg::Cleared { scope, a, b } => {
                             for (cancel, job) in running.jobs.values() {
                                 if !job.task && job_in_clear(job, scope, &a, &b, &name) {

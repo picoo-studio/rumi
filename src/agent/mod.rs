@@ -4,6 +4,7 @@ pub(crate) mod archive;
 pub(crate) mod backends;
 pub(crate) mod brakes;
 pub(crate) mod cron_wizard;
+pub(crate) mod followup;
 pub(crate) mod job_loop;
 pub(crate) mod llm;
 pub(crate) mod local_model;
@@ -12,6 +13,7 @@ pub(crate) mod rig_hook;
 pub(crate) mod rig_loop;
 pub(crate) mod rig_memory;
 pub(crate) mod rig_rmcp;
+pub(crate) mod task_thread;
 pub(crate) mod tools;
 pub(crate) mod turn_stats;
 

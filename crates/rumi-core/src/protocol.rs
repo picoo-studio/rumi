@@ -634,6 +634,12 @@ pub enum ServerMsg {
     Cancel {
         job_id: String,
     },
+    /// 追问：投给正在执行该任务的 job，执行端在下一次模型调用前插入同一轮。
+    Followup {
+        job_id: String,
+        id: String,
+        text: String,
+    },
     Ok {
         name: String,
         /// Hub-owned queued and inflight jobs. Missing on older hubs, not zero.
