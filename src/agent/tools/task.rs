@@ -120,7 +120,11 @@ impl Action {
             "resume" => Ok(Self::Resume),
             "start" => Ok(Self::Start),
             "verify" => Ok(Self::Verify),
-            other => Err(format!("未知 action: {other}")),
+            other => Err(format!(
+                "未知 action: {other}；可用 action: create/list/board/show/handoff/reassign/\
+                 update/link/answer/pause/stop/delete/resume/start/verify。\
+                 本工具没有 continue/send：续跑用 resume 或 start，补充说明用 update"
+            )),
         }
     }
 }
@@ -1328,6 +1332,10 @@ mod tests {
             (
                 json!({"action":"file","task_id":"fictional-task"}),
                 "未知 action",
+            ),
+            (
+                json!({"action":"continue","task_id":"fictional-task","text":"补充"}),
+                "可用 action",
             ),
         ] {
             let error = execute(&data, &args).unwrap_err();
