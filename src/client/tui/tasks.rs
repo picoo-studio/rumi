@@ -209,7 +209,7 @@ const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
 ];
 
 /// 左栏约占内容宽度的比例，再夹在最小/最大列数之间。
-const LIST_PERCENT: u16 = 30;
+const LIST_PERCENT: u16 = 35;
 const LIST_MIN_COLS: u16 = 24;
 const LIST_MAX_COLS: u16 = 42;
 /// 列表与详情之间的空白列数。
@@ -1964,7 +1964,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             };
             frame.render_widget(
                 Paragraph::new(empty).style(Style::default().fg(ui.palette.dim)),
-                detail_column,
+                paint::detail_inner(detail_column),
             );
         }
         return;
@@ -2031,13 +2031,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(0), Constraint::Length(1)])
         .split(detail_column);
-    let detail_area = Rect {
-        width: parts[0]
-            .width
-            .saturating_sub(paint::SCROLLBAR_RESERVE)
-            .max(1),
-        ..parts[0]
-    };
+    let detail_area = paint::detail_inner(parts[0]);
     let width = detail_area.width.max(1) as usize;
     let draft = task
         .confirmation
@@ -2665,27 +2659,28 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             },
         ));
     }
+    let footer = paint::detail_inner(parts[1]);
     let mut spans = Vec::new();
     let mut x = 0u16;
     for (action, name) in controls {
         let label = format!("  [{name}]");
         let w = Line::raw(label.as_str()).width() as u16;
         spans.push(Span::raw(label));
-        if x < parts[1].width {
+        if x < footer.width {
             ui.tasks.hits.push((
                 Rect {
-                    x: parts[1].x + x + 2,
+                    x: footer.x + x + 2,
                     width: w
                         .saturating_sub(2)
-                        .min(parts[1].width.saturating_sub(x + 2)),
-                    ..parts[1]
+                        .min(footer.width.saturating_sub(x + 2)),
+                    ..footer
                 },
                 action,
             ));
         }
         x = x.saturating_add(w);
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
+    frame.render_widget(Paragraph::new(Line::from(spans)), footer);
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);

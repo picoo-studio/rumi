@@ -320,17 +320,15 @@ pub(super) fn draw_detail(
     if area.is_empty() {
         return;
     }
+    let content_area = paint::detail_inner(area);
     let Some(entry) = ui.tasks.notes.selected_entry().cloned() else {
         frame.render_widget(
             Paragraph::new("暂无笔记").style(Style::default().fg(ui.palette.dim)),
-            area,
+            content_area,
         );
         return;
     };
-    let width = area
-        .width
-        .saturating_sub(paint::SCROLLBAR_RESERVE)
-        .max(1) as usize;
+    let width = content_area.width.max(1) as usize;
     let content = match load_content(&mut ui.tasks.notes, &entry) {
         Ok(text) => text,
         Err(error) => format!("无法读取笔记：{error}"),
@@ -388,21 +386,17 @@ pub(super) fn draw_detail(
         if row < start || row >= start + height {
             continue;
         }
-        let y = area.y + (row - start) as u16;
+        let y = content_area.y + (row - start) as u16;
         ui.tasks.hits.push((
             Rect {
                 y,
                 height: 1,
-                width: area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
-                ..area
+                width: content_area.width,
+                ..content_area
             },
             super::tasks::Action::JumpTask(task_id),
         ));
     }
-    let content_area = Rect {
-        width: area.width.saturating_sub(paint::SCROLLBAR_RESERVE).max(1),
-        ..area
-    };
     ui.transcript_origin = (content_area.x, content_area.y);
     ui.transcript_size = (content_area.width, content_area.height);
     ui.selectable_lines = visible

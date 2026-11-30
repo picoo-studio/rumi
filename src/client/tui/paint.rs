@@ -10,8 +10,27 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(super) const PROMPT: &str = "❯ ";
 /// 1 列内容间距 + 1 列滚动条 + 1 列右边距。
 pub(super) const SCROLLBAR_RESERVE: u16 = 3;
+/// 详情正文左右各留的空白列数（右侧滚动条预留另计）。
+pub(super) const DETAIL_PAD_X: u16 = 2;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
 pub(super) const SUGGEST_MAX_WIDTH: usize = 72;
+
+/// 详情正文区：左右各留 [`DETAIL_PAD_X`]，右侧再留 [`SCROLLBAR_RESERVE`]。
+pub(super) fn detail_inner(area: Rect) -> Rect {
+    let right = SCROLLBAR_RESERVE.saturating_add(DETAIL_PAD_X);
+    let inset = DETAIL_PAD_X.saturating_add(right);
+    if area.width <= inset {
+        return Rect {
+            width: area.width.saturating_sub(SCROLLBAR_RESERVE).max(1),
+            ..area
+        };
+    }
+    Rect {
+        x: area.x.saturating_add(DETAIL_PAD_X),
+        width: area.width.saturating_sub(inset),
+        ..area
+    }
+}
 
 pub(super) fn scrollbar(
     frame: &mut Frame,

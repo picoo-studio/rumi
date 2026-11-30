@@ -377,17 +377,11 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
                 .style(Style::default().fg(ui.palette.dim))
                 .wrap(Wrap { trim: false }),
-            area,
+            super::paint::detail_inner(area),
         );
         return;
     }
-    let detail_content_area = Rect {
-        width: area
-            .width
-            .saturating_sub(super::paint::SCROLLBAR_RESERVE)
-            .max(1),
-        ..area
-    };
+    let detail_content_area = super::paint::detail_inner(area);
     let detail_width = detail_content_area.width as usize;
     let Some(c) = ui.tasks.cron.current().cloned() else {
         return;
