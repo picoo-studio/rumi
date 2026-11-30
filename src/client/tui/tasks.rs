@@ -1,4 +1,4 @@
-//! Ruminations 页（原 Tasks 页）：左栏任务 / 定时 / 笔记，右侧共用详情。
+//! Ruminations 页（原 Tasks 页）：左栏任务 / 笔记 / 定时，右侧共用详情。
 //! - 列表筛选与导航；
 //! - 详情与抽屉渲染；
 //! - 操作提交与状态回写。
@@ -1686,10 +1686,10 @@ fn reconcile_ruminations(ui: &mut UiState, records: &[&Task]) {
             prefer
         } else if has_tasks {
             ListFocus::Tasks
-        } else if has_cron {
-            ListFocus::Cron
-        } else {
+        } else if has_notes {
             ListFocus::Notes
+        } else {
+            ListFocus::Cron
         }
     };
     ui.tasks.focus = match ui.tasks.focus {
@@ -1700,39 +1700,50 @@ fn reconcile_ruminations(ui: &mut UiState, records: &[&Task]) {
     };
 }
 
-fn section_heights(total: u16, tasks_empty: bool, cron_empty: bool, notes_empty: bool) -> [u16; 3] {
-    let height = |empty: bool| -> u16 { if empty { EMPTY_SECTION } else { SECTION_MIN } };
-    let mut heights = [height(tasks_empty), height(cron_empty), height(notes_empty)];
+fn content_section_height(empty: bool, content_rows: usize) -> u16 {
+    if empty {
+        EMPTY_SECTION
+    } else {
+        1u16.saturating_add((content_rows as u16).max(1))
+    }
+}
+
+/// 按内容所需高度，顺序为 Tasks / Notes / Cron。
+/// 总高未超出时不拉高任何一段，空白留在底部；超出时压缩，Notes/Cron 保底 min(内容, 6) 行。
+fn section_heights(total: u16, needed: [u16; 3]) -> [u16; 3] {
     let dividers = SECTION_DIVIDER.saturating_mul(2);
-    let used = heights[0]
-        .saturating_add(heights[1])
-        .saturating_add(heights[2])
+    let used = needed[0]
+        .saturating_add(needed[1])
+        .saturating_add(needed[2])
         .saturating_add(dividers);
     if used <= total {
-        let extra = total - used;
-        if !tasks_empty {
-            heights[0] = heights[0].saturating_add(extra);
-        } else if !cron_empty && !notes_empty {
-            heights[1] = heights[1].saturating_add(extra / 2);
-            heights[2] = heights[2].saturating_add(extra - extra / 2);
-        } else if !cron_empty {
-            heights[1] = heights[1].saturating_add(extra);
-        } else if !notes_empty {
-            heights[2] = heights[2].saturating_add(extra);
-        } else {
-            heights[0] = heights[0].saturating_add(extra);
-        }
-        return heights;
+        return needed;
     }
+    let floors = [
+        needed[0].min(EMPTY_SECTION),
+        needed[1].min(SECTION_MIN),
+        needed[2].min(SECTION_MIN),
+    ];
+    let mut heights = needed;
     let mut overflow = used - total;
     while overflow > 0 {
         let Some((index, _)) = heights
             .iter()
             .enumerate()
-            .filter(|(_, height)| **height > 1)
+            .filter(|(index, height)| **height > floors[*index])
             .max_by_key(|(_, height)| *height)
         else {
-            break;
+            let Some((index, _)) = heights
+                .iter()
+                .enumerate()
+                .filter(|(_, height)| **height > 1)
+                .max_by_key(|(_, height)| *height)
+            else {
+                break;
+            };
+            heights[index] -= 1;
+            overflow -= 1;
+            continue;
         };
         heights[index] -= 1;
         overflow -= 1;
@@ -1740,16 +1751,11 @@ fn section_heights(total: u16, tasks_empty: bool, cron_empty: bool, notes_empty:
     heights
 }
 
-fn split_left_sections(
-    area: Rect,
-    tasks_empty: bool,
-    cron_empty: bool,
-    notes_empty: bool,
-) -> [Rect; 3] {
+fn split_left_sections(area: Rect, needed: [u16; 3]) -> [Rect; 3] {
     if area.height == 0 {
         return [Rect::default(); 3];
     }
-    let heights = section_heights(area.height, tasks_empty, cron_empty, notes_empty);
+    let heights = section_heights(area.height, needed);
     let mut y = area.y;
     let mut out = [Rect::default(); 3];
     for (index, height) in heights.into_iter().enumerate() {
@@ -1906,10 +1912,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let tasks_empty = pending_task_refs(ui, &records).is_empty();
     let cron_empty = ui.tasks.cron.items.is_empty();
     let notes_empty = ui.tasks.notes.entries.is_empty();
+    let needed = [
+        content_section_height(
+            tasks_empty,
+            ui.tasks.list_rows(&records).len(),
+        ),
+        content_section_height(notes_empty, ui.tasks.notes.entries.len()),
+        content_section_height(
+            cron_empty,
+            super::cron::list_row_count(&ui.tasks.cron.items),
+        ),
+    ];
     let sections = if list_column.is_empty() {
         [Rect::default(); 3]
     } else {
-        split_left_sections(list_column, tasks_empty, cron_empty, notes_empty)
+        split_left_sections(list_column, needed)
     };
     if !list_column.is_empty() {
         draw_dividers(frame, ui, list_column, &sections);
@@ -2110,25 +2127,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.offset = 0;
     }
     if !sections[1].is_empty() {
-        let cron_list = draw_section_chrome(
-            frame,
-            ui,
-            sections[1],
-            "Cron",
-            ui.tasks.focus == ListFocus::Cron,
-        );
-        super::cron::draw_list(
-            frame,
-            ui,
-            cron_list,
-            ui.tasks.focus == ListFocus::Cron,
-        );
-    }
-    if !sections[2].is_empty() {
         let notes_list = draw_section_chrome(
             frame,
             ui,
-            sections[2],
+            sections[1],
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
@@ -2137,6 +2139,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ui,
             notes_list,
             ui.tasks.focus == ListFocus::Notes,
+        );
+    }
+    if !sections[2].is_empty() {
+        let cron_list = draw_section_chrome(
+            frame,
+            ui,
+            sections[2],
+            "Cron",
+            ui.tasks.focus == ListFocus::Cron,
+        );
+        super::cron::draw_list(
+            frame,
+            ui,
+            cron_list,
+            ui.tasks.focus == ListFocus::Cron,
         );
     }
     ui.tasks.detail = detail_column;
@@ -3856,15 +3873,15 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let note_names: Vec<String> = ui.tasks.notes.entries.iter().map(|entry| entry.name.clone()).collect();
     let has = [
         !task_ids.is_empty(),
-        !cron_ids.is_empty(),
         !note_names.is_empty(),
+        !cron_ids.is_empty(),
     ];
     let focus_index = match ui.tasks.focus {
         ListFocus::Tasks => 0,
-        ListFocus::Cron => 1,
-        ListFocus::Notes => 2,
+        ListFocus::Notes => 1,
+        ListFocus::Cron => 2,
     };
-    let ids = [task_ids.as_slice(), cron_ids.as_slice(), note_names.as_slice()];
+    let ids = [task_ids.as_slice(), note_names.as_slice(), cron_ids.as_slice()];
     let current_ids = ids[focus_index];
     let current_pos = match ui.tasks.focus {
         ListFocus::Tasks => current_ids
@@ -3912,11 +3929,11 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
 }
 
 fn next_focus(from: ListFocus, down: bool, has: [bool; 3]) -> Option<ListFocus> {
-    let order = [ListFocus::Tasks, ListFocus::Cron, ListFocus::Notes];
+    let order = [ListFocus::Tasks, ListFocus::Notes, ListFocus::Cron];
     let start = match from {
         ListFocus::Tasks => 0,
-        ListFocus::Cron => 1,
-        ListFocus::Notes => 2,
+        ListFocus::Notes => 1,
+        ListFocus::Cron => 2,
     };
     let step: isize = if down { 1 } else { -1 };
     for offset in 1..3 {
@@ -4657,33 +4674,26 @@ mod ruminations_tests {
     }
 
     #[test]
-    fn cron_and_notes_sections_keep_min_height() {
+    fn notes_sit_above_cron_and_sections_fit_content() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         render(&mut ui);
+        assert_eq!(ui.tasks.notes.list.height, 1, "notes list {:?}", ui.tasks.notes.list);
+        assert!(ui.tasks.notes.list.y > ui.tasks.list.y);
+        assert!(ui.tasks.cron.list.y > ui.tasks.notes.list.y);
+        let cron_bottom = ui.tasks.cron.list.y + ui.tasks.cron.list.height;
         assert!(
-            ui.tasks.cron.list.height >= SECTION_MIN.saturating_sub(1),
-            "cron list {:?}",
-            ui.tasks.cron.list
+            cron_bottom < 28,
+            "leftover should stay at the bottom, cron_bottom={cron_bottom}"
         );
-        assert!(
-            ui.tasks.notes.list.height >= SECTION_MIN.saturating_sub(1),
-            "notes list {:?}",
-            ui.tasks.notes.list
-        );
-        assert!(ui.tasks.cron.list.y > ui.tasks.list.y);
-        assert!(ui.tasks.notes.list.y > ui.tasks.cron.list.y);
     }
 
     #[test]
-    fn selection_crosses_tasks_cron_notes() {
+    fn selection_crosses_tasks_notes_cron() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         render(&mut ui);
         assert_eq!(ui.tasks.focus, ListFocus::Tasks);
-        move_selection(&mut ui, 1);
-        assert_eq!(ui.tasks.focus, ListFocus::Cron);
-        assert_eq!(ui.tasks.cron.selected.as_deref(), Some("fictional-cron"));
         move_selection(&mut ui, 1);
         assert_eq!(ui.tasks.focus, ListFocus::Notes);
         assert!(
@@ -4693,21 +4703,23 @@ mod ruminations_tests {
             )
         );
         move_selection(&mut ui, 1);
+        assert_eq!(ui.tasks.focus, ListFocus::Cron);
+        assert_eq!(ui.tasks.cron.selected.as_deref(), Some("fictional-cron"));
+        move_selection(&mut ui, 1);
         assert_eq!(ui.tasks.focus, ListFocus::Tasks);
         assert_eq!(ui.tasks.selected.as_deref(), Some("fictional-task"));
         move_selection(&mut ui, -1);
-        assert_eq!(ui.tasks.focus, ListFocus::Notes);
+        assert_eq!(ui.tasks.focus, ListFocus::Cron);
     }
 
     #[test]
-    fn empty_cron_is_skipped_when_crossing() {
+    fn empty_notes_is_skipped_when_crossing() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
-        ui.tasks.cron.items.clear();
-        ui.tasks.cron.selected = None;
+        ui.tasks.notes.set_entries(Vec::new());
         render(&mut ui);
         move_selection(&mut ui, 1);
-        assert_eq!(ui.tasks.focus, ListFocus::Notes);
+        assert_eq!(ui.tasks.focus, ListFocus::Cron);
     }
 
     #[test]

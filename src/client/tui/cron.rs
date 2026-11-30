@@ -198,6 +198,14 @@ fn list_status(c: &CronItem) -> &'static str {
     }
 }
 
+pub(super) fn list_row_count(items: &[CronItem]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let statuses: Vec<_> = items.iter().map(list_status).collect();
+    super::task_view::list_rows(&statuses).0.len()
+}
+
 fn append_markdown(
     out: &mut Vec<Line<'static>>,
     ui: &UiState,
