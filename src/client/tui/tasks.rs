@@ -196,6 +196,7 @@ pub(super) enum Action {
     AnswerChoice(usize),
     AnswerInput,
     AnswerSubmit,
+    AnswerOpen,
     ToggleGoal,
     ToggleThinking,
     MergeGoal(usize),
@@ -883,6 +884,8 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             draw_reassign(frame, ui, areas[2]);
         } else if ui.tasks.merge.is_some() {
             draw_merge(frame, ui, areas[2]);
+        } else if ui.tasks.answer_focus.is_some() {
+            draw_answer_modal(frame, ui, areas[2]);
         }
         return None;
     }
@@ -1533,6 +1536,83 @@ fn submit_reassign(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     } else {
         "改派请求没发出去，请检查连接".into()
     };
+}
+
+fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    let Some((task_id, question_id, focus)) = ui.tasks.answer_focus.clone() else {
+        return;
+    };
+    let Some(task) = ui.tasks.records.iter().find(|task| task.id == task_id) else {
+        ui.tasks.answer_focus = None;
+        return;
+    };
+    let Some(confirmation) = task.confirmation.as_ref().filter(|c| c.question.id == question_id) else {
+        ui.tasks.answer_focus = None;
+        return;
+    };
+    ui.tasks.hits.clear();
+    ui.transcript_size = (0, 0);
+    ui.selectable_lines.clear();
+    frame.render_widget(Clear, area);
+    let width = area.width.min(84).max(1);
+    let height = area.height.min((confirmation.question.options.len() as u16 + 8).max(10));
+    let dialog = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let block = Block::default().borders(Borders::ALL).title("回答任务追问");
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+    let question = &confirmation.question;
+    let parts = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ]).split(inner);
+    let title = format!("{} · {}", task.title, question.title);
+    frame.render_widget(Paragraph::new(vec![Line::raw(title), Line::raw(question.prompt.as_str())]).wrap(ratatui::widgets::Wrap { trim: true }), parts[0]);
+    let key = (task_id.clone(), question_id.clone());
+    let draft = ui.tasks.answers.get(&key).cloned().unwrap_or_default();
+    let mut options = Vec::new();
+    for (index, option) in question.options.iter().enumerate() {
+        let selected = draft.choice.as_deref() == Some(option.id.as_str());
+        let active = focus == index;
+        let row = options.len() as u16;
+        options.push(Line::styled(
+            format!("{} {}. {}", if selected { "●" } else { "○" }, index + 1, option.label),
+            row_style(&ui.palette, active, ""),
+        ));
+        ui.tasks.hits.push((Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1), Action::AnswerChoice(index)));
+    }
+    let input_index = question.options.len();
+    if question.allow_input {
+        let mut text = draft.text.clone();
+        if draft.submission.is_none() {
+            let byte = text.char_indices().nth(draft.cursor).map_or(text.len(), |(i, _)| i);
+            text.insert_str(byte, "▏");
+        }
+        let row = options.len() as u16;
+        options.push(Line::styled(format!("输入：{text}"), row_style(&ui.palette, focus == input_index, "")));
+        ui.tasks.hits.push((Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1), Action::AnswerInput));
+    }
+    frame.render_widget(Paragraph::new(options).wrap(ratatui::widgets::Wrap { trim: true }), parts[1]);
+    let submit = if draft.accepted {
+        "已提交 · 回答已接收（不代表任务完成）".to_string()
+    } else if draft.sent_ms.is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS) {
+        "提交中 · 等待回执".to_string()
+    } else if draft.submission.is_some() {
+        format!("重试同一回答 · {}", if draft.error.is_empty() { "未收到回执，回答已保留" } else { &draft.error })
+    } else if !draft.error.is_empty() {
+        format!("提交回答 · {}", draft.error)
+    } else {
+        "提交回答（Enter）".to_string()
+    };
+    frame.render_widget(Paragraph::new(submit.clone()).style(Style::default().fg(if draft.error.is_empty() { ui.palette.accent } else { ui.palette.err })), parts[2]);
+    ui.tasks.hits.push((parts[2], Action::AnswerSubmit));
+    frame.render_widget(Paragraph::new("↑↓ 选择 · 空格选项 · Enter 提交 · Esc 关闭；可按 i 重开"), parts[3]);
 }
 
 fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
@@ -2542,6 +2622,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     (&rendered, Style::default())
                 }
                 Detail::AnswerSubmit => {
+                    if task.confirmation.as_ref().is_some_and(|c| c.answer.is_none()) {
+                        rendered = "[打开回答窗口]".to_string();
+                        action = Some((Action::AnswerOpen, question.map_or(0, |q| q.options.len())));
+                        (&rendered, Style::default().fg(ui.palette.accent))
+                    } else {
                     rendered = if draft.accepted {
                         "已提交 · 回答已接收（不代表任务完成）".to_string()
                     } else if draft.sent_ms.is_some_and(|sent| {
@@ -2574,6 +2659,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             ui.palette.err
                         }),
                     )
+                    }
                 }
             };
             if active_step_row == Some(index) {
@@ -3188,6 +3274,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
             draft.error.clear();
             ui.tasks.last_answer = Some(answer);
             ui.tasks.withdrawing = false;
+            ui.tasks.answer_focus = None;
         }
         _ => {
             draft.sent_ms = None;
@@ -3657,6 +3744,26 @@ pub(super) fn click_modified(
         }
         return true;
     }
+    if ui.tasks.answer_focus.is_some() {
+        let action = ui.tasks.hits.iter().find(|(rect, _)| rect.contains((x, y).into())).map(|(_, action)| action.clone());
+        match action {
+            Some(Action::AnswerChoice(index)) => {
+                focus_answer(ui, index);
+                choose_answer(ui, index);
+            }
+            Some(Action::AnswerInput) => {
+                let index = ui
+                    .tasks
+                    .selected_task()
+                    .and_then(|task| task.confirmation.as_ref())
+                    .map_or(0, |confirmation| confirmation.question.options.len());
+                focus_answer(ui, index);
+            }
+            Some(Action::AnswerSubmit) => submit_answer(ui, net),
+            _ => {}
+        }
+        return true;
+    }
     if ui.tasks.merge.is_some() {
         let action = ui
             .tasks
@@ -3751,6 +3858,7 @@ pub(super) fn click_modified(
             }
         }
         Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
+        Some(Action::AnswerOpen) => focus_answer(ui, 0),
         Some(Action::ReassignPick(_) | Action::ReassignSubmit | Action::ReassignCancel) => {}
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }
@@ -4629,6 +4737,63 @@ mod ruminations_tests {
                 layout(frame, ui, frame.area());
             })
             .unwrap();
+    }
+
+    #[test]
+    fn task_answer_modal_closes_reopens_and_submits_to_task_protocol() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut task = fictional_task();
+        task.status = "blocked".into();
+        task.from = ui.name.clone();
+        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 1,
+            question: super::super::term_links::sample_question(),
+            answer: None,
+        });
+        ui.tasks.records = vec![task];
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = ListFocus::Tasks;
+        ui.tasks.selected = Some("fictional-task".into());
+        focus_answer(&mut ui, 0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| { layout(frame, &mut ui, frame.area()); }).unwrap();
+        let shown = (0..terminal.backend().buffer().area.height)
+            .map(|y| (0..terminal.backend().buffer().area.width).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>().join("\n");
+        let compact = shown.replace(' ', "");
+        assert!(compact.contains("回答任务追问"), "{shown}");
+        assert!(compact.contains("选择改造范围"), "{shown}");
+
+        assert!(answer_key_event(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None));
+        assert!(ui.tasks.answer_focus.is_none());
+        assert!(answer_key_event(&mut ui, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), None));
+        assert!(ui.tasks.answer_focus.is_some());
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let key = ("fictional-task".to_string(), "q-sample".to_string());
+        ui.tasks.answers.entry(key).or_default().choice = Some("small".into());
+        submit_answer_inner(&mut ui, None, true);
+        assert!(ui.tasks.answer_focus.is_some(), "failed send keeps modal open");
+        let draft = ui.tasks.answers.get(&("fictional-task".into(), "q-sample".into())).unwrap();
+        assert!(draft.error.contains("没发出去"));
+        let retry = draft.submission.as_ref().unwrap().submission_id.clone();
+        submit_answer_inner(&mut ui, Some(&tx), true);
+        assert_eq!(ui.tasks.last_answer.as_ref().unwrap().submission_id, retry);
+        assert!(ui.tasks.answer_focus.is_none(), "successful send closes modal");
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. }
+            if answer.task_id == "fictional-task" && answer.question_id == "q-sample" && answer.choice.as_deref() == Some("small")));
+
+        let mut answered = ui.tasks.records[0].clone();
+        let answer = ui.tasks.last_answer.clone().unwrap();
+        answered.confirmation.as_mut().unwrap().answer = Some(answer);
+        ui.tasks.sync(vec![answered]);
+        assert!(ui.tasks.answers.get(&("fictional-task".into(), "q-sample".into())).unwrap().accepted);
+        focus_answer(&mut ui, 0);
+        assert!(ui.tasks.answer_focus.is_none(), "accepted snapshot cannot reopen the answered question");
     }
 
     #[test]

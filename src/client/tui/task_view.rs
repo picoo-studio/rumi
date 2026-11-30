@@ -281,14 +281,8 @@ fn decision(out: &mut Vec<Detail>, confirmation: &rumi_core::protocol::TaskConfi
             out.push(Detail::Body(format!("  回答：{}", answer.text)));
         }
     } else {
-        out.push(Detail::Meta("  待决策（i 编辑，Esc 返回）".into()));
+        out.push(Detail::Meta("  待决策（按 i 或点击打开回答窗口）".into()));
         out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
-        for (index, option) in confirmation.question.options.iter().enumerate() {
-            out.push(Detail::Choice(index, option.label.clone()));
-        }
-        if confirmation.question.allow_input {
-            out.push(Detail::AnswerInput);
-        }
         out.push(Detail::AnswerSubmit);
     }
 }
