@@ -692,8 +692,14 @@ pub(crate) struct ContinueRequest {
 }
 
 impl ContinueRequest {
+    /// 手动继续发给执行端的提示：带上上一轮结论，执行端不必回读整张任务卡。
+    /// 结论为空时只发用户这句，不输出空标题。
     pub(crate) fn prompt(&self) -> String {
-        self.text.clone()
+        let previous = self.previous.trim();
+        if previous.is_empty() {
+            return self.text.clone();
+        }
+        format!("上一轮结论：\n{previous}\n\n用户这句：\n{}", self.text)
     }
 
     pub(crate) fn encode(&self) -> String {
@@ -1113,6 +1119,28 @@ mod tests {
         assert!(view.headline.is_empty());
         assert!(view.conclusion.is_empty());
         assert_eq!(board_row(&record).summary, "在跑");
+    }
+
+    #[test]
+    fn manual_continue_prompt_carries_previous_conclusion() {
+        let record = task::TaskRecord {
+            id: "fictional-card".into(),
+            result: "上一轮结论正文".into(),
+            ..Default::default()
+        };
+        let request = continue_request(&record, Some("再来一次")).unwrap();
+        assert!(request.prompt().contains("上一轮结论正文"));
+        assert!(request.prompt().contains("再来一次"));
+    }
+
+    #[test]
+    fn manual_continue_prompt_skips_empty_previous() {
+        let record = task::TaskRecord {
+            id: "fictional-card".into(),
+            ..Default::default()
+        };
+        let request = continue_request(&record, Some("再来一次")).unwrap();
+        assert_eq!(request.prompt(), "再来一次");
     }
 
     #[tokio::test]
