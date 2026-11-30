@@ -7,12 +7,14 @@ pub(crate) mod cron_wizard;
 pub(crate) mod job_loop;
 pub(crate) mod llm;
 pub(crate) mod local_model;
+pub(crate) mod mid_compact;
 pub(crate) mod rig_hook;
 pub(crate) mod rig_loop;
 pub(crate) mod rig_memory;
 pub(crate) mod rig_rmcp;
 pub(crate) mod tool_auth;
 pub(crate) mod tools;
+pub(crate) mod turn_stats;
 
 #[cfg(test)]
 pub(crate) const DEFAULT_AGENT: &str = include_str!("../../agents/rumi.md");

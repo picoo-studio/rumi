@@ -59,7 +59,7 @@ impl MemorySettings {
         }
     }
 
-    fn compaction(&self) -> CompactionSettings {
+    pub(crate) fn compaction(&self) -> CompactionSettings {
         CompactionSettings {
             enabled: true,
             reserve_tokens: self.reserve_tokens,
@@ -574,6 +574,48 @@ pub(crate) fn apply_compact(
         }
     }
     true
+}
+
+pub(crate) fn estimate_tokens_of_messages(messages: &[Message]) -> u64 {
+    estimate_tokens_of_history(messages)
+}
+
+pub(crate) fn plan_message_compact(
+    settings: MemorySettings,
+    history: &[Message],
+) -> Option<(Conversation, CompactionPreparation)> {
+    let mut conversation = Conversation::new();
+    conversation.extend(history.iter().cloned());
+    let preparation = prepare_compaction(&conversation, settings.keep_recent_tokens, false)?;
+    Some((conversation, preparation))
+}
+
+pub(crate) fn apply_message_compact(
+    conversation: &mut Conversation,
+    preparation: &CompactionPreparation,
+    summary: String,
+    prefix: Option<String>,
+) -> Option<Vec<Message>> {
+    if summary.trim().is_empty() {
+        return None;
+    }
+    let merged = match prefix {
+        Some(_prefix) if preparation.turn_prefix.is_empty() => summary,
+        Some(prefix) if prefix.trim().is_empty() => return None,
+        Some(prefix) => merge_split_turn(&summary, &prefix),
+        None if !preparation.turn_prefix.is_empty() => return None,
+        None => summary,
+    };
+    if merged.trim().is_empty() {
+        return None;
+    }
+    let state = SummaryState {
+        summary: merged,
+        read_files: preparation.files.read_files.clone(),
+        modified_files: preparation.files.modified_files.clone(),
+    };
+    apply_summary(conversation, &preparation.replaces, &state)?;
+    Some(messages_of(conversation))
 }
 
 fn estimate_tokens_of_history(history: &[Message]) -> u64 {
