@@ -6,7 +6,7 @@
 任一端连接同一权威 Hub 才看到同一任务池；设备同步不会合并两个 Hub 的任务数据。
 本页不更改调度、runner 选择或 Tasks 设备筛选。
 
-Mac 工作席应使用 `--edit` 挂权威 Hub，使 `rumi_devices list` 出现
+Mac 工作席应使用 `--edit` 挂权威 Hub，使 `rumi_reach`（不指定 target）出现
 `person/device/rumi` 执行终点。`--chat` 只看/聊天，不提供该设备的 rumi 工作席，
 不能把在线聊天席当成可执行席。`--edit` 也是当前客户端默认值，建议显式写出。
 
@@ -76,8 +76,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 18787:localhost:8787 pool-hub
 Duty 只描述职责语义；Place（cwd/context）按领取任务的执行设备在本机解析（含 `~` 展开与存在性校验），两者分离。
 
 `rumi device sync` 从当前 tailnet 同步 linked-devices（展示候选），不启动远端执行席，
-也不证明在线或连通。随后在权威 Hub 的会话中调用 `rumi_devices list`，
-复制实际返回的精确 target；用 `rumi_reach` 获取定向回执，再用 `rumi_task create` 指定设备/agent。
+也不证明在线或连通。随后在权威 Hub 的会话中调用 `rumi_reach`（不指定 target），
+复制实际返回的精确 target；再指定 target 用 `rumi_reach` 获取定向回执，再用 `rumi_task create` 指定设备/agent。
 不要手拼或硬编码 `person/device/rumi`，更不能用用户广播替代设备定向派发。
 创建任务返回 task/job 回执仅表示入队，不表示执行完成。
 

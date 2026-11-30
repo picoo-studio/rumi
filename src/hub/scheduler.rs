@@ -510,19 +510,67 @@ impl Inner {
 
     pub(super) fn verify_task(
         &mut self,
-        _who: &str,
+        who: &str,
         id: &str,
         results: Vec<rumi_core::protocol::AcceptanceResult>,
     ) -> Result<(), String> {
-        let task_id = if crate::dispatch_log::task::load(&self.data, id).is_some() {
-            id.to_string()
+        let record = if let Some(record) = crate::dispatch_log::task::load(&self.data, id) {
+            record
         } else {
-            crate::dispatch_log::task::owner(&self.data, id)
+            let task_id = crate::dispatch_log::task::owner(&self.data, id)
+                .ok_or("任务不存在或不可见；请指定完整任务 id")?;
+            crate::dispatch_log::task::load(&self.data, &task_id)
                 .ok_or("任务不存在或不可见；请指定完整任务 id")?
         };
-        crate::dispatch_log::task::apply_acceptance_results(&self.data, &task_id, results)?;
+        self.ensure_verify_allowed(who, &record)?;
+        crate::dispatch_log::task::apply_acceptance_results(&self.data, &record.id, results)?;
         self.publish_tasks();
         Ok(())
+    }
+
+    fn ensure_verify_allowed(
+        &self,
+        who: &str,
+        record: &crate::dispatch_log::task::TaskRecord,
+    ) -> Result<(), String> {
+        if self.may_write_acceptance(who, record) {
+            Ok(())
+        } else {
+            Err("只有工作区主人或该任务的负责人可以写入验收结论".into())
+        }
+    }
+
+    fn may_write_acceptance(
+        &self,
+        who: &str,
+        record: &crate::dispatch_log::task::TaskRecord,
+    ) -> bool {
+        let who = who.trim();
+        if who.is_empty() {
+            return false;
+        }
+        self.is_workspace_owner(who) || self.is_task_assignee(who, &record.runner)
+    }
+
+    fn is_workspace_owner(&self, who: &str) -> bool {
+        self.editor
+            .as_deref()
+            .is_some_and(|editor| self.same_identity(editor, who))
+    }
+
+    fn is_task_assignee(&self, who: &str, runner: &str) -> bool {
+        let runner = runner.trim();
+        !runner.is_empty() && self.same_identity(runner, who)
+    }
+
+    fn same_identity(&self, expected: &str, actual: &str) -> bool {
+        let expected = expected.trim();
+        let actual = actual.trim();
+        crate::dispatch_log::control::same_requester_identity(expected, actual)
+            || crate::dispatch_log::control::same_requester_identity(
+                &self.person_of(expected),
+                &self.person_of(actual),
+            )
     }
 
     pub(super) fn task_job(&self, id: &str) -> Result<Option<String>, String> {
