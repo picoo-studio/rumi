@@ -6,6 +6,14 @@ use serde::Deserialize;
 use crate::dispatch_log::cron::{CardTemplate, CronDef, CronRun};
 use crate::dispatch_log::task::{self, SourceKind, TaskKind, TaskRecord, TaskSource, TaskStatus};
 
+/// 追加在复盘派发文本末尾的产出契约：Hub 只认这一行格式建修复卡。
+pub(super) const OUTPUT_CONTRACT: &str = "\
+复盘若产出修复提案，在终稿另起一行输出 RUMI_PROPOSALS 后接单行 JSON 数组；无提案可省略。
+每项格式：{\"action\":\"fix\",\"sig\":\"失败签名（针对工具失败签名的提案必填，原样抄写；其他提案留空）\",\"card\":{\"title\":\"标题\",\"goal\":\"具体修复目标\",\"kind\":\"code或doc\",\"scope_note\":\"领地\",\"no_go\":[],\"acceptance\":[\"验收原文\"],\"steps\":[]},\"files\":[\"相对文件路径\"],\"territories\":[\"领地\"],\"checks\":[{\"type\":\"test或cmd\",\"text\":\"验收原文\",\"how\":\"定向命令\"}],\"product_decision\":false,\"large_change\":false}。
+仅 fix 建卡；只读核对/续审用 action=review，不产生任务。禁止为本次复盘生成续审链。
+G1=单领地且≤2文件或纯 agents/*.md 文案，并有逐项 cmd/test 验收；产品取舍、大改、跨模块均为 G2。
+带失败签名的 G1 由 Hub 直接派给执行者开工；其余去重后建 planned，G2 标记待人审，不自动执行、合入或恢复用户 blocked 任务。\n";
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {

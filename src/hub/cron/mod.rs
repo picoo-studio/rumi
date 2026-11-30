@@ -155,13 +155,68 @@ pub(super) fn run_status(rec: &crate::dispatch_log::task::TaskRecord) -> Option<
 
 /// 按任务卡模板写派发文本。首行是标题（任务列表用它）。
 pub(super) fn render_card(def: &CronDef, run: &CronRun, dry: bool) -> String {
-    let _ = (def, run, dry);
-    String::new()
+    let mut out = render_card_text(def, run, dry);
+    if !dry {
+        out.push_str(improve::OUTPUT_CONTRACT);
+    }
+    out
 }
 
 fn render_card_text(def: &CronDef, run: &CronRun, dry: bool) -> String {
-    let _ = (def, run, dry);
-    String::new()
+    let card = &def.card;
+    let title = if card.title.trim().is_empty() {
+        def.name.as_str()
+    } else {
+        card.title.trim()
+    };
+    let mut out = format!("{title}\n");
+    if !card.goal.is_empty() {
+        out.push_str(&format!("目标：{}\n", card.goal));
+    }
+    out.push_str(&format!(
+        "来源：定时任务「{}」（{}，{}），运行 {}。\n",
+        def.name, def.id, def.schedule.human, run.run_id
+    ));
+    if dry {
+        out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
+    }
+    if !card.kind.is_empty() {
+        out.push_str(&format!("类型：{}\n", card.kind));
+    }
+    if !card.scope_note.is_empty() {
+        out.push_str(&format!("范围：{}\n", card.scope_note));
+    }
+    if !card.no_go.is_empty() {
+        out.push_str(&format!("禁区：{}\n", card.no_go.join("；")));
+    }
+    if !card.decisions.is_empty() {
+        out.push_str("已拍板：\n");
+        for d in &card.decisions {
+            out.push_str(&format!("- {}：{}（{}）\n", d.q, d.choice, d.why));
+        }
+    }
+    if !card.steps.is_empty() {
+        out.push_str("步骤：\n");
+        let only_dry = dry && card.steps.iter().any(|s| s.dry);
+        for s in card.steps.iter().filter(|s| !only_dry || s.dry) {
+            out.push_str(&format!(
+                "{}. {} — {}；验收：{}",
+                s.n, s.title, s.target, s.check
+            ));
+            if !s.deps.is_empty() {
+                let deps: Vec<String> = s.deps.iter().map(u32::to_string).collect();
+                out.push_str(&format!("；依赖 {}", deps.join(",")));
+            }
+            out.push('\n');
+        }
+    }
+    if !card.acceptance.is_empty() {
+        out.push_str("验收：\n");
+        for a in &card.acceptance {
+            out.push_str(&format!("- {a}\n"));
+        }
+    }
+    out
 }
 
 impl Inner {
