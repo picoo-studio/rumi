@@ -23,6 +23,11 @@ mod improve;
 
 pub(super) const TICK_MS: i64 = 30_000;
 
+/// 自愈复盘离线后最多回看几个汇总窗口。
+const SELF_HEAL_MAX_WINDOWS: i64 = 7;
+/// 自愈复盘一次最多交给模型的新签名数，其余留到下一轮。
+const SELF_HEAL_MAX_SIGS: usize = 5;
+
 pub(super) fn machine_names() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(name) = std::env::var("RUMI_MACHINE") {
@@ -120,7 +125,11 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
     } else {
         Trigger::Schedule
     };
-    let decision = if trigger == Trigger::Catchup && def.on_miss == OnMiss::Skip {
+    // 自愈复盘错过运行总是补跑一次，不看 on_miss。
+    let decision = if trigger == Trigger::Catchup
+        && def.on_miss == OnMiss::Skip
+        && def.self_heal.is_none()
+    {
         Decision::Skip {
             due,
             trigger,
@@ -290,12 +299,32 @@ impl Inner {
             };
             if status == RunStatus::Ok && run.trigger != Trigger::Dry {
                 match improve::create(&self.data, def, &run, &rec, now as u64) {
-                    Ok(ids) if !ids.is_empty() => {
-                        self.note(&format!(
-                            "定时任务「{}」已创建 {} 条修复计划",
-                            def.name,
-                            ids.len()
-                        ));
+                    Ok(created) if !created.saved.is_empty() || !created.dispatch.is_empty() => {
+                        let planned = created.saved.len();
+                        let mut started = 0;
+                        let mut waiting = planned;
+                        for record in created.dispatch {
+                            match self.heal_dispatch(def, record) {
+                                Ok(true) => started += 1,
+                                Ok(false) => waiting += 1,
+                                Err(error) => {
+                                    let _ = crate::log_err(
+                                        &self.data,
+                                        &format!("自愈修复派发失败：{error}"),
+                                    );
+                                }
+                            }
+                        }
+                        let mut parts = Vec::new();
+                        if started > 0 {
+                            parts.push(format!("{started} 条小修复已派给执行者开工"));
+                        }
+                        if waiting > 0 {
+                            parts.push(format!("{waiting} 条修复计划待开始或待人审"));
+                        }
+                        if !parts.is_empty() {
+                            self.note(&format!("定时任务「{}」：{}", def.name, parts.join("，")));
+                        }
                         self.publish_tasks();
                     }
                     Ok(_) => {}
@@ -445,7 +474,27 @@ impl Inner {
             self.cron_record(def, run);
             return;
         }
-        let text = render_card(def, &run, dry);
+        let text = match def.self_heal.clone() {
+            Some(gate) => match self.self_heal_digest(def, &gate, now) {
+                Some((sigs, digest)) => {
+                    run.sigs = sigs;
+                    let mut text = render_card_text(def, &run, dry);
+                    text.push_str(&digest);
+                    if !dry {
+                        text.push_str(improve::OUTPUT_CONTRACT);
+                    }
+                    text
+                }
+                None => {
+                    run.status = RunStatus::Skipped;
+                    run.reason = "没有新的失败签名，本次不派发".into();
+                    run.ended_at = now;
+                    self.cron_record(def, run);
+                    return;
+                }
+            },
+            None => render_card(def, &run, dry),
+        };
         let mut flags = AskFlags::task(None);
         flags.task = true;
         flags.managed = true;
@@ -472,6 +521,96 @@ impl Inner {
             }
         }
         self.cron_record(def, run);
+    }
+
+    /// 自愈复盘：代码汇总窗口内的失败签名，去掉已复盘、已建卡、已修复的，只剩新签名才派发。
+    fn self_heal_digest(
+        &self,
+        def: &CronDef,
+        gate: &cron::SelfHeal,
+        now: i64,
+    ) -> Option<(Vec<String>, String)> {
+        use crate::dispatch_log::{health, task};
+        let window_ms = i64::from(gate.window_hours.max(1)) * 3_600_000;
+        let runs = cron::load_runs(&self.cron_log(), &def.id);
+        let counted = |run: &&CronRun| {
+            run.trigger != Trigger::Dry
+                && matches!(run.status, RunStatus::Ok | RunStatus::Started)
+        };
+        // 离线错过的时段也要覆盖：从上次成功运行算起，最多回看 SELF_HEAL_MAX_WINDOWS 个窗口。
+        let last_ok = runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Ok && run.trigger != Trigger::Dry)
+            .map(|run| run.fired_at)
+            .max();
+        let mut since = now - window_ms;
+        if let Some(at) = last_ok {
+            since = since.min(at).max(now - window_ms * SELF_HEAL_MAX_WINDOWS);
+        }
+        let reviewed: std::collections::BTreeSet<String> = runs
+            .iter()
+            .filter(counted)
+            .flat_map(|run| run.sigs.iter().cloned())
+            .collect();
+        let carded = improve::carded_sigs(&self.data);
+        let repo = improve::repo_dir();
+        let data = self.data.clone();
+        let own = def.id.clone();
+        // 复盘自己的运行和它派出的修复不计，避免自激。
+        let skip = |job: &str| {
+            let id = task::owner(&data, job).unwrap_or_else(|| job.to_string());
+            task::load(&data, &id)
+                .is_some_and(|record| task::cron_of(&record.source.submission_id) == Some(own.as_str()))
+        };
+        let fresh: Vec<health::SigStat> = health::scan(&self.data, since.max(0) as u64, skip)
+            .into_iter()
+            .filter(|stat| stat.qualifies(gate.min_count, gate.min_threads))
+            .filter(|stat| !reviewed.contains(&stat.sig) && !carded.contains(&stat.sig))
+            .filter(|stat| {
+                !repo
+                    .as_deref()
+                    .is_some_and(|repo| health::fixed_in_git(repo, &stat.sig))
+            })
+            .take(SELF_HEAL_MAX_SIGS)
+            .collect();
+        if fresh.is_empty() {
+            return None;
+        }
+        let hours = ((now - since).max(0) / 3_600_000).max(1) as u64;
+        let sigs = fresh.iter().map(|stat| stat.sig.clone()).collect();
+        Some((sigs, health::digest(&fresh, hours)))
+    }
+
+    /// 带签名的小修复直接派给执行者；执行者不在线时存成 planned 等人开工。返回是否已派发。
+    fn heal_dispatch(
+        &mut self,
+        def: &CronDef,
+        mut record: crate::dispatch_log::task::TaskRecord,
+    ) -> Result<bool, String> {
+        let owner = def.created_by.from.trim().to_string();
+        let runner = if def.runner.trim().is_empty() {
+            RUMI.to_string()
+        } else {
+            def.runner.trim().to_string()
+        };
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        flags.submission_id = record.source.submission_id.clone();
+        flags.goal = Some(record.goal.clone());
+        flags.priority = record.priority;
+        flags.resources = record.resources.clone();
+        flags.edit = rumi_core::protocol::is_rumi(&runner) && self.editors.contains(&owner);
+        if self
+            .assign(&runner, Scope::Room, &owner, None, record.goal.clone(), flags)
+            .is_some()
+        {
+            return Ok(true);
+        }
+        record.result = format!("G1：执行者 {runner} 不在线，待开始");
+        crate::dispatch_log::task::save(&self.data, &record)
+            .map_err(|error| format!("修复任务保存失败：{error}"))?;
+        Ok(false)
     }
 
     pub(super) fn send_crons(&self, name: &str) {

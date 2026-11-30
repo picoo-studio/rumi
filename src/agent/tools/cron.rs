@@ -81,7 +81,7 @@ impl Tool for Cron {
     }
 
     fn description(&self) -> &'static str {
-        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/approve/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人和代主人执行的 rumi 可以对任何人建的定时任务做全部动作（update/run/dry/approve/pause/resume/delete）；其他用户只能管理自己创建的。"
+        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/approve/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人和代主人执行的 rumi 可以对任何人建的定时任务做全部动作（update/run/dry/approve/pause/resume/delete）；其他用户只能管理自己创建的。 update 的 patch 传 {\"self_heal\":{}} 把定时任务设为自愈复盘：到点先由代码按工具失败签名汇总（默认近 24 小时、同一签名≥3 次或≥2 个会话），只有新签名才派给模型复盘，错过运行总会补跑一次；可选 window_hours/min_count/min_threads，传 {\"self_heal\":null} 取消。"
     }
 
     fn parameters(&self) -> Value {
@@ -346,6 +346,7 @@ fn update_def(log: &Path, id: &str, patch: Value) -> Result<CronDef, String> {
                 | "enabled"
                 | "dry_run"
                 | "confirm_first"
+                | "self_heal"
         ) {
             return Err(format!("不可更新字段 {key}"));
         }

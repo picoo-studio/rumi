@@ -32,6 +32,9 @@ struct Check {
 #[derive(Deserialize)]
 struct Proposal {
     action: Action,
+    /// 自愈复盘针对的失败签名；只认本次运行派发过的签名。
+    #[serde(default)]
+    sig: String,
     card: CardTemplate,
     files: Vec<String>,
     territories: Vec<String>,
@@ -84,13 +87,56 @@ fn is_g1(proposal: &Proposal, files: &BTreeSet<String>) -> bool {
         })
 }
 
+/// 复盘建卡结果：已存成 planned 的卡，和需要 Hub 直接派给执行者开工的卡（带签名的 G1）。
+#[derive(Default)]
+pub(super) struct Created {
+    pub(super) saved: Vec<String>,
+    pub(super) dispatch: Vec<TaskRecord>,
+}
+
+/// 修复卡 submission_id 里标注失败签名的片段：`cron:<cron_id>:heal-<sig>`。
+pub(super) const HEAL_MARK: &str = ":heal-";
+
+/// 已经建过修复卡的签名（含已结束、已删除的卡，作为跨轮次去重的墓碑）。
+pub(super) fn carded_sigs(data: &Path) -> BTreeSet<String> {
+    task::matching(data, |record| record.source.submission_id.contains(HEAL_MARK))
+        .into_iter()
+        .filter_map(|record| {
+            record
+                .source
+                .submission_id
+                .rsplit_once(HEAL_MARK)
+                .map(|(_, sig)| sig.to_string())
+        })
+        .collect()
+}
+
+/// Hub 进程目录所在的仓库，用来查是否已有同签名的修复提交。
+pub(super) fn repo_dir() -> Option<std::path::PathBuf> {
+    std::env::current_dir().ok()
+}
+
+fn heal_instructions(sig: &str, dispatch: bool) -> String {
+    let mark = crate::dispatch_log::health::COMMIT_MARK;
+    let mut out = format!(
+        "\n失败签名：{sig}\n开工前先运行 `git log --all -F --grep '{mark}{sig}'`：已有提交说明已修过，不要重做，直接说明提交号并收口。\n\
+         修复提交信息另起一行写 `{mark}{sig}`。\n"
+    );
+    if dispatch {
+        out.push_str(
+            "本卡是小修复（G1），已获授权自己开工：在独立 worktree 改，过编译检查后按仓库推送约定推送到 main，完成后一句话报告结论。\n",
+        );
+    }
+    out
+}
+
 pub(super) fn create(
     data: &Path,
     def: &CronDef,
     run: &CronRun,
     source: &TaskRecord,
     now: u64,
-) -> Result<Vec<String>, String> {
+) -> Result<Created, String> {
     let mut proposals = Vec::new();
     for line in source.result.lines() {
         if let Some(json) = line.trim().strip_prefix("RUMI_PROPOSALS ") {
@@ -100,7 +146,13 @@ pub(super) fn create(
             );
         }
     }
-    let mut records = Vec::new();
+    let carded = if proposals.iter().any(|proposal| !proposal.sig.trim().is_empty()) {
+        carded_sigs(data)
+    } else {
+        BTreeSet::new()
+    };
+    let repo = repo_dir();
+    let mut records: Vec<(TaskRecord, bool)> = Vec::new();
     for proposal in proposals {
         if matches!(proposal.action, Action::Review) {
             continue;
@@ -116,25 +168,45 @@ pub(super) fn create(
             return Err("修复提案缺少提出人、标题、目标、范围或验收".into());
         }
         let files = files(&proposal)?;
+        // 只认本次运行派发过的签名，模型编的签名按普通提案处理。
+        let sig = Some(proposal.sig.trim())
+            .filter(|sig| !sig.is_empty() && run.sigs.iter().any(|known| known == sig))
+            .map(str::to_string);
         // Stable across runs; a terminal/deleted card remains a deduplication tombstone.
-        let key = serde_json::to_vec(&(
-            def.created_by.from.trim(),
-            card.goal.split_whitespace().collect::<Vec<_>>().join(" "),
-            &files,
-        ))
+        let key = match &sig {
+            Some(sig) => serde_json::to_vec(&("heal", sig)),
+            None => serde_json::to_vec(&(
+                def.created_by.from.trim(),
+                card.goal.split_whitespace().collect::<Vec<_>>().join(" "),
+                &files,
+            )),
+        }
         .map_err(|error| error.to_string())?;
         let id = format!(
             "improve-{}",
             crate::dispatch_log::archive_clean::sha256_hex(&key)
         );
         if task::load(data, &id).is_some()
-            || records.iter().any(|record: &TaskRecord| record.id == id)
+            || records.iter().any(|(record, _)| record.id == id)
         {
             continue;
         }
+        if let Some(sig) = &sig {
+            let fixed = repo
+                .as_deref()
+                .is_some_and(|repo| crate::dispatch_log::health::fixed_in_git(repo, sig));
+            if carded.contains(sig) || fixed {
+                continue;
+            }
+        }
         let g1 = is_g1(&proposal, &files);
+        let dispatch = g1 && sig.is_some();
         let mut no_go = card.no_go.clone();
-        no_go.push("不自动合入代码；不自动恢复用户 blocked 任务；不生成复盘续审任务".into());
+        if dispatch {
+            no_go.push("不做产品取舍；不改用户数据目录；不重启进程；不强推；不生成复盘续审任务".into());
+        } else {
+            no_go.push("不自动合入代码；不自动恢复用户 blocked 任务；不生成复盘续审任务".into());
+        }
         if !g1 {
             no_go.push("G2：待人审，未经明确授权不得启动实施".into());
         }
@@ -151,54 +223,72 @@ pub(super) fn create(
         for check in &proposal.checks {
             goal.push_str(&format!("\n验收方式：{} — {}", check.text, check.how));
         }
-        records.push(TaskRecord {
-            id,
-            title: card.title.clone(),
-            original_request: goal.clone(),
-            goal,
-            source: TaskSource {
-                kind: SourceKind::Cron,
-                from: def.created_by.from.clone(),
-                submission_id: format!("cron:{}:{}:improve", def.id, run.run_id),
+        if let Some(sig) = &sig {
+            goal.push_str(&heal_instructions(sig, dispatch));
+        }
+        let submission_id = match &sig {
+            Some(sig) => format!(
+                "{}{}{HEAL_MARK}{sig}",
+                task::CRON_SUBMISSION,
+                def.id
+            ),
+            None => format!("cron:{}:{}:improve", def.id, run.run_id),
+        };
+        records.push((
+            TaskRecord {
+                id,
+                title: card.title.clone(),
+                original_request: goal.clone(),
+                goal,
+                source: TaskSource {
+                    kind: SourceKind::Cron,
+                    from: def.created_by.from.clone(),
+                    submission_id,
+                },
+                status: TaskStatus::Planned,
+                kind: TaskKind::Planned,
+                scope: source.scope.clone(),
+                runner: source.runner.clone(),
+                priority: task::infer_priority(&card.goal),
+                resources: files.into_iter().collect(),
+                scope_note: card.scope_note.clone(),
+                no_go,
+                acceptance: card.acceptance.clone(),
+                refs: vec![source.id.clone(), run.run_id.clone()],
+                steps: card
+                    .steps
+                    .iter()
+                    .map(|step| rumi_core::protocol::TaskStep {
+                        n: step.n,
+                        title: step.title.clone(),
+                        summary: format!(
+                            "{}；验收：{}；依赖：{:?}",
+                            step.target, step.check, step.deps
+                        ),
+                        ..Default::default()
+                    })
+                    .collect(),
+                result: if g1 {
+                    "G1：待开始"
+                } else {
+                    "G2：待人审"
+                }
+                .into(),
+                created_ms: now,
+                updated_ms: now,
+                ..Default::default()
             },
-            status: TaskStatus::Planned,
-            kind: TaskKind::Planned,
-            scope: source.scope.clone(),
-            runner: source.runner.clone(),
-            priority: task::infer_priority(&card.goal),
-            resources: files.into_iter().collect(),
-            scope_note: card.scope_note.clone(),
-            no_go,
-            acceptance: card.acceptance.clone(),
-            refs: vec![source.id.clone(), run.run_id.clone()],
-            steps: card
-                .steps
-                .iter()
-                .map(|step| rumi_core::protocol::TaskStep {
-                    n: step.n,
-                    title: step.title.clone(),
-                    summary: format!(
-                        "{}；验收：{}；依赖：{:?}",
-                        step.target, step.check, step.deps
-                    ),
-                    ..Default::default()
-                })
-                .collect(),
-            result: if g1 {
-                "G1：待开始"
-            } else {
-                "G2：待人审"
-            }
-            .into(),
-            created_ms: now,
-            updated_ms: now,
-            ..Default::default()
-        });
+            dispatch,
+        ));
     }
-    let mut ids = Vec::new();
-    for record in records {
+    let mut created = Created::default();
+    for (record, dispatch) in records {
+        if dispatch {
+            created.dispatch.push(record);
+            continue;
+        }
         task::save(data, &record).map_err(|error| format!("修复任务保存失败：{error}"))?;
-        ids.push(record.id);
+        created.saved.push(record.id);
     }
-    Ok(ids)
+    Ok(created)
 }

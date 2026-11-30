@@ -106,6 +106,32 @@ pub struct CreatedBy {
     pub at: i64,
 }
 
+/// 自愈复盘的汇总口径：滚动窗口内同一失败签名出现次数或会话数达到门槛才算数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfHeal {
+    /// 汇总窗口（小时）；与运行频率无关，跨轮次按签名去重。
+    pub window_hours: u32,
+    /// 同一签名在窗口内至少出现的次数。
+    pub min_count: u32,
+    /// 或者至少出现在这么多个会话里。
+    pub min_threads: u32,
+}
+
+pub const SELF_HEAL_WINDOW_HOURS: u32 = 24;
+pub const SELF_HEAL_MIN_COUNT: u32 = 3;
+pub const SELF_HEAL_MIN_THREADS: u32 = 2;
+
+impl Default for SelfHeal {
+    fn default() -> Self {
+        Self {
+            window_hours: SELF_HEAL_WINDOW_HOURS,
+            min_count: SELF_HEAL_MIN_COUNT,
+            min_threads: SELF_HEAL_MIN_THREADS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
@@ -141,6 +167,9 @@ pub struct CronRun {
     pub status: RunStatus,
     pub reason: String,
     pub ended_at: i64,
+    /// 自愈复盘本次交给模型的新失败签名；运行成功后视为已复盘，之后不再重复派发。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sigs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +197,9 @@ pub struct CronDef {
     pub last_due: i64,
     pub fail_streak: u32,
     pub paused_reason: String,
+    /// 设了就是自愈复盘：到点先按失败签名做代码汇总，只有新签名才派发；错过运行总是补跑一次。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_heal: Option<SelfHeal>,
     /// 最近 RECENT_RUNS 条摘要，最新在后。
     pub runs: Vec<CronRun>,
 }
@@ -193,6 +225,7 @@ impl Default for CronDef {
             last_due: 0,
             fail_streak: 0,
             paused_reason: String::new(),
+            self_heal: None,
             runs: Vec::new(),
         }
     }

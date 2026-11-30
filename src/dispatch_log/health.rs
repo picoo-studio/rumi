@@ -73,6 +73,152 @@ pub fn failure_sig(tool: &str, action: &str, error: &str) -> String {
     hex.chars().take(SIG_HEX_LEN).collect()
 }
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// 修复提交里标注签名的前缀；执行者提交信息另起一行写 `修复签名:<sig>`。
+pub const COMMIT_MARK: &str = "修复签名:";
+
+/// 一个失败签名在窗口内的汇总。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SigStat {
+    pub sig: String,
+    pub tool: String,
+    pub action: String,
+    pub count: u32,
+    pub threads: BTreeSet<String>,
+    pub arg_keys: Vec<String>,
+    pub sample: String,
+    pub last_ms: u64,
+}
+
+impl SigStat {
+    pub fn qualifies(&self, min_count: u32, min_threads: u32) -> bool {
+        self.count >= min_count || self.threads.len() as u32 >= min_threads
+    }
+}
+
+fn mtime_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|age| age.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 线程日志文件名 `<开始毫秒>-<job id>` 里的 job id。
+fn job_of(name: &str) -> &str {
+    name.split_once('-').map_or(name, |(_, job)| job)
+}
+
+/// 扫描 `log/t` 里窗口内有写入的线程日志，按失败签名汇总。`skip(job)` 为真的线程不计
+/// （例如复盘自己的运行和它派出的修复）。只读，不调模型。
+pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigStat> {
+    let mut stats: BTreeMap<String, SigStat> = BTreeMap::new();
+    let entries = std::fs::read_dir(data.join("log").join("t"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    for entry in entries {
+        let path = entry.path();
+        let modified = mtime_ms(&path);
+        if modified < since_ms || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let job = job_of(name);
+        if skip(job) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.starts_with('{') || !line.contains("\"rig.tool\"") || !line.contains("\"sig\"") {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value["phase"] != "end" || value["success"] != false {
+                continue;
+            }
+            let Some(sig) = value["sig"].as_str().filter(|sig| !sig.is_empty()) else {
+                continue;
+            };
+            let stat = stats.entry(sig.to_string()).or_insert_with(|| SigStat {
+                sig: sig.to_string(),
+                tool: value["tool"].as_str().unwrap_or_default().to_string(),
+                action: value["action"].as_str().unwrap_or_default().to_string(),
+                ..Default::default()
+            });
+            stat.count += 1;
+            stat.threads.insert(job.to_string());
+            if modified >= stat.last_ms {
+                stat.last_ms = modified;
+                stat.sample = value["error"].as_str().unwrap_or_default().to_string();
+                stat.arg_keys = value["arg_keys"]
+                    .as_array()
+                    .map(|keys| {
+                        keys.iter()
+                            .filter_map(|key| key.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+        }
+    }
+    let mut out: Vec<SigStat> = stats.into_values().collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then(a.sig.cmp(&b.sig)));
+    out
+}
+
+/// 仓库里（含各 worktree 的本地分支）是否已有标注这个签名的提交。不是 git 仓库或查询失败按未修过。
+pub fn fixed_in_git(repo: &Path, sig: &str) -> bool {
+    let grep = format!("{COMMIT_MARK}{sig}");
+    std::process::Command::new("git")
+        .args(["log", "--all", "-F", "--format=%h", "-1", "--grep"])
+        .arg(&grep)
+        .current_dir(repo)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .is_some_and(|output| !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// 派给复盘模型的汇总正文。
+pub fn digest(stats: &[SigStat], window_hours: u64) -> String {
+    let mut out = format!(
+        "\n## 新的工具失败签名（近 {window_hours} 小时，代码汇总，已排除已复盘、已建卡、已修复的签名）\n"
+    );
+    for stat in stats {
+        out.push_str(&format!(
+            "- sig {}：{}{} · {} 次 · {} 个会话 · 参数字段 [{}]\n  报错样例：{}\n",
+            stat.sig,
+            stat.tool,
+            if stat.action.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", stat.action)
+            },
+            stat.count,
+            stat.threads.len(),
+            stat.arg_keys.join(", "),
+            stat.sample.replace('\n', " ")
+        ));
+    }
+    out.push_str(
+        "逐个签名归因：工具描述/schema 与实现不一致、参数或身份（from）传错、权限规则、TUI 与 Hub 版本不一致、实现缺陷。\n\
+         需要改代码或文档的出 action=fix 提案并原样填 sig；属于产品取舍的标 product_decision=true；\n\
+         不需要修（偶发、已被别的修复覆盖、只是版本未重装）出 action=review 并写明理由。只读排查，不在本任务里改代码。\n",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
