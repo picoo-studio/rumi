@@ -166,7 +166,7 @@ fn build_explanation(state: &TurnStatsState, expected_secs: u64) -> Option<Strin
     }
     let total = format_duration(elapsed);
     let expected = format_secs(expected_secs);
-    let mut parts = vec![format!("本轮 {total}，超过期望 {expected}")];
+    let mut parts = Vec::new();
 
     if !state.model_calls.is_empty() {
         parts.push(format_model_calls(&state.model_calls));
@@ -184,17 +184,22 @@ fn build_explanation(state: &TurnStatsState, expected_secs: u64) -> Option<Strin
             format_millis(state.compact_ms)
         ));
     }
-    Some(format!("（{}。）", parts.join("；")))
+    let mut note = format!("本轮耗时 {total}，超过期望 {expected}。");
+    if !parts.is_empty() {
+        note.push_str(&parts.join("；"));
+        note.push('。');
+    }
+    Some(note)
 }
 
 fn format_model_calls(calls: &[ModelCallStat]) -> String {
     let count = calls.len();
-    let times: Vec<String> = calls
-        .iter()
-        .map(|call| format_millis(call.elapsed_ms))
-        .collect();
     if count <= 5 {
-        format!("模型调用 {count} 次，耗时 {}", times.join("、"))
+        let secs: Vec<String> = calls
+            .iter()
+            .map(|call| rounded_secs(call.elapsed_ms).to_string())
+            .collect();
+        format!("模型调用 {count} 次，分别耗时 {} 秒", secs.join("、"))
     } else {
         let total: u64 = calls.iter().map(|call| call.elapsed_ms).sum();
         let longest = calls.iter().map(|call| call.elapsed_ms).max().unwrap_or(0);
@@ -220,9 +225,15 @@ fn format_tools(tools: &[ToolStat]) -> String {
     grouped.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     let details: Vec<String> = grouped
         .iter()
-        .map(|(name, count, ms)| format!("{name} {count} 次共 {}", format_millis(*ms)))
+        .map(|(name, count, ms)| {
+            if *count > 1 {
+                format!("{name} {count} 次共 {}", format_millis(*ms))
+            } else {
+                format!("{name} 1 次 {}", format_millis(*ms))
+            }
+        })
         .collect();
-    format!("工具 {} 次，其中 {}", tools.len(), details.join("、"))
+    format!("工具调用 {} 次：{}", tools.len(), details.join("，"))
 }
 
 fn format_token_growth(calls: &[ModelCallStat]) -> Option<String> {
@@ -259,8 +270,12 @@ fn format_secs(secs: u64) -> String {
     }
 }
 
+fn rounded_secs(ms: u64) -> u64 {
+    (ms + 500) / 1000
+}
+
 fn format_millis(ms: u64) -> String {
-    let secs = (ms + 500) / 1000;
+    let secs = rounded_secs(ms);
     if secs == 0 && ms > 0 {
         format!("{ms} 毫秒")
     } else {
@@ -290,16 +305,12 @@ pub(crate) fn append_timeout_note(answer: String, stats: &TurnStats, expected_se
     let Some(note) = stats.explanation(expected_secs) else {
         return answer;
     };
-    if answer.contains(note.trim_end_matches('。').trim_start_matches('（')) {
+    if answer.contains(note.trim_end_matches('。')) {
         return answer;
     }
     if answer.is_empty() {
         note
     } else {
-        format!(
-            "{answer}
-
-{note}"
-        )
+        format!("{answer}\n\n{note}")
     }
 }
