@@ -1072,9 +1072,11 @@ impl Inner {
                 self.send_crons(name);
             }
             ClientMsg::CronControl { id, action, .. } => {
-                if let Err(message) = self.cron_control(&who, &id, action) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                }
+                let msg = match self.cron_control(&who, &id, action) {
+                    Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
             }
             ClientMsg::CronSave { def, .. } => {
                 let msg = match self.cron_put(&who, &def) {
@@ -1904,7 +1906,7 @@ impl Inner {
                 self.send_to(name, &msg);
                 name.to_string()
             }
-            // `rumi cron run|pause|resume|delete|approve|dry` 与 `rumi cron add`：同样以 from 的身份。
+            // `rumi cron run|pause|resume|delete|dry` 与 `rumi cron add`：同样以 from 的身份。
             ClientMsg::CronControl { id, action, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
                 let msg = if who.is_empty() {
@@ -1913,10 +1915,7 @@ impl Inner {
                     }
                 } else {
                     match self.cron_control(&who, &id, action) {
-                        Ok(()) => ServerMsg::Sys {
-                            text: format!("定时任务 {id} 已{}", super::cron::verb(action)),
-                            ts: now_ms(),
-                        },
+                        Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
                         Err(message) => ServerMsg::Err { message },
                     }
                 };

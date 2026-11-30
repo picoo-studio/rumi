@@ -83,6 +83,8 @@ pub(super) struct Inner {
     machine: Vec<String>,
     /// 最近一次数据清理时间（ms）。
     last_prune_ms: i64,
+    /// 到点但没法拉起的定时任务：id → due，本进程内下个 tick 再试，不记 skipped。
+    cron_deferred: HashMap<String, i64>,
 }
 
 pub struct Hub {
@@ -234,6 +236,7 @@ pub async fn start_hub(
         seq,
         machine: cron::machine_names(),
         last_prune_ms: 0,
+        cron_deferred: HashMap::new(),
     }));
     {
         let mut state = inner.lock().await;

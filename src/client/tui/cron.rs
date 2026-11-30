@@ -165,8 +165,6 @@ fn status_text(c: &CronItem) -> String {
         } else {
             format!("已暂停（{}）", c.paused_reason)
         }
-    } else if c.runs.last().is_some_and(|r| r.status == "await_confirm") {
-        "待放行".into()
     } else if c.runs.last().is_some_and(|r| r.status == "started") {
         "运行中".into()
     } else {
@@ -263,8 +261,7 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.cron.offset = 0;
         ui.tasks.cron.list_max = 0;
         frame.render_widget(
-            Paragraph::new("暂无定时")
-                .style(Style::default().fg(ui.palette.dim)),
+            Paragraph::new("暂无定时").style(Style::default().fg(ui.palette.dim)),
             area,
         );
         return;
@@ -419,17 +416,9 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             meta,
         )),
     ];
-    if c.dry_run || c.confirm_first {
+    if c.dry_run {
         out.push(Line::from(Span::styled(
-            format!(
-                "{}{}",
-                if c.dry_run { "试跑模式 " } else { "" },
-                if c.confirm_first {
-                    "首次运行需对话放行（/cron approve <名称或id>）"
-                } else {
-                    ""
-                }
-            ),
+            "试跑模式",
             Style::default().fg(ui.palette.gold),
         )));
     }
@@ -554,7 +543,7 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
 
 fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAction, target: &str) {
     if target.is_empty() {
-        ui.toast = "用法：/cron pause|resume|run|dry|approve|delete <名称或id>".into();
+        ui.toast = "用法：/cron pause|resume|run|dry|delete <名称或id>".into();
         return;
     }
     let c = if let Some(c) = ui.tasks.cron.items.iter().find(|c| c.id == target) {
@@ -701,12 +690,15 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         "resume" => Some(CronAction::Resume),
         "run" => Some(CronAction::Run),
         "dry" => Some(CronAction::Dry),
-        "approve" => Some(CronAction::Approve),
         "delete" => Some(CronAction::Delete),
         _ => None,
     };
     if let Some(action) = action {
         send(ui, net, action, rest);
+        return;
+    }
+    if verb == "approve" {
+        ui.toast = "定时任务不再需要首次放行，创建或更新后会按计划直接运行。如需立即跑一次，用 /cron run <名称或id>。".into();
         return;
     }
     let text = if verb == "new" {
@@ -716,7 +708,7 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         arg
     };
     let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
-        ui.toast = "用法：/cron 查看定时 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|approve|delete <名称或id>".into();
+        ui.toast = "用法：/cron 查看定时 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|delete <名称或id>".into();
         return;
     };
     // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
@@ -815,7 +807,10 @@ mod tests {
         let buf = terminal.backend().buffer();
         let bar_x = detail.right().saturating_sub(2);
         assert_eq!(buf[(bar_x, detail.y)].symbol(), "│");
-        assert_eq!(buf[(detail.right().saturating_sub(1), detail.y)].symbol(), " ");
+        assert_eq!(
+            buf[(detail.right().saturating_sub(1), detail.y)].symbol(),
+            " "
+        );
     }
 
     #[test]

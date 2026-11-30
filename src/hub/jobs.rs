@@ -107,8 +107,11 @@ fn apply_missing_assignee(data: &std::path::Path, task: &mut rumi_core::protocol
             marker.to_string()
         }
     } else {
-        format!("{}
-{marker}", task.result.trim())
+        format!(
+            "{}
+{marker}",
+            task.result.trim()
+        )
     };
 }
 
@@ -632,6 +635,9 @@ impl Inner {
                 result,
             } => {
                 self.on_task_event(HUB_CHAT_HOST, &job_id, &action, &target, &result);
+            }
+            LocalJobEvent::Client(msg) => {
+                self.on_client(HUB_CHAT_HOST, msg);
             }
         }
     }
@@ -1981,13 +1987,14 @@ impl Inner {
                     flags.depends_on = record.depends_on.clone();
                 }
                 // 代主人续跑：以原提出人的身份入队，不改掉任务的提出人。
-                let asker = if !crate::dispatch_log::control::same_requester_identity(&origin.from, who)
-                    && self.acts_for_owner(who, &origin.from)
-                {
-                    origin.from.clone()
-                } else {
-                    who.to_string()
-                };
+                let asker =
+                    if !crate::dispatch_log::control::same_requester_identity(&origin.from, who)
+                        && self.acts_for_owner(who, &origin.from)
+                    {
+                        origin.from.clone()
+                    } else {
+                        who.to_string()
+                    };
                 let who = asker.as_str();
                 flags.edit =
                     rumi_core::protocol::is_rumi(&task.runner) && self.editors.contains(who);
@@ -2076,12 +2083,7 @@ impl Inner {
         {
             return Err("请先停止任务再改派".into());
         }
-        if !held
-            && matches!(
-                task.status.as_str(),
-                "inflight" | "running" | "tool-wait"
-            )
-        {
+        if !held && matches!(task.status.as_str(), "inflight" | "running" | "tool-wait") {
             return Err("请先停止任务再改派".into());
         }
         let rec = crate::dispatch_log::task::load(&self.data, &task.id);
@@ -2171,7 +2173,9 @@ impl Inner {
             flags.depends_on = record.depends_on.clone();
         }
         flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who);
-        let last = if task.result.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+        let last = if task
+            .result
+            .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
             || task.result.contains("执行者不在")
             || task.result.contains("等待执行者")
             || task.result.starts_with("排队：")
@@ -2182,10 +2186,7 @@ impl Inner {
         };
         let text = crate::dispatch_log::control::resume_prompt(&task.id, goal, last, rec.as_ref());
         let (scope, peer) = (task.scope, task.peer.clone());
-        if self
-            .assign(runner, scope, who, peer, text, flags)
-            .is_none()
-        {
+        if self.assign(runner, scope, who, peer, text, flags).is_none() {
             self.publish_tasks();
             return Err("任务已改派，但新执行者尚未入队".into());
         }
@@ -2755,7 +2756,42 @@ impl Inner {
             self.launch_local_chat(id, text, mcp_config, images);
             return;
         }
+        if host == HUB_CHAT_HOST {
+            self.launch_local_job(id, request);
+            return;
+        }
         self.send_to(&host, &request);
+    }
+
+    fn launch_local_job(&mut self, id: &str, request: ServerMsg) {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.local_job_cancels.insert(job.id.clone(), cancel_tx);
+        let event_tx = self.local_job_tx.clone();
+        let runner = job.runner.clone();
+        let execution_device = job.execution_device.clone();
+        let edit = job.edit;
+        tokio::spawn(async move {
+            let (net_tx, mut net_rx) = mpsc::channel(64);
+            let forward = async {
+                while let Some(msg) = net_rx.recv().await {
+                    if event_tx.send(LocalJobEvent::Client(msg)).is_err() {
+                        break;
+                    }
+                }
+            };
+            let work = crate::client::execution::run_from_server_job(
+                request,
+                &runner,
+                execution_device,
+                cancel_rx,
+                net_tx,
+                edit,
+            );
+            tokio::join!(work, forward);
+        });
     }
 
     fn job_request(&self, id: &str) -> Result<Option<(String, ServerMsg)>, String> {

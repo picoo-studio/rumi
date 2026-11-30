@@ -26,7 +26,6 @@ enum Action {
     Pause,
     Resume,
     Delete,
-    Approve,
     Builtin,
     CleanPlan,
     CleanArchive,
@@ -46,7 +45,9 @@ impl Action {
             "pause" => Ok(Self::Pause),
             "resume" => Ok(Self::Resume),
             "delete" => Ok(Self::Delete),
-            "approve" => Ok(Self::Approve),
+            "approve" => Err(
+                "定时任务不再需要首次放行，创建或更新后会按计划直接运行。如需立即跑一次，用 action=run。".into(),
+            ),
             "builtin" => Ok(Self::Builtin),
             "clean_plan" => Ok(Self::CleanPlan),
             "clean_archive" => Ok(Self::CleanArchive),
@@ -81,7 +82,7 @@ impl Tool for Cron {
     }
 
     fn description(&self) -> &'static str {
-        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/approve/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人和代主人执行的 rumi 可以对任何人建的定时任务做全部动作（update/run/dry/approve/pause/resume/delete）；其他用户只能管理自己创建的。 update 的 patch 传 {\"self_heal\":{}} 把定时任务设为自愈复盘：到点先由代码按工具失败签名汇总（默认近 24 小时、同一签名≥3 次或≥2 个会话），只有新签名才派给模型复盘，错过运行总会补跑一次；可选 window_hours/min_count/min_threads，传 {\"self_heal\":null} 取消。"
+        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。新建或更新后按计划直接运行，不需要放行。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人和代主人执行的 rumi 可以对任何人建的定时任务做全部动作（update/run/dry/pause/resume/delete）；其他用户只能管理自己创建的。 update 的 patch 传 {\"self_heal\":{}} 把定时任务设为自愈复盘：到点先由代码按工具失败签名汇总（默认近 24 小时、同一签名≥3 次或≥2 个会话），只有新签名才派给模型复盘，错过运行总会补跑一次；可选 window_hours/min_count/min_threads，传 {\"self_heal\":null} 取消。"
     }
 
     fn parameters(&self) -> Value {
@@ -89,8 +90,8 @@ impl Tool for Cron {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["list","show","create","update","run","dry","pause","resume","delete","approve","builtin","clean_plan","clean_archive","clean_verify","clean_remove"]},
-                "id":{"type":"string","description":"cron id for show/update/run/dry/pause/resume/delete/approve"},
+                "action":{"type":"string","enum":["list","show","create","update","run","dry","pause","resume","delete","builtin","clean_plan","clean_archive","clean_verify","clean_remove"]},
+                "id":{"type":"string","description":"cron id for show/update/run/dry/pause/resume/delete"},
                 "from":{"type":"string","description":"通常省略。只在代他人操作时填人名；不要填设备名或 rumi"},
                 "date":{"type":"string","description":"YYYY-MM-DD for clean_archive/clean_verify/clean_remove"},
                 "name":{"type":"string","description":"builtin template name; currently daily-archive"},
@@ -134,12 +135,7 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
                 })
                 .filter(|from| !from.trim().is_empty());
             let text = serde_json::to_string(&def).map_err(|error| error.to_string())?;
-            request(
-                &data,
-                ClientMsg::CronSave { def: text, from },
-                "create",
-            )
-            .await
+            request(&data, ClientMsg::CronSave { def: text, from }, "create").await
         }
         Action::Update => {
             let id = require_id(&args)?.to_string();
@@ -163,12 +159,7 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
             )
             .await
         }
-        Action::Run
-        | Action::Dry
-        | Action::Pause
-        | Action::Resume
-        | Action::Delete
-        | Action::Approve => {
+        Action::Run | Action::Dry | Action::Pause | Action::Resume | Action::Delete => {
             let id = require_id(&args)?;
             let from = args
                 .from
@@ -182,7 +173,6 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
                 Action::Pause => CronAction::Pause,
                 Action::Resume => CronAction::Resume,
                 Action::Delete => CronAction::Delete,
-                Action::Approve => CronAction::Approve,
                 _ => unreachable!(),
             };
             request(

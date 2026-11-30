@@ -219,7 +219,7 @@ impl Default for CronDef {
             on_fail: OnFail::default(),
             enabled: true,
             dry_run: false,
-            confirm_first: true,
+            confirm_first: false,
             created_by: CreatedBy::default(),
             next_run: 0,
             last_due: 0,

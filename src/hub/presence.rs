@@ -43,10 +43,7 @@ impl Inner {
     /// wait for it to come back and must be reassigned.
     pub(super) fn assignee_missing(&self, runner: &str) -> bool {
         let name = runner.trim();
-        if name.is_empty()
-            || rumi_core::protocol::is_rumi(name)
-            || self.is_configured_bot(name)
-        {
+        if name.is_empty() || rumi_core::protocol::is_rumi(name) || self.is_configured_bot(name) {
             return false;
         }
         crate::agent::tools::bot::is_archived_name(&self.data, name)
@@ -235,8 +232,14 @@ impl Inner {
         if runner.contains('/') {
             return self.qualified_host(runner).ok();
         }
-        self.runner_host_unselected(runner)
-            .map(|host| self.execution_host(host, rumi_core::protocol::is_rumi(runner)))
+        if let Some(host) = self.runner_host_unselected(runner) {
+            return Some(self.execution_host(host, rumi_core::protocol::is_rumi(runner)));
+        }
+        // rumi / 已配置 bot：没有在线执行席位时由本 Hub 进程自己跑，不要求它们以设备身份连着。
+        if rumi_core::protocol::is_rumi(runner) || self.is_configured_bot(runner) {
+            return Some(HUB_CHAT_HOST.into());
+        }
+        None
     }
 
     fn runner_host_unselected(&self, runner: &str) -> Option<String> {

@@ -66,6 +66,8 @@ pub(super) enum LocalJobEvent {
         target: String,
         result: String,
     },
+    /// 本进程执行任务时回传的客户端消息，按 HUB_CHAT_HOST 入站处理。
+    Client(ClientMsg),
 }
 
 #[derive(Clone, Serialize, Deserialize)]

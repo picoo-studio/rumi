@@ -47,7 +47,7 @@ pub struct Plan {
     pub entries: Vec<Entry>,
     /// 跳过原因 → 数量（运行中 / 暂停 / 卡住 / 未验收 …）。
     pub skipped: std::collections::BTreeMap<String, usize>,
-    /// 清单异常（不足 limit 等）：应停待确认。
+    /// 清单异常（不足 limit 等）时的说明，由任务正文记录。
     pub anomaly: String,
 }
 
@@ -374,7 +374,7 @@ fn home(s: &str) -> String {
     out
 }
 
-/// 内置模板。默认 03:00、Studio、首次待确认；dry-run 只做 1、3、4。不自动安装。
+/// 内置模板。默认 03:00、Studio；dry-run 只做 1、3、4。不自动安装。建好后按计划直接运行。
 pub fn builtin(from: &str, now: i64) -> CronDef {
     CronDef {
         id: BUILTIN_ID.into(),
@@ -384,7 +384,7 @@ pub fn builtin(from: &str, now: i64) -> CronDef {
             human: "每天 03:00".into(),
         },
         machine: "Studio".into(),
-        confirm_first: true,
+        confirm_first: false,
         created_by: CreatedBy {
             kind: "builtin".into(),
             from: from.into(),

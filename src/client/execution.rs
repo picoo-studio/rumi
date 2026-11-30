@@ -96,6 +96,41 @@ impl JobReq {
     }
 }
 
+pub(crate) async fn run_from_server_job(
+    msg: ServerMsg,
+    runner: &str,
+    execution_device: String,
+    cancel: watch::Receiver<bool>,
+    net: mpsc::Sender<ClientMsg>,
+    edit: bool,
+) {
+    let Some(mut req) = JobReq::from_server(msg, runner) else {
+        return;
+    };
+    req.execution_device = execution_device;
+    req.execution_role = "hub".into();
+    let rumi = req.rumi;
+    let bin = crate::agent::llm::which_bin();
+    let cwd = crate::agent::llm::cwd();
+    if rumi {
+        run_rumi(
+            req,
+            net,
+            bin,
+            cwd,
+            cancel,
+            false,
+            edit,
+            true,
+            Arc::new(Mutex::new(RunLog::default())),
+            None,
+        )
+        .await;
+    } else {
+        run_plain(req, net, bin, cwd, true, cancel, None).await;
+    }
+}
+
 pub(super) fn job_in_clear(job: &JobReq, scope: Scope, a: &str, b: &str, me: &str) -> bool {
     if job.scope != scope {
         return false;

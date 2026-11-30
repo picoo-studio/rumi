@@ -2,7 +2,9 @@
 //!
 //! 每 30 秒读一遍 `log/cron/*.json`：到点就按任务卡模板建一个普通任务（source=cron），
 //! 走现有派发、任务卡和验收链路。错过多个周期只补最近一次；触发前先原子写 `last_due`，
-//! 同一应运行时刻跨重启也只触发一次。上次运行未结束（或待确认）本次跳过并记录。
+//! 同一应运行时刻跨重启也只触发一次。上次运行未结束本次跳过并记录。
+//! 新建或更新后按计划直接运行，不再先放行。执行者是 rumi 或已配置 bot 时由本进程拉起，
+//! 不要求其以在线设备连着；一时派不出去不记 skipped，等能跑时再补。
 //! 失败不重试，连续失败到 `on_fail.pause_after` 次自动暂停；用户手动终止不计入。
 //!
 //! 机器归属：`machine` 与本机机器名比对（不区分大小写，互相包含即算），本机机器名依次取
@@ -81,16 +83,12 @@ pub(super) enum Decision {
         trigger: Trigger,
         reason: &'static str,
     },
-    Await {
-        due: i64,
-        trigger: Trigger,
-    },
 }
 
-/// 上次运行还没结束（或在等确认）。
+/// 上次运行还没结束。
 pub(super) fn busy(def: &CronDef) -> bool {
     def.last()
-        .is_some_and(|run| matches!(run.status, RunStatus::Started | RunStatus::AwaitConfirm))
+        .is_some_and(|run| run.status == RunStatus::Started)
 }
 
 /// 纯规则：现在该不该跑、下次什么时候。不碰磁盘。
@@ -126,26 +124,22 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
         Trigger::Schedule
     };
     // 自愈复盘错过运行总是补跑一次，不看 on_miss。
-    let decision = if trigger == Trigger::Catchup
-        && def.on_miss == OnMiss::Skip
-        && def.self_heal.is_none()
-    {
-        Decision::Skip {
-            due,
-            trigger,
-            reason: "错过运行时刻，按设置不补跑",
-        }
-    } else if busy(def) && def.on_overlap == OnOverlap::Skip {
-        Decision::Skip {
-            due,
-            trigger,
-            reason: "上次运行未结束，本次跳过",
-        }
-    } else if def.confirm_first {
-        Decision::Await { due, trigger }
-    } else {
-        Decision::Fire { due, trigger }
-    };
+    let decision =
+        if trigger == Trigger::Catchup && def.on_miss == OnMiss::Skip && def.self_heal.is_none() {
+            Decision::Skip {
+                due,
+                trigger,
+                reason: "错过运行时刻，按设置不补跑",
+            }
+        } else if busy(def) && def.on_overlap == OnOverlap::Skip {
+            Decision::Skip {
+                due,
+                trigger,
+                reason: "上次运行未结束，本次跳过",
+            }
+        } else {
+            Decision::Fire { due, trigger }
+        };
     (decision, next)
 }
 
@@ -365,26 +359,62 @@ impl Inner {
                 def.schedule.human = cron_expr::human(&def.schedule.expr);
                 changed = true;
             }
-            let (decision, next) = decide(&def, now);
+            // 存量待放行视为已放行，由这次调度直接开跑；不改磁盘里的历史字段以外的定义。
+            if let Some(wait) = def
+                .last()
+                .filter(|run| run.status == RunStatus::AwaitConfirm)
+                .cloned()
+            {
+                def.confirm_first = false;
+                let mut closed = wait.clone();
+                closed.status = RunStatus::Stopped;
+                closed.reason = "已按新规则自动放行".into();
+                closed.ended_at = now;
+                self.cron_record(&mut def, closed);
+                if def.last_due >= wait.due_at {
+                    def.last_due = wait.due_at.saturating_sub(1);
+                }
+                def.next_run = wait.due_at;
+                changed = true;
+            }
+            if def.confirm_first {
+                def.confirm_first = false;
+                changed = true;
+            }
+            let (mut decision, next) = decide(&def, now);
+            if let Decision::Skip { due, trigger, .. } = &decision {
+                if self.cron_deferred.get(&def.id) == Some(due) {
+                    decision = Decision::Fire {
+                        due: *due,
+                        trigger: *trigger,
+                    };
+                }
+            }
             if next != def.next_run {
                 def.next_run = next;
                 changed = true;
             }
             let due = match &decision {
                 Decision::Idle => None,
-                Decision::Fire { due, .. }
-                | Decision::Skip { due, .. }
-                | Decision::Await { due, .. } => Some(*due),
+                Decision::Fire { due, .. } | Decision::Skip { due, .. } => Some(*due),
             };
             if let Some(due) = due {
                 // 先落 last_due 再动作：中途崩了也不会对同一时刻再触发。
+                // 派不出去时再把 last_due 改回去，下个 tick 继续试，不记 skipped。
+                let prev_last_due = def.last_due;
                 def.last_due = due;
                 self.cron_save(&def);
                 changed = false;
                 touched = true;
                 match decision {
                     Decision::Fire { due, trigger } => {
-                        self.cron_fire(&mut def, due, trigger, now, false)
+                        if !self.cron_fire(&mut def, due, trigger, now, false) {
+                            def.last_due = prev_last_due;
+                            def.next_run = due;
+                            self.cron_deferred.insert(def.id.clone(), due);
+                        } else {
+                            self.cron_deferred.remove(&def.id);
+                        }
                     }
                     Decision::Skip {
                         due,
@@ -394,21 +424,7 @@ impl Inner {
                         let run =
                             self.cron_run(&def, due, trigger, now, RunStatus::Skipped, reason);
                         self.cron_record(&mut def, run);
-                    }
-                    Decision::Await { due, trigger } => {
-                        let run = self.cron_run(
-                            &def,
-                            due,
-                            trigger,
-                            now,
-                            RunStatus::AwaitConfirm,
-                            "首次运行，等待放行",
-                        );
-                        self.cron_record(&mut def, run);
-                        self.note(&format!(
-                            "定时任务「{}」首次运行待确认：在定时页按 a 放行，或先按 y 试跑",
-                            def.name
-                        ));
+                        self.cron_deferred.remove(&def.id);
                     }
                     Decision::Idle => {}
                 }
@@ -447,7 +463,9 @@ impl Inner {
         }
     }
 
-    /// 建 source=cron 的普通任务。执行者不在线记 skipped，不重试。
+    /// 建 source=cron 的普通任务。
+    /// 执行者是 rumi 或已配置 bot 时由本进程拉起，不要求其以在线设备连着。
+    /// 一时派不出去返回 false：调用方不记 skipped、不占这次应运行时刻，稍后补跑。
     pub(super) fn cron_fire(
         &mut self,
         def: &mut CronDef,
@@ -455,7 +473,7 @@ impl Inner {
         trigger: Trigger,
         now: i64,
         dry: bool,
-    ) {
+    ) -> bool {
         let mut run = self.cron_run(def, due, trigger, now, RunStatus::Started, "");
         let dry = dry || def.dry_run;
         if dry {
@@ -472,7 +490,7 @@ impl Inner {
             run.reason = "定时任务没有发起人（created_by.from）".into();
             run.ended_at = now;
             self.cron_record(def, run);
-            return;
+            return true;
         }
         let text = match def.self_heal.clone() {
             Some(gate) => match self.self_heal_digest(def, &gate, now) {
@@ -490,7 +508,7 @@ impl Inner {
                     run.reason = "没有新的失败签名，本次不派发".into();
                     run.ended_at = now;
                     self.cron_record(def, run);
-                    return;
+                    return true;
                 }
             },
             None => render_card(def, &run, dry),
@@ -515,12 +533,12 @@ impl Inner {
                 ));
             }
             None => {
-                run.status = RunStatus::Skipped;
-                run.reason = format!("执行者 {runner} 不在线");
-                run.ended_at = now;
+                // 不记 skipped，留给调用方下次再试或进程起来后补跑。
+                return false;
             }
         }
         self.cron_record(def, run);
+        true
     }
 
     /// 自愈复盘：代码汇总窗口内的失败签名，去掉已复盘、已建卡、已修复的，只剩新签名才派发。
@@ -534,8 +552,7 @@ impl Inner {
         let window_ms = i64::from(gate.window_hours.max(1)) * 3_600_000;
         let runs = cron::load_runs(&self.cron_log(), &def.id);
         let counted = |run: &&CronRun| {
-            run.trigger != Trigger::Dry
-                && matches!(run.status, RunStatus::Ok | RunStatus::Started)
+            run.trigger != Trigger::Dry && matches!(run.status, RunStatus::Ok | RunStatus::Started)
         };
         // 离线错过的时段也要覆盖：从上次成功运行算起，最多回看 SELF_HEAL_MAX_WINDOWS 个窗口。
         let last_ok = runs
@@ -559,8 +576,9 @@ impl Inner {
         // 复盘自己的运行和它派出的修复不计，避免自激。
         let skip = |job: &str| {
             let id = task::owner(&data, job).unwrap_or_else(|| job.to_string());
-            task::load(&data, &id)
-                .is_some_and(|record| task::cron_of(&record.source.submission_id) == Some(own.as_str()))
+            task::load(&data, &id).is_some_and(|record| {
+                task::cron_of(&record.source.submission_id) == Some(own.as_str())
+            })
         };
         let fresh: Vec<health::SigStat> = health::scan(&self.data, since.max(0) as u64, skip)
             .into_iter()
@@ -602,7 +620,14 @@ impl Inner {
         flags.resources = record.resources.clone();
         flags.edit = rumi_core::protocol::is_rumi(&runner) && self.editors.contains(&owner);
         if self
-            .assign(&runner, Scope::Room, &owner, None, record.goal.clone(), flags)
+            .assign(
+                &runner,
+                Scope::Room,
+                &owner,
+                None,
+                record.goal.clone(),
+                flags,
+            )
             .is_some()
         {
             return Ok(true);
@@ -634,7 +659,7 @@ impl Inner {
         who: &str,
         id: &str,
         action: CronAction,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let log = self.cron_log();
         let mut def = cron::load(&log, id).ok_or("定时任务不存在")?;
         if !self.may_manage_cron(who, &def.created_by.from) {
@@ -658,41 +683,56 @@ impl Inner {
                 std::fs::remove_file(cron::dir(&log).join(format!("{}.json", def.id)))
                     .map_err(|error| format!("删除失败：{error}"))?;
                 self.publish_crons();
-                return Ok(());
+                return Ok(format!("定时任务 {id} 已删除"));
             }
-            CronAction::Run | CronAction::Dry | CronAction::Approve => {
+            CronAction::Approve => {
+                // 兼容旧客户端：若还有待放行记录则自动开跑，否则说明已不再需要放行。
+                def.confirm_first = false;
+                if let Some(mut wait) = def
+                    .last()
+                    .filter(|run| run.status == RunStatus::AwaitConfirm)
+                    .cloned()
+                {
+                    if !machine_ok(&self.machine, &def.machine) {
+                        return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
+                    }
+                    let due = wait.due_at;
+                    wait.status = RunStatus::Stopped;
+                    wait.reason = "已按新规则自动放行".into();
+                    wait.ended_at = now;
+                    self.cron_record(&mut def, wait);
+                    let _ = self.cron_fire(&mut def, due, Trigger::Manual, now, false);
+                    self.cron_save(&def);
+                    self.publish_crons();
+                    return Ok("这条定时任务已按新规则自动放行并开始运行；以后不需要再放行".into());
+                }
+                self.cron_save(&def);
+                self.publish_crons();
+                return Ok(
+                    "定时任务不再需要首次放行，创建或更新后会按计划直接运行。如需立即跑一次，用 run。"
+                        .into(),
+                );
+            }
+            CronAction::Run | CronAction::Dry => {
                 if !machine_ok(&self.machine, &def.machine) {
                     return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
                 }
-                let mut due = now;
-                if action == CronAction::Approve {
-                    let Some(mut wait) = def
-                        .last()
-                        .filter(|run| run.status == RunStatus::AwaitConfirm)
-                        .cloned()
-                    else {
-                        return Err("没有待放行的运行".into());
-                    };
-                    def.confirm_first = false;
-                    due = wait.due_at;
-                    wait.status = RunStatus::Stopped;
-                    wait.reason = "已放行".into();
-                    wait.ended_at = now;
-                    self.cron_record(&mut def, wait);
-                } else if busy(&def) && def.on_overlap == OnOverlap::Skip {
-                    return Err("上次运行未结束（或待放行），先处理上一次".into());
+                if busy(&def) && def.on_overlap == OnOverlap::Skip {
+                    return Err("上次运行未结束，先处理上一次".into());
                 }
                 let trigger = if action == CronAction::Dry {
                     Trigger::Dry
                 } else {
                     Trigger::Manual
                 };
-                self.cron_fire(&mut def, due, trigger, now, action == CronAction::Dry);
+                if !self.cron_fire(&mut def, now, trigger, now, action == CronAction::Dry) {
+                    return Err("现在没法拉起执行，稍后会再试，不必放行".into());
+                }
             }
         }
         self.cron_save(&def);
         self.publish_crons();
-        Ok(())
+        Ok(format!("定时任务 {id} 已{}", verb(action)))
     }
 
     /// 谁能管这条定时任务：创建人本人；工作区主人本人和代主人执行的 rumi 可以管所有人建的。
@@ -740,6 +780,7 @@ impl Inner {
             def.created_by.kind = "chat".into();
         }
         def.schedule.human = cron_expr::human(&def.schedule.expr);
+        def.confirm_first = false;
         def.next_run = 0;
         def.next_run = decide(&def, now).1;
         drop(spec);
@@ -761,7 +802,7 @@ impl Inner {
 
 fn cron_owner_refusal(creator: &str, who: &str) -> String {
     format!(
-        "定时任务由「{creator}」创建，「{who}」不能操作：只有创建人、工作区主人或代主人执行的 rumi 可以更新、运行、试跑、放行、暂停、恢复、删除；其他用户只能管自己建的"
+        "定时任务由「{creator}」创建，「{who}」不能操作：只有创建人、工作区主人或代主人执行的 rumi 可以更新、运行、试跑、暂停、恢复、删除；其他用户只能管自己建的"
     )
 }
 
@@ -804,7 +845,7 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
         owner: def.created_by.from.clone(),
         enabled: def.enabled,
         dry_run: def.dry_run,
-        confirm_first: def.confirm_first,
+        confirm_first: false,
         next_run: if def.enabled { def.next_run } else { 0 },
         fail_streak: def.fail_streak,
         paused_reason: def.paused_reason.clone(),

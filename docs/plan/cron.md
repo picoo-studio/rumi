@@ -26,7 +26,7 @@
 - 首个内置示例「每日归档清理 + 分析 + PR」（F 节）。
 
 **补充点（已向用户提出，写入方案）**
-- 清理语义：「最久远 10 条」= 按**已结束的任务 + 其会话**计（终态 done/failed/cancelled 且已验收或无需验收），按结束时间升序取 10；进行中 / paused / blocked / 未验收一律跳过。首次运行或清单异常（不足 10、含异常状态、索引写失败）时停在待确认，用户放行后才转全自动。
+- 清理语义：「最久远 10 条」= 按**已结束的任务 + 其会话**计（终态 done/failed/cancelled 且已验收或无需验收），按结束时间升序取 10；进行中 / paused / blocked / 未验收一律跳过。清单异常（不足 10、含异常状态、索引写失败）记在任务结果里，不再先停待放行。
 - 分析产出：结论必须引用具体日志片段（任务 id + 时间戳）；分类为 agent 策略 / rumi 机制 / 一次性噪声；每次最多 3 条高价值改进，写成任务卡格式（落点、改动、验收）；与历史提案 / 已合入 / 已拒绝去重；脱敏（令牌、密钥、绝对路径中的用户名等）。
 - PR：固定模板（证据、问题归类、改动点、验收、风险）；分支名 `cron/<cron_id>/<YYYYMMDD>-<slug>`；draft；不自动合入；代码改动先在 Studio 过 cargo check/test/build 再开 PR。
 - 运行层：hub 内调度器触发；时区 Asia/Shanghai；hub 未开 / 睡眠 / 重启错过时只补跑一次；上次未跑完则本次跳过并记录；失败只通知标红、不无限重试，连续失败 N 次（默认 3）自动暂停；机器归属字段固定 Studio，其他机器不执行。
@@ -60,7 +60,7 @@
 | `on_fail.pause_after` | u32 | 是 | 默认 3：连续失败 N 次自动 `enabled=false`，`paused_reason` 写明 |
 | `enabled` | bool | 是 | 启用开关 |
 | `dry_run` | bool | 否 | 定义级默认；为 true 时每次只出清单和分析，不动数据、不开 PR |
-| `confirm_first` | bool | 否 | 默认 true：首次运行停待确认，放行后置 false |
+| `confirm_first` | bool | 否 | 已废弃，默认 false，加载时忽略；新建后按计划直接运行 |
 | `created_by` | `{kind: chat｜slash｜builtin, from, at}` | 是 | 创建来源 |
 | `next_run` | i64 ms | 派生 | 调度器计算并缓存，启动时重算 |
 | `last` | RunSummary | 派生 | 上次结果摘要，列表直接读 |
@@ -75,13 +75,13 @@
 
 ## C. 运行时状态机与调度规则
 
-**Cron 状态：** `enabled → (due) firing → running(task_id) → enabled`；`enabled ⇄ paused`（手动或连续失败）；`await_confirm`（首次 / 清单异常）→ 放行 → `running` 或拒绝 → `enabled`。
+**Cron 状态：** `enabled → (due) firing → running(task_id) → enabled`；`enabled ⇄ paused`（手动或连续失败）。存量 `await_confirm` 加载后视为已放行并直接开跑。
 
 **调度器（hub 内，`src/hub/cron.rs`）**
 1. hub 启动时读全部 CronDef，用 `tz` 重算 `next_run`；若 `last_due < 最近应触发点 ≤ now`，按 `on_miss` 只补一次（trigger=catchup）。
 2. 每 30 秒 tick（睡眠唤醒后第一次 tick 自然补跑）；`now ≥ next_run` 且 `enabled` 时触发。
 3. **防重复触发**：触发前先原子写 `last_due = due_at`（写 json 再 rename），同一 `due_at` 只触发一次；hub 重启后读 `last_due` 去重。
-4. **机器归属**：只在 `machine` 在线时派给它的 runner；不在线记 `skipped(reason=machine_offline)`，按 on_miss 等下次上线补一次。其他机器永不执行。
+4. **机器归属**：只在本机机器名匹配 `machine` 时由本进程调度。执行者是 rumi 或已配置 bot 时由本进程直接拉起，不要求其以在线设备身份连着；一时派不出去不记 skipped，等能跑时补一次。指定了其他设备执行者且本进程跑不了时同样等待补跑，不直接跳过。
 5. **重叠**：上次 `task_id` 仍未终态（含 paused/blocked）→ 记 `skipped(reason=overlap)`。
 6. **建任务**：按 `card` 模板生成普通 TaskRecord（source=cron），走现有派发、验收闸门、过程记录；用户可在 Tasks 里暂停 / 继续；通过底层接口手动终止不计入连续失败（fail_streak 不变）。
 7. **结果回写**：任务终态时回写 `last`、`fail_streak`（ok 清零、failed +1）；达 `pause_after` 自动暂停并通知。不重试。
@@ -105,7 +105,7 @@
 | 失败怎么办 | 否 | 通知+连续 3 次暂停 | 规则 |
 | 是否通知 | 否 | 失败才通知 | 规则 |
 | 验收 | 是 | 按 kind 模板（task-card.md） | 模板补 draft，逐条确认 |
-| 首次先确认 / dry-run | 否 | 首次停待确认 | 规则 |
+| dry-run | 否 | 否 | 规则 |
 
 **规则**：每轮只问一个缺失的必问槽位；用户已说的不再问；模型只做填槽和分类，不决定是否落库。
 
@@ -114,7 +114,7 @@
 新建定时任务：每日归档清理+分析
 计划：每天 03:00（Asia/Shanghai）  机器：Studio
 做什么：归档最久远 10 条已结束任务及会话 → 分析 → 最多 3 条改进 → draft PR
-失败：通知并标红，连续 3 次自动暂停    首次：先停待确认
+失败：通知并标红，连续 3 次自动暂停
 验收：见任务卡 4 条
 [确认创建]  [改一下]  [取消]
 ```
@@ -145,7 +145,7 @@
                                     │  11-01 03:00 跳过（上次未完成）
                                     │ 任务卡模板：…
 ```
-上次结果红色 = failed，黄色 = await_confirm / skipped。
+上次结果红色 = failed，黄色 = skipped（历史 await_confirm 仍按黄色显示）。
 
 **页面按键**（其余输入交给输入框；输入非空时 Enter 提交对话）
 
@@ -157,10 +157,10 @@
 | Tab / BackTab | 前后切页 | |
 | 鼠标点选 | 选择规则 | |
 
-**对话管理**：`/cron pause|resume|run|dry|approve|delete <名称或id>`。
-分别暂停、恢复、立即运行、试跑、放行、删除定义（保留运行记录）。
+**对话管理**：`/cron pause|resume|run|dry|delete <名称或id>`。
+分别暂停、恢复、立即运行、试跑、删除定义（保留运行记录）。旧的 `/cron approve` 会提示已不再需要放行。
 纯规则解析，不依赖模型；精确 id 优先，其次精确名称（可含空格），重名必须用 id。
-创建人可管理自己的规则；工作区主人和代主人执行的 rumi 可管理所有规则（含更新、运行、试跑、放行、暂停、恢复、删除）；其他用户之间互相隔离。沿用 Hub owner 检查和 `CronControl`；找不到、重名、无权限或发送失败均 toast。
+创建人可管理自己的规则；工作区主人和代主人执行的 rumi 可管理所有规则（含更新、运行、试跑、暂停、恢复、删除）；其他用户之间互相隔离。沿用 Hub owner 检查和 `CronControl`；找不到、重名、无权限或发送失败均 toast。
 空列表提示：「在对话里说：/cron new 每天03:00 做什么」。
 
 ---
@@ -171,7 +171,7 @@
 id: c-daily-archive  name: 每日归档清理+分析
 schedule: { expr: "0 3 * * *", human: 每天 03:00 }  tz: Asia/Shanghai  machine: Studio
 on_miss: run_once  on_overlap: skip  on_fail: { notify: true, pause_after: 3 }
-confirm_first: true  created_by: builtin
+confirm_first: false  created_by: builtin
 card:
   kind: ops
   title: 每日归档最久远 10 条已结束任务并提改进
@@ -188,7 +188,7 @@ card:
     - {type: cmd, how: "有代码改动时 cargo check/test/build 通过（已知 6 个失败不变），PR 为 draft"}
   steps:
     1 选清单: target=jobs/task 查询，按 ended_at 升序取 10 条终态且已验收的任务及其会话 → archive/<日期>/plan.json
-      check: 清单 10 条，均为终态；首次或异常 → await_confirm
+      check: 清单 10 条，均为终态；异常记在任务结果里，不另停待放行
     2 归档: target=复制 jobs/t/chat 相关文件到 archive/<日期>/，写 index.json（id、标题、时间、文件、sha256）
       check: 每个文件 sha256 一致；失败则不进入第 3 步
     3 分析: target=只读 archive 内容，按 agent 策略 / rumi 机制 / 噪声分类，引用 id+时间戳，脱敏
@@ -214,7 +214,7 @@ dry_run 时：只做 1、3、4，输出清单与分析，不归档、不移除�
 | S1 数据模型 | `CronDef/CronRun` + 读写（原子 rename） | 新 `src/dispatch_log/cron.rs` | — | S2 | 单测：旧 json 缺字段可读；未知 SourceKind 回落 |
 | S2 表达式 | 5 段 cron 解析、next_run、人话生成、规则式自然语言→expr | 新 `src/dispatch_log/cron_expr.rs` | — | S1 | 单测：常见表达式、跨月、周、Asia/Shanghai |
 | S3 调度器 | hub tick、补跑一次、防重、overlap、机器归属、结果回写、自动暂停 | 新 `src/hub/cron.rs`；`src/hub/mod.rs`（挂载 tick）；`src/hub/jobs.rs`（终态回调一行） | S1 S2 | S4 | hub 测试（假时钟） |
-| S4 协议+TUI | `ClientMsg::Cron{list,toggle,run,dry,delete,approve}`、Cron 页、按键；Tasks「待开始」只读预约行（24h 内，回车跳 Cron）、Cron 回车跳上次运行任务、任务详情「来自定时：<名称>」跳转；协议需下发每条 Cron 的 `next_run`/`name`/`last.task_id` 预约数据（新字段带 serde 默认）；`SourceKind::Cron` 也在本 slice 加（会进任务协议） | `src/client/tui/cron.rs`（新）；`tasks.rs`（Page/toggle）；`input.rs`（分发）；`commands.rs`（/cron）；protocol | S1 | S3 | TUI 渲染/按键单测 |
+| S4 协议+TUI | `ClientMsg::Cron{list,toggle,run,dry,delete}`、Cron 页、按键；Tasks「待开始」只读预约行（24h 内，回车跳 Cron）、Cron 回车跳上次运行任务、任务详情「来自定时：<名称>」跳转；协议需下发每条 Cron 的 `next_run`/`name`/`last.task_id` 预约数据（新字段带 serde 默认）；`SourceKind::Cron` 也在本 slice 加（会进任务协议） | `src/client/tui/cron.rs`（新）；`tasks.rs`（Page/toggle）；`input.rs`（分发）；`commands.rs`（/cron）；protocol | S1 | S3 | TUI 渲染/按键单测 |
 | S5 对话创建 | 槽位机、确认卡片、落库 | 新 `src/agent/cron_wizard.rs`；prompt.rs 一段 | S1 S2 | S3 S4 | 单测：规则填槽、缺槽追问、确认后才落库 |
 | S6 内置示例 | F 节模板 + 归档/移除工具 + 提案去重表 | 新 `src/dispatch_log/archive_clean.rs`；`data/cron/cron-proposals.jsonl` | S1 S3 | — | 集成测试：dry-run 不动数据；正式运行 sha256 一致 |
 
@@ -230,7 +230,7 @@ S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不
 - `wrong_machine_never_runs`：非 Studio 不执行。
 - `fail_streak_auto_pauses`：连续 3 次失败自动暂停；手动终止不计。
 - `cron_run_creates_task_with_source_cron`：任务来源 cron，走验收闸门。
-- `first_run_awaits_confirm`：首次停 await_confirm，放行后跑。
+- （已取消）首次运行不再停待放行，建好后按计划直接运行。
 - `dry_run_touches_no_data`：dry-run 后 jobs/t/chat 不变、无分支。
 - `archive_index_sha256_matches`；`skips_running_paused_blocked_unaccepted`。
 - `wizard_rule_fills_schedule`；`wizard_confirms_before_persist`。
@@ -240,11 +240,11 @@ S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不
 
 ## H. 风险
 
-- **误删**：清单选错 → 首次待确认 + 只选终态已验收 + 先归档校验 sha256 再移除 + 保留期。
+- **误删**：只选终态已验收 + 先归档校验 sha256 再移除 + 保留期。
 - **重复触发/漏触发**：依赖 `last_due` 原子写；睡眠唤醒时间跳变用 tick 补跑兜底。
 - **PR 噪声**：每次 ≤3 条 + 去重表 + draft；长期无价值提案靠「已拒绝」记录收敛。
 - **证据泄露**：分析与 PR 描述强制脱敏；PR 只引用 id/时间戳，不贴原始日志全文。
-- **Studio 不在线**：只记 skipped，等上线补一次；不漂移到 SMC。
+- **执行者一时跑不了**：不记 skipped，等本进程能跑时补一次；不漂移到其他机器。
 - **协议升级**：S4 需 hub+TUI 同步重启，旧 TUI 看不到 Cron 页但不影响任务运行。
 - **agents 策略改动**：`~/.rumi/agents/*.md` 不在 git，本期只在 PR 描述给建议，人确认后手动改并两台同步，避免两机漂移。
 

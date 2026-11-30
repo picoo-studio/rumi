@@ -1,8 +1,8 @@
 //! 对话创建定时任务的槽位机（docs/plan/cron.md D 节）。
 //!
-//! 规则优先：计划、机器、首次确认、试跑全靠规则抽取；本地模型（可缺省）只在规则
+//! 规则优先：计划、机器、试跑全靠规则抽取；本地模型（可缺省）只在规则
 //! 抽不出时填 goal/kind/计划，不决定是否落库。每轮只问一个缺失的必问槽位，
-//! 全部齐了出确认卡片，用户说「确认」才产出 `CronDef`。
+//! 全部齐了出确认卡片，用户说「确认」才产出 `CronDef`。新建后按计划直接运行。
 
 use crate::dispatch_log::cron::{CardStep, CardTemplate, CreatedBy, CronDef, Schedule};
 use crate::dispatch_log::cron_expr;
@@ -43,7 +43,6 @@ pub struct Wizard {
     pub expr: String,
     pub machine: String,
     pub acceptance: Vec<String>,
-    pub confirm_first: Option<bool>,
     pub dry_run: bool,
     asking: Option<Slot>,
     carded: bool,
@@ -103,12 +102,6 @@ impl Wizard {
         }
         if let Some(m) = machine(text) {
             self.machine = m;
-        }
-        if text.contains("不用确认") || text.contains("直接跑") || text.contains("直接开始")
-        {
-            self.confirm_first = Some(false);
-        } else if text.contains("先确认") || text.contains("首次确认") {
-            self.confirm_first = Some(true);
         }
         if text.contains("试跑") || text.contains("dry-run") || text.contains("dry run") {
             self.dry_run = true;
@@ -187,12 +180,11 @@ impl Wizard {
             &self.machine
         };
         format!(
-            "新建定时任务：{}\n计划：{}（Asia/Shanghai）  机器：{}\n做什么：{}\n失败：通知并标红，连续 3 次自动暂停    首次：{}{}\n验收：{}\n回「确认」创建 · 「改一下 …」修改 · 「取消」",
+            "新建定时任务：{}\n计划：{}（Asia/Shanghai）  机器：{}\n做什么：{}\n失败：通知并标红，连续 3 次自动暂停{}\n验收：{}\n回「确认」创建 · 「改一下 …」修改 · 「取消」",
             self.name(),
             cron_expr::human(&self.expr),
             machine,
             self.goal,
-            if self.confirm_first.unwrap_or(true) { "先停待确认" } else { "直接运行" },
             if self.dry_run { "  模式：试跑" } else { "" },
             self.acceptance.join("；"),
         )
@@ -213,7 +205,7 @@ impl Wizard {
             } else {
                 self.machine.clone()
             },
-            confirm_first: self.confirm_first.unwrap_or(true),
+            confirm_first: false,
             dry_run: self.dry_run,
             created_by: CreatedBy {
                 kind: "chat".into(),

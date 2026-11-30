@@ -1,7 +1,7 @@
 //! Connection, sending and desktop UI implementations; wiring only.
 
 pub(crate) mod device;
-mod execution;
+pub(crate) mod execution;
 pub(crate) mod handshake;
 pub(crate) mod http;
 mod identity;
