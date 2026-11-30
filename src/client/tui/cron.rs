@@ -496,6 +496,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         meta,
     )));
     let detail_h = area.height as usize;
+    let detail_pad = super::DETAIL_BOTTOM_PAD.min(detail_h.saturating_sub(1));
+    out.extend((0..detail_pad).map(|_| Line::default()));
     {
         let st = &mut ui.tasks.cron;
         st.detail_max = out.len().saturating_sub(detail_h);

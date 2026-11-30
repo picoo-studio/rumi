@@ -378,6 +378,8 @@ pub(super) fn draw_detail(
         }
     }
     let height = area.height as usize;
+    let detail_pad = super::DETAIL_BOTTOM_PAD.min(height.saturating_sub(1));
+    lines.extend((0..detail_pad).map(|_| Line::default()));
     ui.tasks.detail_max = lines.len().saturating_sub(height);
     ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
     let start = ui.tasks.detail_scroll;

@@ -169,6 +169,9 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             ("dd", "删除"),
             ("tab", "切页"),
         ]);
+        if let Some(label) = super::tasks::thinking_toggle_label(ui) {
+            actions.push(("t", label));
+        }
     } else if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
     } else if holding {

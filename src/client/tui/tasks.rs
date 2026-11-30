@@ -2862,16 +2862,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
     }
-    if ui.tasks.thinking_toggle {
-        controls.push((
-            Action::ToggleThinking,
-            if expanded_thinking {
-                "收起推理 t"
-            } else {
-                "展开推理 t"
-            },
-        ));
-    }
     let footer = paint::detail_inner(parts[1]);
     let mut spans = Vec::new();
     let mut x = 0u16;
@@ -2914,6 +2904,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             )));
         }
     }
+    let detail_pad = super::DETAIL_BOTTOM_PAD.min(height.saturating_sub(1));
+    lines.extend((0..detail_pad).map(|_| Line::default()));
     let content_length = lines.len();
     ui.tasks.detail_max = if height == 0 {
         0
@@ -2994,6 +2986,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_scroll,
         &ui.palette,
     );
+}
+
+pub(super) fn thinking_toggle_label(ui: &UiState) -> Option<&'static str> {
+    if !ui.tasks.thinking_toggle {
+        return None;
+    }
+    Some(if ui.tasks.expanded_thinking.as_ref() == ui.tasks.selected.as_ref() {
+        "收起推理"
+    } else {
+        "展开推理"
+    })
 }
 
 fn is_thinking_step(step_text: &str) -> bool {

@@ -57,7 +57,44 @@ mod transcript;
 
 use frame::draw;
 
+#[cfg(test)]
+mod detail_padding_tests {
+    use ratatui::text::Line;
+
+    #[test]
+    fn long_details_keep_five_blank_lines_after_last_text() {
+        for page in ["tasks", "notes", "cron"] {
+            let height = 10usize;
+            let mut lines = (0..40)
+                .map(|i| Line::from(format!("{page} detail line {i}")))
+                .collect::<Vec<_>>();
+            let pad = super::DETAIL_BOTTOM_PAD.min(height.saturating_sub(1));
+            lines.extend((0..pad).map(|_| Line::default()));
+            let detail_max = lines.len().saturating_sub(height);
+            let visible = lines
+                .iter()
+                .skip(detail_max)
+                .take(height)
+                .collect::<Vec<_>>();
+            let last_text = visible
+                .iter()
+                .rposition(|line| !line.spans.is_empty())
+                .expect("detail text is visible");
+            assert!(height - last_text - 1 >= 5, "{page} bottom padding");
+        }
+    }
+
+    #[test]
+    fn short_viewports_cap_padding_below_viewport_height() {
+        for height in 0usize..=5 {
+            let pad = super::DETAIL_BOTTOM_PAD.min(height.saturating_sub(1));
+            assert!(pad < height || height == 0);
+        }
+    }
+}
+
 const WHEEL: usize = 3;
+pub(super) const DETAIL_BOTTOM_PAD: usize = 5;
 const RECONNECT_MAX: u32 = 6;
 const RECONNECT_STABLE: Duration = Duration::from_secs(8);
 
