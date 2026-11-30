@@ -7,6 +7,20 @@ use super::Tool;
 
 pub struct Bot;
 
+/// bot 身份只存短文本；可复用的知识进 `rumi_note` 笔记，不塞进 bot 记录。
+const MAX_DISPLAY_NAME_CHARS: usize = 40;
+const MAX_DESCRIPTION_CHARS: usize = 200;
+
+fn identity_error(label: &str, value: &str, max: usize) -> Option<String> {
+    let chars = value.trim().chars().count();
+    if chars > max {
+        return Some(format!(
+            "{label} {chars} 字，超过 {max} 字上限：bot 身份只存短描述，可复用的知识请写 rumi_note 笔记"
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
@@ -75,7 +89,6 @@ struct BotRecord {
     bot: String,
     display_name: String,
     description: String,
-    memory: String,
     archived: bool,
     created_ms: u64,
     updated_ms: u64,
@@ -87,7 +100,6 @@ impl Default for BotRecord {
             bot: String::new(),
             display_name: String::new(),
             description: String::new(),
-            memory: String::new(),
             archived: false,
             created_ms: 0,
             updated_ms: 0,
@@ -257,22 +269,29 @@ fn create_bot(data: &Path, bots: &mut Vec<BotRecord>, args: &Args) -> Result<Val
     if bots.iter().any(|entry| entry.bot == bot) {
         return Err(format!("bot 已存在：{bot}"));
     }
+    let display_name = args
+        .display_name
+        .clone()
+        .unwrap_or_else(|| bot.clone())
+        .trim()
+        .to_string();
+    let description = args
+        .description
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if let Some(error) = identity_error("display_name", &display_name, MAX_DISPLAY_NAME_CHARS) {
+        return Err(error);
+    }
+    if let Some(error) = identity_error("description", &description, MAX_DESCRIPTION_CHARS) {
+        return Err(error);
+    }
     let now = rumi_core::protocol::now_ms();
     let record = BotRecord {
         bot: bot.clone(),
-        display_name: args
-            .display_name
-            .clone()
-            .unwrap_or_else(|| bot.clone())
-            .trim()
-            .to_string(),
-        description: args
-            .description
-            .clone()
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
-        memory: String::new(),
+        display_name,
+        description,
         archived: false,
         created_ms: now,
         updated_ms: now,
@@ -317,9 +336,15 @@ fn update_bot(data: &Path, bots: &mut [BotRecord], args: &Args) -> Result<Value,
         .find(|entry| entry.bot == bot)
         .ok_or_else(|| format!("bot 不存在：{bot}"))?;
     if let Some(display_name) = &args.display_name {
+        if let Some(error) = identity_error("display_name", display_name, MAX_DISPLAY_NAME_CHARS) {
+            return Err(error);
+        }
         entry.display_name = display_name.trim().to_string();
     }
     if let Some(description) = &args.description {
+        if let Some(error) = identity_error("description", description, MAX_DESCRIPTION_CHARS) {
+            return Err(error);
+        }
         entry.description = description.trim().to_string();
     }
     entry.updated_ms = rumi_core::protocol::now_ms();
@@ -601,6 +626,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("rumi_bot 参数无效"), "{err}");
+    }
+
+    #[test]
+    fn overlong_identity_text_is_rejected() {
+        let root = temp_data_dir("identity-cap");
+        let over = "很".repeat(MAX_DESCRIPTION_CHARS + 1);
+        let error = execute(
+            &root,
+            &json!({"action":"create","bot":"buffet","description":over}),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("rumi_note"), "{error}");
+        execute(&root, &json!({"action":"create","bot":"buffet"}), None).unwrap();
+        let too_long_name = "很".repeat(MAX_DISPLAY_NAME_CHARS + 1);
+        let error = execute(
+            &root,
+            &json!({"action":"update","bot":"buffet","display_name":too_long_name}),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("display_name"), "{error}");
+        let at_limit = "很".repeat(MAX_DISPLAY_NAME_CHARS);
+        let ok = execute(
+            &root,
+            &json!({"action":"update","bot":"buffet","display_name":at_limit}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok["bot"]["display_name"], at_limit);
+    }
+
+    #[test]
+    fn legacy_bot_record_memory_field_is_ignored() {
+        let root = temp_data_dir("legacy-memory");
+        std::fs::create_dir_all(bot_root(&root)).unwrap();
+        std::fs::write(
+            bots_path(&root),
+            r#"[{"bot":"buffet","memory":"旧记忆全文","archived":false}]"#,
+        )
+        .unwrap();
+        let got = execute(&root, &json!({"action":"get","bot":"buffet"}), None).unwrap();
+        assert_eq!(got["bot"]["bot"], "buffet");
+        assert!(got["bot"].get("memory").is_none());
     }
 
     #[test]
