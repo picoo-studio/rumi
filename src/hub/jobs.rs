@@ -1980,6 +1980,15 @@ impl Inner {
                     flags.resources = record.resources.clone();
                     flags.depends_on = record.depends_on.clone();
                 }
+                // 代主人续跑：以原提出人的身份入队，不改掉任务的提出人。
+                let asker = if !crate::dispatch_log::control::same_requester_identity(&origin.from, who)
+                    && self.acts_for_owner(who, &origin.from)
+                {
+                    origin.from.clone()
+                } else {
+                    who.to_string()
+                };
+                let who = asker.as_str();
                 flags.edit =
                     rumi_core::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text = crate::dispatch_log::control::resume_prompt(

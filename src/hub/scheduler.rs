@@ -552,6 +552,30 @@ impl Inner {
         self.is_workspace_owner(who) || self.is_task_assignee(who, &record.runner)
     }
 
+    /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人）。
+    pub(super) fn is_workspace_owner_identity(&self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if self.is_workspace_owner(name) {
+            return true;
+        }
+        let Some(owner) = self.editor.as_deref() else {
+            return false;
+        };
+        let short = |device: &str| device.split('.').next().unwrap_or(device).to_string();
+        self.seats.values().any(|seat| {
+            seat.person == owner && short(&seat.device).eq_ignore_ascii_case(&short(name))
+        })
+    }
+
+    /// 代主人操作：对象（任务/定时任务）由工作区主人提出，操作者是主人本人或代主人执行的 rumi。
+    pub(super) fn acts_for_owner(&self, who: &str, requester: &str) -> bool {
+        self.is_workspace_owner_identity(requester)
+            && (self.is_workspace_owner_identity(who) || rumi_core::protocol::is_rumi(who))
+    }
+
     pub(super) fn is_workspace_owner(&self, who: &str) -> bool {
         self.editor
             .as_deref()

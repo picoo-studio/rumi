@@ -443,12 +443,8 @@ impl Inner {
     ) -> Result<(), String> {
         let log = self.cron_log();
         let mut def = cron::load(&log, id).ok_or("定时任务不存在")?;
-        let proxy_ok = matches!(
-            action,
-            CronAction::Pause | CronAction::Resume | CronAction::Delete
-        );
-        if !self.may_manage_cron(who, &def.created_by.from, proxy_ok) {
-            return Err(cron_owner_refusal(&def.created_by.from, who, proxy_ok));
+        if !self.may_manage_cron(who, &def.created_by.from) {
+            return Err(cron_owner_refusal(&def.created_by.from, who));
         }
         let now = now_ms() as i64;
         match action {
@@ -506,33 +502,9 @@ impl Inner {
     }
 
     /// 谁能管这条定时任务：创建人本人；创建人是工作区主人（人名或其在线设备名）时，
-    /// 工作区主人本人，以及 `proxy_ok` 时代主人执行的 rumi。别人创建的不放开。
-    fn may_manage_cron(&self, who: &str, creator: &str, proxy_ok: bool) -> bool {
-        if self.same_identity(creator, who) {
-            return true;
-        }
-        if !self.is_workspace_owner_identity(creator) {
-            return false;
-        }
-        self.is_workspace_owner(who) || (proxy_ok && rumi_core::protocol::is_rumi(who))
-    }
-
-    /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人）。
-    fn is_workspace_owner_identity(&self, name: &str) -> bool {
-        let name = name.trim();
-        if name.is_empty() {
-            return false;
-        }
-        if self.is_workspace_owner(name) {
-            return true;
-        }
-        let Some(owner) = self.editor.as_deref() else {
-            return false;
-        };
-        let short = |device: &str| device.split('.').next().unwrap_or(device).to_string();
-        self.seats.values().any(|seat| {
-            seat.person == owner && short(&seat.device).eq_ignore_ascii_case(&short(name))
-        })
+    /// 工作区主人本人和代主人执行的 rumi。别人创建的不放开。
+    fn may_manage_cron(&self, who: &str, creator: &str) -> bool {
+        self.same_identity(creator, who) || self.acts_for_owner(who, creator)
     }
 
     /// 新建或覆盖（`ClientMsg::CronSave`）。发起人固定为 who；校验表达式与时区，算好下次运行。
@@ -549,8 +521,8 @@ impl Inner {
             def.id = format!("c-{}", nid());
         }
         let updating = if let Some(old) = cron::load(&log, &def.id) {
-            if !self.may_manage_cron(who, &old.created_by.from, true) {
-                return Err(cron_owner_refusal(&old.created_by.from, who, true));
+            if !self.may_manage_cron(who, &old.created_by.from) {
+                return Err(cron_owner_refusal(&old.created_by.from, who));
             }
             def.runs = old.runs;
             def.last_due = old.last_due;
@@ -591,12 +563,8 @@ impl Inner {
     }
 }
 
-fn cron_owner_refusal(creator: &str, who: &str, proxy_ok: bool) -> String {
-    if proxy_ok {
-        format!("定时任务由「{creator}」创建，「{who}」不能修改：只有创建人、工作区主人或代主人执行的 rumi（创建人是工作区主人时）可以更新、暂停、恢复、删除")
-    } else {
-        format!("定时任务由「{creator}」创建，「{who}」不能运行/试跑/放行：这些只能由创建人或工作区主人操作")
-    }
+fn cron_owner_refusal(creator: &str, who: &str) -> String {
+    format!("定时任务由「{creator}」创建，「{who}」不能操作：只有创建人，或创建人是工作区主人时的主人本人和代主人执行的 rumi，可以更新、运行、试跑、放行、暂停、恢复、删除")
 }
 
 pub(super) fn verb(action: CronAction) -> &'static str {

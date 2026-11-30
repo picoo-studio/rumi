@@ -490,9 +490,19 @@ impl Inner {
         text: &str,
     ) -> Result<String, String> {
         let record = crate::dispatch_log::task::load(&self.data, id).ok_or("任务不存在")?;
-        if !crate::dispatch_log::control::same_requester_identity(&record.source.from, who) {
-            return Err("只能由原任务提出人继续".into());
-        }
+        let who = if crate::dispatch_log::control::same_requester_identity(&record.source.from, who)
+        {
+            who.to_string()
+        } else if self.acts_for_owner(who, &record.source.from) {
+            // 代主人续跑：以原提出人的身份入队，不改掉任务的提出人。
+            record.source.from.clone()
+        } else {
+            return Err(format!(
+                "只能由原任务提出人继续；任务由工作区主人提出时，主人本人或代主人执行的 rumi 也可以（当前「{who}」，提出人「{}」）",
+                record.source.from
+            ));
+        };
+        let who = who.as_str();
         if let Some(target) = crate::agent::tools::task::handoff_target(text) {
             if let Some(why) = self.assignee_rejection(target) {
                 return Err(why);

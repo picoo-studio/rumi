@@ -187,7 +187,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify。start 用于启动计划中、排队、暂停、阻塞或已取消的任务；resume 从首个未完成步骤继续暂停、阻塞、失败或已完成的任务（已取消任务须用 start）。stop 结束任务，cancel 是 stop 的别名。verify 写入带证据的正式验收结论。handoff 用于执行者发起的中途转交；reassign 用于重新分派排队、暂停、阻塞、失败或卡住的任务。运行中的任务须先停止才能 reassign；已完成任务不能 reassign。没有 continue action；正在执行的任务不要对自己 resume/start。在任务里 create 的新任务，提出人记为工作区主人。"
+        "管理跨会话持久任务：create/list/board/show/handoff/reassign/answer/update/link/pause/stop/delete/resume/start/verify。start 用于启动计划中、排队、暂停、阻塞或已取消的任务；resume 从首个未完成步骤继续暂停、阻塞、失败或已完成的任务（已取消任务须用 start）。stop 结束任务，cancel 是 stop 的别名。verify 写入带证据的正式验收结论。handoff 用于执行者发起的中途转交；reassign 用于重新分派排队、暂停、阻塞、失败或卡住的任务。运行中的任务须先停止才能 reassign；已完成任务不能 reassign。没有 continue action；正在执行的任务不要对自己 resume/start。在任务里 create 的新任务，提出人记为工作区主人。工作区主人提出的任务，rumi 可以代主人续跑（resume/start/handoff），提出人不变；from 通常省略。"
     }
 
     fn parameters(&self) -> Value {
