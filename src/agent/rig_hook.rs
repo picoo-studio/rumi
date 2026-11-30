@@ -207,6 +207,15 @@ impl AgentHook for ObservabilityHook {
                         TOOL_FAILURE_LOG_MAX_CHARS
                     ));
                     entry["arg_keys"] = json!(tool_arg_keys(args));
+                    let action = tool_arg_action(args);
+                    entry["sig"] = json!(crate::dispatch_log::health::failure_sig(
+                        &name,
+                        &action,
+                        entry["error"].as_str().unwrap_or_default(),
+                    ));
+                    if !action.is_empty() {
+                        entry["action"] = json!(action);
+                    }
                 }
                 self.log_event(entry);
 
@@ -513,6 +522,15 @@ fn tool_arg_keys(args: &str) -> Vec<String> {
         Ok(_) => vec!["<非对象>".into()],
         Err(_) => vec!["<不是合法 JSON>".into()],
     }
+}
+
+/// 工具入参里的 action 字段（多动作工具的子命令），用于失败签名；没有则为空。
+fn tool_arg_action(args: &str) -> String {
+    serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|value| value.get("action").and_then(Value::as_str).map(str::to_string))
+        .map(|action| clip_chars(action.trim(), 40))
+        .unwrap_or_default()
 }
 
 /// 从工具入参 JSON 中提取脱敏后的短目标，写入任务事件标题以便追溯。

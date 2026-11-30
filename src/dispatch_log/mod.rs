@@ -15,6 +15,7 @@ pub mod control;
 pub mod cron;
 pub mod cron_expr;
 pub mod filing;
+pub mod health;
 mod persist;
 mod plan;
 mod query;
