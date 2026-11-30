@@ -1,11 +1,11 @@
 //! `rumi_note`：持久笔记，根固定为 `{data}/notes/`（默认 `~/.rumi/notes/`）。
 //!
-//! 职责单一：只管笔记（含日记）的写入、修改、列表、读取。
-//! - 不做删除、不改名：不能靠本工具删笔记或改笔记名（日期若在文件名里也不会被改掉）。
+//! 职责单一：只管笔记（含日记）的写入、修改、改名、合并、删除、列表、读取。
 //! - 不碰其他路径：任意文件读写是工作区 `read`/`write`/`edit` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
 //! - 这也是用户要求记下的规则或长期约定的入口；不要写进 rumi_bot 或某个 agent。
 //! - 不做任务状态：那是 `rumi_task` 的地盘。
-//! 整篇替换用 `write`（同名覆盖）；改一段用 `edit`（`old_text` 必须在文中恰好出现一次，不猜测）。
+//! `write` 新建或整篇覆盖；`edit` 按原文精确替换一处；`rename` 整理名字；`merge` 多篇合成一篇；`delete` 删除不要的笔记；`get` 读全文；`list` 列目录。
+//! `rename`/`merge` 会同步其他笔记里对旧名的引用；`delete` 只列出仍引用它的笔记，不自动改。
 
 use std::path::{Path, PathBuf};
 
@@ -60,7 +60,7 @@ pub(crate) fn write_note(notes: &Path, name: &str, content: &str) -> Result<Path
         return Err(name_error(name));
     }
     if content.is_empty() {
-        return Err("rumi_note write 需要非空 content；清空或删除笔记请走 shell".into());
+        return Err("rumi_note write 需要非空 content；删除笔记请用 delete".into());
     }
     if content.len() > MAX_CONTENT_BYTES {
         return Err(format!(
@@ -101,7 +101,7 @@ pub(crate) fn edit_note(
     let (path, content) = read_note(notes, name)?;
     let next = replace_unique(&content, old_text, new_text)?;
     if next.is_empty() {
-        return Err("rumi_note edit 不能把笔记改成空文；本工具不删除笔记".into());
+        return Err("rumi_note edit 不能把笔记改成空文；删除笔记请用 delete".into());
     }
     write_note(notes, name, &next)?;
     Ok((path, next.len()))
@@ -142,6 +142,374 @@ fn find_starts(content: &str, old_text: &str) -> Vec<usize> {
         }
     }
     starts
+}
+
+fn stem(name: &str) -> &str {
+    name.strip_suffix(".md").unwrap_or(name)
+}
+
+fn same_note_name(left: &str, right: &str) -> bool {
+    stem(&file_name(left)) == stem(&file_name(right))
+}
+
+fn existing_note(notes: &Path, name: &str) -> Result<PathBuf, String> {
+    if !valid_name(name) {
+        return Err(name_error(name));
+    }
+    let path = notes.join(file_name(name));
+    let meta = std::fs::metadata(&path).map_err(|_| format!("笔记不存在：{}", file_name(name)))?;
+    if !meta.is_file() {
+        return Err(format!("笔记不存在：{}", file_name(name)));
+    }
+    Ok(path)
+}
+
+/// 改名。目标已存在则报错，不覆盖。随后同步其他笔记里的引用。
+pub(crate) fn rename_note(
+    notes: &Path,
+    name: &str,
+    new_name: &str,
+) -> Result<(PathBuf, PathBuf, Vec<String>), String> {
+    if !valid_name(new_name) {
+        return Err(name_error(new_name));
+    }
+    let from = existing_note(notes, name)?;
+    let to = notes.join(file_name(new_name));
+    if same_note_name(name, new_name) {
+        return Err("新旧名字相同，未改名".into());
+    }
+    if to.exists() {
+        return Err(format!("目标笔记已存在：{}，未改名", file_name(new_name)));
+    }
+    let old_stem = stem(&file_name(name)).to_string();
+    let new_stem = stem(&file_name(new_name)).to_string();
+    let planned = plan_ref_updates(notes, &[old_stem.clone()], &new_stem, &[file_name(name)])?;
+    let original = std::fs::read(&from).map_err(|e| format!("改名失败：{e}"))?;
+    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for (path, _) in &planned {
+        snapshot_push(&mut snapshots, path);
+    }
+
+    if let Err(error) = (|| -> Result<(), String> {
+        std::fs::rename(&from, &to).map_err(|e| format!("改名失败：{e}"))?;
+        let body = std::fs::read_to_string(&to).map_err(|e| format!("改名失败：{e}"))?;
+        let rewritten = rewrite_refs(&body, &old_stem, &new_stem);
+        if rewritten != body {
+            write_note(notes, &file_name(new_name), &rewritten)?;
+        }
+        for (path, body) in &planned {
+            let note_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("无法更新引用：{}", path.display()))?;
+            write_note(notes, note_name, body)?;
+        }
+        Ok(())
+    })() {
+        restore_snapshots(&snapshots);
+        if to.exists() {
+            let _ = std::fs::remove_file(&to);
+        }
+        let _ = std::fs::write(&from, &original);
+        return Err(error);
+    }
+
+    let mut updated: Vec<String> = planned
+        .iter()
+        .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_string))
+        .collect();
+    let original_text = String::from_utf8_lossy(&original);
+    if rewrite_refs(&original_text, &old_stem, &new_stem) != original_text {
+        updated.insert(0, file_name(new_name));
+    }
+    Ok((from, to, updated))
+}
+
+/// 删除已有笔记。若其他笔记仍引用它，只列出，不自动改。
+pub(crate) fn delete_note(notes: &Path, name: &str) -> Result<(PathBuf, Vec<String>), String> {
+    let path = existing_note(notes, name)?;
+    let referenced_by = find_refs(notes, stem(&file_name(name)), &[file_name(name)]);
+    std::fs::remove_file(&path).map_err(|e| format!("删除笔记失败：{e}"))?;
+    Ok((path, referenced_by))
+}
+
+/// 把多篇源笔记合并为 `target` 的全文（由调用方写好）。成功后删除各源；`target` 可以是其中一个源。
+/// 先写目标、再同步引用、最后删源；任一步失败则尽量把已改文件恢复原状。
+pub(crate) fn merge_notes(
+    notes: &Path,
+    sources: &[String],
+    target: &str,
+    content: &str,
+) -> Result<(PathBuf, Vec<String>, Vec<String>), String> {
+    if sources.is_empty() {
+        return Err("rumi_note merge 需要至少一个源笔记名".into());
+    }
+    if !valid_name(target) {
+        return Err(name_error(target));
+    }
+    if content.is_empty() {
+        return Err("rumi_note merge 需要非空 content".into());
+    }
+    let mut source_files: Vec<String> = Vec::new();
+    for source in sources {
+        let path = existing_note(notes, source)?;
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("笔记不存在：{}", file_name(source)))?
+            .to_string();
+        if !source_files.iter().any(|existing| existing == &file) {
+            source_files.push(file);
+        }
+    }
+    let target_file = file_name(target);
+    let target_is_source = source_files.iter().any(|file| file == &target_file);
+    let target_path = notes.join(&target_file);
+    if target_path.exists() && !target_is_source {
+        return Err(format!(
+            "目标笔记已存在：{target_file}，且不是源笔记之一，未合并，以免覆盖"
+        ));
+    }
+
+    let old_stems: Vec<String> = source_files
+        .iter()
+        .map(|file| stem(file).to_string())
+        .filter(|item| item != stem(&target_file))
+        .collect();
+    let deleted: Vec<String> = source_files
+        .iter()
+        .filter(|file| *file != &target_file)
+        .cloned()
+        .collect();
+    let mut skip = source_files.clone();
+    if !skip.iter().any(|file| file == &target_file) {
+        skip.push(target_file.clone());
+    }
+    let rewritten = rewrite_many(content, &old_stems, stem(&target_file));
+    let planned_refs = plan_ref_updates(notes, &old_stems, stem(&target_file), &skip)?;
+
+    let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    snapshot_push(&mut snapshots, &target_path);
+    for (path, _) in &planned_refs {
+        snapshot_push(&mut snapshots, path);
+    }
+    for file in &deleted {
+        snapshot_push(&mut snapshots, &notes.join(file));
+    }
+
+    if let Err(error) = (|| -> Result<(), String> {
+        write_note(notes, &target_file, &rewritten)?;
+        for (path, body) in &planned_refs {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("无法更新引用：{}", path.display()))?;
+            write_note(notes, name, body)?;
+        }
+        for file in &deleted {
+            let path = notes.join(file);
+            std::fs::remove_file(&path).map_err(|e| format!("删除源笔记 {file} 失败：{e}"))?;
+        }
+        Ok(())
+    })() {
+        restore_snapshots(&snapshots);
+        return Err(error);
+    }
+
+    let updated: Vec<String> = planned_refs
+        .iter()
+        .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_string))
+        .collect();
+    Ok((target_path, deleted, updated))
+}
+
+fn snapshot_push(snaps: &mut Vec<(PathBuf, Option<Vec<u8>>)>, path: &Path) {
+    if snaps.iter().any(|(existing, _)| existing == path) {
+        return;
+    }
+    let previous = std::fs::read(path).ok();
+    snaps.push((path.to_path_buf(), previous));
+}
+
+fn restore_snapshots(snaps: &[(PathBuf, Option<Vec<u8>>)]) {
+    for (path, previous) in snaps.iter().rev() {
+        match previous {
+            Some(bytes) => {
+                let _ = std::fs::write(path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn plan_ref_updates(
+    notes: &Path,
+    old_stems: &[String],
+    new_stem: &str,
+    skip: &[String],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    if old_stems.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut planned = Vec::new();
+    for entry in list_notes(notes)? {
+        if skip.iter().any(|file| file == &entry.name) {
+            continue;
+        }
+        if entry.bytes > MAX_READ_BYTES as u64 {
+            continue;
+        }
+        let path = notes.join(&entry.name);
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let next = rewrite_many(&body, old_stems, new_stem);
+        if next != body {
+            planned.push((path, next));
+        }
+    }
+    Ok(planned)
+}
+
+fn find_refs(notes: &Path, stem: &str, skip: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(entries) = list_notes(notes) else {
+        return found;
+    };
+    for entry in entries {
+        if skip.iter().any(|file| file == &entry.name) {
+            continue;
+        }
+        if entry.bytes > MAX_READ_BYTES as u64 {
+            continue;
+        }
+        let path = notes.join(&entry.name);
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if mentions_note(&body, stem) {
+            found.push(entry.name);
+        }
+    }
+    found
+}
+
+fn rewrite_many(content: &str, old_stems: & [String], new_stem: &str) -> String {
+    let mut stems: Vec<&str> = old_stems
+        .iter()
+        .map(String::as_str)
+        .filter(|stem| *stem != new_stem)
+        .collect();
+    stems.sort_by(|a, b| b.len().cmp(&a.len()));
+    stems.dedup();
+    let mut text = content.to_string();
+    for old in stems {
+        text = rewrite_refs(&text, old, new_stem);
+    }
+    text
+}
+
+fn mentions_note(content: &str, stem: &str) -> bool {
+    rewrite_refs(content, stem, "\u{10FFFF}") != content
+}
+
+fn rewrite_refs(content: &str, old_stem: &str, new_stem: &str) -> String {
+    if old_stem.is_empty() || old_stem == new_stem {
+        return content.to_string();
+    }
+    let old_file = format!("{old_stem}.md");
+    let new_file = format!("{new_stem}.md");
+    let patterns = [
+        (format!("[[{old_file}]]"), format!("[[{new_file}]]")),
+        (format!("[[{old_stem}]]"), format!("[[{new_stem}]]")),
+        (format!("note:{old_file}"), format!("note:{new_file}")),
+        (format!("note:{old_stem}"), format!("note:{new_stem}")),
+        (format!("`{old_file}`"), format!("`{new_file}`")),
+        (format!("`{old_stem}`"), format!("`{new_stem}`")),
+    ];
+    let mut text = content.to_string();
+    for (needle, replacement) in patterns {
+        text = replace_bounded(&text, &needle, &replacement);
+    }
+    text = replace_bounded(
+        &text,
+        &format!("notes/{old_file}"),
+        &format!("notes/{new_file}"),
+    );
+    let old_enc = percent_encode(&old_file);
+    let new_enc = percent_encode(&new_file);
+    if old_enc != old_file {
+        text = replace_bounded(
+            &text,
+            &format!("notes/{old_enc}"),
+            &format!("notes/{new_enc}"),
+        );
+    }
+    text = replace_bounded(&text, &old_file, &new_file);
+    text = replace_bounded(&text, old_stem, new_stem);
+    text
+}
+
+fn percent_encode(name: &str) -> String {
+    let mut out = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')
+}
+
+fn replace_bounded(content: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || needle == replacement {
+        return content.to_string();
+    }
+    let mut out = String::new();
+    let mut from = 0;
+    while from <= content.len() {
+        match content[from..].find(needle) {
+            Some(rel) => {
+                let at = from + rel;
+                let end = at + needle.len();
+                let start_ok = at == 0
+                    || content[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !is_name_char(c));
+                let end_ok = end == content.len()
+                    || content[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !is_name_char(c));
+                if start_ok && end_ok {
+                    out.push_str(&content[from..at]);
+                    out.push_str(replacement);
+                    from = end;
+                } else {
+                    let step = content[at..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    out.push_str(&content[from..at + step]);
+                    from = at + step;
+                }
+            }
+            None => {
+                out.push_str(&content[from..]);
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) struct NoteEntry {
@@ -199,13 +567,33 @@ fn format_utc(secs: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
 }
 
+fn parse_sources(value: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Err("rumi_note merge 需要 sources".into());
+    };
+    let Some(items) = value.as_array() else {
+        return Err("rumi_note merge 的 sources 须是笔记名数组".into());
+    };
+    let mut sources = Vec::new();
+    for item in items {
+        let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("rumi_note merge 的 sources 须是笔记名数组".into());
+        };
+        sources.push(name.to_string());
+    }
+    if sources.is_empty() {
+        return Err("rumi_note merge 需要至少一个源笔记名".into());
+    }
+    Ok(sources)
+}
+
 impl super::Tool for Note {
     fn name(&self) -> &'static str {
         "rumi_note"
     }
 
     fn description(&self) -> &'static str {
-        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if the old text is missing or appears more than once — it does not guess), get (read full text), list (name/bytes/mtime, newest first). It never deletes, never renames (so a date in the filename cannot be changed), never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
+        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if missing or not unique), rename (change the filename; new_name must not already exist; then retarget references in other notes), merge (write content to target, delete the source notes, retarget references; target may be one of the sources; all-or-nothing), delete (remove one note; if others still mention it, the result lists them and does not rewrite them), get (read full text), list (name/bytes/mtime, newest first). It never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
     }
 
     fn parameters(&self) -> Value {
@@ -214,16 +602,29 @@ impl super::Tool for Note {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["write", "edit", "list", "get"],
-                    "description": "write 新建或整篇覆盖；edit 按原文精确替换一处；get 读全文；list 列目录"
+                    "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"],
+                    "description": "write 新建或整篇覆盖；edit 按原文精确替换一处；rename 整理名字；merge 多篇合成一篇；delete 删除不要的笔记；get 读全文；list 列目录"
                 },
                 "name": {
                     "type": "string",
-                    "description": "笔记名（字母数字开头，可含空格/._-，≤120 字节；缺 .md 自动补）。edit/get 只改已有笔记，不能改名。"
+                    "description": "笔记名（字母数字开头，可含空格/._-，≤120 字节；缺 .md 自动补）。write/edit/rename/delete/get 使用。"
+                },
+                "new_name": {
+                    "type": "string",
+                    "description": "新笔记名（rename 必填，校验规则与 name 相同；已存在则报错，不会覆盖）"
+                },
+                "sources": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "要合并的源笔记名（merge 必填，至少一个，须已存在）"
+                },
+                "target": {
+                    "type": "string",
+                    "description": "合并后的笔记名（merge 必填；可以是其中一个源，若是新名字则不能与已有非源笔记冲突）"
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write 必填，非空，≤256KB；整篇替换=get 后 write 同名）"
+                    "description": "笔记全文（write/merge 必填，非空，≤256KB；write 为整篇覆盖，merge 为合并后的全文）"
                 },
                 "old_text": {
                     "type": "string",
@@ -242,7 +643,7 @@ impl super::Tool for Note {
         let action = args
             .get("action")
             .and_then(Value::as_str)
-            .ok_or("rumi_note 需要 action：write|edit|list|get")?;
+            .ok_or("rumi_note 需要 action：write|edit|rename|merge|delete|list|get")?;
         let notes = notes_dir();
         match action {
             "write" => {
@@ -286,6 +687,61 @@ impl super::Tool for Note {
                     "created": false,
                 }))
             }
+            "rename" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("rumi_note rename 需要 name")?;
+                let new_name = args
+                    .get("new_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("rumi_note rename 需要 new_name")?;
+                let (from, to, updated_refs) = rename_note(&notes, name, new_name)?;
+                Ok(json!({
+                    "ok": true,
+                    "from": file_name(name),
+                    "to": file_name(new_name),
+                    "from_path": crate::short_path(&from),
+                    "path": crate::short_path(&to),
+                    "updated_refs": updated_refs,
+                }))
+            }
+            "merge" => {
+                let sources = parse_sources(args.get("sources"))?;
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("rumi_note merge 需要 target")?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or("rumi_note merge 需要 content")?;
+                let (path, deleted, updated_refs) = merge_notes(&notes, &sources, target, content)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": crate::short_path(&path),
+                    "target": file_name(target),
+                    "deleted": deleted,
+                    "updated_refs": updated_refs,
+                }))
+            }
+            "delete" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("rumi_note delete 需要 name")?;
+                let (path, referenced_by) = delete_note(&notes, name)?;
+                Ok(json!({
+                    "ok": true,
+                    "deleted": file_name(name),
+                    "path": crate::short_path(&path),
+                    "referenced_by": referenced_by,
+                }))
+            }
             "get" => {
                 let name = args
                     .get("name")
@@ -315,7 +771,7 @@ impl super::Tool for Note {
                         .collect::<Vec<_>>(),
                 }))
             }
-            other => Err(format!("未知 rumi_note action：{other}；支持 write|edit|list|get")),
+            other => Err(format!("未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get")),
         }
     }
 }
@@ -422,6 +878,77 @@ mod tests {
         assert!(empty.contains("不能把笔记改成空文"), "{empty}");
         let absent = edit_note(&notes, "missing", "x", "y").unwrap_err();
         assert!(absent.contains("不存在"), "{absent}");
+    }
+
+    #[test]
+    fn rename_rejects_collision_and_rewrites_refs() {
+        let notes = temp_notes("rename");
+        write_note(&notes, "old-name", "body\n").unwrap();
+        write_note(
+            &notes,
+            "index",
+            "see [[old-name]] and note:old-name and `old-name.md` and old-name-extra\n",
+        )
+        .unwrap();
+        write_note(&notes, "taken", "x\n").unwrap();
+        let err = rename_note(&notes, "old-name", "taken").unwrap_err();
+        assert!(err.contains("已存在"), "{err}");
+        let (_from, to, updated) = rename_note(&notes, "old-name", "new-name").unwrap();
+        assert_eq!(to.file_name().unwrap().to_string_lossy(), "new-name.md");
+        assert!(!notes.join("old-name.md").exists());
+        assert!(updated.contains(&"index.md".to_string()));
+        let body = read_note(&notes, "index").unwrap().1;
+        assert!(body.contains("[[new-name]]"));
+        assert!(body.contains("note:new-name"));
+        assert!(body.contains("`new-name.md`"));
+        assert!(body.contains("old-name-extra"));
+        assert!(!body.contains("[[old-name]]"));
+    }
+
+    #[test]
+    fn delete_lists_remaining_refs_without_rewriting() {
+        let notes = temp_notes("delete");
+        write_note(&notes, "doomed", "body\n").unwrap();
+        write_note(&notes, "index", "see [[doomed]]\n").unwrap();
+        let (_path, referenced) = delete_note(&notes, "doomed").unwrap();
+        assert!(!notes.join("doomed.md").exists());
+        assert!(referenced.contains(&"index.md".to_string()));
+        assert_eq!(read_note(&notes, "index").unwrap().1, "see [[doomed]]\n");
+        let missing = delete_note(&notes, "doomed").unwrap_err();
+        assert!(missing.contains("不存在"), "{missing}");
+    }
+
+    #[test]
+    fn merge_writes_target_deletes_sources_and_rolls_back_name_conflict() {
+        let notes = temp_notes("merge");
+        write_note(&notes, "src-a", "A and [[src-b]]\n").unwrap();
+        write_note(&notes, "src-b", "B\n").unwrap();
+        write_note(&notes, "index", "see [[src-a]] and [[src-b]]\n").unwrap();
+        write_note(&notes, "kept", "stay\n").unwrap();
+        let err = merge_notes(
+            &notes,
+            &["src-a".into(), "src-b".into()],
+            "kept",
+            "merged\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("已存在"), "{err}");
+        assert!(notes.join("src-a.md").exists());
+        assert_eq!(read_note(&notes, "kept").unwrap().1, "stay\n");
+
+        let (path, deleted, updated) = merge_notes(
+            &notes,
+            &["src-a".into(), "src-b".into()],
+            "src-a",
+            "A+B\n",
+        )
+        .unwrap();
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), "src-a.md");
+        assert_eq!(read_note(&notes, "src-a").unwrap().1, "A+B\n");
+        assert!(!notes.join("src-b.md").exists());
+        assert!(deleted.contains(&"src-b.md".to_string()));
+        assert!(updated.contains(&"index.md".to_string()));
+        assert_eq!(read_note(&notes, "index").unwrap().1, "see [[src-a]] and [[src-a]]\n");
     }
 
     #[test]

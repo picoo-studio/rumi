@@ -41,7 +41,7 @@ rumi runner
 | **AIDE** | 原生 HTTP/WS 桥接 MaxIOT AIDE 会话，由 `rumi_aide` 工具调用 |
 | **rumi_plan** | 结构化 todo 上报工具，桌面显示步骤与完成比例 |
 | **Custom tools** | `src/agent/tools/` 注册的本地工具，模型可调用（含 `rumi_bot` / `rumi_task` / `rumi_plan` / `rumi_cron` / `rumi_note` / `rumi_aide` / `rumi_reach`） |
-| **rumi_note** | 持久笔记、日记与长期规则的唯一入口，根固定 `{data}/notes/`，`write`/`edit`/`list`/`get`；不删、不改名、不越出笔记目录；不要写进 rumi_bot 或 agent |
+| **rumi_note** | 持久笔记、日记与长期规则的唯一入口，根固定 `{data}/notes/`，`write`/`edit`/`rename`/`merge`/`delete`/`list`/`get`；不越出笔记目录；不要写进 rumi_bot 或 agent |
 
 ## 目录结构
 
