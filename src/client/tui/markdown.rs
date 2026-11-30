@@ -612,6 +612,20 @@ fn paint_inline(
                 continue;
             }
         }
+        if ch == '#' {
+            if let Some((end, entry)) = hash_term_at(ui, text, i) {
+                if plain < i {
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
+                }
+                spans.push((
+                    Span::styled(text[i..end].to_string(), term_style),
+                    entry.link.clone(),
+                ));
+                i = end;
+                plain = i;
+                continue;
+            }
+        }
         if autolink {
             if let Some((end, entry)) = ui.dictionary.match_at(text, i) {
                 if plain < i {
@@ -635,6 +649,32 @@ fn paint_inline(
         spans.push((Span::styled(String::new(), base), None));
     }
     spans
+}
+
+/// 正文 `#词条`：仅当 `#` 后能在词典里最长匹配到词条时识别。
+/// 行首 ATX 标题（`# ` / `## ` 等）与未入典的 `#123` 一类文本保持原样。
+fn hash_term_at<'a>(
+    ui: &'a UiState,
+    text: &'a str,
+    at: usize,
+) -> Option<(usize, &'a super::dictionary::DictEntry)> {
+    if !lead_boundary(text, at) || is_atx_heading_marker(text, at) {
+        return None;
+    }
+    ui.dictionary.match_at(text, at + '#'.len_utf8())
+}
+
+fn is_atx_heading_marker(text: &str, at: usize) -> bool {
+    if at > 0 && !text[..at].ends_with('\n') {
+        return false;
+    }
+    let rest = &text[at..];
+    let hashes = rest.chars().take_while(|&ch| ch == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return false;
+    }
+    let after = rest[hashes..].chars().next();
+    after.is_none_or(|ch| ch == ' ' || ch == '\t')
 }
 
 /// 词条 `【X】`：返回 `】` 的下标；无匹配或词体非法时不识别，原样显示。
@@ -1519,5 +1559,119 @@ mod tests {
                 "{name} 应带出解析后的 link，但不动作"
             );
         }
+    }
+
+    #[test]
+    fn markdown_hash_term_is_styled_and_keeps_hash() {
+        let (lines, ui) = render_dict("见 #rumi 与 #追问", 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line_text(line).contains("见 #rumi 与 #追问")),
+            "{:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
+        );
+        let rumi = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref() == "#rumi")
+            .expect("#rumi");
+        assert_eq!(rumi.style.fg, Some(ui.palette.term));
+        assert!(rumi.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(
+            link_of(&lines, "#rumi"),
+            Some(DictLink {
+                kind: super::super::dictionary::LinkKind::Url,
+                target: "https://example.com/rumi".into(),
+            })
+        );
+        assert_eq!(
+            link_of(&lines, "#追问"),
+            Some(DictLink {
+                kind: super::super::dictionary::LinkKind::Note,
+                target: "P-followup-attach".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn markdown_hash_unknown_and_digits_stay_plain() {
+        let (lines, ui) = render_dict("见 #不存在 和 #123 以及 #rumi_task", 80);
+        let plain = lines.iter().map(line_text).collect::<Vec<_>>();
+        assert!(
+            plain.iter().any(|line| line.contains("#不存在")
+                && line.contains("#123")
+                && line.contains("#rumi_task")),
+            "{plain:?}"
+        );
+        let marked: Vec<_> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style.fg == Some(ui.palette.term))
+            .map(|span| span.content.as_ref().to_string())
+            .collect();
+        assert!(
+            marked.is_empty(),
+            "未入典或边界不满足的 # 文本不应上色：{marked:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_hash_picks_longest_term() {
+        let (lines, ui) = render_dict("试用 #Magic AI 与 #AI", 80);
+        let magic = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref() == "#Magic AI")
+            .expect("#Magic AI");
+        assert_eq!(magic.style.fg, Some(ui.palette.term));
+        let ai = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref() == "#AI")
+            .expect("#AI");
+        assert_eq!(ai.style.fg, Some(ui.palette.term));
+        let _ = ui;
+    }
+
+    #[test]
+    fn markdown_atx_heading_is_not_eaten_by_hash_term() {
+        let (lines, ui) = render_dict("# 追问\n\n后文", 80);
+        let texts: Vec<_> = lines.iter().map(line_text).collect();
+        assert!(
+            texts.iter().any(|line| line == "追问"),
+            "行首 `# ` 应仍是标题：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line == "后文"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|line| line.contains("# 追问") || line.contains("#追问")),
+            "标题不应留下 # 标记：{texts:?}"
+        );
+        let _ = ui;
+    }
+
+    #[test]
+    fn markdown_old_bracket_terms_remain_compatible() {
+        let (lines, ui) = render_dict("见【rumi】和 #追问", 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line_text(line).contains("见rumi和 #追问")),
+            "{:?}",
+            lines.iter().map(line_text).collect::<Vec<_>>()
+        );
+        assert!(lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.content.as_ref() == "rumi"
+                && span.style.fg == Some(ui.palette.term)));
+        assert!(lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.content.as_ref() == "#追问"
+                && span.style.fg == Some(ui.palette.term)));
     }
 }

@@ -95,9 +95,9 @@ pub(super) fn hash_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> 
         .completions(typed)
         .into_iter()
         .map(|entry| Hit {
-            show: format!("【{}】", entry.term),
+            show: format!("#{}", entry.term),
             hint: entry.definition.clone(),
-            replace: format!("【{}】 ", entry.term),
+            replace: format!("#{} ", entry.term),
             start,
             end,
         })
@@ -246,8 +246,9 @@ pub(super) fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
             rumi_core::protocol::is_rumi(typed) || found[0].show.trim_start_matches('@') == typed
         }
         Slot::Name { typed, .. } => found[0].show == *typed,
-        // `#词条` 不是最终插入形态，即使唯一精确匹配也要等选中后再换成【词条】。
-        Slot::Hash { .. } => false,
+        Slot::Hash { typed, .. } => {
+            found[0].show.strip_prefix('#').unwrap_or(found[0].show.as_str()) == typed
+        }
     }
 }
 
@@ -460,34 +461,35 @@ mod tests {
     fn hash_opens_all_dictionary_terms() {
         assert_eq!(
             shows("#"),
-            ["【Nimbus Oak】", "【北风草】", "【星图仪】", "【银杏茶】"]
+            ["#Nimbus Oak", "#北风草", "#星图仪", "#银杏茶"]
         );
     }
 
     #[test]
     fn hash_filters_by_case_insensitive_prefix() {
-        assert_eq!(shows("#星"), ["【星图仪】"]);
-        assert_eq!(shows("#nimb"), ["【Nimbus Oak】"]);
-        assert_eq!(shows("#银杏"), ["【银杏茶】"]);
+        assert_eq!(shows("#星"), ["#星图仪"]);
+        assert_eq!(shows("#nimb"), ["#Nimbus Oak"]);
+        assert_eq!(shows("#银杏"), ["#银杏茶"]);
         assert!(shows("#不存在的词").is_empty());
     }
 
     #[test]
-    fn hash_exact_match_stays_pending_until_applied() {
+    fn hash_exact_match_is_already_complete() {
         let ui = dict_ui("#银杏茶");
         let slot = slot(&ui.input, ui.cursor).expect("hash slot");
         let found = hits_for(&ui, &slot);
         assert_eq!(found.len(), 1);
-        assert!(!already_complete(&slot, &found));
-        assert_eq!(found[0].replace, "【银杏茶】 ");
+        assert!(already_complete(&slot, &found));
+        assert_eq!(found[0].replace, "#银杏茶 ");
+        assert!(hits(&ui).is_empty());
     }
 
     #[test]
-    fn hash_apply_replaces_trigger_with_term_marker() {
+    fn hash_apply_inserts_hash_term() {
         let mut ui = dict_ui("看一眼 #星");
         let hit = pending_completion(&ui).expect("filtered hit");
         apply_hit(&mut ui, &hit);
-        assert_eq!(ui.input, "看一眼 【星图仪】 ");
+        assert_eq!(ui.input, "看一眼 #星图仪 ");
         assert_eq!(ui.cursor, ui.input.chars().count());
     }
 }
