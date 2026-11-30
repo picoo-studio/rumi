@@ -49,6 +49,8 @@ pub enum Ev {
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
     Plan(crate::agent::tools::plan::PlanUpdate),
+    /// Promote a long-running planned conversation into a persistent task.
+    PromotePlan(crate::agent::tools::plan::PlanUpdate),
 }
 
 #[derive(Debug, Default)]

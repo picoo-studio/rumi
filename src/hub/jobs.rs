@@ -257,6 +257,19 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
                     gateway_diag: None,
                 })
         }
+        crate::agent::llm::Ev::PromotePlan(update) => Some(LocalJobEvent::Client(
+            ClientMsg::PromoteTask {
+                job_id: job_id.into(),
+                items: update.items,
+                meta: update.meta,
+            },
+        )),
+        crate::agent::llm::Ev::Plan(update) => Some(LocalJobEvent::Client(ClientMsg::Plan {
+            job_id: job_id.into(),
+            items: update.items,
+            meta: update.meta,
+            meta_only: update.meta_only,
+        })),
         crate::agent::llm::Ev::ToolEvent {
             action,
             target,
@@ -4353,6 +4366,116 @@ mod progress_query_tests {
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn chat_job(inner: &mut Inner) -> String {
+        inner
+            .clients
+            .insert("fiction-executor".into(), Outbox::new());
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        let id = inner
+            .assign(
+                "fiction-executor",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "查一下星砂档案".into(),
+                flags,
+            )
+            .unwrap();
+        if let Some(job) = inner.jobs.get_mut(&id) {
+            job.life = Life::Inflight;
+            job.host = HUB_CHAT_HOST.into();
+        }
+        id
+    }
+
+    fn promote_items() -> Vec<rumi_core::protocol::Todo> {
+        vec![rumi_core::protocol::Todo {
+            id: "s1".into(),
+            title: "读星砂档案".into(),
+            status: rumi_core::protocol::TodoStatus::InProgress,
+            ..Default::default()
+        }]
+    }
+
+    #[tokio::test]
+    async fn promote_task_turns_chat_into_persistent_task() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = chat_job(&mut inner);
+            assert!(crate::dispatch_log::task::owner(&data, &id).is_none());
+            inner.on_client(
+                HUB_CHAT_HOST,
+                ClientMsg::PromoteTask {
+                    job_id: id.clone(),
+                    items: promote_items(),
+                    meta: None,
+                },
+            );
+            let job = inner.jobs.get(&id).expect("job must survive promotion");
+            assert!(!job.chat, "转换后不再按聊天计");
+            assert!(job.task, "转换后按任务计");
+            let rec = crate::dispatch_log::task::load(&data, &id).expect("task record");
+            assert!(
+                rec.steps.iter().any(|step| step.title.contains("读星砂档案")),
+                "计划步骤必须进入任务卡"
+            );
+        }
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_promote_task_is_idempotent() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = chat_job(&mut inner);
+            for _ in 0..2 {
+                inner.on_client(
+                    HUB_CHAT_HOST,
+                    ClientMsg::PromoteTask {
+                        job_id: id.clone(),
+                        items: promote_items(),
+                        meta: None,
+                    },
+                );
+            }
+            let job = inner.jobs.get(&id).expect("job must survive promotion");
+            assert!(!job.chat && job.task);
+            let steps = crate::dispatch_log::task::load(&data, &id)
+                .expect("task record")
+                .steps
+                .len();
+            assert_eq!(steps, 1, "重复转换不该重复建步骤");
+        }
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn promote_task_rejects_empty_plan() {
+        let hub = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let id = chat_job(&mut inner);
+            inner.on_client(
+                HUB_CHAT_HOST,
+                ClientMsg::PromoteTask {
+                    job_id: id.clone(),
+                    items: Vec::new(),
+                    meta: None,
+                },
+            );
+            let job = inner.jobs.get(&id).expect("job must survive rejection");
+            assert!(job.chat && !job.task, "空计划不该被转换");
+        }
+        hub.shutdown().await;
     }
 
     #[tokio::test]

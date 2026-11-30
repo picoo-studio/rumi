@@ -1213,6 +1213,89 @@ impl Inner {
                     }
                 }
             }
+            ClientMsg::PromoteTask { job_id, items, meta } => {
+                let invalid = "无法将当前会话转为持久任务";
+                let Some(job) = self.jobs.get(&job_id) else {
+                    self.send_to(name, &ServerMsg::Err { message: invalid.into() });
+                    return name.to_string();
+                };
+                // 整轮重来会重建 hook，转换请求可能再来一次；已经转过的按刷新处理。
+                let promoted = job.task && !job.chat;
+                if job_host(job) != name
+                    || job.life != Life::Inflight
+                    || items.is_empty()
+                    || crate::agent::tools::plan::validate(&items).is_err()
+                    || (job.chat && job.task)
+                {
+                    self.send_to(name, &ServerMsg::Err { message: invalid.into() });
+                    return name.to_string();
+                }
+                if !promoted {
+                    let snapshot = {
+                        let Some(job) = self.jobs.get_mut(&job_id) else {
+                            return name.to_string();
+                        };
+                        job.chat = false;
+                        job.task = true;
+                        job.clone()
+                    };
+                    if crate::dispatch_log::task::on_job(
+                        &self.data,
+                        &crate::dispatch_log::task::JobEvent {
+                            id: &snapshot.id,
+                            parent: &snapshot.parent,
+                            from: &snapshot.asker,
+                            runner: &snapshot.runner,
+                            execution_device: &snapshot.execution_device,
+                            phase: "inflight",
+                            text: &snapshot.goal,
+                            kind: "task",
+                            scope: if snapshot.scope == Scope::Room { "room" } else { "dm" },
+                            submission_id: &snapshot.submission_id,
+                            ts: now_ms(),
+                            ..Default::default()
+                        },
+                    )
+                    .is_none()
+                    {
+                        if let Some(job) = self.jobs.get_mut(&job_id) {
+                            job.chat = true;
+                            job.task = false;
+                        }
+                        self.send_to(
+                            name,
+                            &ServerMsg::Err {
+                                message: "持久任务记录创建失败".into(),
+                            },
+                        );
+                        return name.to_string();
+                    }
+                }
+                let agent = self
+                    .jobs
+                    .get(&job_id)
+                    .map(super::util::shown_runner)
+                    .unwrap_or_default();
+                if crate::dispatch_log::save_plan(&self.data, &job_id, &items).is_err()
+                    || crate::dispatch_log::task::on_plan_update(
+                        &self.data,
+                        &job_id,
+                        &agent,
+                        Some(&items),
+                        meta.as_ref(),
+                    )
+                    .is_none()
+                {
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "持久任务计划保存失败".into(),
+                        },
+                    );
+                    return name.to_string();
+                }
+                self.publish_tasks();
+            }
             ClientMsg::Plan {
                 job_id,
                 items,

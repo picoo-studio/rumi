@@ -181,6 +181,7 @@ pub(crate) async fn run(
                 opts.rec.clone(),
                 stats.clone(),
                 followups.clone(),
+                opts.kind == "chat",
             ))
             .add_hook(stats.hook())
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
