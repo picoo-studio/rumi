@@ -1,11 +1,11 @@
 //! `rumi_note`：持久笔记，根固定为 `{data}/notes/`（默认 `~/.rumi/notes/`）。
 //!
-//! 职责单一：只管笔记的写入、列表、读取。
-//! - 不做删除：破坏性操作走 `shell`，须显式授权。
-//! - 不碰其他路径：任意文件读写是 `read`/`write` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
+//! 职责单一：只管笔记（含日记）的写入、修改、列表、读取。
+//! - 不做删除、不改名：不能靠本工具删笔记或改笔记名（日期若在文件名里也不会被改掉）。
+//! - 不碰其他路径：任意文件读写是工作区 `read`/`write`/`edit` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
 //! - 这也是用户要求记下的规则或长期约定的入口；不要写进 rumi_bot 或某个 agent。
 //! - 不做任务状态：那是 `rumi_task` 的地盘。
-//! 更新即覆盖：先 `get` 全文，改完再 `write` 同名。
+//! 整篇替换用 `write`（同名覆盖）；改一段用 `edit`（`old_text` 必须在文中恰好出现一次，不猜测）。
 
 use std::path::{Path, PathBuf};
 
@@ -88,6 +88,62 @@ pub(crate) fn read_note(notes: &Path, name: &str) -> Result<(PathBuf, String), S
     Ok((path, content))
 }
 
+/// 在已有笔记中把恰好出现一次的 `old_text` 换成 `new_text`。找不到或多于一次都报错，不改文件。
+pub(crate) fn edit_note(
+    notes: &Path,
+    name: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<(PathBuf, usize), String> {
+    if old_text.is_empty() {
+        return Err("rumi_note edit 需要非空 old_text，且必须从笔记里原样复制".into());
+    }
+    let (path, content) = read_note(notes, name)?;
+    let next = replace_unique(&content, old_text, new_text)?;
+    if next.is_empty() {
+        return Err("rumi_note edit 不能把笔记改成空文；本工具不删除笔记".into());
+    }
+    write_note(notes, name, &next)?;
+    Ok((path, next.len()))
+}
+
+/// 按字节位置查找所有出现处（含重叠）；必须恰好一次。
+fn replace_unique(content: &str, old_text: &str, new_text: &str) -> Result<String, String> {
+    let matches = find_starts(content, old_text);
+    if matches.is_empty() {
+        return Err("原文在笔记中未找到，未改动。请先 get 再复制要改的原文。".into());
+    }
+    if matches.len() > 1 {
+        return Err(format!(
+            "原文在笔记中出现 {} 次，无法确定要改哪一处，未改动。请提供更长、只出现一次的原文。",
+            matches.len()
+        ));
+    }
+    let at = matches[0];
+    let mut next = String::with_capacity(content.len() - old_text.len() + new_text.len());
+    next.push_str(&content[..at]);
+    next.push_str(new_text);
+    next.push_str(&content[at + old_text.len()..]);
+    Ok(next)
+}
+
+fn find_starts(content: &str, old_text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while from <= content.len() {
+        match content[from..].find(old_text) {
+            Some(rel) => {
+                let at = from + rel;
+                starts.push(at);
+                let step = old_text.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                from = at + step;
+            }
+            None => break,
+        }
+    }
+    starts
+}
+
 pub(crate) struct NoteEntry {
     pub name: String,
     pub bytes: u64,
@@ -149,7 +205,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "Persistent notes and long-lived rules the user asks you to remember, anchored to {data}/notes/ (default ~/.rumi/notes/). This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (upsert markdown by name), get (read full text), list (name/bytes/mtime, newest first). To update, get then write the full replacement under the same name. It never deletes (destructive removal is shell with approval), never touches paths outside notes/ (use read/write for that), and never stores task state (use rumi_task)."
+        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if the old text is missing or appears more than once — it does not guess), get (read full text), list (name/bytes/mtime, newest first). It never deletes, never renames (so a date in the filename cannot be changed), never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
     }
 
     fn parameters(&self) -> Value {
@@ -158,16 +214,24 @@ impl super::Tool for Note {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["write", "list", "get"],
-                    "description": "write 新建或同名覆盖，get 读全文，list 列目录"
+                    "enum": ["write", "edit", "list", "get"],
+                    "description": "write 新建或整篇覆盖；edit 按原文精确替换一处；get 读全文；list 列目录"
                 },
                 "name": {
                     "type": "string",
-                    "description": "笔记名（字母数字开头，可含空格/._-，≤120 字节；缺 .md 自动补）"
+                    "description": "笔记名（字母数字开头，可含空格/._-，≤120 字节；缺 .md 自动补）。edit/get 只改已有笔记，不能改名。"
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write 必填，非空，≤256KB；更新=get 后整篇覆盖）"
+                    "description": "笔记全文（write 必填，非空，≤256KB；整篇替换=get 后 write 同名）"
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "要替换的原文（edit 必填，非空，须与笔记中一段完全一致，且只出现一次）"
+                },
+                "new_text": {
+                    "type": "string",
+                    "description": "替换后的文本（edit 必填；可以较短，但不能让整篇变成空文）"
                 }
             },
             "required": ["action"]
@@ -178,7 +242,7 @@ impl super::Tool for Note {
         let action = args
             .get("action")
             .and_then(Value::as_str)
-            .ok_or("rumi_note 需要 action：write|list|get")?;
+            .ok_or("rumi_note 需要 action：write|edit|list|get")?;
         let notes = notes_dir();
         match action {
             "write" => {
@@ -198,6 +262,28 @@ impl super::Tool for Note {
                     "path": crate::short_path(&path),
                     "created": !existed,
                     "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                }))
+            }
+            "edit" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("rumi_note edit 需要 name")?;
+                let old_text = args
+                    .get("old_text")
+                    .and_then(Value::as_str)
+                    .ok_or("rumi_note edit 需要 old_text")?;
+                let new_text = args
+                    .get("new_text")
+                    .and_then(Value::as_str)
+                    .ok_or("rumi_note edit 需要 new_text")?;
+                let (path, bytes) = edit_note(&notes, name, old_text, new_text)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": crate::short_path(&path),
+                    "bytes": bytes,
+                    "created": false,
                 }))
             }
             "get" => {
@@ -229,7 +315,7 @@ impl super::Tool for Note {
                         .collect::<Vec<_>>(),
                 }))
             }
-            other => Err(format!("未知 rumi_note action：{other}；支持 write|list|get")),
+            other => Err(format!("未知 rumi_note action：{other}；支持 write|edit|list|get")),
         }
     }
 }
@@ -315,6 +401,27 @@ mod tests {
         let listed = note.call(&json!({"action": "list"})).unwrap();
         assert!(listed["root"].is_string());
         assert!(listed["notes"].is_array());
+    }
+
+    #[test]
+    fn edit_replaces_unique_and_rejects_ambiguous_or_missing() {
+        let notes = temp_notes("edit");
+        write_note(&notes, "journal", "alpha\nbeta\nalpha-end\n").unwrap();
+        let (path, bytes) = edit_note(&notes, "journal", "beta", "BETA").unwrap();
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), "journal.md");
+        assert_eq!(read_note(&notes, "journal").unwrap().1, "alpha\nBETA\nalpha-end\n");
+        assert_eq!(bytes, "alpha\nBETA\nalpha-end\n".len());
+
+        let missing = edit_note(&notes, "journal", "no-such", "x").unwrap_err();
+        assert!(missing.contains("未找到"), "{missing}");
+        let twice = edit_note(&notes, "journal", "alpha", "A").unwrap_err();
+        assert!(twice.contains("2 次"), "{twice}");
+        assert_eq!(read_note(&notes, "journal").unwrap().1, "alpha\nBETA\nalpha-end\n");
+
+        let empty = edit_note(&notes, "journal", "alpha\nBETA\nalpha-end\n", "").unwrap_err();
+        assert!(empty.contains("不能把笔记改成空文"), "{empty}");
+        let absent = edit_note(&notes, "missing", "x", "y").unwrap_err();
+        assert!(absent.contains("不存在"), "{absent}");
     }
 
     #[test]
