@@ -310,16 +310,10 @@ mod tests {
     fn filetime_set(path: &Path, mtime: SystemTime) {
         // std has no official set_mtime; use filetime via libc utimes if needed.
         // Tests only; ignore failure and fall back to write order when unset.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTimesExt;
-            let _ = fs::File::options()
-                .write(true)
-                .open(path)
-                .and_then(|f| f.set_times(fs::FileTimes::new().set_modified(mtime)));
-        }
-        let _ = mtime;
-        let _ = path;
+        let _ = fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_times(fs::FileTimes::new().set_modified(mtime)));
     }
 
     #[test]

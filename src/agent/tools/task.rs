@@ -1410,6 +1410,7 @@ mod tests {
             TaskToolRequest::Answer { .. } => unreachable!(),
             TaskToolRequest::Update { .. } => unreachable!(),
             TaskToolRequest::Verify { .. } => unreachable!(),
+            TaskToolRequest::Reassign { .. } => unreachable!(),
         }));
         let created = execute(
             &data,
