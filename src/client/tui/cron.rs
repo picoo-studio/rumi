@@ -111,7 +111,7 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
             } else {
                 c.runner.clone()
             },
-            title: format!("预约 {} · {}", due_in(c.next_run, now), c.name),
+            title: format!("{} · {}", due_in(c.next_run, now), c.name),
             execution_device: String::new(),
             context_bytes: None,
             status: "scheduled".into(),
@@ -802,10 +802,10 @@ mod tests {
         ui.tasks.cron.selected = Some("fictional-cron".into());
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         ui.tasks.page = Page::Tasks;
-        ui.tasks.focus = super::tasks::ListFocus::Cron;
+        ui.tasks.focus = super::super::tasks::ListFocus::Cron;
         terminal
             .draw(|frame| {
-                super::tasks::layout(frame, &mut ui, frame.area());
+                super::super::tasks::layout(frame, &mut ui, frame.area());
             })
             .unwrap();
         let detail = ui.tasks.cron.detail;
@@ -843,10 +843,10 @@ mod tests {
         ui.tasks.cron.selected = Some("fictional-cron".into());
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         ui.tasks.page = Page::Tasks;
-        ui.tasks.focus = super::tasks::ListFocus::Cron;
+        ui.tasks.focus = super::super::tasks::ListFocus::Cron;
         terminal
             .draw(|frame| {
-                super::tasks::layout(frame, &mut ui, frame.area());
+                super::super::tasks::layout(frame, &mut ui, frame.area());
             })
             .unwrap();
         let (ox, oy) = ui.transcript_origin;
@@ -854,7 +854,7 @@ mod tests {
         ui.selection_end = Some((ox + 5, oy));
         terminal
             .draw(|frame| {
-                super::tasks::layout(frame, &mut ui, frame.area());
+                super::super::tasks::layout(frame, &mut ui, frame.area());
             })
             .unwrap();
         let buf = terminal.backend().buffer();

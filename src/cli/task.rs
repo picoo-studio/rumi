@@ -237,12 +237,10 @@ pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
         format!(" {done}/{}", steps.len())
     };
     format!(
-        "{}  {:<9} {} {} {}{}  {}",
+        "{}  {:<9} {} {}  {}",
         rec.id,
         crate::dispatch_log::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
-        crate::dispatch_log::task::tier_from_priority(rec.priority).code(),
         execution_label(rec),
-        crate::dispatch_log::context::badge(crate::dispatch_log::context::measured_bytes(rec)),
         progress,
         rec.title
     )

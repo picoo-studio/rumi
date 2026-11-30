@@ -128,7 +128,7 @@ pub(super) enum Page {
     Tasks,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListFocus {
     #[default]
     Tasks,
@@ -209,9 +209,9 @@ const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
 ];
 
 /// 左栏约占内容宽度的比例，再夹在最小/最大列数之间。
-const LIST_PERCENT: u16 = 35;
+const LIST_PERCENT: u16 = 38;
 const LIST_MIN_COLS: u16 = 24;
-const LIST_MAX_COLS: u16 = 42;
+const LIST_MAX_COLS: u16 = 56;
 /// 列表与详情之间的空白列数。
 const PANE_GAP: u16 = 3;
 /// 详情至少保留的列数；空间不够时优先压缩列表。
@@ -561,14 +561,6 @@ fn visible(view: &View, scope: Scope, peer: Option<&str>) -> bool {
     match view {
         View::Room => scope == Scope::Room,
         View::Dm(name) => scope == Scope::Dm && peer == Some(name.as_str()),
-    }
-}
-
-fn label(status: &str) -> &str {
-    if status == "accepted" {
-        "[x]"
-    } else {
-        "[ ]"
     }
 }
 
@@ -1798,7 +1790,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 && Some(&task.id) == ui.tasks.selected.as_ref();
             let marked = ui.tasks.marked.contains(&task.id);
             let prefix = format!(
-                "{} {} {}{}",
+                "{}{}",
                 if marked {
                     "✓"
                 } else if selected {
@@ -1806,29 +1798,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 } else {
                     " "
                 },
-                label(&task.status),
                 if task.queue_order > 0 {
-                    format!(
-                        "#{} {} ",
-                        task.queue_order,
-                        super::task_view::priority_badge(task.priority)
-                    )
-                } else if super::task_view::group(super::task_view::list_status(task))
-                    == super::task_view::group("inflight")
-                    || super::task_view::group(super::task_view::list_status(task))
-                        == super::task_view::group("queued")
-                {
-                    format!("{} ", super::task_view::priority_badge(task.priority))
+                    format!("#{} ", task.queue_order)
                 } else {
                     String::new()
                 },
-                "",
             );
-            let context = crate::dispatch_log::context::label(task.context_bytes);
             let width = list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
             // Reserve a title cell even when metadata fills a narrow pane.
-            let prefix_width =
-                width.saturating_sub(unicode_width::UnicodeWidthStr::width(context.as_str()) + 2);
+            let prefix_width = width.saturating_sub(1);
             let mut suffix = Vec::new();
             if let Some(executor) = task_execution_label(ui, task) {
                 suffix.push(executor);
@@ -1841,16 +1819,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             } else {
                 format!("{} · {}", first_line(&task.title), suffix.join(" · "))
             };
-            let text = format!(
-                "{}{} {}",
-                if prefix_width == 0 {
-                    String::new()
-                } else {
-                    fit_plain(&prefix, prefix_width)
-                },
-                context,
+            let fitted_prefix = fit_plain(&prefix, prefix_width);
+            let text = if fitted_prefix.is_empty() {
                 row_body
-            );
+            } else {
+                format!("{fitted_prefix} {row_body}")
+            };
             let style = row_style(&ui.palette, selected || marked, &task.status);
             if let Some(link) = task.external_links.first() {
                 let label = super::task_view::external_link_label(link);

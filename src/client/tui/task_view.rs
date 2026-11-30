@@ -52,12 +52,6 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
     (rows, at)
 }
 
-pub(super) fn priority_badge(priority: i32) -> String {
-    crate::dispatch_log::task::tier_from_priority(priority)
-        .code()
-        .to_string()
-}
-
 pub(super) fn priority_meta(priority: i32) -> String {
     let tier = crate::dispatch_log::task::tier_from_priority(priority);
     format!("优先级 {}（{}）", tier.code(), tier.note())
