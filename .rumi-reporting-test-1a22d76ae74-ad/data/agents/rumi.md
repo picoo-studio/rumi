@@ -1,1 +1,0 @@
-/Users/sm0397/Documents/GitHub/rumi-worktrees/memory-cap/agents/rumi.md
