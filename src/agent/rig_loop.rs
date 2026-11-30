@@ -91,6 +91,7 @@ pub(crate) async fn run(
         warnings: Vec::new(),
     };
     let _rmcp_connections = rmcp_connections;
+    let base_tools_blob = crate::agent::tools::advertised().to_string();
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let turns = match data {
@@ -127,12 +128,6 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
-        // 懒加载索引按已装载集合刷新：装载过的工具移出索引，不再占位。
-        let base_preamble = format!(
-            "{}{}",
-            RIG_PREAMBLE,
-            crate::agent::tools::lazy_index_section(&session_tools)
-        );
         let mut tools = crate::agent::tools::advertised_rig_for_session(
             opts.kind,
             opts.allow_tools,
@@ -143,7 +138,7 @@ pub(crate) async fn run(
         );
         tools.extend(rmcp.active_tools(&session_tools));
         let agent = AgentBuilder::new(model.clone())
-            .preamble(&base_preamble)
+            .preamble(RIG_PREAMBLE)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools)
             .add_hook(brakes.hook())
@@ -153,12 +148,12 @@ pub(crate) async fn run(
             ))
             .build();
 
-        let tools_blob = compose_tools_blob(&base_preamble, &session_tools, &rmcp);
+        let tools_blob = compose_tools_blob(&base_tools_blob, &session_tools, &rmcp);
 
         let started = Instant::now();
         let mut prepared = plan_context(
             settings,
-            &base_preamble,
+            RIG_PREAMBLE,
             &tools_blob,
             &turns,
             &opts.prompt,
