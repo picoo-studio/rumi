@@ -73,7 +73,6 @@ pub(super) struct Inner {
     main_repo_guards: HashMap<String, jobs::MainRepoGuard>,
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
-    pending_tool_auth: HashMap<String, PendingToolAuth>,
     data: PathBuf,
     seq: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
@@ -231,7 +230,6 @@ pub async fn start_hub(
         main_repo_guards: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
-        pending_tool_auth: HashMap::new(),
         data,
         seq,
         machine: cron::machine_names(),

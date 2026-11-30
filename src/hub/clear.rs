@@ -57,11 +57,9 @@ impl Inner {
             self.dms.remove(&pair(&who, &peer));
             self.clear_context(&pair(&who, &peer));
             self.drop_cleared_jobs(Scope::Dm, &who, &peer);
-            crate::agent::tool_auth::clear_session(&session_key);
             if let Err(error) = archive_session_checkpoint(&self.data, &session_key) {
                 crate::log_err(&self.data, &error);
             }
-            self.pending_tool_auth.remove(&who);
             self.save();
             self.fanout(
                 &ServerMsg::Cleared {
@@ -88,11 +86,9 @@ impl Inner {
         self.reviews.retain(|id, _| managed.contains(id));
         self.clear_context("");
         self.drop_cleared_jobs(Scope::Room, "", "");
-        crate::agent::tool_auth::clear_session("room");
         if let Err(error) = archive_session_checkpoint(&self.data, "room") {
             crate::log_err(&self.data, &error);
         }
-        self.pending_tool_auth.remove(&who);
         self.save();
         self.fanout(
             &ServerMsg::Cleared {
@@ -222,7 +218,6 @@ mod tests {
 
     #[tokio::test]
     async fn clear_room_clears_room_hist_and_archives_only_room_checkpoint() {
-        crate::agent::tool_auth::clear_all();
         let data = crate::test_util::scratch();
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
@@ -258,13 +253,6 @@ mod tests {
                     covered: std::collections::HashSet::from(["d1".to_string()]),
                 },
             );
-            inner.pending_tool_auth.insert(
-                "fiction-host".into(),
-                PendingToolAuth {
-                    tool_name: "fiction_tool".into(),
-                    reply: None,
-                },
-            );
             inner.save();
             let ckpt_dir = checkpoint_dir(&data);
             save_checkpoint(&ckpt_dir, &checkpoint("room", "r1", "room checkpoint", 10))
@@ -274,24 +262,9 @@ mod tests {
                 &checkpoint(&dm_history_key, "d1", "dm checkpoint", 11),
             )
             .expect("save dm checkpoint");
-            crate::agent::tool_auth::remember(
-                "room",
-                "rumi_aide",
-                crate::agent::tool_auth::SessionDecision::Allow,
-            );
-            crate::agent::tool_auth::remember(
-                &dm_history_key,
-                "rumi_aide",
-                crate::agent::tool_auth::SessionDecision::Allow,
-            );
             inner.clear("fiction-host", None);
         }
 
-        assert!(crate::agent::tool_auth::decision("room", "rumi_aide").is_none());
-        assert_eq!(
-            crate::agent::tool_auth::decision(&dm_history_key, "rumi_aide"),
-            Some(crate::agent::tool_auth::SessionDecision::Allow)
-        );
         let room_ckpt = checkpoint_path(&checkpoint_dir(&data), "room");
         let dm_ckpt = checkpoint_path(&checkpoint_dir(&data), &dm_history_key);
         assert!(!room_ckpt.exists(), "room checkpoint should be archived");
@@ -330,20 +303,12 @@ mod tests {
             .unwrap_or_default();
         assert!(!contexts.contains_key(""));
         assert!(contexts.contains_key(&dm_key));
-        assert!(!hub
-            .inner
-            .lock()
-            .await
-            .pending_tool_auth
-            .contains_key("fiction-host"));
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&data);
-        crate::agent::tool_auth::clear_all();
     }
 
     #[tokio::test]
     async fn clear_dm_clears_target_dm_hist_and_archives_only_target_dm_checkpoint() {
-        crate::agent::tool_auth::clear_all();
         let data = crate::test_util::scratch();
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
@@ -400,13 +365,6 @@ mod tests {
                     covered: std::collections::HashSet::from(["r1".to_string()]),
                 },
             );
-            inner.pending_tool_auth.insert(
-                "fiction-a".into(),
-                PendingToolAuth {
-                    tool_name: "fiction_tool".into(),
-                    reply: None,
-                },
-            );
             inner.save();
             let ckpt_dir = checkpoint_dir(&data);
             save_checkpoint(&ckpt_dir, &checkpoint("room", "r1", "room checkpoint", 10))
@@ -421,33 +379,9 @@ mod tests {
                 &checkpoint(&other_history_key, "d2", "other checkpoint", 12),
             )
             .expect("save other checkpoint");
-            crate::agent::tool_auth::remember(
-                "room",
-                "rumi_aide",
-                crate::agent::tool_auth::SessionDecision::Allow,
-            );
-            crate::agent::tool_auth::remember(
-                &target_history_key,
-                "rumi_aide",
-                crate::agent::tool_auth::SessionDecision::Allow,
-            );
-            crate::agent::tool_auth::remember(
-                &other_history_key,
-                "rumi_aide",
-                crate::agent::tool_auth::SessionDecision::Allow,
-            );
             inner.clear("fiction-a", Some("fiction-b".into()));
         }
 
-        assert_eq!(
-            crate::agent::tool_auth::decision("room", "rumi_aide"),
-            Some(crate::agent::tool_auth::SessionDecision::Allow)
-        );
-        assert!(crate::agent::tool_auth::decision(&target_history_key, "rumi_aide").is_none());
-        assert_eq!(
-            crate::agent::tool_auth::decision(&other_history_key, "rumi_aide"),
-            Some(crate::agent::tool_auth::SessionDecision::Allow)
-        );
         let ckpt_dir = checkpoint_dir(&data);
         assert!(
             checkpoint_path(&ckpt_dir, "room").exists(),
@@ -506,15 +440,8 @@ mod tests {
         assert!(!contexts.contains_key(&target_dm_key));
         assert!(contexts.contains_key(&other_dm_key));
         assert!(contexts.contains_key(""));
-        assert!(!hub
-            .inner
-            .lock()
-            .await
-            .pending_tool_auth
-            .contains_key("fiction-a"));
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&data);
-        crate::agent::tool_auth::clear_all();
     }
 
     #[tokio::test]
@@ -561,19 +488,11 @@ mod tests {
                     covered: std::collections::HashSet::from(["d1".to_string()]),
                 },
             );
-            inner.pending_tool_auth.insert(
-                "fiction-a".into(),
-                PendingToolAuth {
-                    tool_name: "fiction_tool".into(),
-                    reply: None,
-                },
-            );
             inner.clear(extra, Some("fiction-b".into()));
         }
         let inner = hub.inner.lock().await;
         assert!(!inner.dms.contains_key(&dm_key));
         assert!(!inner.contexts.contains_key(&dm_key));
-        assert!(!inner.pending_tool_auth.contains_key("fiction-a"));
         drop(inner);
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&data);

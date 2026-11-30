@@ -290,7 +290,6 @@ pub struct Opts {
     pub asker: String,
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
-    pub tool_auth: Option<crate::agent::tool_auth::Runtime>,
     pub task_id: Option<String>,
 }
 
@@ -3531,7 +3530,6 @@ mod tests {
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let enabled = turn_params("fictional-session", &opts);
@@ -3613,7 +3611,6 @@ process.stdin.on("data", c => {
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
@@ -3713,7 +3710,6 @@ process.stdin.on("data", c => {
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
@@ -3884,7 +3880,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
@@ -4030,7 +4025,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         }
     }
@@ -4145,7 +4139,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
@@ -4205,7 +4198,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let err = run_gateway_turn(&fail_opts, &tx, &mut cancel, &fail_config)
@@ -4300,7 +4292,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: Some(slot.clone()),
-            tool_auth: None,
             task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
@@ -4379,7 +4370,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
@@ -4437,7 +4427,6 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
-            tool_auth: None,
             task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);

@@ -640,27 +640,6 @@ impl Inner {
         let event_tx = self.local_job_tx.clone();
         let session_key =
             crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner);
-        let tool_auth = crate::agent::tool_auth::Runtime::new({
-            let event_tx = event_tx.clone();
-            let asker = asker.clone();
-            move |request| {
-                let event_tx = event_tx.clone();
-                let asker = asker.clone();
-                async move {
-                    if request.asker != asker {
-                        return crate::agent::tool_auth::UserDecision::Deny;
-                    }
-                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    let _ = event_tx.send(LocalJobEvent::ToolAuthRequest {
-                        request,
-                        reply: reply_tx,
-                    });
-                    reply_rx
-                        .await
-                        .unwrap_or(crate::agent::tool_auth::UserDecision::Deny)
-                }
-            }
-        });
         let data = self.data.clone();
         tokio::spawn(async move {
             let (ev_tx, mut ev_rx) = mpsc::channel(32);
@@ -685,7 +664,6 @@ impl Inner {
                 asker: asker.clone(),
                 runner: runner.clone(),
                 gateway_diag: Some(gateway_diag.clone()),
-                tool_auth: Some(tool_auth),
                 task_id: None,
             };
             let forward = async {
@@ -727,26 +705,6 @@ impl Inner {
                 result,
             } => {
                 self.on_task_event(HUB_CHAT_HOST, &job_id, &action, &target, &result);
-            }
-            LocalJobEvent::ToolAuthRequest { request, reply } => {
-                let message = format!(
-                    "模型想调用工具 `{}`。回复“同意”可在当前会话加载，回复“拒绝”则本会话不再询问该工具。",
-                    request.tool_name
-                );
-                self.pending_tool_auth.insert(
-                    request.asker.clone(),
-                    PendingToolAuth {
-                        tool_name: request.tool_name.clone(),
-                        reply: Some(reply),
-                    },
-                );
-                self.send_person(
-                    &request.asker,
-                    &ServerMsg::Sys {
-                        text: message,
-                        ts: now_ms(),
-                    },
-                );
             }
         }
     }

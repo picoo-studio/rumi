@@ -27,7 +27,7 @@ use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::agent::brakes::ShellTimeoutSettings;
 use crate::security::perm::PermissionPolicy;
@@ -141,7 +141,6 @@ pub(crate) fn advertised_rig_for_session(
     kind: &str,
     allow_tools: bool,
     cwd: &Path,
-    session_tools: &std::collections::HashSet<String>,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
 ) -> Vec<DynamicTool> {
@@ -150,7 +149,6 @@ pub(crate) fn advertised_rig_for_session(
         kind,
         allow_tools,
         cwd,
-        session_tools,
         shell_timeout,
         task_id,
     )
@@ -177,59 +175,20 @@ fn advertised_rig_for_at(
     tools
 }
 
-/// 必载核心：任务/计划是会话骨架，note 是 rumi 的核心概念，永远在场。
-pub const ALWAYS_ON_TOOLS: [&str; 3] = ["rumi_task", "rumi_plan", "rumi_note"];
-
-/// 懒加载工具索引：只列名字+一句话，不占 schema 位；首次调用经授权后装载。
-const LAZY_INDEX: [(&str, &str); 11] = [
-    ("rumi_devices", "列出 hub 设备与 agent 目标"),
-    ("rumi_reach", "单入口抵达一台机器"),
-    ("rumi_bot", "bot 生命周期与 bot 间消息"),
-    ("rumi_cron", "定时任务管理"),
-    ("rumi_aide", "AIDE 会话管理"),
-    ("read", "读取文件（≤2000行/50KB）"),
-    ("write", "整写文件（父目录自动建）"),
-    ("edit", "按精确文本替换改文件"),
-    ("search", "正则搜索文件内容"),
-    ("list", "受限列目录（深度/条数有界）"),
-    ("shell", "工作区内执行 shell 命令"),
-];
-
-/// 懒加载索引段，注入 preamble。与已装载集合（session_tools）互斥：已装载的名字不再出现在索引里。
-pub fn lazy_index_section(active: &std::collections::HashSet<String>) -> String {
-    let mut out = String::from(
-        "\n## 懒加载工具\n以下工具未装载，需要时直接调用即会装载（可能需一次确认）。禁止用 shell/read/write 等代替专用工具的职责。",
-    );
-    for (name, desc) in LAZY_INDEX {
-        if !active.contains(name) {
-            out.push_str(&format!("\n- {name}: {desc}"));
-        }
-    }
-    out
-}
-
 fn advertised_rig_for_session_with_policy(
     policy: &dyn PermissionPolicy,
     kind: &str,
     allow_tools: bool,
     cwd: &Path,
-    session_tools: &std::collections::HashSet<String>,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
 ) -> Vec<DynamicTool> {
-    let all = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id);
-    let mut tools: Vec<DynamicTool> = all
-        .into_iter()
-        .filter(|tool| {
-            let name = tool.name().as_str();
-            ALWAYS_ON_TOOLS.contains(&name) || session_tools.contains(name)
-        })
-        .collect();
+    if !allow_tools {
+        return Vec::new();
+    }
+    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id);
     if kind == "foreground" {
         tools.retain(|tool| tool.name().as_str() == "rumi_task");
-    }
-    if !allow_tools {
-        tools.retain(|tool| session_tools.contains(tool.name().as_str()));
     }
     tools
 }
@@ -501,11 +460,7 @@ fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>) -> ToolReply
     invoke(&core_builtin(), &current_policy(), name, args, task_ctx)
 }
 
-async fn invoke_builtin_async_task(
-    name: &str,
-    args: &Value,
-    task_ctx: Option<&str>,
-) -> ToolReply {
+async fn invoke_builtin_async_task(name: &str, args: &Value, task_ctx: Option<&str>) -> ToolReply {
     if !current_policy().allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
@@ -769,15 +724,13 @@ mod tests {
     }
 
     #[test]
-    fn session_modes_follow_allow_tools_and_session_authorization() {
+    fn session_modes_follow_allow_tools_and_kind() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
-        // 未装载任何懒加载工具：初始广告集只有必载核心。
         let enabled: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::security::perm::Policy::AllowAll,
             "chat",
             true,
             cwd,
-            &HashSet::new(),
             default_shell_timeout(),
             None,
         )
@@ -787,48 +740,29 @@ mod tests {
         assert!(enabled.contains("rumi_task"));
         assert!(enabled.contains("rumi_plan"));
         assert!(enabled.contains("rumi_note"));
-        assert!(!enabled.contains("rumi_aide"));
-        assert!(!enabled.contains("rumi_bot"));
-        assert!(!enabled.contains("shell"));
-        // 会话装载后，对应懒加载工具进广告集，其余保持未装载。
-        let loaded: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::security::perm::Policy::AllowAll,
-            "chat",
-            true,
-            cwd,
-            &HashSet::from(["rumi_aide".to_string(), "shell".to_string()]),
-            default_shell_timeout(),
-            None,
-        )
-        .into_iter()
-        .map(|tool| tool.name().to_string())
-        .collect();
-        assert!(loaded.contains("rumi_aide"));
-        assert!(loaded.contains("shell"));
-        assert!(loaded.contains("rumi_note"));
-        assert!(!loaded.contains("rumi_bot"));
+        assert!(enabled.contains("rumi_aide"));
+        assert!(enabled.contains("rumi_bot"));
+        assert!(enabled.contains("shell"));
         let bot: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::security::perm::Policy::AllowAll,
             "bot",
             true,
             cwd,
-            &HashSet::new(),
             default_shell_timeout(),
             None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
         .collect();
-        assert!(!bot.contains("rumi_aide"));
-        assert!(!bot.contains("rumi_bot"));
-        assert!(!bot.contains("shell"));
+        assert!(bot.contains("rumi_aide"));
+        assert!(bot.contains("rumi_bot"));
+        assert!(bot.contains("shell"));
         assert!(bot.contains("rumi_plan"));
         let foreground: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::security::perm::Policy::AllowAll,
             "foreground",
             true,
             cwd,
-            &HashSet::new(),
             default_shell_timeout(),
             None,
         )
@@ -842,32 +776,16 @@ mod tests {
         assert!(!foreground.contains("rumi_plan"));
         let disabled: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::security::perm::Policy::AllowAll,
-            "foreground",
-            false,
-            cwd,
-            &HashSet::new(),
-            default_shell_timeout(),
-            None,
-        )
-        .into_iter()
-        .map(|tool| tool.name().to_string())
-        .collect();
-        assert!(!disabled.contains("rumi_aide"));
-        assert!(!disabled.contains("shell"));
-        let session_only: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::security::perm::Policy::AllowAll,
             "chat",
             false,
             cwd,
-            &HashSet::from(["rumi_aide".to_string()]),
             default_shell_timeout(),
             None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
         .collect();
-        assert!(session_only.contains("rumi_aide"));
-        assert!(!session_only.contains("shell"));
+        assert!(disabled.is_empty());
     }
 
     #[test]
@@ -876,34 +794,11 @@ mod tests {
         let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into(), "rumi_aide".into()],
         };
-        // allowlist 放行不等于装载：未进会话的工具仍不出现在广告集。
         let names: HashSet<_> = advertised_rig_for_session_with_policy(
             &policy,
             "chat",
             true,
             cwd,
-            &HashSet::new(),
-            default_shell_timeout(),
-            None,
-        )
-        .into_iter()
-        .map(|tool| tool.name().to_string())
-        .collect();
-        assert!(!names.contains("rumi_aide"));
-        assert!(!names.contains("read"));
-        assert!(!names.contains("rumi_task"));
-        assert!(!names.contains("shell"));
-        // 装载后 allowlist 仍生效：名单内的出现，名单外的（rumi_bot）被挡掉。
-        let names: HashSet<_> = advertised_rig_for_session_with_policy(
-            &policy,
-            "chat",
-            true,
-            cwd,
-            &HashSet::from([
-                "read".to_string(),
-                "rumi_aide".to_string(),
-                "rumi_bot".to_string(),
-            ]),
             default_shell_timeout(),
             None,
         )
@@ -912,21 +807,9 @@ mod tests {
         .collect();
         assert!(names.contains("rumi_aide"));
         assert!(names.contains("read"));
+        assert!(!names.contains("rumi_task"));
         assert!(!names.contains("rumi_bot"));
-    }
-
-    #[test]
-    fn lazy_index_section_hides_loaded_tools() {
-        let all = lazy_index_section(&HashSet::new());
-        assert!(all.contains("- rumi_aide:"));
-        assert!(all.contains("- shell:"));
-        let section = lazy_index_section(&HashSet::from([
-            "shell".to_string(),
-            "rumi_aide".to_string(),
-        ]));
-        assert!(!section.contains("- shell:"));
-        assert!(!section.contains("- rumi_aide:"));
-        assert!(section.contains("- rumi_bot:"));
+        assert!(!names.contains("shell"));
     }
 
     #[tokio::test]
@@ -1016,9 +899,7 @@ mod tests {
         let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
-        let names: HashSet<_> = advertised_rig_for_at(
-            &policy, None, default_shell_timeout(), None
-        )
+        let names: HashSet<_> = advertised_rig_for_at(&policy, None, default_shell_timeout(), None)
             .into_iter()
             .map(|tool| tool.name().to_string())
             .collect();
@@ -1068,10 +949,12 @@ mod tests {
             }
         }));
         assert_eq!(res["result"]["resultType"], "failure");
-        assert!(res["result"]["textResultForLlm"]
-            .as_str()
-            .unwrap_or("")
-            .contains("rumi_task.continue"));
+        assert!(
+            res["result"]["textResultForLlm"]
+                .as_str()
+                .unwrap_or("")
+                .contains("rumi_task.continue")
+        );
 
         unregister_session_task(&sid);
         assert_eq!(session_task(&sid), None);

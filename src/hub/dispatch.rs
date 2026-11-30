@@ -18,46 +18,6 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
-    fn maybe_resolve_tool_auth_reply(&mut self, who: &str, text: &str) -> bool {
-        let Some(tool_name) = self
-            .pending_tool_auth
-            .get(who)
-            .map(|pending| pending.tool_name.clone())
-        else {
-            return false;
-        };
-        let Some(decision) = crate::agent::tool_auth::parse_user_decision(text) else {
-            self.send_person(
-                who,
-                &ServerMsg::Sys {
-                    text: format!(
-                        "正在等待你确认是否加载工具 `{}`。请直接回复“同意”或“拒绝”。",
-                        tool_name
-                    ),
-                    ts: now_ms(),
-                },
-            );
-            return true;
-        };
-        let mut pending = match self.pending_tool_auth.remove(who) {
-            Some(pending) => pending,
-            None => return true,
-        };
-        if let Some(reply) = pending.reply.take() {
-            let _ = reply.send(decision);
-        }
-        let text = match decision {
-            crate::agent::tool_auth::UserDecision::Allow => {
-                format!("已同意加载 `{tool_name}`，继续处理上一条消息。")
-            }
-            crate::agent::tool_auth::UserDecision::Deny => {
-                format!("已拒绝加载 `{tool_name}`，将不用该工具继续回答。")
-            }
-        };
-        self.send_person(who, &ServerMsg::Sys { text, ts: now_ms() });
-        true
-    }
-
     pub(super) fn offline_queue_reroute_ms(&self) -> u64 {
         std::env::var(OFFLINE_QUEUE_REROUTE_ENV)
             .ok()
@@ -1263,9 +1223,6 @@ impl Inner {
                 if text.trim().is_empty() {
                     return name.to_string();
                 }
-                if self.maybe_resolve_tool_auth_reply(&who, &text) {
-                    return name.to_string();
-                }
                 let id = accept_line_id(&id);
                 if self.replay_line(name, &id) {
                     return name.to_string();
@@ -1383,9 +1340,6 @@ impl Inner {
                             message: "用法 /dm 名字 内容".into(),
                         },
                     );
-                    return name.to_string();
-                }
-                if self.maybe_resolve_tool_auth_reply(&who, &text) {
                     return name.to_string();
                 }
                 let id = accept_line_id(&id);
