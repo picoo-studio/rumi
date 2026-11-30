@@ -806,6 +806,9 @@ fn tab_style(ui: &UiState, selected: bool) -> Style {
 }
 
 pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<Rect> {
+    if ui.tasks.page == Page::Tasks {
+        super::notes::refresh(&mut ui.tasks.notes);
+    }
     ui.tasks.hits.clear();
     ui.tasks.external_links.clear();
     let areas = Layout::default()

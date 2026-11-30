@@ -36,9 +36,13 @@ impl State {
     }
 
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.frozen = true;
+        self.replace_entries(entries);
+    }
+
+    fn replace_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
         sort_entries(&mut self.entries);
-        self.frozen = true;
         self.reconcile_selected();
     }
 
@@ -150,7 +154,7 @@ pub(super) fn refresh(state: &mut State) {
             .collect(),
         Err(_) => return,
     };
-    state.set_entries(entries);
+    state.replace_entries(entries);
 }
 
 pub(super) fn linked_notes(task: &Task) -> Vec<&TaskExternalLink> {
