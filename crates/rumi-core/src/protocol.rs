@@ -332,6 +332,13 @@ pub enum ClientMsg {
         #[serde(default)]
         from: Option<String>,
     },
+    /// 写入任务的官方验收结论，供完成门禁使用。
+    TaskVerify {
+        id: String,
+        acceptance_result: Vec<AcceptanceResult>,
+        #[serde(default)]
+        from: Option<String>,
+    },
     Plan {
         job_id: String,
         items: Vec<Todo>,

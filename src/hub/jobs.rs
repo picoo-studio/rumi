@@ -1557,24 +1557,10 @@ impl Inner {
             }
         }
         if let Some(results) = results {
-            let meta = rumi_core::protocol::PlanMeta {
-                acceptance_result: Some(results),
-                ..Default::default()
-            };
-            crate::dispatch_log::task::validate_plan_results(
-                &self.data,
-                &job.id,
-                None,
-                Some(&meta),
-            )?;
-            crate::dispatch_log::task::on_plan_update(
-                &self.data,
-                &job.id,
-                &shown_runner(job),
-                None,
-                Some(&meta),
-            )
-            .ok_or("兑现任务的验收回报保存失败")?;
+            let task_id = crate::dispatch_log::task::owner(&self.data, &job.id)
+                .unwrap_or_else(|| job.id.clone());
+            crate::dispatch_log::task::apply_acceptance_results(&self.data, &task_id, results)
+                .map_err(|error| format!("兑现任务的验收回报保存失败：{error}"))?;
         }
         let answer = rumi_core::protocol::TaskAnswer {
             task_id: link.task_id,

@@ -7,10 +7,7 @@ use rumi_core::client::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::Tool;
 use rumi_core::protocol::{ClientMsg, DeviceAction, ServerMsg};
-
-pub struct Devices;
 
 struct Connection {
     host: String,
@@ -63,50 +60,6 @@ pub(crate) struct DeviceArgs {
     pub(crate) target: String,
     #[serde(default)]
     pub(crate) text: String,
-}
-
-impl Tool for Devices {
-    fn name(&self) -> &'static str {
-        "rumi_devices"
-    }
-
-    fn description(&self) -> &'static str {
-        "List exact device targets on the current Rumi hub."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type":"object","additionalProperties":false,
-            "properties":{
-                "action":{"type":"string","enum":["list"]}
-            },
-            "required":["action"]
-        })
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        let args: DeviceArgs = serde_json::from_value(args.clone())
-            .map_err(|error| format!("设备工具参数无效：{error}"))?;
-        if args.action != DeviceAction::List {
-            return Err("rumi_devices 仅支持 list；探针请改用 rumi_reach".into());
-        }
-        if !args.target.is_empty() || !args.text.is_empty() {
-            return Err("list 不接受 target/text 参数".into());
-        }
-        list_devices()
-    }
-}
-
-pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
-    let args: DeviceArgs = serde_json::from_value(args.clone())
-        .map_err(|error| format!("设备工具参数无效：{error}"))?;
-    if args.action != DeviceAction::List {
-        return Err("rumi_devices 仅支持 list；探针请改用 rumi_reach".into());
-    }
-    if !args.target.is_empty() || !args.text.is_empty() {
-        return Err("list 不接受 target/text 参数".into());
-    }
-    list_devices_async().await
 }
 
 pub(crate) fn list_devices() -> Result<Value, String> {
@@ -420,12 +373,9 @@ async fn request_inner(
 mod tests {
     use super::{
         request, request_from_data, resolve_device_route, Connection, DeviceArgs, DeviceRoute,
-        Devices,
     };
-    use crate::agent::tools::Tool;
     use crate::cli::{HubLaunch, HubMeta};
     use rumi_core::protocol::DeviceAction;
-    use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -573,23 +523,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(result["devices"].is_array());
         hub.shutdown().await;
-    }
-
-    #[test]
-    fn devices_rejects_non_list_actions() {
-        let tool = Devices;
-        let ping = tool
-            .call(&json!({"action":"ping","target":"fictional"}))
-            .unwrap_err();
-        assert_eq!(ping, "rumi_devices 仅支持 list；探针请改用 rumi_reach");
-        let assign = tool
-            .call(&json!({"action":"assign","target":"fictional","text":"do"}))
-            .unwrap_err();
-        assert_eq!(assign, "rumi_devices 仅支持 list；探针请改用 rumi_reach");
-        let tunnel = tool
-            .call(&json!({"action":"tunnel_connect","target":"fictional","local_port":22,"remote_port":22}))
-            .unwrap_err();
-        assert!(tunnel.contains("设备工具参数无效"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

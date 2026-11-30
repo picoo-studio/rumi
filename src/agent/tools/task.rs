@@ -68,6 +68,11 @@ pub(crate) enum TaskToolRequest {
         action: TaskAction,
         from: String,
     },
+    Verify {
+        task_id: String,
+        acceptance_result: Vec<rumi_core::protocol::AcceptanceResult>,
+        from: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +91,7 @@ enum Action {
     Delete,
     Resume,
     Start,
+    Verify,
 }
 
 impl Action {
@@ -105,6 +111,7 @@ impl Action {
             "delete" => Ok(Self::Delete),
             "resume" => Ok(Self::Resume),
             "start" => Ok(Self::Start),
+            "verify" => Ok(Self::Verify),
             other => Err(format!("未知 action: {other}")),
         }
     }
@@ -160,6 +167,8 @@ struct TaskArgs {
     submission_id: Option<String>,
     #[serde(default)]
     from: Option<String>,
+    #[serde(default)]
+    acceptance_result: Option<Vec<rumi_core::protocol::AcceptanceResult>>,
 }
 
 impl Tool for Task {
@@ -168,15 +177,15 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage persistent task lifecycle across sessions: create/list/board/show/handoff/answer/update/link/pause/stop/cancel/delete/resume/start. cancel maps to stop. Follow-up questions on a task are sent only by the user from the Ruminations page; this tool cannot send them. Use rumi_plan for in-session checklist and progress display only; use rumi_bot.send for bot-to-bot notices. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
+        "Manage persistent task lifecycle across sessions: create/list/board/show/handoff/answer/update/link/pause/stop/delete/resume/start/verify. start starts a planned, queued, paused, blocked, or cancelled task and keeps progress. resume continues a paused, blocked, failed, or completed task from the first unfinished step; a cancelled task must use start, not resume. stop ends the task; cancel is accepted only as an alias of stop and is not a separate action. verify writes the official acceptance conclusions (pass/fail/unverified with evidence) used by the completion gate. Follow-up questions on a task are sent only by the user from the Ruminations page; this tool cannot send them. Use rumi_plan for in-session checklist and the to-check list only; official acceptance goes through verify. Use rumi_bot.send for bot-to-bot notices. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
     }
 
     fn parameters(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","handoff","update","link","answer","pause","stop","cancel","delete","resume","start"]},
+                "action":{"type":"string","enum":["create","list","board","show","handoff","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create; optional note for handoff"},
                 "runner":{"type":"string","description":"Deprecated alias of assignee_bot"},
@@ -199,10 +208,25 @@ impl Tool for Task {
                 "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
                 "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
                 "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
-                "from":{"type":"string","description":"Optional requester identity for handoff/answer/update/control"}
+                "from":{"type":"string","description":"Optional requester identity for handoff/answer/update/control/verify"}
             },
             "required":["action"]
-        })
+        });
+        schema["properties"]["acceptance_result"] = json!({
+            "type":"array",
+            "description":"Official acceptance conclusions for action=verify; each item needs the agreed text, result, and evidence. An empty list clears previous conclusions.",
+            "items":{
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "text":{"type":"string","description":"Agreed acceptance item text"},
+                    "result":{"type":"string","enum":["pass","fail","unverified"]},
+                    "evidence":{"type":"string"},
+                    "step":{"type":"integer","minimum":1,"description":"Optional matching step number"}
+                },
+                "required":["text","result","evidence"]
+            }
+        });
+        schema
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
@@ -336,6 +360,19 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                 },
             )
         }
+        Action::Verify => {
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let acceptance_result = require_acceptance_result(&args)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            request_mutating(
+                data,
+                TaskToolRequest::Verify {
+                    task_id,
+                    acceptance_result,
+                    from,
+                },
+            )
+        }
     }
 }
 
@@ -436,7 +473,29 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             )
             .await
         }
+        Action::Verify => {
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let acceptance_result = require_acceptance_result(&args)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            request_mutating_async(
+                data,
+                TaskToolRequest::Verify {
+                    task_id,
+                    acceptance_result,
+                    from,
+                },
+            )
+            .await
+        }
     }
+}
+
+fn require_acceptance_result(
+    args: &TaskArgs,
+) -> Result<Vec<rumi_core::protocol::AcceptanceResult>, String> {
+    args.acceptance_result
+        .clone()
+        .ok_or_else(|| "verify 需要 acceptance_result".to_string())
 }
 
 fn require_task_id(args: &TaskArgs) -> Result<&str, String> {
@@ -768,7 +827,8 @@ impl TaskToolRequest {
             | TaskToolRequest::Handoff { from, .. }
             | TaskToolRequest::Answer { from, .. }
             | TaskToolRequest::Update { from, .. }
-            | TaskToolRequest::Control { from, .. } => {
+            | TaskToolRequest::Control { from, .. }
+            | TaskToolRequest::Verify { from, .. } => {
                 if from.trim().is_empty() {
                     *from = owner;
                 }
@@ -1052,6 +1112,21 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 .map_err(|error| format!("控制写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "control").await
         }
+        TaskToolRequest::Verify {
+            task_id,
+            acceptance_result,
+            from,
+        } => {
+            client
+                .send(ClientMsg::TaskVerify {
+                    id: task_id.clone(),
+                    acceptance_result,
+                    from: Some(from),
+                })
+                .await
+                .map_err(|error| format!("验收结论写出失败：{error}"))?;
+            wait_simple_sys(client, &task_id, "verify").await
+        }
     }
 }
 
@@ -1115,6 +1190,10 @@ mod tests {
             (
                 json!({"action":"send","task_id":"fictional-task","text":"补充"}),
                 "未知 action",
+            ),
+            (
+                json!({"action":"verify","task_id":"fictional-task"}),
+                "verify 需要 acceptance_result",
             ),
             (
                 json!({"action":"handoff","task_id":"fictional-task"}),
@@ -1208,6 +1287,7 @@ mod tests {
             TaskToolRequest::Handoff { .. } => unreachable!(),
             TaskToolRequest::Answer { .. } => unreachable!(),
             TaskToolRequest::Update { .. } => unreachable!(),
+            TaskToolRequest::Verify { .. } => unreachable!(),
         }));
         let created = execute(
             &data,

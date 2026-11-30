@@ -420,10 +420,7 @@ impl Inner {
             self.send_to(
                 name,
                 &match reply {
-                    Ok(text) => ServerMsg::Sys {
-                        text,
-                        ts: now_ms(),
-                    },
+                    Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
                     Err(message) => ServerMsg::Err { message },
                 },
             );
@@ -670,7 +667,10 @@ impl Inner {
                 .collect::<Vec<_>>()
                 .join("\n\n");
             if let Err(message) = self.continue_task(&who, &task_id, &text) {
-                crate::log_err(&self.data, &format!("追问续跑失败（任务 {task_id}）：{message}"));
+                crate::log_err(
+                    &self.data,
+                    &format!("追问续跑失败（任务 {task_id}）：{message}"),
+                );
                 self.send_person(
                     &who,
                     &ServerMsg::Err {
@@ -780,6 +780,18 @@ impl Inner {
                     "task_id": task_id,
                     "phase": crate::dispatch_log::control::verb(action),
                     "action": format!("{action:?}").to_ascii_lowercase()
+                }))
+            }
+            crate::agent::tools::task::TaskToolRequest::Verify {
+                task_id,
+                acceptance_result,
+                from,
+            } => {
+                self.verify_task(&from, &task_id, acceptance_result)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "verify",
+                    "note": "任务验收结论已写入"
                 }))
             }
         }
@@ -1119,6 +1131,20 @@ impl Inner {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
             }
+            ClientMsg::TaskVerify {
+                id,
+                acceptance_result,
+                ..
+            } => match self.verify_task(&who, &id, acceptance_result) {
+                Ok(()) => self.send_to(
+                    name,
+                    &ServerMsg::Sys {
+                        text: format!("任务 {id} 验收结论已写入"),
+                        ts: now_ms(),
+                    },
+                ),
+                Err(message) => self.send_to(name, &ServerMsg::Err { message }),
+            },
             ClientMsg::JobCancel { id, .. } => {
                 let reply = self.cancel_job(&who, &id);
                 let msg = match reply {
@@ -1683,6 +1709,27 @@ impl Inner {
                 let msg = match reply {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("任务 {id} 调度信息已更新"),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
+                name.to_string()
+            }
+            ClientMsg::TaskVerify {
+                id,
+                acceptance_result,
+                from,
+            } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                let reply = if who.is_empty() {
+                    Err("缺少 --from".into())
+                } else {
+                    self.verify_task(&who, &id, acceptance_result)
+                };
+                let msg = match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("任务 {id} 验收结论已写入"),
                         ts: now_ms(),
                     },
                     Err(message) => ServerMsg::Err { message },

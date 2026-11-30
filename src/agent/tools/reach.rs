@@ -8,7 +8,8 @@ pub struct Reach;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    target: String,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 impl Tool for Reach {
@@ -17,36 +18,42 @@ impl Tool for Reach {
     }
 
     fn description(&self) -> &'static str {
-        "Reach one machine target with a single entry. It tries hub route first and falls back internally when needed; callers do not choose routing."
+        "Single entry for devices and reachability. Omit target to list exact device targets on the current hub; pass a target to reach that machine. Hub is tried first and fallback is chosen internally; callers do not choose routing."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "target":{"type":"string","description":"Exact machine or agent target"}
-            },
-            "required":["target"]
+                "target":{"type":"string","description":"Exact machine or agent target; omit to list hub device targets"}
+            }
         })
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
         let args: Args = serde_json::from_value(args.clone())
             .map_err(|error| format!("到机参数无效：{error}"))?;
-        if args.target.trim().is_empty() {
-            return Err("到机缺少 target".into());
+        match nonempty_target(&args.target) {
+            Some(target) => reach_target(target),
+            None => crate::agent::tools::devices::list_devices(),
         }
-        reach_target(&args.target)
     }
 }
 
 pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
     let args: Args =
         serde_json::from_value(args.clone()).map_err(|error| format!("到机参数无效：{error}"))?;
-    if args.target.trim().is_empty() {
-        return Err("到机缺少 target".into());
+    match nonempty_target(&args.target) {
+        Some(target) => reach_target_async(target).await,
+        None => crate::agent::tools::devices::list_devices_async().await,
     }
-    reach_target_async(&args.target).await
+}
+
+fn nonempty_target(target: &Option<String>) -> Option<&str> {
+    target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 fn reach_target(target: &str) -> Result<Value, String> {
@@ -140,7 +147,7 @@ mod tests {
         let result = tokio::task::spawn(async move { call_async(&json!({"target":" "})).await })
             .await
             .unwrap();
-        assert_eq!(result.unwrap_err(), "到机缺少 target");
+        assert!(result.is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -148,6 +155,20 @@ mod tests {
         let result = tokio::task::spawn(async move { call_async(&json!({"target":" "})).await })
             .await
             .unwrap();
-        assert_eq!(result.unwrap_err(), "到机缺少 target");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn blank_or_missing_target_lists_instead_of_requiring_a_target() {
+        assert!(nonempty_target(&None).is_none());
+        assert!(nonempty_target(&Some(String::new())).is_none());
+        assert!(nonempty_target(&Some("   ".into())).is_none());
+        assert_eq!(
+            nonempty_target(&Some("fictional-target".into())),
+            Some("fictional-target")
+        );
+        let params = Reach.parameters();
+        assert!(!params.to_string().contains("required"));
+        assert!(Reach.description().contains("Omit target to list"));
     }
 }

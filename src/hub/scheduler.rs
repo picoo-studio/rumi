@@ -508,6 +508,23 @@ impl Inner {
         Ok(())
     }
 
+    pub(super) fn verify_task(
+        &mut self,
+        _who: &str,
+        id: &str,
+        results: Vec<rumi_core::protocol::AcceptanceResult>,
+    ) -> Result<(), String> {
+        let task_id = if crate::dispatch_log::task::load(&self.data, id).is_some() {
+            id.to_string()
+        } else {
+            crate::dispatch_log::task::owner(&self.data, id)
+                .ok_or("任务不存在或不可见；请指定完整任务 id")?
+        };
+        crate::dispatch_log::task::apply_acceptance_results(&self.data, &task_id, results)?;
+        self.publish_tasks();
+        Ok(())
+    }
+
     pub(super) fn task_job(&self, id: &str) -> Result<Option<String>, String> {
         if self
             .jobs

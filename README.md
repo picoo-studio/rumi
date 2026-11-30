@@ -40,7 +40,7 @@ rumi runner
 | **rumi** | 唯一执行者（LLM + rig + 内置工具），随编辑工作区在桌面/runner 上运行，别名 `@rumi` |
 | **AIDE** | 原生 HTTP/WS 桥接 MaxIOT AIDE 会话，由 `rumi_aide` 工具调用 |
 | **rumi_plan** | 结构化 todo 上报工具，桌面显示步骤与完成比例 |
-| **Custom tools** | `src/agent/tools/` 注册的本地工具，模型可调用（含 `rumi_bot` / `rumi_task` / `rumi_plan` / `rumi_cron` / `rumi_note` / `rumi_aide`） |
+| **Custom tools** | `src/agent/tools/` 注册的本地工具，模型可调用（含 `rumi_bot` / `rumi_task` / `rumi_plan` / `rumi_cron` / `rumi_note` / `rumi_aide` / `rumi_reach`） |
 | **rumi_note** | 持久笔记工具，根固定 `{data}/notes/`，`write`/`list`/`get`；不删、不越出笔记目录 |
 
 ## 目录结构
@@ -52,7 +52,7 @@ src/
 ├── hub/                 # Hub 实现
 ├── client/              # 桌面 TUI + runner
 ├── agent/               # agent 管理、工具注册、权限
-│   └── tools/           # 自定义工具 (rumi_devices, rumi_reach, rumi_bot, rumi_task, rumi_plan, rumi_cron, rumi_note, rumi_aide)
+│   └── tools/           # 自定义工具 (rumi_reach, rumi_bot, rumi_task, rumi_plan, rumi_cron, rumi_note, rumi_aide)
 ├── aide/                # AIDE 会话客户端
 ├── dispatch_log/        # 任务记录、归档、查询与分栏
 ├── notify.rs            # 待确认 webhook 通知

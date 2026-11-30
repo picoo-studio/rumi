@@ -787,6 +787,11 @@ fn aide_workflow(data: &Path, task: &str) -> std::io::Result<Vec<TaskRecord>> {
     Ok(records)
 }
 
+/// 若该 AIDE 会话已挂到某个任务，返回任务 id。
+pub(crate) fn aide_bound_task(data: &Path, session_id: &str) -> Result<Option<String>, String> {
+    aide_owner(data, session_id).map_err(|error| error.to_string())
+}
+
 fn aide_owner(data: &Path, session_id: &str) -> std::io::Result<Option<String>> {
     let records: Vec<_> = list(data)
         .into_iter()
@@ -1391,9 +1396,11 @@ fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let title = lines.next()?;
     let summary = lines.collect::<Vec<_>>().join("\n");
-    if rec.events.last().is_some_and(|step| {
-        step.job_id == job_id && step.title == title && step.summary == summary
-    }) {
+    if rec
+        .events
+        .last()
+        .is_some_and(|step| step.job_id == job_id && step.title == title && step.summary == summary)
+    {
         return None;
     }
     settle_running_events(&mut rec.events, ts);
@@ -2252,41 +2259,55 @@ pub fn validate_plan_results(
     items: Option<&[Todo]>,
     meta: Option<&rumi_core::protocol::PlanMeta>,
 ) -> Result<(), String> {
-    let Some(results) = meta.and_then(|meta| meta.acceptance_result.as_ref()) else {
-        return Ok(());
-    };
-    rumi_core::protocol::validate_acceptance_results(results)?;
-    let rec = owner(data, job_id)
-        .and_then(|id| load(data, &id))
-        .ok_or("核对结果没有对应任务记录")?;
-    let checks = meta
-        .filter(|meta| !meta.acceptance.is_empty())
-        .map_or(&rec.acceptance, |meta| &meta.acceptance);
-    for result in results {
-        if !checks
+    let _ = (data, job_id, items);
+    if meta
+        .and_then(|meta| meta.acceptance_result.as_ref())
+        .is_some()
+    {
+        return Err("验收结论请用 rumi_task.verify 写入，rumi_plan 只保留待验清单".into());
+    }
+    Ok(())
+}
+
+/// 写入任务的官方验收结论，供完成门禁使用。空列表表示清除已有结论。
+pub fn apply_acceptance_results(
+    data: &Path,
+    task_id: &str,
+    results: Vec<rumi_core::protocol::AcceptanceResult>,
+) -> Result<TaskRecord, String> {
+    rumi_core::protocol::validate_acceptance_results(&results)?;
+    let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
+    for result in &results {
+        if !rec
+            .acceptance
             .iter()
             .any(|check| check.trim() == result.text.trim())
-            && !(!rec.requirement_updates.is_empty()
-                && rec
-                    .acceptance
-                    .iter()
-                    .any(|check| check.trim() == result.text.trim()))
         {
             return Err("核对结果包含未约定验收项".into());
         }
-        if result.step != 0
-            && !match items {
-                Some(items) => items
-                    .iter()
-                    .enumerate()
-                    .any(|(i, item)| item.n.unwrap_or(i as u32 + 1) == result.step),
-                None => rec.steps.iter().any(|step| step.n == result.step),
-            }
-        {
+        if result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step) {
             return Err("核对结果关联的步骤不存在".into());
         }
     }
-    Ok(())
+    rec.acceptance_result = results;
+    rec.acceptance_result.retain(|result| {
+        rec.acceptance
+            .iter()
+            .any(|check| check.trim() == result.text.trim())
+    });
+    let now = rumi_core::protocol::now_ms();
+    update_step_checks(&mut rec, now);
+    rec.updated_ms = now;
+    save(data, &rec).map_err(|error| format!("验收结论保存失败：{error}"))?;
+    append_log(
+        data,
+        &rec.id,
+        "verify",
+        None,
+        &rec.id,
+        &format!("验收结论 {} 项", rec.acceptance_result.len()),
+    );
+    Ok(rec)
 }
 
 /// 一次 rumi_plan：items 为 None 时只写内容（简单任务）。
@@ -2337,9 +2358,6 @@ pub fn on_plan_update(
             job_id,
             &format!("验收 {} 项", rec.acceptance.len()),
         );
-        if let Some(results) = &meta.acceptance_result {
-            rec.acceptance_result = results.clone();
-        }
         rec.acceptance_result.retain(|result| {
             rec.acceptance
                 .iter()
@@ -2761,5 +2779,43 @@ mod progress_tests {
         assert_eq!(rec.events[0].status, StepStatus::Done);
         assert_eq!(rec.events[0].ended_ms, 1002);
         assert_eq!(rec.events[1].status, StepStatus::Running);
+    }
+
+    #[test]
+    fn apply_acceptance_results_writes_official_conclusions() {
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-task".into(),
+            acceptance: vec!["构建通过".into()],
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let written = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![rumi_core::protocol::AcceptanceResult {
+                text: "构建通过".into(),
+                result: "pass".into(),
+                evidence: "cargo check --bins 通过".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(written.acceptance_result.len(), 1);
+        assert_eq!(written.acceptance_result[0].result, "pass");
+        assert!(completion_error(&written).is_none());
+        let rejected = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![rumi_core::protocol::AcceptanceResult {
+                text: "未约定项".into(),
+                result: "pass".into(),
+                evidence: "fictional evidence".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap_err();
+        assert!(rejected.contains("未约定验收项"), "{rejected}");
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

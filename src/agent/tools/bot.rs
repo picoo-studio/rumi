@@ -161,7 +161,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused. Task work goes through rumi_task (create, or handoff to another executor); follow-up questions on a task come only from the user in Ruminations. start_session only opens a plain session, never starts task work (use rumi_task.create). Use rumi_plan for in-session steps, rumi_aide for AIDE sessions, and rumi_cron for schedules."
+        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused. Task work goes through rumi_task (create, or handoff to another executor); follow-up questions on a task come only from the user in Ruminations. start_session only opens a plain session, never starts task work (use rumi_task.create). Use rumi_plan for in-session checklists, rumi_task.verify for official acceptance, rumi_aide for unbound AIDE sessions, rumi_reach for devices, and rumi_cron for schedules."
     }
 
     fn parameters(&self) -> Value {
@@ -384,7 +384,7 @@ fn start_session(
         return Err(format!("bot 已归档，不可启动会话：{bot}"));
     }
     let id = format!("bot-{}", rumi_core::protocol::nid());
-    // task_id 不再由 start_session 设置：任务会话由 task.continue 驱动。
+    // task_id 不再由 start_session 设置；任务追问由用户在 Ruminations 发出。
     let session = BotSession {
         id: id.clone(),
         bot: bot.clone(),
@@ -658,16 +658,24 @@ mod tests {
         )
         .unwrap();
         let id = started["session"]["id"].as_str().unwrap().to_string();
-        let stopped =
-            execute(&root, &json!({"action":"stop_session","session_id":id}), None).unwrap();
+        let stopped = execute(
+            &root,
+            &json!({"action":"stop_session","session_id":id}),
+            None,
+        )
+        .unwrap();
         assert_eq!(stopped["session"]["status"], "stopped");
     }
 
     #[test]
     fn tool_rejects_invalid_bot_name() {
         let root = temp_data_dir("invalid-name");
-        let error = execute(&root, &json!({"action":"create","bot":"invalid/name"}), None)
-            .unwrap_err();
+        let error = execute(
+            &root,
+            &json!({"action":"create","bot":"invalid/name"}),
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("bot 名无效"));
     }
 

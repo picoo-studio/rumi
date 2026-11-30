@@ -27,7 +27,7 @@ use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::agent::brakes::ShellTimeoutSettings;
 use crate::security::perm::PermissionPolicy;
@@ -112,7 +112,6 @@ impl Registry {
 
 fn core_builtin() -> Registry {
     let mut reg = Registry::new();
-    reg.register(devices::Devices);
     reg.register(reach::Reach);
     reg.register(bot::Bot);
     reg.register(task::Task);
@@ -324,6 +323,8 @@ fn push_coding_tool<T>(
     let adapter = Arc::new(ToolAdapter::new(tool));
     let description = if T::NAME == "shell" {
         shell_tool_description(shell_timeout)
+    } else if T::NAME == "read" {
+        read_tool_description(&adapter.tool().description())
     } else {
         adapter.tool().description()
     };
@@ -354,6 +355,12 @@ fn push_coding_tool<T>(
         })
         .with_annotations(annotations);
     dst.push(tool);
+}
+
+fn read_tool_description(base: &str) -> String {
+    format!(
+        "{base} Paths are resolved under the current workspace directory; this directory limit is not a security guarantee."
+    )
 }
 
 fn shell_tool_description(timeout: ShellTimeoutSettings) -> String {
@@ -467,7 +474,6 @@ async fn invoke_builtin_async_task(name: &str, args: &Value, task_ctx: Option<&s
     let result = match name {
         "rumi_aide" => aide::call_async_task(args, task_ctx).await,
         "rumi_bot" => bot::call_async_task(args, task_ctx).await,
-        "rumi_devices" => devices::call_async(args).await,
         "rumi_task" => task::call_async(args).await,
         "rumi_cron" => cron::call_async(args).await,
         "rumi_reach" => reach::call_async(args).await,
@@ -647,7 +653,6 @@ mod tests {
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
         let expected = HashSet::from([
-            "rumi_devices",
             "rumi_reach",
             "rumi_bot",
             "rumi_task",
@@ -657,6 +662,7 @@ mod tests {
             "rumi_aide",
         ]);
         assert_eq!(names, expected);
+        assert!(!names.contains("rumi_devices"));
         assert!(!names.contains("rumi_tailscale"));
         assert!(!names.contains("rumi_echo"));
     }
@@ -699,7 +705,7 @@ mod tests {
         .into_iter()
         .map(|tool| tool.name().to_string())
         .collect();
-        assert!(names.contains("rumi_devices"));
+        assert!(!names.contains("rumi_devices"));
         assert!(names.contains("rumi_reach"));
         assert!(names.contains("rumi_bot"));
         assert!(names.contains("rumi_task"));
@@ -719,6 +725,7 @@ mod tests {
         assert!(tool_exists_in_system("rumi_note"));
         assert!(tool_exists_in_system("read"));
         assert!(tool_exists_in_system("shell"));
+        assert!(!tool_exists_in_system("rumi_devices"));
         assert!(!tool_exists_in_system("rumi_echo"));
         assert!(!tool_exists_in_system("fictional_tool"));
     }
@@ -875,7 +882,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn rig_tool_dispatch_uses_async_path_for_rumi_devices() {
+    async fn rig_tool_dispatch_uses_async_path_for_rumi_reach() {
         let tool = advertised_rig_for_at(
             &crate::security::perm::Policy::AllowAll,
             None,
@@ -883,14 +890,12 @@ mod tests {
             None,
         )
         .into_iter()
-        .find(|tool| tool.name().as_str() == "rumi_devices")
+        .find(|tool| tool.name().as_str() == "rumi_reach")
         .unwrap();
-        let result = tokio::task::spawn(async move {
-            tool.run(json!({"action":"ping","target":"fictional-target"}))
+        let result =
+            tokio::task::spawn(async move { tool.run(json!({"target":"fictional-target"})).await })
                 .await
-        })
-        .await
-        .unwrap();
+                .unwrap();
         assert!(result.is_err());
     }
 
@@ -949,12 +954,10 @@ mod tests {
             }
         }));
         assert_eq!(res["result"]["resultType"], "failure");
-        assert!(
-            res["result"]["textResultForLlm"]
-                .as_str()
-                .unwrap_or("")
-                .contains("rumi_task.handoff")
-        );
+        assert!(res["result"]["textResultForLlm"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rumi_task.handoff"));
 
         unregister_session_task(&sid);
         assert_eq!(session_task(&sid), None);

@@ -43,13 +43,8 @@ pub(crate) fn parse(args: &Value) -> Result<PlanUpdate, String> {
                 ok.ok_or(format!("Invalid rumi_plan: {key}"))?;
             }
         }
-        if let Some(value) = args.get("acceptance_result") {
-            let results: Vec<rumi_core::protocol::AcceptanceResult> =
-                serde_json::from_value(value.clone())
-                    .map_err(|error| format!("Invalid rumi_plan acceptance_result: {error}"))?;
-            rumi_core::protocol::validate_acceptance_results(&results)?;
-            m.acceptance_result = Some(results);
-            any = true;
+        if args.get("acceptance_result").is_some() {
+            return Err("rumi_plan 不再接受验收结论，请用 rumi_task.verify 写入".into());
         }
         (any && !m.is_empty()).then_some(m)
     };
@@ -114,7 +109,7 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "Current-session plan and checklist only. It maintains an in-memory planning view (goal, scope, steps, progress and acceptance evidence) for the current working session; it does not create, schedule or close persistent tasks or sessions. Use rumi_task for any task lifecycle or cross-session state. Tool arguments are the source of truth for the session snapshot."
+        "Current-session plan and checklist only. It maintains an in-memory planning view (goal, scope, steps, progress and a to-check acceptance list) for the current working session; it does not create, schedule or close persistent tasks or sessions, and it does not accept official acceptance results (no pass/fail). Write official acceptance conclusions with rumi_task.verify. Use rumi_task for any task lifecycle or cross-session state. Tool arguments are the source of truth for the session snapshot."
     }
 
     fn parameters(&self) -> Value {
@@ -124,24 +119,10 @@ impl super::Tool for Plan {
                 "goal": {"type": "string", "description": "动作与目标，一句话"},
                 "scope": {"type": "string", "description": "范围：改哪里、落点"},
                 "no_go": {"type": "array", "items": {"type": "string"}, "description": "禁区"},
-                "acceptance": {"type": "array", "items": {"type": "string"}, "description": "可检查的验收项"},
-                "acceptance_result": {
-                    "type": "array",
-                    "description": "完整核对结果快照；省略保留，空数组清除。每项必须有证据或未验证原因；pass必须有对应验证证据。",
-                    "items": {
-                        "type": "object", "additionalProperties": false,
-                        "properties": {
-                            "text": {"type": "string", "description": "约定验收项原文"},
-                            "result": {"type": "string", "enum": ["pass", "fail", "unverified"]},
-                            "evidence": {"type": "string"},
-                            "step": {"type": "integer", "minimum": 1, "description": "对应任务步骤序号；任务级验证可省略"}
-                        },
-                        "required": ["text", "result", "evidence"]
-                    }
-                },
+                "acceptance": {"type": "array", "items": {"type": "string"}, "description": "待验清单，不含通过或失败结论"},
                 "items": {
                     "type": "array", "maxItems": 32,
-                    "description": "当前会话步骤快照：1..N 的完整列表；最多一个 running；completed/done 不应仅因步骤完成就算验收通过。",
+                    "description": "当前会话步骤快照：1..N 的完整列表；最多一个 running；步骤完成不等于官方验收结论，结论请用 rumi_task.verify 写入。",
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {

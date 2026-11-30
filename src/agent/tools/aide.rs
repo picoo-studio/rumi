@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "Manage AIDE sessions only: list/create/get/history/send/answer/stop using local aide state and MCP sessions. Report only returned state and success semantics; send/answer/stop acceptance is not proof of completion or a final reply. Use rumi_task.link(kind=aide, reference=session_id) to associate a session with a task."
+        "Manage AIDE sessions only: list/create/get/history/send/answer/stop using local aide state and MCP sessions. Identify sessions by session_id. Report only returned state and success semantics; send/answer/stop acceptance is not proof of completion or a final reply. If a session is already bound to a task, send is refused and follow-up questions must come from the user in Ruminations. Use rumi_task.link(kind=aide, reference=session_id) to associate a session with a task."
     }
 
     fn parameters(&self) -> Value {
@@ -74,7 +74,6 @@ impl Tool for Aide {
                 "task_id":{"type":"string"},
                 "conclusion":{"type":"string"},
                 "document_paths":{"type":"array","items":{"type":"string"}},
-                "magic_link":{"type":"string","description":"兼容字段：仅接受 ws/wss 发送通道；不要传 AIDE 页面 https 链接。"},
                 "text":{"type":"string"}
             },
             "required":["action"],
@@ -85,11 +84,8 @@ impl Tool for Aide {
                 {"properties":{"action":{"const":"get"}},"required":["session_id"]},
                 {"properties":{"action":{"const":"history"}},"required":["session_id"]},
                 {"properties":{"action":{"const":"send"}},"required":["session_id","text"]},
-                {"properties":{"action":{"const":"send"}},"required":["magic_link","text"]},
                 {"properties":{"action":{"const":"answer"}},"required":["session_id","text"]},
-                {"properties":{"action":{"const":"answer"}},"required":["magic_link","text"]},
-                {"properties":{"action":{"const":"stop"}},"required":["session_id"]},
-                {"properties":{"action":{"const":"stop"}},"required":["magic_link"]}
+                {"properties":{"action":{"const":"stop"}},"required":["session_id"]}
             ]
         })
     }
@@ -119,10 +115,7 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
     call_async_task(args, None).await
 }
 
-pub(crate) async fn call_async_task(
-    args: &Value,
-    task_ctx: Option<&str>,
-) -> Result<Value, String> {
+pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let action: Action = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
     let client = Client::configured().map_err(|error| error.to_string())?;
@@ -178,6 +171,9 @@ pub(crate) async fn execute_with_task(
             magic_link,
             text,
         } => {
+            if let Some(session_id) = non_empty(session_id.clone()) {
+                refuse_send_if_bound(data, &session_id)?;
+            }
             let session_id = match non_empty(session_id) {
                 Some(session_id) => {
                     client.send_prompt(&session_id, &text).await?;
@@ -230,6 +226,24 @@ pub(crate) async fn execute_with_task(
             };
             Ok(stop_result(session_id.as_deref()))
         }
+    }
+}
+
+fn refuse_send_if_bound(
+    data: Option<&std::path::Path>,
+    session_id: &str,
+) -> Result<(), crate::aide::Error> {
+    let Some(data) = data else {
+        return Ok(());
+    };
+    match crate::dispatch_log::task::aide_bound_task(data, session_id) {
+        Ok(Some(task_id)) => Err(crate::aide::Error::Rejected(format!(
+            "AIDE 会话已挂到任务 {task_id}，不能用 rumi_aide.send；追问请在 Ruminations 发"
+        ))),
+        Ok(None) => Ok(()),
+        Err(error) => Err(crate::aide::Error::Rejected(format!(
+            "无法确认 AIDE 会话是否已挂任务：{error}；追问请在 Ruminations 发"
+        ))),
     }
 }
 
@@ -533,9 +547,10 @@ mod tests {
         let tool = Aide;
         let description = tool.description();
         assert!(description.contains("Report only returned state and success semantics"));
-        assert!(
-            description.contains("acceptance is not proof of completion or a final reply")
-        );
+        assert!(description.contains("acceptance is not proof of completion or a final reply"));
+        let schema = tool.parameters().to_string();
+        assert!(!schema.contains("magic_link"), "{schema}");
+        assert!(schema.contains("session_id"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -583,6 +598,27 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("自动绑定任务 missing-task 失败"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn send_refuses_when_session_is_bound_to_a_task() {
+        let data = crate::test_util::scratch();
+        let record = crate::dispatch_log::task::TaskRecord {
+            id: "fictional-task".into(),
+            aide_sessions: vec![crate::aide::AideSession {
+                session_id: "fictional-aide-session".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::dispatch_log::task::save(&data, &record).unwrap();
+        let error =
+            refuse_send_if_bound(Some(data.as_path()), "fictional-aide-session").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("fictional-task"), "{message}");
+        assert!(message.contains("追问请在 Ruminations 发"), "{message}");
+        assert!(refuse_send_if_bound(Some(data.as_path()), "unbound-session").is_ok());
         std::fs::remove_dir_all(data).unwrap();
     }
 }
