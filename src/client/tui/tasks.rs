@@ -38,8 +38,8 @@ pub(super) struct State {
     delete_confirm: Option<String>,
     offset: usize,
     list_max: usize,
-    detail_scroll: usize,
-    detail_max: usize,
+    pub(super) detail_scroll: usize,
+    pub(super) detail_max: usize,
     expanded_goal: Option<String>,
     goal_toggle: bool,
     expanded_thinking: Option<String>,
@@ -47,11 +47,11 @@ pub(super) struct State {
     tabs: [Rect; 2],
     page_area: Rect,
     list: Rect,
-    detail: Rect,
+    pub(super) detail: Rect,
     pane_mode: PaneMode,
     pub(super) focus: ListFocus,
     pub(super) notes: super::notes::State,
-    hits: Vec<(Rect, Action)>,
+    pub(super) hits: Vec<(Rect, Action)>,
     external_links: Vec<(Rect, String)>,
     answers: HashMap<(String, String), AnswerDraft>,
     optimistic_deleted: HashMap<String, u64>,
@@ -2907,7 +2907,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .fg(ui.palette.mist)
                 .add_modifier(Modifier::BOLD),
         )));
-        for link in linked {
+        for link in &linked {
             lines.push(Line::from(Span::styled(
                 format!("› {}", super::notes::note_label(link)),
                 Style::default()
@@ -2948,7 +2948,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     if !linked.is_empty() {
         let mut row = note_line_start + 2; // skip blank + header
-        for link in linked {
+        for link in &linked {
             if row >= ui.tasks.detail_scroll && row < ui.tasks.detail_scroll + height {
                 let y = row - ui.tasks.detail_scroll;
                 ui.tasks.hits.push((

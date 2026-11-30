@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthStr;
 use rumi_core::protocol::{valid_name, RUMI};
 
 use super::dictionary::DictLink;
-use super::paint::{span_width, wrap_spans, wrap_spans_hanging};
+use super::paint::{span_width, wrap_spans};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
 
 pub(super) struct MdLine {
@@ -1035,6 +1035,7 @@ fn is_emoji_base(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::paint::wrap_spans_hanging;
     use super::*;
     use ratatui::style::Modifier;
 

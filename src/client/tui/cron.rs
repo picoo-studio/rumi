@@ -1,6 +1,6 @@
 //! Ruminations 中的定时段，以及对话里的 `/cron` 命令。数据来自 hub 的 `ServerMsg::Crons`。
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
