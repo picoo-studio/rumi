@@ -81,7 +81,7 @@ impl Tool for Cron {
     }
 
     fn description(&self) -> &'static str {
-        "Manage cron schedules: list/show/create/update/run/dry/pause/resume/delete/approve/builtin. Maintenance actions clean_plan/clean_archive/clean_verify/clean_remove are separate archive cleanup operations."
+        "管理定时任务：list/show/create/update/run/dry/pause/resume/delete/approve/builtin；clean_plan/clean_archive/clean_verify/clean_remove 是独立的归档清理操作。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人创建的定时任务，rumi 可以代主人 update/pause/resume/delete；run/dry/approve 仍只限创建人或工作区主人。别人创建的不能改。"
     }
 
     fn parameters(&self) -> Value {
@@ -91,7 +91,7 @@ impl Tool for Cron {
             "properties":{
                 "action":{"type":"string","enum":["list","show","create","update","run","dry","pause","resume","delete","approve","builtin","clean_plan","clean_archive","clean_verify","clean_remove"]},
                 "id":{"type":"string","description":"cron id for show/update/run/dry/pause/resume/delete/approve"},
-                "from":{"type":"string","description":"requester identity for create/update/control/clean_remove"},
+                "from":{"type":"string","description":"通常省略。只在代他人操作时填人名；不要填设备名或 rumi"},
                 "date":{"type":"string","description":"YYYY-MM-DD for clean_archive/clean_verify/clean_remove"},
                 "name":{"type":"string","description":"builtin template name; currently daily-archive"},
                 "def":{"type":"object","description":"full cron definition for create"},
@@ -124,6 +124,7 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
         Action::Show => show(&log, require_id(&args)?),
         Action::Create => {
             let def = parse_def(args.def.ok_or("create 需要 def")?)?;
+            // 不给 from 时由 Hub 记为工作区主人。
             let from = args
                 .from
                 .clone()
@@ -131,14 +132,11 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
                     let name = def.created_by.from.clone();
                     (!name.trim().is_empty()).then_some(name)
                 })
-                .ok_or("create 缺少 from")?;
+                .filter(|from| !from.trim().is_empty());
             let text = serde_json::to_string(&def).map_err(|error| error.to_string())?;
             request(
                 &data,
-                ClientMsg::CronSave {
-                    def: text,
-                    from: Some(from),
-                },
+                ClientMsg::CronSave { def: text, from },
                 "create",
             )
             .await

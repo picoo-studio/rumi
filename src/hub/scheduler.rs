@@ -563,7 +563,7 @@ impl Inner {
         !runner.is_empty() && self.same_identity(runner, who)
     }
 
-    fn same_identity(&self, expected: &str, actual: &str) -> bool {
+    pub(super) fn same_identity(&self, expected: &str, actual: &str) -> bool {
         let expected = expected.trim();
         let actual = actual.trim();
         crate::dispatch_log::control::same_requester_identity(expected, actual)

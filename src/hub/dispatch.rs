@@ -1904,9 +1904,14 @@ impl Inner {
                 name.to_string()
             }
             ClientMsg::CronSave { def, from } => {
-                let who = from.unwrap_or_default().trim().to_string();
+                // 工具没给 from 时，新建/更新都以工作区主人的身份（与任务里新建任务同口径）。
+                let who = from
+                    .map(|from| from.trim().to_string())
+                    .filter(|from| !from.is_empty())
+                    .or_else(|| self.editor.clone())
+                    .unwrap_or_default();
                 let msg = match if who.is_empty() {
-                    Err("缺少 --from".into())
+                    Err("缺少 --from，且工作区没有主人".into())
                 } else {
                     self.cron_put(&who, &def)
                 } {
