@@ -53,6 +53,23 @@ impl Default for PrefEntry {
 pub(crate) const INJECTION_FROM: &str = "[rumi preferences]";
 pub(crate) const INJECTION_HEADER: &str = "生效偏好（仅适用当前任务，不扩展授权）:\n";
 
+/// 记忆只存短的身份与偏好；可复用的知识一律进 `rumi_note` 笔记。
+pub const MAX_CONTENT_CHARS: usize = 200;
+
+/// 一次注入进提示的生效偏好总长上限：偏好占常驻上下文，不能无限增长。
+const MAX_INJECTION_CHARS: usize = 1200;
+
+/// 超长即拒绝：不截断、不静默改写，让调用方改走笔记。
+fn content_error(content: &str) -> Option<String> {
+    let chars = content.trim().chars().count();
+    if chars > MAX_CONTENT_CHARS {
+        return Some(format!(
+            "偏好内容 {chars} 字，超过 {MAX_CONTENT_CHARS} 字上限：偏好只存短的身份与偏好，可复用的知识请写 rumi_note 笔记"
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InjectedPref {
     pub id: String,
@@ -61,24 +78,38 @@ pub(crate) struct InjectedPref {
 
 pub(crate) fn select(data: &Path, person: &str, goal: &str) -> Result<Vec<InjectedPref>, String> {
     let goal = goal.to_lowercase();
-    Ok(load_person(data, person)?
-        .into_iter()
-        .filter(|entry| {
-            entry.person == person
-                && entry.status == PrefStatus::Active
-                && !entry.id.trim().is_empty()
-                && !entry.content.trim().is_empty()
-                && !looks_sensitive(&entry.content)
-                && entry.applies_to.iter().any(|term| {
-                    let term = term.trim().to_lowercase();
-                    !term.is_empty() && goal.contains(&term)
-                })
-        })
-        .map(|entry| InjectedPref {
+    let mut out = Vec::new();
+    let mut budget = MAX_INJECTION_CHARS;
+    for entry in load_person(data, person)? {
+        if entry.person != person
+            || entry.status != PrefStatus::Active
+            || entry.id.trim().is_empty()
+            || entry.content.trim().is_empty()
+            || looks_sensitive(&entry.content)
+        {
+            continue;
+        }
+        // 旧记录可能超长：超长条目不再进上下文，按知识处理。
+        if content_error(&entry.content).is_some() {
+            continue;
+        }
+        if !entry.applies_to.iter().any(|term| {
+            let term = term.trim().to_lowercase();
+            !term.is_empty() && goal.contains(&term)
+        }) {
+            continue;
+        }
+        let cost = entry.content.chars().count();
+        if cost > budget {
+            break;
+        }
+        budget -= cost;
+        out.push(InjectedPref {
             id: entry.id,
             content: entry.content,
-        })
-        .collect())
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn injection(entries: &[InjectedPref]) -> (String, serde_json::Value) {
@@ -104,16 +135,15 @@ pub struct CandidateBinding {
     pub entry_id: String,
 }
 
+/// 只取含标记的那一句：偏好是短句，不是整段消息。
 pub fn extract_candidate(text: &str) -> Option<String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let markers = ["以后都", "不要再", "我定", "改成"];
-    if markers.iter().any(|marker| text.contains(marker)) {
-        return Some(text.to_string());
-    }
-    None
+    const MARKERS: [&str; 4] = ["以后都", "不要再", "我定", "改成"];
+    text.split(|ch: char| matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n'))
+        .map(str::trim)
+        .find(|sentence| {
+            !sentence.is_empty() && MARKERS.iter().any(|marker| sentence.contains(marker))
+        })
+        .map(str::to_string)
 }
 
 pub fn looks_sensitive(text: &str) -> bool {
@@ -201,6 +231,9 @@ pub fn add_active(
     if looks_sensitive(content) {
         return Err("偏好内容疑似包含机密（token/密钥等），已拒绝写入".into());
     }
+    if let Some(error) = content_error(content) {
+        return Err(error);
+    }
     let mut entries = load_person(data, person)?;
     let applies_to = normalized_scope(applies_to);
     let superseded = supersede_active(&mut entries, &applies_to);
@@ -227,6 +260,9 @@ pub fn append_candidate(
 ) -> Result<Option<PrefEntry>, String> {
     if looks_sensitive(content) {
         return Ok(None);
+    }
+    if let Some(error) = content_error(content) {
+        return Err(error);
     }
     let mut entries = load_person(data, person)?;
     if entries.iter().any(|entry| {
@@ -296,6 +332,9 @@ pub fn import_jsonl(data: &Path, person: &str, path: &Path) -> Result<usize, Str
         }
         if looks_sensitive(&item.content) {
             return Err(format!("JSONL 第{}行疑似含机密，已拒绝导入", line_no + 1));
+        }
+        if let Some(error) = content_error(&item.content) {
+            return Err(format!("JSONL 第{}行：{error}", line_no + 1));
         }
         item.person = person.to_string();
         if item.id.trim().is_empty() {
@@ -428,4 +467,91 @@ fn sanitize_person(person: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_data_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-prefs-{}-{}",
+            name,
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp data dir");
+        root
+    }
+
+    #[test]
+    fn overlong_preference_is_rejected_at_the_boundary() {
+        let root = temp_data_dir("cap");
+        let at_limit = "很".repeat(MAX_CONTENT_CHARS);
+        add_active(&root, "永杰", &at_limit, None, None, &[]).unwrap();
+        let over = "很".repeat(MAX_CONTENT_CHARS + 1);
+        let error = add_active(&root, "永杰", &over, None, None, &[]).unwrap_err();
+        assert!(error.contains("rumi_note"), "{error}");
+        let error = append_candidate(&root, "永杰", &over, None, None).unwrap_err();
+        assert!(error.contains(&MAX_CONTENT_CHARS.to_string()), "{error}");
+        let other_at_limit = "好".repeat(MAX_CONTENT_CHARS);
+        assert!(append_candidate(&root, "永杰", &other_at_limit, None, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn candidate_keeps_only_the_marker_sentence() {
+        let marker = "以后都用中文回复";
+        let text = format!("先聊别的。{marker}。后面还有一大段背景说明，不该整段变成偏好。");
+        assert_eq!(extract_candidate(&text).as_deref(), Some(marker));
+        assert_eq!(extract_candidate("没有任何标记的一段话"), None);
+        assert_eq!(extract_candidate(""), None);
+    }
+
+    #[test]
+    fn long_marker_sentence_is_rejected_not_truncated() {
+        let root = temp_data_dir("long");
+        let text = format!("以后都{}", "很长".repeat(MAX_CONTENT_CHARS));
+        let candidate = extract_candidate(&text).expect("marker sentence");
+        assert!(candidate.chars().count() > MAX_CONTENT_CHARS);
+        assert!(append_candidate(&root, "永杰", &candidate, None, None).is_err());
+        assert!(load_person(&root, "永杰").unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_overlong_entry_is_not_injected() {
+        let root = temp_data_dir("legacy");
+        std::fs::create_dir_all(prefs_dir(&root)).unwrap();
+        let entry = PrefEntry {
+            id: "old".into(),
+            person: "永杰".into(),
+            content: "旧".repeat(MAX_CONTENT_CHARS + 50),
+            ts_ms: 1,
+            status: PrefStatus::Active,
+            applies_to: vec!["任务".into()],
+            ..Default::default()
+        };
+        std::fs::write(
+            person_path(&root, "永杰"),
+            format!("{}\n", serde_json::to_string(&entry).unwrap()),
+        )
+        .unwrap();
+        assert!(select(&root, "永杰", "任务").unwrap().is_empty());
+    }
+
+    #[test]
+    fn injection_budget_is_bounded() {
+        let root = temp_data_dir("budget");
+        let content = "常".repeat(MAX_CONTENT_CHARS);
+        let mut goal = String::new();
+        for index in 0..7 {
+            let term = format!("任务{index}");
+            add_active(&root, "永杰", &content, None, None, &[term.clone()]).unwrap();
+            goal.push_str(&term);
+        }
+        let selected = select(&root, "永杰", &goal).unwrap();
+        let total: usize = selected.iter().map(|entry| entry.content.chars().count()).sum();
+        assert_eq!(selected.len(), MAX_INJECTION_CHARS / MAX_CONTENT_CHARS);
+        assert!(total <= MAX_INJECTION_CHARS);
+    }
 }

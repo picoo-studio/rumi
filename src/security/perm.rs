@@ -719,7 +719,6 @@ fn expand(name: &str) -> Vec<String> {
         "url" | "web_fetch" | "fetch" => &["url"],
         "mcp" => &["mcp"],
         "custom-tool" | "custom_tool" => &["custom-tool"],
-        "memory" => &["memory"],
         "hook" => &["hook"],
         _ => &[],
     };

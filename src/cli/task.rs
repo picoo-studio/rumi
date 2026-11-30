@@ -273,13 +273,73 @@ fn execution_label(rec: &task::TaskRecord) -> String {
     }
 }
 
-fn progress_status(rec: &task::TaskRecord) -> String {
-    match rec.progress_status.as_str() {
-        "running" => "在跑".into(),
-        "need_answer" => "等回答".into(),
-        "done" => "完成".into(),
-        "failed" => "失败".into(),
-        _ => rec.status.as_str().to_string(),
+/// 进度视图：状态取自 `status`／待确认，细节取自计划步骤。
+///
+/// 任务卡不设可单独写入的进度字段：计划只由 `rumi_plan` 更新，
+/// 进度由系统按 steps 汇总，避免和会话里的计划各记一本账。
+struct ProgressView {
+    status: String,
+    headline: String,
+    conclusion: String,
+}
+
+fn progress_view(rec: &task::TaskRecord) -> ProgressView {
+    let waiting = rec
+        .confirmation
+        .as_ref()
+        .is_some_and(|confirmation| !confirmation.withdrawn && confirmation.answer.is_none());
+    let status = if waiting {
+        "等回答"
+    } else {
+        match rec.status {
+            task::TaskStatus::Planned => "待开始",
+            task::TaskStatus::Queued => "排队",
+            task::TaskStatus::Running => "在跑",
+            task::TaskStatus::Paused => "暂停",
+            task::TaskStatus::Blocked => "阻塞",
+            task::TaskStatus::Done => "完成",
+            task::TaskStatus::Failed => "失败",
+            task::TaskStatus::Cancelled => "已取消",
+        }
+    }
+    .to_string();
+    let steps = display_steps(rec);
+    let total = steps.len();
+    let done = steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Done)
+        .count();
+    let active = steps
+        .iter()
+        .find(|step| step.status == StepStatus::Running)
+        .or_else(|| {
+            steps
+                .iter()
+                .find(|step| matches!(step.status, StepStatus::Pending | StepStatus::Failed))
+        });
+    let headline = match active {
+        Some(step) => format!(
+            "{done}/{total} 步 · 第{}步 {}",
+            step.n,
+            crate::agent::llm::one_line(step.title.trim())
+        ),
+        None if total > 0 => format!("{done}/{total} 步"),
+        None => String::new(),
+    };
+    let conclusion = if !rec.result.trim().is_empty() {
+        crate::agent::llm::one_line(rec.result.trim())
+    } else {
+        steps
+            .iter()
+            .rev()
+            .find(|step| step.status == StepStatus::Done && !step.summary.trim().is_empty())
+            .map(|step| crate::agent::llm::one_line(step.summary.trim()))
+            .unwrap_or_default()
+    };
+    ProgressView {
+        status,
+        headline: headline.trim().to_string(),
+        conclusion,
     }
 }
 
@@ -353,14 +413,15 @@ pub(crate) fn render_record(data: &Path, rec: &task::TaskRecord) -> String {
     if !rec.result.is_empty() {
         out.push_str(&format!("结果：{}\n", rec.result.trim()));
     }
-    if !rec.progress_status.is_empty() {
-        out.push_str(&format!("进度状态：{}\n", progress_status(rec)));
-    }
-    if !rec.progress_headline.is_empty() {
-        out.push_str(&format!("现状：{}\n", rec.progress_headline.trim()));
-    }
-    if !rec.progress_conclusion.is_empty() {
-        out.push_str(&format!("执行器结论：{}\n", rec.progress_conclusion.trim()));
+    let view = progress_view(rec);
+    let progress = if view.headline.is_empty() {
+        view.status.clone()
+    } else {
+        format!("{} · {}", view.status, view.headline)
+    };
+    out.push_str(&format!("进度：{progress}\n"));
+    if rec.result.trim().is_empty() && !view.conclusion.is_empty() {
+        out.push_str(&format!("结论：{}\n", view.conclusion));
     }
     if !rec.commit_sha.is_empty() {
         out.push_str(&format!("提交 SHA：{}\n", rec.commit_sha));
@@ -457,32 +518,21 @@ pub(crate) struct Board {
 }
 
 pub(crate) fn board_row(record: &task::TaskRecord) -> BoardRow {
-    let headline = if !record.progress_headline.trim().is_empty() {
-        crate::agent::llm::one_line(record.progress_headline.trim())
+    let view = progress_view(record);
+    let summary = if !view.conclusion.is_empty() {
+        view.conclusion.clone()
+    } else if !view.headline.is_empty() {
+        view.headline.clone()
     } else {
-        String::new()
-    };
-    let conclusion = if !record.progress_conclusion.trim().is_empty() {
-        crate::agent::llm::one_line(record.progress_conclusion.trim())
-    } else {
-        String::new()
-    };
-    let summary = if !conclusion.is_empty() {
-        conclusion.clone()
-    } else if !headline.is_empty() {
-        headline.clone()
-    } else if !record.result.trim().is_empty() {
-        crate::agent::llm::one_line(record.result.trim())
-    } else {
-        record.status.as_str().to_string()
+        view.status.clone()
     };
     BoardRow {
         id: record.id.clone(),
         title: crate::agent::llm::one_line(record.title.trim()),
         executor: execution_label(record),
-        status: progress_status(record),
-        headline,
-        conclusion,
+        status: view.status,
+        headline: view.headline,
+        conclusion: view.conclusion,
         summary,
         links: record.external_links.clone(),
     }
@@ -642,8 +692,14 @@ pub(crate) struct ContinueRequest {
 }
 
 impl ContinueRequest {
+    /// 手动继续发给执行端的提示：带上上一轮结论，执行端不必回读整张任务卡。
+    /// 结论为空时只发用户这句，不输出空标题。
     pub(crate) fn prompt(&self) -> String {
-        self.text.clone()
+        let previous = self.previous.trim();
+        if previous.is_empty() {
+            return self.text.clone();
+        }
+        format!("上一轮结论：\n{previous}\n\n用户这句：\n{}", self.text)
     }
 
     pub(crate) fn encode(&self) -> String {
@@ -1020,6 +1076,72 @@ pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_view_sums_from_plan_steps() {
+        let mut record = task::TaskRecord {
+            id: "fictional-card".into(),
+            status: task::TaskStatus::Running,
+            ..Default::default()
+        };
+        record.steps = vec![
+            rumi_core::protocol::TaskStep {
+                n: 1,
+                title: "定位入口".into(),
+                status: StepStatus::Done,
+                summary: "已定位 improve.rs".into(),
+                ..Default::default()
+            },
+            rumi_core::protocol::TaskStep {
+                n: 2,
+                title: "移除派发".into(),
+                status: StepStatus::Running,
+                ..Default::default()
+            },
+        ];
+        record.cursor = 2;
+        let view = progress_view(&record);
+        assert_eq!(view.status, "在跑");
+        assert_eq!(view.headline, "1/2 步 · 第2步 移除派发");
+        assert_eq!(view.conclusion, "已定位 improve.rs");
+        assert_eq!(board_row(&record).status, "在跑");
+    }
+
+    #[test]
+    fn legacy_progress_keys_are_ignored() {
+        // 旧记录里的 progress_* 键已无写入方：反序列化忽略，进度只看 status 与步骤。
+        let record: task::TaskRecord = serde_json::from_str(
+            r#"{"id":"fictional-card","status":"running","progress_status":"done","progress_headline":"旧口径","progress_conclusion":"旧结论"}"#,
+        )
+        .unwrap();
+        let view = progress_view(&record);
+        assert_eq!(view.status, "在跑");
+        assert!(view.headline.is_empty());
+        assert!(view.conclusion.is_empty());
+        assert_eq!(board_row(&record).summary, "在跑");
+    }
+
+    #[test]
+    fn manual_continue_prompt_carries_previous_conclusion() {
+        let record = task::TaskRecord {
+            id: "fictional-card".into(),
+            result: "上一轮结论正文".into(),
+            ..Default::default()
+        };
+        let request = continue_request(&record, Some("再来一次")).unwrap();
+        assert!(request.prompt().contains("上一轮结论正文"));
+        assert!(request.prompt().contains("再来一次"));
+    }
+
+    #[test]
+    fn manual_continue_prompt_skips_empty_previous() {
+        let record = task::TaskRecord {
+            id: "fictional-card".into(),
+            ..Default::default()
+        };
+        let request = continue_request(&record, Some("再来一次")).unwrap();
+        assert_eq!(request.prompt(), "再来一次");
+    }
 
     #[tokio::test]
     async fn manual_continue_requires_registered_session_not_job_link() {

@@ -2,3 +2,4 @@
 .rumi/
 __pycache__
 .worktree/
+.rumi-reporting-test-*/
