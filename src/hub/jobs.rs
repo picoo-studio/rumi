@@ -1461,10 +1461,18 @@ impl Inner {
             task::archive_confirmation(&mut record);
             match answer.choice.as_deref() {
                 Some("confirm") => {
-                    crate::prefs::activate_candidate(&self.data, who, &binding.entry_id)
-                        .map_err(rumi_core::protocol::TaskAnswerError::from)?;
+                    let entry =
+                        crate::prefs::activate_candidate(&self.data, who, &binding.entry_id)
+                            .map_err(rumi_core::protocol::TaskAnswerError::from)?;
                     record.status = task::TaskStatus::Done;
-                    record.result = "偏好已生效；旧生效偏好已标为已取代（历史保留）。".into();
+                    // 回执要带上真正生效的那条偏好：只写「已生效」时，用户无法核对是否改对，
+                    // 只能再发一条候选来纠正（见 pref-1a22ad4261b-2e2 → pref-1a22ad5e2a4-2fd）。
+                    record.result = format!(
+                        "偏好已生效：{}（{}）；已取代 {} 条旧生效偏好（历史保留）。",
+                        crate::clip_head(entry.content.trim(), 200),
+                        entry.id,
+                        entry.supersedes.len()
+                    );
                 }
                 Some("ignore") => {
                     record.status = task::TaskStatus::Done;
