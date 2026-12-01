@@ -42,6 +42,7 @@ mod activity;
 mod attachments;
 mod clipboard;
 mod composer;
+mod detail;
 mod dictionary;
 mod frame;
 mod markdown;

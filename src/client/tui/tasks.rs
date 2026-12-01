@@ -210,6 +210,12 @@ pub(super) enum Action {
     JumpNote(String),
     JumpTask(String),
     JumpCron(String),
+    /// 定时详情 footer：停用/继续当前项。
+    CronToggle,
+    /// 定时详情 footer：跳到最近一次运行产生的任务。
+    CronRunTask,
+    /// 详情 footer：Tab 回对话。
+    BackToChat,
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -2322,11 +2328,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.selectable_lines.clear();
         return;
     }
-    let parts = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(detail_column);
-    let detail_area = paint::detail_inner(parts[0]);
+    let shell = super::detail::Shell::open(frame, detail_column, true);
+    let footer = shell.footer;
+    let detail_area = shell.body;
     let width = detail_area.width.max(1) as usize;
     let draft = task
         .confirmation
@@ -2939,50 +2943,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     ui.tasks.goal_toggle = goal_toggle;
     ui.tasks.thinking_toggle = thinking_toggle;
-    let title_height = title_lines.len().min(detail_area.height as usize);
-    let body_area = Rect {
-        y: detail_area.y + title_height as u16,
-        height: detail_area.height.saturating_sub(title_height as u16),
-        ..detail_area
-    };
-    let height = body_area.height as usize;
-    let mut controls = Vec::new();
+    // 头部规范：标题（含状态）→ meta（来源 · 更新时间 · id）→ 字段区。
+    title_lines.insert(
+        title_lines.len().min(1),
+        Line::from(Span::styled(
+            format!("{} · 更新 {updated} · {}", task.from, task.id),
+            Style::default().fg(ui.palette.dim),
+        )),
+    );
+    let mut controls: Vec<(Action, &'static str)> = Vec::new();
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
     }
-    let footer = paint::detail_inner(parts[1]);
-    let mut spans = Vec::new();
-    let mut x = 0u16;
-    for (action, name) in controls {
-        let label = format!("  [{name}]");
-        let w = Line::raw(label.as_str()).width() as u16;
-        spans.push(Span::raw(label));
-        if x < footer.width {
-            ui.tasks.hits.push((
-                Rect {
-                    x: footer.x + x + 2,
-                    width: w
-                        .saturating_sub(2)
-                        .min(footer.width.saturating_sub(x + 2)),
-                    ..footer
-                },
-                action,
-            ));
-        }
-        x = x.saturating_add(w);
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), footer);
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);
     if !linked.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "相关笔记",
-            Style::default()
-                .fg(ui.palette.mist)
-                .add_modifier(Modifier::BOLD),
-        )));
+        lines.push(super::detail::section_header("相关笔记", &ui.palette));
         for link in &linked {
             lines.push(Line::from(Span::styled(
                 format!("› {}", super::notes::note_label(link)),
@@ -2992,32 +2970,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             )));
         }
     }
-    let detail_pad = super::DETAIL_BOTTOM_PAD.min(height.saturating_sub(1));
-    lines.extend((0..detail_pad).map(|_| Line::default()));
-    let content_length = lines.len();
-    ui.tasks.detail_max = if height == 0 {
-        0
-    } else {
-        content_length.saturating_sub(height)
-    };
-    ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
-    if let Some(row) = focused_row.filter(|_| height > 0) {
-        if row < ui.tasks.detail_scroll {
-            ui.tasks.detail_scroll = row;
-        } else if row >= ui.tasks.detail_scroll + height {
-            ui.tasks.detail_scroll = row.saturating_sub(height - 1);
-        }
+    let mut scroll = ui.tasks.detail_scroll;
+    let painted = shell.paint(frame, ui, &mut scroll, title_lines, lines, focused_row);
+    ui.tasks.detail_scroll = scroll;
+    if let Some(footer) = footer {
+        super::detail::footer_controls(frame, ui, footer, &controls);
     }
+    let height = painted.body.height as usize;
     for (start, end, action) in answer_hits {
-        let start = start.max(ui.tasks.detail_scroll);
-        let end = end.min(ui.tasks.detail_scroll + height);
+        let start = start.max(painted.start);
+        let end = end.min(painted.start.saturating_add(height));
         if start < end {
-            let y = start - ui.tasks.detail_scroll;
+            let y = start - painted.start;
             ui.tasks.hits.push((
                 Rect {
-                    x: body_area.x,
-                    y: body_area.y + y as u16,
-                    width: body_area.width,
+                    x: painted.body.x,
+                    y: painted.body.y + y as u16,
+                    width: painted.body.width,
                     height: (end - start) as u16,
                 },
                 action,
@@ -3027,53 +2996,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if !linked.is_empty() {
         let mut row = note_line_start + 2; // skip blank + header
         for link in &linked {
-            if row >= ui.tasks.detail_scroll && row < ui.tasks.detail_scroll + height {
-                let y = row - ui.tasks.detail_scroll;
-                ui.tasks.hits.push((
-                    Rect {
-                        x: body_area.x,
-                        y: body_area.y + y as u16,
-                        width: body_area.width,
-                        height: 1,
-                    },
-                    Action::JumpNote(link.r#ref.clone()),
-                ));
+            if let Some(&first) = painted.row_of.get(row) {
+                if first >= painted.start && first < painted.start.saturating_add(height) {
+                    let y = first - painted.start;
+                    ui.tasks.hits.push((
+                        Rect {
+                            x: painted.body.x,
+                            y: painted.body.y + y as u16,
+                            width: painted.body.width,
+                            height: 1,
+                        },
+                        Action::JumpNote(link.r#ref.clone()),
+                    ));
+                }
             }
             row += 1;
         }
     }
-    let visible_lines: Vec<Line> = title_lines
-        .into_iter()
-        .take(title_height)
-        .chain(lines.into_iter().skip(ui.tasks.detail_scroll).take(height))
-        .collect();
-    ui.transcript_origin = (detail_area.x, detail_area.y);
-    ui.transcript_size = (detail_area.width, detail_area.height);
-    ui.selectable_lines = visible_lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect();
-    let visible_lines = visible_lines
-        .into_iter()
-        .enumerate()
-        .map(|(row, line)| super::frame::highlight_selection(ui, row, line))
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(visible_lines), detail_area);
-    paint::scrollbar(
-        frame,
-        Rect {
-            width: content.right().saturating_sub(body_area.x),
-            ..body_area
-        },
-        content_length,
-        ui.tasks.detail_scroll,
-        &ui.palette,
-    );
 }
 
 pub(super) fn thinking_toggle_label(ui: &UiState) -> Option<&'static str> {
@@ -3838,6 +3777,9 @@ pub(super) fn click_modified(
             select_task_row(ui, id);
         }
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
+        Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
+        Some(Action::CronRunTask) => super::cron::open_latest_task(ui),
+        Some(Action::BackToChat) => toggle(ui),
         Some(Action::ToggleGoal) => toggle_goal(ui),
         Some(Action::ToggleThinking) => toggle_thinking(ui),
         Some(Action::BeginReassign) => begin_reassign(ui),

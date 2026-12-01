@@ -481,7 +481,7 @@ pub(super) fn detail(
     task: &Task,
     steps: &[TaskStep],
     live: Option<&str>,
-    updated: &str,
+    _updated: &str,
 ) -> Vec<Detail> {
     let paused = task.status == "paused";
     let pause_note = paused.then(|| {
@@ -808,10 +808,6 @@ pub(super) fn detail(
             task.depends_on.join(", ")
         )));
     }
-    out.push(Detail::Meta(format!(
-        "{} · 更新 {updated} · {}",
-        task.from, task.id
-    )));
     out
 }
 

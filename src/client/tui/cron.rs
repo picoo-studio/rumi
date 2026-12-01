@@ -3,7 +3,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use tokio::sync::mpsc;
 
@@ -367,22 +367,34 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
     }
+    let shell = super::detail::Shell::open(frame, area, true);
+    let footer = shell.footer;
+    use super::tasks::Action;
+    let controls: &[(Action, &str)] = &[
+        (Action::CronToggle, "␣ 停用/继续"),
+        (Action::CronRunTask, "Enter 看任务"),
+        (Action::BackToChat, "Tab 回对话"),
+    ];
     if ui.tasks.cron.items.is_empty() {
-        ui.transcript_size = (0, 0);
-        ui.selectable_lines.clear();
-        frame.render_widget(
-            Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
-                .style(Style::default().fg(ui.palette.dim))
-                .wrap(Wrap { trim: false }),
-            super::paint::detail_inner(area),
+        super::detail::empty(
+            frame,
+            ui,
+            shell.body,
+            "在对话里说：/cron new 每天03:00 做什么",
         );
+        if let Some(footer) = footer {
+            super::detail::footer_controls(frame, ui, footer, controls);
+        }
         return;
     }
-    let detail_content_area = super::paint::detail_inner(area);
-    let detail_width = detail_content_area.width as usize;
     let Some(c) = ui.tasks.cron.current().cloned() else {
+        super::detail::empty(frame, ui, shell.body, "选一条定时任务看详情");
+        if let Some(footer) = footer {
+            super::detail::footer_controls(frame, ui, footer, controls);
+        }
         return;
     };
+    let detail_width = shell.body.width as usize;
     let head = Style::default()
         .fg(ui.palette.mist)
         .add_modifier(Modifier::BOLD);
@@ -393,9 +405,13 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             Span::raw(value),
         ])
     };
+    let mut run_hits: Vec<(usize, String)> = Vec::new();
     let mut out = vec![
         Line::from(Span::styled(c.name.clone(), head)),
-        field("计划：", format!("{}（{}，{}）", c.human, c.expr, c.tz)),
+        Line::from(Span::styled(
+            format!("{} · {} · {}", c.human, c.expr, c.tz),
+            meta,
+        )),
         Line::from(vec![
             Span::styled("状态：", Style::default().fg(ui.palette.mist)),
             Span::styled(status_text(&c), status_style(&c, &ui.palette)),
@@ -430,7 +446,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     if !c.goal.is_empty() {
         out.push(Line::from(""));
-        out.push(Line::from(Span::styled("目标", head)));
+        out.push(super::detail::section_header("目标", &ui.palette));
         append_markdown(
             &mut out,
             ui,
@@ -441,13 +457,16 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     if !c.steps.is_empty() {
         out.push(Line::from(""));
-        out.push(Line::from(Span::styled("步骤", head)));
+        out.push(super::detail::section_header("步骤", &ui.palette));
         out.extend(c.steps.iter().map(|s| Line::from(format!("  {s}"))));
     }
     if !c.runs.is_empty() {
         out.push(Line::from(""));
-        out.push(Line::from(Span::styled("最近运行", head)));
+        out.push(super::detail::section_header("最近运行", &ui.palette));
         for r in c.runs.iter().rev() {
+            if !r.task_id.is_empty() {
+                run_hits.push((out.len(), r.task_id.clone()));
+            }
             out.push(Line::from(Span::styled(
                 format!(
                     "  {} {} {}{}",
@@ -479,49 +498,32 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             }
         }
     }
-    out.push(Line::from(""));
-    out.push(Line::from(Span::styled(
-        "↑↓ 选择 · ␣ 停用/继续 · Enter 看任务 · Tab 回对话 · 其他管理请用对话 /cron",
-        meta,
-    )));
-    let detail_h = area.height as usize;
-    let detail_pad = super::DETAIL_BOTTOM_PAD.min(detail_h.saturating_sub(1));
-    out.extend((0..detail_pad).map(|_| Line::default()));
-    {
-        let st = &mut ui.tasks.cron;
-        st.detail_max = out.len().saturating_sub(detail_h);
-        st.detail_scroll = st.detail_scroll.min(st.detail_max);
+    let mut scroll = ui.tasks.cron.detail_scroll;
+    let painted = shell.paint(frame, ui, &mut scroll, Vec::new(), out, None);
+    ui.tasks.cron.detail_scroll = scroll;
+    if let Some(footer) = footer {
+        super::detail::footer_controls(frame, ui, footer, controls);
     }
-    let detail_scroll = ui.tasks.cron.detail_scroll;
-    let detail_lines: Vec<_> = out.into_iter().skip(detail_scroll).take(detail_h).collect();
-    ui.transcript_origin = (detail_content_area.x, detail_content_area.y);
-    ui.transcript_size = (detail_content_area.width, detail_content_area.height);
-    ui.selectable_lines = detail_lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect()
-        })
-        .collect();
-    let detail_lines = detail_lines
-        .into_iter()
-        .enumerate()
-        .map(|(row, line)| super::frame::highlight_selection(ui, row, line))
-        .collect::<Vec<_>>();
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
-        detail_content_area,
-    );
-    super::paint::scrollbar(
-        frame,
-        area,
-        ui.tasks.cron.detail_max + detail_h,
-        detail_scroll,
-        &ui.palette,
-    );
+    for (row, task_id) in run_hits {
+        let Some(&first) = painted.row_of.get(row) else {
+            continue;
+        };
+        let view = painted.body.height as usize;
+        if first < painted.start || first >= painted.start.saturating_add(view) {
+            continue;
+        }
+        let _ = painted.content_length;
+        let _ = painted.max_scroll;
+        ui.tasks.hits.push((
+            Rect {
+                y: painted.body.y + (first - painted.start) as u16,
+                height: 1,
+                width: painted.body.width,
+                ..painted.body
+            },
+            Action::JumpTask(task_id),
+        ));
+    }
 }
 
 pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
@@ -595,36 +597,33 @@ pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     match code {
         KeyCode::Up => move_selection(ui, -1),
         KeyCode::Down => move_selection(ui, 1),
-        KeyCode::PageUp => {
+        KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
             let st = &mut ui.tasks.cron;
-            st.detail_scroll = st
-                .detail_scroll
-                .saturating_sub((st.detail.height.saturating_sub(2) as usize).max(1));
+            super::detail::scroll_key(
+                &mut st.detail_scroll,
+                st.detail_max,
+                st.detail.height,
+                code,
+            );
         }
-        KeyCode::PageDown => {
-            let st = &mut ui.tasks.cron;
-            st.detail_scroll = st
-                .detail_scroll
-                .saturating_add((st.detail.height.saturating_sub(2) as usize).max(1))
-                .min(st.detail_max);
-        }
-        KeyCode::Home => ui.tasks.cron.detail_scroll = 0,
-        KeyCode::End => ui.tasks.cron.detail_scroll = ui.tasks.cron.detail_max,
-        KeyCode::Enter => {
-            let task = ui
-                .tasks
-                .cron
-                .current()
-                .and_then(|c| c.runs.iter().rev().find(|r| !r.task_id.is_empty()))
-                .map(|r| r.task_id.clone());
-            match task {
-                Some(id) => super::tasks::open_task(ui, &id),
-                None => ui.toast = "这条还没跑出任务".into(),
-            }
-        }
+        KeyCode::Enter => open_latest_task(ui),
         _ => return false,
     }
     true
+}
+
+/// Enter / footer「看任务」：跳到最近一次运行产生的任务。
+pub(super) fn open_latest_task(ui: &mut UiState) {
+    let task = ui
+        .tasks
+        .cron
+        .current()
+        .and_then(|c| c.runs.iter().rev().find(|r| !r.task_id.is_empty()))
+        .map(|r| r.task_id.clone());
+    match task {
+        Some(id) => super::tasks::open_task(ui, &id),
+        None => ui.toast = "这条还没跑出任务".into(),
+    }
 }
 
 pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {

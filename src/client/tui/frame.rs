@@ -335,98 +335,100 @@ mod tests {
 
     #[test]
     fn scrollbar_position_and_margins_match_across_all_three_pages() {
-        let width = 80;
-        let height = 16;
+        for (width, height) in [(80u16, 16u16), (80, 24), (120, 40)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            // 1. Current page (with right-aligned self bubble filling width)
+            let mut ui = super::super::tests::sample();
+            for _ in 0..height {
+                ui.bubbles.push(super::super::Bubble {
+                    job_id: None,
+                    scope: Scope::Room,
+                    peer: None,
+                    kind: super::super::Kind::Human,
+                    from: "alice".into(),
+                    text: "这是一段足够长的消息用于验证当前页内容与右侧滚动条之间保留一列空白"
+                        .into(),
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts: 1_700_000_000_000,
+                });
+            }
+            terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+            assert_aligned_scrollbar(terminal.backend().buffer(), width, 2..height - 3);
+            assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
 
-        // 1. Current page (with right-aligned self bubble filling width)
-        let mut ui = super::super::tests::sample();
-        ui.bubbles.push(super::super::Bubble {
-            job_id: None,
-            scope: Scope::Room,
-            peer: None,
-            kind: super::super::Kind::Human,
-            from: "alice".into(),
-            text: "这是一段足够长的消息用于验证当前页内容与右侧滚动条之间保留一列空白".into(),
-            status: String::new(),
-            phase: Phase::Done,
-            ts: 1_700_000_000_000,
-        });
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        assert_aligned_scrollbar(terminal.backend().buffer(), width, 2..height - 3);
-        assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
+            // 2. Tasks page (Split)
+            let long_detail = (0..height as usize * 2)
+                .map(|i| format!("第 {i} 行任务详情内容填充足够长以触发折行并检查右侧边距"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let task = Task {
+                id: "fictional-task".into(),
+                job_id: "fictional-task".into(),
+                jobs: Vec::new(),
+                scope: Scope::Room,
+                peer: None,
+                from: "alice".into(),
+                runner: "rumi".into(),
+                execution_device: String::new(),
+                context_bytes: Some(0),
+                title: "测试任务".into(),
+                status: "done".into(),
+                result: long_detail.clone(),
+                created_ms: 1_700_000_000_000,
+                updated_ms: 1_700_000_000_000,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                queue_order: 0,
+                todos: Vec::new(),
+                kind: String::new(),
+                source: String::new(),
+                cursor: 0,
+                steps: Vec::new(),
+                goal: long_detail.clone(),
+                scope_note: String::new(),
+                no_go: Vec::new(),
+                acceptance: Vec::new(),
+                acceptance_result: Vec::new(),
+                external_links: Vec::new(),
+                cron: String::new(),
+                confirmation: None,
+            };
+            ui.tasks.sync(vec![task]);
+            ui.tasks.page = tasks::Page::Tasks;
+            terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+            assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 2);
+            assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
 
-        // 2. Tasks page (Split)
-        let long_detail = (0..30)
-            .map(|i| format!("第 {i} 行任务详情内容填充足够长以触发折行并检查右侧边距"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let task = Task {
-            id: "fictional-task".into(),
-            job_id: "fictional-task".into(),
-            jobs: Vec::new(),
-            scope: Scope::Room,
-            peer: None,
-            from: "alice".into(),
-            runner: "rumi".into(),
-            execution_device: String::new(),
-            context_bytes: Some(0),
-            title: "测试任务".into(),
-            status: "done".into(),
-            result: long_detail.clone(),
-            created_ms: 1_700_000_000_000,
-            updated_ms: 1_700_000_000_000,
-            priority: 0,
-            resources: Vec::new(),
-            depends_on: Vec::new(),
-            queue_order: 0,
-            todos: Vec::new(),
-            kind: String::new(),
-            source: String::new(),
-            cursor: 0,
-            steps: Vec::new(),
-            goal: long_detail.clone(),
-            scope_note: String::new(),
-            no_go: Vec::new(),
-            acceptance: Vec::new(),
-            acceptance_result: Vec::new(),
-            external_links: Vec::new(),
-            cron: String::new(),
-            confirmation: None,
-        };
-        ui.tasks.sync(vec![task]);
-        ui.tasks.page = tasks::Page::Tasks;
-        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 2);
-        assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
-
-        // 3. Ruminations · Cron 段
-        let item = CronItem {
-            id: "fictional-cron".into(),
-            name: "fictional".into(),
-            human: "每天 03:00".into(),
-            expr: "0 3 * * *".into(),
-            tz: "Asia/Shanghai".into(),
-            machine: String::new(),
-            runner: String::new(),
-            owner: String::new(),
-            enabled: true,
-            dry_run: false,
-            confirm_first: false,
-            next_run: 0,
-            fail_streak: 0,
-            paused_reason: String::new(),
-            goal: long_detail,
-            steps: Vec::new(),
-            acceptance: Vec::new(),
-            runs: Vec::new(),
-        };
-        ui.tasks.cron.items = vec![item];
-        ui.tasks.cron.selected = Some("fictional-cron".into());
-        ui.tasks.page = tasks::Page::Tasks;
-        ui.tasks.focus = tasks::ListFocus::Cron;
-        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
-        assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 1);
-        assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
+            // 3. Ruminations · Cron 段
+            let item = CronItem {
+                id: "fictional-cron".into(),
+                name: "fictional".into(),
+                human: "每天 03:00".into(),
+                expr: "0 3 * * *".into(),
+                tz: "Asia/Shanghai".into(),
+                machine: String::new(),
+                runner: String::new(),
+                owner: String::new(),
+                enabled: true,
+                dry_run: false,
+                confirm_first: false,
+                next_run: 0,
+                fail_streak: 0,
+                paused_reason: String::new(),
+                goal: long_detail,
+                steps: Vec::new(),
+                acceptance: Vec::new(),
+                runs: Vec::new(),
+            };
+            ui.tasks.cron.items = vec![item];
+            ui.tasks.cron.selected = Some("fictional-cron".into());
+            ui.tasks.page = tasks::Page::Tasks;
+            ui.tasks.focus = tasks::ListFocus::Cron;
+            terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+            assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 1);
+            assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
+        }
     }
 }

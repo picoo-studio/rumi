@@ -324,15 +324,21 @@ pub(super) fn draw_detail(
     if area.is_empty() {
         return;
     }
-    let content_area = paint::detail_inner(area);
+    let shell = super::detail::Shell::open(frame, area, true);
+    let footer = shell.footer;
     let Some(entry) = ui.tasks.notes.selected_entry().cloned() else {
-        frame.render_widget(
-            Paragraph::new("暂无笔记").style(Style::default().fg(ui.palette.dim)),
-            content_area,
-        );
+        super::detail::empty(frame, ui, shell.body, "暂无笔记");
+        if let Some(footer) = footer {
+            super::detail::footer_controls(
+                frame,
+                ui,
+                footer,
+                &[(super::tasks::Action::BackToChat, "Tab 回对话")],
+            );
+        }
         return;
     };
-    let width = content_area.width.max(1) as usize;
+    let width = shell.body.width.max(1) as usize;
     let content = match load_content(&mut ui.tasks.notes, &entry) {
         Ok(text) => text,
         Err(error) => format!("无法读取笔记：{error}"),
@@ -367,7 +373,7 @@ pub(super) fn draw_detail(
     let related = related_tasks(records, &entry.name);
     if !related.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled("相关任务".to_string(), head)));
+        lines.push(super::detail::section_header("相关任务", &ui.palette));
         for task in related {
             let title = task.title.lines().map(str::trim).find(|s| !s.is_empty()).unwrap_or(&task.id);
             let row_index = lines.len();
@@ -381,52 +387,35 @@ pub(super) fn draw_detail(
             related_hits.push((row_index, task.id.clone()));
         }
     }
-    let height = area.height as usize;
-    let detail_pad = super::DETAIL_BOTTOM_PAD.min(height.saturating_sub(1));
-    lines.extend((0..detail_pad).map(|_| Line::default()));
-    ui.tasks.detail_max = lines.len().saturating_sub(height);
-    ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
-    let start = ui.tasks.detail_scroll;
-    let visible: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
+    let mut scroll = ui.tasks.detail_scroll;
+    let painted = shell.paint(frame, ui, &mut scroll, Vec::new(), lines, None);
+    ui.tasks.detail_scroll = scroll;
+    if let Some(footer) = footer {
+        super::detail::footer_controls(
+            frame,
+            ui,
+            footer,
+            &[(super::tasks::Action::BackToChat, "Tab 回对话")],
+        );
+    }
+    let view = painted.body.height as usize;
     for (row, task_id) in related_hits {
-        if row < start || row >= start + height {
+        let Some(&first) = painted.row_of.get(row) else {
+            continue;
+        };
+        if first < painted.start || first >= painted.start.saturating_add(view) {
             continue;
         }
-        let y = content_area.y + (row - start) as u16;
         ui.tasks.hits.push((
             Rect {
-                y,
+                y: painted.body.y + (first - painted.start) as u16,
                 height: 1,
-                width: content_area.width,
-                ..content_area
+                width: painted.body.width,
+                ..painted.body
             },
             super::tasks::Action::JumpTask(task_id),
         ));
     }
-    ui.transcript_origin = (content_area.x, content_area.y);
-    ui.transcript_size = (content_area.width, content_area.height);
-    ui.selectable_lines = visible
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect()
-        })
-        .collect();
-    let visible = visible
-        .into_iter()
-        .enumerate()
-        .map(|(row, line)| super::frame::highlight_selection(ui, row, line))
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(visible), content_area);
-    paint::scrollbar(
-        frame,
-        area,
-        ui.tasks.detail_max + height,
-        ui.tasks.detail_scroll,
-        &ui.palette,
-    );
 }
 
 fn fit_plain(text: &str, max: usize) -> String {

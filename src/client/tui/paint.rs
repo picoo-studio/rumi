@@ -18,10 +18,11 @@ pub(super) const DETAIL_PAD_X: u16 = 2;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
 pub(super) const SUGGEST_MAX_WIDTH: usize = 72;
 
-/// 详情正文区：左右各留 [`DETAIL_PAD_X`]，右侧再留 [`SCROLLBAR_RESERVE`]。
+/// 详情正文区：左侧留 [`DETAIL_PAD_X`]，右侧只留 [`SCROLLBAR_RESERVE`]。
+/// 右侧不再叠一层 [`DETAIL_PAD_X`]：预留里已有「1 列内容间距」，重叠会把正文右边缘
+/// 比对话页少 2 列，滚动条外的空白从 1 列变 3 列（三页对齐测试按右侧止于 `width - 3` 校验）。
 pub(super) fn detail_inner(area: Rect) -> Rect {
-    let right = SCROLLBAR_RESERVE.saturating_add(DETAIL_PAD_X);
-    let inset = DETAIL_PAD_X.saturating_add(right);
+    let inset = DETAIL_PAD_X.saturating_add(SCROLLBAR_RESERVE);
     if area.width <= inset {
         return Rect {
             width: area.width.saturating_sub(SCROLLBAR_RESERVE).max(1),
