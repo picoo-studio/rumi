@@ -290,14 +290,26 @@ pub fn verify(data: &Path, root: &Path) -> Result<Vec<Entry>, String> {
 /// 共享日志不动。调用方先经 hub 删除（cleared），这里再落盘。返回移除的任务数。
 pub fn remove(data: &Path, root: &Path) -> Result<usize, String> {
     let index = verify(data, root)?;
+    remove_verified(data, root, &index)
+}
+
+/// 同 [`remove`]，但复用调用方已校验过的索引。
+///
+/// 调用方先经 hub 删除再落盘，hub 会改写任务记录（`deleted` / `updated_ms`），
+/// 再跑一次 [`verify`] 会把这份改写当成「源文件归档后又变了」而整体失败，
+/// 结果 archived 标记和 t/、out/ 清理都没做。所以删除后只认索引，不重验源文件。
+pub fn remove_verified(data: &Path, root: &Path, index: &[Entry]) -> Result<usize, String> {
     let phases = last_phases(data);
     let mut n = 0;
-    for entry in &index {
+    for entry in index {
         let Some(mut rec) = task::load(data, &entry.id) else {
             continue;
         };
+        // 已被 hub 删掉的记录：updated_ms 必然变过，只补 archived 标记与本任务文件。
+        let already_deleted = rec.deleted && rec.archived.is_empty();
         // 归档后状态变了（被续跑等）：不移除。
-        if rec.updated_ms != entry.updated_ms || (!rec.deleted && eligible(&rec, &phases).is_err())
+        if !already_deleted
+            && (rec.updated_ms != entry.updated_ms || eligible(&rec, &phases).is_err())
         {
             continue;
         }
@@ -472,4 +484,62 @@ pub fn date_of(ms: i64, tz: &str) -> String {
     let days = (ms / 60_000 + off).div_euclid(1440);
     let (y, m, d) = super::cron_expr::civil_from_days(days);
     format!("{y:04}{m:02}{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved_task(data: &Path, id: &str, updated_ms: u64) {
+        let rec = TaskRecord {
+            id: id.into(),
+            title: "fictional title".into(),
+            goal: "fictional goal".into(),
+            status: TaskStatus::Done,
+            jobs: vec![id.into()],
+            created_ms: 1,
+            updated_ms,
+            ..Default::default()
+        };
+        task::save(data, &rec).unwrap();
+    }
+
+    /// hub 先删、落盘后校验：记录被改写后不得再拿源文件去比对归档。
+    #[test]
+    fn remove_verified_finishes_after_hub_delete() {
+        let data = crate::test_util::scratch();
+        let id = "fictional-task";
+        std::fs::create_dir_all(log(&data).join("t")).unwrap();
+        saved_task(&data, id, 1_000);
+        let transcript = log(&data).join("t").join(format!("0001-{id}"));
+        std::fs::write(&transcript, b"transcript").unwrap();
+
+        let plan = plan(&data, 10);
+        assert_eq!(plan.entries.len(), 1, "skipped: {:?}", plan.skipped);
+        let root = archive(&data, "2026-12-01", &plan).unwrap();
+        let index = load_index(&root).unwrap();
+
+        // hub 删除：deleted 变 true，updated_ms 被改写。
+        let mut rec = task::load(&data, id).unwrap();
+        rec.deleted = true;
+        rec.updated_ms = 2_000;
+        task::save(&data, &rec).unwrap();
+
+        // 旧路径此时必然报「源文件归档后又变了」，一行都落不了盘。
+        let error = remove(&data, &root).unwrap_err();
+        assert!(error.contains("源文件归档后又变了"), "got {error}");
+
+        // 复用已校验索引：补 archived 标记，并清掉本任务的 t/ 文件。
+        assert_eq!(remove_verified(&data, &root, &index).unwrap(), 1);
+        let rec = task::load(&data, id).unwrap();
+        assert!(rec.deleted);
+        assert!(
+            rec.archived.ends_with(id),
+            "archived should point at the archive dir, got {:?}",
+            rec.archived
+        );
+        assert!(!transcript.exists());
+
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

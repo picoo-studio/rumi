@@ -254,7 +254,8 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
                 .await
                 .map_err(|error| format!("hub 删除 {} 失败，停止移除：{error}", entry.id))?;
             }
-            let removed = archive_clean::remove(&data, &dir)?;
+            // 索引刚在上面校验过；hub 删除会改写记录，不能再拿源文件重校验一次。
+            let removed = archive_clean::remove_verified(&data, &dir, &index)?;
             Ok(
                 json!({"phase":"clean_remove","date":date,"removed":removed,"dir":dir.display().to_string()}),
             )
