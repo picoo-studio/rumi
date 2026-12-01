@@ -687,7 +687,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if missing or not unique), rename (change the filename; new_name must not already exist; then retarget references in other notes), merge (write content to target, delete the source notes, retarget references; target may be one of the sources; all-or-nothing), delete (remove one note; if others still mention it, the result lists them and does not rewrite them), get (read full text), list (name/bytes/mtime, newest first; count is returned rows, total the full count). Content is capped at 32KB per note: notes are the recall layer, so put bulk text in a workspace file. Writes over 8KB, R- rules over 6KB, and note counts over 200/500 or a 4MB directory come back with a warn field. It never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
+        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。限额：单篇 32KB 硬限；写入超过 8KB、R- 超过 6KB、篇数超过 200/500 或目录超过 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
     }
 
     fn parameters(&self) -> Value {

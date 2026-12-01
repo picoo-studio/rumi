@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话：list/create/get/history/send/answer/stop。使用 session_id 标识会话；绑定任务的会话只在我们这边还没发过消息时允许 send 一次（发第一条指令；AIDE 自己的欢迎语不算）；之后不能用 send/answer 续聊（任务待确认项用 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复）；create 只收 title；在任务里创建会自动挂到当前任务，否则用 rumi_task.link(kind=aide, session_id) 关联。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话，用 session_id 标识。绑定任务的会话只在我们这边还没发过消息时允许 send 一次（AIDE 自己的欢迎语不算），之后 send/answer 都会被拒；任务卡待确认项走 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复。create 只收 title。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {
@@ -617,8 +617,8 @@ mod tests {
     fn description_contains_fact_boundaries() {
         let tool = Aide;
         let description = tool.description();
-        assert!(description.contains("Report only returned state and success semantics"));
-        assert!(description.contains("acceptance is not proof of completion or a final reply"));
+        assert!(description.contains("不代表工作已完成或获得最终回复"));
+        assert!(description.contains("之后 send/answer 都会被拒"));
         let schema = tool.parameters().to_string();
         assert!(!schema.contains("magic_link"), "{schema}");
         assert!(schema.contains("session_id"));

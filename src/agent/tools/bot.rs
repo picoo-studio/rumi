@@ -167,7 +167,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "管理已配置的 bot 身份、普通会话和 bot 间消息：create/list/get/update/archive、start_session/stop_session/list_sessions、send/list_messages。start_session 只打开普通会话。send 仅用于非任务会话中的 bot 间通知；任务会话中拒绝发送。"
+        "管理已配置的 bot 身份、普通会话和 bot 间消息。start_session 只打开普通会话。send 仅用于非任务会话中的 bot 间通知；任务会话中拒绝发送。"
     }
 
     fn parameters(&self) -> Value {
