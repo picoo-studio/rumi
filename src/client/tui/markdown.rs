@@ -582,7 +582,8 @@ fn paint_inline(
     let mut spans = Vec::new();
     let mut i = 0;
     let mut plain = 0;
-    let term_style = base.fg(ui.palette.term).add_modifier(Modifier::UNDERLINED);
+    // 词条只靠下划线区分，不改字色，与正文保持同一前景。
+    let term_style = base.add_modifier(Modifier::UNDERLINED);
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap();
         if ch == '@' && lead_boundary(text, i) {
@@ -1354,7 +1355,11 @@ mod tests {
             .flatten()
             .find(|span| span.content.as_ref() == "词条")
             .expect("term span");
-        assert_eq!(term.style.fg, Some(ui.palette.term));
+        assert_eq!(
+            term.style.fg,
+            Some(ui.palette.self_corner),
+            "词条不再改字色"
+        );
         assert!(term.style.add_modifier.contains(Modifier::UNDERLINED));
         assert!(rows
             .iter()
@@ -1371,7 +1376,11 @@ mod tests {
             .flatten()
             .find(|span| span.content.as_ref() == "重点词条")
             .expect("term span");
-        assert_eq!(term.style.fg, Some(ui.palette.term));
+        assert_eq!(
+            term.style.fg,
+            Some(ui.palette.self_corner),
+            "词条不再改字色"
+        );
         assert!(term.style.add_modifier.contains(Modifier::BOLD));
         assert!(term.style.add_modifier.contains(Modifier::UNDERLINED));
     }
@@ -1389,8 +1398,8 @@ mod tests {
             !rows
                 .iter()
                 .flatten()
-                .any(|span| span.style.fg == Some(ui.palette.term)),
-            "非法标记不应上词条色：{rows:?}"
+                .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED)),
+            "非法标记不应带下划线：{rows:?}"
         );
     }
 
@@ -1406,7 +1415,8 @@ mod tests {
             .flatten()
             .find(|span| span.content.as_ref() == "词条")
             .expect("term span");
-        assert_eq!(term.style.fg, Some(ui.palette.term));
+        assert_eq!(term.style.fg, Some(ui.palette.self_corner));
+        assert!(term.style.add_modifier.contains(Modifier::UNDERLINED));
         let mention = rows
             .iter()
             .flatten()
@@ -1472,7 +1482,8 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.as_ref() == "rumi")
             .expect("rumi");
-        assert_eq!(rumi.style.fg, Some(ui.palette.term));
+        assert!(rumi.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(rumi.style.fg, Some(ui.palette.self_corner));
         assert_eq!(
             link_of(&lines, "rumi"),
             Some(DictLink {
@@ -1498,7 +1509,8 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.as_ref() == "Magic AI")
             .expect("Magic AI span");
-        assert_eq!(magic.style.fg, Some(ui.palette.term));
+        assert!(magic.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(magic.style.fg, Some(ui.palette.self_corner));
         assert_eq!(
             link_of(&lines, "Magic AI"),
             Some(DictLink {
@@ -1511,7 +1523,7 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.as_ref().contains("rumi_task"));
         assert!(
-            rumi_task.is_some_and(|span| span.style.fg != Some(ui.palette.term)),
+            rumi_task.is_some_and(|span| !span.style.add_modifier.contains(Modifier::UNDERLINED)),
             "rumi 不应吃掉 rumi_task：{:?}",
             linked_spans(&lines)
         );
@@ -1550,7 +1562,11 @@ mod tests {
                 .flat_map(|line| line.spans.iter())
                 .find(|span| span.content.as_ref() == name)
                 .unwrap_or_else(|| panic!("{name}"));
-            assert_eq!(span.style.fg, Some(ui.palette.term), "{name}");
+            assert_eq!(span.style.fg, Some(ui.palette.self_corner), "{name}");
+            assert!(
+                span.style.add_modifier.contains(Modifier::UNDERLINED),
+                "{name} 应带下划线"
+            );
             assert_eq!(
                 link_of(&lines, name),
                 Some(DictLink {
@@ -1577,7 +1593,8 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.as_ref() == "#rumi")
             .expect("#rumi");
-        assert_eq!(rumi.style.fg, Some(ui.palette.term));
+        assert!(rumi.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(rumi.style.fg, Some(ui.palette.self_corner));
         assert!(rumi.style.add_modifier.contains(Modifier::UNDERLINED));
         assert_eq!(
             link_of(&lines, "#rumi"),
@@ -1608,12 +1625,12 @@ mod tests {
         let marked: Vec<_> = lines
             .iter()
             .flat_map(|line| line.spans.iter())
-            .filter(|span| span.style.fg == Some(ui.palette.term))
+            .filter(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))
             .map(|span| span.content.as_ref().to_string())
             .collect();
         assert!(
             marked.is_empty(),
-            "未入典或边界不满足的 # 文本不应上色：{marked:?}"
+            "未入典或边界不满足的 # 文本不应带下划线：{marked:?}"
         );
     }
 
@@ -1625,13 +1642,15 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.as_ref() == "#Magic AI")
             .expect("#Magic AI");
-        assert_eq!(magic.style.fg, Some(ui.palette.term));
+        assert!(magic.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(magic.style.fg, Some(ui.palette.self_corner));
         let ai = lines
             .iter()
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.as_ref() == "#AI")
             .expect("#AI");
-        assert_eq!(ai.style.fg, Some(ui.palette.term));
+        assert!(ai.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(ai.style.fg, Some(ui.palette.self_corner));
         let _ = ui;
     }
 
@@ -1668,11 +1687,11 @@ mod tests {
             .iter()
             .flat_map(|line| line.spans.iter())
             .any(|span| span.content.as_ref() == "rumi"
-                && span.style.fg == Some(ui.palette.term)));
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)));
         assert!(lines
             .iter()
             .flat_map(|line| line.spans.iter())
             .any(|span| span.content.as_ref() == "#追问"
-                && span.style.fg == Some(ui.palette.term)));
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)));
     }
 }
