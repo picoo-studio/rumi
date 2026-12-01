@@ -407,8 +407,9 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
             )
         }
         Action::Verify => {
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
             let acceptance_result = require_acceptance_result(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             request_mutating(
                 data,
@@ -544,8 +545,9 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             .await
         }
         Action::Verify => {
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
             let acceptance_result = require_acceptance_result(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             request_mutating_async(
                 data,
