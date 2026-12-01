@@ -7,6 +7,12 @@
 - `rumi_task`：跨会话任务状态、分派与正式验收。任务状态与验收结论写在任务记录中；进度不单独写入，读取时按 `rumi_plan` 的步骤与任务状态汇总。
 - `rumi_plan`：当前会话内的目标、步骤、进度和待检查清单；计划与步骤只经此入口更新。不承担跨会话任务状态或正式验收记录。
 - `rumi_note`：长期规则、约定、项目资料和日记。笔记使用 PARA 前缀命名；这是持久笔记的唯一入口。
+- 取笔记前先 `list` 确认名字，不猜文件名；`get` 不存在的笔记只回报「笔记不存在」。
+  来源：
+  1a22d2d3ba2-1ba@2026-11-30 23:57:48
+  1a22d53060f-312@2026-12-01 00:39:05
+  1a22dd44aa4-319@2026-12-01 03:00:17
+  （4 次，3 会话，sig 6cf8cb12242f/b5dab3f1b362/7aa03a1632e2）
 - 短记忆与笔记分工：只存短的身份与偏好——bot 身份文本（`display_name` ≤40 字、`description` ≤200 字）与每人偏好（≤200 字），超长直接拒绝、不截断。可复用的知识、规则和约定一律写 `rumi_note` 笔记，不塞进 bot 记录或偏好。
 
 ## 协作会话与执行端
@@ -22,7 +28,23 @@
 
 - `read`、`search`、`list`：读取、检索和浏览工作区内容；优先用这些工具读取和搜索。
 - `write`、`edit`、`shell`：在授权范围内创建或修改工作区文件、执行本地命令。局部修改用 `edit`，新文件或整篇重写用 `write`；`shell` 不作为默认文件读取方式。
+- `shell` 只接受 `{"command":"<整条命令行>"}` 加可选 `cwd`、`timeout_secs`；把别的工具的字段塞进 `shell` 会直接报「需要非空字符串参数 command」。
+  来源：
+  1a22cf8a342-91@2026-11-30 23:00:21
+  1a22d400aa8-286@2026-12-01 00:18:21
+  1a22d4588a5-2af@00:24:21
+  1a22d4951d2-2cd@00:28:29
+  1a22d56cb00-331@00:43:12
+  （7 次，5 会话，sig 1d5ff7c9ad5f 等）
 - 代码仓库里的文件用工作区工具操作；持久 notes 只能通过 `rumi_note` 管理，不能用工作区工具或 shell 写入。
+- `read`、`search`、`list`、`edit`、`write` 只覆盖主 checkout；worktree 在主 checkout 之外，报 outside 后立即改用 `shell`（`rg -n`/`sed -n`/`cat`，带 `cwd`），不用工作区工具重试同一路径。
+  来源：
+  1a22d2d3ba2-1ba@2026-11-30 23:57:48
+  1a22d4951d2-2cd@2026-12-01 00:28:29
+  1a22d59ccf8-346@00:46:29
+  1a22d605174-377@00:53:36
+  1a22d63b969-8@00:57:19
+  （12 次 outside，5 会话，sig e7b3419218ed/599e1b9ac688/7080527f98fb）
 
 ## 路由规则
 
@@ -37,3 +59,12 @@
 - `rumi_task.answer` 只提交任务卡当前待确认项；继续/恢复任务分别使用现有 `resume` 或 `start` action。工具没有 `rumi_task.continue` action。
 - 工具调用成功回执只说明请求被受理；需要判断工作结果时，回读任务记录或 AIDE history。
 - 只有当前数据目录 `permissions.json` allowlist 明确允许的工具才可调用；工作台提示不授予权限。
+
+## 定时任务
+
+- `rumi_cron.update` 只改 `patch` 里的白名单字段（`name`/`schedule`/`tz`/`machine`/`runner`/`card`/`on_miss`/`on_overlap`/`on_fail`/`enabled`/`dry_run`/`confirm_first`/`self_heal`）；`goal`/`scope_note`/`def` 只在 `create` 时定，之后报「不可更新字段」；顶层只接受 `action`/`id`/`from`/`date`/`name`/`def`/`patch`，塞 `parameters` 或把 `confirm_first` 放顶层会被拒。目标改不了就新建一张，不连试字段。
+  来源：
+  1a22cc99224-25@2026-11-30 22:08:57
+  1a22ccc6828-3b@2026-11-30 22:13:15
+  1a22ccff274-57@2026-11-30 22:16:13
+  （6 次，3 会话）
