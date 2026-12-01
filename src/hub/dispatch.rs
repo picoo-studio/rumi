@@ -623,6 +623,7 @@ impl Inner {
                 resources,
                 depends_on,
                 from,
+                acceptance,
             } => {
                 let from = from.trim();
                 if !from.is_empty() && !valid_source(from) {
@@ -653,12 +654,31 @@ impl Inner {
                         None,
                     )?
                     .ok_or("任务已并入现有任务，未新建任务")?;
-                Ok(serde_json::json!({
+                // 验收项前移：建卡时就落库，否则完成门禁一直到收尾才第一次看到验收清单。
+                let clearance = if acceptance.is_empty() {
+                    String::new()
+                } else {
+                    match crate::dispatch_log::task::load(&self.data, &task_id) {
+                        Some(mut rec) => {
+                            rec.acceptance = acceptance;
+                            match crate::dispatch_log::task::save(&self.data, &rec) {
+                                Ok(()) => String::new(),
+                                Err(error) => format!("验收项未写入：{error}"),
+                            }
+                        }
+                        None => "验收项未写入：任务记录不可读".to_string(),
+                    }
+                };
+                let mut out = serde_json::json!({
                     "task_id": task_id,
                     "phase": "created",
                     "status": "queued",
                     "note": "已创建后台任务并开始排队/执行，尚未完成"
-                }))
+                });
+                if !clearance.is_empty() {
+                    out["acceptance_warning"] = serde_json::json!(clearance);
+                }
+                Ok(out)
             }
             crate::agent::tools::task::TaskToolRequest::Handoff {
                 task_id,

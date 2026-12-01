@@ -45,6 +45,8 @@ pub(crate) enum TaskToolRequest {
         resources: Vec<String>,
         depends_on: Vec<String>,
         from: String,
+        /// 建卡即带验收项；空表示由后续 rumi_plan 补。
+        acceptance: Vec<String>,
     },
     /// 转交给另一个执行者（仅 action=handoff 使用）。
     Handoff {
@@ -183,6 +185,9 @@ struct TaskArgs {
     from: Option<String>,
     #[serde(default)]
     acceptance_result: Option<Vec<rumi_core::protocol::AcceptanceResult>>,
+    /// create 时的验收项清单。
+    #[serde(default)]
+    acceptance: Option<Vec<String>>,
 }
 
 impl Tool for Task {
@@ -306,6 +311,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
+                    acceptance: args.acceptance.clone().unwrap_or_default(),
                 },
             )?;
             note_duplicate(&mut out, duplicate);
@@ -437,6 +443,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
+                    acceptance: args.acceptance.clone().unwrap_or_default(),
                 },
             )
             .await?;
@@ -1849,6 +1856,7 @@ mod tests {
                     resources: Vec::new(),
                     depends_on: Vec::new(),
                     from: "fictional-owner".into(),
+                    acceptance: Vec::new(),
                 },
             )
         })
@@ -1875,6 +1883,7 @@ mod tests {
                     resources: Vec::new(),
                     depends_on: Vec::new(),
                     from: "fictional-owner".into(),
+                    acceptance: Vec::new(),
                 },
             )
         })
