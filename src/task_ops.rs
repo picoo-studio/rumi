@@ -145,11 +145,19 @@ pub(crate) fn board_row(record: &task::TaskRecord) -> BoardRow {
     }
 }
 
-pub(crate) fn board_data(data: &Path, done_limit: usize) -> Board {
+/// done 分组单次最多返回的条数：足够看最近完成，不足以把上下文撑大。
+pub(crate) const DONE_HARD_MAX: usize = 20;
+
+/// `done_limit` 为 None 时不返回任何已完成任务；归档任务一律不上板。
+pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
     let mut recs = task::list(data);
     recs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    let done_limit = done_limit.unwrap_or(0).min(DONE_HARD_MAX);
     let mut board = Board::default();
     for rec in recs {
+        if !rec.archived.is_empty() {
+            continue;
+        }
         let row = board_row(&rec);
         if rec
             .confirmation
@@ -162,7 +170,7 @@ pub(crate) fn board_data(data: &Path, done_limit: usize) -> Board {
         match rec.status {
             task::TaskStatus::Queued | task::TaskStatus::Running => board.running.push(row),
             task::TaskStatus::Done => {
-                if board.done.len() < done_limit.max(1) {
+                if board.done.len() < done_limit {
                     board.done.push(row);
                 }
             }
@@ -477,11 +485,38 @@ mod tests {
         assert_eq!(running.external_links.len(), 1);
         assert_eq!(running.external_links[0].kind, "pr");
         assert_eq!(running.external_links[0].label, "PR-42");
-        let board = board_data(&data, 1);
+        let board = board_data(&data, Some(1));
         assert_eq!(board.running.len(), 1);
         assert_eq!(board.running[0].id, "fiction-running");
         assert_eq!(board.done.len(), 1);
         assert_eq!(board.done[0].id, "fiction-done");
+        // 不传 done_limit 就不返回已完成任务。
+        assert!(board_data(&data, None).done.is_empty());
+        // 归档卡在任何分组都不上板。
+        let mut archived = task::load(&data, "fiction-done").unwrap();
+        archived.archived = "log/archive/fiction".into();
+        task::save(&data, &archived).unwrap();
+        assert!(board_data(&data, Some(20)).done.is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn board_done_respects_hard_cap() {
+        let data = crate::test_util::scratch();
+        for index in 0..DONE_HARD_MAX + 5 {
+            task::save(
+                &data,
+                &task::TaskRecord {
+                    id: format!("fiction-done-{index}"),
+                    title: format!("虚构已完成 {index}"),
+                    status: task::TaskStatus::Done,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let board = board_data(&data, Some(1000));
+        assert_eq!(board.done.len(), DONE_HARD_MAX);
         std::fs::remove_dir_all(data).unwrap();
     }
 

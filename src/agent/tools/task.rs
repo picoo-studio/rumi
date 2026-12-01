@@ -188,6 +188,9 @@ struct TaskArgs {
     /// create 时的验收项清单。
     #[serde(default)]
     acceptance: Option<Vec<String>>,
+    /// list 的状态筛选；不传只看活跃任务。
+    #[serde(default)]
+    status: Option<String>,
 }
 
 impl Tool for Task {
@@ -292,7 +295,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     match action {
-        Action::List => list_tasks(data, args.limit),
+        Action::List => list_tasks(data, args.limit, args.status.as_deref()),
         Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
@@ -424,7 +427,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     match action {
-        Action::List => list_tasks(data, args.limit),
+        Action::List => list_tasks(data, args.limit, args.status.as_deref()),
         Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
@@ -751,11 +754,27 @@ fn resolve_reassign_from(
     Ok(from)
 }
 
-fn list_tasks(data: &Path, limit: Option<usize>) -> Result<Value, String> {
+fn list_tasks(
+    data: &Path,
+    limit: Option<usize>,
+    status: Option<&str>,
+) -> Result<Value, String> {
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
-    let mut records = crate::dispatch_log::task::list(data);
+    // 默认只给活跃任务：已完成/已取消的历史卡不进初始化上下文。
+    let mut records = match status.map(str::trim).filter(|want| !want.is_empty()) {
+        Some(want) => {
+            let want = want.to_ascii_lowercase();
+            crate::dispatch_log::task::list(data)
+                .into_iter()
+                .filter(|record| {
+                    record.archived.is_empty() && record.status.as_str() == want.as_str()
+                })
+                .collect()
+        }
+        None => crate::dispatch_log::task::list_open(data),
+    };
     records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(limit) = limit {
         records.truncate(limit.max(1));
@@ -767,15 +786,28 @@ fn list_tasks(data: &Path, limit: Option<usize>) -> Result<Value, String> {
                 "id": record.id,
                 "status": record.status.as_str(),
                 "title": record.title,
-                "goal": record.goal,
+                "headline": list_headline(&record),
                 "updated_ms": record.updated_ms,
-                "cursor": record.cursor,
-                "steps": record.steps,
-                "result": record.result,
             })
         })
         .collect();
-    Ok(json!({"phase":"listed","tasks":tasks}))
+    Ok(json!({
+        "phase": "listed",
+        "tasks": tasks,
+        "note": "只含活跃任务；步骤与结果用 show 取，已完成/已取消须显式传 status"
+    }))
+}
+
+/// 列表用的轻量一行摘要：当前步骤标题，退化为结果首行。
+fn list_headline(record: &crate::dispatch_log::task::TaskRecord) -> String {
+    if let Some(step) = record
+        .steps
+        .iter()
+        .find(|step| step.n == record.cursor && !step.title.trim().is_empty())
+    {
+        return crate::clip_head(step.title.trim(), 120);
+    }
+    crate::clip_head(crate::first_line(&record.result), 120)
 }
 
 fn show_task(data: &Path, id: &str) -> Result<Value, String> {
@@ -804,7 +836,7 @@ fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> 
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
-    let board = crate::task_ops::board_data(data, done_limit.unwrap_or(10));
+    let board = crate::task_ops::board_data(data, done_limit);
     Ok(json!({"phase":"board","board":board}))
 }
 
@@ -1337,6 +1369,43 @@ mod tests {
 
     fn sample_args(action: &str) -> Value {
         json!({ "action": action })
+    }
+
+    #[test]
+    fn list_defaults_to_open_tasks_with_light_fields() {
+        let data = crate::test_util::scratch();
+        for (id, status) in [
+            ("fiction-live", TaskStatus::Running),
+            ("fiction-done", TaskStatus::Done),
+            ("fiction-cancelled", TaskStatus::Cancelled),
+        ] {
+            let mut rec = TaskRecord {
+                id: id.into(),
+                title: format!("{id} 标题"),
+                result: "虚构结果正文".into(),
+                ..Default::default()
+            };
+            rec.status = status;
+            rec.archived = if id == "fiction-cancelled" {
+                "log/archive/fiction".into()
+            } else {
+                String::new()
+            };
+            task::save(&data, &rec).unwrap();
+        }
+        let listed = list_tasks(&data, None, None).unwrap();
+        let rows = listed["tasks"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["id"], "fiction-live");
+        // 行内不再带详情字段。
+        assert!(rows[0].get("steps").is_none());
+        assert!(rows[0].get("result").is_none());
+        assert!(rows[0].get("goal").is_none());
+        assert!(rows[0].get("headline").is_some());
+        // 显式给 status 才查历史。
+        let done = list_tasks(&data, None, Some("done")).unwrap();
+        assert_eq!(done["tasks"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

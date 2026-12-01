@@ -1027,6 +1027,20 @@ pub fn list(data: &Path) -> Vec<TaskRecord> {
     list_in_repo(data, None)
 }
 
+/// 已关闭：完成或取消。两者都不再需要出现在初始化上下文里。
+pub fn is_closed(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
+}
+
+/// 活跃任务（未删除、未归档、未关闭）。初始化与默认列表只该看到这些。
+pub fn list_open(data: &Path) -> Vec<TaskRecord> {
+    let records: Vec<TaskRecord> = snapshots(data)
+        .into_iter()
+        .filter(|record| record.archived.is_empty() && !is_closed(record.status))
+        .collect();
+    project_records(data, records, None)
+}
+
 /// 详情与列表共用事件投影，但不为单卡查询重算所有提出人的视图。
 pub fn projected(data: &Path, id: &str) -> Option<TaskRecord> {
     project_records(data, vec![load(data, id)?], None).pop()
