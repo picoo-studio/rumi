@@ -9,6 +9,7 @@ pub(crate) mod job_loop;
 pub(crate) mod llm;
 pub(crate) mod local_model;
 pub(crate) mod mid_compact;
+pub(crate) mod plan_notice;
 pub(crate) mod rig_hook;
 pub(crate) mod rig_loop;
 pub(crate) mod rig_memory;

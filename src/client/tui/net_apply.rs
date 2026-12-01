@@ -100,6 +100,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         | ServerMsg::DevicePing { .. }
         | ServerMsg::DeviceReply { .. }
         | ServerMsg::RunnerDrainAck { .. } => {}
+        // 计划回执只进执行端上下文；TUI 主循环已把它投进收件箱，这里不再重复提示。
+        ServerMsg::PlanRejected { .. } => {}
         ServerMsg::TaskAnswerWithdrawReceipt {
             answer,
             accepted,

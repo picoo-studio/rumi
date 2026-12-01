@@ -3079,6 +3079,40 @@ mod progress_tests {
     }
 
     #[test]
+    fn zero_step_card_keeps_progress_track_in_events() {
+        // 对话委托卡没有 plan，steps 永远是空的。
+        // 轨迹不是丢了：每轮进展落进 rec.events，投影层（task_ops::display_steps 与
+        // 任务快照 task.steps）在 steps 为空时改用 events，所以详情页与 rumi_task.show
+        // 都看得到这条执行轨迹。这条用例钉住这个兜底，别再当成「没步」。
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-delegated".into(),
+            title: "虚构委托卡".into(),
+            status: TaskStatus::Running,
+            runner: "rumi".into(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        std::fs::create_dir_all(dir(&data).join("job")).unwrap();
+        std::fs::write(
+            dir(&data).join("job").join("fictional-job"),
+            "fictional-delegated",
+        )
+        .unwrap();
+
+        on_progress(&data, "fictional-job", "第 1 轮推理 → 读文件\n看到甲乙两处");
+        on_progress(&data, "fictional-job", "第 2 轮推理 → 改代码\n改了丙");
+
+        let rec = load(&data, "fictional-delegated").unwrap();
+        assert!(rec.steps.is_empty(), "steps={}", rec.steps.len());
+        assert_eq!(rec.events.len(), 2);
+        assert_eq!(rec.events[0].title, "第 1 轮推理 → 读文件");
+        assert_eq!(rec.events[0].summary, "看到甲乙两处");
+        assert_eq!(rec.events[1].status, StepStatus::Running);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn completion_gate_uses_same_normalized_matching() {
         let mut rec = TaskRecord {
             id: "fictional-task".into(),

@@ -172,6 +172,14 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         if let Some(label) = super::tasks::thinking_toggle_label(ui) {
             actions.push(("t", label));
         }
+        actions.push((
+            "v",
+            if super::tasks::events_open(ui) {
+                "回详情"
+            } else {
+                "事件"
+            },
+        ));
     } else if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
     } else if holding {

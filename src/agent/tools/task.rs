@@ -827,6 +827,8 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
             "goal": record.goal,
             "status": record.status.as_str(),
             "cursor": record.cursor,
+            // 背景索引：只给 links，不给 events（events 只在 TUI 里看）。
+            "links": crate::task_ops::links_note_first(&record),
             "steps": record.steps,
             "result": record.result,
             "updated_ms": record.updated_ms
@@ -1487,6 +1489,49 @@ mod tests {
             let error = execute(&data, &args).unwrap_err();
             assert!(error.contains(expect), "expect `{expect}`, got `{error}`");
         }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn show_links_note_first_without_events() {
+        let data = crate::test_util::scratch();
+        let mut record = TaskRecord {
+            id: "fictional-links".into(),
+            title: "fictional links".into(),
+            status: TaskStatus::Running,
+            ..Default::default()
+        };
+        record.external_links.push(rumi_core::protocol::TaskExternalLink {
+            kind: "pr".into(),
+            r#ref: "42".into(),
+            open: "https://fictional.example/pull/42".into(),
+            label: "PR-42".into(),
+        });
+        record.external_links.push(rumi_core::protocol::TaskExternalLink {
+            kind: "note".into(),
+            r#ref: "Fictional Background".into(),
+            open: String::new(),
+            label: "背景笔记".into(),
+        });
+        record.events.push(rumi_core::protocol::TaskStep {
+            n: 1,
+            title: "fictional event".into(),
+            status: StepStatus::Running,
+            summary: "fictional event body".into(),
+            ..Default::default()
+        });
+        task::save(&data, &record).unwrap();
+
+        let shown = execute(&data, &json!({"action":"show","task_id":"fictional-links"})).unwrap();
+        let links = shown["task"]["links"].as_array().unwrap();
+        assert_eq!(links.len(), 2, "{shown}");
+        assert_eq!(links[0]["kind"], "note", "{shown}");
+        assert_eq!(links[0]["ref"], "Fictional Background");
+        assert_eq!(links[1]["kind"], "pr", "{shown}");
+        // events 只给 TUI 看：show 里连字段都不出现。
+        let text = shown.to_string();
+        assert!(!text.contains("\"events\""), "{shown}");
+        assert!(!text.contains("fictional event"), "{shown}");
         std::fs::remove_dir_all(data).unwrap();
     }
 

@@ -794,6 +794,26 @@ impl Inner {
         Ok(())
     }
 
+    /// 计划没写进卡：留痕，并把原因回给执行端。
+    /// `rumi_plan` 工具早已返回成功，只有这条回执能让模型在下一轮看见失败原因。
+    /// 只在执行端就是本 job 的持有者时投递——门禁失败常因 job 已经不在执行，那时没人可收。
+    fn reject_plan_with_receipt(&mut self, host: &str, job_id: &str, reason: &str) {
+        crate::dispatch_log::task::reject_plan(&self.data, job_id, host, reason);
+        if self
+            .jobs
+            .get(job_id)
+            .is_some_and(|job| job_host(job) == host)
+        {
+            self.send_to(
+                host,
+                &ServerMsg::PlanRejected {
+                    job_id: job_id.to_string(),
+                    reason: reason.to_string(),
+                },
+            );
+        }
+    }
+
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
             ClientMsg::McpConfig { config } => {
@@ -1265,10 +1285,9 @@ impl Inner {
                                 )
                                 .is_none()
                                 {
-                                    crate::dispatch_log::task::reject_plan(
-                                        &self.data,
-                                        &job_id,
+                                    self.reject_plan_with_receipt(
                                         name,
+                                        &job_id,
                                         "任务内容保存失败",
                                     );
                                     self.send_to(
@@ -1286,12 +1305,9 @@ impl Inner {
                             if let Err(error) =
                                 crate::dispatch_log::save_plan(&self.data, &job_id, &items)
                             {
-                                self.send_to(
-                                    name,
-                                    &ServerMsg::Err {
-                                        message: format!("任务计划保存失败：{error}"),
-                                    },
-                                );
+                                let message = format!("任务计划保存失败：{error}");
+                                self.reject_plan_with_receipt(name, &job_id, &message);
+                                self.send_to(name, &ServerMsg::Err { message });
                             } else {
                                 if let Some(job) = self.jobs.get(&job_id) {
                                     let agent = super::util::shown_runner(job);
@@ -1304,10 +1320,9 @@ impl Inner {
                                     )
                                     .is_none()
                                     {
-                                        crate::dispatch_log::task::reject_plan(
-                                            &self.data,
-                                            &job_id,
+                                        self.reject_plan_with_receipt(
                                             name,
+                                            &job_id,
                                             "任务步骤保存失败",
                                         );
                                         self.send_to(
@@ -1324,7 +1339,10 @@ impl Inner {
                                 self.publish_tasks();
                             }
                         }
-                        Err(message) => self.send_to(name, &ServerMsg::Err { message }),
+                        Err(message) => {
+                            self.reject_plan_with_receipt(name, &job_id, &message);
+                            self.send_to(name, &ServerMsg::Err { message });
+                        }
                     }
                 } else {
                     let reason = match self.jobs.get(&job_id) {
@@ -1334,7 +1352,7 @@ impl Inner {
                         Some(job) if job.chat => "对话会话不写任务卡",
                         Some(_) => "不属于当前执行",
                     };
-                    crate::dispatch_log::task::reject_plan(&self.data, &job_id, name, reason);
+                    self.reject_plan_with_receipt(name, &job_id, reason);
                     self.send_to(
                         name,
                         &ServerMsg::Err {

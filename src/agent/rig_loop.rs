@@ -126,12 +126,15 @@ pub(crate) async fn run(
         _ => Vec::new(),
     };
     // 只有任务线接收执行途中的追问；聊天线不接。
+    // 计划回执不同：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
     let followups = Followups::for_job(
         thread_task
             .as_ref()
             .and(opts.source_job_id.clone()),
+        opts.source_job_id.clone(),
     );
     let _inbox = InboxGuard(followups.job_id());
+    let _notice_inbox = PlanNoticeGuard(opts.source_job_id.clone());
     let checkpoint = data.and_then(|dir| {
         if opts.history_key.is_empty() && opts.asker.is_empty() {
             None
@@ -269,6 +272,17 @@ impl Drop for InboxGuard {
     fn drop(&mut self) {
         if let Some(job_id) = &self.0 {
             crate::agent::followup::clear(job_id);
+        }
+    }
+}
+
+/// 本轮结束就丢掉没插入的计划回执：计划属于本轮，旧原因下一轮不再成立。
+struct PlanNoticeGuard(Option<String>);
+
+impl Drop for PlanNoticeGuard {
+    fn drop(&mut self) {
+        if let Some(job_id) = &self.0 {
+            crate::agent::plan_notice::clear(job_id);
         }
     }
 }

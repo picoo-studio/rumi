@@ -13,7 +13,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
+use rumi_core::protocol::{
+    ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, Todo, RUMI,
+};
 
 use super::{paint, Kind, UiState, View};
 
@@ -40,6 +42,8 @@ pub(super) struct State {
     goal_toggle: bool,
     expanded_thinking: Option<String>,
     thinking_toggle: bool,
+    /// 事件只读面板：事件只在本机读、只在 TUI 里看，不进协议也不进 rumi_task。
+    events: Option<EventsPane>,
     tabs: [Rect; 2],
     page_area: Rect,
     list: Rect,
@@ -157,6 +161,11 @@ struct Plan {
     items: Vec<Todo>,
 }
 
+struct EventsPane {
+    task_id: String,
+    events: Vec<TaskStep>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct DetailLayoutKey {
     task_id: String,
@@ -165,6 +174,8 @@ struct DetailLayoutKey {
     palette: crate::client::theme::Palette,
     expanded_goal: bool,
     expanded_thinking: bool,
+    /// 事件面板开着时详情整块替换，缓存也得跟着失效。
+    events_open: bool,
     focus: Option<usize>,
     draft_choice: Option<String>,
     draft_text: String,
@@ -1771,6 +1782,7 @@ fn select_task_row(ui: &mut UiState, id: String) {
     ui.tasks.goal_toggle = false;
     ui.tasks.expanded_thinking = None;
     ui.tasks.thinking_toggle = false;
+    ui.tasks.events = None;
 }
 
 fn pending_task_refs<'a>(ui: &UiState, records: &'a [&Task]) -> Vec<&'a Task> {
@@ -2321,6 +2333,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         );
     }
 
+    let events_open = ui
+        .tasks
+        .events
+        .as_ref()
+        .is_some_and(|pane| pane.task_id == task.id);
+    if events_open {
+        let events = ui
+            .tasks
+            .events
+            .as_ref()
+            .map(|pane| pane.events.clone())
+            .unwrap_or_default();
+        detail = super::task_view::events_detail(&events);
+    }
+
     if detail_column.is_empty() {
         ui.tasks.detail = Rect::default();
         ui.tasks.detail_max = 0;
@@ -2363,6 +2390,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         palette: ui.palette,
         expanded_goal: expanded,
         expanded_thinking,
+        events_open,
         focus,
         draft_choice: draft.choice.clone(),
         draft_text: draft.text.clone(),
@@ -2862,10 +2890,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 && matches!(line, Detail::Meta(_) | Detail::Progress(_));
             if is_thinking_body {
                 let total = thinking_rows_in_step + rendered_lines.len();
-                if total > THINKING_PREVIEW_ROWS {
+                // 运行中的推理全文展开：task 里要能看完整的推断过程。
+                // 折行提示只属于已结束的推理步，运行中不显示「按 t 展开」。
+                if total > THINKING_PREVIEW_ROWS && !current_step_running {
                     thinking_toggle = true;
                 }
-                if expanded_thinking {
+                if expanded_thinking || current_step_running {
                     thinking_rows_in_step = total;
                     all_lines.extend(rendered_lines);
                 } else {
@@ -3607,6 +3637,54 @@ pub(super) fn toggle_goal(ui: &mut UiState) {
         ui.tasks.selected.clone()
     };
     ui.tasks.detail_scroll = 0;
+}
+
+/// 事件只读面板开关：事件只在本机日志里读，只给 TUI 看。
+pub(super) fn toggle_events(ui: &mut UiState) {
+    let Some(id) = ui.tasks.selected.clone() else {
+        return;
+    };
+    toggle_events_at(ui, &task_data_dir(), &id);
+}
+
+fn toggle_events_at(ui: &mut UiState, data: &std::path::Path, id: &str) {
+    if ui
+        .tasks
+        .events
+        .as_ref()
+        .is_some_and(|pane| pane.task_id == id)
+    {
+        ui.tasks.events = None;
+        ui.tasks.detail_scroll = 0;
+        ui.tasks.hits.clear();
+        return;
+    }
+    let events = task_events(data, id);
+    if events.is_empty() {
+        ui.tasks.events = None;
+        ui.toast = "本机没有这条任务的事件记录".into();
+        return;
+    }
+    ui.tasks.events = Some(EventsPane {
+        task_id: id.to_string(),
+        events,
+    });
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.hits.clear();
+}
+
+/// 本机任务日志里的 events；进程外不暴露，所以不经过协议。
+fn task_events(data: &std::path::Path, id: &str) -> Vec<TaskStep> {
+    crate::dispatch_log::task::projected(data, id)
+        .map(|record| record.events)
+        .unwrap_or_default()
+}
+
+pub(super) fn events_open(ui: &UiState) -> bool {
+    ui.tasks
+        .events
+        .as_ref()
+        .is_some_and(|pane| Some(&pane.task_id) == ui.tasks.selected.as_ref())
 }
 
 pub(super) fn toggle_thinking(ui: &mut UiState) {
@@ -4434,6 +4512,132 @@ mod tests {
             }
         }
         assert!(checked >= 5, "expected step rows to be checked, got {checked}");
+    }
+
+    #[test]
+    fn running_step_thinking_shows_full_body() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut card = task("fictional-thinking-live", "running");
+        card.steps = vec![TaskStep {
+            n: 1,
+            title: "第 1 轮推理 → 检索代码".into(),
+            status: StepStatus::Running,
+            summary: "line1-alpha\nline2-beta\nline3-gamma\nline4-delta\nline5-epsilon".into(),
+            ..Default::default()
+        }];
+        ui.tasks.records = vec![card.clone()];
+        ui.tasks.selected = Some("fictional-thinking-live".into());
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let render_text = |terminal: &mut Terminal<TestBackend>, ui: &mut UiState| -> String {
+            terminal.clear().unwrap();
+            terminal
+                .draw(|frame| {
+                    layout(frame, ui, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 运行中的第 N 轮推理：全文展开，不给折叠提示。
+        let running = render_text(&mut terminal, &mut ui);
+        for line in ["line1-alpha", "line2-beta", "line3-gamma", "line4-delta"] {
+            assert!(running.contains(line), "{running}");
+        }
+        assert!(running.contains("line5-epsilon"), "{running}");
+        assert!(!running.replace(' ', "").contains("已折叠"), "{running}");
+        assert_eq!(thinking_toggle_label(&ui), None);
+
+        // 同一轮跑完变 Done 后回到折叠 2 行。
+        let mut done_card = card;
+        done_card.steps[0].status = StepStatus::Done;
+        ui.tasks.records = vec![done_card];
+        let done = render_text(&mut terminal, &mut ui);
+        assert!(done.contains("line2-beta"), "{done}");
+        assert!(!done.contains("line3-gamma"), "{done}");
+        assert!(done.replace(' ', "").contains("已折叠3行"), "{done}");
+    }
+
+    #[test]
+    fn events_pane_shows_local_task_events() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let data = crate::test_util::scratch();
+        let mut record = crate::dispatch_log::task::TaskRecord {
+            id: "fictional-events".into(),
+            title: "虚构事件任务".into(),
+            ..Default::default()
+        };
+        record.events = vec![
+            TaskStep {
+                n: 1,
+                title: "第 1 轮推理 → 读文件".into(),
+                status: StepStatus::Done,
+                summary: "alpha-line\nbeta-line".into(),
+                ..Default::default()
+            },
+            TaskStep {
+                n: 2,
+                title: "第 2 轮推理 → 改代码".into(),
+                status: StepStatus::Running,
+                summary: "gamma-line\ndelta-line".into(),
+                ..Default::default()
+            },
+        ];
+        crate::dispatch_log::task::save(&data, &record).unwrap();
+
+        let mut ui = super::super::tests::sample();
+        ui.tasks.records = vec![task("fictional-events", "running")];
+        ui.tasks.selected = Some("fictional-events".into());
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let render_text = |terminal: &mut Terminal<TestBackend>, ui: &mut UiState| -> String {
+            terminal.clear().unwrap();
+            terminal
+                .draw(|frame| {
+                    layout(frame, ui, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        toggle_events_at(&mut ui, &data, "fictional-events");
+        let opened = render_text(&mut terminal, &mut ui);
+        let flat = opened.replace(' ', "");
+        assert!(flat.contains("事件·2条"), "{opened}");
+        assert!(flat.contains("第1轮推理"), "{opened}");
+        assert!(flat.contains("第2轮推理"), "{opened}");
+        // 摘要第 2 行也在：只读列表不折叠。
+        assert!(flat.contains("beta-line"), "{opened}");
+        assert!(flat.contains("delta-line"), "{opened}");
+
+        toggle_events_at(&mut ui, &data, "fictional-events");
+        let closed = render_text(&mut terminal, &mut ui);
+        let flat = closed.replace(' ', "");
+        assert!(!flat.contains("事件·2条"), "{closed}");
+        assert!(!flat.contains("beta-line"), "{closed}");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
