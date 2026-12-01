@@ -78,17 +78,15 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                         .fg(ui.palette.mention)
                         .add_modifier(Modifier::UNDERLINED),
                 ),
-                Tag::Heading { level, .. } => {
+                Tag::Heading { .. } => {
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
                     if lines.iter().any(|line| !line.spans.is_empty()) {
                         ensure_heading_gap(&mut lines);
                     }
-                    let mut style = current_style(&styles)
+                    // 标题只靠加粗和留白分层：下划线留给词条，避免两种含义撞在一起。
+                    let style = current_style(&styles)
                         .fg(ui.palette.summary)
                         .add_modifier(Modifier::BOLD);
-                    if level as u8 <= 2 {
-                        style = style.add_modifier(Modifier::UNDERLINED);
-                    }
                     styles.push(style);
                 }
                 Tag::BlockQuote(_) => {
@@ -1109,6 +1107,27 @@ mod tests {
 
         assert_eq!(lines[heading - 1], "");
         assert_eq!(lines[heading + 1], "");
+    }
+
+    #[test]
+    fn markdown_headings_are_bold_without_underline() {
+        for text in ["# 一级\n\n正文", "## 二级\n\n正文"] {
+            let (_, rows, ui) = render(text, 80);
+            let heading = rows
+                .iter()
+                .flatten()
+                .find(|span| span.content.as_ref().contains("级"))
+                .unwrap_or_else(|| panic!("heading span @ {text:?}"));
+            assert_eq!(heading.style.fg, Some(ui.palette.summary), "{text:?}");
+            assert!(
+                heading.style.add_modifier.contains(Modifier::BOLD),
+                "标题应加粗：{text:?}"
+            );
+            assert!(
+                !heading.style.add_modifier.contains(Modifier::UNDERLINED),
+                "标题不应带下划线：{text:?}"
+            );
+        }
     }
 
     #[test]
