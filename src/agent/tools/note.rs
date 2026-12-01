@@ -64,7 +64,9 @@ fn file_name(name: &str) -> String {
 }
 
 fn name_error(name: &str) -> String {
-    format!("无效笔记名 {name:?}：需以字母或数字开头，仅含字母/数字/空格/._-，≤{MAX_NAME_BYTES} 字节")
+    format!(
+        "无效笔记名 {name:?}：需以字母或数字开头，仅含字母/数字/空格/._-，≤{MAX_NAME_BYTES} 字节"
+    )
 }
 
 /// 写入（同名覆盖）。返回落盘绝对路径。
@@ -499,7 +501,7 @@ fn find_refs(notes: &Path, stem: &str, skip: &[String]) -> Vec<String> {
     found
 }
 
-fn rewrite_many(content: &str, old_stems: & [String], new_stem: &str) -> String {
+fn rewrite_many(content: &str, old_stems: &[String], new_stem: &str) -> String {
     let mut stems: Vec<&str> = old_stems
         .iter()
         .map(String::as_str)
@@ -672,7 +674,11 @@ fn format_utc(secs: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 };
+    let y = if mo <= 2 {
+        yoe + era * 400 + 1
+    } else {
+        yoe + era * 400
+    };
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
 }
 
@@ -825,10 +831,8 @@ impl super::Tool for Note {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or("rumi_note rename 需要 new_name")?;
                 let (from, to, updated_refs) = rename_note(&notes, name, new_name)?;
-                let task_links = sync_task_links(
-                    stem(&file_name(name)),
-                    stem(&file_name(new_name)),
-                );
+                let task_links =
+                    sync_task_links(stem(&file_name(name)), stem(&file_name(new_name)));
                 Ok(json!({
                     "ok": true,
                     "from": file_name(name),
@@ -917,7 +921,9 @@ impl super::Tool for Note {
                 }
                 Ok(out)
             }
-            other => Err(format!("未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get")),
+            other => Err(format!(
+                "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get"
+            )),
         }
     }
 }
@@ -940,7 +946,10 @@ mod tests {
     fn write_get_roundtrip_appends_md() {
         let notes = temp_notes("roundtrip");
         let path = write_note(&notes, "decision-log", "first line\n").unwrap();
-        assert_eq!(path.file_name().unwrap().to_string_lossy(), "decision-log.md");
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            "decision-log.md"
+        );
         let (got_path, content) = read_note(&notes, "decision-log").unwrap();
         assert_eq!(got_path, path);
         assert_eq!(content, "first line\n");
@@ -1012,14 +1021,20 @@ mod tests {
         write_note(&notes, "journal", "alpha\nbeta\nalpha-end\n").unwrap();
         let (path, bytes) = edit_note(&notes, "journal", "beta", "BETA").unwrap();
         assert_eq!(path.file_name().unwrap().to_string_lossy(), "journal.md");
-        assert_eq!(read_note(&notes, "journal").unwrap().1, "alpha\nBETA\nalpha-end\n");
+        assert_eq!(
+            read_note(&notes, "journal").unwrap().1,
+            "alpha\nBETA\nalpha-end\n"
+        );
         assert_eq!(bytes, "alpha\nBETA\nalpha-end\n".len());
 
         let missing = edit_note(&notes, "journal", "no-such", "x").unwrap_err();
         assert!(missing.contains("未找到"), "{missing}");
         let twice = edit_note(&notes, "journal", "alpha", "A").unwrap_err();
         assert!(twice.contains("2 次"), "{twice}");
-        assert_eq!(read_note(&notes, "journal").unwrap().1, "alpha\nBETA\nalpha-end\n");
+        assert_eq!(
+            read_note(&notes, "journal").unwrap().1,
+            "alpha\nBETA\nalpha-end\n"
+        );
 
         let empty = edit_note(&notes, "journal", "alpha\nBETA\nalpha-end\n", "").unwrap_err();
         assert!(empty.contains("不能把笔记改成空文"), "{empty}");
@@ -1083,19 +1098,17 @@ mod tests {
         assert!(notes.join("src-a.md").exists());
         assert_eq!(read_note(&notes, "kept").unwrap().1, "stay\n");
 
-        let (path, deleted, updated) = merge_notes(
-            &notes,
-            &["src-a".into(), "src-b".into()],
-            "src-a",
-            "A+B\n",
-        )
-        .unwrap();
+        let (path, deleted, updated) =
+            merge_notes(&notes, &["src-a".into(), "src-b".into()], "src-a", "A+B\n").unwrap();
         assert_eq!(path.file_name().unwrap().to_string_lossy(), "src-a.md");
         assert_eq!(read_note(&notes, "src-a").unwrap().1, "A+B\n");
         assert!(!notes.join("src-b.md").exists());
         assert!(deleted.contains(&"src-b.md".to_string()));
         assert!(updated.contains(&"index.md".to_string()));
-        assert_eq!(read_note(&notes, "index").unwrap().1, "see [[src-a]] and [[src-a]]\n");
+        assert_eq!(
+            read_note(&notes, "index").unwrap().1,
+            "see [[src-a]] and [[src-a]]\n"
+        );
     }
 
     #[test]
@@ -1116,16 +1129,16 @@ mod tests {
             !warns.iter().any(|w| w.contains("R- 规则笔记")),
             "{warns:?}"
         );
-        assert!(
-            warns.iter().any(|w| w.contains("P- 项目笔记")),
-            "{warns:?}"
-        );
+        assert!(warns.iter().any(|w| w.contains("P- 项目笔记")), "{warns:?}");
         // P- 限额比通用阈值紧：5KB 以内不提示，超过就提示压缩或拆篇。
         assert!(write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES).is_empty());
         assert!(!write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES + 1).is_empty());
         // 通用 8KB 提示不重复报在 P- 上，避免同一篇两条阈值提示。
         let warns = write_warnings(&notes, "P-demo.md", WARN_CONTENT_BYTES + 1);
-        assert!(!warns.iter().any(|w| w.contains("notes 是召回层")), "{warns:?}");
+        assert!(
+            !warns.iter().any(|w| w.contains("notes 是召回层")),
+            "{warns:?}"
+        );
     }
 
     #[test]

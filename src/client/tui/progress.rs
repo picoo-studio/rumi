@@ -66,7 +66,9 @@ impl<'a> TaskIndex<'a> {
             }
             let scope = scope_tag(task.scope);
             let peer = task.peer.as_deref();
-            by_job.entry((scope, peer, task.id.as_str())).or_insert(task);
+            by_job
+                .entry((scope, peer, task.id.as_str()))
+                .or_insert(task);
             if !job.is_empty() {
                 by_job.entry((scope, peer, job)).or_insert(task);
             }

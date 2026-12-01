@@ -188,11 +188,7 @@ mod tests {
         let ui = dict_ui("#", long);
         let cols = 200u16;
         let out = lines(&ui, cols);
-        assert!(
-            out.len() > 1,
-            "定义过长时应换行：{} 行",
-            out.len()
-        );
+        assert!(out.len() > 1, "定义过长时应换行：{} 行", out.len());
         let indent = UnicodeWidthStr::width(PROMPT);
         let limit = indent + SUGGEST_MAX_WIDTH;
         for line in &out {
@@ -205,10 +201,7 @@ mod tests {
                     .map(|s| s.content.as_ref().to_string())
                     .collect::<Vec<_>>()
             );
-            assert!(
-                w <= cols as usize,
-                "补全行宽度 {w} 超过终端 {cols}"
-            );
+            assert!(w <= cols as usize, "补全行宽度 {w} 超过终端 {cols}");
         }
         let plain: String = out
             .iter()

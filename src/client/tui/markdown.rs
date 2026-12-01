@@ -1681,12 +1681,11 @@ mod tests {
             texts.iter().any(|line| line == "追问"),
             "行首 `# ` 应仍是标题：{texts:?}"
         );
+        assert!(texts.iter().any(|line| line == "后文"), "{texts:?}");
         assert!(
-            texts.iter().any(|line| line == "后文"),
-            "{texts:?}"
-        );
-        assert!(
-            !texts.iter().any(|line| line.contains("# 追问") || line.contains("#追问")),
+            !texts
+                .iter()
+                .any(|line| line.contains("# 追问") || line.contains("#追问")),
             "标题不应留下 # 标记：{texts:?}"
         );
         let _ = ui;

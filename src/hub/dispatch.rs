@@ -1172,10 +1172,19 @@ impl Inner {
                     }
                 }
             }
-            ClientMsg::PromoteTask { job_id, items, meta } => {
+            ClientMsg::PromoteTask {
+                job_id,
+                items,
+                meta,
+            } => {
                 let invalid = "无法将当前会话转为持久任务";
                 let Some(job) = self.jobs.get(&job_id) else {
-                    self.send_to(name, &ServerMsg::Err { message: invalid.into() });
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: invalid.into(),
+                        },
+                    );
                     return name.to_string();
                 };
                 // 整轮重来会重建 hook，转换请求可能再来一次；已经转过的按刷新处理。
@@ -1186,7 +1195,12 @@ impl Inner {
                     || crate::agent::tools::plan::validate(&items).is_err()
                     || (job.chat && job.task)
                 {
-                    self.send_to(name, &ServerMsg::Err { message: invalid.into() });
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: invalid.into(),
+                        },
+                    );
                     return name.to_string();
                 }
                 if !promoted {
@@ -1209,7 +1223,11 @@ impl Inner {
                             phase: "inflight",
                             text: &snapshot.goal,
                             kind: "task",
-                            scope: if snapshot.scope == Scope::Room { "room" } else { "dm" },
+                            scope: if snapshot.scope == Scope::Room {
+                                "room"
+                            } else {
+                                "dm"
+                            },
                             submission_id: &snapshot.submission_id,
                             ts: now_ms(),
                             ..Default::default()

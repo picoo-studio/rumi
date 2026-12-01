@@ -473,8 +473,14 @@ mod tests {
     #[test]
     fn create_rejects_card_missing_title_or_goal() {
         let cases = [
-            (json!({"title": "  ", "goal": "有目标"}), "card.title 不能为空"),
-            (json!({"title": "有标题", "goal": " "}), "card.goal 不能为空"),
+            (
+                json!({"title": "  ", "goal": "有目标"}),
+                "card.title 不能为空",
+            ),
+            (
+                json!({"title": "有标题", "goal": " "}),
+                "card.goal 不能为空",
+            ),
         ];
         for (card, expect) in cases {
             let error = validate_def(&def_with(card)).unwrap_err();

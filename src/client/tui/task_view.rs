@@ -973,14 +973,26 @@ old fictional note"
             .collect();
         assert_eq!(step_rows.len(), 4);
         assert_eq!(step_rows[0].0, StepStatus::Done);
-        assert!(step_rows[0].1.contains("· 完成（12ms）"), "{}", step_rows[0].1);
+        assert!(
+            step_rows[0].1.contains("· 完成（12ms）"),
+            "{}",
+            step_rows[0].1
+        );
         assert!(!step_rows[0].1.contains("· 过"), "{}", step_rows[0].1);
         assert_eq!(step_rows[1].0, StepStatus::Done);
         assert!(!step_rows[1].1.contains("· 过"), "{}", step_rows[1].1);
         assert_eq!(step_rows[2].0, StepStatus::Done);
-        assert!(step_rows[2].1.contains("· 完成（8ms）"), "{}", step_rows[2].1);
+        assert!(
+            step_rows[2].1.contains("· 完成（8ms）"),
+            "{}",
+            step_rows[2].1
+        );
         assert_eq!(step_rows[3].0, StepStatus::Running);
-        assert!(step_rows[3].1.contains("正在汇总分析结果"), "{}", step_rows[3].1);
+        assert!(
+            step_rows[3].1.contains("正在汇总分析结果"),
+            "{}",
+            step_rows[3].1
+        );
         assert!(!rows.iter().any(|row| matches!(
             row,
             Detail::Progress(t) | Detail::Meta(t) if t.contains("完成（12ms）") || t.contains("完成（8ms）")

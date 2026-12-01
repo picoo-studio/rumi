@@ -2,24 +2,25 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use reqwest::Url;
-use rig_agent::AgentBuilder;
 use rig_agent::completion::PromptError;
+use rig_agent::AgentBuilder;
 use rig_core::providers::openai::OpenAIConfig;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
-use crate::agent::brakes::{BrakeController, BrakeReason, BrakeSettings, close_fallback_text};
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::ChatConfig;
-use crate::agent::mid_compact::{Followups, MidCompactHook, summarize_or_cancel};
+use crate::agent::mid_compact::{summarize_or_cancel, Followups, MidCompactHook};
 use crate::agent::rig_memory::{
-    MemorySettings, apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint,
-    load_turns, log_memory, plan_context, summary_prompts,
+    apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
+    plan_context, summary_prompts, MemorySettings,
 };
+use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::security::perm::PermissionPolicy;
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
-// rig API 强制要求传入 usize；不设轮次上限，使用 usize::MAX，停止依赖总耗时/连续失败刹车与 cancel 路径。
+// rig API 强制要求传入 usize；不设轮次上限，使用 usize::MAX。本层已无总耗时/连续失败刹车，
+// 结束只依赖模型自行收口、上下文溢出处理与 cancel 路径。
 const RIG_MAX_TURNS: usize = usize::MAX;
 
 pub(crate) const RIG_PREAMBLE: &str = concat!(
@@ -128,9 +129,7 @@ pub(crate) async fn run(
     // 只有任务线接收执行途中的追问；聊天线不接。
     // 计划回执不同：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
     let followups = Followups::for_job(
-        thread_task
-            .as_ref()
-            .and(opts.source_job_id.clone()),
+        thread_task.as_ref().and(opts.source_job_id.clone()),
         opts.source_job_id.clone(),
     );
     let _inbox = InboxGuard(followups.job_id());
@@ -150,14 +149,13 @@ pub(crate) async fn run(
     let ckpt_dir = data.map(checkpoint_dir);
     let mut pending_feedback: Option<String> = None;
     let mut unknown_retries = 0u8;
-    let brake_settings = BrakeSettings::from_config(config);
-    let brakes = BrakeController::new(brake_settings);
+    let shell_timeout = ShellTimeoutSettings::from_config(config);
 
     let mut tools = crate::agent::tools::advertised_rig_for_session(
         opts.kind,
         opts.allow_tools,
         &opts.cwd,
-        brake_settings.shell_timeout(),
+        shell_timeout,
         opts.task_id.as_deref(),
     );
     if opts.allow_tools && opts.kind != "foreground" {
@@ -172,7 +170,6 @@ pub(crate) async fn run(
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools.clone())
-            .add_hook(brakes.hook())
             .add_hook(MidCompactHook::new(
                 config.clone(),
                 settings,
@@ -234,9 +231,6 @@ pub(crate) async fn run(
             Ok(response) => {
                 let answer = cleaned_answer_text(&response.output());
                 if answer.is_empty() {
-                    if let Some(reason) = brakes.reason() {
-                        return finalize_brake_fallback(tx, reason).await;
-                    }
                     return Err("Rig loop 返回空回复".into());
                 }
                 let _ = tx.send(Ev::Replace(answer.clone())).await;
@@ -255,9 +249,6 @@ pub(crate) async fn run(
                     }
                     pending_feedback = Some(feedback);
                     continue;
-                }
-                if let Some(reason) = brakes.reason() {
-                    return finalize_brake_fallback(tx, reason).await;
                 }
                 return Err(message);
             }
@@ -285,15 +276,6 @@ impl Drop for PlanNoticeGuard {
             crate::agent::plan_notice::clear(job_id);
         }
     }
-}
-
-async fn finalize_brake_fallback(
-    tx: &mpsc::Sender<Ev>,
-    reason: BrakeReason,
-) -> Result<String, String> {
-    let answer = close_fallback_text(reason);
-    let _ = tx.send(Ev::Replace(answer.clone())).await;
-    Ok(answer)
 }
 
 fn compose_tools_blob(rmcp: &crate::agent::rig_rmcp::Loaded) -> String {

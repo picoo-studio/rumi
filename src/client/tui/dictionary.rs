@@ -99,8 +99,7 @@ impl Dictionary {
             .iter()
             .filter(|entry| {
                 !entry.term.is_empty()
-                    && (typed.is_empty()
-                        || starts_with_ignore_case(&entry.term, typed).is_some())
+                    && (typed.is_empty() || starts_with_ignore_case(&entry.term, typed).is_some())
             })
             .collect();
         found.sort_by(|a, b| a.term.cmp(&b.term));

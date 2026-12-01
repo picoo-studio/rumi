@@ -56,11 +56,7 @@ impl Shell {
         } else {
             (paint::detail_inner(area), None)
         };
-        Self {
-            area,
-            body,
-            footer,
-        }
+        Self { area, body, footer }
     }
 
     /// 收尾：统一折行（续行顶格，悬挂缩进由调用方先折好）、补底部留白、算滚动上限、

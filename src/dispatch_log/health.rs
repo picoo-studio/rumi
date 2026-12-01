@@ -68,7 +68,12 @@ pub fn normalize_error(text: &str) -> String {
 
 /// 工具失败签名；同一工具、同一 action、同类报错得到同一个值。
 pub fn failure_sig(tool: &str, action: &str, error: &str) -> String {
-    let key = format!("{}\n{}\n{}", tool.trim(), action.trim(), normalize_error(error));
+    let key = format!(
+        "{}\n{}\n{}",
+        tool.trim(),
+        action.trim(),
+        normalize_error(error)
+    );
     let hex = super::archive_clean::sha256_hex(key.as_bytes());
     hex.chars().take(SIG_HEX_LEN).collect()
 }
@@ -138,7 +143,8 @@ pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigS
         };
         for line in text.lines() {
             let line = line.trim();
-            if !line.starts_with('{') || !line.contains("\"rig.tool\"") || !line.contains("\"sig\"") {
+            if !line.starts_with('{') || !line.contains("\"rig.tool\"") || !line.contains("\"sig\"")
+            {
                 continue;
             }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -229,6 +235,9 @@ mod tests {
         let b = failure_sig("fictional_tool", "show", "任务 9f8e7d-1 不存在：「乙」无权");
         assert_eq!(a, b);
         assert_eq!(a.len(), SIG_HEX_LEN);
-        assert_ne!(a, failure_sig("fictional_tool", "list", "任务 1a2b3c-4 不存在：「甲」无权"));
+        assert_ne!(
+            a,
+            failure_sig("fictional_tool", "list", "任务 1a2b3c-4 不存在：「甲」无权")
+        );
     }
 }

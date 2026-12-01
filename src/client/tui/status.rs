@@ -145,11 +145,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
     }
     if tasks && super::tasks::note_focused(ui) {
-        actions.extend([
-            ("↑↓", "选择"),
-            ("pgup/dn", "滚详情"),
-            ("tab", "切页"),
-        ]);
+        actions.extend([("↑↓", "选择"), ("pgup/dn", "滚详情"), ("tab", "切页")]);
         labels.insert(0, note_hint);
     } else if tasks && super::tasks::cron_focused(ui) {
         actions.extend([

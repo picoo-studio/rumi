@@ -29,7 +29,7 @@ use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutpu
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
-use crate::agent::brakes::ShellTimeoutSettings;
+use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::security::perm::PermissionPolicy;
 
 /// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
@@ -335,7 +335,8 @@ fn push_coding_tool<T>(
             let adapter = Arc::clone(&adapter);
             Box::pin(async move {
                 if T::NAME == "shell" {
-                    let args = normalize_shell_args(args).map_err(ToolExecutionError::invalid_args)?;
+                    let args =
+                        normalize_shell_args(args).map_err(ToolExecutionError::invalid_args)?;
                     let args = apply_shell_timeout(
                         args,
                         shell_timeout.default_secs,
@@ -374,15 +375,17 @@ pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
     let Value::Object(mut map) = args else {
         return Err("shell 参数必须是 JSON 对象，例如 {\"command\":\"git status\"}".into());
     };
-    let command = ["command", "cmd", "script"].iter().find_map(|key| match map.get(*key) {
-        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
-        Some(Value::Array(items)) if !items.is_empty() => items
-            .iter()
-            .map(|item| item.as_str().map(shell_quote))
-            .collect::<Option<Vec<_>>>()
-            .map(|words| words.join(" ")),
-        _ => None,
-    });
+    let command = ["command", "cmd", "script"]
+        .iter()
+        .find_map(|key| match map.get(*key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+            Some(Value::Array(items)) if !items.is_empty() => items
+                .iter()
+                .map(|item| item.as_str().map(shell_quote))
+                .collect::<Option<Vec<_>>>()
+                .map(|words| words.join(" ")),
+            _ => None,
+        });
     let Some(command) = command else {
         return Err(
             "shell 需要非空字符串参数 command（整条命令行，按 sh -c 执行），例如 {\"command\":\"git status\"}；可选 cwd、timeout_secs"
@@ -1008,6 +1011,6 @@ mod tests {
     }
 
     fn default_shell_timeout() -> ShellTimeoutSettings {
-        crate::agent::brakes::BrakeSettings::default().shell_timeout()
+        ShellTimeoutSettings::default()
     }
 }

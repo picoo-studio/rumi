@@ -257,13 +257,13 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
                     gateway_diag: None,
                 })
         }
-        crate::agent::llm::Ev::PromotePlan(update) => Some(LocalJobEvent::Client(
-            ClientMsg::PromoteTask {
+        crate::agent::llm::Ev::PromotePlan(update) => {
+            Some(LocalJobEvent::Client(ClientMsg::PromoteTask {
                 job_id: job_id.into(),
                 items: update.items,
                 meta: update.meta,
-            },
-        )),
+            }))
+        }
         crate::agent::llm::Ev::Plan(update) => Some(LocalJobEvent::Client(ClientMsg::Plan {
             job_id: job_id.into(),
             items: update.items,
@@ -4359,7 +4359,9 @@ mod progress_query_tests {
             assert!(job.task, "转换后按任务计");
             let rec = crate::dispatch_log::task::load(&data, &id).expect("task record");
             assert!(
-                rec.steps.iter().any(|step| step.title.contains("读星砂档案")),
+                rec.steps
+                    .iter()
+                    .any(|step| step.title.contains("读星砂档案")),
                 "计划步骤必须进入任务卡"
             );
         }

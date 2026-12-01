@@ -2,7 +2,6 @@
 
 pub(crate) mod archive;
 pub(crate) mod backends;
-pub(crate) mod brakes;
 pub(crate) mod cron_wizard;
 pub(crate) mod followup;
 pub(crate) mod job_loop;
@@ -15,6 +14,7 @@ pub(crate) mod rig_loop;
 pub(crate) mod rig_memory;
 pub(crate) mod rig_rmcp;
 pub(crate) mod rule_notes;
+pub(crate) mod shell_timeout;
 pub(crate) mod task_thread;
 pub(crate) mod tools;
 
@@ -107,7 +107,9 @@ mod tests {
         init_agent(&data).unwrap();
         assert!(std::fs::symlink_metadata(&graph).unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&graph).unwrap(), DEFAULT_TOOL_GRAPH);
-        assert!(std::fs::read_to_string(&graph).unwrap().contains("# 工具职责图"));
+        assert!(std::fs::read_to_string(&graph)
+            .unwrap()
+            .contains("# 工具职责图"));
         std::fs::remove_dir_all(data).unwrap();
     }
 }

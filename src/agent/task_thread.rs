@@ -19,7 +19,8 @@ pub(crate) fn key(task_id: &str) -> String {
 }
 
 pub(crate) fn task_of_key(key: &str) -> Option<&str> {
-    key.strip_prefix(KEY_PREFIX).filter(|id| !id.trim().is_empty())
+    key.strip_prefix(KEY_PREFIX)
+        .filter(|id| !id.trim().is_empty())
 }
 
 /// 读出任务线。`asker` 是本轮提问人（追问作为它的 user 消息），
@@ -126,7 +127,8 @@ fn build(
                 if result.is_empty() {
                     continue;
                 }
-                let body = crate::clip_head(&crate::agent::job_loop::public_text(result), RESULT_CLIP);
+                let body =
+                    crate::clip_head(&crate::agent::job_loop::public_text(result), RESULT_CLIP);
                 let body = if event == "phase:done" {
                     body
                 } else {

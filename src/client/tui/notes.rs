@@ -32,7 +32,9 @@ pub(super) struct State {
 impl State {
     pub(super) fn selected_entry(&self) -> Option<&Entry> {
         let name = self.selected.as_deref()?;
-        self.entries.iter().find(|entry| same_note(&entry.name, name))
+        self.entries
+            .iter()
+            .find(|entry| same_note(&entry.name, name))
     }
 
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
@@ -47,11 +49,11 @@ impl State {
     }
 
     fn reconcile_selected(&mut self) {
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|name| self.entries.iter().any(|entry| same_note(&entry.name, name)))
-        {
+        if self.selected.as_ref().is_some_and(|name| {
+            self.entries
+                .iter()
+                .any(|entry| same_note(&entry.name, name))
+        }) {
             return;
         }
         self.selected = self.entries.first().map(|entry| entry.name.clone());
@@ -168,9 +170,9 @@ pub(super) fn related_tasks<'a>(records: &'a [Task], note: &str) -> Vec<&'a Task
     records
         .iter()
         .filter(|task| {
-            task.external_links.iter().any(|link| {
-                link.kind.eq_ignore_ascii_case("note") && same_note(&link.r#ref, note)
-            })
+            task.external_links
+                .iter()
+                .any(|link| link.kind.eq_ignore_ascii_case("note") && same_note(&link.r#ref, note))
         })
         .collect()
 }
@@ -202,12 +204,7 @@ fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
     result
 }
 
-pub(super) fn draw_list(
-    frame: &mut Frame,
-    ui: &mut UiState,
-    area: Rect,
-    focused: bool,
-) {
+pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused: bool) {
     ui.tasks.notes.list = Rect::default();
     if area.is_empty() {
         ui.tasks.notes.list_max = 0;
@@ -230,7 +227,11 @@ pub(super) fn draw_list(
     let selected = ui.tasks.notes.selected.clone();
     let selected_row = entries
         .iter()
-        .position(|entry| selected.as_deref().is_some_and(|name| same_note(&entry.name, name)))
+        .position(|entry| {
+            selected
+                .as_deref()
+                .is_some_and(|name| same_note(&entry.name, name))
+        })
         .unwrap_or(0);
     if focused {
         let st = &mut ui.tasks.notes;
@@ -263,15 +264,10 @@ pub(super) fn draw_list(
         let mark_w = unicode_width::UnicodeWidthStr::width(mark);
         let badge_text = badge.map(|b| format!("{b} ")).unwrap_or_default();
         let badge_w = unicode_width::UnicodeWidthStr::width(badge_text.as_str());
-        let name_budget = width
-            .saturating_sub(mark_w + badge_w + time_w + 1)
-            .max(1);
+        let name_budget = width.saturating_sub(mark_w + badge_w + time_w + 1).max(1);
         let name = fit_plain(display, name_budget);
-        let used = mark_w
-            + badge_w
-            + unicode_width::UnicodeWidthStr::width(name.as_str())
-            + 1
-            + time_w;
+        let used =
+            mark_w + badge_w + unicode_width::UnicodeWidthStr::width(name.as_str()) + 1 + time_w;
         let pad = " ".repeat(width.saturating_sub(used));
         let mut spans = vec![Span::styled(mark.to_string(), style)];
         if !badge_text.is_empty() {
@@ -300,9 +296,10 @@ pub(super) fn draw_list(
             width: area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
             ..area
         };
-        ui.tasks
-            .hits
-            .push((line_area, super::tasks::Action::JumpNote(entry.name.clone())));
+        ui.tasks.hits.push((
+            line_area,
+            super::tasks::Action::JumpNote(entry.name.clone()),
+        ));
         lines.push(Line::from(spans));
     }
     frame.render_widget(
@@ -315,12 +312,7 @@ pub(super) fn draw_list(
     paint::scrollbar(frame, area, entries.len(), offset, &ui.palette);
 }
 
-pub(super) fn draw_detail(
-    frame: &mut Frame,
-    ui: &mut UiState,
-    area: Rect,
-    records: &[Task],
-) {
+pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, records: &[Task]) {
     if area.is_empty() {
         return;
     }
@@ -350,17 +342,18 @@ pub(super) fn draw_detail(
     let mut lines = vec![
         Line::from(Span::styled(stem(&entry.name).to_string(), head)),
         Line::from(Span::styled(
-            format!("更新 {} · {}", format_local(entry.mtime), format_bytes(entry.bytes)),
+            format!(
+                "更新 {} · {}",
+                format_local(entry.mtime),
+                format_bytes(entry.bytes)
+            ),
             meta,
         )),
         Line::default(),
     ];
-    for line in super::markdown::paint_markdown(
-        ui,
-        &content,
-        Style::default().fg(ui.palette.mist),
-        width,
-    ) {
+    for line in
+        super::markdown::paint_markdown(ui, &content, Style::default().fg(ui.palette.mist), width)
+    {
         if line.spans.is_empty() {
             lines.push(Line::default());
             continue;
@@ -375,7 +368,12 @@ pub(super) fn draw_detail(
         lines.push(Line::default());
         lines.push(super::detail::section_header("相关任务", &ui.palette));
         for task in related {
-            let title = task.title.lines().map(str::trim).find(|s| !s.is_empty()).unwrap_or(&task.id);
+            let title = task
+                .title
+                .lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or(&task.id);
             let row_index = lines.len();
             let text = format!("› {title}");
             lines.push(Line::from(Span::styled(

@@ -428,7 +428,9 @@ mod tests {
                 label: "LLM 续看".into(),
             });
         assert_eq!(
-            continue_request(&record, Some("fictional input")).unwrap().kind,
+            continue_request(&record, Some("fictional input"))
+                .unwrap()
+                .kind,
             THREAD_KIND
         );
         for kind in ["llm", "aide"] {

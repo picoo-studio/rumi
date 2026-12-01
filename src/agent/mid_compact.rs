@@ -379,7 +379,12 @@ impl MidCompactState {
             .map(|view| (view.history.len(), view.source_len))
     }
 
-    fn plan(&self, event: CompletionCallEvent<'_>, settings: MemorySettings, extra: u64) -> MidPlan {
+    fn plan(
+        &self,
+        event: CompletionCallEvent<'_>,
+        settings: MemorySettings,
+        extra: u64,
+    ) -> MidPlan {
         let effective = self.effective_history(event.history);
         let must_patch = self.view.is_some();
         if event.turn <= 1 {
@@ -500,10 +505,7 @@ impl Followups {
     }
 
     /// 取走收件箱里的新追问，记下插入位置。
-    fn absorb(
-        &self,
-        history: &[std::sync::Arc<Message>],
-    ) -> Vec<crate::agent::followup::Followup> {
+    fn absorb(&self, history: &[std::sync::Arc<Message>]) -> Vec<crate::agent::followup::Followup> {
         let mut inner = self.inner.lock().unwrap();
         let Some(job_id) = inner.job_id.clone() else {
             return Vec::new();
@@ -673,7 +675,10 @@ mod followup_tests {
 
     #[test]
     fn followup_stays_verbatim_after_compacted_view() {
-        let compacted = vec![Message::user("摘要：之前做了三步"), Message::assistant("继续第四步")];
+        let compacted = vec![
+            Message::user("摘要：之前做了三步"),
+            Message::assistant("继续第四步"),
+        ];
         let out = splice_messages(
             compacted,
             std::iter::once((3, Message::user("追问：改成只看甲"))),
@@ -731,7 +736,10 @@ mod long_task_tests {
         let mut gate = PromoteGate::new();
         let plan = plan("整理星砂档案");
         let first = promote_step(true, Duration::from_secs(180), Some(&plan), &mut gate);
-        assert_eq!(first.map(|(_, decision)| decision), Some(PromoteDecision::Promote));
+        assert_eq!(
+            first.map(|(_, decision)| decision),
+            Some(PromoteDecision::Promote)
+        );
         let second = promote_step(true, Duration::from_secs(200), Some(&plan), &mut gate);
         assert!(second.is_some(), "注入要在后续边界继续重放");
         assert_eq!(

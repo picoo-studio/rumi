@@ -1442,7 +1442,8 @@ fn assignee_is_missing(task: &Task) -> bool {
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return false;
     }
-    task.result.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+    task.result
+        .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
         || crate::agent::tools::bot::is_archived_name(&task_data_dir(), &task.runner)
 }
 
@@ -1570,7 +1571,11 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         ui.tasks.answer_focus = None;
         return;
     };
-    let Some(confirmation) = task.confirmation.as_ref().filter(|c| c.question.id == question_id) else {
+    let Some(confirmation) = task
+        .confirmation
+        .as_ref()
+        .filter(|c| c.question.id == question_id)
+    else {
         ui.tasks.answer_focus = None;
         return;
     };
@@ -1579,7 +1584,9 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.selectable_lines.clear();
     frame.render_widget(Clear, area);
     let width = area.width.min(84).max(1);
-    let height = area.height.min((confirmation.question.options.len() as u16 + 8).max(10));
+    let height = area
+        .height
+        .min((confirmation.question.options.len() as u16 + 8).max(10));
     let dialog = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -1595,9 +1602,14 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         Constraint::Min(1),
         Constraint::Length(1),
         Constraint::Length(1),
-    ]).split(inner);
+    ])
+    .split(inner);
     let title = format!("{} · {}", task.title, question.title);
-    frame.render_widget(Paragraph::new(vec![Line::raw(title), Line::raw(question.prompt.as_str())]).wrap(ratatui::widgets::Wrap { trim: true }), parts[0]);
+    frame.render_widget(
+        Paragraph::new(vec![Line::raw(title), Line::raw(question.prompt.as_str())])
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+        parts[0],
+    );
     let key = (task_id.clone(), question_id.clone());
     let draft = ui.tasks.answers.get(&key).cloned().unwrap_or_default();
     let mut options = Vec::new();
@@ -1606,37 +1618,77 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         let active = focus == index;
         let row = options.len() as u16;
         options.push(Line::styled(
-            format!("{} {}. {}", if selected { "●" } else { "○" }, index + 1, option.label),
+            format!(
+                "{} {}. {}",
+                if selected { "●" } else { "○" },
+                index + 1,
+                option.label
+            ),
             row_style(&ui.palette, active, ""),
         ));
-        ui.tasks.hits.push((Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1), Action::AnswerChoice(index)));
+        ui.tasks.hits.push((
+            Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1),
+            Action::AnswerChoice(index),
+        ));
     }
     let input_index = question.options.len();
     if question.allow_input {
         let mut text = draft.text.clone();
         if draft.submission.is_none() {
-            let byte = text.char_indices().nth(draft.cursor).map_or(text.len(), |(i, _)| i);
+            let byte = text
+                .char_indices()
+                .nth(draft.cursor)
+                .map_or(text.len(), |(i, _)| i);
             text.insert_str(byte, "▏");
         }
         let row = options.len() as u16;
-        options.push(Line::styled(format!("输入：{text}"), row_style(&ui.palette, focus == input_index, "")));
-        ui.tasks.hits.push((Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1), Action::AnswerInput));
+        options.push(Line::styled(
+            format!("输入：{text}"),
+            row_style(&ui.palette, focus == input_index, ""),
+        ));
+        ui.tasks.hits.push((
+            Rect::new(parts[1].x, parts[1].y + row, parts[1].width, 1),
+            Action::AnswerInput,
+        ));
     }
-    frame.render_widget(Paragraph::new(options).wrap(ratatui::widgets::Wrap { trim: true }), parts[1]);
+    frame.render_widget(
+        Paragraph::new(options).wrap(ratatui::widgets::Wrap { trim: true }),
+        parts[1],
+    );
     let submit = if draft.accepted {
         "已提交 · 回答已接收（不代表任务完成）".to_string()
-    } else if draft.sent_ms.is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS) {
+    } else if draft
+        .sent_ms
+        .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+    {
         "提交中 · 等待回执".to_string()
     } else if draft.submission.is_some() {
-        format!("重试同一回答 · {}", if draft.error.is_empty() { "未收到回执，回答已保留" } else { &draft.error })
+        format!(
+            "重试同一回答 · {}",
+            if draft.error.is_empty() {
+                "未收到回执，回答已保留"
+            } else {
+                &draft.error
+            }
+        )
     } else if !draft.error.is_empty() {
         format!("提交回答 · {}", draft.error)
     } else {
         "提交回答（Enter）".to_string()
     };
-    frame.render_widget(Paragraph::new(submit.clone()).style(Style::default().fg(if draft.error.is_empty() { ui.palette.accent } else { ui.palette.err })), parts[2]);
+    frame.render_widget(
+        Paragraph::new(submit.clone()).style(Style::default().fg(if draft.error.is_empty() {
+            ui.palette.accent
+        } else {
+            ui.palette.err
+        })),
+        parts[2],
+    );
     ui.tasks.hits.push((parts[2], Action::AnswerSubmit));
-    frame.render_widget(Paragraph::new("↑↓ 选择 · 空格选项 · Enter 提交 · Esc 关闭；可按 i 重开"), parts[3]);
+    frame.render_widget(
+        Paragraph::new("↑↓ 选择 · 空格选项 · Enter 提交 · Esc 关闭；可按 i 重开"),
+        parts[3],
+    );
 }
 
 fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
@@ -1714,7 +1766,6 @@ fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         ));
     }
 }
-
 
 const SECTION_MIN: u16 = 6;
 const EMPTY_SECTION: u16 = 2;
@@ -1894,7 +1945,9 @@ fn split_left_sections(area: Rect, needed: [u16; 3]) -> [Rect; 3] {
             height: height.min(area.bottom().saturating_sub(y)),
             ..area
         };
-        y = y.saturating_add(out[index].height).saturating_add(SECTION_DIVIDER);
+        y = y
+            .saturating_add(out[index].height)
+            .saturating_add(SECTION_DIVIDER);
         y = y.min(area.bottom());
     }
     out
@@ -1919,10 +1972,7 @@ fn draw_section_chrome(
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(format!("  {title}"), style))),
-        Rect {
-            height: 1,
-            ..area
-        },
+        Rect { height: 1, ..area },
     );
     Rect {
         x: area.x.saturating_add(2),
@@ -2009,10 +2059,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             cron_empty,
             super::cron::list_row_count(&ui.tasks.cron.items),
         ),
-        content_section_height(
-            tasks_empty,
-            ui.tasks.list_rows(&records).len(),
-        ),
+        content_section_height(tasks_empty, ui.tasks.list_rows(&records).len()),
         content_section_height(notes_empty, ui.tasks.notes.entries.len()),
     ];
     let sections = if list_column.is_empty() {
@@ -2113,8 +2160,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 ListRow::Task(index) => records[*index],
             };
-            let selected = ui.tasks.focus == ListFocus::Tasks
-                && Some(&task.id) == ui.tasks.selected.as_ref();
+            let selected =
+                ui.tasks.focus == ListFocus::Tasks && Some(&task.id) == ui.tasks.selected.as_ref();
             let marked = ui.tasks.marked.contains(&task.id);
             let mark = if marked {
                 "✓ "
@@ -2156,10 +2203,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 if let Some(head) = row_body.strip_suffix(marker.as_str()) {
                     lead.push(Span::styled(head.to_string(), style));
                     lead.push(Span::styled(" · ", style));
-                    lead.push(Span::styled(
-                        label,
-                        external_link_style(&ui.palette, style),
-                    ));
+                    lead.push(Span::styled(label, external_link_style(&ui.palette, style)));
                     let line = Line::from(lead);
                     mark_external_spans(
                         &mut ui.tasks.external_links,
@@ -2208,12 +2252,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
-        super::notes::draw_list(
-            frame,
-            ui,
-            notes_list,
-            ui.tasks.focus == ListFocus::Notes,
-        );
+        super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
     }
     if !sections[0].is_empty() {
         let cron_list = draw_section_chrome(
@@ -2223,12 +2262,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "Cron",
             ui.tasks.focus == ListFocus::Cron,
         );
-        super::cron::draw_list(
-            frame,
-            ui,
-            cron_list,
-            ui.tasks.focus == ListFocus::Cron,
-        );
+        super::cron::draw_list(frame, ui, cron_list, ui.tasks.focus == ListFocus::Cron);
     }
     ui.tasks.detail = detail_column;
     if !detail_column.is_empty() {
@@ -2277,16 +2311,20 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.expanded_thinking = None;
     }
     let updated = crate::dispatch_log::format_ts(task.updated_ms);
-    let live = task_live_status(ui, &task.job_id).or_else(|| {
-        (task.status == "queued"
-            && rumi_core::protocol::is_device_agent_target(&task.runner)
-            && !task.result.is_empty())
-        .then(|| task.result.clone())
-    }).or_else(|| missing_assignee_label(task).or_else(|| {
-        task.result
-            .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+    let live = task_live_status(ui, &task.job_id)
+        .or_else(|| {
+            (task.status == "queued"
+                && rumi_core::protocol::is_device_agent_target(&task.runner)
+                && !task.result.is_empty())
             .then(|| task.result.clone())
-    }));
+        })
+        .or_else(|| {
+            missing_assignee_label(task).or_else(|| {
+                task.result
+                    .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+                    .then(|| task.result.clone())
+            })
+        });
     let plan = ui
         .tasks
         .plans
@@ -2312,10 +2350,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             super::task_view::Detail::Meta(format!("Bot：{executor}")),
         );
     }
-    if live
-        .as_deref()
-        .map_or(true, |text| !text.contains(crate::dispatch_log::task::MISSING_ASSIGNEE))
-    {
+    if live.as_deref().map_or(true, |text| {
+        !text.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+    }) {
         if let Some(missing) = missing_assignee_label(task) {
             detail.insert(0, super::task_view::Detail::Meta(missing));
         }
@@ -2656,43 +2693,48 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     (&rendered, Style::default())
                 }
                 Detail::AnswerSubmit => {
-                    if task.confirmation.as_ref().is_some_and(|c| c.answer.is_none()) {
+                    if task
+                        .confirmation
+                        .as_ref()
+                        .is_some_and(|c| c.answer.is_none())
+                    {
                         rendered = "[打开回答窗口]".to_string();
-                        action = Some((Action::AnswerOpen, question.map_or(0, |q| q.options.len())));
+                        action =
+                            Some((Action::AnswerOpen, question.map_or(0, |q| q.options.len())));
                         (&rendered, Style::default().fg(ui.palette.accent))
                     } else {
-                    rendered = if draft.accepted {
-                        "已提交 · 回答已接收（不代表任务完成）".to_string()
-                    } else if draft.sent_ms.is_some_and(|sent| {
-                        rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
-                    }) {
-                        "提交中 · 等待回执".to_string()
-                    } else if draft.submission.is_some() {
-                        format!(
-                            "[重试同一回答] {}",
-                            if draft.error.is_empty() {
-                                "未收到回执，回答已保留"
-                            } else {
-                                &draft.error
-                            }
-                        )
-                    } else if !draft.error.is_empty() {
-                        format!("[提交回答] {}", draft.error)
-                    } else {
-                        "[提交回答] 方向键选择，空格选中，Enter 提交".to_string()
-                    };
-                    action = Some((
-                        Action::AnswerSubmit,
-                        question.map_or(0, |q| q.options.len() + usize::from(q.allow_input)),
-                    ));
-                    (
-                        &rendered,
-                        Style::default().fg(if draft.error.is_empty() {
-                            ui.palette.accent
+                        rendered = if draft.accepted {
+                            "已提交 · 回答已接收（不代表任务完成）".to_string()
+                        } else if draft.sent_ms.is_some_and(|sent| {
+                            rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
+                        }) {
+                            "提交中 · 等待回执".to_string()
+                        } else if draft.submission.is_some() {
+                            format!(
+                                "[重试同一回答] {}",
+                                if draft.error.is_empty() {
+                                    "未收到回执，回答已保留"
+                                } else {
+                                    &draft.error
+                                }
+                            )
+                        } else if !draft.error.is_empty() {
+                            format!("[提交回答] {}", draft.error)
                         } else {
-                            ui.palette.err
-                        }),
-                    )
+                            "[提交回答] 方向键选择，空格选中，Enter 提交".to_string()
+                        };
+                        action = Some((
+                            Action::AnswerSubmit,
+                            question.map_or(0, |q| q.options.len() + usize::from(q.allow_input)),
+                        ));
+                        (
+                            &rendered,
+                            Style::default().fg(if draft.error.is_empty() {
+                                ui.palette.accent
+                            } else {
+                                ui.palette.err
+                            }),
+                        )
                     }
                 }
             };
@@ -3049,11 +3091,13 @@ pub(super) fn thinking_toggle_label(ui: &UiState) -> Option<&'static str> {
     if !ui.tasks.thinking_toggle {
         return None;
     }
-    Some(if ui.tasks.expanded_thinking.as_ref() == ui.tasks.selected.as_ref() {
-        "收起推理"
-    } else {
-        "展开推理"
-    })
+    Some(
+        if ui.tasks.expanded_thinking.as_ref() == ui.tasks.selected.as_ref() {
+            "收起推理"
+        } else {
+            "展开推理"
+        },
+    )
 }
 
 fn is_thinking_step(step_text: &str) -> bool {
@@ -3508,9 +3552,8 @@ pub(super) fn continue_key(ui: &mut UiState) {
     ui.input = "继续".into();
     ui.cursor = ui.input.chars().count();
     set_page(ui, Page::Current);
-    ui.toast = format!(
-        "追问任务 {task_id}：改写这句话后回车，只发给这个任务；在跑会插入当前这一轮"
-    );
+    ui.toast =
+        format!("追问任务 {task_id}：改写这句话后回车，只发给这个任务；在跑会插入当前这一轮");
 }
 
 /// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。
@@ -3764,7 +3807,12 @@ pub(super) fn click_modified(
         return true;
     }
     if ui.tasks.answer_focus.is_some() {
-        let action = ui.tasks.hits.iter().find(|(rect, _)| rect.contains((x, y).into())).map(|(_, action)| action.clone());
+        let action = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(rect, _)| rect.contains((x, y).into()))
+            .map(|(_, action)| action.clone());
         match action {
             Some(Action::AnswerChoice(index)) => {
                 focus_answer(ui, index);
@@ -3973,8 +4021,20 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
             })
             .collect()
     };
-    let cron_ids: Vec<String> = ui.tasks.cron.items.iter().map(|item| item.id.clone()).collect();
-    let note_names: Vec<String> = ui.tasks.notes.entries.iter().map(|entry| entry.name.clone()).collect();
+    let cron_ids: Vec<String> = ui
+        .tasks
+        .cron
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let note_names: Vec<String> = ui
+        .tasks
+        .notes
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
     let has = [
         !task_ids.is_empty(),
         !note_names.is_empty(),
@@ -3985,7 +4045,11 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
         ListFocus::Notes => 1,
         ListFocus::Cron => 2,
     };
-    let ids = [task_ids.as_slice(), note_names.as_slice(), cron_ids.as_slice()];
+    let ids = [
+        task_ids.as_slice(),
+        note_names.as_slice(),
+        cron_ids.as_slice(),
+    ];
     let current_ids = ids[focus_index];
     let current_pos = match ui.tasks.focus {
         ListFocus::Tasks => current_ids
@@ -4185,7 +4249,10 @@ mod tests {
                     matches!(action, Action::ExternalLink(_)).then_some(*rect)
                 })
                 .collect();
-            assert_eq!(labels.len(), if mode == PaneMode::DetailOnly { 0 } else { 1 });
+            assert_eq!(
+                labels.len(),
+                if mode == PaneMode::DetailOnly { 0 } else { 1 }
+            );
             for rect in labels {
                 let buffer = terminal.backend().buffer();
                 let text = (rect.x..rect.right())
@@ -4349,7 +4416,10 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let links = super::super::term_links::screen_links(&ui, buffer.area);
-            assert_eq!(links.len(), if mode == PaneMode::DetailOnly { 0 } else { 1 });
+            assert_eq!(
+                links.len(),
+                if mode == PaneMode::DetailOnly { 0 } else { 1 }
+            );
             for (rect, uri) in &links {
                 assert_eq!(uri, url);
                 let text = (rect.x..rect.right())
@@ -4511,7 +4581,10 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked >= 5, "expected step rows to be checked, got {checked}");
+        assert!(
+            checked >= 5,
+            "expected step rows to be checked, got {checked}"
+        );
     }
 
     #[test]
@@ -4696,7 +4769,10 @@ mod tests {
         toggle_thinking(&mut ui);
         let refolded = render_text(&mut terminal, &mut ui);
         assert!(!refolded.contains("line5-epsilon"), "{refolded}");
-        assert!(refolded.replace(' ', "").contains("已折叠3行"), "{refolded}");
+        assert!(
+            refolded.replace(' ', "").contains("已折叠3行"),
+            "{refolded}"
+        );
     }
 
     #[test]
@@ -4827,7 +4903,6 @@ fn manual_continue_tui_command_preserves_input_and_task_id() {
     assert!(ui.manual_continue_task_id.is_none());
 }
 
-
 #[cfg(test)]
 mod ruminations_tests {
     use super::*;
@@ -4938,40 +5013,78 @@ mod ruminations_tests {
         ui.tasks.selected = Some("fictional-task".into());
         focus_answer(&mut ui, 0);
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|frame| { layout(frame, &mut ui, frame.area()); }).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
         let shown = (0..terminal.backend().buffer().area.height)
-            .map(|y| (0..terminal.backend().buffer().area.width).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>().join("\n");
+            .map(|y| {
+                (0..terminal.backend().buffer().area.width)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let compact = shown.replace(' ', "");
         assert!(compact.contains("回答任务追问"), "{shown}");
         assert!(compact.contains("选择改造范围"), "{shown}");
 
-        assert!(answer_key_event(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None));
+        assert!(answer_key_event(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None
+        ));
         assert!(ui.tasks.answer_focus.is_none());
-        assert!(answer_key_event(&mut ui, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), None));
+        assert!(answer_key_event(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            None
+        ));
         assert!(ui.tasks.answer_focus.is_some());
 
         let (tx, mut rx) = mpsc::channel(2);
         let key = ("fictional-task".to_string(), "q-sample".to_string());
         ui.tasks.answers.entry(key).or_default().choice = Some("small".into());
         submit_answer_inner(&mut ui, None, true);
-        assert!(ui.tasks.answer_focus.is_some(), "failed send keeps modal open");
-        let draft = ui.tasks.answers.get(&("fictional-task".into(), "q-sample".into())).unwrap();
+        assert!(
+            ui.tasks.answer_focus.is_some(),
+            "failed send keeps modal open"
+        );
+        let draft = ui
+            .tasks
+            .answers
+            .get(&("fictional-task".into(), "q-sample".into()))
+            .unwrap();
         assert!(draft.error.contains("没发出去"));
         let retry = draft.submission.as_ref().unwrap().submission_id.clone();
         submit_answer_inner(&mut ui, Some(&tx), true);
         assert_eq!(ui.tasks.last_answer.as_ref().unwrap().submission_id, retry);
-        assert!(ui.tasks.answer_focus.is_none(), "successful send closes modal");
-        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. }
-            if answer.task_id == "fictional-task" && answer.question_id == "q-sample" && answer.choice.as_deref() == Some("small")));
+        assert!(
+            ui.tasks.answer_focus.is_none(),
+            "successful send closes modal"
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. }
+            if answer.task_id == "fictional-task" && answer.question_id == "q-sample" && answer.choice.as_deref() == Some("small"))
+        );
 
         let mut answered = ui.tasks.records[0].clone();
         let answer = ui.tasks.last_answer.clone().unwrap();
         answered.confirmation.as_mut().unwrap().answer = Some(answer);
         ui.tasks.sync(vec![answered]);
-        assert!(ui.tasks.answers.get(&("fictional-task".into(), "q-sample".into())).unwrap().accepted);
+        assert!(
+            ui.tasks
+                .answers
+                .get(&("fictional-task".into(), "q-sample".into()))
+                .unwrap()
+                .accepted
+        );
         focus_answer(&mut ui, 0);
-        assert!(ui.tasks.answer_focus.is_none(), "accepted snapshot cannot reopen the answered question");
+        assert!(
+            ui.tasks.answer_focus.is_none(),
+            "accepted snapshot cannot reopen the answered question"
+        );
     }
 
     #[test]
@@ -4995,7 +5108,11 @@ mod ruminations_tests {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         render(&mut ui);
-        assert_eq!(ui.tasks.notes.list.height, 1, "notes list {:?}", ui.tasks.notes.list);
+        assert_eq!(
+            ui.tasks.notes.list.height, 1,
+            "notes list {:?}",
+            ui.tasks.notes.list
+        );
         assert!(ui.tasks.cron.list.y < ui.tasks.list.y);
         assert!(ui.tasks.list.y < ui.tasks.notes.list.y);
         let notes_bottom = ui.tasks.notes.list.y + ui.tasks.notes.list.height;
@@ -5063,12 +5180,10 @@ mod ruminations_tests {
         assert_eq!(ui.tasks.focus, ListFocus::Tasks);
         move_selection(&mut ui, 1);
         assert_eq!(ui.tasks.focus, ListFocus::Notes);
-        assert!(
-            super::super::notes::same_note(
-                ui.tasks.notes.selected.as_deref().unwrap(),
-                "fictional-note.md"
-            )
-        );
+        assert!(super::super::notes::same_note(
+            ui.tasks.notes.selected.as_deref().unwrap(),
+            "fictional-note.md"
+        ));
         move_selection(&mut ui, 1);
         assert_eq!(ui.tasks.focus, ListFocus::Cron);
         assert_eq!(ui.tasks.cron.selected.as_deref(), Some("fictional-cron"));
@@ -5104,18 +5219,20 @@ mod ruminations_tests {
     #[test]
     fn related_notes_on_task_use_note_kind_only() {
         let mut card = fictional_task();
-        card.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "note".into(),
-            r#ref: "fictional-note".into(),
-            open: String::new(),
-            label: String::new(),
-        });
-        card.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "pr".into(),
-            r#ref: "42".into(),
-            open: String::new(),
-            label: String::new(),
-        });
+        card.external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "note".into(),
+                r#ref: "fictional-note".into(),
+                open: String::new(),
+                label: String::new(),
+            });
+        card.external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "pr".into(),
+                r#ref: "42".into(),
+                open: String::new(),
+                label: String::new(),
+            });
         let notes = super::super::notes::linked_notes(&card);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].r#ref, "fictional-note");

@@ -47,7 +47,14 @@ pub(super) fn scrollbar(
     if area.is_empty() || area.width <= 1 || content_length <= viewport {
         return;
     }
-    render_scrollbar(frame, area, content_length, position, palette, palette.accent);
+    render_scrollbar(
+        frame,
+        area,
+        content_length,
+        position,
+        palette,
+        palette.accent,
+    );
 }
 
 pub(super) fn scrollbar_always(

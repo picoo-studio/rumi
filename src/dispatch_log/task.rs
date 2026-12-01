@@ -2402,7 +2402,11 @@ pub fn apply_acceptance_results(
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
     let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
-    let checks: Vec<String> = rec.acceptance.iter().map(|check| normalize_check(check)).collect();
+    let checks: Vec<String> = rec
+        .acceptance
+        .iter()
+        .map(|check| normalize_check(check))
+        .collect();
     for result in &results {
         if !checks.contains(&normalize_check(&result.text)) {
             return Err("核对结果包含未约定验收项".into());
@@ -2412,7 +2416,11 @@ pub fn apply_acceptance_results(
         }
     }
     rec.acceptance_result = results;
-    let checks: Vec<String> = rec.acceptance.iter().map(|check| normalize_check(check)).collect();
+    let checks: Vec<String> = rec
+        .acceptance
+        .iter()
+        .map(|check| normalize_check(check))
+        .collect();
     rec.acceptance_result
         .retain(|result| checks.contains(&normalize_check(&result.text)));
     let now = rumi_core::protocol::now_ms();
@@ -3064,14 +3072,13 @@ mod progress_tests {
     fn verify_closes_paused_task_once_acceptance_passes() {
         let data = crate::test_util::scratch();
         save(&data, &paused_task_with_done_steps(vec!["构建通过"])).unwrap();
-        let settled = apply_acceptance_results(
-            &data,
-            "fictional-task",
-            vec![passed("构建通过")],
-        )
-        .unwrap();
+        let settled =
+            apply_acceptance_results(&data, "fictional-task", vec![passed("构建通过")]).unwrap();
         assert_eq!(settled.status, TaskStatus::Done);
-        assert_eq!(load(&data, "fictional-task").unwrap().status, TaskStatus::Done);
+        assert_eq!(
+            load(&data, "fictional-task").unwrap().status,
+            TaskStatus::Done
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -3083,12 +3090,8 @@ mod progress_tests {
         // 验收结论只点最后一步，前面的中间步没人做，仍不能结案。
         record.steps[0].status = StepStatus::Pending;
         save(&data, &record).unwrap();
-        let kept = apply_acceptance_results(
-            &data,
-            "fictional-task",
-            vec![passed("构建通过")],
-        )
-        .unwrap();
+        let kept =
+            apply_acceptance_results(&data, "fictional-task", vec![passed("构建通过")]).unwrap();
         assert_eq!(kept.status, TaskStatus::Paused);
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -3118,12 +3121,13 @@ mod progress_tests {
             ("note", "P-other", "其他笔记"),
             ("aide", "P-old", "会话"),
         ] {
-            rec.external_links.push(rumi_core::protocol::TaskExternalLink {
-                kind: kind.into(),
-                r#ref: reference.into(),
-                label: label.into(),
-                open: String::new(),
-            });
+            rec.external_links
+                .push(rumi_core::protocol::TaskExternalLink {
+                    kind: kind.into(),
+                    r#ref: reference.into(),
+                    label: label.into(),
+                    open: String::new(),
+                });
         }
         save(&data, &rec).unwrap();
         assert_eq!(rewrite_note_links(&data, "P-old", "P-new"), 1);
@@ -3155,12 +3159,8 @@ mod progress_tests {
         let mut record = paused_task_with_done_steps(vec!["构建通过"]);
         record.status = TaskStatus::Running;
         save(&data, &record).unwrap();
-        let kept = apply_acceptance_results(
-            &data,
-            "fictional-task",
-            vec![passed("构建通过")],
-        )
-        .unwrap();
+        let kept =
+            apply_acceptance_results(&data, "fictional-task", vec![passed("构建通过")]).unwrap();
         assert_eq!(kept.status, TaskStatus::Running);
         std::fs::remove_dir_all(data).unwrap();
     }

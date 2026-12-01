@@ -756,11 +756,7 @@ fn resolve_reassign_from(
     Ok(from)
 }
 
-fn list_tasks(
-    data: &Path,
-    limit: Option<usize>,
-    status: Option<&str>,
-) -> Result<Value, String> {
+fn list_tasks(data: &Path, limit: Option<usize>, status: Option<&str>) -> Result<Value, String> {
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
@@ -1501,18 +1497,22 @@ mod tests {
             status: TaskStatus::Running,
             ..Default::default()
         };
-        record.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "pr".into(),
-            r#ref: "42".into(),
-            open: "https://fictional.example/pull/42".into(),
-            label: "PR-42".into(),
-        });
-        record.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "note".into(),
-            r#ref: "Fictional Background".into(),
-            open: String::new(),
-            label: "背景笔记".into(),
-        });
+        record
+            .external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "pr".into(),
+                r#ref: "42".into(),
+                open: "https://fictional.example/pull/42".into(),
+                label: "PR-42".into(),
+            });
+        record
+            .external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "note".into(),
+                r#ref: "Fictional Background".into(),
+                open: String::new(),
+                label: "背景笔记".into(),
+            });
         record.events.push(rumi_core::protocol::TaskStep {
             n: 1,
             title: "fictional event".into(),

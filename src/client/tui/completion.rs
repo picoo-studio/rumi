@@ -247,7 +247,11 @@ pub(super) fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
         }
         Slot::Name { typed, .. } => found[0].show == *typed,
         Slot::Hash { typed, .. } => {
-            found[0].show.strip_prefix('#').unwrap_or(found[0].show.as_str()) == typed
+            found[0]
+                .show
+                .strip_prefix('#')
+                .unwrap_or(found[0].show.as_str())
+                == typed
         }
     }
 }
@@ -459,10 +463,7 @@ mod tests {
 
     #[test]
     fn hash_opens_all_dictionary_terms() {
-        assert_eq!(
-            shows("#"),
-            ["#Nimbus Oak", "#北风草", "#星图仪", "#银杏茶"]
-        );
+        assert_eq!(shows("#"), ["#Nimbus Oak", "#北风草", "#星图仪", "#银杏茶"]);
     }
 
     #[test]

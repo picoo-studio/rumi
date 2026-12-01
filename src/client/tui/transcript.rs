@@ -421,10 +421,9 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             builder.blank();
         }
         let linked = (links[i].0, links[j - 1].1);
-        builder.push(
-            bubble_key(&index, group, cols, cap, mine, linked),
-            || render_bubble(ui, &index, group, cols, cap, mine, linked),
-        );
+        builder.push(bubble_key(&index, group, cols, cap, mine, linked), || {
+            render_bubble(ui, &index, group, cols, cap, mine, linked)
+        });
         i = j;
     }
     // Sys/Hist::Sys 没有任务标识；待确认记录直接取任务快照，不从通知正文反推状态。

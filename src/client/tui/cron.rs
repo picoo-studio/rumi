@@ -599,12 +599,7 @@ pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
         KeyCode::Down => move_selection(ui, 1),
         KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
             let st = &mut ui.tasks.cron;
-            super::detail::scroll_key(
-                &mut st.detail_scroll,
-                st.detail_max,
-                st.detail.height,
-                code,
-            );
+            super::detail::scroll_key(&mut st.detail_scroll, st.detail_max, st.detail.height, code);
         }
         KeyCode::Enter => open_latest_task(ui),
         _ => return false,

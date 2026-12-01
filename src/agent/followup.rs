@@ -50,7 +50,10 @@ pub(crate) fn clear(job_id: &str) {
 
 /// 插入模型上下文时的原文包装：标明是执行途中收到的追问。
 pub(crate) fn message_text(text: &str) -> String {
-    format!("【执行途中收到的追问】\n{}\n（请结合当前进度处理这条追问，再继续本任务。）", text.trim())
+    format!(
+        "【执行途中收到的追问】\n{}\n（请结合当前进度处理这条追问，再继续本任务。）",
+        text.trim()
+    )
 }
 
 #[cfg(test)]

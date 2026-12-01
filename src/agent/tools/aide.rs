@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::Tool;
 use crate::aide::Client;
@@ -262,7 +262,9 @@ fn first_prompt_claims() -> &'static std::sync::Mutex<std::collections::HashSet<
 
 impl FirstPromptClaim {
     fn take(session_id: &str) -> Option<Self> {
-        let mut claims = first_prompt_claims().lock().unwrap_or_else(|e| e.into_inner());
+        let mut claims = first_prompt_claims()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         claims.insert(session_id.to_string()).then(|| Self {
             session_id: session_id.to_string(),
             keep: false,
@@ -656,23 +658,19 @@ mod tests {
         assert_eq!(ok_body["bound_task_id"], "fictional-task");
         assert!(ok_body.get("bind_warning").is_none());
         let reloaded = crate::dispatch_log::task::load(&data, "fictional-task").unwrap();
-        assert!(
-            reloaded
-                .aide_sessions
-                .iter()
-                .any(|s| s.session_id == "aide-sess-1")
-        );
+        assert!(reloaded
+            .aide_sessions
+            .iter()
+            .any(|s| s.session_id == "aide-sess-1"));
 
         let mut warn_body = json!({"session_id": "aide-sess-2"});
         attach_created_session_to_task(&data, "missing-task", "aide-sess-2", &mut warn_body);
         assert_eq!(warn_body["session_id"], "aide-sess-2");
         assert!(warn_body.get("bound_task_id").is_none());
-        assert!(
-            warn_body["bind_warning"]
-                .as_str()
-                .unwrap_or("")
-                .contains("自动绑定任务 missing-task 失败")
-        );
+        assert!(warn_body["bind_warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("自动绑定任务 missing-task 失败"));
         std::fs::remove_dir_all(data).unwrap();
     }
 

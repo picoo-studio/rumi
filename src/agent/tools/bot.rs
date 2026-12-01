@@ -252,7 +252,6 @@ fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, S
     }
 }
 
-
 fn bot_view(entry: &BotRecord) -> Value {
     json!({
         "bot": entry.bot,
@@ -596,12 +595,7 @@ mod tests {
     #[test]
     fn create_and_get_bot() {
         let root = temp_data_dir("create-get");
-        let created = execute(
-            &root,
-            &json!({"action":"create","bot":"buffet"}),
-            None,
-        )
-        .unwrap();
+        let created = execute(&root, &json!({"action":"create","bot":"buffet"}), None).unwrap();
         assert_eq!(created["ok"], true);
         let got = execute(&root, &json!({"action":"get","bot":"buffet"}), None).unwrap();
         assert_eq!(got["bot"]["bot"], "buffet");

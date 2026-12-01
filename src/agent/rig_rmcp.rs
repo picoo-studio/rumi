@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use rig_core::message::ToolName;
 use rig_core::tool::DynamicTool;
-use rig_rmcp::rmcp::ServiceExt;
 use rig_rmcp::rmcp::transport::{
-    ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess, which_command,
+    which_command, ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
 };
+use rig_rmcp::rmcp::ServiceExt;
 use serde::Deserialize;
 
 use crate::security::perm::PermissionPolicy;

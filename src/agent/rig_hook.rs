@@ -267,8 +267,8 @@ impl AgentHook for ObservabilityHook {
                                 "total_tokens": response.usage.total_tokens,
                             })
                         });
-                        let thinking_note = response
-                            .and_then(|response| completion_thinking_note(turn, response));
+                        let thinking_note =
+                            response.and_then(|response| completion_thinking_note(turn, response));
                         let _ = answered;
                         (true, None, None, usage, thinking_note)
                     }
@@ -528,7 +528,12 @@ fn tool_arg_keys(args: &str) -> Vec<String> {
 fn tool_arg_action(args: &str) -> String {
     serde_json::from_str::<Value>(args)
         .ok()
-        .and_then(|value| value.get("action").and_then(Value::as_str).map(str::to_string))
+        .and_then(|value| {
+            value
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .map(|action| clip_chars(action.trim(), 40))
         .unwrap_or_default()
 }
@@ -556,12 +561,14 @@ pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
             (None, None) => None,
         },
         "shell" => field(&["command", "cmd"]),
-        "rumi_aide" => join_action_target(
-            field(&["action"]),
-            field(&["session_id", "title", "query"]),
-        ),
+        "rumi_aide" => {
+            join_action_target(field(&["action"]), field(&["session_id", "title", "query"]))
+        }
         "rumi_task" => join_action_target(field(&["action"]), field(&["task_id", "id"])),
-        "rumi_note" => join_action_target(field(&["action"]), field(&["name", "new_name", "target", "path"])),
+        "rumi_note" => join_action_target(
+            field(&["action"]),
+            field(&["name", "new_name", "target", "path"]),
+        ),
         "rumi_cron" | "rumi_bot" | "rumi_devices" | "rumi_reach" => {
             join_action_target(field(&["action"]), field(&["id", "name", "device"]))
         }
@@ -818,10 +825,16 @@ mod tests {
             "on_outcome (src/agent)"
         );
         assert_eq!(
-            tool_event_target("rumi_task", r#"{"action":"show","task_id":"1a2262ffa71-105"}"#),
+            tool_event_target(
+                "rumi_task",
+                r#"{"action":"show","task_id":"1a2262ffa71-105"}"#
+            ),
             "show 1a2262ffa71-105"
         );
-        let shell_target = tool_event_target("shell", r#"{"command":"curl -H token=abc https://example.test/x"}"#);
+        let shell_target = tool_event_target(
+            "shell",
+            r#"{"command":"curl -H token=abc https://example.test/x"}"#,
+        );
         assert!(!shell_target.contains("abc"));
         assert!(shell_target.contains("[REDACTED]"));
         assert!(shell_target.contains("[url]"));
