@@ -58,6 +58,14 @@
 - 普通、未绑定任务的 AIDE 会话可用 `rumi_aide.send` 发提示、`rumi_aide.answer` 回复 AIDE 的待确认问题；二者只向 AIDE 会话发送内容，不更新任务卡或构成任务验收。
 - `rumi_task.answer` 只提交任务卡当前待确认项；继续/恢复任务分别使用现有 `resume` 或 `start` action。工具没有 `rumi_task.continue` action。
 - 工具调用成功回执只说明请求被受理；需要判断工作结果时，回读任务记录或 AIDE history。
+- `rumi_task.verify` 的 `acceptance_result[].text` 必须与任务卡 `acceptance` 原文逐字一致（仅容忍首尾空白）；改写、合并或自造条目会被拒「核对结果包含未约定验收项」，`step` 只能填卡片上已有的步骤号；被拒就整条复制原文重发，不改写措辞。
+  来源：
+  1a22eb27125-8e6@2026-12-01 07:02:56（第 8、9 轮连续 2 次被拒，sig 540a7394ef40）
+  验证：`grep -n '核对结果包含未约定验收项' agents/tool-graph.md`
+- 验收结论只能由工作区主人或该任务的负责人写入；其他 bot 调 `rumi_task.verify` 报「只有工作区主人或该任务的负责人可以写入验收结论」，不要重试——把结论、证据和任务 id 交回主人或负责人代签。
+  来源：
+  1a22f157189-1@2026-12-01 08:51:04 连续 2 次被拒（sig 40badfb395ef）；`improve-96482b6f5ad` 因此停在 planned
+  验证：`grep -n '只有工作区主人' agents/tool-graph.md`
 - 只有当前数据目录 `permissions.json` allowlist 明确允许的工具才可调用；工作台提示不授予权限。
 
 ## 定时任务
