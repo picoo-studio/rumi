@@ -82,6 +82,7 @@ pub(crate) async fn run(
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
     let key = load_key(&config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
+    let model_ids = crate::agent::model_catalog::available_ids(&base_url, &key).await;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = openai.chat(config.model.clone());
     let history_key = if opts.history_key.is_empty() {
@@ -148,7 +149,6 @@ pub(crate) async fn run(
     });
     let ckpt_dir = data.map(checkpoint_dir);
     let mut pending_feedback: Option<String> = None;
-    let mut unknown_retries = 0u8;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
     let mut tools = crate::agent::tools::advertised_rig_for_session(
@@ -165,7 +165,8 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
-        let preamble = session_preamble(config);
+        let mut preamble = session_preamble(config);
+        preamble.push_str(&crate::agent::model_catalog::block(&model_ids));
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
@@ -243,10 +244,7 @@ pub(crate) async fn run(
                     continue;
                 }
                 if let Some(feedback) = handle_unknown_tool_call(&error, &rmcp) {
-                    unknown_retries = unknown_retries.saturating_add(1);
-                    if unknown_retries > 4 {
-                        return Err("模型反复调用不可用工具，已停止本轮并保留上下文".into());
-                    }
+                    // 只把「这个工具不可用」回灌给模型，不设次数上限：换不换路是模型的事。
                     pending_feedback = Some(feedback);
                     continue;
                 }
