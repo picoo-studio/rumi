@@ -647,6 +647,12 @@ pub enum ServerMsg {
         to: Option<String>,
         items: Vec<Todo>,
     },
+    /// 计划没写进任务卡：回执只回执行端，由它在下一次模型调用前插进上下文。
+    /// `rumi_plan` 工具早已返回成功，只有这条能让模型知道自己没写成。
+    PlanRejected {
+        job_id: String,
+        reason: String,
+    },
     Tasks {
         tasks: Vec<Task>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
