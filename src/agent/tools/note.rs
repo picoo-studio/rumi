@@ -25,6 +25,8 @@ const MAX_LIST_ENTRIES: usize = 200;
 const MAX_NOTES: usize = 500;
 /// R- 规则笔记正文的软阈值：开场只注入 summary 行，正文在 `get` 时才进上下文。
 const WARN_RULE_BYTES: usize = 6 * 1024;
+/// P- 项目笔记的软阈值：有终点的进行项，超了就该压缩或拆篇，否则读完成本高、拆不动。
+const WARN_PROJECT_BYTES: usize = 5 * 1024;
 const WARN_RULE_NOTES: usize = 15;
 /// 目录总量软预算。
 const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
@@ -122,16 +124,29 @@ fn is_rule_name(file: &str) -> bool {
     bytes.len() > 2 && matches!(bytes[0], b'R' | b'r') && bytes[1] == b'-'
 }
 
+/// `P-` 前缀（PARA 项目层），用于项目笔记的更紧提示。
+fn is_project_name(file: &str) -> bool {
+    let bytes = file.as_bytes();
+    bytes.len() > 2 && matches!(bytes[0], b'P' | b'p') && bytes[1] == b'-'
+}
+
 /// 写入成功后的软提示：只提示，不阻断写入。
 fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     let mut warns = Vec::new();
-    if bytes > WARN_CONTENT_BYTES {
+    let file = file_name(name);
+    if is_project_name(&file) {
+        if bytes > WARN_PROJECT_BYTES {
+            warns.push(format!(
+                "P- 项目笔记已 {bytes} 字节，超过建议上限 {WARN_PROJECT_BYTES} 字节；请压缩要点，或按子问题拆成多篇 P-"
+            ));
+        }
+    } else if bytes > WARN_CONTENT_BYTES {
         warns.push(format!(
             "已 {bytes} 字节，超过建议上限 {WARN_CONTENT_BYTES} 字节；notes 是召回层，大块文本请放工作区文件"
         ));
     }
     let stats = notes_stats(notes);
-    if is_rule_name(&file_name(name)) {
+    if is_rule_name(&file) {
         if bytes > WARN_RULE_BYTES {
             warns.push(format!(
                 "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文请精简"
@@ -695,7 +710,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。限额：单篇 32KB 硬限；写入超过 8KB、R- 超过 6KB、篇数超过 200/500 或目录超过 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
+        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。限额：单篇 32KB 硬限；写入超过 8KB（P- 超过 5KB）、R- 超过 6KB、篇数超过 200/500 或目录超过 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
     }
 
     fn parameters(&self) -> Value {
@@ -726,7 +741,7 @@ impl super::Tool for Note {
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。超过 8KB 仍写入，但结果带 warn 提示拆分）"
+                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。超过 8KB（P- 超过 5KB）仍写入，但结果带 warn 提示压缩或拆分）"
                 },
                 "old_text": {
                     "type": "string",
@@ -1101,6 +1116,16 @@ mod tests {
             !warns.iter().any(|w| w.contains("R- 规则笔记")),
             "{warns:?}"
         );
+        assert!(
+            warns.iter().any(|w| w.contains("P- 项目笔记")),
+            "{warns:?}"
+        );
+        // P- 限额比通用阈值紧：5KB 以内不提示，超过就提示压缩或拆篇。
+        assert!(write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES).is_empty());
+        assert!(!write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES + 1).is_empty());
+        // 通用 8KB 提示不重复报在 P- 上，避免同一篇两条阈值提示。
+        let warns = write_warnings(&notes, "P-demo.md", WARN_CONTENT_BYTES + 1);
+        assert!(!warns.iter().any(|w| w.contains("notes 是召回层")), "{warns:?}");
     }
 
     #[test]
@@ -1115,6 +1140,7 @@ mod tests {
         );
         assert_eq!(MAX_CONTENT_BYTES, 32 * 1024);
         assert_eq!(WARN_CONTENT_BYTES, 8 * 1024);
+        assert_eq!(WARN_PROJECT_BYTES, 5 * 1024);
         assert_eq!(MAX_READ_BYTES, 128 * 1024);
     }
 
