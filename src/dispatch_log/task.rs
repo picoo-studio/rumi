@@ -849,6 +849,8 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     if rec.filing != previous {
         if let Some(filing) = &rec.filing {
             super::filing::append(data, &rec.id, filing)?;
+            // 收尾即落 P- 日记：只在 filing 首次出现时写一次，供之后内化。
+            super::diary::write(data, &rec);
         }
     }
     crate::aide::task_session::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);

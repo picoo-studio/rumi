@@ -238,6 +238,7 @@ enum ListRow {
 }
 
 impl State {
+    /// 过滤标签只保留还有任务可选的状态；已结束的状态不再有标签。
     fn pending_filters(records: &[&Task]) -> Vec<usize> {
         PENDING_FILTERS
             .iter()
@@ -245,17 +246,22 @@ impl State {
             .filter_map(|(index, (_, status))| {
                 status
                     .is_none_or(|status| {
-                        records
-                            .iter()
-                            .any(|task| super::task_view::list_status(task) == status)
+                        !super::task_view::ended(status)
+                            && records
+                                .iter()
+                                .any(|task| super::task_view::list_status(task) == status)
                     })
                     .then_some(index)
             })
             .collect()
     }
 
+    /// 列表只呈现还要处理的任务；已结束的任务落成 `P-` 日记后不再出现在这里。
     fn matches_pending(&self, task: &Task) -> bool {
         let status = super::task_view::list_status(task);
+        if super::task_view::ended(status) {
+            return false;
+        }
         super::task_view::group(status) != super::task_view::group("queued")
             || PENDING_FILTERS[self.pending_filter]
                 .1
@@ -265,22 +271,27 @@ impl State {
     fn list_rows(&self, records: &[&Task]) -> Vec<ListRow> {
         use super::task_view::ListRow as Row;
 
-        let statuses: Vec<_> = records
+        // 先按可见性筛出记录下标，再让 task_view 排分组，避免留下空分组标题。
+        let visible: Vec<usize> = (0..records.len())
+            .filter(|index| self.matches_pending(records[*index]))
+            .collect();
+        let statuses: Vec<&str> = visible
             .iter()
-            .map(|task| super::task_view::list_status(task))
+            .map(|index| super::task_view::list_status(records[*index]))
             .collect();
         let (rows, _) = super::task_view::list_rows(&statuses);
         let mut out = Vec::new();
+        let mut next = 0;
         for row in rows {
             match row {
                 Row::Header(name) => {
                     out.push(ListRow::Header(name));
                 }
                 Row::Blank => out.push(ListRow::Blank),
-                Row::Task(index) if self.matches_pending(records[index]) => {
-                    out.push(ListRow::Task(index));
+                Row::Task(_) => {
+                    out.push(ListRow::Task(visible[next]));
+                    next += 1;
                 }
-                Row::Task(_) => {}
             }
         }
         out
@@ -4136,7 +4147,8 @@ mod tests {
         let command = "rumi task show fictional-job";
         for mode in [PaneMode::ListOnly, PaneMode::DetailOnly, PaneMode::Split] {
             let mut ui = super::super::tests::sample();
-            let mut card = task("fictional-command", "done");
+            // 已结束任务不再进列表，用未结束状态验证列表渲染。
+            let mut card = task("fictional-command", "paused");
             card.external_links
                 .push(rumi_core::protocol::TaskExternalLink {
                     kind: "llm".into(),
@@ -4305,7 +4317,8 @@ mod tests {
             (PaneMode::Split, 400, 60),
         ] {
             let mut ui = super::super::tests::sample();
-            let mut card = task("fictional-link", "done");
+            // 已结束任务不再进列表，用未结束状态验证列表渲染。
+            let mut card = task("fictional-link", "paused");
             card.title = "fictional".into();
             card.external_links
                 .push(rumi_core::protocol::TaskExternalLink {
@@ -4589,6 +4602,33 @@ mod tests {
             tx,
             &mut None,
         );
+    }
+
+    #[test]
+    fn list_hides_finished_tasks_and_their_group_header() {
+        let mut state = State::default();
+        let records = vec![
+            task("fictional-done", "done"),
+            task("fictional-cancelled", "cancelled"),
+            task("fictional-blocked", "blocked"),
+            task("fictional-paused", "paused"),
+        ];
+        let refs: Vec<&Task> = records.iter().collect();
+        let rows = state.list_rows(&refs);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                ListRow::Task(index) => Some(records[*index].id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["fictional-blocked", "fictional-paused"]);
+        assert!(!rows
+            .iter()
+            .any(|row| matches!(row, ListRow::Header("已结束"))));
+        assert!(state.matches_pending(&records[2]));
+        assert!(!state.matches_pending(&records[0]));
+        state.pending_filter = 0;
     }
 
     fn task(id: &str, status: &str) -> Task {

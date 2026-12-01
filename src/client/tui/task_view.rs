@@ -22,6 +22,12 @@ pub(super) fn list_status(task: &Task) -> &str {
     }
 }
 
+/// 已结束的任务不再占任务列表：完成与停止已在收尾时落成 `P-` 日记。
+/// 失败、暂停、阻塞都还要接着处理，仍留在列表里。
+pub(super) fn ended(status: &str) -> bool {
+    matches!(status, "done" | "accepted" | "cancelled")
+}
+
 pub(super) const GROUPS: [&str; 4] = ["待决", "运行中", "待开始", "已结束"];
 
 /// 列表里的一行。
