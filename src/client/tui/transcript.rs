@@ -36,8 +36,11 @@ pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const CLUSTER: u64 = 5 * 60 * 1000;
 const AGENT_SEP: &str = " · ";
 
-/// 缓存上限：一段一存，超了按先后淘汰。千条历史也只需几百段常驻。
-const CACHE_LIMIT: usize = 1024;
+/// 缓存上限：一段一存，按行数预算淘汰（段数预算只防零行段堆积）。
+/// 历史长过缓存时，每帧都会全量重建，比命中慢两个数量级——预算必须盖住典型长历史。
+const CACHE_LIMIT: usize = 8192;
+/// 行预算：约等于十万行历史常驻，超出的老段按先后淘汰。
+const CACHE_LINES: usize = 100_000;
 
 /// 一屏内容的布局：每段自己算一次折行，行高累计成前缀和。
 /// 滚动时只需二分定位起点，只克隆视口里的那几段，不再重排整段历史。
@@ -143,6 +146,7 @@ struct CacheInner {
     map: HashMap<u64, (Arc<Block>, u64)>,
     order: VecDeque<(u64, u64)>,
     seq: u64,
+    lines: usize,
     hits: u64,
     misses: u64,
 }
@@ -154,6 +158,7 @@ impl Default for Cache {
                 map: HashMap::new(),
                 order: VecDeque::new(),
                 seq: 0,
+                lines: 0,
                 hits: 0,
                 misses: 0,
             }),
@@ -170,15 +175,20 @@ impl Cache {
         let mut inner = self.inner.borrow_mut();
         inner.seq += 1;
         let seq = inner.seq;
-        if inner.map.insert(key, (Arc::clone(&body), seq)).is_none() {
+        if let Some((old, _)) = inner.map.insert(key, (Arc::clone(&body), seq)) {
+            inner.lines -= old.lines.len();
+        } else {
             inner.order.push_back((key, seq));
         }
-        while inner.map.len() > CACHE_LIMIT {
+        inner.lines += body.lines.len();
+        while inner.map.len() > CACHE_LIMIT || inner.lines > CACHE_LINES {
             let Some((old, old_seq)) = inner.order.pop_front() else {
                 break;
             };
             if inner.map.get(&old).is_some_and(|(_, seq)| *seq == old_seq) {
-                inner.map.remove(&old);
+                if let Some((body, _)) = inner.map.remove(&old) {
+                    inner.lines -= body.lines.len();
+                }
             }
         }
         body
@@ -1511,6 +1521,23 @@ mod tests {
         assert!(hits > 0, "{hits}/{misses}");
         assert_eq!(misses, 0, "{hits}/{misses}");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn cache_evicts_old_blocks_when_line_budget_exceeded() {
+        // 长历史超出行预算时，按先后淘汰最老的段，保留离视口最近的段。
+        let cache = Cache::default();
+        let big = |n: usize| Block {
+            lines: vec![Line::from("x"); n],
+            ask: Vec::new(),
+            replies: Vec::new(),
+            names: Vec::new(),
+        };
+        let half = CACHE_LINES / 2 + 1;
+        cache.body(1, || big(half));
+        cache.body(2, || big(half));
+        assert!(cache.hit(2).is_some());
+        assert!(cache.hit(1).is_none(), "超行预算要淘汰最老的段");
     }
 
     #[test]
