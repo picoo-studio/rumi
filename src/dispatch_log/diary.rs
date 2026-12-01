@@ -107,6 +107,9 @@ fn render(rec: &TaskRecord, filing: &Filing) -> String {
     out.push_str(&format!("{MARKER}\n"));
     out.push_str(&format!("task: {}\n", rec.id));
     out.push_str(&format!("closed: {closed}\n"));
+    // 内化状态位：空即未分拣（脏），分拣后由内化流程写成
+    // `<日期> · R- <名> / task <id>`。这是判断脏不脏的唯一依据。
+    out.push_str("internalized:\n");
     out.push_str("---\n\n");
     out.push_str(&format!("# {title}\n\n"));
     out.push_str(&format!(
@@ -178,8 +181,6 @@ fn render(rec: &TaskRecord, filing: &Filing) -> String {
             out.push_str(&format!("- {label}：{}\n", link.open.trim()));
         }
     }
-    out.push_str("\n## 待内化\n\n");
-    out.push_str("- [ ] 从这篇日记提炼可执行规则，写进 `R-` 笔记（`P-` 里的规则不随开场注入）。\n");
     out
 }
 
@@ -242,7 +243,8 @@ mod tests {
         assert!(body.contains(MARKER), "{body}");
         assert!(body.contains("# fictional task"), "{body}");
         assert!(body.contains("- [x] fictional check"), "{body}");
-        assert!(body.contains("## 待内化"), "{body}");
+        assert!(body.contains("\ninternalized:\n"), "{body}");
+        assert!(!body.contains("## 待内化"), "{body}");
         assert!(body.starts_with("---\nsummary: "), "{body}");
         let _ = std::fs::remove_dir_all(&data);
     }
