@@ -117,6 +117,8 @@ pub(super) struct UiState {
     pub(super) tasks: tasks::State,
     pub(super) term_links: super::term_links::State,
     pub(super) progress: super::progress::State,
+    /// 对话页的段落缓存：每段按内容签名记住折行结果，滚动不重算。
+    pub(super) transcript_cache: super::transcript::Cache,
 }
 
 pub(super) struct AskHit {

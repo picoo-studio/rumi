@@ -75,5 +75,6 @@ pub(super) fn sample() -> UiState {
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: super::progress::State::default(),
+        transcript_cache: super::transcript::Cache::default(),
     }
 }

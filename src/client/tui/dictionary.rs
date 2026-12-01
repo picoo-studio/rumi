@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 pub(super) const DICTIONARY_FILE: &str = "R-dictionary.md";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum LinkKind {
     Url,
     Note,
@@ -39,13 +39,13 @@ impl LinkKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct DictLink {
     pub kind: LinkKind,
     pub target: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct DictEntry {
     pub term: String,
     pub definition: String,
@@ -78,6 +78,14 @@ impl Dictionary {
 
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// 内容指纹：词条库变了，正文的缓存段落就要重算。
+    pub(super) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.entries.hash(&mut hasher);
+        hasher.finish()
     }
 
     pub(super) fn entries(&self) -> &[DictEntry] {

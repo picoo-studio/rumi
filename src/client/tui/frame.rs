@@ -53,63 +53,52 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         width: work.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
         ..work
     };
-    let (lines, marks, replies, names) = transcript::lines(ui, work.width);
+    let layout = transcript::layout(ui, work.width);
     ui.term_links.clear_frame_marks();
     if ui.follow {
         ui.scroll = 0;
     }
     let height = work.height as usize;
-    ui.scroll = ui.scroll.min(lines.len().saturating_sub(height));
-    let start = lines.len().saturating_sub(height + ui.scroll);
+    ui.scroll = ui.scroll.min(layout.total.saturating_sub(height));
+    let start = layout.total.saturating_sub(height + ui.scroll);
+    let window = layout.window(start, height);
     let transcript_area = work;
     ui.view_h = transcript_area.height;
     ui.transcript_origin = (transcript_area.x, transcript_area.y);
     ui.transcript_size = (transcript_area.width, transcript_area.height);
-    ui.ask_marks = marks
+    ui.ask_marks = window
+        .marks
         .into_iter()
-        .filter_map(|m| {
-            if m.line < start || m.line >= start + height {
-                return None;
-            }
-            Some(super::AskHit {
-                x: work.x.saturating_add(m.col),
-                y: work.y.saturating_add((m.line - start) as u16),
-                w: m.w,
-                text: m.text,
-            })
+        .map(|m| super::AskHit {
+            x: work.x.saturating_add(m.col),
+            y: work.y.saturating_add((m.line - start) as u16),
+            w: m.w,
+            text: m.text,
         })
         .collect();
-    ui.reply_marks = replies
+    ui.reply_marks = window
+        .replies
         .into_iter()
-        .filter_map(|m| {
-            if m.line < start || m.line >= start + height {
-                return None;
-            }
-            Some(super::ReplyHit {
-                x: work.x.saturating_add(m.col),
-                y: work.y.saturating_add((m.line - start) as u16),
-                w: m.w,
-                text: m.text,
-            })
+        .map(|m| super::ReplyHit {
+            x: work.x.saturating_add(m.col),
+            y: work.y.saturating_add((m.line - start) as u16),
+            w: m.w,
+            text: m.text,
         })
         .collect();
-    ui.name_marks = names
+    ui.name_marks = window
+        .names
         .into_iter()
-        .filter_map(|m| {
-            if m.line < start || m.line >= start + height {
-                return None;
-            }
-            Some(super::NameHit {
-                x: work.x.saturating_add(m.col),
-                y: work.y.saturating_add((m.line - start) as u16),
-                w: m.w,
-                name: m.name,
-            })
+        .map(|m| super::NameHit {
+            x: work.x.saturating_add(m.col),
+            y: work.y.saturating_add((m.line - start) as u16),
+            w: m.w,
+            name: m.name,
         })
         .collect();
 
-    let content_length = lines.len();
-    let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
+    let content_length = layout.total;
+    let window = window.lines;
     ui.selectable_lines = window
         .iter()
         .map(|line| {

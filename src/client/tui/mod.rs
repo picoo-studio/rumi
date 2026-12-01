@@ -193,6 +193,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: progress::State::default(),
+        transcript_cache: transcript::Cache::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let (link_tx, mut link_rx) = mpsc::channel(8);

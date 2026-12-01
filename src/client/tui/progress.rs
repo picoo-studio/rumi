@@ -38,6 +38,71 @@ fn visible(task: &Task, ui: &UiState) -> bool {
     }
 }
 
+/// 每帧建一次的任务查表。
+/// 键是（作用域、对端、job 标识），与 `bubble_task` 原先的匹配规则一致：
+/// 任务的 id、job_id、成员 job id 都能命中，先出现的记录优先。
+/// 替代逐气泡线性扫 `tasks.records()` 的二次项。
+pub(super) struct TaskIndex<'a> {
+    by_job: std::collections::HashMap<(u8, Option<&'a str>, &'a str), &'a Task>,
+    jobs: std::collections::HashSet<&'a str>,
+    /// job id → 首个记录是否聊天任务。
+    chat: std::collections::HashMap<&'a str, bool>,
+}
+
+impl<'a> TaskIndex<'a> {
+    pub(super) fn new(ui: &'a UiState) -> Self {
+        let records = ui.tasks.records();
+        let mut by_job = std::collections::HashMap::with_capacity(records.len() * 3);
+        let mut jobs = std::collections::HashSet::with_capacity(records.len());
+        let mut chat = std::collections::HashMap::new();
+        for task in records {
+            let job = task.job_id.as_str();
+            if !job.is_empty() {
+                jobs.insert(job);
+                chat.entry(job).or_insert(task.source == "chat");
+            }
+            if task.id.is_empty() {
+                continue;
+            }
+            let scope = scope_tag(task.scope);
+            let peer = task.peer.as_deref();
+            by_job.entry((scope, peer, task.id.as_str())).or_insert(task);
+            if !job.is_empty() {
+                by_job.entry((scope, peer, job)).or_insert(task);
+            }
+            for id in &task.jobs {
+                if !id.is_empty() {
+                    by_job.entry((scope, peer, id.as_str())).or_insert(task);
+                }
+            }
+        }
+        Self { by_job, jobs, chat }
+    }
+
+    /// 气泡归属的任务。没有 job 标识、或作用域与对端不符时不算。
+    pub(super) fn task_of(&self, bubble: &Bubble) -> Option<&'a Task> {
+        let job = bubble.job_id.as_deref().filter(|job| !job.is_empty())?;
+        self.by_job
+            .get(&(scope_tag(bubble.scope), bubble.peer.as_deref(), job))
+            .copied()
+    }
+
+    fn has_job(&self, job: &str) -> bool {
+        self.jobs.contains(job)
+    }
+
+    fn chat_live(&self, job: &str) -> bool {
+        self.chat.get(job).is_some_and(|chat| *chat)
+    }
+}
+
+fn scope_tag(scope: Scope) -> u8 {
+    match scope {
+        Scope::Room => 0,
+        Scope::Dm => 1,
+    }
+}
+
 pub(super) fn managed(ui: &UiState, bubble: &Bubble) -> bool {
     bubble.kind == Kind::Llm
         && bubble
@@ -50,13 +115,13 @@ pub(super) fn managed_job(ui: &UiState, id: &str) -> bool {
     ui.progress.jobs.contains(id) || ui.tasks.records().iter().any(|task| task.job_id == id)
 }
 
-pub(super) fn quiet(ui: &UiState, bubble: &Bubble) -> bool {
-    let chat_live = bubble
-        .job_id
-        .as_deref()
-        .and_then(|job_id| ui.tasks.records().iter().find(|task| task.job_id == job_id))
-        .is_some_and(|task| task.source == "chat");
-    managed(ui, bubble)
+pub(super) fn quiet(ui: &UiState, index: &TaskIndex, bubble: &Bubble) -> bool {
+    let job = bubble.job_id.as_deref().unwrap_or("");
+    let chat_live = !job.is_empty() && index.chat_live(job);
+    let managed = bubble.kind == Kind::Llm
+        && !job.is_empty()
+        && (ui.progress.jobs.contains(job) || index.has_job(job));
+    managed
         && !chat_live
         && matches!(
             bubble.phase,

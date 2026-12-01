@@ -1,5 +1,11 @@
 //! 对话气泡：名字、时间、思考态、空态、正文里的 @。
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -8,6 +14,7 @@ use crate::client::theme::Palette;
 use rumi_core::protocol::{hhmm, Phase, RUMI, STOPPED};
 
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, wrap_spans_hanging, PROMPT};
+use super::progress::TaskIndex;
 use super::{visible, Bubble, Kind, UiState, View};
 
 pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
@@ -29,6 +36,277 @@ pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const CLUSTER: u64 = 5 * 60 * 1000;
 const AGENT_SEP: &str = " · ";
 
+/// 缓存上限：一段一存，超了按先后淘汰。千条历史也只需几百段常驻。
+const CACHE_LIMIT: usize = 1024;
+
+/// 一屏内容的布局：每段自己算一次折行，行高累计成前缀和。
+/// 滚动时只需二分定位起点，只克隆视口里的那几段，不再重排整段历史。
+pub(super) struct Transcript {
+    /// 全部内容行数（含段间空行）。
+    pub(super) total: usize,
+    blocks: Vec<BlockRef>,
+}
+
+struct BlockRef {
+    /// 本段首行的全局行号。
+    start: usize,
+    body: Arc<Block>,
+}
+
+impl BlockRef {
+    fn end(&self) -> usize {
+        self.start + self.body.lines.len()
+    }
+}
+
+/// 一段渲染结果：行、可点区域（行号相对本段首行）。
+struct Block {
+    lines: Vec<Line<'static>>,
+    ask: Vec<AskMark>,
+    replies: Vec<ReplyMark>,
+    names: Vec<NameMark>,
+}
+
+/// 视口里的内容：行已经裁好，可点区域带全局行号。
+pub(super) struct Window {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) marks: Vec<AskMark>,
+    pub(super) replies: Vec<ReplyMark>,
+    pub(super) names: Vec<NameMark>,
+}
+
+impl Transcript {
+    /// 取 `[start, start + height)` 这段内容，只克隆视口内的段。
+    pub(super) fn window(&self, start: usize, height: usize) -> Window {
+        let mut out = Window {
+            lines: Vec::new(),
+            marks: Vec::new(),
+            replies: Vec::new(),
+            names: Vec::new(),
+        };
+        if height == 0 || self.total == 0 {
+            return out;
+        }
+        let start = start.min(self.total.saturating_sub(height));
+        let end = (start + height).min(self.total);
+        let first = self.blocks.partition_point(|block| block.end() <= start);
+        let Some(base) = self.blocks.get(first).map(|block| block.start) else {
+            return out;
+        };
+        let mut lines = Vec::with_capacity((end - start).min(height) + 8);
+        for block in &self.blocks[first..] {
+            if block.start >= end {
+                break;
+            }
+            lines.extend(block.body.lines.iter().cloned());
+            for mark in &block.body.ask {
+                let line = block.start + mark.line;
+                if line >= start && line < end {
+                    out.marks.push(AskMark {
+                        line,
+                        ..mark.clone()
+                    });
+                }
+            }
+            for mark in &block.body.replies {
+                let line = block.start + mark.line;
+                if line >= start && line < end {
+                    out.replies.push(ReplyMark {
+                        line,
+                        ..mark.clone()
+                    });
+                }
+            }
+            for mark in &block.body.names {
+                let line = block.start + mark.line;
+                if line >= start && line < end {
+                    out.names.push(NameMark {
+                        line,
+                        ..mark.clone()
+                    });
+                }
+            }
+        }
+        lines.drain(..start - base);
+        lines.truncate(end - start);
+        out.lines = lines;
+        out
+    }
+}
+
+/// 段落缓存。键是内容签名：只有正文、宽度、调色板、词条库这些真变了才重算。
+pub(super) struct Cache {
+    inner: RefCell<CacheInner>,
+}
+
+struct CacheInner {
+    map: HashMap<u64, (Arc<Block>, u64)>,
+    order: VecDeque<(u64, u64)>,
+    seq: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            inner: RefCell::new(CacheInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                seq: 0,
+                hits: 0,
+                misses: 0,
+            }),
+        }
+    }
+}
+
+impl Cache {
+    fn body(&self, key: u64, build: impl FnOnce() -> Block) -> Arc<Block> {
+        if let Some(body) = self.hit(key) {
+            return body;
+        }
+        let body = Arc::new(build());
+        let mut inner = self.inner.borrow_mut();
+        inner.seq += 1;
+        let seq = inner.seq;
+        if inner.map.insert(key, (Arc::clone(&body), seq)).is_none() {
+            inner.order.push_back((key, seq));
+        }
+        while inner.map.len() > CACHE_LIMIT {
+            let Some((old, old_seq)) = inner.order.pop_front() else {
+                break;
+            };
+            if inner.map.get(&old).is_some_and(|(_, seq)| *seq == old_seq) {
+                inner.map.remove(&old);
+            }
+        }
+        body
+    }
+
+    fn hit(&self, key: u64) -> Option<Arc<Block>> {
+        let mut inner = self.inner.borrow_mut();
+        match inner.map.get(&key) {
+            Some((body, _)) => {
+                let body = Arc::clone(body);
+                inner.hits += 1;
+                Some(body)
+            }
+            None => {
+                inner.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// （命中，重建）段数，测速和测试用。
+    pub(super) fn stats(&self) -> (u64, u64) {
+        let inner = self.inner.borrow();
+        (inner.hits, inner.misses)
+    }
+
+    pub(super) fn reset_stats(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.hits = 0;
+        inner.misses = 0;
+    }
+}
+
+struct Builder<'a> {
+    cache: &'a Cache,
+    blocks: Vec<BlockRef>,
+    total: usize,
+    /// 影响全部正文的量（调色板、名字、在线名单、词条库），混进每个签名。
+    global: u64,
+    blank: Arc<Block>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(cache: &'a Cache, global: u64) -> Self {
+        Self {
+            cache,
+            blocks: Vec::new(),
+            total: 0,
+            global,
+            blank: Arc::new(Block {
+                lines: vec![Line::from("")],
+                ask: Vec::new(),
+                replies: Vec::new(),
+                names: Vec::new(),
+            }),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    fn blank(&mut self) {
+        let body = Arc::clone(&self.blank);
+        self.put(body);
+    }
+
+    fn push(&mut self, key: u64, build: impl FnOnce() -> Block) {
+        let body = self.cache.body(key ^ self.global, build);
+        self.put(body);
+    }
+
+    fn put(&mut self, body: Arc<Block>) {
+        let start = self.total;
+        self.total += body.lines.len();
+        self.blocks.push(BlockRef { start, body });
+    }
+
+    fn finish(self) -> Transcript {
+        Transcript {
+            total: self.total,
+            blocks: self.blocks,
+        }
+    }
+}
+
+/// 调色板、自己的名字、在线名单、词条库变了，所有正文都得重画。
+fn global_key(ui: &UiState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    format!("{:?}", ui.palette).hash(&mut hasher);
+    ui.name.hash(&mut hasher);
+    ui.peers.hash(&mut hasher);
+    ui.dictionary.fingerprint().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn phase_tag(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Thinking => "thinking",
+        Phase::Streaming => "streaming",
+        Phase::Replace => "replace",
+        Phase::Note => "note",
+        Phase::Pulse => "pulse",
+        Phase::Done => "done",
+        Phase::Error => "error",
+        Phase::Accepted => "accepted",
+        Phase::Blocked => "blocked",
+        Phase::Handoff => "handoff",
+        Phase::Continue => "continue",
+        Phase::Other => "other",
+    }
+}
+
+fn kind_tag(kind: Kind) -> u8 {
+    match kind {
+        Kind::Human => 0,
+        Kind::Llm => 1,
+        Kind::Sys => 2,
+    }
+}
+
+fn signature(hash: impl FnOnce(&mut DefaultHasher)) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone)]
 pub(super) struct AskMark {
     pub line: usize,
     pub col: u16,
@@ -36,6 +314,7 @@ pub(super) struct AskMark {
     pub text: String,
 }
 
+#[derive(Clone)]
 pub(super) struct ReplyMark {
     pub line: usize,
     pub col: u16,
@@ -43,6 +322,7 @@ pub(super) struct ReplyMark {
     pub text: String,
 }
 
+#[derive(Clone)]
 pub(super) struct NameMark {
     pub line: usize,
     pub col: u16,
@@ -59,49 +339,42 @@ struct NameChip {
 const ASK: &str = "⚠";
 const REPLY: &str = "↩";
 
-pub(super) fn lines(
-    ui: &UiState,
-    width: u16,
-) -> (
-    Vec<Line<'static>>,
-    Vec<AskMark>,
-    Vec<ReplyMark>,
-    Vec<NameMark>,
-) {
+pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
     let cols = width as usize;
-    let mut lines = Vec::new();
-    let mut marks = Vec::new();
-    let mut replies = Vec::new();
-    let mut names = Vec::new();
+    let index = TaskIndex::new(ui);
     let latest = super::activity::latest_dialogue(ui);
     let shown: Vec<&Bubble> = ui
         .bubbles
         .iter()
         .filter(|b| {
             visible(b, ui)
-                && !super::progress::quiet(ui, b)
+                && !super::progress::quiet(ui, &index, b)
                 && super::activity::show_process(ui, b, latest)
         })
         .collect();
-    let topics: Vec<_> = shown.iter().map(|b| task_topic(ui, b)).collect();
+    let topics: Vec<_> = shown.iter().map(|b| task_topic(&index, b)).collect();
     let mut links = vec![(false, false); shown.len()];
     let mut last = std::collections::HashMap::new();
-    for (index, topic) in topics.iter().enumerate() {
+    for (at, topic) in topics.iter().enumerate() {
         if let Some(topic) = topic {
-            if let Some(previous) = last.insert(*topic, index) {
-                links[index].0 = true;
+            if let Some(previous) = last.insert(*topic, at) {
+                links[at].0 = true;
                 links[previous].1 = true;
             }
         }
     }
+    let mut builder = Builder::new(&ui.transcript_cache, global_key(ui));
     let mut i = 0;
     let mut prev_record = false;
     while i < shown.len() {
         if is_record(shown[i]) {
-            if !lines.is_empty() && !prev_record {
-                lines.push(Line::from(""));
+            if !builder.is_empty() && !prev_record {
+                builder.blank();
             }
-            push_record(&mut lines, ui, shown[i], cols, false);
+            let bubble = shown[i];
+            builder.push(record_key(bubble, cols, false), || {
+                render_record(ui, bubble, cols, false)
+            });
             prev_record = true;
             i += 1;
             continue;
@@ -134,20 +407,13 @@ pub(super) fn lines(
             i = j;
             continue;
         }
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
+        if !builder.is_empty() {
+            builder.blank();
         }
-        push_bubble(
-            &mut lines,
-            &mut marks,
-            &mut replies,
-            &mut names,
-            ui,
-            group,
-            cols,
-            cap,
-            mine,
-            (links[i].0, links[j - 1].1),
+        let linked = (links[i].0, links[j - 1].1);
+        builder.push(
+            bubble_key(&index, group, cols, cap, mine, linked),
+            || render_bubble(ui, &index, group, cols, cap, mine, linked),
         );
         i = j;
     }
@@ -170,41 +436,86 @@ pub(super) fn lines(
             ts: task.updated_ms,
         };
         if visible(&bubble, ui) {
-            if !lines.is_empty() && !prev_record {
-                lines.push(Line::from(""));
+            if !builder.is_empty() && !prev_record {
+                builder.blank();
             }
-            push_record(&mut lines, ui, &bubble, cols, true);
+            builder.push(record_key(&bubble, cols, true), || {
+                render_record(ui, &bubble, cols, true)
+            });
             prev_record = true;
         }
     }
-    if lines.is_empty() {
+    if builder.is_empty() {
         let empty = match &ui.view {
             View::Room => "  还没有话。回车发送，@名字 问对方。",
             View::Dm(_) => "  还没有私信。",
         };
-        lines.push(Line::from(Span::styled(
-            empty,
-            Style::default().fg(ui.palette.dim),
-        )));
+        let style = Style::default().fg(ui.palette.dim);
+        builder.push(signature(|h| empty.hash(h)), move || Block {
+            lines: vec![Line::from(Span::styled(empty, style))],
+            ask: Vec::new(),
+            replies: Vec::new(),
+            names: Vec::new(),
+        });
     }
-    (lines, marks, replies, names)
+    builder.finish()
 }
 
-fn task_topic<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a str> {
+/// 一段系统记录的签名：正文、钟点、阶段、前缀标记、宽度。
+fn record_key(b: &Bubble, cols: usize, pending: bool) -> u64 {
+    signature(|h| {
+        cols.hash(h);
+        pending.hash(h);
+        b.text.hash(h);
+        b.ts.hash(h);
+        phase_tag(b.phase).hash(h);
+    })
+}
+
+/// 一段气泡的签名：参与渲染的每个量都算进去，漏一个就会串缓存。
+/// 停止标题取自任务快照，单独计入。
+fn bubble_key(
+    index: &TaskIndex,
+    group: &[&Bubble],
+    cols: usize,
+    cap: usize,
+    mine: bool,
+    linked: (bool, bool),
+) -> u64 {
+    signature(|h| {
+        cols.hash(h);
+        cap.hash(h);
+        mine.hash(h);
+        linked.hash(h);
+        group.len().hash(h);
+        for b in group {
+            kind_tag(b.kind).hash(h);
+            b.from.hash(h);
+            phase_tag(b.phase).hash(h);
+            b.ts.hash(h);
+            b.text.hash(h);
+            if b.phase == Phase::Error && b.text == STOPPED {
+                match index.task_of(b) {
+                    Some(task) => {
+                        true.hash(h);
+                        task.title.hash(h);
+                        task.id.hash(h);
+                    }
+                    None => {
+                        false.hash(h);
+                        b.job_id.hash(h);
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn task_topic<'a>(index: &TaskIndex<'a>, b: &Bubble) -> Option<&'a str> {
     if b.kind == Kind::Human || !rumi_core::protocol::is_rumi(&b.from) || is_record(b) {
         return None;
     }
-    bubble_task(ui, b).map(|task| task.id.as_str())
-}
-
-fn bubble_task<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a rumi_core::protocol::Task> {
-    let job = b.job_id.as_deref().filter(|job| !job.is_empty())?;
-    ui.tasks.records().iter().find(|task| {
-        !task.id.is_empty()
-            && task.scope == b.scope
-            && task.peer == b.peer
-            && (task.id == job || task.job_id == job || task.jobs.iter().any(|id| id == job))
-    })
+    index.task_of(b).map(|task| task.id.as_str())
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
@@ -259,13 +570,8 @@ fn presence_tail(text: &str) -> bool {
     verb == "进入" || verb == "离开" || verb.starts_with("离开:")
 }
 
-fn push_record(
-    lines: &mut Vec<Line<'static>>,
-    ui: &UiState,
-    b: &Bubble,
-    cols: usize,
-    pending: bool,
-) {
+fn render_record(ui: &UiState, b: &Bubble, cols: usize, pending: bool) -> Block {
+    let mut lines = Vec::new();
     let style = Style::default().fg(ui.palette.dim);
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
@@ -295,7 +601,13 @@ fn push_record(
             spans.push(Span::raw(" ".repeat(indent)));
         }
         spans.extend(row);
-        push_side(lines, spans, cols, false);
+        push_side(&mut lines, spans, cols, false);
+    }
+    Block {
+        lines,
+        ask: Vec::new(),
+        replies: Vec::new(),
+        names: Vec::new(),
     }
 }
 
@@ -328,20 +640,26 @@ fn peer_cap(cols: usize) -> usize {
     (cols.saturating_mul(8) / 10).clamp(1, cols.max(1))
 }
 
-fn push_bubble(
-    lines: &mut Vec<Line<'static>>,
-    marks: &mut Vec<AskMark>,
-    replies: &mut Vec<ReplyMark>,
-    names: &mut Vec<NameMark>,
+fn render_bubble(
     ui: &UiState,
+    index: &TaskIndex,
     group: &[&Bubble],
     cols: usize,
     cap: usize,
     mine: bool,
     linked: (bool, bool),
-) {
+) -> Block {
+    let mut lines = Vec::new();
+    let mut marks = Vec::new();
+    let mut replies = Vec::new();
+    let mut names = Vec::new();
     let Some(head) = group.first().copied() else {
-        return;
+        return Block {
+            lines,
+            ask: marks,
+            replies,
+            names,
+        };
     };
     let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
@@ -406,7 +724,7 @@ fn push_bubble(
         let body = if b.kind == Kind::Human {
             super::attachments::display(&b.text, 0).0
         } else if b.phase == Phase::Error && b.text == STOPPED {
-            if let Some(task) = bubble_task(ui, b) {
+            if let Some(task) = index.task_of(b) {
                 let title = crate::agent::llm::one_line(&task.title);
                 format!("{STOPPED} · {title} [{}]", task.id)
             } else if let Some(job) = b.job_id.as_deref().filter(|job| !job.is_empty()) {
@@ -440,7 +758,7 @@ fn push_bubble(
             head_spans.push(Span::raw(" ".repeat(lead)));
         }
         head_spans.extend(meta);
-        push_side(lines, head_spans, cols, true);
+        push_side(&mut lines, head_spans, cols, true);
         let last = parts.len().saturating_sub(1);
         for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
             let block = GAP + width;
@@ -448,7 +766,7 @@ fn push_bubble(
                 let mut spans = vec![Span::raw(" ".repeat(GAP))];
                 spans.extend(row);
                 pad_spans(&mut spans, block);
-                push_side(lines, spans, cols, true);
+                push_side(&mut lines, spans, cols, true);
             }
             let mut tail = vec![Span::styled(
                 "╰",
@@ -467,10 +785,10 @@ fn push_bubble(
                 off += w;
             }
             pad_spans(&mut tail, block);
-            push_side(lines, tail, cols, true);
+            push_side(&mut lines, tail, cols, true);
             let origin = cols.saturating_sub(block);
             for (glyph_off, icon) in placed {
-                note_icon(marks, replies, lines, origin + glyph_off, &icon);
+                note_icon(&mut marks, &mut replies, &lines, origin + glyph_off, &icon);
             }
         }
     } else {
@@ -480,8 +798,8 @@ fn push_bubble(
             head_line.push(Span::raw(" ".repeat(name_at)));
         }
         head_line.extend(meta);
-        push_side(lines, head_line, cols, false);
-        remember_names(names, lines, name_at, &chips);
+        push_side(&mut lines, head_line, cols, false);
+        remember_names(&mut names, &lines, name_at, &chips);
         let merged = parts.len() > 1 || linked.0 || linked.1;
         let last_i = parts.len().saturating_sub(1);
         let settled = group.last().is_some_and(|b| speech_settled(b.phase));
@@ -493,7 +811,7 @@ fn push_bubble(
             for (r, row) in rows.into_iter().enumerate() {
                 let mut spans = peer_lead(indent, link_glyph(merged, end && !linked.1, r), color);
                 spans.extend(row);
-                push_side(lines, spans, cols, false);
+                push_side(&mut lines, spans, cols, false);
             }
             let r = n.saturating_sub(1);
             if end {
@@ -507,7 +825,7 @@ fn push_bubble(
                             Style::default().fg(ui.palette.dim),
                         ));
                     }
-                    push_side(lines, spans, cols, false);
+                    push_side(&mut lines, spans, cols, false);
                 }
                 if parked || !settled {
                     continue;
@@ -529,9 +847,9 @@ fn push_bubble(
                     placed.push((col, icon.clone()));
                     col += 1 + w;
                 }
-                push_side(lines, tail, cols, false);
+                push_side(&mut lines, tail, cols, false);
                 for (col, icon) in placed {
-                    note_icon(marks, replies, lines, col, &icon);
+                    note_icon(&mut marks, &mut replies, &lines, col, &icon);
                 }
                 continue;
             }
@@ -541,7 +859,7 @@ fn push_bubble(
             let mut spans = peer_lead(indent, link_glyph(merged, false, r), color);
             spans.extend(row);
             let Some(text) = ask else {
-                push_side(lines, spans, cols, false);
+                push_side(&mut lines, spans, cols, false);
                 continue;
             };
             let ask_w = UnicodeWidthStr::width(ASK);
@@ -549,18 +867,24 @@ fn push_bubble(
             if at + ask_w <= cols {
                 spans.push(Span::raw(" "));
                 spans.push(ask_button(ui));
-                push_side(lines, spans, cols, false);
-                remember(marks, lines, at, ask_w, text);
+                push_side(&mut lines, spans, cols, false);
+                remember(&mut marks, &lines, at, ask_w, text);
             } else {
-                push_side(lines, spans, cols, false);
+                push_side(&mut lines, spans, cols, false);
                 if indent + ask_w <= cols {
                     let mut tail = peer_lead(indent, Some("│"), color);
                     tail.push(ask_button(ui));
-                    push_side(lines, tail, cols, false);
-                    remember(marks, lines, indent, ask_w, text);
+                    push_side(&mut lines, tail, cols, false);
+                    remember(&mut marks, &lines, indent, ask_w, text);
                 }
             }
         }
+    }
+    Block {
+        lines,
+        ask: marks,
+        replies,
+        names,
     }
 }
 
@@ -1054,11 +1378,16 @@ mod tests {
         );
     }
 
+    /// 测试用：整屏行（不裁视口）。
+    fn all_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
+        let layout = layout(ui, width);
+        layout.window(0, layout.total).lines
+    }
+
     #[test]
     fn in_progress_without_text_does_not_create_dialogue_record() {
         let mut ui = crate::client::tui::tests::sample();
-        let (before, _, _, _) = lines(&ui, 80);
-        let before: Vec<String> = before
+        let before: Vec<String> = all_lines(&ui, 80)
             .into_iter()
             .map(|line| {
                 line.spans
@@ -1078,7 +1407,7 @@ mod tests {
             phase: Phase::Thinking,
             ts: 1,
         });
-        let (lines, _, _, _) = lines(&ui, 80);
+        let lines = all_lines(&ui, 80);
         let rendered: Vec<String> = lines
             .into_iter()
             .map(|line| {
@@ -1105,7 +1434,7 @@ mod tests {
             phase: Phase::Done,
             ts: 1,
         }];
-        let (lines, _, _, _) = lines(&ui, 80);
+        let lines = all_lines(&ui, 80);
         let rendered = lines
             .into_iter()
             .map(|line| {
@@ -1117,5 +1446,93 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("X job fiction-1 已停止"), "{rendered}");
+    }
+
+    #[test]
+    fn window_matches_the_same_rows_as_the_full_layout() {
+        let mut ui = crate::client::tui::tests::sample();
+        for i in 0..12 {
+            ui.bubbles.push(Bubble {
+                job_id: Some(format!("job-{i}")),
+                scope: rumi_core::protocol::Scope::Room,
+                peer: None,
+                kind: Kind::Llm,
+                from: "bob".into(),
+                text: format!("第 {i} 段：**粗体** 与 `代码`\n\n- 列表"),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000 + i as u64 * 60_000,
+            });
+        }
+        let layout = layout(&ui, 60);
+        let full = layout.window(0, layout.total).lines;
+        let plain = |lines: &[Line<'static>]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        let full = plain(&full);
+        for start in [0, 1, 3, 7, 10] {
+            for height in [1, 5, 20] {
+                let start = start.min(layout.total.saturating_sub(height));
+                let window = layout.window(start, height);
+                let end = (start + height).min(layout.total);
+                assert_eq!(plain(&window.lines), full[start..end], "{start}/{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn second_frame_reuses_cached_paragraphs() {
+        let mut ui = crate::client::tui::tests::sample();
+        for i in 0..6 {
+            ui.bubbles.push(Bubble {
+                job_id: Some(format!("job-{i}")),
+                scope: rumi_core::protocol::Scope::Room,
+                peer: None,
+                kind: Kind::Llm,
+                from: "bob".into(),
+                text: format!("第 {i} 段正文"),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000 + i as u64 * 60_000,
+            });
+        }
+        let first = all_lines(&ui, 80);
+        ui.transcript_cache.reset_stats();
+        let second = all_lines(&ui, 80);
+        let (hits, misses) = ui.transcript_cache.stats();
+        assert!(hits > 0, "{hits}/{misses}");
+        assert_eq!(misses, 0, "{hits}/{misses}");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn changed_bubble_text_rebuilds_only_its_paragraph() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.bubbles.push(Bubble {
+            job_id: Some("job-9".into()),
+            scope: rumi_core::protocol::Scope::Room,
+            peer: None,
+            kind: Kind::Llm,
+            from: "bob".into(),
+            text: "第一版".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1_700_000_000_000,
+        });
+        let before = all_lines(&ui, 80);
+        ui.transcript_cache.reset_stats();
+        ui.bubbles.last_mut().expect("bubble").text = "第二版".into();
+        let after = all_lines(&ui, 80);
+        let (_, misses) = ui.transcript_cache.stats();
+        assert_eq!(misses, 1, "只重建改动的那一段");
+        assert_ne!(before, after);
     }
 }
