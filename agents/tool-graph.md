@@ -80,5 +80,6 @@
 - 需要跨会话跟踪的工作建为 `rumi_task`；当前会话的一次性步骤清单放 `rumi_plan`。
 - 正式验收只经 `rumi_task.verify`；`rumi_plan` 的待检查项不构成验收。
 - 长期规则、约定、项目资料和日记进 `rumi_note`。
-- Rumi 仓库代码改动在独立 git worktree 实施，主 checkout 只作运行环境和只读参照；派发编码任务时写明 worktree 路径，不清理或覆盖来源不明的既有改动。
-- 只有当前数据目录的 `permissions.json` allowlist 明确允许的工具才可调用；本工作台提示不授予权限。
+- Rumi 仓库默认只读：不改代码、不建分支、不建或清理 worktree、不提交、不 rebase、不 merge、不 push。主 checkout 只作运行环境与只读参照；`shell` 在这些目录里只用于读取和运行，不用于写仓库文件。
+- 发现问题先记录再改进：用 `rumi_note` 写 `R-rumi-issues-diary-<日期>` 或更新对应 `P-` 项目卡，带 `file:line` 证据与复现条件，按影响排序；未获当轮授权不动代码。
+- 派发编码任务时写明「只记录问题、不改代码」，且需主人当轮明确指定范围；worktree 不再作为代码改动实施路线。
