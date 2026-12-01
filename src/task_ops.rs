@@ -145,6 +145,15 @@ pub(crate) fn board_row(record: &task::TaskRecord) -> BoardRow {
     }
 }
 
+/// 背景索引用的链接顺序：note 在前（背景优先），其余保持登记顺序。
+pub(crate) fn links_note_first(
+    record: &task::TaskRecord,
+) -> Vec<rumi_core::protocol::TaskExternalLink> {
+    let mut links = record.external_links.clone();
+    links.sort_by_key(|link| u8::from(!link.kind.eq_ignore_ascii_case("note")));
+    links
+}
+
 /// done 分组单次最多返回的条数：足够看最近完成，不足以把上下文撑大。
 pub(crate) const DONE_HARD_MAX: usize = 20;
 
