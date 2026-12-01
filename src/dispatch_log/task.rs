@@ -1948,8 +1948,13 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         && ev.parent.is_empty()
         && matches!(ev.phase, "queued" | "inflight")
     {
-        rec.acceptance_result.clear();
-        rec.verification_repair_attempted = false;
+        // 步骤全完成的续跑是收尾/复核，不是重做；此时清掉验收结论会让
+        // 「先 verify 再续跑结案」永远走不通——卡片停在 paused，结论也没了。
+        let redoing = rec.steps.iter().any(|step| step.status != StepStatus::Done);
+        if redoing || rec.steps.is_empty() {
+            rec.acceptance_result.clear();
+            rec.verification_repair_attempted = false;
+        }
     }
     let pause_receipt = rec.status == TaskStatus::Paused
         && (rec.pause_req || (ev.phase == "error" && ev.result == rumi_core::protocol::STOPPED));
