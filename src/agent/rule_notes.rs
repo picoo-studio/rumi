@@ -22,15 +22,14 @@ pub(crate) fn preamble_block_from(notes: &Path, max_chars: usize) -> String {
         Some(rules) if !rules.is_empty() => rules,
         _ => return String::new(),
     };
-    // 最近修改优先。
-    rules.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.name.cmp(&b.name)));
+    // 顺序按名固定：同输入同输出，便于缓存与对账。类别优先级写在 `agents/rumi.md`，不在这里编码。
+    rules.sort_by(|a, b| a.name.cmp(&b.name));
     fit_block(&rules, max_chars)
 }
 
 struct RuleNote {
     name: String,
     summary: String,
-    mtime: i64,
 }
 
 fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
@@ -64,16 +63,9 @@ fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
         if summary.is_empty() {
             continue;
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         out.push(RuleNote {
             name: stem.to_string(),
             summary,
-            mtime,
         });
     }
     Some(out)
@@ -289,7 +281,6 @@ fn char_len(text: &str) -> usize {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{Duration, SystemTime};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -300,20 +291,8 @@ mod tests {
         dir
     }
 
-    fn write_note(dir: &Path, name: &str, body: &str, older_secs: u64) {
-        let path = dir.join(name);
-        fs::write(&path, body).unwrap();
-        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + older_secs);
-        let _ = filetime_set(&path, mtime);
-    }
-
-    fn filetime_set(path: &Path, mtime: SystemTime) {
-        // std has no official set_mtime; use filetime via libc utimes if needed.
-        // Tests only; ignore failure and fall back to write order when unset.
-        let _ = fs::File::options()
-            .write(true)
-            .open(path)
-            .and_then(|f| f.set_times(fs::FileTimes::new().set_modified(mtime)));
+    fn write_note(dir: &Path, name: &str, body: &str) {
+        fs::write(dir.join(name), body).unwrap();
     }
 
     #[test]
@@ -332,16 +311,14 @@ mod tests {
             &dir,
             "R-keep.md",
             "---\nsummary: 留下这条\n---\n# 标题\n\n正文。\n",
-            20,
         );
-        write_note(&dir, "Archive-old.md", "# 旧\n\n不该出现。\n", 30);
+        write_note(&dir, "Archive-old.md", "# 旧\n\n不该出现。\n");
         write_note(
             &dir,
             "R-retired.md",
             "---\nstatus: 已作废\nsummary: 作废了\n---\n",
-            40,
         );
-        write_note(&dir, "P-project.md", "# 项目\n\n不是规则。\n", 50);
+        write_note(&dir, "P-project.md", "# 项目\n\n不是规则。\n");
         let block = preamble_block_from(&dir, 2000);
         assert!(block.contains("R-keep：留下这条"));
         assert!(!block.contains("Archive-old"));
@@ -352,18 +329,30 @@ mod tests {
     }
 
     #[test]
+    fn orders_by_name_not_write_order() {
+        let dir = scratch("order");
+        write_note(&dir, "R-zeta.md", "---\nsummary: 后写的\n---\n");
+        write_note(&dir, "R-alpha.md", "---\nsummary: 先写的\n---\n");
+        let block = preamble_block_from(&dir, 2000);
+        let alpha = block.find("R-alpha").unwrap();
+        let zeta = block.find("R-zeta").unwrap();
+        assert!(alpha < zeta, "按名固定顺序，与写入先后无关：{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn falls_back_to_first_paragraph_and_caps() {
         let dir = scratch("clip");
-        write_note(
-            &dir,
-            "R-alpha.md",
-            "# 标题\n\n这是一段超过八十个字的摘要用于确认截断行为，后面再跟很多字把长度撑过去，确保会加上省略号。\n",
-            10,
-        );
-        write_note(&dir, "R-beta.md", "# 另一篇\n\n较短的一句。\n", 5);
-        let block = preamble_block_from(&dir, 120);
+        let long = "超长摘要内容".repeat(20); // 120 字，必被裁到 80 并补省略号
+        write_note(&dir, "R-alpha.md", &format!("# 标题\n\n{long}\n"));
+        write_note(&dir, "R-zeta.md", &format!("---\nsummary: {long}\n---\n"));
+        // 两条各占一行约 90 字：150 字预算只能塞下第一条，第二条走"另有 N 条未展示"。
+        let block = preamble_block_from(&dir, 150);
+        assert!(block.contains("…"));
         assert!(block.contains("另有"));
         assert!(block.contains("未展示"));
+        assert!(block.contains("R-alpha"), "按名排序，R-alpha 先入：{block}");
+        assert!(!block.contains("R-zeta"));
         let _ = fs::remove_dir_all(dir);
     }
 }
