@@ -16,7 +16,6 @@ use crate::agent::rig_memory::{
     MemorySettings, apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint,
     load_turns, log_memory, plan_context, summary_prompts,
 };
-use crate::agent::turn_stats::{TurnStats, append_timeout_note, expected_secs_from_config};
 use crate::security::perm::PermissionPolicy;
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
@@ -80,8 +79,6 @@ pub(crate) async fn run(
 ) -> Result<String, String> {
     let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
-    let expected_secs = expected_secs_from_config(config);
-    let stats = TurnStats::new();
     let key = load_key(&config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
@@ -179,11 +176,9 @@ pub(crate) async fn run(
                 cancel.clone(),
                 tx.clone(),
                 opts.rec.clone(),
-                stats.clone(),
                 followups.clone(),
                 opts.kind == "chat",
             ))
-            .add_hook(stats.hook())
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
@@ -237,11 +232,10 @@ pub(crate) async fn run(
                 let answer = cleaned_answer_text(&response.output());
                 if answer.is_empty() {
                     if let Some(reason) = brakes.reason() {
-                        return finalize_brake_fallback(tx, reason, &stats, expected_secs).await;
+                        return finalize_brake_fallback(tx, reason).await;
                     }
                     return Err("Rig loop 返回空回复".into());
                 }
-                let answer = append_timeout_note(answer, &stats, expected_secs);
                 let _ = tx.send(Ev::Replace(answer.clone())).await;
                 return Ok(answer);
             }
@@ -260,7 +254,7 @@ pub(crate) async fn run(
                     continue;
                 }
                 if let Some(reason) = brakes.reason() {
-                    return finalize_brake_fallback(tx, reason, &stats, expected_secs).await;
+                    return finalize_brake_fallback(tx, reason).await;
                 }
                 return Err(message);
             }
@@ -282,10 +276,8 @@ impl Drop for InboxGuard {
 async fn finalize_brake_fallback(
     tx: &mpsc::Sender<Ev>,
     reason: BrakeReason,
-    stats: &TurnStats,
-    expected_secs: u64,
 ) -> Result<String, String> {
-    let answer = append_timeout_note(close_fallback_text(reason), stats, expected_secs);
+    let answer = close_fallback_text(reason);
     let _ = tx.send(Ev::Replace(answer.clone())).await;
     Ok(answer)
 }

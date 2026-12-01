@@ -16,7 +16,6 @@ pub(crate) mod rig_rmcp;
 pub(crate) mod rule_notes;
 pub(crate) mod task_thread;
 pub(crate) mod tools;
-pub(crate) mod turn_stats;
 
 #[cfg(test)]
 pub(crate) const DEFAULT_AGENT: &str = include_str!("../../agents/rumi.md");

@@ -26,7 +26,6 @@ use crate::agent::rig_memory::{
     MemorySettings,
 };
 use crate::agent::tools::plan::PlanUpdate;
-use crate::agent::turn_stats::TurnStats;
 use rumi_core::protocol::{Todo, STOPPED};
 
 pub(crate) struct MidCompactHook {
@@ -36,7 +35,6 @@ pub(crate) struct MidCompactHook {
     cancel: watch::Receiver<bool>,
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
-    stats: TurnStats,
     promotable: bool,
     state: Mutex<MidCompactState>,
 }
@@ -73,7 +71,6 @@ impl MidCompactHook {
         cancel: watch::Receiver<bool>,
         tx: mpsc::Sender<Ev>,
         rec: Option<Arc<Rec>>,
-        stats: TurnStats,
         followups: Followups,
         promotable: bool,
     ) -> Self {
@@ -84,7 +81,6 @@ impl MidCompactHook {
             cancel,
             tx,
             rec,
-            stats,
             promotable,
             state: Mutex::new(MidCompactState {
                 last_real_input_tokens: None,
@@ -254,7 +250,6 @@ impl MidCompactHook {
             Ok(compacted) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let after = estimate_tokens_of_messages(&compacted);
-                self.stats.record_compact(elapsed_ms);
                 self.log_compact(tokens, after, elapsed_ms, compacted.len());
                 let mut state = self.state.lock().unwrap();
                 state.last_real_input_tokens = None;

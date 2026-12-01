@@ -94,10 +94,6 @@ pub(crate) struct ChatConfig {
     pub failure_public_ip_probe_url: String,
     #[serde(default = "default_run_timeout_secs")]
     pub run_timeout_secs: u64,
-    /// Expected turn duration in seconds. Exceeding it does not stop the run;
-    /// the reply then includes a short factual explanation of why it was slow.
-    #[serde(default = "default_run_expected_secs")]
-    pub run_expected_secs: u64,
     #[serde(default = "default_consecutive_tool_fail_limit")]
     pub consecutive_tool_fail_limit: usize,
     #[serde(default = "default_shell_timeout_secs")]
@@ -157,10 +153,6 @@ fn default_run_timeout_secs() -> u64 {
     crate::agent::brakes::DEFAULT_RUN_TIMEOUT_SECS
 }
 
-fn default_run_expected_secs() -> u64 {
-    crate::agent::turn_stats::DEFAULT_RUN_EXPECTED_SECS
-}
-
 fn default_consecutive_tool_fail_limit() -> usize {
     crate::agent::brakes::DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT
 }
@@ -190,7 +182,6 @@ impl Default for ChatConfig {
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),
             failure_public_ip_probe_url: default_failure_public_ip_probe_url(),
             run_timeout_secs: default_run_timeout_secs(),
-            run_expected_secs: default_run_expected_secs(),
             consecutive_tool_fail_limit: default_consecutive_tool_fail_limit(),
             shell_timeout_secs: default_shell_timeout_secs(),
             shell_timeout_max_secs: default_shell_timeout_max_secs(),
@@ -1005,10 +996,6 @@ mod tests {
         .unwrap();
         assert_eq!(config.run_timeout_secs, DEFAULT_RUN_TIMEOUT_SECS);
         assert_eq!(
-            config.run_expected_secs,
-            crate::agent::turn_stats::DEFAULT_RUN_EXPECTED_SECS
-        );
-        assert_eq!(
             config.consecutive_tool_fail_limit,
             DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT
         );
@@ -1027,7 +1014,6 @@ mod tests {
                 "model":"test-model",
                 "key_file":"./llm.key",
                 "run_timeout_secs":700,
-                "run_expected_secs":120,
                 "consecutive_tool_fail_limit":4,
                 "shell_timeout_secs":90,
                 "shell_timeout_max_secs":900
@@ -1035,7 +1021,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.run_timeout_secs, 700);
-        assert_eq!(config.run_expected_secs, 120);
         assert_eq!(config.consecutive_tool_fail_limit, 4);
         assert_eq!(config.shell_timeout_secs, 90);
         assert_eq!(config.shell_timeout_max_secs, 900);
