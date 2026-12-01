@@ -14,7 +14,7 @@ pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<M
     while i < text.len() {
         let rel = text[i..].find('@')?;
         let at = i + rel;
-        if !lead_boundary(text, at) {
+        if !lead_boundary(text, at) || in_quote_line(text, at) {
             i = at + 1;
             continue;
         }
@@ -66,6 +66,14 @@ pub(super) fn mention_body(text: &str, start: usize, end: usize) -> String {
     }
 }
 
+/// A reply draft keeps its quoted context above the line; `@` inside that context is
+/// the quoted conversation, not an address for this message.
+pub(super) fn in_quote_line(text: &str, at: usize) -> bool {
+    let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = text[at..].find('\n').map(|i| at + i).unwrap_or(text.len());
+    rumi_core::protocol::is_quote_line(&text[start..end])
+}
+
 pub(super) fn lead_boundary(text: &str, at: usize) -> bool {
     at == 0 || !name_cont(text[..at].chars().next_back().unwrap())
 }
@@ -92,4 +100,34 @@ pub(super) fn skip_punct(text: &str, mut end: usize) -> usize {
         }
     }
     end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_inside_a_quoted_block_is_not_a_mention() {
+        let names = vec!["bob".to_string(), "rumi".to_string()];
+        let text = "> ↩ alice：看 @bob 那个\n\n问一下这个";
+        assert!(locate_mention(text, &names, "me").is_none());
+        assert_eq!(prompt_text(text), text);
+    }
+
+    #[test]
+    fn legacy_arrow_quote_is_skipped_too() {
+        let names = vec!["bob".to_string()];
+        let text = "↩ alice：看 @bob 那个\n\n问一下这个";
+        assert!(locate_mention(text, &names, "me").is_none());
+    }
+
+    #[test]
+    fn at_in_my_own_line_still_routes() {
+        let names = vec!["bob".to_string()];
+        let text = "> ↩ alice：旧的\n@bob 这个怎么看";
+        let hit = locate_mention(text, &names, "me").expect("mention");
+        assert_eq!(hit.token, "bob");
+        assert!(!hit.mine);
+        assert_eq!(prompt_text(text), "> ↩ alice：旧的 这个怎么看");
+    }
 }

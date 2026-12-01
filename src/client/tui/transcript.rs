@@ -788,12 +788,23 @@ fn reply_quote(group: &[&Bubble]) -> Option<String> {
         return None;
     }
     let from = quote_name(group[0]);
-    let body = bits.join(" · ");
-    Some(if from.is_empty() {
-        format!("{REPLY} {body}")
-    } else {
-        format!("{REPLY} {from}：{body}")
-    })
+    let mut out = String::new();
+    for (i, bit) in bits.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str("> ");
+        if i == 0 {
+            out.push_str(REPLY);
+            out.push(' ');
+            if !from.is_empty() {
+                out.push_str(&from);
+                out.push('：');
+            }
+        }
+        out.push_str(bit);
+    }
+    Some(out)
 }
 
 fn quote_name(b: &Bubble) -> String {
@@ -929,6 +940,44 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rumi_core::protocol::Scope;
+
+    #[test]
+    fn reply_quote_is_a_markdown_block_apart_from_my_words() {
+        let b = Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Human,
+            from: "alice".into(),
+            text: "第一句 @bob".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1,
+        };
+        let quote = reply_quote(&[&b]).expect("quote");
+        assert_eq!(quote, "> ↩ alice：第一句 @bob");
+        let ui = crate::client::tui::tests::sample();
+        let lines = paint_body(
+            &ui,
+            &format!("{quote}\n\n我的问题"),
+            Style::default().fg(ui.palette.self_corner),
+            120,
+        );
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(rendered
+            .iter()
+            .any(|line| line.contains("│ ") && line.contains("↩ alice：第一句 @bob")));
+        assert!(rendered.iter().any(|line| line == "我的问题"));
+        assert!(!rendered.iter().any(|line| line == "│ 我的问题"));
+    }
 
     #[test]
     fn markdown_formats_basic_blocks_and_inline() {

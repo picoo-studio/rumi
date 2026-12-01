@@ -749,12 +749,19 @@ pub(super) fn click_reply(ui: &mut UiState, col: u16, row: u16) -> bool {
 }
 
 pub(super) fn strip_reply(input: &str) -> String {
-    let Some(rest) = input.strip_prefix("↩ ") else {
-        return input.to_string();
-    };
-    match rest.find('\n') {
-        Some(i) => rest[i + 1..].to_string(),
-        None => String::new(),
+    let mut rest = input;
+    loop {
+        let (line, tail) = match rest.find('\n') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        if !rumi_core::protocol::is_quote_line(line) {
+            return rest.to_string();
+        }
+        if tail.is_empty() {
+            return String::new();
+        }
+        rest = tail;
     }
 }
 
@@ -941,6 +948,14 @@ mod tests {
     use super::*;
     use rumi_core::protocol::Task;
     use tokio::sync::mpsc::error::TryRecvError;
+
+    #[test]
+    fn strip_reply_removes_the_whole_quoted_block() {
+        let draft = "> ↩ alice：第一句\n> 第二句\n\n我的问题";
+        assert_eq!(strip_reply(draft), "\n我的问题");
+        assert_eq!(strip_reply("> ↩ alice：一句\n"), "");
+        assert_eq!(strip_reply("普通输入"), "普通输入");
+    }
 
     fn mark_running_submission(ui: &mut UiState, job_id: &str) {
         super::super::activity::sending(ui, "fictional", true, "local-submission");

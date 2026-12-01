@@ -1408,6 +1408,22 @@ pub fn nid() -> String {
     format!("{:x}-{:x}", now_ms(), N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// One quoted line of a reply draft: markdown quote (`> ` / `>`) or the legacy `↩ ` prefix.
+/// Quoted text is context, never the routing target of the message.
+pub fn is_quote_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t == ">" || t.starts_with("> ") || t.starts_with("↩ ")
+}
+
+/// Drop every quoted line, keeping the rest as the message text.
+/// Used where a `@name` inside a quote must not be read as a routing target.
+pub fn unquoted(text: &str) -> String {
+    text.lines()
+        .filter(|line| !is_quote_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Peer or seat name. rumi and its aliases are reserved, so no client can take them.
 pub fn valid_name(name: &str) -> bool {
     let n = name.chars().count();

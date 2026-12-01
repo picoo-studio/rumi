@@ -48,7 +48,8 @@ impl Inner {
 
     fn identity_pin_reason(&self, job: &Job) -> Option<&'static str> {
         for text in [&job.goal, &job.text] {
-            if text
+            let body = rumi_core::protocol::unquoted(text);
+            if body
                 .split(|c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c))
                 .any(|token| {
                     token
