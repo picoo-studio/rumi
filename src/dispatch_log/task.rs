@@ -954,7 +954,7 @@ pub fn merge(
     let ts = rumi_core::protocol::now_ms();
     let mut record = TaskRecord {
         id: format!("merge-{}", rumi_core::protocol::nid()),
-        title: crate::clip_head(goal.trim().lines().next().unwrap_or_default(), 200),
+        title: crate::clip_head(crate::first_line(goal), 200),
         goal: format!(
             "{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n",
             goal.trim()
@@ -1863,7 +1863,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let mut rec = existing.unwrap_or_else(|| TaskRecord {
         id: id.clone(),
         parent_task,
-        title: crate::clip_head(ev.text.lines().next().unwrap_or(""), 200),
+        title: crate::clip_head(crate::first_line(ev.text), 200),
         goal: ev.text.to_string(),
         original_request: ev.text.to_string(),
         source: TaskSource {

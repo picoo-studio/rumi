@@ -272,7 +272,29 @@ fn require_id(args: &Args) -> Result<&str, String> {
 }
 
 fn parse_def(value: Value) -> Result<CronDef, String> {
-    serde_json::from_value(value).map_err(|error| format!("定义 JSON 格式不对：{error}"))
+    let def: CronDef =
+        serde_json::from_value(value).map_err(|error| format!("定义 JSON 格式不对：{error}"))?;
+    validate_def(&def)?;
+    Ok(def)
+}
+
+/// 建卡前置校验：空标题/空目标的任务卡历史上能建出来，跑起来就是一张没法验收的空卡。
+fn validate_def(def: &CronDef) -> Result<(), String> {
+    let title = def.card.title.trim();
+    let goal = def.card.goal.trim();
+    if title.is_empty() && goal.is_empty() {
+        if def.name.trim().is_empty() {
+            return Err("create 需要 name，或 card.title 与 card.goal".into());
+        }
+        return Ok(());
+    }
+    if title.is_empty() {
+        return Err("card.title 不能为空（任务卡首行即标题）".into());
+    }
+    if goal.is_empty() {
+        return Err("card.goal 不能为空（任务卡需要目标）".into());
+    }
+    Ok(())
 }
 
 fn archive_root(data: &Path, date: &str) -> PathBuf {
@@ -432,5 +454,42 @@ async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, Stri
             Ok(Some(Ok(_))) => continue,
             _ => return Err("hub 没有回应（旧 hub 不认 cron 消息，需升级重启）".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def_with(card: Value) -> CronDef {
+        serde_json::from_value(json!({
+            "name": "虚构定时",
+            "schedule": {"kind": "daily", "at": "09:00"},
+            "card": card
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn create_rejects_card_missing_title_or_goal() {
+        let cases = [
+            (json!({"title": "  ", "goal": "有目标"}), "card.title 不能为空"),
+            (json!({"title": "有标题", "goal": " "}), "card.goal 不能为空"),
+        ];
+        for (card, expect) in cases {
+            let error = validate_def(&def_with(card)).unwrap_err();
+            assert!(error.contains(expect), "{error}");
+        }
+        assert!(validate_def(&def_with(json!({"title": "标题", "goal": "目标"}))).is_ok());
+        // 完全不用卡片模板时，name 仍要能当标题。
+        assert!(validate_def(&def_with(json!({}))).is_ok());
+    }
+
+    #[test]
+    fn create_requires_name_when_card_is_empty() {
+        let mut def = def_with(json!({}));
+        def.name = "  ".into();
+        let error = validate_def(&def).unwrap_err();
+        assert!(error.contains("name"), "{error}");
     }
 }

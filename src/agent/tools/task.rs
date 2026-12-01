@@ -292,8 +292,9 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
+            let duplicate = duplicate_open_task(data, &text);
             let from = args.from.clone().unwrap_or_default();
-            request_mutating(
+            let mut out = request_mutating(
                 data,
                 TaskToolRequest::Create {
                     text,
@@ -306,7 +307,9 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                 },
-            )
+            )?;
+            note_duplicate(&mut out, duplicate);
+            Ok(out)
         }
         Action::Handoff => {
             let to_bot = require_handoff_to_bot(&args)?;
@@ -420,8 +423,9 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
+            let duplicate = duplicate_open_task(data, &text);
             let from = args.from.clone().unwrap_or_default();
-            request_mutating_async(
+            let mut out = request_mutating_async(
                 data,
                 TaskToolRequest::Create {
                     text,
@@ -435,7 +439,9 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                     from,
                 },
             )
-            .await
+            .await?;
+            note_duplicate(&mut out, duplicate);
+            Ok(out)
         }
         Action::Handoff => {
             let to_bot = require_handoff_to_bot(&args)?;
@@ -560,6 +566,40 @@ fn require_task_id(args: &TaskArgs) -> Result<&str, String> {
         .filter(|id| !id.is_empty())
         .ok_or("task_id 不能为空")?;
     Ok(id)
+}
+
+/// 同标题且未完结的任务：只提示、不拦，让人先决定是续跑还是确实要新开一张。
+fn duplicate_open_task(data: &Path, text: &str) -> Option<String> {
+    let title = crate::clip_head(crate::first_line(text), 200);
+    if title.is_empty() {
+        return None;
+    }
+    crate::dispatch_log::task::list(data)
+        .into_iter()
+        .find(|rec| {
+            !rec.deleted
+                && rec.archived.is_empty()
+                && rec.title == title
+                && !matches!(
+                    rec.status,
+                    crate::dispatch_log::task::TaskStatus::Done
+                        | crate::dispatch_log::task::TaskStatus::Cancelled
+                )
+        })
+        .map(|rec| rec.id)
+}
+
+fn note_duplicate(out: &mut Value, duplicate: Option<String>) {
+    let (Some(id), Some(map)) = (duplicate, out.as_object_mut()) else {
+        return;
+    };
+    map.insert("duplicate_of".into(), json!(id));
+    map.insert(
+        "duplicate_hint".into(),
+        json!(format!(
+            "同名未完结任务 {id} 仍在进行；先确认它是否需要 resume，避免重复建卡"
+        )),
+    );
 }
 
 fn require_create_text(args: &TaskArgs) -> Result<String, String> {
@@ -1290,6 +1330,34 @@ mod tests {
 
     fn sample_args(action: &str) -> Value {
         json!({ "action": action })
+    }
+
+    #[test]
+    fn duplicate_open_task_hints_only_live_cards() {
+        let data = crate::test_util::scratch();
+        let mut rec = TaskRecord {
+            id: "fictional-live".into(),
+            title: "虚构任务".into(),
+            ..Default::default()
+        };
+        rec.status = TaskStatus::Running;
+        task::save(&data, &rec).unwrap();
+        assert_eq!(
+            duplicate_open_task(&data, "虚构任务\n补充细节").as_deref(),
+            Some("fictional-live")
+        );
+        // 已完结的不提示。
+        rec.status = TaskStatus::Done;
+        task::save(&data, &rec).unwrap();
+        assert!(duplicate_open_task(&data, "虚构任务").is_none());
+        // 文本首行为空时仍按首个非空行比对，不再退化成空标题。
+        rec.status = TaskStatus::Queued;
+        task::save(&data, &rec).unwrap();
+        assert_eq!(
+            duplicate_open_task(&data, "\n\n虚构任务").as_deref(),
+            Some("fictional-live")
+        );
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

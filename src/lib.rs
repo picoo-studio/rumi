@@ -66,6 +66,14 @@ pub(crate) fn short_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+/// 取首个非空行作为标题来源：文本以空行开头时不再生成空标题。
+pub(crate) fn first_line(s: &str) -> &str {
+    s.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+}
+
 pub(crate) fn clip_head(s: &str, max: usize) -> String {
     if max == 0 || s.is_empty() {
         return String::new();
