@@ -4478,7 +4478,8 @@ mod tests {
         assert!(folded.contains("line2-beta"), "{folded}");
         assert!(!folded.contains("line3-gamma"), "{folded}");
         assert!(folded.replace(' ', "").contains("已折叠3行"), "{folded}");
-        assert!(folded.replace(' ', "").contains("[展开推理t]"), "{folded}");
+        // 底部状态栏由 status.rs 画，本用例只画任务页：直接问标签，别在正文里找。
+        assert_eq!(thinking_toggle_label(&ui), Some("展开推理"));
         assert!(ui.tasks.thinking_toggle);
 
         toggle_thinking(&mut ui);
@@ -4486,7 +4487,7 @@ mod tests {
         assert!(expanded.contains("line1-alpha"), "{expanded}");
         assert!(expanded.contains("line5-epsilon"), "{expanded}");
         assert!(!expanded.replace(' ', "").contains("已折叠"), "{expanded}");
-        assert!(expanded.replace(' ', "").contains("[收起推理t]"), "{expanded}");
+        assert_eq!(thinking_toggle_label(&ui), Some("收起推理"));
 
         toggle_thinking(&mut ui);
         let refolded = render_text(&mut terminal, &mut ui);
