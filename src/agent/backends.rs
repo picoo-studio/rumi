@@ -33,14 +33,17 @@ pub fn duty(dir: &Path, name: &str) -> Option<String> {
     if !keep_name(name) {
         return None;
     }
-    if let Some(text) = local_duty(dir, name) {
-        return Some(text);
-    }
     if is_rumi(name) {
+        // The entry file may already be present while a companion doc such as
+        // `tool-graph.md` is missing; link before reading so relative references
+        // in the duty body always resolve.
         if let Err(e) = crate::agent::init_agent(dir) {
             crate::log_err(dir, &format!("恢复 rumi agent 入口失败：{e}"));
         }
         return local_duty(dir, name);
+    }
+    if let Some(text) = local_duty(dir, name) {
+        return Some(text);
     }
     let _ = sync_authority_duty(dir, name);
     local_duty(dir, name)
