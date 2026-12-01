@@ -15,9 +15,19 @@ use serde_json::{json, Value};
 pub struct Note;
 
 const MAX_NAME_BYTES: usize = 120;
-const MAX_CONTENT_BYTES: usize = 256 * 1024;
-const MAX_READ_BYTES: usize = 1024 * 1024;
+/// 单篇硬上限：notes 是注入与召回层，不是存储层；大块文本放工作区文件。
+const MAX_CONTENT_BYTES: usize = 32 * 1024;
+/// 软告警阈值：写入照常成功，只在结果里提示拆分。
+const WARN_CONTENT_BYTES: usize = 8 * 1024;
+const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
+/// 篇数硬上限：达到后只允许覆盖已有笔记，不阻断改名与合并的内部写入。
+const MAX_NOTES: usize = 500;
+/// R- 规则笔记正文的软阈值：开场只注入 summary 行，正文在 `get` 时才进上下文。
+const WARN_RULE_BYTES: usize = 6 * 1024;
+const WARN_RULE_NOTES: usize = 15;
+/// 目录总量软预算。
+const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 进程数据目录；hub 未 set 时按 env/HOME 解析（与 task/cron/bot 工具一致）。
 fn data_dir() -> PathBuf {
@@ -74,6 +84,83 @@ pub(crate) fn write_note(notes: &Path, name: &str, content: &str) -> Result<Path
     Ok(path)
 }
 
+struct NotesStats {
+    count: usize,
+    rules: usize,
+    bytes: u64,
+}
+
+/// 目录统计；目录不存在按全零计。
+fn notes_stats(notes: &Path) -> NotesStats {
+    let mut stats = NotesStats {
+        count: 0,
+        rules: 0,
+        bytes: 0,
+    };
+    let Ok(entries) = std::fs::read_dir(notes) else {
+        return stats;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        stats.count += 1;
+        stats.bytes += meta.len();
+        if is_rule_name(&entry.file_name().to_string_lossy()) {
+            stats.rules += 1;
+        }
+    }
+    stats
+}
+
+/// `R-` 前缀（PARA 规则层），用于规则笔记的额外提示。
+fn is_rule_name(file: &str) -> bool {
+    let bytes = file.as_bytes();
+    bytes.len() > 2 && matches!(bytes[0], b'R' | b'r') && bytes[1] == b'-'
+}
+
+/// 写入成功后的软提示：只提示，不阻断写入。
+fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
+    let mut warns = Vec::new();
+    if bytes > WARN_CONTENT_BYTES {
+        warns.push(format!(
+            "已 {bytes} 字节，超过建议上限 {WARN_CONTENT_BYTES} 字节；notes 是召回层，大块文本请放工作区文件"
+        ));
+    }
+    let stats = notes_stats(notes);
+    if is_rule_name(&file_name(name)) {
+        if bytes > WARN_RULE_BYTES {
+            warns.push(format!(
+                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文请精简"
+            ));
+        }
+        if stats.rules > WARN_RULE_NOTES {
+            warns.push(format!(
+                "R- 规则笔记已有 {} 篇，超过建议上限 {WARN_RULE_NOTES} 篇；开场注入会截断，建议合并或归档",
+                stats.rules
+            ));
+        }
+    }
+    if stats.bytes > WARN_DIR_BYTES {
+        warns.push(format!(
+            "notes 目录已 {} 字节，超过软预算 {WARN_DIR_BYTES} 字节；请归档或外迁大文件",
+            stats.bytes
+        ));
+    }
+    warns
+}
+
+/// 把软提示挂到结果里；没有提示就不加字段。
+fn attach_warnings(out: &mut Value, notes: &Path, name: &str, bytes: usize) {
+    let warns = write_warnings(notes, name, bytes);
+    if !warns.is_empty() {
+        out["warn"] = json!(warns.join("；"));
+    }
+}
+
 pub(crate) fn read_note(notes: &Path, name: &str) -> Result<(PathBuf, String), String> {
     if !valid_name(name) {
         return Err(name_error(name));
@@ -82,7 +169,7 @@ pub(crate) fn read_note(notes: &Path, name: &str) -> Result<(PathBuf, String), S
     let meta = std::fs::metadata(&path).map_err(|_| format!("笔记不存在：{}", file_name(name)))?;
     if meta.len() > MAX_READ_BYTES as u64 {
         return Err(format!(
-            "笔记超过 {MAX_READ_BYTES} 字节，请用 read 分段读取"
+            "笔记超过 {MAX_READ_BYTES} 字节；写入上限是 {MAX_CONTENT_BYTES} 字节，正常写入不会到这个大小，请检查是否被外部工具写入"
         ));
     }
     let content = std::fs::read_to_string(&path).map_err(|e| format!("读取笔记失败：{e}"))?;
@@ -521,9 +608,14 @@ pub(crate) struct NoteEntry {
 
 /// 列全部笔记文件（含非 .md），mtime 新→旧，同秒按名字序；上限 200。
 pub(crate) fn list_notes(notes: &Path) -> Result<Vec<NoteEntry>, String> {
+    Ok(list_notes_with_total(notes)?.0)
+}
+
+/// 同 `list_notes`，另给出截断前的总篇数，便于区分「只有这些」与「被截断」。
+pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usize), String> {
     let entries = match std::fs::read_dir(notes) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(format!("读取笔记目录失败：{e}")),
     };
     let mut out = Vec::new();
@@ -547,8 +639,9 @@ pub(crate) fn list_notes(notes: &Path) -> Result<Vec<NoteEntry>, String> {
         });
     }
     out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.name.cmp(&b.name)));
+    let total = out.len();
     out.truncate(MAX_LIST_ENTRIES);
-    Ok(out)
+    Ok((out, total))
 }
 
 /// epoch 秒 → `"YYYY-MM-DD HH:MM"`（UTC，纯整数算法，不加时区依赖）。
@@ -594,7 +687,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if missing or not unique), rename (change the filename; new_name must not already exist; then retarget references in other notes), merge (write content to target, delete the source notes, retarget references; target may be one of the sources; all-or-nothing), delete (remove one note; if others still mention it, the result lists them and does not rewrite them), get (read full text), list (name/bytes/mtime, newest first). It never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
+        "Persistent notes, journals, and long-lived rules, anchored to {data}/notes/ (default ~/.rumi/notes/). Journals are ordinary notes in this same directory; there is no separate diary store. This is the only entry for that kind of record; do not write them into rumi_bot, a writable agent, or the workspace. Name new notes with PARA prefixes (P-/A-/R-/Archive-). Actions: write (create or replace the full markdown by name), edit (replace one exact old_text with new_text; errors if missing or not unique), rename (change the filename; new_name must not already exist; then retarget references in other notes), merge (write content to target, delete the source notes, retarget references; target may be one of the sources; all-or-nothing), delete (remove one note; if others still mention it, the result lists them and does not rewrite them), get (read full text), list (name/bytes/mtime, newest first; count is returned rows, total the full count). Content is capped at 32KB per note: notes are the recall layer, so put bulk text in a workspace file. Writes over 8KB, R- rules over 6KB, and note counts over 200/500 or a 4MB directory come back with a warn field. It never touches paths outside notes/ (use workspace read/write/edit for the repo), and never stores task state (use rumi_task)."
     }
 
     fn parameters(&self) -> Value {
@@ -625,7 +718,7 @@ impl super::Tool for Note {
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤256KB；write 为整篇覆盖，merge 为合并后的全文）"
+                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。超过 8KB 仍写入，但结果带 warn 提示拆分）"
                 },
                 "old_text": {
                     "type": "string",
@@ -658,13 +751,20 @@ impl super::Tool for Note {
                     .and_then(Value::as_str)
                     .ok_or("rumi_note write 需要 content")?;
                 let existed = notes.join(file_name(name)).is_file();
+                if !existed && notes_stats(&notes).count >= MAX_NOTES {
+                    return Err(format!(
+                        "notes 已有 {MAX_NOTES} 篇，达到硬上限；请归档或删除后再新建"
+                    ));
+                }
                 let path = write_note(&notes, name, content)?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "path": crate::short_path(&path),
                     "created": !existed,
                     "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                }))
+                });
+                attach_warnings(&mut out, &notes, name, content.len());
+                Ok(out)
             }
             "edit" => {
                 let name = args
@@ -681,12 +781,14 @@ impl super::Tool for Note {
                     .and_then(Value::as_str)
                     .ok_or("rumi_note edit 需要 new_text")?;
                 let (path, bytes) = edit_note(&notes, name, old_text, new_text)?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "path": crate::short_path(&path),
                     "bytes": bytes,
                     "created": false,
-                }))
+                });
+                attach_warnings(&mut out, &notes, name, bytes);
+                Ok(out)
             }
             "rename" => {
                 let name = args
@@ -721,13 +823,15 @@ impl super::Tool for Note {
                     .and_then(Value::as_str)
                     .ok_or("rumi_note merge 需要 content")?;
                 let (path, deleted, updated_refs) = merge_notes(&notes, &sources, target, content)?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "path": crate::short_path(&path),
                     "target": file_name(target),
                     "deleted": deleted,
                     "updated_refs": updated_refs,
-                }))
+                });
+                attach_warnings(&mut out, &notes, target, content.len());
+                Ok(out)
             }
             "delete" => {
                 let name = args
@@ -757,10 +861,11 @@ impl super::Tool for Note {
                 }))
             }
             "list" => {
-                let entries = list_notes(&notes)?;
-                Ok(json!({
+                let (entries, total) = list_notes_with_total(&notes)?;
+                let mut out = json!({
                     "root": crate::short_path(&notes),
                     "count": entries.len(),
+                    "total": total,
                     "notes": entries
                         .iter()
                         .map(|e| json!({
@@ -770,7 +875,13 @@ impl super::Tool for Note {
                             "mtime_utc": format_utc(e.mtime),
                         }))
                         .collect::<Vec<_>>(),
-                }))
+                });
+                if total > entries.len() {
+                    out["warn"] = json!(format!(
+                        "目录共 {total} 篇，只返回最近 {MAX_LIST_ENTRIES} 篇；请归档或清理旧笔记"
+                    ));
+                }
+                Ok(out)
             }
             other => Err(format!("未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get")),
         }
@@ -835,10 +946,11 @@ mod tests {
         write_note(&notes, "beta", "bb").unwrap();
         write_note(&notes, "gamma.md", "ccc").unwrap();
         std::fs::create_dir_all(notes.join("subdir")).unwrap();
-        let entries = list_notes(&notes).unwrap();
+        let (entries, total) = list_notes_with_total(&notes).unwrap();
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["alpha.md", "beta.md", "gamma.md"]); // 同秒 tie 按名字序，目录不进列表
         assert_eq!(entries[2].bytes, 3);
+        assert_eq!(total, 3);
     }
 
     #[test]
@@ -950,6 +1062,41 @@ mod tests {
         assert!(deleted.contains(&"src-b.md".to_string()));
         assert!(updated.contains(&"index.md".to_string()));
         assert_eq!(read_note(&notes, "index").unwrap().1, "see [[src-a]] and [[src-a]]\n");
+    }
+
+    #[test]
+    fn write_warnings_flag_large_and_rule_notes() {
+        let notes = temp_notes("warn");
+        assert!(write_warnings(&notes, "small", 7 * 1024).is_empty());
+        let warns = write_warnings(&notes, "big", 9 * 1024);
+        assert!(
+            warns.iter().any(|w| w.contains("超过建议上限")),
+            "{warns:?}"
+        );
+        write_note(&notes, "R-demo", "body\n").unwrap();
+        let warns = write_warnings(&notes, "R-demo.md", WARN_RULE_BYTES + 1);
+        assert!(warns.iter().any(|w| w.contains("R- 规则笔记")), "{warns:?}");
+        write_note(&notes, "P-demo", "body\n").unwrap();
+        let warns = write_warnings(&notes, "P-demo.md", WARN_RULE_BYTES + 1);
+        assert!(
+            !warns.iter().any(|w| w.contains("R- 规则笔记")),
+            "{warns:?}"
+        );
+    }
+
+    #[test]
+    fn write_rejects_above_hard_cap_and_warns_above_soft() {
+        let notes = temp_notes("caps");
+        let err = write_note(&notes, "too-big", &"z".repeat(MAX_CONTENT_BYTES + 1)).unwrap_err();
+        assert!(err.contains("超过"), "{err}");
+        write_note(&notes, "fits", &"z".repeat(MAX_CONTENT_BYTES)).unwrap();
+        assert_eq!(
+            read_note(&notes, "fits").unwrap().1.len(),
+            MAX_CONTENT_BYTES
+        );
+        assert_eq!(MAX_CONTENT_BYTES, 32 * 1024);
+        assert_eq!(WARN_CONTENT_BYTES, 8 * 1024);
+        assert_eq!(MAX_READ_BYTES, 128 * 1024);
     }
 
     #[test]
