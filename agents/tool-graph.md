@@ -9,7 +9,7 @@
 - 用途：跨会话任务状态、分派与正式验收。任务状态与验收结论写入任务记录；进度不单独写入，读取时按 `rumi_plan` 的步骤和任务状态汇总。
 - 动作：`create`/`list`/`board`/`show`/`update`/`handoff`/`reassign`/`answer`/`link`/`pause`/`stop`/`delete`/`resume`/`start`/`verify`。继续和恢复用 `resume` 或 `start`，没有 `continue` action。
 - `answer` 只提交任务卡当前的待确认项。
-- `link` 把 AIDE 会话、笔记或 PR 挂到任务；关联在任务侧做。
+- `link` 把 AIDE 会话、笔记或 PR 挂到任务；关联在任务侧做。为任务产出方案或结论类笔记后补一次 `kind: note` 的关联。
 - `verify` 写入正式验收：`acceptance_result[].text` 必须与任务卡 `acceptance` 原文逐字一致（仅容忍首尾空白），`step` 只能填卡片上已有的步骤号。改写、合并或自造条目会被拒；被拒后整条复制原文重发，不改写措辞。
 - `verify` 的写入权只给工作区主人或该任务负责人。其他身份被拒后不要重试，把结论、证据和任务 id 交回主人或负责人代签。
 - 任务的 `runner` 是 `rumi` 时，`verify` 显式传 `from: "rumi"` 一次即可写入；省略 `from` 会退回任务 `source.from`，身份不匹配必被拒。
@@ -28,6 +28,7 @@
 - 用途：长期规则、约定、项目资料和日记，用 PARA 前缀命名。持久笔记的唯一入口。
 - 取笔记前先 `list` 确认名字，不猜文件名；`get` 不存在的笔记只回报「笔记不存在」。
 - 持久 notes 只能经此工具管理，不能用工作区工具或 `shell` 写入。
+- 为某个任务写方案、诊断或结论类笔记时，写完用 `rumi_task.link`（`kind: note`，`reference` 填笔记名）挂到该任务；关联只在任务侧记，不往笔记里写回链。
 - notes 根目录下的 `P-task-<id>.md` 由任务收尾自动生成，正文带 `auto: task-diary` 标记：同一任务再次结束时整篇重写；人写过或改过的同名笔记没有该标记，自动流程不覆盖。日记里的规则线索不能当已生效规则，可执行规则仍要写成 `R-` 笔记。
 
 ### 短记忆与笔记的边界
