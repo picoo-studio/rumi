@@ -1827,8 +1827,9 @@ fn content_section_height(empty: bool, content_rows: usize) -> u16 {
     }
 }
 
-/// 按内容所需高度，顺序为 Tasks / Notes / Cron。
-/// 总高未超出时不拉高任何一段，空白留在底部；超出时压缩，Notes/Cron 保底 min(内容, 6) 行。
+/// 按内容所需高度，入参顺序即左栏渲染顺序：Cron / Tasks / Notes。
+/// 总高未超出时不拉高任何一段，空白留在底部；超出时先压最高的一段，
+/// 每段保底 min(内容, 6) 行，仍放不下再继续压到至少 1 行。
 fn section_heights(total: u16, needed: [u16; 3]) -> [u16; 3] {
     let dividers = SECTION_DIVIDER.saturating_mul(2);
     let used = needed[0]
@@ -1838,11 +1839,7 @@ fn section_heights(total: u16, needed: [u16; 3]) -> [u16; 3] {
     if used <= total {
         return needed;
     }
-    let floors = [
-        needed[0].min(EMPTY_SECTION),
-        needed[1].min(SECTION_MIN),
-        needed[2].min(SECTION_MIN),
-    ];
+    let floors = needed.map(|height| height.min(SECTION_MIN));
     let mut heights = needed;
     let mut overflow = used - total;
     while overflow > 0 {
@@ -1992,16 +1989,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let tasks_empty = pending_task_refs(ui, &records).is_empty();
     let cron_empty = ui.tasks.cron.items.is_empty();
     let notes_empty = ui.tasks.notes.entries.is_empty();
+    // 顺序即左栏渲染顺序：Cron / Tasks / Notes。
     let needed = [
+        content_section_height(
+            cron_empty,
+            super::cron::list_row_count(&ui.tasks.cron.items),
+        ),
         content_section_height(
             tasks_empty,
             ui.tasks.list_rows(&records).len(),
         ),
         content_section_height(notes_empty, ui.tasks.notes.entries.len()),
-        content_section_height(
-            cron_empty,
-            super::cron::list_row_count(&ui.tasks.cron.items),
-        ),
     ];
     let sections = if list_column.is_empty() {
         [Rect::default(); 3]
@@ -2011,7 +2009,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if !list_column.is_empty() {
         draw_dividers(frame, ui, list_column, &sections);
     }
-    let task_section = sections[0];
+    let task_section = sections[1];
     let rows = ui.tasks.list_rows(&records);
     if !task_section.is_empty() {
         let list_area = draw_section_chrome(
@@ -2191,11 +2189,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.list_max = 0;
         ui.tasks.offset = 0;
     }
-    if !sections[1].is_empty() {
+    if !sections[2].is_empty() {
         let notes_list = draw_section_chrome(
             frame,
             ui,
-            sections[1],
+            sections[2],
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
@@ -2206,11 +2204,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ui.tasks.focus == ListFocus::Notes,
         );
     }
-    if !sections[2].is_empty() {
+    if !sections[0].is_empty() {
         let cron_list = draw_section_chrome(
             frame,
             ui,
-            sections[2],
+            sections[0],
             "Cron",
             ui.tasks.focus == ListFocus::Cron,
         );
@@ -4853,17 +4851,17 @@ mod ruminations_tests {
     }
 
     #[test]
-    fn notes_sit_above_cron_and_sections_fit_content() {
+    fn cron_sits_above_tasks_and_sections_fit_content() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         render(&mut ui);
         assert_eq!(ui.tasks.notes.list.height, 1, "notes list {:?}", ui.tasks.notes.list);
-        assert!(ui.tasks.notes.list.y > ui.tasks.list.y);
-        assert!(ui.tasks.cron.list.y > ui.tasks.notes.list.y);
-        let cron_bottom = ui.tasks.cron.list.y + ui.tasks.cron.list.height;
+        assert!(ui.tasks.cron.list.y < ui.tasks.list.y);
+        assert!(ui.tasks.list.y < ui.tasks.notes.list.y);
+        let notes_bottom = ui.tasks.notes.list.y + ui.tasks.notes.list.height;
         assert!(
-            cron_bottom < 28,
-            "leftover should stay at the bottom, cron_bottom={cron_bottom}"
+            notes_bottom < 28,
+            "leftover should stay at the bottom, notes_bottom={notes_bottom}"
         );
     }
 
