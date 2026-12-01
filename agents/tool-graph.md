@@ -68,3 +68,4 @@
   1a22ccc6828-3b@2026-11-30 22:13:15
   1a22ccff274-57@2026-11-30 22:16:13
   （6 次，3 会话）
+  验证：`grep -n 'rumi_cron.update' agents/tool-graph.md`
