@@ -4616,7 +4616,7 @@ fn manual_continue_tui_command_preserves_input_and_task_id() {
     let message = rx.try_recv().unwrap();
     assert!(
         matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
-        if job_id == "fictional-card" && action == crate::cli::task::CONTINUE_ACTION
+        if job_id == "fictional-card" && action == crate::task_ops::CONTINUE_ACTION
         && result == "fictional multi word input")
     );
     assert!(ui.manual_continue_task_id.is_none());

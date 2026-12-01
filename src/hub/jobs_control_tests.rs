@@ -99,7 +99,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             };
             assert!(task);
             assert_eq!(
-                crate::cli::task::ContinueRequest::decode(&text)
+                crate::task_ops::ContinueRequest::decode(&text)
                     .unwrap()
                     .unwrap()
                     .session_id,
@@ -113,7 +113,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             assert!(task::read_log(&data, &id)
                 .iter()
                 .any(|event| event["event"] == "followup_input" && event["note"] == "duplicate"));
-            let request = crate::cli::task::ContinueRequest::decode(&job.text)
+            let request = crate::task_ops::ContinueRequest::decode(&job.text)
                 .unwrap()
                 .unwrap();
             assert_eq!(request.kind, kind);

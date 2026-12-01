@@ -3112,7 +3112,7 @@ impl Inner {
             .filter(|_| phase == Phase::Error)
             .map(|diag| gateway_diag_archive_detail(&full, diag));
         if job.submission_id.starts_with("manual-continue:") {
-            let request = crate::cli::task::ContinueRequest::decode(&job.text);
+            let request = crate::task_ops::ContinueRequest::decode(&job.text);
             match request {
                 Ok(Some(request)) => {
                     let conclusion = crate::agent::job_loop::public_text(&full);

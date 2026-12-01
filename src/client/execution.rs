@@ -272,7 +272,7 @@ async fn run_manual_continue(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-    let request = match crate::cli::task::ContinueRequest::decode(&job.text) {
+    let request = match crate::task_ops::ContinueRequest::decode(&job.text) {
         Ok(None) => return false,
         Ok(Some(request)) => request,
         Err(error) => {
@@ -330,7 +330,7 @@ async fn run_manual_continue(
         match request.kind.as_str() {
             "llm" => llm::resume(&job.voice, &request.session_id, opts, tx, cancel).await,
             // 没有可续接的执行器会话：在任务线上新开一轮，上下文来自任务线本身。
-            crate::cli::task::THREAD_KIND => llm::run(opts, tx, cancel).await,
+            crate::task_ops::THREAD_KIND => llm::run(opts, tx, cancel).await,
             "aide" => {
                 let client = match crate::aide::Client::configured() {
                     Ok(client) => client,
@@ -638,7 +638,7 @@ fn job_task_id(job: &JobReq) -> Option<String> {
     if job.chat || job.foreground {
         return None;
     }
-    if let Ok(Some(request)) = crate::cli::task::ContinueRequest::decode(&job.text) {
+    if let Ok(Some(request)) = crate::task_ops::ContinueRequest::decode(&job.text) {
         return Some(request.task_id);
     }
     crate::repo_policy::task_id_from_state(job.context_state.as_deref()).or_else(|| {

@@ -171,7 +171,7 @@ pub(super) fn handle_cmd(
     let plain = text.trim();
     if !plain.is_empty() && !plain.starts_with('/') {
         if let Some(task_id) = ui.manual_continue_task_id.take() {
-            let msg = crate::cli::task::continue_message(&task_id, "", plain);
+            let msg = crate::task_ops::continue_message(&task_id, "", plain);
             ui.toast = match net_tx {
                 Some(tx) if tx.try_send(msg).is_ok() => {
                     format!("追问已发给任务 {task_id}，不进聊天")

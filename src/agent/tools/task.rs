@@ -1,4 +1,4 @@
-//! 任务工具层：复用 `cli::task` 解析/映射能力，不反向依赖 CLI 分发流程。
+//! 任务工具层：复用 `task_ops` 的读取投影与请求编码，不反向依赖 CLI 分发流程。
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -641,7 +641,7 @@ pub(crate) fn handoff_target(text: &str) -> Option<&str> {
 }
 
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {
-    crate::cli::task::resolve_task_id(data, id).ok_or_else(|| format!("找不到任务: {id}"))
+    crate::task_ops::resolve_task_id(data, id).ok_or_else(|| format!("找不到任务: {id}"))
 }
 
 fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<String, String> {
@@ -757,7 +757,7 @@ fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> 
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
-    let board = crate::cli::task::board_data(data, done_limit.unwrap_or(10));
+    let board = crate::task_ops::board_data(data, done_limit.unwrap_or(10));
     Ok(json!({"phase":"board","board":board}))
 }
 
@@ -805,7 +805,7 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("link 需要 reference")?;
-    let task_id = crate::cli::task::link_task(
+    let task_id = crate::task_ops::link_task(
         data,
         id,
         kind,
@@ -818,7 +818,7 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         "task_id": task_id,
         "kind": kind,
         "reference": reference,
-        "open": crate::cli::task::sanitize_open(
+        "open": crate::task_ops::sanitize_open(
             args.open
                 .clone()
                 .unwrap_or_else(|| format!("rumi task show {task_id}"))
@@ -1141,7 +1141,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             from,
         } => {
             client
-                .send(crate::cli::task::continue_message(&task_id, &from, &text))
+                .send(crate::task_ops::continue_message(&task_id, &from, &text))
                 .await
                 .map_err(|error| format!("转交写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "handoff").await

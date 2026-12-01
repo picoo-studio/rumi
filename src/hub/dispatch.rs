@@ -415,7 +415,7 @@ impl Inner {
         target: &str,
         result: &str,
     ) -> String {
-        if action == crate::cli::task::CONTINUE_ACTION {
+        if action == crate::task_ops::CONTINUE_ACTION {
             let who = if target.is_empty() { name } else { target };
             let reply = self.continue_task(who, job_id, result);
             self.send_to(
@@ -516,7 +516,7 @@ impl Inner {
         if let Some(job_id) = self.task_job(id)? {
             return self.follow_running(who, id, &job_id, text);
         }
-        let request = crate::cli::task::continue_request(&record, Some(text))?;
+        let request = crate::task_ops::continue_request(&record, Some(text))?;
         if self.runner_host(&record.runner).is_none() {
             return Err("原执行器不在线；未改派、未新建会话".into());
         }
@@ -1391,7 +1391,7 @@ impl Inner {
                 target,
                 result,
             } => {
-                let target = if action == crate::cli::task::CONTINUE_ACTION {
+                let target = if action == crate::task_ops::CONTINUE_ACTION {
                     name
                 } else {
                     &target

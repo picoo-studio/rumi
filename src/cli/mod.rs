@@ -16,7 +16,6 @@ use rumi_core::protocol::valid_name;
 pub(crate) mod device;
 pub(crate) mod prefs;
 pub(crate) mod service;
-pub(crate) mod task;
 
 struct Args {
     serve: bool,

@@ -10,6 +10,7 @@ mod notify;
 mod prefs;
 mod repo_policy;
 mod security;
+mod task_ops;
 #[cfg(test)]
 mod test_util;
 mod tls;
