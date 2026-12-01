@@ -66,6 +66,8 @@
   来源：
   1a22f157189-1@2026-12-01 08:51:04 连续 2 次被拒（sig 40badfb395ef）；`improve-96482b6f5ad` 因此停在 planned
   验证：`grep -n '只有工作区主人' agents/tool-graph.md`
+- 任务 `runner` 是 `rumi` 时，`rumi_task.verify` 显式传 `from: "rumi"` 一次即可写入（按「该任务的负责人」放行）；省略 `from` 会退回任务 `source.from`，若不是主人身份必被拒。来源：2026-12-01 09:05 `improve-96482b6f5ad` 默认 from 被拒、改 `from:"rumi"` 通过。
+  验证：`grep -n 'from: "rumi"' agents/tool-graph.md`
 - 只有当前数据目录 `permissions.json` allowlist 明确允许的工具才可调用；工作台提示不授予权限。
 
 ## 定时任务
