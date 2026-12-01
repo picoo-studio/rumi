@@ -2375,6 +2375,7 @@ pub fn apply_acceptance_results(
         .retain(|result| checks.contains(&normalize_check(&result.text)));
     let now = rumi_core::protocol::now_ms();
     update_step_checks(&mut rec, now);
+    let settled = settle_after_verify(&mut rec);
     rec.updated_ms = now;
     save(data, &rec).map_err(|error| format!("验收结论保存失败：{error}"))?;
     append_log(
@@ -2385,7 +2386,43 @@ pub fn apply_acceptance_results(
         &rec.id,
         &format!("验收结论 {} 项", rec.acceptance_result.len()),
     );
+    if let Some(note) = settled {
+        append_log(data, &rec.id, "verify", None, &rec.id, note);
+    }
     Ok(rec)
+}
+
+/// 验收一过就结案：口径是「干完就显示已完成」，而不是等人再确认一句。
+///
+/// 只在卡片确实没有活干时生效——有验收清单、结论已覆盖全部验收项、步骤全
+/// done/skipped。执行中的卡片不在这里收口：那一轮由 job 终态投影决定，抢跑
+/// 之后紧接着的 queued 事件会把 done 改回去。没有验收清单的卡片也不自动结案，
+/// 否则任何「步骤都点完了」的暂停卡都会被当成完成。
+fn settle_after_verify(rec: &mut TaskRecord) -> Option<&'static str> {
+    if !matches!(
+        rec.status,
+        TaskStatus::Paused | TaskStatus::Blocked | TaskStatus::Planned
+    ) {
+        return None;
+    }
+    if rec.acceptance.is_empty() || rec.acceptance_result.is_empty() {
+        return None;
+    }
+    if rec
+        .steps
+        .iter()
+        .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+    {
+        return None;
+    }
+    if completion_error(rec).is_some() {
+        return None;
+    }
+    rec.status = TaskStatus::Done;
+    if rec.kind == TaskKind::Simple {
+        rec.cursor = 0;
+    }
+    Some("验收全部通过且步骤已清空，自动结案为已完成")
 }
 
 /// 一次 rumi_plan：items 为 None 时只写内容（简单任务）。
@@ -2945,6 +2982,99 @@ mod progress_tests {
         )
         .unwrap_err();
         assert!(rejected.contains("未约定验收项"), "{rejected}");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn paused_task_with_done_steps(acceptance: Vec<&str>) -> TaskRecord {
+        TaskRecord {
+            id: "fictional-task".into(),
+            status: TaskStatus::Paused,
+            acceptance: acceptance.into_iter().map(str::to_string).collect(),
+            steps: vec![
+                TaskStep {
+                    n: 1,
+                    title: "第一步".into(),
+                    status: StepStatus::Done,
+                    ..Default::default()
+                },
+                TaskStep {
+                    n: 2,
+                    title: "第二步".into(),
+                    status: StepStatus::Done,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn passed(text: &str) -> rumi_core::protocol::AcceptanceResult {
+        rumi_core::protocol::AcceptanceResult {
+            text: text.into(),
+            result: "pass".into(),
+            evidence: "虚构证据".into(),
+            ..Default::default()
+        }
+    }
+
+    /// 验收一过就结案：暂停卡（job 已结束、结论是事后补的）不再需要人手续跑。
+    #[test]
+    fn verify_closes_paused_task_once_acceptance_passes() {
+        let data = crate::test_util::scratch();
+        save(&data, &paused_task_with_done_steps(vec!["构建通过"])).unwrap();
+        let settled = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![passed("构建通过")],
+        )
+        .unwrap();
+        assert_eq!(settled.status, TaskStatus::Done);
+        assert_eq!(load(&data, "fictional-task").unwrap().status, TaskStatus::Done);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 还有没跑完的步骤就不结案，仍等 job 终态。
+    #[test]
+    fn verify_keeps_paused_task_when_a_step_is_unfinished() {
+        let data = crate::test_util::scratch();
+        let mut record = paused_task_with_done_steps(vec!["构建通过"]);
+        // 验收结论只点最后一步，前面的中间步没人做，仍不能结案。
+        record.steps[0].status = StepStatus::Pending;
+        save(&data, &record).unwrap();
+        let kept = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![passed("构建通过")],
+        )
+        .unwrap();
+        assert_eq!(kept.status, TaskStatus::Paused);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 没有验收清单的卡片不自动结案：否则「步骤点完」就等于完成。
+    #[test]
+    fn verify_does_not_close_task_without_acceptance_items() {
+        let data = crate::test_util::scratch();
+        save(&data, &paused_task_with_done_steps(vec![])).unwrap();
+        let kept = apply_acceptance_results(&data, "fictional-task", vec![]).unwrap();
+        assert_eq!(kept.status, TaskStatus::Paused);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 执行中的卡片由 job 终态收口，verify 不抢跑，免得被后面的 queued 改回去。
+    #[test]
+    fn verify_does_not_close_running_task() {
+        let data = crate::test_util::scratch();
+        let mut record = paused_task_with_done_steps(vec!["构建通过"]);
+        record.status = TaskStatus::Running;
+        save(&data, &record).unwrap();
+        let kept = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![passed("构建通过")],
+        )
+        .unwrap();
+        assert_eq!(kept.status, TaskStatus::Running);
         std::fs::remove_dir_all(data).unwrap();
     }
 
