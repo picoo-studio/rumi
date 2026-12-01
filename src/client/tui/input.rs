@@ -581,6 +581,12 @@ fn room_key_tracked(
                 }
                 return false;
             }
+            KeyCode::Char('v' | 'V') if key.modifiers.is_empty() => {
+                if one_shot.press(key) {
+                    tasks::toggle_events(ui);
+                }
+                return false;
+            }
             KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
                 return false;
             }

@@ -476,6 +476,46 @@ fn aide_session_details(
     }
 }
 
+/// 事件只读列表：只给 TUI 看，不进协议，也不进 rumi_task。
+/// 每条 = 标题行（序号·状态·时间）+ 原文摘要行，不做折叠。
+pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
+    let mut out = vec![Detail::Head(format!(
+        "事件 · {} 条（只读，按 v 回详情）",
+        events.len()
+    ))];
+    for step in events {
+        out.push(Detail::Blank);
+        let stamp = if step.started_ms > 0 {
+            crate::dispatch_log::format_ts(step.started_ms)
+        } else {
+            String::new()
+        };
+        let title = step.title.trim();
+        let head = if stamp.is_empty() {
+            format!(
+                "{} {:>2}. {}",
+                crate::dispatch_log::control::mark(step.status),
+                step.n,
+                title
+            )
+        } else {
+            format!(
+                "{} {:>2}. {} · {stamp}",
+                crate::dispatch_log::control::mark(step.status),
+                step.n,
+                title
+            )
+        };
+        out.push(Detail::Meta(head));
+        for line in step.summary.lines() {
+            if !line.trim().is_empty() {
+                out.push(Detail::Body(format!("  {line}")));
+            }
+        }
+    }
+    out
+}
+
 /// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
 pub(super) fn detail(
     task: &Task,
