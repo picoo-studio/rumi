@@ -549,7 +549,10 @@ impl Inner {
         if who.is_empty() {
             return false;
         }
-        self.is_workspace_owner(who) || self.is_task_assignee(who, &record.runner)
+        // 代主人执行的 rumi 与主人同等：任务由主人提出时允许写验收。
+        self.is_workspace_owner(who)
+            || self.is_task_assignee(who, &record.runner)
+            || self.acts_for_owner(who, &record.source.from)
     }
 
     /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人）。

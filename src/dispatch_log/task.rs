@@ -1324,39 +1324,73 @@ pub struct JobEvent<'a> {
     pub ts: u64,
 }
 
+/// 验收项比对口径：忽略普通与全角空白、全角半角差异、尾部标点。
+///
+/// 写入（[`apply_acceptance_results`]）与门禁（[`completion_error`]）必须共用这一口径；
+/// 两边各写一套时，措辞差一个标点就会出现「写得进但过不了门」——验收项原文一旦
+/// 与回报文本不逐字相等，完成就被静默降级成暂停。
+fn normalize_check(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let ch = match ch {
+            '\u{3000}' => ' ',
+            '。' => '.',
+            '，' | '、' => ',',
+            '；' => ';',
+            '：' => ':',
+            other => other,
+        };
+        let ch = if ('\u{ff01}'..='\u{ff5e}').contains(&ch) {
+            char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch)
+        } else {
+            ch
+        };
+        if ch.is_whitespace() {
+            continue;
+        }
+        out.push(ch);
+    }
+    while let Some(last) = out.chars().next_back() {
+        if matches!(last, '.' | ',' | ';' | ':') {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.pending.is_empty() || super::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
-    let checks: Vec<&str> = rec
+    let checks: Vec<String> = rec
         .acceptance
         .iter()
-        .filter(|check| !check.trim().is_empty())
-        .map(|check| check.trim())
+        .map(|check| normalize_check(check))
+        .filter(|check| !check.is_empty())
         .collect();
     if checks.is_empty() {
         return None;
     }
+    let results: Vec<(String, &AcceptanceResult)> = rec
+        .acceptance_result
+        .iter()
+        .map(|result| (normalize_check(&result.text), result))
+        .collect();
     for check in &checks {
-        let mut results = rec
-            .acceptance_result
-            .iter()
-            .filter(|result| result.text.trim() == *check);
-        let Some(result) = results.next() else {
+        let mut hits = results.iter().filter(|(text, _)| text == check);
+        let Some((_, result)) = hits.next() else {
             return Some("验收依据未逐条回报，不能标记完成");
         };
-        if results.next().is_some() {
+        if hits.next().is_some() {
             return Some("验收依据重复回报，不能标记完成");
         }
         if result.result != "pass" || result.evidence.trim().is_empty() {
             return Some("验收依据未通过或缺少证据，不能标记完成");
         }
     }
-    if rec
-        .acceptance_result
-        .iter()
-        .any(|result| !checks.iter().any(|check| *check == result.text.trim()))
-    {
+    if results.iter().any(|(text, _)| !checks.contains(text)) {
         return Some("验收回报包含未约定依据，不能标记完成");
     }
     None
@@ -1934,7 +1968,20 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                 TaskStatus::Done
             }
             TaskStatus::Done if !rec.pending.is_empty() => TaskStatus::Queued,
-            TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Paused,
+            TaskStatus::Done if completion_error(&rec).is_some() => {
+                // 降级必须留痕：否则调用方只看到 paused，无法知道是验收没回报。
+                if let Some(reason) = completion_error(&rec) {
+                    append_log(
+                        data,
+                        &rec.id,
+                        "verify",
+                        None,
+                        ev.id,
+                        &format!("完成被退回暂停：{reason}；请按卡片原文重发 verify"),
+                    );
+                }
+                TaskStatus::Paused
+            }
             other => other,
         };
         if rec.confirmation.as_ref().is_some_and(|confirmation| {
@@ -2274,12 +2321,9 @@ pub fn apply_acceptance_results(
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
     let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
+    let checks: Vec<String> = rec.acceptance.iter().map(|check| normalize_check(check)).collect();
     for result in &results {
-        if !rec
-            .acceptance
-            .iter()
-            .any(|check| check.trim() == result.text.trim())
-        {
+        if !checks.contains(&normalize_check(&result.text)) {
             return Err("核对结果包含未约定验收项".into());
         }
         if result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step) {
@@ -2287,11 +2331,9 @@ pub fn apply_acceptance_results(
         }
     }
     rec.acceptance_result = results;
-    rec.acceptance_result.retain(|result| {
-        rec.acceptance
-            .iter()
-            .any(|check| check.trim() == result.text.trim())
-    });
+    let checks: Vec<String> = rec.acceptance.iter().map(|check| normalize_check(check)).collect();
+    rec.acceptance_result
+        .retain(|result| checks.contains(&normalize_check(&result.text)));
     let now = rumi_core::protocol::now_ms();
     update_step_checks(&mut rec, now);
     rec.updated_ms = now;
@@ -2814,5 +2856,77 @@ mod progress_tests {
         .unwrap_err();
         assert!(rejected.contains("未约定验收项"), "{rejected}");
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn acceptance_matching_normalizes_punctuation_and_spaces() {
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-task".into(),
+            acceptance: vec!["构建通过，无告警".into()],
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        // 换半角逗号、掉尾部标点、多一个全角空格，都应认作同一验收项。
+        let written = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![rumi_core::protocol::AcceptanceResult {
+                text: " 构建通过,无告警　。".into(),
+                result: "pass".into(),
+                evidence: "虚构证据".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(written.acceptance_result.len(), 1);
+        assert!(
+            completion_error(&written).is_none(),
+            "{:?}",
+            completion_error(&written)
+        );
+        // 语义不同仍要拒。
+        let rejected = apply_acceptance_results(
+            &data,
+            "fictional-task",
+            vec![rumi_core::protocol::AcceptanceResult {
+                text: "构建通过有告警".into(),
+                result: "pass".into(),
+                evidence: "虚构证据".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap_err();
+        assert!(rejected.contains("未约定验收项"), "{rejected}");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn completion_gate_uses_same_normalized_matching() {
+        let mut rec = TaskRecord {
+            id: "fictional-task".into(),
+            acceptance: vec!["测试全绿".into()],
+            acceptance_result: vec![rumi_core::protocol::AcceptanceResult {
+                text: "测试全绿。".into(),
+                result: "pass".into(),
+                evidence: "cargo test 通过".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(completion_error(&rec).is_none());
+        // 非通过结论仍然拦。
+        rec.acceptance_result[0].result = "fail".into();
+        assert_eq!(
+            completion_error(&rec),
+            Some("验收依据未通过或缺少证据，不能标记完成")
+        );
+        // 缺证据也拦。
+        rec.acceptance_result[0].result = "pass".into();
+        rec.acceptance_result[0].evidence = "  ".into();
+        assert_eq!(
+            completion_error(&rec),
+            Some("验收依据未通过或缺少证据，不能标记完成")
+        );
     }
 }
