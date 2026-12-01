@@ -329,10 +329,10 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         lines.push(Line::from(vec![
             Span::styled(if is_selected { "› " } else { "  " }, style),
             Span::styled(
-                if c.enabled { "●  " } else { "○  " },
+                format!("{} ", super::task_view::list_glyph(list_status(c))),
                 style.patch(status_style(c, &ui.palette)),
             ),
-            Span::styled(format!(" {}", first_line(&c.name)), style),
+            Span::styled(first_line(&c.name), style),
             Span::styled(
                 format!(" · {}", first_line(&c.human)),
                 if is_selected {

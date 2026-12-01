@@ -13,6 +13,17 @@ pub(super) fn group(status: &str) -> usize {
     }
 }
 
+/// 列表行的一列状态字符：待决=等人拍板、运行中=实心、待开始=空心、已结束=叉。
+/// Tasks 与 Cron 共用，保证两段列表同列同形。
+pub(super) fn list_glyph(status: &str) -> char {
+    match group(status) {
+        0 => '?',
+        1 => '●',
+        2 => '○',
+        _ => '×',
+    }
+}
+
 /// WIP 只影响列表归类；真实执行状态仍用于进度和控制动作。
 pub(super) fn list_status(task: &Task) -> &str {
     if task.title.starts_with("[WIP]") && task.status == "queued" {

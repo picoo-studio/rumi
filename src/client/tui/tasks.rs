@@ -639,6 +639,21 @@ fn row_style(palette: &crate::client::theme::Palette, selected: bool, status: &s
     }
 }
 
+/// 状态字符配色：待决=gold、运行中=accent、其余=dim；选中行跟随加粗。
+fn glyph_style(palette: &crate::client::theme::Palette, status: &str, selected: bool) -> Style {
+    let color = match super::task_view::group(status) {
+        0 => palette.gold,
+        1 => palette.accent,
+        _ => palette.dim,
+    };
+    let style = Style::default().fg(color);
+    if selected {
+        style.add_modifier(Modifier::BOLD)
+    } else {
+        style
+    }
+}
+
 fn submit_phase(draft: &AnswerDraft) -> u8 {
     if draft.accepted {
         1
@@ -1025,25 +1040,6 @@ fn first_line(text: &str) -> String {
         .trim_start_matches('#')
         .trim()
         .to_string()
-}
-
-fn fit_plain(text: &str, max: usize) -> String {
-    if unicode_width::UnicodeWidthStr::width(text) <= max {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut width = 0usize;
-    for ch in text.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch)
-            .unwrap_or(0)
-            .max(1);
-        if width + cw > max {
-            break;
-        }
-        out.push(ch);
-        width += cw;
-    }
-    out
 }
 
 fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
@@ -2102,25 +2098,20 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             let selected = ui.tasks.focus == ListFocus::Tasks
                 && Some(&task.id) == ui.tasks.selected.as_ref();
             let marked = ui.tasks.marked.contains(&task.id);
-            let prefix = format!(
-                "{}{}",
-                if marked {
-                    "✓"
-                } else if selected {
-                    "›"
-                } else {
-                    " "
-                },
-                if task.queue_order > 0 {
-                    format!(" #{} ", task.queue_order)
-                } else {
-                    String::new()
-                },
-            );
+            let mark = if marked {
+                "✓ "
+            } else if selected {
+                "› "
+            } else {
+                "  "
+            };
+            let glyph = super::task_view::list_glyph(super::task_view::list_status(task));
             let width = list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
-            // Reserve a title cell even when metadata fills a narrow pane.
-            let prefix_width = width.saturating_sub(1);
             let mut suffix = Vec::new();
+            // 排队序号放在标题之后，正文起点才能与 Cron / Notes 同列。
+            if task.queue_order > 0 {
+                suffix.push(format!("#{}", task.queue_order));
+            }
             if let Some(executor) = task_execution_label(ui, task) {
                 suffix.push(executor);
             }
@@ -2135,22 +2126,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             } else {
                 format!("{} · {}", first_line(&task.title), suffix.join(" · "))
             };
-            let fitted_prefix = fit_plain(&prefix, prefix_width);
-            let text = if fitted_prefix.is_empty() {
-                row_body
-            } else {
-                format!("{fitted_prefix} {row_body}")
-            };
             let style = row_style(&ui.palette, selected || marked, &task.status);
+            let glyph_style = glyph_style(&ui.palette, &task.status, selected || marked);
+            let mut lead = vec![
+                Span::styled(mark, style),
+                Span::styled(format!("{glyph} "), glyph_style),
+            ];
             if let Some(link) = task.external_links.first() {
                 let label = super::task_view::external_link_label(link);
                 let marker = format!(" · {label}");
-                if let Some(prefix) = text.strip_suffix(marker.as_str()) {
-                    let line = Line::from(vec![
-                        Span::styled(prefix.to_string(), style),
-                        Span::styled(" · ", style),
-                        Span::styled(label, external_link_style(&ui.palette, style)),
-                    ]);
+                if let Some(head) = row_body.strip_suffix(marker.as_str()) {
+                    lead.push(Span::styled(head.to_string(), style));
+                    lead.push(Span::styled(" · ", style));
+                    lead.push(Span::styled(
+                        label,
+                        external_link_style(&ui.palette, style),
+                    ));
+                    let line = Line::from(lead);
                     mark_external_spans(
                         &mut ui.tasks.external_links,
                         &mut ui.tasks.hits,
@@ -2164,7 +2156,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
             }
             row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
-            lines.push(Line::from(Span::styled(text, style)));
+            lead.push(Span::styled(row_body, style));
+            lines.push(Line::from(lead));
         }
         let list_len = rows.len();
         frame.render_widget(
@@ -4862,6 +4855,56 @@ mod ruminations_tests {
         assert!(
             notes_bottom < 28,
             "leftover should stay at the bottom, notes_bottom={notes_bottom}"
+        );
+    }
+
+    #[test]
+    fn three_sections_share_body_column() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        ui.tasks.notes.set_entries(vec![super::super::notes::Entry {
+            name: "P-note.md".into(),
+            bytes: 12,
+            mtime: 1_700_000_000,
+        }]);
+        ui.tasks.records[0].title = "short-task".into();
+        ui.tasks.records[0].queue_order = 3;
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let column = |needle: &str| -> usize {
+            // 只认左栏的命中；右栏详情会出现同一段文字。
+            for row in rows.iter() {
+                if let Some(byte) = row.find(needle) {
+                    let col = row[..byte].chars().count();
+                    if col < 30 {
+                        return col;
+                    }
+                }
+            }
+            panic!("{needle} not rendered: {rows:?}")
+        };
+        // 左栏列表区自带 2 列缩进，三段正文列必须一致。
+        let cron_column = column("fictional-daily");
+        let task_column = column("short-task");
+        let note_column = column("P-note");
+        assert_eq!(task_column, cron_column, "task/cron body: {rows:?}");
+        assert_eq!(note_column, cron_column, "note/cron body: {rows:?}");
+        assert_eq!(
+            task_column.saturating_sub(ui.tasks.list.x as usize),
+            paint::LIST_LEAD,
+            "body column over the section origin: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("short-task · #3")),
+            "queue order belongs to the suffix: {rows:?}"
         );
     }
 
