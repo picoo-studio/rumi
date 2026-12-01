@@ -1285,6 +1285,26 @@ pub fn append_log(data: &Path, id: &str, event: &str, step: Option<u32>, job_id:
     }
 }
 
+/// 计划没写进任务卡时留一条记录，别让失败静默。
+pub fn reject_plan(data: &Path, job_id: &str, host: &str, reason: &str) {
+    match owner(data, job_id) {
+        Some(id) => append_log(
+            data,
+            &id,
+            "plan_rejected",
+            None,
+            job_id,
+            &format!("计划未写入：{reason}（host={host}）"),
+        ),
+        None => {
+            let _ = crate::log_err(
+                data,
+                &format!("计划未写入且无可归属任务卡：{reason}（job={job_id} host={host}）"),
+            );
+        }
+    }
+}
+
 /// 读过程记录原文行（测试和回溯用）。
 pub fn read_log(data: &Path, id: &str) -> Vec<serde_json::Value> {
     std::fs::read_to_string(dir(data).join(format!("{id}.log")))

@@ -1265,6 +1265,12 @@ impl Inner {
                                 )
                                 .is_none()
                                 {
+                                    crate::dispatch_log::task::reject_plan(
+                                        &self.data,
+                                        &job_id,
+                                        name,
+                                        "任务内容保存失败",
+                                    );
                                     self.send_to(
                                         name,
                                         &ServerMsg::Err {
@@ -1298,6 +1304,12 @@ impl Inner {
                                     )
                                     .is_none()
                                     {
+                                        crate::dispatch_log::task::reject_plan(
+                                            &self.data,
+                                            &job_id,
+                                            name,
+                                            "任务步骤保存失败",
+                                        );
                                         self.send_to(
                                             name,
                                             &ServerMsg::Err {
@@ -1315,10 +1327,18 @@ impl Inner {
                         Err(message) => self.send_to(name, &ServerMsg::Err { message }),
                     }
                 } else {
+                    let reason = match self.jobs.get(&job_id) {
+                        None => "执行已结束",
+                        Some(job) if job_host(job) != name => "不属于当前执行",
+                        Some(job) if job.life != Life::Inflight => "任务不在执行中",
+                        Some(job) if job.chat => "对话会话不写任务卡",
+                        Some(_) => "不属于当前执行",
+                    };
+                    crate::dispatch_log::task::reject_plan(&self.data, &job_id, name, reason);
                     self.send_to(
                         name,
                         &ServerMsg::Err {
-                            message: "计划不属于当前执行".into(),
+                            message: format!("计划未写入任务卡：{reason}"),
                         },
                     );
                 }

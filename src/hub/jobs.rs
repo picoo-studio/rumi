@@ -4416,6 +4416,38 @@ mod progress_query_tests {
     }
 
     #[tokio::test]
+    async fn rejected_plan_leaves_record_on_task_log() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = task(&mut inner);
+            if let Some(job) = inner.jobs.get_mut(&id) {
+                job.life = Life::Queued;
+            }
+            inner.on_client(
+                "fiction-executor",
+                ClientMsg::Plan {
+                    job_id: id.clone(),
+                    items: promote_items(),
+                    meta: None,
+                    meta_only: false,
+                },
+            );
+            let lines = crate::dispatch_log::task::read_log(&data, &id);
+            assert!(
+                lines.iter().any(|line| line["event"] == "plan_rejected"
+                    && line["note"]
+                        .as_str()
+                        .is_some_and(|note| note.contains("任务不在执行中"))),
+                "rejected plan must leave a log line, got {lines:?}"
+            );
+        }
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn local_chat_task_event_is_forwarded_to_task_timeline() {
         let hub = hub().await;
         let data;
