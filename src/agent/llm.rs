@@ -2597,7 +2597,6 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
         ("房间最近:\n", "recent"),
         ("上一轮:\n", "prior"),
         ("前一段:\n", "prior_progress"),
-        (crate::prefs::INJECTION_HEADER, "preferences"),
         ("当前消息（来自 ", "current"),
     ];
     let mut hits = Vec::new();

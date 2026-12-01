@@ -14,7 +14,6 @@ use crate::hub::start_hub;
 use rumi_core::protocol::valid_name;
 
 pub(crate) mod device;
-pub(crate) mod prefs;
 pub(crate) mod service;
 
 struct Args {
@@ -109,8 +108,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("rumi jobs/log 已移除；请改用 rumi_task 工具".into());
     }
     if raw.first().map(String::as_str) == Some("prefs") {
-        let code = crate::cli::prefs::entry(&raw[1..]);
-        std::process::exit(code);
+        return Err("rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则".into());
     }
     if raw.first().map(String::as_str) == Some("agent") {
         let code = agent_entry(&raw[1..]);
@@ -798,7 +796,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi send [选项] TEXT 派发任务，默认等待执行完成
 
 命令
-  rumi prefs ...        偏好档案（list/add/forget/import）
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
   rumi agent pull       从 git 拉取 agent 规则

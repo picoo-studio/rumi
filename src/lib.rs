@@ -7,7 +7,6 @@ mod dispatch_log;
 mod hub;
 mod hub_tunnel;
 mod notify;
-mod prefs;
 mod repo_policy;
 mod security;
 mod task_ops;

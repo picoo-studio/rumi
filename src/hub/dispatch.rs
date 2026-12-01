@@ -81,88 +81,6 @@ impl Inner {
         self.identity_runner_rejection(runner, text)
     }
 
-    fn maybe_capture_preference_candidate(
-        &mut self,
-        who: &str,
-        scope: Scope,
-        peer: Option<&str>,
-        submission_id: &str,
-        text: &str,
-    ) {
-        let Some(content) = crate::prefs::extract_candidate(text) else {
-            return;
-        };
-        let candidate = match crate::prefs::append_candidate(
-            &self.data,
-            who,
-            &content,
-            Some(submission_id),
-            None,
-        ) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return,
-            Err(error) => {
-                crate::log_err(&self.data, &format!("偏好候选写入失败：{error}"));
-                return;
-            }
-        };
-        let now = now_ms();
-        let task_id = format!("pref-{}", rumi_core::protocol::nid());
-        let mut record = crate::dispatch_log::task::TaskRecord {
-            id: task_id.clone(),
-            title: crate::clip_head(&format!("偏好候选确认：{}", content), 80),
-            goal: format!("检测到长期偏好候选：{content}"),
-            original_request: content.clone(),
-            source: crate::dispatch_log::task::TaskSource {
-                kind: crate::dispatch_log::task::SourceKind::Chat,
-                from: who.to_string(),
-                submission_id: format!("prefs:{submission_id}"),
-            },
-            status: crate::dispatch_log::task::TaskStatus::Blocked,
-            scope: if scope == Scope::Room { "room" } else { "dm" }.to_string(),
-            runner: peer.unwrap_or(RUMI).to_string(),
-            result: "检测到长期指令，等待确认或忽略；未静默生效。".to_string(),
-            refs: vec![format!("pref:candidate:{who}:{}", candidate.id)],
-            created_ms: now,
-            updated_ms: now,
-            ..Default::default()
-        };
-        let question = rumi_core::protocol::TaskQuestion {
-            id: task_id.clone(),
-            version: format!("{task_id}:{now}"),
-            prompt: String::new(),
-            options: vec![
-                rumi_core::protocol::TaskOption {
-                    id: "confirm".to_string(),
-                    label: "确认生效".to_string(),
-                    cost: "会取代该用户当前已生效偏好（保留历史）".to_string(),
-                    explanation: None,
-                },
-                rumi_core::protocol::TaskOption {
-                    id: "ignore".to_string(),
-                    label: "忽略候选".to_string(),
-                    cost: "保留为候选，不生效".to_string(),
-                    explanation: None,
-                },
-            ],
-            default_option: Some("ignore".to_string()),
-            allow_input: false,
-            ..Default::default()
-        };
-        record.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-            withdrawn: false,
-            step: 1,
-            question,
-            answer: None,
-        });
-        crate::dispatch_log::task::bind_confirmation(&mut record);
-        if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
-            crate::log_err(&self.data, &format!("偏好确认任务保存失败：{error}"));
-            return;
-        }
-        self.publish_tasks();
-    }
-
     fn block_queued_job_with_confirmation(
         &mut self,
         job_id: &str,
@@ -1532,7 +1450,6 @@ impl Inner {
                     },
                     None,
                 );
-                self.maybe_capture_preference_candidate(&who, Scope::Room, None, &id, &text);
                 if ask
                     && self.duplicate_submission(
                         &runner,
@@ -1616,7 +1533,6 @@ impl Inner {
                 };
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
-                self.maybe_capture_preference_candidate(&who, Scope::Dm, Some(&to), &id, &text);
                 if ask
                     && self.duplicate_submission(
                         &to,

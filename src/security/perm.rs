@@ -372,7 +372,6 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
                 | "jobs"
                 | "log"
                 | "agent"
-                | "prefs"
                 | "help"
         )
     )

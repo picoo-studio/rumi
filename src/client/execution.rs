@@ -699,9 +699,6 @@ pub(super) async fn drive(
     let gateway_diag = Arc::new(Mutex::new(None));
     opts.gateway_diag = Some(gateway_diag.clone());
     prepare_task_context(&mut opts, job);
-    if let Err(error) = prepare_preferences(&mut opts, job) {
-        return (Err(error), None);
-    }
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
@@ -793,32 +790,6 @@ pub(super) async fn drive(
     let (res, _) = tokio::join!(work, forward);
     let gateway_diag = gateway_diag.lock().ok().and_then(|mut slot| slot.take());
     (res, gateway_diag)
-}
-
-fn prepare_preferences(opts: &mut Opts, job: &JobReq) -> Result<(), String> {
-    if matches!(opts.kind, "chat" | "steer") {
-        return Ok(());
-    }
-    let mut entries = Vec::new();
-    for line in &job.transcript {
-        if line.from == crate::prefs::INJECTION_FROM {
-            entries.extend(
-                serde_json::from_str::<Vec<crate::prefs::InjectedPref>>(&line.text)
-                    .map_err(|error| format!("任务偏好数据损坏：{error}"))?,
-            );
-        }
-    }
-    let (block, usage) = crate::prefs::injection(&entries);
-    if !block.is_empty() {
-        opts.prompt = insert_before_ask(std::mem::take(&mut opts.prompt), &block);
-        if let Some(logged) = opts.prompt_log.take() {
-            opts.prompt_log = Some(insert_before_ask(logged, &block));
-        }
-    }
-    if let Some(rec) = &opts.rec {
-        rec.section("preferences", &usage.to_string());
-    }
-    Ok(())
 }
 
 fn prepare_task_context(opts: &mut Opts, job: &JobReq) {

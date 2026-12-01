@@ -1449,57 +1449,6 @@ impl Inner {
     ) -> Result<(), rumi_core::protocol::TaskAnswerError> {
         use crate::dispatch_log::{control, task};
         let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
-        if let Some(binding) = crate::prefs::candidate_binding(&record) {
-            if binding.person != who {
-                return Err("只能由偏好提出人确认".into());
-            }
-            if control::check_answer(&record, who, answer)? {
-                self.publish_tasks();
-                return Ok(());
-            }
-            record.confirmation.as_mut().unwrap().answer = Some(answer.clone());
-            task::archive_confirmation(&mut record);
-            match answer.choice.as_deref() {
-                Some("confirm") => {
-                    let entry =
-                        crate::prefs::activate_candidate(&self.data, who, &binding.entry_id)
-                            .map_err(rumi_core::protocol::TaskAnswerError::from)?;
-                    record.status = task::TaskStatus::Done;
-                    // 回执要带上真正生效的那条偏好：只写「已生效」时，用户无法核对是否改对，
-                    // 只能再发一条候选来纠正（见 pref-1a22ad4261b-2e2 → pref-1a22ad5e2a4-2fd）。
-                    record.result = format!(
-                        "偏好已生效：{}（{}）；已取代 {} 条旧生效偏好（历史保留）。",
-                        crate::clip_head(entry.content.trim(), 200),
-                        entry.id,
-                        entry.supersedes.len()
-                    );
-                }
-                Some("ignore") => {
-                    record.status = task::TaskStatus::Done;
-                    record.result = "偏好候选已忽略，未生效。".into();
-                }
-                _ => return Err("回答须选择有效选项或填写允许的文本（最多16000字节）".into()),
-            }
-            record.updated_ms = now_ms();
-            task::save(&self.data, &record).map_err(|error| {
-                rumi_core::protocol::TaskAnswerError::from(format!("偏好确认保存失败：{error}"))
-            })?;
-            task::append_log(
-                &self.data,
-                &record.id,
-                "confirmation:answer",
-                None,
-                "",
-                &answer.submission_id,
-            );
-            self.publish_tasks();
-            return Ok(());
-        }
-        if control::check_answer(&record, who, answer)? {
-            self.schedule();
-            self.publish_tasks();
-            return Ok(());
-        }
         if record
             .confirmation
             .as_ref()
@@ -2858,26 +2807,6 @@ impl Inner {
         } else {
             self.transcript(scope, &asker, &runner)
         };
-        if !chat && !foreground && !progress_query {
-            let rows = crate::dispatch_log::query(
-                &self.data,
-                &crate::dispatch_log::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            );
-            let owner = crate::dispatch_log::root(&rows, id)
-                .map(|row| row.from.as_str())
-                .unwrap_or(&asker);
-            let preferences =
-                crate::prefs::select(&self.data, owner, &format!("{}\n{}", job.goal, job.text))
-                    .map_err(|error| format!("任务 {id} 偏好读取失败：{error}"))?;
-            transcript.push(Line {
-                from: crate::prefs::INJECTION_FROM.into(),
-                text: serde_json::to_string(&preferences)
-                    .map_err(|error| format!("任务 {id} 偏好序列化失败：{error}"))?,
-            });
-        }
         if scope == Scope::Room && !chat {
             let rows = crate::dispatch_log::query(
                 &self.data,
