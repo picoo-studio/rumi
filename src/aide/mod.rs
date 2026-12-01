@@ -766,6 +766,9 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
                 ],
             );
         }
+        if session.magic_link.is_none() {
+            session.magic_link = find_first_ws_url_string(&data);
+        }
         if let Some(link) = session.magic_link.as_deref() {
             parse_magic_link(link)?;
         }
@@ -784,7 +787,8 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
             "wsUrl",
             "ws_url",
         ],
-    );
+    )
+    .or_else(|| find_first_ws_url_string(&data));
     if let Some(session_id) = session_id {
         if let Some(link) = magic_link.as_deref() {
             parse_magic_link(link)?;
@@ -851,6 +855,33 @@ fn find_first_non_empty_string(value: &Value, keys: &[&str]) -> Option<String> {
         Value::Array(items) => items
             .iter()
             .find_map(|nested| find_first_non_empty_string(nested, keys)),
+        _ => None,
+    }
+}
+
+/// 网关字段形状未知时兜底：在响应里任意位置找第一个合法的 ws/wss 链接。
+/// 只在已知字段全部缺失时使用；校验口径与 `parse_magic_link` 一致。
+fn find_first_ws_url_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let parsed = reqwest::Url::parse(text).ok()?;
+            if matches!(parsed.scheme(), "ws" | "wss")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.fragment().is_none()
+            {
+                Some(text.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Object(map) => map.values().find_map(find_first_ws_url_string),
+        Value::Array(items) => items.iter().find_map(find_first_ws_url_string),
         _ => None,
     }
 }
