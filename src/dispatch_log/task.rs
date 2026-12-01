@@ -841,6 +841,48 @@ pub(crate) fn add_external_link(
     save_snapshot(data, rec)
 }
 
+/// 笔记改名/合并后同步任务卡上的 `kind=note` 链接，免得旧名留在卡上变成死链。
+///
+/// 只换指向旧名的项：`ref` 保留原来的 `.md` 写法，`label` 里出现的旧名一并替换。
+/// 返回被改动的卡片数；读不到或写不进的任务跳过，不打断改名本身。
+pub(crate) fn rewrite_note_links(data: &Path, old: &str, new: &str) -> usize {
+    if old == new || old.trim().is_empty() || new.trim().is_empty() {
+        return 0;
+    }
+    let mut touched = 0;
+    for mut rec in all_disk(data) {
+        let mut changed = false;
+        for link in &mut rec.external_links {
+            if link.kind != "note" || note_stem(&link.r#ref) != old {
+                continue;
+            }
+            let with_md = link.r#ref.trim_end().ends_with(".md");
+            link.r#ref = if with_md {
+                format!("{new}.md")
+            } else {
+                new.to_string()
+            };
+            if link.label.contains(old) {
+                link.label = link.label.replace(old, new);
+            }
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        rec.updated_ms = rumi_core::protocol::now_ms();
+        if save_snapshot(data, rec).is_ok() {
+            touched += 1;
+        }
+    }
+    touched
+}
+
+fn note_stem(name: &str) -> &str {
+    let trimmed = name.trim();
+    trimmed.strip_suffix(".md").unwrap_or(trimmed)
+}
+
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let previous = super::cache::fresh_record(data, &rec.id)
         .unwrap_or_else(|| load_disk(data, &rec.id))
@@ -3062,6 +3104,51 @@ mod progress_tests {
     }
 
     /// 执行中的卡片由 job 终态收口，verify 不抢跑，免得被后面的 queued 改回去。
+    /// 笔记改名后，任务卡上指向旧名的 note 链接跟着改名，不留死链。
+    #[test]
+    fn rename_rewrites_note_links_on_tasks() {
+        let data = crate::test_util::scratch();
+        let mut rec = TaskRecord {
+            id: "fictional-links".into(),
+            status: TaskStatus::Paused,
+            ..Default::default()
+        };
+        for (kind, reference, label) in [
+            ("note", "P-old", "note:P-old"),
+            ("note", "P-other", "其他笔记"),
+            ("aide", "P-old", "会话"),
+        ] {
+            rec.external_links.push(rumi_core::protocol::TaskExternalLink {
+                kind: kind.into(),
+                r#ref: reference.into(),
+                label: label.into(),
+                open: String::new(),
+            });
+        }
+        save(&data, &rec).unwrap();
+        assert_eq!(rewrite_note_links(&data, "P-old", "P-new"), 1);
+        let saved = load(&data, "fictional-links").unwrap();
+        assert_eq!(saved.external_links[0].r#ref, "P-new");
+        assert_eq!(saved.external_links[0].label, "note:P-new");
+        assert_eq!(saved.external_links[1].r#ref, "P-other");
+        assert_eq!(saved.external_links[2].r#ref, "P-old");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 没有旧名链接时一张卡都不动，避免改名顺手重写所有任务。
+    #[test]
+    fn rename_leaves_tasks_without_matching_links_alone() {
+        let data = crate::test_util::scratch();
+        let rec = TaskRecord {
+            id: "fictional-clean".into(),
+            status: TaskStatus::Paused,
+            ..Default::default()
+        };
+        save(&data, &rec).unwrap();
+        assert_eq!(rewrite_note_links(&data, "P-gone", "P-new"), 0);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn verify_does_not_close_running_task() {
         let data = crate::test_util::scratch();

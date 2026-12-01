@@ -681,6 +681,14 @@ fn parse_sources(value: Option<&Value>) -> Result<Vec<String>, String> {
     Ok(sources)
 }
 
+/// 笔记改名/合并后把任务卡上指向旧名的 note 链接改到新名；失败不打断改名本身。
+fn sync_task_links(old: &str, new: &str) -> usize {
+    let Some(data) = crate::data_dir() else {
+        return 0;
+    };
+    crate::dispatch_log::task::rewrite_note_links(data, old, new)
+}
+
 impl super::Tool for Note {
     fn name(&self) -> &'static str {
         "rumi_note"
@@ -802,6 +810,10 @@ impl super::Tool for Note {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or("rumi_note rename 需要 new_name")?;
                 let (from, to, updated_refs) = rename_note(&notes, name, new_name)?;
+                let task_links = sync_task_links(
+                    stem(&file_name(name)),
+                    stem(&file_name(new_name)),
+                );
                 Ok(json!({
                     "ok": true,
                     "from": file_name(name),
@@ -809,6 +821,7 @@ impl super::Tool for Note {
                     "from_path": crate::short_path(&from),
                     "path": crate::short_path(&to),
                     "updated_refs": updated_refs,
+                    "updated_task_links": task_links,
                 }))
             }
             "merge" => {
@@ -823,12 +836,18 @@ impl super::Tool for Note {
                     .and_then(Value::as_str)
                     .ok_or("rumi_note merge 需要 content")?;
                 let (path, deleted, updated_refs) = merge_notes(&notes, &sources, target, content)?;
+                let target_stem = stem(&file_name(target)).to_string();
+                let task_links: usize = sources
+                    .iter()
+                    .map(|source| sync_task_links(stem(&file_name(source)), &target_stem))
+                    .sum();
                 let mut out = json!({
                     "ok": true,
                     "path": crate::short_path(&path),
                     "target": file_name(target),
                     "deleted": deleted,
                     "updated_refs": updated_refs,
+                    "updated_task_links": task_links,
                 });
                 attach_warnings(&mut out, &notes, target, content.len());
                 Ok(out)
