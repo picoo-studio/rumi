@@ -2801,6 +2801,14 @@ mod progress_tests {
     use super::*;
 
     #[test]
+    fn first_line_skips_leading_blank_lines() {
+        // 文本以空行开头时不该把标题留空。
+        assert_eq!(crate::first_line("\n\n  整理结果  \n细节"), "整理结果");
+        assert_eq!(crate::first_line("单行标题"), "单行标题");
+        assert_eq!(crate::first_line("   \n  \n"), "");
+    }
+
+    #[test]
     fn multiline_progress_splits_title_and_summary_in_events() {
         let mut rec = TaskRecord {
             id: "fictional-task".into(),
