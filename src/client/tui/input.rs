@@ -536,6 +536,11 @@ fn room_key_tracked(
                     }
                 } else if tasks::note_focused(ui) {
                     match key.code {
+                        KeyCode::Char('f' | 'F') => {
+                            if one_shot.press(key) {
+                                tasks::notes_filter_key(ui, key.code == KeyCode::Char('F'));
+                            }
+                        }
                         KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
                         | KeyCode::Char(' ') => {
                             ui.toast = "笔记只读".into();

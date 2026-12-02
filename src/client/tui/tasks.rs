@@ -203,6 +203,7 @@ struct DetailLayoutCache {
 #[derive(Clone)]
 pub(super) enum Action {
     PendingFilter(usize),
+    NoteFilter(super::notes::Filter),
     Select(String),
     AnswerChoice(usize),
     AnswerInput,
@@ -838,7 +839,7 @@ pub(super) fn toggle_back(ui: &mut UiState) {
     );
 }
 
-fn tab_style(ui: &UiState, selected: bool) -> Style {
+pub(super) fn tab_style(ui: &UiState, selected: bool) -> Style {
     if selected {
         Style::default()
             .fg(ui.palette.ink)
@@ -1059,7 +1060,7 @@ fn first_line(text: &str) -> String {
         .to_string()
 }
 
-fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
+pub(super) fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
     let mut start = 0;
     let mut width = titles[..=selected]
         .iter()
@@ -1804,6 +1805,7 @@ pub(super) fn select_note(ui: &mut UiState, name: &str) {
         .map(|entry| entry.name.clone())
         .unwrap_or_else(|| name.to_string());
     ui.tasks.focus = ListFocus::Notes;
+    ui.tasks.notes.reveal(&stored);
     ui.tasks.notes.selected = Some(stored);
     ui.tasks.detail_scroll = 0;
     ui.tasks.answer_focus = None;
@@ -2054,13 +2056,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let cron_empty = ui.tasks.cron.items.is_empty();
     let notes_empty = ui.tasks.notes.entries.is_empty();
     // 顺序即左栏渲染顺序：Cron / Tasks / Notes。
+    let notes_rows = if notes_empty {
+        0
+    } else {
+        // 分类标签占一行，再给列表至少一行位置放「暂无笔记」。
+        ui.tasks.notes.visible_len().max(1) + 1
+    };
     let needed = [
         content_section_height(
             cron_empty,
             super::cron::list_row_count(&ui.tasks.cron.items),
         ),
         content_section_height(tasks_empty, ui.tasks.list_rows(&records).len()),
-        content_section_height(notes_empty, ui.tasks.notes.entries.len()),
+        content_section_height(notes_empty, notes_rows),
     ];
     let sections = if list_column.is_empty() {
         [Rect::default(); 3]
@@ -3742,6 +3750,32 @@ pub(super) fn toggle_thinking(ui: &mut UiState) {
     ui.tasks.hits.clear();
 }
 
+fn set_note_filter(ui: &mut UiState, filter: super::notes::Filter) {
+    if ui.tasks.notes.filter == filter {
+        return;
+    }
+    ui.tasks.notes.set_filter(filter);
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.hits.clear();
+    ui.toast = format!("笔记 · {}（f/F 或点击标签切换分类）", filter.label());
+}
+
+/// f/F 在分类标签之间前后循环。
+pub(super) fn notes_filter_key(ui: &mut UiState, back: bool) {
+    let tabs = ui.tasks.notes.tabs();
+    if tabs.is_empty() {
+        return;
+    }
+    let current = tabs
+        .iter()
+        .position(|filter| *filter == ui.tasks.notes.filter)
+        .unwrap_or(0) as isize;
+    let len = tabs.len() as isize;
+    let step = if back { -1 } else { 1 };
+    let next = ((current + step + len) % len) as usize;
+    set_note_filter(ui, tabs[next]);
+}
+
 fn set_pending_filter(ui: &mut UiState, index: usize) {
     if ui.tasks.pending_filter == index {
         return;
@@ -3870,6 +3904,7 @@ pub(super) fn click_modified(
         .map(|(_, action)| action.clone());
     match action {
         Some(Action::PendingFilter(index)) => set_pending_filter(ui, index),
+        Some(Action::NoteFilter(filter)) => set_note_filter(ui, filter),
         Some(Action::Select(id)) => {
             if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
                 if super::cron::is_booking(&id) {
@@ -4031,8 +4066,7 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let note_names: Vec<String> = ui
         .tasks
         .notes
-        .entries
-        .iter()
+        .visible()
         .map(|entry| entry.name.clone())
         .collect();
     let has = [
@@ -4990,6 +5024,67 @@ mod ruminations_tests {
                 layout(frame, ui, frame.area());
             })
             .unwrap();
+    }
+
+    fn render_rows(ui: &mut UiState) -> Vec<String> {
+        render_rows_at(ui, 120, 30)
+    }
+
+    fn render_rows_at(ui: &mut UiState, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, ui, frame.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn notes_filter_tabs_hide_archive_by_default() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        ui.tasks.notes.set_entries(vec![
+            super::super::notes::Entry {
+                name: "P-project.md".into(),
+                bytes: 10,
+                mtime: 1_700_000_100,
+            },
+            super::super::notes::Entry {
+                name: "Archive-old.md".into(),
+                bytes: 10,
+                mtime: 1_700_000_200,
+            },
+        ]);
+        let text = render_rows(&mut ui).join("\n");
+        for label in ["Projects", "Resources", "Areas"] {
+            assert!(text.contains(label), "{label} missing: {text}");
+        }
+        assert!(text.contains("P-project"), "{text}");
+        assert!(!text.contains("Archive-old"), "{text}");
+
+        ui.tasks.focus = ListFocus::Notes;
+        notes_filter_key(&mut ui, false);
+        assert_eq!(ui.tasks.notes.filter, super::super::notes::Filter::Projects);
+        let text = render_rows(&mut ui).join("\n");
+        assert!(text.contains("P-project"), "{text}");
+
+        set_note_filter(&mut ui, super::super::notes::Filter::Archive);
+        assert!(super::super::notes::same_note(
+            ui.tasks.notes.selected.as_deref().unwrap(),
+            "Archive-old.md"
+        ));
+        let text = render_rows(&mut ui).join("\n");
+        assert!(text.contains("Archive-old"), "{text}");
+        assert!(!text.contains("P-project"), "{text}");
+
+        // 窄屏容不下全部标签时，标签行会把选中的分类滚进可视区。
+        let text = render_rows_at(&mut ui, 80, 30).join("\n");
+        assert!(text.contains("Archive"), "{text}");
+        assert!(!text.contains("P-project"), "{text}");
     }
 
     #[test]

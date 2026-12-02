@@ -3,11 +3,12 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
 use super::paint;
+use super::tasks::{tab_start, tab_style, Action};
 use super::UiState;
 
 #[derive(Debug, Clone)]
@@ -17,10 +18,45 @@ pub(super) struct Entry {
     pub mtime: i64,
 }
 
+/// 笔记分类筛选项。默认 `Active` 只列在办的四类（Projects/Resources/Areas/其他），
+/// Archive 属于休眠区，只有主动切过去才展示。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Filter {
+    #[default]
+    Active,
+    Projects,
+    Resources,
+    Areas,
+    Other,
+    Archive,
+}
+
+impl Filter {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Filter::Active => "在办",
+            Filter::Projects => "Projects",
+            Filter::Resources => "Resources",
+            Filter::Areas => "Areas",
+            Filter::Other => "其他",
+            Filter::Archive => "Archive",
+        }
+    }
+
+    fn matches(self, name: &str) -> bool {
+        let group = note_group(name);
+        match self {
+            Filter::Active => group != Filter::Archive,
+            other => group == other,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub entries: Vec<Entry>,
     pub selected: Option<String>,
+    pub filter: Filter,
     pub offset: usize,
     pub list: Rect,
     pub list_max: usize,
@@ -37,6 +73,60 @@ impl State {
             .find(|entry| same_note(&entry.name, name))
     }
 
+    /// 当前筛选下的条目，按 PARA 顺序。
+    pub(super) fn visible(&self) -> impl Iterator<Item = &Entry> {
+        let filter = self.filter;
+        self.entries
+            .iter()
+            .filter(move |entry| filter.matches(&entry.name))
+    }
+
+    pub(super) fn visible_entries(&self) -> Vec<Entry> {
+        self.visible().cloned().collect()
+    }
+
+    pub(super) fn visible_len(&self) -> usize {
+        self.visible().count()
+    }
+
+    /// 可切换的分类标签；「其他」没有笔记时不占位，避免点出空页。
+    pub(super) fn tabs(&self) -> Vec<Filter> {
+        let mut tabs = vec![
+            Filter::Active,
+            Filter::Projects,
+            Filter::Resources,
+            Filter::Areas,
+        ];
+        if self
+            .entries
+            .iter()
+            .any(|entry| note_group(&entry.name) == Filter::Other)
+        {
+            tabs.push(Filter::Other);
+        }
+        tabs.push(Filter::Archive);
+        tabs
+    }
+
+    pub(super) fn set_filter(&mut self, filter: Filter) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.offset = 0;
+        self.reconcile_selected();
+    }
+
+    /// 切到能看到这篇笔记的分类：从任务链接跳进来时不被当前筛选挡住。
+    pub(super) fn reveal(&mut self, name: &str) {
+        if self.filter.matches(name) {
+            return;
+        }
+        self.filter = note_group(name);
+        self.offset = 0;
+        self.reconcile_selected();
+    }
+
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
         self.frozen = true;
         self.replace_entries(entries);
@@ -45,19 +135,24 @@ impl State {
     fn replace_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
         sort_entries(&mut self.entries);
+        if !self.tabs().contains(&self.filter) {
+            self.filter = Filter::Active;
+        }
         self.reconcile_selected();
     }
 
     fn reconcile_selected(&mut self) {
-        if self.selected.as_ref().is_some_and(|name| {
-            self.entries
-                .iter()
-                .any(|entry| same_note(&entry.name, name))
-        }) {
+        let visible: Vec<String> = self.visible().map(|entry| entry.name.clone()).collect();
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|name| visible.iter().any(|candidate| same_note(candidate, name)))
+        {
             return;
         }
-        self.selected = self.entries.first().map(|entry| entry.name.clone());
+        self.selected = visible.into_iter().next();
         self.content_cache = None;
+        self.offset = 0;
     }
 }
 
@@ -86,6 +181,17 @@ pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
         Some(head)
     } else {
         None
+    }
+}
+
+/// 文件名前缀归到筛选项；无前缀或不认识的字母头一律算「其他」。
+fn note_group(name: &str) -> Filter {
+    match prefix_badge(stem(name)) {
+        Some(badge) if badge.eq_ignore_ascii_case("P") => Filter::Projects,
+        Some(badge) if badge.eq_ignore_ascii_case("R") => Filter::Resources,
+        Some(badge) if badge.eq_ignore_ascii_case("A") => Filter::Areas,
+        Some(badge) if badge.eq_ignore_ascii_case("Archive") => Filter::Archive,
+        _ => Filter::Other,
     }
 }
 
@@ -204,6 +310,78 @@ fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
     result
 }
 
+/// 笔记分类筛选标签行：默认「在办」，Archive 需主动切过去。
+/// 宽度不够时只画完整标签，两侧出现 `<` `>` 翻页；选中的标签始终被滚进可视区。
+fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let tabs = ui.tasks.notes.tabs();
+    let titles: Vec<&str> = tabs.iter().map(|filter| filter.label()).collect();
+    let selected = tabs
+        .iter()
+        .position(|filter| *filter == ui.tasks.notes.filter)
+        .unwrap_or(0);
+    let total = titles
+        .iter()
+        .map(|title| Line::from(*title).width() + 2)
+        .sum::<usize>()
+        + titles.len().saturating_sub(1);
+    let overflow = total > area.width as usize && area.width >= 4;
+    let inner = if overflow {
+        Rect::new(area.x + 1, area.y, area.width - 2, 1)
+    } else {
+        area
+    };
+    let start = tab_start(&titles, selected, inner.width as usize);
+    // 只画放得下的完整标签，宁可少一个也不把字切一半。
+    let mut end = start;
+    let mut used = 0usize;
+    for (index, title) in titles.iter().enumerate().skip(start) {
+        let step = Line::from(*title).width() + 2 + usize::from(index > start);
+        if used + step > inner.width as usize {
+            break;
+        }
+        used += step;
+        end = index + 1;
+    }
+    let end = end.max(selected + 1).min(titles.len());
+    if overflow {
+        for (x, label, hit) in [
+            (area.x, "<", (start > 0).then(|| tabs[start - 1])),
+            (
+                area.right() - 1,
+                ">",
+                (end < titles.len()).then(|| tabs[end]),
+            ),
+        ] {
+            let rect = Rect::new(x, area.y, 1, 1);
+            frame.render_widget(Paragraph::new(label).style(tab_style(ui, false)), rect);
+            if let Some(filter) = hit {
+                ui.tasks.hits.push((rect, Action::NoteFilter(filter)));
+            }
+        }
+    }
+    frame.render_widget(
+        Tabs::new(titles[start..end].iter().map(|title| format!(" {title} ")))
+            .padding("", "")
+            .divider(" ")
+            .select(selected.saturating_sub(start))
+            .style(tab_style(ui, false))
+            .highlight_style(tab_style(ui, true)),
+        inner,
+    );
+    let mut x = inner.x;
+    for (index, title) in titles.iter().enumerate().take(end).skip(start) {
+        let width = (Line::from(*title).width() + 2) as u16;
+        ui.tasks.hits.push((
+            Rect::new(x, area.y, width, 1),
+            Action::NoteFilter(tabs[index]),
+        ));
+        x = x.saturating_add(width).saturating_add(1);
+    }
+}
+
 pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused: bool) {
     ui.tasks.notes.list = Rect::default();
     if area.is_empty() {
@@ -211,19 +389,31 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.notes.offset = 0;
         return;
     }
-    let width = area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
-    let entries = ui.tasks.notes.entries.clone();
+    // 有笔记时首行给筛选标签，列表落在剩下的行里。
+    let has_notes = !ui.tasks.notes.entries.is_empty();
+    let body = if has_notes && area.height > 1 {
+        draw_filters(frame, ui, Rect { height: 1, ..area });
+        Rect {
+            y: area.y.saturating_add(1),
+            height: area.height.saturating_sub(1),
+            ..area
+        }
+    } else {
+        area
+    };
+    let width = body.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
+    let entries = ui.tasks.notes.visible_entries();
     if entries.is_empty() {
         ui.tasks.notes.offset = 0;
         ui.tasks.notes.list_max = 0;
-        ui.tasks.notes.list = area;
+        ui.tasks.notes.list = body;
         frame.render_widget(
             Paragraph::new("暂无笔记").style(Style::default().fg(ui.palette.dim)),
-            area,
+            body,
         );
         return;
     }
-    let height = area.height as usize;
+    let height = body.height as usize;
     let selected = ui.tasks.notes.selected.clone();
     let selected_row = entries
         .iter()
@@ -243,7 +433,7 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
     }
     ui.tasks.notes.list_max = entries.len().saturating_sub(height);
     ui.tasks.notes.offset = ui.tasks.notes.offset.min(ui.tasks.notes.list_max);
-    ui.tasks.notes.list = area;
+    ui.tasks.notes.list = body;
     let offset = ui.tasks.notes.offset;
     let mut lines = Vec::new();
     for (i, entry) in entries.iter().skip(offset).take(height).enumerate() {
@@ -291,10 +481,10 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
             },
         ));
         let line_area = Rect {
-            y: area.y + i as u16,
+            y: body.y + i as u16,
             height: 1,
-            width: area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
-            ..area
+            width: body.width.saturating_sub(paint::SCROLLBAR_RESERVE),
+            ..body
         };
         ui.tasks.hits.push((
             line_area,
@@ -305,11 +495,11 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
     frame.render_widget(
         Paragraph::new(lines),
         Rect {
-            width: area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
-            ..area
+            width: body.width.saturating_sub(paint::SCROLLBAR_RESERVE),
+            ..body
         },
     );
-    paint::scrollbar(frame, area, entries.len(), offset, &ui.palette);
+    paint::scrollbar(frame, body, entries.len(), offset, &ui.palette);
 }
 
 pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, records: &[Task]) {
@@ -438,6 +628,81 @@ fn fit_plain(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(name: &str, mtime: i64) -> Entry {
+        Entry {
+            name: name.into(),
+            bytes: 1,
+            mtime,
+        }
+    }
+
+    fn names(state: &State) -> Vec<&str> {
+        state.visible().map(|entry| entry.name.as_str()).collect()
+    }
+
+    #[test]
+    fn default_filter_hides_archive_and_labels_full_names() {
+        let mut state = State::default();
+        state.set_entries(vec![
+            entry("Archive-old.md", 40),
+            entry("P-plan.md", 20),
+            entry("R-rule.md", 10),
+            entry("A-area.md", 15),
+            entry("loose.md", 30),
+        ]);
+        assert_eq!(state.filter, Filter::Active);
+        assert_eq!(
+            names(&state),
+            ["P-plan.md", "A-area.md", "R-rule.md", "loose.md"]
+        );
+        let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
+        assert_eq!(
+            labels,
+            ["在办", "Projects", "Resources", "Areas", "其他", "Archive"]
+        );
+    }
+
+    #[test]
+    fn tabs_skip_other_when_every_note_has_a_prefix() {
+        let mut state = State::default();
+        state.set_entries(vec![entry("P-plan.md", 1), entry("Archive-old.md", 2)]);
+        let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
+        assert_eq!(
+            labels,
+            ["在办", "Projects", "Resources", "Areas", "Archive"]
+        );
+    }
+
+    #[test]
+    fn category_matches_prefix_ignoring_case() {
+        assert_eq!(note_group("P-plan.md"), Filter::Projects);
+        assert_eq!(note_group("p-plan.md"), Filter::Projects);
+        assert_eq!(note_group("R-rule"), Filter::Resources);
+        assert_eq!(note_group("A-area"), Filter::Areas);
+        assert_eq!(note_group("archive-old.md"), Filter::Archive);
+        assert_eq!(note_group("Z-other.md"), Filter::Other);
+        assert_eq!(note_group("loose.md"), Filter::Other);
+        assert_eq!(note_group("P"), Filter::Other);
+    }
+
+    #[test]
+    fn switching_filter_reconciles_selection_and_reveals_archive() {
+        let mut state = State::default();
+        state.set_entries(vec![entry("P-plan.md", 20), entry("Archive-old.md", 40)]);
+        assert!(same_note(state.selected.as_deref().unwrap(), "P-plan.md"));
+        state.set_filter(Filter::Archive);
+        assert!(same_note(
+            state.selected.as_deref().unwrap(),
+            "Archive-old.md"
+        ));
+        assert_eq!(names(&state), ["Archive-old.md"]);
+        state.set_filter(Filter::Areas);
+        assert!(state.selected.is_none(), "空分类不该留着旧选中");
+        state.reveal("P-plan.md");
+        assert_eq!(state.filter, Filter::Projects);
+        assert!(same_note(state.selected.as_deref().unwrap(), "P-plan.md"));
+    }
 
     #[test]
     fn prefix_badge_reads_letter_head_only() {
