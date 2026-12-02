@@ -242,17 +242,24 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
                 .map_err(|error| format!("校验没过，不移除：{error}"))?;
             for entry in &index {
                 let from = args.from.clone().unwrap_or_else(|| entry.from.clone());
-                request(
+                // 归档只在本机 data 里，删除必须打本机 hub：prefer-hub 指向别的设备时，
+                // 那边的视图里没有这些任务，只会回"任务不存在或不可见"。
+                request_local(
                     &data,
                     ClientMsg::TaskControl {
                         id: entry.id.clone(),
                         action: TaskAction::Delete,
-                        from: Some(from),
+                        from: Some(from.clone()),
                     },
                     "clean_remove_delete_task",
                 )
                 .await
-                .map_err(|error| format!("hub 删除 {} 失败，停止移除：{error}", entry.id))?;
+                .map_err(|error| {
+                    format!(
+                        "hub 删除 {}（from={from}）失败，停止移除：{error}",
+                        entry.id
+                    )
+                })?;
             }
             // 索引刚在上面校验过；hub 删除会改写记录，不能再拿源文件重校验一次。
             let removed = archive_clean::remove_verified(&data, &dir, &index)?;
@@ -434,8 +441,32 @@ fn local_hub_token(data: &Path) -> Option<String> {
     normalize_token(Some(token))
 }
 
+/// 本机 hub 的连接参数：`hub.json` 里有 launch 说明本机跑着 hub，配 `hub.token` 才用。
+fn local_connection(data: &Path) -> Option<Connection> {
+    let (host, port) = local_hub_address(data)?;
+    Some(Connection {
+        host,
+        port,
+        token: local_hub_token(data).unwrap_or_default(),
+    })
+}
+
+/// 打本机 hub；没有本机 hub 才退回 prefer-hub。改本地 data 的操作（如 clean_remove）
+/// 必须走这条，否则会把请求发到别的设备上去。
+async fn request_local(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, String> {
+    let connection = match local_connection(data) {
+        Some(connection) => connection,
+        None => resolve_connection(data)?,
+    };
+    send_recv(&connection, msg, phase).await
+}
+
 async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, String> {
     let connection = resolve_connection(data)?;
+    send_recv(&connection, msg, phase).await
+}
+
+async fn send_recv(connection: &Connection, msg: ClientMsg, phase: &str) -> Result<Value, String> {
     let mut client = Client::connect_silent(&connection.host, connection.port, &connection.token)
         .await
         .map_err(|error| format!("连接 Hub 失败：{error}"))?;
