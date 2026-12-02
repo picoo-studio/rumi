@@ -224,6 +224,8 @@ pub(super) enum Action {
     JumpCron(String),
     /// 笔记正文里的 AVG 式链接：按目标类型跳转或打开。
     DictLink(super::dictionary::DictLink),
+    /// 笔记正文里跟着任务链接列出的待决选项：点了直接作答（危险项仍要 Enter 确认）。
+    NoteAnswer(super::term_links::TermTarget),
     /// 定时详情 footer：停用/继续当前项。
     CronToggle,
     /// 定时详情 footer：跳到最近一次运行产生的任务。
@@ -1827,7 +1829,11 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
 
 /// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器。
 /// cmd/session 一类只提示不执行，避免点一下就跑命令。
-fn follow_dict_link(ui: &mut UiState, link: &super::dictionary::DictLink) {
+fn follow_dict_link(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    link: &super::dictionary::DictLink,
+) {
     use super::dictionary::LinkKind;
     match &link.kind {
         LinkKind::Url => {
@@ -1836,7 +1842,7 @@ fn follow_dict_link(ui: &mut UiState, link: &super::dictionary::DictLink) {
                 Err(error) => error,
             };
         }
-        LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, &link.target),
+        LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, net, &link.target),
         LinkKind::Session => ui.toast = format!("AIDE 会话 {}", link.target),
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
         LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
@@ -1844,26 +1850,20 @@ fn follow_dict_link(ui: &mut UiState, link: &super::dictionary::DictLink) {
 }
 
 /// 先按任务 id、再按任务标题精确匹配，最后退到同名笔记。
-fn follow_note_or_task(ui: &mut UiState, target: &str) {
+fn follow_note_or_task(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, target: &str) {
     let wanted = target.trim();
     if wanted.is_empty() {
         ui.toast = "链接目标为空".into();
         return;
     }
-    let task_id = ui
+    let hit = ui
         .tasks
         .records()
         .iter()
-        .find(|task| task.id == wanted)
-        .map(|task| task.id.clone())
-        .or_else(|| {
-            ui.tasks
-                .records()
-                .iter()
-                .find(|task| task.title.trim() == wanted)
-                .map(|task| task.id.clone())
-        });
-    if let Some(id) = task_id {
+        .find(|task| matches_link_target(task, wanted))
+        .map(|task| task.id.clone());
+    if let Some(id) = hit {
+        remember_note_link(ui, net, &id);
         ui.tasks.marked.clear();
         select_task_row(ui, id);
         return;
@@ -1880,6 +1880,39 @@ fn follow_note_or_task(ui: &mut UiState, target: &str) {
         return;
     }
     ui.toast = format!("找不到目标：{wanted}");
+}
+
+/// 链接目标命中任务：先精确命中 id，再按标题整串匹配。
+pub(super) fn matches_link_target(task: &Task, target: &str) -> bool {
+    let wanted = target.trim();
+    !wanted.is_empty() && (task.id == wanted || task.title.trim() == wanted)
+}
+
+/// 笔记里点开任务时，把这条关系登记成任务卡上的 kind=note 链接：
+/// 任务卡随后出现「相关笔记」，笔记里这条链接也变成「已关联」的颜色。
+/// 写盘失败只提示，不挡跳转。
+fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, task_id: &str) {
+    let Some(note) = super::notes::active_note(ui) else {
+        return;
+    };
+    let note = super::notes::stem(&note).to_string();
+    if ui
+        .tasks
+        .records
+        .iter()
+        .any(|task| task.id == task_id && super::notes::has_note_link(task, &note))
+    {
+        return;
+    }
+    match super::notes::link_note_to_task(&super::notes::link_dir(), task_id, &note) {
+        Ok(()) => {
+            super::notes::attach_note_link(&mut ui.tasks.records, task_id, &note);
+            if let Some(net) = net {
+                let _ = net.try_send(ClientMsg::Tasks);
+            }
+        }
+        Err(error) => ui.toast = format!("关联笔记未写入：{error}"),
+    }
 }
 
 fn select_task_row(ui: &mut UiState, id: String) {
@@ -4005,7 +4038,10 @@ pub(super) fn click_modified(
             select_task_row(ui, id);
         }
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
-        Some(Action::DictLink(link)) => follow_dict_link(ui, &link),
+        Some(Action::DictLink(link)) => follow_dict_link(ui, net, &link),
+        Some(Action::NoteAnswer(target)) => {
+            super::term_links::activate(ui, net, target);
+        }
         Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
         Some(Action::CronRunTask) => super::cron::open_latest_task(ui),
         Some(Action::BackToChat) => toggle(ui),

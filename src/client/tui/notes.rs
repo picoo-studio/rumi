@@ -7,7 +7,7 @@ use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
-use super::dictionary::DictLink;
+use super::dictionary::{DictLink, LinkKind};
 use super::paint;
 use super::tasks::{tab_start, tab_style, Action};
 use super::UiState;
@@ -292,11 +292,60 @@ pub(super) fn note_label(link: &TaskExternalLink) -> String {
     stem(&link.r#ref).to_string()
 }
 
-fn notes_dir() -> std::path::PathBuf {
+/// 数据目录：点笔记里的链接要把关系写进任务卡，落盘位置和 CLI 同一条。
+pub(super) fn link_dir() -> std::path::PathBuf {
     crate::data_dir()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| crate::cli::data_dir(None))
-        .join("notes")
+}
+
+fn notes_dir() -> std::path::PathBuf {
+    link_dir().join("notes")
+}
+
+/// 详情里正开着的笔记：点链接时拿它当「从哪篇点进来的」。
+pub(super) fn active_note(ui: &UiState) -> Option<String> {
+    ui.tasks.notes.selected.clone()
+}
+
+/// 任务卡上是否已经登记了指向这篇笔记的 kind=note 链接。
+pub(super) fn has_note_link(task: &Task, note: &str) -> bool {
+    task.external_links
+        .iter()
+        .any(|link| link.kind.eq_ignore_ascii_case("note") && same_note(&link.r#ref, note))
+}
+
+/// 笔记里点开任务时把这条关系写进任务卡：写盘走 CLI 同一条 task_ops 路径。
+pub(super) fn link_note_to_task(
+    dir: &std::path::Path,
+    task_id: &str,
+    note: &str,
+) -> Result<(), String> {
+    crate::task_ops::link_task(
+        dir,
+        task_id,
+        "note",
+        note,
+        None,
+        Some(format!("note:{note}")),
+    )
+    .map(|_| ())
+}
+
+/// 写盘成功后同步本地记录：任务卡的「相关笔记」与正文链接颜色立刻跟上，不等 hub 回推。
+pub(super) fn attach_note_link(records: &mut [Task], task_id: &str, note: &str) {
+    let Some(task) = records.iter_mut().find(|task| task.id == task_id) else {
+        return;
+    };
+    if has_note_link(task, note) {
+        return;
+    }
+    task.external_links.push(TaskExternalLink {
+        kind: "note".into(),
+        r#ref: note.to_string(),
+        open: format!("rumi task show {task_id}"),
+        label: format!("note:{note}"),
+    });
 }
 
 fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
@@ -542,21 +591,40 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         )),
         Line::default(),
     ];
+    let linked = linked_task_ids(records, &entry.name);
+    let mut body: Vec<Line<'static>> = Vec::new();
     let mut link_rows: Vec<(usize, u16, u16, DictLink)> = Vec::new();
+    let mut option_rows: std::collections::BTreeMap<usize, Vec<OptionRow>> = Default::default();
     for line in
         super::markdown::paint_markdown(ui, &content, Style::default().fg(ui.palette.mist), width)
     {
         if line.spans.is_empty() {
-            lines.push(Line::default());
+            body.push(Line::default());
             continue;
         }
         // 折行时把链接一起带走：正文里的 AVG 式链接折成几行也逐段可点。
-        for row in paint::wrap_spans_links_hanging(line.spans, line.links, width, line.hang) {
-            let row_index = lines.len();
+        for mut row in paint::wrap_spans_links_hanging(line.spans, line.links, width, line.hang) {
+            let row_index = body.len();
+            recolor_links(ui, records, &linked, &mut row);
             for (col, cell_width, link) in link_cells(&row) {
+                if let Some(rows) = pending_options(ui, records, &link, width) {
+                    option_rows.entry(row_index).or_default().extend(rows);
+                }
                 link_rows.push((row_index, col, cell_width, link));
             }
-            lines.push(Line::from(row.spans));
+            body.push(Line::from(row.spans));
+        }
+    }
+    // 待决选项整行插在对应链接下面；顺带记下正文行号 -> 最终行号，命中矩形才好换算。
+    let mut row_map: Vec<usize> = Vec::with_capacity(body.len());
+    let mut option_hits: Vec<(usize, u16, u16, super::term_links::TermTarget)> = Vec::new();
+    for (index, line) in body.into_iter().enumerate() {
+        row_map.push(lines.len());
+        lines.push(line);
+        for option in option_rows.remove(&index).unwrap_or_default() {
+            let row = lines.len();
+            lines.push(option.line);
+            option_hits.push((row, option.col, option.width, option.target));
         }
     }
     let mut related_hits = Vec::new();
@@ -594,8 +662,28 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         );
     }
     let view = painted.body.height as usize;
-    for (row, col, cell_width, link) in link_rows {
+    for (row, col, cell_width, target) in option_hits {
         let Some(&first) = painted.row_of.get(row) else {
+            continue;
+        };
+        if first < painted.start || first >= painted.start.saturating_add(view) {
+            continue;
+        }
+        ui.tasks.hits.push((
+            Rect {
+                x: painted.body.x.saturating_add(col),
+                y: painted.body.y + (first - painted.start) as u16,
+                width: cell_width,
+                height: 1,
+            },
+            super::tasks::Action::NoteAnswer(target),
+        ));
+    }
+    for (row, col, cell_width, link) in link_rows {
+        let Some(&index) = row_map.get(row) else {
+            continue;
+        };
+        let Some(&first) = painted.row_of.get(index) else {
             continue;
         };
         if first < painted.start || first >= painted.start.saturating_add(view) {
@@ -628,6 +716,113 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             super::tasks::Action::JumpTask(task_id),
         ));
     }
+}
+
+/// 折行后插进正文的一行待决选项：整行文本 + 可点区间 + 点击目标。
+struct OptionRow {
+    line: Line<'static>,
+    col: u16,
+    width: u16,
+    target: super::term_links::TermTarget,
+}
+
+/// 任务卡上已经登记了哪些任务指向这篇笔记，用来给正文链接换色。
+fn linked_task_ids(records: &[Task], note: &str) -> std::collections::HashSet<String> {
+    related_tasks(records, note)
+        .into_iter()
+        .map(|task| task.id.clone())
+        .collect()
+}
+
+/// 链接指向的任务 id：笔记/任务两种链接都按「先 id、再标题整串」解析。
+fn link_task_id(records: &[Task], link: &DictLink) -> Option<String> {
+    match &link.kind {
+        LinkKind::Task | LinkKind::Note => records
+            .iter()
+            .find(|task| super::tasks::matches_link_target(task, &link.target))
+            .map(|task| task.id.clone()),
+        _ => None,
+    }
+}
+
+/// 已登记到任务卡的链接换金色：一眼看出这条关系已经记进任务。
+fn recolor_links(
+    ui: &UiState,
+    records: &[Task],
+    linked: &std::collections::HashSet<String>,
+    row: &mut paint::LinkedRow<DictLink>,
+) {
+    for (span, link) in row.spans.iter_mut().zip(row.links.iter()) {
+        let Some(link) = link else {
+            continue;
+        };
+        let Some(id) = link_task_id(records, link) else {
+            continue;
+        };
+        if linked.contains(&id) {
+            span.style.fg = Some(ui.palette.gold);
+        }
+    }
+}
+
+/// 链接指向「等你回答」的任务时，在它下面直接把选项摆出来（AVG 式），点了就作答。
+/// 危险选项仍走词条点击那套 Enter 确认，这里只负责把选项摆到正文里。
+fn pending_options(
+    ui: &UiState,
+    records: &[Task],
+    link: &DictLink,
+    width: usize,
+) -> Option<Vec<OptionRow>> {
+    let id = link_task_id(records, link)?;
+    let task = records.iter().find(|task| task.id == id)?;
+    let confirmation = task.confirmation.as_ref()?;
+    if confirmation.withdrawn || confirmation.answer.is_some() || task.status != "blocked" {
+        return None;
+    }
+    if task.from != ui.name {
+        return None;
+    }
+    let question = &confirmation.question;
+    if question.options.is_empty() {
+        return None;
+    }
+    let indent = 2u16;
+    let budget = width.saturating_sub(indent as usize + 12).max(8);
+    let mut rows = Vec::new();
+    for option in &question.options {
+        let is_default = question.default_option.as_deref() == Some(option.id.as_str());
+        let marker = if is_default { "▸ " } else { "· " };
+        let label = fit_plain(option.label.trim(), budget);
+        let text = format!("{}{marker}{label}", " ".repeat(indent as usize));
+        let text_width = unicode_width::UnicodeWidthStr::width(text.as_str()) as u16;
+        let mut spans = vec![Span::styled(
+            text,
+            super::term_links::option_style(ui, false, is_default),
+        )];
+        let cost = option.cost.trim();
+        if !cost.is_empty() {
+            spans.push(Span::styled(
+                format!("（{cost}）"),
+                Style::default().fg(ui.palette.dim),
+            ));
+        }
+        rows.push(OptionRow {
+            line: Line::from(spans),
+            col: indent,
+            width: text_width.saturating_sub(indent),
+            target: super::term_links::TermTarget {
+                task_id: task.id.clone(),
+                question_id: question.id.clone(),
+                version: question.version.clone(),
+                kind: super::term_links::TermKind::Option,
+                option_id: Some(option.id.clone()),
+                explanation_id: None,
+                task_title: task.title.clone(),
+                question_title: question.title.clone(),
+            },
+        });
+    }
+    Some(rows)
 }
 
 /// 折行后一行里各段链接的列区间；笔记详情用它换算点击命中矩形。
@@ -988,5 +1183,225 @@ mod note_detail_link_tests {
             ["t-lane"],
             "词条 link 列写的任务要能被点开"
         );
+    }
+}
+
+#[cfg(test)]
+mod note_avg_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn fictional_task(id: &str) -> Task {
+        Task {
+            id: id.into(),
+            job_id: id.into(),
+            jobs: Vec::new(),
+            scope: rumi_core::protocol::Scope::Room,
+            peer: None,
+            from: "alice".into(),
+            runner: "worker".into(),
+            execution_device: String::new(),
+            context_bytes: None,
+            title: id.into(),
+            status: "queued".into(),
+            result: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            queue_order: 0,
+            todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: String::new(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
+            external_links: Vec::new(),
+            cron: String::new(),
+            confirmation: None,
+        }
+    }
+
+    fn blocked_task(id: &str, from: &str) -> Task {
+        let mut task = fictional_task(id);
+        task.status = "blocked".into();
+        task.from = from.into();
+        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 0,
+            question: rumi_core::protocol::TaskQuestion {
+                id: "q-1".into(),
+                version: "v2".into(),
+                title: "选哪个".into(),
+                prompt: "挑一个".into(),
+                options: vec![
+                    rumi_core::protocol::TaskOption {
+                        id: "small".into(),
+                        label: "小改".into(),
+                        cost: "5 分钟".into(),
+                        explanation: None,
+                    },
+                    rumi_core::protocol::TaskOption {
+                        id: "big".into(),
+                        label: "大改".into(),
+                        cost: String::new(),
+                        explanation: None,
+                    },
+                ],
+                default_option: Some("small".into()),
+                explanations: Vec::new(),
+                allow_input: false,
+            },
+            answer: None,
+        });
+        task
+    }
+
+    fn draw(ui: &mut UiState, content: &str, records: &[Task]) {
+        let mtime = 5;
+        ui.tasks.notes.set_entries(vec![Entry {
+            name: "P-target.md".into(),
+            bytes: 16,
+            mtime,
+        }]);
+        ui.tasks.notes.selected = Some("P-target.md".into());
+        // 命中缓存，避免真去读笔记目录。
+        ui.tasks.notes.content_cache = Some(("P-target.md".into(), mtime, Ok(content.into())));
+        let mut terminal = Terminal::new(TestBackend::new(70, 18)).unwrap();
+        terminal
+            .draw(|frame| draw_detail(frame, ui, Rect::new(0, 0, 70, 18), records))
+            .unwrap();
+    }
+
+    fn answer_options(ui: &UiState) -> Vec<String> {
+        ui.tasks
+            .hits
+            .iter()
+            .filter_map(|(_, action)| match action {
+                super::super::tasks::Action::NoteAnswer(target) => target.option_id.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn linked_row(parts: Vec<(&str, Option<&str>)>) -> paint::LinkedRow<DictLink> {
+        let mut spans = Vec::new();
+        let mut links = Vec::new();
+        for (text, target) in parts {
+            spans.push(Span::styled(text.to_string(), Style::default()));
+            links.push(target.map(|name| DictLink {
+                kind: LinkKind::Note,
+                target: name.to_string(),
+            }));
+        }
+        paint::LinkedRow { spans, links }
+    }
+
+    #[test]
+    fn pending_question_under_task_link_offers_clickable_options() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.name = "alice".into();
+        draw(
+            &mut ui,
+            "见 [[t-blocked]]\n",
+            &[blocked_task("t-blocked", "alice")],
+        );
+        assert_eq!(
+            answer_options(&ui),
+            ["small", "big"],
+            "待决任务的选项要直接摆在正文里，点了就能答"
+        );
+    }
+
+    #[test]
+    fn options_hidden_when_question_already_settled() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.name = "alice".into();
+        let mut task = blocked_task("t-blocked", "alice");
+        task.status = "running".into();
+        draw(&mut ui, "见 [[t-blocked]]\n", &[task]);
+        assert!(answer_options(&ui).is_empty(), "不是待决状态就不该摆选项");
+    }
+
+    #[test]
+    fn options_hidden_for_other_requester() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.name = "alice".into();
+        draw(
+            &mut ui,
+            "见 [[t-blocked]]\n",
+            &[blocked_task("t-blocked", "bob")],
+        );
+        assert!(
+            answer_options(&ui).is_empty(),
+            "只有原任务提出人能答，别人不给选项"
+        );
+    }
+
+    #[test]
+    fn links_already_registered_on_task_turn_gold() {
+        let ui = crate::client::tui::tests::sample();
+        let mut task = fictional_task("t-linked");
+        task.external_links.push(TaskExternalLink {
+            kind: "note".into(),
+            r#ref: "P-target".into(),
+            open: String::new(),
+            label: String::new(),
+        });
+        let records = vec![task];
+        let linked = linked_task_ids(&records, "P-target.md");
+        let mut row = linked_row(vec![
+            ("某任务", Some("t-linked")),
+            ("某笔记", Some("P-other")),
+        ]);
+        recolor_links(&ui, &records, &linked, &mut row);
+        assert_eq!(
+            row.spans[0].style.fg,
+            Some(ui.palette.gold),
+            "已登记到任务卡的链接要变色"
+        );
+        assert_eq!(row.spans[1].style.fg, None, "没登记的链接保持原色");
+    }
+
+    #[test]
+    fn attach_note_link_keeps_one_link_per_note() {
+        let mut records = vec![fictional_task("t-1")];
+        attach_note_link(&mut records, "t-1", "P-target");
+        attach_note_link(&mut records, "t-1", "P-target.md");
+        assert_eq!(records[0].external_links.len(), 1, "同一篇笔记只登记一次");
+        assert!(has_note_link(&records[0], "P-target.md"));
+        assert_eq!(
+            related_tasks(&records, "P-target.md").len(),
+            1,
+            "任务卡的「相关任务」立刻可见"
+        );
+    }
+
+    #[test]
+    fn link_note_to_task_writes_task_record() {
+        let stamp = format!("{}-{}", std::process::id(), rumi_core::protocol::nid());
+        let data = std::env::temp_dir().join(format!("rumi-note-link-{stamp}"));
+        std::fs::create_dir_all(&data).unwrap();
+        let record = crate::dispatch_log::task::TaskRecord {
+            id: "fictional-task".into(),
+            ..Default::default()
+        };
+        crate::dispatch_log::task::save(&data, &record).unwrap();
+        link_note_to_task(&data, "fictional-task", "P-target").unwrap();
+        let saved = crate::dispatch_log::task::load(&data, "fictional-task").unwrap();
+        assert!(
+            saved
+                .external_links
+                .iter()
+                .any(|link| link.kind == "note" && link.r#ref == "P-target"),
+            "点完链接任务卡上要留下 kind=note 记录"
+        );
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

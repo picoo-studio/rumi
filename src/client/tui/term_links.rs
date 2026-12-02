@@ -793,7 +793,7 @@ fn paint_card(ui: &mut UiState, lines: &mut Vec<Line<'static>>, width: usize, ca
     }
 }
 
-fn option_style(ui: &UiState, stale: bool, is_default: bool) -> Style {
+pub(super) fn option_style(ui: &UiState, stale: bool, is_default: bool) -> Style {
     if stale {
         return Style::default().fg(ui.palette.dim);
     }
