@@ -22,14 +22,20 @@ pub(crate) fn preamble_block_from(notes: &Path, max_chars: usize) -> String {
         Some(rules) if !rules.is_empty() => rules,
         _ => return String::new(),
     };
-    // 顺序按名固定：同输入同输出，便于缓存与对账。类别优先级写在 `agents/rumi.md`，不在这里编码。
-    rules.sort_by(|a, b| a.name.cmp(&b.name));
+    // 顺序固定：frontmatter 的 `priority:` 越大越靠前，同值按名，保证同输入同输出。
+    // 预算不够时 `fit_block` 从末尾丢，所以先丢的正是优先级最低的那些。
+    rules.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     fit_block(&rules, max_chars)
 }
 
 struct RuleNote {
     name: String,
     summary: String,
+    priority: i64,
 }
 
 fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
@@ -66,6 +72,7 @@ fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
         out.push(RuleNote {
             name: stem.to_string(),
             summary,
+            priority: priority_of(&fields),
         });
     }
     Some(out)
@@ -116,6 +123,14 @@ fn is_retired_status(status: Option<&str>) -> bool {
             | "已归档"
             | "归档"
     )
+}
+
+/// `priority:` 缺省 0，非数字也按 0 处理：排序退化回名字顺序，不让坏字段丢条目。
+fn priority_of(fields: &BTreeMap<String, String>) -> i64 {
+    fields
+        .get("priority")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0)
 }
 
 fn split_frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
@@ -337,6 +352,51 @@ mod tests {
         let alpha = block.find("R-alpha").unwrap();
         let zeta = block.find("R-zeta").unwrap();
         assert!(alpha < zeta, "按名固定顺序，与写入先后无关：{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn priority_beats_name_order() {
+        let dir = scratch("priority");
+        write_note(&dir, "R-alpha.md", "---\nsummary: 名字靠前优先级低\n---\n");
+        write_note(
+            &dir,
+            "R-zeta.md",
+            "---\npriority: 5\nsummary: 名字靠后优先级高\n---\n",
+        );
+        let block = preamble_block_from(&dir, 2000);
+        let zeta = block.find("R-zeta").unwrap();
+        let alpha = block.find("R-alpha").unwrap();
+        assert!(zeta < alpha, "priority 大的先入：{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn budget_drops_lowest_priority_first() {
+        let dir = scratch("budget-priority");
+        let long = "很长的摘要内容".repeat(8);
+        write_note(&dir, "R-alpha.md", &format!("---\nsummary: {long}\n---\n"));
+        write_note(
+            &dir,
+            "R-zeta.md",
+            "---\npriority: 9\nsummary: 高优先级要保住\n---\n",
+        );
+        let block = preamble_block_from(&dir, 100);
+        assert!(block.contains("R-zeta"), "高优先级必须留下：{block}");
+        assert!(!block.contains("R-alpha"), "预算不够先丢低优先级：{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bad_priority_falls_back_to_name_order() {
+        let dir = scratch("bad-priority");
+        write_note(&dir, "R-alpha.md", "---\nsummary: 先\n---\n");
+        write_note(&dir, "R-zeta.md", "---\npriority: 高\nsummary: 后\n---\n");
+        let block = preamble_block_from(&dir, 2000);
+        assert!(
+            block.find("R-alpha").unwrap() < block.find("R-zeta").unwrap(),
+            "非数字 priority 不该打乱名字顺序：{block}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

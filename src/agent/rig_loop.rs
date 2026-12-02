@@ -23,10 +23,18 @@ use rumi_core::protocol::{ExecutionState, STOPPED};
 // 结束只依赖模型自行收口、上下文溢出处理与 cancel 路径。
 const RIG_MAX_TURNS: usize = usize::MAX;
 
-pub(crate) const RIG_PREAMBLE: &str = concat!(
-    "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。\n",
-    include_str!("../../agents/rumi.md")
-);
+/// 人格句：rig 循环与 gateway 回退两条路径共用一份，避免两处硬编码各自漂移。
+/// 写成宏是因为 `concat!` 只吃字面量，无法引用 const。
+macro_rules! preamble_line {
+    () => {
+        "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"
+    };
+}
+
+pub(crate) const PREAMBLE_LINE: &str = preamble_line!();
+
+pub(crate) const RIG_PREAMBLE: &str =
+    concat!(preamble_line!(), "\n", include_str!("../../agents/rumi.md"));
 
 fn session_preamble(config: &ChatConfig) -> String {
     let mut text = RIG_PREAMBLE.to_string();

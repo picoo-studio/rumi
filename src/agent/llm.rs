@@ -1678,7 +1678,7 @@ async fn run_gateway_turn(
         return result;
     }
     let request_time = rumi_core::protocol::stamp();
-    let mut system = String::from("你是 rumi 的执行助手。输出可读结论，必要时给出下一步。");
+    let mut system = String::from(crate::agent::rig_loop::PREAMBLE_LINE);
     let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
     let block = crate::agent::rule_notes::preamble_block(cap);
     if !block.is_empty() {
