@@ -19,8 +19,8 @@ pub(super) struct Entry {
     pub mtime: i64,
 }
 
-/// 笔记分类筛选项。默认 `Active` 只列在办的四类（Projects/Resources/Areas/其他），
-/// Archive 属于休眠区，只有主动切过去才展示。
+/// 笔记分类筛选项。默认 `Active` 列除归档外的活跃笔记，按修改时间倒序混排；
+/// 归档属于休眠区，只有主动切过去才展示。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Filter {
     #[default]
@@ -35,12 +35,12 @@ pub(super) enum Filter {
 impl Filter {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Filter::Active => "在办",
-            Filter::Projects => "Projects",
-            Filter::Resources => "Resources",
-            Filter::Areas => "Areas",
+            Filter::Active => "活跃",
+            Filter::Projects => "项目",
+            Filter::Resources => "规则",
+            Filter::Areas => "领域",
             Filter::Other => "其他",
-            Filter::Archive => "Archive",
+            Filter::Archive => "归档",
         }
     }
 
@@ -58,6 +58,8 @@ pub(super) struct State {
     pub entries: Vec<Entry>,
     pub selected: Option<String>,
     pub filter: Filter,
+    pub query: String,
+    pub searching: bool,
     pub offset: usize,
     pub list: Rect,
     pub list_max: usize,
@@ -74,12 +76,17 @@ impl State {
             .find(|entry| same_note(&entry.name, name))
     }
 
-    /// 当前筛选下的条目，按 PARA 顺序。
+    pub(super) fn has_search_bar(&self) -> bool {
+        self.searching || !self.query.is_empty()
+    }
+
+    /// 当前分类与搜索词叠加下的条目，按修改时间倒序。
     pub(super) fn visible(&self) -> impl Iterator<Item = &Entry> {
         let filter = self.filter;
+        let query = self.query.as_str();
         self.entries
             .iter()
-            .filter(move |entry| filter.matches(&entry.name))
+            .filter(move |entry| filter.matches(&entry.name) && query_matches(query, &entry.name))
     }
 
     pub(super) fn visible_entries(&self) -> Vec<Entry> {
@@ -90,22 +97,24 @@ impl State {
         self.visible().count()
     }
 
-    /// 可切换的分类标签；「其他」没有笔记时不占位，避免点出空页。
+    /// 可切换的分类标签：始终保留默认「活跃」，其余分类仅在有笔记时显示，避免空类占位。
     pub(super) fn tabs(&self) -> Vec<Filter> {
-        let mut tabs = vec![
-            Filter::Active,
+        let mut tabs = vec![Filter::Active];
+        for candidate in [
             Filter::Projects,
             Filter::Resources,
             Filter::Areas,
-        ];
-        if self
-            .entries
-            .iter()
-            .any(|entry| note_group(&entry.name) == Filter::Other)
-        {
-            tabs.push(Filter::Other);
+            Filter::Other,
+            Filter::Archive,
+        ] {
+            if self
+                .entries
+                .iter()
+                .any(|entry| note_group(&entry.name) == candidate)
+            {
+                tabs.push(candidate);
+            }
         }
-        tabs.push(Filter::Archive);
         tabs
     }
 
@@ -118,14 +127,40 @@ impl State {
         self.reconcile_selected();
     }
 
-    /// 切到能看到这篇笔记的分类：从任务链接跳进来时不被当前筛选挡住。
-    pub(super) fn reveal(&mut self, name: &str) {
-        if self.filter.matches(name) {
+    pub(super) fn set_query(&mut self, query: String) {
+        if self.query == query {
             return;
         }
-        self.filter = note_group(name);
+        self.query = query;
         self.offset = 0;
         self.reconcile_selected();
+    }
+
+    pub(super) fn clear_search(&mut self) {
+        self.searching = false;
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.offset = 0;
+            self.reconcile_selected();
+        }
+    }
+
+    /// 切到能看到这篇笔记的视图：从任务链接跳进来时不被当前分类或搜索词挡住。
+    pub(super) fn reveal(&mut self, name: &str) {
+        let mut changed = false;
+        if !query_matches(&self.query, name) {
+            self.query.clear();
+            self.searching = false;
+            changed = true;
+        }
+        if !self.filter.matches(name) {
+            self.filter = note_group(name);
+            changed = true;
+        }
+        if changed {
+            self.offset = 0;
+            self.reconcile_selected();
+        }
     }
 
     pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
@@ -142,7 +177,7 @@ impl State {
         self.reconcile_selected();
     }
 
-    fn reconcile_selected(&mut self) {
+    pub(super) fn reconcile_selected(&mut self) {
         let visible: Vec<String> = self.visible().map(|entry| entry.name.clone()).collect();
         if self
             .selected
@@ -168,10 +203,6 @@ pub(super) fn same_note(left: &str, right: &str) -> bool {
 /// 前缀与主题之间的分隔符，如 `P-主题`、`Archive-主题`。
 const PREFIX_SEP: char = '-';
 
-/// PARA 列表顺序：Projects → Areas → Resources → Archives。
-/// 识别时忽略大小写；无法归入这些前缀的排在最后。
-const PARA_PREFIXES: &[&str] = &["P", "A", "R", "Archive"];
-
 /// 文件名在第一个分隔符之前若全是 ASCII 字母，则作为前缀标记。
 pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
     let (head, rest) = stem.split_once(PREFIX_SEP)?;
@@ -196,24 +227,21 @@ fn note_group(name: &str) -> Filter {
     }
 }
 
-fn para_group(name: &str) -> usize {
-    match prefix_badge(stem(name)) {
-        Some(badge) => PARA_PREFIXES
-            .iter()
-            .position(|prefix| prefix.eq_ignore_ascii_case(badge))
-            .unwrap_or(PARA_PREFIXES.len()),
-        None => PARA_PREFIXES.len(),
+/// 标题关键字匹配：忽略大小写，空白分词后全部命中即通过。
+fn query_matches(query: &str, name: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
     }
+    let hay = stem(name).to_lowercase();
+    trimmed
+        .split_whitespace()
+        .all(|token| hay.contains(&token.to_lowercase()))
 }
 
-/// 先按 PARA 分组，组内按修改时间新→旧，再按文件名。
+/// 按修改时间新→旧排序，同时间按文件名排序；活跃视图自然混排，单分类视图组内同样新→旧。
 fn sort_entries(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| {
-        para_group(&a.name)
-            .cmp(&para_group(&b.name))
-            .then(b.mtime.cmp(&a.mtime))
-            .then(stem(&a.name).cmp(stem(&b.name)))
-    });
+    entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(stem(&a.name).cmp(stem(&b.name))));
 }
 
 pub(super) fn format_local(secs: i64) -> String {
@@ -377,6 +405,39 @@ fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     });
 }
 
+fn draw_search_bar(frame: &mut Frame, ui: &UiState, area: Rect, focused: bool) {
+    if area.is_empty() {
+        return;
+    }
+    let active = focused && ui.tasks.notes.searching;
+    let prefix_style = if active {
+        Style::default()
+            .fg(ui.palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ui.palette.dim)
+    };
+    let text_style = if active {
+        Style::default().fg(ui.palette.mist)
+    } else {
+        Style::default().fg(ui.palette.dim)
+    };
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("/ ", prefix_style),
+        Span::styled(ui.tasks.notes.query.clone(), text_style),
+    ];
+    if active {
+        spans.push(Span::styled("▏", prefix_style));
+    } else if !ui.tasks.notes.query.is_empty() {
+        spans.push(Span::styled(
+            "  Esc 清除",
+            Style::default().fg(ui.palette.dim),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused: bool) {
     ui.tasks.notes.list = Rect::default();
     if area.is_empty() {
@@ -384,9 +445,9 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.notes.offset = 0;
         return;
     }
-    // 有笔记时首行给筛选标签，列表落在剩下的行里。
+    // 有笔记时首行给筛选标签，搜索激活或有关键字时再占一行，列表落在剩下的行里。
     let has_notes = !ui.tasks.notes.entries.is_empty();
-    let body = if has_notes && area.height > 1 {
+    let mut body = if has_notes && area.height > 1 {
         draw_filters(frame, ui, Rect { height: 1, ..area });
         Rect {
             y: area.y.saturating_add(1),
@@ -396,14 +457,27 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
     } else {
         area
     };
+    if has_notes && ui.tasks.notes.has_search_bar() && body.height > 1 {
+        draw_search_bar(frame, ui, Rect { height: 1, ..body }, focused);
+        body = Rect {
+            y: body.y.saturating_add(1),
+            height: body.height.saturating_sub(1),
+            ..body
+        };
+    }
     let width = body.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
     let entries = ui.tasks.notes.visible_entries();
     if entries.is_empty() {
         ui.tasks.notes.offset = 0;
         ui.tasks.notes.list_max = 0;
         ui.tasks.notes.list = body;
+        let empty_text = if !ui.tasks.notes.query.trim().is_empty() {
+            "无匹配笔记（Esc 清除）"
+        } else {
+            "暂无笔记"
+        };
         frame.render_widget(
-            Paragraph::new("暂无笔记").style(Style::default().fg(ui.palette.dim)),
+            Paragraph::new(empty_text).style(Style::default().fg(ui.palette.dim)),
             body,
         );
         return;
@@ -822,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn default_filter_hides_archive_and_labels_full_names() {
+    fn default_filter_hides_archive_sorts_by_mtime_and_uses_short_chinese_labels() {
         let mut state = State::default();
         state.set_entries(vec![
             entry("Archive-old.md", 40),
@@ -834,24 +908,18 @@ mod tests {
         assert_eq!(state.filter, Filter::Active);
         assert_eq!(
             names(&state),
-            ["P-plan.md", "A-area.md", "R-rule.md", "loose.md"]
+            ["loose.md", "P-plan.md", "A-area.md", "R-rule.md"]
         );
         let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
-        assert_eq!(
-            labels,
-            ["在办", "Projects", "Resources", "Areas", "其他", "Archive"]
-        );
+        assert_eq!(labels, ["活跃", "项目", "规则", "领域", "其他", "归档"]);
     }
 
     #[test]
-    fn tabs_skip_other_when_every_note_has_a_prefix() {
+    fn tabs_hide_empty_categories() {
         let mut state = State::default();
         state.set_entries(vec![entry("P-plan.md", 1), entry("Archive-old.md", 2)]);
         let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
-        assert_eq!(
-            labels,
-            ["在办", "Projects", "Resources", "Areas", "Archive"]
-        );
+        assert_eq!(labels, ["活跃", "项目", "归档"]);
     }
 
     #[test]
@@ -879,9 +947,41 @@ mod tests {
         assert_eq!(names(&state), ["Archive-old.md"]);
         state.set_filter(Filter::Areas);
         assert!(state.selected.is_none(), "空分类不该留着旧选中");
+        state.set_query("nomatch".into());
         state.reveal("P-plan.md");
         assert_eq!(state.filter, Filter::Projects);
+        assert!(
+            state.query.is_empty(),
+            "reveal 命中目标时应清除挡路的搜索词"
+        );
         assert!(same_note(state.selected.as_deref().unwrap(), "P-plan.md"));
+    }
+
+    #[test]
+    fn query_filters_titles_case_insensitively_with_category() {
+        let mut state = State::default();
+        state.set_entries(vec![
+            entry("P-Notes筛选优化.md", 30),
+            entry("R-decision-boundary.md", 20),
+            entry("R-notes-rule.md", 10),
+        ]);
+        state.set_query("notes".into());
+        assert_eq!(names(&state), ["P-Notes筛选优化.md", "R-notes-rule.md"]);
+        state.set_filter(Filter::Resources);
+        assert_eq!(names(&state), ["R-notes-rule.md"]);
+        state.set_query("notes 筛选".into());
+        assert!(names(&state).is_empty());
+        state.set_filter(Filter::Active);
+        assert_eq!(names(&state), ["P-Notes筛选优化.md"]);
+        state.clear_search();
+        assert_eq!(
+            names(&state),
+            [
+                "P-Notes筛选优化.md",
+                "R-decision-boundary.md",
+                "R-notes-rule.md"
+            ]
+        );
     }
 
     #[test]
@@ -894,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_sort_in_para_order_then_mtime() {
+    fn notes_sort_by_mtime_desc_then_name() {
         let mut entries = vec![
             Entry {
                 name: "fictional-loose.md".into(),
@@ -937,13 +1037,13 @@ mod tests {
         assert_eq!(
             names,
             [
+                "X-fictional.md",
+                "Archive-fictional.md",
+                "fictional-loose.md",
                 "P-fictional-new.md",
-                "P-fictional-old.md",
                 "A-fictional.md",
                 "R-fictional-old.md",
-                "Archive-fictional.md",
-                "X-fictional.md",
-                "fictional-loose.md",
+                "P-fictional-old.md",
             ]
         );
     }

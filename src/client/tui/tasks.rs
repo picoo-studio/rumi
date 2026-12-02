@@ -2158,8 +2158,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let notes_rows = if notes_empty {
         0
     } else {
-        // 分类标签占一行，再给列表至少一行位置放「暂无笔记」。
-        ui.tasks.notes.visible_len().max(1) + 1
+        // 分类标签占一行，搜索栏激活或有关键字时再占一行，列表至少留一行放空提示。
+        let header_rows = 1 + usize::from(ui.tasks.notes.has_search_bar());
+        ui.tasks.notes.visible_len().max(1) + header_rows
     };
     let needed = [
         content_section_height(
@@ -3810,7 +3811,7 @@ fn set_note_filter(ui: &mut UiState, filter: super::notes::Filter) {
     ui.tasks.notes.set_filter(filter);
     ui.tasks.detail_scroll = 0;
     ui.tasks.hits.clear();
-    ui.toast = format!("笔记 · {}（f/F 或点击标签切换分类）", filter.label());
+    ui.toast = format!("笔记 · {}（f/F 切分类 · / 搜索）", filter.label());
 }
 
 /// f/F 在分类标签之间前后循环。
@@ -3827,6 +3828,79 @@ pub(super) fn notes_filter_key(ui: &mut UiState, back: bool) {
     let step = if back { -1 } else { 1 };
     let next = ((current + step + len) % len) as usize;
     set_note_filter(ui, tabs[next]);
+}
+
+/// 笔记标题即时搜索：`/` 进入搜索态，输入即过滤，`↑/↓` 边搜边选，`Enter` 确认，`Esc` 清除。
+pub(super) fn notes_search_key(ui: &mut UiState, key: KeyEvent) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return ui.tasks.notes.searching;
+    }
+    if ui.tasks.notes.searching {
+        match key.code {
+            KeyCode::Esc => {
+                ui.tasks.notes.clear_search();
+                ui.tasks.detail_scroll = 0;
+                ui.tasks.hits.clear();
+                true
+            }
+            KeyCode::Enter => {
+                ui.tasks.notes.searching = false;
+                true
+            }
+            KeyCode::Backspace => {
+                let mut query = ui.tasks.notes.query.clone();
+                query.pop();
+                ui.tasks.notes.set_query(query);
+                ui.tasks.detail_scroll = 0;
+                ui.tasks.hits.clear();
+                true
+            }
+            KeyCode::Up => {
+                move_selection(ui, -1);
+                true
+            }
+            KeyCode::Down => {
+                move_selection(ui, 1);
+                true
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                ui.tasks.notes.searching = false;
+                false
+            }
+            KeyCode::Char(ch)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                ) =>
+            {
+                let mut query = ui.tasks.notes.query.clone();
+                query.push(ch);
+                ui.tasks.notes.set_query(query);
+                ui.tasks.detail_scroll = 0;
+                ui.tasks.hits.clear();
+                true
+            }
+            _ => true,
+        }
+    } else {
+        match key.code {
+            KeyCode::Char('/')
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                ) =>
+            {
+                ui.tasks.notes.searching = true;
+                ui.tasks.detail_scroll = 0;
+                true
+            }
+            KeyCode::Esc if !ui.tasks.notes.query.is_empty() => {
+                ui.tasks.notes.clear_search();
+                ui.tasks.detail_scroll = 0;
+                ui.tasks.hits.clear();
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 fn set_pending_filter(ui: &mut UiState, index: usize) {
@@ -5163,7 +5237,7 @@ mod ruminations_tests {
             .expect("任务筛选行");
         let notes_row = rows
             .iter()
-            .find(|row| row.contains("Projects"))
+            .find(|row| row.contains("分") && row.contains("活"))
             .expect("笔记筛选行");
         assert_eq!(
             col_of(tasks_row, "待"),
@@ -5172,7 +5246,7 @@ mod ruminations_tests {
         );
         assert_eq!(
             col_of(tasks_row, "全"),
-            col_of(notes_row, "在"),
+            col_of(notes_row, "活"),
             "标签起点也要同列：\n{tasks_row}\n{notes_row}"
         );
     }
@@ -5181,6 +5255,11 @@ mod ruminations_tests {
     fn clicking_notes_filter_tab_switches_category() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
+        ui.tasks.notes.set_entries(vec![super::super::notes::Entry {
+            name: "P-project.md".into(),
+            bytes: 12,
+            mtime: 1_700_000_000,
+        }]);
         render_rows_at(&mut ui, 160, 30);
         let (rect, _) = ui
             .tasks
@@ -5200,7 +5279,7 @@ mod ruminations_tests {
     }
 
     #[test]
-    fn notes_filter_tabs_hide_archive_by_default() {
+    fn notes_filter_tabs_hide_empty_and_archive_by_default() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         ui.tasks.notes.set_entries(vec![
@@ -5216,12 +5295,17 @@ mod ruminations_tests {
             },
         ]);
         let text = render_rows(&mut ui).join("\n");
-        for label in ["Projects", "Resources"] {
-            assert!(text.contains(label), "{label} missing: {text}");
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        for label in ["活跃", "项目", "归档"] {
+            assert!(compact.contains(label), "{label} missing: {text}");
         }
-        // 标签行给左侧「分类」列让位，窄栏放不下的分类折到 < 后面；宽栏一屏全见。
-        let wide = render_rows_at(&mut ui, 160, 30).join("\n");
-        assert!(wide.contains("Areas"), "Areas missing: {wide}");
+        // 0 篇的分类不占位。
+        for empty_label in ["规则", "领域"] {
+            assert!(
+                !compact.contains(empty_label),
+                "empty {empty_label} should hide: {text}"
+            );
+        }
         assert!(text.contains("P-project"), "{text}");
         assert!(!text.contains("Archive-old"), "{text}");
 
@@ -5240,10 +5324,67 @@ mod ruminations_tests {
         assert!(text.contains("Archive-old"), "{text}");
         assert!(!text.contains("P-project"), "{text}");
 
-        // 窄屏容不下全部标签时，标签行会把选中的分类滚进可视区。
+        // 窄屏同样能看到选中的「归档」标签。
         let text = render_rows_at(&mut ui, 80, 30).join("\n");
-        assert!(text.contains("Archive"), "{text}");
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        assert!(compact.contains("归档"), "{text}");
         assert!(!text.contains("P-project"), "{text}");
+    }
+
+    #[test]
+    fn notes_slash_search_filters_and_clears_with_esc() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        ui.tasks.notes.set_entries(vec![
+            super::super::notes::Entry {
+                name: "P-alpha.md".into(),
+                bytes: 10,
+                mtime: 200,
+            },
+            super::super::notes::Entry {
+                name: "R-beta.md".into(),
+                bytes: 10,
+                mtime: 100,
+            },
+        ]);
+        ui.tasks.focus = ListFocus::Notes;
+        assert!(notes_search_key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)
+        ));
+        assert!(ui.tasks.notes.searching);
+        for ch in ['b', 'e', 't', 'a'] {
+            assert!(notes_search_key(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+            ));
+        }
+        assert_eq!(ui.tasks.notes.query, "beta");
+        assert_eq!(ui.tasks.notes.visible_len(), 1);
+        assert!(super::super::notes::same_note(
+            ui.tasks.notes.selected.as_deref().unwrap(),
+            "R-beta.md"
+        ));
+        let text = render_rows(&mut ui).join("\n");
+        assert!(text.contains("/ beta"), "{text}");
+        assert!(text.contains("R-beta"), "{text}");
+        assert!(!text.contains("P-alpha"), "{text}");
+
+        // Enter 退出输入态但保留过滤结果。
+        assert!(notes_search_key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        assert!(!ui.tasks.notes.searching);
+        assert_eq!(ui.tasks.notes.query, "beta");
+
+        // 非输入态按 Esc 清除搜索词并恢复全部活跃笔记。
+        assert!(notes_search_key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        ));
+        assert!(ui.tasks.notes.query.is_empty());
+        assert_eq!(ui.tasks.notes.visible_len(), 2);
     }
 
     fn screen_rows(ui: &mut UiState, width: u16, height: u16) -> Vec<String> {
