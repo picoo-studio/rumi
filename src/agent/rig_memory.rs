@@ -762,7 +762,16 @@ pub(crate) fn is_context_overflow(error: &str) -> bool {
         || lower.contains("context_length")
 }
 
-pub(crate) fn log_memory(rec: Option<&Arc<Rec>>, prepared: &PreparedContext, overflow_retry: bool) {
+/// 记一条上下文预算事件。工具面三项（下发数、按需数、schema 字符数）一并落盘，
+/// 用来发现“schema 又长胖但估算没跟上”的回退。
+pub(crate) fn log_memory(
+    rec: Option<&Arc<Rec>>,
+    prepared: &PreparedContext,
+    overflow_retry: bool,
+    tools_advertised: usize,
+    tools_deferred: usize,
+    tools_schema_chars: usize,
+) {
     let Some(rec) = rec else {
         return;
     };
@@ -774,6 +783,9 @@ pub(crate) fn log_memory(rec: Option<&Arc<Rec>>, prepared: &PreparedContext, ove
         "checkpoint_updated": prepared.checkpoint_updated,
         "tokens_before": prepared.tokens_before,
         "tokens_after": prepared.tokens_after,
+        "tools_advertised": tools_advertised,
+        "tools_deferred": tools_deferred,
+        "tools_schema_chars": tools_schema_chars,
         "elapsed_ms": prepared.elapsed_ms,
         "overflow_retry": overflow_retry,
     });
@@ -1232,7 +1244,7 @@ mod tests {
             tokens_after: 21_000,
             elapsed_ms: 42,
         };
-        log_memory(Some(&rec), &prepared, true);
+        log_memory(Some(&rec), &prepared, true, 7, 3, 12_345);
         drop(rec);
         // Find the turn log file and ensure the event is numeric / boolean only.
         let mut found = false;

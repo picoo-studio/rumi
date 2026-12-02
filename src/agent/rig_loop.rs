@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -5,6 +6,7 @@ use reqwest::Url;
 use rig_agent::completion::PromptError;
 use rig_agent::AgentBuilder;
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::tool::DynamicTool;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
@@ -156,22 +158,28 @@ pub(crate) async fn run(
     let mut pending_feedback: Option<String> = None;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
-    let mut tools = crate::agent::tools::advertised_rig_for_session(
+    let core_tools = crate::agent::tools::advertised_rig_for_session(
         opts.kind,
         opts.allow_tools,
         &opts.cwd,
         shell_timeout,
         opts.task_id.as_deref(),
     );
-    if opts.allow_tools && opts.kind != "foreground" {
-        tools.extend(rmcp.tools.iter().cloned());
-    }
-    let tools_blob = compose_tools_blob(&rmcp);
+    let mcp_tools = if opts.allow_tools && opts.kind != "foreground" {
+        rmcp.tools.clone()
+    } else {
+        Vec::new()
+    };
+    let mut tool_face = ToolFace::new(core_tools, mcp_tools);
 
     let mut overflowed = false;
     loop {
+        // 工具面每轮重建：按需装载的 MCP 工具下一轮就进 schema。
+        let (tools, deferred) = tool_face.split();
+        let tools_blob = compose_tools_blob(&tools);
         let mut preamble = session_preamble(config);
         preamble.push_str(&crate::agent::model_catalog::block(&model_ids));
+        preamble.push_str(&deferred_tools_block(&deferred));
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
@@ -221,7 +229,14 @@ pub(crate) async fn run(
             }
         }
         prepared.elapsed_ms = started.elapsed().as_millis() as u64;
-        log_memory(opts.rec.as_ref(), &prepared, overflowed);
+        log_memory(
+            opts.rec.as_ref(),
+            &prepared,
+            overflowed,
+            tools.len(),
+            deferred.len(),
+            tools_blob.chars().count(),
+        );
 
         let mut run = agent.prompt(opts.prompt.as_str()).max_turns(RIG_MAX_TURNS);
         if !prepared.history.is_empty() {
@@ -246,6 +261,11 @@ pub(crate) async fn run(
                 let message = format!("Rig loop 失败：{error}");
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
+                    continue;
+                }
+                if let Some(feedback) = tool_face.activate(&error) {
+                    // 按需工具：装载后重跑一轮，不算换路失败。
+                    pending_feedback = Some(feedback);
                     continue;
                 }
                 if let Some(feedback) = handle_unknown_tool_call(&error, &rmcp) {
@@ -281,19 +301,91 @@ impl Drop for PlanNoticeGuard {
     }
 }
 
-fn compose_tools_blob(rmcp: &crate::agent::rig_rmcp::Loaded) -> String {
-    let mut tools_blob = crate::agent::tools::advertised().to_string();
-    if !rmcp.tools.is_empty() {
-        let mut names: Vec<_> = rmcp
-            .tools
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
-        names.sort();
-        tools_blob.push_str("\n# mcp_tools: ");
-        tools_blob.push_str(&names.join(","));
+/// 估算用的工具编码：按这一轮真正下发的 schema 序列化，含 MCP 工具。
+///
+/// 旧实现只序列化 rumi 核心工具、MCP 侧仅追加一行名字，少算约 100KB（≈27K token），
+/// 压缩阈值因此永远达不到，历史一路涨到超窗（实测 13.6% 请求超 128K）。
+fn compose_tools_blob(tools: &[DynamicTool]) -> String {
+    let definitions: Vec<serde_json::Value> = tools
+        .iter()
+        .map(|tool| {
+            let definition = tool.definition();
+            json!({
+                "name": definition.name.as_str(),
+                "description": definition.description,
+                "parameters": definition.parameters,
+            })
+        })
+        .collect();
+    serde_json::to_string(&definitions).unwrap_or_default()
+}
+
+/// MCP 工具数超过这个值才转两级加载：常驻 rumi 与编码工具，MCP 只列名字。
+/// 阈值取 8：小规模安装（一两个 server、几个工具）schema 只有几 KB，
+/// 为省这点体积付出的首调往返不划算。
+const DEFER_MCP_TOOLS_MIN: usize = 8;
+
+/// 本轮的工具面：rumi 核心与编码工具常驻，MCP 工具按需装载。
+struct ToolFace {
+    core: Vec<DynamicTool>,
+    mcp: Vec<DynamicTool>,
+    active: BTreeSet<String>,
+}
+
+impl ToolFace {
+    fn new(core: Vec<DynamicTool>, mcp: Vec<DynamicTool>) -> Self {
+        let mut active = BTreeSet::new();
+        if mcp.len() < DEFER_MCP_TOOLS_MIN {
+            for tool in &mcp {
+                active.insert(tool.name().as_str().to_string());
+            }
+        }
+        Self { core, mcp, active }
     }
-    tools_blob
+
+    /// 这一轮下发的工具，以及被压成名字清单的 MCP 工具名。
+    fn split(&self) -> (Vec<DynamicTool>, Vec<String>) {
+        let mut tools = self.core.clone();
+        let mut deferred = Vec::new();
+        for tool in &self.mcp {
+            let name = tool.name().as_str();
+            if self.active.contains(name) {
+                tools.push(tool.clone());
+            } else {
+                deferred.push(name.to_string());
+            }
+        }
+        deferred.sort();
+        (tools, deferred)
+    }
+
+    /// 模型按名调了没展开的工具：装载它，下一轮即可正常调用。
+    fn activate(&mut self, error: &PromptError) -> Option<String> {
+        let PromptError::UnknownToolCall { tool_name, .. } = error else {
+            return None;
+        };
+        let known = self
+            .mcp
+            .iter()
+            .any(|tool| tool.name().as_str() == tool_name.as_str());
+        if !known || !self.active.insert(tool_name.to_string()) {
+            return None;
+        }
+        Some(format!(
+            "工具 `{tool_name}` 已按需装载，现在可以直接调用它；请重新发起这次调用。"
+        ))
+    }
+}
+
+/// 名字清单：告诉模型这些工具存在、可以按名调，但不下发 schema。
+fn deferred_tools_block(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n# 按需工具（只列名字，schema 未展开）：{}\n用到其中某个工具时直接按名字调用，系统会自动装载后重试，不需要事先申请。\n",
+        names.join(",")
+    )
 }
 
 fn handle_unknown_tool_call(
@@ -525,5 +617,106 @@ mod tests {
         )
         .expect("feedback");
         assert!(feedback.contains("当前系统没有工具"));
+    }
+
+    fn fake_tool(name: &str) -> DynamicTool {
+        DynamicTool::new(
+            rig_core::message::ToolName::new(name).expect("valid tool name"),
+            "fictional description",
+            json!({
+                "type":"object",
+                "properties":{"fictional_param":{"type":"string","description":"fictional"}}
+            }),
+            |_| Box::pin(async { Ok(rig_core::tool::ToolOutput::text("fictional result")) }),
+        )
+    }
+
+    /// 估算必须看到真正下发的 schema：只算名字会少算 100KB，压缩阈值永远达不到。
+    #[test]
+    fn tools_blob_serializes_real_schema_not_just_names() {
+        let blob = compose_tools_blob(&[fake_tool("mcp_fictional_wide_schema")]);
+        assert!(blob.contains("mcp_fictional_wide_schema"));
+        assert!(blob.contains("fictional_param"));
+        assert!(blob.contains("fictional description"));
+        assert!(blob.len() > 100, "blob is {} B", blob.len());
+    }
+
+    #[test]
+    fn small_mcp_set_is_advertised_eagerly() {
+        let core = vec![fake_tool("rumi_task")];
+        let mcp: Vec<DynamicTool> = (0..3).map(|i| fake_tool(&format!("mcp_t{o}", o = i))).collect();
+        let face = ToolFace::new(core, mcp);
+        let (tools, deferred) = face.split();
+        assert_eq!(tools.len(), 4);
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn large_mcp_set_is_deferred_until_called() {
+        let core = vec![fake_tool("rumi_task")];
+        let mcp: Vec<DynamicTool> = (0..DEFER_MCP_TOOLS_MIN)
+            .map(|i| fake_tool(&format!("mcp_t{o}", o = i)))
+            .collect();
+        let mut face = ToolFace::new(core, mcp);
+        let (tools, deferred) = face.split();
+        assert_eq!(tools.len(), 1, "只有常驻工具");
+        assert_eq!(deferred.len(), DEFER_MCP_TOOLS_MIN);
+
+        let feedback = face.activate(&unknown_error("mcp_t3")).expect("feedback");
+        assert!(feedback.contains("已按需装载"));
+        let (tools, deferred) = face.split();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(deferred.len(), DEFER_MCP_TOOLS_MIN - 1);
+
+        // 重复激活不再回灌，系统外工具不激活：两者都不能让循环空转。
+        assert!(face.activate(&unknown_error("mcp_t3")).is_none());
+        assert!(face.activate(&unknown_error("fictional_absent")).is_none());
+    }
+
+    #[test]
+    fn deferred_block_lists_names_only() {
+        assert!(deferred_tools_block(&[]).is_empty());
+        let block = deferred_tools_block(&["a".to_string(), "b".to_string()]);
+        assert!(block.contains("a,b"));
+        assert!(block.contains("按需"));
+    }
+
+    /// 手工探测用：量一遍真实工具面体积（需联网连 MCP）。
+    /// `cargo test --lib probe_tool_schema_sizes -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn probe_tool_schema_sizes() {
+        let path = std::env::var("RUMI_PROBE_MCP").unwrap_or_else(|_| {
+            format!("{}/.rumi/mcp.json", std::env::var("HOME").unwrap())
+        });
+        let body = std::fs::read_to_string(&path).expect("read mcp.json");
+        let loaded = crate::agent::rig_rmcp::load(Some(&body)).await;
+        println!("warnings {:?}", loaded.warnings);
+        let core = crate::agent::tools::advertised_rig_for_session(
+            "task",
+            true,
+            std::path::Path::new("/tmp"),
+            ShellTimeoutSettings::from_config(&ChatConfig::default()),
+            None,
+        );
+        println!(
+            "core {} tools {} B",
+            core.len(),
+            compose_tools_blob(&core).len()
+        );
+        println!(
+            "mcp  {} tools {} B",
+            loaded.tools.len(),
+            compose_tools_blob(&loaded.tools).len()
+        );
+        let face = ToolFace::new(core, loaded.tools);
+        let (tools, deferred) = face.split();
+        println!(
+            "eager {} tools {} B + deferred names {} ({} B)",
+            tools.len(),
+            compose_tools_blob(&tools).len(),
+            deferred.len(),
+            deferred_tools_block(&deferred).len()
+        );
     }
 }

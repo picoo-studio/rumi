@@ -140,9 +140,10 @@ struct TaskArgs {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
-    runner: Option<String>,
-    #[serde(default)]
     assignee_bot: Option<String>,
+    /// 以下三个旧名不在 schema 里下发，只做兼容解析（老调用方仍能用）。
+    #[serde(default)]
+    runner: Option<String>,
     #[serde(default)]
     handoff_to_bot: Option<String>,
     #[serde(default)]
@@ -210,10 +211,7 @@ impl Tool for Task {
                 "action":{"type":"string","enum":["create","list","board","show","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create; optional note for handoff"},
-                "runner":{"type":"string","description":"Deprecated alias of assignee_bot"},
-                "assignee_bot":{"type":"string","description":"Optional assignee for create: rumi or a bot name (preferred over runner). Omit to let the hub pick; rumi when nobody is online"},
-                "handoff_to_bot":{"type":"string","description":"Required by action=handoff; bot target to take over mid-run"},
-                "reassign_to_bot":{"type":"string","description":"Required by action=reassign; the new assignee (rumi, a configured bot, or an online device). assignee_bot/runner are accepted aliases"},
+                "assignee_bot":{"type":"string","description":"Optional assignee for create, and the target for handoff/reassign: rumi or a bot name. Omit to let the hub pick; rumi when nobody is online"},
                 "to":{"type":"string","description":"Optional DM target"},
                 "priority":{"type":"integer","description":"Optional task priority"},
                 "resources":{"type":"array","items":{"type":"string"}},
@@ -636,41 +634,41 @@ fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
         return Ok(String::new());
     }
     if !rumi_core::protocol::valid_runner(&raw) {
-        return Err("assignee_bot/runner 非法（需 1-24 字符，不能含空白或 /）".into());
+        return Err("assignee_bot 非法（需 1-24 字符，不能含空白或 /）".into());
     }
     Ok(raw)
 }
 
 fn require_handoff_to_bot(args: &TaskArgs) -> Result<String, String> {
     let bot = args
-        .handoff_to_bot
+        .assignee_bot
         .as_deref()
-        .or(args.assignee_bot.as_deref())
+        .or(args.handoff_to_bot.as_deref())
         .or(args.runner.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or("handoff 需要 handoff_to_bot")?
+        .ok_or("handoff 需要 assignee_bot")?
         .to_string();
     if !rumi_core::protocol::valid_runner(&bot) {
-        return Err("handoff_to_bot 非法（需 1-24 字符，不能含空白或 /）".into());
+        return Err("assignee_bot 非法（需 1-24 字符，不能含空白或 /）".into());
     }
     Ok(bot)
 }
 
 fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
     let bot = args
-        .reassign_to_bot
+        .assignee_bot
         .as_deref()
-        .or(args.assignee_bot.as_deref())
+        .or(args.reassign_to_bot.as_deref())
         .or(args.runner.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or("reassign 需要 reassign_to_bot")?
+        .ok_or("reassign 需要 assignee_bot")?
         .to_string();
     if !(rumi_core::protocol::valid_runner(&bot)
         || rumi_core::protocol::is_device_agent_target(&bot))
     {
-        return Err("reassign_to_bot 非法（需 rumi、已配置的 bot 名称，或在线设备目标）".into());
+        return Err("assignee_bot 非法（需 rumi、已配置的 bot 名称，或在线设备目标）".into());
     }
     Ok(bot)
 }
@@ -1467,7 +1465,7 @@ mod tests {
             ),
             (
                 json!({"action":"handoff","task_id":"fictional-task"}),
-                "handoff 需要 handoff_to_bot",
+                "handoff 需要 assignee_bot",
             ),
             (
                 json!({"action":"answer","task_id":"fictional-task"}),
