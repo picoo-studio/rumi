@@ -18,8 +18,14 @@ use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
-/// 回给模型的工具输出上限（字符）。超过则截断，避免把整段结果送进下一次补全。
-pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 48 * 1024;
+/// 回给模型的工具输出上限（字符）。超过则裁剪，避免把整段结果送进下一次补全。
+pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 16 * 1024;
+/// 结构化裁剪时单个字符串字段的保留上限（字符）。
+const TOOL_RESULT_FIELD_MAX_CHARS: usize = 400;
+/// 留给「已裁剪」提示的字符数。
+const TOOL_RESULT_NOTICE_CHARS: usize = 200;
+/// 极端结构退化时的二次压缩上限。
+const TOOL_RESULT_FIELD_FLOOR_CHARS: usize = 80;
 /// 写进轮次日志的失败原因上限（字符）。正文已经过脱敏。
 const LOG_REASON_MAX_CHARS: usize = 240;
 /// 工具事件目标摘要上限（低于 dispatch_log 的 96 字符校验上限）。
@@ -327,13 +333,129 @@ pub(crate) fn clip_tool_result(text: &str, max_chars: usize) -> (String, bool) {
     if text.chars().count() <= max_chars {
         return (text.to_string(), false);
     }
-    let kept: String = text.chars().take(max_chars).collect();
-    let notice = format!(
-        "\n…（已截断：原始 {} 字节，已保留前 {} 字。请分段读取，或用 since/last_seq 续读。）",
-        text.len(),
-        max_chars
-    );
-    (format!("{kept}{notice}"), true)
+    // 先试结构化裁剪：输出仍是合法 JSON，模型能解析，不会因残缺 JSON 重试。
+    if let Some(clipped) = shrink_json(text, max_chars) {
+        return (clipped, true);
+    }
+    (shrink_text(text, max_chars), true)
+}
+
+fn encoded_chars(value: &Value) -> usize {
+    serde_json::to_string(value)
+        .map(|text| text.chars().count())
+        .unwrap_or(0)
+}
+
+/// 保持 JSON 合法：先把长字符串字段压短，再从最大的数组尾部丢元素，最后打标记。
+fn shrink_json(text: &str, max_chars: usize) -> Option<String> {
+    let mut value: Value = serde_json::from_str(text.trim()).ok()?;
+    let original_bytes = text.len();
+    clip_strings(&mut value, TOOL_RESULT_FIELD_MAX_CHARS);
+    let mut dropped = 0usize;
+    while encoded_chars(&value) + TOOL_RESULT_NOTICE_CHARS > max_chars {
+        if dropped >= 4096 || !drop_largest_array_tail(&mut value, 4) {
+            break;
+        }
+        dropped += 1;
+    }
+    if encoded_chars(&value) + TOOL_RESULT_NOTICE_CHARS > max_chars {
+        clip_strings(&mut value, TOOL_RESULT_FIELD_FLOOR_CHARS);
+    }
+    mark_clipped(&mut value, original_bytes, dropped);
+    let out = serde_json::to_string(&value).ok()?;
+    (out.chars().count() <= max_chars + TOOL_RESULT_NOTICE_CHARS).then_some(out)
+}
+
+fn clip_strings(value: &mut Value, max_chars: usize) {
+    match value {
+        Value::String(text) => {
+            let count = text.chars().count();
+            if count > max_chars {
+                let kept: String = text.chars().take(max_chars).collect();
+                *text = format!("{kept}…（+{} 字）", count - max_chars);
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| clip_strings(item, max_chars)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| clip_strings(item, max_chars)),
+        _ => {}
+    }
+}
+
+/// 从最大的数组尾部丢一个元素；只在对象/数组里向下找，深度有限避免病态结构。
+fn drop_largest_array_tail(value: &mut Value, depth: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            if items.len() <= 1 {
+                return false;
+            }
+            items.pop();
+            true
+        }
+        Value::Object(map) if depth > 0 => {
+            let direct = map
+                .iter()
+                .filter(|(_, value)| {
+                    value.is_array() && value.as_array().is_some_and(|a| a.len() > 1)
+                })
+                .max_by_key(|(_, value)| encoded_chars(value))
+                .map(|(key, _)| key.clone());
+            if let Some(key) = direct {
+                return drop_largest_array_tail(map.get_mut(&key).unwrap(), depth - 1);
+            }
+            let nested: Vec<String> = map
+                .iter()
+                .filter(|(_, value)| value.is_object())
+                .map(|(key, _)| key.clone())
+                .collect();
+            nested
+                .into_iter()
+                .any(|key| drop_largest_array_tail(map.get_mut(&key).unwrap(), depth - 1))
+        }
+        _ => false,
+    }
+}
+
+fn mark_clipped(value: &mut Value, original_bytes: usize, dropped: usize) {
+    let note = "结果已按结构裁剪，内容不完整；需要全文请缩小范围重查，或用 since/last_seq 续读。";
+    match value {
+        Value::Array(items) => {
+            let items = std::mem::take(items);
+            *value = json!({
+                "truncated": true,
+                "original_bytes": original_bytes,
+                "dropped_elements": dropped,
+                "truncated_note": note,
+                "items": items,
+            });
+        }
+        Value::Object(map) => {
+            map.insert("truncated".into(), json!(true));
+            map.insert("original_bytes".into(), json!(original_bytes));
+            if dropped > 0 {
+                map.insert("dropped_elements".into(), json!(dropped));
+            }
+            map.insert("truncated_note".into(), json!(note));
+        }
+        _ => {}
+    }
+}
+
+/// 非 JSON 文本的回退：按行收尾，不切出半行，并给出续读提示。
+fn shrink_text(text: &str, max_chars: usize) -> String {
+    let budget = max_chars.saturating_sub(TOOL_RESULT_NOTICE_CHARS);
+    let head: String = text.chars().take(budget).collect();
+    let cut = match head.rfind('\n') {
+        Some(pos) if pos > head.len() / 2 => &head[..pos],
+        None | Some(_) => head.as_str(),
+    };
+    format!(
+        "{cut}\n…（已裁剪：原始 {} 字节，非结构化文本只保留前段。请缩小范围重查，或用 since/last_seq 续读。）",
+        text.len()
+    )
 }
 
 pub(crate) fn tool_event_result(failed: bool, truncated: bool, elapsed_ms: u64) -> String {
@@ -850,15 +972,70 @@ mod tests {
 
     #[test]
     fn clip_tool_result_notes_original_bytes() {
-        let text = "fictional-".repeat(80);
-        let (clipped, truncated) = clip_tool_result(&text, 32);
+        let text = "fictional-line\n".repeat(80);
+        let (clipped, truncated) = clip_tool_result(&text, 400);
         assert!(truncated);
-        assert!(clipped.contains("已截断"));
+        assert!(clipped.contains("已裁剪"));
         assert!(clipped.contains(&format!("原始 {} 字节", text.len())));
         assert!(clipped.contains("since/last_seq"));
-        let kept: String = text.chars().take(32).collect();
-        assert!(clipped.starts_with(&kept));
-        assert!(clipped.chars().count() > 32);
+        assert!(clipped.starts_with("fictional-line\n"));
+        assert!(clipped.chars().count() < text.chars().count());
+    }
+
+    #[test]
+    fn clip_tool_result_keeps_json_valid_when_array_is_huge() {
+        let rows: Vec<Value> = (0..200)
+            .map(|i| json!({"ts": i, "type": "ai_message", "text": "fictional-row".repeat(20)}))
+            .collect();
+        let text = json!({"messages": rows, "total": 200}).to_string();
+        assert!(text.chars().count() > 40_000);
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        let parsed: Value =
+            serde_json::from_str(&clipped).expect("clipped output must stay valid JSON");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["original_bytes"], text.len());
+        assert!(parsed["dropped_elements"].as_u64().unwrap() > 0);
+        assert!(parsed["truncated_note"]
+            .as_str()
+            .unwrap()
+            .contains("since/last_seq"));
+        assert!(parsed["messages"].as_array().unwrap().len() < 200);
+        assert!(clipped.chars().count() < TOOL_RESULT_MAX_CHARS + 400);
+    }
+
+    #[test]
+    fn clip_tool_result_shrinks_long_string_fields_keeping_structure() {
+        let text = json!({
+            "content": [{"type": "text", "text": "fictional-body".repeat(2000)}],
+            "isError": false
+        })
+        .to_string();
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        let parsed: Value =
+            serde_json::from_str(&clipped).expect("clipped output must stay valid JSON");
+        assert_eq!(parsed["isError"], false);
+        assert_eq!(parsed["content"][0]["type"], "text");
+        let body = parsed["content"][0]["text"].as_str().unwrap();
+        assert!(body.chars().count() < 700);
+        assert!(body.ends_with("字）"));
+        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
+    }
+
+    #[test]
+    fn clip_tool_result_does_not_cut_plain_text_mid_line() {
+        let text = (0..200)
+            .map(|i| format!("fictional-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (clipped, truncated) = clip_tool_result(&text, 600);
+        assert!(truncated);
+        let head = clipped.split("\n…（已裁剪").next().unwrap();
+        for line in head.lines() {
+            assert!(line.starts_with("fictional-line-"), "partial line: {line}");
+        }
+        assert!(clipped.contains("since/last_seq"));
     }
 
     #[test]

@@ -161,7 +161,12 @@ pub(crate) async fn execute_with_task(
             let history = client
                 .get_chat_message_history(&session_id, page, size)
                 .await?;
-            Ok(json!({"messages":history.messages,"total":history.total}))
+            let mut body =
+                crate::aide::condense_history(&history.messages, crate::aide::HISTORY_MAX_CHARS);
+            body["total"] = json!(history.total);
+            body["page"] = json!(page);
+            body["size"] = json!(size);
+            Ok(body)
         }
         Action::Send {
             session_id,

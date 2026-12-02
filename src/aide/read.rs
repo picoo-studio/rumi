@@ -6,6 +6,10 @@ use std::collections::HashSet;
 pub(crate) const GET_EVENT_TAIL_COUNT: usize = 20;
 /// 事件数组 JSON 的字符上限；超了再从更早的事件往下丢。
 pub(crate) const GET_EVENTS_MAX_CHARS: usize = 16 * 1024;
+/// history 单行正文上限（字符）：够看清内容，又不会一行顶满上下文。
+pub(crate) const HISTORY_LINE_MAX_CHARS: usize = 200;
+/// history 一次回传的 JSON 字符预算，与 get 的 events 预算同口径。
+pub(crate) const HISTORY_MAX_CHARS: usize = GET_EVENTS_MAX_CHARS;
 
 impl Client {
     /// Read-only equivalent of get_aide_session. Cursor is event time, never history seq.
@@ -60,6 +64,100 @@ impl Client {
         }
         Err(Error::Response)
     }
+}
+
+/// 把一页 history 压成结构化行 `{ts,type,text 前 N 字}`，再按字符预算取尾段。
+/// 认不出的行整体降级成普通文本，不报错：history 原本不因格式失败。
+pub(crate) fn condense_history(messages: &[Value], max_chars: usize) -> Value {
+    let mut rows = Vec::new();
+    for message in messages {
+        let mut events = Vec::new();
+        if collect(message, &mut events).is_err() || events.is_empty() {
+            events = vec![message.clone()];
+        }
+        rows.extend(events.iter().map(condense_event));
+    }
+    // 时间戳齐全时按时间升序，缺时间戳就保持服务端原序。
+    if rows.iter().all(|row| row["ts"].as_u64().is_some()) {
+        rows.sort_by_key(|row| row["ts"].as_u64().unwrap());
+    }
+    let mut start = rows.len();
+    let mut used = 0usize;
+    while start > 0 {
+        let chars = rows[start - 1].to_string().chars().count();
+        if used + chars > max_chars && start < rows.len() {
+            break;
+        }
+        used += chars;
+        start -= 1;
+    }
+    let shown: Vec<Value> = rows[start..].to_vec();
+    let omitted = start;
+    let mut body = json!({
+        "messages": shown,
+        "shown": shown.len(),
+        "omitted": omitted,
+        "line_max_chars": HISTORY_LINE_MAX_CHARS,
+    });
+    if omitted > 0 {
+        body["truncated"] = json!(true);
+        body["note"] = json!(format!(
+            "只保留最近 {} 条，更早有 {} 条省略（page 越大越早）；用 page/size 翻页，或 get + since 续读。",
+            shown.len(),
+            omitted
+        ));
+    }
+    body
+}
+
+fn condense_event(event: &Value) -> Value {
+    let kind = event["type"].as_str().unwrap_or("unknown");
+    let (text, clipped) = clip_line(&event_text(event));
+    let mut row = json!({"type":kind,"text":text});
+    if let Some(ts) = event["timestamp"].as_u64() {
+        row["ts"] = json!(ts);
+    }
+    if clipped {
+        row["clipped"] = json!(true);
+    }
+    row
+}
+
+fn event_text(event: &Value) -> String {
+    if let Some(message) = event_message(event) {
+        return message.to_string();
+    }
+    for key in ["text", "content"] {
+        if let Some(text) = event[key].as_str() {
+            return text.to_string();
+        }
+    }
+    event.to_string()
+}
+
+fn clip_line(text: &str) -> (String, bool) {
+    let count = text.chars().count();
+    if count <= HISTORY_LINE_MAX_CHARS {
+        return (text.to_string(), false);
+    }
+    let kept: String = text.chars().take(HISTORY_LINE_MAX_CHARS).collect();
+    (
+        format!("{kept}…（+{} 字）", count - HISTORY_LINE_MAX_CHARS),
+        true,
+    )
+}
+
+/// 事件正文：优先 message 字段，其次 ops 里的 `/message`。get 的摘要和 history 压缩共用。
+pub(crate) fn event_message(event: &Value) -> Option<&str> {
+    event["message"].as_str().or_else(|| {
+        event["ops"].as_array().and_then(|ops| {
+            ops.iter().find_map(|op| {
+                (op["op"] == "set" && op["path"] == "/message")
+                    .then(|| op["value"].as_str())
+                    .flatten()
+            })
+        })
+    })
 }
 
 fn collect(value: &Value, events: &mut Vec<Value>) -> Result<(), Error> {
@@ -141,7 +239,7 @@ fn summarize(
                 }
             }
             Some("ai_message") => {
-                last_message = extract_message(event);
+                last_message = event_message(event);
             }
             Some("ai_question") => question = event.clone(),
             Some("status_bar")
@@ -189,18 +287,6 @@ fn summarize(
     if window.omitted > 0 {
         body["events_note"] = json!("仅保留最近增量；更早事件已省略。可用 since/last_seq 续读。");
     }
-
-    fn extract_message(event: &Value) -> Option<&str> {
-        event["message"].as_str().or_else(|| {
-            event["ops"].as_array().and_then(|ops| {
-                ops.iter().find_map(|op| {
-                    (op["op"] == "set" && op["path"] == "/message")
-                        .then(|| op["value"].as_str())
-                        .flatten()
-                })
-            })
-        })
-    }
     Ok(body)
 }
 
@@ -244,6 +330,58 @@ mod tests {
 
     fn event(ts: u64, message: &str) -> Value {
         json!({"type":"ai_message","message":message,"timestamp":ts})
+    }
+
+    #[test]
+    fn condense_history_rows_keep_ts_type_and_short_text() {
+        let events = vec![
+            event(10, &"fictional-long-".repeat(40)),
+            json!({"type":"ai_question","timestamp":20,"message":"fictional-question"}),
+        ];
+        let out = condense_history(&[history(&events)], HISTORY_MAX_CHARS);
+        let rows = out["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["ts"], 10);
+        assert_eq!(rows[0]["type"], "ai_message");
+        assert_eq!(rows[0]["clipped"], true);
+        let text = rows[0]["text"].as_str().unwrap();
+        assert!(text.chars().count() > HISTORY_LINE_MAX_CHARS);
+        assert!(text.contains("字）"));
+        assert_eq!(rows[1]["type"], "ai_question");
+        assert_eq!(rows[1]["text"], "fictional-question");
+        assert!(rows[1].get("clipped").is_none());
+        assert_eq!(out["omitted"], 0);
+        assert!(out.get("truncated").is_none());
+    }
+
+    #[test]
+    fn condense_history_keeps_tail_within_budget_and_notes_omitted() {
+        let events: Vec<_> = (1..=40)
+            .map(|i| event(i * 10, &format!("fictional-body-{i}-").repeat(5)))
+            .collect();
+        let out = condense_history(&[history(&events)], 1200);
+        let rows = out["messages"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(out.to_string().chars().count() < 2000);
+        assert_eq!(out["shown"], rows.len());
+        assert_eq!(out["omitted"], 40 - rows.len());
+        assert_eq!(out["truncated"], true);
+        assert_eq!(rows.last().unwrap()["ts"], 400);
+        assert!(out["note"].as_str().unwrap().contains("page"));
+    }
+
+    #[test]
+    fn condense_history_falls_back_on_unknown_shape() {
+        let messages = vec![
+            json!({"whatever":{"deep":[1,2,3]}}),
+            history(&[event(7, "fictional-ok")]),
+        ];
+        let out = condense_history(&messages, HISTORY_MAX_CHARS);
+        let rows = out["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["type"], "unknown");
+        assert!(rows[0]["text"].as_str().unwrap().contains("whatever"));
+        assert_eq!(rows[1]["ts"], 7);
     }
 
     #[test]
