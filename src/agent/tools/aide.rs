@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话，用 session_id 标识。绑定任务的会话只在我们这边还没发过消息时允许 send 一次（AIDE 自己的欢迎语不算），之后 send/answer 都会被拒；任务卡待确认项走 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复。create 只收 title。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话，用 session_id 标识。绑定任务的会话只在我们这边还没发过消息时允许 send 一次（AIDE 自己的欢迎语不算），之后 send/answer 都会被拒；任务卡待确认项走 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复。answer 会先回读服务端待确认提问，自动带上 question_id；会话不在待确认状态、或回答和选项不匹配时直接报错，别重复重试。create 只收 title。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
     }
 
     fn parameters(&self) -> Value {

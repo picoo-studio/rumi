@@ -1113,3 +1113,238 @@ fn aide_rustls_provider_init_is_reentrant() {
     crate::init_rustls_crypto_provider();
     crate::init_rustls_crypto_provider();
 }
+
+fn fictional_pending_question() -> Value {
+    json!({
+        "type": "ai_question",
+        "event_id": "EVENT-fictional-question",
+        "timestamp": 20,
+        "questions": [{
+            "id": "call_fictional",
+            "name": "计划交付包是否通过？",
+            "type": "single",
+            "allow_custom": true,
+            "custom_option": {"placeholder":"请输入你的回答…","value":""},
+            "options": [
+                {"label":"通过","value":"通过","description":"fictional"},
+                {"label":"跳过","value":"跳过","description":"fictional"}
+            ]
+        }]
+    })
+}
+
+#[test]
+fn aide_answer_items_use_server_question_id_and_option_value() {
+    let items = answer_items(&fictional_pending_question(), " 通过 ").unwrap();
+    assert_eq!(
+        items,
+        vec![json!({
+            "type":"ai_question","question_id":"call_fictional","answer":"通过"
+        })]
+    );
+}
+
+#[test]
+fn aide_answer_items_translate_option_label_to_value() {
+    let question = json!({
+        "type":"ai_question","timestamp":20,
+        "questions":[{"id":"call_fictional","type":"single","options":[
+            {"label":"通过","value":"approve"},
+            {"label":"跳过","value":"skip"}
+        ]}]
+    });
+    let items = answer_items(&question, "跳过").unwrap();
+    assert_eq!(items[0]["question_id"], "call_fictional");
+    assert_eq!(items[0]["answer"], "skip");
+}
+
+#[test]
+fn aide_answer_items_join_multiple_choices_with_semicolon() {
+    let question = json!({
+        "type":"ai_question","timestamp":20,
+        "questions":[{"id":"call_fictional","type":"multiple","options":[
+            {"label":"A","value":"A"},{"label":"B","value":"B"}
+        ]}]
+    });
+    let items = answer_items(&question, "A; B").unwrap();
+    assert_eq!(items[0]["answer"], "A; B");
+}
+
+#[test]
+fn aide_answer_items_reject_unmatched_choice_when_custom_is_closed() {
+    let question = json!({
+        "type":"ai_question","timestamp":20,
+        "questions":[{"id":"call_fictional","type":"single","options":[
+            {"label":"通过","value":"通过"},{"label":"跳过","value":"跳过"}
+        ]}]
+    });
+    let error = answer_items(&question, "看着还行").unwrap_err();
+    let Error::Rejected(message) = error else {
+        panic!("expected rejection");
+    };
+    assert!(message.contains("通过 / 跳过"), "{message}");
+}
+
+#[test]
+fn aide_answer_items_keep_custom_text_when_option_allows_it() {
+    let items = answer_items(&fictional_pending_question(), "先不推进，等我确认预算").unwrap();
+    assert_eq!(items[0]["answer"], "先不推进，等我确认预算");
+}
+
+#[test]
+fn aide_pending_question_skips_answered_and_advanced_turns() {
+    let mut answered = fictional_pending_question();
+    answered["answers"] = json!([{"question_id":"call_fictional","answer":"通过"}]);
+    assert!(newest_pending_question(&[answered]).is_none());
+
+    let advanced = vec![
+        fictional_pending_question(),
+        json!({"type":"ai_message","message":"继续执行","timestamp":30}),
+    ];
+    assert!(newest_pending_question(&advanced).is_none());
+
+    let waiting = vec![
+        fictional_pending_question(),
+        json!({"type":"status_bar","status":"done","timestamp":30}),
+        json!({"type":"think","timestamp":31}),
+    ];
+    assert_eq!(
+        newest_pending_question(&waiting).unwrap()["questions"][0]["id"],
+        "call_fictional"
+    );
+}
+
+#[tokio::test]
+async fn aide_answer_resolves_question_id_before_sending() {
+    let fixture = Fixture::new();
+    let mut ws = WsGateway::new().await;
+    let question = fictional_pending_question();
+    let router = Router::new().route(
+        "/v3/max/orca/public/session/:method",
+        post(move |uri: OriginalUri, body: Bytes| {
+            let question = question.clone();
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let data = if uri.0.path().ends_with("/listWorkspaceSessions") {
+                    assert_eq!(request["request"]["sessionIds"], json!(["fictional-session"]));
+                    json!({"sessions":[{"sessionId":"fictional-session","status":"AWAITING_INPUT"}],"total":1})
+                } else {
+                    assert!(uri.0.path().ends_with("/getChatMessageHistory"), "{:?}", uri.0);
+                    assert_eq!(request["request"]["sessionId"], "fictional-session");
+                    json!({"messages":[{"content":{"type":"chat:msg","payload":[{"event":question}]}}],"total":1})
+                };
+                axum::Json(json!({"code":1,"data":data}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = fixture.client(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let magic_link = format!("{}?session_id=fictional-session", ws.url);
+    client
+        .send_answer_with_magic_link(&magic_link, "通过")
+        .await
+        .unwrap();
+    let frame = ws.frame().await;
+    server.abort();
+    assert_eq!(frame["payload"]["type"], "chat:answer");
+    let content = &frame["payload"]["payload"]["message_content"][0];
+    assert_eq!(content["type"], "ai_question");
+    assert_eq!(content["question_id"], "call_fictional");
+    assert_eq!(content["answer"], "通过");
+}
+
+#[tokio::test]
+async fn aide_answer_refuses_when_session_is_not_waiting() {
+    let fixture = Fixture::new();
+    let router = Router::new().route(
+        "/v3/max/orca/public/session/:method",
+        post(move |uri: OriginalUri| async move {
+            assert!(
+                uri.0.path().ends_with("/listWorkspaceSessions"),
+                "{:?}",
+                uri.0
+            );
+            axum::Json(json!({"code":1,"data":{
+                "sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1
+            }}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = fixture.client(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let error = client
+        .send_answer("fictional-session", "通过")
+        .await
+        .unwrap_err();
+    server.abort();
+    let Error::Rejected(message) = error else {
+        panic!("expected rejection");
+    };
+    assert!(message.contains("没有待回答的选项提问"), "{message}");
+}
+
+/// 实网端到端：需要一个正停在 AWAITING_INPUT 的真实会话。
+/// 用法：RUMI_LIVE_SESSION_ID=SES_xxx RUMI_LIVE_ANSWER=通过 \
+///   cargo test --lib aide::tests::aide_live_answer -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "touches the real AIDE service; needs RUMI_LIVE_SESSION_ID"]
+async fn aide_live_answer() {
+    let session_id = std::env::var("RUMI_LIVE_SESSION_ID").expect("RUMI_LIVE_SESSION_ID");
+    let text = std::env::var("RUMI_LIVE_ANSWER").unwrap_or_else(|_| "通过".to_owned());
+    let client = Client::configured().unwrap();
+    let items = client
+        .pending_answer_items(&session_id, &text)
+        .await
+        .unwrap();
+    println!("resolved message_content = {}", json!(items));
+    client.send_answer(&session_id, &text).await.unwrap();
+    println!("answered {session_id} with {}", json!(items));
+}
+
+/// 实网：给真实会话发一条提示，用来复现/确认发送通道。
+/// 用法：RUMI_LIVE_SESSION_ID=SES_xxx RUMI_LIVE_PROMPT='...' \
+///   cargo test --lib aide::tests::aide_live_send -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "touches the real AIDE service; needs RUMI_LIVE_SESSION_ID"]
+async fn aide_live_send() {
+    let session_id = std::env::var("RUMI_LIVE_SESSION_ID").expect("RUMI_LIVE_SESSION_ID");
+    let prompt = std::env::var("RUMI_LIVE_PROMPT").expect("RUMI_LIVE_PROMPT");
+    let client = Client::configured().unwrap();
+    match client.send_prompt(&session_id, &prompt).await {
+        Ok(()) => println!("sent prompt to {session_id}"),
+        Err(error) => println!("send failed: {error}"),
+    }
+}
+
+/// 取自真实会话 SES_2127596848293220352 的 ai_question 事件形状（正文已截短）。
+#[test]
+fn aide_answer_items_work_on_real_server_question_event() {
+    let question = json!({
+        "event_id":"EVENT-9b5ab758-0878-4b5a-aeb5-bfc297b22bff","timestamp":1796125991086i64,
+        "type":"ai_question",
+        "questions":[{
+            "allow_custom":true,
+            "custom_option":{"placeholder":"请输入你的回答…","value":""},
+            "id":"call_bb977638254b448ea6f50a11",
+            "name":"计划交付包：是否通过？",
+            "options":[
+                {"description":"计划通过","label":"通过","value":"通过"},
+                {"description":"跳过审核","label":"跳过","value":"跳过"},
+                {"description":"退回计划","label":"不通过","value":"不通过"}
+            ],
+            "type":"single"
+        }]
+    });
+    let events = vec![question];
+    let pending = newest_pending_question(&events).unwrap();
+    let items = answer_items(pending, "跳过").unwrap();
+    assert_eq!(
+        items,
+        vec![json!({
+            "type":"ai_question",
+            "question_id":"call_bb977638254b448ea6f50a11",
+            "answer":"跳过"
+        })]
+    );
+}

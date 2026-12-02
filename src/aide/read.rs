@@ -160,7 +160,7 @@ pub(crate) fn event_message(event: &Value) -> Option<&str> {
     })
 }
 
-fn collect(value: &Value, events: &mut Vec<Value>) -> Result<(), Error> {
+pub(crate) fn collect(value: &Value, events: &mut Vec<Value>) -> Result<(), Error> {
     if let Some(text) = value.as_str() {
         return collect(
             &serde_json::from_str::<Value>(text).map_err(|_| Error::Response)?,

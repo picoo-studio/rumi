@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 mod read;
-pub(crate) use read::{condense_history, HISTORY_MAX_CHARS};
+pub(crate) use read::{collect, condense_history, HISTORY_MAX_CHARS};
 pub(crate) mod task_session;
 pub use task_session::AideSession;
 
@@ -20,6 +20,9 @@ pub(crate) const NO_USABLE_LOCAL_SENDING_LINK: &str =
     "original session has no usable local sending link; no session was created";
 const SEND_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_ACK_CONFIRM_WINDOW: Duration = Duration::from_millis(1200);
+/// 回答前回读提问时最多翻几页历史：待确认提问就在最新一页，翻多了只是白花往返。
+const PENDING_QUESTION_PAGES: u32 = 3;
+const HISTORY_PAGE_SIZE: u32 = 200;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -454,10 +457,11 @@ impl Client {
         if text.trim().is_empty() {
             return Err(Error::InvalidRequest("text must not be empty"));
         }
+        let answers = self.pending_answer_items(session_id, text).await?;
         self.send_event(
             SendTarget::Session,
             "chat:answer",
-            build_answer_payload(session_id, text, &random_uuid_v4()?),
+            build_answer_payload(session_id, &answers, &random_uuid_v4()?),
         )
         .await
     }
@@ -472,12 +476,78 @@ impl Client {
         }
         let url = parse_magic_link(magic_link)?;
         let session_id = session_id_from_magic_link(&url).unwrap_or_default();
+        // 拿不到 session_id 就无法回读提问，只能按旧格式发出，由服务端兜底。
+        let answers = if session_id.trim().is_empty() {
+            vec![unmatched_answer_item("", text.trim())]
+        } else {
+            self.pending_answer_items(&session_id, text).await?
+        };
         self.send_event(
             SendTarget::MagicLink(url),
             "chat:answer",
-            build_answer_payload(&session_id, text, &random_uuid_v4()?),
+            build_answer_payload(&session_id, &answers, &random_uuid_v4()?),
         )
         .await
+    }
+
+    /// 服务端只认 `message_content[].question_id == ai_question.questions[].id`；
+    /// question_id 为空时服务端仍回「受理」，但会把回答静默丢弃，所以发之前先回读提问。
+    async fn pending_answer_items(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<Vec<Value>, Error> {
+        let sessions = self
+            .list_workspace_sessions(1, 100, Some(&[session_id.to_owned()]))
+            .await?;
+        let state = sessions
+            .sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .and_then(|session| session.status.clone())
+            .unwrap_or_default();
+        if let Some(question) = self.latest_pending_question(session_id, &state).await? {
+            return answer_items(&question, text);
+        }
+        if matches!(state.as_str(), "AWAITING_DECISION" | "AWAITING_APPROVE") {
+            return Err(Error::Rejected(format!(
+                "会话在 {state}，服务端没有选项提问；改用 send 发一条文字决定，answer 只用于选项提问"
+            )));
+        }
+        Err(Error::Rejected(format!(
+            "会话当前状态是 {state}，没有待回答的选项提问；先 get 确认状态，别重复 answer"
+        )))
+    }
+
+    /// 最新一条仍然悬着的 ai_question：已被回答、或提问后已经有新正文的，都不算悬着。
+    async fn latest_pending_question(
+        &self,
+        session_id: &str,
+        state: &str,
+    ) -> Result<Option<Value>, Error> {
+        if !state.starts_with("AWAITING_") {
+            return Ok(None);
+        }
+        let mut latest: Option<Value> = None;
+        for page in 1..=PENDING_QUESTION_PAGES {
+            let history = self
+                .get_chat_message_history(session_id, page, HISTORY_PAGE_SIZE)
+                .await?;
+            let empty = history.messages.is_empty();
+            let mut events = Vec::new();
+            for message in &history.messages {
+                collect(message, &mut events)?;
+            }
+            if let Some(question) = newest_pending_question(&events)
+                .filter(|question| question_is_newer(question, latest.as_ref()))
+            {
+                latest = Some(question.clone());
+            }
+            if latest.is_some() || empty || u64::from(page * HISTORY_PAGE_SIZE) >= history.total {
+                break;
+            }
+        }
+        Ok(latest)
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<(), Error> {
@@ -906,7 +976,7 @@ fn build_prompt_payload(session_id: &str, text: &str, prompt_id: &str) -> Value 
     })
 }
 
-fn build_answer_payload(session_id: &str, text: &str, prompt_id: &str) -> Value {
+fn build_answer_payload(session_id: &str, answers: &[Value], prompt_id: &str) -> Value {
     json!({
         "type": "user_message",
         "mode": "agent",
@@ -916,8 +986,150 @@ fn build_answer_payload(session_id: &str, text: &str, prompt_id: &str) -> Value 
         "prompt_id": prompt_id,
         "lang": "zh-CN",
         "scenario": "code",
-        "message_content": [{"type":"ai_question","question_id":"","answer": text}]
+        "message_content": answers,
     })
+}
+
+fn unmatched_answer_item(question_id: &str, text: &str) -> Value {
+    json!({"type":"ai_question","question_id": question_id,"answer": text})
+}
+
+/// 提问之后已经又跑过一轮（正文/工具/思考），或服务端已记下答案的，都不算悬着的提问。
+fn newest_pending_question(events: &[Value]) -> Option<&Value> {
+    let question = events
+        .iter()
+        .filter(|event| event["type"] == "ai_question")
+        .max_by_key(|event| event_timestamp(event))?;
+    if question["answers"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    let asked_at = event_timestamp(question)?;
+    let advanced = events.iter().any(|event| {
+        matches!(
+            event["type"].as_str(),
+            Some("ai_message" | "tool_use" | "tool_result")
+        ) && event_timestamp(event).is_some_and(|timestamp| timestamp > asked_at)
+    });
+    (!advanced).then_some(question)
+}
+
+fn question_is_newer(question: &Value, latest: Option<&Value>) -> bool {
+    let asked_at = event_timestamp(question).unwrap_or(0);
+    asked_at >= latest.and_then(event_timestamp).unwrap_or(0)
+}
+
+fn event_timestamp(event: &Value) -> Option<u64> {
+    event["timestamp"].as_u64().or_else(|| event["ts"].as_u64())
+}
+
+fn answer_items(question: &Value, text: &str) -> Result<Vec<Value>, Error> {
+    let text = text.trim();
+    let questions = question["questions"].as_array().ok_or(Error::Response)?;
+    if questions.is_empty() {
+        return Err(Error::Response);
+    }
+    if questions.len() == 1 {
+        return Ok(vec![answer_item(&questions[0], text)?]);
+    }
+    let items: Vec<Value> = questions
+        .iter()
+        .filter_map(|question| answer_item(question, text).ok())
+        .collect();
+    if items.is_empty() {
+        let hints: Vec<String> = questions.iter().map(option_hints).collect();
+        return Err(Error::Rejected(format!(
+            "服务端同时有 {} 个提问，回答要和其中一个的选项原文一致：{}",
+            questions.len(),
+            hints.join(" | ")
+        )));
+    }
+    Ok(items)
+}
+
+fn answer_item(question: &Value, text: &str) -> Result<Value, Error> {
+    let question_id = question["id"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if question_id.is_empty() {
+        return Err(Error::Response);
+    }
+    let answer = match option_values(question, text) {
+        Some(answer) => answer,
+        None if allows_custom_answer(question) => text.to_owned(),
+        None => {
+            return Err(Error::Rejected(format!(
+                "回答与选项不匹配，请按原文作答：{}",
+                option_hints(question)
+            )))
+        }
+    };
+    Ok(json!({"type":"ai_question","question_id": question_id,"answer": answer}))
+}
+
+/// 浏览器点选项时发的是选项的 `value`（不是 `label`）；多选用 "; " 拼接。
+fn option_values(question: &Value, text: &str) -> Option<String> {
+    let options = question["options"].as_array()?;
+    let matched = |candidate: &str| -> Option<String> {
+        options.iter().find_map(|option| {
+            let value = option["value"].as_str().unwrap_or_default();
+            let label = option["label"].as_str().unwrap_or_default();
+            (candidate == value || candidate == label).then(|| value.to_owned())
+        })
+    };
+    if let Some(value) = matched(text) {
+        return Some(value);
+    }
+    if question["type"] != "multiple" {
+        return None;
+    }
+    let parts: Vec<&str> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    parts
+        .iter()
+        .map(|part| matched(part))
+        .collect::<Option<Vec<String>>>()
+        .map(|values| values.join("; "))
+}
+
+fn allows_custom_answer(question: &Value) -> bool {
+    question["allow_custom"] == true
+        || question["custom_option"]
+            .as_object()
+            .is_some_and(|option| !option.is_empty())
+}
+
+fn option_hints(question: &Value) -> String {
+    let hints: Vec<String> = question["options"]
+        .as_array()
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    option["value"]
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| option["label"].as_str())
+                })
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if hints.is_empty() {
+        "（无选项，可直接写文字）".to_owned()
+    } else {
+        hints.join(" / ")
+    }
 }
 
 fn build_interrupt_payload(session_id: &str, prompt_id: &str) -> Value {
@@ -1129,9 +1341,34 @@ fn classify_response_ack(value: &Value, request_id: &str) -> Option<Result<(), E
                     })
             })
             .unwrap_or_else(|| "UNKNOWN".to_string());
-        return Some(Err(Error::Rejected(format!("send rejected ({code})"))));
+        let detail = payload.and_then(rejection_detail);
+        let mut message = format!("send rejected ({code})");
+        if let Some(detail) = detail {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        return Some(Err(Error::Rejected(message)));
     }
     Some(Ok(()))
+}
+
+/// 服务端拒绝时的可读原因：优先 error.message，其次顶层 message。过长则截断。
+fn rejection_detail(payload: &serde_json::Map<String, Value>) -> Option<String> {
+    let detail = payload
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|error| {
+            error
+                .get("message")
+                .or_else(|| error.get("msg"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| payload.get("message").and_then(Value::as_str))?;
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return None;
+    }
+    Some(detail.chars().take(200).collect())
 }
 
 fn response_code_as_i64(value: &Value) -> Option<i64> {
