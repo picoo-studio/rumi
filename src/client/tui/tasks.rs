@@ -222,6 +222,8 @@ pub(super) enum Action {
     JumpNote(String),
     JumpTask(String),
     JumpCron(String),
+    /// 笔记正文里的 AVG 式链接：按目标类型跳转或打开。
+    DictLink(super::dictionary::DictLink),
     /// 定时详情 footer：停用/继续当前项。
     CronToggle,
     /// 定时详情 footer：跳到最近一次运行产生的任务。
@@ -1821,6 +1823,63 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
     ui.tasks.cron.detail_scroll = 0;
     ui.tasks.answer_focus = None;
     ui.tasks.marked.clear();
+}
+
+/// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器。
+/// cmd/session 一类只提示不执行，避免点一下就跑命令。
+fn follow_dict_link(ui: &mut UiState, link: &super::dictionary::DictLink) {
+    use super::dictionary::LinkKind;
+    match &link.kind {
+        LinkKind::Url => {
+            ui.toast = match super::term_links::open_in_browser(&link.target) {
+                Ok(()) => format!("已打开 {}", link.target),
+                Err(error) => error,
+            };
+        }
+        LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, &link.target),
+        LinkKind::Session => ui.toast = format!("AIDE 会话 {}", link.target),
+        LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
+        LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
+    }
+}
+
+/// 先按任务 id、再按任务标题精确匹配，最后退到同名笔记。
+fn follow_note_or_task(ui: &mut UiState, target: &str) {
+    let wanted = target.trim();
+    if wanted.is_empty() {
+        ui.toast = "链接目标为空".into();
+        return;
+    }
+    let task_id = ui
+        .tasks
+        .records()
+        .iter()
+        .find(|task| task.id == wanted)
+        .map(|task| task.id.clone())
+        .or_else(|| {
+            ui.tasks
+                .records()
+                .iter()
+                .find(|task| task.title.trim() == wanted)
+                .map(|task| task.id.clone())
+        });
+    if let Some(id) = task_id {
+        ui.tasks.marked.clear();
+        select_task_row(ui, id);
+        return;
+    }
+    super::notes::refresh(&mut ui.tasks.notes);
+    if ui
+        .tasks
+        .notes
+        .entries
+        .iter()
+        .any(|entry| super::notes::same_note(&entry.name, wanted))
+    {
+        select_note(ui, wanted);
+        return;
+    }
+    ui.toast = format!("找不到目标：{wanted}");
 }
 
 fn select_task_row(ui: &mut UiState, id: String) {
@@ -3946,6 +4005,7 @@ pub(super) fn click_modified(
             select_task_row(ui, id);
         }
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
+        Some(Action::DictLink(link)) => follow_dict_link(ui, &link),
         Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
         Some(Action::CronRunTask) => super::cron::open_latest_task(ui),
         Some(Action::BackToChat) => toggle(ui),

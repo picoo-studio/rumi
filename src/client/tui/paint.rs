@@ -162,6 +162,86 @@ pub(super) fn wrap_spans_hanging(
     rows
 }
 
+/// 折行后的一行：links 与 spans 平行，指向该段文本的链接（笔记正文的 AVG 式可点链接）。
+pub(super) struct LinkedRow<T> {
+    pub spans: Vec<Span<'static>>,
+    pub links: Vec<Option<T>>,
+}
+
+/// 与 wrap_spans_hanging 同规则折行，但同步携带链接标记，
+/// 折出来的每一行只保留自己那一段链接，供点击命中换算列宽。
+pub(super) fn wrap_spans_links_hanging<T: Clone + PartialEq>(
+    spans: Vec<Span<'static>>,
+    links: Vec<Option<T>>,
+    width: usize,
+    hang: usize,
+) -> Vec<LinkedRow<T>> {
+    if width == 0 {
+        let mut links = links;
+        links.resize(spans.len(), None);
+        return vec![LinkedRow { spans, links }];
+    }
+    let hang = hang.min(width.saturating_sub(1));
+    let mut rows: Vec<LinkedRow<T>> = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut row_links: Vec<Option<T>> = Vec::new();
+    let mut buf = String::new();
+    let mut buf_style = Style::default();
+    let mut buf_link: Option<T> = None;
+    let mut used = 0usize;
+    for (index, span) in spans.into_iter().enumerate() {
+        let link = links.get(index).cloned().flatten();
+        for ch in span.content.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+            if used + cw > width && used > 0 {
+                flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+                rows.push(LinkedRow {
+                    spans: std::mem::take(&mut row),
+                    links: std::mem::take(&mut row_links),
+                });
+                used = 0;
+                if hang > 0 {
+                    row.push(Span::raw(" ".repeat(hang)));
+                    row_links.push(None);
+                    used = hang;
+                }
+            }
+            if !buf.is_empty() && (span.style != buf_style || link != buf_link) {
+                flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+            }
+            buf_style = span.style;
+            buf_link = link.clone();
+            buf.push(ch);
+            used += cw;
+        }
+    }
+    flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+    if row.is_empty() && rows.is_empty() {
+        row.push(Span::raw(String::new()));
+        row_links.push(None);
+    }
+    if !row.is_empty() {
+        rows.push(LinkedRow {
+            spans: row,
+            links: row_links,
+        });
+    }
+    rows
+}
+
+fn flush_linked<T: Clone>(
+    row: &mut Vec<Span<'static>>,
+    row_links: &mut Vec<Option<T>>,
+    buf: &mut String,
+    style: Style,
+    link: &Option<T>,
+) {
+    if !buf.is_empty() {
+        row.push(Span::styled(std::mem::take(buf), style));
+        row_links.push(link.clone());
+    }
+}
+
 fn flush_span(row: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
     if !buf.is_empty() {
         row.push(Span::styled(std::mem::take(buf), style));
@@ -270,5 +350,69 @@ mod tests {
             assert_eq!(buf[(18, y)].fg, palette.dim);
             assert_eq!(buf[(19, y)].symbol(), " ");
         }
+    }
+}
+
+#[cfg(test)]
+mod link_wrap_tests {
+    use super::*;
+
+    fn spans(parts: &[(&str, Option<&str>)]) -> (Vec<Span<'static>>, Vec<Option<String>>) {
+        let mut out = Vec::new();
+        let mut links = Vec::new();
+        for (text, link) in parts {
+            out.push(Span::raw(text.to_string()));
+            links.push(link.map(str::to_string));
+        }
+        (out, links)
+    }
+
+    #[test]
+    fn linked_wrap_keeps_links_aligned_with_their_text() {
+        let (spans, links) = spans(&[("前言 ", None), ("P-计划", Some("P-计划")), (" 尾巴", None)]);
+        let rows = wrap_spans_links_hanging(spans, links, 80, 0);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.spans.len(), row.links.len());
+        let linked: Vec<(&str, &Option<String>)> = row
+            .spans
+            .iter()
+            .zip(row.links.iter())
+            .map(|(span, link)| (span.content.as_ref(), link))
+            .collect();
+        assert_eq!(
+            linked[1],
+            ("P-计划", &Some("P-计划".to_string())),
+            "链接必须跟着自己的那段文字"
+        );
+    }
+
+    #[test]
+    fn linked_wrap_splits_link_across_rows_and_keeps_both_parts_clickable() {
+        let (spans, links) = spans(&[("AIDE上下文", Some("note:AIDE上下文"))]);
+        let rows = wrap_spans_links_hanging(spans, links, 4, 0);
+        assert!(rows.len() > 1, "宽度小于词条时应折行");
+        for row in &rows {
+            assert_eq!(row.spans.len(), row.links.len());
+            assert!(
+                row.links.iter().all(|link| link.is_some()),
+                "折行不丢链接：每一段都该带同一个目标"
+            );
+        }
+        let joined: String = rows
+            .iter()
+            .flat_map(|row| row.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(joined, "AIDE上下文");
+    }
+
+    #[test]
+    fn missing_link_entries_default_to_none() {
+        let (spans, _) = spans(&[("a", None), ("b", None)]);
+        let rows = wrap_spans_links_hanging(spans, Vec::<Option<String>>::new(), 10, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].links.len(), rows[0].spans.len());
+        assert!(rows[0].links.iter().all(Option::is_none));
     }
 }

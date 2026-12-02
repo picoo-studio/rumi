@@ -7,6 +7,7 @@ use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
+use super::dictionary::DictLink;
 use super::paint;
 use super::tasks::{tab_start, tab_style, Action};
 use super::UiState;
@@ -541,6 +542,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         )),
         Line::default(),
     ];
+    let mut link_rows: Vec<(usize, u16, u16, DictLink)> = Vec::new();
     for line in
         super::markdown::paint_markdown(ui, &content, Style::default().fg(ui.palette.mist), width)
     {
@@ -548,8 +550,13 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             lines.push(Line::default());
             continue;
         }
-        for row in paint::wrap_spans_hanging(line.spans, width, line.hang) {
-            lines.push(Line::from(row));
+        // 折行时把链接一起带走：正文里的 AVG 式链接折成几行也逐段可点。
+        for row in paint::wrap_spans_links_hanging(line.spans, line.links, width, line.hang) {
+            let row_index = lines.len();
+            for (col, cell_width, link) in link_cells(&row) {
+                link_rows.push((row_index, col, cell_width, link));
+            }
+            lines.push(Line::from(row.spans));
         }
     }
     let mut related_hits = Vec::new();
@@ -587,6 +594,23 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         );
     }
     let view = painted.body.height as usize;
+    for (row, col, cell_width, link) in link_rows {
+        let Some(&first) = painted.row_of.get(row) else {
+            continue;
+        };
+        if first < painted.start || first >= painted.start.saturating_add(view) {
+            continue;
+        }
+        ui.tasks.hits.push((
+            Rect {
+                x: painted.body.x.saturating_add(col),
+                y: painted.body.y + (first - painted.start) as u16,
+                width: cell_width,
+                height: 1,
+            },
+            super::tasks::Action::DictLink(link),
+        ));
+    }
     for (row, task_id) in related_hits {
         let Some(&first) = painted.row_of.get(row) else {
             continue;
@@ -604,6 +628,22 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             super::tasks::Action::JumpTask(task_id),
         ));
     }
+}
+
+/// 折行后一行里各段链接的列区间；笔记详情用它换算点击命中矩形。
+fn link_cells(row: &paint::LinkedRow<DictLink>) -> Vec<(u16, u16, DictLink)> {
+    let mut cells = Vec::new();
+    let mut col = 0u16;
+    for (span, link) in row.spans.iter().zip(row.links.iter()) {
+        let span_width = paint::span_width(std::slice::from_ref(span)) as u16;
+        if let Some(link) = link {
+            if span_width > 0 {
+                cells.push((col, span_width, link.clone()));
+            }
+        }
+        col = col.saturating_add(span_width);
+    }
+    cells
 }
 
 fn fit_plain(text: &str, max: usize) -> String {
@@ -827,5 +867,126 @@ mod tests {
         let found = related_tasks(&records, "fictional-note.md");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "fictional-task");
+    }
+}
+
+#[cfg(test)]
+mod link_cells_tests {
+    use super::*;
+    use ratatui::style::Style;
+    use ratatui::text::Span;
+
+    fn row(parts: Vec<(&str, Option<&str>)>) -> paint::LinkedRow<DictLink> {
+        let mut spans = Vec::new();
+        let mut links = Vec::new();
+        for (text, target) in parts {
+            spans.push(Span::styled(text.to_string(), Style::default()));
+            links.push(target.map(|name| DictLink {
+                kind: super::super::dictionary::LinkKind::Note,
+                target: name.to_string(),
+            }));
+        }
+        paint::LinkedRow { spans, links }
+    }
+
+    #[test]
+    fn link_cells_report_column_and_width_of_each_link() {
+        let cells = link_cells(&row(vec![
+            ("前 ", None),
+            ("P-一", Some("P-一")),
+            (" 后", None),
+        ]));
+        assert_eq!(cells.len(), 1);
+        let (col, width, link) = &cells[0];
+        assert_eq!(*col, 3, "列号要算上前面的普通文字（中文占 2 列）");
+        assert_eq!(*width, 4, "宽度按显示宽度算，点击区域才贴合文字");
+        assert_eq!(link.target, "P-一");
+    }
+
+    #[test]
+    fn link_cells_skip_empty_text_and_keep_multiple_links() {
+        let cells = link_cells(&row(vec![
+            ("", Some("空")),
+            ("A", Some("A")),
+            ("B", Some("B")),
+        ]));
+        assert_eq!(cells.len(), 2, "空文字不占点击区域");
+        assert_eq!(cells[0].0, 0);
+        assert_eq!(cells[1].0, 1);
+        assert_eq!(cells[1].2.target, "B");
+    }
+}
+
+#[cfg(test)]
+mod note_detail_link_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn hit_targets(ui: &UiState) -> Vec<String> {
+        ui.tasks
+            .hits
+            .iter()
+            .filter_map(|(_, action)| match action {
+                super::super::tasks::Action::DictLink(link) => Some(link.target.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn note_detail_turns_bracket_links_into_click_targets() {
+        let mut ui = crate::client::tui::tests::sample();
+        let mtime = 7;
+        ui.tasks.notes.set_entries(vec![Entry {
+            name: "P-target.md".into(),
+            bytes: 32,
+            mtime,
+        }]);
+        ui.tasks.notes.selected = Some("P-target.md".into());
+        // 命中缓存，避免真去读笔记目录。
+        ui.tasks.notes.content_cache = Some((
+            "P-target.md".into(),
+            mtime,
+            Ok("见 [[P-target]] 与 [[P-other]]\n".into()),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal
+            .draw(|frame| draw_detail(frame, &mut ui, Rect::new(0, 0, 60, 14), &[]))
+            .unwrap();
+        assert_eq!(
+            hit_targets(&ui),
+            ["P-target", "P-other"],
+            "双链要变成可点条目，点了才知道去哪"
+        );
+    }
+
+    #[test]
+    fn note_detail_keeps_dictionary_links_clickable() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.dictionary = super::super::dictionary::Dictionary::parse(
+            "| 词条 | 定义 | 来源 | 登记日 | link |\n             |---|---|---|---|---|\n             | 【P-会话lane隔离】 | 分家 | 笔记 | 2026-12-02 | link: task:t-lane |\n",
+        );
+        let mtime = 9;
+        ui.tasks.notes.set_entries(vec![Entry {
+            name: "P-index.md".into(),
+            bytes: 20,
+            mtime,
+        }]);
+        ui.tasks.notes.selected = Some("P-index.md".into());
+        ui.tasks.notes.content_cache = Some((
+            "P-index.md".into(),
+            mtime,
+            Ok("背景见【P-会话lane隔离】。\n".into()),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal
+            .draw(|frame| draw_detail(frame, &mut ui, Rect::new(0, 0, 60, 14), &[]))
+            .unwrap();
+        assert_eq!(
+            hit_targets(&ui),
+            ["t-lane"],
+            "词条 link 列写的任务要能被点开"
+        );
     }
 }

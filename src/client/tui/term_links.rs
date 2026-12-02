@@ -61,6 +61,39 @@ pub(super) fn is_external_url(open: &str) -> bool {
         || value.starts_with("wss://")
 }
 
+/// 笔记正文里的网址链接：交给系统默认浏览器打开，不拦在终端里。
+pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
+    let value = url.trim();
+    if value.is_empty() {
+        return Err("链接为空".into());
+    }
+    if !is_external_url(value) {
+        return Err(format!("不是可打开的地址：{value}"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err("链接含无效控制字符".into());
+    }
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "cmd"
+    } else {
+        "xdg-open"
+    };
+    let mut command = Command::new(program);
+    if cfg!(target_os = "windows") {
+        command.args(["/C", "start", ""]);
+    }
+    command
+        .arg(value)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("打开浏览器失败：{error}"))
+}
+
 pub(super) fn open_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {
     #[cfg(test)]
     if let Some(ops) = TEST_EXTERNAL_LINK_OPS.with(std::cell::Cell::get) {

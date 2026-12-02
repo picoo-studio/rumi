@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthStr;
 
 use rumi_core::protocol::{valid_name, RUMI};
 
-use super::dictionary::DictLink;
+use super::dictionary::{DictLink, LinkKind};
 use super::paint::{span_width, wrap_spans};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
 
@@ -52,12 +52,15 @@ impl MdLine {
 }
 
 pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<MdLine> {
+    let text = &normalize_note_links(text);
     let mut lines: Vec<MdLine> = vec![MdLine::new(0)];
     let mut styles = vec![base];
     let mut list_stack: Vec<ListState> = Vec::new();
     let mut quote_depth = 0usize;
     let mut item_depth = 0usize;
     let mut in_code_block = false;
+    // 当前 markdown 链接目标，与 styles 同步进出，只作用于链接内的文字。
+    let mut link_stack: Vec<Option<DictLink>> = vec![None];
     let mut at_line_start = true;
     let mut table: Option<TableBuild> = None;
     let mut options = Options::empty();
@@ -73,11 +76,14 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                 Tag::Strikethrough => {
                     styles.push(current_style(&styles).add_modifier(Modifier::CROSSED_OUT));
                 }
-                Tag::Link { .. } => styles.push(
-                    current_style(&styles)
-                        .fg(ui.palette.mention)
-                        .add_modifier(Modifier::UNDERLINED),
-                ),
+                Tag::Link { dest_url, .. } => {
+                    link_stack.push(dict_link_from_dest(dest_url.as_ref()));
+                    styles.push(
+                        current_style(&styles)
+                            .fg(ui.palette.mention)
+                            .add_modifier(Modifier::UNDERLINED),
+                    );
+                }
                 Tag::Heading { .. } => {
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
                     if lines.iter().any(|line| !line.spans.is_empty()) {
@@ -157,6 +163,9 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     if styles.len() > 1 {
                         styles.pop();
                     }
+                    if matches!(tag, TagEnd::Link) {
+                        link_stack.pop();
+                    }
                     if matches!(tag, TagEnd::CodeBlock) {
                         in_code_block = false;
                         if table.is_none() {
@@ -220,6 +229,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
             },
             Event::Text(text) => {
                 let style = current_style(&styles);
+                let link = link_stack.last().cloned().flatten();
                 append_text(
                     ui,
                     &mut lines,
@@ -231,6 +241,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     text.as_ref(),
                     style,
                     !in_code_block,
+                    link,
                 );
             }
             Event::Code(code) => {
@@ -265,6 +276,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                         " ",
                         current_style(&styles),
                         false,
+                        link_stack.last().cloned().flatten(),
                     );
                 }
             }
@@ -299,6 +311,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     raw.as_ref(),
                     current_style(&styles),
                     !in_code_block,
+                    link_stack.last().cloned().flatten(),
                 );
             }
             Event::InlineMath(math) | Event::DisplayMath(math) => {
@@ -313,6 +326,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     math.as_ref(),
                     current_style(&styles).fg(ui.palette.summary),
                     !in_code_block,
+                    link_stack.last().cloned().flatten(),
                 );
             }
             Event::TaskListMarker(checked) => {
@@ -328,6 +342,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     mark,
                     current_style(&styles).fg(ui.palette.summary),
                     false,
+                    link_stack.last().cloned().flatten(),
                 );
             }
             _ => {}
@@ -452,6 +467,7 @@ fn append_text(
     text: &str,
     style: Style,
     collapse_spaces: bool,
+    link: Option<DictLink>,
 ) {
     let text = strip_emoji(text, collapse_spaces);
     if let Some(table) = table {
@@ -476,6 +492,7 @@ fn append_text(
                 at_line_start,
                 part,
                 style,
+                link.clone(),
             );
         }
         if ends_nl {
@@ -492,6 +509,7 @@ fn append_text(
         at_line_start,
         &text,
         style,
+        link,
     );
 }
 
@@ -504,13 +522,18 @@ fn append_text_line(
     at_line_start: &mut bool,
     text: &str,
     style: Style,
+    link: Option<DictLink>,
 ) {
     if *at_line_start {
         write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
         *at_line_start = false;
     }
     if let Some(line) = lines.last_mut() {
-        line.extend_linked(paint_inline(ui, text, style, true));
+        // 词条自身的链接优先；链接文字里的普通文字继承外层 markdown 链接。
+        let pieces = paint_inline(ui, text, style, true)
+            .into_iter()
+            .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
+        line.extend_linked(pieces);
     }
 }
 
@@ -674,6 +697,85 @@ fn is_atx_heading_marker(text: &str, at: usize) -> bool {
     }
     let after = rest[hashes..].chars().next();
     after.is_none_or(|ch| ch == ' ' || ch == '\t')
+}
+
+/// AVG 式双链 `[[笔记名]]` 换成 markdown 链接，交给 pulldown-cmark 正常解析。
+/// 围栏代码块里的内容原样保留；名字为空或含括号时不当链接。
+fn normalize_note_links(text: &str) -> String {
+    if !text.contains("[[") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut in_fence = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find("[[") {
+            let Some(close) = rest[open + 2..].find("]]") else {
+                break;
+            };
+            let raw = &rest[open + 2..open + 2 + close];
+            let name = raw.trim();
+            if name.is_empty() || name.contains(['[', ']', '\n', '\r']) {
+                out.push_str(&rest[..open + 2]);
+                rest = &rest[open + 2..];
+                continue;
+            }
+            out.push_str(&rest[..open]);
+            // 尖括号包住目标，名字里有空格也不会被 markdown 截断。
+            out.push('[');
+            out.push_str(name);
+            out.push_str("](<rumi-note:");
+            out.push_str(name);
+            out.push_str(">)");
+            rest = &rest[open + 2 + close + 2..];
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// markdown 链接目标转成可点链接：只认笔记、任务和网页三类。
+fn dict_link_from_dest(dest: &str) -> Option<DictLink> {
+    let value = dest.trim().trim_matches(|ch| ch == '<' || ch == '>');
+    if let Some(name) = value.strip_prefix("rumi-note:") {
+        let name = name.replace("%20", " ");
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(DictLink {
+            kind: LinkKind::Note,
+            target: name.to_string(),
+        });
+    }
+    if let Some(id) = value.strip_prefix("rumi-task:") {
+        let id = id.replace("%20", " ");
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        return Some(DictLink {
+            kind: LinkKind::Task,
+            target: id.to_string(),
+        });
+    }
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return Some(DictLink {
+            kind: LinkKind::Url,
+            target: value.to_string(),
+        });
+    }
+    None
 }
 
 /// 词条 `【X】`：返回 `】` 的下标；无匹配或词体非法时不识别，原样显示。
@@ -1711,5 +1813,69 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .any(|span| span.content.as_ref() == "#追问"
                 && span.style.add_modifier.contains(Modifier::UNDERLINED)));
+    }
+}
+
+#[cfg(test)]
+mod note_link_tests {
+    use super::super::dictionary::LinkKind;
+    use super::*;
+
+    fn links_of(lines: &[MdLine]) -> Vec<(String, Option<DictLink>)> {
+        lines
+            .iter()
+            .flat_map(|line| {
+                line.spans
+                    .iter()
+                    .zip(line.links.iter())
+                    .map(|(span, link)| (span.content.to_string(), link.clone()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_bracket_becomes_clickable_note_link() {
+        let ui = crate::client::tui::tests::sample();
+        let lines = paint_markdown(&ui, "见 [[P-会话lane隔离]] 一卡", Style::default(), 80);
+        let found = links_of(&lines)
+            .into_iter()
+            .find(|(text, _)| text == "P-会话lane隔离")
+            .expect("双链文字应渲染出来");
+        assert_eq!(
+            found.1,
+            Some(DictLink {
+                kind: LinkKind::Note,
+                target: "P-会话lane隔离".into(),
+            }),
+            "双链要带出 note 链接，点击时才能跳"
+        );
+    }
+
+    #[test]
+    fn double_bracket_keeps_trailing_brackets_literal() {
+        let lines = links_of(&paint_markdown(
+            &crate::client::tui::tests::sample(),
+            "[[P-x]]",
+            Style::default(),
+            80,
+        ));
+        let texts: String = lines.iter().map(|(text, _)| text.as_str()).collect();
+        assert!(!texts.contains("]]"), "链接文字不该带上右括号");
+    }
+
+    #[test]
+    fn empty_or_multiline_double_bracket_stays_plain_text() {
+        for raw in ["[[ ]]", "[[a\nb]]"] {
+            let lines = links_of(&paint_markdown(
+                &crate::client::tui::tests::sample(),
+                raw,
+                Style::default(),
+                80,
+            ));
+            assert!(
+                lines.iter().all(|(_, link)| link.is_none()),
+                "{raw} 不该被识别成链接"
+            );
+        }
     }
 }
