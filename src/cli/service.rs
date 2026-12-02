@@ -125,7 +125,7 @@ fn parse_args(raw: &[String]) -> Result<ServiceArgs, String> {
         action,
         target,
         data: None,
-        host: "127.0.0.1".into(),
+        host: crate::cli::DEFAULT_CLIENT_HOST.into(),
         port: 8787,
         http_port: 0,
         http_allow_ips: Vec::new(),
@@ -190,6 +190,9 @@ fn parse_args(raw: &[String]) -> Result<ServiceArgs, String> {
     }
     if args.explicit_token && args.token_file.is_some() {
         return Err("--token-file 不能与 --token 同用".into());
+    }
+    if matches!(args.target, Some(Target::Hub)) && !args.explicit_host {
+        args.host = crate::cli::DEFAULT_HUB_BIND_HOST.into();
     }
     Ok(args)
 }
@@ -559,5 +562,37 @@ fn ensure_macos() -> Result<(), String> {
 }
 
 fn usage() -> &'static str {
-    "用法: rumi service <install|uninstall|status> [hub|runner] [--data DIR] [--host HOST] [--port PORT] [--token-file FILE] [--name NAME] [--edit|--chat]"
+    "用法: rumi service <install|uninstall|status> [hub|runner] [--data DIR] [--host HOST] [--port PORT] [--token-file FILE] [--name NAME] [--edit|--chat]\n       install hub 未指定 --host 时默认监听 0.0.0.0；install runner 未指定时默认连 127.0.0.1"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_hub_defaults_listen_host_to_all_interfaces() {
+        let args = parse_args(&["install".into(), "hub".into()]).unwrap();
+        assert!(!args.explicit_host);
+        assert_eq!(args.host, crate::cli::DEFAULT_HUB_BIND_HOST);
+    }
+
+    #[test]
+    fn install_hub_respects_explicit_host() {
+        let args = parse_args(&[
+            "install".into(),
+            "hub".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+        ])
+        .unwrap();
+        assert!(args.explicit_host);
+        assert_eq!(args.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn install_runner_defaults_host_to_loopback() {
+        let args = parse_args(&["install".into(), "runner".into()]).unwrap();
+        assert!(!args.explicit_host);
+        assert_eq!(args.host, crate::cli::DEFAULT_CLIENT_HOST);
+    }
 }

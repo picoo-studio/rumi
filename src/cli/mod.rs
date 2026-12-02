@@ -35,6 +35,9 @@ struct Args {
     help: bool,
 }
 
+pub(crate) const DEFAULT_CLIENT_HOST: &str = "127.0.0.1";
+pub(crate) const DEFAULT_HUB_BIND_HOST: &str = "0.0.0.0";
+
 static AUTO_SPAWN_HUB: AtomicBool = AtomicBool::new(true);
 
 fn set_auto_spawn_hub(enabled: bool) {
@@ -542,7 +545,7 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
     }
     let data = data_dir(data);
     let hub = crate::client::device::load_preferred_hub(&data)?;
-    let mut final_host = host.unwrap_or_else(|| "127.0.0.1".into());
+    let mut final_host = host.unwrap_or_else(|| DEFAULT_CLIENT_HOST.into());
     if !explicit_host {
         if let Some(host) = hub.host {
             final_host = host.clone();
@@ -580,7 +583,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         serve: false,
         runner: false,
         service: None,
-        host: "127.0.0.1".into(),
+        host: DEFAULT_CLIENT_HOST.into(),
         port: 8787,
         http_port: 0,
         http_allow_ips: Vec::new(),
@@ -690,6 +693,9 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         }
     } else if explicit_host {
         args.auto_spawn_hub = false;
+    }
+    if args.serve && !explicit_host {
+        args.host = DEFAULT_HUB_BIND_HOST.into();
     }
     Ok(args)
 }
@@ -817,13 +823,16 @@ rumi — 多客户端聊天室，驱动本机 LLM
 
 连接与数据
   --host HOST           hub 地址；显式指定时跳过 prefer-hub.json
+                        客户端默认连 127.0.0.1；serve 与 service install hub
+                        未指定时默认监听 0.0.0.0
   --port PORT           hub 端口，覆盖偏好配置，缺省 8787
   --token TOKEN         共享口令，覆盖偏好配置
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
                         含 send 联网动作。
-                        未配置 host 时默认 127.0.0.1，serve 不读取偏好
+                        未配置 host 时客户端默认连 127.0.0.1；
+                        serve 不读取偏好，未指定 --host 时默认监听 0.0.0.0
 
 客户端选项
   --name NAME           使用指定名字；未指定时在房间用 /name 起名
@@ -834,6 +843,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   -h, --help            显示帮助
 
 服务端选项（rumi serve）
+  --host HOST           监听地址，未指定时默认 0.0.0.0
   --http-port PORT      HTTP 派发端口，默认 0（关闭）
   --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复
                         未配白名单时只监听 127.0.0.1，不限制客户端 IP；
@@ -940,14 +950,19 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     if !auto_spawn_hub_enabled(data) {
         return Err("hub 不在（已配置 hub，断线仅重连）".into());
     }
-    let launch = HubLaunch {
-        host: host.into(),
+    start_and_wait(host, token, data, &auto_spawned_hub_launch(port)).await
+}
+
+fn auto_spawned_hub_launch(port: u16) -> HubLaunch {
+    // 自动拉起判定仍看客户端连接地址（is_loopback(host)），
+    // 本机 Hub 本身默认监听全部接口，客户端继续连 127.0.0.1。
+    HubLaunch {
+        host: DEFAULT_HUB_BIND_HOST.into(),
         port,
         http_port: 0,
         http_allow_ips: Vec::new(),
         token_file: None,
-    };
-    start_and_wait(host, token, data, &launch).await
+    }
 }
 
 fn spawn_stderr_path(data: &Path) -> PathBuf {
@@ -1577,5 +1592,66 @@ mod tests {
         let merged = client_args_with_preferred_hub(raw).unwrap();
         assert!(!merged.iter().any(|v| v == "--token"));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn parse_args_client_defaults_host_to_loopback() {
+        let data = crate::test_util::scratch();
+        let args = parse_args_from(
+            ["--data".to_string(), data.display().to_string()].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.host, DEFAULT_CLIENT_HOST);
+        assert!(args.auto_spawn_hub);
+        let args = parse_args_from(
+            [
+                "runner".to_string(),
+                "--data".to_string(),
+                data.display().to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.host, DEFAULT_CLIENT_HOST);
+        assert!(!args.serve);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn parse_args_serve_defaults_host_to_all_interfaces() {
+        let args = parse_args_from(["serve".to_string()].into_iter()).unwrap();
+        assert_eq!(args.host, DEFAULT_HUB_BIND_HOST);
+        assert!(args.serve);
+    }
+
+    #[test]
+    fn parse_args_serve_respects_explicit_host() {
+        let args = parse_args_from(
+            [
+                "serve".to_string(),
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.host, "127.0.0.1");
+        let args = parse_args_from(
+            [
+                "serve".to_string(),
+                "--host".to_string(),
+                "100.83.197.97".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.host, "100.83.197.97");
+    }
+
+    #[test]
+    fn ensure_hub_launch_binds_all_interfaces() {
+        let launch = auto_spawned_hub_launch(8787);
+        assert_eq!(launch.host, DEFAULT_HUB_BIND_HOST);
+        assert_eq!(launch.port, 8787);
     }
 }
