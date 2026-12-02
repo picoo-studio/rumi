@@ -188,6 +188,20 @@ fn disconnect_pause_note(job: &Job, ts: u64) -> String {
     )
 }
 
+/// 执行失败的可见原因：用错误首行，别退回笼统措辞。
+fn failure_reason(full: &str, fallback: &str) -> String {
+    let line = full
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        fallback.to_string()
+    } else {
+        crate::clip_head(line, 200)
+    }
+}
+
 fn task_owner(data: &Path, job: &Job) -> Option<String> {
     crate::dispatch_log::task::owner(data, &job.id)
         .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
@@ -3255,21 +3269,32 @@ impl Inner {
             job.task = false;
         }
         let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
+        // 执行出错时把真实错误写进原因，别让任务卡停在一句笼统的「执行任务失败」上。
+        let verdict = match verdict {
+            crate::agent::job_loop::Verdict::Blocked { reason } if phase == Phase::Error => {
+                crate::agent::job_loop::Verdict::Blocked {
+                    reason: failure_reason(&full, &reason),
+                }
+            }
+            other => other,
+        };
+        // 取不到待决问题时保留原原因：blocked 不等于「在等你拍板」。
         let (verdict, question) =
             if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
                 && job.review_of.is_empty()
             {
                 match crate::agent::job_loop::question(&full) {
                     Ok(Some(question)) => (verdict, Some(question)),
-                    result => {
-                        let error = result.err().unwrap_or_else(|| "缺少 question".into());
-                        (
+                    Ok(None) => (verdict, None),
+                    Err(error) => match verdict {
+                        crate::agent::job_loop::Verdict::Blocked { reason } => (
                             crate::agent::job_loop::Verdict::Blocked {
-                                reason: format!("待决问题尚不可回答：{error}"),
+                                reason: format!("{reason}（待决问题格式无效：{error}）"),
                             },
                             None,
-                        )
-                    }
+                        ),
+                        other => (other, None),
+                    },
                 }
             } else {
                 (verdict, None)
@@ -4723,5 +4748,21 @@ mod progress_query_tests {
                 && target == "fiction-target"
                 && result == "完成（11ms）"
         ));
+    }
+}
+
+#[cfg(test)]
+mod failure_reason_tests {
+    use super::*;
+
+    #[test]
+    fn failure_reason_keeps_the_concrete_error_line() {
+        let reason = failure_reason("Rig loop 返回空回复\n多余细节", "执行任务失败");
+        assert_eq!(reason, "Rig loop 返回空回复");
+    }
+
+    #[test]
+    fn failure_reason_falls_back_when_text_is_blank() {
+        assert_eq!(failure_reason("   \n\n", "执行任务失败"), "执行任务失败");
     }
 }
