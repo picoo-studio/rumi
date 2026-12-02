@@ -259,13 +259,14 @@ impl Inner {
         let failed = run.status == RunStatus::Failed;
         def.record(run);
         if failed && def.on_fail.notify {
-            self.note(&format!(
+            // 定时属于后台 lane：系统消息只广播，不进房间历史。
+            self.note_live(&format!(
                 "定时任务「{}」本次运行失败（连续 {} 次），不自动重试",
                 def.name, def.fail_streak
             ));
         }
         if was_on && !def.enabled {
-            self.note(&format!("定时任务「{}」{}", def.name, def.paused_reason));
+            self.note_live(&format!("定时任务「{}」{}", def.name, def.paused_reason));
         }
     }
 
@@ -474,7 +475,8 @@ impl Inner {
         match self.assign(&runner, Scope::Room, &owner, None, text, flags) {
             Some(job_id) => {
                 run.task_id = job_id;
-                self.note(&format!(
+                // 后台 lane：只广播系统消息，主会话 hist.json 零新增。
+                self.note_live(&format!(
                     "⏰ 定时任务「{}」开始运行{}",
                     def.name,
                     if dry { "（试跑）" } else { "" }
@@ -783,6 +785,14 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
 
 #[cfg(test)]
 mod permission_tests {
+    use super::super::{Hub, Outbox};
+    use super::{now_ms, CronDef, RunStatus, Trigger};
+    use crate::dispatch_log::task::TaskStatus;
+    use crate::hub::types::{AskFlags, Life};
+    use crate::hub::Hist;
+    use rumi_core::protocol::{Phase, Scope};
+    use std::path::PathBuf;
+
     #[tokio::test]
     async fn workspace_owner_can_manage_other_creators_but_users_remain_isolated() {
         let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), crate::test_util::scratch())
@@ -798,5 +808,166 @@ mod permission_tests {
             assert!(inner.may_manage_cron("rumi", "another-user"));
         }
         hub.shutdown().await;
+    }
+
+    async fn lane_hub() -> (Hub, PathBuf) {
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), crate::test_util::scratch())
+            .await
+            .unwrap();
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.editor = Some("workspace-owner".into());
+            inner.clients.insert("cron-runner".into(), Outbox::new());
+            let dir = data.join("log/bot");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bots.json"), r#"[{"bot":"cron-runner"}]"#).unwrap();
+        }
+        (hub, data)
+    }
+
+    fn lane_def() -> CronDef {
+        let mut def = CronDef {
+            id: "c-lane".into(),
+            name: "跟进".into(),
+            runner: "cron-runner".into(),
+            ..Default::default()
+        };
+        def.created_by.from = "workspace-owner".into();
+        def.created_by.at = 1;
+        def.created_by.kind = "chat".into();
+        def.card.title = "跟进".into();
+        def.card.goal = "把上次跟进未完成的事做一遍".into();
+        def
+    }
+
+    /// cron 触发不得给主会话 hist.json 加行：触发只广播一条系统消息。
+    #[tokio::test]
+    async fn cron_fire_leaves_chat_history_untouched() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.push_room(Hist::Sys {
+                text: "以前的一条系统消息".into(),
+                ts: 1,
+            });
+            let before = std::fs::read(data.join("hist.json")).unwrap();
+            let mut def = lane_def();
+            // 只验会话写入：不让调度真的拉起执行。
+            inner.scheduling = true;
+            let now = now_ms() as i64;
+            assert!(inner.cron_fire(&mut def, now, Trigger::Manual, now, false));
+            let after = std::fs::read(data.join("hist.json")).unwrap();
+            assert_eq!(before, after, "cron 触发给主会话 hist.json 加了行");
+            let run = def.last().expect("run recorded");
+            assert_eq!(run.status, RunStatus::Started);
+            let job = inner.jobs.get(&run.task_id).expect("cron job enqueued");
+            assert!(job.background(), "定时任务必须落后台 lane");
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 对话 lane 忙时，后台 lane 的条目照样能跑，不排队。
+    #[tokio::test]
+    async fn background_lane_does_not_queue_behind_chat() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.scheduling = true;
+            let mut chat_flags = AskFlags::task(None);
+            chat_flags.chat = true;
+            let chat_id = inner
+                .assign(
+                    "cron-runner",
+                    Scope::Room,
+                    "workspace-owner",
+                    None,
+                    "聊两句".into(),
+                    chat_flags,
+                )
+                .unwrap();
+            inner.jobs.get_mut(&chat_id).unwrap().life = Life::Inflight;
+            let mut background_flags = AskFlags::task(None);
+            background_flags.task = true;
+            background_flags.managed = true;
+            let background_id = inner
+                .assign(
+                    "cron-runner",
+                    Scope::Room,
+                    "workspace-owner",
+                    None,
+                    "整理跟进清单".into(),
+                    background_flags,
+                )
+                .unwrap();
+            let background = inner.jobs.get(&background_id).unwrap();
+            assert!(background.background());
+            assert_eq!(
+                inner.waiting_reason(background),
+                None,
+                "后台 lane 不该等对话 lane"
+            );
+            // 交互 lane 自己内部仍然串行：排队的是聊天，不是后台。
+            let mut next_chat = AskFlags::task(None);
+            next_chat.chat = true;
+            let next_chat_id = inner
+                .assign(
+                    "cron-runner",
+                    Scope::Room,
+                    "workspace-owner",
+                    None,
+                    "再说一句".into(),
+                    next_chat,
+                )
+                .unwrap();
+            let next_chat = inner.jobs.get(&next_chat_id).unwrap();
+            let reason = inner.waiting_reason(next_chat).unwrap_or_default();
+            assert!(reason.contains("等待对话任务"), "{reason}");
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// run 记录的 reason 只来自这个 job 自己的结果，不混同 session 里的聊天答复。
+    #[tokio::test]
+    async fn cron_run_reason_comes_from_its_own_result() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let mut def = lane_def();
+            inner.scheduling = true;
+            let now = now_ms() as i64;
+            assert!(inner.cron_fire(&mut def, now, Trigger::Manual, now, false));
+            let task_id = def.last().unwrap().task_id.clone();
+            // 同一条聊天线里别人的答复
+            inner.push_room(Hist::Prog {
+                job_id: "chat-job".into(),
+                scope: Scope::Room,
+                asker: "workspace-owner".into(),
+                runner: "cron-runner".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "聊天答复：今天天气不错，随便聊聊".into(),
+                ts: 2,
+                gateway_diag: None,
+            });
+            let mut record = crate::dispatch_log::task::load(&data, &task_id).unwrap();
+            record.status = TaskStatus::Done;
+            record.result = "跟进完成：3 条待办已归档".into();
+            crate::dispatch_log::task::save(&data, &record).unwrap();
+            let mut def = def;
+            assert!(inner.cron_refresh(&mut def, now + 1));
+            let run = def.last().unwrap();
+            assert_eq!(run.status, RunStatus::Ok);
+            assert_eq!(run.reason, "跟进完成：3 条待办已归档");
+            assert!(!run.reason.contains("聊天答复"), "{}", run.reason);
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

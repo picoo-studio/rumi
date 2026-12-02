@@ -164,6 +164,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         accept_dm: opts.accept_dm,
         allow_tools: opts.allow_tools,
         queued: 0,
+        queued_items: Vec::new(),
         spin: 0,
         unread: HashSet::new(),
         login,
@@ -263,6 +264,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             ui.want_restart = true;
             break;
         }
+        // 交互 lane 排队时逐条列出条目，不只给一个计数。
+        ui.queued_items = queue
+            .iter()
+            .map(|job| crate::agent::llm::one_line(&job.text))
+            .collect();
+        ui.queued = queue.len();
         term.draw(&mut ui)?;
         let thinking = ui
             .bubbles

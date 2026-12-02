@@ -88,6 +88,8 @@ pub(super) struct UiState {
     #[allow(dead_code)] // 只从启动参数写入，任务侧目前固定开工具
     pub(super) allow_tools: bool,
     pub(super) queued: usize,
+    /// 交互 lane 正在排队的条目（逐条列出，不再只给计数）。
+    pub(super) queued_items: Vec<String>,
     pub(super) spin: usize,
     pub(super) unread: HashSet<String>,
     pub(super) login: String,

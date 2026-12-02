@@ -621,12 +621,16 @@ fn attach_session(opts: &mut Opts, job: &JobReq) {
     opts.history_key = match job_task_id(job) {
         // 任务（含追问续跑、评审）走自己的任务线，不读房间聊天。
         Some(task_id) => crate::agent::task_thread::key(&task_id),
-        None => crate::agent::rig_memory::history_key(
+        // 交互 lane：用户消息触发的对话，共用房间/私信那条线。
+        None if job.chat || job.foreground => crate::agent::rig_memory::history_key(
             job.scope,
             &job.asker,
             job.to.as_deref(),
             &job.runner,
         ),
+        // 后台 lane（定时、任务执行、agent 派发）：一个 job 一条独立会话，
+        // 不读 hist.json 里的房间历史，也不和别人抢同一条串行锁。
+        None => crate::agent::task_thread::background_key(&job.job_id),
     };
     opts.history_peer = job.to.clone().unwrap_or_default();
     opts.asker = job.asker.clone();
@@ -880,6 +884,49 @@ mod tests {
             execution_device: String::new(),
             execution_role: String::new(),
         }
+    }
+
+    #[test]
+    fn attach_session_separates_chat_and_background_lane() {
+        let mut chat = sample_job();
+        chat.chat = true;
+        let mut opts = packed(
+            std::path::PathBuf::from("fictional-bin"),
+            std::path::PathBuf::from("."),
+            "hello".into(),
+            "chat",
+            None,
+        );
+        attach_session(&mut opts, &chat);
+        assert_eq!(opts.history_key, "room");
+
+        // 后台 lane（定时、任务执行、agent 派发）：每个 job 一条独立会话。
+        let background = sample_job();
+        let mut opts = packed(
+            std::path::PathBuf::from("fictional-bin"),
+            std::path::PathBuf::from("."),
+            "hello".into(),
+            "chat",
+            None,
+        );
+        attach_session(&mut opts, &background);
+        assert_eq!(opts.history_key, "bg-fictional-job");
+        assert_ne!(opts.history_key, "room");
+
+        // 交互 lane 的私信仍然共用本人和对方的私信线。
+        let mut dm = sample_job();
+        dm.chat = true;
+        dm.scope = Scope::Dm;
+        dm.to = Some("林秋白".into());
+        let mut opts = packed(
+            std::path::PathBuf::from("fictional-bin"),
+            std::path::PathBuf::from("."),
+            "hello".into(),
+            "chat",
+            None,
+        );
+        attach_session(&mut opts, &dm);
+        assert!(opts.history_key.starts_with("dm-"), "{}", opts.history_key);
     }
 
     #[test]

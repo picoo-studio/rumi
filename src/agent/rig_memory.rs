@@ -183,17 +183,21 @@ pub(crate) fn load_turns(
     let Ok(disk) = serde_json::from_str::<HistDisk>(&raw) else {
         return Vec::new();
     };
-    let items = if history_key == "room"
-        || (peer.is_empty() && history_key != "dm" && !history_key.starts_with("dm-"))
-    {
+    let items = if history_key == "room" {
         disk.room
-    } else {
+    } else if history_key.starts_with("bg-") || history_key.starts_with("task-") {
+        // 后台 lane 的 job 级会话（bg-<job>）与任务线（task-<id>）：不读房间聊天，
+        // 也不读任何私信。定时与任务执行的上下文由派发文本自带，从近乎空白开始。
+        return Vec::new();
+    } else if history_key == "dm" || history_key.starts_with("dm-") || !peer.is_empty() {
         let other = if peer.is_empty() { runner } else { peer };
         disk.dms
             .into_iter()
             .find(|dm| same_pair(&dm.a, &dm.b, asker, other))
             .map(|dm| dm.log)
             .unwrap_or_default()
+    } else {
+        return Vec::new();
     };
     let data = hist_path.parent();
     turns_from_hist(&items, runner, &|job_id, text| {
@@ -1001,6 +1005,30 @@ mod tests {
         let dm = load_turns(&path, "dm-x", "陈思远", "林秋白", "rumi");
         assert_eq!(dm.len(), 2);
         assert_eq!(dm[0].text, "私聊提问");
+    }
+
+    #[test]
+    fn background_lane_session_reads_no_chat_history() {
+        let dir = crate::test_util::scratch();
+        let path = dir.join("hist.json");
+        let disk = serde_json::json!({
+            "room": [
+                {"t":"msg","id":"m1","scope":"room","from":"陈思远","text":"房间提问","ts":2}
+            ],
+            "dms": [
+                {"a":"陈思远","b":"林秋白","log":[
+                    {"t":"msg","id":"d1","scope":"dm","from":"陈思远","to":"林秋白","text":"私聊提问","ts":5}
+                ]}
+            ]
+        });
+        std::fs::write(&path, disk.to_string()).unwrap();
+        let key = crate::agent::task_thread::background_key("j9");
+        assert_eq!(key, "bg-j9");
+        // 后台 lane：即使带 peer，也不从房间/私信里拿一行历史。
+        assert!(load_turns(&path, &key, "陈思远", "林秋白", "rumi").is_empty());
+        assert!(load_turns(&path, &key, "陈思远", "", "rumi").is_empty());
+        // 交互 lane 照旧读房间。
+        assert_eq!(load_turns(&path, "room", "陈思远", "", "rumi").len(), 1);
     }
 
     #[test]

@@ -18,6 +18,18 @@ pub(crate) fn key(task_id: &str) -> String {
     format!("{KEY_PREFIX}{task_id}")
 }
 
+const BACKGROUND_PREFIX: &str = "bg-";
+
+/// 后台 lane 的会话键：一个 job 一条线。不读房间聊天，也不和别的 job 共用一条线，
+/// 上下文由派发文本自带（定时卡片、任务状态、agent 交接说明）。
+pub(crate) fn background_key(job_id: &str) -> String {
+    let id = job_id.trim();
+    format!(
+        "{BACKGROUND_PREFIX}{}",
+        if id.is_empty() { "anonymous" } else { id }
+    )
+}
+
 pub(crate) fn task_of_key(key: &str) -> Option<&str> {
     key.strip_prefix(KEY_PREFIX)
         .filter(|id| !id.trim().is_empty())

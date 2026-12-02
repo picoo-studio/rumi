@@ -105,7 +105,18 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     }
     let completing = !tasks && !hits(ui).is_empty();
     let holding = !tasks && !ui.images.is_empty();
-    let queued = (ui.queued > 0).then(|| format!("排队 {}", ui.queued));
+    // 交互 lane 排队：逐条列出条目；拿不到原文时才退回计数。
+    let queued: Vec<String> = if ui.queued_items.is_empty() {
+        (ui.queued > 0)
+            .then(|| format!("排队 {}", ui.queued))
+            .into_iter()
+            .collect()
+    } else {
+        ui.queued_items
+            .iter()
+            .map(|text| format!("排队 {}", fit(text, 24)))
+            .collect()
+    };
     let link = (ui.busy && !completing && !holding).then(|| {
         if ui.name.is_empty() {
             "连接中"
@@ -122,8 +133,8 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
     let note_hint = "笔记只读";
-    if let Some(q) = queued.as_deref() {
-        labels.push(q);
+    for q in &queued {
+        labels.push(q.as_str());
     }
     if let Some(l) = link {
         labels.push(l);
@@ -247,4 +258,35 @@ pub(super) fn shortcuts(
         need_dot = true;
     }
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hint_text(ui: &UiState) -> String {
+        hint(ui, 200)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn queued_interactive_items_are_listed_one_by_one() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.queued = 2;
+        ui.queued_items = vec!["改第二段".into(), "看昨日日志".into()];
+        let line = hint_text(&ui);
+        assert!(line.contains("排队 改第二段"), "{line}");
+        assert!(line.contains("排队 看昨日日志"), "{line}");
+        assert!(!line.contains("排队 2"), "排队要逐条列出，不再只给计数：{line}");
+    }
+
+    #[test]
+    fn queued_count_remains_as_fallback_without_items() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.queued = 2;
+        assert!(hint_text(&ui).contains("排队 2"));
+    }
 }
