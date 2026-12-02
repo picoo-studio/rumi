@@ -19,16 +19,13 @@ pub(super) struct Entry {
     pub mtime: i64,
 }
 
-/// 笔记分类筛选项。默认 `Active` 列除归档外的活跃笔记，按修改时间倒序混排；
-/// 归档属于休眠区，只有主动切过去才展示。
+/// 笔记分类筛选项。默认 `Active` 列 P-/A-/无前缀的活跃笔记，按修改时间倒序混排；
+/// 「规则」单列 R- 规则笔记，归档属于休眠区，只有主动切过去才展示。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Filter {
     #[default]
     Active,
-    Projects,
     Resources,
-    Areas,
-    Other,
     Archive,
 }
 
@@ -36,20 +33,13 @@ impl Filter {
     pub(super) fn label(self) -> &'static str {
         match self {
             Filter::Active => "活跃",
-            Filter::Projects => "项目",
             Filter::Resources => "规则",
-            Filter::Areas => "领域",
-            Filter::Other => "其他",
             Filter::Archive => "归档",
         }
     }
 
     fn matches(self, name: &str) -> bool {
-        let group = note_group(name);
-        match self {
-            Filter::Active => group != Filter::Archive,
-            other => group == other,
-        }
+        note_group(name) == self
     }
 }
 
@@ -100,13 +90,7 @@ impl State {
     /// 可切换的分类标签：始终保留默认「活跃」，其余分类仅在有笔记时显示，避免空类占位。
     pub(super) fn tabs(&self) -> Vec<Filter> {
         let mut tabs = vec![Filter::Active];
-        for candidate in [
-            Filter::Projects,
-            Filter::Resources,
-            Filter::Areas,
-            Filter::Other,
-            Filter::Archive,
-        ] {
+        for candidate in [Filter::Resources, Filter::Archive] {
             if self
                 .entries
                 .iter()
@@ -216,14 +200,13 @@ pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
     }
 }
 
-/// 文件名前缀归到筛选项；无前缀或不认识的字母头一律算「其他」。
+/// 文件名前缀归到筛选项：R- 是规则笔记，Archive- 是归档；
+/// P-/A-/无前缀/不认识的字母头都算活跃。
 fn note_group(name: &str) -> Filter {
     match prefix_badge(stem(name)) {
-        Some(badge) if badge.eq_ignore_ascii_case("P") => Filter::Projects,
         Some(badge) if badge.eq_ignore_ascii_case("R") => Filter::Resources,
-        Some(badge) if badge.eq_ignore_ascii_case("A") => Filter::Areas,
         Some(badge) if badge.eq_ignore_ascii_case("Archive") => Filter::Archive,
-        _ => Filter::Other,
+        _ => Filter::Active,
     }
 }
 
@@ -880,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn default_filter_hides_archive_sorts_by_mtime_and_uses_short_chinese_labels() {
+    fn default_filter_hides_archive_and_rules_sorts_by_mtime_and_uses_short_chinese_labels() {
         let mut state = State::default();
         state.set_entries(vec![
             entry("Archive-old.md", 40),
@@ -890,12 +873,10 @@ mod tests {
             entry("loose.md", 30),
         ]);
         assert_eq!(state.filter, Filter::Active);
-        assert_eq!(
-            names(&state),
-            ["loose.md", "P-plan.md", "A-area.md", "R-rule.md"]
-        );
+        // 默认「活跃」不含 R- 规则笔记，也不含归档。
+        assert_eq!(names(&state), ["loose.md", "P-plan.md", "A-area.md"]);
         let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
-        assert_eq!(labels, ["活跃", "项目", "规则", "领域", "其他", "归档"]);
+        assert_eq!(labels, ["活跃", "规则", "归档"]);
     }
 
     #[test]
@@ -903,19 +884,20 @@ mod tests {
         let mut state = State::default();
         state.set_entries(vec![entry("P-plan.md", 1), entry("Archive-old.md", 2)]);
         let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
-        assert_eq!(labels, ["活跃", "项目", "归档"]);
+        assert_eq!(labels, ["活跃", "归档"]);
     }
 
     #[test]
     fn category_matches_prefix_ignoring_case() {
-        assert_eq!(note_group("P-plan.md"), Filter::Projects);
-        assert_eq!(note_group("p-plan.md"), Filter::Projects);
+        assert_eq!(note_group("P-plan.md"), Filter::Active);
+        assert_eq!(note_group("p-plan.md"), Filter::Active);
         assert_eq!(note_group("R-rule"), Filter::Resources);
-        assert_eq!(note_group("A-area"), Filter::Areas);
+        assert_eq!(note_group("r-rule"), Filter::Resources);
+        assert_eq!(note_group("A-area"), Filter::Active);
         assert_eq!(note_group("archive-old.md"), Filter::Archive);
-        assert_eq!(note_group("Z-other.md"), Filter::Other);
-        assert_eq!(note_group("loose.md"), Filter::Other);
-        assert_eq!(note_group("P"), Filter::Other);
+        assert_eq!(note_group("Z-other.md"), Filter::Active);
+        assert_eq!(note_group("loose.md"), Filter::Active);
+        assert_eq!(note_group("P"), Filter::Active);
     }
 
     #[test]
@@ -929,16 +911,21 @@ mod tests {
             "Archive-old.md"
         ));
         assert_eq!(names(&state), ["Archive-old.md"]);
-        state.set_filter(Filter::Areas);
+        // 没有 R- 笔记时「规则」是空分类，不该留着旧选中。
+        state.set_filter(Filter::Resources);
+        assert!(names(&state).is_empty());
         assert!(state.selected.is_none(), "空分类不该留着旧选中");
         state.set_query("nomatch".into());
-        state.reveal("P-plan.md");
-        assert_eq!(state.filter, Filter::Projects);
+        state.reveal("Archive-old.md");
+        assert_eq!(state.filter, Filter::Archive);
         assert!(
             state.query.is_empty(),
             "reveal 命中目标时应清除挡路的搜索词"
         );
-        assert!(same_note(state.selected.as_deref().unwrap(), "P-plan.md"));
+        assert!(same_note(
+            state.selected.as_deref().unwrap(),
+            "Archive-old.md"
+        ));
     }
 
     #[test]
@@ -950,7 +937,8 @@ mod tests {
             entry("R-notes-rule.md", 10),
         ]);
         state.set_query("notes".into());
-        assert_eq!(names(&state), ["P-Notes筛选优化.md", "R-notes-rule.md"]);
+        // 「活跃」只收非 R- 笔记。
+        assert_eq!(names(&state), ["P-Notes筛选优化.md"]);
         state.set_filter(Filter::Resources);
         assert_eq!(names(&state), ["R-notes-rule.md"]);
         state.set_query("notes 筛选".into());
@@ -958,14 +946,9 @@ mod tests {
         state.set_filter(Filter::Active);
         assert_eq!(names(&state), ["P-Notes筛选优化.md"]);
         state.clear_search();
-        assert_eq!(
-            names(&state),
-            [
-                "P-Notes筛选优化.md",
-                "R-decision-boundary.md",
-                "R-notes-rule.md"
-            ]
-        );
+        assert_eq!(names(&state), ["P-Notes筛选优化.md"]);
+        state.set_filter(Filter::Resources);
+        assert_eq!(names(&state), ["R-decision-boundary.md", "R-notes-rule.md"]);
     }
 
     #[test]

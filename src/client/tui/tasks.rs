@@ -5238,25 +5238,32 @@ mod ruminations_tests {
     fn clicking_notes_filter_tab_switches_category() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
-        ui.tasks.notes.set_entries(vec![super::super::notes::Entry {
-            name: "P-project.md".into(),
-            bytes: 12,
-            mtime: 1_700_000_000,
-        }]);
+        ui.tasks.notes.set_entries(vec![
+            super::super::notes::Entry {
+                name: "P-project.md".into(),
+                bytes: 12,
+                mtime: 1_700_000_000,
+            },
+            super::super::notes::Entry {
+                name: "R-rule.md".into(),
+                bytes: 12,
+                mtime: 1_700_000_100,
+            },
+        ]);
         render_rows_at(&mut ui, 160, 30);
         let (rect, _) = ui
             .tasks
             .hits
             .iter()
             .find(|(_, action)| {
-                matches!(action, Action::NoteFilter(filter) if *filter == super::super::notes::Filter::Projects)
+                matches!(action, Action::NoteFilter(filter) if *filter == super::super::notes::Filter::Resources)
             })
             .expect("笔记分类标签要可点");
         let (x, y) = (rect.x + 1, rect.y);
         click_modified(&mut ui, None, x, y, crossterm::event::KeyModifiers::NONE);
         assert_eq!(
             ui.tasks.notes.filter,
-            super::super::notes::Filter::Projects,
+            super::super::notes::Filter::Resources,
             "点分类标签要切到该分类"
         );
     }
@@ -5279,11 +5286,11 @@ mod ruminations_tests {
         ]);
         let text = render_rows(&mut ui).join("\n");
         let compact: String = text.chars().filter(|c| *c != ' ').collect();
-        for label in ["活跃", "项目", "归档"] {
+        for label in ["活跃", "归档"] {
             assert!(compact.contains(label), "{label} missing: {text}");
         }
-        // 0 篇的分类不占位。
-        for empty_label in ["规则", "领域"] {
+        // 0 篇的分类不占位：已下线的「项目/领域」也不该出现。
+        for empty_label in ["规则", "项目", "领域", "其他"] {
             assert!(
                 !compact.contains(empty_label),
                 "empty {empty_label} should hide: {text}"
@@ -5292,13 +5299,10 @@ mod ruminations_tests {
         assert!(text.contains("P-project"), "{text}");
         assert!(!text.contains("Archive-old"), "{text}");
 
+        // f 循环到下一个分类：只有 活跃/归档 两项。
         ui.tasks.focus = ListFocus::Notes;
         notes_filter_key(&mut ui, false);
-        assert_eq!(ui.tasks.notes.filter, super::super::notes::Filter::Projects);
-        let text = render_rows(&mut ui).join("\n");
-        assert!(text.contains("P-project"), "{text}");
-
-        set_note_filter(&mut ui, super::super::notes::Filter::Archive);
+        assert_eq!(ui.tasks.notes.filter, super::super::notes::Filter::Archive);
         assert!(super::super::notes::same_note(
             ui.tasks.notes.selected.as_deref().unwrap(),
             "Archive-old.md"
@@ -5306,6 +5310,13 @@ mod ruminations_tests {
         let text = render_rows(&mut ui).join("\n");
         assert!(text.contains("Archive-old"), "{text}");
         assert!(!text.contains("P-project"), "{text}");
+
+        set_note_filter(&mut ui, super::super::notes::Filter::Active);
+        let text = render_rows(&mut ui).join("\n");
+        assert!(text.contains("P-project"), "{text}");
+        assert!(!text.contains("Archive-old"), "{text}");
+
+        set_note_filter(&mut ui, super::super::notes::Filter::Archive);
 
         // 窄屏同样能看到选中的「归档」标签。
         let text = render_rows_at(&mut ui, 80, 30).join("\n");
@@ -5325,7 +5336,7 @@ mod ruminations_tests {
                 mtime: 200,
             },
             super::super::notes::Entry {
-                name: "R-beta.md".into(),
+                name: "A-beta.md".into(),
                 bytes: 10,
                 mtime: 100,
             },
@@ -5346,11 +5357,11 @@ mod ruminations_tests {
         assert_eq!(ui.tasks.notes.visible_len(), 1);
         assert!(super::super::notes::same_note(
             ui.tasks.notes.selected.as_deref().unwrap(),
-            "R-beta.md"
+            "A-beta.md"
         ));
         let text = render_rows(&mut ui).join("\n");
         assert!(text.contains("/ beta"), "{text}");
-        assert!(text.contains("R-beta"), "{text}");
+        assert!(text.contains("A-beta"), "{text}");
         assert!(!text.contains("P-alpha"), "{text}");
 
         // Enter 退出输入态但保留过滤结果。
