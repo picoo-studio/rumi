@@ -428,7 +428,8 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         return None;
     }
     let fields = split_escaped(raw);
-    if fields.len() != 7 && fields.len() < 9 {
+    // 写侧只保证前 7 列；parent / kind / scope / submission_id 都是可选尾巴。
+    if fields.len() < 7 {
         return None;
     }
     let ts = fields[0].parse().ok()?;
@@ -437,7 +438,7 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         return None;
     }
     Some(JobLine {
-        submission_id: fields.get(11).cloned().unwrap_or_default(),
+        submission_id: fields.get(10).cloned().unwrap_or_default(),
         ts,
         id,
         from: fields[2].clone(),
@@ -446,8 +447,8 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         task: fields[5].clone(),
         result: fields[6].clone(),
         parent: fields.get(7).cloned().unwrap_or_default(),
-        kind: fields.get(9).cloned().unwrap_or_default(),
-        scope: fields.get(10).cloned().unwrap_or_default(),
+        kind: fields.get(8).cloned().unwrap_or_default(),
+        scope: fields.get(9).cloned().unwrap_or_default(),
     })
 }
 
@@ -784,5 +785,65 @@ fn escape_into(out: &mut String, text: &str) {
             '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 写侧列序：ts id from runner phase task result [parent] [kind] [scope] [submission_id]。
+    /// 解析必须同一列序，错位会让 kind 读到 room、scope 读到 submission id，
+    /// 任务在 hub 视图里按 scope 过滤时就整条消失（只回"任务不存在或不可见"）。
+    #[test]
+    fn job_line_round_trip_keeps_kind_and_scope() {
+        let dir = crate::test_util::scratch();
+        append_job_submission(
+            &dir,
+            1_796_132_658_343,
+            "fictional-job",
+            "永杰",
+            "rumi",
+            "queued",
+            "虚构任务",
+            "",
+            "",
+            "managed_task",
+            "room",
+            "fictional-sub-1",
+        );
+        let rows = read_job_lines(&dir);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, "fictional-job");
+        assert_eq!(row.kind, "managed_task");
+        assert_eq!(row.scope, "room");
+        assert_eq!(row.submission_id, "fictional-sub-1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 只有 7 列的老行照样读得出，不因为尾巴缺列整行丢掉。
+    #[test]
+    fn job_line_without_tail_still_parses() {
+        let dir = crate::test_util::scratch();
+        append_job_submission(
+            &dir,
+            1,
+            "fictional-plain",
+            "永杰",
+            "rumi",
+            "done",
+            "老格式",
+            "结果",
+            "",
+            "",
+            "",
+            "",
+        );
+        let rows = read_job_lines(&dir);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "");
+        assert_eq!(rows[0].scope, "");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

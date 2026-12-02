@@ -1756,6 +1756,18 @@ fn source_of(ev: &JobEvent) -> SourceKind {
     }
 }
 
+/// 工具调用回显不是结论：`[called tool shell with {"command":…}]`、`<｜DSML｜ calls>`
+/// 这类文本是模型侧的调用痕迹，落进 result 会让卡片看着有结论、实际什么都没说。
+fn is_tool_echo(result: &str) -> bool {
+    let text = result.trim();
+    text.starts_with("[called tool ") || (text.starts_with('<') && text.contains("DSML"))
+}
+
+/// 回显不覆盖已有的可读结论；卡上原本没有结论时照样收下，免得 result 彻底空着。
+fn accepts_result(current: &str, incoming: &str) -> bool {
+    !is_tool_echo(incoming) || current.trim().is_empty()
+}
+
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
 pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let joined = owner(data, ev.id)
@@ -1913,7 +1925,9 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         && (rec.pause_req || (ev.phase == "error" && ev.result == rumi_core::protocol::STOPPED));
     // 完成校验必须看到本次终态携带的提交回执，不能先落 paused 再被投影锁住。
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
-        rec.result = ev.result.to_string();
+        if accepts_result(&rec.result, ev.result) {
+            rec.result = ev.result.to_string();
+        }
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
     if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
@@ -3310,5 +3324,24 @@ mod progress_tests {
             completion_error(&rec),
             Some("验收依据未通过或缺少证据，不能标记完成")
         );
+    }
+
+    /// 工具调用回显落进 result，卡片看着"有结论"其实什么都没有（2026-12-03 归档批次
+    /// 1a231d95ca6-53 / 1a231d37604-25 / 1a231f63b9a-6a 都是这种）。
+    #[test]
+    fn tool_echo_does_not_overwrite_readable_result() {
+        assert!(is_tool_echo(r#"[called tool shell with {"command":"ls"}]"#));
+        assert!(is_tool_echo("<｜DSML｜ calls>"));
+        assert!(!is_tool_echo("已把改动 push 到 main"));
+        assert!(!accepts_result(
+            "原有结论",
+            r#"[called tool shell with {"command":"ls"}]"#
+        ));
+        // 卡上本来就没有结论时还是收下，免得 result 彻底空着。
+        assert!(accepts_result(
+            "",
+            r#"[called tool shell with {"command":"ls"}]"#
+        ));
+        assert!(accepts_result("原有结论", "新的结论"));
     }
 }
