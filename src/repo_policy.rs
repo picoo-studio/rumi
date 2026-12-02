@@ -409,9 +409,48 @@ fn active_workdirs() -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+/// 在自己 worktree 内落地：rebase 到 origin/main 后推到远端，不碰主 checkout。
+/// 多会话并行时主 checkout 只做 pull 与 build，避免互相抢占 merge。
+pub(crate) fn land(repo: &Path) -> Result<String, String> {
+    let root = PathBuf::from(git_text(repo, &["rev-parse", "--show-toplevel"])?);
+    if !is_linked_worktree(&root)? {
+        return Err("落地只能在任务 worktree 内执行；主 checkout 只做 pull 与 build，不做 merge".into());
+    }
+    let branch = git_text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if branch == "main" {
+        return Err("落地须在任务分支上执行，不能在 main 上".into());
+    }
+    if !git(&root, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        return Err("工作区有未提交改动，先提交再落地".into());
+    }
+    git(&root, &["fetch", "origin", "--prune"])?;
+    let ahead = git_text(&root, &["rev-list", "--count", "origin/main..HEAD"])?;
+    if ahead == "0" {
+        return Ok(format!("{branch} 已在 origin/main 上，无需落地"));
+    }
+    if let Err(error) = git(&root, &["rebase", "origin/main"]) {
+        let _ = git(&root, &["rebase", "--abort"]);
+        return Err(format!(
+            "{error}（已 abort）：与 origin/main 冲突，在该 worktree 内手动 rebase 后再落地"
+        ));
+    }
+    git(&root, &["push", "origin", "HEAD:main"])?;
+    let head = git_text(&root, &["rev-parse", "--short", "HEAD"])?;
+    Ok(format!("{branch} 已落地 origin/main：{head}，{ahead} 个提交"))
+}
+
 pub(crate) fn worktree_entry(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
-        println!("rumi worktree prune [--repo 主仓] [--apply]\n默认只读；仅登记且终态、干净、已推且无活跃工作目录的 worktree 可移除。");
+        println!(
+            "rumi worktree land\n  在当前任务 worktree 内 rebase 到 origin/main 并推远端；主 checkout 不做 merge。\nrumi worktree prune [--repo 主仓] [--apply]\n  默认只读；仅登记且终态、干净、已推且无活跃工作目录的 worktree 可移除。"
+        );
+        return Ok(());
+    }
+    if args[0] == "land" {
+        if args.len() > 1 {
+            return Err("land 不接受参数，须在当前任务 worktree 内执行".into());
+        }
+        println!("{}", land(&std::env::current_dir()?)?);
         return Ok(());
     }
     if args[0] != "prune" {
@@ -691,5 +730,40 @@ mod tests {
         );
         let _guard = WorktreeGuard::acquire(&f.repo).unwrap();
         assert!(WorktreeGuard::acquire(&f.repo).is_err());
+    }
+
+    #[test]
+    fn land_pushes_from_task_worktree_and_refuses_main_checkout() {
+        let f = Fixture::new();
+        let path = f.card("fictional-land", "running");
+        assert!(land(&f.repo).unwrap_err().contains("任务 worktree"));
+        assert!(land(&path).unwrap().contains("无需落地"));
+        std::fs::write(path.join("file"), "landed").unwrap();
+        assert!(land(&path).unwrap_err().contains("未提交"));
+        git(&path, &["add", "file"]).unwrap();
+        git(&path, &["commit", "-m", "land fixture"]).unwrap();
+        assert!(land(&path).unwrap().contains("已落地"));
+        let head = git_text(&path, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            head,
+            git_text(&f.repo, &["rev-parse", "refs/remotes/origin/main"]).unwrap()
+        );
+        assert_ne!(head, git_text(&f.repo, &["rev-parse", "main"]).unwrap());
+    }
+
+    #[test]
+    fn land_aborts_conflicting_rebase_without_leaving_state() {
+        let f = Fixture::new();
+        let path = f.card("fictional-conflict", "running");
+        std::fs::write(path.join("file"), "mine").unwrap();
+        git(&path, &["add", "file"]).unwrap();
+        git(&path, &["commit", "-m", "mine"]).unwrap();
+        std::fs::write(f.repo.join("file"), "theirs").unwrap();
+        git(&f.repo, &["add", "file"]).unwrap();
+        git(&f.repo, &["commit", "-m", "theirs"]).unwrap();
+        git(&f.repo, &["push", "origin", "main"]).unwrap();
+        assert!(land(&path).unwrap_err().contains("已 abort"));
+        assert!(git(&path, &["status", "--porcelain"]).unwrap().is_empty());
+        assert!(git(&path, &["rev-parse", "--verify", "REBASE_HEAD"]).is_err());
     }
 }

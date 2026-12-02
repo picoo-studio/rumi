@@ -808,6 +808,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device tunnel-status [--data DIR]
   rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
+  rumi worktree land    在任务 worktree 内 rebase 到 origin/main 并推远端（主 checkout 不做 merge）
   rumi worktree prune   只读盘点登记任务 worktree；--apply 安全移除
   rumi update
                         拉取 origin/main、编译并原子安装；默认不重启后台服务

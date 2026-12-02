@@ -60,6 +60,15 @@
 - 读取主 checkout 之外的既有文件用 `shell`，配 `cwd` 与 `rg -n`/`sed -n`/`cat`；它不是默认的文件读取方式。
 - 仓库里的文件用工作区工具操作；持久 notes 只能经 `rumi_note`。
 
+### 落地：worktree 与 `rumi worktree`
+
+- 一个任务一个 worktree、一条任务分支，各会话各在自己的 worktree 里改，互不争抢。
+- 主 checkout 只做 `git pull --ff-only`、编译和跑 rumi；不在上面改代码、不做 merge/rebase/stash。
+- 落地在自己 worktree 内一条命令：`rumi worktree land`（rebase 到 origin/main 再推远端）。不 checkout main、不在主 checkout 里 merge——2026-12-02 两个会话同时抢主 checkout，留下 UU 冲突，任务卡因此卡住不能结案。
+- 主 checkout 出现未提交改动就是被占用：不 checkout、不 stash、不 merge，只读并汇报。
+- 改 worktree 里的文件必须走 `shell`：`read`/`write`/`edit`/`search`/`list` 只作用于主 checkout，用错会改到主 checkout。
+- 收尾 `rumi worktree prune --apply` 清掉已终态、干净、已推的登记 worktree。
+
 ## 定时任务
 
 ### `rumi_cron`
