@@ -16,11 +16,6 @@ pub(crate) fn task_id_from_state(state: Option<&str>) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-pub(crate) fn is_repository_card_state(state: Option<&str>) -> bool {
-    let _ = state;
-    false
-}
-
 pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
     if task_id.is_empty()
         || !task_id
@@ -645,9 +640,6 @@ mod tests {
     fn repository_card_headers_no_longer_trigger_policy() {
         assert!(!is_repository_card("【修复卡】fictional"));
         assert!(!is_repository_card("【代码修改卡】fictional"));
-        assert!(!is_repository_card_state(Some(
-            r#"{"goal":"【修复卡】fictional"}"#
-        )));
     }
 
     #[test]

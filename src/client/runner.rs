@@ -197,12 +197,10 @@ fn task_id_from_context_state(job: &JobReq) -> Option<String> {
 }
 
 fn should_isolate_repo_edit_task(job: &JobReq) -> bool {
-    job.rumi
-        && job.edit
-        && !job.chat
-        && !job.review
-        && (crate::repo_policy::is_repository_card(&job.text)
-            || crate::repo_policy::is_repository_card_state(job.context_state.as_deref()))
+    // 有任务 id 的 edit job 一律进任务 worktree；只有缺 id 才降级放行。
+    // 不再看卡面文案（is_repository_card 是恒 false 的死桩），也不豁免对话任务：
+    // 之前的 !job.chat 让整轮对话直改主仓。
+    job.rumi && job.edit && !job.review && task_id_from_context_state(job).is_some()
 }
 
 fn prepare_repo_task_dir(job: &JobReq, base_dir: &Path) -> Result<PathBuf, String> {
@@ -878,5 +876,107 @@ mod tests {
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
         std::fs::remove_dir_all(hub_data).unwrap();
+    }
+
+    fn edit_job(chat: bool, edit: bool, rumi: bool, review: bool, state: Option<&str>) -> JobReq {
+        JobReq {
+            job_id: "fiction-job".into(),
+            runner: "rumi".into(),
+            scope: Scope::Room,
+            asker: "fiction-user".into(),
+            to: None,
+            text: "把这一段改一下".into(),
+            mcp_config: None,
+            images: Vec::new(),
+            transcript: Vec::new(),
+            edit,
+            rumi,
+            review,
+            reissue: false,
+            voice: String::new(),
+            prior: String::new(),
+            duty: String::new(),
+            chat,
+            task: false,
+            foreground: false,
+            context_state: state.map(str::to_string),
+            execution_device: String::new(),
+            execution_role: String::new(),
+        }
+    }
+
+    #[test]
+    fn edit_job_with_task_id_goes_to_task_worktree() {
+        let state = r#"{"id":"fiction-task"}"#;
+        assert!(should_isolate_repo_edit_task(&edit_job(
+            false,
+            true,
+            true,
+            false,
+            Some(state)
+        )));
+        assert_eq!(
+            task_id_from_context_state(&edit_job(false, true, true, false, Some(state))),
+            Some("fiction-task".into())
+        );
+    }
+
+    #[test]
+    fn chat_edit_job_with_task_id_is_isolated_too() {
+        // 回归：!job.chat 曾让对话任务直改主仓，卡面文案也不再参与判定。
+        let state = r#"{"id":"fiction-task"}"#;
+        let mut job = edit_job(true, true, true, false, Some(state));
+        job.text = "继续".into();
+        assert!(should_isolate_repo_edit_task(&job));
+        job.context_state = Some(r#"{"id":"另一个任务"}"#.into());
+        assert!(should_isolate_repo_edit_task(&job));
+    }
+
+    #[test]
+    fn edit_job_without_task_id_falls_back_to_main_repo() {
+        assert!(!should_isolate_repo_edit_task(&edit_job(
+            false, true, true, false, None
+        )));
+        assert!(!should_isolate_repo_edit_task(&edit_job(
+            true, true, true, false, None
+        )));
+        // 空 id 与坏 JSON 同样按缺 id 降级放行，不当成隔离。
+        for state in [
+            r#"{"id":""}"#,
+            r#"{"id":"  "}"#,
+            "not-json",
+            r#"{"goal":"x"}"#,
+        ] {
+            assert!(
+                !should_isolate_repo_edit_task(&edit_job(true, true, true, false, Some(state))),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_edit_review_and_plain_jobs_are_not_isolated() {
+        let state = r#"{"id":"fiction-task"}"#;
+        assert!(!should_isolate_repo_edit_task(&edit_job(
+            false,
+            false,
+            true,
+            false,
+            Some(state)
+        )));
+        assert!(!should_isolate_repo_edit_task(&edit_job(
+            false,
+            true,
+            true,
+            true,
+            Some(state)
+        )));
+        assert!(!should_isolate_repo_edit_task(&edit_job(
+            false,
+            true,
+            false,
+            false,
+            Some(state)
+        )));
     }
 }
