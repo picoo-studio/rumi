@@ -935,6 +935,15 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     Some(areas[2])
 }
 
+/// 后台 lane：定时、任务执行、agent 派发、bot 间 send。这些条目单独排在任务页，
+/// 与用户消息触发的交互 lane 不共用一个会话。
+fn background_lane(task: &Task) -> bool {
+    matches!(
+        task.source.as_str(),
+        "cron" | "agent" | "send" | "api" | "audit"
+    )
+}
+
 fn task_live_status(ui: &UiState, job_id: &str) -> Option<String> {
     ui.bubbles
         .iter()
@@ -2173,6 +2182,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             let glyph = super::task_view::list_glyph(super::task_view::list_status(task));
             let width = list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
             let mut suffix = Vec::new();
+            if background_lane(task) {
+                suffix.push("后台".to_string());
+            }
             // 排队序号放在标题之后，正文起点才能与 Cron / Notes 同列。
             if task.queue_order > 0 {
                 suffix.push(format!("#{}", task.queue_order));
@@ -2348,6 +2360,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         detail.insert(
             0,
             super::task_view::Detail::Meta(format!("Bot：{executor}")),
+        );
+    }
+    // 后台 lane 的条目用独立会话，不占聊天上下文，这里标出来。
+    if background_lane(task) {
+        detail.insert(
+            0,
+            super::task_view::Detail::Meta("会话：后台 lane（独立会话，不写聊天历史）".into()),
         );
     }
     if live.as_deref().map_or(true, |text| {
@@ -4382,6 +4401,46 @@ mod tests {
             }
         }
         panic!("no successful command click: {}", ui.toast);
+    }
+
+    #[test]
+    fn background_lane_rows_are_tagged_in_task_list() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut cron = task("fictional-cron", "running");
+        cron.title = "定时跟进".into();
+        cron.source = "cron".into();
+        let mut chat = task("fictional-chat", "running");
+        chat.title = "随口一问".into();
+        chat.source = "chat".into();
+        ui.tasks.records = vec![cron, chat];
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::ListOnly;
+        let mut terminal = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut tagged = 0;
+        let mut plain = 0;
+        for y in 0..buffer.area.height {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .replace(' ', "");
+            if row.contains("定时跟进") {
+                assert!(row.contains("后台"), "后台条目要标出来：{row}");
+                tagged += 1;
+            }
+            if row.contains("随口一问") {
+                assert!(!row.contains("后台"), "交互 lane 不该标后台：{row}");
+                plain += 1;
+            }
+        }
+        assert_eq!((tagged, plain), (1, 1));
     }
 
     #[test]

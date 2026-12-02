@@ -46,6 +46,7 @@ pub(super) fn sample() -> UiState {
         accept_dm: true,
         allow_tools: false,
         queued: 0,
+        queued_items: Vec::new(),
         spin: 1,
         unread: HashSet::new(),
         login: String::new(),

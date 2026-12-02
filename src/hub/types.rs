@@ -122,6 +122,14 @@ pub(super) struct Job {
     pub(super) held: bool,
 }
 
+impl Job {
+    /// 后台 lane：定时、任务执行、agent 派发。独立会话，输出不进聊天历史。
+    /// 交互 lane（chat / foreground）只接用户消息触发的那一轮。
+    pub(super) fn background(&self) -> bool {
+        !self.chat && !self.foreground
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ReviewEvent {
     pub(super) asker: String,
