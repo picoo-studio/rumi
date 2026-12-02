@@ -555,8 +555,13 @@ impl Inner {
             || self.acts_for_owner(who, &record.source.from)
     }
 
-    /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人）。
+    /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人），
+    /// 或本机 OS 登录用户名（CLI、cron 与任务卡记的提出人往往是登录用户而不是人名）。
     pub(super) fn is_workspace_owner_identity(&self, name: &str) -> bool {
+        self.is_workspace_owner_identity_with(name, &local_os_user())
+    }
+
+    pub(super) fn is_workspace_owner_identity_with(&self, name: &str, local_user: &str) -> bool {
         let name = name.trim();
         if name.is_empty() {
             return false;
@@ -568,6 +573,10 @@ impl Inner {
             return false;
         };
         let short = |device: &str| device.split('.').next().unwrap_or(device).to_string();
+        let local_user = local_user.trim();
+        if !local_user.is_empty() && name.eq_ignore_ascii_case(local_user) {
+            return true;
+        }
         self.seats.values().any(|seat| {
             seat.person == owner && short(&seat.device).eq_ignore_ascii_case(&short(name))
         })
@@ -832,4 +841,15 @@ impl Inner {
             self.publish_tasks();
         }
     }
+}
+
+/// 本机 OS 登录用户名：CLI、cron 与任务卡记录的提出人常是登录用户（如 sm0397），
+/// 而工作区主人记的是人名；同一台机器上这两个名字指同一个人。
+pub(super) fn local_os_user() -> String {
+    ["USER", "LOGNAME"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
 }

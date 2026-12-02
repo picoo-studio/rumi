@@ -4175,6 +4175,29 @@ mod progress_query_tests {
     }
 
     #[tokio::test]
+    async fn owner_identity_accepts_local_login_user_alias() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.editor = Some("fiction-owner".into());
+            assert!(inner.is_workspace_owner_identity_with("fiction-login", "fiction-login"));
+            assert!(inner.is_workspace_owner_identity_with("Fiction-Login", " fiction-login "));
+            assert!(!inner.is_workspace_owner_identity_with("fiction-stranger", "fiction-login"));
+            assert!(!inner.is_workspace_owner_identity_with("fiction-login", ""));
+            // 真实环境里本机登录用户就是工作区主人本人，rumi 因此可代主人操作。
+            let user = crate::hub::scheduler::local_os_user();
+            if !user.is_empty() {
+                assert!(inner.is_workspace_owner_identity(&user));
+                assert!(inner.acts_for_owner("rumi", &user));
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn cancel_job_signals_local_runner_cancel_channel() {
         let hub = hub().await;
         let data;
