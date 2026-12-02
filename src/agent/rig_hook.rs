@@ -18,8 +18,9 @@ use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
-/// 回给模型的工具输出上限（字符）。超过则裁剪，避免把整段结果送进下一次补全。
-pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 16 * 1024;
+/// 回给模型的单条工具输出上限（字符）。取上下文窗口的 1/4（128k tokens ≈ 128KB 字符）：
+/// 正常工具输出（含压缩后的 AIDE get）远小于它，只有畸形输出才会走到结构化瘦身。
+pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 128 * 1024;
 /// 结构化裁剪时单个字符串字段的保留上限（字符）。
 const TOOL_RESULT_FIELD_MAX_CHARS: usize = 400;
 /// 留给「已裁剪」提示的字符数。
@@ -385,14 +386,15 @@ fn clip_strings(value: &mut Value, max_chars: usize) {
     }
 }
 
-/// 从最大的数组尾部丢一个元素；只在对象/数组里向下找，深度有限避免病态结构。
+/// 从最大的数组头部丢一个元素；只在对象/数组里向下找，深度有限避免病态结构。
+/// 事件类数组按时间升序，丢头部等于丢最旧的一条。
 fn drop_largest_array_tail(value: &mut Value, depth: usize) -> bool {
     match value {
         Value::Array(items) => {
             if items.len() <= 1 {
                 return false;
             }
-            items.pop();
+            items.remove(0);
             true
         }
         Value::Object(map) if depth > 0 => {
@@ -904,6 +906,9 @@ fn redact_prefix(text: &str, prefix: &str) -> String {
 mod tests {
     use super::*;
 
+    /// 裁剪逻辑的测试固定用一个小的上限，跟生产上限解耦。
+    const TEST_TOOL_RESULT_MAX_CHARS: usize = 16 * 1024;
+
     fn mock_completion(choice: Value) -> CompletionResponse {
         serde_json::from_value(json!({
             "choice": choice,
@@ -990,7 +995,7 @@ mod tests {
     #[test]
     fn clip_tool_result_keeps_short_text() {
         let text = "fictional-short-output";
-        let (clipped, truncated) = clip_tool_result(text, TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(text, TEST_TOOL_RESULT_MAX_CHARS);
         assert_eq!(clipped, text);
         assert!(!truncated);
     }
@@ -1014,7 +1019,7 @@ mod tests {
             .collect();
         let text = json!({"messages": rows, "total": 200}).to_string();
         assert!(text.chars().count() > 40_000);
-        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TEST_TOOL_RESULT_MAX_CHARS);
         assert!(truncated);
         let parsed: Value =
             serde_json::from_str(&clipped).expect("clipped output must stay valid JSON");
@@ -1026,7 +1031,7 @@ mod tests {
             .unwrap()
             .contains("since/last_seq"));
         assert!(parsed["messages"].as_array().unwrap().len() < 200);
-        assert!(clipped.chars().count() < TOOL_RESULT_MAX_CHARS + 400);
+        assert!(clipped.chars().count() < TEST_TOOL_RESULT_MAX_CHARS + 400);
     }
 
     #[test]
@@ -1036,7 +1041,7 @@ mod tests {
             "isError": false
         })
         .to_string();
-        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TEST_TOOL_RESULT_MAX_CHARS);
         assert!(truncated);
         let parsed: Value =
             serde_json::from_str(&clipped).expect("clipped output must stay valid JSON");
@@ -1045,7 +1050,7 @@ mod tests {
         let body = parsed["content"][0]["text"].as_str().unwrap();
         assert!(body.chars().count() < 700);
         assert!(body.ends_with("字）"));
-        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
+        assert!(clipped.chars().count() <= TEST_TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
     }
 
     #[test]
@@ -1067,12 +1072,12 @@ mod tests {
     fn shrink_text_keeps_tail_marker() {
         let body: String = (1..=4000).map(|i| format!("{i} ")).collect();
         let text = format!("{body}| TAIL-MARKER-END");
-        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
-        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(text.chars().count() > TEST_TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TEST_TOOL_RESULT_MAX_CHARS);
         assert!(truncated);
         assert!(clipped.contains("TAIL-MARKER-END"), "tail lost: {clipped}");
         assert!(clipped.starts_with("1 2 3 "));
-        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS);
+        assert!(clipped.chars().count() <= TEST_TOOL_RESULT_MAX_CHARS);
     }
 
     #[test]
@@ -1086,15 +1091,15 @@ mod tests {
             text.push_str(&format!("    model::case_{i}\n"));
         }
         text.push_str("\ntest result: FAILED. 220 passed; 45 failed; 0 ignored\n");
-        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
-        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(text.chars().count() > TEST_TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TEST_TOOL_RESULT_MAX_CHARS);
         assert!(truncated);
         assert!(
             clipped.contains("test result: FAILED. 220 passed; 45 failed"),
             "summary lost: {clipped}"
         );
         assert!(clipped.contains("test model::case_0 ... ok"));
-        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS);
+        assert!(clipped.chars().count() <= TEST_TOOL_RESULT_MAX_CHARS);
     }
 
     #[test]
@@ -1103,7 +1108,7 @@ mod tests {
             .map(|i| format!("fictional-line-{i}-padding"))
             .collect::<Vec<_>>()
             .join("\n");
-        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TEST_TOOL_RESULT_MAX_CHARS);
         assert!(truncated);
         let tail = clipped.rsplit_once('\n').unwrap().1;
         assert!(

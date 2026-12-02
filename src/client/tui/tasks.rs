@@ -27,7 +27,7 @@ pub(super) struct State {
     bookings: Vec<Task>,
     plans: Vec<Plan>,
     pub page: Page,
-    pending_filter: usize,
+    pending_filter: super::task_view::Filter,
     pending_bar: Rect,
     selected: Option<String>,
     marked: Vec<String>,
@@ -202,7 +202,7 @@ struct DetailLayoutCache {
 
 #[derive(Clone)]
 pub(super) enum Action {
-    PendingFilter(usize),
+    PendingFilter(super::task_view::Filter),
     NoteFilter(super::notes::Filter),
     Select(String),
     AnswerChoice(usize),
@@ -232,15 +232,6 @@ pub(super) enum Action {
     CronRunTask,
 }
 
-const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
-    ("全部", None),
-    ("排队", Some("queued")),
-    ("计划", Some("planned")),
-    ("预约", Some("scheduled")),
-    ("暂停", Some("paused")),
-    ("已取消", Some("cancelled")),
-];
-
 /// 左栏约占内容宽度的比例，再夹在最小/最大列数之间。
 const LIST_PERCENT: u16 = 38;
 const LIST_MIN_COLS: u16 = 24;
@@ -258,34 +249,23 @@ enum ListRow {
 }
 
 impl State {
-    /// 过滤标签只保留还有任务可选的状态；已结束的状态不再有标签。
-    fn pending_filters(records: &[&Task]) -> Vec<usize> {
-        PENDING_FILTERS
+    /// 筛选标签：活跃恒显示，已结束有内容才出现，避免空标签占位。
+    fn pending_filters(records: &[&Task]) -> Vec<super::task_view::Filter> {
+        use super::task_view::Filter;
+        let mut tabs = vec![Filter::Active];
+        if records
             .iter()
-            .enumerate()
-            .filter_map(|(index, (_, status))| {
-                status
-                    .is_none_or(|status| {
-                        !super::task_view::ended(status)
-                            && records
-                                .iter()
-                                .any(|task| super::task_view::list_status(task) == status)
-                    })
-                    .then_some(index)
-            })
-            .collect()
+            .any(|task| Filter::Ended.matches(super::task_view::list_status(task)))
+        {
+            tabs.push(Filter::Ended);
+        }
+        tabs
     }
 
-    /// 列表只呈现还要处理的任务；已结束的任务落成 `P-` 日记后不再出现在这里。
+    /// 列表只呈现当前筛选档位的任务，筛选作用于整个列表而不是某一组。
     fn matches_pending(&self, task: &Task) -> bool {
-        let status = super::task_view::list_status(task);
-        if super::task_view::ended(status) {
-            return false;
-        }
-        super::task_view::group(status) != super::task_view::group("queued")
-            || PENDING_FILTERS[self.pending_filter]
-                .1
-                .is_none_or(|filter| status == filter)
+        self.pending_filter
+            .matches(super::task_view::list_status(task))
     }
 
     fn list_rows(&self, records: &[&Task]) -> Vec<ListRow> {
@@ -2129,7 +2109,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     let records: Vec<_> = records.iter().collect();
     if !State::pending_filters(&records).contains(&ui.tasks.pending_filter) {
-        ui.tasks.pending_filter = 0;
+        ui.tasks.pending_filter = super::task_view::Filter::Active;
     }
     reconcile_ruminations(ui, &records);
     let content = inner;
@@ -2232,14 +2212,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     continue;
                 }
                 ListRow::Header(name) => {
-                    if *name == super::task_view::GROUPS[super::task_view::group("queued")] {
+                    if pending_tabs.is_empty() {
                         pending_tabs.push(Rect::new(
                             list_area.x,
                             list_area.y + i as u16,
                             list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
                             1,
                         ));
-                        // 兜底渲染“待开始”，即使 secondary tabs 空间不足也不让首行丢失标题。
+                        // 兜底渲染首行标题，即使 secondary tabs 空间不足也不让首行空着。
                         lines.push(Line::from(Span::styled(
                             format!("  {name}"),
                             Style::default().fg(ui.palette.dim),
@@ -2348,13 +2328,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ui.tasks.pending_bar = area;
             let titles: Vec<_> = pending_filters
                 .iter()
-                .map(|index| PENDING_FILTERS[*index].0)
+                .map(|filter| filter.label())
                 .collect();
             let selected = pending_filters
                 .iter()
-                .position(|index| *index == ui.tasks.pending_filter)
+                .position(|filter| *filter == ui.tasks.pending_filter)
                 .unwrap_or(0);
-            draw_filter_row(frame, ui, area, "待开始", &titles, selected, &|index| {
+            draw_filter_row(frame, ui, area, "状态", &titles, selected, &|index| {
                 Action::PendingFilter(pending_filters[index])
             });
         }
@@ -3715,7 +3695,7 @@ pub(super) fn open_external_in_terminal_key(ui: &mut UiState) {
 /// 跳到 Ruminations 的任务段并选中任务（定时详情 Enter）。
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
-    ui.tasks.pending_filter = 0;
+    ui.tasks.pending_filter = super::task_view::Filter::Active;
     ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id.to_string());
     if !ui.tasks.records.iter().any(|task| task.id == id) {
@@ -3894,11 +3874,11 @@ pub(super) fn notes_search_key(ui: &mut UiState, key: KeyEvent) -> bool {
     }
 }
 
-fn set_pending_filter(ui: &mut UiState, index: usize) {
-    if ui.tasks.pending_filter == index {
+fn set_pending_filter(ui: &mut UiState, filter: super::task_view::Filter) {
+    if ui.tasks.pending_filter == filter {
         return;
     }
-    ui.tasks.pending_filter = index;
+    ui.tasks.pending_filter = filter;
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
@@ -3926,10 +3906,7 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
     ui.tasks.thinking_toggle = false;
     ui.tasks.answer_focus = None;
     ui.tasks.hits.clear();
-    ui.toast = format!(
-        "待开始 · {}（点击 Tab 筛选，全部恢复本组）",
-        PENDING_FILTERS[ui.tasks.pending_filter].0
-    );
+    ui.toast = format!("状态 · {}（点击 Tab 切换）", ui.tasks.pending_filter.label());
 }
 
 pub(super) fn click_modified(
@@ -4125,7 +4102,7 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         let filters = State::pending_filters(&records);
         let selected = filters
             .iter()
-            .position(|index| *index == ui.tasks.pending_filter)
+            .position(|filter| *filter == ui.tasks.pending_filter)
             .unwrap_or(0);
         let next = match kind {
             MouseEventKind::ScrollDown => (selected + 1).min(filters.len() - 1),
@@ -5042,7 +5019,23 @@ mod tests {
             .any(|row| matches!(row, ListRow::Header("已结束"))));
         assert!(state.matches_pending(&records[2]));
         assert!(!state.matches_pending(&records[0]));
-        state.pending_filter = 0;
+        // 已结束筛选才取得到完成、取消：与活跃是一对互斥档位。
+        state.pending_filter = super::super::task_view::Filter::Ended;
+        let ended_ids: Vec<&str> = records
+            .iter()
+            .filter(|task| state.matches_pending(task))
+            .map(|task| task.id.as_str())
+            .collect();
+        assert_eq!(ended_ids, vec!["fictional-done", "fictional-cancelled"]);
+        // 标签只在有已结束任务时出现，活跃恒在首位。
+        assert_eq!(
+            State::pending_filters(&refs),
+            vec![
+                super::super::task_view::Filter::Active,
+                super::super::task_view::Filter::Ended
+            ]
+        );
+        state.pending_filter = super::super::task_view::Filter::Active;
     }
 
     fn task(id: &str, status: &str) -> Task {
@@ -5223,19 +5216,19 @@ mod ruminations_tests {
         let rows = render_rows_at(&mut ui, 160, 30);
         let tasks_row = rows
             .iter()
-            .find(|row| row.contains("待") && row.contains("全"))
+            .find(|row| row.contains("状") && row.contains("活"))
             .expect("任务筛选行");
         let notes_row = rows
             .iter()
             .find(|row| row.contains("分") && row.contains("活"))
             .expect("笔记筛选行");
         assert_eq!(
-            col_of(tasks_row, "待"),
+            col_of(tasks_row, "状"),
             col_of(notes_row, "分"),
             "两段列表的分组名列要同列：\n{tasks_row}\n{notes_row}"
         );
         assert_eq!(
-            col_of(tasks_row, "全"),
+            col_of(tasks_row, "活"),
             col_of(notes_row, "活"),
             "标签起点也要同列：\n{tasks_row}\n{notes_row}"
         );

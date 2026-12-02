@@ -2,14 +2,13 @@ use super::{Client, Error, Session};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-/// 默认只把最近这一段事件交给模型，避免 since=0 时整段历史无截断回灌。
-pub(crate) const GET_EVENT_TAIL_COUNT: usize = 20;
-/// 事件数组 JSON 的字符上限；超了再从更早的事件往下丢。
-pub(crate) const GET_EVENTS_MAX_CHARS: usize = 16 * 1024;
+/// 事件不再按条数截断：只保留一个整体字符预算，撑不下时从最早的事件让位。
+/// 预算取上下文窗口的 1/4（128k tokens 窗口 ≈ 128KB 字符），正常增量远小于它。
+pub(crate) const GET_EVENTS_MAX_CHARS: usize = 128 * 1024;
 /// history 单行正文上限（字符）：够看清内容，又不会一行顶满上下文。
 pub(crate) const HISTORY_LINE_MAX_CHARS: usize = 200;
-/// history 一次回传的 JSON 字符预算，与 get 的 events 预算同口径。
-pub(crate) const HISTORY_MAX_CHARS: usize = GET_EVENTS_MAX_CHARS;
+/// history 一次回传的 JSON 字符预算；与 get 的 events 预算分开，避免整页历史顶满上下文。
+pub(crate) const HISTORY_MAX_CHARS: usize = 16 * 1024;
 
 impl Client {
     /// Read-only equivalent of get_aide_session. Cursor is event time, never history seq.
@@ -160,6 +159,45 @@ pub(crate) fn event_message(event: &Value) -> Option<&str> {
     })
 }
 
+/// 事件拍平：把散在 ops 里的正文提到 `text`，去掉可推导的包装字段。
+/// 正文一律保留（think/thoughts/工具输出不裁剪），只去结构开销。
+pub(crate) fn condense_get_event(event: &Value) -> Value {
+    let mut out = event.as_object().cloned().unwrap_or_default();
+    out.remove("event_id");
+    out.remove("streaming");
+    out.remove("ops");
+    if let Some(ts) = out.remove("timestamp") {
+        out.insert("ts".into(), ts);
+    }
+    let kind = out.get("type").and_then(Value::as_str).unwrap_or("");
+    let text = match kind {
+        // ai_message / think：正文是 ops 里 path=/message 的 value。
+        "ai_message" | "think" => event["ops"]
+            .as_array()
+            .and_then(|ops| ops.iter().find_map(|op| op["value"].as_str()))
+            .or_else(|| event["message"].as_str()),
+        // thoughts：正文是 ops 里 value[0].description。
+        "thoughts" => event["ops"].as_array().and_then(|ops| {
+            ops.iter().find_map(|op| {
+                op["value"].as_array().and_then(|items| {
+                    items
+                        .first()
+                        .and_then(|item| item["description"].as_str())
+                })
+            })
+        }),
+        _ => None,
+    };
+    if let Some(text) = text {
+        // 正文已在 message 里时不重复带两份。
+        if out.get("message").and_then(Value::as_str) == Some(text) {
+            out.remove("message");
+        }
+        out.insert("text".into(), json!(text));
+    }
+    Value::Object(out)
+}
+
 pub(crate) fn collect(value: &Value, events: &mut Vec<Value>) -> Result<(), Error> {
     if let Some(text) = value.as_str() {
         return collect(
@@ -275,7 +313,8 @@ fn summarize(
         .filter(|event| event["timestamp"].as_u64().unwrap() > since)
         .cloned()
         .collect();
-    let window = take_recent_events(&incremental, GET_EVENT_TAIL_COUNT, GET_EVENTS_MAX_CHARS);
+    let condensed: Vec<Value> = incremental.iter().map(condense_get_event).collect();
+    let window = take_recent_events(&condensed, GET_EVENTS_MAX_CHARS);
     let mut body = json!({
         "session_id":session.session_id, "title":session.title,
         "effective_state":effective, "last_state":last_state,
@@ -296,12 +335,9 @@ pub(crate) struct EventWindow {
     pub from_seq: Option<u64>,
 }
 
-/// 从增量事件里取尾段：先按条数，再按 JSON 字符数从更早的一边收缩。
-pub(crate) fn take_recent_events(
-    events: &[Value],
-    max_count: usize,
-    max_chars: usize,
-) -> EventWindow {
+/// 从增量事件尾部按整体字符预算取窗口：只丢最早的整条事件，不对单条正文做裁剪。
+/// 至少保留一条：单条超预算也照原样给出，由下游上下文压缩兜底。
+pub(crate) fn take_recent_events(events: &[Value], max_chars: usize) -> EventWindow {
     if events.is_empty() {
         return EventWindow {
             events: Vec::new(),
@@ -309,19 +345,31 @@ pub(crate) fn take_recent_events(
             from_seq: None,
         };
     }
-    let mut start = events.len().saturating_sub(max_count);
-    loop {
-        let slice = &events[start..];
-        let encoded = serde_json::to_string(slice).unwrap_or_default();
-        if encoded.chars().count() <= max_chars || slice.len() <= 1 {
-            return EventWindow {
-                events: slice.to_vec(),
-                omitted: start,
-                from_seq: slice.first().and_then(|event| event["timestamp"].as_u64()),
-            };
+    let mut start = events.len();
+    let mut used = 0usize;
+    while start > 0 {
+        let index = start - 1;
+        let size = serde_json::to_string(&events[index])
+            .map(|text| text.chars().count())
+            .unwrap_or(0);
+        if start < events.len() && used + size > max_chars {
+            break;
         }
-        start += 1;
+        used += size;
+        start = index;
     }
+    let slice = &events[start..];
+    EventWindow {
+        events: slice.to_vec(),
+        omitted: start,
+        from_seq: slice.first().and_then(event_seq),
+    }
+}
+
+fn event_seq(event: &Value) -> Option<u64> {
+    event["ts"]
+        .as_u64()
+        .or_else(|| event["timestamp"].as_u64())
 }
 
 #[cfg(test)]
@@ -387,36 +435,85 @@ mod tests {
     #[test]
     fn take_recent_events_keeps_short_incremental() {
         let events = vec![event(10, "fictional-one"), event(20, "fictional-two")];
-        let window = take_recent_events(&events, GET_EVENT_TAIL_COUNT, GET_EVENTS_MAX_CHARS);
+        let window = take_recent_events(&events, GET_EVENTS_MAX_CHARS);
         assert_eq!(window.omitted, 0);
         assert_eq!(window.events.len(), 2);
         assert_eq!(window.from_seq, Some(10));
     }
 
     #[test]
-    fn take_recent_events_drops_older_count() {
+    fn take_recent_events_drops_oldest_beyond_budget() {
         let events: Vec<_> = (1..=8)
             .map(|i| event(i * 10, &format!("fictional-{i}")))
             .collect();
-        let window = take_recent_events(&events, 3, GET_EVENTS_MAX_CHARS);
-        assert_eq!(window.omitted, 5);
+        let one = serde_json::to_string(&events[0]).unwrap().chars().count();
+        let window = take_recent_events(&events, one * 3);
         assert_eq!(window.events.len(), 3);
+        assert_eq!(window.omitted, 5);
         assert_eq!(window.from_seq, Some(60));
         assert_eq!(window.events.last().unwrap()["message"], "fictional-8");
     }
 
     #[test]
-    fn take_recent_events_shrinks_to_char_budget() {
+    fn take_recent_events_keeps_one_event_over_budget() {
         let events = vec![
             event(1, &"fictional-alpha-".repeat(20)),
             event(2, &"fictional-bravo-".repeat(20)),
             event(3, "fictional-tail"),
         ];
-        let window = take_recent_events(&events, 10, 80);
+        let window = take_recent_events(&events, 10);
         assert_eq!(window.events.len(), 1);
         assert_eq!(window.omitted, 2);
         assert_eq!(window.events[0]["message"], "fictional-tail");
         assert_eq!(window.from_seq, Some(3));
+    }
+
+    #[test]
+    fn condense_get_event_flattens_ops_text_and_drops_packaging() {
+        let event = json!({
+            "type":"think",
+            "timestamp":10,
+            "event_id":"fictional-event",
+            "streaming":false,
+            "ops":[{"op":"set","path":"/message","value":"fictional-thought"}]
+        });
+        let out = condense_get_event(&event);
+        assert_eq!(out["text"], "fictional-thought");
+        assert_eq!(out["ts"], 10);
+        assert!(out.get("ops").is_none());
+        assert!(out.get("event_id").is_none());
+        assert!(out.get("streaming").is_none());
+        assert!(out.get("timestamp").is_none());
+    }
+
+    #[test]
+    fn condense_get_event_reads_thoughts_description() {
+        let event = json!({
+            "type":"thoughts",
+            "timestamp":20,
+            "ops":[{"op":"set","path":"","value":[{"description":"fictional-plan","status":"success","title":"fictional-title"}]}]
+        });
+        let out = condense_get_event(&event);
+        assert_eq!(out["text"], "fictional-plan");
+        assert_eq!(out["ts"], 20);
+    }
+
+    #[test]
+    fn condense_get_event_keeps_tool_result_body() {
+        let event = json!({
+            "type":"tool_result",
+            "timestamp":30,
+            "event_id":"fictional-event",
+            "tool_use_id":"fictional-tool",
+            "message":"fictional-output",
+            "diff":"fictional-diff",
+            "status":"success"
+        });
+        let out = condense_get_event(&event);
+        assert_eq!(out["message"], "fictional-output");
+        assert_eq!(out["diff"], "fictional-diff");
+        assert_eq!(out["tool_use_id"], "fictional-tool");
+        assert_eq!(out["ts"], 30);
     }
 
     fn session() -> Session {
@@ -438,27 +535,21 @@ mod tests {
     }
 
     #[test]
-    fn summarize_full_read_returns_tail_and_last_seq() {
+    fn summarize_full_read_returns_all_incremental() {
         let events: Vec<_> = (1..=25)
             .map(|i| event(i * 10, &format!("fictional-{i}")))
             .collect();
         let out = summarize(session(), &[history(&events)], 0, true).unwrap();
         assert_eq!(out["last_seq"], 250);
         assert_eq!(out["last_ai_message"], "fictional-25");
-        assert_eq!(
-            out["events"].as_array().unwrap().len(),
-            GET_EVENT_TAIL_COUNT
-        );
-        assert_eq!(out["events_omitted"], 5);
-        assert_eq!(out["events_from_seq"], 60);
-        assert!(out["events_note"]
-            .as_str()
-            .unwrap()
-            .contains("since/last_seq"));
-        assert_eq!(
-            out["events"].as_array().unwrap()[0]["message"],
-            "fictional-6"
-        );
+        // 条数不再设上限：预算内全量保留，只把包装字段拍平。
+        assert_eq!(out["events"].as_array().unwrap().len(), 25);
+        assert_eq!(out["events_omitted"], 0);
+        assert_eq!(out["events_from_seq"], 10);
+        assert!(out.get("events_note").is_none());
+        assert_eq!(out["events"][0]["text"], "fictional-1");
+        assert_eq!(out["events"][0]["ts"], 10);
+        assert!(out["events"][0].get("timestamp").is_none());
     }
 
     #[test]
@@ -472,8 +563,8 @@ mod tests {
         assert_eq!(out["last_seq"], 30);
         assert_eq!(out["events_omitted"], 0);
         assert_eq!(out["events"].as_array().unwrap().len(), 2);
-        assert_eq!(out["events"][0]["message"], "fictional-mid");
-        assert_eq!(out["events"][1]["message"], "fictional-new");
+        assert_eq!(out["events"][0]["text"], "fictional-mid");
+        assert_eq!(out["events"][1]["text"], "fictional-new");
         assert!(out.get("events_note").is_none());
     }
 
@@ -506,5 +597,28 @@ mod tests {
         let out = summarize(session(), &[history(&events)], 0, true).unwrap();
         assert_eq!(out["effective_state"], "LIMIT_REACHED");
         assert_eq!(out["limit_reached"], true);
+    }
+    /// 临时验证：真实 get 响应的体积与事件条数。
+    #[tokio::test]
+    #[ignore]
+    async fn probe_verify() {
+        let client = Client::configured().unwrap();
+        let page = client.list_workspace_sessions(1, 20, None).await.unwrap();
+        let mut lines = Vec::new();
+        let mut over16 = 0;
+        let mut over128 = 0;
+        for session in page.sessions.iter() {
+            let body = client.get_aide_session(&session.session_id, 0).await.unwrap();
+            let text = serde_json::to_string(&body).unwrap();
+            let bytes = text.chars().count();
+            if bytes > 16 * 1024 { over16 += 1; }
+            if bytes > 128 * 1024 { over128 += 1; }
+            let events = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
+            let omitted = body["events_omitted"].as_u64().unwrap_or(0);
+            let last = body["last_ai_message"].as_str().map(|s| s.chars().count()).unwrap_or(0);
+            lines.push(format!("bytes={bytes} events={events} omitted={omitted} last_ai_chars={last}"));
+        }
+        lines.push(format!("over16k={over16} over128k={over128} total={}", page.sessions.len()));
+        std::fs::write("/tmp/aide_verify.txt", lines.join("\n")).unwrap();
     }
 }

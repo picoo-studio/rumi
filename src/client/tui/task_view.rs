@@ -8,8 +8,30 @@ pub(super) fn group(status: &str) -> usize {
     match status {
         "blocked" => 0,
         "inflight" | "running" | "tool-wait" | "waiting" => 1,
-        "queued" | "planned" | "scheduled" | "paused" | "cancelled" => 2,
+        "queued" | "planned" | "scheduled" | "paused" => 2,
         _ => 3,
+    }
+}
+
+/// 任务列表筛选：只有「活跃」「已结束」两档，和 Notes 的分类标签同一形态。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Filter {
+    #[default]
+    Active,
+    Ended,
+}
+
+impl Filter {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Filter::Active => "活跃",
+            Filter::Ended => "已结束",
+        }
+    }
+
+    /// 作用于整个任务列表，不再只过滤某一组。
+    pub(super) fn matches(self, status: &str) -> bool {
+        ended(status) == matches!(self, Filter::Ended)
     }
 }
 
@@ -33,10 +55,10 @@ pub(super) fn list_status(task: &Task) -> &str {
     }
 }
 
-/// 已结束的任务不再占任务列表：完成与停止已在收尾时落成 `P-` 日记。
-/// 失败、暂停、阻塞都还要接着处理，仍留在列表里。
+/// 已结束的任务不再占任务列表：完成、停止、失败都已在收尾时落成 `P-` 日记。
+/// 暂停、阻塞都还要接着处理，仍留在活跃列表里。
 pub(super) fn ended(status: &str) -> bool {
-    matches!(status, "done" | "accepted" | "cancelled")
+    matches!(status, "done" | "accepted" | "cancelled" | "failed")
 }
 
 pub(super) const GROUPS: [&str; 4] = ["待决", "运行中", "待开始", "已结束"];
