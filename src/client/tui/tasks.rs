@@ -843,6 +843,9 @@ pub(super) fn toggle_back(ui: &mut UiState) {
     );
 }
 
+/// 筛选行左侧分组名列的宽度：Tasks 与 Notes 共用，标签才能同列。
+const FILTER_LABEL_COLS: u16 = 6;
+
 pub(super) fn tab_style(ui: &UiState, selected: bool) -> Style {
     if selected {
         Style::default()
@@ -1087,12 +1090,22 @@ pub(super) fn tab_start(titles: &[&str], selected: usize, available: usize) -> u
     start
 }
 
-fn draw_pending_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, filters: &[usize]) {
+/// 列表筛选行：左边一列固定宽度的分组名，右边一排可点标签。
+/// Tasks 的「待开始」和 Notes 的「分类」共用同一套列宽和翻页行为。
+pub(super) fn draw_filter_row(
+    frame: &mut Frame,
+    ui: &mut UiState,
+    area: Rect,
+    label: &str,
+    titles: &[&str],
+    selected: usize,
+    action: &dyn Fn(usize) -> Action,
+) {
     let indent = 2.min(area.width.saturating_sub(5));
-    let label_width = 6.min(area.width.saturating_sub(indent + 2));
+    let label_width = FILTER_LABEL_COLS.min(area.width.saturating_sub(indent + 2));
     let label_area = Rect::new(area.x + indent, area.y, label_width, area.height);
     frame.render_widget(
-        Paragraph::new("待开始").style(Style::default().fg(ui.palette.dim)),
+        Paragraph::new(label).style(Style::default().fg(ui.palette.dim)),
         label_area,
     );
     let gap = u16::from(area.right().saturating_sub(label_area.right()) > 2);
@@ -1102,58 +1115,54 @@ fn draw_pending_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, filters
         area.right().saturating_sub(label_area.right() + gap),
         area.height,
     );
-    ui.tasks.pending_bar = area;
-    if area.is_empty() {
+    if area.is_empty() || titles.is_empty() {
         return;
     }
-    let titles: Vec<_> = filters
-        .iter()
-        .map(|index| PENDING_FILTERS[*index].0)
-        .collect();
-    let selected = filters
-        .iter()
-        .position(|index| *index == ui.tasks.pending_filter)
-        .unwrap_or(0);
-    let width = titles
-        .iter()
-        .map(|title| Line::from(*title).width() + 2)
-        .sum::<usize>()
-        + titles.len().saturating_sub(1);
-    let tabs_area = if width > area.width as usize && area.width >= 4 {
-        for (x, label, next) in [
-            (area.x, "<", selected.saturating_sub(1)),
-            (area.right() - 1, ">", (selected + 1).min(filters.len() - 1)),
-        ] {
-            let rect = Rect::new(x, area.y, 1, 1);
-            frame.render_widget(Paragraph::new(label).style(tab_style(ui, false)), rect);
-            ui.tasks
-                .hits
-                .push((rect, Action::PendingFilter(filters[next])));
-        }
+    // 两侧各留一列给翻页箭头：翻得了就画，翻不了留空，标签位置不随页数跳动。
+    let tabs_area = if area.width >= 4 {
         Rect::new(area.x + 1, area.y, area.width - 2, 1)
     } else {
         area
     };
-    let start = tab_start(&titles, selected, tabs_area.width as usize);
+    let start = tab_start(titles, selected, tabs_area.width as usize);
+    // 只画放得下的完整标签，剩下的交给 < >，不把字切开。
+    let mut end = start;
+    let mut used = 0usize;
+    for (index, title) in titles.iter().enumerate().skip(start) {
+        let step = Line::from(*title).width() + 2 + usize::from(index > start);
+        if used + step > tabs_area.width as usize {
+            break;
+        }
+        used += step;
+        end = index + 1;
+    }
+    let end = end.max((start + 1).min(titles.len()));
+    if tabs_area.width < area.width {
+        for (x, glyph, target) in [
+            (area.x, "<", (start > 0).then(|| start - 1)),
+            (area.right() - 1, ">", (end < titles.len()).then_some(end)),
+        ] {
+            let Some(target) = target else { continue };
+            let rect = Rect::new(x, area.y, 1, 1);
+            frame.render_widget(Paragraph::new(glyph).style(tab_style(ui, false)), rect);
+            ui.tasks.hits.push((rect, action(target)));
+        }
+    }
     frame.render_widget(
-        Tabs::new(titles[start..].iter().map(|title| format!(" {title} ")))
+        Tabs::new(titles[start..end].iter().map(|title| format!(" {title} ")))
             .padding("", "")
             .divider(" ")
-            .select(selected - start)
+            .select(selected.saturating_sub(start))
             .style(tab_style(ui, false))
             .highlight_style(tab_style(ui, true)),
         tabs_area,
     );
     let mut x = tabs_area.x;
-    for (position, title) in titles.iter().enumerate().skip(start) {
-        if x >= tabs_area.right() {
-            break;
-        }
+    for (position, title) in titles.iter().enumerate().take(end).skip(start) {
         let width = (Line::from(*title).width() + 2).min((tabs_area.right() - x) as usize) as u16;
-        ui.tasks.hits.push((
-            Rect::new(x, area.y, width, 1),
-            Action::PendingFilter(filters[position]),
-        ));
+        ui.tasks
+            .hits
+            .push((Rect::new(x, area.y, width, 1), action(position)));
         x = x.saturating_add(width).saturating_add(1);
     }
 }
@@ -2331,7 +2340,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             },
         );
         for area in pending_tabs {
-            draw_pending_filters(frame, ui, area, &pending_filters);
+            ui.tasks.pending_bar = area;
+            let titles: Vec<_> = pending_filters
+                .iter()
+                .map(|index| PENDING_FILTERS[*index].0)
+                .collect();
+            let selected = pending_filters
+                .iter()
+                .position(|index| *index == ui.tasks.pending_filter)
+                .unwrap_or(0);
+            draw_filter_row(frame, ui, area, "待开始", &titles, selected, &|index| {
+                Action::PendingFilter(pending_filters[index])
+            });
         }
         paint::scrollbar(frame, list_area, list_len, ui.tasks.offset, &ui.palette);
         if tasks_empty && !list_area.is_empty() {
@@ -5125,6 +5145,60 @@ mod ruminations_tests {
             .collect()
     }
 
+    fn col_of(row: &str, needle: &str) -> usize {
+        let at = row
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing: {row}"));
+        row[..at].chars().count()
+    }
+
+    #[test]
+    fn notes_and_tasks_filter_rows_share_columns() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        let rows = render_rows_at(&mut ui, 160, 30);
+        let tasks_row = rows
+            .iter()
+            .find(|row| row.contains("待") && row.contains("全"))
+            .expect("任务筛选行");
+        let notes_row = rows
+            .iter()
+            .find(|row| row.contains("Projects"))
+            .expect("笔记筛选行");
+        assert_eq!(
+            col_of(tasks_row, "待"),
+            col_of(notes_row, "分"),
+            "两段列表的分组名列要同列：\n{tasks_row}\n{notes_row}"
+        );
+        assert_eq!(
+            col_of(tasks_row, "全"),
+            col_of(notes_row, "在"),
+            "标签起点也要同列：\n{tasks_row}\n{notes_row}"
+        );
+    }
+
+    #[test]
+    fn clicking_notes_filter_tab_switches_category() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        render_rows_at(&mut ui, 160, 30);
+        let (rect, _) = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| {
+                matches!(action, Action::NoteFilter(filter) if *filter == super::super::notes::Filter::Projects)
+            })
+            .expect("笔记分类标签要可点");
+        let (x, y) = (rect.x + 1, rect.y);
+        click_modified(&mut ui, None, x, y, crossterm::event::KeyModifiers::NONE);
+        assert_eq!(
+            ui.tasks.notes.filter,
+            super::super::notes::Filter::Projects,
+            "点分类标签要切到该分类"
+        );
+    }
+
     #[test]
     fn notes_filter_tabs_hide_archive_by_default() {
         let mut ui = super::super::tests::sample();
@@ -5142,9 +5216,12 @@ mod ruminations_tests {
             },
         ]);
         let text = render_rows(&mut ui).join("\n");
-        for label in ["Projects", "Resources", "Areas"] {
+        for label in ["Projects", "Resources"] {
             assert!(text.contains(label), "{label} missing: {text}");
         }
+        // 标签行给左侧「分类」列让位，窄栏放不下的分类折到 < 后面；宽栏一屏全见。
+        let wide = render_rows_at(&mut ui, 160, 30).join("\n");
+        assert!(wide.contains("Areas"), "Areas missing: {wide}");
         assert!(text.contains("P-project"), "{text}");
         assert!(!text.contains("Archive-old"), "{text}");
 

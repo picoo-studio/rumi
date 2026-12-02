@@ -3,13 +3,13 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Tabs};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
 use super::dictionary::{DictLink, LinkKind};
 use super::paint;
-use super::tasks::{tab_start, tab_style, Action};
+use super::tasks::Action;
 use super::UiState;
 
 #[derive(Debug, Clone)]
@@ -360,8 +360,8 @@ fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
     result
 }
 
-/// 笔记分类筛选标签行：默认「在办」，Archive 需主动切过去。
-/// 宽度不够时只画完整标签，两侧出现 `<` `>` 翻页；选中的标签始终被滚进可视区。
+/// 笔记分类标签行：默认「在办」，Archive 需主动切过去。
+/// 交给 tasks::draw_filter_row 画，和 Tasks 的「待开始」筛选行同一列宽、同一翻页行为。
 fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
@@ -372,64 +372,9 @@ fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         .iter()
         .position(|filter| *filter == ui.tasks.notes.filter)
         .unwrap_or(0);
-    let total = titles
-        .iter()
-        .map(|title| Line::from(*title).width() + 2)
-        .sum::<usize>()
-        + titles.len().saturating_sub(1);
-    let overflow = total > area.width as usize && area.width >= 4;
-    let inner = if overflow {
-        Rect::new(area.x + 1, area.y, area.width - 2, 1)
-    } else {
-        area
-    };
-    let start = tab_start(&titles, selected, inner.width as usize);
-    // 只画放得下的完整标签，宁可少一个也不把字切一半。
-    let mut end = start;
-    let mut used = 0usize;
-    for (index, title) in titles.iter().enumerate().skip(start) {
-        let step = Line::from(*title).width() + 2 + usize::from(index > start);
-        if used + step > inner.width as usize {
-            break;
-        }
-        used += step;
-        end = index + 1;
-    }
-    let end = end.max(selected + 1).min(titles.len());
-    if overflow {
-        for (x, label, hit) in [
-            (area.x, "<", (start > 0).then(|| tabs[start - 1])),
-            (
-                area.right() - 1,
-                ">",
-                (end < titles.len()).then(|| tabs[end]),
-            ),
-        ] {
-            let rect = Rect::new(x, area.y, 1, 1);
-            frame.render_widget(Paragraph::new(label).style(tab_style(ui, false)), rect);
-            if let Some(filter) = hit {
-                ui.tasks.hits.push((rect, Action::NoteFilter(filter)));
-            }
-        }
-    }
-    frame.render_widget(
-        Tabs::new(titles[start..end].iter().map(|title| format!(" {title} ")))
-            .padding("", "")
-            .divider(" ")
-            .select(selected.saturating_sub(start))
-            .style(tab_style(ui, false))
-            .highlight_style(tab_style(ui, true)),
-        inner,
-    );
-    let mut x = inner.x;
-    for (index, title) in titles.iter().enumerate().take(end).skip(start) {
-        let width = (Line::from(*title).width() + 2) as u16;
-        ui.tasks.hits.push((
-            Rect::new(x, area.y, width, 1),
-            Action::NoteFilter(tabs[index]),
-        ));
-        x = x.saturating_add(width).saturating_add(1);
-    }
+    super::tasks::draw_filter_row(frame, ui, area, "分类", &titles, selected, &|index| {
+        Action::NoteFilter(tabs[index])
+    });
 }
 
 pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused: bool) {
