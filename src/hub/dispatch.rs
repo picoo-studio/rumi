@@ -60,7 +60,9 @@ impl Inner {
                 return Some("显式 @ 指定 bot，不改派");
             }
             if self.identity_server_hint(text).is_some()
-                || super::link_mcp::detect(&self.data, text).is_some()
+                || super::link_mcp::detect(&self.data, text).is_some_and(|binding| {
+                    !super::link_mcp::devices_for_binding(&self.data, &binding).is_empty()
+                })
             {
                 return Some("需要原设备的身份/登录态，不改派");
             }
@@ -2331,7 +2333,7 @@ impl Inner {
         if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
             return Ok((Some(explicit), false));
         }
-        if let Some(device) = self.link_device_hint(host, text)? {
+        if let Some(device) = self.link_device_hint(host, text) {
             return Ok((
                 Some(rumi_core::protocol::device_agent_target("*", &device, RUMI)),
                 false,
@@ -2387,17 +2389,11 @@ impl Inner {
             .map(Some)
     }
 
-    fn link_device_hint(&self, host: &str, text: &str) -> Result<Option<String>, String> {
-        let Some(binding) = super::link_mcp::detect(&self.data, text) else {
-            return Ok(None);
-        };
+    fn link_device_hint(&self, host: &str, text: &str) -> Option<String> {
+        let binding = super::link_mcp::detect(&self.data, text)?;
         let mut devices = super::link_mcp::devices_for_binding(&self.data, &binding);
         if devices.is_empty() {
-            return Err(super::link_mcp::missing_device_message(
-                &self.data,
-                self.seats.get(host).map(|seat| seat.device.as_str()),
-                &binding,
-            ));
+            return None;
         }
         devices.sort();
         devices.dedup();
@@ -2407,16 +2403,12 @@ impl Inner {
             .map(|seat| seat.device.clone())
             .unwrap_or_default();
         if !local.is_empty() && devices.iter().any(|device| device == &local) {
-            return Ok(Some(local));
+            return Some(local);
         }
         if devices.len() == 1 {
-            return Ok(devices.into_iter().next());
+            return devices.into_iter().next();
         }
-        Err(format!(
-            "链接 {} 所需 MCP 能力在多个设备上存在：{}；请显式指定目标设备",
-            binding.domain,
-            devices.join(", ")
-        ))
+        None
     }
 
     fn identity_server_hint(&self, text: &str) -> Option<String> {
@@ -2466,23 +2458,6 @@ impl Inner {
     }
 
     fn identity_runner_rejection(&self, runner: &str, text: &str) -> Option<String> {
-        if let Some(binding) = super::link_mcp::detect(&self.data, text) {
-            let all = super::link_mcp::devices_for_binding(&self.data, &binding);
-            if all.is_empty() {
-                return Some(super::link_mcp::missing_device_message(
-                    &self.data, None, &binding,
-                ));
-            }
-            if let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(runner) {
-                if !super::link_mcp::device_supports_binding(&self.data, &device, &binding) {
-                    return Some(format!(
-                        "设备 {device} 未配置链接 {} 所需 MCP 能力 {}；请派到具备该能力的设备",
-                        binding.domain,
-                        binding.capabilities.join("、")
-                    ));
-                }
-            }
-        }
         let server = self.identity_server_hint(text)?;
         let (_, device, _) = rumi_core::protocol::device_agent_parts(runner)?;
         if crate::client::device::device_has_mcp_server(&self.data, &device, &server) {

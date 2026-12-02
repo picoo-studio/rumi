@@ -933,3 +933,69 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
+
+
+#[tokio::test]
+async fn room_message_with_alidocs_link_does_not_block_for_missing_mcp() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut remote = Conn::enter_device(
+        hub.addr,
+        "fictional-remote",
+        true,
+        "fictional-remote",
+        ClientKind::Desktop,
+    )
+    .await;
+    let mut alice = Conn::enter_device(
+        hub.addr,
+        "alice",
+        false,
+        "fictional-person",
+        ClientKind::Desktop,
+    )
+    .await;
+    let _ = until(&mut remote, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let _ = until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+
+    let link = "https://alidocs.dingtalk.com/i/nodes/oP0MALyR8k7ADeBwtMjMlLoN83bzYmDO?cid=1";
+    alice
+        .send(&ClientMsg::Say {
+            id: "say-alidocs-1".into(),
+            text: format!("同步进展到 {link}"),
+            ask: true,
+            runner: None,
+        })
+        .await;
+    let msg = until(&mut remote, |msg| matches!(msg, ServerMsg::Msg { .. })).await;
+    assert!(
+        matches!(msg, ServerMsg::Msg { ref text, .. } if text.contains(link)),
+        "expected room message with link, got {msg:?}"
+    );
+
+    alice
+        .send(&ClientMsg::Task {
+            text: format!("记录链接 {link}"),
+            runner: "fictional-remote".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { text, .. } =
+        until(&mut remote, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(text.contains(link), "task job text should preserve url: {text}");
+    assert!(
+        !text.contains("执行提示：检测到 alidocs.dingtalk.com"),
+        "task should not inject mcp hint when device lacks capability: {text}"
+    );
+
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}

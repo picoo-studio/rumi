@@ -123,28 +123,14 @@ pub(super) fn device_supports_binding(data: &Path, device: &str, binding: &LinkM
         .any(|server| supports(server, &binding.capabilities))
 }
 
-pub(super) fn missing_device_message(
-    data: &Path,
-    requester_device: Option<&str>,
-    binding: &LinkMcpBinding,
-) -> String {
-    let linked = crate::client::device::load_linked_devices(data);
-    let suggested = requester_device
-        .filter(|device| !device.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| linked.devices.first().cloned())
-        .unwrap_or_else(|| "目标执行机器".into());
-    format!(
-        "待确认：链接 {}（nodeId={}）需要 MCP 能力 {}；当前没有设备声明这些能力。请在 {} 的 ~/.rumi/mcp.json 增加对应 MCP 后再派发",
-        binding.url,
-        binding.node_id,
-        binding.capabilities.join("、"),
-        suggested
-    )
-}
-
-pub(super) fn executor_hint_sentence(data: &Path, text: &str) -> Option<String> {
+pub(super) fn executor_hint_sentence(data: &Path, device: &str, text: &str) -> Option<String> {
+    if device.trim().is_empty() {
+        return None;
+    }
     let binding = detect(data, text)?;
+    if !device_supports_binding(data, device, &binding) {
+        return None;
+    }
     Some(format!(
         "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，参数填写 nodeId={}；若读取失败，须回报 MCP 返回的错误码。",
         binding.domain,
