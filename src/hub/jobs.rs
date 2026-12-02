@@ -2847,7 +2847,18 @@ impl Inner {
         let to = job.to.clone();
         let mut text = job.text.clone();
         let mcp_config = self.mcp_configs.get(&asker).cloned();
-        if let Some(hint) = super::link_mcp::executor_hint_sentence(&self.data, &text) {
+        let runner_device = self
+            .seats
+            .get(&host)
+            .map(|seat| seat.device.trim().to_string())
+            .filter(|device| !device.is_empty())
+            .or_else(|| {
+                rumi_core::protocol::device_agent_parts(&runner).map(|(_, device, _)| device)
+            })
+            .unwrap_or_default();
+        if let Some(hint) =
+            super::link_mcp::executor_hint_sentence(&self.data, &runner_device, &text)
+        {
             text.push_str("\n\n");
             text.push_str(&hint);
         }
