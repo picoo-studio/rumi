@@ -610,18 +610,12 @@ impl Inner {
     }
 
     pub(super) fn task_job(&self, id: &str) -> Result<Option<String>, String> {
-        if self
-            .jobs
-            .get(id)
-            .is_some_and(|job| !job.foreground && !job.chat)
-        {
+        if self.jobs.contains_key(id) {
             return Ok(Some(id.into()));
         }
         let mut jobs = self.jobs.values().filter(|job| {
-            !job.foreground
-                && !job.chat
-                && (job.id == id
-                    || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref() == Some(id))
+            job.id == id
+                || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref() == Some(id)
         });
         let candidates: Vec<_> = jobs.by_ref().collect();
         let active: Vec<_> = candidates

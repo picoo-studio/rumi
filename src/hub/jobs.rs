@@ -3209,6 +3209,9 @@ impl Inner {
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
+            if phase == Phase::Done {
+                self.retire_superseded_queued_jobs(&job);
+            }
             self.promote(&job.runner);
             return;
         }
@@ -3335,6 +3338,9 @@ impl Inner {
                     self.queue_review(&job, phase, &full);
                 }
                 self.ack_review(&job);
+                if phase == Phase::Done {
+                    self.retire_superseded_queued_jobs(&job);
+                }
             }
             crate::agent::job_loop::Verdict::Accept => {
                 let shown = terminal_line(&job, &full, "已验收");
@@ -3356,6 +3362,9 @@ impl Inner {
                     self.queue_review(&job, phase, &full);
                 }
                 self.ack_review(&job);
+                if phase == Phase::Done {
+                    self.retire_superseded_queued_jobs(&job);
+                }
             }
             crate::agent::job_loop::Verdict::Blocked { reason } => {
                 let duplicate = !job.review_of.is_empty()
@@ -3440,6 +3449,39 @@ impl Inner {
             }
         }
         self.promote(&runner);
+    }
+
+    /// 同任务已有更新的执行项完成时，清理更早入队且仍在排队的旧 job，避免之后被再次拉起造成双答。
+    fn retire_superseded_queued_jobs(&mut self, completed: &Job) {
+        let owner = crate::dispatch_log::task::owner(&self.data, &completed.id);
+        let stale_ids: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|other| {
+                other.id != completed.id
+                    && other.life == Life::Queued
+                    && other.seq < completed.seq
+                    && ((!completed.parent.is_empty()
+                        && (other.id == completed.parent || other.parent == completed.parent))
+                        || owner.as_deref().is_some_and(|root| {
+                            other.id == root
+                                || crate::dispatch_log::task::owner(&self.data, &other.id)
+                                    .as_deref()
+                                    == Some(root)
+                        }))
+            })
+            .map(|other| other.id.clone())
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        for id in &stale_ids {
+            self.jobs.remove(id);
+            self.followups.remove(id);
+        }
+        if let Err(error) = self.save_queue() {
+            crate::log_err(&self.data, &format!("清理旧排队任务失败：{error}"));
+        }
     }
 
     fn enforce_completion_gate(
@@ -4721,6 +4763,144 @@ mod progress_query_tests {
                 assert!(reason.contains("bot 已可用"), "{reason}");
                 assert!(!reason.contains("执行定义"), "{reason}");
             }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_rejects_queued_chat_job_instead_of_spawning_duplicate() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mut first_flags = AskFlags::task(None);
+            first_flags.task = false;
+            first_flags.managed = false;
+            first_flags.chat = true;
+            let first = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "先处理前序对话".into(),
+                    first_flags,
+                )
+                .expect("first chat job should enqueue");
+            inner.jobs.get_mut(&first).unwrap().life = Life::Inflight;
+
+            let mut queued_flags = AskFlags::task(None);
+            queued_flags.task = false;
+            queued_flags.managed = false;
+            queued_flags.chat = true;
+            let queued = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "目前有哪些设备".into(),
+                    queued_flags,
+                )
+                .expect("second chat job should enqueue");
+            assert!(inner.jobs[&queued].life == Life::Queued);
+            assert_eq!(
+                inner.task_job(&queued).unwrap().as_deref(),
+                Some(queued.as_str())
+            );
+
+            let err = inner
+                .control_task(
+                    "fiction-owner",
+                    &queued,
+                    rumi_core::protocol::TaskAction::Start,
+                )
+                .expect_err("queued chat job must not spawn a duplicate job on Start");
+            assert!(err.contains("已经在执行或排队"), "{err}");
+            assert_eq!(
+                inner.jobs.len(),
+                2,
+                "must not spawn a second job for the same task"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_retires_superseded_queued_job_on_same_task() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mut blocker_flags = AskFlags::task(None);
+            blocker_flags.task = false;
+            blocker_flags.managed = false;
+            blocker_flags.chat = true;
+            let blocker = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "前序对话仍在执行".into(),
+                    blocker_flags,
+                )
+                .expect("blocker chat job should enqueue");
+            inner.jobs.get_mut(&blocker).unwrap().life = Life::Inflight;
+
+            let mut old_flags = AskFlags::task(None);
+            old_flags.task = false;
+            old_flags.managed = false;
+            old_flags.chat = true;
+            let old_id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "目前有哪些设备".into(),
+                    old_flags,
+                )
+                .expect("old chat job should enqueue");
+            assert!(inner.jobs[&old_id].life == Life::Queued);
+
+            let mut new_flags = AskFlags::task(None);
+            new_flags.task = true;
+            new_flags.managed = true;
+            new_flags.parent = old_id.clone();
+            let new_id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "目前有哪些设备".into(),
+                    new_flags,
+                )
+                .expect("newer job should enqueue");
+            assert!(inner.jobs[&old_id].life == Life::Queued);
+            {
+                let job = inner.jobs.get_mut(&new_id).unwrap();
+                job.life = Life::Inflight;
+                job.host = "fiction-executor".into();
+            }
+
+            inner.finish_inflight(
+                "fiction-executor",
+                &new_id,
+                Phase::Done,
+                "结论：当前共 2 台设备，均在线。".into(),
+                None,
+            );
+
+            assert!(
+                !inner.jobs.contains_key(&old_id),
+                "superseded queued job must be retired after newer job finishes"
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
