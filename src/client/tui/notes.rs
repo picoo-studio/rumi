@@ -372,7 +372,7 @@ fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
 }
 
 /// 笔记分类标签行：默认「在办」，Archive 需主动切过去。
-/// 交给 tasks::draw_filter_row 画，和 Tasks 的「待开始」筛选行同一列宽、同一翻页行为。
+/// 交给 tasks::draw_filter_row 画，和 Tasks 筛选行同一标题、同一列宽、同一翻页行为。
 fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;

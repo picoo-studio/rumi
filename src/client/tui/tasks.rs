@@ -1069,7 +1069,7 @@ pub(super) fn tab_start(titles: &[&str], selected: usize, available: usize) -> u
 }
 
 /// 列表筛选行：左边一列固定宽度的分组名，右边一排可点标签。
-/// Tasks 的「待开始」和 Notes 的「分类」共用同一套列宽和翻页行为。
+/// Tasks 和 Notes 的筛选行都用「分类」作标题，共用同一套列宽和翻页行为。
 pub(super) fn draw_filter_row(
     frame: &mut Frame,
     ui: &mut UiState,
@@ -1082,8 +1082,14 @@ pub(super) fn draw_filter_row(
     let indent = 2.min(area.width.saturating_sub(5));
     let label_width = FILTER_LABEL_COLS.min(area.width.saturating_sub(indent + 2));
     let label_area = Rect::new(area.x + indent, area.y, label_width, area.height);
+    // 这一行盖在首个分组标题上，标题比标签长时尾巴会漏出来，先补齐成固定列宽。
+    let used = Line::from(label).width();
+    let mut label_text = label.to_string();
+    if used < label_width as usize {
+        label_text.push_str(&" ".repeat(label_width as usize - used));
+    }
     frame.render_widget(
-        Paragraph::new(label).style(Style::default().fg(ui.palette.dim)),
+        Paragraph::new(label_text).style(Style::default().fg(ui.palette.dim)),
         label_area,
     );
     let gap = u16::from(area.right().saturating_sub(label_area.right()) > 2);
@@ -2334,7 +2340,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .iter()
                 .position(|filter| *filter == ui.tasks.pending_filter)
                 .unwrap_or(0);
-            draw_filter_row(frame, ui, area, "状态", &titles, selected, &|index| {
+            draw_filter_row(frame, ui, area, "分类", &titles, selected, &|index| {
                 Action::PendingFilter(pending_filters[index])
             });
         }
@@ -3906,7 +3912,10 @@ fn set_pending_filter(ui: &mut UiState, filter: super::task_view::Filter) {
     ui.tasks.thinking_toggle = false;
     ui.tasks.answer_focus = None;
     ui.tasks.hits.clear();
-    ui.toast = format!("状态 · {}（点击 Tab 切换）", ui.tasks.pending_filter.label());
+    ui.toast = format!(
+        "分类 · {}（点击 Tab 切换）",
+        ui.tasks.pending_filter.label()
+    );
 }
 
 pub(super) fn click_modified(
@@ -5214,16 +5223,17 @@ mod ruminations_tests {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         let rows = render_rows_at(&mut ui, 160, 30);
-        let tasks_row = rows
+        // 两段筛选行的标题现在都是「分类」，按渲染顺序取：先 Tasks 后 Notes。
+        let hits: Vec<usize> = rows
             .iter()
-            .find(|row| row.contains("状") && row.contains("活"))
-            .expect("任务筛选行");
-        let notes_row = rows
-            .iter()
-            .find(|row| row.contains("分") && row.contains("活"))
-            .expect("笔记筛选行");
+            .enumerate()
+            .filter(|(_, row)| row.contains("分") && row.contains("活"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(hits.len(), 2, "任务/笔记各一行筛选行：{rows:#?}");
+        let (tasks_row, notes_row) = (&rows[hits[0]], &rows[hits[1]]);
         assert_eq!(
-            col_of(tasks_row, "状"),
+            col_of(tasks_row, "分"),
             col_of(notes_row, "分"),
             "两段列表的分组名列要同列：\n{tasks_row}\n{notes_row}"
         );
@@ -5232,6 +5242,26 @@ mod ruminations_tests {
             col_of(notes_row, "活"),
             "标签起点也要同列：\n{tasks_row}\n{notes_row}"
         );
+    }
+
+    #[test]
+    fn tasks_filter_row_label_reads_category() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        let text = render_rows(&mut ui).join("\n");
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        assert!(
+            compact.contains("分类活跃"),
+            "筛选行标题应为「分类」：{text}"
+        );
+        assert!(!compact.contains("状态"), "筛选行标题已改「分类」：{text}");
+        // 标签盖住首个分组标题时，下层标题的尾巴不能漏出来。
+        for row in text
+            .lines()
+            .filter(|row| row.contains('分') && row.contains('活'))
+        {
+            assert!(!row.contains('始'), "分组标题残留：{row}");
+        }
     }
 
     #[test]
