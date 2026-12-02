@@ -628,8 +628,23 @@ pub(crate) fn list_notes(notes: &Path) -> Result<Vec<NoteEntry>, String> {
     Ok(list_notes_with_total(notes)?.0)
 }
 
+/// 是否为归档笔记（与 TUI `note_group` 口径一致：前缀 `Archive-`，大小写不敏感）。
+fn is_archived_name(name: &str) -> bool {
+    match stem(name).split_once('-') {
+        Some((head, rest)) => !rest.is_empty() && head.eq_ignore_ascii_case("Archive"),
+        None => false,
+    }
+}
+
 /// 同 `list_notes`，另给出截断前的总篇数，便于区分「只有这些」与「被截断」。
 pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usize), String> {
+    list_notes_filtered(notes, true)
+}
+
+fn list_notes_filtered(
+    notes: &Path,
+    include_archived: bool,
+) -> Result<(Vec<NoteEntry>, usize), String> {
     let entries = match std::fs::read_dir(notes) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
@@ -643,6 +658,10 @@ pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usi
         if !meta.is_file() {
             continue;
         }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !include_archived && is_archived_name(&name) {
+            continue;
+        }
         let mtime = meta
             .modified()
             .ok()
@@ -650,7 +669,7 @@ pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usi
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         out.push(NoteEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name,
             bytes: meta.len(),
             mtime,
         });
@@ -659,6 +678,31 @@ pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usi
     let total = out.len();
     out.truncate(MAX_LIST_ENTRIES);
     Ok((out, total))
+}
+
+/// `rumi_note list` 的返回体：默认过滤 `Archive-*`，归档仅在 TUI 笔记页分类视图查看。
+fn list_action_in(notes: &Path) -> Result<Value, String> {
+    let (entries, total) = list_notes_filtered(notes, false)?;
+    let mut out = json!({
+        "root": crate::short_path(notes),
+        "count": entries.len(),
+        "total": total,
+        "notes": entries
+            .iter()
+            .map(|e| json!({
+                "name": e.name,
+                "bytes": e.bytes,
+                "mtime": e.mtime,
+                "mtime_utc": format_utc(e.mtime),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    if total > entries.len() {
+        out["warn"] = json!(format!(
+            "目录共 {total} 篇，只返回最近 {MAX_LIST_ENTRIES} 篇；请归档或清理旧笔记"
+        ));
+    }
+    Ok(out)
 }
 
 /// epoch 秒 → `"YYYY-MM-DD HH:MM"`（UTC，纯整数算法，不加时区依赖）。
@@ -898,29 +942,7 @@ impl super::Tool for Note {
                     "content": content,
                 }))
             }
-            "list" => {
-                let (entries, total) = list_notes_with_total(&notes)?;
-                let mut out = json!({
-                    "root": crate::short_path(&notes),
-                    "count": entries.len(),
-                    "total": total,
-                    "notes": entries
-                        .iter()
-                        .map(|e| json!({
-                            "name": e.name,
-                            "bytes": e.bytes,
-                            "mtime": e.mtime,
-                            "mtime_utc": format_utc(e.mtime),
-                        }))
-                        .collect::<Vec<_>>(),
-                });
-                if total > entries.len() {
-                    out["warn"] = json!(format!(
-                        "目录共 {total} 篇，只返回最近 {MAX_LIST_ENTRIES} 篇；请归档或清理旧笔记"
-                    ));
-                }
-                Ok(out)
-            }
+            "list" => list_action_in(&notes),
             other => Err(format!(
                 "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get"
             )),
@@ -994,6 +1016,46 @@ mod tests {
         assert_eq!(names, ["alpha.md", "beta.md", "gamma.md"]); // 同秒 tie 按名字序，目录不进列表
         assert_eq!(entries[2].bytes, 3);
         assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn list_action_hides_archive_while_list_notes_and_get_keep_them() {
+        let notes = temp_notes("hide-archive");
+        write_note(&notes, "P-active", "active").unwrap();
+        write_note(&notes, "R-rule", "rule").unwrap();
+        write_note(&notes, "Archive-old", "archived").unwrap();
+        write_note(&notes, "archive-lower", "archived-lower").unwrap();
+        write_note(&notes, "Archive", "no-dash").unwrap();
+
+        let listed = list_action_in(&notes).unwrap();
+        assert_eq!(listed["count"], 3);
+        assert_eq!(listed["total"], 3);
+        let names: Vec<_> = listed["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Archive.md", "P-active.md", "R-rule.md"]);
+
+        // 共享底层 list_notes / list_notes_with_total 仍全量返回（供 TUI Archive 分类与引用重写）
+        let (all, total) = list_notes_with_total(&notes).unwrap();
+        assert_eq!(total, 5);
+        assert!(all.iter().any(|e| e.name == "Archive-old.md"));
+        assert!(all.iter().any(|e| e.name == "archive-lower.md"));
+
+        // 显式 get 归档笔记照常可读
+        assert_eq!(read_note(&notes, "Archive-old").unwrap().1, "archived");
+    }
+
+    #[test]
+    fn list_action_handles_zero_archives() {
+        let notes = temp_notes("zero-archive");
+        write_note(&notes, "P-only", "only").unwrap();
+        let listed = list_action_in(&notes).unwrap();
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["notes"][0]["name"], "P-only.md");
     }
 
     #[test]
