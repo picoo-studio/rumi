@@ -127,12 +127,9 @@ pub(crate) async fn run(
         ),
         _ => Vec::new(),
     };
-    // 只有任务线接收执行途中的追问；聊天线不接。
-    // 计划回执不同：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
-    let followups = Followups::for_job(
-        thread_task.as_ref().and(opts.source_job_id.clone()),
-        opts.source_job_id.clone(),
-    );
+    // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
+    // 计划回执同口径：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
+    let followups = Followups::for_job(opts.source_job_id.clone(), opts.source_job_id.clone());
     let _inbox = InboxGuard(followups.job_id());
     let _notice_inbox = PlanNoticeGuard(opts.source_job_id.clone());
     let checkpoint = data.and_then(|dir| {

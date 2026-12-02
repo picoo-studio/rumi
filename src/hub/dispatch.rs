@@ -528,6 +528,10 @@ impl Inner {
                     task_id: task_id.to_string(),
                     who: who.to_string(),
                     text: text.to_string(),
+                    chat: false,
+                    runner: job.runner.clone(),
+                    scope: job.scope,
+                    to: job.to.clone(),
                 });
             self.send_to(
                 &host,
@@ -567,10 +571,86 @@ impl Inner {
         );
     }
 
+    /// 对话线：把新话插进同一 session 正在跑的那一轮，不另开 job。
+    /// 气泡旁补一句房间提示，看得出这句是插进进行中的那一轮。
+    pub(super) fn attach_chat_followup(&mut self, job_id: &str, who: &str, text: &str) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        let host = job_host(job).to_string();
+        let runner = job.runner.clone();
+        let scope = job.scope;
+        let to = job.to.clone();
+        let followup_id = format!("fu-{}", nid());
+        self.followups
+            .entry(job_id.to_string())
+            .or_default()
+            .push(PendingFollowup {
+                id: followup_id.clone(),
+                task_id: job_id.to_string(),
+                who: who.to_string(),
+                text: text.to_string(),
+                chat: true,
+                runner: runner.clone(),
+                scope,
+                to,
+            });
+        if host == HUB_CHAT_HOST {
+            // 本进程自己跑的那轮：直接投进进程内收件箱。
+            crate::agent::followup::push(job_id, &followup_id, text);
+        } else {
+            self.send_to(
+                &host,
+                &ServerMsg::Followup {
+                    job_id: job_id.to_string(),
+                    id: followup_id.clone(),
+                    text: text.to_string(),
+                },
+            );
+        }
+        let shown = if runner.trim().is_empty() {
+            job_id.to_string()
+        } else {
+            runner
+        };
+        let note = format!("这条消息已插入 {shown} 进行中的这一轮");
+        if scope == Scope::Room {
+            self.note(&note);
+        } else {
+            let msg = ServerMsg::Sys {
+                text: note,
+                ts: now_ms(),
+            };
+            self.send_person(who, &msg);
+        }
+    }
+
     /// 本轮结束前没来得及插入的追问：在同一任务线上再续跑一轮，不丢。
     pub(super) fn requeue_followups(&mut self, leftovers: Vec<PendingFollowup>) {
         let mut groups: Vec<(String, String, Vec<PendingFollowup>)> = Vec::new();
         for item in leftovers {
+            if item.chat {
+                // 对话线的追问不挂任务线：另起一轮对话，原文带上。
+                let mut flags = AskFlags::task(None);
+                flags.task = false;
+                flags.managed = false;
+                flags.chat = true;
+                flags.submission_id = format!("chat-followup:{}", nid());
+                if self
+                    .assign(
+                        &item.runner,
+                        item.scope,
+                        &item.who,
+                        item.to.clone(),
+                        item.text.clone(),
+                        flags,
+                    )
+                    .is_none()
+                {
+                    crate::log_err(&self.data, &format!("对话追问没能另起一轮：{}", item.text));
+                }
+                continue;
+            }
             match groups
                 .iter_mut()
                 .find(|(task, who, _)| *task == item.task_id && *who == item.who)

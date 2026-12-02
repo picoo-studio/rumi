@@ -474,7 +474,7 @@ struct Injected {
 }
 
 impl Followups {
-    /// 只有任务线的 job 会收追问；`None` 表示本轮不接收。
+    /// `job_id` 是本轮接收追问的 job（任务线、对话线都接）；`None` 表示本轮不接收。
     /// `notice_job` 是计划回执的收件箱：任何被委托的 job 都要收，聊天委托也算。
     pub(crate) fn for_job(job_id: Option<String>, notice_job: Option<String>) -> Self {
         Self {

@@ -1249,6 +1249,13 @@ impl Inner {
         ) {
             return Ok(None);
         }
+        if chat {
+            // 同一 session 已有一轮对话在跑：新话插进那一轮，不另开 job。
+            if let Some(job_id) = self.running_chat_job(runner, scope, who, to.as_deref()) {
+                self.attach_chat_followup(&job_id, who, &text);
+                return Ok(Some((job_id.clone(), job_id)));
+            }
+        }
         let merge_runner = if runner.contains('/') {
             runner
         } else if flags.rumi || rumi_core::protocol::is_rumi(runner) {
@@ -2528,6 +2535,33 @@ impl Inner {
         }
         crate::dispatch_log::task::append_log(&self.data, &id, "guard", None, source, reason);
         self.note(&format!("{runner}：{reason}"));
+    }
+
+    /// 同一 session（房间或同一条私信）里正在跑的对话 job。
+    fn running_chat_job(
+        &self,
+        runner: &str,
+        scope: Scope,
+        who: &str,
+        to: Option<&str>,
+    ) -> Option<String> {
+        let peer = to.unwrap_or_default();
+        self.jobs
+            .values()
+            .filter(|job| {
+                job.chat
+                    && job.scope == scope
+                    && job.life == Life::Inflight
+                    && job.runner == runner
+                    && match scope {
+                        Scope::Room => job.to.is_none(),
+                        Scope::Dm => {
+                            job.to.as_deref() == to && (job.asker == who || job.asker == peer)
+                        }
+                    }
+            })
+            .min_by_key(|job| job.seq)
+            .map(|job| job.id.clone())
     }
 
     pub(super) fn assign(
@@ -4192,6 +4226,61 @@ mod progress_query_tests {
                 assert!(inner.is_workspace_owner_identity(&user));
                 assert!(inner.acts_for_owner("rumi", &user));
             }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_followup_attaches_to_running_turn_without_new_job() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mut flags = AskFlags::task(None);
+            flags.task = false;
+            flags.managed = false;
+            flags.chat = true;
+            let running = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "先看甲类".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.jobs.get_mut(&running).unwrap().life = Life::Inflight;
+            {
+                let job = inner.jobs.get(&running).unwrap();
+                assert!(job.chat, "chat flag");
+                assert_eq!(job.runner, RUMI);
+                assert_eq!(job.scope, Scope::Room);
+                assert!(job.to.is_none());
+            }
+            let assigned = inner
+                .start_independent(
+                    "fiction-owner",
+                    "fiction-owner",
+                    "改成只看乙类".into(),
+                    RUMI.into(),
+                    None,
+                    true,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                assigned.as_ref().map(|(_, job)| job.as_str()),
+                Some(running.as_str())
+            );
+            assert_eq!(inner.jobs.len(), 1, "不该另开 job");
+            let queued = inner.followups.get(&running).unwrap();
+            assert!(queued.iter().any(|item| item.text == "改成只看乙类"));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

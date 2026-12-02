@@ -37,13 +37,18 @@ const WRITE_TRIES: u32 = 3;
 /// presence interval and middleboxes closed the socket.
 const SESSION_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// 一条投给在跑任务的追问。
+/// 一条投给在跑 job 的追问。
+/// 任务线按 `task_id` 续跑；对话线（`chat`）按 `runner`/`scope`/`to` 重开一次对话。
 #[derive(Clone, Debug)]
 pub(super) struct PendingFollowup {
     id: String,
     task_id: String,
     who: String,
     text: String,
+    chat: bool,
+    runner: String,
+    scope: Scope,
+    to: Option<String>,
 }
 
 pub(super) struct Inner {
