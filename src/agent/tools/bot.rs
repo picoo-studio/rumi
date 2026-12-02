@@ -612,7 +612,11 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err.contains("未知 action"), "{err}");
+        // 两种拦截都算拒绝：参数层 deny_unknown_fields 先报参数无效，走到 action 解析则报未知 action。
+        assert!(
+            err.contains("参数无效") || err.contains("未知 action"),
+            "{err}"
+        );
         let err = execute(
             &root,
             &json!({"action":"create","bot":"other","memory":"rule"}),

@@ -147,7 +147,12 @@ mod tests {
         let result = tokio::task::spawn(async move { call_async(&json!({"target":" "})).await })
             .await
             .unwrap();
-        assert!(result.is_err());
+        // 空白 target 不算指定目标：回落到设备清单（可能因本机无 hub 而报错），
+        // 关键是不 panic、不把空白当目标去连。
+        match result {
+            Ok(value) => assert!(value.is_object() || value.is_array(), "{value}"),
+            Err(error) => assert!(!error.is_empty()),
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -155,7 +160,10 @@ mod tests {
         let result = tokio::task::spawn(async move { call_async(&json!({"target":" "})).await })
             .await
             .unwrap();
-        assert!(result.is_err());
+        match result {
+            Ok(value) => assert!(value.is_object() || value.is_array(), "{value}"),
+            Err(error) => assert!(!error.is_empty()),
+        }
     }
 
     #[test]

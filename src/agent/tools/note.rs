@@ -537,9 +537,9 @@ fn rewrite_refs(content: &str, old_stem: &str, new_stem: &str) -> String {
     ];
     let mut text = content.to_string();
     for (needle, replacement) in patterns {
-        text = replace_bounded(&text, &needle, &replacement);
+        text = replace_token(&text, &needle, &replacement);
     }
-    text = replace_bounded(
+    text = replace_token(
         &text,
         &format!("notes/{old_file}"),
         &format!("notes/{new_file}"),
@@ -547,7 +547,7 @@ fn rewrite_refs(content: &str, old_stem: &str, new_stem: &str) -> String {
     let old_enc = percent_encode(&old_file);
     let new_enc = percent_encode(&new_file);
     if old_enc != old_file {
-        text = replace_bounded(
+        text = replace_token(
             &text,
             &format!("notes/{old_enc}"),
             &format!("notes/{new_enc}"),
@@ -571,10 +571,32 @@ fn percent_encode(name: &str) -> String {
 }
 
 fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')
+    c.is_alphanumeric() || matches!(c, '.' | '-' | '_')
 }
 
+/// 裸名字匹配用：空格也算名字字符，避免把「更长名字的前缀」改掉
+/// （笔记名允许含空格，如 `old-name extra`）。
+fn is_name_char_including_space(c: char) -> bool {
+    is_name_char(c) || c == ' '
+}
+
+/// 裸名字替换：空格算名字字符（保守）。
 fn replace_bounded(content: &str, needle: &str, replacement: &str) -> String {
+    replace_bounded_by(content, needle, replacement, is_name_char_including_space)
+}
+
+/// 显式引用替换：`[[name]]`、`note:name`、`` `name.md` ``、`notes/name.md` 里名字本身
+/// 已由分隔符定界，空格即引用结束——否则「见 note:x 与 …」这类行内引用永远改不到。
+fn replace_token(content: &str, needle: &str, replacement: &str) -> String {
+    replace_bounded_by(content, needle, replacement, is_name_char)
+}
+
+fn replace_bounded_by(
+    content: &str,
+    needle: &str,
+    replacement: &str,
+    name_char: fn(char) -> bool,
+) -> String {
     if needle.is_empty() || needle == replacement {
         return content.to_string();
     }
@@ -589,12 +611,12 @@ fn replace_bounded(content: &str, needle: &str, replacement: &str) -> String {
                     || content[..at]
                         .chars()
                         .next_back()
-                        .is_some_and(|c| !is_name_char(c));
+                        .is_some_and(|c| !name_char(c));
                 let end_ok = end == content.len()
                     || content[end..]
                         .chars()
                         .next()
-                        .is_some_and(|c| !is_name_char(c));
+                        .is_some_and(|c| !name_char(c));
                 if start_ok && end_ok {
                     out.push_str(&content[from..at]);
                     out.push_str(replacement);
