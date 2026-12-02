@@ -105,7 +105,8 @@ fn notes_stats(notes: &Path) -> NotesStats {
         return stats;
     };
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
+        // 跟随软链接：notes 目录里指向仓库文件的链接也要能列出、能看
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };
         if !meta.is_file() {
@@ -652,7 +653,8 @@ fn list_notes_filtered(
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
+        // 跟随软链接：notes 目录里指向仓库文件的链接也要能列出、能看
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
         };
         if !meta.is_file() {
@@ -1016,6 +1018,24 @@ mod tests {
         assert_eq!(names, ["alpha.md", "beta.md", "gamma.md"]); // 同秒 tie 按名字序，目录不进列表
         assert_eq!(entries[2].bytes, 3);
         assert_eq!(total, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_follows_symlink_into_notes_dir() {
+        let notes = temp_notes("symlink");
+        let target = temp_notes("symlink-target").join("doc.md");
+        std::fs::write(&target, "# doc\n").unwrap();
+        std::os::unix::fs::symlink(&target, notes.join("doc.md")).unwrap();
+        // 悬空链接不算笔记
+        std::os::unix::fs::symlink(notes.join("gone.md"), notes.join("broken.md")).unwrap();
+
+        let entries = list_notes(&notes).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["doc.md"]);
+        assert_eq!(entries[0].bytes, 6);
+        assert_eq!(read_note(&notes, "doc.md").unwrap().1, "# doc\n");
+        assert_eq!(notes_stats(&notes).count, 1);
     }
 
     #[test]
