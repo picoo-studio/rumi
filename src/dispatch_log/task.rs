@@ -3150,6 +3150,36 @@ mod progress_tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    /// 任务卡不再自动注册指向 job 的「LLM 续看」外链：列表行只渲染首条外链，
+    /// 这条总排第一会挤掉 AIDE 会话 / PR。
+    #[test]
+    fn auto_links_do_not_register_llm_jump() {
+        let mut rec = TaskRecord::default();
+        let ev = JobEvent {
+            id: "fictional-job",
+            parent: "",
+            from: "fictional-user",
+            runner: "fictional-runner",
+            execution_device: "",
+            phase: "running",
+            text: "做点事",
+            result: "",
+            kind: "task",
+            review: false,
+            scope: "",
+            submission_id: "",
+            ts: 1,
+        };
+        auto_register_external_links(&mut rec, &ev);
+        assert!(
+            rec.external_links
+                .iter()
+                .all(|link| link.kind != "llm" && !link.open.starts_with("rumi task show")),
+            "{:?}",
+            rec.external_links
+        );
+    }
+
     /// 没有验收清单的卡片不自动结案：否则「步骤点完」就等于完成。
     #[test]
     fn verify_does_not_close_task_without_acceptance_items() {
