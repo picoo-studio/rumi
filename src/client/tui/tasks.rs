@@ -2930,7 +2930,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if is_thinking_body {
                 let total = thinking_rows_in_step + rendered_lines.len();
                 // 运行中的推理全文展开：task 里要能看完整的推断过程。
-                // 折行提示只属于已结束的推理步，运行中不显示「按 t 展开」。
+                // 折行提示只属于已结束的推理步，运行中不给折叠入口。
                 if total > THINKING_PREVIEW_ROWS && !current_step_running {
                     thinking_toggle = true;
                 }

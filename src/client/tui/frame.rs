@@ -263,7 +263,11 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         if term_links::confirmation_pending(ui) {
             lines.extend(term_links::banner_line(ui, cols));
         }
+<<<<<<< Updated upstream
         // 底部操作行与正文之间留 2 行空白，不再贴着内容。
+=======
+        // 底栏操作上方留两行空行，和内容区分开。
+>>>>>>> Stashed changes
         lines.push(Line::from(""));
         lines.push(Line::from(""));
         lines.push(status::hint(ui, cols));
@@ -323,6 +327,28 @@ mod tests {
             }
         }
         assert!(saw_bar, "expected scrollbar at column {bar_x}");
+    }
+
+    fn hint_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn tasks_footer_keeps_two_blank_lines_and_drops_redundant_hints() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.page = tasks::Page::Tasks;
+        let lines = footer(&ui, 120);
+        let tail = &lines[lines.len() - 3..];
+        assert_eq!(hint_text(&tail[0]).trim(), "");
+        assert_eq!(hint_text(&tail[1]).trim(), "");
+        let hint = hint_text(&tail[2]);
+        assert!(hint.contains("↑↓"), "{hint}");
+        assert!(hint.find("选择") < hint.find("追问"), "{hint}");
+        assert!(!hint.contains("新任务"), "{hint}");
+        assert!(!hint.contains("待决"), "{hint}");
     }
 
     #[test]

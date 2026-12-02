@@ -479,7 +479,14 @@ fn aide_session_details(
 /// 事件只读列表：只给 TUI 看，不进协议，也不进 rumi_task。
 /// 每条 = 标题行（序号·状态·时间）+ 原文摘要行，不做折叠。
 pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
+<<<<<<< Updated upstream
     let mut out = vec![Detail::Head(format!("事件 · {} 条（只读）", events.len()))];
+=======
+    let mut out = vec![Detail::Head(format!(
+        "事件 · {} 条（只读）",
+        events.len()
+    ))];
+>>>>>>> Stashed changes
     for step in events {
         out.push(Detail::Blank);
         let stamp = if step.started_ms > 0 {
