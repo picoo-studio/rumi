@@ -122,9 +122,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
     let note_hint = "笔记只读";
-    if tasks {
-        labels.push(pending.as_str());
-    }
     if let Some(q) = queued.as_deref() {
         labels.push(q);
     }
@@ -145,37 +142,35 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
     }
     if tasks && super::tasks::note_focused(ui) {
-        actions.extend([("↑↓", "选择"), ("pgup/dn", "滚详情"), ("tab", "切页")]);
+        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
         labels.insert(0, note_hint);
     } else if tasks && super::tasks::cron_focused(ui) {
         actions.extend([
-            ("␣", "停用/继续"),
             ("↑↓", "选择"),
-            ("enter", "看任务"),
             ("tab", "切页"),
+            ("␣", "停用/继续"),
+            ("enter", "看任务"),
             ("/cron", "对话管理"),
         ]);
     } else if tasks {
+        // 顺序即使用频率：先导航，再切页，再状态控制，最后是低频的删除/改派。
+        let events = if super::tasks::events_open(ui) {
+            "回详情"
+        } else {
+            "事件"
+        };
         actions.extend([
-            ("n", "新任务"),
-            ("c", "追问"),
-            ("r", "改派"),
             ("↑↓", "选择"),
-            ("␣", toggle),
-            ("dd", "删除"),
             ("tab", "切页"),
+            ("␣", toggle),
+            ("c", "追问"),
+            ("v", events),
+            ("dd", "删除"),
+            ("r", "改派"),
         ]);
         if let Some(label) = super::tasks::thinking_toggle_label(ui) {
             actions.push(("t", label));
         }
-        actions.push((
-            "v",
-            if super::tasks::events_open(ui) {
-                "回详情"
-            } else {
-                "事件"
-            },
-        ));
     } else if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
     } else if holding {

@@ -515,7 +515,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
                 frame,
                 ui,
                 footer,
-                &[(super::tasks::Action::BackToChat, "Tab 回对话")],
+                &[(super::tasks::Action::BackToChat, "回对话")],
             );
         }
         return;
@@ -583,7 +583,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             frame,
             ui,
             footer,
-            &[(super::tasks::Action::BackToChat, "Tab 回对话")],
+            &[(super::tasks::Action::BackToChat, "回对话")],
         );
     }
     let view = painted.body.height as usize;

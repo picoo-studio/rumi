@@ -1343,7 +1343,7 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ])
     .split(inner);
     frame.render_widget(
-        Paragraph::new(format!("已选 {} 项；↑↓ 选择，或输入新目标", form.ids.len())),
+        Paragraph::new(format!("已选 {} 项", form.ids.len())),
         parts[0],
     );
     let start = form
@@ -1411,8 +1411,8 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.tasks
         .hits
         .push((parts[2], Action::MergeGoal(form.ids.len())));
-    frame.render_widget(Paragraph::new("[Enter 提交合并]  [Esc 取消]"), parts[3]);
-    let submit_width = 16.min(parts[3].width);
+    frame.render_widget(Paragraph::new("[提交合并]  [取消]"), parts[3]);
+    let submit_width = 8.min(parts[3].width);
     ui.tasks.hits.push((
         Rect {
             width: submit_width,
@@ -1602,7 +1602,6 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         Constraint::Length(2),
         Constraint::Min(1),
         Constraint::Length(1),
-        Constraint::Length(1),
     ])
     .split(inner);
     let title = format!("{} · {}", task.title, question.title);
@@ -1675,7 +1674,7 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     } else if !draft.error.is_empty() {
         format!("提交回答 · {}", draft.error)
     } else {
-        "提交回答（Enter）".to_string()
+        "提交回答".to_string()
     };
     frame.render_widget(
         Paragraph::new(submit.clone()).style(Style::default().fg(if draft.error.is_empty() {
@@ -1686,10 +1685,6 @@ fn draw_answer_modal(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         parts[2],
     );
     ui.tasks.hits.push((parts[2], Action::AnswerSubmit));
-    frame.render_widget(
-        Paragraph::new("↑↓ 选择 · 空格选项 · Enter 提交 · Esc 关闭；可按 i 重开"),
-        parts[3],
-    );
 }
 
 fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
@@ -1711,13 +1706,7 @@ fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         Constraint::Length(1),
     ])
     .split(inner);
-    frame.render_widget(
-        Paragraph::new(format!(
-            "任务 {}；↑↓ 选择，Enter 确认，Esc 取消",
-            form.task_id
-        )),
-        parts[0],
-    );
+    frame.render_widget(Paragraph::new(format!("任务 {}", form.task_id)), parts[0]);
     let start = form
         .choice
         .min(form.candidates.len().saturating_sub(1))
@@ -1746,8 +1735,8 @@ fn draw_reassign(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         ));
     }
     frame.render_widget(Paragraph::new(lines), parts[1]);
-    frame.render_widget(Paragraph::new("Enter 改派    Esc 取消"), parts[2]);
-    let submit_width = 12.min(parts[2].width);
+    frame.render_widget(Paragraph::new("[改派]  [取消]"), parts[2]);
+    let submit_width = 6.min(parts[2].width);
     ui.tasks.hits.push((
         Rect {
             width: submit_width,
@@ -2374,7 +2363,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .to_string();
         detail.insert(
             detail.len(),
-            super::task_view::Detail::Meta(format!("来自定时：{name}（Enter 查看定时）")),
+            super::task_view::Detail::Meta(format!("来自定时：{name}")),
         );
     }
 
@@ -2573,7 +2562,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     Style::default().fg(ui.palette.dim)
                 };
                 let notice = format!(
-                    "{lead}{}  … 已折叠 {} 行（按 t 展开）",
+                    "{lead}{}  … 已折叠 {} 行",
                     " ".repeat(dot_column - 2),
                     *folded
                 );
@@ -2729,7 +2718,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         } else if !draft.error.is_empty() {
                             format!("[提交回答] {}", draft.error)
                         } else {
-                            "[提交回答] 方向键选择，空格选中，Enter 提交".to_string()
+                            "[提交回答]".to_string()
                         };
                         action = Some((
                             Action::AnswerSubmit,
@@ -3033,7 +3022,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     );
     let mut controls: Vec<(Action, &'static str)> = Vec::new();
     if ui.tasks.goal_toggle && expanded {
-        controls.push((Action::ToggleGoal, "收起目标 e"));
+        controls.push((Action::ToggleGoal, "收起目标"));
     }
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
@@ -5085,6 +5074,52 @@ mod ruminations_tests {
         let text = render_rows_at(&mut ui, 80, 30).join("\n");
         assert!(text.contains("Archive"), "{text}");
         assert!(!text.contains("P-project"), "{text}");
+    }
+
+    fn screen_rows(ui: &mut UiState, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, ui))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// 底栏只放操作，按使用频率排序；待决计数与「新任务」不再占位，上方留 2 行空白。
+    #[test]
+    fn ruminations_bottom_hints_are_frequency_ordered_without_state_labels() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        ui.toast.clear();
+        let rows = screen_rows(&mut ui, 100, 30);
+        let hint = rows.last().unwrap().clone();
+        assert!(!hint.contains("新任务"), "{hint}");
+        assert!(!hint.contains("待决"), "{hint}");
+        let order = ["↑↓", "tab", "␣", "c", "v", "dd", "r"];
+        let mut cursor = 0;
+        for key in order {
+            let at = hint
+                .find(key)
+                .unwrap_or_else(|| panic!("{key} missing in {hint}"));
+            assert!(at >= cursor, "{key} out of order in {hint}");
+            cursor = at;
+        }
+        assert!(
+            rows[rows.len() - 2].trim().is_empty(),
+            "{}",
+            rows[rows.len() - 2]
+        );
+        assert!(
+            rows[rows.len() - 3].trim().is_empty(),
+            "{}",
+            rows[rows.len() - 3]
+        );
     }
 
     #[test]

@@ -298,7 +298,7 @@ fn decision(out: &mut Vec<Detail>, confirmation: &rumi_core::protocol::TaskConfi
             out.push(Detail::Body(format!("  回答：{}", answer.text)));
         }
     } else {
-        out.push(Detail::Meta("  待决策（按 i 或点击打开回答窗口）".into()));
+        out.push(Detail::Meta("  待决策".into()));
         out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
         out.push(Detail::AnswerSubmit);
     }
@@ -479,10 +479,7 @@ fn aide_session_details(
 /// 事件只读列表：只给 TUI 看，不进协议，也不进 rumi_task。
 /// 每条 = 标题行（序号·状态·时间）+ 原文摘要行，不做折叠。
 pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
-    let mut out = vec![Detail::Head(format!(
-        "事件 · {} 条（只读，按 v 回详情）",
-        events.len()
-    ))];
+    let mut out = vec![Detail::Head(format!("事件 · {} 条（只读）", events.len()))];
     for step in events {
         out.push(Detail::Blank);
         let stamp = if step.started_ms > 0 {

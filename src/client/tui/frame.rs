@@ -263,6 +263,9 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         if term_links::confirmation_pending(ui) {
             lines.extend(term_links::banner_line(ui, cols));
         }
+        // 底部操作行与正文之间留 2 行空白，不再贴着内容。
+        lines.push(Line::from(""));
+        lines.push(Line::from(""));
         lines.push(status::hint(ui, cols));
         return lines;
     }

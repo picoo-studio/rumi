@@ -371,9 +371,9 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let footer = shell.footer;
     use super::tasks::Action;
     let controls: &[(Action, &str)] = &[
-        (Action::CronToggle, "␣ 停用/继续"),
-        (Action::CronRunTask, "Enter 看任务"),
-        (Action::BackToChat, "Tab 回对话"),
+        (Action::CronToggle, "停用/继续"),
+        (Action::CronRunTask, "看任务"),
+        (Action::BackToChat, "回对话"),
     ];
     if ui.tasks.cron.items.is_empty() {
         super::detail::empty(
