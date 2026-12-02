@@ -1129,26 +1129,6 @@ impl Inner {
         )
     }
 
-    fn orphan_followup_rejection(&self, name: &str, runner: &str) -> Option<String> {
-        let source = self.jobs.values().find(|job| {
-            !job.chat
-                && !job.foreground
-                && matches!(job.life, Life::Queued | Life::Inflight)
-                && job_host(job) == name
-        })?;
-        let source_agent = rumi_core::protocol::device_agent_parts(&source.runner)
-            .map(|(_, _, agent)| agent)
-            .unwrap_or_else(|| source.runner.clone());
-        let new_agent = rumi_core::protocol::device_agent_parts(runner)
-            .map(|(_, _, agent)| agent)
-            .unwrap_or_else(|| runner.trim().to_string());
-        if source_agent.eq_ignore_ascii_case(&new_agent) {
-            Some("任务内续跑必须带父卡 id，已拒绝无父卡的同类任务".into())
-        } else {
-            None
-        }
-    }
-
     pub(super) fn start_independent(
         &mut self,
         name: &str,
@@ -1202,12 +1182,6 @@ impl Inner {
                 return Err("任务依赖参数无效".into());
             }
         };
-        if !chat {
-            if let Some(message) = self.orphan_followup_rejection(name, runner) {
-                self.send_to(name, &ServerMsg::Err { message });
-                return Err("任务续跑校验失败".into());
-            }
-        }
         let mut flags = AskFlags::task(None);
         flags.task = !chat;
         flags.managed = !chat;
@@ -4742,6 +4716,140 @@ mod progress_query_tests {
             assert!(error.contains("fiction-ghost"), "{error}");
             assert!(error.contains("已配置的 bot"), "{error}");
             assert!(inner.jobs.values().all(|job| job.runner != "fiction-ghost"));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_independent_allows_cross_device_create_while_local_background_job_inflight() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mac_host = "/mac/mac-studio/s1";
+            let smc_host = "/smc/SMC20502/s1";
+            inner.clients.insert(mac_host.into(), Outbox::new());
+            inner.clients.insert(smc_host.into(), Outbox::new());
+            inner.seats.insert(
+                mac_host.into(),
+                Seat {
+                    person: "mac".into(),
+                    device: "mac-studio".into(),
+                    kind: ClientKind::Desktop,
+                    sha: String::new(),
+                    update_state: String::new(),
+                    update_error: String::new(),
+                    deployment: None,
+                    agent: true,
+                    editor: true,
+                    gen: 1,
+                    session: "s1".into(),
+                },
+            );
+            inner.seats.insert(
+                smc_host.into(),
+                Seat {
+                    person: "smc".into(),
+                    device: "SMC20502".into(),
+                    kind: ClientKind::Desktop,
+                    sha: String::new(),
+                    update_state: String::new(),
+                    update_error: String::new(),
+                    deployment: None,
+                    agent: true,
+                    editor: true,
+                    gen: 1,
+                    session: "s1".into(),
+                },
+            );
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            let bg_id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "brief",
+                    None,
+                    "后台维护任务".into(),
+                    flags,
+                )
+                .expect("background job should enqueue");
+            {
+                let job = inner.jobs.get_mut(&bg_id).unwrap();
+                job.life = Life::Inflight;
+                job.host = mac_host.into();
+            }
+
+            let created = inner.start_independent(
+                mac_host,
+                "brief",
+                "只读查询 Buffet 进展".into(),
+                "smc/SMC20502/rumi".into(),
+                None,
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+            let (new_id, _submission_id) = created
+                .expect("cross-device create must not be blocked by local inflight job")
+                .expect("new task id should be returned");
+            assert_eq!(inner.jobs[&new_id].runner, "smc/SMC20502/rumi");
+            assert_ne!(new_id, bg_id);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_independent_allows_local_create_while_background_job_inflight() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mac_host = "/mac/mac-studio/s1";
+            inner.clients.insert(mac_host.into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            let bg_id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "brief",
+                    None,
+                    "后台维护任务".into(),
+                    flags,
+                )
+                .expect("background job should enqueue");
+            {
+                let job = inner.jobs.get_mut(&bg_id).unwrap();
+                job.life = Life::Inflight;
+                job.host = mac_host.into();
+            }
+
+            let created = inner.start_independent(
+                mac_host,
+                "brief",
+                "新建独立本地任务".into(),
+                "rumi".into(),
+                None,
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+            let (new_id, _submission_id) = created
+                .expect("local independent create must not be blocked by inflight background job")
+                .expect("new task id should be returned");
+            assert_eq!(inner.jobs[&new_id].runner, "rumi");
+            assert_ne!(new_id, bg_id);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
