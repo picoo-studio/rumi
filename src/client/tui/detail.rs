@@ -184,19 +184,19 @@ pub(super) fn footer_controls(
     for (action, name) in controls {
         let label = format!("  [{name}]");
         let w = Line::raw(label.as_str()).width() as u16;
-        spans.push(Span::raw(label));
-        if x < footer.width {
-            ui.tasks.hits.push((
-                Rect {
-                    x: footer.x.saturating_add(x).saturating_add(2),
-                    width: w
-                        .saturating_sub(2)
-                        .min(footer.width.saturating_sub(x.saturating_add(2))),
-                    ..footer
-                },
-                action.clone(),
-            ));
+        // 放不下就整条丢，不画半截控件：控件顺序即优先级，调用方把常用的排前面。
+        if x.saturating_add(w) > footer.width {
+            break;
         }
+        spans.push(Span::raw(label));
+        ui.tasks.hits.push((
+            Rect {
+                x: footer.x.saturating_add(x).saturating_add(2),
+                width: w.saturating_sub(2),
+                ..footer
+            },
+            action.clone(),
+        ));
         x = x.saturating_add(w);
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), footer);

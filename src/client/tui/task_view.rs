@@ -94,7 +94,6 @@ pub(super) enum Detail {
     Meta(String),
     StepsStart,
     Step(StepStatus, String),
-    FoldedSteps(usize),
     Choice(usize, String),
     AnswerInput,
     AnswerSubmit,

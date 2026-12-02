@@ -376,19 +376,14 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         (Action::BackToChat, "回对话"),
     ];
     if ui.tasks.cron.items.is_empty() {
-        super::detail::empty(
-            frame,
-            ui,
-            shell.body,
-            "在对话里说：/cron new 每天03:00 做什么",
-        );
+        super::detail::empty(frame, ui, shell.body, "暂无定时任务");
         if let Some(footer) = footer {
             super::detail::footer_controls(frame, ui, footer, controls);
         }
         return;
     }
     let Some(c) = ui.tasks.cron.current().cloned() else {
-        super::detail::empty(frame, ui, shell.body, "选一条定时任务看详情");
+        super::detail::empty(frame, ui, shell.body, "未选择定时任务");
         if let Some(footer) = footer {
             super::detail::footer_controls(frame, ui, footer, controls);
         }

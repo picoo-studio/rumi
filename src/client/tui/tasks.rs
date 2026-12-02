@@ -2656,36 +2656,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         let mut current_step_running = false;
         let mut current_step_thinking = false;
         let mut thinking_rows_in_step = 0usize;
-        let mut thinking_folded_rows = 0usize;
-        let flush_folded_thinking =
-            |folded: &mut usize,
-             step_last: bool,
-             step_running: bool,
-             all_lines: &mut Vec<Line<'static>>,
-             all_answer_hits: &mut Vec<(usize, usize, Action)>| {
-                if *folded == 0 {
-                    return;
-                }
-                let lead = if step_last { "  " } else { "│ " };
-                let connector_style = if step_running {
-                    Style::default().fg(ui.palette.accent)
-                } else {
-                    Style::default().fg(ui.palette.dim)
-                };
-                let notice = format!(
-                    "{lead}{}  … 已折叠 {} 行",
-                    " ".repeat(dot_column - 2),
-                    *folded
-                );
-                let row_start = all_lines.len();
-                all_lines.push(Line::from(styled_step_prefix(
-                    &notice,
-                    Style::default().fg(ui.palette.dim),
-                    connector_style,
-                )));
-                all_answer_hits.push((row_start, all_lines.len(), Action::ToggleThinking));
-                *folded = 0;
-            };
         for (index, line) in detail.iter().enumerate() {
             use super::task_view::Detail;
             if matches!(line, Detail::Head(_))
@@ -2729,13 +2699,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     continue;
                 }
                 Detail::Blank => {
-                    flush_folded_thinking(
-                        &mut thinking_folded_rows,
-                        current_step_last,
-                        current_step_running,
-                        &mut all_lines,
-                        &mut all_answer_hits,
-                    );
                     current_step_thinking = false;
                     thinking_rows_in_step = 0;
                     all_lines.push(Line::default());
@@ -2771,10 +2734,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-                Detail::FoldedSteps(count) => {
-                    rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
-                    (&rendered, Style::default().fg(ui.palette.dim))
-                }
                 Detail::Choice(index, label) => {
                     let selected = question
                         .and_then(|q| q.options.get(*index))
@@ -2801,49 +2760,34 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     (&rendered, Style::default())
                 }
                 Detail::AnswerSubmit => {
-                    if task
-                        .confirmation
-                        .as_ref()
-                        .is_some_and(|c| c.answer.is_none())
-                    {
-                        rendered = "[打开回答窗口]".to_string();
-                        action =
-                            Some((Action::AnswerOpen, question.map_or(0, |q| q.options.len())));
-                        (&rendered, Style::default().fg(ui.palette.accent))
-                    } else {
-                        rendered = if draft.accepted {
-                            "已提交 · 回答已接收（不代表任务完成）".to_string()
-                        } else if draft.sent_ms.is_some_and(|sent| {
-                            rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
-                        }) {
-                            "提交中 · 等待回执".to_string()
-                        } else if draft.submission.is_some() {
-                            format!(
-                                "[重试同一回答] {}",
-                                if draft.error.is_empty() {
-                                    "未收到回执，回答已保留"
-                                } else {
-                                    &draft.error
-                                }
-                            )
-                        } else if !draft.error.is_empty() {
-                            format!("[提交回答] {}", draft.error)
+                    // 正文只留状态，不留按钮：作答入口统一在底部操作区。
+                    let waiting = draft.sent_ms.is_some_and(|sent| {
+                        rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
+                    });
+                    let failed = !draft.error.is_empty();
+                    if draft.accepted {
+                        rendered = "已提交 · 回答已接收（不代表任务完成）".to_string();
+                    } else if waiting {
+                        rendered = "提交中 · 等待回执".to_string();
+                    } else if draft.submission.is_some() {
+                        rendered = if failed {
+                            format!("提交失败：{}", draft.error)
                         } else {
-                            "[提交回答]".to_string()
+                            "未收到回执，回答已保留".to_string()
                         };
-                        action = Some((
-                            Action::AnswerSubmit,
-                            question.map_or(0, |q| q.options.len() + usize::from(q.allow_input)),
-                        ));
-                        (
-                            &rendered,
-                            Style::default().fg(if draft.error.is_empty() {
-                                ui.palette.accent
-                            } else {
-                                ui.palette.err
-                            }),
-                        )
+                    } else if failed {
+                        rendered = format!("提交失败：{}", draft.error);
+                    } else {
+                        continue;
                     }
+                    (
+                        &rendered,
+                        Style::default().fg(if failed {
+                            ui.palette.err
+                        } else {
+                            ui.palette.dim
+                        }),
+                    )
                 }
             };
             if active_step_row == Some(index) {
@@ -2851,13 +2795,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
             match line {
                 Detail::Head(_) => {
-                    flush_folded_thinking(
-                        &mut thinking_folded_rows,
-                        current_step_last,
-                        current_step_running,
-                        &mut all_lines,
-                        &mut all_answer_hits,
-                    );
                     in_steps = false;
                     current_step_last = false;
                     current_step_running = false;
@@ -2865,13 +2802,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     thinking_rows_in_step = 0;
                 }
                 Detail::Step(status, step_text) => {
-                    flush_folded_thinking(
-                        &mut thinking_folded_rows,
-                        current_step_last,
-                        current_step_running,
-                        &mut all_lines,
-                        &mut all_answer_hits,
-                    );
                     in_steps = true;
                     current_step_last = step_last.contains(&index);
                     current_step_running = *status == StepStatus::Running;
@@ -2913,11 +2843,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             let step_content = in_steps
                 && matches!(
                     line,
-                    Detail::Step(..)
-                        | Detail::FoldedSteps(_)
-                        | Detail::Meta(_)
-                        | Detail::Progress(_)
-                        | Detail::Body(_)
+                    Detail::Step(..) | Detail::Meta(_) | Detail::Progress(_) | Detail::Body(_)
                 );
             if matches!(line, Detail::Step(..))
                 || (in_steps
@@ -2927,7 +2853,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
             let start = all_lines.len();
             let indent = match line {
-                Detail::FoldedSteps(_) => dot_column + 2,
                 Detail::Step(..) => text.split_once(". ").map_or(0, |(prefix, _)| {
                     unicode_width::UnicodeWidthStr::width(prefix) + 2
                 }),
@@ -3029,12 +2954,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     })
                     .map(Line::from)
                     .collect::<Vec<_>>();
-            if matches!(line, Detail::FoldedSteps(_)) {
-                all_lines.push(Line::styled(
-                    format!("│ {}. ", " ".repeat(dot_column - 2)),
-                    Style::default().fg(ui.palette.dim),
-                ));
-            }
             let is_thinking_body = in_steps
                 && current_step_thinking
                 && matches!(line, Detail::Meta(_) | Detail::Progress(_));
@@ -3050,19 +2969,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     all_lines.extend(rendered_lines);
                 } else {
                     let keep = THINKING_PREVIEW_ROWS.saturating_sub(thinking_rows_in_step);
-                    let hidden = rendered_lines.len().saturating_sub(keep);
                     thinking_rows_in_step += rendered_lines.len().min(keep);
-                    thinking_folded_rows += hidden;
                     all_lines.extend(rendered_lines.into_iter().take(keep));
                 }
             } else {
                 all_lines.extend(rendered_lines);
-            }
-            if matches!(line, Detail::FoldedSteps(_)) {
-                all_lines.push(Line::styled(
-                    format!("│ {}. ", " ".repeat(dot_column - 2)),
-                    Style::default().fg(ui.palette.dim),
-                ));
             }
             if matches!(line, Detail::Title(_)) {
                 title_end = all_lines.len();
@@ -3075,13 +2986,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 all_answer_hits.push((start, all_lines.len(), action));
             }
         }
-        flush_folded_thinking(
-            &mut thinking_folded_rows,
-            current_step_last,
-            current_step_running,
-            &mut all_lines,
-            &mut all_answer_hits,
-        );
         let _goal_rows = goal_end.saturating_sub(goal_start);
         let title_height = title_end.min(detail_area.height as usize);
         let body_area = Rect {
@@ -3131,10 +3035,39 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Style::default().fg(ui.palette.dim),
         )),
     );
+    // 底部操作区是详情页唯一的控件位：正文里不再出现方括号按钮与可点提示。
     let mut controls: Vec<(Action, &'static str)> = Vec::new();
+    let answering = ui
+        .tasks
+        .answer_focus
+        .as_ref()
+        .is_some_and(|(id, question_id, _)| {
+            question.is_some_and(|q| id == &task.id && question_id == &q.id)
+        });
+    let pending = task
+        .confirmation
+        .as_ref()
+        .is_some_and(|c| c.answer.is_none());
+    if pending && !answering {
+        controls.push((Action::AnswerOpen, "回答"));
+        if draft.submission.is_some() && !draft.accepted {
+            controls.push((Action::AnswerSubmit, "重试回答"));
+        }
+    }
+    if ui.tasks.thinking_toggle {
+        controls.push((
+            Action::ToggleThinking,
+            if expanded_thinking {
+                "收起推理"
+            } else {
+                "展开推理"
+            },
+        ));
+    }
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标"));
     }
+    controls.push((Action::BackToChat, "回对话"));
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);
@@ -4818,7 +4751,9 @@ mod tests {
         let done = render_text(&mut terminal, &mut ui);
         assert!(done.contains("line2-beta"), "{done}");
         assert!(!done.contains("line3-gamma"), "{done}");
-        assert!(done.replace(' ', "").contains("已折叠3行"), "{done}");
+        // 折叠不再在正文留提示，展开入口在底部操作区。
+        assert!(!done.replace(' ', "").contains("已折叠"), "{done}");
+        assert!(done.replace(' ', "").contains("[展开推理]"), "{done}");
     }
 
     #[test]
@@ -4932,7 +4867,9 @@ mod tests {
         assert!(folded.contains("line1-alpha"), "{folded}");
         assert!(folded.contains("line2-beta"), "{folded}");
         assert!(!folded.contains("line3-gamma"), "{folded}");
-        assert!(folded.replace(' ', "").contains("已折叠3行"), "{folded}");
+        // 折叠不再在正文留提示，展开入口在底部操作区。
+        assert!(!folded.replace(' ', "").contains("已折叠"), "{folded}");
+        assert!(folded.replace(' ', "").contains("[展开推理]"), "{folded}");
         // 底部状态栏由 status.rs 画，本用例只画任务页：直接问标签，别在正文里找。
         assert_eq!(thinking_toggle_label(&ui), Some("展开推理"));
         assert!(ui.tasks.thinking_toggle);
@@ -4947,8 +4884,9 @@ mod tests {
         toggle_thinking(&mut ui);
         let refolded = render_text(&mut terminal, &mut ui);
         assert!(!refolded.contains("line5-epsilon"), "{refolded}");
+        assert!(!refolded.replace(' ', "").contains("已折叠"), "{refolded}");
         assert!(
-            refolded.replace(' ', "").contains("已折叠3行"),
+            refolded.replace(' ', "").contains("[展开推理]"),
             "{refolded}"
         );
     }
@@ -5275,6 +5213,49 @@ mod ruminations_tests {
             "{}",
             rows[rows.len() - 3]
         );
+    }
+
+    #[test]
+    fn pending_question_keeps_controls_in_bottom_bar() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut task = fictional_task();
+        task.status = "blocked".into();
+        task.from = ui.name.clone();
+        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 1,
+            question: super::super::term_links::sample_question(),
+            answer: None,
+        });
+        ui.tasks.records = vec![task];
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = ListFocus::Tasks;
+        ui.tasks.selected = Some("fictional-task".into());
+        ui.tasks.answer_focus = None;
+        let render = |ui: &mut UiState, width: u16| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    layout(frame, ui, frame.area());
+                })
+                .unwrap();
+            (0..terminal.backend().buffer().area.height)
+                .map(|y| {
+                    (0..terminal.backend().buffer().area.width)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let shown = render(&mut ui, 100);
+        let compact = shown.replace(' ', "");
+        // 正文不再有方括号按钮，作答入口只在底部操作区。
+        assert!(!compact.contains("[打开回答窗口]"), "{shown}");
+        assert!(compact.contains("[回答]"), "{shown}");
+        assert!(compact.contains("[回对话]"), "{shown}");
     }
 
     #[test]
