@@ -1,0 +1,35 @@
+# 本机配置与备份（含 API Key / 凭据，勿提交）
+/config.json
+/config.json.bak*
+/.local-credentials.json
+*.bak-*
+
+# 会话运行数据（含 qa.db、模型日志与浏览器状态）
+/data/
+/test/
+
+# 本机归档与执行过程临时产物
+/.local-archive/
+/build/
+/downloads/
+/evidence/
+/logs/
+/temp/
+/test-report/
+/login-flow/
+/smoke-logs/
+
+# 编辑器与 AI 客户端本机状态
+/.workbuddy/
+/.workbuddy-ai/
+/.codeartsdoer/
+/.runtime/
+/.security/
+/.skillpkg/
+.merkle-snapshot.json
+
+# 系统与语言缓存文件
+.DS_Store
+**/.DS_Store
+**/__pycache__/
+*.pyc

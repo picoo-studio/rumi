@@ -1,0 +1,65 @@
+#!/bin/sh
+set -eu
+
+SOURCE=$0
+while [ -L "$SOURCE" ]; do
+  LINK_DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+  SOURCE=$(readlink "$SOURCE")
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="${LINK_DIR}/${SOURCE}" ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+
+OS_RAW=$(uname -s 2>/dev/null || echo unknown)
+ARCH_RAW=$(uname -m 2>/dev/null || echo unknown)
+
+case "$OS_RAW" in
+  Darwin)
+    OS="darwin"
+    EXT=""
+    ;;
+  Linux)
+    OS="linux"
+    EXT=""
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    OS="windows"
+    EXT=".exe"
+    ;;
+  *)
+    echo "android-mcp: unsupported operating system: $OS_RAW" >&2
+    exit 1
+    ;;
+esac
+
+case "$ARCH_RAW" in
+  arm64|aarch64|ARM64)
+    ARCH="arm64"
+    ;;
+  x86_64|amd64|AMD64)
+    ARCH="amd64"
+    if [ "$OS" = "darwin" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+      if [ -f "${SCRIPT_DIR}/android-mcp-darwin-arm64" ]; then
+        ARCH="arm64"
+      fi
+    fi
+    ;;
+  *)
+    echo "android-mcp: unsupported CPU architecture: $ARCH_RAW (OS: $OS_RAW)" >&2
+    exit 1
+    ;;
+esac
+
+TARGET="${SCRIPT_DIR}/android-mcp-${OS}-${ARCH}${EXT}"
+if [ ! -f "$TARGET" ]; then
+  echo "android-mcp: prebuilt binary not found for ${OS}/${ARCH}: $TARGET" >&2
+  exit 1
+fi
+if [ "$OS" != "windows" ] && [ ! -x "$TARGET" ]; then
+  echo "android-mcp: binary is not executable: $TARGET (run: chmod +x \"$TARGET\")" >&2
+  exit 1
+fi
+
+exec "$TARGET" "$@"

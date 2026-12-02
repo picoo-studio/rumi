@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f6fc">
+  <title>MAX QA Agent 工作台</title>
+  <meta name="description" content="MAX QA Agent 智能测试助手">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%239169f5'/%3E%3Cpath d='M9 29V11l11 11 11-11v18' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/workspace.mjs"></script>
+</head>
+<body>
+  <svg class="icon-definitions" aria-hidden="true">
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6Z M14 3v5h4M9 12h6m-6 4h6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5M14 3l-4 18"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-attach" viewBox="0 0 24 24"><path d="m8 12.5 7.7-7.7a4 4 0 0 1 5.7 5.7L10.1 21.8a6 6 0 0 1-8.5-8.5L12 2.9"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1-4 2 2 0 0 1 2-3h2a3 3 0 0 0 3-3c0-5-4-8-9-8Z"/><circle cx="7" cy="11" r=".7"/><circle cx="10" cy="7" r=".7"/><circle cx="15" cy="8" r=".7"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 3v17h17M8 16v-4m5 4V7m5 9v-6"/></symbol>
+  </svg>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="MAX QA Agent 工作台"><span class="brand-mark">M</span><strong>MAX QA Agent</strong></a>
+      <span class="top-divider"></span>
+      <div class="project"><strong id="projectName">正在打开会话…</strong><small id="projectPath">会话文件</small></div>
+      <div class="top-spacer"></div>
+      <span class="connection" id="connection"><i></i><span id="connectionLabel">正在连接</span></span>
+      <button class="icon-button" id="environmentButton" type="button" title="环境变量" aria-label="环境变量" aria-haspopup="dialog" aria-controls="environmentDialog" disabled><svg><use href="#i-code"/></svg></button>
+      <button class="icon-button" id="qaButton" type="button" title="执行台账与经验评审" aria-label="执行台账与经验评审" aria-haspopup="dialog" aria-controls="qaDialog" disabled><svg><use href="#i-file"/></svg></button>
+      <a class="icon-button" id="visualizationButton" href="/dev/" target="_blank" rel="noopener noreferrer" title="日志可视化（新标签页）" aria-label="打开日志可视化（新标签页）"><svg aria-hidden="true"><use href="#i-chart"/></svg></a>
+      <button class="icon-button" id="paletteButton" title="切换配色" aria-label="切换配色" aria-expanded="false"><svg><use href="#i-palette"/></svg></button>
+    </header>
+    <div id="errorBanner" class="error-banner" role="alert" hidden><span id="errorText"></span><button id="retryButton" type="button">重试</button><button id="dismissError" aria-label="关闭提示">×</button></div>
+    <main class="body" id="workspacePage" hidden>
+      <aside class="sidebar">
+        <div class="panel-head"><span class="section-title"><svg><use href="#i-folder"/></svg>文件</span><div class="head-actions"><button class="subtle-icon" id="uploadButton" type="button" title="上传文件或文件夹" aria-label="上传文件或文件夹" aria-haspopup="menu" aria-controls="uploadMenu" aria-expanded="false"><svg><use href="#i-plus"/></svg></button></div></div>
+        <div class="file-operation-status" id="fileOperationStatus" role="status" hidden></div>
+        <label class="file-search"><svg><use href="#i-search"/></svg><input id="fileSearch" type="search" placeholder="搜索文件…" autocomplete="off" aria-label="搜索文件"><kbd>⌘ K</kbd></label>
+        <div class="tree-label"><span>项目文件</span><span id="fileCount"></span></div>
+        <nav class="tree" id="fileTree" aria-label="项目文件" tabindex="0"><p class="muted empty-small">正在读取文件…</p></nav>
+        <div class="sidebar-footer"><i id="watchDot"></i><span id="watchState">正在连接文件监听</span></div>
+      </aside>
+      <section class="workarea preview-closed" id="workarea">
+        <section class="preview-panel" aria-label="文件只读预览">
+          <div class="editor-toolbar"><div class="editor-tabs" id="editorTabs" aria-label="已打开的文件"></div><div class="preview-tools"><button class="subtle-icon" id="expandButton" title="放大面板" aria-label="放大面板" aria-pressed="false"><svg><use href="#i-expand"/></svg></button><button class="subtle-icon" id="closePreviewButton" type="button" title="关闭预览面板" aria-label="关闭预览面板"><svg><use href="#i-close"/></svg></button></div></div>
+          <div class="preview-content" id="previewContent">
+            <div id="fileView" class="file-view" hidden></div>
+          </div>
+        </section>
+        <div class="splitter" id="splitter" role="separator" aria-label="调整文件与聊天面板宽度" aria-orientation="vertical" aria-valuemin="300" aria-valuemax="650" aria-valuenow="380" tabindex="0"></div>
+        <aside class="chat-panel" id="chatPanel" aria-label="AI 对话面板">
+          <div class="panel-head chat-head"><span class="ai-avatar"><svg><use href="#i-spark"/></svg></span><div class="chat-title"><strong>智能测试助手</strong><small id="chatState">正在恢复会话</small></div></div>
+          <div class="chat-scroll" id="chatScroll" aria-live="polite" aria-relevant="additions text"></div>
+          <div class="chat-bottom">
+            <div class="attachments" id="attachments"></div>
+            <form class="composer" id="chatForm"><textarea id="chatInput" rows="3" aria-label="消息内容" disabled></textarea><div class="composer-actions"><button class="subtle-icon composer-upload" id="chatUploadButton" type="button" title="上传文件并添加到本轮消息" aria-label="上传文件并添加到本轮消息" disabled><svg><use href="#i-attach"/></svg></button><span class="top-spacer"></span><button class="stop-button" id="stopButton" type="button" title="停止当前任务并清空排队消息" aria-label="停止当前任务并清空排队消息" hidden><svg><use href="#i-stop"/></svg>停止</button><button class="model-button" id="modelButton" type="button" aria-label="切换模型" aria-haspopup="listbox" aria-controls="modelMenu" aria-expanded="false" disabled><svg aria-hidden="true"><use href="#i-spark"/></svg><span id="modelLabel">选择模型</span><svg class="model-chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button><button class="send-button" id="sendButton" type="submit" title="发送或加入队列 (Enter)" aria-label="发送或加入队列" disabled><svg><use href="#i-send"/></svg></button></div></form>
+            <div class="composer-note"><span id="sendHint">Enter 发送 · Shift + Enter 换行</span><span>AI 可能会出错，请核对重要信息</span></div>
+          </div>
+          <svg class="chat-processing-border" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="chatProcessingGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" class="processing-primary"/>
+                <stop offset="50%" class="processing-secondary"/>
+                <stop offset="100%" class="processing-primary"/>
+              </linearGradient>
+            </defs>
+            <rect class="processing-track" pathLength="100"/>
+            <rect class="processing-tail" pathLength="100"/>
+            <rect class="processing-trail" pathLength="100"/>
+            <rect class="processing-head" pathLength="100"/>
+          </svg>
+        </aside>
+      </section>
+    </main>
+  </div>
+  <dialog class="session-dialog" id="environmentDialog" aria-labelledby="environmentTitle" aria-describedby="environmentDescription">
+    <div class="environment-panel">
+      <div class="environment-header">
+        <div class="environment-list-heading"><h2 id="environmentTitle">环境变量</h2><button class="cancel-session-button" id="newEnvironmentButton" type="button"><svg aria-hidden="true"><use href="#i-plus"/></svg>新增</button></div>
+        <p id="environmentDescription">仅当前会话生效。带入聊天只添加变量引用，不包含真实值。</p>
+      </div>
+      <div class="environment-content">
+        <p id="environmentStatus" role="status"></p>
+        <p class="session-form-error" id="environmentError" role="alert" hidden></p>
+        <div class="environment-list" id="environmentList" role="group" aria-label="环境变量列表"></div>
+      </div>
+      <div class="session-dialog-actions"><button class="cancel-session-button" id="closeEnvironmentButton" type="button">关闭</button></div>
+    </div>
+  </dialog>
+  <div class="model-menu" id="modelMenu" role="listbox" aria-label="选择模型" hidden>
+    <input class="model-search" id="modelSearch" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off" spellcheck="false" />
+    <p class="model-search-empty" id="modelSearchEmpty" hidden>没有匹配的模型</p>
+  </div>
+  <dialog class="session-dialog qa-dialog" id="qaDialog" aria-labelledby="qaTitle">
+    <div class="environment-header"><div class="environment-list-heading"><h2 id="qaTitle">执行台账与经验</h2><button class="cancel-session-button" id="qaRefresh" type="button">刷新</button></div><p>中断不会自动重放。结果由 Agent 报告并绑定工具证据，仍需核对断言。</p></div>
+    <div class="qa-content">
+      <p class="session-form-error" id="qaError" role="alert" hidden></p>
+      <h3>当前会话</h3><pre class="qa-metrics" id="qaLocalMetrics"></pre>
+      <details><summary>本机全部会话统计</summary><pre class="qa-metrics" id="qaGlobalMetrics"></pre></details>
+      <p class="qa-note">工具耗时是实际累计调用时间；检索不等于采用，自报有效不等于因果证明。没有对照基线，不宣称节省了多少时间。</p>
+      <label for="qaPlans">执行计划</label><select id="qaPlans" aria-label="执行计划"></select>
+      <p id="qaEmpty">尚无计划。已有用例通过 qa_plan 建台账；页面探索无需伪造计划，也可在下方生成候选。</p>
+      <div id="qaCases"></div>
+      <h3>经验候选（人工操作：审批与发布分别确认）</h3>
+      <p class="qa-note">普通探索与用例执行的工具证据会保留为待提炼索引，不等于已学会。核对原始记录后分别用 qa_discovery 或 qa_candidate 补全，才能核准；未知项目不擅自归档。</p>
+      <p id="qaCandidatesEmpty">尚无证据候选。</p><div id="qaCandidates"></div>
+      <details><summary>近期原始回执索引 / 采用记录</summary><pre id="qaReceipts" class="qa-preview"></pre></details>
+    </div>
+    <div class="session-dialog-actions qa-actions"><button class="cancel-session-button" id="qaClose" type="button">关闭</button></div>
+  </dialog>
+  <dialog class="session-dialog qa-dialog" id="qaReviewDialog" aria-labelledby="qaReviewTitle">
+    <form id="qaReviewForm">
+      <div class="environment-header"><h2 id="qaReviewTitle">经验评审</h2><p id="qaReviewStatus" role="status"></p></div>
+      <div class="qa-content">
+        <p>核对原始调用可使用日志可视化。发布导出候选摘要和回执哈希，不直接导出原始输出；摘要仍需检查敏感信息。AI 自评不等于人工或独立核验。此处是本机操作入口，不提供企业身份认证。</p>
+        <pre class="qa-preview" id="qaPreview"></pre>
+        <label for="qaReviewNote">证据 / 适用性 / 局限评审</label><textarea id="qaReviewNote" rows="4" maxlength="4096"></textarea>
+        <label class="qa-confirm"><input id="qaReviewConfirm" type="checkbox"><span id="qaConfirmLabel"></span></label>
+        <p class="session-form-error" id="qaReviewError" role="alert" hidden></p>
+      </div>
+      <div class="session-dialog-actions qa-actions">
+        <button class="cancel-session-button" id="qaReviewClose" type="button">关闭</button>
+        <button class="cancel-session-button" id="qaReject" type="submit" value="rejected">驳回</button>
+        <button class="create-session-button" id="qaApprove" type="submit" value="approved">核准（不发布）</button>
+        <button class="create-session-button" id="qaPublish" type="submit" value="publish">确认发布</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="session-dialog" id="environmentEditDialog" aria-labelledby="environmentEditTitle">
+    <form class="new-session-form" id="environmentForm">
+      <div class="new-session-heading"><h2 id="environmentEditTitle">新增环境变量</h2></div>
+      <div class="environment-edit-body">
+        <div class="environment-field"><label for="environmentName">变量名</label><input id="environmentName" type="text" required autocomplete="off" spellcheck="false"></div>
+        <div class="environment-field"><label for="environmentValue">变量值</label><textarea id="environmentValue" rows="5" required autocomplete="off" spellcheck="false"></textarea></div>
+        <p class="session-form-error" id="environmentEditError" role="alert" hidden></p>
+      </div>
+      <div class="session-dialog-actions"><button class="cancel-session-button" id="cancelEnvironmentEditButton" type="button">取消</button><button class="create-session-button" id="saveEnvironmentButton" type="submit">添加</button></div>
+    </form>
+  </dialog>
+  <dialog class="session-dialog" id="deleteFileDialog" aria-labelledby="deleteFileTitle" aria-describedby="deleteFileDescription">
+    <div class="new-session-form">
+      <div class="new-session-heading"><h2 id="deleteFileTitle">删除文件？</h2></div>
+      <p class="delete-session-name" id="deleteFileName"></p>
+      <p id="deleteFileDescription"></p>
+      <p class="session-form-error" id="deleteFileError" role="alert" hidden></p>
+      <div class="session-dialog-actions"><button class="cancel-session-button" id="cancelDeleteFileButton" type="button" autofocus>取消</button><button class="confirm-delete-button" id="confirmDeleteFileButton" type="button">确认删除</button></div>
+    </div>
+  </dialog>
+  <dialog class="session-dialog" id="renameFileDialog" aria-labelledby="renameFileTitle" aria-describedby="renameFileDescription">
+    <form class="new-session-form" id="renameFileForm">
+      <div class="new-session-heading"><h2 id="renameFileTitle">重命名</h2></div>
+      <label for="renameFileName">新名称</label><input id="renameFileName" type="text" required autocomplete="off" autofocus>
+      <p id="renameFileDescription">仅更改名称，位置不变；不会覆盖已有同名文件或文件夹。</p>
+      <p class="session-form-error" id="renameFileError" role="alert" hidden></p>
+      <div class="session-dialog-actions"><button class="cancel-session-button" id="cancelRenameFileButton" type="button">取消</button><button class="create-session-button" id="confirmRenameFileButton" type="submit">保存</button></div>
+    </form>
+  </dialog>
+  <dialog class="session-dialog" id="overwriteFolderDialog" aria-labelledby="overwriteFolderTitle" aria-describedby="overwriteFolderDescription">
+    <form method="dialog" class="new-session-form">
+      <div class="new-session-heading"><h2 id="overwriteFolderTitle">覆盖同名文件夹？</h2></div>
+      <p class="delete-session-name" id="overwriteFolderName"></p>
+      <p id="overwriteFolderDescription">工作区中已存在同名文件夹。继续上传将合并目录并覆盖同路径文件，其他已有文件保留。覆盖无法撤销。</p>
+      <div class="session-dialog-actions"><button class="cancel-session-button" type="submit" value="cancel" autofocus>取消上传</button><button class="confirm-delete-button" type="submit" value="overwrite">覆盖并上传</button></div>
+    </form>
+  </dialog>
+  <div class="palette-popover" id="palettePopover" role="dialog" aria-label="配色方案" hidden><div class="palette-title">换个颜色，让灵感继续发生。</div><div id="paletteGrid"></div></div>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <div class="upload-menu" id="uploadMenu" role="menu" aria-label="上传" hidden><button id="uploadFilesButton" type="button" role="menuitem"><svg><use href="#i-file"/></svg>上传文件</button><button id="uploadFolderButton" type="button" role="menuitem"><svg><use href="#i-folder"/></svg>上传文件夹</button></div>
+  <div class="upload-menu" id="fileMenu" role="menu" aria-label="文件操作" tabindex="-1" hidden><button id="fileMenuDeleteButton" type="button" role="menuitem"><svg><use href="#i-trash"/></svg>删除</button><button id="fileMenuRenameButton" type="button" role="menuitem"><svg><use href="#i-file"/></svg>重命名</button><button id="fileMenuAddButton" type="button" role="menuitem"><svg><use href="#i-plus"/></svg>添加到会话</button></div>
+  <input id="fileUpload" type="file" multiple hidden>
+  <input id="chatFileUpload" type="file" multiple hidden>
+  <input id="folderUpload" type="file" webkitdirectory multiple hidden>
+</body>
+</html>

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Context Lens · 模型日志</title>
+  <link rel="icon" href="data:,">
+  <script src="./theme.js"></script>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./pricing.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <main>
+      <header class="page-header">
+        <a class="brand" href="./" aria-label="Context Lens 首页">
+          <span class="brand-icon" aria-hidden="true">⌘</span>
+          <span>Context Lens</span>
+        </a>
+        <div class="session-picker">
+          <select id="session-select" aria-label="选择会话" disabled></select>
+        </div>
+        <div class="header-actions">
+          <div class="header-buttons">
+            <button type="button" class="button theme-toggle" data-theme-toggle aria-label="切换到亮色模式" title="切换到亮色模式">
+              <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"></path></svg>
+              <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.2A8.5 8.5 0 0 1 9.8 4 8.5 8.5 0 1 0 20 14.2Z"></path></svg>
+              <span data-theme-label>亮色模式</span>
+            </button>
+            <button id="refresh" type="button" class="button">↻ 刷新</button>
+            <button id="open-session-statistics" type="button" class="button" aria-haspopup="dialog" aria-controls="session-statistics" disabled>会话统计</button>
+            <button id="open-session-settings" type="button" class="button" aria-haspopup="dialog" aria-controls="session-settings" disabled>设置</button>
+          </div>
+        </div>
+      </header>
+      <div id="status" class="status-line" role="status">正在读取本地会话…</div>
+      <div id="error" class="error-panel" role="alert" hidden><strong>读取失败</strong><pre id="error-text"></pre><button id="retry" type="button" class="button">重试</button></div>
+      <div id="empty" class="empty-state" hidden></div>
+      <div id="viewer" hidden>
+        <details id="timeline" class="panel chart-panel" open>
+          <summary><strong>上下文轨迹 · 全会话</strong><span class="subtle">从早到晚 · 点击数据点查看请求</span></summary>
+          <div class="chart-content">
+            <div id="context-volume" class="context-volume" aria-label="全会话上下文概览"></div>
+            <div class="panel-heading">
+              <p id="chart-caption">展示全会话请求，不随所选轮次或列表搜索改变范围。</p>
+              <div class="segmented" id="chart-metrics" aria-label="图表指标"><button type="button" data-metric="messages" class="active" aria-pressed="true">消息数</button><button type="button" data-metric="tokens" aria-pressed="false">输入 Token</button><button type="button" data-metric="chars" aria-pressed="false">JSON 字符</button></div>
+            </div>
+            <svg id="context-chart" viewBox="0 0 1000 180" role="img" aria-label="全会话各轮请求上下文变化趋势"></svg>
+            <div class="chart-footer"><span id="chart-readout">—</span><div class="legend"><span><i class="legend-retained"></i>上下文</span><span><i class="legend-removed"></i>裁剪生效</span><span><i class="legend-requested"></i>发起裁剪</span></div></div>
+          </div>
+        </details>
+        <div id="request-workspace" class="request-workspace">
+        <section class="panel sequence-panel" aria-label="模型请求序列">
+          <div class="sequence-heading">
+            <div><h2>请求记录 <span id="round-count" class="count" aria-live="polite">0</span></h2><p id="sequence-order-note" class="help">最新在前 · 选择请求查看详情</p></div>
+            <div class="state-actions"><button type="button" class="button" data-persistent-tab="memory" aria-label="查看会话工作记忆">记忆</button></div>
+          </div>
+          <div id="sequence-body" class="sequence-body">
+          <div class="sequence-toolbar">
+            <p id="sequence-model" class="help sequence-model"></p>
+            <div class="list-controls">
+              <input id="round-search" type="search" placeholder="模糊搜索完整请求、响应、模型或工具…" aria-label="模糊搜索请求轮次" aria-describedby="round-search-help">
+            </div>
+            <div class="sequence-navigation">
+              <label for="round-order">排列顺序 <select id="round-order"><option value="desc">最新在前</option><option value="asc">最早在前</option></select></label>
+              <button type="button" class="text-button" data-list-edge="start">列表首条</button>
+              <button type="button" class="text-button" data-list-edge="end">列表末条</button>
+            </div>
+            <details class="sidebar-search-help"><summary>搜索说明</summary><p id="round-search-help" class="help search-hint">搜索完整请求与响应，不限摘要 · 多关键词 · 忽略大小写 · 字符按顺序匹配，可不连续</p></details>
+          </div>
+          <div id="round-list" class="round-list" aria-label="请求轮次列表" tabindex="0"></div>
+          </div>
+        </section>
+  <section id="request-inspector" class="request-inspector" aria-labelledby="dialog-title">
+    <div class="dialog-topbar">
+      <h2 id="dialog-title">请求详情</h2>
+      <div class="dialog-close-actions">
+        <button type="button" class="button theme-toggle" data-theme-toggle aria-label="切换到亮色模式" title="切换到亮色模式">
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"></path></svg>
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.2A8.5 8.5 0 0 1 9.8 4 8.5 8.5 0 1 0 20 14.2Z"></path></svg>
+          <span data-theme-label>亮色模式</span>
+        </button>
+        <button id="return-to-request" type="button" class="button" hidden>返回请求详情</button>
+        <button id="return-to-list" type="button" class="button">返回列表</button>
+      </div>
+    </div>
+    <div id="dialog-error" class="error-panel" role="alert" hidden><strong>读取失败</strong><pre id="dialog-error-text"></pre><button id="dialog-retry" type="button" class="button">重试</button></div>
+    <section id="inspector-body" class="inspector" aria-label="轮次详情">
+      <div id="round-header" class="round-header"></div>
+      <nav class="tabs" role="tablist" aria-label="日志详情视图">
+        <button type="button" role="tab" id="tab-overview" data-tab="overview" aria-controls="detail" aria-selected="true" class="active">调用概览</button>
+        <button type="button" role="tab" id="tab-request" data-tab="request" aria-controls="detail" aria-selected="false">请求上下文</button>
+        <button type="button" role="tab" id="tab-response" data-tab="response" aria-controls="detail" aria-selected="false">模型响应</button>
+        <button type="button" role="tab" id="tab-tools" data-tab="tools" aria-controls="detail" aria-selected="false">工具定义与执行</button>
+        <button type="button" role="tab" id="tab-diff" data-tab="diff" aria-controls="detail" aria-selected="false">上下文裁剪 <span id="diff-count" class="tab-count"></span></button>
+        <button type="button" role="tab" id="tab-usage" data-tab="usage" aria-controls="detail" aria-selected="false">用量与费用</button>
+        <button type="button" role="tab" id="tab-history" data-tab="history" aria-controls="detail" aria-selected="false">持久上下文</button>
+        <button type="button" role="tab" id="tab-raw" data-tab="raw" aria-controls="detail" aria-selected="false">原始 JSON</button>
+      </nav>
+      <div class="detail-toolbar">
+        <input id="message-search" type="search" placeholder="模糊搜索当前视图的字段、消息、工具、参数或调用 ID…" aria-label="模糊搜索消息内容" aria-describedby="message-search-help">
+        <label class="message-role-control" for="message-role">消息类型
+          <select id="message-role" aria-label="筛选消息类型" aria-describedby="message-search-help" title="在请求上下文、模型响应、上下文裁剪和持久上下文中生效">
+            <option value="all">全部类型</option>
+            <option value="user">用户 · user</option>
+            <option value="assistant">助手 · assistant</option>
+            <option value="tool">工具 · tool</option>
+            <option value="system">系统 · system</option>
+            <option value="developer">开发者 · developer</option>
+            <option value="other">其他 / 未知类型</option>
+          </select>
+        </label>
+        <button id="expand-all" type="button" class="text-button">展开条目</button>
+        <button id="collapse-all" type="button" class="text-button">折叠条目</button>
+        <p id="message-search-help" class="help search-hint">多关键词按字符顺序匹配，可不连续。消息类型仅筛选消息，不改变统计、裁剪证据或原始 JSON。</p>
+      </div>
+      <div id="detail" role="tabpanel" aria-labelledby="tab-overview" tabindex="0"></div>
+    </section>
+    <div id="toast" class="toast" role="status" hidden></div>
+  </section>
+          <footer class="page-footer"><span><i class="dot"></i>本地只读 · 不调用模型 · 无外部资源</span><button id="return-to-timeline" type="button" class="text-button">返回全局轨迹 ↑</button><span>Token 区分上报与本地估算；参考费用不等于账单。</span></footer>
+        </div>
+      </div>
+      <dialog id="session-statistics" class="session-dialog" aria-labelledby="session-statistics-title">
+        <div class="session-dialog-heading">
+          <h2 id="session-statistics-title">会话统计</h2>
+          <button id="close-session-statistics" type="button" class="button" autofocus>关闭</button>
+        </div>
+        <div class="session-dialog-content">
+          <div id="session-statistics-error" class="error-panel" role="alert" hidden><strong>读取失败</strong><pre id="session-statistics-error-text"></pre></div>
+          <p id="session-summary" class="status-line"></p>
+          <p id="session-path" class="path"></p>
+          <section id="stats" class="stats-grid" aria-label="会话统计"></section>
+          <p id="accounting-note" class="help accounting-note" aria-live="polite"></p>
+          <div id="model-costs" class="model-costs" aria-label="按模型汇总费用"></div>
+          <details id="warnings" class="source-notes"><summary>数据来源与判定说明</summary><div id="source-notes"></div></details>
+        </div>
+      </dialog>
+      <dialog id="session-settings" class="session-dialog" aria-labelledby="session-settings-title">
+        <div class="session-dialog-heading">
+          <h2 id="session-settings-title">设置</h2>
+          <button id="close-session-settings" type="button" class="button" autofocus>关闭</button>
+        </div>
+        <div class="session-dialog-content">
+          <div id="session-settings-error" class="error-panel" role="alert" hidden><strong>读取失败</strong><pre id="session-settings-error-text"></pre></div>
+          <section class="settings-section" aria-label="刷新设置">
+            <label class="refresh-toggle"><input id="auto-refresh" type="checkbox">每 5 秒自动刷新</label>
+            <p class="help">仅页面可见时读取本地日志，不调用模型。</p>
+          </section>
+          <details id="pricing" class="panel pricing-panel" open>
+            <summary><strong>Token 费用设置 · 按模型</strong><span id="pricing-summary" class="subtle">每百万 token 单价</span></summary>
+            <div class="pricing-content">
+              <p class="help">单价单位为每 1,000,000 token。自定义模型默认使用明确标注的参考价，不代表该供应商报价；请按实际供应商、区域和套餐调整。切换币种不会换算单价。费用不含独立工具调用、税费、Batch / Flex 或未配置的阶梯计价，不等于账单。</p>
+              <form id="pricing-form">
+                <div class="pricing-selectors">
+                  <label for="pricing-model">日志中的模型<select id="pricing-model" required></select></label>
+                  <label for="pricing-preset">单价模板<select id="pricing-preset"></select></label>
+                </div>
+                <div class="pricing-rates">
+                  <label for="pricing-currency">币种<select id="pricing-currency"><option value="USD">USD · 美元</option><option value="CNY">CNY · 人民币</option></select></label>
+                  <label for="pricing-input">普通输入<input id="pricing-input" type="number" min="0" step="any" inputmode="decimal" required></label>
+                  <label for="pricing-cached">缓存命中输入<input id="pricing-cached" type="number" min="0" step="any" inputmode="decimal" placeholder="留空 = 普通输入价"></label>
+                  <label for="pricing-write">缓存写入输入<input id="pricing-write" type="number" min="0" step="any" inputmode="decimal" placeholder="留空 = 普通输入价"></label>
+                  <label for="pricing-output">输出（含已上报推理）<input id="pricing-output" type="number" min="0" step="any" inputmode="decimal" required></label>
+                </div>
+                <label class="pricing-reference"><input id="pricing-reference" type="checkbox">这是参考价，尚未确认该模型的实际报价</label>
+                <p id="pricing-source" class="help"></p>
+                <div class="pricing-actions"><button type="submit" class="button">保存并重新计算</button><button id="pricing-reset" type="button" class="text-button">恢复此模型的默认配置</button><p id="pricing-notice" class="help" role="status"></p></div>
+              </form>
+            </div>
+          </details>
+        </div>
+      </dialog>
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "name": "agent-gui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "vendor": "node -e \"const fs = require('node:fs'); fs.mkdirSync('vendor', { recursive: true }); fs.copyFileSync('node_modules/marked/lib/marked.esm.js', 'vendor/marked.mjs'); fs.copyFileSync('node_modules/marked/LICENSE', 'vendor/marked.LICENSE');\""
+  },
+  "devDependencies": {
+    "marked": "18.1.3"
+  }
+}

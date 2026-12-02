@@ -1,0 +1,69 @@
+{
+  "repository": "https://github.com/pskoett/pskoett-ai-skills",
+  "commit": "878b0e48bca74849c6219815882e75e60cfa2b72",
+  "original_path": "agent-plugin/skills/self-improvement/",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "80850c9c6a4ed89514335d9df0b99c7bd33c4dec606b625f21d476b1ab4889bb"
+    },
+    {
+      "path": "assets/ERRORS.md",
+      "sha256": "1f71d62175f235a424beb10b65d0eebac959a58fbe8654f4993106c9168d94ca"
+    },
+    {
+      "path": "assets/FEATURE_REQUESTS.md",
+      "sha256": "bad411d2a5608e2e59f1af8235026a03488d2b2cdc42f0ac4a2d9c32e7d4cdbb"
+    },
+    {
+      "path": "assets/LEARNINGS.md",
+      "sha256": "1bdab3d3f6191afef90fc4706ed6479547460c2625dd472e83e9b341295b6a54"
+    },
+    {
+      "path": "assets/SKILL-TEMPLATE.md",
+      "sha256": "3ee008f80d53e0e576f7e747ac4c4e040ff659f02d3f5689a95524a3696e4881"
+    },
+    {
+      "path": "assets/claude-hooks.json",
+      "sha256": "2f04f67d7be5a4faa0c5e6859848fd5a045bf2219043c66297a1376d314973c7"
+    },
+    {
+      "path": "references/amp-setup.md",
+      "sha256": "8167e6b2745c6211dcc5412a3099cad9d5aaeda47b27c5729b96ed1d31038816"
+    },
+    {
+      "path": "references/context-maintenance.md",
+      "sha256": "2dc1da66c4bf9dae972be2445e25f0f617bdfbc61cf7e9113dea310a6e101ee8"
+    },
+    {
+      "path": "references/examples.md",
+      "sha256": "05bd4d054af8d56b2213630e5b3ef1e98a45276ef72ec5ff04ea155696d8fec7"
+    },
+    {
+      "path": "references/hooks-setup.md",
+      "sha256": "41cadeca39c73e997400b1010731e3033a4452d1d6888931b0fdca90a23293b4"
+    },
+    {
+      "path": "references/installation.md",
+      "sha256": "b601acbec94b9f476c48f31b37a26ba50ebd2542cc402164eb34e1d6e36c42ca"
+    },
+    {
+      "path": "scripts/activator.sh",
+      "sha256": "a751d91466c8c966f01ac32795871ceff0d1e177c7c186ca4201f962a5cc9be4"
+    },
+    {
+      "path": "scripts/error-detector.sh",
+      "sha256": "ef038aaa73378b4bc187ca01ab7cb729983ed5769c848f85bf7da9ccd0905219"
+    },
+    {
+      "path": "scripts/extract-skill.sh",
+      "sha256": "a0ea0c897e081927305ad4993ef5ffcf37b4eb6d8afbbb08b3b7f7a1c873cd61"
+    }
+  ],
+  "local_modifications": {
+    "SKILL.md": {
+      "reason": "MAX QA Agent host tool compatibility and user-authorized execution/learning boundaries",
+      "installed_sha256": "2817fe4ec4dec84ea660fef1b954bfaa913e0a6d578d7ab72bf8c455cbe7a1be"
+    }
+  }
+}

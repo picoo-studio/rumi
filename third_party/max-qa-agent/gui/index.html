@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f6fc">
+  <title>会话中心 — MAX QA Agent</title>
+  <meta name="description" content="MAX QA Agent 智能测试助手">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%239169f5'/%3E%3Cpath d='M9 29V11l11 11 11-11v18' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/sessions.mjs"></script>
+</head>
+<body>
+  <svg class="icon-definitions" aria-hidden="true">
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6Z M14 3v5h4M9 12h6m-6 4h6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5M14 3l-4 18"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-attach" viewBox="0 0 24 24"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l9-9"/></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1-4 2 2 0 0 1 2-3h2a3 3 0 0 0 3-3c0-5-4-8-9-8Z"/><circle cx="7" cy="11" r=".7"/><circle cx="10" cy="7" r=".7"/><circle cx="15" cy="8" r=".7"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 3v17h17M8 16v-4m5 4V7m5 9v-6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
+  </svg>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="MAX QA Agent 工作台"><span class="brand-mark">M</span><strong>MAX QA Agent</strong></a>
+      <span class="top-divider"></span>
+      <div class="project"><strong id="projectName">会话中心</strong></div>
+      <div class="top-spacer"></div>
+      <button class="setup-trigger-button" id="setupButton" type="button" title="初始化与全局配置" aria-label="打开初始化与全局配置" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-settings"/></svg><span>初始化配置</span><i id="setupBadge" class="setup-dot" hidden></i></button>
+      <a class="icon-button" id="visualizationButton" href="/dev/" target="_blank" rel="noopener noreferrer" title="日志可视化（新标签页）" aria-label="打开日志可视化（新标签页）"><svg aria-hidden="true"><use href="#i-chart"/></svg></a>
+      <button class="icon-button" id="paletteButton" title="切换配色" aria-label="切换配色" aria-expanded="false"><svg><use href="#i-palette"/></svg></button>
+    </header>
+    <div id="errorBanner" class="error-banner" role="alert" hidden><span id="errorText"></span><button id="retryButton" type="button">重试</button><button id="dismissError" aria-label="关闭提示">×</button></div>
+    <main class="session-home" id="sessionHome">
+      <section class="session-library" aria-label="已有会话">
+        <div class="setup-banner" id="setupBanner" hidden>
+          <div class="setup-banner-text">
+            <strong>欢迎使用 MAX QA Agent · 请先完成本机初始化配置</strong>
+            <span>填入模型网关与可选的 Mind 个人令牌即可一键启用，保存后立即生效，无需手动改 JSON 或重启服务。</span>
+          </div>
+          <button class="new-session-button" id="openSetupFromBanner" type="button">立即一键配置</button>
+        </div>
+        <div class="session-library-head"><div><span class="eyebrow">YOUR WORKSPACES</span><h1>继续 <span id="sessionCount"></span></h1></div><button class="new-session-button" id="newSessionButton" type="button" aria-haspopup="dialog"><svg><use href="#i-plus"/></svg>新建</button></div>
+        <label class="session-search"><svg><use href="#i-search"/></svg><input id="sessionSearch" type="search" placeholder="搜索会话名称…" aria-label="搜索会话" autocomplete="off"></label>
+        <div class="session-list" id="sessionList" aria-live="polite"><div class="session-empty">正在读取会话列表…</div></div>
+      </section>
+    </main>
+  </div>
+  <dialog class="session-dialog" id="newSessionDialog" aria-labelledby="newSessionTitle" aria-describedby="newSessionDescription">
+    <form class="new-session-form" id="newSessionForm">
+      <div class="new-session-heading"><span class="ai-avatar"><svg><use href="#i-plus"/></svg></span><h2 id="newSessionTitle">新建测试会话</h2></div>
+      <div class="new-session-fields">
+        <div class="setup-field">
+          <label for="sessionProject">选择被测项目（自动匹配租户、门店、知识库与密码）</label>
+          <select id="sessionProject">
+            <option value="">通用会话（不预绑特定项目）</option>
+          </select>
+        </div>
+        <div class="setup-field">
+          <label for="sessionTemplate">选择任务模板（可选，进入工作台自动生成提示词草稿）</label>
+          <select id="sessionTemplate">
+            <option value="">自由对话（空白输入框）</option>
+            <option value="cases">📋 按 Mind 链接 / 用例文档执行测试</option>
+            <option value="prd">📄 按 Mind 需求文档（PRD）验收测试</option>
+            <option value="design">🎨 按 UI 设计稿还原与交互走查</option>
+            <option value="defect">🐛 缺陷查重并提报腾黄 Issue</option>
+          </select>
+        </div>
+        <div class="setup-field">
+          <label for="sessionDevice">目标 Android 真机（可选，自动识别本机已连设备）</label>
+          <select id="sessionDevice">
+            <option value="">暂不指定设备（纯 Web 测试或进入后填写）</option>
+          </select>
+        </div>
+        <div class="setup-field">
+          <label for="sessionName">会话名称</label>
+          <input id="sessionName" name="name" type="text" placeholder="给这次测试起个名字…" required maxlength="120" autocomplete="off" autofocus>
+        </div>
+      </div>
+      <p id="newSessionDescription">每个会话拥有独立的文件空间、台账和项目隔离密码，互不串线。</p>
+      <p class="session-form-error" id="createSessionError" role="alert" hidden></p>
+      <div class="session-dialog-actions"><button class="cancel-session-button" id="cancelSessionButton" type="button">取消</button><button class="create-session-button" id="createSessionButton" type="submit">创建并进入工作台 <span>↗</span></button></div>
+    </form>
+  </dialog>
+  <dialog class="session-dialog" id="deleteSessionDialog" aria-labelledby="deleteSessionTitle" aria-describedby="deleteSessionDescription">
+    <div class="new-session-form">
+      <div class="new-session-heading"><h2 id="deleteSessionTitle">删除会话</h2></div>
+      <p class="delete-session-name" id="deleteSessionName"></p>
+      <p id="deleteSessionDescription">将永久删除此会话的对话记录、文件和环境变量，无法恢复。</p>
+      <p class="session-form-error" id="deleteSessionError" role="alert" hidden></p>
+      <div class="session-dialog-actions"><button class="cancel-session-button" id="cancelDeleteButton" type="button" autofocus>取消</button><button class="confirm-delete-button" id="confirmDeleteButton" type="button">确认删除</button></div>
+    </div>
+  </dialog>
+  <dialog class="session-dialog setup-dialog" id="setupDialog" aria-labelledby="setupDialogTitle">
+    <form class="setup-form" id="setupForm">
+      <div class="setup-header">
+        <div>
+          <h2 id="setupDialogTitle">新手傻瓜式初始化向导</h2>
+          <p id="setupPlatformSummary">正在检测本机环境…</p>
+        </div>
+        <div class="setup-step-pills" id="setupChecklist"></div>
+      </div>
+      <div class="setup-body">
+        <section class="setup-section">
+          <div class="setup-section-head">
+            <h3>1. 模型网关与默认模型</h3>
+            <button class="setup-preset-button" id="fillLocalGatewayButton" type="button">填入本地网关 (127.0.0.1:3425)</button>
+          </div>
+          <div class="setup-grid">
+            <div class="setup-field">
+              <label for="setupBaseUrl">网关地址（Base URL）</label>
+              <input id="setupBaseUrl" type="url" placeholder="例如 http://127.0.0.1:3425/v1" required autocomplete="off">
+            </div>
+            <div class="setup-field">
+              <label for="setupApiKey">API Key <span id="setupApiKeyState" class="setup-hint"></span></label>
+              <div class="setup-inline-input">
+                <input id="setupApiKey" type="password" placeholder="填入模型网关密钥" autocomplete="off">
+                <button class="setup-action-button" id="probeModelsButton" type="button">探测可用模型</button>
+              </div>
+            </div>
+          </div>
+          <div class="setup-chips" id="probedModelsBox" hidden></div>
+          <div class="setup-field">
+            <label for="setupModels">置顶模型列表（第一项为新建会话默认模型，支持换行或逗号分隔）</label>
+            <textarea id="setupModels" rows="2" placeholder="点击上方「探测可用模型」一键选择，或手动输入模型 ID" required></textarea>
+          </div>
+        </section>
+
+        <section class="setup-section">
+          <div class="setup-section-head"><h3>2. 测试工具与知识评审开关</h3></div>
+          <label class="setup-toggle">
+            <input id="setupAndroidMcp" type="checkbox" checked>
+            <span class="setup-toggle-main">
+              <strong>Android 真机测试（android-mcp）</strong>
+              <small id="setupConnectedDevicesText">按本机系统与芯片架构自动路由预编译二进制，支持设备独占与 UI 快照</small>
+            </span>
+            <span class="setup-status-pill" id="checkAndroidBadge">检测中</span>
+          </label>
+          <label class="setup-toggle">
+            <input id="setupPlaywright" type="checkbox">
+            <span class="setup-toggle-main">
+              <strong>Web 浏览器测试（Playwright MCP）</strong>
+              <small>启动独立隔离 Chrome 窗口执行管理后台与 H5 自动化验证（需安装 Node.js）</small>
+            </span>
+            <span class="setup-status-pill" id="checkPlaywrightBadge">检测中</span>
+          </label>
+          <label class="setup-toggle" id="setupAppTraceRow">
+            <input id="setupAppTraceMcp" type="checkbox">
+            <span class="setup-toggle-main">
+              <strong>应用性能追踪（app-trace-mcp）</strong>
+              <small>导入 .max_trace 分析热点与调用树（当前仅随附 macOS Apple Silicon 版本）</small>
+            </span>
+            <span class="setup-status-pill" id="checkAppTraceBadge">macOS arm64</span>
+          </label>
+          <label class="setup-toggle">
+            <input id="setupAutoReview" type="checkbox">
+            <span class="setup-toggle-main">
+              <strong>开启经验候选 AI 自动评审（autoReviewKnowledge）</strong>
+              <small>成功轮次后自动校验有工具回执支撑的经验候选并写入本地 knowledge/</small>
+            </span>
+          </label>
+        </section>
+
+        <section class="setup-section">
+          <div class="setup-section-head"><h3>3. Mind 需求文档与测试用例接入（MCP）</h3></div>
+          <label class="setup-toggle">
+            <input id="setupMindEnabled" type="checkbox">
+            <span class="setup-toggle-main">
+              <strong>启用 Mind MCP</strong>
+              <small>支持在会话中直接粘贴 Mind 链接或目录路径，拉取测试用例、测试计划与 PRD 需求文档</small>
+            </span>
+            <span class="setup-status-pill" id="checkMindBadge">未配置</span>
+          </label>
+          <div class="setup-mind-box" id="setupMindFields" hidden>
+            <div class="setup-guide">
+              令牌获取步骤：打开 <a href="https://mind.maxiot-inc.com/organization-settings" target="_blank" rel="noopener noreferrer">Mind 组织设置 → 成员管理 → 访问凭证 ↗</a>，点击「创建令牌」，复制一次性显示的 <code>ut_...</code> 个人访问令牌粘贴到下方。
+            </div>
+            <div class="setup-field">
+              <label for="setupMindUrl">Mind Endpoint</label>
+              <input id="setupMindUrl" type="url" placeholder="https://mind.maxiot-inc.com/api/mind/tenants/.../mcp" autocomplete="off">
+            </div>
+            <div class="setup-field">
+              <label for="setupMindToken">个人访问令牌（ut_...）<span id="setupMindTokenState" class="setup-hint"></span></label>
+              <div class="setup-inline-input">
+                <input id="setupMindToken" type="password" placeholder="直接粘贴 ut_...（自动补全 Bearer 前缀）" autocomplete="off">
+                <button class="setup-action-button" id="testMindButton" type="button">测试连接</button>
+              </div>
+            </div>
+            <p class="setup-feedback" id="setupMindStatus" hidden></p>
+          </div>
+        </section>
+
+        <section class="setup-section">
+          <div class="setup-section-head">
+            <h3>4. 腾黄提单 Token 与项目账号预设（免手配租户编码！）</h3>
+            <span class="setup-status-pill" id="checkTodhornBadge">可选配置</span>
+          </div>
+          <div class="setup-guide">
+            <strong>如何 10 秒拿到腾黄 Token（X-Token）？</strong><br>
+            ① 点击打开 <a href="https://ide.maxiot.com" target="_blank" rel="noopener noreferrer">MaxIDE / 腾黄平台 ↗</a> 并确认已登录你的账号；<br>
+            ② 按键盘 <code>F12</code>（Mac 按 <code>Cmd + Option + I</code>），点击顶部的 <code>Console</code>（控制台）标签；<br>
+            ③ 点此 <button class="setup-inline-copy" id="copyTodhornExtractorButton" type="button">📋 一键复制提取代码</button>，粘贴到控制台回车即可自动复制 Token，回来粘贴到下方框中！
+          </div>
+          <div class="setup-field">
+            <label for="setupTodhornToken">腾黄个人 Token（X-Token）<span id="setupTodhornTokenState" class="setup-hint"></span></label>
+            <div class="setup-inline-input">
+              <input id="setupTodhornToken" type="password" placeholder="粘贴刚才提取的 X-Token（查重与提报 Issue 自动使用）" autocomplete="off">
+              <button class="setup-action-button" id="testTodhornButton" type="button">验证腾黄连接</button>
+            </div>
+          </div>
+          <p class="setup-feedback" id="setupTodhornStatus" hidden></p>
+
+          <div class="setup-projects-title">
+            <strong>内置项目租户与沙箱预设</strong>
+            <small>各项目的租户编码（TNT）、方案编码（POC）、单号前缀、沙箱网址和默认账号已内置，你只需按需填入测试后台登录密码（仅保存在本机 0600 私密文件，新建对应项目会话时自动隔离注入）：</small>
+          </div>
+          <div class="setup-project-cards" id="setupProjectCards"></div>
+        </section>
+
+        <p class="session-form-error" id="setupFormError" role="alert" hidden></p>
+      </div>
+      <div class="session-dialog-actions setup-footer">
+        <button class="cancel-session-button" id="copyExternalMcpButton" type="button" title="复制适用于 VS Code / Cursor / Claude Code 的 MCP 配置 JSON">复制外部 IDE MCP 配置</button>
+        <div class="setup-footer-right">
+          <button class="cancel-session-button" id="cancelSetupButton" type="button">关闭</button>
+          <button class="create-session-button" id="saveSetupButton" type="submit">一键保存并启用 <span>✓</span></button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+  <div class="palette-popover" id="palettePopover" role="dialog" aria-label="配色方案" hidden><div class="palette-title">换个颜色，让灵感继续发生。</div><div id="paletteGrid"></div></div>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,28 @@
+{
+  "module": {
+    "apiKey": "REPLACE_WITH_YOUR_API_KEY",
+    "baseUrl": "https://api.openai.com/v1",
+    "models": ["REPLACE_WITH_YOUR_MODEL"],
+    "isChatModel": true
+  },
+  "localMcp": {
+    "android-mcp": {
+      "name": "android-mcp",
+      "command": "./tools/android-mcp/android-mcp",
+      "args": ["-output-dir", "${SESSION_DIR}"]
+    }
+  },
+  "remoteMcp": {
+    "mind": {
+      "url": "https://mind.maxiot-inc.com/api/mind/tenants/455785b1-1358-45ce-89c0-5a66e56d7826/mcp",
+      "transport": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_YOUR_MIND_TOKEN"
+      }
+    }
+  },
+  "dir": "./data",
+  "env": {},
+  "skills": "./skills",
+  "knowledge": "./knowledge"
+}
