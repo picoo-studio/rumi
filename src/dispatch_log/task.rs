@@ -316,22 +316,9 @@ fn redact_sensitive_url(url: &str) -> String {
 }
 
 fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
-    if !ev.id.is_empty() {
-        let reference = if ev.submission_id.is_empty() {
-            ev.id.to_string()
-        } else {
-            ev.submission_id.to_string()
-        };
-        maybe_push_external_link(
-            &mut rec.external_links,
-            rumi_core::protocol::TaskExternalLink {
-                kind: "llm".into(),
-                r#ref: reference,
-                open: format!("rumi task show {}", ev.id),
-                label: "LLM 续看".into(),
-            },
-        );
-    }
+    // 不再为每个 job 自动注册「LLM 续看」外链：列表行只渲染 external_links.first()，
+    // 这条总是排第一，会长期挤占 AIDE 会话 / PR 链接的显示位。job 链接仍可由
+    // hub 侧按需注册（kind=llm、open=`llm --resume <session>`），那是续接执行器会话的依据。
     let aide_jump = aide_session_jump_links(&rec.goal);
     for session in &rec.aide_sessions {
         let open = aide_jump
