@@ -10,6 +10,9 @@ const AIDE_TRANSPORT_TTL_MS: u64 = 30 * DAY_MS;
 const CHAT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
 const SPAWN_STDERR_TTL_MS: u64 = DAY_MS;
+/// 后台 lane 的会话线（bg-<job>）一个 job 一条，job 结束后没人再读它；
+/// 检查点按天回收，避免按 job 数无限累积。
+const LANE_CHECKPOINT_TTL_MS: u64 = DAY_MS;
 
 #[derive(Default)]
 pub(super) struct Summary {
@@ -23,6 +26,7 @@ pub(super) struct Summary {
     pub task_cleaned: usize,
     pub aide_transports: usize,
     pub legacy_files: usize,
+    pub lane_checkpoints: usize,
 }
 
 impl Summary {
@@ -37,12 +41,13 @@ impl Summary {
             + self.task_cleaned
             + self.aide_transports
             + self.legacy_files
+            + self.lane_checkpoints
             > 0
     }
 
     pub(super) fn describe(&self) -> String {
         format!(
-            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} aide={} legacy={}",
+            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} aide={} legacy={} lane={}",
             self.runtime_dead,
             self.spawn_stderr,
             self.outbox,
@@ -52,7 +57,8 @@ impl Summary {
             self.jobs_pruned_lines,
             self.task_cleaned,
             self.aide_transports,
-            self.legacy_files
+            self.legacy_files,
+            self.lane_checkpoints
         )
     }
 }
@@ -79,6 +85,7 @@ pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     summary.task_cleaned += cleanup_task_artifacts(data);
     summary.aide_transports +=
         cleanup_dir_older_than(data, "aide-transports", now_ms, AIDE_TRANSPORT_TTL_MS);
+    summary.lane_checkpoints += cleanup_lane_checkpoints(data, now_ms);
     summary.legacy_files += cleanup_legacy_files(data);
     Ok(summary)
 }
@@ -378,6 +385,33 @@ fn cleanup_dir_older_than(data: &Path, dir: &str, now_ms: u64, ttl_ms: u64) -> u
     removed
 }
 
+fn cleanup_lane_checkpoints(data: &Path, now_ms: u64) -> usize {
+    let root = data.join("memory").join("checkpoints");
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        // 只收后台 lane：bg-<job> 的线随 job 生灭。房间、私信、任务线的检查点必须保留，
+        // 那是下一轮要接着用的上下文。
+        if !name.starts_with("bg-") || !name.ends_with(".json") {
+            continue;
+        }
+        let age_ms = modified_ms(&path).map_or(u64::MAX, |modified| now_ms.saturating_sub(modified));
+        if age_ms < LANE_CHECKPOINT_TTL_MS {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn cleanup_legacy_files(data: &Path) -> usize {
     let mut removed = 0usize;
     let restart = data.join("hub.restart.log");
@@ -397,4 +431,85 @@ fn cleanup_legacy_files(data: &Path) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("rumi-prune-{tag}-{stamp}-{id}"));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn root(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "{\"summary\":\"x\"}").unwrap();
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn lane_checkpoint_cleanup_only_drops_stale_background_lines() {
+        let tmp = TempDir::new("lane-checkpoints");
+        let dir = tmp.root().join("memory").join("checkpoints");
+        write(&dir.join("bg-j1.json"));
+        write(&dir.join("bg-j2.json"));
+        write(&dir.join("room.json"));
+        write(&dir.join("dm-a-b.json"));
+        write(&dir.join("task-t1.json"));
+        // 把「现在」推到 TTL 之后：库里这几份都算过期，但只有 bg- 该被回收。
+        let later = now_ms() + LANE_CHECKPOINT_TTL_MS + 60_000;
+        let removed = cleanup_lane_checkpoints(tmp.root(), later);
+        assert_eq!(removed, 2);
+        assert!(!dir.join("bg-j1.json").exists());
+        assert!(!dir.join("bg-j2.json").exists());
+        assert!(dir.join("room.json").exists(), "房间线的检查点不能删");
+        assert!(dir.join("dm-a-b.json").exists(), "私信线的检查点不能删");
+        assert!(dir.join("task-t1.json").exists(), "任务线的检查点不能删");
+    }
+
+    #[test]
+    fn lane_checkpoint_cleanup_keeps_fresh_and_tolerates_missing_dir() {
+        let tmp = TempDir::new("lane-fresh");
+        let dir = tmp.root().join("memory").join("checkpoints");
+        write(&dir.join("bg-live.json"));
+        assert_eq!(cleanup_lane_checkpoints(tmp.root(), now_ms()), 0);
+        assert!(dir.join("bg-live.json").exists(), "在跑的 job 的检查点不能被删");
+
+        let bare = TempDir::new("lane-empty");
+        assert_eq!(cleanup_lane_checkpoints(bare.root(), now_ms()), 0);
+    }
 }
