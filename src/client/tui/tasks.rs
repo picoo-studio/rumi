@@ -230,8 +230,6 @@ pub(super) enum Action {
     CronToggle,
     /// 定时详情 footer：跳到最近一次运行产生的任务。
     CronRunTask,
-    /// 详情 footer：Tab 回对话。
-    BackToChat,
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -2521,10 +2519,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.selectable_lines.clear();
         return;
     }
-    let shell = super::detail::Shell::open(frame, detail_column, true);
-    let footer = shell.footer;
-    let detail_area = shell.body;
-    let width = detail_area.width.max(1) as usize;
     let draft = task
         .confirmation
         .as_ref()
@@ -2540,6 +2534,30 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .confirmation
         .as_ref()
         .map(|confirmation| &confirmation.question);
+    // 底部只留真动作（回答/重试回答）。展示态切换与导航不再占这一行：
+    // 展开推理走 t、回对话走 tab，状态栏都有提示。没有动作时连 footer 行都不切。
+    let mut controls: Vec<(Action, &'static str)> = Vec::new();
+    let answering = ui
+        .tasks
+        .answer_focus
+        .as_ref()
+        .is_some_and(|(id, question_id, _)| {
+            question.is_some_and(|q| id == &task.id && question_id == &q.id)
+        });
+    let pending = task
+        .confirmation
+        .as_ref()
+        .is_some_and(|c| c.answer.is_none());
+    if pending && !answering {
+        controls.push((Action::AnswerOpen, "回答"));
+        if draft.submission.is_some() && !draft.accepted {
+            controls.push((Action::AnswerSubmit, "重试回答"));
+        }
+    }
+    let shell = super::detail::Shell::open(frame, detail_column, !controls.is_empty());
+    let footer = shell.footer;
+    let detail_area = shell.body;
+    let width = detail_area.width.max(1) as usize;
     let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
     let expanded_thinking = ui.tasks.expanded_thinking.as_ref() == Some(&task.id);
     let focus = ui
@@ -3056,39 +3074,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Style::default().fg(ui.palette.dim),
         )),
     );
-    // 底部操作区是详情页唯一的控件位：正文里不再出现方括号按钮与可点提示。
-    let mut controls: Vec<(Action, &'static str)> = Vec::new();
-    let answering = ui
-        .tasks
-        .answer_focus
-        .as_ref()
-        .is_some_and(|(id, question_id, _)| {
-            question.is_some_and(|q| id == &task.id && question_id == &q.id)
-        });
-    let pending = task
-        .confirmation
-        .as_ref()
-        .is_some_and(|c| c.answer.is_none());
-    if pending && !answering {
-        controls.push((Action::AnswerOpen, "回答"));
-        if draft.submission.is_some() && !draft.accepted {
-            controls.push((Action::AnswerSubmit, "重试回答"));
-        }
-    }
-    if ui.tasks.thinking_toggle {
-        controls.push((
-            Action::ToggleThinking,
-            if expanded_thinking {
-                "收起推理"
-            } else {
-                "展开推理"
-            },
-        ));
-    }
-    if ui.tasks.goal_toggle && expanded {
-        controls.push((Action::ToggleGoal, "收起目标"));
-    }
-    controls.push((Action::BackToChat, "回对话"));
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);
@@ -4071,7 +4056,6 @@ pub(super) fn click_modified(
         }
         Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
         Some(Action::CronRunTask) => super::cron::open_latest_task(ui),
-        Some(Action::BackToChat) => toggle(ui),
         Some(Action::ToggleGoal) => toggle_goal(ui),
         Some(Action::ToggleThinking) => toggle_thinking(ui),
         Some(Action::BeginReassign) => begin_reassign(ui),
@@ -4845,9 +4829,9 @@ mod tests {
         let done = render_text(&mut terminal, &mut ui);
         assert!(done.contains("line2-beta"), "{done}");
         assert!(!done.contains("line3-gamma"), "{done}");
-        // 折叠不再在正文留提示，展开入口在底部操作区。
+        // 折叠不在正文留提示，底部也不再排按钮：展开入口只有 t（状态栏提示）。
         assert!(!done.replace(' ', "").contains("已折叠"), "{done}");
-        assert!(done.replace(' ', "").contains("[展开推理]"), "{done}");
+        assert!(!done.replace(' ', "").contains("展开推理"), "{done}");
     }
 
     #[test]
@@ -4961,9 +4945,9 @@ mod tests {
         assert!(folded.contains("line1-alpha"), "{folded}");
         assert!(folded.contains("line2-beta"), "{folded}");
         assert!(!folded.contains("line3-gamma"), "{folded}");
-        // 折叠不再在正文留提示，展开入口在底部操作区。
+        // 折叠不在正文留提示，底部也不再排按钮：展开入口只有 t（状态栏提示）。
         assert!(!folded.replace(' ', "").contains("已折叠"), "{folded}");
-        assert!(folded.replace(' ', "").contains("[展开推理]"), "{folded}");
+        assert!(!folded.replace(' ', "").contains("展开推理"), "{folded}");
         // 底部状态栏由 status.rs 画，本用例只画任务页：直接问标签，别在正文里找。
         assert_eq!(thinking_toggle_label(&ui), Some("展开推理"));
         assert!(ui.tasks.thinking_toggle);
@@ -4980,7 +4964,7 @@ mod tests {
         assert!(!refolded.contains("line5-epsilon"), "{refolded}");
         assert!(!refolded.replace(' ', "").contains("已折叠"), "{refolded}");
         assert!(
-            refolded.replace(' ', "").contains("[展开推理]"),
+            !refolded.replace(' ', "").contains("展开推理"),
             "{refolded}"
         );
     }
@@ -5473,7 +5457,7 @@ mod ruminations_tests {
         // 正文不再有方括号按钮，作答入口只在底部操作区。
         assert!(!compact.contains("[打开回答窗口]"), "{shown}");
         assert!(compact.contains("[回答]"), "{shown}");
-        assert!(compact.contains("[回对话]"), "{shown}");
+        assert!(!compact.contains("[回对话]"), "{shown}");
     }
 
     #[test]

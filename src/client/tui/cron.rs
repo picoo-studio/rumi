@@ -370,10 +370,10 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let shell = super::detail::Shell::open(frame, area, true);
     let footer = shell.footer;
     use super::tasks::Action;
+    // 只留定时专属动作：回对话走 tab（状态栏有提示）。
     let controls: &[(Action, &str)] = &[
         (Action::CronToggle, "停用/继续"),
         (Action::CronRunTask, "看任务"),
-        (Action::BackToChat, "回对话"),
     ];
     if ui.tasks.cron.items.is_empty() {
         super::detail::empty(frame, ui, shell.body, "暂无定时任务");

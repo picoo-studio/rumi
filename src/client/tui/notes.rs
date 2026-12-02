@@ -575,18 +575,10 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
     if area.is_empty() {
         return;
     }
-    let shell = super::detail::Shell::open(frame, area, true);
-    let footer = shell.footer;
+    // 笔记详情没有底部动作：回对话统一走 tab（状态栏有提示），不占 footer 行。
+    let shell = super::detail::Shell::open(frame, area, false);
     let Some(entry) = ui.tasks.notes.selected_entry().cloned() else {
         super::detail::empty(frame, ui, shell.body, "暂无笔记");
-        if let Some(footer) = footer {
-            super::detail::footer_controls(
-                frame,
-                ui,
-                footer,
-                &[(super::tasks::Action::BackToChat, "回对话")],
-            );
-        }
         return;
     };
     let width = shell.body.width.max(1) as usize;
@@ -672,14 +664,6 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
     let mut scroll = ui.tasks.detail_scroll;
     let painted = shell.paint(frame, ui, &mut scroll, Vec::new(), lines, None);
     ui.tasks.detail_scroll = scroll;
-    if let Some(footer) = footer {
-        super::detail::footer_controls(
-            frame,
-            ui,
-            footer,
-            &[(super::tasks::Action::BackToChat, "回对话")],
-        );
-    }
     let view = painted.body.height as usize;
     for (row, col, cell_width, target) in option_hits {
         let Some(&first) = painted.row_of.get(row) else {
