@@ -357,6 +357,9 @@ pub(super) fn handle_key(
                         ui.selection_anchor = None;
                         ui.selection_end = None;
                     }
+                    if !moved && super::docs::click(ui, mouse.column, mouse.row) {
+                        return false;
+                    }
                     if !moved
                         && (tasks::click_modified(
                             ui,
@@ -378,7 +381,9 @@ pub(super) fn handle_key(
                     }
                 }
                 _ => {
-                    if !tasks::wheel(ui, mouse.column, mouse.row, mouse.kind) {
+                    if !super::docs::wheel(ui, mouse.kind)
+                        && !tasks::wheel(ui, mouse.column, mouse.row, mouse.kind)
+                    {
                         wheel(ui, mouse.kind);
                     }
                 }
@@ -440,6 +445,10 @@ fn room_key_tracked(
     inflight: &mut Option<Inflight>,
     one_shot: &mut OneShotKeys,
 ) -> bool {
+    // 全屏文档页在最上层：按键先归它，别漏到任务页弹窗或输入框。
+    if super::docs::key(ui, key) {
+        return false;
+    }
     let refresh_task_pages = |ui: &mut UiState| {
         if let Some(net) = net_tx {
             if net.try_send(ClientMsg::Tasks).is_err() {

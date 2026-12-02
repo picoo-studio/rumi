@@ -69,7 +69,11 @@ fn external_link_style(palette: &crate::client::theme::Palette, base: Style) -> 
 }
 
 pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
-    if ui.tasks.page != Page::Tasks || ui.tasks.merge.is_some() || ui.tasks.reassign.is_some() {
+    if ui.tasks.page != Page::Tasks
+        || ui.tasks.merge.is_some()
+        || ui.tasks.reassign.is_some()
+        || super::docs::is_open(ui)
+    {
         return Vec::new();
     }
     ui.tasks
@@ -230,6 +234,8 @@ pub(super) enum Action {
     CronToggle,
     /// 定时详情 footer：跳到最近一次运行产生的任务。
     CronRunTask,
+    /// 标题行右侧的版本号：开全屏 agents 文档页。
+    OpenDocs,
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -913,9 +919,27 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     frame.render_widget(
         Paragraph::new(crate::BUILD_TITLE)
             .alignment(ratatui::layout::Alignment::Right)
-            .style(Style::default().fg(ui.palette.dim)),
+            // 下划线是 TUI 里的可点标记：版本号点开 agents 文档页。
+            .style(
+                Style::default()
+                    .fg(ui.palette.dim)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
         version_area,
     );
+    // 版本号是入口：命中宽度取标题实际宽度，右对齐后贴着右边缘。
+    let title_width = Line::raw(crate::BUILD_TITLE).width() as u16;
+    if version_area.width > 0 && title_width > 0 {
+        let width = title_width.min(version_area.width);
+        ui.tasks.hits.push((
+            Rect {
+                x: version_area.right().saturating_sub(width),
+                width,
+                ..version_area
+            },
+            Action::OpenDocs,
+        ));
+    }
     ui.tasks.page_area = areas[2];
     if ui.tasks.page == Page::Tasks {
         ui.transcript_size = (0, 0);
@@ -4080,6 +4104,7 @@ pub(super) fn click_modified(
         Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
         Some(Action::AnswerOpen) => focus_answer(ui, 0),
         Some(Action::ReassignPick(_) | Action::ReassignSubmit | Action::ReassignCancel) => {}
+        Some(Action::OpenDocs) => super::docs::open_page(ui),
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }
     true
@@ -5232,6 +5257,25 @@ mod ruminations_tests {
             col_of(tasks_row, "全"),
             col_of(notes_row, "活"),
             "标签起点也要同列：\n{tasks_row}\n{notes_row}"
+        );
+    }
+
+    #[test]
+    fn clicking_version_title_opens_agents_docs_page() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        render_rows_at(&mut ui, 160, 30);
+        let (rect, _) = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::OpenDocs))
+            .expect("版本号要可点");
+        let (x, y) = (rect.x + 1, rect.y);
+        click_modified(&mut ui, None, x, y, crossterm::event::KeyModifiers::NONE);
+        assert!(
+            super::super::docs::is_open(&ui),
+            "点版本号要开 agents 文档页"
         );
     }
 

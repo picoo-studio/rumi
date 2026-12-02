@@ -17,6 +17,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     ui.progress.clear_frame_marks();
     sync_comp(ui);
     let area = frame.area();
+    // 版本号全屏页盖住整屏：开着就不再画底下的页面，命中区也不会残留。
+    if super::docs::draw(frame, ui, area) {
+        return;
+    }
     let foot = footer(ui, area.width);
     let foot_h = (foot.len() as u16).clamp(1, area.height.max(1));
     let chunks = Layout::default()
