@@ -147,7 +147,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if tasks && super::tasks::cron_focused(ui) {
         actions.extend([
             ("↑↓", "选择"),
-<<<<<<< Updated upstream
             ("tab", "切页"),
             ("␣", "停用/继续"),
             ("enter", "看任务"),
@@ -169,30 +168,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             ("dd", "删除"),
             ("r", "改派"),
         ]);
-=======
-            ("enter", "看任务"),
-            ("␣", "停用/继续"),
-            ("tab", "切页"),
-        ]);
-    } else if tasks {
-        // 按操作频率排：先选、再控（暂停/继续）、再追问，清理与只读面板靠后。
-        actions.extend([
-            ("↑↓", "选择"),
-            ("␣", toggle),
-            ("c", "追问"),
-            ("tab", "切页"),
-            ("r", "改派"),
-            ("dd", "删除"),
-        ]);
-        actions.push((
-            "v",
-            if super::tasks::events_open(ui) {
-                "回详情"
-            } else {
-                "事件"
-            },
-        ));
->>>>>>> Stashed changes
         if let Some(label) = super::tasks::thinking_toggle_label(ui) {
             actions.push(("t", label));
         }

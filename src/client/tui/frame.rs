@@ -263,11 +263,7 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         if term_links::confirmation_pending(ui) {
             lines.extend(term_links::banner_line(ui, cols));
         }
-<<<<<<< Updated upstream
         // 底部操作行与正文之间留 2 行空白，不再贴着内容。
-=======
-        // 底栏操作上方留两行空行，和内容区分开。
->>>>>>> Stashed changes
         lines.push(Line::from(""));
         lines.push(Line::from(""));
         lines.push(status::hint(ui, cols));
