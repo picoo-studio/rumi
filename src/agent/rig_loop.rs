@@ -399,7 +399,26 @@ mod tests {
     #[test]
     fn rig_preamble_includes_slim_rumi_rules() {
         assert!(RIG_PREAMBLE.contains("rumi 是编排工作台"));
-        assert!(RIG_PREAMBLE.len() < 2_000);
+        // 上限 2KB：全文 1997B，留一点余量给措辞微调。
+        assert!(
+            RIG_PREAMBLE.len() <= 2_048,
+            "RIG_PREAMBLE is {} B",
+            RIG_PREAMBLE.len()
+        );
+    }
+
+    /// 决策段必须是单条有序判定链：命中即定、序号唯一，否则段与段之间的口径会打架。
+    #[test]
+    fn decision_section_is_one_ordered_chain() {
+        assert!(RIG_PREAMBLE.contains("先命中先定"));
+        assert!(RIG_PREAMBLE.contains("互斥："));
+        for n in 1..=5 {
+            assert!(
+                RIG_PREAMBLE.contains(&format!("\n{n}. ")),
+                "decision item {n} missing"
+            );
+        }
+        assert!(!RIG_PREAMBLE.contains("\n## 边界"), "边界已并入决策第 1 条");
     }
 
     #[test]
