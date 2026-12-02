@@ -74,33 +74,92 @@ pub(crate) fn validate(items: &[Todo]) -> Result<(), String> {
     }
     let mut ids = HashSet::new();
     let mut ns = HashSet::new();
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        // 报错带上第几条与 id：否则模型不知道改哪一条，只能整表重写。
+        let at = index + 1;
         if item.id.trim().is_empty()
             || item.id.len() > 80
             || !ids.insert(&item.id)
             || item.title.trim().is_empty()
             || item.title.chars().count() > 240
         {
-            return Err(
-                "rumi_plan needs unique nonempty ids and titles of 1-240 characters".into(),
-            );
+            return Err(format!(
+                "rumi_plan item {at} (id={:?}): needs a unique nonempty id of at most 80 bytes and a title of 1-240 characters",
+                item.id
+            ));
         }
         if item.n.is_some_and(|n| n == 0 || !ns.insert(n)) {
-            return Err("rumi_plan step n must be unique and start from 1".into());
+            return Err(format!(
+                "rumi_plan item {at} (id={:?}): step n must be unique and start from 1, got {:?}",
+                item.id, item.n
+            ));
         }
         if item.summary.chars().count() > 400 {
-            return Err("rumi_plan summary is at most 400 characters".into());
+            return Err(format!(
+                "rumi_plan item {at} (id={:?}): summary is {} characters, at most 400 allowed",
+                item.id,
+                item.summary.chars().count()
+            ));
         }
     }
-    if items
+    let running: Vec<&str> = items
         .iter()
         .filter(|i| i.status == TodoStatus::InProgress)
-        .count()
-        > 1
-    {
-        return Err("rumi_plan allows at most one running step".into());
+        .map(|i| i.id.as_str())
+        .collect();
+    if running.len() > 1 {
+        return Err(format!(
+            "rumi_plan allows at most one running step, got {}: {}",
+            running.len(),
+            running.join(", ")
+        ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo(id: &str, title: &str, n: Option<u32>) -> Todo {
+        Todo {
+            id: id.into(),
+            title: title.into(),
+            status: TodoStatus::Pending,
+            n,
+            ..Todo::default()
+        }
+    }
+
+    #[test]
+    fn errors_name_the_offending_item() {
+        let items = vec![todo("a", "第一步", None), todo("b", "", None)];
+        let err = validate(&items).unwrap_err();
+        assert!(err.contains("item 2"), "{err}");
+        assert!(err.contains("\"b\""), "{err}");
+
+        let items = vec![todo("a", "x", Some(1)), todo("b", "y", Some(1))];
+        let err = validate(&items).unwrap_err();
+        assert!(err.contains("item 2"), "{err}");
+        assert!(err.contains("got Some(1)"), "{err}");
+
+        let mut items = vec![todo("a", "x", None)];
+        items[0].summary = "长".repeat(401);
+        let err = validate(&items).unwrap_err();
+        assert!(err.contains("item 1") && err.contains("401"), "{err}");
+
+        let mut first = todo("a", "x", None);
+        first.status = TodoStatus::InProgress;
+        let mut second = todo("b", "y", None);
+        second.status = TodoStatus::InProgress;
+        let err = validate(&[first, second]).unwrap_err();
+        assert!(err.contains("got 2: a, b"), "{err}");
+    }
+
+    #[test]
+    fn valid_items_pass() {
+        assert!(validate(&[todo("a", "第一步", Some(1)), todo("b", "第二步", Some(2))]).is_ok());
+    }
 }
 
 impl super::Tool for Plan {
