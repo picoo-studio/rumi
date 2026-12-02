@@ -73,7 +73,6 @@ pub(super) fn sample() -> UiState {
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
         dictionary: super::dictionary::Dictionary::default(),
-        docs: super::docs::State::default(),
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: super::progress::State::default(),

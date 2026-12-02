@@ -44,7 +44,6 @@ mod clipboard;
 mod composer;
 mod detail;
 mod dictionary;
-mod docs;
 mod frame;
 mod markdown;
 mod notes;
@@ -192,7 +191,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
         dictionary: dictionary::Dictionary::default(),
-        docs: docs::State::default(),
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: progress::State::default(),
