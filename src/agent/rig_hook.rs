@@ -444,18 +444,43 @@ fn mark_clipped(value: &mut Value, original_bytes: usize, dropped: usize) {
     }
 }
 
-/// 非 JSON 文本的回退：按行收尾，不切出半行，并给出续读提示。
+/// 非 JSON 文本的回退：保留首段与尾段、省略中间，两端都按行边界收，不切出半行。
+/// 尾部必须留：`cargo test` 的 `test result:` 汇总行、错误总数这类结论都在结尾。
 fn shrink_text(text: &str, max_chars: usize) -> String {
     let budget = max_chars.saturating_sub(TOOL_RESULT_NOTICE_CHARS);
-    let head: String = text.chars().take(budget).collect();
-    let cut = match head.rfind('\n') {
-        Some(pos) if pos > head.len() / 2 => &head[..pos],
-        None | Some(_) => head.as_str(),
+    let tail_budget = budget / 3;
+    let head_budget = budget - tail_budget;
+    let head_end = floor_char_boundary(text, head_budget);
+    let head = match text[..head_end].rfind('\n') {
+        Some(pos) if pos > head_end / 2 => &text[..pos],
+        _ => &text[..head_end],
+    };
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
+    let tail = &text[tail_start..];
+    let tail = match tail.find('\n') {
+        Some(pos) if pos + 1 < tail.len() / 2 => &tail[pos + 1..],
+        _ => tail,
     };
     format!(
-        "{cut}\n…（已裁剪：原始 {} 字节，非结构化文本只保留前段。请缩小范围重查，或用 since/last_seq 续读。）",
+        "{head}\n…（已裁剪：原始 {} 字节，非结构化文本保留首尾、中间省略。请缩小范围重查，或用 since/last_seq 续读。）\n{tail}",
         text.len()
     )
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
 }
 
 pub(crate) fn tool_event_result(failed: bool, truncated: bool, elapsed_ms: u64) -> String {
@@ -1036,6 +1061,56 @@ mod tests {
             assert!(line.starts_with("fictional-line-"), "partial line: {line}");
         }
         assert!(clipped.contains("since/last_seq"));
+    }
+
+    #[test]
+    fn shrink_text_keeps_tail_marker() {
+        let body: String = (1..=4000).map(|i| format!("{i} ")).collect();
+        let text = format!("{body}| TAIL-MARKER-END");
+        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        assert!(clipped.contains("TAIL-MARKER-END"), "tail lost: {clipped}");
+        assert!(clipped.starts_with("1 2 3 "));
+        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS);
+    }
+
+    #[test]
+    fn shrink_text_keeps_cargo_test_summary_line() {
+        let mut text = String::new();
+        for i in 0..700 {
+            text.push_str(&format!("test model::case_{i} ... ok\n"));
+        }
+        text.push_str("failures:\n");
+        for i in 0..45 {
+            text.push_str(&format!("    model::case_{i}\n"));
+        }
+        text.push_str("\ntest result: FAILED. 220 passed; 45 failed; 0 ignored\n");
+        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        assert!(
+            clipped.contains("test result: FAILED. 220 passed; 45 failed"),
+            "summary lost: {clipped}"
+        );
+        assert!(clipped.contains("test model::case_0 ... ok"));
+        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS);
+    }
+
+    #[test]
+    fn shrink_text_tail_starts_on_a_line_boundary() {
+        let text = (0..1200)
+            .map(|i| format!("fictional-line-{i}-padding"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        let tail = clipped.rsplit_once('\n').unwrap().1;
+        assert!(
+            tail.starts_with("fictional-line-"),
+            "partial tail line: {tail}"
+        );
+        assert!(tail.contains("fictional-line-1199"));
     }
 
     #[test]
