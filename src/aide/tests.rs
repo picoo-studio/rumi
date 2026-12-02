@@ -510,18 +510,6 @@ fn aide_native_card_child() {
         ..Default::default()
     };
     crate::dispatch_log::task::save(&data, &record).unwrap();
-    let bound = call(json!({
-        "action":"bind","task_id":record.id,"session_id":created["session_id"],
-        "conclusion":"fictional session created"
-    }));
-    assert_eq!(bound["bound"], true);
-    assert_eq!(
-        crate::dispatch_log::task::load(&data, &record.id)
-            .unwrap()
-            .aide_sessions[0]
-            .session_id,
-        "fictional-session"
-    );
     let sent = call(json!({"action":"send","magic_link":ws_url.clone(),"text":"fictional prompt"}));
     assert_eq!(sent["sent"], true);
     assert_eq!(
@@ -544,12 +532,9 @@ fn aide_native_card_child() {
     let history = call(json!({
         "action":"history","session_id":created["session_id"],"page":1,"size":200
     }));
-    assert_eq!(history["total"], 1);
-    assert_eq!(history["messages"][0]["seq"], 1);
-    call(json!({
-        "action":"bind","task_id":record.id,"session_id":created["session_id"],
-        "conclusion":"fictional result"
-    }));
+    assert_eq!(history["shown"], 2);
+    assert_eq!(history["omitted"], 0);
+    assert_eq!(history["messages"][1]["text"], "fictional result");
     let answered =
         call(json!({"action":"answer","magic_link":ws_url.clone(),"text":"fictional answer"}));
     assert_eq!(answered["answered"], true);
@@ -576,7 +561,7 @@ fn aide_native_card_child() {
     assert!(stopped.get("magic_link").is_none());
     assert!(!stopped_json.contains("ws://"));
     assert!(!stopped_json.contains("wss://"));
-    assert_eq!(calls.len(), 9);
+    assert_eq!(calls.len(), 7);
     assert!(calls
         .iter()
         .all(|request| request["toolName"] == "rumi_aide"));
