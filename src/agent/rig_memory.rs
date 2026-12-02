@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rig_core::catalog::ModelSpec;
-use rig_core::completion::Message;
+use rig_core::completion::{AssistantContent, Message};
 use rig_core::conversation::{Conversation, Entry};
+use rig_core::message::{ToolResultContent, UserContent};
 use rig_memory::{
-    apply_summary, estimate_message_tokens, merge_split_turn, prepare_compaction,
-    serialize_conversation, summary_author, summary_request, turn_prefix_request,
-    CompactionPreparation, CompactionSettings, SummaryState, SUMMARIZATION_SYSTEM_PROMPT,
+    apply_summary, merge_split_turn, prepare_compaction, serialize_conversation, summary_author,
+    summary_request, turn_prefix_request, CompactionPreparation, CompactionSettings, SummaryState,
+    SUMMARIZATION_SYSTEM_PROMPT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -347,7 +348,7 @@ pub(crate) fn estimate_request(
 ) -> u64 {
     let mut tokens = estimate_text(preamble).saturating_add(estimate_text(tools));
     for message in history {
-        tokens = tokens.saturating_add(estimate_message_tokens(message));
+        tokens = tokens.saturating_add(message_tokens(message));
     }
     tokens.saturating_add(estimate_text(prompt))
 }
@@ -356,7 +357,76 @@ fn estimate_text(text: &str) -> u64 {
     if text.is_empty() {
         0
     } else {
-        estimate_message_tokens(&Message::user(text.to_string()))
+        text_tokens(text)
+    }
+}
+
+/// 一张图片按 4800 字符、4 字符 1 token 折算。
+const IMAGE_TOKENS: u64 = 1_200;
+
+/// 宽字符（中日韩、全角标点、한글）按 1 字 1 token，其余按 4 字符 1 token。
+///
+/// `rig_memory` 默认把整段文本按 UTF-16 长度除以 4 估算，对中文低估约 4 倍：
+/// 网关 usage 实测 1000 个中文字记 1057 prompt tokens（约 1 字 1 token），
+/// 默认算法只算 250。低估会让 128K 窗口的会话在估算 30K 时就以为还有余量，
+/// 压缩几乎永不触发，历史一路涨到超窗。
+fn text_tokens(text: &str) -> u64 {
+    let (mut wide, mut narrow) = (0u64, 0u64);
+    for ch in text.chars() {
+        if is_wide(ch) {
+            wide += 1;
+        } else {
+            narrow += 1;
+        }
+    }
+    wide.saturating_add(narrow.div_ceil(4))
+}
+
+fn is_wide(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn message_tokens(message: &Message) -> u64 {
+    match message {
+        Message::System { content } => text_tokens(content),
+        Message::User { content } => content
+            .iter()
+            .map(|item| match item {
+                UserContent::ToolResult(result) => result
+                    .content
+                    .iter()
+                    .map(|part| match part {
+                        ToolResultContent::Text(text) => text_tokens(&text.text),
+                        ToolResultContent::Image(_) => IMAGE_TOKENS,
+                        ToolResultContent::Json { value } => text_tokens(&value.to_string()),
+                    })
+                    .fold(0u64, u64::saturating_add),
+                UserContent::Text(text) => text_tokens(&text.text),
+                UserContent::Image(_) => IMAGE_TOKENS,
+                _ => 0,
+            })
+            .fold(0u64, u64::saturating_add),
+        Message::Assistant(reply) => reply
+            .content
+            .iter()
+            .map(|item| match item {
+                AssistantContent::Text(text) => text_tokens(&text.text),
+                AssistantContent::Reasoning(reasoning) => text_tokens(&reasoning.text),
+                AssistantContent::ToolCall(call) => text_tokens(call.function.name.as_str())
+                    .saturating_add(text_tokens(
+                        &serde_json::to_string(&call.function.arguments).unwrap_or_default(),
+                    )),
+                _ => 0,
+            })
+            .fold(0u64, u64::saturating_add),
     }
 }
 
@@ -656,7 +726,7 @@ pub(crate) fn apply_message_compact(
 fn estimate_tokens_of_history(history: &[Message]) -> u64 {
     history
         .iter()
-        .map(estimate_message_tokens)
+        .map(message_tokens)
         .fold(0, u64::saturating_add)
 }
 
@@ -730,6 +800,23 @@ mod tests {
             reserve_tokens: reserve,
             keep_recent_tokens: keep,
         }
+    }
+
+    #[test]
+    fn token_estimate_counts_cjk_by_character() {
+        // 网关 usage 实测：1000 个中文字 = 1057 prompt tokens，即 1 字≈1 token。
+        assert_eq!(text_tokens(&"中".repeat(1000)), 1000);
+        assert_eq!(text_tokens(&"a".repeat(1000)), 250);
+        // 全角标点与韩文同属宽字符。
+        assert_eq!(text_tokens("，。："), 3);
+        assert_eq!(text_tokens("한글"), 2);
+    }
+
+    #[test]
+    fn token_estimate_includes_preamble_and_tools() {
+        let history = vec![Message::user("中".repeat(400))];
+        let tokens = estimate_request(&"中".repeat(100), &"a".repeat(400), &history, "");
+        assert_eq!(tokens, 100 + 100 + 400);
     }
 
     #[test]
