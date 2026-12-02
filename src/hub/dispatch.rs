@@ -896,6 +896,77 @@ impl Inner {
         }
     }
 
+    /// plan 压栈时的「塞种子」判定：同一批工作不要再开一条线。
+    ///
+    /// 双门槛（任一不过就不动作）：
+    /// 1. `similar_request` 认为 plan 目标与候选任务同一意图；
+    /// 2. 步骤标题双字覆盖率 ≥ `STEP_OVERLAP_THRESHOLD`。
+    /// 误塞比多开贵，所以候选必须唯一，else 宁可多开。
+    fn seed_plan_requirement(
+        &mut self,
+        job_id: &str,
+        plan: &[rumi_core::protocol::Todo],
+        meta: Option<&rumi_core::protocol::PlanMeta>,
+    ) {
+        use crate::dispatch_log::task::{self, RequirementUpdate, TaskStatus};
+        let Some(owner) = task::owner(&self.data, job_id) else {
+            return;
+        };
+        let plan_goal = meta
+            .map(|meta| meta.goal.trim().to_string())
+            .filter(|goal| !goal.is_empty())
+            .or_else(|| self.jobs.get(job_id).map(|job| job.goal.trim().to_string()))
+            .unwrap_or_default();
+        if plan_goal.is_empty() {
+            return;
+        }
+        let titles: Vec<String> = plan
+            .iter()
+            .map(|item| item.title.trim().to_string())
+            .filter(|title| !title.is_empty())
+            .collect();
+        if titles.is_empty() {
+            return;
+        }
+        let runner = self
+            .jobs
+            .get(job_id)
+            .map(|job| job.runner.clone())
+            .unwrap_or_default();
+        let mut candidates: Vec<_> = task::list(&self.data)
+            .into_iter()
+            .filter(|record| {
+                record.id != owner
+                    && !record.deleted
+                    && record.runner == runner
+                    && matches!(
+                        record.status,
+                        TaskStatus::Queued
+                            | TaskStatus::Running
+                            | TaskStatus::Paused
+                            | TaskStatus::Planned
+                    )
+                    && (task::similar_request(&record.original_request, &plan_goal)
+                        || task::similar_request(&record.goal, &plan_goal))
+                    && task::step_overlap(&titles, &record.steps)
+                        >= task::STEP_OVERLAP_THRESHOLD
+            })
+            .collect();
+        if candidates.len() != 1 {
+            return;
+        }
+        let candidate = candidates.pop().unwrap();
+        let update = RequirementUpdate {
+            source: format!("plan {job_id}"),
+            text: plan_goal,
+            acceptance: String::new(),
+        };
+        if let Err(error) = task::seed_requirement(&self.data, &candidate.id, update) {
+            // 塞不进（状态不对、goal 到顶、重复）都只留痕，不影响本次 plan 已写入。
+            crate::log_err(&self.data, &format!("plan 种子跳过 {}: {error}", candidate.id));
+        }
+    }
+
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
             ClientMsg::McpConfig { config } => {
@@ -1061,53 +1132,14 @@ impl Inner {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
             }
-            ClientMsg::TaskMerge {
-                goal,
-                sources,
-                runner,
-                to,
-            } => {
-                match crate::dispatch_log::task::merge(
-                    &self.data,
-                    &who,
-                    &goal,
-                    &runner,
-                    to.as_deref(),
-                    &sources,
-                ) {
-                    Ok(record) => {
-                        let text = format!("已合并 {} 个任务为 {}：{}；来源已从清单移除，记录和在途执行保留。新任务待开始。", sources.len(), record.id, record.title);
-                        if let Some(peer) = to {
-                            let ts = now_ms();
-                            self.push_dm(
-                                &who,
-                                &peer,
-                                Hist::TaskMerged {
-                                    scope: Scope::Dm,
-                                    asker: who.clone(),
-                                    to: Some(peer.clone()),
-                                    text: text.clone(),
-                                    ts,
-                                },
-                            );
-                            let msg = ServerMsg::TaskMerged {
-                                scope: Scope::Dm,
-                                asker: who.clone(),
-                                to: Some(peer.clone()),
-                                text,
-                                ts,
-                            };
-                            self.send_person(&who, &msg);
-                            self.send_person(&peer, &msg);
-                        } else {
-                            self.note(&text);
-                        }
-                        self.publish_tasks();
-                        self.send_tasks(name);
-                    }
-                    Err(message) => self.send_to(name, &ServerMsg::Err { message }),
-                }
-            }
+            // 并卡已下线：「把新要求塞进存量任务」走 merge_requirement / seed_requirement，
+            // 不改任务身份。协议变体保留，旧客户端不会因未知消息被断连。
+            ClientMsg::TaskMerge { .. } => self.send_to(
+                name,
+                &ServerMsg::Err {
+                    message: "并卡已下线：请用续派新增要求，或另开独立任务".into(),
+                },
+            ),
             ClientMsg::Crons => {
                 self.cron_subscribers.insert(name.to_string());
                 self.send_crons(name);
@@ -1435,7 +1467,8 @@ impl Inner {
                                         return name.to_string();
                                     }
                                 }
-                                self.relay_plan(&job_id, items);
+                                self.relay_plan(&job_id, items.clone());
+                                self.seed_plan_requirement(&job_id, &items, meta.as_ref());
                                 self.publish_tasks();
                             }
                         }

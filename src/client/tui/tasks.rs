@@ -1180,6 +1180,12 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
 }
 
 pub(super) fn begin_merge(ui: &mut UiState) {
+    // 并卡已下线：把新要求塞进存量任务用续派（goal 追加），不再造一张合并卡。
+    ui.toast = "并卡已下线：按住 Cmd 选任务后直接续派新增要求".into();
+}
+
+#[allow(dead_code)]
+pub(super) fn begin_merge_offline(ui: &mut UiState) {
     if !ui.input.is_empty() || !ui.images.is_empty() {
         ui.toast = "current 有草稿，先发送或清空".into();
         return;
@@ -4038,7 +4044,7 @@ pub(super) fn click_modified(
                 } else {
                     ui.tasks.marked.push(id.clone());
                 }
-                ui.toast = format!("已选 {} 项；Cmd+G 合并，Esc 清空", ui.tasks.marked.len());
+                ui.toast = format!("已选 {} 项；Cmd+G 续派新增要求，Esc 清空", ui.tasks.marked.len());
             } else {
                 ui.tasks.marked.clear();
             }

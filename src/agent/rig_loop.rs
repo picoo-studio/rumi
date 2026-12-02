@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use rig_agent::completion::PromptError;
@@ -24,6 +24,14 @@ use rumi_core::protocol::{ExecutionState, STOPPED};
 // rig API 强制要求传入 usize；不设轮次上限，使用 usize::MAX。本层已无总耗时/连续失败刹车，
 // 结束只依赖模型自行收口、上下文溢出处理与 cancel 路径。
 const RIG_MAX_TURNS: usize = usize::MAX;
+
+/// 交互线（`kind == "foreground"`）单轮预算。
+///
+/// 前台 job 之间互斥：一轮对话拖多久，后面所有对话都在排队。所以只给交互线加硬预算，
+/// 任务线（后台）不受影响。超限即收口，并把「该转任务」的提示交给用户。
+const FOREGROUND_MAX_TURNS: usize = 12;
+const FOREGROUND_MAX_SECS: u64 = 180;
+const FOREGROUND_BUDGET_HINT: &str = "交互线到了单轮预算上限，已收口（对话线互斥，继续拖会卡住后面的对话）。这件事建议转成任务跑：rumi_task create，或在输入框直接说「转成任务」。";
 
 /// 人格句：rig 循环与 gateway 回退两条路径共用一份，避免两处硬编码各自漂移。
 /// 写成宏是因为 `concat!` 只吃字面量，无法引用 const。
@@ -238,15 +246,34 @@ pub(crate) async fn run(
             tools_blob.chars().count(),
         );
 
-        let mut run = agent.prompt(opts.prompt.as_str()).max_turns(RIG_MAX_TURNS);
+        let foreground = opts.kind == "foreground";
+        let mut run = agent.prompt(opts.prompt.as_str()).max_turns(if foreground {
+            FOREGROUND_MAX_TURNS
+        } else {
+            RIG_MAX_TURNS
+        });
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
-        let result = tokio::select! {
-            _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
-                return Err(STOPPED.into());
+        let result = if foreground {
+            tokio::select! {
+                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                    return Err(STOPPED.into());
+                }
+                result = tokio::time::timeout(Duration::from_secs(FOREGROUND_MAX_SECS), run) => {
+                    match result {
+                        Ok(result) => result,
+                        Err(_) => return Err(FOREGROUND_BUDGET_HINT.into()),
+                    }
+                }
             }
-            result = run => result,
+        } else {
+            tokio::select! {
+                _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                    return Err(STOPPED.into());
+                }
+                result = run => result,
+            }
         };
         match result {
             Ok(response) => {

@@ -1,7 +1,7 @@
 //! Task context rendering and static task-text size projections.
 
 use super::task::TaskRecord;
-use rumi_core::protocol::TaskStep;
+use rumi_core::protocol::{StepStatus, TaskStep};
 
 pub const BYTES_PER_KB: u64 = 1024;
 pub const BYTES_PER_MB: u64 = BYTES_PER_KB * BYTES_PER_KB;
@@ -27,6 +27,11 @@ fn event_limit() -> usize {
     }
 }
 
+/// 长任务的事件窗口随步骤数放大：固定 5 条对十几步的任务表达不了「现在到哪」。
+fn event_limit_for(rec: &TaskRecord) -> usize {
+    event_limit().max(DEFAULT_EVENT_LIMIT + rec.steps.len())
+}
+
 fn recent_events(rec: &TaskRecord, limit: usize) -> Vec<&TaskStep> {
     let mut events: Vec<_> = rec
         .events
@@ -48,20 +53,41 @@ fn events_hint(rec: &TaskRecord, included: usize) -> Option<String> {
     })
 }
 
+/// 「管什么」：始终给全文，不退化成 task_id 指针。
 fn context_goal(rec: &TaskRecord) -> String {
-    if rec.requirement_updates.is_empty() {
-        rec.goal.clone()
-    } else {
-        format!("原任务见 task_id={}", rec.id)
+    let goal = rec.goal.trim();
+    if !goal.is_empty() {
+        return goal.to_string();
     }
+    let original = rec.original_request.trim();
+    if !original.is_empty() {
+        return original.to_string();
+    }
+    rec.title.trim().to_string()
 }
 
+/// 「现在到哪」与「下一步」：0 不再同时表示「没开工」和「已收工」。
+fn progress_state(rec: &TaskRecord) -> serde_json::Value {
+    let settled = |step: &TaskStep| matches!(step.status, StepStatus::Done | StepStatus::Skipped);
+    let done = rec.steps.iter().filter(|step| settled(step)).count();
+    let next = rec.steps.iter().find(|step| !settled(step));
+    serde_json::json!({
+        "done": done,
+        "total": rec.steps.len(),
+        "next_n": next.map(|step| step.n),
+        "next_title": next.map(|step| step.title.trim().to_string()).unwrap_or_default(),
+    })
+}
+
+/// 种子正文已并进 goal，这里只保留来源与验收，不重复正文。
 fn context_requirement_updates(rec: &TaskRecord) -> Vec<serde_json::Value> {
     let original = rec.original_request.trim();
+    let goal = rec.goal.as_str();
     rec.requirement_updates
         .iter()
         .map(|update| {
-            let mut text = update.text.trim().to_string();
+            let body = update.text.trim();
+            let mut text = body.to_string();
             if !original.is_empty() && text.contains(original) {
                 text = text
                     .rsplit(original)
@@ -71,13 +97,18 @@ fn context_requirement_updates(rec: &TaskRecord) -> Vec<serde_json::Value> {
                     .to_string();
             }
             if text.contains("新增要求（来源 ") {
-                if let Some((_, body)) = text.rsplit_once("）：\n") {
-                    text = body.trim().to_string();
+                if let Some((_, rest)) = text.rsplit_once("）：\n") {
+                    text = rest.trim().to_string();
                 }
             }
-            if text.is_empty() {
-                text = "（与原任务重复，已省略）".into();
-            }
+            let folded = !body.is_empty() && goal.contains(body);
+            let text = if folded {
+                "（已并入 goal）".to_string()
+            } else if text.is_empty() {
+                "（与原任务重复，已省略）".to_string()
+            } else {
+                text
+            };
             serde_json::json!({
                 "source": update.source,
                 "text": text,
@@ -105,7 +136,7 @@ pub fn label(bytes: Option<u64>) -> String {
 }
 
 pub fn measured_bytes(rec: &TaskRecord) -> u64 {
-    measured_bytes_with_event_limit(rec, event_limit())
+    measured_bytes_with_event_limit(rec, event_limit_for(rec))
 }
 
 fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
@@ -132,9 +163,11 @@ fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
         "steps": rec.steps,
         "events": events,
         "events_hint": events_hint(rec, events.len()),
+        "progress": progress_state(rec),
         "confirmation": rec.confirmation,
         "acceptance": rec.acceptance,
         "acceptance_result": rec.acceptance_result,
+        "acceptance_stale": rec.acceptance_stale,
         "result": rec.result,
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,
@@ -143,9 +176,10 @@ fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
 }
 
 /// Exclude display/measurement fields so a size never includes itself.
-/// `RUMI_TASK_CONTEXT_EVENT_LIMIT` controls recent nonblank-summary events (default 5).
+/// `RUMI_TASK_CONTEXT_EVENT_LIMIT` sets the floor for recent nonblank-summary
+/// events (default 5); the window grows with the task's step count.
 pub fn task_state(rec: &TaskRecord) -> String {
-    task_state_with_event_limit(rec, event_limit())
+    task_state_with_event_limit(rec, event_limit_for(rec))
 }
 
 fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
@@ -160,13 +194,18 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
         "pending": rec.pending,
         "scope": rec.scope_note,
         "no_go": rec.no_go,
+        "resources": rec.resources,
+        "depends_on": rec.depends_on,
         "steps": rec.steps,
         "events": events,
         "events_hint": events_hint(rec, events.len()),
+        // cursor 保留原义（兼容旧读方）；progress 是新字段，区分「没开工」与「已收工」。
         "cursor": rec.cursor,
+        "progress": progress_state(rec),
         "confirmation": rec.confirmation,
         "acceptance": rec.acceptance,
         "acceptance_result": rec.acceptance_result,
+        "acceptance_stale": rec.acceptance_stale,
         "result": rec.result,
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,

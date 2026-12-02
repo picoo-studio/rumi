@@ -473,6 +473,8 @@ pub struct TaskRecord {
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
     pub acceptance_result: Vec<AcceptanceResult>,
+    /// 塞种子后旧结论仍保留可核对，但已不覆盖新要求：标 stale，下一次 verify 清掉。
+    pub acceptance_stale: bool,
     /// Commit sha reported by executor output (RUMI_COMMIT marker).
     pub commit_sha: String,
     /// Files reported with commit sha.
@@ -948,119 +950,21 @@ pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String>
     sources
 }
 
+/// 并卡已下线（保留签名只为旧调用点编译）。
+///
+/// 理由：「把新要求塞进存量任务」的正确做法是 [`merge_requirement`] / [`seed_requirement`]，
+/// 它只动 goal 不动任务身份；而并卡会把两条线的产出搅进同一张卡，`merged_from`
+/// 只能查血缘、不能自动拆回，一条命令退不回原状。原实现见本提交的父版本，
+/// 旧任务的 `merged_from` 字段与血缘读取（`merge_sources`）均保留。
 pub fn merge(
-    data: &Path,
-    who: &str,
-    goal: &str,
-    runner: &str,
-    to: Option<&str>,
-    ids: &[String],
+    _data: &Path,
+    _who: &str,
+    _goal: &str,
+    _runner: &str,
+    _to: Option<&str>,
+    _ids: &[String],
 ) -> Result<TaskRecord, String> {
-    use std::collections::HashSet;
-    if goal.trim().is_empty()
-        || ids.len() < 2
-        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-    {
-        return Err("合并需要主题目标及至少两个不同来源任务".into());
-    }
-    if runner.trim().is_empty() || to.is_some_and(|peer| peer != runner || peer == who) {
-        return Err("合并任务的执行者或私信范围无效".into());
-    }
-    let rows = super::query(
-        data,
-        &super::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    let tasks = view(data, &rows, who);
-    let sources = ids
-        .iter()
-        .map(|id| {
-            tasks
-                .iter()
-                .find(|task| {
-                    &task.id == id
-                        && task.from == who
-                        && match to {
-                            Some(peer) => {
-                                task.scope == rumi_core::protocol::Scope::Dm
-                                    && task.peer.as_deref() == Some(peer)
-                            }
-                            None => task.scope == rumi_core::protocol::Scope::Room,
-                        }
-                })
-                .ok_or_else(|| format!("来源任务 {id} 不存在、已合并或不属于当前提出人和会话"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let ts = rumi_core::protocol::now_ms();
-    let mut record = TaskRecord {
-        id: format!("merge-{}", rumi_core::protocol::nid()),
-        title: crate::clip_head(crate::first_line(goal), 200),
-        goal: format!(
-            "{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n",
-            goal.trim()
-        ),
-        source: TaskSource {
-            kind: SourceKind::Slash,
-            from: who.into(),
-            ..Default::default()
-        },
-        kind: TaskKind::Planned,
-        scope: if to.is_some() { "dm" } else { "room" }.into(),
-        runner: runner.into(),
-        merged_from: ids.to_vec(),
-        created_ms: ts,
-        updated_ms: ts,
-        ..Default::default()
-    };
-    for (index, task) in sources.iter().enumerate() {
-        let snapshot =
-            serde_json::to_string(task).map_err(|error| format!("来源快照无法序列化：{error}"))?;
-        let intent = if task.goal.is_empty() {
-            &task.title
-        } else {
-            &task.goal
-        };
-        record.goal.push_str(&format!(
-            "\n<< #{} {}\n来源任务 ID：{}\n来源快照：{}\n",
-            index + 1,
-            intent,
-            task.id,
-            snapshot
-        ));
-        if !task.scope_note.is_empty() {
-            record
-                .scope_note
-                .push_str(&format!("{}：{}\n", task.id, task.scope_note));
-        }
-        for (target, values) in [
-            (&mut record.no_go, &task.no_go),
-            (&mut record.acceptance, &task.acceptance),
-            (&mut record.resources, &task.resources),
-            (&mut record.depends_on, &task.depends_on),
-        ] {
-            for value in values {
-                if !target.contains(value) {
-                    target.push(value.clone());
-                }
-            }
-        }
-        record.priority = record.priority.max(task.priority);
-        record.refs.push(format!("log/task/{}.json", task.id));
-    }
-    record.original_request = record.goal.clone();
-    let mut internal_sources: HashSet<_> = ids.iter().cloned().collect();
-    for id in ids {
-        internal_sources.extend(merge_sources(data, id));
-    }
-    // Internal ordering remains in source snapshots, not a gate on hidden plans.
-    record
-        .depends_on
-        .retain(|id| !internal_sources.contains(id));
-    // This single atomic snapshot is the commit point for both creation and hiding.
-    save(data, &record).map_err(|error| format!("合并保存失败，来源任务未移除：{error}"))?;
-    Ok(record)
+    Err("并卡已下线：请用续派新增要求，或另开独立任务".into())
 }
 
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
@@ -2109,6 +2013,14 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     Some(rec)
 }
 
+/// 任务目标的硬上限：种子每次都追加，不加闸会自己吃光任务线的上下文预算。
+pub const GOAL_MAX_BYTES: usize = 16 * super::context::BYTES_PER_KB as usize;
+
+/// 种子正文的归一化口径：只压缩空白，用于「同一条要求被重复塞入」的去重。
+fn normalized_requirement(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn merge_requirement(
     data: &Path,
     task_id: &str,
@@ -2124,21 +2036,36 @@ pub fn merge_requirement(
     if rec.requirement_updates.contains(&update) {
         return Ok(rec);
     }
+    let normalized = normalized_requirement(&update.text);
+    if rec
+        .requirement_updates
+        .iter()
+        .any(|existing| normalized_requirement(&existing.text) == normalized)
+    {
+        return Ok(rec);
+    }
     if rec.original_request.is_empty() {
         rec.original_request = rec.goal.clone();
     }
     if !rec.goal.contains(&rec.original_request) {
         rec.goal = format!("{}\n\n{}", rec.original_request, rec.goal);
     }
-    rec.goal.push_str(&format!(
-        "\n\n新增要求（来源 {}）：\n{}",
-        update.source, update.text
-    ));
+    let addition = format!("\n\n新增要求（来源 {}）：\n{}", update.source, update.text);
+    if rec.goal.len() + addition.len() > GOAL_MAX_BYTES {
+        return Err(format!(
+            "任务目标已达上限（{}KB），未追加：请另开任务",
+            GOAL_MAX_BYTES / super::context::BYTES_PER_KB as usize
+        ));
+    }
+    rec.goal.push_str(&addition);
     bind_aide_session_ids(&mut rec);
     if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
         rec.acceptance.push(update.acceptance.clone());
     }
-    rec.acceptance_result.clear();
+    // 旧结论不清空：清空会把已结案任务打回 planned 并逼它重跑验收，只标 stale。
+    if !rec.acceptance_result.is_empty() {
+        rec.acceptance_stale = true;
+    }
     rec.verification_repair_attempted = false;
     rec.priority = rec.priority.max(infer_priority(&update.text));
     if rec.status == TaskStatus::Done {
@@ -2148,6 +2075,22 @@ pub fn merge_requirement(
     rec.updated_ms = rumi_core::protocol::now_ms();
     save(data, &rec).map_err(|error| format!("续派要求保存失败：{error}"))?;
     Ok(rec)
+}
+
+/// plan 压栈时的「塞种子」入口：在续派基础上拒掉不该被改写意图的状态。
+/// 直接续跑（resume）不走这里，否则失败的任务就无法续跑了。
+pub fn seed_requirement(
+    data: &Path,
+    task_id: &str,
+    update: RequirementUpdate,
+) -> Result<TaskRecord, String> {
+    let rec = load(data, task_id).ok_or("目标任务记录不存在")?;
+    match rec.status {
+        TaskStatus::Blocked => return Err("任务在等回答，塞种子会盖掉待确认问题".into()),
+        TaskStatus::Failed => return Err("任务已失败，先看失败原因再另开任务".into()),
+        _ => {}
+    }
+    merge_requirement(data, task_id, update)
 }
 
 /// 轻量相似判断：ASCII 单词按整词、其余（中文等）按单字作为比较单元；
@@ -2229,6 +2172,34 @@ pub fn similar_request(left: &str, right: &str) -> bool {
     }
     let shared = covered.into_iter().filter(|covered| *covered).count();
     shared >= 3 && shared * 3 >= shorter.len()
+}
+
+/// 双字覆盖率：plan 的步骤标题里有多少相邻字对在候选任务的步骤标题里出现过。
+/// 用量：只有覆盖率 ≥ [`STEP_OVERLAP_THRESHOLD`] 才算「同一批工作」。
+pub const STEP_OVERLAP_THRESHOLD: f64 = 0.5;
+
+fn double_chars(text: &str) -> Vec<(char, char)> {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.windows(2).map(|pair| (pair[0], pair[1])).collect()
+}
+
+pub fn step_overlap(plan_titles: &[String], steps: &[TaskStep]) -> f64 {
+    let left: Vec<(char, char)> = plan_titles
+        .iter()
+        .flat_map(|title| double_chars(title))
+        .collect();
+    if left.is_empty() {
+        return 0.0;
+    }
+    let right: std::collections::HashSet<(char, char)> = steps
+        .iter()
+        .flat_map(|step| double_chars(&step.title))
+        .collect();
+    if right.is_empty() {
+        return 0.0;
+    }
+    let hit = left.iter().filter(|pair| right.contains(pair)).count();
+    hit as f64 / left.len() as f64
 }
 
 fn step_status(s: TodoStatus) -> StepStatus {
@@ -2990,6 +2961,102 @@ mod progress_tests {
         .unwrap_err();
         assert!(rejected.contains("未约定验收项"), "{rejected}");
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn seed_keeps_acceptance_results_and_marks_stale() {
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-seed".into(),
+            goal: "把构建修好".into(),
+            original_request: "把构建修好".into(),
+            acceptance: vec!["构建通过".into()],
+            acceptance_result: vec![AcceptanceResult {
+                text: "构建通过".into(),
+                result: "pass".into(),
+                evidence: "cargo check 通过".into(),
+                ..Default::default()
+            }],
+            status: TaskStatus::Done,
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let seeded = seed_requirement(
+            &data,
+            "fictional-seed",
+            RequirementUpdate {
+                source: "plan fictional-job".into(),
+                text: "顺便把告警也清掉".into(),
+                acceptance: String::new(),
+            },
+        )
+        .unwrap();
+        // 结论留着可核对，只标 stale；Done 退回 Planned 等续跑。
+        assert_eq!(seeded.acceptance_result.len(), 1);
+        assert!(seeded.acceptance_stale);
+        assert_eq!(seeded.status, TaskStatus::Planned);
+        assert!(seeded.goal.contains("把告警也清掉"));
+        // 同一条要求再塞一次不重复追加。
+        let again = seed_requirement(
+            &data,
+            "fictional-seed",
+            RequirementUpdate {
+                source: "plan another-job".into(),
+                text: "顺便把告警也清掉".into(),
+                acceptance: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(again.goal, seeded.goal);
+        assert_eq!(again.requirement_updates.len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn seed_refuses_blocked_task_but_resume_path_still_works() {
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-blocked".into(),
+            goal: "等回答".into(),
+            original_request: "等回答".into(),
+            status: TaskStatus::Blocked,
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let update = RequirementUpdate {
+            source: "plan fictional-job".into(),
+            text: "另外再做点别的".into(),
+            acceptance: String::new(),
+        };
+        assert!(seed_requirement(&data, "fictional-blocked", update.clone()).is_err());
+        // resume 直接续跑不走 seed 门禁，否则阻塞/失败的任务就没法续。
+        assert!(merge_requirement(&data, "fictional-blocked", update).is_ok());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn step_overlap_separates_same_work_from_different_work() {
+        let plan = vec!["改 landing 页首屏".to_string(), "补 mock 数据".to_string()];
+        let same: Vec<TaskStep> = ["改 landing 页首屏", "补 mock 数据"]
+            .iter()
+            .enumerate()
+            .map(|(index, title)| TaskStep {
+                n: index as u32 + 1,
+                title: title.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let other: Vec<TaskStep> = ["归档旧词条", "对齐 mac 笔记"]
+            .iter()
+            .enumerate()
+            .map(|(index, title)| TaskStep {
+                n: index as u32 + 1,
+                title: title.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        assert!(step_overlap(&plan, &same) >= STEP_OVERLAP_THRESHOLD);
+        assert!(step_overlap(&plan, &other) < STEP_OVERLAP_THRESHOLD);
     }
 
     #[test]
