@@ -227,34 +227,6 @@ fn task_owner(data: &Path, job: &Job) -> Option<String> {
         .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
 }
 
-fn looks_like_code_delivery(full: &str) -> bool {
-    let text = crate::agent::job_loop::public_text(full);
-    let lower = text.to_lowercase();
-    if !(text.contains("改动路径")
-        || text.contains("修改文件")
-        || text.contains("实际改动")
-        || lower.contains("changes"))
-    {
-        return false;
-    }
-    text.lines().map(str::trim).any(|line| {
-        let trimmed = line
-            .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
-            .trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let looks_path = (trimmed.contains('/') || trimmed.contains('\\'))
-            && trimmed.chars().any(|c| c.is_ascii_alphabetic())
-            && trimmed.contains('.');
-        looks_path
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-            && !trimmed.starts_with("RUMI_")
-    })
-}
-
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
     match ev {
         crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
@@ -3695,17 +3667,7 @@ impl Inner {
                 }
                 self.mark_blocked(job, &reason);
                 if let Some(task_id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
-                    let cancelled = self.cancel_task_chain_for_followup(&task_id, &job.id);
-                    if cancelled > 0 {
-                        crate::dispatch_log::task::append_log(
-                            &self.data,
-                            &task_id,
-                            "pending_gate",
-                            None,
-                            &job.id,
-                            &format!("检测到待决，已停止同链 {} 条在途任务", cancelled),
-                        );
-                    }
+                    self.stop_chain_on_pending_gate(&task_id, &job.id);
                 }
                 // 评审自身卡住不再二次 queue_review，避免 review→blocked→review 闭环。
                 if job.review_of.is_empty() {
@@ -3769,11 +3731,12 @@ impl Inner {
         {
             return verdict;
         }
+        // 只信显式的 TaskKind::Planned：正文里出现路径或「改动」字样不算编码任务。
+        // 文本猜测曾把只读核查卡按实施类打回（1a2357397bd-161、1a2355a9f6a-13）。
         let record = self.task_record_for_gate(job);
         let implementation = record
             .as_ref()
-            .is_some_and(|rec| rec.kind == crate::dispatch_log::task::TaskKind::Planned)
-            || looks_like_code_delivery(full);
+            .is_some_and(|rec| rec.kind == crate::dispatch_log::task::TaskKind::Planned);
         if implementation {
             // 折写过的卡把做完的步骤移进了 result，此时 steps 为空不等于没计划。
             let planned = record.as_ref().is_some_and(|rec| {
@@ -4184,6 +4147,27 @@ impl Inner {
         );
     }
 
+    /// 门禁打回只在卡上真有待确认问题时才停同链：没有待决只是这一条卡住，不该连坐。
+    /// 早先是无条件取消，一次误判就把同链在途任务一起停掉了。
+    fn stop_chain_on_pending_gate(&mut self, task_id: &str, requester_job: &str) {
+        let confirmed = crate::dispatch_log::task::load(&self.data, task_id)
+            .is_some_and(|record| record.confirmation.is_some());
+        if !confirmed {
+            return;
+        }
+        let cancelled = self.cancel_task_chain_for_followup(task_id, requester_job);
+        if cancelled > 0 {
+            crate::dispatch_log::task::append_log(
+                &self.data,
+                task_id,
+                "pending_gate",
+                None,
+                requester_job,
+                &format!("检测到待决，已停止同链 {} 条在途任务", cancelled),
+            );
+        }
+    }
+
     fn cancel_task_chain_for_followup(&mut self, task_id: &str, requester_job: &str) -> usize {
         let mut cancelled = 0usize;
         let mut queued = Vec::new();
@@ -4314,7 +4298,16 @@ impl Inner {
             self.pending_task_question(&id)
                 .map(|question| (id, question))
         });
-        self.archive(job, "blocked", reason);
+        // 卡上已经折写过「已做」段时不吞掉交付摘要：原因前置，原摘要原样留在后面。
+        let summary = crate::dispatch_log::task::owner(&self.data, &job.id)
+            .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+            .map(|record| record.result)
+            .filter(|result| crate::dispatch_log::task_fold::has_done_section(result));
+        let result = match summary {
+            Some(summary) => format!("{reason}\n\n{}", summary.trim()),
+            None => reason.to_string(),
+        };
+        self.archive(job, "blocked", &result);
         if let Some((id, question)) = pending {
             self.pending_gate_notice(job, &id, &question);
         } else {
