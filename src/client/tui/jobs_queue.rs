@@ -144,6 +144,25 @@ pub(super) fn tracked(
         || queue.iter().any(live)
 }
 
+/// 收下 hub 投来的追问：只认本进程承载的 job（前台槽、任务线常驻槽、以及还在
+/// queue 里没起跑的——起跑后第一个模型调用边界就会取走）。收下返回 true，
+/// 由调用方在 false 时留日志：只认 inflight/side 会让任务线的追问被静默丢掉。
+pub(super) fn absorb_followup(
+    inflight: &Option<Inflight>,
+    side: &Option<Inflight>,
+    backgrounds: &HashMap<String, Inflight>,
+    queue: &VecDeque<JobReq>,
+    job_id: &str,
+    id: &str,
+    text: &str,
+) -> bool {
+    if !tracked(inflight, side, backgrounds, queue, job_id) {
+        return false;
+    }
+    crate::agent::followup::push(job_id, id, text);
+    true
+}
+
 pub(super) enum Admit {
     Start,
     Side,
@@ -366,6 +385,67 @@ mod tests {
             execution_device: String::new(),
             execution_role: String::new(),
         }
+    }
+
+    fn inflight(id: &str) -> Inflight {
+        let (cancel, _) = watch::channel(false);
+        Inflight {
+            cancel,
+            job: job(id, false),
+            gen: 0,
+            log: Arc::new(Mutex::new(RunLog::default())),
+        }
+    }
+
+    /// 任务线的 job 跑在 backgrounds 里，追问必须能落到它的收件箱；
+    /// queue 里的 job 还没起跑，但一定由本进程起，也要先收下。
+    #[test]
+    fn followup_reaches_the_inbox_for_every_slot_this_process_hosts() {
+        let mut backgrounds: HashMap<String, Inflight> = HashMap::new();
+        backgrounds.insert("tui-bg".into(), inflight("tui-bg"));
+        let queue = VecDeque::from([job("tui-queued", false)]);
+        let inflight_slot = Some(inflight("tui-main"));
+        let side = Some(inflight("tui-side"));
+        for id in ["tui-main", "tui-side", "tui-bg", "tui-queued"] {
+            assert!(
+                absorb_followup(
+                    &inflight_slot,
+                    &side,
+                    &backgrounds,
+                    &queue,
+                    id,
+                    "fu",
+                    "问一句"
+                ),
+                "{id} 应算本进程承载"
+            );
+            let got = crate::agent::followup::drain(id);
+            assert_eq!(got.len(), 1, "{id} 的追问应进收件箱");
+            assert_eq!(got[0].text, "问一句");
+        }
+        // 不在本进程的 job 不收：发了也没处取，只会占收件箱。
+        assert!(!absorb_followup(
+            &inflight_slot,
+            &side,
+            &backgrounds,
+            &queue,
+            "tui-elsewhere",
+            "fu",
+            "问一句"
+        ));
+        assert!(crate::agent::followup::drain("tui-elsewhere").is_empty());
+        // 重发帧不是承载：同一 job 的 reissue 不该被当成在跑。
+        let mut retry = VecDeque::from([job("tui-reissued", true)]);
+        assert!(!absorb_followup(
+            &inflight_slot,
+            &side,
+            &backgrounds,
+            &retry,
+            "tui-reissued",
+            "fu",
+            "问一句"
+        ));
+        retry.clear();
     }
 
     #[test]

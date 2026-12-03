@@ -532,6 +532,11 @@ pub(crate) async fn connection_once(
                         ServerMsg::Followup { job_id, id, text } => {
                             if running.jobs.contains_key(&job_id) {
                                 crate::agent::followup::push(&job_id, &id, &text);
+                            } else {
+                                crate::log_err(
+                                    &opts.data,
+                                    &format!("runner 收到不属于本进程的追问，已丢弃：job {job_id}"),
+                                );
                             }
                         }
                         ServerMsg::PlanRejected { job_id, reason } => {

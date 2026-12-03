@@ -638,12 +638,20 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         ref text,
                     } = msg
                     {
-                        if [&inflight, &side]
-                            .into_iter()
-                            .flatten()
-                            .any(|slot| slot.job.job_id == *job_id)
-                        {
-                            crate::agent::followup::push(job_id, id, text);
+                        let held = absorb_followup(
+                            &inflight,
+                            &side,
+                            &backgrounds,
+                            &queue,
+                            job_id,
+                            id,
+                            text,
+                        );
+                        if !held {
+                            crate::log_err(
+                                &opts.data,
+                                &format!("追问没落在本进程任何槽位，已丢弃：job {job_id}"),
+                            );
                         }
                     }
                     if let ServerMsg::PlanRejected {
@@ -651,11 +659,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         ref reason,
                     } = msg
                     {
-                        if [&inflight, &side]
-                            .into_iter()
-                            .flatten()
-                            .any(|slot| slot.job.job_id == *job_id)
-                        {
+                        if tracked(&inflight, &side, &backgrounds, &queue, job_id) {
                             crate::agent::plan_notice::push(job_id, reason);
                         }
                     }

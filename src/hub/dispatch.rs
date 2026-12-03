@@ -510,8 +510,10 @@ impl Inner {
         let Some(job) = self.jobs.get(job_id) else {
             return Err("任务的执行项已不在；请稍后再追问".into());
         };
-        let running = job.life == Life::Inflight && job_host(job) != HUB_CHAT_HOST;
+        // 进程内自己跑的那一轮也算在执行：`HUB_CHAT_HOST` 走进程内直投，不再排除。
+        let running = job.life == Life::Inflight;
         let host = job_host(job).to_string();
+        let in_process = host == HUB_CHAT_HOST;
         let followup_id = format!("fu-{}", nid());
         crate::dispatch_log::task::append_log(
             &self.data,
@@ -535,15 +537,41 @@ impl Inner {
                     scope: job.scope,
                     to: job.to.clone(),
                 });
-            self.send_to(
-                &host,
-                &ServerMsg::Followup {
-                    job_id: job_id.to_string(),
-                    id: followup_id,
-                    text: text.to_string(),
-                },
+            // 本进程自己跑的那轮：直接投进进程内收件箱，和对话线
+            // `attach_chat_followup` 同一条路；别的执行端按连接投递。
+            let delivered = if in_process {
+                crate::agent::followup::push(job_id, &followup_id, text);
+                true
+            } else if self.clients.contains_key(&host) {
+                self.send_to(
+                    &host,
+                    &ServerMsg::Followup {
+                        job_id: job_id.to_string(),
+                        id: followup_id.clone(),
+                        text: text.to_string(),
+                    },
+                );
+                true
+            } else {
+                false
+            };
+            // 定位用：Followup 到底发给了哪条连接、有没有送到。没送到就如实回执，
+            // 别再说「下一次模型调用前插入」——那条追问只能等轮末续跑带上。
+            crate::dispatch_log::task::append_log(
+                &self.data,
+                task_id,
+                "followup_route",
+                None,
+                &followup_id,
+                &format!("host={host} in_process={in_process} delivered={delivered}"),
             );
-            format!("任务 {task_id} 正在执行：追问会在它下一次模型调用前插入这一轮")
+            if delivered {
+                format!("任务 {task_id} 正在执行：追问会在它下一次模型调用前插入这一轮")
+            } else {
+                format!(
+                    "任务 {task_id} 正在执行，但执行端连接不在；这条追问已记在任务线，这一轮结束时会带进下一轮"
+                )
+            }
         } else {
             format!("任务 {task_id} 在排队：开始执行时会带上这条追问")
         };

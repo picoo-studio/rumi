@@ -424,6 +424,67 @@ async fn explicit_task_still_dispatches_to_remote_runner() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
+/// 任务线追问要真投到承载该 job 的那条连接，并在任务线留下投递痕迹。
+#[tokio::test]
+async fn task_followup_reaches_the_running_worker() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "long job".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    alice
+        .send(&ClientMsg::TaskEvent {
+            job_id: job_id.clone(),
+            action: crate::task_ops::CONTINUE_ACTION.into(),
+            target: String::new(),
+            result: "mid-run question".into(),
+        })
+        .await;
+    let ServerMsg::Followup {
+        job_id: delivered_to,
+        text,
+        ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Followup { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(delivered_to, job_id);
+    assert_eq!(text, "mid-run question");
+    // 回执只在真投到位时才说「下一次模型调用前插入」。
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Sys { text, .. } if text.contains("下一次模型调用前插入")),
+    )
+    .await;
+    let route = crate::dispatch_log::task::read_log(&data, &job_id)
+        .into_iter()
+        .find(|line| line["event"] == "followup_route")
+        .expect("任务线要留 followup_route 定位日志");
+    let note = route["note"].as_str().unwrap_or_default();
+    assert!(note.contains("host=worker"), "{note}");
+    assert!(note.contains("delivered=true"), "{note}");
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test]
 async fn bad_token_rejected() {
     let hub = start_hub("127.0.0.1", 0, "secret".into(), scratch())
