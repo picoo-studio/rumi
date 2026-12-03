@@ -279,6 +279,9 @@ pub enum ClientMsg {
         deployment: Option<DeploymentState>,
     },
     Tasks,
+    /// 最近删除：只在用户翻「最近删除」这一档时按需取，不随常规任务快照推送。
+    /// 软删卡有百来条，放进每次快照会把推送撑大一个量级。
+    DeletedTasks,
     TaskAnswer {
         answer: TaskAnswer,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +660,10 @@ pub enum ServerMsg {
         tasks: Vec<Task>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<TaskPool>,
+    },
+    /// 只回给点开「最近删除」的那个客户端，不广播。
+    DeletedTasks {
+        tasks: Vec<Task>,
     },
     Cancel {
         job_id: String,

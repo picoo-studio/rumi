@@ -378,7 +378,7 @@ pub(super) fn handle_key(
                     }
                 }
                 _ => {
-                    if !tasks::wheel(ui, mouse.column, mouse.row, mouse.kind) {
+                    if !tasks::wheel(ui, net_tx, mouse.column, mouse.row, mouse.kind) {
                         wheel(ui, mouse.kind);
                     }
                 }
@@ -446,6 +446,7 @@ fn room_key_tracked(
                 ui.toast = "任务页数据请求没发出去".into();
             }
             let _ = net.try_send(ClientMsg::Crons);
+            let _ = net.try_send(ClientMsg::DeletedTasks);
         }
     };
     if ui.tasks.page == tasks::Page::Tasks && tasks::reassign_key(ui, key, net_tx) {

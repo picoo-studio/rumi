@@ -20,6 +20,8 @@ const CONCLUDED_LOST_NOTE: &str =
     "执行端失联；卡上已有结论，未自动排队。下一步是 verify 结案，或说一声续跑";
 /// 反复失联或执行者未接通时的停留说明。
 const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
+/// 「最近删除」一屏只放这么多条：够翻回误删的那几张，又不至于把一帧拖慢。
+const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
 
 struct TaskJobView {
@@ -1154,6 +1156,14 @@ impl Inner {
         );
         // 普通对话进行中也列在 tasks 里，结束时要撤下，所以每次都推。
         self.publish_tasks();
+    }
+
+    /// 最近删除只回给点开这一档的客户端：软删卡上百条，进常规快照会把推送撑大一个量级。
+    pub(super) fn send_deleted_tasks(&mut self, name: &str) {
+        let person = self.person_of(name);
+        let tasks =
+            crate::dispatch_log::task::view_deleted(&self.data, &person, DELETED_TASKS_LIMIT);
+        self.send_to(name, &ServerMsg::DeletedTasks { tasks });
     }
 
     pub(super) fn send_tasks(&self, name: &str) {

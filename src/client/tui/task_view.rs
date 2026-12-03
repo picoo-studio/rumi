@@ -13,12 +13,14 @@ pub(super) fn group(status: &str) -> usize {
     }
 }
 
-/// 任务列表筛选：只有「活跃」「已结束」两档，和 Notes 的分类标签同一形态。
+/// 任务列表筛选：活跃 / 已结束两档常驻，最近删除只在真有软删卡时出现。
+/// 「最近删除」默认不选中，翻它才向 hub 要一次数据，平时不占推送。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Filter {
     #[default]
     Active,
     Ended,
+    Deleted,
 }
 
 impl Filter {
@@ -26,12 +28,17 @@ impl Filter {
         match self {
             Filter::Active => "活跃",
             Filter::Ended => "已结束",
+            Filter::Deleted => "最近删除",
         }
     }
 
     /// 作用于整个任务列表，不再只过滤某一组。
+    /// 「最近删除」的来源不是状态而是软删标记，由 `tasks::State` 另行判定。
     pub(super) fn matches(self, status: &str) -> bool {
-        ended(status) == matches!(self, Filter::Ended)
+        match self {
+            Filter::Deleted => false,
+            filter => ended(status) == matches!(filter, Filter::Ended),
+        }
     }
 }
 

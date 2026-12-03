@@ -2600,6 +2600,81 @@ pub fn view(
     view_in_repo(data, rows, person, None, None)
 }
 
+/// 「最近删除」：被软删的任务，按最后改动时间新的在前。
+///
+/// 与 [`view`] 分开取数：已删任务的 job 行可能一起没了，按记录直接投影，
+/// 只带列表与详情读得懂的字段。`person` 为空表示不限提出人。
+pub fn view_deleted(data: &Path, person: &str, limit: usize) -> Vec<rumi_core::protocol::Task> {
+    let mut records: Vec<TaskRecord> = matching(data, |record| {
+        record.deleted && (person.is_empty() || record.source.from == person)
+    });
+    records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    records.truncate(limit);
+    records.into_iter().map(task_from_record).collect()
+}
+
+fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
+    use rumi_core::protocol::{Scope, Task};
+    let title = if record.requirement_updates.is_empty() || record.title.trim().is_empty() {
+        record.goal.trim()
+    } else {
+        record.title.trim()
+    };
+    let title = if title.is_empty() {
+        record.title.trim()
+    } else {
+        title
+    };
+    let title = if title.is_empty() {
+        record.id.clone()
+    } else {
+        crate::clip_head(title.lines().next().unwrap_or_default(), 200)
+    };
+    Task {
+        title,
+        id: record.id.clone(),
+        job_id: record
+            .jobs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| record.id.clone()),
+        jobs: record.jobs.clone(),
+        scope: Scope::Room,
+        peer: None,
+        from: record.source.from.clone(),
+        runner: record.runner.clone(),
+        execution_device: record.execution_device.clone(),
+        context_bytes: None,
+        status: record.status.as_str().into(),
+        result: crate::clip_ends(&record.result, 2000),
+        created_ms: record.created_ms,
+        updated_ms: record.updated_ms,
+        priority: record.priority,
+        resources: record.resources.clone(),
+        depends_on: record.depends_on.clone(),
+        queue_order: 0,
+        todos: Vec::new(),
+        kind: kind_str(record.kind).into(),
+        source: record.source.kind.as_str().into(),
+        cursor: record.cursor,
+        steps: if record.steps.is_empty() {
+            record.events.clone()
+        } else {
+            record.steps.clone()
+        },
+        goal: record.goal.clone(),
+        scope_note: record.scope_note.clone(),
+        no_go: record.no_go.clone(),
+        acceptance: record.acceptance.clone(),
+        acceptance_result: record.acceptance_result.clone(),
+        external_links: record.external_links.clone(),
+        cron: cron_of(&record.source.submission_id)
+            .unwrap_or_default()
+            .to_string(),
+        confirmation: record.confirmation.clone(),
+    }
+}
+
 fn view_in_repo(
     data: &Path,
     rows: &[super::JobRecord],
@@ -3310,5 +3385,45 @@ mod progress_tests {
             completion_error(&rec),
             Some("验收依据未通过或缺少证据，不能标记完成")
         );
+    }
+}
+
+#[cfg(test)]
+mod recently_deleted_tests {
+    use super::*;
+
+    fn record(id: &str, deleted: bool, updated_ms: u64) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            title: format!("card-{id}"),
+            goal: format!("goal-{id}"),
+            status: TaskStatus::Paused,
+            updated_ms,
+            created_ms: 1,
+            deleted,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn view_deleted_lists_only_deleted_cards_newest_first() {
+        let data = crate::test_util::scratch();
+        for card in [
+            record("a", true, 10),
+            record("b", false, 30),
+            record("c", true, 20),
+        ] {
+            save(&data, &card).unwrap();
+        }
+        let tasks = view_deleted(&data, "", 20);
+        let ids: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(ids, ["c", "a"], "只列软删卡，新的在前");
+        // 与 view 同一口径：没有续派要求时标题取 goal。
+        assert_eq!(tasks[0].title, "goal-c");
+        assert_eq!(tasks[0].status, "paused");
+        // 一屏上限生效：翻回最近几张就够。
+        assert_eq!(view_deleted(&data, "", 1).len(), 1);
+        // 按提出人过滤时，别人删的卡不下发。
+        assert!(view_deleted(&data, "alice", 20).is_empty());
     }
 }

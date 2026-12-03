@@ -1132,6 +1132,7 @@ impl Inner {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
             }
+            ClientMsg::DeletedTasks => self.send_deleted_tasks(name),
             // 并卡已下线：「把新要求塞进存量任务」走 merge_requirement / seed_requirement，
             // 不改任务身份。协议变体保留，旧客户端不会因未知消息被断连。
             ClientMsg::TaskMerge { .. } => self.send_to(

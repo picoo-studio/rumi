@@ -54,6 +54,8 @@ pub(super) struct State {
     pub(super) hits: Vec<(Rect, Action)>,
     external_links: Vec<(Rect, String)>,
     answers: HashMap<(String, String), AnswerDraft>,
+    /// 最近删除：hub 只在用户翻这一档时下发，平时为空。
+    deleted: Vec<Task>,
     optimistic_deleted: HashMap<String, u64>,
     last_answer: Option<rumi_core::protocol::TaskAnswer>,
     withdrawing: bool,
@@ -238,6 +240,8 @@ const LIST_MIN_COLS: u16 = 24;
 const LIST_MAX_COLS: u16 = 56;
 /// 列表与详情之间的空白列数。
 const PANE_GAP: u16 = 3;
+/// 「最近删除」这一档的组标题：标题行同时是分类标签的落点，没有标题就没有翻档入口。
+const RECENTLY_DELETED: &str = "最近删除";
 /// 详情至少保留的列数；空间不够时优先压缩列表。
 const DETAIL_MIN_COLS: u16 = 36;
 
@@ -249,8 +253,8 @@ enum ListRow {
 }
 
 impl State {
-    /// 筛选标签：活跃恒显示，已结束有内容才出现，避免空标签占位。
-    fn pending_filters(records: &[&Task]) -> Vec<super::task_view::Filter> {
+    /// 筛选标签：活跃恒显示，已结束与最近删除有内容才出现，避免空标签占位。
+    fn pending_filters(&self, records: &[&Task]) -> Vec<super::task_view::Filter> {
         use super::task_view::Filter;
         let mut tabs = vec![Filter::Active];
         if records
@@ -259,17 +263,35 @@ impl State {
         {
             tabs.push(Filter::Ended);
         }
+        if !self.deleted.is_empty() {
+            tabs.push(Filter::Deleted);
+        }
         tabs
     }
 
     /// 列表只呈现当前筛选档位的任务，筛选作用于整个列表而不是某一组。
     fn matches_pending(&self, task: &Task) -> bool {
+        if self.pending_filter == super::task_view::Filter::Deleted {
+            return self.deleted.iter().any(|deleted| deleted.id == task.id);
+        }
         self.pending_filter
             .matches(super::task_view::list_status(task))
+            && !self.deleted.iter().any(|deleted| deleted.id == task.id)
     }
 
     fn list_rows(&self, records: &[&Task]) -> Vec<ListRow> {
         use super::task_view::ListRow as Row;
+
+        // 最近删除不按状态分组：它们已经不在任何状态流转里，按删除时间倒序一列看完。
+        if self.pending_filter == super::task_view::Filter::Deleted {
+            let mut out = vec![ListRow::Header(RECENTLY_DELETED)];
+            out.extend(
+                (0..records.len())
+                    .filter(|index| self.matches_pending(records[*index]))
+                    .map(ListRow::Task),
+            );
+            return out;
+        }
 
         // 先按可见性筛出记录下标，再让 task_view 排分组，避免留下空分组标题。
         let visible: Vec<usize> = (0..records.len())
@@ -403,9 +425,29 @@ impl State {
 
     /// 列表要画的：真实任务 + 预约行，按分组稳定排序。
     fn shown(&self) -> Vec<Task> {
+        if self.pending_filter == super::task_view::Filter::Deleted {
+            let mut deleted = self.deleted.clone();
+            deleted.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+            return deleted;
+        }
         let mut all: Vec<Task> = self.records.iter().chain(&self.bookings).cloned().collect();
         all.sort_by(Self::task_order);
         all
+    }
+
+    /// hub 回的最近删除：只留当前档要看的那批，其它档不受影响。
+    pub(super) fn set_deleted(&mut self, tasks: Vec<Task>) {
+        self.deleted = tasks;
+        if self.pending_filter != super::task_view::Filter::Deleted
+            && !self.deleted.is_empty()
+            && self
+                .deleted
+                .iter()
+                .any(|task| Some(&task.id) == self.selected.as_ref())
+        {
+            // 选中的那条刚好被删了：换到别的档时别让它继续挂在选中位。
+            self.selected = None;
+        }
     }
 
     fn task_order(a: &Task, b: &Task) -> std::cmp::Ordering {
@@ -2114,7 +2156,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         return;
     }
     let records: Vec<_> = records.iter().collect();
-    if !State::pending_filters(&records).contains(&ui.tasks.pending_filter) {
+    if !ui
+        .tasks
+        .pending_filters(&records)
+        .contains(&ui.tasks.pending_filter)
+    {
         ui.tasks.pending_filter = super::task_view::Filter::Active;
     }
     reconcile_ruminations(ui, &records);
@@ -2196,7 +2242,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.offset = ui.tasks.offset.min(ui.tasks.list_max);
         let mut lines = Vec::new();
         let mut pending_tabs = Vec::new();
-        let pending_filters = State::pending_filters(&records);
+        let pending_filters = ui.tasks.pending_filters(&records);
         for (i, row) in rows
             .iter()
             .skip(ui.tasks.offset)
@@ -3880,11 +3926,23 @@ pub(super) fn notes_search_key(ui: &mut UiState, key: KeyEvent) -> bool {
     }
 }
 
-fn set_pending_filter(ui: &mut UiState, filter: super::task_view::Filter) {
+fn set_pending_filter(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    filter: super::task_view::Filter,
+) {
     if ui.tasks.pending_filter == filter {
         return;
     }
     ui.tasks.pending_filter = filter;
+    // 最近删除不随常规快照推送：翻到这一档才向 hub 要，平时不占带宽。
+    if filter == super::task_view::Filter::Deleted {
+        if let Some(net) = net {
+            if net.try_send(ClientMsg::DeletedTasks).is_err() {
+                ui.toast = "最近删除请求没发出去".into();
+            }
+        }
+    }
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
@@ -4007,7 +4065,7 @@ pub(super) fn click_modified(
         .find(|(rect, _)| rect.contains((x, y).into()))
         .map(|(_, action)| action.clone());
     match action {
-        Some(Action::PendingFilter(index)) => set_pending_filter(ui, index),
+        Some(Action::PendingFilter(index)) => set_pending_filter(ui, net, index),
         Some(Action::NoteFilter(filter)) => set_note_filter(ui, filter),
         Some(Action::Select(id)) => {
             if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
@@ -4030,7 +4088,10 @@ pub(super) fn click_modified(
                 } else {
                     ui.tasks.marked.push(id.clone());
                 }
-                ui.toast = format!("已选 {} 项；Cmd+G 续派新增要求，Esc 清空", ui.tasks.marked.len());
+                ui.toast = format!(
+                    "已选 {} 项；Cmd+G 续派新增要求，Esc 清空",
+                    ui.tasks.marked.len()
+                );
             } else {
                 ui.tasks.marked.clear();
             }
@@ -4077,7 +4138,13 @@ pub(super) fn click_modified(
     true
 }
 
-pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> bool {
+pub(super) fn wheel(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    x: u16,
+    y: u16,
+    kind: MouseEventKind,
+) -> bool {
     if ui.tasks.page != Page::Tasks {
         return false;
     }
@@ -4108,7 +4175,7 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
             .iter()
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
             .collect();
-        let filters = State::pending_filters(&records);
+        let filters = ui.tasks.pending_filters(&records);
         let selected = filters
             .iter()
             .position(|filter| *filter == ui.tasks.pending_filter)
@@ -4118,7 +4185,7 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
             MouseEventKind::ScrollUp => selected.saturating_sub(1),
             _ => return true,
         };
-        set_pending_filter(ui, filters[next]);
+        set_pending_filter(ui, net, filters[next]);
         return true;
     }
     let (value, max) = if ui.tasks.detail.contains((x, y).into()) {
@@ -5038,13 +5105,49 @@ mod tests {
         assert_eq!(ended_ids, vec!["fictional-done", "fictional-cancelled"]);
         // 标签只在有已结束任务时出现，活跃恒在首位。
         assert_eq!(
-            State::pending_filters(&refs),
+            state.pending_filters(&refs),
             vec![
                 super::super::task_view::Filter::Active,
                 super::super::task_view::Filter::Ended
             ]
         );
         state.pending_filter = super::super::task_view::Filter::Active;
+    }
+
+    #[test]
+    fn recently_deleted_tab_appears_only_when_something_was_deleted() {
+        use super::super::task_view::Filter;
+        let mut state = State::default();
+        assert_eq!(state.pending_filters(&[]), vec![Filter::Active]);
+        state.set_deleted(vec![task("fictional-deleted", "paused")]);
+        assert_eq!(
+            state.pending_filters(&[]),
+            vec![Filter::Active, Filter::Deleted]
+        );
+        // 默认仍停在活跃：最近删除要自己翻过去才看得到。
+        assert_eq!(state.pending_filter, Filter::Active);
+        assert!(!state.matches_pending(&task("fictional-deleted", "paused")));
+    }
+
+    #[test]
+    fn recently_deleted_rows_are_unlisted_by_status() {
+        use super::super::task_view::Filter;
+        let mut state = State::default();
+        let mut newer = task("fictional-deleted-new", "done");
+        newer.updated_ms = 20;
+        let older = task("fictional-deleted-old", "paused");
+        state.set_deleted(vec![older, newer]);
+        state.pending_filter = Filter::Deleted;
+
+        let shown = state.shown();
+        assert_eq!(shown[0].id, "fictional-deleted-new", "删除时间新的在前");
+        assert!(state.matches_pending(&shown[0]));
+        assert!(!state.matches_pending(&task("fictional-live", "running")));
+
+        let refs: Vec<&Task> = shown.iter().collect();
+        let rows = state.list_rows(&refs);
+        assert_eq!(rows[0], ListRow::Header(RECENTLY_DELETED));
+        assert_eq!(rows.len(), 3, "一个组标题 + 两张卡，不按状态再分组");
     }
 
     fn task(id: &str, status: &str) -> Task {

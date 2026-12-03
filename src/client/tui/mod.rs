@@ -712,6 +712,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 ui.toast = "任务列表请求没发出去".into();
                             }
                             let _ = net.try_send(ClientMsg::Crons);
+                            // 最近删除单独取一次：有软删卡时分类行才会多出这一档。
+                            let _ = net.try_send(ClientMsg::DeletedTasks);
                         }
                     }
                 }

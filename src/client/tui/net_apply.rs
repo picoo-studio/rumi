@@ -134,6 +134,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.tasks.sync(records);
             super::activity::sync_submission(ui);
         }
+        ServerMsg::DeletedTasks { tasks } => ui.tasks.set_deleted(tasks),
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
         }
