@@ -99,11 +99,16 @@ pub(crate) fn write_denial(card_id: &str) -> String {
     format!("写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
 }
 
+/// 追问进模型上下文的字数上限：沿用任务文本进 prompt 的既有口径
+/// （`job_loop::resume_task` 的 6_000 字 `clip_head`，带省略号），
+/// 避免一条超长追问把整轮上下文顶爆；原文本体在收件箱与续跑里不截断。
+pub(crate) const TEXT_MAX_CHARS: usize = 6_000;
+
 /// 插入模型上下文时的原文包装：标明是执行途中收到的追问。
 pub(crate) fn message_text(text: &str) -> String {
     format!(
         "【执行途中收到的追问】\n{}\n（请结合当前进度处理这条追问，再继续本任务。）",
-        text.trim()
+        crate::clip_head(text.trim(), TEXT_MAX_CHARS)
     )
 }
 
@@ -141,6 +146,19 @@ mod tests {
         assert!(take_yield("fiction-job-yield").is_none(), "让位只生效一次");
         clear("fiction-job-yield");
         assert!(write_lock("fiction-job-yield").is_none());
+    }
+
+    #[test]
+    fn oversized_followup_is_clipped_when_wrapped() {
+        let long = "长".repeat(TEXT_MAX_CHARS + 200);
+        let wrapped = message_text(&long);
+        assert!(!wrapped.contains(&long), "超长原文不能整条进上下文");
+        assert!(wrapped.contains('…'), "截断要带省略号");
+        let body = wrapped
+            .trim_start_matches("【执行途中收到的追问】\n")
+            .trim_end_matches("\n（请结合当前进度处理这条追问，再继续本任务。）");
+        assert_eq!(body.chars().count(), TEXT_MAX_CHARS);
+        assert_eq!(message_text("  短追问  "), message_text("短追问"));
     }
 
     #[test]
