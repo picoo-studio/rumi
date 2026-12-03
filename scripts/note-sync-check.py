@@ -6,7 +6,7 @@
 按文件名逐篇比 sha256，不一致就列出来，退出码非 0，让定时任务有东西可报。
 
 只读：只在两边算哈希、读 mtime，不写、不推、不覆盖任何一边的笔记。
-合并仍走人看 hunk（R-跨设备笔记归属 第五节：默认松散耦合，探视即临时）。
+合并仍走人看 hunk（R-跨设备协作与探视 第 1 节：默认松散耦合，探视即临时）。
 
 用法
   scripts/note-sync-check.py                       # 对端取 ~/.rumi/peer.json
@@ -185,7 +185,7 @@ def main(argv):
             return "%s %s %dB" % (side["mtime"], side["sha"], side["size"])
         print("%s | %s | %s | %s" % (r["name"], r["verdict"], cell(r["local"]), cell(r["peer"])))
     print("")
-    print("只报不改：合并按 R-跨设备笔记归属 第五节走人看 hunk，别整篇覆盖。")
+    print("只报不改：合并按 R-跨设备协作与探视 第 1 节走人看 hunk，别整篇覆盖。")
     return 1
 
 
