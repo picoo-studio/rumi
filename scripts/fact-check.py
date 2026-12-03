@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""笔记事实校准：把笔记里的可反驳断言和真实状态对一遍。
+
+只读。四类检查：
+  ref     反引号内的笔记引用是否存在
+  size    文中写的字节数（如 `R-x` 2711B）与文件实际大小是否一致
+  budget  开场注入的条数/字数是否超 2000 字预算（按渲染口径估算，见 --budget）
+  shape   R- 是否缺 summary/date、是否有篇越过体量线
+
+用法：
+  scripts/fact-check.py                # 全量，人读
+  scripts/fact-check.py --json         # 全量，机器读
+  scripts/fact-check.py -p R-笔记治理   # 只校一篇
+  scripts/fact-check.py --strict       # 有漂移即 exit 1（给 cron 门禁用）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+
+NOTES = os.path.expanduser("~/.rumi/notes")
+BUDGET_CHARS = 2000
+R_LINE = 5 * 1024
+P_LINE = 5 * 1024
+OTHER_LINE = 8 * 1024
+SIZE_TOL = 50
+
+REF_RE = re.compile(r"`([RP]-[^`]*?)`")
+SIZE_CLAIM_RE = re.compile(r"([RP]-[^\s`（）()，、。]{2,40})`?[ 　]*[（(]?([\d,]{3,7})B")
+
+
+def parse_front(text: str) -> dict[str, str]:
+    if not text.startswith("---"):
+        return {}
+    out, key = {}, None
+    for line in text.split("\n")[1:]:
+        if line.strip() == "---":
+            break
+        m = re.match(r"^([A-Za-z_][\w-]*):\s*(.*)$", line)
+        if m:
+            key = m.group(1)
+            out[key] = m.group(2).strip()
+        elif key and line.startswith(" "):
+            out[key] += " " + line.strip()
+    return out
+
+
+def load(directory: str) -> dict[str, dict]:
+    notes = {}
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".md"):
+            continue
+        path = os.path.join(directory, name)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        stem = name[:-3]
+        notes[stem] = {
+            "stem": stem,
+            "path": path,
+            "bytes": os.path.getsize(path),
+            "text": text,
+            "fm": parse_front(text),
+            "archived": stem.startswith("Archive-"),
+        }
+    return notes
+
+
+def is_placeholder(name: str) -> bool:
+    return (
+        name in ("R-", "P-")
+        or "*" in name
+        or "<" in name
+        or name.endswith("-")
+        or name.startswith("R-x")
+    )
+
+
+def check_refs(notes: dict) -> list[dict]:
+    out = []
+    for stem, note in notes.items():
+        if note["archived"]:
+            continue
+        for i, line in enumerate(note["text"].split("\n"), 1):
+            if "→" in line:
+                continue  # 改名/合并记录，指名旧篇是正文事实
+            for m in REF_RE.finditer(line):
+                ref = m.group(1).strip()
+                if is_placeholder(ref):
+                    continue
+                if ref in notes:
+                    continue
+                if ref.endswith(".md") and ref[:-3] in notes:
+                    continue
+                out.append({"kind": "ref", "note": stem,
+                            "detail": f"{stem}:{i} 引用的笔记不存在：{ref}"})
+    return out
+
+
+def check_sizes(notes: dict) -> list[dict]:
+    out = []
+    for stem, note in notes.items():
+        if note["archived"]:
+            continue
+        for i, line in enumerate(note["text"].split("\n"), 1):
+            for m in SIZE_CLAIM_RE.finditer(line):
+                ref, claimed = m.group(1).strip(), int(m.group(2).replace(",", ""))
+                target = notes.get(ref) or notes.get(ref[:-3]) if ref.endswith(".md") else notes.get(ref)
+                if not target:
+                    continue
+                if abs(target["bytes"] - claimed) > SIZE_TOL:
+                    out.append({"kind": "size", "note": stem, "ref": ref,
+                                "detail": f"{stem}:{i} 写 {claimed}B，实际 {target['bytes']}B"})
+    return out
+
+
+def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
+    rules = [n for n in notes.values()
+             if n["stem"].startswith("R-") and not n["archived"] and n["fm"].get("summary")]
+    rules.sort(key=lambda n: (-int(n["fm"].get("priority") or 0), n["stem"]))
+    total, kept = 31, 0
+    for n in rules:
+        cost = len(n["stem"]) + len(n["fm"]["summary"]) + 3  # "- 名：摘要"
+        if total + cost > BUDGET_CHARS:
+            break
+        total += cost
+        kept += 1
+    info = {"rules": len(rules), "kept": kept, "chars": total, "left": BUDGET_CHARS - total}
+    out = []
+    if kept < len(rules):
+        dropped = [n["stem"] for n in rules[kept:]]
+        out.append({"kind": "budget", "note": "-",
+                    "detail": f"注入丢 {len(dropped)} 条：{'、'.join(dropped)}"})
+    if show:
+        print(f"[budget] 规则 {len(rules)} 条，进开场 {kept} 条，占 {total}/{BUDGET_CHARS} 字，余 {info['left']}")
+    return out, info
+
+
+def check_shape(notes: dict) -> list[dict]:
+    out = []
+    for stem, note in notes.items():
+        if note["archived"]:
+            continue
+        limit = R_LINE if stem.startswith("R-") else (P_LINE if stem.startswith("P-") else OTHER_LINE)
+        if note["bytes"] > limit:
+            out.append({"kind": "shape", "note": stem,
+                        "detail": f"{stem} {note['bytes']}B 超 {limit // 1024}KB 线"})
+        if stem.startswith(("R-", "P-")) and not note["fm"].get("date"):
+            out.append({"kind": "meta", "note": stem, "detail": f"{stem} 缺 date:"})
+        if stem.startswith("P-") and not note["fm"].get("summary"):
+            out.append({"kind": "meta", "note": stem, "detail": f"{stem} 缺 summary:"})
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-d", "--dir", default=NOTES)
+    ap.add_argument("-p", "--note", help="只校这一篇（文件名去掉 .md）")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--budget", action="store_true", help="打印注入预算明细")
+    ap.add_argument("--strict", action="store_true", help="有漂移就 exit 1")
+    args = ap.parse_args()
+
+    notes = load(args.dir)
+    if args.note:
+        keep = {args.note}
+        notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
+    findings = check_refs(notes) + check_sizes(notes) + check_shape(notes)
+    budget_findings, info = check_budget(notes, show=args.budget)
+    findings += budget_findings
+
+    if args.json:
+        print(json.dumps({"findings": findings, "budget": info}, ensure_ascii=False, indent=2))
+    else:
+        by_kind: dict[str, list[dict]] = {}
+        for f in findings:
+            by_kind.setdefault(f["kind"], []).append(f)
+        print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 条 {info['chars']}/{BUDGET_CHARS} 字"
+              f"｜漂移 {len(findings)} 处")
+        for kind in ("ref", "size", "budget", "shape", "meta"):
+            for f in by_kind.get(kind, []):
+                print(f"  [{kind}] {f['detail']}")
+    return 1 if (args.strict and findings) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
