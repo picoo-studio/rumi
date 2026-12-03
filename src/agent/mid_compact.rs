@@ -6,6 +6,10 @@
 //! 追问也在这里插入（同一个 hook 独占 history 补丁，避免两个 hook 互相覆盖）：
 //! 顺序固定为“先按需压缩原历史，再把追问原文插回去”。压缩只看原历史，
 //! 追问永远以原文保留在压缩结果之后，不会被摘要吞掉。
+//!
+//! 越过预算时先做轮内压缩（[`trim_tool_results`]）：只砍中间工具结果的正文，
+//! 不动用户消息、不动尾段最近一轮、不改消息条数与顺序，一次本地改写就能把
+//! 请求体收回预算内；只有它砍不动（中间没有长工具结果）才走摘要压缩。
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -16,6 +20,7 @@ use rig_agent::agent::{
 };
 use rig_core::completion::Message;
 use rig_core::effect::EffectKind;
+use rig_core::message::{ToolResultContent, UserContent};
 use tokio::sync::{mpsc, watch};
 
 use crate::agent::archive::Rec;
@@ -58,6 +63,12 @@ enum MidPlan {
     Continue,
     Reuse(Vec<Message>),
     Compact {
+        history: Vec<Message>,
+        tokens: u64,
+        source_len: usize,
+    },
+    /// 轮内压缩：中间工具结果已收，历史结构与条数不变。
+    Trim {
         history: Vec<Message>,
         tokens: u64,
         source_len: usize,
@@ -163,6 +174,15 @@ impl AgentHook for MidCompactHook {
                 (Some(base), None)
             }
             MidPlan::Reuse(history) => {
+                let view = self.state.lock().unwrap().view_bounds();
+                (Some(history), view)
+            }
+            MidPlan::Trim {
+                history,
+                tokens,
+                source_len,
+            } => {
+                self.record_trim(tokens, &history, source_len).await;
                 let view = self.state.lock().unwrap().view_bounds();
                 (Some(history), view)
             }
@@ -295,6 +315,43 @@ impl MidCompactHook {
         }
     }
 
+    /// 轮内压缩落地：把裁剪结果记成压缩视图（后续边界继续复用它），
+    /// 真实 token 数作废——请求体已经变了，下一次边界重新量。
+    async fn record_trim(&self, tokens_before: u64, history: &[Message], source_len: usize) {
+        let tokens_after = estimate_tokens_of_messages(history);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.last_real_input_tokens = None;
+            state.view = Some(CompactedView {
+                history: history.to_vec(),
+                source_len,
+            });
+        }
+        self.log_trim(tokens_before, tokens_after, history.len());
+        let _ = self
+            .tx
+            .send(Ev::Milestone(format!(
+                "轮内压缩：中间工具结果已收，估算 {tokens_before} → {tokens_after} token"
+            )))
+            .await;
+    }
+
+    fn log_trim(&self, tokens_before: u64, tokens_after: u64, messages: usize) {
+        let Some(rec) = &self.rec else {
+            return;
+        };
+        let body = serde_json::json!({
+            "type": "rig.memory",
+            "mid_run": true,
+            "trimmed": true,
+            "compacted": false,
+            "history_messages": messages,
+            "tokens_before": tokens_before,
+            "tokens_after": tokens_after,
+        });
+        rec.event(&body.to_string());
+    }
+
     fn log_compact(&self, tokens_before: u64, tokens_after: u64, elapsed_ms: u64, messages: usize) {
         let Some(rec) = &self.rec else {
             return;
@@ -416,6 +473,14 @@ impl MidCompactState {
             .compaction()
             .should_compact(tokens, settings.context_window_tokens);
         if should {
+            // 先做便宜的轮内压缩；砍不动才付摘要那一次网关调用。
+            if let Some(history) = trim_tool_results(&effective, settings.keep_recent_tokens) {
+                return MidPlan::Trim {
+                    history,
+                    tokens,
+                    source_len: event.history.len(),
+                };
+            }
             MidPlan::Compact {
                 history: effective,
                 tokens,
@@ -465,6 +530,96 @@ impl MidCompactState {
 
 fn crate_estimate_one(message: &Message) -> u64 {
     estimate_tokens_of_messages(std::slice::from_ref(message))
+}
+
+/// 轮内压缩的裁剪口径：中间工具结果只留开头这些字符。
+const TRIM_TOOL_HEAD_CHARS: usize = 400;
+/// ……和结尾这些字符。开头给命令/标题，结尾给报错与汇总。
+const TRIM_TOOL_TAIL_CHARS: usize = 200;
+/// 短于这个长度的工具结果不碰，免得把正常小输出截成噪声。
+const TRIM_TOOL_MIN_CHARS: usize = TRIM_TOOL_HEAD_CHARS + TRIM_TOOL_TAIL_CHARS + 200;
+
+/// 轮内压缩：长工具链里每一次模型调用都会把整段历史重发，工具结果又只增不减，
+/// 一轮下来请求体能涨到十倍。这里只砍中间工具结果的正文：
+///
+/// - 不动用户消息（`UserContent::Text`）——那是任务本身和追问原文；
+/// - 不动 `keep_recent_tokens` 尾段——最近一轮的工具结果要原样给模型；
+/// - 不改条数、不换顺序、不碰 assistant 的工具调用参数，工具调用与结果的配对原样保留。
+///
+/// 返回 `None` 表示中间已经没有可砍的长工具结果，交给摘要压缩。
+pub(crate) fn trim_tool_results(
+    history: &[Message],
+    keep_recent_tokens: u64,
+) -> Option<Vec<Message>> {
+    let first_kept = recent_start(history, keep_recent_tokens);
+    let mut changed = false;
+    let mut out = Vec::with_capacity(history.len());
+    for (index, message) in history.iter().enumerate() {
+        if index < first_kept {
+            if let Some(trimmed) = trim_message(message) {
+                changed = true;
+                out.push(trimmed);
+                continue;
+            }
+        }
+        out.push(message.clone());
+    }
+    changed.then_some(out)
+}
+
+/// 尾段起点：从后往前累到 `keep_recent_tokens`，更早的消息才允许裁剪。
+fn recent_start(history: &[Message], keep_recent_tokens: u64) -> usize {
+    let mut tokens = 0u64;
+    let mut start = history.len();
+    while start > 0 {
+        let next = estimate_tokens_of_messages(&history[start - 1..start]);
+        if tokens.saturating_add(next) > keep_recent_tokens {
+            break;
+        }
+        tokens = tokens.saturating_add(next);
+        start -= 1;
+    }
+    start
+}
+
+fn trim_message(message: &Message) -> Option<Message> {
+    let Message::User { content } = message else {
+        return None;
+    };
+    let mut changed = false;
+    let content: Vec<UserContent> = content
+        .iter()
+        .map(|item| match item {
+            UserContent::ToolResult(result) => {
+                let mut result = result.clone();
+                for part in &mut result.content {
+                    let ToolResultContent::Text(text) = part else {
+                        continue;
+                    };
+                    if let Some(clipped) = clip_tool_text(&text.text) {
+                        *text = clipped.into();
+                        changed = true;
+                    }
+                }
+                UserContent::ToolResult(result)
+            }
+            other => other.clone(),
+        })
+        .collect();
+    changed.then_some(Message::User { content })
+}
+
+fn clip_tool_text(text: &str) -> Option<String> {
+    let chars = text.chars().count();
+    if chars <= TRIM_TOOL_MIN_CHARS {
+        return None;
+    }
+    let head: String = text.chars().take(TRIM_TOOL_HEAD_CHARS).collect();
+    let tail: String = text.chars().skip(chars - TRIM_TOOL_TAIL_CHARS).collect();
+    let dropped = chars - TRIM_TOOL_HEAD_CHARS - TRIM_TOOL_TAIL_CHARS;
+    Some(format!(
+        "{head}\n…（轮内压缩：中间 {dropped} 字已省，原 {chars} 字；要全文就重新调用工具）…\n{tail}"
+    ))
 }
 
 /// 本轮已收到的追问。跨步骤保留：rig 的 history 补丁只对当次调用生效，
@@ -830,5 +985,172 @@ mod long_task_tests {
         assert!(text.contains("3 分钟"));
         assert!(text.contains("整理星砂档案"));
         assert!(text.contains("s1"));
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use rig_core::completion::{AssistantContent, AssistantMessage};
+    use rig_core::message::{CallId, ToolName};
+
+    fn settings() -> MemorySettings {
+        MemorySettings {
+            context_window_tokens: 128_000,
+            reserve_tokens: 32_000,
+            keep_recent_tokens: 20_000,
+        }
+    }
+
+    /// 一对「工具调用 + 工具结果」，结果正文 `chars` 字。
+    fn tool_turn(index: usize, chars: usize) -> Vec<Message> {
+        let name = ToolName::new("shell").expect("valid tool name");
+        let call = Message::Assistant(AssistantMessage::new(vec![AssistantContent::tool_call(
+            format!("call{index}"),
+            name.clone(),
+            serde_json::json!({"command": "cargo test"}),
+        )]));
+        let mut result = String::new();
+        while result.chars().count() < chars {
+            result.push_str("工具输出一行内容 ");
+        }
+        let out = Message::tool_result(CallId::from_wire(format!("call{index}")), name, result);
+        vec![call, out]
+    }
+
+    fn chain(turns: usize, chars: usize) -> Vec<Message> {
+        let mut history = vec![Message::user("开始干活，把结果都记下来")];
+        for index in 0..turns {
+            history.extend(tool_turn(index, chars));
+        }
+        history
+    }
+
+    fn texts(message: &Message) -> Vec<String> {
+        message
+            .results()
+            .flat_map(|result| result.content.iter())
+            .map(|part| match part {
+                ToolResultContent::Text(text) => text.text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn plan_for(history: &[Message], real_tokens: u64) -> MidPlan {
+        let state = MidCompactState {
+            last_real_input_tokens: Some(real_tokens),
+            last_real_sent_len: history.len().saturating_sub(2),
+            pending_sent_len: 0,
+            view: None,
+            started: Instant::now(),
+            plan: None,
+            gate: PromoteGate::new(),
+        };
+        let arcs: Vec<Arc<Message>> = history.iter().cloned().map(Arc::new).collect();
+        let prompt = Message::user("继续");
+        let event = CompletionCallEvent {
+            prompt: &prompt,
+            history: &arcs,
+            turn: 9,
+        };
+        state.plan(event, settings(), 0)
+    }
+
+    /// 触发一例：长工具链越过预算，轮内压缩先于摘要压缩出面。
+    #[test]
+    fn long_tool_chain_triggers_mid_run_trim() {
+        let history = chain(40, 3_000);
+        let before = estimate_tokens_of_messages(&history);
+        let MidPlan::Trim {
+            history: trimmed,
+            tokens,
+            source_len,
+        } = plan_for(&history, 140_000)
+        else {
+            panic!("越过预算应走轮内压缩");
+        };
+        assert_eq!(source_len, history.len(), "视图要覆盖整段原历史");
+        assert!(tokens > 96_000, "tokens={tokens}");
+        assert_eq!(trimmed.len(), history.len(), "条数与顺序不变，只换正文");
+        let after = estimate_tokens_of_messages(&trimmed);
+        assert!(after < before / 2, "before={before} after={after}");
+    }
+
+    /// 不触发一例：没越过预算就一个字都不动。
+    #[test]
+    fn short_chain_stays_untouched() {
+        let history = chain(2, 3_000);
+        assert!(matches!(plan_for(&history, 9_000), MidPlan::Continue));
+        assert!(
+            trim_tool_results(&history, 20_000).is_none(),
+            "尾段预算内不该有可砍的内容"
+        );
+    }
+
+    /// 压缩后请求体字节数确实下降，且结构与用户消息原样。
+    #[test]
+    fn trim_shrinks_request_body_and_keeps_user_text() {
+        let history = chain(40, 3_000);
+        let trimmed = trim_tool_results(&history, 20_000).expect("有可砍的工具结果");
+        let before = serde_json::to_string(&history).expect("serialize").len();
+        let after = serde_json::to_string(&trimmed).expect("serialize").len();
+        assert!(after < before / 2, "before={before} after={after}");
+        assert_eq!(
+            history[0].rag_text().unwrap_or_default(),
+            trimmed[0].rag_text().unwrap_or_default(),
+            "用户消息不动"
+        );
+        for (index, (old, new)) in history.iter().zip(trimmed.iter()).enumerate() {
+            assert_eq!(
+                std::mem::discriminant(old),
+                std::mem::discriminant(new),
+                "第 {index} 条消息类型变了"
+            );
+            assert_eq!(
+                texts(old).len(),
+                texts(new).len(),
+                "第 {index} 条消息的工具结果条目数变了"
+            );
+        }
+        let clipped = texts(&trimmed[2]).concat();
+        assert!(clipped.contains("轮内压缩"), "{clipped}");
+        assert!(
+            clipped.chars().count() < 1_000,
+            "{}",
+            clipped.chars().count()
+        );
+    }
+
+    /// 最近一轮原样：尾段预算内的工具结果不被裁。
+    #[test]
+    fn recent_turn_is_kept_verbatim() {
+        let history = chain(40, 3_000);
+        let trimmed = trim_tool_results(&history, 20_000).expect("有可砍的工具结果");
+        let tail_start = recent_start(&history, 20_000);
+        assert!(tail_start > 0 && tail_start < history.len());
+        for index in tail_start..history.len() {
+            assert_eq!(
+                serde_json::to_string(&history[index]).unwrap(),
+                serde_json::to_string(&trimmed[index]).unwrap(),
+                "第 {index} 条在尾段预算内，不该动"
+            );
+        }
+        assert_ne!(
+            serde_json::to_string(&history[2]).unwrap(),
+            serde_json::to_string(&trimmed[2]).unwrap(),
+            "尾段之前的工具结果要被裁"
+        );
+    }
+
+    /// 中间已经没有长工具结果时，返回 None，让摘要压缩接手。
+    #[test]
+    fn nothing_left_to_trim_falls_back_to_summary() {
+        let history = chain(40, 600);
+        assert!(trim_tool_results(&history, 20_000).is_none());
+        assert!(matches!(
+            plan_for(&history, 140_000),
+            MidPlan::Compact { .. }
+        ));
     }
 }
