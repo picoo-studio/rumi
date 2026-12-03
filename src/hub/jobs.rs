@@ -2836,6 +2836,15 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Option<String> {
+        // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
+        // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
+        if flags.chat && flags.review_of.is_empty() && flags.images.is_empty() {
+            if let Some(card_id) =
+                self.answer_pending_question(runner, scope, asker, to.as_deref(), &text)
+            {
+                return Some(card_id);
+            }
+        }
         if flags.review_of.is_empty()
             && flags.images.is_empty()
             && self.is_progress_query(asker, scope, &text)
@@ -3451,14 +3460,17 @@ impl Inner {
             return;
         }
         if job.chat {
+            let conclusion = crate::agent::job_loop::public_text(&full);
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                crate::agent::job_loop::public_text(&full),
+                conclusion.clone(),
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
             if phase == Phase::Done {
+                // 这轮以选项式提问收尾就落一条待答记录：下一句短回复才有指代可查。
+                self.remember_pending_question(&job, &conclusion);
                 self.retire_superseded_queued_jobs(&job);
             }
             self.promote(&job.runner);
@@ -5515,6 +5527,192 @@ mod lane_reclaim_tests {
                 "新消息还排在那张让位卡后面：{reason}"
             );
             assert!(card.starts_with(|ch: char| ch.is_ascii_hexdigit()));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    const PENDING_QUESTION: &str =
+        "两个做法，你选哪个？\nA. 现在就把待答记录做成落盘文件\nB. 先只做解析，落盘以后再补";
+
+    /// 一轮对话以选项式提问收尾：落一条待答记录（走真实解析，不手搓记录）。
+    fn ask_with_options(inner: &mut Inner) -> String {
+        let asked = chat_message(inner, "要不要做待答记录");
+        let job = inner.jobs.get(&asked).unwrap().clone();
+        inner.remember_pending_question(&job, PENDING_QUESTION);
+        asked
+    }
+
+    /// 用户下一条消息（对话线）。
+    fn say(inner: &mut Inner, text: &str) -> Option<String> {
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        inner.assign(
+            "fiction-executor",
+            Scope::Room,
+            "fiction-owner",
+            None,
+            text.into(),
+            flags,
+        )
+    }
+
+    /// 有命中待答记录：单字回复建 1 张停在 planned 的卡，不占对话 lane。
+    #[tokio::test]
+    async fn short_reply_to_a_pending_question_becomes_a_planned_card() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        use crate::hub::pending_question::{self, PendingStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            ask_with_options(&mut inner);
+            let pending = pending_question::load(&data);
+            assert_eq!(pending.len(), 1, "提问时就该落一条待答记录");
+            assert_eq!(pending[0].status, PendingStatus::Pending);
+            assert_eq!(pending[0].prompt, "两个做法，你选哪个？");
+            assert_eq!(pending[0].options.len(), 2);
+            assert!(!pending[0].version.is_empty(), "记录要有版本");
+            let before = task::list(&data).len();
+            let jobs_before = inner.jobs.len();
+            let card = say(&mut inner, "B").expect("命中待答记录就该建卡");
+            let record = task::load(&data, &card).expect("卡要落盘");
+            assert_eq!(task::list(&data).len(), before + 1, "只该建 1 张卡");
+            assert_eq!(record.status, TaskStatus::Planned, "停在待开始，不排队");
+            assert_eq!(inner.jobs.len(), jobs_before, "短回复不占对话 lane");
+            assert!(record.goal.contains("你选哪个"), "{}", record.goal);
+            assert!(
+                record.goal.contains("A. 现在就把待答记录做成落盘文件"),
+                "{}",
+                record.goal
+            );
+            assert!(
+                record
+                    .goal
+                    .contains("被选答案：B（先只做解析，落盘以后再补）"),
+                "{}",
+                record.goal
+            );
+            assert!(!record.steps.is_empty(), "卡要有步骤");
+            assert!(!record.acceptance.is_empty(), "卡要有验收");
+            assert!(
+                inner.room.iter().any(|line| matches!(
+                    line,
+                    Hist::Sys { text, .. } if text.contains("已建卡") && text.contains(&card)
+                )),
+                "房间要回一行「已建卡 X，结论在卡里」"
+            );
+            assert_eq!(
+                pending_question::load(&data)[0].status,
+                PendingStatus::Answered,
+                "答过的记录要标记掉"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 卡先停一步：建出来不排期，等人扫一眼再放行（放行后才有 job 挂上去）。
+    #[tokio::test]
+    async fn pending_card_stays_planned_until_someone_starts_it() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            ask_with_options(&mut inner);
+            let card = say(&mut inner, "A").expect("第一次命中");
+            let attached = |inner: &Inner, data: &std::path::Path| {
+                inner
+                    .jobs
+                    .values()
+                    .any(|job| task::owner(data, &job.id).as_deref() == Some(card.as_str()))
+            };
+            assert!(!attached(&inner, &data), "建卡时不该顺手排期：先停在待开始");
+            assert_eq!(
+                task::load(&data, &card).unwrap().status,
+                TaskStatus::Planned
+            );
+            inner
+                .control_task(
+                    "fiction-owner",
+                    &card,
+                    rumi_core::protocol::TaskAction::Start,
+                )
+                .expect("人扫一眼后能放行");
+            assert!(attached(&inner, &data), "放行后该有一条 job 挂在卡上");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 没有待答记录：问候和单字都不建卡。
+    #[tokio::test]
+    async fn messages_without_a_pending_question_build_no_card() {
+        use crate::dispatch_log::task;
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let before = task::list(&data).len();
+            let job = say(&mut inner, "hey").expect("普通对话照旧派发");
+            assert!(inner.jobs.contains_key(&job), "该是一轮普通对话");
+            say(&mut inner, "A");
+            assert_eq!(task::list(&data).len(), before, "没有待答记录就 0 张卡");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 有记录但回复是寒暄或跑题：不建卡，记录还留着等真回复。
+    #[tokio::test]
+    async fn greeting_does_not_consume_a_pending_question() {
+        use crate::dispatch_log::task;
+        use crate::hub::pending_question::{self, PendingStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            ask_with_options(&mut inner);
+            let before = task::list(&data).len();
+            say(&mut inner, "hey");
+            say(&mut inner, "你说是不是");
+            assert_eq!(task::list(&data).len(), before, "寒暄不该建卡");
+            assert_eq!(
+                pending_question::load(&data)[0].status,
+                PendingStatus::Pending,
+                "记录还等着真回复"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 同一条待答记录只解释一次：第二次回复不再建卡。
+    #[tokio::test]
+    async fn the_same_pending_question_never_builds_a_second_card() {
+        use crate::dispatch_log::task;
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            ask_with_options(&mut inner);
+            let before = task::list(&data).len();
+            say(&mut inner, "A").expect("第一次命中");
+            let count = task::list(&data).len();
+            assert_eq!(count, before + 1);
+            say(&mut inner, "A");
+            assert_eq!(task::list(&data).len(), count, "第二次不该再建卡");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
