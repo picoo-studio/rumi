@@ -1,7 +1,9 @@
 //! 词条库：两个来源——`notes/R-<词条名>.md` 里 frontmatter 写 `entry: true` 的篇，
 //! 以及 `notes/R-dictionary.md` 里的旧表格。一篇一词条是正路，表只为兼容旧数据。
 //!
-//! 篇形态：篇名去掉 `R-` 前缀即词条名，正文第一句即定义，`来源：X · 日期` 行给出来源与登记日。
+//! 篇形态：篇名去掉 `R-` 前缀即词条名；定义优先取 frontmatter `summary:`（规则篇的概念解释
+//! 就写在 summary 里），没有 summary 才取正文第一句；`来源：X · 日期` 行给出来源与登记日。
+//! 规则篇与纯词条一视同仁：名字就是词条，summary 就是解释，一个概念只留一篇。
 //! 同名时篇优先，表格行只补篇里没有的词条。
 //!
 //! 表格形态（兼容）：既有四列（词条 / 定义 / 来源 / 登记日）之后，可加一列可选
@@ -256,14 +258,29 @@ fn is_note_name(name: &str) -> bool {
         && name.len() > ENTRY_PREFIX.len() + ENTRY_EXT.len()
 }
 
-/// 只有 frontmatter 明写 `entry: true` 的篇才算词条；规则篇即便没写 summary 也不误收。
+/// 只有 frontmatter 明写 `entry: true` 的篇才算词条；规则篇与纯词条同一判据。
+/// 定义优先取 `summary:`——规则篇的概念解释就写在那里，正文首段是职责行、口语化成不了定义。
 fn entry_from_note(path: &Path, content: &str) -> Option<DictEntry> {
     let (fields, body) = split_frontmatter(content);
     if !fields.get("entry").is_some_and(|value| is_true(value)) {
         return None;
     }
     let term = term_from_path(path)?;
-    let (definition, source, registered) = note_body_parts(body);
+    let (body_definition, body_source, body_registered) = note_body_parts(body);
+    let from_summary = fields
+        .get("summary")
+        .and_then(|raw| summary_definition(raw));
+    let (definition, source, registered) = match from_summary {
+        Some(definition) => (
+            definition,
+            "规则摘要".to_string(),
+            fields
+                .get("date")
+                .map(|d| d.trim().to_string())
+                .unwrap_or(body_registered),
+        ),
+        None => (body_definition, body_source, body_registered),
+    };
     Some(DictEntry {
         term,
         definition,
@@ -271,6 +288,28 @@ fn entry_from_note(path: &Path, content: &str) -> Option<DictEntry> {
         registered,
         link: fields.get("link").and_then(|raw| parse_link(raw)),
     })
+}
+
+/// 词条定义的长度上限：弹窗一行放得下，也逼 summary 第一分句就说清是什么。
+const DEFINITION_MAX_CHARS: usize = 48;
+
+/// summary 当定义：取第一个分句，再按字符数截断，超出加省略号。
+fn summary_definition(raw: &str) -> Option<String> {
+    let text = raw.trim().trim_start_matches('-').trim();
+    if text.is_empty() {
+        return None;
+    }
+    let head = text
+        .split(['；', ';', '。'])
+        .map(str::trim)
+        .find(|part| !part.is_empty())
+        .unwrap_or(text);
+    if head.chars().count() <= DEFINITION_MAX_CHARS {
+        return Some(head.to_string());
+    }
+    let mut out: String = head.chars().take(DEFINITION_MAX_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
 }
 
 fn is_true(value: &str) -> bool {
@@ -647,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn entry_notes_become_entries_and_rules_stay_out() {
+    fn entry_notes_become_entries_and_unflagged_rules_stay_out() {
         let dir = temp_notes("entries");
         fs::write(
             dir.join("R-AIDE.md"),
@@ -660,7 +699,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.join("R-code-workflow.md"),
+            dir.join("R-代码改动.md"),
             "---\nsummary: 代码改动六约\npriority: 36\n---\n# 代码改动六约\n\n正文\n",
         )
         .unwrap();
@@ -678,7 +717,30 @@ mod tests {
         assert_eq!(aide.source, "maxiot 官网");
         assert_eq!(aide.registered, "2026-11-29");
         assert!(dict.lookup("Grok Bot").is_some());
-        assert!(dict.lookup("code-workflow").is_none());
+        assert!(dict.lookup("代码改动").is_none());
+    }
+
+    #[test]
+    fn rule_note_with_entry_uses_summary_as_definition() {
+        let dir = temp_notes("rule-entry");
+        fs::write(
+            dir.join("R-决策边界.md"),
+            "---\npriority: 50\nentry: true\nsummary: 判定链：禁止→越权→改形态→难回滚→自决；后续分句不进定义\ndate: 2026-12-04\n---\n# 决策边界\n\n- **管什么**：这条不该当定义\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("R-长摘要.md"),
+            "---\nentry: true\nsummary: 一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\ndate: 2026-12-04\n---\n# 长摘要\n\n正文\n",
+        )
+        .unwrap();
+        let dict = fresh(&dir);
+        let rule = dict.lookup("决策边界").expect("规则篇也是词条");
+        assert_eq!(rule.definition, "判定链：禁止→越权→改形态→难回滚→自决");
+        assert_eq!(rule.source, "规则摘要");
+        assert_eq!(rule.registered, "2026-12-04");
+        let long = dict.lookup("长摘要").expect("长摘要");
+        assert_eq!(long.definition.chars().count(), 48);
+        assert!(long.definition.ends_with('…'));
     }
 
     #[test]

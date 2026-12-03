@@ -961,7 +961,7 @@ mod tests {
         let mut state = State::default();
         state.set_entries(vec![
             entry("P-Notes筛选优化.md", 30),
-            entry("R-decision-boundary.md", 20),
+            entry("R-决策边界.md", 20),
             entry("R-notes-rule.md", 10),
         ]);
         state.set_query("notes".into());
@@ -976,7 +976,7 @@ mod tests {
         state.clear_search();
         assert_eq!(names(&state), ["P-Notes筛选优化.md"]);
         state.set_filter(Filter::Resources);
-        assert_eq!(names(&state), ["R-decision-boundary.md", "R-notes-rule.md"]);
+        assert_eq!(names(&state), ["R-notes-rule.md", "R-决策边界.md"]);
     }
 
     #[test]
