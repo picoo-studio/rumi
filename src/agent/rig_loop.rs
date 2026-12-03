@@ -547,12 +547,22 @@ mod tests {
     #[test]
     fn rig_preamble_includes_slim_rumi_rules() {
         assert!(RIG_PREAMBLE.contains("rumi 是编排工作台"));
-        // 上限 2.1KB：全文 2045B，留 130B 给措辞微调（改到超限就该先删冗余再加）。
+        // 骨架上限 1.8KB：全文 1730B，留 50B 微调。这是硬闸——`agents/` 编进二进制
+        // （`include_str!`），改一次要重编重起；行为判据一律下沉到 R- 笔记（运行期可改、
+        // 跨设备同步）。要加内容先删冗余或写进 R-，不要抬这个上限。
         assert!(
-            RIG_PREAMBLE.len() <= 2_176,
+            RIG_PREAMBLE.len() <= 1_780,
             "RIG_PREAMBLE is {} B",
             RIG_PREAMBLE.len()
         );
+    }
+
+    /// 权威顺序：细则冲突以 R- 为准。骨架只留身份、判定链编号与沟通形态。
+    #[test]
+    fn rule_notes_win_over_skeleton_on_conflict() {
+        assert!(RIG_PREAMBLE.contains("以 R- 为准"));
+        assert!(RIG_PREAMBLE.contains("补读序"));
+        assert!(RIG_PREAMBLE.contains("agents/tool-graph.md"));
     }
 
     /// 决策段必须是单条有序判定链：命中即定、序号唯一，否则段与段之间的口径会打架。
