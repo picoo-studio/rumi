@@ -1,6 +1,10 @@
-//! 词条库：解析 `notes/R-dictionary.md`，并按已定规则在正文里匹配。
+//! 词条库：两个来源——`notes/R-<词条名>.md` 里 frontmatter 写 `entry: true` 的篇，
+//! 以及 `notes/R-dictionary.md` 里的旧表格。一篇一词条是正路，表只为兼容旧数据。
 //!
-//! 表格在既有四列（词条 / 定义 / 来源 / 登记日）之后，可加一列可选
+//! 篇形态：篇名去掉 `R-` 前缀即词条名，正文第一句即定义，`来源：X · 日期` 行给出来源与登记日。
+//! 同名时篇优先，表格行只补篇里没有的词条。
+//!
+//! 表格形态（兼容）：既有四列（词条 / 定义 / 来源 / 登记日）之后，可加一列可选
 //! `link: <kind>:<target>`。旧条目不带该列或该格为空，无需迁移。
 //!
 //! kind（本次只解析并带出，不动作、不做成可点）：
@@ -12,9 +16,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::agent::rule_notes::split_frontmatter;
 
 pub(super) const DICTIONARY_FILE: &str = "R-dictionary.md";
+const ENTRY_PREFIX: &str = "R-";
+const ENTRY_EXT: &str = ".md";
+/// 绘制每帧都会调 refresh；词条目录按秒级节流，同一秒内的重绘不重复 stat。
+const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum LinkKind {
@@ -57,22 +67,23 @@ pub(super) struct DictEntry {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Dictionary {
     entries: Vec<DictEntry>,
-    loaded: Option<(PathBuf, Option<SystemTime>)>,
+    /// 表格缓存：路径、mtime、解析结果。
+    table: Option<(PathBuf, Option<SystemTime>, Vec<DictEntry>)>,
+    /// 词条篇缓存：目录签名与解析结果。
+    notes: Option<NoteCache>,
+    /// 上次扫目录的时刻，用于节流。
+    checked_at: Option<Instant>,
 }
+
+/// 词条篇的缓存签名：逐篇（路径、mtime、字节数）。任一变化就重读该目录。
+type NoteSign = Vec<(PathBuf, Option<SystemTime>, u64)>;
+type NoteCache = (NoteSign, Vec<DictEntry>);
 
 impl Dictionary {
     pub(super) fn parse(markdown: &str) -> Self {
-        let mut entries = parse_entries(markdown);
-        entries.sort_by(|a, b| {
-            b.term
-                .chars()
-                .count()
-                .cmp(&a.term.chars().count())
-                .then_with(|| a.term.cmp(&b.term))
-        });
         Self {
-            entries,
-            loaded: None,
+            entries: finish_entries(parse_entries(markdown)),
+            ..Self::default()
         }
     }
 
@@ -138,30 +149,172 @@ impl Dictionary {
         let Some(dir) = data else {
             return;
         };
-        self.refresh_from_path(&dir.join("notes").join(DICTIONARY_FILE));
+        self.refresh_from_notes_dir(&dir.join("notes"));
     }
 
-    fn refresh_from_path(&mut self, path: &Path) {
-        let meta = fs::metadata(path).ok();
-        let mtime = meta.as_ref().and_then(|meta| meta.modified().ok());
-        if let Some((loaded, prev)) = &self.loaded {
-            if loaded == path && *prev == mtime {
+    fn refresh_from_notes_dir(&mut self, notes_dir: &Path) {
+        if let Some(at) = self.checked_at {
+            if at.elapsed() < SCAN_INTERVAL {
                 return;
             }
         }
-        let parsed = match fs::read_to_string(path) {
-            Ok(text) => {
-                let mut dict = Self::parse(&text);
-                dict.loaded = Some((path.to_path_buf(), mtime));
-                dict
-            }
-            Err(_) => Self {
-                entries: Vec::new(),
-                loaded: Some((path.to_path_buf(), mtime)),
-            },
-        };
-        *self = parsed;
+        self.checked_at = Some(Instant::now());
+        self.refresh_table(&notes_dir.join(DICTIONARY_FILE));
+        self.refresh_notes(notes_dir);
+        self.rebuild();
     }
+
+    fn refresh_table(&mut self, path: &Path) {
+        let mtime = fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if let Some((cached_path, cached_mtime, _)) = &self.table {
+            if cached_path == path && *cached_mtime == mtime {
+                return;
+            }
+        }
+        let parsed = fs::read_to_string(path)
+            .map(|text| parse_entries(&text))
+            .unwrap_or_default();
+        self.table = Some((path.to_path_buf(), mtime, parsed));
+    }
+
+    fn refresh_notes(&mut self, dir: &Path) {
+        let sign = scan_entry_files(dir);
+        if let Some((cached, _)) = &self.notes {
+            if *cached == sign {
+                return;
+            }
+        }
+        let parsed = sign
+            .iter()
+            .filter_map(|(path, _, _)| {
+                fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| entry_from_note(path, &text))
+            })
+            .collect();
+        self.notes = Some((sign, parsed));
+    }
+
+    fn rebuild(&mut self) {
+        let mut all = Vec::new();
+        if let Some((_, entries)) = &self.notes {
+            all.extend(entries.iter().cloned());
+        }
+        if let Some((_, _, entries)) = &self.table {
+            all.extend(entries.iter().cloned());
+        }
+        self.entries = finish_entries(all);
+    }
+}
+
+/// 排序：长词条优先（最长匹配靠它），同长度按名字；同名（忽略大小写）只留先到的那个，
+/// 词条篇排在表行前面，所以篇里的定义赢。
+fn finish_entries(mut entries: Vec<DictEntry>) -> Vec<DictEntry> {
+    entries.sort_by(|a, b| {
+        b.term
+            .chars()
+            .count()
+            .cmp(&a.term.chars().count())
+            .then_with(|| a.term.cmp(&b.term))
+    });
+    let mut seen: Vec<String> = Vec::new();
+    entries.retain(|entry| {
+        let key = entry.term.to_lowercase();
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+        true
+    });
+    entries
+}
+
+fn scan_entry_files(dir: &Path) -> NoteSign {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: NoteSign = read
+        .filter_map(Result::ok)
+        .filter(|item| is_note_name(&item.file_name().to_string_lossy()))
+        .filter_map(|item| {
+            let meta = item.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((item.path(), meta.modified().ok(), meta.len()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+fn is_note_name(name: &str) -> bool {
+    name.starts_with(ENTRY_PREFIX)
+        && name.ends_with(ENTRY_EXT)
+        && name.len() > ENTRY_PREFIX.len() + ENTRY_EXT.len()
+}
+
+/// 只有 frontmatter 明写 `entry: true` 的篇才算词条；规则篇即便没写 summary 也不误收。
+fn entry_from_note(path: &Path, content: &str) -> Option<DictEntry> {
+    let (fields, body) = split_frontmatter(content);
+    if !fields.get("entry").is_some_and(|value| is_true(value)) {
+        return None;
+    }
+    let term = term_from_path(path)?;
+    let (definition, source, registered) = note_body_parts(body);
+    Some(DictEntry {
+        term,
+        definition,
+        source,
+        registered,
+        link: fields.get("link").and_then(|raw| parse_link(raw)),
+    })
+}
+
+fn is_true(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "1"
+    )
+}
+
+fn term_from_path(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_prefix(ENTRY_PREFIX)?.strip_suffix(ENTRY_EXT)?;
+    let term = strip_term_brackets(stem);
+    (!term.is_empty()).then(|| term.to_string())
+}
+
+/// 正文第一句即定义；`来源：X · 日期` 行给出来源与登记日。
+fn note_body_parts(body: &str) -> (String, String, String) {
+    let mut definition = String::new();
+    let mut source = String::new();
+    let mut registered = String::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let plain = line.trim_start_matches(['-', '*', '>']).trim();
+        if let Some(rest) = plain
+            .strip_prefix("来源：")
+            .or_else(|| plain.strip_prefix("来源:"))
+        {
+            let (src, date) = match rest.split_once('·') {
+                Some((src, date)) => (src, date),
+                None => (rest, ""),
+            };
+            source = src.trim().to_string();
+            registered = date.trim().to_string();
+            continue;
+        }
+        if definition.is_empty() {
+            definition = plain.to_string();
+        }
+    }
+    (definition, source, registered)
 }
 
 fn parse_entries(markdown: &str) -> Vec<DictEntry> {
@@ -468,6 +621,167 @@ mod tests {
     fn rejects_control_characters_in_link_targets() {
         assert!(parse_link("url:https://example.com/\u{0007}").is_none());
         assert!(parse_link("url:https://example.com/ok").is_some());
+    }
+
+    fn temp_notes(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("rumi-dict-{tag}-{stamp}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn fresh(dir: &Path) -> Dictionary {
+        let mut dict = Dictionary::default();
+        dict.refresh_from_notes_dir(dir);
+        dict
+    }
+
+    fn rescanned(dir: &Path, mut dict: Dictionary) -> Dictionary {
+        dict.checked_at = None;
+        dict.refresh_from_notes_dir(dir);
+        dict
+    }
+
+    #[test]
+    fn entry_notes_become_entries_and_rules_stay_out() {
+        let dir = temp_notes("entries");
+        fs::write(
+            dir.join("R-AIDE.md"),
+            "---\nentry: true\n---\n# AIDE\n\n浏览器全栈生成多端应用\n\n来源：maxiot 官网 · 2026-11-29\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("R-Grok Bot.md"),
+            "---\nentry: true\n---\n# Grok Bot\n\n个人助理型 agent\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("R-code-workflow.md"),
+            "---\nsummary: 代码改动六约\npriority: 36\n---\n# 代码改动六约\n\n正文\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("R-dictionary.md"),
+            "# 词条库\n\n只有口径，没有表\n",
+        )
+        .unwrap();
+
+        let dict = fresh(&dir);
+        assert_eq!(dict.entries().len(), 2);
+        let aide = dict.lookup("aide").expect("AIDE 由篇名得来");
+        assert_eq!(aide.term, "AIDE");
+        assert_eq!(aide.definition, "浏览器全栈生成多端应用");
+        assert_eq!(aide.source, "maxiot 官网");
+        assert_eq!(aide.registered, "2026-11-29");
+        assert!(dict.lookup("Grok Bot").is_some());
+        assert!(dict.lookup("code-workflow").is_none());
+    }
+
+    #[test]
+    fn entry_flag_must_be_truthy() {
+        let dir = temp_notes("flag");
+        fs::write(
+            dir.join("R-Nope.md"),
+            "---\nentry: false\n---\n# Nope\n\n不算\n",
+        )
+        .unwrap();
+        fs::write(dir.join("R-Plain.md"), "# Plain\n\n没有 frontmatter\n").unwrap();
+        fs::write(dir.join("R-Yes.md"), "---\nentry: yes\n---\n# Yes\n\n算\n").unwrap();
+        let dict = fresh(&dir);
+        let terms: Vec<&str> = dict.entries().iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(terms, ["Yes"]);
+    }
+
+    #[test]
+    fn note_entry_wins_over_table_row_with_same_term() {
+        let dir = temp_notes("merge");
+        fs::write(
+            dir.join("R-dictionary.md"),
+            "| 词条 | 定义 | 来源 | 登记日 |\n|---|---|---|---|\n| 【AIDE】 | 表里的旧定义 | 旧 | 2026-11-01 |\n| 【MCP】 | 协议 | wiki | 2026-11-02 |\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("R-AIDE.md"),
+            "---\nentry: true\n---\n# AIDE\n\n篇里的新定义\n",
+        )
+        .unwrap();
+
+        let dict = fresh(&dir);
+        assert_eq!(dict.entries().len(), 2, "同名词条只留一条");
+        assert_eq!(dict.lookup("AIDE").unwrap().definition, "篇里的新定义");
+        assert_eq!(dict.lookup("MCP").unwrap().definition, "协议");
+    }
+
+    #[test]
+    fn refresh_picks_up_new_and_edited_notes_but_not_every_frame() {
+        let dir = temp_notes("refresh");
+        fs::write(
+            dir.join("R-TUI.md"),
+            "---\nentry: true\n---\n# TUI\n\n第一版定义\n",
+        )
+        .unwrap();
+        let mut dict = fresh(&dir);
+        assert_eq!(dict.lookup("TUI").unwrap().definition, "第一版定义");
+
+        fs::write(
+            dir.join("R-TUI.md"),
+            "---\nentry: true\n---\n# TUI\n\n改过的定义，长度也不同\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("R-MCP.md"),
+            "---\nentry: true\n---\n# MCP\n\n协议\n",
+        )
+        .unwrap();
+
+        dict.refresh_from_notes_dir(&dir);
+        assert_eq!(
+            dict.lookup("TUI").unwrap().definition,
+            "第一版定义",
+            "节流窗口内不重扫"
+        );
+
+        let dict = rescanned(&dir, dict);
+        assert_eq!(
+            dict.lookup("TUI").unwrap().definition,
+            "改过的定义，长度也不同"
+        );
+        assert_eq!(dict.entries().len(), 2);
+    }
+
+    #[test]
+    fn deletion_drops_the_entry() {
+        let dir = temp_notes("delete");
+        fs::write(dir.join("R-A.md"), "---\nentry: true\n---\n# A\n\n甲\n").unwrap();
+        fs::write(dir.join("R-B.md"), "---\nentry: true\n---\n# B\n\n乙\n").unwrap();
+        let dict = fresh(&dir);
+        assert_eq!(dict.entries().len(), 2);
+        fs::remove_file(dir.join("R-B.md")).unwrap();
+        let dict = rescanned(&dir, dict);
+        assert_eq!(dict.entries().len(), 1);
+        assert!(dict.lookup("B").is_none());
+    }
+
+    /// 拿真实笔记目录量一次词条库：`cargo test --lib measure_real_dictionary -- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn measure_real_dictionary() {
+        let dir = crate::agent::tools::note::notes_dir();
+        let mut dict = Dictionary::default();
+        dict.refresh_from_notes_dir(&dir);
+        println!(
+            "notes={} entries={} empty={}",
+            dir.display(),
+            dict.entries().len(),
+            dict.is_empty()
+        );
+        for entry in dict.entries().iter().take(5) {
+            println!("{} | {} | {}", entry.term, entry.definition, entry.source);
+        }
     }
 
     #[test]
