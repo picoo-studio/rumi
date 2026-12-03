@@ -1,4 +1,4 @@
-//! 定时任务定义与运行记录（docs/plan/cron.md B 节）。
+//! 定时任务定义与运行记录。
 //!
 //! 定义存 `log/cron/<id>.json`（写临时文件再 rename），运行记录追加 `log/cron/runs/<id>.jsonl`。
 //! 字段全带 serde 默认，旧文件缺字段也能读。本模块只管数据，不调度。

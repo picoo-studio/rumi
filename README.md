@@ -59,7 +59,6 @@ src/
 └── ...
 crates/rumi-core/        # 线协议 + TCP 客户端库
 agents/rumi.md           # agent 角色描述模板
-docs/                    # 计划与审计文档
 ```
 
 ## 主要 CLI 子命令
