@@ -105,6 +105,9 @@ fn notes_stats(notes: &Path) -> NotesStats {
         return stats;
     };
     for entry in entries.flatten() {
+        if is_junk_file(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         // 跟随软链接：notes 目录里指向仓库文件的链接也要能列出、能看
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
@@ -119,6 +122,15 @@ fn notes_stats(notes: &Path) -> NotesStats {
         }
     }
     stats
+}
+
+/// 目录里的系统垃圾：`.DS_Store`、`._*`（AppleDouble）、`Thumbs.db`、`desktop.ini`。
+/// 笔记名不许以 `.` 开头（见 `valid_name`），所以点开头的一律是外部工具留下的。
+/// 只影响列出与统计：不删文件、不参与引用扫描；`rumi_note` 也永远写不出这种名字。
+fn is_junk_file(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
 }
 
 /// `R-` 前缀（PARA 规则层），用于规则笔记的额外提示。
@@ -672,6 +684,10 @@ fn list_notes_filtered(
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_junk_file(&name) {
+            continue;
+        }
         // 跟随软链接：notes 目录里指向仓库文件的链接也要能列出、能看
         let Ok(meta) = std::fs::metadata(entry.path()) else {
             continue;
@@ -679,7 +695,6 @@ fn list_notes_filtered(
         if !meta.is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
         if !include_archived && is_archived_name(&name) {
             continue;
         }
@@ -1037,6 +1052,32 @@ mod tests {
         assert_eq!(names, ["alpha.md", "beta.md", "gamma.md"]); // 同秒 tie 按名字序，目录不进列表
         assert_eq!(entries[2].bytes, 3);
         assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn list_and_stats_skip_system_junk() {
+        let notes = temp_notes("junk");
+        write_note(&notes, "P-live", "live").unwrap();
+        // macOS Finder / Windows 同步工具会往目录里塞这些
+        std::fs::write(notes.join(".DS_Store"), vec![0u8; 8192]).unwrap();
+        std::fs::write(notes.join("._P-live.md"), vec![0u8; 4096]).unwrap();
+        std::fs::write(notes.join("Thumbs.db"), vec![0u8; 4096]).unwrap();
+        std::fs::write(notes.join("desktop.ini"), "x").unwrap();
+
+        let entries = list_notes(&notes).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["P-live.md"]);
+        assert_eq!(list_notes_with_total(&notes).unwrap().1, 1);
+
+        let listed = list_action_in(&notes).unwrap();
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["total"], 1);
+
+        // 统计也不把垃圾算进篇数与目录字节，软预算不会误报
+        let stats = notes_stats(&notes);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.bytes, 4);
+        assert!(write_warnings(&notes, "P-live.md", 4).is_empty());
     }
 
     #[cfg(unix)]
