@@ -252,6 +252,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut version_notified = false;
     let mut reload_pending = None;
     let mut update_running = false;
+    // 一帧最密 16ms：note 再密也只画一帧，键盘与滚轮不再逐条全屏重绘。
+    // 键盘、粘贴、外部链接这类用户操作不计等待（urgent），网络与动画帧按 FRAME_MIN 合并。
+    let mut dirty = true;
+    let mut urgent = true;
+    let mut drawn_at: Option<Instant> = None;
     loop {
         let idle = inflight.is_none()
             && side.is_none()
@@ -271,7 +276,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             .map(|job| crate::agent::llm::one_line(&job.text))
             .collect();
         ui.queued = queue.len();
-        term.draw(&mut ui)?;
+        if dirty && (urgent || frame_due(drawn_at)) {
+            term.draw(&mut ui)?;
+            dirty = false;
+            urgent = false;
+            drawn_at = Some(Instant::now());
+        }
         let thinking = ui
             .bubbles
             .iter()
@@ -280,12 +290,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
+            _ = tokio::time::sleep(frame_wait(drawn_at)), if dirty && !urgent => {
+                continue;
+            }
             _ = version_check.tick() => {
                 if !version_notified && crate::update::path_binary()
                     .is_some_and(|binary| crate::update::newer_binary(&binary, started))
                 {
                     version_notified = true;
                     ui.toast = "已有新版本，/reload 生效".into();
+                    dirty = true;
                 }
                 continue;
             }
@@ -294,17 +308,22 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             _ = tokio::time::sleep(Duration::from_millis(80)), if thinking => {
                 ui.spin = ui.spin.wrapping_add(1);
+                dirty = true;
                 continue;
             }
             _ = tokio::time::sleep(Duration::from_secs(1)), if progress::enabled(&ui) => {
+                dirty = true;
                 continue;
             }
             _ = tokio::time::sleep(confirmation_wait.unwrap_or_default()), if confirmation_wait.is_some() => {
+                dirty = true;
                 continue;
             }
         };
         ui.spin = ui.spin.wrapping_add(1);
         let Some(note) = note else { break };
+        dirty = true;
+        urgent = matches!(&note, Note::Key(_) | Note::TermOpen(_) | Note::Clipboard(_));
         match note {
             Note::TermOpen(request) => {
                 term_links::handle_external_request(&mut ui, net_tx.as_ref(), request);
@@ -885,6 +904,21 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     Ok(ui.want_restart)
 }
 
+/// 一帧最密间隔：note 再密也合并到 60fps。
+const FRAME_MIN: Duration = Duration::from_millis(16);
+
+/// 该画了没有：从没画过，或距上一帧已满 [`FRAME_MIN`]。
+fn frame_due(drawn_at: Option<Instant>) -> bool {
+    drawn_at.map_or(true, |at| at.elapsed() >= FRAME_MIN)
+}
+
+/// 下一帧还要等多久；第一次画就是 0。
+fn frame_wait(drawn_at: Option<Instant>) -> Duration {
+    drawn_at
+        .map(|at| FRAME_MIN.saturating_sub(at.elapsed()))
+        .unwrap_or_default()
+}
+
 pub(super) fn handle_cmd(
     ui: &mut UiState,
     text: &str,
@@ -898,6 +932,34 @@ fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
     match result {
         Ok(summary) => ui.toast = summary,
         Err(e) => ui.toast = e,
+    }
+}
+
+#[cfg(test)]
+mod frame_gate_tests {
+    use super::{frame_due, frame_wait, FRAME_MIN};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn first_frame_draws_immediately() {
+        assert!(frame_due(None));
+        assert_eq!(frame_wait(None), Duration::ZERO);
+    }
+
+    #[test]
+    fn frames_inside_the_window_wait() {
+        let drawn = Instant::now();
+        assert!(!frame_due(Some(drawn)));
+        let wait = frame_wait(Some(drawn));
+        assert!(wait > Duration::ZERO && wait <= FRAME_MIN, "{wait:?}");
+    }
+
+    #[test]
+    fn frames_after_the_window_draw_now() {
+        let drawn = Instant::now();
+        std::thread::sleep(FRAME_MIN + Duration::from_millis(2));
+        assert!(frame_due(Some(drawn)));
+        assert_eq!(frame_wait(Some(drawn)), Duration::ZERO);
     }
 }
 
