@@ -616,10 +616,15 @@ pub fn archive_confirmation(rec: &mut TaskRecord) {
 /// 文件已搬走，这个标记只代表「不用再跟」，记录与日志仍在原处，按 id 照常可读。
 pub const AUTO_ARCHIVED: &str = "auto/done";
 
+/// 已取消的卡同样没活干：取消即「不再做」，不需要等人 stop + 软删后再收。
+///
+/// 与 [`AUTO_ARCHIVED`] 分开取值只为看清标记从哪条路径来；两者都算自动收口。
+pub const AUTO_CANCELLED: &str = "auto/cancelled";
+
 impl TaskRecord {
     /// 自动收口：记录还在原处。
     pub fn auto_archived(&self) -> bool {
-        self.archived == AUTO_ARCHIVED
+        self.archived == AUTO_ARCHIVED || self.archived == AUTO_CANCELLED
     }
 
     /// 文件已搬进归档目录。
@@ -632,13 +637,25 @@ impl TaskRecord {
 ///
 /// 完成口径复用 [`completion_error`]：待决问题、逐条验收依据与证据都由它判，
 /// 这里不另立一套。判据是完成情况，不看时长。
-fn no_work_left(rec: &TaskRecord) -> bool {
+fn done_no_work_left(rec: &TaskRecord) -> bool {
     rec.status == TaskStatus::Done
         && !rec
             .steps
             .iter()
             .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
         && completion_error(rec).is_none()
+}
+
+/// 该写哪个收口标记；`None` 表示还有活要跟，不收口。
+///
+/// 取消的卡不看步骤与验收：剩下的步骤永远不会做，没验收完的事项也不会再有结论。
+/// failed / blocked 仍要人看，一律不收口。
+fn archive_marker_for(rec: &TaskRecord) -> Option<&'static str> {
+    match rec.status {
+        TaskStatus::Done if done_no_work_left(rec) => Some(AUTO_ARCHIVED),
+        TaskStatus::Cancelled => Some(AUTO_CANCELLED),
+        _ => None,
+    }
 }
 
 /// 保存路径上按完成情况收口：满足条件写标记，条件消失（续跑、追加要求、换终态）就撤标记。
@@ -649,9 +666,9 @@ fn sync_auto_archive(rec: &mut TaskRecord) {
     if rec.deleted || rec.archive_moved() {
         return;
     }
-    if no_work_left(rec) {
+    if let Some(marker) = archive_marker_for(rec) {
         if rec.archived.is_empty() {
-            rec.archived = AUTO_ARCHIVED.into();
+            rec.archived = marker.into();
         }
     } else if rec.auto_archived() {
         rec.archived.clear();
@@ -3892,14 +3909,14 @@ mod auto_archive_tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    /// 边界：取消、失败、阻塞的卡都不因这套口径被归档。
+    /// 边界：取消的卡收口（不再做，也没有验收结论会产生）；失败、阻塞的仍要人看。
     #[test]
-    fn cancelled_failed_blocked_cards_are_not_archived() {
+    fn cancelled_cards_are_archived_but_failed_and_blocked_are_not() {
         let data = crate::test_util::scratch();
         for (id, status) in [
-            ("fictional-cancelled", TaskStatus::Cancelled),
             ("fictional-failed", TaskStatus::Failed),
             ("fictional-blocked", TaskStatus::Blocked),
+            ("fictional-paused", TaskStatus::Paused),
         ] {
             save(&data, &card(id, status)).unwrap();
             assert!(
@@ -3907,6 +3924,24 @@ mod auto_archive_tests {
                 "{id} 不该收口"
             );
         }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 取消的卡不看步骤与验收：剩下的步骤永远不会做，没验收完的事项也不会有结论。
+    #[test]
+    fn cancelled_card_is_archived_even_with_unfinished_steps_and_open_gates() {
+        let data = crate::test_util::scratch();
+        let mut cancelled = card("fictional-cancelled", TaskStatus::Cancelled);
+        cancelled.steps = vec![step(1, StepStatus::Done), step(2, StepStatus::Pending)];
+        cancelled.acceptance = vec!["构建通过".into()];
+        save(&data, &cancelled).unwrap();
+        let saved = load(&data, "fictional-cancelled").unwrap();
+        assert_eq!(saved.archived, AUTO_CANCELLED);
+        assert!(saved.auto_archived());
+        // 只改显示口径：记录仍在原处，按 id 照样取得到，状态仍是已取消。
+        assert!(!saved.archive_moved());
+        assert_eq!(saved.status, TaskStatus::Cancelled);
+        assert!(!open_ids(&data).contains(&"fictional-cancelled".to_string()));
         std::fs::remove_dir_all(data).unwrap();
     }
 

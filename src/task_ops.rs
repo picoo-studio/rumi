@@ -176,10 +176,10 @@ pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
                     board.done.push(row);
                 }
             }
-            // 待验收区只收真有验收门槛的卡：acceptance 为空即无门禁，没有可验的项。
-            // 已取消/失败的卡通常没有验收项，落进这一区会一直挂在板上等人看。
+            // 待验收区只收真有验收门槛、且还没收口的卡：acceptance 为空即无门禁，
+            // 没有可验的项；已取消/已收口的卡不会再有验收结论，落进来只会一直挂着。
             _ => {
-                if !rec.acceptance.is_empty() {
+                if rec.archived.is_empty() && !rec.acceptance.is_empty() {
                     board.pending_acceptance.push(row);
                 }
             }
@@ -537,6 +537,7 @@ mod tests {
             ("fiction-cancelled", task::TaskStatus::Cancelled, 0usize),
             ("fiction-cancelled-gated", task::TaskStatus::Cancelled, 1),
             ("fiction-paused", task::TaskStatus::Paused, 0),
+            ("fiction-paused-gated", task::TaskStatus::Paused, 1),
         ] {
             let mut record = task::TaskRecord {
                 id: id.into(),
@@ -555,8 +556,14 @@ mod tests {
             .iter()
             .map(|row| row.id.as_str())
             .collect();
-        // 无验收项的已取消/暂停卡没有可验的门槛，不上板；有门槛的仍在待验收区。
-        assert_eq!(ids, vec!["fiction-cancelled-gated"], "{ids:?}");
+        // 无验收项的卡没有可验的门槛，不上板。
+        // 已取消的卡即使带门槛也不上板：它已收口，不会再有验收结论。
+        // 暂停的卡带门槛仍要人看一眼。
+        assert_eq!(ids, vec!["fiction-paused-gated"], "{ids:?}");
+        assert!(!task::load(&data, "fiction-cancelled-gated")
+            .unwrap()
+            .archived
+            .is_empty());
         std::fs::remove_dir_all(data).unwrap();
     }
 
