@@ -2,9 +2,16 @@ use super::{Client, Error, Session};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-/// 事件不再按条数截断：只保留一个整体字符预算，撑不下时从最早的事件让位。
-/// 预算取上下文窗口的 1/4（128k tokens 窗口 ≈ 128KB 字符），正常增量远小于它。
-pub(crate) const GET_EVENTS_MAX_CHARS: usize = 128 * 1024;
+/// 增量事件一次回传的 JSON 字符预算；超了从最早的事件整条让位，不裁单条正文。
+/// 8K：分档后真实会话的 get 响应中位约 5KB，8K 只在长轮次上触发省略。
+pub(crate) const GET_EVENTS_MAX_CHARS: usize = 8 * 1024;
+/// 分档正文上限（字符）：各事件类型对「判断进展」的价值不同，给不同额度。
+const EVENT_MESSAGE_MAX_CHARS: usize = 200;
+const EVENT_THINK_HEAD_MAX_CHARS: usize = 60;
+const EVENT_TOOL_USE_MAX_CHARS: usize = 200;
+const EVENT_TOOL_RESULT_MAX_CHARS: usize = 400;
+/// 最终回复单独给足：旧口径下它被结构化瘦身砍到 400 字，累计丢过 2.4 万字。
+const LAST_AI_MESSAGE_MAX_CHARS: usize = 2000;
 /// history 单行正文上限（字符）：够看清内容，又不会一行顶满上下文。
 pub(crate) const HISTORY_LINE_MAX_CHARS: usize = 200;
 /// history 一次回传的 JSON 字符预算；与 get 的 events 预算分开，避免整页历史顶满上下文。
@@ -159,8 +166,71 @@ pub(crate) fn event_message(event: &Value) -> Option<&str> {
     })
 }
 
-/// 事件拍平：把散在 ops 里的正文提到 `text`，去掉可推导的包装字段。
-/// 正文一律保留（think/thoughts/工具输出不裁剪），只去结构开销。
+/// 只留 type+ts 的事件：这类事件对进度判断没有正文价值。
+fn metadata_only(kind: &str) -> bool {
+    matches!(kind, "status_bar" | "context_growth_update") || kind.starts_with("subagent_")
+}
+
+/// 从 ops 里取正文：ai_message/think 拿 `set` 的字符串值，thoughts 拿 value[0].description。
+fn ops_body<'a>(event: &'a Value, kind: &str) -> Option<&'a str> {
+    let ops = event["ops"].as_array()?;
+    match kind {
+        "thoughts" => ops.iter().find_map(|op| {
+            op["value"]
+                .as_array()
+                .and_then(|items| items.first().and_then(|item| item["description"].as_str()))
+        }),
+        _ => ops.iter().find_map(|op| op["value"].as_str()),
+    }
+}
+
+/// 截断字符串，保留可读的省略说明。
+fn clip_text(text: &str, cap: usize) -> String {
+    let count = text.chars().count();
+    if count <= cap {
+        return text.to_string();
+    }
+    format!(
+        "{}…（+{} 字）",
+        text.chars().take(cap).collect::<String>(),
+        count - cap
+    )
+}
+
+/// think 只留首行前 60 字：够看出在做什么，又不占窗口。
+fn think_head(text: &str) -> String {
+    let first = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    clip_text(first.trim(), EVENT_THINK_HEAD_MAX_CHARS)
+}
+
+/// 把正文类字段压到额度：字符串截断，结构化参数退化成截断后的文本。
+fn cap_body_fields(map: &mut serde_json::Map<String, Value>, cap: usize) {
+    for key in ["text", "message", "input", "args", "diff"] {
+        let Some(field) = map.get_mut(key) else {
+            continue;
+        };
+        match field {
+            Value::String(text) => {
+                if text.chars().count() > cap {
+                    *text = clip_text(text, cap);
+                }
+            }
+            Value::Object(_) | Value::Array(_) => {
+                let encoded = serde_json::to_string(field).unwrap_or_default();
+                if encoded.chars().count() > cap {
+                    *field = json!(clip_text(&encoded, cap));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 事件拍平：把散在 ops 里的正文提到 `text`，去掉可推导的包装字段，再按类型分档。
+/// think/thoughts 只留摘要（思考正文对判断进展无用），ai_message 与工具输出留额度内文本。
 pub(crate) fn condense_get_event(event: &Value) -> Value {
     let mut out = event.as_object().cloned().unwrap_or_default();
     out.remove("event_id");
@@ -169,32 +239,34 @@ pub(crate) fn condense_get_event(event: &Value) -> Value {
     if let Some(ts) = out.remove("timestamp") {
         out.insert("ts".into(), ts);
     }
-    let kind = out.get("type").and_then(Value::as_str).unwrap_or("");
-    let text = match kind {
-        // ai_message / think：正文是 ops 里 path=/message 的 value。
-        "ai_message" | "think" => event["ops"]
-            .as_array()
-            .and_then(|ops| ops.iter().find_map(|op| op["value"].as_str()))
-            .or_else(|| event["message"].as_str()),
-        // thoughts：正文是 ops 里 value[0].description。
-        "thoughts" => event["ops"].as_array().and_then(|ops| {
-            ops.iter().find_map(|op| {
-                op["value"].as_array().and_then(|items| {
-                    items
-                        .first()
-                        .and_then(|item| item["description"].as_str())
-                })
-            })
-        }),
-        _ => None,
-    };
-    if let Some(text) = text {
+    let kind = out
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let ts = out.get("ts").cloned().unwrap_or(Value::Null);
+    if metadata_only(&kind) || kind == "thoughts" {
+        // 只留 type 与 ts：正文对判断进展没有价值。
+        return json!({"type": kind, "ts": ts});
+    }
+    if let Some(text) = ops_body(event, &kind).or_else(|| event["message"].as_str()) {
         // 正文已在 message 里时不重复带两份。
         if out.get("message").and_then(Value::as_str) == Some(text) {
             out.remove("message");
         }
+        let text = if kind == "think" {
+            think_head(text)
+        } else {
+            text.to_string()
+        };
         out.insert("text".into(), json!(text));
     }
+    let cap = match kind.as_str() {
+        "ai_message" => EVENT_MESSAGE_MAX_CHARS,
+        "tool_use" => EVENT_TOOL_USE_MAX_CHARS,
+        _ => EVENT_TOOL_RESULT_MAX_CHARS,
+    };
+    cap_body_fields(&mut out, cap);
     Value::Object(out)
 }
 
@@ -315,6 +387,8 @@ fn summarize(
         .collect();
     let condensed: Vec<Value> = incremental.iter().map(condense_get_event).collect();
     let window = take_recent_events(&condensed, GET_EVENTS_MAX_CHARS);
+    // 最终回复单独给足额度：尾部事件里的 ai_message 只留摘要，正文靠这个字段。
+    let last_message = last_message.map(|text| clip_text(text, LAST_AI_MESSAGE_MAX_CHARS));
     let mut body = json!({
         "session_id":session.session_id, "title":session.title,
         "effective_state":effective, "last_state":last_state,
@@ -367,9 +441,7 @@ pub(crate) fn take_recent_events(events: &[Value], max_chars: usize) -> EventWin
 }
 
 fn event_seq(event: &Value) -> Option<u64> {
-    event["ts"]
-        .as_u64()
-        .or_else(|| event["timestamp"].as_u64())
+    event["ts"].as_u64().or_else(|| event["timestamp"].as_u64())
 }
 
 #[cfg(test)]
@@ -487,14 +559,17 @@ mod tests {
     }
 
     #[test]
-    fn condense_get_event_reads_thoughts_description() {
+    fn condense_get_event_drops_thoughts_body() {
         let event = json!({
             "type":"thoughts",
             "timestamp":20,
             "ops":[{"op":"set","path":"","value":[{"description":"fictional-plan","status":"success","title":"fictional-title"}]}]
         });
         let out = condense_get_event(&event);
-        assert_eq!(out["text"], "fictional-plan");
+        // 思考正文对判断进展无用：只留 type 与 ts。
+        assert!(out.get("text").is_none());
+        assert!(out.get("ops").is_none());
+        assert_eq!(out["type"], "thoughts");
         assert_eq!(out["ts"], 20);
     }
 
@@ -510,10 +585,54 @@ mod tests {
             "status":"success"
         });
         let out = condense_get_event(&event);
-        assert_eq!(out["message"], "fictional-output");
+        // 正文提到 text，不再与 message 重复；其余标识字段保留。
+        assert_eq!(out["text"], "fictional-output");
+        assert!(out.get("message").is_none());
         assert_eq!(out["diff"], "fictional-diff");
         assert_eq!(out["tool_use_id"], "fictional-tool");
         assert_eq!(out["ts"], 30);
+    }
+
+    #[test]
+    fn condense_get_event_caps_ai_message_body() {
+        let long = "fictional-body-".repeat(60);
+        let event = json!({"type":"ai_message","timestamp":40,"message":long});
+        let out = condense_get_event(&event);
+        let text = out["text"].as_str().unwrap();
+        assert!(text.starts_with("fictional-body-"));
+        assert!(text.chars().count() <= EVENT_MESSAGE_MAX_CHARS + 16);
+        assert!(text.contains("字）"));
+    }
+
+    #[test]
+    fn condense_get_event_keeps_only_think_first_line() {
+        let event = json!({
+            "type":"think",
+            "timestamp":50,
+            "ops":[{"op":"set","path":"/message","value":"fictional-head\nfictional-second-line"}]
+        });
+        let out = condense_get_event(&event);
+        assert_eq!(out["text"], "fictional-head");
+    }
+
+    #[test]
+    fn condense_get_event_trims_tool_result_body() {
+        let event = json!({"type":"tool_result","timestamp":60,"message":"x".repeat(900)});
+        let out = condense_get_event(&event);
+        let text = out["text"].as_str().unwrap();
+        assert!(text.chars().count() <= EVENT_TOOL_RESULT_MAX_CHARS + 16);
+    }
+
+    #[test]
+    fn condense_get_event_metadata_only_keeps_type_and_ts() {
+        for kind in ["status_bar", "context_growth_update", "subagent_start"] {
+            let event = json!({"type":kind,"timestamp":70,"message":"fictional-noise"});
+            let out = condense_get_event(&event);
+            assert_eq!(out["type"], kind);
+            assert_eq!(out["ts"], 70);
+            assert!(out.get("message").is_none());
+            assert!(out.get("text").is_none());
+        }
     }
 
     fn session() -> Session {
@@ -569,6 +688,31 @@ mod tests {
     }
 
     #[test]
+    fn summarize_keeps_long_final_message_within_budget() {
+        let body = "fictional-long-final-".repeat(300);
+        let events = vec![event(10, &body)];
+        let out = summarize(session(), &[history(&events)], 0, true).unwrap();
+        let last = out["last_ai_message"].as_str().unwrap();
+        assert!(last.starts_with("fictional-long-final-"));
+        // 旧口径下它会被工具层结构化瘦身砍到 400 字。
+        assert!(last.chars().count() > 1000);
+        assert!(last.chars().count() <= LAST_AI_MESSAGE_MAX_CHARS + 16);
+    }
+
+    #[test]
+    fn summarize_events_respect_budget() {
+        let events: Vec<_> = (1..=60)
+            .map(|i| event(i * 10, &format!("fictional-chunk-{i}-").repeat(30)))
+            .collect();
+        let out = summarize(session(), &[history(&events)], 0, true).unwrap();
+        let len = out.to_string().chars().count();
+        assert!(out["events_omitted"].as_u64().unwrap() > 0);
+        assert!(len <= GET_EVENTS_MAX_CHARS + 4096, "body={len}");
+        // 窗口永远保留最新事件。
+        assert_eq!(out["events"].as_array().unwrap().last().unwrap()["ts"], 600);
+    }
+
+    #[test]
     fn summarize_reads_ai_message_from_ops() {
         let events = vec![json!({
             "type":"ai_message",
@@ -598,27 +742,44 @@ mod tests {
         assert_eq!(out["effective_state"], "LIMIT_REACHED");
         assert_eq!(out["limit_reached"], true);
     }
-    /// 临时验证：真实 get 响应的体积与事件条数。
+    /// 临时验证：真实 get 响应的体积与事件条数（用后即删，不进提交）。
     #[tokio::test]
     #[ignore]
     async fn probe_verify() {
         let client = Client::configured().unwrap();
         let page = client.list_workspace_sessions(1, 20, None).await.unwrap();
         let mut lines = Vec::new();
+        let mut over8 = 0;
         let mut over16 = 0;
-        let mut over128 = 0;
+        let mut max = 0usize;
         for session in page.sessions.iter() {
-            let body = client.get_aide_session(&session.session_id, 0).await.unwrap();
+            let body = client
+                .get_aide_session(&session.session_id, 0)
+                .await
+                .unwrap();
             let text = serde_json::to_string(&body).unwrap();
             let bytes = text.chars().count();
-            if bytes > 16 * 1024 { over16 += 1; }
-            if bytes > 128 * 1024 { over128 += 1; }
+            max = max.max(bytes);
+            if bytes > 8 * 1024 {
+                over8 += 1;
+            }
+            if bytes > 16 * 1024 {
+                over16 += 1;
+            }
             let events = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
             let omitted = body["events_omitted"].as_u64().unwrap_or(0);
-            let last = body["last_ai_message"].as_str().map(|s| s.chars().count()).unwrap_or(0);
-            lines.push(format!("bytes={bytes} events={events} omitted={omitted} last_ai_chars={last}"));
+            let last = body["last_ai_message"]
+                .as_str()
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            lines.push(format!(
+                "bytes={bytes} events={events} omitted={omitted} last_ai_chars={last}"
+            ));
         }
-        lines.push(format!("over16k={over16} over128k={over128} total={}", page.sessions.len()));
+        let total = page.sessions.len();
+        lines.push(format!(
+            "max={max} over8k={over8} over16k={over16} total={total}"
+        ));
         std::fs::write("/tmp/aide_verify.txt", lines.join("\n")).unwrap();
     }
 }

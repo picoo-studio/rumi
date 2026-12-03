@@ -18,9 +18,9 @@ use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
-/// 回给模型的单条工具输出上限（字符）。取上下文窗口的 1/4（128k tokens ≈ 128KB 字符）：
-/// 正常工具输出（含压缩后的 AIDE get）远小于它，只有畸形输出才会走到结构化瘦身。
-pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 128 * 1024;
+/// 回给模型的单条工具输出上限（字符）。16K 是实测口径：日志里工具输出中位 11.3KB、
+/// 超限占 14%，只有结构复杂的畸形输出才走到下面的结构化瘦身。
+pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 16 * 1024;
 /// 结构化裁剪时单个字符串字段的保留上限（字符）。
 const TOOL_RESULT_FIELD_MAX_CHARS: usize = 400;
 /// 留给「已裁剪」提示的字符数。
