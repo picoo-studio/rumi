@@ -152,7 +152,7 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     if is_project_name(&file) {
         if bytes > WARN_PROJECT_BYTES {
             warns.push(format!(
-                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；本轮就按顶层小节拆成「<名>（续）」再写，别留着超限整篇"
+                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；本轮就按顶层小节拆成「<名>-续」再写，别留着超限整篇"
             ));
         }
     } else if bytes > WARN_CONTENT_BYTES {
@@ -164,7 +164,7 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     if is_rule_name(&file) {
         if bytes > WARN_RULE_BYTES {
             warns.push(format!(
-                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文按节拆「（续）」并精简"
+                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文按节拆「<名>-续」并精简"
             ));
         }
         if stats.rules > WARN_RULE_NOTES {
@@ -796,7 +796,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- ≤5KB、R- ≤6KB、其他 ≤8KB，一次写超就按顶层 `##` 拆成「<名>（续）」「（续2）」再写，不把超限整篇落盘（拆篇优先于压缩，原话不动）；单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
+        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- ≤5KB、R- ≤6KB、其他 ≤8KB，一次写超就按顶层 `##` 拆成「<名>-续」「<名>-续2」再写（名字只能带汉字/字母/数字/空格/._-，括号会被拒），不把超限整篇落盘（拆篇优先于压缩，原话不动）；单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
     }
 
     fn parameters(&self) -> Value {
@@ -827,7 +827,7 @@ impl super::Tool for Note {
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 超 5KB、R- 超 6KB、其他超 8KB 时请先按节拆成「（续）」篇再写；超限仍会写入，只带 warn，工具不代拆）"
+                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 超 5KB、R- 超 6KB、其他超 8KB 时请先按节拆成「<名>-续」篇再写；超限仍会写入，只带 warn，工具不代拆）"
                 },
                 "old_text": {
                     "type": "string",
@@ -1289,12 +1289,16 @@ mod tests {
         // 限额写进描述，模型在写之前就知道，而不是写完才看 warn。
         assert!(desc.contains("写前定长"), "{desc}");
         assert!(desc.contains("5KB"), "{desc}");
-        assert!(desc.contains("（续）"), "{desc}");
+        assert!(desc.contains("-续"), "{desc}");
+        assert!(
+            valid_name("P-demo-续"),
+            "描述里的拆篇名字必须过得了 valid_name"
+        );
         let params = Note.parameters();
         let content = params["properties"]["content"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(content.contains("（续）"), "{content}");
+        assert!(content.contains("-续"), "{content}");
     }
 
     #[test]
