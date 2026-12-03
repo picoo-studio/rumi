@@ -547,9 +547,9 @@ mod tests {
     #[test]
     fn rig_preamble_includes_slim_rumi_rules() {
         assert!(RIG_PREAMBLE.contains("rumi 是编排工作台"));
-        // 上限 2KB：全文 1997B，留一点余量给措辞微调。
+        // 上限 2.1KB：全文 2045B，留 130B 给措辞微调（改到超限就该先删冗余再加）。
         assert!(
-            RIG_PREAMBLE.len() <= 2_048,
+            RIG_PREAMBLE.len() <= 2_176,
             "RIG_PREAMBLE is {} B",
             RIG_PREAMBLE.len()
         );

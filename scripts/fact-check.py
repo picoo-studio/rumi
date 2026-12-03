@@ -25,6 +25,11 @@ import sys
 
 NOTES = os.path.expanduser("~/.rumi/notes")
 BUDGET_CHARS = 2000
+# 与 src/agent/rule_notes.rs 逐字一致：块头 + 块尾 + 单条开销。字数按 char 计（汉字=1）。
+PREAMBLE_HEADER = "## 规则笔记\n"
+PREAMBLE_HINT = "需要全文时用 rumi_note 读。\n"
+SUMMARY_MAX_CHARS = 80
+ITEM_OVERHEAD = 2 + 1 + 1  # "- " + "：" + "\n"
 R_LINE = 5 * 1024
 P_LINE = 5 * 1024
 OTHER_LINE = 8 * 1024
@@ -125,25 +130,49 @@ def priority_of(note: dict) -> int:
     return int(raw) if raw.lstrip("-").isdigit() else 0
 
 
+def clip_summary(text: str) -> str:
+    """复刻 rule_notes::clip：空白折叠，超长取 79 字加省略号（共 80 字）。"""
+    trimmed = " ".join(text.split())
+    if len(trimmed) <= SUMMARY_MAX_CHARS:
+        return trimmed
+    return trimmed[: SUMMARY_MAX_CHARS - 1] + "…"
+
+
+def omitted_line(omitted: int) -> str:
+    return f"另有 {omitted} 条未展示。\n" if omitted else ""
+
+
 def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
+    """按 hub 真实渲染逐条试放：块头+块尾+「- 名：摘要\n」+「另有 N 条未展示」。
+
+    上一版按每条 +3 算、且漏了块尾省略行，实测把「28 条全进」报成了 1977 字，
+    而 hub 自己报「1 条不进开场」——差 25 字。预算必须逐字复刻，否则这道门禁是假绿。
+    """
     rules = [n for n in notes.values()
              if n["stem"].startswith("R-") and not n["archived"] and n["fm"].get("summary")]
     rules.sort(key=lambda n: (-priority_of(n), n["stem"]))
-    total, kept = 31, 0
+    total = len(PREAMBLE_HEADER) + len(PREAMBLE_HINT)
+    kept: list[str] = []
     for n in rules:
-        cost = len(n["stem"]) + len(n["fm"]["summary"]) + 3  # "- 名：摘要"
-        if total + cost > BUDGET_CHARS:
+        omitted_if_take = len(rules) - (len(kept) + 1)
+        cost = len(n["stem"]) + len(clip_summary(n["fm"]["summary"])) + ITEM_OVERHEAD
+        candidate = total + cost + len(omitted_line(omitted_if_take))
+        if candidate > BUDGET_CHARS:
             break
         total += cost
-        kept += 1
-    info = {"rules": len(rules), "kept": kept, "chars": total, "left": BUDGET_CHARS - total}
+        kept.append(n["stem"])
+    omitted = len(rules) - len(kept)
+    chars = total + len(omitted_line(omitted))
+    info = {"rules": len(rules), "kept": len(kept), "chars": chars,
+            "left": BUDGET_CHARS - chars, "dropped": [n["stem"] for n in rules[len(kept):]]}
     out = []
-    if kept < len(rules):
-        dropped = [n["stem"] for n in rules[kept:]]
+    if omitted:
         out.append({"kind": "budget", "note": "-",
-                    "detail": f"注入丢 {len(dropped)} 条：{'、'.join(dropped)}"})
+                    "detail": f"注入丢 {omitted} 条：{'、'.join(info['dropped'])}"})
     if show:
-        print(f"[budget] 规则 {len(rules)} 条，进开场 {kept} 条，占 {total}/{BUDGET_CHARS} 字，余 {info['left']}")
+        print(f"[budget] 规则 {len(rules)} 条，进开场 {len(kept)} 条，占 {chars}/{BUDGET_CHARS} 字，余 {info['left']}")
+        if omitted:
+            print(f"[budget] 被丢：{'、'.join(info['dropped'])}")
     return out, info
 
 
