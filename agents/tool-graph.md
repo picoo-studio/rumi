@@ -158,7 +158,8 @@
 - 十个工具的分工：`trace_overview` 先核事件数、时间范围、线程与调用树状态；`trace_hotspots` 找热点、`trace_events` 取可引用的 `event_id`；`trace_window`/`trace_scope`/`trace_tree` 看时序与作用域；`trace_patterns` 查重复、慢事件、帧预算、长尾、瀑布、并行；`trace_async` 查 Network 关联；`trace_compare` 比基线与候选。
 - 翻页保持报告路径、过滤条件、排序、页大小不变，`next_cursor` 原样回传不解析；`trace_scope` 的事件和聚合成两套游标（`cursor` / `aggregate_cursor`）。
 - 时间单位是微秒，除 1000 得毫秒；跨线程或存在重叠的事件不能直接累加 inclusive 当墙钟。
-- 本机 `mcp.json` 里还没有 `app-trace-mcp`，`trace_*` 不在工具表；缺席按「设备与跨机路由 › 注册」查配置，再直接用 `tools/app-trace-mcp/app-trace-mcp <work-directory>` 起服务核对 `tools/list`（2026-12-03 实测 10 工具、schema 9,571B 紧凑 / 10,105B 缩进）。本机无 `.max_trace` 样本，导入与查询函数级仍未验。
+- 本机已接：`mcp.json` 与 `mcp-configs.json` 的 `mac`/`永杰` 段都写了 `app-trace-mcp`，10 个 `trace_*`／`import_trace` 全放行；工作目录 `~/.rumi/app-trace`（导入副本与索引落点）。开关与体检走 `scripts/maxqa.py enable|disable|doctor|demo`，改配后须重启 hub 才生效。
+- 事件格式（2026-12-03 倒推并实测）：顶层扁平 JSON 数组，每条必填 `name`／`router`／`executionThread`／`origin`／`startTime`／`endTime`／`duration`，且 `duration` 必须等于 `endTime - startTime`，否则报 `inconsistent timing`；父子关系由同线程时间区间推断，写 `children` 嵌套会被丢掉（只见到根事件）。
 
 ### 判读：观测事实与推断分开写
 
