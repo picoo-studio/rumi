@@ -7,6 +7,9 @@ struct NodeLimits {
     default: Option<usize>,
     #[serde(default)]
     nodes: HashMap<String, usize>,
+    /// 定时任务专用槽位（视图只用任务槽，这里认下键以免配置被拒）。
+    #[allow(dead_code)]
+    cron: Option<usize>,
 }
 
 fn parse_host_node(host: &str) -> Option<String> {

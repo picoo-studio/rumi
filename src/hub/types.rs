@@ -21,6 +21,8 @@ pub(super) struct AskFlags {
     pub(super) goal: Option<String>,
     pub(super) chat: bool,
     pub(super) managed: bool,
+    /// 定时任务派发的卡：占专用槽位，不与用户任务抢。
+    pub(super) cron: bool,
     pub(super) submission_id: String,
     pub(super) foreground: bool,
     pub(super) priority: i32,
@@ -42,6 +44,7 @@ impl AskFlags {
             goal: None,
             chat: false,
             managed: false,
+            cron: false,
             submission_id: String::new(),
             foreground: false,
             priority: crate::dispatch_log::task::AUTO_PRIORITY,
@@ -110,6 +113,9 @@ pub(super) struct Job {
     pub(super) offline_since_ms: Option<u64>,
     #[serde(default)]
     pub(super) heartbeat_ms: u64,
+    /// 定时任务派发的卡：占专用槽位，不与用户任务抢。
+    #[serde(default)]
+    pub(super) cron: bool,
     #[serde(default)]
     pub(super) foreground: bool,
     #[serde(default)]

@@ -426,3 +426,49 @@ async fn gate_cancels_same_chain_only_when_a_confirmation_exists() {
     drop(inner);
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn cron_cards_keep_their_own_slot_apart_from_user_tasks() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut inner = hub.inner.lock().await;
+    let mut cron = gate_job("1a23976b053-c01");
+    cron.cron = true;
+    cron.life = Life::Inflight;
+    let mut task = gate_job("1a23976b053-t01");
+    task.life = Life::Inflight;
+    inner.jobs.insert(cron.id.clone(), cron);
+    inner.jobs.insert(task.id.clone(), task);
+    // 分池：定时卡与用户任务各算各的，互不占用对方槽位。
+    assert_eq!(inner.node_cron_count(""), 1);
+    assert_eq!(inner.node_task_count(""), 1);
+    assert_eq!(inner.node_background_count(""), 2);
+    // 专用槽缺省 1：cron 已满时不再放第二张定时卡。
+    assert_eq!(inner.node_cron_limit("").unwrap(), 1);
+}
+
+#[tokio::test]
+async fn chat_message_naming_an_inflight_card_attaches_to_that_card() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut inner = hub.inner.lock().await;
+    let mut live = gate_job("1a23976b053-a11");
+    live.life = Life::Inflight;
+    let mut done = gate_job("1a23976b053-b22");
+    done.life = Life::Queued;
+    inner.jobs.insert(live.id.clone(), live);
+    inner.jobs.insert(done.id.clone(), done);
+    assert_eq!(
+        inner
+            .inflight_card_in("看看 1a23976b053-a11 的进展")
+            .as_deref(),
+        Some("1a23976b053-a11")
+    );
+    // 已结束的卡不投：照常走新轮次。
+    assert_eq!(inner.inflight_card_in("1a23976b053-b22 怎么样了"), None);
+    assert_eq!(inner.inflight_card_in("这句没有卡号"), None);
+}

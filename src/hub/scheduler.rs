@@ -15,7 +15,12 @@ struct NodeLimits {
     default: Option<usize>,
     #[serde(default)]
     nodes: HashMap<String, usize>,
+    /// 定时任务专用槽位，缺省 1：它们不占用户任务的槽。
+    cron: Option<usize>,
 }
+
+/// 定时任务专用槽位缺省值：固定 1，保证任务线永远有空槽。
+const CRON_SLOTS: usize = 1;
 
 pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
@@ -77,6 +82,54 @@ impl Inner {
                     && self.execution_node(&job.host) == node
             })
             .count()
+    }
+
+    /// 用户任务占的槽：后台且不是定时任务派发的卡。
+    pub(super) fn node_task_count(&self, host: &str) -> usize {
+        let node = self.execution_node(host);
+        self.jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Inflight
+                    && !job.foreground
+                    && !job.chat
+                    && !job.cron
+                    && self.execution_node(&job.host) == node
+            })
+            .count()
+    }
+
+    /// 定时任务占的专用槽。
+    pub(super) fn node_cron_count(&self, host: &str) -> usize {
+        let node = self.execution_node(host);
+        self.jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Inflight
+                    && !job.foreground
+                    && !job.chat
+                    && job.cron
+                    && self.execution_node(&job.host) == node
+            })
+            .count()
+    }
+
+    pub(super) fn node_cron_limit(&self, _host: &str) -> Result<usize, String> {
+        Ok(self
+            .node_limits()?
+            .and_then(|limits| limits.cron)
+            .unwrap_or(CRON_SLOTS))
+    }
+
+    fn node_limits(&self) -> Result<Option<NodeLimits>, String> {
+        let path = self.data.join("execution-nodes.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<NodeLimits>(&bytes)
+                .map(Some)
+                .map_err(|error| format!("节点执行位配置无效：{error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("节点执行位配置无法读取：{error}")),
+        }
     }
 
     pub(super) fn node_background_limit(&self, host: &str) -> Result<usize, String> {
@@ -754,6 +807,22 @@ impl Inner {
             .into_iter()
             .filter(|other| !other.foreground && !other.chat)
             .collect();
+        if job.cron {
+            // 定时任务走专用槽：不与用户任务抢，也不因任务排队而饿死。
+            let host = host.unwrap();
+            let limit = match self.node_cron_limit(&host) {
+                Ok(limit) => limit,
+                Err(error) => return Some(error),
+            };
+            if self.node_cron_count(&host) >= limit {
+                return Some(format!(
+                    "等待定时任务槽位（{}/{}）",
+                    self.node_cron_count(&host),
+                    limit
+                ));
+            }
+            return None;
+        }
         if let Some(other) = background.iter().find(|other| self.conflicts(job, other)) {
             return Some(format!(
                 "等待任务 {}（{}；任务链或资源冲突）",
@@ -766,7 +835,7 @@ impl Inner {
             Ok(limit) => limit,
             Err(error) => return Some(error),
         };
-        if self.node_background_count(&host) >= limit {
+        if self.node_task_count(&host) >= limit {
             return Some(format!(
                 "等待后台槽位：{}",
                 background

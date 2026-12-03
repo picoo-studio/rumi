@@ -1365,6 +1365,11 @@ impl Inner {
             return Ok(None);
         }
         if chat {
+            // 正文点名了一张正在跑的卡：直接插进那一轮，不另起轮次。
+            if let Some(job_id) = self.inflight_card_in(&text) {
+                self.attach_chat_followup(&job_id, who, &text);
+                return Ok(Some((job_id.clone(), job_id)));
+            }
             // 同一 session 已有一轮对话在跑：不再让新消息排队等它，先把那一轮快照成
             // 任务卡让位，新消息立刻另起一轮。让位不成立时才回到「插进那一轮」。
             if let Some(job_id) = self.running_chat_job(runner, scope, who, to.as_deref()) {
@@ -2702,6 +2707,21 @@ impl Inner {
         self.note(&format!("{runner}：{reason}"));
     }
 
+    /// 正文里点名了一张正在跑的卡，返回该 job id。
+    ///
+    /// 只认存活的 job：卡已结束就照常走新轮次，不把消息投进死通道。
+    fn inflight_card_in(&self, text: &str) -> Option<String> {
+        text.split_whitespace()
+            .map(|token| token.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '-'))
+            .filter(|token| super::lane_yield::is_card_id(token))
+            .find(|token| {
+                self.jobs
+                    .get(*token)
+                    .is_some_and(|job| job.life == Life::Inflight)
+            })
+            .map(str::to_string)
+    }
+
     /// 同一 session（房间或同一条私信）里占着对话 lane 的 job。
     ///
     /// 对话线与交互线互斥（scheduler 的 `等待对话任务`），两条都算「占着 lane」，
@@ -2908,6 +2928,7 @@ impl Inner {
                 chat: flags.chat,
                 isolated_stop: false,
                 managed: flags.managed,
+                cron: flags.cron,
                 submission_id: flags.submission_id,
                 accepted_ms: now_ms(),
                 offline_since_ms: None,

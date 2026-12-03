@@ -87,7 +87,7 @@ fn is_commit(token: &str) -> bool {
 }
 
 /// 任务卡号：`1a23976b053-46b` 这种 `<十位以上十六进制>-<2~4 位后缀>`。
-fn is_card_id(token: &str) -> bool {
+pub(crate) fn is_card_id(token: &str) -> bool {
     let mut parts = token.split('-');
     let (Some(head), Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
