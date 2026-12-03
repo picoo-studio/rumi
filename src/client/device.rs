@@ -505,12 +505,96 @@ fn hostname_label() -> String {
     normalize_device(&text)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreferredHub {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub token: Option<String>,
+    /// L2 候选链：主地址连不上时按序再试。缺省为空＝只用主地址（老文件原样可用）。
+    #[serde(default)]
+    pub fallback: Vec<PreferredHub>,
+}
+
+/// hub 缺省端口，候选没写 port 时用它。
+pub(crate) const DEFAULT_HUB_PORT: u16 = 8787;
+
+/// 候选链上的一跳：地址加上该地址要用的口令（本机候选换 hub.token）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HubCandidate {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+}
+
+impl HubCandidate {
+    pub(crate) fn label(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+}
+
+/// 候选链 = 主地址 + `prefer-hub.json` 的 `fallback`（缺省为空，即只用主地址）。
+/// 主地址始终在链首；每轮重连都从链首重跑，主 hub 恢复即自然回到主 hub。
+/// 按 (host, port) 去重，同一个地址不重复打。
+pub(crate) fn hub_candidates(data: &Path, host: &str, port: u16, token: &str) -> Vec<HubCandidate> {
+    let preferred = load_preferred_hub(data).unwrap_or_else(|error| {
+        crate::log_err_here(&format!("候选链读配置失败，仅用主 hub: {error}"));
+        PreferredHub::default()
+    });
+    let mut candidates = vec![HubCandidate {
+        host: host.to_string(),
+        port,
+        token: token.to_string(),
+    }];
+    for fallback in &preferred.fallback {
+        let Some(fallback_host) = fallback
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+        else {
+            continue;
+        };
+        let candidate = HubCandidate {
+            host: fallback_host.to_string(),
+            port: fallback.port.unwrap_or(DEFAULT_HUB_PORT),
+            token: fallback_token(data, &preferred, fallback, fallback_host, token),
+        };
+        let duplicate = candidates
+            .iter()
+            .any(|known| known.host == candidate.host && known.port == candidate.port);
+        if !duplicate {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// 切候选要同步切口令：本机候选走 `hub.token`，拿主 hub 口令去打本机 hub 会被鉴权拒。
+fn fallback_token(
+    data: &Path,
+    preferred: &PreferredHub,
+    fallback: &PreferredHub,
+    host: &str,
+    main_token: &str,
+) -> String {
+    let own = |token: Option<&str>| {
+        token
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(token) = own(fallback.token.as_deref()) {
+        return token;
+    }
+    if is_loopback_host(host) {
+        for name in ["hub.token", "token"] {
+            if let Ok(Some(token)) = crate::cli::read_trimmed_token_file(&data.join(name)) {
+                return token;
+            }
+        }
+    }
+    own(preferred.token.as_deref()).unwrap_or_else(|| main_token.to_string())
 }
 
 pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
@@ -524,12 +608,20 @@ pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
     };
     let mut hub: PreferredHub = serde_json::from_slice(&bytes).map_err(|e| {
         format!(
-            "{} 无效（行 {}，列 {}）：仅支持 host/token 字符串、port 整数（1-65535）",
+            "{} 无效（行 {}，列 {}）：仅支持 host/token 字符串、port 整数（1-65535）、fallback 数组",
             path.display(),
             e.line(),
             e.column()
         )
     })?;
+    validate_preferred_hub(&path, &mut hub)?;
+    for fallback in &mut hub.fallback {
+        validate_preferred_hub(&path, fallback)?;
+    }
+    Ok(hub)
+}
+
+fn validate_preferred_hub(path: &Path, hub: &mut PreferredHub) -> Result<(), String> {
     if let Some(host) = &mut hub.host {
         *host = host.trim().to_string();
         let is_ip = host.parse::<std::net::IpAddr>().is_ok();
@@ -554,7 +646,7 @@ pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
     if hub.port == Some(0) {
         return Err(format!("{} 的 port 须为 1-65535", path.display()));
     }
-    Ok(hub)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1067,6 +1159,98 @@ mod tests {
             Some(true)
         );
         assert!(!server.contains_key("enabled"));
+    }
+
+    fn candidate(host: &str, port: u16, token: &str) -> HubCandidate {
+        HubCandidate {
+            host: host.into(),
+            port,
+            token: token.into(),
+        }
+    }
+
+    #[test]
+    fn legacy_single_address_file_still_yields_one_candidate() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host": "hub.example", "port": 9000, "token": "old-token"}"#,
+        )
+        .expect("write legacy prefer-hub.json");
+
+        let hub = load_preferred_hub(&data).expect("legacy file loads");
+        assert_eq!(hub.host.as_deref(), Some("hub.example"));
+        assert_eq!(hub.port, Some(9000));
+        assert_eq!(hub.token.as_deref(), Some("old-token"));
+        assert!(hub.fallback.is_empty(), "老文件不该凭空长出候选");
+
+        // 链上只有主地址：地址与口令跟老行为逐字一致。
+        assert_eq!(
+            hub_candidates(&data, "hub.example", 9000, "old-token"),
+            vec![candidate("hub.example", 9000, "old-token")]
+        );
+    }
+
+    #[test]
+    fn missing_prefer_hub_file_still_yields_one_candidate() {
+        let data = crate::test_util::scratch();
+        let candidates = hub_candidates(&data, "127.0.0.1", DEFAULT_HUB_PORT, "");
+        assert_eq!(candidates, vec![candidate("127.0.0.1", 8787, "")]);
+    }
+
+    #[test]
+    fn fallback_chain_keeps_main_first_and_switches_to_local_token() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host": "hub.example", "port": 9000, "token": "main-token",
+                "fallback": [{"host": "127.0.0.1"}]}"#,
+        )
+        .expect("write prefer-hub.json with fallback");
+        std::fs::write(data.join("hub.token"), "local-token\n").expect("write hub token");
+
+        let candidates = hub_candidates(&data, "hub.example", 9000, "main-token");
+        assert_eq!(
+            candidates,
+            vec![
+                candidate("hub.example", 9000, "main-token"),
+                candidate("127.0.0.1", 8787, "local-token"),
+            ],
+            "主 hub 在链首，本机候选换 hub.token"
+        );
+    }
+
+    #[test]
+    fn fallback_skips_duplicate_and_empty_hosts() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host": "hub.example", "port": 9000,
+                "fallback": [{"host": "hub.example", "port": 9000}, {"port": 9100},
+                             {"host": "backup.example", "port": 9100, "token": "backup-token"}]}"#,
+        )
+        .expect("write prefer-hub.json");
+
+        let candidates = hub_candidates(&data, "hub.example", 9000, "main-token");
+        assert_eq!(
+            candidates,
+            vec![
+                candidate("hub.example", 9000, "main-token"),
+                candidate("backup.example", 9100, "backup-token"),
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_rejects_bad_port_like_main_address() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host": "hub.example", "port": 9000, "fallback": [{"host": "127.0.0.1", "port": 0}]}"#,
+        )
+        .expect("write prefer-hub.json");
+        let error = load_preferred_hub(&data).expect_err("port 0 should be rejected");
+        assert!(error.contains("1-65535"), "{error}");
     }
 
     fn disabled_flag(config: &str) -> Option<bool> {

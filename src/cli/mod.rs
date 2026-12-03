@@ -730,7 +730,7 @@ fn auto_local_loopback_token(
     read_trimmed_token_file(&data.join("token"))
 }
 
-fn read_trimmed_token_file(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_trimmed_token_file(path: &Path) -> Result<Option<String>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -231,15 +231,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     input_hist.items = load_persisted_history(&opts.data);
     let mut input_hist_saved_len = input_hist.items.len();
     input_hist.one_shot.track_releases = term.iterm_key_releases;
+    // L2 候选链：主地址在链首，其后是 prefer-hub.json 的 fallback（老文件没有就是一条）。
+    let candidates =
+        crate::client::device::hub_candidates(&opts.data, &opts.host, opts.port, &opts.token);
 
     if !ui.login.is_empty() {
         ui.busy = true;
         ui.toast = "连接中".into();
         spawn_boot(
             tx.clone(),
-            opts.host.clone(),
-            opts.port,
-            opts.token.clone(),
+            candidates.clone(),
             ui.login.clone(),
             ui.session.clone(),
             opts.data.clone(),
@@ -394,9 +395,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         ui.toast = format!("正在以 {name} 连接");
                         spawn_boot(
                             tx.clone(),
-                            opts.host.clone(),
-                            opts.port,
-                            opts.token.clone(),
+                            candidates.clone(),
                             name,
                             ui.session.clone(),
                             opts.data.clone(),
@@ -424,9 +423,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = "重连中".into();
                             spawn_boot(
                                 tx.clone(),
-                                opts.host.clone(),
-                                opts.port,
-                                opts.token.clone(),
+                                candidates.clone(),
                                 who,
                                 ui.session.clone(),
                                 opts.data.clone(),
@@ -501,6 +498,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 &recon_gen,
                                 &tx,
                                 &opts,
+                                &candidates,
                                 &why,
                             );
                         }
@@ -762,7 +760,15 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         recon_fails = 0;
                     }
                     let why = ui.toast.clone();
-                    schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
+                    schedule_reconnect(
+                        &mut ui,
+                        &mut recon_fails,
+                        &recon_gen,
+                        &tx,
+                        &opts,
+                        &candidates,
+                        &why,
+                    );
                 }
             }
             Note::Update(result) => {
