@@ -1150,8 +1150,15 @@ pub fn list_open(data: &Path) -> Vec<TaskRecord> {
 }
 
 /// 详情与列表共用事件投影，但不为单卡查询重算所有提出人的视图。
+///
+/// 单卡读取按盘上时间戳回读：外部进程落终态后同进程的 `show` 立刻能看到，
+/// 不必等后台刷新；只读，不回灌缓存。
 pub fn projected(data: &Path, id: &str) -> Option<TaskRecord> {
-    project_records(data, vec![load(data, id)?], None).pop()
+    if !safe(id) {
+        return None;
+    }
+    let record = super::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id))?;
+    project_records(data, vec![record], None).pop()
 }
 
 fn list_in_repo(data: &Path, repo: Option<&Path>) -> Vec<TaskRecord> {
@@ -2981,19 +2988,20 @@ fn view_in_repo(
     let mut recs: HashMap<String, TaskRecord> =
         all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
     if super::cache::with(data, |_| ()).is_some() {
-        for id in rows
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<HashSet<_>>()
-        {
+        // `recs` 按任务 id 建键，job 行里只有 job id：先经 `log/task/job/{job}`
+        // 的归属换成任务 id，再喂 `fresh_record`。直接拿 `row.id` 会让记录文件永远
+        // 查不到（`log/task/{job_id}.json` 不存在），刷新循环整体空转。
+        let task_ids: HashSet<String> =
+            rows.iter().filter_map(|row| owner(data, &row.id)).collect();
+        for id in task_ids {
             let refreshed =
-                super::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id));
+                super::cache::fresh_record(data, &id).unwrap_or_else(|| load_disk(data, &id));
             match refreshed {
                 Some(record) => {
-                    recs.insert(id.to_string(), record);
+                    recs.insert(id, record);
                 }
                 None => {
-                    recs.remove(id);
+                    recs.remove(&id);
                 }
             }
         }
@@ -4156,6 +4164,110 @@ mod card_size_tests {
         )
         .unwrap();
         assert_eq!(merged.requirement_updates.len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    fn job(id: &str, phase: &str) -> super::super::JobRecord {
+        super::super::JobRecord {
+            submission_id: "fiction-sub".into(),
+            id: id.into(),
+            from: "alice".into(),
+            runner: "mac".into(),
+            phase: phase.into(),
+            snippet: String::new(),
+            task: "刷新循环用错 id 键".into(),
+            result: String::new(),
+            created_ms: 1,
+            updated_ms: 2,
+            parent: String::new(),
+            kind: "task".into(),
+            scope: "room".into(),
+        }
+    }
+
+    fn card(id: &str) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            title: "刷新循环用错 id 键".into(),
+            goal: "改读模型".into(),
+            status: TaskStatus::Paused,
+            created_ms: 1,
+            updated_ms: 2,
+            ..Default::default()
+        }
+    }
+
+    /// 外部进程落终态：直接改盘（原子写），不经过本进程的 `cache::saved`。
+    fn finish_on_disk(data: &Path, rec: &TaskRecord) {
+        let mut cancelled = rec.clone();
+        cancelled.status = TaskStatus::Cancelled;
+        cancelled.result = "已停止".into();
+        let path = dir(data).join(format!("{}.json", rec.id));
+        let tmp = dir(data).join(format!("{}.json.tmp", rec.id));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&cancelled).unwrap()).unwrap();
+        std::fs::rename(tmp, path).unwrap();
+    }
+
+    /// 盘上落终态后，同进程的 show 立刻读到新状态：`projected` 不再吃内存里的旧记录。
+    #[test]
+    fn external_terminal_write_reaches_show_projection() {
+        let data = crate::test_util::scratch();
+        let rec = card("fiction-refresh-card");
+        save(&data, &rec).unwrap();
+        // job → 任务的归属文件：读模型靠它把 job id 换成任务 id。
+        link(&data, "fiction-refresh-job", &rec.id);
+        crate::dispatch_log::enable_cache(&data);
+
+        let rows = [job(&rec.id, ""), job("fiction-refresh-job", &rec.id)];
+        let status = |tasks: Vec<rumi_core::protocol::Task>| {
+            tasks
+                .into_iter()
+                .find(|task| task.id == rec.id)
+                .map(|task| task.status)
+        };
+        assert_eq!(
+            projected(&data, &rec.id).map(|record| record.status),
+            Some(TaskStatus::Paused),
+            "落盘前是 paused"
+        );
+        assert_eq!(
+            status(view(&data, &rows, "alice")).as_deref(),
+            Some("paused")
+        );
+
+        finish_on_disk(&data, &rec);
+
+        // show 走 `projected`：盘上落了终态就得当场看见，不靠后台刷新。
+        assert_eq!(
+            projected(&data, &rec.id).map(|record| record.status),
+            Some(TaskStatus::Cancelled),
+            "外部写盘落终态后，同进程 show 应读出新状态"
+        );
+        // 同一张卡在列表视图里也得跟着变，别只剩 job 行上的旧相位。
+        assert_eq!(
+            status(view(&data, &rows, "alice")).as_deref(),
+            Some("cancelled"),
+            "视图应反映盘上新状态"
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 归属文件缺失时不能凭空造记录：没有 job→任务 映射的行直接跳过。
+    #[test]
+    fn refresh_loop_skips_rows_without_owner() {
+        let data = crate::test_util::scratch();
+        let rec = card("fiction-refresh-orphan");
+        save(&data, &rec).unwrap();
+        crate::dispatch_log::enable_cache(&data);
+
+        let tasks = view(&data, &[job("fiction-unknown-job", "paused")], "alice");
+        assert_eq!(tasks.len(), 1, "无归属行仍按 job 链投影");
+        assert_eq!(tasks[0].id, "fiction-unknown-job");
         std::fs::remove_dir_all(data).unwrap();
     }
 }
