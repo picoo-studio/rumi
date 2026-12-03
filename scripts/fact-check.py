@@ -6,6 +6,8 @@
   size    文中写的字节数（如 `R-x` 2711B）与文件实际大小是否一致
   budget  开场注入的条数/字数是否超 2000 字预算（按渲染口径估算，见 --budget）
   shape   R- 是否缺 summary/date、是否有篇越过体量线
+  name    篇名只能用汉字/字母/数字/空格/._-，不能带括号，不能以「-续」续命
+  field   frontmatter 字段：P- 不写 priority/status；priority 必须是整数；规则篇必须 entry: true
 
 用法：
   scripts/fact-check.py                # 全量，人读
@@ -29,6 +31,7 @@ OTHER_LINE = 8 * 1024
 SIZE_TOL = 50
 
 REF_RE = re.compile(r"`([RP]-[^`]*?)`")
+NAME_OK_RE = re.compile(r"^[\u3400-\u9fff A-Za-z0-9._-]+$")
 SIZE_CLAIM_RE = re.compile(r"([RP]-[^\s`（）()，、。]{2,40})`?[ 　]*[（(]?([\d,]{3,7})B")
 
 
@@ -116,10 +119,16 @@ def check_sizes(notes: dict) -> list[dict]:
     return out
 
 
+def priority_of(note: dict) -> int:
+    """坏值/缺省都当 0，与 hub 侧行为一致，不让一个坏字段把整次校准打断。"""
+    raw = str(note["fm"].get("priority") or "0").strip()
+    return int(raw) if raw.lstrip("-").isdigit() else 0
+
+
 def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
     rules = [n for n in notes.values()
              if n["stem"].startswith("R-") and not n["archived"] and n["fm"].get("summary")]
-    rules.sort(key=lambda n: (-int(n["fm"].get("priority") or 0), n["stem"]))
+    rules.sort(key=lambda n: (-priority_of(n), n["stem"]))
     total, kept = 31, 0
     for n in rules:
         cost = len(n["stem"]) + len(n["fm"]["summary"]) + 3  # "- 名：摘要"
@@ -154,6 +163,39 @@ def check_shape(notes: dict) -> list[dict]:
     return out
 
 
+def check_names(notes: dict) -> list[dict]:
+    out = []
+    for stem, note in notes.items():
+        if note["archived"]:
+            continue
+        if not NAME_OK_RE.match(stem):
+            bad = "".join(sorted({ch for ch in stem if not NAME_OK_RE.match(ch)}))
+            out.append({"kind": "name", "note": stem,
+                        "detail": f"{stem} 篇名含非法字符「{bad}」（只允许汉字/字母/数字/空格/._-）"})
+        if stem.endswith("-续"):
+            out.append({"kind": "name", "note": stem,
+                        "detail": f"{stem} 以「-续」续命，应按概念拆成各自一篇"})
+    return out
+
+
+def check_fields(notes: dict) -> list[dict]:
+    out = []
+    for stem, note in notes.items():
+        if note["archived"]:
+            continue
+        fm = note["fm"]
+        if stem.startswith("P-") and "priority" in fm:
+            out.append({"kind": "field", "note": stem,
+                        "detail": f"{stem} 写了 priority（那是 R- 的注入权重，P- 不参与注入）"})
+        if "priority" in fm and not fm["priority"].isdigit():
+            out.append({"kind": "field", "note": stem,
+                        "detail": f"{stem} priority 不是整数：{fm['priority']}"})
+        if stem.startswith("R-") and fm.get("summary") and not fm.get("entry"):
+            out.append({"kind": "field", "note": stem,
+                        "detail": f"{stem} 有 summary 却没 entry: true（规则篇也该进词条库）"})
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-d", "--dir", default=NOTES)
@@ -167,7 +209,8 @@ def main() -> int:
     if args.note:
         keep = {args.note}
         notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
-    findings = check_refs(notes) + check_sizes(notes) + check_shape(notes)
+    findings = (check_refs(notes) + check_sizes(notes) + check_shape(notes)
+                + check_names(notes) + check_fields(notes))
     budget_findings, info = check_budget(notes, show=args.budget)
     findings += budget_findings
 
@@ -179,7 +222,7 @@ def main() -> int:
             by_kind.setdefault(f["kind"], []).append(f)
         print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 条 {info['chars']}/{BUDGET_CHARS} 字"
               f"｜漂移 {len(findings)} 处")
-        for kind in ("ref", "size", "budget", "shape", "meta"):
+        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field"):
             for f in by_kind.get(kind, []):
                 print(f"  [{kind}] {f['detail']}")
     return 1 if (args.strict and findings) else 0
