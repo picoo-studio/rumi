@@ -79,7 +79,9 @@ def card_issues(card: dict, check_sizes: bool, include_terminal: bool = False) -
     terminal = status in TERMINAL
 
     if not terminal:
-        if not (card.get("acceptance") or []):
+        # cron 卡落库是 kind=simple、steps/acceptance 为空，验收按 R-验收门禁 §9 渲染进正文，
+        # 结构上没有验收清单，不算断点（否则每张 cron 卡都误报）。
+        if kind != "cron" and not (card.get("acceptance") or []):
             out.append({"kind": "break", "id": cid, "detail": f"{cid} 无验收清单（空=无门禁，永远无法 verify）"})
         result = str(card.get("result") or "").strip()
         if result and "下一步" not in result:
@@ -170,6 +172,8 @@ def main() -> int:
     cron_findings, cron_info = ([], {"total": 0, "enabled": 0}) if args.card else cron_issues(local_names(), log)
     findings += cron_findings
 
+    cron_simple = sum(1 for c in cards if not c.get("deleted") and not c.get("archived")
+                      and source_kind(c) == "cron" and str(c.get("status") or "") not in TERMINAL)
     breaks = [f for f in findings if f["kind"] == "break"]
     sizes = [f for f in findings if f["kind"] == "size"]
     crons = [f for f in findings if f["kind"] == "cron"]
@@ -181,8 +185,10 @@ def main() -> int:
         status_line = " / ".join(f"{k} {v}" for k, v in sorted(by_status.items())) or "无"
         print(f"盘面 {counts['total']} 卡｜存活 {counts['live']}（{status_line}）"
               f"｜软删 {counts['deleted']}｜收口 {counts['archived']}")
-        print(f"断点 {len(breaks)}｜尺寸 {len(sizes)}｜cron {cron_info['total']} 条"
-              f"（启用 {cron_info['enabled']}）问题 {len(crons)}")
+        cron_line = "cron 略（--card 只核单卡）" if args.card else (
+            f"cron {cron_info['total']} 条（启用 {cron_info['enabled']}）问题 {len(crons)}")
+        print(f"断点 {len(breaks)}｜尺寸 {len(sizes)}｜{cron_line}"
+              + (f"｜cron 源卡 {cron_simple} 张无结构化验收（§9，不计断点）" if cron_simple else ""))
         for group in (breaks, sizes, crons):
             for f in group:
                 print(f"  [{f['kind']}] {f['detail']}")
