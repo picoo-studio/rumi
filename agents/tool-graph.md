@@ -136,9 +136,10 @@
 ### 口径：设备操作只经 android-mcp，先独占再动手
 
 - 服务端是 `third_party/max-qa-agent/tools/android-mcp/android-mcp`（内嵌各架构二进制，脚本按 `uname` 自路由）。不退回 `adb` 直连，也不切旧 `app-execution-mcp`。
-- 每次任务先 `list_devices({})` 看在线设备与 `occupied`，选定 `device_id` 后 `occupy_device` 拿 `device_token`，后续调用全程带上；收尾 `release_device`。设备被别的会话占住就报告阻塞，不绕过锁。
+- 每次任务先 `list_devices({})` 看在线设备与 `occupied`，选定 `device_id` 后 `occupy_device` 拿 `device_token`，后续调用全程带上；收尾 `release_device`（本机白名单暂未放行这两个，见下条）。设备被别的会话占住就报告阻塞，不绕过锁。
 - 待测 APK 与内置辅助应用 `dev.androidmcp` 严格分开：包名、版本、启动组件只从 `get_app_info(apk_path=绝对路径)` 或设备实装查询取，不从文件名、旧会话、辅助 APK 推断。
 - 当前白名单只开只读 11 项；`install_app`、`start_app`、`act_node`、`swipe`、`click_coordinate`、`clear_app_data`、`uninstall_app` 都未开。需要时按「设备与跨机路由 › 注册」加白名单并重启 hub，不当场找替代通道。
+- 白名单是服务端的子集，别把「没这个工具」当服务端没有：服务端 21 个工具，本地 `mcp.json` 的 `android-mcp.tools` 只列 11 个只读名，`occupy_device`/`release_device` 也不在其中（2026-12-03 本机二进制 `tools/list` 实测，schema 16,126B）。因此本机拿不到 `device_token`，除 `list_devices`、`get_app_info` 外都断在第一步；要真机交互先扩白名单并重连，不拿 `adb` 顶替。
 - `clear_app_data`、`uninstall_app` 会清登录与业务数据；付款、下单、删除、提交这类产生业务结果的操作先要明确授权。
 
 ### UI 快照：node_id 属快照，错误码不是缺陷
@@ -157,6 +158,7 @@
 - 十个工具的分工：`trace_overview` 先核事件数、时间范围、线程与调用树状态；`trace_hotspots` 找热点、`trace_events` 取可引用的 `event_id`；`trace_window`/`trace_scope`/`trace_tree` 看时序与作用域；`trace_patterns` 查重复、慢事件、帧预算、长尾、瀑布、并行；`trace_async` 查 Network 关联；`trace_compare` 比基线与候选。
 - 翻页保持报告路径、过滤条件、排序、页大小不变，`next_cursor` 原样回传不解析；`trace_scope` 的事件和聚合成两套游标（`cursor` / `aggregate_cursor`）。
 - 时间单位是微秒，除 1000 得毫秒；跨线程或存在重叠的事件不能直接累加 inclusive 当墙钟。
+- 本机 `mcp.json` 里还没有 `app-trace-mcp`，`trace_*` 不在工具表；缺席按「设备与跨机路由 › 注册」查配置，再直接用 `tools/app-trace-mcp/app-trace-mcp <work-directory>` 起服务核对 `tools/list`（2026-12-03 实测 10 工具、schema 9,571B 紧凑 / 10,105B 缩进）。本机无 `.max_trace` 样本，导入与查询函数级仍未验。
 
 ### 判读：观测事实与推断分开写
 
