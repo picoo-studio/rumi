@@ -164,7 +164,8 @@ pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
     let done_limit = done_limit.unwrap_or(0).min(DONE_HARD_MAX);
     let mut board = Board::default();
     for rec in recs {
-        if !rec.archived.is_empty() {
+        // 只有搬进归档目录的卡不上板；自动收口的卡仍按原分组给人看。
+        if rec.archive_moved() {
             continue;
         }
         let row = board_row(&rec);

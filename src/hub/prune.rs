@@ -267,7 +267,8 @@ fn truncate_chat(data: &Path) -> Result<usize, String> {
 fn active_job_ids(data: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
     for rec in crate::dispatch_log::task::list(data) {
-        if rec.deleted || !rec.archived.is_empty() {
+        // 自动收口的卡文件还在原处、按 id 还要能读，不能当成没人读的归档卡清掉。
+        if rec.deleted || rec.archive_moved() {
             continue;
         }
         ids.insert(rec.id.clone());
@@ -332,7 +333,8 @@ fn cleanup_task_artifacts(data: &Path) -> usize {
     };
     let mut active = HashSet::new();
     for rec in crate::dispatch_log::task::list(data) {
-        if rec.deleted || !rec.archived.is_empty() {
+        // 自动收口的卡文件还在原处、按 id 还要能读，不能当成没人读的归档卡清掉。
+        if rec.deleted || rec.archive_moved() {
             continue;
         }
         active.insert(rec.id);

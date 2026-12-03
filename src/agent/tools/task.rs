@@ -765,7 +765,8 @@ fn list_tasks(data: &Path, limit: Option<usize>, status: Option<&str>) -> Result
             crate::dispatch_log::task::list(data)
                 .into_iter()
                 .filter(|record| {
-                    record.archived.is_empty() && record.status.as_str() == want.as_str()
+                    // 自动收口的卡仍可显式按状态查；只有搬进归档目录的才查不到。
+                    !record.archive_moved() && record.status.as_str() == want.as_str()
                 })
                 .collect()
         }
@@ -1400,9 +1401,15 @@ mod tests {
         assert!(rows[0].get("result").is_none());
         assert!(rows[0].get("goal").is_none());
         assert!(rows[0].get("headline").is_some());
-        // 显式给 status 才查历史。
+        // 显式给 status 才查历史：自动收口的完成卡仍查得到，只有搬进归档目录的查不到。
+        assert_eq!(
+            task::load(&data, "fiction-done").unwrap().archived,
+            task::AUTO_ARCHIVED
+        );
         let done = list_tasks(&data, None, Some("done")).unwrap();
-        assert_eq!(done["tasks"].as_array().unwrap().len(), 1);
+        let done_rows = done["tasks"].as_array().unwrap();
+        assert_eq!(done_rows.len(), 1, "{done}");
+        assert_eq!(done_rows[0]["id"], "fiction-done");
         std::fs::remove_dir_all(data).unwrap();
     }
 

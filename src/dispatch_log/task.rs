@@ -610,6 +610,54 @@ pub fn archive_confirmation(rec: &mut TaskRecord) {
     }
 }
 
+/// 自动收口写进 `archived` 的标记：完成且确实没活干，不再等人 stop + 软删。
+///
+/// 与 [`archive_clean`](super::archive_clean) 写的归档目录路径区分：那种值代表
+/// 文件已搬走，这个标记只代表「不用再跟」，记录与日志仍在原处，按 id 照常可读。
+pub const AUTO_ARCHIVED: &str = "auto/done";
+
+impl TaskRecord {
+    /// 自动收口：记录还在原处。
+    pub fn auto_archived(&self) -> bool {
+        self.archived == AUTO_ARCHIVED
+    }
+
+    /// 文件已搬进归档目录。
+    pub fn archive_moved(&self) -> bool {
+        !self.archived.is_empty() && !self.auto_archived()
+    }
+}
+
+/// 「确实没活干」：完成、步骤全 done/skipped、验收为空或逐条通过。
+///
+/// 完成口径复用 [`completion_error`]：待决问题、逐条验收依据与证据都由它判，
+/// 这里不另立一套。判据是完成情况，不看时长。
+fn no_work_left(rec: &TaskRecord) -> bool {
+    rec.status == TaskStatus::Done
+        && !rec
+            .steps
+            .iter()
+            .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+        && completion_error(rec).is_none()
+}
+
+/// 保存路径上按完成情况收口：满足条件写标记，条件消失（续跑、追加要求、换终态）就撤标记。
+///
+/// 只碰自己写的标记；已删除的卡、archive_clean 写的归档路径一律不动。
+/// 存量卡不批量迁移：下一次保存自然收口。
+fn sync_auto_archive(rec: &mut TaskRecord) {
+    if rec.deleted || rec.archive_moved() {
+        return;
+    }
+    if no_work_left(rec) {
+        if rec.archived.is_empty() {
+            rec.archived = AUTO_ARCHIVED.into();
+        }
+    } else if rec.auto_archived() {
+        rec.archived.clear();
+    }
+}
+
 pub fn answer_withdrawn(rec: &TaskRecord, submission_id: &str) -> bool {
     !submission_id.is_empty()
         && rec
@@ -983,6 +1031,7 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     crate::aide::task_session::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
     super::step_summary::normalize_steps(&mut rec.steps);
     spill_events(data, &mut rec);
+    sync_auto_archive(&mut rec);
     let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
     let dir = dir(data);
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
@@ -3613,5 +3662,164 @@ mod recently_deleted_tests {
         assert_eq!(view_deleted(&data, "", 1).len(), 1);
         // 按提出人过滤时，别人删的卡不下发。
         assert!(view_deleted(&data, "alice", 20).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod auto_archive_tests {
+    use super::*;
+
+    fn step(n: u32, status: StepStatus) -> TaskStep {
+        TaskStep {
+            n,
+            title: format!("虚构步骤 {n}"),
+            status,
+            ..Default::default()
+        }
+    }
+
+    fn verdict(text: &str, result: &str) -> AcceptanceResult {
+        AcceptanceResult {
+            text: text.into(),
+            result: result.into(),
+            evidence: "虚构证据".into(),
+            ..Default::default()
+        }
+    }
+
+    fn card(id: &str, status: TaskStatus) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            title: format!("虚构任务 {id}"),
+            goal: format!("虚构目标 {id}"),
+            status,
+            ..Default::default()
+        }
+    }
+
+    fn open_ids(data: &Path) -> Vec<String> {
+        list_open(data).into_iter().map(|rec| rec.id).collect()
+    }
+
+    /// done + 步骤全完成 + 无验收：保存即收口，list_open 不含、按 id 仍可取。
+    #[test]
+    fn finished_card_without_work_is_archived() {
+        let data = crate::test_util::scratch();
+        let mut finished = card("fictional-finished", TaskStatus::Done);
+        finished.steps = vec![
+            step(1, StepStatus::Done),
+            step(2, StepStatus::Skipped),
+            step(3, StepStatus::Done),
+        ];
+        save(&data, &finished).unwrap();
+        let saved = load(&data, "fictional-finished").unwrap();
+        assert_eq!(saved.archived, AUTO_ARCHIVED);
+        assert!(saved.auto_archived());
+        assert!(!saved.archive_moved());
+        assert!(!open_ids(&data).contains(&"fictional-finished".to_string()));
+        // 归档只改显示口径：按 id 仍取得到。
+        assert_eq!(
+            load(&data, "fictional-finished").unwrap().status,
+            TaskStatus::Done
+        );
+
+        // 没有步骤的完成卡同样收口。
+        save(&data, &card("fictional-empty-steps", TaskStatus::Done)).unwrap();
+        assert_eq!(
+            load(&data, "fictional-empty-steps").unwrap().archived,
+            AUTO_ARCHIVED
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 还有没跑完的步骤：不收口。
+    #[test]
+    fn card_with_unfinished_step_is_not_archived() {
+        let data = crate::test_util::scratch();
+        for (id, status) in [
+            ("fictional-pending", StepStatus::Pending),
+            ("fictional-running", StepStatus::Running),
+            ("fictional-failed-step", StepStatus::Failed),
+        ] {
+            let mut record = card(id, TaskStatus::Done);
+            record.steps = vec![step(1, StepStatus::Done), step(2, status)];
+            save(&data, &record).unwrap();
+            let saved = load(&data, id).unwrap();
+            assert!(saved.archived.is_empty(), "{id} 不该收口：{saved:?}");
+            assert!(open_ids(&data).is_empty());
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 有验收但没全过（未验证 / 未通过 / 缺结论）：不收口；全过才收口。
+    #[test]
+    fn card_with_unpassed_acceptance_is_not_archived() {
+        let data = crate::test_util::scratch();
+        for (id, results) in [
+            ("fictional-unverified", vec![verdict("构建通过", "unverified")]),
+            ("fictional-failed-check", vec![verdict("构建通过", "fail")]),
+            ("fictional-missing-check", vec![]),
+        ] {
+            let mut record = card(id, TaskStatus::Done);
+            record.acceptance = vec!["构建通过".into()];
+            record.acceptance_result = results;
+            save(&data, &record).unwrap();
+            assert!(load(&data, id).unwrap().archived.is_empty(), "{id} 不该收口");
+        }
+        let mut passed = card("fictional-accepted", TaskStatus::Done);
+        passed.acceptance = vec!["构建通过".into(), "测试通过".into()];
+        passed.acceptance_result = vec![verdict("构建通过", "pass"), verdict("测试通过", "pass")];
+        save(&data, &passed).unwrap();
+        assert_eq!(
+            load(&data, "fictional-accepted").unwrap().archived,
+            AUTO_ARCHIVED
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 边界：取消、失败、阻塞的卡都不因这套口径被归档。
+    #[test]
+    fn cancelled_failed_blocked_cards_are_not_archived() {
+        let data = crate::test_util::scratch();
+        for (id, status) in [
+            ("fictional-cancelled", TaskStatus::Cancelled),
+            ("fictional-failed", TaskStatus::Failed),
+            ("fictional-blocked", TaskStatus::Blocked),
+        ] {
+            save(&data, &card(id, status)).unwrap();
+            assert!(load(&data, id).unwrap().archived.is_empty(), "{id} 不该收口");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 收口后被续跑（状态退回排队）就撤标记，卡重新出现在 list_open。
+    #[test]
+    fn resumed_card_leaves_auto_archive() {
+        let data = crate::test_util::scratch();
+        let done = card("fictional-reopen", TaskStatus::Done);
+        save(&data, &done).unwrap();
+        assert!(load(&data, "fictional-reopen").unwrap().auto_archived());
+        let mut reopened = load(&data, "fictional-reopen").unwrap();
+        reopened.status = TaskStatus::Queued;
+        reopened.acceptance_result.clear();
+        save(&data, &reopened).unwrap();
+        let saved = load(&data, "fictional-reopen").unwrap();
+        assert!(saved.archived.is_empty());
+        assert_eq!(open_ids(&data), vec!["fictional-reopen".to_string()]);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 真归档（指向归档目录）不被保存路径改写。
+    #[test]
+    fn archive_moved_path_is_left_alone() {
+        let data = crate::test_util::scratch();
+        let mut done = card("fictional-moved", TaskStatus::Done);
+        done.archived = "log/archive/2026-12-01/fictional-moved".into();
+        save(&data, &done).unwrap();
+        let saved = load(&data, "fictional-moved").unwrap();
+        assert!(saved.archive_moved());
+        assert!(!saved.auto_archived());
+        assert_eq!(saved.archived, "log/archive/2026-12-01/fictional-moved");
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

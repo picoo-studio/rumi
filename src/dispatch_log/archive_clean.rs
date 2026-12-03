@@ -306,7 +306,8 @@ pub fn remove_verified(data: &Path, root: &Path, index: &[Entry]) -> Result<usiz
             continue;
         };
         // 已被 hub 删掉的记录：updated_ms 必然变过，只补 archived 标记与本任务文件。
-        let already_deleted = rec.deleted && rec.archived.is_empty();
+        // 自动收口的标记不算归档完成，仍要走到搬文件这一步。
+        let already_deleted = rec.deleted && !rec.archive_moved();
         // 归档后状态变了（被续跑等）：不移除。
         if !already_deleted
             && (rec.updated_ms != entry.updated_ms || eligible(&rec, &phases).is_err())
