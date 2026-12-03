@@ -27,7 +27,6 @@ const MAX_NOTES: usize = 500;
 const WARN_RULE_BYTES: usize = 6 * 1024;
 /// P- 项目笔记的软阈值：有终点的进行项，超了就该压缩或拆篇，否则读完成本高、拆不动。
 const WARN_PROJECT_BYTES: usize = 5 * 1024;
-const WARN_RULE_NOTES: usize = 15;
 /// 目录总量软预算。
 const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -90,17 +89,12 @@ pub(crate) fn write_note(notes: &Path, name: &str, content: &str) -> Result<Path
 
 struct NotesStats {
     count: usize,
-    rules: usize,
     bytes: u64,
 }
 
 /// 目录统计；目录不存在按全零计。
 fn notes_stats(notes: &Path) -> NotesStats {
-    let mut stats = NotesStats {
-        count: 0,
-        rules: 0,
-        bytes: 0,
-    };
+    let mut stats = NotesStats { count: 0, bytes: 0 };
     let Ok(entries) = std::fs::read_dir(notes) else {
         return stats;
     };
@@ -117,9 +111,6 @@ fn notes_stats(notes: &Path) -> NotesStats {
         }
         stats.count += 1;
         stats.bytes += meta.len();
-        if is_rule_name(&entry.file_name().to_string_lossy()) {
-            stats.rules += 1;
-        }
     }
     stats
 }
@@ -152,7 +143,7 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     if is_project_name(&file) {
         if bytes > WARN_PROJECT_BYTES {
             warns.push(format!(
-                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；本轮就按顶层小节拆成「<名>-续」再写，别留着超限整篇"
+                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
             ));
         }
     } else if bytes > WARN_CONTENT_BYTES {
@@ -164,13 +155,27 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     if is_rule_name(&file) {
         if bytes > WARN_RULE_BYTES {
             warns.push(format!(
-                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文按节拆「<名>-续」并精简"
+                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
             ));
         }
-        if stats.rules > WARN_RULE_NOTES {
+        if !crate::agent::rule_notes::has_summary(
+            &std::fs::read_to_string(notes.join(&file)).unwrap_or_default(),
+        ) {
+            warns.push(
+                "这篇 R- 没写 summary，开场不会注入；若它是规则就补 summary，纯概念词条可不管"
+                    .to_string(),
+            );
+        }
+        // 篇数不是判据：纯概念词条不写 summary 就不占预算，只有摘要总量会顶开场。
+        let omitted = crate::agent::rule_notes::preamble_omitted(
+            notes,
+            usize::try_from(crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS)
+                .unwrap_or(usize::MAX),
+        );
+        if omitted > 0 {
             warns.push(format!(
-                "R- 规则笔记已有 {} 篇，超过建议上限 {WARN_RULE_NOTES} 篇；开场注入会截断，建议合并或归档",
-                stats.rules
+                "开场规则摘要已超 {} 字预算，{omitted} 条不进开场；请精简 summary，或让纯概念词条不写 summary",
+                crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS
             ));
         }
     }
@@ -796,7 +801,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- ≤5KB、R- ≤6KB、其他 ≤8KB，一次写超就按顶层 `##` 拆成「<名>-续」「<名>-续2」再写（名字只能带汉字/字母/数字/空格/._-，括号会被拒），不把超限整篇落盘（拆篇优先于压缩，原话不动）；单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
+        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- ≤5KB、R- ≤6KB、其他 ≤8KB，到线不是拆「-续」，而是按序三步：删冗余 → 重组 → 按概念拆成各自的篇（名字只能带汉字/字母/数字/空格/._-，括号会被拒）；不把超限整篇落盘。R- 只有写了 `summary:` 才进开场注入，纯概念词条不写 summary 即不占预算（正文按需 get）。单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
     }
 
     fn parameters(&self) -> Value {
@@ -827,7 +832,7 @@ impl super::Tool for Note {
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 超 5KB、R- 超 6KB、其他超 8KB 时请先按节拆成「<名>-续」篇再写；超限仍会写入，只带 warn，工具不代拆）"
+                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 超 5KB、R- 超 6KB、其他超 8KB 时先删冗余、再按概念拆成独立篇（禁开「-续」）；超限仍会写入，只带 warn，工具不代拆）"
                 },
                 "old_text": {
                     "type": "string",
@@ -1284,21 +1289,76 @@ mod tests {
     }
 
     #[test]
-    fn description_tells_you_to_split_before_writing() {
+    fn description_tells_you_to_split_by_concept_before_writing() {
         let desc = Note.description();
-        // 限额写进描述，模型在写之前就知道，而不是写完才看 warn。
+        // 限额与拆法都写进描述，模型在写之前就知道，而不是写完才看 warn。
         assert!(desc.contains("写前定长"), "{desc}");
         assert!(desc.contains("5KB"), "{desc}");
-        assert!(desc.contains("-续"), "{desc}");
+        assert!(desc.contains("按概念拆"), "{desc}");
+        assert!(desc.contains("禁开") || desc.contains("不是拆"), "{desc}");
         assert!(
-            valid_name("P-demo-续"),
-            "描述里的拆篇名字必须过得了 valid_name"
+            desc.contains("summary") && desc.contains("不占预算"),
+            "纯概念词条不写 summary 的口径要写在描述里：{desc}"
         );
         let params = Note.parameters();
         let content = params["properties"]["content"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(content.contains("-续"), "{content}");
+        assert!(content.contains("按概念拆"), "{content}");
+        assert!(content.contains("禁开"), "{content}");
+    }
+
+    #[test]
+    fn warns_when_rule_note_has_no_summary() {
+        let notes = temp_notes("nosum");
+        write_note(
+            &notes,
+            "R-plain",
+            "---\npriority: 1\n---\n# 标题\n\n正文。\n",
+        )
+        .unwrap();
+        let warns = write_warnings(&notes, "R-plain", 100);
+        assert!(
+            warns.iter().any(|w| w.contains("没写 summary")),
+            "纯概念/漏写的 R- 要提示不注入：{warns:?}"
+        );
+        write_note(&notes, "R-ok", "---\nsummary: 有摘要\n---\n").unwrap();
+        let warns = write_warnings(&notes, "R-ok", 100);
+        assert!(
+            !warns.iter().any(|w| w.contains("没写 summary")),
+            "写了 summary 不该误报：{warns:?}"
+        );
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    #[test]
+    fn warns_when_summaries_exceed_preamble_budget() {
+        let notes = temp_notes("budget");
+        for i in 0..30 {
+            // 每条顶到 80 字上限，30 条必然超过 2000 字开场预算
+            let summary = format!("第{i}条{}", "摘要".repeat(38));
+            write_note(
+                &notes,
+                &format!("R-{i:02}"),
+                &format!("---\npriority: {i}\nsummary: {summary}\n---\n"),
+            )
+            .unwrap();
+        }
+        let warns = write_warnings(&notes, "R-00", 100);
+        assert!(
+            warns.iter().any(|w| w.contains("不进开场")),
+            "超开场预算要提示略过条数：{warns:?}"
+        );
+        for i in 0..30 {
+            let _ = std::fs::remove_file(notes.join(format!("R-{i:02}.md")));
+        }
+        write_note(&notes, "R-only", "---\nsummary: 一条\n---\n").unwrap();
+        let warns = write_warnings(&notes, "R-only", 100);
+        assert!(
+            !warns.iter().any(|w| w.contains("不进开场")),
+            "预算够不该报：{warns:?}"
+        );
+        let _ = std::fs::remove_dir_all(&notes);
     }
 
     #[test]

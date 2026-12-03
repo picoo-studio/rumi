@@ -1,6 +1,9 @@
 //! 把 PARA 规则类笔记（`R-` 前缀）的摘要注入开场提示。
 //!
 //! 每次生成开场提示时从笔记目录现读。目录不存在、为空或读取失败时静默跳过。
+//!
+//! 只注入显式写了 `summary:` 的 R- 篇：纯概念词条不写 summary，就不占开场预算；
+//! 正文永不进开场，按需 `rumi_note get`。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,17 +21,13 @@ pub(crate) fn preamble_block_from(notes: &Path, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let mut rules = match collect_rules(notes) {
+    let rules = match collect_rules(notes) {
         Some(rules) if !rules.is_empty() => rules,
         _ => return String::new(),
     };
     // 顺序固定：frontmatter 的 `priority:` 越大越靠前，同值按名，保证同输入同输出。
     // 预算不够时 `fit_block` 从末尾丢，所以先丢的正是优先级最低的那些。
-    rules.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    let rules = sorted(rules);
     fit_block(&rules, max_chars)
 }
 
@@ -61,11 +60,11 @@ fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
             Ok(content) => content,
             Err(_) => continue,
         };
-        let (fields, body) = split_frontmatter(&content);
+        let (fields, _body) = split_frontmatter(&content);
         if is_retired_status(fields.get("status").map(String::as_str)) {
             continue;
         }
-        let summary = rule_summary(&fields, body);
+        let summary = rule_summary(&fields);
         if summary.is_empty() {
             continue;
         }
@@ -180,48 +179,21 @@ fn unquote(value: &str) -> &str {
     value
 }
 
-fn rule_summary(fields: &BTreeMap<String, String>, body: &str) -> String {
-    if let Some(summary) = fields
+/// 只有 frontmatter 写了 `summary:` 才注入；没有 summary 视为纯概念词条，不进开场。
+/// 不回退正文首段：正文长度不该决定注入内容，纯概念篇也就不必为了上开场而写摘要。
+fn rule_summary(fields: &BTreeMap<String, String>) -> String {
+    fields
         .get("summary")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-    {
-        return clip(summary, SUMMARY_MAX_CHARS);
-    }
-    clip(&first_paragraph(body), SUMMARY_MAX_CHARS)
+        .map(|s| clip(s, SUMMARY_MAX_CHARS))
+        .unwrap_or_default()
 }
 
-fn first_paragraph(body: &str) -> String {
-    let mut lines = body.lines().peekable();
-    while let Some(line) = lines.peek() {
-        if line.trim().is_empty() {
-            lines.next();
-            continue;
-        }
-        break;
-    }
-    if let Some(line) = lines.peek() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            lines.next();
-            while let Some(line) = lines.peek() {
-                if line.trim().is_empty() {
-                    lines.next();
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-    let mut parts = Vec::new();
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            break;
-        }
-        parts.push(trimmed);
-    }
-    parts.join(" ")
+/// 单篇正文是否会进开场：写笔记时用它给出「没写 summary 就不注入」的即时提示。
+pub(crate) fn has_summary(content: &str) -> bool {
+    let (fields, _) = split_frontmatter(content);
+    !rule_summary(&fields).is_empty()
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -262,8 +234,32 @@ fn render(included: &[&RuleNote], omitted: usize) -> String {
 }
 
 fn fit_block(rules: &[RuleNote], max_chars: usize) -> String {
+    fit(rules, max_chars).0
+}
+
+/// 开场注入被略过的条目数；0 表示全部放得下。写笔记时据此提示预算已溢出。
+pub(crate) fn preamble_omitted(notes: &Path, max_chars: usize) -> usize {
+    let Some(rules) = collect_rules(notes) else {
+        return 0;
+    };
+    if rules.is_empty() || max_chars == 0 {
+        return 0;
+    }
+    fit(&sorted(rules), max_chars).1
+}
+
+fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
+    rules.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    rules
+}
+
+fn fit(rules: &[RuleNote], max_chars: usize) -> (String, usize) {
     if char_len(HEADER) + char_len(HINT) > max_chars {
-        return String::new();
+        return (String::new(), rules.len());
     }
     let mut included: Vec<&RuleNote> = Vec::new();
     for note in rules {
@@ -283,9 +279,10 @@ fn fit_block(rules: &[RuleNote], max_chars: usize) -> String {
         break;
     }
     if included.is_empty() {
-        return String::new();
+        return (String::new(), rules.len());
     }
-    render(&included, rules.len() - included.len())
+    let omitted = rules.len() - included.len();
+    (render(&included, omitted), omitted)
 }
 
 fn char_len(text: &str) -> usize {
@@ -401,18 +398,84 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_first_paragraph_and_caps() {
+    fn no_summary_is_not_injected() {
+        let dir = scratch("no-summary");
+        write_note(
+            &dir,
+            "R-rule.md",
+            "---\nsummary: 有摘要有注入\n---\n# 标题\n\n正文。\n",
+        );
+        write_note(
+            &dir,
+            "R-词条-纯概念.md",
+            "# 词条：纯概念\n\n首段看着像摘要，但不该进开场。\n",
+        );
+        let block = preamble_block_from(&dir, 2000);
+        assert!(block.contains("R-rule：有摘要有注入"));
+        assert!(
+            !block.contains("词条"),
+            "没写 summary 的篇不进开场：{block}"
+        );
+        assert!(
+            !block.contains("首段看着像摘要"),
+            "正文首段不回退注入：{block}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn caps_long_summary_with_ellipsis() {
         let dir = scratch("clip");
         let long = "超长摘要内容".repeat(20); // 120 字，必被裁到 80 并补省略号
-        write_note(&dir, "R-alpha.md", &format!("# 标题\n\n{long}\n"));
-        write_note(&dir, "R-zeta.md", &format!("---\nsummary: {long}\n---\n"));
-        // 两条各占一行约 90 字：150 字预算只能塞下第一条，第二条走"另有 N 条未展示"。
-        let block = preamble_block_from(&dir, 150);
+        write_note(&dir, "R-alpha.md", &format!("---\nsummary: {long}\n---\n"));
+        let block = preamble_block_from(&dir, 2000);
         assert!(block.contains("…"));
-        assert!(block.contains("另有"));
-        assert!(block.contains("未展示"));
-        assert!(block.contains("R-alpha"), "按名排序，R-alpha 先入：{block}");
-        assert!(!block.contains("R-zeta"));
+        assert!(!block.contains(&long), "摘要不裁会顶爆开场预算：{block}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reports_omitted_count_over_budget() {
+        let dir = scratch("omitted");
+        for name in ["alpha", "beta", "gamma"] {
+            write_note(
+                &dir,
+                &format!("R-{name}.md"),
+                &format!("---\nsummary: {}\n---\n", "很长的摘要内容".repeat(8)),
+            );
+        }
+        let block = preamble_block_from(&dir, 150);
+        assert!(block.contains("另有"), "超预算要报略过条数：{block}");
+        let omitted = preamble_omitted(&dir, 150);
+        assert!(omitted >= 2, "150 字预算装不下三条：omitted={omitted}");
+        assert_eq!(preamble_omitted(&dir, 2000), 0, "预算够就不该报略过");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn has_summary_matches_injection_gate() {
+        assert!(has_summary("---\nsummary: 有\n---\n正文\n"));
+        assert!(!has_summary("---\npriority: 1\n---\n正文\n"));
+        assert!(
+            !has_summary("# 标题\n\n正文\n"),
+            "无 frontmatter 即无 summary"
+        );
+    }
+
+    /// 拿真实笔记目录量一次开场块：`cargo test --lib measure_real_notes -- --ignored --nocapture`。
+    #[test]
+    #[ignore]
+    fn measure_real_notes() {
+        let dir = crate::agent::tools::note::notes_dir();
+        let block = preamble_block_from(
+            &dir,
+            crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS as usize,
+        );
+        println!(
+            "notes={} block_chars={}",
+            dir.display(),
+            block.chars().count()
+        );
+        println!("{block}");
     }
 }
