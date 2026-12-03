@@ -261,7 +261,8 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.cron.offset = 0;
         ui.tasks.cron.list_max = 0;
         frame.render_widget(
-            Paragraph::new("暂无定时").style(Style::default().fg(ui.palette.dim)),
+            Paragraph::new(super::tasks::empty_hint(ui, "暂无定时"))
+                .style(Style::default().fg(ui.palette.dim)),
             area,
         );
         return;
@@ -376,7 +377,12 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         (Action::CronRunTask, "看任务"),
     ];
     if ui.tasks.cron.items.is_empty() {
-        super::detail::empty(frame, ui, shell.body, "暂无定时任务");
+        super::detail::empty(
+            frame,
+            ui,
+            shell.body,
+            &super::tasks::empty_detail(ui, "暂无定时任务"),
+        );
         if let Some(footer) = footer {
             super::detail::footer_controls(frame, ui, footer, controls);
         }

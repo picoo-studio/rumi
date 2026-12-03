@@ -160,6 +160,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         scroll: 0,
         follow: true,
         toast: String::new(),
+        conn_error: None,
         pending_send: VecDeque::new(),
         accept_dm: opts.accept_dm,
         allow_tools: opts.allow_tools,
@@ -457,6 +458,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 match result {
                     Ok((read, write)) => {
                         let again = recon_fails > 0;
+                        ui.conn_error = None;
                         if !ui.login.is_empty() {
                             ui.name = ui.login.clone();
                         }
@@ -507,6 +509,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         }
                     }
                     Err(e) => {
+                        // 常驻记下原因：任务页、定时页此刻只能靠 hub 推数据，
+                        // 空列表必须能说出为什么，不只靠一句几秒后消失的 toast。
+                        crate::log_err(&opts.data, &format!("连接 hub 失败: {e}"));
+                        ui.conn_error = Some(e.clone());
                         if ui.name.is_empty() {
                             ui.toast = e;
                         } else {

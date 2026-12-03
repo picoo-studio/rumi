@@ -82,6 +82,9 @@ pub(super) struct UiState {
     pub(super) scroll: usize,
     pub(super) follow: bool,
     pub(super) toast: String,
+    /// 连不上 hub 的常驻原因；成功登录后清空。面板空着时要能说出为什么，
+    /// 不能只靠一句几秒后消失的 toast。
+    pub(super) conn_error: Option<String>,
     /// 已交给本地发送队列、尚等 hub 回音的原文；Err/断线时回填。
     pub(super) pending_send: VecDeque<PendingSend>,
     pub(super) accept_dm: bool,

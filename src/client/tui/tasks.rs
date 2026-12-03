@@ -1110,6 +1110,24 @@ pub(super) fn tab_start(titles: &[&str], selected: usize, available: usize) -> u
     start
 }
 
+/// 空列表要说清是「没数据」还是「没连上 hub」：任务与定时都由 hub 推，
+/// 笔记读本地盘。以前一律写“暂无任务”，断线时看起来就像数据被删了。
+pub(super) fn empty_hint(ui: &UiState, fallback: &str) -> String {
+    if ui.conn_error.is_some() {
+        "未连上 hub（任务与定时靠 hub 推）".to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// 详情栏空格大，多给一句原因和分线：哪个能看、哪个不能看。
+pub(super) fn empty_detail(ui: &UiState, fallback: &str) -> String {
+    match &ui.conn_error {
+        Some(why) => format!("未连上 hub：{why}（笔记读本地盘，任务与定时需 hub）"),
+        None => fallback.to_string(),
+    }
+}
+
 /// 列表筛选行：左边一列固定宽度的分组名，右边一排可点标签。
 /// Tasks 和 Notes 的筛选行都用「分类」作标题，共用同一套列宽和翻页行为。
 pub(super) fn draw_filter_row(
@@ -2393,7 +2411,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         paint::scrollbar(frame, list_area, list_len, ui.tasks.offset, &ui.palette);
         if tasks_empty && !list_area.is_empty() {
             frame.render_widget(
-                Paragraph::new("暂无任务").style(Style::default().fg(ui.palette.dim)),
+                Paragraph::new(empty_hint(ui, "暂无任务"))
+                    .style(Style::default().fg(ui.palette.dim)),
                 list_area,
             );
         }
@@ -2451,9 +2470,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.selectable_lines.clear();
         if !detail_column.is_empty() {
             let empty = if tasks_empty && cron_empty && notes_empty {
-                "暂无内容"
+                "暂无内容".to_string()
             } else {
-                "暂无任务"
+                empty_hint(ui, "暂无任务")
             };
             frame.render_widget(
                 Paragraph::new(empty).style(Style::default().fg(ui.palette.dim)),

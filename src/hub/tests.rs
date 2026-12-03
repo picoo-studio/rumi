@@ -70,6 +70,34 @@ impl Conn {
         Self { r, w }
     }
 
+    async fn enter_seat(
+        addr: SocketAddr,
+        name: &str,
+        agent: bool,
+        device: &str,
+        session: &str,
+    ) -> Self {
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let _ = sock.set_nodelay(true);
+        let (r, mut w) = sock.into_split();
+        write_msg(
+            &mut w,
+            &ClientMsg::Join {
+                name: name.into(),
+                token: String::new(),
+                agent,
+                editor: false,
+                silent: false,
+                device: device.into(),
+                client_kind: ClientKind::Desktop,
+                session: session.into(),
+            },
+        )
+        .await
+        .unwrap();
+        Self { r, w }
+    }
+
     async fn send(&mut self, msg: &ClientMsg) {
         write_msg(&mut self.w, msg).await.unwrap();
     }
@@ -1061,4 +1089,40 @@ async fn room_message_with_alidocs_link_does_not_block_for_missing_mcp() {
 
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
+}
+
+/// SSH 接入复现：同一台机器上已有 TUI（name+device 相同、session 不同），
+/// 第二个会话必须仍能拿到 Tasks / Crons，否则远程接入会看到空任务页与空定时页。
+#[tokio::test]
+async fn extra_seat_same_device_receives_tasks_and_crons() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut local = Conn::enter_seat(hub.addr, "mac", true, "Mac-Studio", "tui-16004-1").await;
+    let first = local.recv().await;
+    assert!(
+        matches!(first, ServerMsg::Ok { ref name, .. } if name == "mac"),
+        "{first:?}"
+    );
+    local.send(&ClientMsg::Tasks).await;
+    let _ = until(&mut local, |m| matches!(m, ServerMsg::Tasks { .. })).await;
+
+    let mut ssh = Conn::enter_seat(hub.addr, "mac", true, "Mac-Studio", "tui-70001-2").await;
+    let hello = ssh.recv().await;
+    let ServerMsg::Ok { ref name, .. } = hello else {
+        panic!("extra seat refused: {hello:?}");
+    };
+    assert_eq!(name, "mac", "extra seat is greeted under the person name");
+
+    ssh.send(&ClientMsg::Tasks).await;
+    let tasks = until(&mut ssh, |m| matches!(m, ServerMsg::Tasks { .. })).await;
+    assert!(matches!(tasks, ServerMsg::Tasks { .. }));
+
+    ssh.send(&ClientMsg::Crons).await;
+    let crons = until(&mut ssh, |m| matches!(m, ServerMsg::Crons { .. })).await;
+    assert!(matches!(crons, ServerMsg::Crons { .. }));
+
+    hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(data);
 }

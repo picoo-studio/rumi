@@ -42,6 +42,7 @@ pub(super) fn sample() -> UiState {
         scroll: 0,
         follow: true,
         toast: String::new(),
+        conn_error: None,
         pending_send: VecDeque::new(),
         accept_dm: true,
         allow_tools: false,
@@ -78,4 +79,35 @@ pub(super) fn sample() -> UiState {
         progress: super::progress::State::default(),
         transcript_cache: super::transcript::Cache::default(),
     }
+}
+
+/// SSH 断线时面板是空的，但用户要能看到「为什么空」：任务与定时由 hub 推，
+/// 笔记读本地盘。以前一律写“暂无任务”，看起来像数据被删了。
+#[test]
+fn empty_pages_and_status_bar_name_the_hub_failure() {
+    let mut ui = sample();
+    ui.toast.clear();
+    assert_eq!(super::tasks::empty_hint(&ui, "暂无任务"), "暂无任务");
+    assert_eq!(
+        super::tasks::empty_detail(&ui, "暂无定时任务"),
+        "暂无定时任务"
+    );
+    let bar = super::status::hint(&ui, 120)
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    assert!(!bar.contains("未连上 hub"), "connected bar: {bar}");
+
+    ui.conn_error = Some("全部候选不通（1 个）：127.0.0.1:8787 连接被拒绝".into());
+    assert!(super::tasks::empty_hint(&ui, "暂无任务").contains("未连上 hub"));
+    let detail = super::tasks::empty_detail(&ui, "暂无定时任务");
+    assert!(detail.contains("全部候选不通"), "{detail}");
+    assert!(detail.contains("笔记读本地盘"), "{detail}");
+    let bar = super::status::hint(&ui, 120)
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    assert!(bar.contains("未连上 hub"), "offline bar: {bar}");
 }

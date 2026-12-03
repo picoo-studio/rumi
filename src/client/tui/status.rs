@@ -124,6 +124,8 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             "重连中"
         }
     });
+    // 放弃重连后底栏要一直挂着原因；只靠 toast 过几秒就没人知道为什么空了。
+    let offline = (link.is_none() && ui.conn_error.is_some()).then_some("未连上 hub");
     let dm = match &ui.view {
         super::View::Dm(peer) if link.is_none() && !ui.name.is_empty() => {
             Some(format!("私信 · {peer}"))
@@ -137,6 +139,9 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         labels.push(q.as_str());
     }
     if let Some(l) = link {
+        labels.push(l);
+    }
+    if let Some(l) = offline {
         labels.push(l);
     }
     if let Some(d) = dm.as_deref() {

@@ -447,6 +447,8 @@ fn room_key_tracked(
             }
             let _ = net.try_send(ClientMsg::Crons);
             let _ = net.try_send(ClientMsg::DeletedTasks);
+        } else {
+            ui.toast = "还没连上 hub，任务与定时取不到（笔记读本地盘）".into();
         }
     };
     if ui.tasks.page == tasks::Page::Tasks && tasks::reassign_key(ui, key, net_tx) {
