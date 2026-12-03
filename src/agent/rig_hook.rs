@@ -909,6 +909,16 @@ mod tests {
     /// 裁剪逻辑的测试固定用一个小的上限，跟生产上限解耦。
     const TEST_TOOL_RESULT_MAX_CHARS: usize = 16 * 1024;
 
+    #[test]
+    fn tool_result_cap_stays_at_16k() {
+        assert_eq!(TOOL_RESULT_MAX_CHARS, 16 * 1024);
+        let text: String = "fictional-".repeat(4000);
+        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
+    }
+
     fn mock_completion(choice: Value) -> CompletionResponse {
         serde_json::from_value(json!({
             "choice": choice,

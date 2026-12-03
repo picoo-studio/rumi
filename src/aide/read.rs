@@ -742,44 +742,4 @@ mod tests {
         assert_eq!(out["effective_state"], "LIMIT_REACHED");
         assert_eq!(out["limit_reached"], true);
     }
-    /// 临时验证：真实 get 响应的体积与事件条数（用后即删，不进提交）。
-    #[tokio::test]
-    #[ignore]
-    async fn probe_verify() {
-        let client = Client::configured().unwrap();
-        let page = client.list_workspace_sessions(1, 20, None).await.unwrap();
-        let mut lines = Vec::new();
-        let mut over8 = 0;
-        let mut over16 = 0;
-        let mut max = 0usize;
-        for session in page.sessions.iter() {
-            let body = client
-                .get_aide_session(&session.session_id, 0)
-                .await
-                .unwrap();
-            let text = serde_json::to_string(&body).unwrap();
-            let bytes = text.chars().count();
-            max = max.max(bytes);
-            if bytes > 8 * 1024 {
-                over8 += 1;
-            }
-            if bytes > 16 * 1024 {
-                over16 += 1;
-            }
-            let events = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
-            let omitted = body["events_omitted"].as_u64().unwrap_or(0);
-            let last = body["last_ai_message"]
-                .as_str()
-                .map(|s| s.chars().count())
-                .unwrap_or(0);
-            lines.push(format!(
-                "bytes={bytes} events={events} omitted={omitted} last_ai_chars={last}"
-            ));
-        }
-        let total = page.sessions.len();
-        lines.push(format!(
-            "max={max} over8k={over8} over16k={over16} total={total}"
-        ));
-        std::fs::write("/tmp/aide_verify.txt", lines.join("\n")).unwrap();
-    }
 }
