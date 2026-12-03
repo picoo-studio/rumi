@@ -9,7 +9,17 @@
 mod control_tests;
 
 const DISCONNECTED: &str = "断线取消";
+/// 判死租约。心跳通道没有发送方，活性只能靠进度行与受理时间，所以按同一个租约判。
 const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
+/// 同一张卡因执行端失联自动回排队的上限：超过就留在暂停，避免反复失联反复烧。
+const EXECUTION_LOST_REQUEUE_MAX: usize = 2;
+/// 失联回收后自动回排队的说明。
+const REQUEUE_LOST_NOTE: &str = "执行端失联，已自动回到排队，下一轮接着走";
+/// 失联但卡上已有结论：不重跑，只把下一步写清（任务loop：每轮要能读出下一步）。
+const CONCLUDED_LOST_NOTE: &str =
+    "执行端失联；卡上已有结论，未自动排队。下一步是 verify 结案，或说一声续跑";
+/// 反复失联或执行者未接通时的停留说明。
+const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未接通或已回排队 2 次），接上后续跑";
 use super::*;
 
 struct TaskJobView {
@@ -366,11 +376,10 @@ impl Inner {
             .jobs
             .values()
             .filter(|job| {
-                if job.life != Life::Inflight
-                    || job.foreground
-                    || job.chat
-                    || !(job.task || job.managed)
-                {
+                // 交互线（前台/对话）独占一条 lane：它不判死，后面所有对话永远显示
+                // 「等待对话任务 X」。所以判死必须覆盖 lane，后台仍只覆盖 task/managed。
+                let lane = job.foreground || job.chat;
+                if job.life != Life::Inflight || (!lane && !(job.task || job.managed)) {
                     return false;
                 }
                 if let Some(want) = device {
@@ -394,23 +403,26 @@ impl Inner {
 
         let mut changed = false;
         let mut queue_changed = false;
+        // 本轮刚回排队的卡：第二个循环（记录说 Running 但没有 job）不能再把它们按回 paused，
+        // 那份快照取自本轮开始前，看到的还是失联前的状态。
+        let mut requeued_tasks: Vec<String> = Vec::new();
         for job_id in stale_inflight {
             let Some(job) = self.jobs.remove(&job_id) else {
                 continue;
             };
-            if let Some(task_id) = task_owner(&self.data, &job) {
-                queue_changed |= self.hold_task_queue(&task_id);
-                let _ = crate::dispatch_log::task::mark_paused_with_reason(
-                    &self.data,
-                    &task_id,
-                    crate::dispatch_log::task::EXECUTION_LOST_NOTE,
-                );
-            }
-            self.archive(
-                &job,
-                "paused",
-                crate::dispatch_log::task::EXECUTION_LOST_NOTE,
-            );
+            let note = match task_owner(&self.data, &job) {
+                // 卡片去向由 settle 决定；archive 只写 job 行，免得归档说明盖掉卡片上的去向。
+                Some(task_id) => {
+                    queue_changed |= self.hold_task_queue(&task_id);
+                    let (queued, note) = self.settle_lost_task(&task_id, &mut requeued_tasks);
+                    queue_changed |= queued;
+                    self.archive_card(&job, "paused", &note, false);
+                    changed = true;
+                    continue;
+                }
+                None => crate::dispatch_log::task::EXECUTION_LOST_NOTE,
+            };
+            self.archive(&job, "paused", note);
             changed = true;
         }
 
@@ -418,6 +430,9 @@ impl Inner {
             !record.deleted && record.status == crate::dispatch_log::task::TaskStatus::Running
         });
         for record in records {
+            if requeued_tasks.iter().any(|id| id == &record.id) {
+                continue;
+            }
             if let Some(want) = device {
                 if record.execution_device.trim() != want {
                     continue;
@@ -445,6 +460,122 @@ impl Inner {
         }
         changed
     }
+
+    /// 判死一条 job 之后卡片去哪，按「谁是决策者」排三种去向，返回（是否动了队列, 归档用说明）：
+    /// 用户手动暂停的不动；卡上已有结论的不重跑、只写清下一步；其余回排队接着走。
+    fn settle_lost_task(
+        &mut self,
+        task_id: &str,
+        requeued_tasks: &mut Vec<String>,
+    ) -> (bool, String) {
+        use crate::dispatch_log::task::{self, TaskStatus, EXECUTION_LOST_NOTE};
+        let Some(mut rec) = task::load(&self.data, task_id) else {
+            return (false, EXECUTION_LOST_NOTE.to_string());
+        };
+        if rec.pause_req {
+            // 手动暂停：卡片文案是用户暂停时留的那句，不要盖成「执行端失联」。
+            return (false, rec.result.clone());
+        }
+        if !matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
+            return (false, EXECUTION_LOST_NOTE.to_string());
+        }
+        if card_concluded(&rec) {
+            rec.status = TaskStatus::Paused;
+            rec.result = CONCLUDED_LOST_NOTE.to_string();
+            rec.updated_ms = now_ms();
+            let _ = task::save(&self.data, &rec);
+            return (false, CONCLUDED_LOST_NOTE.to_string());
+        }
+        let attempts = task::read_log(&self.data, task_id)
+            .iter()
+            .filter(|line| line["event"] == "requeue_lost")
+            .count();
+        let runner = rec.runner.clone();
+        let who = rec.source.from.clone();
+        let requeued = if attempts >= EXECUTION_LOST_REQUEUE_MAX
+            || runner.trim().is_empty()
+            || self.runner_host(&runner).is_none()
+        {
+            None
+        } else {
+            // 先把卡片落成排队，再派 job：反过来的话，派发引发的调度会看到
+            // 「卡片还在跑、却没有活着的 job」，又把它按回 paused。
+            rec.status = TaskStatus::Queued;
+            rec.pause_req = false;
+            rec.empty_continue_streak = 0;
+            rec.technical_continue_streak = 0;
+            rec.technical_continue_error.clear();
+            rec.result = REQUEUE_LOST_NOTE.to_string();
+            rec.updated_ms = now_ms();
+            if task::save(&self.data, &rec).is_err() {
+                None
+            } else {
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                flags.parent = rec.jobs.last().cloned().unwrap_or_else(|| rec.id.clone());
+                flags.goal = Some(rec.goal.clone());
+                flags.priority = rec.priority;
+                flags.resources = rec.resources.clone();
+                flags.depends_on = rec.depends_on.clone();
+                flags.edit =
+                    rumi_core::protocol::is_rumi(&runner) && self.editors.contains(who.as_str());
+                let scope = if rec.scope == "dm" {
+                    Scope::Dm
+                } else {
+                    Scope::Room
+                };
+                let peer = (scope == Scope::Dm).then(|| runner.clone());
+                let text = crate::dispatch_log::control::resume_prompt(
+                    &rec.id,
+                    &rec.goal,
+                    &rec.result,
+                    Some(&rec),
+                );
+                self.assign(&runner, scope, &who, peer, text, flags)
+            }
+        };
+        let Some(job_id) = requeued else {
+            rec.status = TaskStatus::Paused;
+            rec.result = LOST_STAYED_NOTE.to_string();
+            rec.updated_ms = now_ms();
+            let _ = task::save(&self.data, &rec);
+            return (false, LOST_STAYED_NOTE.to_string());
+        };
+        requeued_tasks.push(task_id.to_string());
+        task::append_log(
+            &self.data,
+            task_id,
+            "requeue_lost",
+            None,
+            &job_id,
+            REQUEUE_LOST_NOTE,
+        );
+        (true, REQUEUE_LOST_NOTE.to_string())
+    }
+}
+
+/// 卡上是否已有可核对的结论：验收结论、步骤全完成，或结果正文不是失联/断线说明。
+fn card_concluded(rec: &crate::dispatch_log::task::TaskRecord) -> bool {
+    use crate::dispatch_log::task::{
+        StepStatus, DISCONNECT_NOTE, EXECUTION_LOST_NOTE, ORPHAN_NOTE,
+    };
+    if !rec.acceptance_result.is_empty() {
+        return true;
+    }
+    if !rec.steps.is_empty()
+        && rec
+            .steps
+            .iter()
+            .all(|step| matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+    {
+        return true;
+    }
+    let result = rec.result.trim();
+    !result.is_empty()
+        && ![EXECUTION_LOST_NOTE, DISCONNECT_NOTE, ORPHAN_NOTE]
+            .iter()
+            .any(|note| result == *note)
 }
 
 /// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
@@ -935,6 +1066,11 @@ impl Inner {
     }
 
     pub(super) fn archive(&self, job: &Job, phase: &str, result: &str) {
+        self.archive_card(job, phase, result, true);
+    }
+
+    /// `project_card=false`：只落 job 行与元数据，不动任务卡（卡片去向已由调用方写好）。
+    fn archive_card(&self, job: &Job, phase: &str, result: &str, project_card: bool) {
         let ts = now_ms();
         let kind = if job.managed {
             "managed_task"
@@ -960,7 +1096,7 @@ impl Inner {
                             == Some(&owner)
                 })
             });
-        let record = (!self.is_progress_job(job) && !isolated_stop)
+        let record = (project_card && !self.is_progress_job(job) && !isolated_stop)
             .then(|| {
                 crate::dispatch_log::task::on_job(
                     &self.data,
@@ -5063,5 +5199,239 @@ mod failure_reason_tests {
     #[test]
     fn failure_reason_falls_back_when_text_is_blank() {
         assert_eq!(failure_reason("   \n\n", "执行任务失败"), "执行任务失败");
+    }
+}
+
+#[cfg(test)]
+mod lane_reclaim_tests {
+    use super::*;
+
+    async fn hub() -> Hub {
+        start_hub("127.0.0.1", 0, String::new(), crate::test_util::scratch())
+            .await
+            .unwrap()
+    }
+
+    fn executor(inner: &mut Inner) {
+        inner
+            .clients
+            .insert("fiction-executor".into(), Outbox::new());
+    }
+
+    fn chat_job(inner: &mut Inner) -> String {
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        inner
+            .assign(
+                "fiction-executor",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "查一下星砂档案".into(),
+                flags,
+            )
+            .unwrap()
+    }
+
+    fn task_job(inner: &mut Inner) -> String {
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        inner
+            .assign(
+                "fiction-executor",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "整理星砂档案".into(),
+                flags,
+            )
+            .unwrap()
+    }
+
+    /// 把 job 摆成「在跑且最后一次动静在 `ago_ms` 之前」。
+    fn inflight_since(inner: &mut Inner, job_id: &str, ago_ms: u64) {
+        let now = now_ms();
+        let job = inner.jobs.get_mut(job_id).unwrap();
+        job.life = Life::Inflight;
+        job.accepted_ms = now.saturating_sub(ago_ms);
+        job.heartbeat_ms = 0;
+    }
+
+    /// 租约过期的时间点。进度行按真实时钟写入，所以只能把 `now` 往前推，
+    /// 不能靠改 job 字段伪造——判死看的是「最后一次动静」与 `now` 的差。
+    fn past_lease() -> u64 {
+        now_ms() + RUNNER_HEARTBEAT_LEASE_MS * 3
+    }
+
+    #[tokio::test]
+    async fn stale_chat_job_is_reclaimed_so_the_lane_frees() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = chat_job(&mut inner);
+            inflight_since(&mut inner, &id, 1_000);
+            assert!(inner.reconcile_running_task_liveness(None, past_lease()));
+            assert!(
+                inner.jobs.is_empty(),
+                "交互线 job 不判死就会永久占住唯一的对话 lane"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_chat_job_survives_the_lease() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = chat_job(&mut inner);
+            inflight_since(&mut inner, &id, 1_000);
+            assert!(!inner.reconcile_running_task_liveness(None, now_ms()));
+            assert!(inner.jobs.contains_key(&id));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_task_without_conclusion_requeues_itself() {
+        use crate::dispatch_log::task::{self, StepStatus, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.steps = vec![rumi_core::protocol::TaskStep {
+                n: 1,
+                title: "读档案".into(),
+                status: StepStatus::Running,
+                ..Default::default()
+            }];
+            rec.result = crate::dispatch_log::task::EXECUTION_LOST_NOTE.into();
+            task::save(&data, &rec).unwrap();
+            inflight_since(&mut inner, &id, 1_000);
+            assert!(inner.reconcile_running_task_liveness(None, past_lease()));
+            let rec = task::load(&data, &id).unwrap();
+            assert!(
+                matches!(rec.status, TaskStatus::Queued | TaskStatus::Running),
+                "没结论的卡要回排队接着走，实际 {:?}",
+                rec.status
+            );
+            assert_eq!(rec.result, REQUEUE_LOST_NOTE);
+            let requeued: Vec<_> = inner
+                .jobs
+                .values()
+                .filter(|job| !job.held && job.task && job.id != id)
+                .map(|job| job.id.clone())
+                .collect();
+            assert_eq!(requeued.len(), 1, "回排队要真的派一条新 job");
+            assert!(
+                task::read_log(&data, &id)
+                    .iter()
+                    .any(|line| line["event"] == "requeue_lost"),
+                "自动回排队要留痕，才能数次数"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concluded_card_pauses_with_next_step_instead_of_rerunning() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.result = "执行记录：改动已推 main".into();
+            task::save(&data, &rec).unwrap();
+            inflight_since(&mut inner, &id, 1_000);
+            inner.reconcile_running_task_liveness(None, past_lease());
+            let rec = task::load(&data, &id).unwrap();
+            assert_eq!(rec.status, TaskStatus::Paused, "有结论的卡不自动重跑");
+            assert_eq!(rec.result, CONCLUDED_LOST_NOTE);
+            assert!(
+                inner.jobs.values().all(|job| job.id == id || job.held),
+                "有结论的卡不再派新 job"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manually_paused_task_never_requeues_itself() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.pause_req = true;
+            rec.status = TaskStatus::Paused;
+            rec.result = "fiction-owner 手动暂停，可续跑".into();
+            task::save(&data, &rec).unwrap();
+            inflight_since(&mut inner, &id, 1_000);
+            inner.reconcile_running_task_liveness(None, past_lease());
+            let rec = task::load(&data, &id).unwrap();
+            assert_eq!(rec.status, TaskStatus::Paused);
+            assert_eq!(rec.result, "fiction-owner 手动暂停，可续跑");
+            assert!(inner.jobs.is_empty(), "手动暂停的卡不许自己跑起来");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_lost_stops_requeueing_after_the_cap() {
+        use crate::dispatch_log::task::{self, StepStatus, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.steps = vec![rumi_core::protocol::TaskStep {
+                n: 1,
+                title: "读档案".into(),
+                status: StepStatus::Running,
+                ..Default::default()
+            }];
+            task::save(&data, &rec).unwrap();
+            for _ in 0..EXECUTION_LOST_REQUEUE_MAX {
+                task::append_log(&data, &id, "requeue_lost", None, "", REQUEUE_LOST_NOTE);
+            }
+            inflight_since(&mut inner, &id, 1_000);
+            inner.reconcile_running_task_liveness(None, past_lease());
+            let rec = task::load(&data, &id).unwrap();
+            assert_eq!(rec.status, TaskStatus::Paused);
+            assert_eq!(
+                rec.result, LOST_STAYED_NOTE,
+                "反复失联要停在暂停，不能无限烧"
+            );
+            assert!(inner.jobs.is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 }
