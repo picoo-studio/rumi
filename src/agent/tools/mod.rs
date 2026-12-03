@@ -136,12 +136,14 @@ pub(crate) fn tool_exists_in_system(name: &str) -> bool {
     reg.get(name).is_some()
 }
 
+/// `job_id` 用来认「这一轮被让位后只读」：写入权已转任务卡，写文件类工具一律拒绝。
 pub(crate) fn advertised_rig_for_session(
     kind: &str,
     allow_tools: bool,
     cwd: &Path,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
+    job_id: Option<&str>,
 ) -> Vec<DynamicTool> {
     advertised_rig_for_session_with_policy(
         &current_policy(),
@@ -150,6 +152,7 @@ pub(crate) fn advertised_rig_for_session(
         cwd,
         shell_timeout,
         task_id,
+        job_id,
     )
 }
 
@@ -168,9 +171,10 @@ fn advertised_rig_for_at(
     cwd: Option<&Path>,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
+    job_id: Option<&str>,
 ) -> Vec<DynamicTool> {
     let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id);
-    tools.extend(coding_tools_for(policy, cwd, shell_timeout));
+    tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id));
     tools
 }
 
@@ -181,11 +185,12 @@ fn advertised_rig_for_session_with_policy(
     cwd: &Path,
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
+    job_id: Option<&str>,
 ) -> Vec<DynamicTool> {
     if !allow_tools {
         return Vec::new();
     }
-    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id);
+    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id);
     if kind == "foreground" {
         tools.retain(|tool| tool.name().as_str() == "rumi_task");
     }
@@ -246,6 +251,7 @@ fn coding_tools_for(
     policy: &dyn PermissionPolicy,
     cwd: Option<&Path>,
     shell_timeout: ShellTimeoutSettings,
+    job_id: Option<&str>,
 ) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
     let root = coding_root();
@@ -258,6 +264,7 @@ fn coding_tools_for(
         },
         policy,
         shell_timeout,
+        job_id,
     );
     push_coding_tool(
         &mut tools,
@@ -267,6 +274,7 @@ fn coding_tools_for(
         },
         policy,
         shell_timeout,
+        job_id,
     );
     push_coding_tool(
         &mut tools,
@@ -276,24 +284,27 @@ fn coding_tools_for(
         },
         policy,
         shell_timeout,
+        job_id,
     );
     push_coding_tool(
         &mut tools,
         rig_tools::Search { root: root.clone() },
         policy,
         shell_timeout,
+        job_id,
     );
     push_coding_tool(
         &mut tools,
         list::BoundedList { root },
         policy,
         shell_timeout,
+        job_id,
     );
     let mut shell = rig_tools::Shell::default();
     if let Some(cwd) = cwd {
         shell.launcher.cwd = Some(cwd.to_path_buf());
     }
-    push_coding_tool(&mut tools, shell, policy, shell_timeout);
+    push_coding_tool(&mut tools, shell, policy, shell_timeout, job_id);
     tools
 }
 
@@ -311,6 +322,7 @@ fn push_coding_tool<T>(
     tool: T,
     policy: &dyn PermissionPolicy,
     shell_timeout: ShellTimeoutSettings,
+    job_id: Option<&str>,
 ) where
     T: RigTool + Send + Sync + 'static,
 {
@@ -321,6 +333,8 @@ fn push_coding_tool<T>(
         return;
     };
     let adapter = Arc::new(ToolAdapter::new(tool));
+    // 让位后这一轮只读：hub 已把写入权转给接管的任务卡，两个 job 不能改同一个 checkout。
+    let yield_job = job_id.map(str::to_owned);
     let description = if T::NAME == "shell" {
         shell_tool_description(shell_timeout)
     } else if matches!(T::NAME, "read" | "write" | "edit" | "search" | "list") {
@@ -333,7 +347,18 @@ fn push_coding_tool<T>(
     let tool =
         DynamicTool::new_with_context(name, description, parameters, move |context, args| {
             let adapter = Arc::clone(&adapter);
+            let yield_job = yield_job.clone();
             Box::pin(async move {
+                if matches!(T::NAME, "shell" | "write" | "edit") {
+                    if let Some(card_id) = yield_job
+                        .as_deref()
+                        .and_then(crate::agent::followup::write_lock)
+                    {
+                        return Err(ToolExecutionError::refused(
+                            crate::agent::followup::write_denial(&card_id),
+                        ));
+                    }
+                }
                 if T::NAME == "shell" {
                     let args =
                         normalize_shell_args(args).map_err(ToolExecutionError::invalid_args)?;
@@ -658,6 +683,7 @@ mod tests {
             None,
             default_shell_timeout(),
             None,
+            None,
         );
         let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
         for name in [
@@ -680,7 +706,7 @@ mod tests {
         let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into(), "search".into()],
         };
-        let tools = coding_tools_for(&policy, None, default_shell_timeout());
+        let tools = coding_tools_for(&policy, None, default_shell_timeout(), None);
         let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
         assert!(names.contains("read"));
         assert!(names.contains("search"));
@@ -748,6 +774,7 @@ mod tests {
             None,
             default_shell_timeout(),
             None,
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -787,6 +814,7 @@ mod tests {
             cwd,
             default_shell_timeout(),
             None,
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -804,6 +832,7 @@ mod tests {
             cwd,
             default_shell_timeout(),
             None,
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -818,6 +847,7 @@ mod tests {
             true,
             cwd,
             default_shell_timeout(),
+            None,
             None,
         )
         .into_iter()
@@ -834,6 +864,7 @@ mod tests {
             false,
             cwd,
             default_shell_timeout(),
+            None,
             None,
         )
         .into_iter()
@@ -855,6 +886,7 @@ mod tests {
             cwd,
             default_shell_timeout(),
             None,
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -873,6 +905,7 @@ mod tests {
             &crate::security::perm::Policy::AllowAll,
             Some(&cwd),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .find(|tool| tool.name().as_str() == "shell")
@@ -884,6 +917,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("引号或转义不完整"), "{error:?}");
+    }
+
+    /// 让位之后这一轮只读：写文件类工具一律拒绝，并点名写入权去了哪张卡。
+    #[tokio::test]
+    async fn write_tools_are_refused_after_lane_yield() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        crate::agent::followup::request_yield("fiction-yield-job", "fiction-yield-card");
+        let tools = coding_tools_for(
+            &crate::security::perm::Policy::AllowAll,
+            Some(cwd),
+            default_shell_timeout(),
+            Some("fiction-yield-job"),
+        );
+        for name in ["shell", "write", "edit"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name().as_str() == name)
+                .unwrap();
+            let error = tool
+                .run(json!({"command": "echo hi"}))
+                .await
+                .expect_err("让位后不该还能写");
+            assert!(
+                error
+                    .message()
+                    .contains("写入权已转任务 fiction-yield-card"),
+                "{name}: {error:?}"
+            );
+        }
+        // 读不受影响：让位只收写入权。
+        let read = tools
+            .iter()
+            .find(|tool| tool.name().as_str() == "read")
+            .unwrap();
+        assert!(read.run(json!({"path": "Cargo.toml"})).await.is_ok());
+        crate::agent::followup::clear("fiction-yield-job");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -917,6 +986,7 @@ mod tests {
             None,
             default_shell_timeout(),
             None,
+            None,
         )
         .into_iter()
         .find(|tool| tool.name().as_str() == "rumi_task")
@@ -935,6 +1005,7 @@ mod tests {
             None,
             default_shell_timeout(),
             None,
+            None,
         )
         .into_iter()
         .find(|tool| tool.name().as_str() == "rumi_reach")
@@ -951,10 +1022,11 @@ mod tests {
         let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
-        let names: HashSet<_> = advertised_rig_for_at(&policy, None, default_shell_timeout(), None)
-            .into_iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
+        let names: HashSet<_> =
+            advertised_rig_for_at(&policy, None, default_shell_timeout(), None, None)
+                .into_iter()
+                .map(|tool| tool.name().to_string())
+                .collect();
         assert!(names.contains("read"));
         assert!(!names.contains("shell"));
         assert!(!names.contains("rumi_aide"));

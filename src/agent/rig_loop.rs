@@ -172,6 +172,7 @@ pub(crate) async fn run(
         &opts.cwd,
         shell_timeout,
         opts.task_id.as_deref(),
+        opts.source_job_id.as_deref(),
     );
     let mcp_tools = if opts.allow_tools && opts.kind != "foreground" {
         rmcp.tools.clone()
@@ -285,6 +286,13 @@ pub(crate) async fn run(
                 return Ok(answer);
             }
             Err(error) => {
+                // 让位收口不是失败：hub 已经把这一轮快照成任务卡，这里只回一行回执，
+                // 让对话 lane 立刻空出来给新消息。
+                if let Some(card_id) = yielded_card(&error.to_string()) {
+                    let receipt = format!("上一件事已转任务 {card_id}，结论会回到这里");
+                    let _ = tx.send(Ev::Replace(receipt.clone())).await;
+                    return Ok(receipt);
+                }
                 let message = format!("Rig loop 失败：{error}");
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
@@ -326,6 +334,15 @@ impl Drop for PlanNoticeGuard {
             crate::agent::plan_notice::clear(job_id);
         }
     }
+}
+
+/// 从 rig 的停止原因里取出让位卡号：`Stop(前缀+卡号)` 是本层自己发起的收口。
+fn yielded_card(reason: &str) -> Option<&str> {
+    let tail = reason
+        .split(crate::agent::followup::YIELD_STOP_PREFIX)
+        .nth(1)?;
+    let card_id = tail.split_whitespace().next().unwrap_or("").trim();
+    (!card_id.is_empty()).then_some(card_id)
 }
 
 /// 估算用的工具编码：按这一轮真正下发的 schema 序列化，含 MCP 工具。
@@ -514,6 +531,18 @@ fn trim_trailing_slash(mut url: Url) -> Url {
 mod tests {
     use super::*;
     use crate::agent::rig_rmcp::Loaded;
+
+    /// 让位收口不是失败：停止原因里要能取回接管写入权的卡号。
+    #[test]
+    fn yield_stop_reason_maps_back_to_the_card() {
+        let reason = format!(
+            "{}1a23976b053-46b",
+            crate::agent::followup::YIELD_STOP_PREFIX
+        );
+        assert_eq!(yielded_card(&reason), Some("1a23976b053-46b"));
+        assert!(yielded_card("Rig loop 失败：网关 HTTP 500").is_none());
+        assert!(yielded_card("").is_none());
+    }
 
     #[test]
     fn rig_preamble_includes_slim_rumi_rules() {
@@ -725,6 +754,7 @@ mod tests {
             true,
             std::path::Path::new("/tmp"),
             ShellTimeoutSettings::from_config(&ChatConfig::default()),
+            None,
             None,
         );
         println!(

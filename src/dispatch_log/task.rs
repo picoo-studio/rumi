@@ -1864,6 +1864,25 @@ fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind> {
     }
 }
 
+/// 让位快照用：按发生顺序取该 job 的工具事件「动作 + 结果」行。
+///
+/// 交接卡要自带落点（路径、提交号、卡号），这些只在工具事件里有；
+/// 不调模型写摘要，避免摘要本身再占一次对话 lane。
+pub fn tool_event_lines(data: &Path, job_id: &str) -> Vec<String> {
+    read_tool_events(data, job_id)
+        .into_iter()
+        .map(|event| {
+            let title = event_title(&event);
+            let result = event.result.trim();
+            if result.is_empty() {
+                title
+            } else {
+                format!("{title} → {result}")
+            }
+        })
+        .collect()
+}
+
 fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
     let path = event_dir(data).join(format!("{job_id}.jsonl"));
     let contents = match std::fs::read_to_string(&path) {
@@ -3756,7 +3775,10 @@ mod auto_archive_tests {
     fn card_with_unpassed_acceptance_is_not_archived() {
         let data = crate::test_util::scratch();
         for (id, results) in [
-            ("fictional-unverified", vec![verdict("构建通过", "unverified")]),
+            (
+                "fictional-unverified",
+                vec![verdict("构建通过", "unverified")],
+            ),
             ("fictional-failed-check", vec![verdict("构建通过", "fail")]),
             ("fictional-missing-check", vec![]),
         ] {
@@ -3764,7 +3786,10 @@ mod auto_archive_tests {
             record.acceptance = vec!["构建通过".into()];
             record.acceptance_result = results;
             save(&data, &record).unwrap();
-            assert!(load(&data, id).unwrap().archived.is_empty(), "{id} 不该收口");
+            assert!(
+                load(&data, id).unwrap().archived.is_empty(),
+                "{id} 不该收口"
+            );
         }
         let mut passed = card("fictional-accepted", TaskStatus::Done);
         passed.acceptance = vec!["构建通过".into(), "测试通过".into()];
@@ -3787,7 +3812,10 @@ mod auto_archive_tests {
             ("fictional-blocked", TaskStatus::Blocked),
         ] {
             save(&data, &card(id, status)).unwrap();
-            assert!(load(&data, id).unwrap().archived.is_empty(), "{id} 不该收口");
+            assert!(
+                load(&data, id).unwrap().archived.is_empty(),
+                "{id} 不该收口"
+            );
         }
         std::fs::remove_dir_all(data).unwrap();
     }

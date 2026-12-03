@@ -101,6 +101,21 @@ impl AgentHook for MidCompactHook {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
+        // 让位优先于一切：hub 已经把这一轮快照成任务卡，且写入权已转给那张卡。
+        // 这里已经在工具结果之后（on_completion_call 就在下一次模型调用前），
+        // 所以「等当前工具调用跑完再让位」是天然成立的，不硬切断调用。
+        if let Some(card_id) = self.followups.take_yield() {
+            let _ = self
+                .tx
+                .send(Ev::Milestone(format!(
+                    "让位：上一件事已转任务 {card_id}，这一轮在工具边界收口"
+                )))
+                .await;
+            return CompletionCallAction::Stop(format!(
+                "{}{card_id}",
+                crate::agent::followup::YIELD_STOP_PREFIX
+            ));
+        }
         let long_task = self.long_task_plan();
         let fresh = self.followups.absorb(event.history);
         for item in &fresh {
@@ -566,6 +581,12 @@ impl Followups {
         )
     }
 
+    /// 取走让位信号：hub 已经把这轮快照成任务卡，本 job 要在这次边界收口。
+    fn take_yield(&self) -> Option<String> {
+        let job_id = self.job_id()?;
+        crate::agent::followup::take_yield(&job_id)
+    }
+
     /// 本轮要整体重来（上下文溢出、未知工具重试）时，把已插入的追问交给新一轮的起始历史。
     pub(crate) fn take_messages(&self) -> Vec<Message> {
         let mut inner = self.inner.lock().unwrap();
@@ -671,6 +692,25 @@ mod followup_tests {
             .iter()
             .map(|message| message.rag_text().unwrap_or_default())
             .collect()
+    }
+
+    /// 让位信号只在模型调用边界被消费：边界之前写入锁已经在，边界一来就收口。
+    #[test]
+    fn yield_signal_is_consumed_at_the_model_call_boundary() {
+        let followups = Followups::for_job(Some("fiction-yield-job".into()), None);
+        crate::agent::followup::push("fiction-yield-job", "yield:fiction-card-9", "");
+        assert_eq!(
+            crate::agent::followup::write_lock("fiction-yield-job").as_deref(),
+            Some("fiction-card-9"),
+            "让位一到，这一轮就该是只读"
+        );
+        assert_eq!(followups.take_yield().as_deref(), Some("fiction-card-9"));
+        assert!(followups.take_yield().is_none(), "收口只发生一次");
+        assert!(
+            crate::agent::followup::drain("fiction-yield-job").is_empty(),
+            "让位不该混进模型上下文当追问"
+        );
+        crate::agent::followup::clear("fiction-yield-job");
     }
 
     #[test]

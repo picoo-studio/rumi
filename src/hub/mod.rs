@@ -82,6 +82,8 @@ pub(super) struct Inner {
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
+    /// 已让位的对话 job → 接管写入权的任务卡。同一轮只让位一次。
+    yield_cards: HashMap<String, String>,
     data: PathBuf,
     seq: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
@@ -237,6 +239,7 @@ pub async fn start_hub(
         local_job_tx,
         local_job_cancels: HashMap::new(),
         followups: HashMap::new(),
+        yield_cards: HashMap::new(),
         data,
         seq,
         machine: cron::machine_names(),
@@ -451,6 +454,7 @@ mod editors;
 mod history;
 mod jobs;
 mod join;
+mod lane_yield;
 mod link_mcp;
 mod outbox;
 mod presence;

@@ -1384,10 +1384,13 @@ impl Inner {
             return Ok(None);
         }
         if chat {
-            // 同一 session 已有一轮对话在跑：新话插进那一轮，不另开 job。
+            // 同一 session 已有一轮对话在跑：不再让新消息排队等它，先把那一轮快照成
+            // 任务卡让位，新消息立刻另起一轮。让位不成立时才回到「插进那一轮」。
             if let Some(job_id) = self.running_chat_job(runner, scope, who, to.as_deref()) {
-                self.attach_chat_followup(&job_id, who, &text);
-                return Ok(Some((job_id.clone(), job_id)));
+                if self.yield_chat_lane(&job_id, who, &text).is_none() {
+                    self.attach_chat_followup(&job_id, who, &text);
+                    return Ok(Some((job_id.clone(), job_id)));
+                }
             }
         }
         let merge_runner = if runner.contains('/') {
@@ -2684,7 +2687,10 @@ impl Inner {
         self.note(&format!("{runner}：{reason}"));
     }
 
-    /// 同一 session（房间或同一条私信）里正在跑的对话 job。
+    /// 同一 session（房间或同一条私信）里占着对话 lane 的 job。
+    ///
+    /// 对话线与交互线互斥（scheduler 的 `等待对话任务`），两条都算「占着 lane」，
+    /// 所以让位要认出 chat 与 foreground 两种。
     fn running_chat_job(
         &self,
         runner: &str,
@@ -2696,7 +2702,7 @@ impl Inner {
         self.jobs
             .values()
             .filter(|job| {
-                job.chat
+                (job.chat || job.foreground)
                     && job.scope == scope
                     && job.life == Life::Inflight
                     && job.runner == runner
@@ -2709,6 +2715,92 @@ impl Inner {
             })
             .min_by_key(|job| job.seq)
             .map(|job| job.id.clone())
+    }
+
+    /// 对话 lane 让位：把在跑的那一轮快照成任务卡，写入权转给它，老 job 在工具边界收口。
+    ///
+    /// 返回接管写入权的任务卡号；`None` 表示这次不让位（调用方照旧把新消息插进那一轮）。
+    pub(super) fn yield_chat_lane(
+        &mut self,
+        job_id: &str,
+        who: &str,
+        new_text: &str,
+    ) -> Option<String> {
+        // 同一轮只让位一次：第二次新消息照常插追问，不重复建卡。
+        if let Some(card_id) = self.yield_cards.get(job_id) {
+            return Some(card_id.clone());
+        }
+        let old = self.jobs.get(job_id)?.clone();
+        if old.life != Life::Inflight {
+            return None;
+        }
+        let lines = crate::dispatch_log::task::tool_event_lines(&self.data, job_id);
+        let facts = super::lane_yield::landed_facts(&lines);
+        let body = super::lane_yield::card_body(&super::lane_yield::LaneSnapshot {
+            goal: &old.text,
+            facts: &facts,
+            new_message: new_text,
+        });
+        let runner = if old.rumi || rumi_core::protocol::is_rumi(&old.runner) {
+            old.runner.clone()
+        } else {
+            RUMI.to_string()
+        };
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        flags.chat = false;
+        flags.submission_id = format!("lane-yield:{job_id}");
+        let card_id = self.assign(&runner, old.scope, who, None, body, flags)?;
+        // 交接卡直接开跑（status=queued 即调度）：被让位的那一轮已经在跑，不该再等确认。
+        if let Some(mut record) = crate::dispatch_log::task::load(&self.data, &card_id) {
+            record.title = super::lane_yield::card_title(&old.text);
+            record.status = crate::dispatch_log::task::TaskStatus::Queued;
+            record.acceptance =
+                vec!["按交接正文里的落点核对现状，接着做完未完成部分，给出可核对结论".to_string()];
+            if record.steps.is_empty() {
+                record.steps = vec![rumi_core::protocol::TaskStep {
+                    n: 1,
+                    title: "接续被让位的那一轮：先核对事实落点，再继续未完成的部分".into(),
+                    status: rumi_core::protocol::StepStatus::Pending,
+                    ..Default::default()
+                }];
+            }
+            if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+                crate::log_err(
+                    &self.data,
+                    &format!("让位交接卡写入失败 {card_id}: {error}"),
+                );
+            }
+        }
+        self.yield_cards.insert(job_id.to_string(), card_id.clone());
+        let receipt = format!("上一件事已转任务 {card_id}，结论会回到这里");
+        let yield_id = format!("{}{card_id}", super::lane_yield::YIELD_ID_PREFIX);
+        if old.host == HUB_CHAT_HOST {
+            crate::agent::followup::push(job_id, &yield_id, &receipt);
+        } else {
+            self.send_to(
+                &old.host,
+                &ServerMsg::Followup {
+                    job_id: job_id.to_string(),
+                    id: yield_id,
+                    text: receipt.clone(),
+                },
+            );
+        }
+        if old.scope == Scope::Room {
+            self.note(&receipt);
+        } else {
+            self.send_person(
+                who,
+                &ServerMsg::Sys {
+                    text: receipt,
+                    ts: now_ms(),
+                },
+            );
+        }
+        self.publish_tasks();
+        Some(card_id)
     }
 
     pub(super) fn assign(
@@ -3229,6 +3321,8 @@ impl Inner {
         full: String,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
+        // 这一轮已经收口，让位记录不再需要：交接卡自己会活下去。
+        self.yield_cards.remove(&job.id);
         let gateway_archive_detail = gateway_diag
             .as_ref()
             .filter(|_| phase == Phase::Error)
@@ -4448,8 +4542,9 @@ mod progress_query_tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    /// 房间来新消息时不再插进在跑的那一轮：那一轮被快照成卡让位，新消息自己起一轮。
     #[tokio::test]
-    async fn chat_followup_attaches_to_running_turn_without_new_job() {
+    async fn chat_message_yields_the_running_turn_instead_of_queueing_behind_it() {
         let hub = hub().await;
         let data;
         {
@@ -4491,13 +4586,26 @@ mod progress_query_tests {
                     None,
                 )
                 .unwrap();
-            assert_eq!(
-                assigned.as_ref().map(|(_, job)| job.as_str()),
-                Some(running.as_str())
+            let (task_id, job_id) = assigned.expect("新消息要自己起一轮");
+            assert_ne!(job_id, running, "新消息不再排在那条老 job 后面");
+            assert!(
+                !inner.followups.contains_key(&running),
+                "让位之后不弹回「插进那一轮」的旧路径"
             );
-            assert_eq!(inner.jobs.len(), 1, "不该另开 job");
-            let queued = inner.followups.get(&running).unwrap();
-            assert!(queued.iter().any(|item| item.text == "改成只看乙类"));
+            let card = inner
+                .yield_cards
+                .get(&running)
+                .cloned()
+                .expect("让位要留一张交接卡");
+            assert_eq!(task_id, job_id, "新起的一轮不该并进别人的卡");
+            let record = crate::dispatch_log::task::load(&data, &card).unwrap();
+            assert_eq!(
+                record.status,
+                crate::dispatch_log::task::TaskStatus::Queued,
+                "交接卡直接开跑"
+            );
+            assert!(record.goal.contains("先看甲类"), "{}", record.goal);
+            assert!(record.goal.contains("改成只看乙类"), "{}", record.goal);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -5269,6 +5377,171 @@ mod lane_reclaim_tests {
     /// 不能靠改 job 字段伪造——判死看的是「最后一次动静」与 `now` 的差。
     fn past_lease() -> u64 {
         now_ms() + RUNNER_HEARTBEAT_LEASE_MS * 3
+    }
+
+    fn chat_message(inner: &mut Inner, text: &str) -> String {
+        let mut flags = AskFlags::task(None);
+        flags.task = false;
+        flags.managed = false;
+        flags.chat = true;
+        inner
+            .assign(
+                "fiction-executor",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                text.into(),
+                flags,
+            )
+            .unwrap()
+    }
+
+    /// 让位卡自带的目标、落点、下一步与「不要重跑」都要能被任务线单独读懂。
+    #[tokio::test]
+    async fn new_message_snapshots_the_running_turn_into_a_queued_card() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let chat = chat_message(&mut inner, "把 lane 让位做完");
+            inflight_since(&mut inner, &chat, 1_000);
+            task::record_tool_event(
+                &data,
+                &chat,
+                "edit",
+                "src/hub/jobs.rs",
+                "完成",
+                "fiction-executor",
+            )
+            .unwrap();
+            task::record_tool_event(&data, &chat, "push", "35b0d56", "完成", "fiction-executor")
+                .unwrap();
+            let before = task::list(&data).len();
+            let card = inner
+                .yield_chat_lane(&chat, "fiction-owner", "先换个话题")
+                .expect("有在跑的对话就该让位");
+            let record = task::load(&data, &card).unwrap();
+            assert_eq!(
+                task::list(&data).len(),
+                before + 1,
+                "一次让位只建一张卡：{}",
+                record.title
+            );
+            assert_eq!(record.status, TaskStatus::Queued);
+            assert!(!record.steps.is_empty(), "交接卡要有步骤");
+            assert!(!record.acceptance.is_empty(), "交接卡要有验收");
+            assert!(record.goal.contains("src/hub/jobs.rs"), "{}", record.goal);
+            assert!(record.goal.contains("35b0d56"), "{}", record.goal);
+            assert!(
+                record.goal.contains("不要重跑已完成部分"),
+                "{}",
+                record.goal
+            );
+            assert!(record.goal.contains("先换个话题"), "{}", record.goal);
+            assert_eq!(
+                crate::agent::followup::write_lock(&chat).as_deref(),
+                Some(card.as_str()),
+                "写入权要转给交接卡，两个 job 不能改同一个 checkout"
+            );
+            crate::agent::followup::clear(&chat);
+            assert!(
+                inner
+                    .room
+                    .iter()
+                    .any(|line| matches!(line, Hist::Sys { text, .. } if text.contains(&card))),
+                "房间要立刻回一行「上一件事已转任务 X」"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 让位后老 job 收口，新消息不该再被「等待对话任务」挡住。
+    #[tokio::test]
+    async fn new_message_is_scheduled_once_the_old_turn_yields() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let chat = chat_message(&mut inner, "把 lane 让位做完");
+            inflight_since(&mut inner, &chat, 1_000);
+            let card = inner
+                .yield_chat_lane(&chat, "fiction-owner", "先换个话题")
+                .expect("有在跑的对话就该让位");
+            crate::agent::followup::clear(&chat);
+            // 工具边界到了，老 job 收口退出。
+            inner.jobs.remove(&chat);
+            let next = chat_message(&mut inner, "先换个话题");
+            let reason = inner
+                .jobs
+                .get(&next)
+                .and_then(|job| inner.waiting_reason(job))
+                .unwrap_or_default();
+            assert!(
+                !reason.contains("等待对话任务"),
+                "新消息还排在那张让位卡后面：{reason}"
+            );
+            assert!(card.starts_with(|ch: char| ch.is_ascii_hexdigit()));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 对话 lane 空着时不产生多余卡。
+    #[tokio::test]
+    async fn idle_lane_produces_no_card() {
+        use crate::dispatch_log::task;
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let chat = chat_message(&mut inner, "随口问一句");
+            // 不在跑（排队中）：没有可让位的一轮。
+            inner.jobs.get_mut(&chat).unwrap().life = Life::Queued;
+            let before = task::list(&data).len();
+            assert!(
+                inner
+                    .yield_chat_lane(&chat, "fiction-owner", "hey")
+                    .is_none(),
+                "没有在跑的一轮就没有可让位的东西"
+            );
+            assert_eq!(task::list(&data).len(), before, "不该产生多余卡");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 同一轮只让一次：后面几条新消息不再重复建卡。
+    #[tokio::test]
+    async fn repeated_messages_do_not_duplicate_the_handoff_card() {
+        use crate::dispatch_log::task;
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let chat = chat_message(&mut inner, "把 lane 让位做完");
+            inflight_since(&mut inner, &chat, 1_000);
+            let first = inner
+                .yield_chat_lane(&chat, "fiction-owner", "第一条")
+                .expect("第一次让位");
+            let count = task::list(&data).len();
+            let second = inner
+                .yield_chat_lane(&chat, "fiction-owner", "第二条")
+                .expect("已经让过位，仍指向同一张卡");
+            assert_eq!(first, second);
+            assert_eq!(task::list(&data).len(), count, "同一轮不该再建第二张卡");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
