@@ -431,13 +431,15 @@ impl Inner {
                 limit: usize::MAX,
             },
         );
-        let task = crate::dispatch_log::task::view(&self.data, &rows, who)
+        let task = crate::dispatch_log::task::view_with_deleted(&self.data, &rows, who)
             .into_iter()
             .find(|task| task.id == id || task.job_id == id)
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
         let mut record =
             crate::dispatch_log::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
-        if record.source.from != who {
+        // 软删卡与旧记录的 source.from 常为空串：不拦，否则这类卡永远改不动；
+        // 有提出人的卡仍只允许本人改。
+        if !record.source.from.trim().is_empty() && record.source.from != who {
             return Err("只能更新自己提出的任务".into());
         }
         let live = self.task_job(if self.jobs.contains_key(id) {

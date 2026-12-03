@@ -2877,6 +2877,27 @@ pub fn view(
     view_in_repo(data, rows, person, None, None)
 }
 
+/// 变更动作用的任务查找：默认视图 + 软删卡按记录投影补进来。
+///
+/// 软删卡的 job 行常跟着一起没了，`view` 里又被 `deleted` 集合剔掉，于是
+/// 任何按 id 找不到的报错都会落到「任务不存在或不可见」。这里按记录直接投影，
+/// 状态取记录原值。软删卡的 `source.from` 常为空串，这批不按提出人过滤，
+/// 否则这些卡永远改不动。
+pub fn view_with_deleted(
+    data: &Path,
+    rows: &[super::JobRecord],
+    person: &str,
+) -> Vec<rumi_core::protocol::Task> {
+    let mut tasks = view(data, rows, person);
+    let known: std::collections::HashSet<String> =
+        tasks.iter().map(|task| task.id.clone()).collect();
+    let mut deleted: Vec<TaskRecord> =
+        matching(data, |record| record.deleted && !known.contains(&record.id));
+    deleted.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    tasks.extend(deleted.into_iter().map(task_from_record));
+    tasks
+}
+
 /// 「最近删除」：被软删的任务，按最后改动时间新的在前。
 ///
 /// 与 [`view`] 分开取数：已删任务的 job 行可能一起没了，按记录直接投影，
@@ -3855,6 +3876,28 @@ mod recently_deleted_tests {
         assert_eq!(view_deleted(&data, "", 1).len(), 1);
         // 按提出人过滤时，别人删的卡不下发。
         assert!(view_deleted(&data, "alice", 20).is_empty());
+    }
+
+    /// 变更动作的查找视图：默认 view 看不见软删卡，view_with_deleted 能看见且带原状态。
+    #[test]
+    fn view_with_deleted_adds_soft_deleted_cards_with_original_status() {
+        let data = crate::test_util::scratch();
+        for card in [record("alive", false, 10), record("gone", true, 20)] {
+            save(&data, &card).unwrap();
+        }
+        let ids = |tasks: Vec<rumi_core::protocol::Task>| {
+            tasks.into_iter().map(|task| task.id).collect::<Vec<_>>()
+        };
+        // 不传 job 行时默认视图本来就是空的，这里只验补进来的那批。
+        assert_eq!(ids(view(&data, &[], "")), Vec::<String>::new());
+        let found = view_with_deleted(&data, &[], "");
+        assert_eq!(ids(found.clone()), ["gone".to_string()]);
+        assert_eq!(found[0].status, "paused", "状态取记录原值");
+        // 软删卡的 source.from 常为空串：按人过滤也不能把它滤掉，否则永远改不动。
+        assert_eq!(
+            ids(view_with_deleted(&data, &[], "alice")),
+            ["gone".to_string()]
+        );
     }
 }
 

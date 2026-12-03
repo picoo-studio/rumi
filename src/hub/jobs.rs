@@ -1937,7 +1937,7 @@ impl Inner {
         who: &str,
         id: &str,
         action: rumi_core::protocol::TaskAction,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         use rumi_core::protocol::TaskAction;
         let rows = crate::dispatch_log::query(
             &self.data,
@@ -1946,7 +1946,8 @@ impl Inner {
                 limit: usize::MAX,
             },
         );
-        let tasks = crate::dispatch_log::task::view(&self.data, &rows, who);
+        // 带软删卡：删过的卡也要能 stop/pause 收口，不能只报「任务不存在或不可见」。
+        let tasks = crate::dispatch_log::task::view_with_deleted(&self.data, &rows, who);
         let mut task = tasks
             .iter()
             .find(|task| {
@@ -2103,7 +2104,9 @@ impl Inner {
                     }
                     self.schedule();
                     self.publish_tasks();
-                    return Ok(());
+                    return Ok(crate::dispatch_log::task::load(&self.data, &task.id)
+                        .map(|record| record.status.as_str().to_string())
+                        .unwrap_or_default());
                 }
                 let origin =
                     crate::dispatch_log::root(&rows, &task.job_id).ok_or("任务链不完整")?;
@@ -2162,7 +2165,9 @@ impl Inner {
                 crate::dispatch_log::control::record(&self.data, &id, action, who, &job_id)?;
             }
         }
-        Ok(())
+        Ok(crate::dispatch_log::task::load(&self.data, &task.id)
+            .map(|record| record.status.as_str().to_string())
+            .unwrap_or_default())
     }
 
     pub(super) fn reassign_task(
@@ -5234,6 +5239,39 @@ mod progress_query_tests {
                 2,
                 "must not spawn a second job for the same task"
             );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 软删卡也要能收口：stop 找得到、置终态并回终态，不再报「任务不存在或不可见」。
+    #[tokio::test]
+    async fn stop_reaches_soft_deleted_card_and_returns_terminal_status() {
+        use crate::dispatch_log::task::{self, TaskRecord, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mut rec = TaskRecord {
+                id: "fiction-deleted-card".into(),
+                title: "软删卡收口".into(),
+                deleted: true,
+                ..Default::default()
+            };
+            rec.status = TaskStatus::Paused;
+            task::save(&data, &rec).unwrap();
+            let status = inner
+                .control_task(
+                    "fiction-owner",
+                    "fiction-deleted-card",
+                    rumi_core::protocol::TaskAction::Stop,
+                )
+                .expect("软删卡该能 stop，不再报不可见");
+            assert_eq!(status, "cancelled", "stop 要回终态");
+            let stopped = task::load(&data, "fiction-deleted-card").unwrap();
+            assert_eq!(stopped.status, TaskStatus::Cancelled, "落盘也是终态");
+            assert!(stopped.deleted, "软删标记不因 stop 丢掉");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

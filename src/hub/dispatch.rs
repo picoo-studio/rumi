@@ -825,11 +825,12 @@ impl Inner {
                 action,
                 from,
             } => {
-                self.control_task(&from, &task_id, action)?;
+                let status = self.control_task(&from, &task_id, action)?;
                 Ok(serde_json::json!({
                     "task_id": task_id,
                     "phase": crate::dispatch_log::control::verb(action),
-                    "action": format!("{action:?}").to_ascii_lowercase()
+                    "action": format!("{action:?}").to_ascii_lowercase(),
+                    "status": status
                 }))
             }
             crate::agent::tools::task::TaskToolRequest::Verify {
@@ -2079,7 +2080,7 @@ impl Inner {
                     self.control_task(&who, &id, action)
                 };
                 let msg = match reply {
-                    Ok(()) => ServerMsg::Sys {
+                    Ok(_) => ServerMsg::Sys {
                         text: format!("任务 {id} 已{}", crate::dispatch_log::control::verb(action)),
                         ts: now_ms(),
                     },

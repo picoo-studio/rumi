@@ -192,6 +192,9 @@ struct TaskArgs {
     /// list 的状态筛选；不传只看活跃任务。
     #[serde(default)]
     status: Option<String>,
+    /// list 是否连软删卡（deleted=true）一起列出。
+    #[serde(default)]
+    include_deleted: Option<bool>,
 }
 
 impl Tool for Task {
@@ -229,7 +232,8 @@ impl Tool for Task {
                 "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
                 "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
                 "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
-                "from":{"type":"string","description":"通常省略：默认取任务提出人。只在代他人操作时填人名，不能填执行者名，不能含 /"}
+                "from":{"type":"string","description":"通常省略：默认取任务提出人。只在代他人操作时填人名，不能填执行者名，不能含 /"},
+                "include_deleted":{"type":"boolean","description":"action=list：软删卡（deleted=true）是否一并列出，默认 false；开启后每行多一个 deleted 字段"}
             },
             "required":["action"]
         });
@@ -293,7 +297,12 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     match action {
-        Action::List => list_tasks(data, args.limit, args.status.as_deref()),
+        Action::List => list_tasks(
+            data,
+            args.limit,
+            args.status.as_deref(),
+            args.include_deleted.unwrap_or(false),
+        ),
         Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
@@ -426,7 +435,12 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     match action {
-        Action::List => list_tasks(data, args.limit, args.status.as_deref()),
+        Action::List => list_tasks(
+            data,
+            args.limit,
+            args.status.as_deref(),
+            args.include_deleted.unwrap_or(false),
+        ),
         Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
@@ -698,7 +712,12 @@ fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<Stri
     let from = from
         .map(|from| from.trim().to_string())
         .filter(|from| !from.is_empty())
-        .or_else(|| crate::dispatch_log::task::load(data, task_id).map(|record| record.source.from))
+        // 记录里的 source.from 可能是空串（旧卡与软删卡）：空串不算取到，不能拿去撞校验。
+        .or_else(|| {
+            crate::dispatch_log::task::load(data, task_id)
+                .map(|record| record.source.from.trim().to_string())
+                .filter(|source| !source.is_empty())
+        })
         .or_else(|| {
             CONNECTION.get().and_then(|connection| {
                 connection
@@ -754,22 +773,46 @@ fn resolve_reassign_from(
     Ok(from)
 }
 
-fn list_tasks(data: &Path, limit: Option<usize>, status: Option<&str>) -> Result<Value, String> {
+fn list_tasks(
+    data: &Path,
+    limit: Option<usize>,
+    status: Option<&str>,
+    include_deleted: bool,
+) -> Result<Value, String> {
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
     // 默认只给活跃任务：已完成/已取消的历史卡不进初始化上下文。
-    let mut records = match status.map(str::trim).filter(|want| !want.is_empty()) {
+    let want = status
+        .map(str::trim)
+        .filter(|want| !want.is_empty())
+        .map(str::to_ascii_lowercase);
+    // task::list / list_open 都先滤掉 deleted，要软删卡得直接从记录取。
+    let with_deleted = || crate::dispatch_log::task::matching(data, |_| true);
+    let mut records: Vec<crate::dispatch_log::task::TaskRecord> = match &want {
         Some(want) => {
-            let want = want.to_ascii_lowercase();
-            crate::dispatch_log::task::list(data)
-                .into_iter()
+            let base = if include_deleted {
+                with_deleted()
+            } else {
+                crate::dispatch_log::task::list(data)
+            };
+            base.into_iter()
                 .filter(|record| {
                     // 自动收口的卡仍可显式按状态查；只有搬进归档目录的才查不到。
-                    !record.archive_moved() && record.status.as_str() == want.as_str()
+                    !record.archive_moved()
+                        && (include_deleted || !record.deleted)
+                        && record.status.as_str() == want.as_str()
                 })
                 .collect()
         }
+        // include_deleted 时只多放一类：软删且未归档的卡（含已完结的），状态取记录原值。
+        None if include_deleted => with_deleted()
+            .into_iter()
+            .filter(|record| {
+                !record.archive_moved()
+                    && (record.deleted || !crate::dispatch_log::task::is_closed(record.status))
+            })
+            .collect(),
         None => crate::dispatch_log::task::list_open(data),
     };
     records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
@@ -779,19 +822,28 @@ fn list_tasks(data: &Path, limit: Option<usize>, status: Option<&str>) -> Result
     let tasks: Vec<_> = records
         .into_iter()
         .map(|record| {
-            json!({
+            let mut row = json!({
                 "id": record.id,
                 "status": record.status.as_str(),
                 "title": record.title,
                 "headline": list_headline(&record),
                 "updated_ms": record.updated_ms,
-            })
+            });
+            if include_deleted {
+                row["deleted"] = json!(record.deleted);
+            }
+            row
         })
         .collect();
+    let note = if include_deleted {
+        "含软删卡（deleted=true，状态为记录原值）；步骤与结果用 show 取，已完成/已取消须显式传 status"
+    } else {
+        "只含活跃任务；步骤与结果用 show 取，已完成/已取消须显式传 status"
+    };
     Ok(json!({
         "phase": "listed",
         "tasks": tasks,
-        "note": "只含活跃任务；步骤与结果用 show 取，已完成/已取消须显式传 status"
+        "note": note
     }))
 }
 
@@ -1392,7 +1444,7 @@ mod tests {
             };
             task::save(&data, &rec).unwrap();
         }
-        let listed = list_tasks(&data, None, None).unwrap();
+        let listed = list_tasks(&data, None, None, false).unwrap();
         let rows = listed["tasks"].as_array().unwrap();
         assert_eq!(rows.len(), 1, "{listed}");
         assert_eq!(rows[0]["id"], "fiction-live");
@@ -1406,10 +1458,80 @@ mod tests {
             task::load(&data, "fiction-done").unwrap().archived,
             task::AUTO_ARCHIVED
         );
-        let done = list_tasks(&data, None, Some("done")).unwrap();
+        let done = list_tasks(&data, None, Some("done"), false).unwrap();
         let done_rows = done["tasks"].as_array().unwrap();
         assert_eq!(done_rows.len(), 1, "{done}");
         assert_eq!(done_rows[0]["id"], "fiction-done");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 软删卡：默认看不见；include_deleted 能看见且带原 status。
+    #[test]
+    fn list_include_deleted_shows_soft_deleted_cards_with_original_status() {
+        let data = crate::test_util::scratch();
+        for (id, status, deleted) in [
+            ("fiction-live", TaskStatus::Running, false),
+            ("fiction-deleted-paused", TaskStatus::Paused, true),
+            ("fiction-deleted-planned", TaskStatus::Planned, true),
+        ] {
+            let mut rec = TaskRecord {
+                id: id.into(),
+                title: format!("{id} 标题"),
+                deleted,
+                ..Default::default()
+            };
+            rec.status = status;
+            task::save(&data, &rec).unwrap();
+        }
+        // 默认输出与改动前一致：只有活跃卡，且不带 deleted 字段。
+        let plain = list_tasks(&data, None, None, false).unwrap();
+        let plain_rows = plain["tasks"].as_array().unwrap();
+        assert_eq!(plain_rows.len(), 1, "{plain}");
+        assert_eq!(plain_rows[0]["id"], "fiction-live");
+        assert!(plain_rows[0].get("deleted").is_none(), "{plain}");
+
+        let all = list_tasks(&data, None, None, true).unwrap();
+        let rows = all["tasks"].as_array().unwrap();
+        let row = |id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("缺 {id}：{all}"))
+        };
+        assert_eq!(rows.len(), 3, "{all}");
+        assert_eq!(row("fiction-deleted-paused")["status"], "paused");
+        assert_eq!(row("fiction-deleted-paused")["deleted"], true);
+        assert_eq!(row("fiction-deleted-planned")["status"], "planned");
+        assert_eq!(row("fiction-live")["deleted"], false);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 软删卡的 source.from 是空串：不能先撞「from 非法」。
+    #[test]
+    fn resolve_from_skips_empty_record_source() {
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fiction-deleted".into(),
+                deleted: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        match resolve_from(&data, "fiction-deleted", None) {
+            Ok(from) => assert!(!from.trim().is_empty(), "取到的 from 不能是空串"),
+            Err(error) => {
+                assert!(
+                    !error.contains("from 非法"),
+                    "空串 source.from 不该撞 from 校验：{error}"
+                );
+                assert!(error.contains("缺少 from"), "{error}");
+            }
+        }
+        assert_eq!(
+            resolve_from(&data, "fiction-deleted", Some("alice".into())).unwrap(),
+            "alice"
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 
