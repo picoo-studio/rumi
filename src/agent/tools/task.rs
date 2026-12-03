@@ -237,6 +237,11 @@ impl Tool for Task {
             },
             "required":["action"]
         });
+        schema["properties"]["acceptance"] = json!({
+            "type":"array",
+            "description":"create 时的验收清单，逐条写入卡片 acceptance；verify 会按原文逐字比对，建卡后不可修改（update 不收该字段，要换验收项就另建承接卡）",
+            "items":{"type":"string"}
+        });
         schema["properties"]["acceptance_result"] = json!({
             "type":"array",
             "description":"Official acceptance conclusions for action=verify; each item needs the agreed text, result, and evidence. An empty list clears previous conclusions.",
@@ -1766,6 +1771,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(control_count.load(Ordering::SeqCst), 2);
+        clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn schema_declares_acceptance_and_create_passes_it_through() {
+        let _guard = dispatch_lock();
+        let schema = Task.parameters();
+        assert_eq!(schema["properties"]["acceptance"]["type"], "array");
+        assert!(schema["properties"]["acceptance"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("建卡后不可修改"));
+        let data = crate::test_util::scratch();
+        install_hub_dispatch(Arc::new(|request| match request {
+            TaskToolRequest::Create { acceptance, .. } => {
+                assert_eq!(acceptance, vec!["a".to_string(), "b".to_string()]);
+                Ok(json!({"task_id":"fictional-task","phase":"created"}))
+            }
+            _ => unreachable!(),
+        }));
+        let created = execute(
+            &data,
+            &json!({"action":"create","text":"fictional task","acceptance":["a","b"]}),
+        )
+        .unwrap();
+        assert_eq!(created["phase"], "created");
         clear_hub_dispatch();
         std::fs::remove_dir_all(data).unwrap();
     }
