@@ -184,7 +184,13 @@ pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
                     board.done.push(row);
                 }
             }
-            _ => board.pending_acceptance.push(row),
+            // 待验收区只收真有验收门槛的卡：acceptance 为空即无门禁，没有可验的项。
+            // 已取消/失败的卡通常没有验收项，落进这一区会一直挂在板上等人看。
+            _ => {
+                if !rec.acceptance.is_empty() {
+                    board.pending_acceptance.push(row);
+                }
+            }
         }
     }
     board
@@ -529,6 +535,36 @@ mod tests {
         }
         let board = board_data(&data, Some(1000));
         assert_eq!(board.done.len(), DONE_HARD_MAX);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn board_pending_acceptance_skips_cards_without_gates() {
+        let data = crate::test_util::scratch();
+        for (id, status, gates) in [
+            ("fiction-cancelled", task::TaskStatus::Cancelled, 0usize),
+            ("fiction-cancelled-gated", task::TaskStatus::Cancelled, 1),
+            ("fiction-paused", task::TaskStatus::Paused, 0),
+        ] {
+            let mut record = task::TaskRecord {
+                id: id.into(),
+                title: format!("虚构任务 {id}"),
+                status,
+                ..Default::default()
+            };
+            for n in 1..=gates {
+                record.acceptance.push(format!("虚构验收项 {n}"));
+            }
+            task::save(&data, &record).unwrap();
+        }
+        let board = board_data(&data, None);
+        let ids: Vec<&str> = board
+            .pending_acceptance
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        // 无验收项的已取消/暂停卡没有可验的门槛，不上板；有门槛的仍在待验收区。
+        assert_eq!(ids, vec!["fiction-cancelled-gated"], "{ids:?}");
         std::fs::remove_dir_all(data).unwrap();
     }
 
