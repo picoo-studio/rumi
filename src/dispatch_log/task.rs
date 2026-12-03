@@ -474,8 +474,12 @@ pub struct TaskRecord {
     /// Sources stay executable and readable; only their list projection is superseded.
     pub merged_from: Vec<String>,
     pub steps: Vec<TaskStep>,
+    /// 卡内事件窗口。超过预算的早期事件整条移到 `log/task/event/<id>.json`，不丢。
     #[serde(default)]
     pub events: Vec<TaskStep>,
+    /// 已移到侧车文件的早期事件条数；卡内 `events` 是其后的窗口。
+    #[serde(default)]
+    pub events_archived: u32,
     /// 下一个要跑（或正在跑）的步骤序号；0 表示没有步骤或全部完成。
     pub cursor: u32,
     pub jobs: Vec<String>,
@@ -867,6 +871,100 @@ pub(crate) fn rewrite_note_links(data: &Path, old: &str, new: &str) -> usize {
     touched
 }
 
+/// 单张任务卡落盘上限。超出后把最早的整条事件挪到侧车文件，卡本身降回上限内。
+const CARD_LIMIT_BYTES: usize = 48 * 1024;
+/// 窗口里至少留这么多条，避免一条超长事件把窗口清空、看不出最近在干什么。
+const EVENTS_MIN_KEEP: usize = 3;
+
+fn event_sidecar(data: &Path, id: &str) -> PathBuf {
+    dir(data).join("event").join(format!("{id}.json"))
+}
+
+fn pretty_len<T: Serialize>(value: &T) -> usize {
+    serde_json::to_vec_pretty(value).map_or(0, |bytes| bytes.len())
+}
+
+/// 卡内窗口装满后，把最早的整条事件挪到侧车文件。
+///
+/// 只移动不删：`events_archived` 记已移出条数，`archived_events` 原样读回，
+/// 展示层读的时候拼回去，看到的事件流和压缩前一致。
+/// 侧车写失败就保持原样——宁可卡片大一点，也不能凭空少事件。
+fn spill_events(data: &Path, rec: &mut TaskRecord) {
+    if rec.events.len() <= EVENTS_MIN_KEEP {
+        return;
+    }
+    let total = pretty_len(rec);
+    if total <= CARD_LIMIT_BYTES {
+        return;
+    }
+    // 单条事件的落盘宽度：事件在 pretty 里每行缩进两格。
+    let widths: Vec<usize> = rec
+        .events
+        .iter()
+        .map(|event| pretty_len(event) + 16)
+        .collect();
+    let events_bytes: usize = widths.iter().sum();
+    let body = total.saturating_sub(events_bytes);
+    let budget = CARD_LIMIT_BYTES.saturating_sub(body + 512);
+    let mut size = 0usize;
+    let mut start = rec.events.len();
+    for index in (0..rec.events.len()).rev() {
+        let keeps_enough = rec.events.len() - index <= EVENTS_MIN_KEEP;
+        if size + widths[index] > budget && !keeps_enough {
+            break;
+        }
+        size += widths[index];
+        start = index;
+    }
+    if start == 0 {
+        return;
+    }
+    let mut spilled: Vec<TaskStep> = rec.events[..start].to_vec();
+    // 移出去的就不在卡里了，别让侧车留一条永远 running 的记录。
+    for event in &mut spilled {
+        if event.status == StepStatus::Running {
+            event.status = StepStatus::Done;
+            if event.ended_ms == 0 {
+                event.ended_ms = event.started_ms;
+            }
+        }
+    }
+    let count = spilled.len() as u32;
+    if write_sidecar(data, &rec.id, &spilled).is_err() {
+        return;
+    }
+    rec.events.drain(..start);
+    rec.events_archived = rec.events_archived.saturating_add(count);
+}
+
+fn read_sidecar(data: &Path, id: &str) -> Vec<TaskStep> {
+    std::fs::read(event_sidecar(data, id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<TaskStep>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_sidecar(data: &Path, id: &str, fresh: &[TaskStep]) -> std::io::Result<()> {
+    let path = event_sidecar(data, id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut all = read_sidecar(data, id);
+    all.extend(fresh.iter().cloned());
+    let bytes = serde_json::to_vec(&all).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+/// 侧车里已移出的早期事件（按原顺序），接在卡内窗口之前。
+pub fn archived_events(data: &Path, id: &str) -> Vec<TaskStep> {
+    if !safe(id) {
+        return Vec::new();
+    }
+    read_sidecar(data, id)
+}
+
 fn note_stem(name: &str) -> &str {
     let trimmed = name.trim();
     trimmed.strip_suffix(".md").unwrap_or(trimmed)
@@ -884,6 +982,7 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     }
     crate::aide::task_session::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
     super::step_summary::normalize_steps(&mut rec.steps);
+    spill_events(data, &mut rec);
     let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
     let dir = dir(data);
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
@@ -2944,6 +3043,95 @@ pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+
+    fn event(n: u32, detail: &str) -> TaskStep {
+        TaskStep {
+            n,
+            title: format!("第 {n} 轮推理 → 执行命令"),
+            status: StepStatus::Done,
+            agent: "rumi".into(),
+            started_ms: 1_700_000_000_000 + u64::from(n),
+            ended_ms: 1_700_000_000_000 + u64::from(n),
+            summary: detail.into(),
+            job_id: "fictional-job".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn event_window_spills_old_events_and_keeps_them_readable() {
+        let data = crate::test_util::scratch();
+        let detail = "x".repeat(400);
+        let events: Vec<TaskStep> = (1..=200).map(|n| event(n, &detail)).collect();
+        let record = TaskRecord {
+            id: "fictional-spill".into(),
+            title: "压缩事件窗口".into(),
+            events,
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+
+        let stored = load(&data, "fictional-spill").unwrap();
+        assert!(stored.events_archived > 0, "窗口装满后应把早期事件移走");
+        assert_eq!(
+            stored.events.len() + stored.events_archived as usize,
+            200,
+            "只移动不丢弃"
+        );
+        let bytes = std::fs::metadata(dir(&data).join("fictional-spill.json"))
+            .unwrap()
+            .len() as usize;
+        assert!(bytes < 48 * 1024, "卡片应留在 48KB 以内，实际 {bytes}");
+
+        // 侧车按原顺序接回，事件流与压缩前一致。
+        let mut all = archived_events(&data, "fictional-spill");
+        all.extend(stored.events.clone());
+        let ns: Vec<u32> = all.iter().map(|step| step.n).collect();
+        assert_eq!(ns, (1..=200).collect::<Vec<u32>>());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn card_stays_under_limit_with_a_giant_step_summary() {
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-fat".into(),
+            title: "巨长步骤摘要".into(),
+            steps: vec![TaskStep {
+                n: 1,
+                title: "整理进度".into(),
+                status: StepStatus::Running,
+                summary: "进度行\n".repeat(20_000),
+                ..Default::default()
+            }],
+            events: (1..=80).map(|n| event(n, &"y".repeat(600))).collect(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let size = std::fs::metadata(dir(&data).join("fictional-fat.json"))
+            .unwrap()
+            .len() as usize;
+        assert!(size < 48 * 1024, "卡片应留在 48KB 以内，实际 {size}");
+        let stored = load(&data, "fictional-fat").unwrap();
+        assert!(stored.steps[0].summary.contains("早期进度见事件"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn small_event_lists_stay_inline() {
+        let data = crate::test_util::scratch();
+        let record = TaskRecord {
+            id: "fictional-inline".into(),
+            title: "短卡不溢出".into(),
+            events: (1..=5).map(|n| event(n, "完成")).collect(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let stored = load(&data, "fictional-inline").unwrap();
+        assert_eq!(stored.events.len(), 5);
+        assert_eq!(stored.events_archived, 0);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn first_line_skips_leading_blank_lines() {

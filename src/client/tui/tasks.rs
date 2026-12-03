@@ -3802,10 +3802,19 @@ fn toggle_events_at(ui: &mut UiState, data: &std::path::Path, id: &str) {
 }
 
 /// 本机任务日志里的 events；进程外不暴露，所以不经过协议。
+///
+/// 卡片只留最近一段窗口，更早的整条事件在侧车文件里，读的时候拼回去——
+/// 看到的事件流和压缩前完全一致。
 fn task_events(data: &std::path::Path, id: &str) -> Vec<TaskStep> {
-    crate::dispatch_log::task::projected(data, id)
-        .map(|record| record.events)
-        .unwrap_or_default()
+    let Some(record) = crate::dispatch_log::task::projected(data, id) else {
+        return Vec::new();
+    };
+    if record.events_archived == 0 {
+        return record.events;
+    }
+    let mut all = crate::dispatch_log::task::archived_events(data, id);
+    all.extend(record.events);
+    all
 }
 
 pub(super) fn events_open(ui: &UiState) -> bool {

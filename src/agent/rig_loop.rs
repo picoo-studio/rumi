@@ -671,7 +671,9 @@ mod tests {
     #[test]
     fn small_mcp_set_is_advertised_eagerly() {
         let core = vec![fake_tool("rumi_task")];
-        let mcp: Vec<DynamicTool> = (0..3).map(|i| fake_tool(&format!("mcp_t{o}", o = i))).collect();
+        let mcp: Vec<DynamicTool> = (0..3)
+            .map(|i| fake_tool(&format!("mcp_t{o}", o = i)))
+            .collect();
         let face = ToolFace::new(core, mcp);
         let (tools, deferred) = face.split();
         assert_eq!(tools.len(), 4);
@@ -713,9 +715,8 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn probe_tool_schema_sizes() {
-        let path = std::env::var("RUMI_PROBE_MCP").unwrap_or_else(|_| {
-            format!("{}/.rumi/mcp.json", std::env::var("HOME").unwrap())
-        });
+        let path = std::env::var("RUMI_PROBE_MCP")
+            .unwrap_or_else(|_| format!("{}/.rumi/mcp.json", std::env::var("HOME").unwrap()));
         let body = std::fs::read_to_string(&path).expect("read mcp.json");
         let loaded = crate::agent::rig_rmcp::load(Some(&body)).await;
         println!("warnings {:?}", loaded.warnings);

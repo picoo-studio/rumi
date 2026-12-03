@@ -110,7 +110,9 @@ pub(crate) fn block(ids: &[String]) -> String {
         text.push_str("- 清单这次没取到（网关 /models 无响应或没配）：沿用 llm.json 里的 model，不自拼别名。\n");
         return text;
     }
-    text.push_str("- 调用模型只能从下面这些 id 原样复制，不自拼别名；报 unknown/no model 就换成其中一个。\n");
+    text.push_str(
+        "- 调用模型只能从下面这些 id 原样复制，不自拼别名；报 unknown/no model 就换成其中一个。\n",
+    );
     for id in ids.iter().take(MAX_IDS) {
         text.push_str("- ");
         text.push_str(id);
@@ -136,7 +138,10 @@ mod tests {
             {"id":"  "}
         ]}"#;
         let ids = parse_ids(body).expect("解析应成功");
-        assert_eq!(ids, vec!["gpt-5".to_string(), "group/never-stuck".to_string()]);
+        assert_eq!(
+            ids,
+            vec!["gpt-5".to_string(), "group/never-stuck".to_string()]
+        );
     }
 
     #[test]

@@ -253,10 +253,35 @@ pub fn normalize(summary: &str, status: StepStatus) -> String {
         .join("\n")
 }
 
+/// 步骤摘要上限（字）。进度行会一条条往同一步上追加，早期行同时留在事件流里，
+/// 这里是重复；只留最近一段，避免单步摘要涨到几十 KB。
+const STEP_SUMMARY_MAX_CHARS: usize = 2000;
+
 pub fn normalize_steps(steps: &mut [TaskStep]) {
     for step in steps {
-        step.summary = normalize(&step.summary, step.status);
+        step.summary = clip_summary(&normalize(&step.summary, step.status));
     }
+}
+
+/// 超限时保留开头一行（这一步在干什么）和最近的进展（当前状态）。
+fn clip_summary(summary: &str) -> String {
+    if summary.chars().count() <= STEP_SUMMARY_MAX_CHARS {
+        return summary.to_string();
+    }
+    let head = summary.lines().next().unwrap_or_default().trim();
+    let tail: String = summary
+        .chars()
+        .rev()
+        .take(STEP_SUMMARY_MAX_CHARS.saturating_sub(head.chars().count() + 1))
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let tail = match tail.find('\n') {
+        Some(index) => &tail[index + 1..],
+        None => tail.as_str(),
+    };
+    format!("{head}\n…（早期进度见事件）\n{tail}")
 }
 
 pub fn with_progress(summary: &str, current: Option<&str>, status: StepStatus) -> String {

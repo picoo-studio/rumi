@@ -280,7 +280,10 @@ mod tests {
         let line = hint_text(&ui);
         assert!(line.contains("排队 改第二段"), "{line}");
         assert!(line.contains("排队 看昨日日志"), "{line}");
-        assert!(!line.contains("排队 2"), "排队要逐条列出，不再只给计数：{line}");
+        assert!(
+            !line.contains("排队 2"),
+            "排队要逐条列出，不再只给计数：{line}"
+        );
     }
 
     #[test]

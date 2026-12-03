@@ -613,10 +613,7 @@ fn replace_bounded_by(
                         .next_back()
                         .is_some_and(|c| !name_char(c));
                 let end_ok = end == content.len()
-                    || content[end..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| !name_char(c));
+                    || content[end..].chars().next().is_some_and(|c| !name_char(c));
                 if start_ok && end_ok {
                     out.push_str(&content[from..at]);
                     out.push_str(replacement);

@@ -2993,8 +2993,8 @@ impl Inner {
         // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。后台 lane 的 job
         // （定时、任务执行、agent 派发）一律不带：它的上下文由派发文本自带。
         let background = !chat && !foreground;
-        let task_owned = background
-            && (task || crate::dispatch_log::task::owner(&self.data, id).is_some());
+        let task_owned =
+            background && (task || crate::dispatch_log::task::owner(&self.data, id).is_some());
         let mut transcript = if background || task_owned {
             Vec::new()
         } else {
@@ -4291,10 +4291,7 @@ impl Inner {
         };
         // 后台 lane 的输不写聊天历史（hist.json 零新增）：定时、任务执行、agent 派发
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。
-        let background = self
-            .jobs
-            .get(job_id)
-            .is_some_and(|job| job.background());
+        let background = self.jobs.get(job_id).is_some_and(|job| job.background());
         if !background {
             if *scope == Scope::Room {
                 self.push_room(hist);

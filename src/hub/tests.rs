@@ -934,7 +934,6 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
-
 #[tokio::test]
 async fn room_message_with_alidocs_link_does_not_block_for_missing_mcp() {
     let data = scratch();
@@ -990,7 +989,10 @@ async fn room_message_with_alidocs_link_does_not_block_for_missing_mcp() {
     else {
         unreachable!()
     };
-    assert!(text.contains(link), "task job text should preserve url: {text}");
+    assert!(
+        text.contains(link),
+        "task job text should preserve url: {text}"
+    );
     assert!(
         !text.contains("执行提示：检测到 alidocs.dingtalk.com"),
         "task should not inject mcp hint when device lacks capability: {text}"

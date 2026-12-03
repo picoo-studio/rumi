@@ -1597,10 +1597,8 @@ mod tests {
     #[test]
     fn parse_args_client_defaults_host_to_loopback() {
         let data = crate::test_util::scratch();
-        let args = parse_args_from(
-            ["--data".to_string(), data.display().to_string()].into_iter(),
-        )
-        .unwrap();
+        let args = parse_args_from(["--data".to_string(), data.display().to_string()].into_iter())
+            .unwrap();
         assert_eq!(args.host, DEFAULT_CLIENT_HOST);
         assert!(args.auto_spawn_hub);
         let args = parse_args_from(

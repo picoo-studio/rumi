@@ -358,6 +358,26 @@ fn cleanup_task_artifacts(data: &Path) -> usize {
             removed += 1;
         }
     }
+    // 事件侧车跟着卡片走：卡片已删/已归档，早期事件也没有保留意义。
+    let sidecar_dir = dir.join("event");
+    if let Ok(entries) = std::fs::read_dir(&sidecar_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(task_id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if task_id.is_empty() || active.contains(task_id) {
+                continue;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
     removed
 }
 
@@ -401,7 +421,8 @@ fn cleanup_lane_checkpoints(data: &Path, now_ms: u64) -> usize {
         if !name.starts_with("bg-") || !name.ends_with(".json") {
             continue;
         }
-        let age_ms = modified_ms(&path).map_or(u64::MAX, |modified| now_ms.saturating_sub(modified));
+        let age_ms =
+            modified_ms(&path).map_or(u64::MAX, |modified| now_ms.saturating_sub(modified));
         if age_ms < LANE_CHECKPOINT_TTL_MS {
             continue;
         }
@@ -507,7 +528,10 @@ mod tests {
         let dir = tmp.root().join("memory").join("checkpoints");
         write(&dir.join("bg-live.json"));
         assert_eq!(cleanup_lane_checkpoints(tmp.root(), now_ms()), 0);
-        assert!(dir.join("bg-live.json").exists(), "在跑的 job 的检查点不能被删");
+        assert!(
+            dir.join("bg-live.json").exists(),
+            "在跑的 job 的检查点不能被删"
+        );
 
         let bare = TempDir::new("lane-empty");
         assert_eq!(cleanup_lane_checkpoints(bare.root(), now_ms()), 0);

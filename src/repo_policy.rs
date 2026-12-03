@@ -409,7 +409,9 @@ fn active_workdirs() -> Result<Vec<PathBuf>, String> {
 pub(crate) fn land(repo: &Path) -> Result<String, String> {
     let root = PathBuf::from(git_text(repo, &["rev-parse", "--show-toplevel"])?);
     if !is_linked_worktree(&root)? {
-        return Err("落地只能在任务 worktree 内执行；主 checkout 只做 pull 与 build，不做 merge".into());
+        return Err(
+            "落地只能在任务 worktree 内执行；主 checkout 只做 pull 与 build，不做 merge".into(),
+        );
     }
     let branch = git_text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
     if branch == "main" {
@@ -431,7 +433,9 @@ pub(crate) fn land(repo: &Path) -> Result<String, String> {
     }
     git(&root, &["push", "origin", "HEAD:main"])?;
     let head = git_text(&root, &["rev-parse", "--short", "HEAD"])?;
-    Ok(format!("{branch} 已落地 origin/main：{head}，{ahead} 个提交"))
+    Ok(format!(
+        "{branch} 已落地 origin/main：{head}，{ahead} 个提交"
+    ))
 }
 
 pub(crate) fn worktree_entry(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {

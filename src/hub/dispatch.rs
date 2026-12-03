@@ -948,8 +948,7 @@ impl Inner {
                     )
                     && (task::similar_request(&record.original_request, &plan_goal)
                         || task::similar_request(&record.goal, &plan_goal))
-                    && task::step_overlap(&titles, &record.steps)
-                        >= task::STEP_OVERLAP_THRESHOLD
+                    && task::step_overlap(&titles, &record.steps) >= task::STEP_OVERLAP_THRESHOLD
             })
             .collect();
         if candidates.len() != 1 {
@@ -963,7 +962,10 @@ impl Inner {
         };
         if let Err(error) = task::seed_requirement(&self.data, &candidate.id, update) {
             // 塞不进（状态不对、goal 到顶、重复）都只留痕，不影响本次 plan 已写入。
-            crate::log_err(&self.data, &format!("plan 种子跳过 {}: {error}", candidate.id));
+            crate::log_err(
+                &self.data,
+                &format!("plan 种子跳过 {}: {error}", candidate.id),
+            );
         }
     }
 

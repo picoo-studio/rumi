@@ -967,6 +967,8 @@ pub struct TaskStep {
     pub ended_ms: u64,
     pub summary: String,
     pub job_id: String,
+    /// 空数组是绝大多数事件的状态，落盘时省掉：卡片体积大头在事件流里。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub confirmations: Vec<TaskConfirmation>,
 }
 
