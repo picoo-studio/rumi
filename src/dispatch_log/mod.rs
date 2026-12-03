@@ -21,6 +21,7 @@ mod plan;
 mod query;
 pub mod step_summary;
 pub mod task;
+pub mod task_fold;
 
 pub(crate) use cache::enable as enable_cache;
 pub use persist::persist_meta;

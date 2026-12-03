@@ -392,8 +392,10 @@ pub(crate) fn settle_answered_confirmation(
     } else {
         rec.pending.clear();
         rec.status = TaskStatus::Paused;
-        rec.result =
-            "待决已解除，已停止自动续跑；如需继续请在工作台手动点击「继续」或「启动」。".into();
+        rec.result = super::task_fold::with_note(
+            &rec.result,
+            "待决已解除，已停止自动续跑；如需继续请在工作台手动点击「继续」或「启动」。",
+        );
     }
     rec.updated_ms = rumi_core::protocol::now_ms();
     Ok(true)
@@ -532,7 +534,8 @@ pub fn record(
                 rec.technical_continue_streak = 0;
                 rec.technical_continue_error.clear();
                 rec.status = TaskStatus::Paused;
-                rec.result = format!("{who} 手动暂停，可续跑");
+                rec.result =
+                    super::task_fold::with_note(&rec.result, &format!("{who} 手动暂停，可续跑"));
             }
             TaskAction::Stop => {
                 rec.pause_req = false;

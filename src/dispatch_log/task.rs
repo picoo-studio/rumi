@@ -1066,6 +1066,16 @@ pub(super) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
     }
 }
 
+/// 展示用步骤：没有计划步骤时回落到工具事件窗口。折写过的卡不回落——
+/// 已完成项折进 result 之后，步骤区突然冒出一堆工具事件行反而看不清还差什么。
+pub fn display_steps(rec: &TaskRecord) -> &[TaskStep] {
+    if rec.steps.is_empty() && !super::task_fold::has_done_section(&rec.result) {
+        &rec.events
+    } else {
+        &rec.steps
+    }
+}
+
 pub fn merged_ids(data: &Path) -> std::collections::HashSet<String> {
     all(data).into_iter().flat_map(|r| r.merged_from).collect()
 }
@@ -1444,7 +1454,7 @@ pub struct JobEvent<'a> {
 /// 写入（[`apply_acceptance_results`]）与门禁（[`completion_error`]）必须共用这一口径；
 /// 两边各写一套时，措辞差一个标点就会出现「写得进但过不了门」——验收项原文一旦
 /// 与回报文本不逐字相等，完成就被静默降级成暂停。
-fn normalize_check(text: &str) -> String {
+pub(crate) fn normalize_check(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         let ch = match ch {
@@ -2078,6 +2088,8 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     let pause_receipt = rec.status == TaskStatus::Paused
         && (rec.pause_req || (ev.phase == "error" && ev.result == rumi_core::protocol::STOPPED));
+    // 折写要并上一轮的「已做」，先留一份覆盖前的正文。
+    let previous_result = rec.result.clone();
     // 完成校验必须看到本次终态携带的提交回执，不能先落 paused 再被投影锁住。
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
@@ -2153,6 +2165,20 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
         return None;
+    }
+    // 每轮收尾多写一次：把本轮做完的折进 result 的「已做」，steps 只留没做的。
+    // 写回失败只记日志——本轮终态已经落好，不因折写失败回退或阻塞。
+    if !confirmation_review
+        && matches!(
+            ev.phase,
+            "done" | "accepted" | "error" | "failed" | "paused" | "cleared"
+        )
+        && !super::task_fold::settle(data, &id, &previous_result)
+    {
+        crate::log_err(
+            data,
+            &format!("任务卡折写写回失败 {id}：本轮已落盘，卡片按原样保留"),
+        );
     }
     let note = if ev.phase == "paused" {
         if ev.result.trim().is_empty() {
@@ -2824,11 +2850,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         kind: kind_str(record.kind).into(),
         source: record.source.kind.as_str().into(),
         cursor: record.cursor,
-        steps: if record.steps.is_empty() {
-            record.events.clone()
-        } else {
-            record.steps.clone()
-        },
+        steps: display_steps(&record).to_vec(),
         goal: record.goal.clone(),
         scope_note: record.scope_note.clone(),
         no_go: record.no_go.clone(),
@@ -2952,11 +2974,7 @@ fn view_in_repo(
                 .unwrap_or_default()
                 .to_string();
             task.cursor = rec.cursor;
-            task.steps = if rec.steps.is_empty() {
-                rec.events.clone()
-            } else {
-                rec.steps.clone()
-            };
+            task.steps = display_steps(rec).to_vec();
             task.goal = rec.goal.clone();
             task.goal
                 .push_str(&crate::aide::task_session::block(&rec.aide_sessions));
@@ -3098,7 +3116,7 @@ pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
     if let Some(mut rec) = load(data, id) {
         if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
             rec.status = TaskStatus::Paused;
-            rec.result = reason.into();
+            rec.result = super::task_fold::with_note(&rec.result, reason);
             if save(data, &rec).is_ok() {
                 append_log(data, id, "paused", None, "", reason);
                 return true;
@@ -3478,6 +3496,78 @@ mod progress_tests {
         let kept =
             apply_acceptance_results(&data, "fictional-task", vec![passed("构建通过")]).unwrap();
         assert_eq!(kept.status, TaskStatus::Paused);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 一轮收尾：做完的步骤折进 result 的「已做」，steps 只留没做的；同一事件重复落两次不出重复行。
+    #[test]
+    fn round_end_folds_done_steps_into_done_list() {
+        let data = crate::test_util::scratch();
+        let rec = TaskRecord {
+            id: "fictional-round".into(),
+            title: "长任务卡".into(),
+            status: TaskStatus::Running,
+            kind: TaskKind::Planned,
+            runner: "rumi".into(),
+            goal: "做点事".into(),
+            steps: vec![
+                TaskStep {
+                    n: 1,
+                    title: "改折写模块".into(),
+                    status: StepStatus::Done,
+                    summary: "src/dispatch_log/task_fold.rs".into(),
+                    ..Default::default()
+                },
+                TaskStep {
+                    n: 2,
+                    title: "补测试".into(),
+                    status: StepStatus::Pending,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        save(&data, &rec).unwrap();
+        let ev = JobEvent {
+            id: "fictional-round",
+            parent: "",
+            from: "fictional-user",
+            runner: "rumi",
+            execution_device: "",
+            phase: "done",
+            text: "做点事",
+            result: "这一轮把折写骨架写完了",
+            kind: "task",
+            review: false,
+            scope: "",
+            submission_id: "",
+            ts: 9,
+        };
+        assert!(on_job(&data, &ev).is_some());
+        let folded = load(&data, "fictional-round").unwrap();
+        assert_eq!(folded.status, TaskStatus::Done, "折写不改本轮终态");
+        assert!(
+            folded
+                .result
+                .contains(crate::dispatch_log::task_fold::DONE_HEADING),
+            "{}",
+            folded.result
+        );
+        assert!(
+            folded
+                .result
+                .contains("改折写模块：src/dispatch_log/task_fold.rs"),
+            "{}",
+            folded.result
+        );
+        assert_eq!(folded.steps.len(), 1, "做完的步骤移出 steps");
+        assert_eq!(folded.steps[0].title, "补测试");
+        // 同一事实重复写回：正文逐字不变。
+        let once = folded.result.clone();
+        assert!(on_job(&data, &ev).is_some());
+        let again = load(&data, "fictional-round").unwrap();
+        assert_eq!(again.result, once);
+        assert_eq!(again.steps.len(), 1);
         std::fs::remove_dir_all(data).unwrap();
     }
 

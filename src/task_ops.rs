@@ -8,14 +8,6 @@ use std::path::Path;
 use crate::dispatch_log::task::{self, StepStatus};
 use rumi_core::protocol::ClientMsg;
 
-fn display_steps(rec: &task::TaskRecord) -> &[task::TaskStep] {
-    if rec.steps.is_empty() {
-        &rec.events
-    } else {
-        &rec.steps
-    }
-}
-
 fn execution_label(rec: &task::TaskRecord) -> String {
     if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(&rec.runner) {
         return format!(
@@ -64,7 +56,7 @@ fn progress_view(rec: &task::TaskRecord) -> ProgressView {
         }
     }
     .to_string();
-    let steps = display_steps(rec);
+    let steps = task::display_steps(rec);
     let total = steps.len();
     let done = steps
         .iter()
@@ -88,7 +80,7 @@ fn progress_view(rec: &task::TaskRecord) -> ProgressView {
         None => String::new(),
     };
     let conclusion = if !rec.result.trim().is_empty() {
-        crate::agent::llm::one_line(rec.result.trim())
+        crate::agent::llm::one_line(crate::dispatch_log::task_fold::conclusion(&rec.result).trim())
     } else {
         steps
             .iter()

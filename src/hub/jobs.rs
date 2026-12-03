@@ -471,6 +471,7 @@ impl Inner {
         requeued_tasks: &mut Vec<String>,
     ) -> (bool, String) {
         use crate::dispatch_log::task::{self, TaskStatus, EXECUTION_LOST_NOTE};
+        use crate::dispatch_log::task_fold;
         let Some(mut rec) = task::load(&self.data, task_id) else {
             return (false, EXECUTION_LOST_NOTE.to_string());
         };
@@ -483,7 +484,7 @@ impl Inner {
         }
         if card_concluded(&rec) {
             rec.status = TaskStatus::Paused;
-            rec.result = CONCLUDED_LOST_NOTE.to_string();
+            rec.result = task_fold::with_note(&rec.result, CONCLUDED_LOST_NOTE);
             rec.updated_ms = now_ms();
             let _ = task::save(&self.data, &rec);
             return (false, CONCLUDED_LOST_NOTE.to_string());
@@ -507,7 +508,7 @@ impl Inner {
             rec.empty_continue_streak = 0;
             rec.technical_continue_streak = 0;
             rec.technical_continue_error.clear();
-            rec.result = REQUEUE_LOST_NOTE.to_string();
+            rec.result = task_fold::with_note(&rec.result, REQUEUE_LOST_NOTE);
             rec.updated_ms = now_ms();
             if task::save(&self.data, &rec).is_err() {
                 None
@@ -539,7 +540,7 @@ impl Inner {
         };
         let Some(job_id) = requeued else {
             rec.status = TaskStatus::Paused;
-            rec.result = LOST_STAYED_NOTE.to_string();
+            rec.result = task_fold::with_note(&rec.result, LOST_STAYED_NOTE);
             rec.updated_ms = now_ms();
             let _ = task::save(&self.data, &rec);
             return (false, LOST_STAYED_NOTE.to_string());
@@ -3734,7 +3735,11 @@ impl Inner {
             .is_some_and(|rec| rec.kind == crate::dispatch_log::task::TaskKind::Planned)
             || looks_like_code_delivery(full);
         if implementation {
-            let planned = record.as_ref().is_some_and(|rec| !rec.steps.is_empty());
+            // 折写过的卡把做完的步骤移进了 result，此时 steps 为空不等于没计划。
+            let planned = record.as_ref().is_some_and(|rec| {
+                !rec.steps.is_empty()
+                    || crate::dispatch_log::task_fold::has_done_section(&rec.result)
+            });
             if !planned {
                 return crate::agent::job_loop::Verdict::Blocked {
                     reason: "代码实施类任务缺少 rumi_plan 步骤".into(),
