@@ -210,6 +210,112 @@ fn gate_record(id: &str, kind: task::TaskKind) -> task::TaskRecord {
     }
 }
 
+/// 改派前补上下文：卡面只有一句结论的卡挂上当前会话链接与一句提示，正文充实的卡不动。
+#[tokio::test]
+async fn reassign_links_current_session_only_for_context_driven_card() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let context_goal = "这个先记问题，暂时不处理";
+    let detail_goal = "把待答记录的判定收进 pending_question.rs，补测试后跑 cargo test --lib";
+    {
+        let mut inner = hub.inner.lock().await;
+        for (name, agent, editor, device) in [
+            ("fiction-owner", false, true, "fiction-owner-device"),
+            ("fiction-worker", true, false, "fiction-worker-device"),
+            ("fiction-next", true, false, "fiction-next-device"),
+        ] {
+            inner
+                .join(
+                    &Outbox::new(),
+                    ClientMsg::Join {
+                        name: name.into(),
+                        token: String::new(),
+                        agent,
+                        editor,
+                        silent: false,
+                        device: device.into(),
+                        client_kind: ClientKind::Desktop,
+                        session: String::new(),
+                    },
+                )
+                .unwrap();
+        }
+        for (id, goal) in [
+            ("fiction-context", context_goal),
+            ("fiction-detail", detail_goal),
+        ] {
+            task::save(
+                &data,
+                &task::TaskRecord {
+                    id: id.into(),
+                    title: id.into(),
+                    goal: goal.into(),
+                    original_request: goal.into(),
+                    status: task::TaskStatus::Paused,
+                    scope: "room".into(),
+                    source: task::TaskSource {
+                        from: "fiction-owner".into(),
+                        ..Default::default()
+                    },
+                    runner: "fiction-worker".into(),
+                    aide_sessions: vec![crate::aide::AideSession {
+                        session_id: "fiction-session".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            row(&data, id, "", "queued", "task", 1);
+            assert!(
+                task::load(&data, id).unwrap().external_links.is_empty(),
+                "{id} 建卡时不该已有外链"
+            );
+            inner
+                .reassign_task("fiction-owner", id, "fiction-next")
+                .unwrap();
+        }
+    }
+    hub.shutdown().await;
+
+    let context = task::load(&data, "fiction-context").unwrap();
+    assert!(
+        context
+            .external_links
+            .iter()
+            .any(|link| link.kind == "aide" && link.r#ref == "fiction-session"),
+        "上下文驱动的卡没挂上当前会话：{:?}",
+        context.external_links
+    );
+    // 不搬对话原文：卡面除原句外只多这一句提示
+    assert_eq!(
+        context.goal,
+        format!("{context_goal}\n\n{}", task::SESSION_ORIGIN_NOTE)
+    );
+    assert!(task::read_log(&data, "fiction-context")
+        .iter()
+        .any(|line| line["event"] == "session_context"));
+
+    let detail = task::load(&data, "fiction-detail").unwrap();
+    // 正文充实的卡：卡面原样不动，不补提示。卡上唯一那条会话链接来自 on_job 的
+    // 自动注册（任何 job 事件都会挂），跟改派的判定无关，不该再多出第二条。
+    assert_eq!(detail.goal, detail_goal);
+    assert!(!detail.goal.contains(task::SESSION_ORIGIN_NOTE));
+    let aide: Vec<_> = detail
+        .external_links
+        .iter()
+        .filter(|link| link.kind == "aide")
+        .collect();
+    assert_eq!(aide.len(), 1, "改派不该给正文充实的卡再挂会话：{aide:?}");
+    assert!(!task::read_log(&data, "fiction-detail")
+        .iter()
+        .any(|line| line["event"] == "session_context"));
+
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test]
 async fn completion_gate_keeps_read_only_card_that_only_mentions_paths() {
     let data = crate::test_util::scratch();

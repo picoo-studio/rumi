@@ -899,6 +899,110 @@ pub(crate) fn add_external_link(
     save_snapshot(data, rec)
 }
 
+/// 卡面提示：结论来自会话，前因看链接。不搬对话原文，只多这一句。
+pub(crate) const SESSION_ORIGIN_NOTE: &str = "本卡结论来自会话，前因见链接";
+
+/// 「正文短」的上限：过了这个字数，卡面自己交代了事情，不再补链接。
+const CONTEXT_MAX_CHARS: usize = 48;
+
+/// 指代词：卡面只有一句结论时，前因都落在这些词后面。
+const CONTEXT_PRONOUNS: [&str; 14] = [
+    "这个",
+    "那个",
+    "这件",
+    "那件",
+    "这条",
+    "那条",
+    "这句",
+    "那句",
+    "上面",
+    "刚才",
+    "前面",
+    "上一条",
+    "照旧",
+    "按这个",
+];
+
+/// 自述背景的标记：卡面已经写了缘起或验收，就不算缺上下文。
+const CONTEXT_BACKGROUND: [&str; 8] = [
+    "背景",
+    "原因",
+    "缘起",
+    "验收",
+    "落点",
+    "路径",
+    "目标",
+    "问题：",
+];
+
+/// 改派前判定：卡面正文是不是只有一句靠对话解释的结论。
+///
+/// 只认三条同时成立：正文短（单段、不超过 [`CONTEXT_MAX_CHARS`] 字）、含指代词、
+/// 没写背景。缺一条都不补——宁可让接手方追问，也不拿猜测改写任务正文。
+pub(crate) fn context_driven_goal(goal: &str) -> bool {
+    let text = goal.trim();
+    if text.is_empty() || text.chars().count() > CONTEXT_MAX_CHARS {
+        return false;
+    }
+    if text.lines().filter(|line| !line.trim().is_empty()).count() > 1 {
+        return false;
+    }
+    if CONTEXT_BACKGROUND.iter().any(|mark| text.contains(mark)) {
+        return false;
+    }
+    CONTEXT_PRONOUNS.iter().any(|mark| text.contains(mark))
+}
+
+/// 上下文驱动的卡：把卡上已绑定的当前会话挂成链接，卡面补一句提示。
+///
+/// 返回挂上的 session_id；卡面信息充实、卡上没有会话、或已经补过时返回 `None`。
+/// 只写链接与一句话，不写入对话原文，也不改写任务本身的要求。
+pub(crate) fn attach_session_origin(rec: &mut TaskRecord) -> Option<String> {
+    if rec.goal.contains(SESSION_ORIGIN_NOTE) || !context_driven_goal(&rec.goal) {
+        return None;
+    }
+    let session = rec
+        .aide_sessions
+        .iter()
+        .rev()
+        .map(|session| session.session_id.trim())
+        .find(|id| !id.is_empty())?
+        .to_string();
+    maybe_push_external_link(
+        &mut rec.external_links,
+        rumi_core::protocol::TaskExternalLink {
+            kind: "aide".into(),
+            r#ref: session.clone(),
+            open: format!("rumi aide show {session} --since 0"),
+            label: "AIDE 会话".into(),
+        },
+    );
+    rec.goal = format!("{}\n\n{}", rec.goal.trim_end(), SESSION_ORIGIN_NOTE);
+    Some(session)
+}
+
+/// 按卡号补上下文：读卡、补链接与提示、写回，并记一行日志。返回 `(卡号, session_id)`。
+///
+/// 交接（handoff）只有 job 可拿，先用 `owner` 找到卡号再走这里。
+pub(crate) fn attach_session_origin_by_id(
+    data: &Path,
+    id: &str,
+    job_id: &str,
+) -> Option<(String, String)> {
+    let mut rec = super::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id))?;
+    let session = attach_session_origin(&mut rec)?;
+    save_snapshot(data, rec).ok()?;
+    append_log(
+        data,
+        id,
+        "session_context",
+        None,
+        job_id,
+        &format!("卡面只有结论，挂当前会话 {session}：前因在会话里，只挂链接不搬正文"),
+    );
+    Some((id.to_string(), session))
+}
+
 /// 笔记改名/合并后同步任务卡上的 `kind=note` 链接，免得旧名留在卡上变成死链。
 ///
 /// 只换指向旧名的项：`ref` 保留原来的 `.md` 写法，`label` 里出现的旧名一并替换。
@@ -3721,6 +3825,123 @@ mod progress_tests {
         save(&data, &paused_task_with_done_steps(vec![])).unwrap();
         let kept = apply_acceptance_results(&data, "fictional-task", vec![]).unwrap();
         assert_eq!(kept.status, TaskStatus::Paused);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 「只有一句靠对话解释的结论」才补上下文：短、含指代词、没写背景，缺一条都不补。
+    #[test]
+    fn context_driven_goal_needs_short_pronoun_without_background() {
+        assert!(context_driven_goal("这个先记问题，暂时不处理"));
+        assert!(context_driven_goal("按刚才说的改"));
+        // 单句但信息充实：写清了做什么，不挂链接
+        assert!(!context_driven_goal("改派时按会话链接补上下文"));
+        // 写了背景就是自述前因
+        assert!(!context_driven_goal(
+            "这个先记问题\n背景：对话里已经排除了打包对话正文"
+        ));
+        // 单段但超出字数：自己交代了范围与验收
+        assert!(!context_driven_goal(
+            "把卡面正文的判据改成「单段、含指代词、没有自述段落」三条同时成立，改完跑 cargo test --lib 全绿"
+        ));
+        assert!(!context_driven_goal("   "));
+    }
+
+    /// 上下文驱动的卡：挂上卡里当前会话，卡面只多一句提示，不搬对话原文。
+    #[test]
+    fn attach_session_origin_links_latest_session_and_hints_once() {
+        let mut rec = TaskRecord {
+            id: "fictional-context".into(),
+            goal: "这个先记问题，暂时不处理".into(),
+            aide_sessions: vec![
+                crate::aide::AideSession {
+                    session_id: "SES-old".into(),
+                    ..Default::default()
+                },
+                crate::aide::AideSession {
+                    session_id: "SES-now".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(attach_session_origin(&mut rec).as_deref(), Some("SES-now"));
+        // 卡面只多这一句，原句一字不改
+        assert_eq!(
+            rec.goal,
+            format!("这个先记问题，暂时不处理\n\n{SESSION_ORIGIN_NOTE}")
+        );
+        assert_eq!(rec.external_links.len(), 1);
+        let link = &rec.external_links[0];
+        assert_eq!(link.kind, "aide");
+        assert_eq!(link.r#ref, "SES-now");
+        // 重复改派不重复挂链接、不重复写提示
+        assert_eq!(attach_session_origin(&mut rec), None);
+        assert_eq!(rec.external_links.len(), 1);
+        assert_eq!(rec.goal.matches(SESSION_ORIGIN_NOTE).count(), 1);
+    }
+
+    /// 正文信息充实的卡、或卡上没有会话：都不附加链接，卡面原样不动。
+    #[test]
+    fn attach_session_origin_skips_rich_card_and_card_without_session() {
+        let rich_goal = "把待答记录的判定收进 pending_question.rs，补测试后跑 cargo test --lib";
+        let mut rich = TaskRecord {
+            id: "fictional-rich".into(),
+            goal: rich_goal.into(),
+            aide_sessions: vec![crate::aide::AideSession {
+                session_id: "SES-now".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(attach_session_origin(&mut rich), None);
+        assert!(rich.external_links.is_empty());
+        assert_eq!(rich.goal, rich_goal);
+
+        let mut sessionless = TaskRecord {
+            id: "fictional-no-session".into(),
+            goal: "这个先记问题".into(),
+            ..Default::default()
+        };
+        assert_eq!(attach_session_origin(&mut sessionless), None);
+        assert!(sessionless.external_links.is_empty());
+        assert_eq!(sessionless.goal, "这个先记问题");
+    }
+
+    /// 交接只有 job 可拿：按卡号补上下文同样只写链接、一句提示与一行日志。
+    #[test]
+    fn attach_session_origin_by_id_writes_link_hint_and_log() {
+        let data = crate::test_util::scratch();
+        save(
+            &data,
+            &TaskRecord {
+                id: "fictional-by-id".into(),
+                goal: "按刚才说的改".into(),
+                aide_sessions: vec![crate::aide::AideSession {
+                    session_id: "SES-by-id".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            attach_session_origin_by_id(&data, "fictional-by-id", "fictional-job"),
+            Some(("fictional-by-id".to_string(), "SES-by-id".to_string()))
+        );
+        let rec = load(&data, "fictional-by-id").unwrap();
+        assert_eq!(rec.goal, format!("按刚才说的改\n\n{SESSION_ORIGIN_NOTE}"));
+        assert!(rec
+            .external_links
+            .iter()
+            .any(|link| link.kind == "aide" && link.r#ref == "SES-by-id"));
+        assert!(read_log(&data, "fictional-by-id")
+            .iter()
+            .any(|line| line["event"] == "session_context"));
+        // 卡不存在：什么都不写，也不报错
+        assert_eq!(
+            attach_session_origin_by_id(&data, "fictional-missing", "fictional-job"),
+            None
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 

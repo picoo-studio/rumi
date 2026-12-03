@@ -2238,7 +2238,8 @@ impl Inner {
             return Err(error);
         }
 
-        if let Some(mut record) = rec.clone() {
+        let mut rec = rec;
+        if let Some(record) = rec.as_mut() {
             let previous = record.runner.clone();
             record.runner = runner.to_string();
             record.pause_req = false;
@@ -2248,13 +2249,26 @@ impl Inner {
             if record.status != crate::dispatch_log::task::TaskStatus::Running {
                 record.status = crate::dispatch_log::task::TaskStatus::Queued;
             }
+            // 卡面只有一句结论的，改派后接手方看不到前因：挂当前会话链接并补一句提示，
+            // 不搬对话原文。判定与写入都在 dispatch_log::task，这里只负责触发与留档。
+            let session = crate::dispatch_log::task::attach_session_origin(record);
             record.updated_ms = now_ms();
-            if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+            if let Err(error) = crate::dispatch_log::task::save(&self.data, record) {
                 for job in queued {
                     self.jobs.insert(job.id.clone(), job);
                 }
                 let _ = self.save_queue();
                 return Err(format!("任务记录保存失败：{error}"));
+            }
+            if let Some(session) = session {
+                crate::dispatch_log::task::append_log(
+                    &self.data,
+                    &task.id,
+                    "session_context",
+                    None,
+                    &task.job_id,
+                    &format!("改派前按卡上会话 {session} 补上下文：前因在会话里，只挂链接不搬正文"),
+                );
             }
             crate::dispatch_log::task::append_log(
                 &self.data,

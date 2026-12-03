@@ -773,6 +773,9 @@ impl Inner {
                 text,
                 from,
             } => {
+                // 转交前补上下文：卡面只有一句结论的，把卡上当前会话挂成链接并补一句提示，
+                // 接手方据此回看前因，不搬对话原文、也不改写卡面上原有的要求。
+                crate::dispatch_log::task::attach_session_origin_by_id(&self.data, &task_id, "");
                 self.continue_task(&from, &task_id, &text)?;
                 Ok(serde_json::json!({
                     "task_id": task_id,
