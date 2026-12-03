@@ -24,6 +24,14 @@ const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未
 const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
 
+/// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
+enum MergeOutcome {
+    NotMerged,
+    Merged,
+    /// 原卡已达 1 次合并上限：新建卡，正文标注不并入原卡。
+    Split(String),
+}
+
 struct TaskJobView {
     runner: String,
     device: String,
@@ -1401,8 +1409,9 @@ impl Inner {
         } else {
             runner
         };
-        if !chat
-            && self.merge_similar_task(
+        let mut text = text;
+        if !chat {
+            match self.merge_similar_task(
                 name,
                 merge_runner,
                 scope,
@@ -1410,9 +1419,14 @@ impl Inner {
                 to.as_deref(),
                 &text,
                 &flags.submission_id,
-            )
-        {
-            return Ok(None);
+            ) {
+                MergeOutcome::Merged => return Ok(None),
+                // 合并上限：原卡已经并过一次，这次另建卡并在正文里写明不并入谁。
+                MergeOutcome::Split(original) => {
+                    text = format!("{text}\n\n不并入 {original}（原卡已有 1 次合并）");
+                }
+                MergeOutcome::NotMerged => {}
+            }
         }
         if let Some(job_id) = self.assign(runner, scope, who, to, text, flags) {
             if let Some(reason) = fallback_reason.as_deref() {
@@ -1421,13 +1435,18 @@ impl Inner {
             let task_id =
                 crate::dispatch_log::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
             if self.silent.contains(name) {
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "task_id": task_id,
                     "job_id": job_id,
                     "phase": "created",
                     "status": "queued",
                     "note": "已创建后台任务并开始排队/执行，尚未完成"
                 });
+                if let Some(warning) =
+                    crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
+                {
+                    payload["split_warning"] = serde_json::json!(warning);
+                }
                 self.send_to(
                     name,
                     &ServerMsg::Sys {
@@ -1454,7 +1473,7 @@ impl Inner {
         to: Option<&str>,
         text: &str,
         submission_id: &str,
-    ) -> bool {
+    ) -> MergeOutcome {
         use crate::dispatch_log::task::{self, RequirementUpdate, TaskStatus};
 
         let scope_name = if scope == Scope::Room { "room" } else { "dm" };
@@ -1477,10 +1496,14 @@ impl Inner {
             })
             .collect();
         if candidates.len() != 1 {
-            return false;
+            return MergeOutcome::NotMerged;
         }
 
         let record = candidates.pop().unwrap();
+        // 合并上限：同一张卡只并一次。命中不并入，由建卡侧另建卡并标注原卡。
+        if !record.requirement_updates.is_empty() {
+            return MergeOutcome::Split(record.id);
+        }
         let previous = record.clone();
         let update = RequirementUpdate {
             source: submission_id.to_string(),
@@ -1491,7 +1514,7 @@ impl Inner {
             Ok(record) => record,
             Err(message) => {
                 self.send_to(session, &ServerMsg::Err { message });
-                return true;
+                return MergeOutcome::Merged;
             }
         };
 
@@ -1523,7 +1546,7 @@ impl Inner {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
                 self.send_to(session, &ServerMsg::Err { message });
-                return true;
+                return MergeOutcome::Merged;
             }
             self.remember_job(&id, "queued", "");
         } else {
@@ -1562,7 +1585,7 @@ impl Inner {
                 if let Err(error) = task::save(&self.data, &previous) {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
-                return true;
+                return MergeOutcome::Merged;
             }
         }
 
@@ -1584,7 +1607,7 @@ impl Inner {
             self.send_person(peer, &message);
         }
         self.publish_tasks();
-        true
+        MergeOutcome::Merged
     }
 
     pub(super) fn answer_task(
@@ -5715,6 +5738,106 @@ mod lane_reclaim_tests {
                 "反复失联要停在暂停，不能无限烧"
             );
             assert!(inner.jobs.is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod card_size_gate_tests {
+    use super::*;
+
+    async fn hub() -> Hub {
+        start_hub("127.0.0.1", 0, String::new(), crate::test_util::scratch())
+            .await
+            .unwrap()
+    }
+
+    fn create(inner: &mut Inner, text: String) -> (String, String) {
+        inner
+            .start_independent(
+                HUB_CHAT_HOST,
+                "fiction-owner",
+                text,
+                RUMI.into(),
+                None,
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .unwrap()
+            .expect("要新建一张卡")
+    }
+
+    /// 建卡回执带一行尺寸提醒：超 2000 字、验收 0 项都点名，卡照建。
+    #[tokio::test]
+    async fn create_receipt_warns_when_the_card_is_oversized() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let out = inner
+                .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                    // 2500 字目标：正好对齐卡面口径「目标 >2000 字」。
+                    text: format!("整理星砂档案{}", "补".repeat(2494)),
+                    runner: RUMI.into(),
+                    to: None,
+                    priority: 0,
+                    resources: Vec::new(),
+                    depends_on: Vec::new(),
+                    from: String::new(),
+                    acceptance: Vec::new(),
+                })
+                .unwrap();
+            let warning = out["split_warning"].as_str().unwrap_or_default();
+            assert!(warning.starts_with("建议拆："), "{warning}");
+            assert!(warning.contains("目标 2500 字"), "{warning}");
+            assert!(warning.contains("验收 0 项，请补门禁"), "{warning}");
+            // 只警告不拒绝：卡还在。
+            let id = out["task_id"].as_str().unwrap().to_string();
+            assert!(crate::dispatch_log::task::load(&data, &id).is_some());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 同主题合并上限：原卡并过一次，再来同主题另建卡并标注，原卡一字不动。
+    #[tokio::test]
+    async fn merge_stops_after_one_requirement_per_card() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let (original, _) = create(&mut inner, "整理星砂档案并补目录".into());
+            crate::dispatch_log::task::merge_requirement(
+                &data,
+                &original,
+                crate::dispatch_log::task::RequirementUpdate {
+                    source: "fiction-plan-1".into(),
+                    text: "顺手清掉告警".into(),
+                    acceptance: String::new(),
+                },
+            )
+            .unwrap();
+            let before = crate::dispatch_log::task::load(&data, &original).unwrap();
+            assert_eq!(before.requirement_updates.len(), 1);
+
+            let (second, _) = create(&mut inner, "整理星砂档案，补齐目录".into());
+            assert_ne!(second, original, "并过 1 次的卡不再接同主题要求");
+            let after = crate::dispatch_log::task::load(&data, &original).unwrap();
+            assert_eq!(after.requirement_updates.len(), 1, "原卡不再并");
+            assert_eq!(after.goal, before.goal, "原卡目标不动");
+            let fresh = crate::dispatch_log::task::load(&data, &second).unwrap();
+            assert!(
+                fresh.goal.contains(&format!("不并入 {original}")),
+                "新卡要标注不并入谁：{}",
+                fresh.goal
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

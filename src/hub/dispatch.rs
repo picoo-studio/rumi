@@ -760,6 +760,12 @@ impl Inner {
                 if !clearance.is_empty() {
                     out["acceptance_warning"] = serde_json::json!(clearance);
                 }
+                // 尺寸门禁只提醒：卡照建，回执里带一行「建议拆：…」。
+                if let Some(warning) =
+                    crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
+                {
+                    out["split_warning"] = serde_json::json!(warning);
+                }
                 Ok(out)
             }
             crate::agent::tools::task::TaskToolRequest::Handoff {

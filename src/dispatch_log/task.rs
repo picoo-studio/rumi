@@ -2218,6 +2218,73 @@ fn normalized_requirement(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 建卡尺寸门禁的判据（口径见 R-任务卡单一职责）：只回警告，不拒绝。
+pub const CARD_GOAL_MAX_CHARS: usize = 2000;
+pub const CARD_ACCEPTANCE_MAX: usize = 5;
+pub const CARD_STEPS_MAX: usize = 6;
+
+/// 标题里的并列动宾段数：按「并」「和」「＋」切开后，还剩内容的段数。
+fn parallel_clauses(title: &str) -> usize {
+    title
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split(['并', '和', '＋', '+'])
+        .map(str::trim)
+        .filter(|part| part.chars().count() >= 2)
+        .count()
+}
+
+/// 建卡尺寸检查：命中任一条就回一行「建议拆：{超了哪条}」，全都合格返回 None。
+///
+/// 四条都是机械判定，不估工作量：误报只多一行提示，漏报才会让卡越滚越大。
+pub fn split_suggestion(
+    title: &str,
+    goal: &str,
+    acceptance: usize,
+    steps: usize,
+) -> Option<String> {
+    let mut hits: Vec<String> = Vec::new();
+    let goal_chars = goal.trim().chars().count();
+    if goal_chars > CARD_GOAL_MAX_CHARS {
+        hits.push(format!("目标 {goal_chars} 字 >{CARD_GOAL_MAX_CHARS}"));
+    }
+    if acceptance == 0 {
+        hits.push("验收 0 项，请补门禁".to_string());
+    } else if acceptance > CARD_ACCEPTANCE_MAX {
+        hits.push(format!("验收 {acceptance} 项 >{CARD_ACCEPTANCE_MAX}"));
+    }
+    if steps > CARD_STEPS_MAX {
+        hits.push(format!("步骤 {steps} 项 >{CARD_STEPS_MAX}"));
+    }
+    let clauses = parallel_clauses(title);
+    if clauses >= 2 {
+        hits.push(format!("标题含 {clauses} 个并列动宾"));
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    Some(format!("建议拆：{}", hits.join("；")))
+}
+
+/// 建卡回执用的尺寸提醒：读刚落盘的记录算一遍，命中就回一行。
+pub fn create_split_warning(data: &Path, task_id: &str) -> Option<String> {
+    let rec = load(data, task_id)?;
+    let title = rec.title.trim();
+    let title = if title.is_empty() {
+        rec.goal.trim()
+    } else {
+        title
+    };
+    split_suggestion(
+        title,
+        &rec.goal,
+        rec.acceptance.len(),
+        display_steps(&rec).len(),
+    )
+}
+
 pub fn merge_requirement(
     data: &Path,
     task_id: &str,
@@ -3973,6 +4040,79 @@ mod auto_archive_tests {
         assert!(saved.archive_moved());
         assert!(!saved.auto_archived());
         assert_eq!(saved.archived, "log/archive/2026-12-01/fictional-moved");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod card_size_tests {
+    use super::*;
+
+    fn card(id: &str, goal: &str, acceptance: Vec<String>) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            goal: goal.into(),
+            original_request: goal.into(),
+            acceptance,
+            status: TaskStatus::Queued,
+            ..Default::default()
+        }
+    }
+
+    /// 目标超 2000 字：回一行「建议拆」，卡照旧落盘。
+    #[test]
+    fn oversized_goal_warns_but_keeps_the_card() {
+        let data = crate::test_util::scratch();
+        let goal = "补".repeat(2500);
+        save(
+            &data,
+            &card("fictional-big", &goal, vec!["构建通过".into()]),
+        )
+        .unwrap();
+        let warning = create_split_warning(&data, "fictional-big").expect("超长目标要回提醒");
+        assert!(warning.starts_with("建议拆："), "{warning}");
+        assert!(warning.contains("目标 2500 字"), "{warning}");
+        assert!(load(&data, "fictional-big").is_some(), "只提醒不拒绝");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 验收 0 项：提示补门禁，不拦建卡。
+    #[test]
+    fn empty_acceptance_asks_for_a_gate() {
+        let data = crate::test_util::scratch();
+        save(&data, &card("fictional-open", "改首屏", Vec::new())).unwrap();
+        let warning = create_split_warning(&data, "fictional-open").expect("验收 0 项要回提醒");
+        assert!(warning.contains("验收 0 项，请补门禁"), "{warning}");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 标题里两个并列动宾、步骤超 6：各自点名，合格的卡一句不啰嗦。
+    #[test]
+    fn parallel_titles_and_long_steps_are_named() {
+        let warning = split_suggestion("改首屏并补数据", "改首屏并补数据", 2, 3)
+            .expect("两个并列动宾要回提醒");
+        assert!(warning.contains("标题含 2 个并列动宾"), "{warning}");
+        let warning = split_suggestion("补测试", "补测试", 6, 7).expect("验收和步骤都超了");
+        assert!(warning.contains("验收 6 项 >5"), "{warning}");
+        assert!(warning.contains("步骤 7 项 >6"), "{warning}");
+        assert!(split_suggestion("补测试", "补测试", 3, 4).is_none());
+    }
+
+    #[test]
+    fn merge_requirement_still_appends_before_the_cap() {
+        let data = crate::test_util::scratch();
+        save(&data, &card("fictional-merge", "整理星砂档案", Vec::new())).unwrap();
+        let merged = merge_requirement(
+            &data,
+            "fictional-merge",
+            RequirementUpdate {
+                source: "fiction-1".into(),
+                text: "顺手补一份目录".into(),
+                acceptance: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.requirement_updates.len(), 1);
         std::fs::remove_dir_all(data).unwrap();
     }
 }
