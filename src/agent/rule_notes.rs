@@ -77,7 +77,7 @@ fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
     Some(out)
 }
 
-fn note_stem(name: &str) -> &str {
+pub(crate) fn note_stem(name: &str) -> &str {
     name.strip_suffix(".md").unwrap_or(name)
 }
 
@@ -94,7 +94,7 @@ fn prefix_badge(stem: &str) -> Option<&str> {
     }
 }
 
-fn is_rule_note(stem: &str) -> bool {
+pub(crate) fn is_rule_note(stem: &str) -> bool {
     prefix_badge(stem).is_some_and(|badge| badge.eq_ignore_ascii_case("R"))
 }
 
@@ -125,14 +125,14 @@ fn is_retired_status(status: Option<&str>) -> bool {
 }
 
 /// `priority:` 缺省 0，非数字也按 0 处理：排序退化回名字顺序，不让坏字段丢条目。
-fn priority_of(fields: &BTreeMap<String, String>) -> i64 {
+pub(crate) fn priority_of(fields: &BTreeMap<String, String>) -> i64 {
     fields
         .get("priority")
         .and_then(|value| value.trim().parse::<i64>().ok())
         .unwrap_or(0)
 }
 
-fn split_frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
+pub(crate) fn split_frontmatter(content: &str) -> (BTreeMap<String, String>, &str) {
     let text = content.strip_prefix('\u{feff}').unwrap_or(content);
     let Some(rest) = text
         .strip_prefix("---\n")

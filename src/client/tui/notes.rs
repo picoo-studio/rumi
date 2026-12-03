@@ -17,6 +17,8 @@ pub(super) struct Entry {
     pub name: String,
     pub bytes: u64,
     pub mtime: i64,
+    /// frontmatter 的 `priority:`，缺省 0；只有 R- 规则用它排序。
+    pub priority: i64,
 }
 
 /// 笔记分类筛选项。默认 `Active` 列 P-/A-/无前缀的活跃笔记，按修改时间倒序混排；
@@ -222,9 +224,14 @@ fn query_matches(query: &str, name: &str) -> bool {
         .all(|token| hay.contains(&token.to_lowercase()))
 }
 
-/// 按修改时间新→旧排序，同时间按文件名排序；活跃视图自然混排，单分类视图组内同样新→旧。
+/// 顺序与 `rumi_note list` 同一套：R- 规则按权重高→低（同权按名），其余按修改时间新→旧。
 fn sort_entries(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(stem(&a.name).cmp(stem(&b.name))));
+    entries.sort_by(|a, b| {
+        crate::agent::tools::note::order_notes(
+            (stem(&a.name), a.priority, a.mtime),
+            (stem(&b.name), b.priority, b.mtime),
+        )
+    });
 }
 
 pub(super) fn format_local(secs: i64) -> String {
@@ -270,6 +277,7 @@ pub(super) fn refresh(state: &mut State) {
                 name: entry.name,
                 bytes: entry.bytes,
                 mtime: entry.mtime,
+                priority: entry.priority,
             })
             .collect(),
         Err(_) => return,
@@ -501,7 +509,12 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         let mark = if is_selected { "› " } else { "  " };
         let display = stem(&entry.name);
         let badge = prefix_badge(display);
-        let time = format_list_time(entry.mtime);
+        // 规则列的排序键是权重，右侧就显示权重；改一个字不再让整列换位。
+        let time = if prefix_badge(display).is_some_and(|b| b.eq_ignore_ascii_case("R")) {
+            format!("#{}", entry.priority)
+        } else {
+            format_list_time(entry.mtime)
+        };
         let time_w = unicode_width::UnicodeWidthStr::width(time.as_str());
         let mark_w = unicode_width::UnicodeWidthStr::width(mark);
         let badge_text = badge.map(|b| format!("{b} ")).unwrap_or_default();
@@ -577,7 +590,12 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         Line::from(Span::styled(stem(&entry.name).to_string(), head)),
         Line::from(Span::styled(
             format!(
-                "更新 {} · {}",
+                "{}更新 {} · {}",
+                if prefix_badge(stem(&entry.name)).is_some_and(|b| b.eq_ignore_ascii_case("R")) {
+                    format!("权重 #{} · ", entry.priority)
+                } else {
+                    String::new()
+                },
                 format_local(entry.mtime),
                 format_bytes(entry.bytes)
             ),
@@ -855,6 +873,16 @@ mod tests {
             name: name.into(),
             bytes: 1,
             mtime,
+            priority: 0,
+        }
+    }
+
+    fn weighted(name: &str, priority: i64) -> Entry {
+        Entry {
+            name: name.into(),
+            bytes: 1,
+            mtime: 1,
+            priority,
         }
     }
 
@@ -961,58 +989,51 @@ mod tests {
     }
 
     #[test]
-    fn notes_sort_by_mtime_desc_then_name() {
+    fn notes_sort_rules_by_weight_then_others_by_mtime() {
         let mut entries = vec![
-            Entry {
-                name: "fictional-loose.md".into(),
-                bytes: 1,
-                mtime: 30,
-            },
-            Entry {
-                name: "R-fictional-old.md".into(),
-                bytes: 1,
-                mtime: 10,
-            },
-            Entry {
-                name: "P-fictional-new.md".into(),
-                bytes: 1,
-                mtime: 20,
-            },
-            Entry {
-                name: "Archive-fictional.md".into(),
-                bytes: 1,
-                mtime: 40,
-            },
-            Entry {
-                name: "A-fictional.md".into(),
-                bytes: 1,
-                mtime: 15,
-            },
-            Entry {
-                name: "P-fictional-old.md".into(),
-                bytes: 1,
-                mtime: 5,
-            },
-            Entry {
-                name: "X-fictional.md".into(),
-                bytes: 1,
-                mtime: 50,
-            },
+            entry("fictional-loose.md", 30),
+            entry("R-fictional-old.md", 10),
+            entry("P-fictional-new.md", 20),
+            entry("Archive-fictional.md", 40),
+            entry("A-fictional.md", 15),
+            entry("P-fictional-old.md", 5),
+            entry("X-fictional.md", 50),
         ];
         sort_entries(&mut entries);
         let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(
             names,
             [
+                // 规则在前，权重同为 0 时按名字；其余按修改时间新→旧。
+                "R-fictional-old.md",
                 "X-fictional.md",
                 "Archive-fictional.md",
                 "fictional-loose.md",
                 "P-fictional-new.md",
                 "A-fictional.md",
-                "R-fictional-old.md",
                 "P-fictional-old.md",
             ]
         );
+    }
+
+    #[test]
+    fn rule_weight_beats_mtime_and_name() {
+        let mut state = State::default();
+        state.set_entries(vec![
+            entry("P-fresh.md", 99),
+            weighted("R-a-low.md", 10),
+            weighted("R-z-high.md", 50),
+            weighted("R-m-mid.md", 30),
+            weighted("R-no-weight.md", 0),
+        ]);
+        state.set_filter(Filter::Resources);
+        assert_eq!(
+            names(&state),
+            ["R-z-high.md", "R-m-mid.md", "R-a-low.md", "R-no-weight.md"]
+        );
+        // 非规则视图不受权重影响，仍是时间序。
+        state.set_filter(Filter::Active);
+        assert_eq!(names(&state), ["P-fresh.md"]);
     }
 
     #[test]
@@ -1149,6 +1170,7 @@ mod note_detail_link_tests {
             name: "P-target.md".into(),
             bytes: 32,
             mtime,
+            priority: 0,
         }]);
         ui.tasks.notes.selected = Some("P-target.md".into());
         // 命中缓存，避免真去读笔记目录。
@@ -1179,6 +1201,7 @@ mod note_detail_link_tests {
             name: "P-index.md".into(),
             bytes: 20,
             mtime,
+            priority: 0,
         }]);
         ui.tasks.notes.selected = Some("P-index.md".into());
         ui.tasks.notes.content_cache = Some((
@@ -1281,6 +1304,7 @@ mod note_avg_tests {
             name: "P-target.md".into(),
             bytes: 16,
             mtime,
+            priority: 0,
         }]);
         ui.tasks.notes.selected = Some("P-target.md".into());
         // 命中缓存，避免真去读笔记目录。

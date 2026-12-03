@@ -5310,6 +5310,7 @@ mod ruminations_tests {
             name: "fictional-note.md".into(),
             bytes: 12,
             mtime: 1_700_000_000,
+            priority: 0,
         }]);
         ui.tasks.page = Page::Tasks;
         ui.tasks.focus = ListFocus::Tasks;
@@ -5404,11 +5405,13 @@ mod ruminations_tests {
                 name: "P-project.md".into(),
                 bytes: 12,
                 mtime: 1_700_000_000,
+                priority: 0,
             },
             super::super::notes::Entry {
                 name: "R-rule.md".into(),
                 bytes: 12,
                 mtime: 1_700_000_100,
+                priority: 0,
             },
         ]);
         render_rows_at(&mut ui, 160, 30);
@@ -5438,11 +5441,13 @@ mod ruminations_tests {
                 name: "P-project.md".into(),
                 bytes: 10,
                 mtime: 1_700_000_100,
+                priority: 0,
             },
             super::super::notes::Entry {
                 name: "Archive-old.md".into(),
                 bytes: 10,
                 mtime: 1_700_000_200,
+                priority: 0,
             },
         ]);
         let text = render_rows(&mut ui).join("\n");
@@ -5495,11 +5500,13 @@ mod ruminations_tests {
                 name: "P-alpha.md".into(),
                 bytes: 10,
                 mtime: 200,
+                priority: 0,
             },
             super::super::notes::Entry {
                 name: "A-beta.md".into(),
                 bytes: 10,
                 mtime: 100,
+                priority: 0,
             },
         ]);
         ui.tasks.focus = ListFocus::Notes;
@@ -5769,6 +5776,7 @@ mod ruminations_tests {
             name: "P-note.md".into(),
             bytes: 12,
             mtime: 1_700_000_000,
+            priority: 0,
         }]);
         ui.tasks.records[0].title = "short-task".into();
         ui.tasks.records[0].queue_order = 3;

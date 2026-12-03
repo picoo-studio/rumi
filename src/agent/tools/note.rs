@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::agent::rule_notes;
+
 pub struct Note;
 
 const MAX_NAME_BYTES: usize = 120;
@@ -658,9 +660,42 @@ pub(crate) struct NoteEntry {
     pub name: String,
     pub bytes: u64,
     pub mtime: i64,
+    /// frontmatter 的 `priority:`，缺省 0；只有 R- 规则参与按权重排序。
+    pub priority: i64,
 }
 
-/// 列全部笔记文件（含非 .md），mtime 新→旧，同秒按名字序；上限 200。
+/// 列表顺序：R- 规则在前、按 `priority:` 高→低、同权按名；其余按 mtime 新→旧、同名序。
+///
+/// 规则不按时间排：改一个字就整列翻页，看不出哪条更要紧。`priority` 缺省 0 的规则
+/// （纯概念词条）落在有权的规则之后，组内按名字稳定排列。
+pub(crate) fn order_notes(left: (&str, i64, i64), right: (&str, i64, i64)) -> std::cmp::Ordering {
+    let (left_stem, left_priority, left_mtime) = left;
+    let (right_stem, right_priority, right_mtime) = right;
+    let left_rule = rule_notes::is_rule_note(left_stem);
+    let right_rule = rule_notes::is_rule_note(right_stem);
+    right_rule
+        .cmp(&left_rule)
+        .then_with(|| {
+            if left_rule {
+                right_priority.cmp(&left_priority)
+            } else {
+                right_mtime.cmp(&left_mtime)
+            }
+        })
+        .then_with(|| left_stem.cmp(right_stem))
+}
+
+/// 读 frontmatter 的 `priority:`：认不出（无 frontmatter、写坏、文件读不了）一律 0，
+/// 排序退化回名字序，不因为坏字段把条目藏起来。
+fn note_priority(path: &Path) -> i64 {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let (fields, _body) = rule_notes::split_frontmatter(&content);
+    rule_notes::priority_of(&fields)
+}
+
+/// 列全部笔记文件（含非 .md），顺序见 [`order_notes`]；上限 200。
 pub(crate) fn list_notes(notes: &Path) -> Result<Vec<NoteEntry>, String> {
     Ok(list_notes_with_total(notes)?.0)
 }
@@ -709,13 +744,24 @@ fn list_notes_filtered(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let priority = if rule_notes::is_rule_note(rule_notes::note_stem(&name)) {
+            note_priority(&entry.path())
+        } else {
+            0
+        };
         out.push(NoteEntry {
             name,
             bytes: meta.len(),
             mtime,
+            priority,
         });
     }
-    out.sort_by(|a, b| b.mtime.cmp(&a.mtime).then(a.name.cmp(&b.name)));
+    out.sort_by(|a, b| {
+        order_notes(
+            (rule_notes::note_stem(&a.name), a.priority, a.mtime),
+            (rule_notes::note_stem(&b.name), b.priority, b.mtime),
+        )
+    });
     let total = out.len();
     out.truncate(MAX_LIST_ENTRIES);
     Ok((out, total))
@@ -735,12 +781,13 @@ fn list_action_in(notes: &Path) -> Result<Value, String> {
                 "bytes": e.bytes,
                 "mtime": e.mtime,
                 "mtime_utc": format_utc(e.mtime),
+                "priority": e.priority,
             }))
             .collect::<Vec<_>>(),
     });
     if total > entries.len() {
         out["warn"] = json!(format!(
-            "目录共 {total} 篇，只返回最近 {MAX_LIST_ENTRIES} 篇；请归档或清理旧笔记"
+            "目录共 {total} 篇，只返回前 {MAX_LIST_ENTRIES} 篇（R- 按权重在前）；请归档或清理旧笔记"
         ));
     }
     Ok(out)
@@ -811,7 +858,7 @@ impl super::Tool for Note {
                 "action": {
                     "type": "string",
                     "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"],
-                    "description": "write 新建或整篇覆盖；edit 按原文精确替换一处；rename 整理名字；merge 多篇合成一篇；delete 删除不要的笔记；get 读全文；list 列目录"
+                    "description": "write 新建或整篇覆盖；edit 按原文精确替换一处；rename 整理名字；merge 多篇合成一篇；delete 删除不要的笔记；get 读全文；list 列目录（R- 规则按 priority 高→低排在前面，其余按修改时间新→旧）"
                 },
                 "name": {
                     "type": "string",
@@ -1121,7 +1168,8 @@ mod tests {
             .iter()
             .map(|item| item["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["Archive.md", "P-active.md", "R-rule.md"]);
+        // R- 规则排在最前，其余按修改时间（同秒退到名字序）。
+        assert_eq!(names, ["R-rule.md", "Archive.md", "P-active.md"]);
 
         // 共享底层 list_notes / list_notes_with_total 仍全量返回（供 TUI Archive 分类与引用重写）
         let (all, total) = list_notes_with_total(&notes).unwrap();
@@ -1131,6 +1179,52 @@ mod tests {
 
         // 显式 get 归档笔记照常可读
         assert_eq!(read_note(&notes, "Archive-old").unwrap().1, "archived");
+    }
+
+    #[test]
+    fn list_puts_rules_first_and_orders_them_by_weight() {
+        let notes = temp_notes("weight");
+        write_note(&notes, "P-fresh", "p").unwrap();
+        write_note(
+            &notes,
+            "R-heavy",
+            "---\npriority: 50\nsummary: 重\n---\n正文\n",
+        )
+        .unwrap();
+        write_note(
+            &notes,
+            "R-light",
+            "---\npriority: 10\nsummary: 轻\n---\n正文\n",
+        )
+        .unwrap();
+        write_note(&notes, "R-plain", "只有正文，没有 frontmatter").unwrap();
+        write_note(
+            &notes,
+            "R-broken",
+            "---\npriority: 高\nsummary: 坏\n---\n正文\n",
+        )
+        .unwrap();
+
+        let entries = list_notes(&notes).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        // 有权重的规则按高→低；缺省/坏字段按 0 落在后面，组内按名字。
+        assert_eq!(
+            names,
+            [
+                "R-heavy.md",
+                "R-light.md",
+                "R-broken.md",
+                "R-plain.md",
+                "P-fresh.md"
+            ]
+        );
+        let priorities: Vec<_> = entries.iter().map(|e| e.priority).collect();
+        assert_eq!(priorities, [50, 10, 0, 0, 0]);
+
+        let listed = list_action_in(&notes).unwrap();
+        let first = &listed["notes"][0];
+        assert_eq!(first["name"], "R-heavy.md");
+        assert_eq!(first["priority"], 50);
     }
 
     #[test]
