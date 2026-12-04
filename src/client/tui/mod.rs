@@ -250,6 +250,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     }
 
     let mut version_check = tokio::time::interval(Duration::from_secs(3));
+    // 心跳 30s 一次：本地还攥着的 job（排队的、在跑的、语音的）都要上报，
+    // 否则 hub 的 180s 租约到了就按失联杀回去排队。
+    let mut job_heartbeat = tokio::time::interval(Duration::from_secs(30));
     let mut version_notified = false;
     let mut reload_pending = None;
     let mut update_running = false;
@@ -292,6 +295,25 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             biased;
             note = rx.recv() => note,
             _ = tokio::time::sleep(frame_wait(drawn_at)), if dirty && !urgent => {
+                continue;
+            }
+            _ = job_heartbeat.tick() => {
+                if let Some(net) = &net_tx {
+                    for job_id in held_job_ids(
+                        &inflight,
+                        &side,
+                        &backgrounds,
+                        &queue,
+                        &voices,
+                    ) {
+                        let _ = net.try_send(ClientMsg::TaskEvent {
+                            job_id,
+                            action: JOB_HEARTBEAT_ACTION.into(),
+                            target: String::new(),
+                            result: String::new(),
+                        });
+                    }
+                }
                 continue;
             }
             _ = version_check.tick() => {

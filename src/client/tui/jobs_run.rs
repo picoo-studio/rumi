@@ -213,3 +213,126 @@ pub(super) fn start_voice(
 pub(super) fn voice_job_key(job: &JobReq) -> String {
     job.job_id.clone()
 }
+
+pub(super) const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
+
+/// hub 判活用 `progress.max(heartbeat).max(accepted)`，180s 全空就判「执行端失联」
+/// 并把卡按回排队。TUI 只手攥着 job 却没进度时（本地队列排着、模型还没出首字、
+/// 长命 AIDE 等待），一条 progress 都没有，于是被误杀——所以本地还攥着的 job
+/// 每 30s 补一次心跳，排队就老老实实排队，不再被当失联。
+pub(super) fn held_job_ids(
+    inflight: &Option<Inflight>,
+    side: &Option<Inflight>,
+    backgrounds: &HashMap<String, Inflight>,
+    queue: &VecDeque<JobReq>,
+    voices: &HashMap<String, (u64, JobReq, watch::Sender<bool>)>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut keep = |id: &str, ids: &mut Vec<String>| {
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            ids.push(id.to_string());
+        }
+    };
+    for job in queue {
+        keep(&job.job_id, &mut ids);
+    }
+    if let Some(running) = inflight {
+        keep(&running.job.job_id, &mut ids);
+    }
+    if let Some(running) = side {
+        keep(&running.job.job_id, &mut ids);
+    }
+    for (id, running) in backgrounds {
+        keep(id, &mut ids);
+        keep(&running.job.job_id, &mut ids);
+    }
+    for (_, job, _) in voices.values() {
+        keep(&job.job_id, &mut ids);
+    }
+    ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str) -> JobReq {
+        JobReq {
+            job_id: id.into(),
+            runner: String::new(),
+            scope: Scope::Room,
+            asker: String::new(),
+            to: None,
+            text: String::new(),
+            mcp_config: None,
+            images: vec![],
+            transcript: vec![],
+            edit: false,
+            rumi: false,
+            review: false,
+            reissue: false,
+            voice: String::new(),
+            prior: String::new(),
+            duty: String::new(),
+            chat: false,
+            task: false,
+            foreground: false,
+            context_state: None,
+            execution_device: String::new(),
+            execution_role: String::new(),
+        }
+    }
+
+    fn inflight(id: &str) -> Inflight {
+        let (cancel, _) = watch::channel(false);
+        Inflight {
+            cancel,
+            job: job(id),
+            gen: 0,
+            log: Arc::new(Mutex::new(RunLog::default())),
+        }
+    }
+
+    /// 本地排队的 job 也必须上报心跳，否则 hub 180s 后按「执行端失联」杀回排队。
+    #[test]
+    fn held_job_ids_covers_queue_and_runners() {
+        let mut queue: VecDeque<JobReq> = VecDeque::new();
+        queue.push_back(job("queued-1"));
+        queue.push_back(job("queued-1"));
+        let mut backgrounds: HashMap<String, Inflight> = HashMap::new();
+        backgrounds.insert("bg-1".into(), inflight("bg-1"));
+        let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
+        let (cancel, _) = watch::channel(false);
+        voices.insert("v-1".into(), (1, job("v-1"), cancel));
+
+        let ids = held_job_ids(
+            &Some(inflight("fg-1")),
+            &Some(inflight("side-1")),
+            &backgrounds,
+            &queue,
+            &voices,
+        );
+
+        for want in ["queued-1", "fg-1", "side-1", "bg-1", "v-1"] {
+            assert_eq!(
+                ids.iter().filter(|id| id.as_str() == want).count(),
+                1,
+                "{want} 必须恰好上报一次：{ids:?}"
+            );
+        }
+        assert_eq!(ids.len(), 5, "不应重复：{ids:?}");
+    }
+
+    #[test]
+    fn held_job_ids_empty_when_idle() {
+        let ids = held_job_ids(
+            &None,
+            &None,
+            &HashMap::new(),
+            &VecDeque::new(),
+            &HashMap::new(),
+        );
+        assert!(ids.is_empty());
+    }
+}
