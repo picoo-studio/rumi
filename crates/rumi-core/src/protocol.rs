@@ -1263,7 +1263,9 @@ pub struct TaskExternalLink {
     pub label: String,
 }
 
-pub const BACKGROUND_SLOTS: usize = 5;
+/// 后台执行位的缺省上限：**配置缺席时的兜底**，不是可调上限。
+/// 真正的数值走 `{data}/execution-nodes.json`（default / nodes）微调，配置优先。
+pub const BACKGROUND_SLOTS: usize = 8;
 
 /// cron 卡在本地队列里的等候上限：到线就跳过等下一轮，不跟用户任务堆叠。
 pub const CRON_QUEUE_GRACE_MS: u64 = 30_000;

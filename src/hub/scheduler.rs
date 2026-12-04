@@ -1,6 +1,6 @@
 //! One conversation lane and non-preemptive background lanes per execution node.
-//! Optional `execution-nodes.json`: {"default":5,"nodes":{"owner/device":2}}.
-//! Missing limits use BACKGROUND_SLOTS; invalid or zero limits stop dispatch.
+//! 上限的解析在 crate::limits：`{data}/execution-nodes.json` 的 default / nodes。
+//! 缺文件才回落 BACKGROUND_SLOTS；配错（0 或非法）就报错不派发。
 
 use super::*;
 
@@ -8,19 +8,6 @@ pub(super) fn spawn_freshness(inner: &Arc<Mutex<Inner>>, cwd: PathBuf) {
     let _ = inner;
     let _ = cwd;
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NodeLimits {
-    default: Option<usize>,
-    #[serde(default)]
-    nodes: HashMap<String, usize>,
-    /// 定时任务专用槽位，缺省 1：它们不占用户任务的槽。
-    cron: Option<usize>,
-}
-
-/// 定时任务专用槽位缺省值：固定 1，保证任务线永远有空槽。
-const CRON_SLOTS: usize = 1;
 
 pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
@@ -122,42 +109,12 @@ impl Inner {
     }
 
     pub(super) fn node_cron_limit(&self, _host: &str) -> Result<usize, String> {
-        Ok(self
-            .node_limits()?
-            .and_then(|limits| limits.cron)
-            .unwrap_or(CRON_SLOTS))
+        Ok(crate::limits::NodeLimits::load(&self.data)?.cron())
     }
 
-    fn node_limits(&self) -> Result<Option<NodeLimits>, String> {
-        let path = self.data.join("execution-nodes.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<NodeLimits>(&bytes)
-                .map(Some)
-                .map_err(|error| format!("节点执行位配置无效：{error}")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!("节点执行位配置无法读取：{error}")),
-        }
-    }
-
+    /// 本机执行位的生效值：本机节点名 > default > 常量；配错就报错，调用方不派发。
     pub(super) fn node_background_limit(&self, host: &str) -> Result<usize, String> {
-        let path = self.data.join("execution-nodes.json");
-        let limits = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<NodeLimits>(&bytes)
-                .map_err(|error| format!("节点执行位配置无效：{error}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(rumi_core::protocol::BACKGROUND_SLOTS);
-            }
-            Err(error) => return Err(format!("节点执行位配置无法读取：{error}")),
-        };
-        if limits.default == Some(0) || limits.nodes.values().any(|limit| *limit == 0) {
-            return Err("节点执行位配置必须大于零".into());
-        }
-        Ok(limits
-            .nodes
-            .get(&self.execution_node(host))
-            .copied()
-            .or(limits.default)
-            .unwrap_or(rumi_core::protocol::BACKGROUND_SLOTS))
+        crate::limits::background_limit(&self.data, &self.execution_node(host))
     }
 
     pub(super) fn validate_dependencies(

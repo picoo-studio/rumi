@@ -97,6 +97,8 @@ pub(super) struct UiState {
     pub(super) unread: HashSet<String>,
     pub(super) login: String,
     pub(super) host_name: String,
+    /// 本机执行位配置快照：开机读一次，之后只查内存；配置坏了 background 返回 0。
+    pub(super) limits: crate::limits::LocalLimits,
     pub(super) linked_device_count: usize,
     pub(super) busy: bool,
     pub(super) want_join: Option<String>,

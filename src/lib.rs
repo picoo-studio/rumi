@@ -6,6 +6,7 @@ mod device_state;
 mod dispatch_log;
 mod hub;
 mod hub_tunnel;
+mod limits;
 mod notify;
 mod repo_policy;
 mod security;

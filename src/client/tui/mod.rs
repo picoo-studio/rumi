@@ -143,6 +143,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     } else {
         saved_name().unwrap_or_default()
     };
+    // 本机执行位上限只在这里读一次盘：改了 execution-nodes.json 要 /reload 才生效。
+    let limits = crate::limits::LocalLimits::load(&opts.data);
+    if let Some(error) = limits.error() {
+        crate::log_err(&opts.data, &format!("{error}；本机不再起后台任务"));
+    }
     let mut ui = UiState {
         name: String::new(),
         session: format!("tui-{}-{}", std::process::id(), rumi_core::protocol::nid()),
@@ -171,6 +176,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         login,
         host_name,
         linked_device_count: crate::client::device::linked_device_count(&opts.data),
+        limits,
         busy: false,
         want_join: None,
         view_h: 1,
@@ -276,6 +282,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             ui.want_restart = true;
             break;
         }
+        // 后台并发上限：配置快照 + 内存查表，不读盘；改了配置要 /reload。
+        let background_limit = ui.limits.background(&ui.name);
         // 交互 lane 排队时逐条列出条目，不只给一个计数。
         ui.queued_items = queue
             .iter()
@@ -537,6 +545,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 cwd: &cwd,
                             },
                             &mut job_gen,
+                            background_limit,
                         );
                         ui.queued = queue.len();
                         note_pump(&mut ui, &pump, again, true);
@@ -602,9 +611,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         if tracked(&inflight, &side, &backgrounds, &queue, &req.job_id) {
                             continue;
                         }
-                        if background_count(&inflight, &backgrounds)
-                            < rumi_core::protocol::BACKGROUND_SLOTS
-                        {
+                        if background_room(
+                            background_count(&inflight, &backgrounds),
+                            background_limit,
+                        ) {
                             if let Some(net) = net_tx.clone() {
                                 reissue_wait = reissue_wait.saturating_sub(1);
                                 job_gen = job_gen.wrapping_add(1);
@@ -881,6 +891,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         cwd: &cwd,
                     },
                     &mut job_gen,
+                    background_limit,
                 );
                 fill_side(
                     &mut side,
@@ -927,6 +938,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         cwd: &cwd,
                     },
                     &mut job_gen,
+                    background_limit,
                 );
                 fill_side(
                     &mut side,

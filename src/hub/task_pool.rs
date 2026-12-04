@@ -1,17 +1,6 @@
 use super::*;
 use rumi_core::protocol::{ExecutionState, LiveTurn, TaskPool, TaskPoolDevice, TaskPoolSlot};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NodeLimits {
-    default: Option<usize>,
-    #[serde(default)]
-    nodes: HashMap<String, usize>,
-    /// 定时任务专用槽位（视图只用任务槽，这里认下键以免配置被拒）。
-    #[allow(dead_code)]
-    cron: Option<usize>,
-}
-
 fn parse_host_node(host: &str) -> Option<String> {
     let rest = host.strip_prefix('/')?;
     let (owner, device) = rest.split_once('/')?;
@@ -82,28 +71,14 @@ impl Inner {
             .filter(|job| job.life == Life::Inflight)
             .collect();
         active.sort_by_key(|job| job.seq);
-        let mut node_limits = HashMap::new();
-        let mut default_limit = rumi_core::protocol::BACKGROUND_SLOTS;
-        let path = self.data.join("execution-nodes.json");
-        match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<NodeLimits>(&bytes) {
-                Ok(limits) => {
-                    if limits.default == Some(0) || limits.nodes.values().any(|limit| *limit == 0) {
-                        crate::log_err(&self.data, "节点执行位配置必须大于零");
-                    } else {
-                        default_limit = limits.default.unwrap_or(default_limit);
-                        node_limits = limits.nodes;
-                    }
-                }
-                Err(error) => {
-                    crate::log_err(&self.data, &format!("节点执行位配置无效：{error}"));
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // 视图照配置画；配置坏了记日志后按缺省画，真正的门禁在 node_background_limit。
+        let limits = match crate::limits::NodeLimits::load(&self.data) {
+            Ok(limits) => limits,
             Err(error) => {
-                crate::log_err(&self.data, &format!("节点执行位配置无法读取：{error}"));
+                crate::log_err(&self.data, &error);
+                crate::limits::NodeLimits::default()
             }
-        }
+        };
         let mut devices: HashMap<String, DeviceView> = HashMap::new();
         let mut node_online = HashSet::new();
         for (host, seat) in &self.seats {
@@ -112,10 +87,7 @@ impl Inner {
             }
             let node = self.execution_node(host);
             node_online.insert(node.clone());
-            let limit = self
-                .node_background_limit(host)
-                .unwrap_or(default_limit)
-                .max(1);
+            let limit = limits.background(&node).max(1);
             devices
                 .entry(node.clone())
                 .or_insert_with(|| DeviceView {
@@ -131,10 +103,10 @@ impl Inner {
                 })
                 .capacity = limit;
         }
-        for (node, limit) in &node_limits {
+        for (node, limit) in limits.nodes() {
             devices.entry(node.clone()).or_insert_with(|| DeviceView {
                 online: false,
-                capacity: *limit,
+                capacity: (*limit).max(1),
                 overflow: 0,
                 name: node_label(node),
                 slots: Vec::new(),
@@ -151,11 +123,7 @@ impl Inner {
                 }
                 state => state.clone(),
             };
-            let limit = node_limits
-                .get(&node)
-                .copied()
-                .unwrap_or(default_limit)
-                .max(1);
+            let limit = limits.background(&node).max(1);
             let entry = devices.entry(node.clone()).or_insert_with(|| DeviceView {
                 online: node_online.contains(&node),
                 capacity: limit,
@@ -191,9 +159,6 @@ impl Inner {
         let mut devices: Vec<_> = devices
             .into_iter()
             .map(|(_, mut device)| {
-                if device.capacity == 0 {
-                    device.capacity = default_limit.max(1);
-                }
                 while device.online && device.slots.len() < device.capacity {
                     device.slots.push(TaskPoolSlot {
                         state: None,
@@ -212,12 +177,11 @@ impl Inner {
             })
             .collect();
         devices.sort_by_key(|device| device.name.clone());
-        let mut slots: Vec<_> = devices
+        // 槽位是各设备 capacity 之和：配置放大到 8 就画 8 格，不再按常量截断/补齐。
+        let slots: Vec<_> = devices
             .iter()
             .flat_map(|device| device.slots.iter().map(|slot| slot.state.clone()))
             .collect();
-        slots.truncate(rumi_core::protocol::BACKGROUND_SLOTS);
-        slots.resize(rumi_core::protocol::BACKGROUND_SLOTS, None);
         TaskPool {
             slots,
             devices,

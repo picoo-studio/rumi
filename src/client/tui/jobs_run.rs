@@ -14,6 +14,11 @@ pub(super) fn background_count(
     backgrounds.len() + usize::from(inflight.as_ref().is_some_and(|job| !job.job.foreground))
 }
 
+/// 本机还能不能再起一个后台任务：上限来自配置生效值，不再拿常量当门禁。
+pub(super) fn background_room(count: usize, limit: usize) -> bool {
+    count < limit
+}
+
 pub(super) fn pump_backgrounds(
     inflight: &Option<Inflight>,
     backgrounds: &mut HashMap<String, Inflight>,
@@ -22,11 +27,12 @@ pub(super) fn pump_backgrounds(
     notes: &mpsc::UnboundedSender<Note>,
     loc: CopilotLoc<'_>,
     job_gen: &mut u64,
+    limit: usize,
 ) {
     let Some(net) = net.cloned() else {
         return;
     };
-    while background_count(inflight, backgrounds) < rumi_core::protocol::BACKGROUND_SLOTS {
+    while background_room(background_count(inflight, backgrounds), limit) {
         let Some(index) = queue.iter().position(|job| !job.foreground && !job.reissue) else {
             return;
         };

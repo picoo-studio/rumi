@@ -52,6 +52,7 @@ pub(super) fn sample() -> UiState {
         unread: HashSet::new(),
         login: String::new(),
         host_name: "mbp".into(),
+        limits: crate::limits::LocalLimits::default(),
         linked_device_count: 0,
         busy: false,
         want_join: None,
@@ -110,4 +111,56 @@ fn empty_pages_and_status_bar_name_the_hub_failure() {
         .map(|span| span.content.as_ref())
         .collect::<String>();
     assert!(bar.contains("未连上 hub"), "offline bar: {bar}");
+}
+
+fn slot_config(text: &str) -> std::path::PathBuf {
+    let dir = crate::test_util::scratch();
+    std::fs::write(dir.join("device"), "mbp").unwrap();
+    std::fs::write(dir.join(crate::limits::CONFIG_FILE), text).unwrap();
+    dir
+}
+
+/// 配置 default=8 时客户端能起 8 个后台任务。
+#[test]
+fn configured_default_starts_eight_backgrounds() {
+    let dir = slot_config(r#"{"default":8}"#);
+    let limit = crate::limits::LocalLimits::load(&dir).background("alice");
+    assert_eq!(limit, 8);
+    let mut started = 0;
+    while super::jobs_run::background_room(started, limit) {
+        started += 1;
+        assert!(started <= 8, "越过了配置上限：{started}");
+    }
+    assert_eq!(started, 8);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 没有配置文件就用放大后的缺省 8，不是旧的 5。
+#[test]
+fn missing_config_starts_eight_backgrounds() {
+    let dir = crate::test_util::scratch();
+    std::fs::write(dir.join("device"), "mbp").unwrap();
+    let limit = crate::limits::LocalLimits::load(&dir).background("alice");
+    assert_eq!(limit, 8);
+    assert_eq!(limit, rumi_core::protocol::BACKGROUND_SLOTS);
+    let mut started = 0;
+    while super::jobs_run::background_room(started, limit) {
+        started += 1;
+    }
+    assert_eq!(started, 8);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 0 或非法配置：报错且一个都不起。
+#[test]
+fn broken_config_starts_nothing_and_reports() {
+    for text in [r#"{"default":0}"#, r#"{"default":"many"}"#] {
+        let dir = slot_config(text);
+        let limits = crate::limits::LocalLimits::load(&dir);
+        assert!(limits.error().is_some(), "配置 {text} 应当报错");
+        let limit = limits.background("alice");
+        assert_eq!(limit, 0);
+        assert!(!super::jobs_run::background_room(0, limit));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
