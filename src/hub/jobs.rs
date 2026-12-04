@@ -17,7 +17,7 @@ const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 const EXECUTION_LOST_REQUEUE_MAX: usize = 2;
 /// 失联回收后自动回排队的说明。
 const REQUEUE_LOST_NOTE: &str = "执行端失联，已自动回到排队，下一轮接着走";
-/// 失联但卡上已有结论：不重跑，只把下一步写清（任务loop：每轮要能读出下一步）。
+/// 失联但卡上已有结论：不重跑，只把下一步写清（R-任务卡：每轮要能读出下一步）。
 const CONCLUDED_LOST_NOTE: &str =
     "执行端失联；卡上已有结论，未自动排队。下一步是 verify 结案，或说一声续跑";
 /// 反复失联或执行者未接通时的停留说明。
