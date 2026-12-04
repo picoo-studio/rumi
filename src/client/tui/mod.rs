@@ -258,10 +258,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut version_notified = false;
     let mut reload_pending = None;
     let mut update_running = false;
-    // 一帧最密 16ms：note 再密也只画一帧，键盘与滚轮不再逐条全屏重绘。
-    // 键盘、粘贴、外部链接这类用户操作不计等待（urgent），网络与动画帧按 FRAME_MIN 合并。
+    // 一帧最密 16ms：note 再密也只画一帧。
+    // 键盘与滚轮也走这个闸门：一次滚轮手势是几十个事件，逐条全屏重绘会让长列表
+    // 一滚就吃满一个核（实测滚 400 张卡时每帧 12ms，事件一密就 100%）。
     let mut dirty = true;
-    let mut urgent = true;
     let mut drawn_at: Option<Instant> = None;
     loop {
         let idle = inflight.is_none()
@@ -282,10 +282,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             .map(|job| crate::agent::llm::one_line(&job.text))
             .collect();
         ui.queued = queue.len();
-        if dirty && (urgent || frame_due(drawn_at)) {
+        if dirty && frame_due(drawn_at) {
             term.draw(&mut ui)?;
             dirty = false;
-            urgent = false;
             drawn_at = Some(Instant::now());
         }
         let thinking = ui
@@ -296,7 +295,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
-            _ = tokio::time::sleep(frame_wait(drawn_at)), if dirty && !urgent => {
+            _ = tokio::time::sleep(frame_wait(drawn_at)), if dirty => {
                 continue;
             }
             _ = job_heartbeat.tick() => {
@@ -362,7 +361,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         ui.spin = ui.spin.wrapping_add(1);
         let Some(note) = note else { break };
         dirty = true;
-        urgent = matches!(&note, Note::Key(_) | Note::TermOpen(_) | Note::Clipboard(_));
         match note {
             Note::TermOpen(request) => {
                 term_links::handle_external_request(&mut ui, net_tx.as_ref(), request);

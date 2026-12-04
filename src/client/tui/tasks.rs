@@ -1927,7 +1927,7 @@ fn follow_note_or_task(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
         select_task_row(ui, id);
         return;
     }
-    super::notes::refresh(&mut ui.tasks.notes);
+    super::notes::refresh_now(&mut ui.tasks.notes);
     if ui
         .tasks
         .notes
@@ -1996,7 +1996,6 @@ fn pending_task_refs<'a>(ui: &UiState, records: &'a [&Task]) -> Vec<&'a Task> {
 }
 
 fn reconcile_ruminations(ui: &mut UiState, records: &[&Task]) {
-    super::notes::refresh(&mut ui.tasks.notes);
     let has_tasks = records.iter().any(|task| ui.tasks.matches_pending(task));
     let has_cron = !ui.tasks.cron.items.is_empty();
     let has_notes = !ui.tasks.notes.entries.is_empty();

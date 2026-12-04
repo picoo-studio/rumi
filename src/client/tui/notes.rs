@@ -1,5 +1,7 @@
 //! Ruminations 页的笔记段：列表与只读详情。
 
+use std::time::{Duration, Instant};
+
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -57,6 +59,8 @@ pub(super) struct State {
     pub list_max: usize,
     /// 测试夹具：为 true 时 refresh 不会覆盖 entries。
     pub frozen: bool,
+    /// 上次扫笔记目录的时刻。列表每帧都画，扫一次要 readdir + stat 200 个文件。
+    refreshed_at: Option<Instant>,
     content_cache: Option<(String, i64, Result<String, String>)>,
 }
 
@@ -262,10 +266,23 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// 列表每帧都要画，目录扫描按秒节流：一次 readdir + 200 个 stat，外加 R- 篇的
+/// priority 要读正文，实测 2–6ms；逐帧扫的话光滚一个列表就吃掉一个核。
+const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 这一帧要不要扫目录：冻结的（测试夹具）与刚扫过的都跳过。
+fn scan_due(state: &State) -> bool {
+    !state.frozen
+        && state
+            .refreshed_at
+            .is_none_or(|at| at.elapsed() >= SCAN_INTERVAL)
+}
+
 pub(super) fn refresh(state: &mut State) {
-    if state.frozen {
+    if !scan_due(state) {
         return;
     }
+    state.refreshed_at = Some(Instant::now());
     let dir = crate::data_dir()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| crate::cli::data_dir(None))
@@ -283,6 +300,12 @@ pub(super) fn refresh(state: &mut State) {
         Err(_) => return,
     };
     state.replace_entries(entries);
+}
+
+/// 刚写完、刚点开某篇笔记这类必须看到新结果的调用，跳过节流。
+pub(super) fn refresh_now(state: &mut State) {
+    state.refreshed_at = None;
+    refresh(state);
 }
 
 pub(super) fn linked_notes(task: &Task) -> Vec<&TaskExternalLink> {
@@ -867,6 +890,24 @@ fn fit_plain(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_scan_is_throttled_to_one_per_second() {
+        let mut state = State::default();
+        assert!(scan_due(&state), "首帧要扫");
+        state.refreshed_at = Some(Instant::now());
+        assert!(!scan_due(&state), "一秒内不再扫");
+        state.refreshed_at = Some(Instant::now() - SCAN_INTERVAL - Duration::from_millis(1));
+        assert!(scan_due(&state), "过了一秒要重扫");
+        state.refreshed_at = None;
+        refresh_now(&mut state);
+        assert!(state.refreshed_at.is_some(), "强制刷新要真的扫过");
+        let frozen = State {
+            frozen: true,
+            ..State::default()
+        };
+        assert!(!scan_due(&frozen), "测试夹具不扫目录");
+    }
 
     fn entry(name: &str, mtime: i64) -> Entry {
         Entry {
