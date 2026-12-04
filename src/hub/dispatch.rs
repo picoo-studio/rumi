@@ -870,9 +870,10 @@ impl Inner {
             crate::agent::tools::task::TaskToolRequest::Control {
                 task_id,
                 action,
+                text,
                 from,
             } => {
-                let status = self.control_task(&from, &task_id, action)?;
+                let status = self.control_task(&from, &task_id, action, text.as_deref())?;
                 Ok(serde_json::json!({
                     "task_id": task_id,
                     "phase": crate::dispatch_log::control::verb(action),
@@ -1346,8 +1347,13 @@ impl Inner {
                 };
                 self.send_to(name, &msg);
             }
-            ClientMsg::TaskControl { id, action, .. } => {
-                if let Err(message) = self.control_task(&who, &id, action) {
+            ClientMsg::TaskControl {
+                id,
+                action,
+                text,
+                ..
+            } => {
+                if let Err(message) = self.control_task(&who, &id, action, text.as_deref()) {
                     self.send_to(name, &ServerMsg::Err { message });
                     // 客户端可能已乐观移除（如 dd），按 hub 为准把列表推回去。
                     self.send_tasks(name);
@@ -2176,12 +2182,17 @@ impl Inner {
                 name.to_string()
             }
             // `rumi task stop|pause|start|resume`：以 from 的身份操作，结果用 Err / Notice 回给这条连接。
-            ClientMsg::TaskControl { id, action, from } => {
+            ClientMsg::TaskControl {
+                id,
+                action,
+                text,
+                from,
+            } => {
                 let who = from.unwrap_or_default().trim().to_string();
                 let reply = if who.is_empty() {
                     Err("缺少 --from".to_string())
                 } else {
-                    self.control_task(&who, &id, action)
+                    self.control_task(&who, &id, action, text.as_deref())
                 };
                 let msg = match reply {
                     Ok(_) => ServerMsg::Sys {

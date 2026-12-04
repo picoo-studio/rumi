@@ -320,6 +320,9 @@ pub enum ClientMsg {
     TaskControl {
         id: String,
         action: TaskAction,
+        /// 只给 stop 用：结案理由，写进任务结果的说明；不传就保持原结果。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
         /// 只给静默连接（`rumi task`）用：以谁的身份操作。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,

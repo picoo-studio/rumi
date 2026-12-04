@@ -3656,6 +3656,7 @@ fn send_control(
                 .try_send(ClientMsg::TaskControl {
                     id,
                     action,
+                    text: None,
                     from: None,
                 })
                 .is_ok() =>
@@ -3743,6 +3744,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     let msg = ClientMsg::TaskControl {
         id: id.clone(),
         action: TaskAction::Delete,
+        text: None,
         from: None,
     };
     if !net.is_some_and(|net| net.try_send(msg).is_ok()) {

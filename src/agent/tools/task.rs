@@ -74,6 +74,8 @@ pub(crate) enum TaskToolRequest {
     Control {
         task_id: String,
         action: TaskAction,
+        /// 只给 stop 用：结案理由，写进任务结果；不传就保持原结果。
+        text: Option<String>,
         from: String,
     },
     Verify {
@@ -213,7 +215,7 @@ impl Tool for Task {
             "properties":{
                 "action":{"type":"string","enum":["create","list","board","show","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
-                "text":{"type":"string","description":"Task text for create; optional note for handoff"},
+                "text":{"type":"string","description":"Task text for create; optional note for handoff; stop 时为结案理由，写进任务卡结果（不传则不改原结果）"},
                 "assignee_bot":{"type":"string","description":"Optional assignee for create, and the target for handoff/reassign: rumi or a bot name. Omit to let the hub pick; rumi when nobody is online"},
                 "to":{"type":"string","description":"Optional DM target"},
                 "priority":{"type":"integer","description":"Optional task priority"},
@@ -414,6 +416,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                 TaskToolRequest::Control {
                     task_id,
                     action,
+                    text: args.text.clone(),
                     from,
                 },
             )
@@ -556,6 +559,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                 TaskToolRequest::Control {
                     task_id,
                     action,
+                    text: args.text.clone(),
                     from,
                 },
             )
@@ -1361,12 +1365,14 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
         TaskToolRequest::Control {
             task_id,
             action,
+            text,
             from,
         } => {
             client
                 .send(ClientMsg::TaskControl {
                     id: task_id.clone(),
                     action,
+                    text,
                     from: Some(from),
                 })
                 .await
@@ -1720,11 +1726,13 @@ mod tests {
             TaskToolRequest::Control {
                 task_id,
                 action,
+                text,
                 from,
             } => {
                 control_count_c.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(task_id, "fictional-task");
                 assert_eq!(from, "fiction-asker");
+                assert!(text.is_none(), "这通测试没带结案理由");
                 assert!(matches!(action, TaskAction::Pause | TaskAction::Stop));
                 Ok(json!({
                     "task_id":"fictional-task",
@@ -1955,6 +1963,7 @@ mod tests {
             TaskToolRequest::Control {
                 task_id,
                 action,
+                text: _,
                 from,
             } => {
                 assert_eq!(task_id, "fictional-task");

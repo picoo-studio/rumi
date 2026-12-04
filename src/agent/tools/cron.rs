@@ -247,6 +247,7 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
                     ClientMsg::TaskControl {
                         id: entry.id.clone(),
                         action: TaskAction::Delete,
+                        text: None,
                         from: Some(from),
                     },
                     "clean_remove_delete_task",

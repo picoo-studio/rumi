@@ -1957,6 +1957,7 @@ impl Inner {
                 rumi_core::protocol::TaskAction::Stop,
                 who,
                 id,
+                None,
             ) {
                 if let Some(job) = queued {
                     self.jobs.insert(id.into(), job);
@@ -1998,6 +1999,7 @@ impl Inner {
         who: &str,
         id: &str,
         action: rumi_core::protocol::TaskAction,
+        text: Option<&str>,
     ) -> Result<String, String> {
         use rumi_core::protocol::TaskAction;
         let rows = crate::dispatch_log::query(
@@ -2079,6 +2081,7 @@ impl Inner {
                     action,
                     who,
                     &task.job_id,
+                    None,
                 )?;
                 self.publish_tasks();
             }
@@ -2108,6 +2111,8 @@ impl Inner {
                         action,
                         who,
                         &task.job_id,
+                        // 结案理由只给 stop 用；pause 照旧记「手动暂停」。
+                        if action == TaskAction::Stop { text } else { None },
                     )
                 });
                 if let Err(error) = persist {
@@ -2154,6 +2159,7 @@ impl Inner {
                             action,
                             who,
                             &task.job_id,
+                            None,
                         )
                     });
                     if let Err(error) = persist {
@@ -2223,7 +2229,7 @@ impl Inner {
                 {
                     return Err("执行者不在线，任务未恢复".into());
                 }
-                crate::dispatch_log::control::record(&self.data, &id, action, who, &job_id)?;
+                crate::dispatch_log::control::record(&self.data, &id, action, who, &job_id, None)?;
             }
         }
         Ok(crate::dispatch_log::task::load(&self.data, &task.id)
@@ -5542,6 +5548,7 @@ mod progress_query_tests {
                     "fiction-owner",
                     &queued,
                     rumi_core::protocol::TaskAction::Start,
+                    None,
                 )
                 .expect_err("queued chat job must not spawn a duplicate job on Start");
             assert!(err.contains("已经在执行或排队"), "{err}");
@@ -5577,12 +5584,65 @@ mod progress_query_tests {
                     "fiction-owner",
                     "fiction-deleted-card",
                     rumi_core::protocol::TaskAction::Stop,
+                    None,
                 )
                 .expect("软删卡该能 stop，不再报不可见");
             assert_eq!(status, "cancelled", "stop 要回终态");
             let stopped = task::load(&data, "fiction-deleted-card").unwrap();
             assert_eq!(stopped.status, TaskStatus::Cancelled, "落盘也是终态");
             assert!(stopped.deleted, "软删标记不因 stop 丢掉");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// stop 收结案文本：传了就落进 result，不传就保持原结果（11 张暂停卡收口靠这个）。
+    #[tokio::test]
+    async fn stop_writes_closing_note_only_when_given() {
+        use crate::dispatch_log::task::{self, TaskRecord, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            // 没有 job 行的一批卡（软删/已归档）只靠记录投影才找得到，这里沿用这条路。
+            for (id, result) in [
+                ("fiction-stop-note", "旧结果"),
+                ("fiction-stop-plain", "旧结果"),
+            ] {
+                let mut rec = TaskRecord {
+                    id: id.into(),
+                    title: id.into(),
+                    deleted: true,
+                    ..Default::default()
+                };
+                rec.status = TaskStatus::Paused;
+                rec.result = result.into();
+                task::save(&data, &rec).unwrap();
+            }
+            inner
+                .control_task(
+                    "fiction-owner",
+                    "fiction-stop-note",
+                    rumi_core::protocol::TaskAction::Stop,
+                    Some("改由新卡承接，本卡收口"),
+                )
+                .expect("带结案理由的 stop 该成功");
+            let noted = task::load(&data, "fiction-stop-note").unwrap();
+            assert_eq!(noted.status, TaskStatus::Cancelled);
+            assert_eq!(noted.result, "改由新卡承接，本卡收口", "结案理由要落进 result");
+
+            inner
+                .control_task(
+                    "fiction-owner",
+                    "fiction-stop-plain",
+                    rumi_core::protocol::TaskAction::Stop,
+                    None,
+                )
+                .expect("不带理由的 stop 该照旧成功");
+            let plain = task::load(&data, "fiction-stop-plain").unwrap();
+            assert_eq!(plain.status, TaskStatus::Cancelled);
+            assert_eq!(plain.result, "旧结果", "不传 text 不改原结果");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -5993,6 +6053,7 @@ mod lane_reclaim_tests {
                     "fiction-owner",
                     &card,
                     rumi_core::protocol::TaskAction::Start,
+                    None,
                 )
                 .expect("人扫一眼后能放行");
             assert!(attached(&inner, &data), "放行后该有一条 job 挂在卡上");

@@ -78,6 +78,7 @@ fn send_stop(
         StopTarget::Task(id) => ClientMsg::TaskControl {
             id,
             action: rumi_core::protocol::TaskAction::Stop,
+            text: None,
             from: None,
         },
     };
@@ -606,7 +607,7 @@ mod tests {
         assert!(!handle_cmd(&mut ui, "/stop", Some(&tx), &mut inflight));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            ClientMsg::TaskControl { id, action: rumi_core::protocol::TaskAction::Stop, from: None }
+            ClientMsg::TaskControl { id, action: rumi_core::protocol::TaskAction::Stop, text: None, from: None }
             if id == "fiction-task-1"
         ));
     }
@@ -626,7 +627,7 @@ mod tests {
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            ClientMsg::TaskControl { id, action: rumi_core::protocol::TaskAction::Stop, from: None }
+            ClientMsg::TaskControl { id, action: rumi_core::protocol::TaskAction::Stop, text: None, from: None }
             if id == "fiction-task-2"
         ));
         assert!(!handle_cmd(

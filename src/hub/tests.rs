@@ -1007,6 +1007,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
         .send(&ClientMsg::TaskControl {
             id: first.clone(),
             action: rumi_core::protocol::TaskAction::Resume,
+            text: None,
             from: None,
         })
         .await;
