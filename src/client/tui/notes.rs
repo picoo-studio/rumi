@@ -52,7 +52,7 @@ pub(super) struct State {
     pub entries: Vec<Entry>,
     pub selected: Option<String>,
     pub filter: Filter,
-    /// 二级筛选：当前分类下按文件名前缀再收一层，`None` 表示「全部」（默认，不影响任何展示）。
+    /// 二级筛选：当前分类下按文件名的域词再收一层，`None` 表示「全部」（默认，不影响任何展示）。
     pub group: Option<String>,
     pub query: String,
     pub searching: bool,
@@ -78,46 +78,50 @@ impl State {
         self.searching || !self.query.is_empty()
     }
 
-    /// 当前分类、二级前缀与搜索词叠加下的条目，按修改时间倒序。
+    /// 当前分类、二级域词与搜索词叠加下的条目，按修改时间倒序。
     pub(super) fn visible(&self) -> impl Iterator<Item = &Entry> {
         let filter = self.filter;
         let group = self.group.as_deref();
         let query = self.query.as_str();
         self.entries.iter().filter(move |entry| {
             filter.matches(&entry.name)
-                && group.is_none_or(|group| {
-                    prefix_badge(stem(&entry.name)).is_some_and(|b| b.eq_ignore_ascii_case(group))
-                })
+                && group.is_none_or(|group| group_matches(group, &entry.name))
                 && query_matches(query, &entry.name)
         })
     }
 
-    /// 二级筛选项：当前分类下出现过的文件名前缀，`None` 打头表示「全部」。
-    /// 前缀不足两种时返回空，不给只有一种取值的列表占一行。
+    /// 二级筛选项：当前分类下出现两次及以上的文件名域词，`None` 打头表示「全部」。
+    /// 只出现一次的域词不立标签——它们本来就聚焦，立了反而把行挤满；不足两种时返回空，
+    /// 不给只有一种取值的列表占一行。
     pub(super) fn groups(&self) -> Vec<Option<String>> {
-        let mut badges: Vec<String> = Vec::new();
+        let mut keys: Vec<(String, usize)> = Vec::new();
         for entry in self
             .entries
             .iter()
             .filter(|entry| self.filter.matches(&entry.name))
         {
-            let Some(badge) = prefix_badge(stem(&entry.name)) else {
+            let Some(key) = group_key(stem(&entry.name)) else {
                 continue;
             };
-            if !badges.iter().any(|known| known.eq_ignore_ascii_case(badge)) {
-                badges.push(badge.to_string());
+            match keys
+                .iter_mut()
+                .find(|(known, _)| known.eq_ignore_ascii_case(key))
+            {
+                Some((_, count)) => *count += 1,
+                None => keys.push((key.to_string(), 1)),
             }
         }
-        if badges.len() < 2 {
+        keys.retain(|(_, count)| *count > 1);
+        if keys.len() < 2 {
             return Vec::new();
         }
-        badges.sort_by_key(|badge| badge.to_ascii_uppercase());
+        keys.sort_by_key(|(key, _)| key.to_ascii_uppercase());
         let mut groups = vec![None];
-        groups.extend(badges.into_iter().map(Some));
+        groups.extend(keys.into_iter().map(|(key, _)| Some(key)));
         groups
     }
 
-    /// 前缀在当前分类里还有效就留着，掉出可选集合就退回「全部」。
+    /// 域词在当前分类里还有效就留着，掉出可选集合就退回「全部」。
     fn prune_group(&mut self) {
         let Some(group) = self.group.as_deref() else {
             return;
@@ -209,9 +213,11 @@ impl State {
             self.filter = note_group(name);
             changed = true;
         }
-        if self.group.as_deref().is_some_and(|group| {
-            !prefix_badge(stem(name)).is_some_and(|b| b.eq_ignore_ascii_case(group))
-        }) {
+        if self
+            .group
+            .as_deref()
+            .is_some_and(|group| !group_matches(group, name))
+        {
             self.group = None;
             changed = true;
         }
@@ -262,7 +268,7 @@ pub(super) fn same_note(left: &str, right: &str) -> bool {
 /// 前缀与主题之间的分隔符，如 `P-主题`、`Archive-主题`。
 const PREFIX_SEP: char = '-';
 
-/// 文件名在第一个分隔符之前若全是 ASCII 字母，则作为前缀标记。
+/// 文件名开头的类型标记：第一个分隔符之前全是 ASCII 字母，如 `P`、`R`、`Archive`。
 pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
     let (head, rest) = stem.split_once(PREFIX_SEP)?;
     if rest.is_empty() {
@@ -273,6 +279,33 @@ pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// 二级筛选取的「第二个词」，也就是去掉类型标记（`P-`/`R-`/`Archive-`）之后的域词：
+/// `P-cron排队跳过` → `cron`，`P-max-qa-agent集成` → `max`，
+/// `Archive-自助餐-取舍表原件-01营业准备` → `自助餐`。
+/// 词到下一个分隔符或首个非 ASCII 字母为止，所以中文主题不会被切成碎块。
+pub(super) fn group_key(stem: &str) -> Option<&str> {
+    let rest = match prefix_badge(stem) {
+        Some(badge) => stem.get(badge.len() + 1..)?,
+        None => stem,
+    };
+    let head = rest.split(PREFIX_SEP).next().unwrap_or_default();
+    let ascii_end = head
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_alphanumeric())
+        .map_or(head.len(), |(index, _)| index);
+    let key = if ascii_end > 0 {
+        &head[..ascii_end]
+    } else {
+        head
+    };
+    (!key.is_empty()).then_some(key)
+}
+
+/// 分类、二级域词的叠加判定：`group` 为空表示「全部」。
+fn group_matches(group: &str, name: &str) -> bool {
+    group_key(stem(name)).is_some_and(|key| key.eq_ignore_ascii_case(group))
 }
 
 /// 文件名前缀归到筛选项：R- 是规则笔记，Archive- 是归档；
@@ -488,8 +521,8 @@ fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     });
 }
 
-/// 二级筛选行：当前分类下按文件名前缀细分，默认「全部」。
-/// 与分类行同构，只是标签换成了前缀名。
+/// 二级筛选行：当前分类下按域词（文件名第二个词）细分，默认「全部」。
+/// 与分类行同构，只是标签换成了域词。
 fn draw_groups(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
@@ -512,7 +545,7 @@ fn draw_groups(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         })
         .unwrap_or(0);
     let groups_for_action = groups.clone();
-    super::tasks::draw_filter_row(frame, ui, area, "前缀", &titles, selected, &|index| {
+    super::tasks::draw_filter_row(frame, ui, area, "分组", &titles, selected, &|index| {
         Action::NoteGroup(groups_for_action[index].clone())
     });
 }
@@ -557,7 +590,7 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.notes.offset = 0;
         return;
     }
-    // 有笔记时首行给筛选标签，前缀不止一种时再占一行，搜索激活或有关键字时再占一行，
+    // 有笔记时首行给分类标签，可分组的域词不止一个时再占一行，搜索激活或有关键字时再占一行，
     // 列表落在剩下的行里。
     let has_notes = !ui.tasks.notes.entries.is_empty();
     let mut body = if has_notes && area.height > 1 {
@@ -570,7 +603,7 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
     } else {
         area
     };
-    // 搜索框激活时前缀行让位：那几行列宽优先级给输入，搜完 Esc 就回来了。
+    // 搜索框激活时分组行让位：那几行列宽优先级给输入，搜完 Esc 就回来了。
     if body.height > 1 && !ui.tasks.notes.has_search_bar() && !ui.tasks.notes.groups().is_empty() {
         draw_groups(frame, ui, Rect { height: 1, ..body });
         body = Rect {
@@ -1061,28 +1094,31 @@ mod tests {
     }
 
     #[test]
-    fn group_filters_active_notes_by_prefix_and_defaults_to_all() {
+    fn group_filters_active_notes_by_second_word_and_defaults_to_all() {
         let mut state = State::default();
         state.set_entries(vec![
-            entry("P-plan.md", 20),
-            entry("A-area.md", 15),
-            entry("loose.md", 30),
+            entry("P-hub断连兜底.md", 20),
+            entry("A-hub重复心跳.md", 15),
+            entry("P-cron排队跳过.md", 12),
+            entry("P-cron补跑.md", 11),
+            entry("P-solo一件事.md", 18),
             entry("R-rule.md", 10),
         ]);
-        // 活跃里出现 P-/A- 两种前缀，二级筛选才会出现，「全部」排第一。
+        // 活跃里 hub、cron 各两篇才立标签，只出现一次的 solo 不占标签，「全部」排第一。
         assert_eq!(
             state.groups(),
-            vec![None, Some("A".to_string()), Some("P".to_string())]
+            vec![None, Some("cron".to_string()), Some("hub".to_string())]
         );
-        assert_eq!(names(&state), ["loose.md", "P-plan.md", "A-area.md"]);
-        state.set_group(Some("P".to_string()));
+        state.set_group(Some("hub".to_string()));
         assert_eq!(
             names(&state),
-            ["P-plan.md"],
-            "选具体前缀后无前缀条目不混进来"
+            ["P-hub断连兜底.md", "A-hub重复心跳.md"],
+            "选具体分组后同分类里别的域词不混进来"
         );
+        state.set_group(Some("cron".to_string()));
+        assert_eq!(names(&state), ["P-cron排队跳过.md", "P-cron补跑.md"]);
         state.set_group(None);
-        assert_eq!(names(&state), ["loose.md", "P-plan.md", "A-area.md"]);
+        assert_eq!(state.visible_len(), 5);
     }
 
     #[test]
@@ -1093,7 +1129,7 @@ mod tests {
             entry("P-other.md", 2),
             entry("R-rule.md", 3),
         ]);
-        // 活跃只有 P- 一种前缀：不给只有一种取值的列表白占一行。
+        // 活跃只有一处域词能出现两次，不足两种分组：不给只有一种取值的列表白占一行。
         assert!(state.groups().is_empty());
         state.set_filter(Filter::Resources);
         assert!(state.groups().is_empty());
@@ -1103,15 +1139,17 @@ mod tests {
     fn switching_category_prunes_group_that_no_longer_exists() {
         let mut state = State::default();
         state.set_entries(vec![
-            entry("P-plan.md", 1),
-            entry("A-area.md", 2),
-            entry("R-one.md", 3),
-            entry("R-two.md", 4),
+            entry("P-hub断连兜底.md", 1),
+            entry("A-hub重复心跳.md", 2),
+            entry("P-cron排队跳过.md", 3),
+            entry("P-cron补跑.md", 4),
+            entry("R-one.md", 5),
+            entry("R-two.md", 6),
         ]);
-        state.set_group(Some("A".to_string()));
-        assert_eq!(names(&state), ["A-area.md"]);
+        state.set_group(Some("hub".to_string()));
+        assert_eq!(names(&state), ["A-hub重复心跳.md", "P-hub断连兜底.md"]);
         state.set_filter(Filter::Resources);
-        assert_eq!(state.group, None, "新分类里没有 A- 前缀就退回全部");
+        assert_eq!(state.group, None, "新分类里没有 hub 域词就退回全部");
         assert_eq!(names(&state), ["R-one.md", "R-two.md"]);
     }
 
@@ -1194,6 +1232,34 @@ mod tests {
         assert_eq!(prefix_badge("PARA"), None);
         assert_eq!(prefix_badge("12-fictional"), None);
         assert_eq!(prefix_badge("fictional"), None);
+    }
+
+    #[test]
+    fn group_key_skips_type_marker_and_takes_second_word() {
+        // 类型标记（第一个词）不算分组。
+        assert_eq!(group_key("P-cron排队跳过"), Some("cron"));
+        assert_eq!(group_key("R-AIDE"), Some("AIDE"));
+        assert_eq!(group_key("P-max-qa-agent集成"), Some("max"));
+        assert_eq!(group_key("P-hub断连兜底"), Some("hub"));
+        // 中文主题整段算一个词，不被切成碎块。
+        assert_eq!(group_key("P-笔记写入守卫"), Some("笔记写入守卫"));
+        assert_eq!(
+            group_key("Archive-自助餐-取舍表原件-01营业准备"),
+            Some("自助餐")
+        );
+        // 没有类型标记时第一个词就是分组。
+        assert_eq!(group_key("笔记-hub"), Some("笔记"));
+        assert_eq!(group_key("loose"), Some("loose"));
+        assert_eq!(group_key("-"), None);
+    }
+
+    #[test]
+    fn group_matches_ignores_case_and_needs_same_word() {
+        assert!(group_matches("hub", "P-hub断连兜底.md"));
+        assert!(group_matches("HUB", "P-HUB兜底.md"));
+        assert!(!group_matches("hub", "P-hubxy兜底.md"));
+        assert!(!group_matches("P", "P-hub兜底.md"), "类型标记不当分组");
+        assert!(!group_matches("hub", "loose.md"));
     }
 
     #[test]

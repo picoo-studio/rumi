@@ -3863,27 +3863,27 @@ fn set_note_filter(ui: &mut UiState, filter: super::notes::Filter) {
     ui.tasks.detail_scroll = 0;
     ui.tasks.hits.clear();
     ui.toast = format!(
-        "笔记 · {}（f/F 切分类 · g/G 切前缀 · / 搜索）",
+        "笔记 · {}（f/F 切分类 · g/G 切分组 · / 搜索）",
         filter.label()
     );
 }
 
-/// 笔记二级筛选：在当前分类里按文件名前缀再收一层。
+/// 笔记二级筛选：在当前分类里按域词（文件名第二个词）再收一层。
 fn set_note_group(ui: &mut UiState, group: Option<String>) {
     ui.tasks.notes.set_group(group);
     ui.tasks.detail_scroll = 0;
     ui.tasks.hits.clear();
     ui.toast = format!(
-        "笔记 · 前缀 {}（g/G 切前缀）",
+        "笔记 · 分组 {}（g/G 切分组）",
         ui.tasks.notes.group.as_deref().unwrap_or("全部")
     );
 }
 
-/// g/G 在前缀标签之间前后循环；前缀不足两种时原地不动。
+/// g/G 在分组标签之间前后循环；可选分组不足两种时原地不动。
 pub(super) fn notes_group_key(ui: &mut UiState, back: bool) {
     let groups = ui.tasks.notes.groups();
     if groups.is_empty() {
-        ui.toast = "当前分类只有一种前缀".into();
+        ui.toast = "当前分类没有可切的分组".into();
         return;
     }
     let current = groups
@@ -5530,7 +5530,7 @@ mod ruminations_tests {
     }
 
     #[test]
-    fn notes_prefix_row_filters_by_group_and_click_works() {
+    fn notes_group_row_filters_by_second_word_and_click_works() {
         let mut ui = super::super::tests::sample();
         seed(&mut ui);
         let note = |name: &str, mtime: i64| super::super::notes::Entry {
@@ -5539,54 +5539,61 @@ mod ruminations_tests {
             mtime,
             priority: 0,
         };
+        // 两个域词各两篇：hub、cron；类型标记 P-/A- 不立标签。
         ui.tasks.notes.set_entries(vec![
-            note("P-one.md", 1_700_000_100),
-            note("A-two.md", 1_700_000_200),
-            note("P-three.md", 1_700_000_300),
+            note("P-hub断连兜底.md", 1_700_000_100),
+            note("A-hub重复心跳.md", 1_700_000_200),
+            note("P-cron排队跳过.md", 1_700_000_300),
+            note("P-cron补跑.md", 1_700_000_400),
         ]);
         let rows = render_rows_at(&mut ui, 160, 30);
         let text = rows.join("\n");
         let compact: String = text.chars().filter(|c| *c != ' ').collect();
-        assert!(compact.contains("前缀"), "前缀二级行要有标签：{text}");
+        assert!(compact.contains("分组"), "分组二级行要有标签：{text}");
         assert!(compact.contains("全部"), "{text}");
+        assert!(
+            compact.contains("hub") && compact.contains("cron"),
+            "{text}"
+        );
         // 二级行排在分类行下面一行。
         let flat = |row: &String| -> String { row.chars().filter(|c| *c != ' ').collect() };
         let group_row = rows
             .iter()
-            .position(|row| flat(row).contains("前缀"))
-            .unwrap_or_else(|| panic!("前缀行缺失：{text}"));
-        let class_row = group_row.checked_sub(1).expect("前缀行要在分类行下面");
+            .position(|row| flat(row).contains("分组"))
+            .unwrap_or_else(|| panic!("分组行缺失：{text}"));
+        let class_row = group_row.checked_sub(1).expect("分组行要在分类行下面");
         let class_text = flat(&rows[class_row]);
         assert!(
             class_text.contains("分类") && class_text.contains("活跃"),
             "二级筛选要紧跟在活跃下方：{text}"
         );
 
-        // 点 A 标签：只剩 A- 前缀的笔记。
-        ui.tasks.notes.set_entries(vec![
-            note("P-one.md", 1_700_000_100),
-            note("A-two.md", 1_700_000_200),
-            note("P-three.md", 1_700_000_300),
-        ]);
+        // 点 cron 标签：只剩 cron 那两篇。
         render_rows_at(&mut ui, 160, 30);
         let (rect, _) = ui
             .tasks
             .hits
             .iter()
             .find(|(_, action)| {
-                matches!(action, Action::NoteGroup(group) if group.as_deref() == Some("A"))
+                matches!(action, Action::NoteGroup(group) if group.as_deref() == Some("cron"))
             })
-            .expect("前缀标签要可点");
+            .expect("分组标签要可点");
         let (x, y) = (rect.x + 1, rect.y);
         click_modified(&mut ui, None, x, y, crossterm::event::KeyModifiers::NONE);
-        assert_eq!(ui.tasks.notes.group.as_deref(), Some("A"));
-        let text = render_rows_at(&mut ui, 160, 30).join("\n");
-        assert!(text.contains("A-two"), "{text}");
-        assert!(!text.contains("P-one"), "{text}");
+        assert_eq!(ui.tasks.notes.group.as_deref(), Some("cron"));
+        // 列表可见高度只有一行，拦下的结果直接看状态，不靠整屏文本。
+        let visible: Vec<String> = ui
+            .tasks
+            .notes
+            .visible_entries()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(visible, ["P-cron补跑.md", "P-cron排队跳过.md"]);
 
-        // g 按 全部 → A → P → 全部 循环。
+        // g 按 全部 → cron → hub → 全部 循环。
         notes_group_key(&mut ui, false);
-        assert_eq!(ui.tasks.notes.group.as_deref(), Some("P"));
+        assert_eq!(ui.tasks.notes.group.as_deref(), Some("hub"));
         notes_group_key(&mut ui, false);
         assert_eq!(ui.tasks.notes.group, None, "再按一次 g 回到全部");
     }
