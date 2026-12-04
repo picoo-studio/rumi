@@ -205,7 +205,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：状态、分派与正式验收。start 用于启动计划中、排队、暂停、阻塞或已取消的任务；resume 从首个未完成步骤继续暂停、阻塞、失败或已完成的任务（已取消任务须用 start）；stop 结束任务，cancel 是 stop 的别名。verify 写入带证据的正式验收结论：acceptance_result[].text 必须与任务卡 acceptance 原文逐字一致（仅容忍首尾空白），step 只能填卡片上已有的步骤号；被拒后整条复制原文重发，不改写措辞。运行中的任务须先停止才能 reassign；已完成任务不能 reassign。没有 continue action；正在执行的任务不要对自己 resume/start。在任务里 create 的新任务，提出人记为工作区主人；工作区主人提出的任务，rumi 可以代主人续跑（resume/start/handoff），提出人不变；from 通常省略。"
+        "管理跨会话持久任务：建卡、分派、状态与验收。resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号，被拒就整条复制原文重发；运行中的任务先 stop 才能 reassign。from 通常省略。"
     }
 
     fn parameters(&self) -> Value {
@@ -214,46 +214,46 @@ impl Tool for Task {
             "additionalProperties":false,
             "properties":{
                 "action":{"type":"string","enum":["create","list","board","show","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
-                "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
-                "text":{"type":"string","description":"Task text for create; optional note for handoff; stop 时为结案理由，写进任务卡结果（不传则不改原结果）"},
-                "assignee_bot":{"type":"string","description":"Optional assignee for create, and the target for handoff/reassign: rumi or a bot name. Omit to let the hub pick; rumi when nobody is online"},
-                "to":{"type":"string","description":"Optional DM target"},
-                "priority":{"type":"integer","description":"Optional task priority"},
-                "resources":{"type":"array","items":{"type":"string"}},
-                "depends_on":{"type":"array","items":{"type":"string"}},
-                "limit":{"type":"integer","minimum":1},
-                "done_limit":{"type":"integer","minimum":1,"description":"Optional done rows limit for board"},
-                "kind":{"type":"string","description":"Link kind for action=link: aide|note|pr 等；note 的 reference 为笔记名"},
-                "reference":{"type":"string","description":"Link reference for action=link；kind=aide 时可填 session_id"},
-                "open":{"type":"string","description":"Open command/url for action=link"},
-                "label":{"type":"string","description":"Link label for action=link"},
-                "session_id":{"type":"string","description":"AIDE session ID for action=link with kind=aide（也可放在 reference）"},
-                "conclusion":{"type":"string","description":"Optional AIDE session association conclusion"},
-                "document_paths":{"type":"array","items":{"type":"string"},"description":"Optional AIDE document paths to associate"},
-                "choice":{"type":"string","description":"action=answer 可选"},
-                "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
-                "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
-                "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
-                "from":{"type":"string","description":"通常省略：默认取任务提出人。只在代他人操作时填人名，不能填执行者名，不能含 /"},
-                "include_deleted":{"type":"boolean","description":"action=list：软删卡（deleted=true）是否一并列出，默认 false；开启后每行多一个 deleted 字段"}
+                "task_id":{"type":"string","description":"任务 ID"},
+                "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
+                "assignee_bot":{"type":"string","description":"创建、交接或改派的目标 bot"},
+                "to":{"type":"string","description":"可选私信目标"},
+                "priority":{"type":"integer","description":"任务优先级"},
+                "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
+                "depends_on":{"type":"array","items":{"type":"string"},"description":"前置任务"},
+                "limit":{"type":"integer","minimum":1,"description":"列表数量上限"},
+                "done_limit":{"type":"integer","minimum":1,"description":"看板已完成数量上限"},
+                "kind":{"type":"string","description":"关联类型，如 aide、note 或 pr"},
+                "reference":{"type":"string","description":"关联对象名称或 ID"},
+                "open":{"type":"string","description":"关联打开地址"},
+                "label":{"type":"string","description":"关联标签"},
+                "session_id":{"type":"string","description":"AIDE 会话 ID"},
+                "conclusion":{"type":"string","description":"AIDE 会话关联结论"},
+                "document_paths":{"type":"array","items":{"type":"string"},"description":"关联文档路径"},
+                "choice":{"type":"string","description":"待确认问题的选项"},
+                "question_id":{"type":"string","description":"待确认问题 ID"},
+                "version":{"type":"string","description":"待确认版本"},
+                "submission_id":{"type":"string","description":"回答提交 ID"},
+                "from":{"type":"string","description":"代操作人的姓名；通常省略"},
+                "include_deleted":{"type":"boolean","description":"list 是否包含已删除任务"}
             },
             "required":["action"]
         });
         schema["properties"]["acceptance"] = json!({
             "type":"array",
-            "description":"create 时的验收清单，逐条写入卡片 acceptance；verify 会按原文逐字比对，建卡后不可修改（update 不收该字段，要换验收项就另建承接卡）",
+            "description":"创建任务时的验收项",
             "items":{"type":"string"}
         });
         schema["properties"]["acceptance_result"] = json!({
             "type":"array",
-            "description":"Official acceptance conclusions for action=verify; each item needs the agreed text, result, and evidence. An empty list clears previous conclusions.",
+            "description":"verify 操作的验收结论",
             "items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
-                    "text":{"type":"string","description":"Agreed acceptance item text"},
+                    "text":{"type":"string","description":"验收项原文"},
                     "result":{"type":"string","enum":["pass","fail","unverified"]},
-                    "evidence":{"type":"string"},
-                    "step":{"type":"integer","minimum":1,"description":"Optional matching step number"}
+                    "evidence":{"type":"string","description":"验收证据"},
+                    "step":{"type":"integer","minimum":1,"description":"对应步骤号"}
                 },
                 "required":["text","result","evidence"]
             }
@@ -1795,7 +1795,7 @@ mod tests {
         assert!(schema["properties"]["acceptance"]["description"]
             .as_str()
             .unwrap()
-            .contains("建卡后不可修改"));
+            .contains("创建任务时的验收项"));
         let data = crate::test_util::scratch();
         install_hub_dispatch(Arc::new(|request| match request {
             TaskToolRequest::Create { acceptance, .. } => {

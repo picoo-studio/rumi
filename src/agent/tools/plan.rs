@@ -168,20 +168,20 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "维护当前工作会话的内存计划：目标、范围、步骤、进度和待检查清单。步骤只留没做的：做完的从 items 移除；每轮收尾把这一轮真正做完的写进任务卡 result 的「已做」，每条带落点（文件/提交/卡号），没做的留在「还差」。"
+        "维护当前会话的目标、范围、步骤、进度和验收项。"
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "description": "动作与目标，一句话"},
-                "scope": {"type": "string", "description": "范围：改哪里、落点"},
+                "goal": {"type": "string", "description": "目标，一句话"},
+                "scope": {"type": "string", "description": "修改范围"},
                 "no_go": {"type": "array", "items": {"type": "string"}, "description": "禁区"},
                 "acceptance": {"type": "array", "items": {"type": "string"}, "description": "待验清单，不含通过或失败结论"},
                 "items": {
                     "type": "array", "maxItems": 32,
-                    "description": "当前会话步骤快照；最多一个 running。完成步骤只表示计划进度。",
+                    "description": "当前步骤",
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {

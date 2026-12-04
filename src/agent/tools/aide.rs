@@ -58,7 +58,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话，用 session_id 标识。绑定任务的会话只在我们这边还没发过消息时允许 send 一次（AIDE 自己的欢迎语不算），之后 send/answer 都会被拒；任务卡待确认项走 rumi_task.answer，AIDE 追问由用户在 Ruminations 回复。answer 会先回读服务端待确认提问，自动带上 question_id；会话不在待确认状态、或回答和选项不匹配时直接报错，别重复重试。create 只收 title。操作结果只表示工具返回的状态，不代表工作已完成或获得最终回复。"
+        "管理 AIDE 会话和消息。绑定任务的会话只在还没发过消息时允许 send 一次，之后 send／answer 会被拒；任务卡的待确认项走 rumi_task.answer。create 只收 title；answer 自动带 question_id，不在待确认状态或与选项不符时直接报错，别重试。工具返回不代表工作已完成。"
     }
 
     fn parameters(&self) -> Value {
@@ -624,8 +624,10 @@ mod tests {
     fn description_contains_fact_boundaries() {
         let tool = Aide;
         let description = tool.description();
-        assert!(description.contains("不代表工作已完成或获得最终回复"));
-        assert!(description.contains("之后 send/answer 都会被拒"));
+        // 描述可以改措辞，但事实边界（被拒条件、返回不代表完成）不能丢。
+        assert!(description.contains("send 一次"), "{description}");
+        assert!(description.contains("会被拒"), "{description}");
+        assert!(description.contains("不代表工作已完成"), "{description}");
         let schema = tool.parameters().to_string();
         assert!(!schema.contains("magic_link"), "{schema}");
         assert!(schema.contains("session_id"));

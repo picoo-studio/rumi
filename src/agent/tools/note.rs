@@ -849,7 +849,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P-、R- 与其他都 ≤8KB，到线不是拆「-续」，而是按序三步：删冗余 → 重组 → 按概念拆成各自的篇（名字只能带汉字/字母/数字/空格/._-，括号会被拒）；不把超限整篇落盘。R- 只有写了 `summary:` 才进开场注入，纯概念词条不写 summary 即不占预算（正文按需 get）。单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
+        "管理持久笔记和长期规则；普通笔记建议不超过 8KB，超过时按概念拆分，单篇最多 32KB。"
     }
 
     fn parameters(&self) -> Value {
@@ -859,36 +859,36 @@ impl super::Tool for Note {
                 "action": {
                     "type": "string",
                     "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"],
-                    "description": "write 新建或整篇覆盖；edit 按原文精确替换一处；rename 整理名字；merge 多篇合成一篇；delete 删除不要的笔记；get 读全文；list 列目录（R- 规则按 priority 高→低排在前面，其余按修改时间新→旧）"
+                    "description": "操作类型"
                 },
                 "name": {
                     "type": "string",
-                    "description": "笔记名（字母数字开头，可含空格/._-，≤120 字节；缺 .md 自动补）。write/edit/rename/delete/get 使用。"
+                    "description": "笔记名"
                 },
                 "new_name": {
                     "type": "string",
-                    "description": "新笔记名（rename 必填，校验规则与 name 相同；已存在则报错，不会覆盖）"
+                    "description": "重命名后的笔记名"
                 },
                 "sources": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "要合并的源笔记名（merge 必填，至少一个，须已存在）"
+                    "description": "合并的源笔记"
                 },
                 "target": {
                     "type": "string",
-                    "description": "合并后的笔记名（merge 必填；可以是其中一个源，若是新名字则不能与已有非源笔记冲突）"
+                    "description": "合并后的笔记名"
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P-、R- 或其他超 8KB 时先删冗余、再按概念拆成独立篇（禁开「-续」）；超限仍会写入，只带 warn，工具不代拆）"
+                    "description": "笔记全文"
                 },
                 "old_text": {
                     "type": "string",
-                    "description": "要替换的原文（edit 必填，非空，须与笔记中一段完全一致，且只出现一次）"
+                    "description": "要替换的原文"
                 },
                 "new_text": {
                     "type": "string",
-                    "description": "替换后的文本（edit 必填；可以较短，但不能让整篇变成空文）"
+                    "description": "替换后的文本"
                 }
             },
             "required": ["action"]
@@ -1397,21 +1397,14 @@ mod tests {
     #[test]
     fn description_tells_you_to_split_by_concept_before_writing() {
         let desc = Note.description();
-        // 限额与拆法都写进描述，模型在写之前就知道，而不是写完才看 warn。
-        assert!(desc.contains("写前定长"), "{desc}");
+        assert!(desc.contains("建议不超过"), "{desc}");
         assert!(desc.contains("8KB"), "{desc}");
-        assert!(desc.contains("按概念拆"), "{desc}");
-        assert!(desc.contains("禁开") || desc.contains("不是拆"), "{desc}");
-        assert!(
-            desc.contains("summary") && desc.contains("不占预算"),
-            "纯概念词条不写 summary 的口径要写在描述里：{desc}"
-        );
+        assert!(desc.contains("按概念拆分"), "{desc}");
         let params = Note.parameters();
         let content = params["properties"]["content"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(content.contains("按概念拆"), "{content}");
-        assert!(content.contains("禁开"), "{content}");
+        assert_eq!(content, "笔记全文");
     }
 
     #[test]

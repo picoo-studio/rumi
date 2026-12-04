@@ -167,7 +167,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "管理已配置的 bot 身份、普通会话和 bot 间消息。start_session 只打开普通会话。send 仅用于非任务会话中的 bot 间通知；任务会话中拒绝发送。"
+        "管理 bot 身份、会话和消息。start_session 只开普通会话；任务会话里拒绝 send，任务交流走 rumi_task。"
     }
 
     fn parameters(&self) -> Value {
@@ -176,18 +176,18 @@ impl Tool for Bot {
             "additionalProperties":false,
             "properties":{
                 "action":{"type":"string","enum":["create","list","get","update","archive","start_session","stop_session","list_sessions","send","list_messages"]},
-                "bot":{"type":"string","description":"bot 名（1-24，不含空白和 /）"},
+                "bot":{"type":"string","description":"bot 名"},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
-                "include_archived":{"type":"boolean","description":"list 是否包含已归档 bot"},
-                "session_id":{"type":"string","description":"会话 ID（stop_session）"},
-                "title":{"type":"string","description":"会话标题（start_session）"},
-                "context":{"type":"string","description":"会话上下文摘要（start_session）"},
-                "task_id":{"type":"string","description":"list_messages 过滤（遗留记录）；start_session/send 不再接受"},
-                "from_bot":{"type":"string","description":"发送方 bot（send/list_messages）"},
-                "to_bot":{"type":"string","description":"接收方 bot（send/list_messages）"},
-                "text":{"type":"string","description":"消息正文（send）"},
-                "limit":{"type":"integer","minimum":1,"maximum":200}
+                "include_archived":{"type":"boolean","description":"是否包含已归档 bot"},
+                "session_id":{"type":"string","description":"会话 ID"},
+                "title":{"type":"string","description":"会话标题"},
+                "context":{"type":"string","description":"会话摘要"},
+                "task_id":{"type":"string","description":"任务 ID"},
+                "from_bot":{"type":"string","description":"发送方 bot"},
+                "to_bot":{"type":"string","description":"接收方 bot"},
+                "text":{"type":"string","description":"消息正文"},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"返回数量上限"}
             },
             "required":["action"]
         })

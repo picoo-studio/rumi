@@ -18,14 +18,14 @@ impl Tool for Reach {
     }
 
     fn description(&self) -> &'static str {
-        "Single entry for devices and reachability. Omit target to list exact device targets on the current hub; pass a target to reach that machine. Hub is tried first and fallback is chosen internally; callers do not choose routing."
+        "设备与可达性的唯一入口：省略 target 列出可访问设备，传 target 连到那台机器；路由在内部选定。"
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "target":{"type":"string","description":"Exact machine or agent target; omit to list hub device targets"}
+                "target":{"type":"string","description":"设备或 Agent 名称；省略时列出可访问设备"}
             }
         })
     }
@@ -177,6 +177,7 @@ mod tests {
         );
         let params = Reach.parameters();
         assert!(!params.to_string().contains("required"));
-        assert!(Reach.description().contains("Omit target to list"));
+        // 措辞会调整，只固定语义：省略 target 就列设备清单，不强制要 target。
+        assert!(Reach.description().contains("省略 target 列出"));
     }
 }

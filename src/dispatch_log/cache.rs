@@ -301,7 +301,10 @@ mod tests {
             std::fs::write(&path, "one\ntwo\n").unwrap();
         });
         assert_eq!(stamp(&jobs), first, "追加写不该改动目录 stamp");
-        assert!(rows(&data).is_some_and(|rows| rows.len() == 1), "首次写入要入账");
+        assert!(
+            rows(&data).is_some_and(|rows| rows.len() == 1),
+            "首次写入要入账"
+        );
 
         persisted(&data, ev("1a0", "done"), || {
             std::fs::write(&path, "one\ntwo\nthree\n").unwrap();

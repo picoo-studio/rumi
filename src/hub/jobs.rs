@@ -2112,7 +2112,11 @@ impl Inner {
                         who,
                         &task.job_id,
                         // 结案理由只给 stop 用；pause 照旧记「手动暂停」。
-                        if action == TaskAction::Stop { text } else { None },
+                        if action == TaskAction::Stop {
+                            text
+                        } else {
+                            None
+                        },
                     )
                 });
                 if let Err(error) = persist {
@@ -5630,7 +5634,10 @@ mod progress_query_tests {
                 .expect("带结案理由的 stop 该成功");
             let noted = task::load(&data, "fiction-stop-note").unwrap();
             assert_eq!(noted.status, TaskStatus::Cancelled);
-            assert_eq!(noted.result, "改由新卡承接，本卡收口", "结案理由要落进 result");
+            assert_eq!(
+                noted.result, "改由新卡承接，本卡收口",
+                "结案理由要落进 result"
+            );
 
             inner
                 .control_task(

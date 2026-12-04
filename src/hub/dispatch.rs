@@ -1348,10 +1348,7 @@ impl Inner {
                 self.send_to(name, &msg);
             }
             ClientMsg::TaskControl {
-                id,
-                action,
-                text,
-                ..
+                id, action, text, ..
             } => {
                 if let Err(message) = self.control_task(&who, &id, action, text.as_deref()) {
                     self.send_to(name, &ServerMsg::Err { message });

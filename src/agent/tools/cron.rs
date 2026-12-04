@@ -82,7 +82,7 @@ impl Tool for Cron {
     }
 
     fn description(&self) -> &'static str {
-        "管理定时任务：增删改查、试运行和归档清理（clean_plan/clean_archive/clean_verify/clean_remove 是独立的清理操作，不属常规动作）。新建或更新后按计划直接运行，不需要放行。from 通常省略：create 记为工作区主人，其余动作默认用创建人。工作区主人和代主人执行的 rumi 可以对任何人建的定时任务做全部动作（update/run/dry/pause/resume/delete）；其他用户只能管理自己创建的。 update 的 patch 传 {\"self_heal\":{}} 把定时任务设为自愈复盘：到点先由代码按工具失败签名汇总（默认近 24 小时、同一签名≥3 次或≥2 个会话），只有新签名才派给模型复盘，错过运行总会补跑一次；可选 window_hours/min_count/min_threads，传 {\"self_heal\":null} 取消。"
+        "管理定时任务：增删改查、试运行和归档清理；新建或更新后按计划直接运行。工作区主人可管任何人建的，其他用户只能管自己建的。update 的 patch 传 {\"self_heal\":{}} 设为自愈复盘（可给 window_hours／min_count／min_threads，传 null 取消）。"
     }
 
     fn parameters(&self) -> Value {
@@ -91,12 +91,12 @@ impl Tool for Cron {
             "additionalProperties":false,
             "properties":{
                 "action":{"type":"string","enum":["list","show","create","update","run","dry","pause","resume","delete","builtin","clean_plan","clean_archive","clean_verify","clean_remove"]},
-                "id":{"type":"string","description":"cron id for show/update/run/dry/pause/resume/delete"},
-                "from":{"type":"string","description":"通常省略。只在代他人操作时填人名；不要填设备名或 rumi"},
-                "date":{"type":"string","description":"YYYY-MM-DD for clean_archive/clean_verify/clean_remove"},
-                "name":{"type":"string","description":"builtin template name; currently daily-archive"},
-                "def":{"type":"object","description":"full cron definition for create"},
-                "patch":{"type":"object","description":"partial cron update patch for update"}
+                "id":{"type":"string","description":"定时任务 ID"},
+                "from":{"type":"string","description":"代操作人的姓名；通常省略"},
+                "date":{"type":"string","description":"归档清理日期，格式 YYYY-MM-DD"},
+                "name":{"type":"string","description":"内置模板名"},
+                "def":{"type":"object","description":"新建定时任务的完整配置"},
+                "patch":{"type":"object","description":"定时任务更新内容"}
             },
             "required":["action"]
         })

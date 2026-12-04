@@ -389,9 +389,7 @@ fn scoped_tool_description(base: &str) -> String {
     let root = std::env::current_dir()
         .map(|dir| dir.display().to_string())
         .unwrap_or_else(|_| "当前工作目录".into());
-    format!(
-        "{base} 只能访问 {root} 内的路径（绝对路径也必须在这个目录里）；这个目录之外的文件（例如其他 git worktree）请用 shell 读写。这个目录限制不是安全边界。"
-    )
+    format!("{base}；仅访问 {root} 内路径，目录外用 shell；此限制不是安全边界。")
 }
 
 /// shell 只认字符串 `command`。模型常见的写法（cmd/script、argv 数组）在这里归一，
@@ -437,7 +435,7 @@ fn shell_quote(word: &str) -> String {
 
 fn shell_tool_description(timeout: ShellTimeoutSettings) -> String {
     format!(
-        "Run shell commands in the local workspace. Pass the whole command line as the string `command` (run with sh -c); optional `cwd` and `timeout_secs`. Default timeout is {}s; pass timeout_secs for longer commands (max {}s).",
+        "在工作区执行 shell 命令：整行命令作为字符串 command 传入（sh -c 执行），可给 cwd 与 timeout_secs；默认超时 {} 秒，最大 {} 秒。",
         timeout.default_secs, timeout.max_secs
     )
 }

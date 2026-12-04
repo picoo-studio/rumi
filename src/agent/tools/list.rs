@@ -85,9 +85,7 @@ impl Tool for BoundedList {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        format!(
-            "List files/directories under a target path. Defaults to depth {DEFAULT_DEPTH}, never deeper than {MAX_DEPTH}, and keeps at most {DEFAULT_LIMIT} entries (hard max {MAX_LIMIT}); traversal stops as soon as the limit is reached. Entries are relative to the listed directory, one per line, directories end with `/`. Recursion skips noisy descendants (.git, target, node_modules, etc.); narrow with path/depth/limit/glob."
-        )
+        format!("列出工作区文件和目录，目录以 `/` 结尾；默认深度 {DEFAULT_DEPTH}，最多 {MAX_DEPTH}；默认最多 {DEFAULT_LIMIT} 项，到上限即停，跳过 .git、target 等噪声目录。")
     }
 
     fn parameters(&self) -> Value {
@@ -96,26 +94,26 @@ impl Tool for BoundedList {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Directory to list, relative to workspace root. Defaults to current directory."
+                    "description": "目录；相对于工作区根目录"
                 },
                 "depth": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": format!("How many levels to recurse. Defaults to {DEFAULT_DEPTH}; values above {MAX_DEPTH} are clamped.")
+                    "description": format!("递归深度，默认 {DEFAULT_DEPTH}")
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": format!("Maximum entries to return. Defaults to {DEFAULT_LIMIT}; values above {MAX_LIMIT} are clamped.")
+                    "description": format!("返回数量上限，默认 {DEFAULT_LIMIT}")
                 },
                 "hidden": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include dot-prefixed entries."
+                    "description": "包含隐藏文件"
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Simple wildcard filter supporting `*` and `?`."
+                    "description": "文件名通配符"
                 }
             },
             "additionalProperties": false
