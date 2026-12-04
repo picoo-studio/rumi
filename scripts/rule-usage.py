@@ -204,7 +204,7 @@ VIOLATION_MAP = {
     "验收门禁": ("task:no_acceptance",),
 }
 
-NOTE_LINES = (("R-", 6 * 1024), ("P-", 5 * 1024))
+NOTE_LINES = (("R-", 6 * 1024), ("P-", 8 * 1024))
 
 
 def count_violations(notes, log):

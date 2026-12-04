@@ -54,8 +54,8 @@ PREAMBLE_HEADER = "## 规则笔记\n"
 PREAMBLE_HINT = "需要全文时用 rumi_note 读。\n"
 SUMMARY_MAX_CHARS = 80
 ITEM_OVERHEAD = 2 + 1 + 1  # "- " + "：" + "\n"
-R_LINE = 6 * 1024  # R- 允许到 6KB（P- 5KB、其他 8KB）
-P_LINE = 5 * 1024
+R_LINE = 6 * 1024  # R- 允许到 6KB（P- 与其他 8KB）
+P_LINE = 8 * 1024
 OTHER_LINE = 8 * 1024
 SIZE_TOL = 50
 

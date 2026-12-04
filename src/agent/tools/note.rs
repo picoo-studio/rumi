@@ -27,8 +27,8 @@ const MAX_LIST_ENTRIES: usize = 200;
 const MAX_NOTES: usize = 500;
 /// R- 规则笔记正文的软阈值：开场只注入 summary 行，正文在 `get` 时才进上下文。
 const WARN_RULE_BYTES: usize = 6 * 1024;
-/// P- 项目笔记的软阈值：有终点的进行项，超了就该压缩或拆篇，否则读完成本高、拆不动。
-const WARN_PROJECT_BYTES: usize = 5 * 1024;
+/// P- 项目笔记的软阈值：与通用阈值同为 8KB，超线只报 P- 一条；先删冗余，再按概念拆篇。
+const WARN_PROJECT_BYTES: usize = 8 * 1024;
 /// 目录总量软预算。
 const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -145,7 +145,7 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     if is_project_name(&file) {
         if bytes > WARN_PROJECT_BYTES {
             warns.push(format!(
-                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
+                "P- 项目笔记已 {bytes} 字节，超过 8KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
             ));
         }
     } else if bytes > WARN_CONTENT_BYTES {
@@ -848,7 +848,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- ≤5KB、R- ≤6KB、其他 ≤8KB，到线不是拆「-续」，而是按序三步：删冗余 → 重组 → 按概念拆成各自的篇（名字只能带汉字/字母/数字/空格/._-，括号会被拒）；不把超限整篇落盘。R- 只有写了 `summary:` 才进开场注入，纯概念词条不写 summary 即不占预算（正文按需 get）。单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
+        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- 与其他 ≤8KB、R- ≤6KB，到线不是拆「-续」，而是按序三步：删冗余 → 重组 → 按概念拆成各自的篇（名字只能带汉字/字母/数字/空格/._-，括号会被拒）；不把超限整篇落盘。R- 只有写了 `summary:` 才进开场注入，纯概念词条不写 summary 即不占预算（正文按需 get）。单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
     }
 
     fn parameters(&self) -> Value {
@@ -879,7 +879,7 @@ impl super::Tool for Note {
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 超 5KB、R- 超 6KB、其他超 8KB 时先删冗余、再按概念拆成独立篇（禁开「-续」）；超限仍会写入，只带 warn，工具不代拆）"
+                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 或其他超 8KB、R- 超 6KB 时先删冗余、再按概念拆成独立篇（禁开「-续」）；超限仍会写入，只带 warn，工具不代拆）"
                 },
                 "old_text": {
                     "type": "string",
@@ -1365,13 +1365,19 @@ mod tests {
         let warns = write_warnings(&notes, "R-demo.md", WARN_RULE_BYTES + 1);
         assert!(warns.iter().any(|w| w.contains("R- 规则笔记")), "{warns:?}");
         write_note(&notes, "P-demo", "body\n").unwrap();
+        // R- 的 6KB 线不作用于 P-：6KB+1 的 P- 此时一条提示都不该有。
         let warns = write_warnings(&notes, "P-demo.md", WARN_RULE_BYTES + 1);
         assert!(
             !warns.iter().any(|w| w.contains("R- 规则笔记")),
             "{warns:?}"
         );
+        assert!(
+            !warns.iter().any(|w| w.contains("P- 项目笔记")),
+            "{warns:?}"
+        );
+        let warns = write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES + 1);
         assert!(warns.iter().any(|w| w.contains("P- 项目笔记")), "{warns:?}");
-        // P- 限额比通用阈值紧：5KB 以内不提示，超过就提示压缩或拆篇。
+        // P- 与通用阈值同为 8KB：超线只报 P- 一条，不重复报通用提示。
         assert!(write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES).is_empty());
         assert!(!write_warnings(&notes, "P-demo.md", WARN_PROJECT_BYTES + 1).is_empty());
         // 通用 8KB 提示不重复报在 P- 上，避免同一篇两条阈值提示。
@@ -1387,7 +1393,7 @@ mod tests {
         let desc = Note.description();
         // 限额与拆法都写进描述，模型在写之前就知道，而不是写完才看 warn。
         assert!(desc.contains("写前定长"), "{desc}");
-        assert!(desc.contains("5KB"), "{desc}");
+        assert!(desc.contains("8KB"), "{desc}");
         assert!(desc.contains("按概念拆"), "{desc}");
         assert!(desc.contains("禁开") || desc.contains("不是拆"), "{desc}");
         assert!(
@@ -1467,7 +1473,7 @@ mod tests {
         );
         assert_eq!(MAX_CONTENT_BYTES, 32 * 1024);
         assert_eq!(WARN_CONTENT_BYTES, 8 * 1024);
-        assert_eq!(WARN_PROJECT_BYTES, 5 * 1024);
+        assert_eq!(WARN_PROJECT_BYTES, 8 * 1024);
         assert_eq!(MAX_READ_BYTES, 128 * 1024);
     }
 
