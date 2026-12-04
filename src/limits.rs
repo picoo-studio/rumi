@@ -1,6 +1,7 @@
 //! 执行位上限的唯一解析处：hub 调度、池视图、客户端本地队列共用这一份。
-//! 可选 `{data}/execution-nodes.json`：`{"default":8,"nodes":{"owner/device":2},"cron":1}`。
+//! 可选 `{data}/execution-nodes.json`：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`。
 //! 生效值按「本机节点名 > default > BACKGROUND_SLOTS」取；0 或非法配置返回错误，不派发。
+//! 对话 lane 不单列配额：缺省跟任务 lane 同容量（`session` 只在要单独收紧时写）。
 //! 配置文件只在这里读：别的模块别再自己解析一遍。
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ pub(crate) struct NodeLimits {
     default: Option<usize>,
     nodes: HashMap<String, usize>,
     cron: Option<usize>,
+    session: Option<usize>,
 }
 
 impl NodeLimits {
@@ -34,7 +36,11 @@ impl NodeLimits {
         };
         let limits: Self = serde_json::from_slice(&bytes)
             .map_err(|error| format!("节点执行位配置无效：{error}"))?;
-        if limits.default == Some(0) || limits.nodes.values().any(|limit| *limit == 0) {
+        if limits.default == Some(0)
+            || limits.cron == Some(0)
+            || limits.session == Some(0)
+            || limits.nodes.values().any(|limit| *limit == 0)
+        {
             return Err("节点执行位配置必须大于零".into());
         }
         Ok(limits)
@@ -53,6 +59,11 @@ impl NodeLimits {
         self.cron.unwrap_or(CRON_SLOTS)
     }
 
+    /// 对话 lane 容量：没写 `session` 就跟任务 lane 同容量，不再固定一条。
+    pub(crate) fn session(&self, node: &str) -> usize {
+        self.session.unwrap_or_else(|| self.background(node))
+    }
+
     pub(crate) fn nodes(&self) -> &HashMap<String, usize> {
         &self.nodes
     }
@@ -61,6 +72,11 @@ impl NodeLimits {
 /// hub 侧现读现用：派发门禁要立刻反映配置，配错就报错不派发。
 pub(crate) fn background_limit(data: &Path, node: &str) -> Result<usize, String> {
     Ok(NodeLimits::load(data)?.background(node))
+}
+
+/// 对话 lane 的现读现用入口，同样配错就报错不派发。
+pub(crate) fn session_limit(data: &Path, node: &str) -> Result<usize, String> {
+    Ok(NodeLimits::load(data)?.session(node))
 }
 
 /// 客户端侧快照：开机（或 `/reload` 重启 TUI）读一次盘，之后只按内存里的节点名查表。
@@ -129,6 +145,20 @@ mod tests {
         assert_eq!(background_limit(&dir, "alice/mbp").unwrap(), 2);
         assert_eq!(background_limit(&dir, "bob/studio").unwrap(), 8);
         assert_eq!(NodeLimits::load(&dir).unwrap().cron(), CRON_SLOTS);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_lane_defaults_to_task_lane_and_can_be_tuned() {
+        let dir = crate::test_util::scratch();
+        assert_eq!(session_limit(&dir, "alice/mbp").unwrap(), 8, "没配 session 就跟任务 lane 同容量");
+        write(&dir, r#"{"default":5,"nodes":{"alice/mbp":3}}"#);
+        assert_eq!(session_limit(&dir, "alice/mbp").unwrap(), 3);
+        assert_eq!(session_limit(&dir, "bob/studio").unwrap(), 5);
+        write(&dir, r#"{"default":5,"session":2}"#);
+        assert_eq!(session_limit(&dir, "bob/studio").unwrap(), 2);
+        write(&dir, r#"{"session":0}"#);
+        assert!(session_limit(&dir, "bob/studio").is_err(), "0 也算配错，不派发");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -5245,6 +5245,8 @@ mod progress_query_tests {
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
+            // 要看的是「已排队的对话不能被 Start 复制一份」，对话槽位钉回 1 才有排队。
+            std::fs::write(data.join(crate::limits::CONFIG_FILE), r#"{"session":1}"#).unwrap();
             let mut first_flags = AskFlags::task(None);
             first_flags.task = false;
             first_flags.managed = false;
@@ -5339,6 +5341,8 @@ mod progress_query_tests {
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
+            // 要靠排队才能看出「被新消息顶掉」，对话槽位钉回 1。
+            std::fs::write(data.join(crate::limits::CONFIG_FILE), r#"{"session":1}"#).unwrap();
             let mut blocker_flags = AskFlags::task(None);
             blocker_flags.task = false;
             blocker_flags.managed = false;

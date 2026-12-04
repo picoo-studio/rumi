@@ -1,5 +1,6 @@
 //! One conversation lane and non-preemptive background lanes per execution node.
-//! 上限的解析在 crate::limits：`{data}/execution-nodes.json` 的 default / nodes。
+//! 对话 lane 与任务 lane 同容量（默认都取 BACKGROUND_SLOTS），不再固定一条。
+//! 上限的解析在 crate::limits：`{data}/execution-nodes.json` 的 default / nodes / session。
 //! 缺文件才回落 BACKGROUND_SLOTS；配错（0 或非法）就报错不派发。
 
 use super::*;
@@ -112,6 +113,11 @@ impl Inner {
     /// 本机执行位的生效值：本机节点名 > default > 常量；配错就报错，调用方不派发。
     pub(super) fn node_background_limit(&self, host: &str) -> Result<usize, String> {
         crate::limits::background_limit(&self.data, &self.execution_node(host))
+    }
+
+    /// 对话 lane 的生效容量：本机节点名 > default > 任务 lane 同容量。
+    pub(super) fn node_session_limit(&self, host: &str) -> Result<usize, String> {
+        crate::limits::session_limit(&self.data, &self.execution_node(host))
     }
 
     pub(super) fn validate_dependencies(
@@ -757,15 +763,29 @@ impl Inner {
             .filter(|other| other.id != job.id && other.life == Life::Inflight)
             .collect();
         if foreground {
-            // 交互 lane 按执行宿主分池：一台设备各留一条，别人的问话不排在自己前面。
-            // 对话行（`chat`）全部落在 `HUB_CHAT_HOST` 这个进程内席位，仍然共用一条——
-            // 那条是真资源上限，不是按人分的。宿主解析不出的在跑任务不挡路，交判死去收。
+            // 交互 lane 按执行宿主分池：一台设备各有一池，别人的问话不排在自己前面。
+            // 池的容量跟任务 lane 一致（缺省 BACKGROUND_SLOTS），只有真占满才排队；
+            // 宿主解析不出的在跑任务不挡路，交判死去收。
             let this_host = host.clone();
-            return active
+            let running: Vec<_> = active
                 .iter()
                 .filter(|other| interactive(&self.data, other))
-                .find(|other| shares_lane(&this_host, &self.runner_host_for_job(other)))
-                .map(|other| format!("等待对话任务 {}（{}）", other.id, shown_runner(other)));
+                .filter(|other| shares_lane(&this_host, &self.runner_host_for_job(other)))
+                .collect();
+            let limit = match self.node_session_limit(host.as_deref().unwrap_or_default()) {
+                Ok(limit) => limit,
+                Err(error) => return Some(error),
+            };
+            if running.len() >= limit {
+                return Some(format!(
+                    "等待对话任务 {}（{}；对话槽位 {}/{}）",
+                    running[0].id,
+                    shown_runner(running[0]),
+                    running.len(),
+                    limit
+                ));
+            }
+            return None;
         }
         let background: Vec<_> = active
             .into_iter()
@@ -953,6 +973,10 @@ mod lane_tests {
             .unwrap_or_default()
     }
 
+    fn inline_inflight(inner: &mut Inner, id: &str) {
+        inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
+    }
+
     /// 一张长对话不许挡住后面的卡：一条真对话占住对话 lane，三张卡照旧排后台槽。
     #[tokio::test]
     async fn one_long_chat_never_blocks_cards() {
@@ -989,10 +1013,17 @@ mod lane_tests {
                     "第 {index} 张卡被一张对话挡住了：{text}"
                 );
             }
-            // 交互 lane 自己仍然串行：排队的是对话，不是卡。
-            let next_chat = ask(&mut inner, "再说一句").await;
-            let text = reason(&inner, &next_chat);
+            // 交互 lane 跟任务 lane 同容量：前 8 条对话并行，第 9 条才排队。
+            for index in 0..7 {
+                let id = ask(&mut inner, &format!("第 {index} 句对话")).await;
+                inline_inflight(&mut inner, &id);
+                let text = reason(&inner, &id);
+                assert!(!text.contains("等待对话任务"), "第 {index} 条对话被自己那条挡了：{text}");
+            }
+            let overflow = ask(&mut inner, "第 8 句对话").await;
+            let text = reason(&inner, &overflow);
             assert!(text.contains("等待对话任务"), "{text}");
+            assert!(text.contains("对话槽位 8/8"), "{text}");
             inner.scheduling = false;
         }
         hub.shutdown().await;

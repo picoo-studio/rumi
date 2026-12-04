@@ -878,6 +878,8 @@ mod permission_tests {
         {
             let mut inner = hub.inner.lock().await;
             inner.scheduling = true;
+            // 这条测的是「对话 lane 内部仍串行」，把对话槽位钉回 1。
+            std::fs::write(data.join(crate::limits::CONFIG_FILE), r#"{"session":1}"#).unwrap();
             let mut chat_flags = AskFlags::task(None);
             chat_flags.chat = true;
             let chat_id = inner
