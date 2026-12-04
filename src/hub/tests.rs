@@ -1023,6 +1023,72 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
+/// 客户端跳过 cron 卡时回的终态：卡落 paused，不记 error，下一轮 cron 自己再来。
+#[tokio::test]
+async fn skipped_cron_job_pauses_card_instead_of_error() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "long job".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    let text = format!("{}（队列等待 30s）", rumi_core::protocol::QUEUE_SKIPPED);
+    worker
+        .send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Error,
+            text: text.clone(),
+            gateway_diag: None,
+        })
+        .await;
+    until(&mut alice, |m| {
+        matches!(m, ServerMsg::Prog { job_id: id, phase: Phase::Error, text: t, .. }
+            if id == &job_id && t == &text)
+    })
+    .await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
+            if tasks.iter().any(|t| t.id == job_id && t.status == "paused"))
+    })
+    .await;
+    let rec = crate::dispatch_log::task::load(&data, &job_id).unwrap();
+    assert_eq!(rec.status, crate::dispatch_log::task::TaskStatus::Paused);
+    let rows = crate::dispatch_log::query(
+        &data,
+        &crate::dispatch_log::JobQuery {
+            id: Some(job_id.clone()),
+            limit: 1,
+        },
+    );
+    assert!(
+        rows.iter().all(|r| r.phase != "error"),
+        "跳过不该记 error：{rows:?}"
+    );
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test]
 async fn room_message_with_alidocs_link_does_not_block_for_missing_mcp() {
     let data = scratch();

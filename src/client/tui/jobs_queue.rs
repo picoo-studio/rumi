@@ -163,6 +163,51 @@ pub(super) fn absorb_followup(
     true
 }
 
+/// 进本地队列：记下等待起点，cron 卡的跳过判据靠它。
+pub(super) fn enqueue(queue: &mut VecDeque<JobReq>, job: JobReq) {
+    let mut job = job;
+    if job.queued_ms == 0 {
+        job.queued_ms = rumi_core::protocol::now_ms();
+    }
+    queue.push_back(job);
+}
+
+/// cron 卡在本地队列等超过 grace 就丢掉，并给 hub 回一个跳过终态。
+/// 定时任务下一轮会自己再来，堆在队列里只会让每一轮一起迟到；普通任务、
+/// 重发帧、没记过时间的都不动。返回跳过的张数。
+pub(super) fn skip_stale_cron(
+    queue: &mut VecDeque<JobReq>,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    now: u64,
+    grace_ms: u64,
+) -> usize {
+    let Some(tx) = net else {
+        return 0;
+    };
+    let mut kept = VecDeque::with_capacity(queue.len());
+    let mut skipped = 0;
+    while let Some(job) = queue.pop_front() {
+        let waited = if job.queued_ms == 0 {
+            0
+        } else {
+            now.saturating_sub(job.queued_ms)
+        };
+        if job.cron && !job.reissue && waited >= grace_ms {
+            skipped += 1;
+            let text = format!(
+                "{}（队列等待 {}s）",
+                rumi_core::protocol::QUEUE_SKIPPED,
+                waited / 1000
+            );
+            let _ = tx.try_send(prog(&job, Phase::Error, text));
+        } else {
+            kept.push_back(job);
+        }
+    }
+    *queue = kept;
+    skipped
+}
+
 pub(super) enum Admit {
     Start,
     Side,
@@ -381,6 +426,8 @@ mod tests {
             chat: false,
             task: false,
             foreground: false,
+            cron: false,
+            queued_ms: 0,
             context_state: None,
             execution_device: String::new(),
             execution_role: String::new(),
@@ -446,6 +493,70 @@ mod tests {
             "问一句"
         ));
         retry.clear();
+    }
+
+    /// cron 卡排队到线就跳过并回终态；用户任务、重发帧、刚到的不动。
+    #[test]
+    fn stale_cron_job_is_skipped_while_user_job_keeps_waiting() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut cron_old = job("cron-old", false);
+        cron_old.cron = true;
+        cron_old.queued_ms = 1_000;
+        let mut user_old = job("user-old", false);
+        user_old.queued_ms = 1_000;
+        let mut cron_new = job("cron-new", false);
+        cron_new.cron = true;
+        cron_new.queued_ms = 9_000;
+        let mut queue = VecDeque::from([cron_old, user_old, cron_new]);
+
+        assert_eq!(skip_stale_cron(&mut queue, Some(&tx), 10_000, 5_000), 1);
+        let left: Vec<_> = queue.iter().map(|j| j.job_id.as_str()).collect();
+        assert_eq!(left, vec!["user-old", "cron-new"]);
+
+        let msg = rx.try_recv().expect("跳过的 cron 卡要回终态给 hub");
+        let ClientMsg::Prog {
+            job_id,
+            phase,
+            text,
+            ..
+        } = msg
+        else {
+            panic!("expected prog");
+        };
+        assert_eq!(job_id, "cron-old");
+        assert_eq!(phase, Phase::Error);
+        assert!(
+            text.starts_with(rumi_core::protocol::QUEUE_SKIPPED),
+            "{text}"
+        );
+        assert!(text.contains("9s"), "要说明等了多久：{text}");
+
+        // 重发帧不跳：那一轮要还给 hub 重新指派。
+        let mut reissue = job("cron-reissue", true);
+        reissue.cron = true;
+        reissue.queued_ms = 1_000;
+        let mut queue = VecDeque::from([reissue]);
+        assert_eq!(skip_stale_cron(&mut queue, Some(&tx), 10_000, 5_000), 0);
+        assert_eq!(queue.len(), 1);
+
+        // 断线时没有通道：一张都不丢，等重连统一重发。
+        let mut queue = VecDeque::from([job("cron-offline", false)]);
+        queue[0].cron = true;
+        queue[0].queued_ms = 1_000;
+        assert_eq!(skip_stale_cron(&mut queue, None, 10_000, 5_000), 0);
+        assert_eq!(queue.len(), 1);
+    }
+
+    /// 入队就记等待起点，后面才判得出「等了多久」。
+    #[test]
+    fn enqueue_stamps_the_waiting_start() {
+        let mut queue = VecDeque::new();
+        enqueue(&mut queue, job("fresh", false));
+        assert!(queue.front().unwrap().queued_ms > 0);
+        let stamped = queue[0].queued_ms;
+        let again = queue[0].clone();
+        enqueue(&mut queue, again);
+        assert_eq!(queue[1].queued_ms, stamped, "已记过的起点不覆盖");
     }
 
     #[test]

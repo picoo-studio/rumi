@@ -3216,6 +3216,7 @@ impl Inner {
                 chat,
                 task,
                 foreground,
+                cron: job.cron,
             },
         )))
     }
@@ -3321,6 +3322,33 @@ impl Inner {
         if job.isolated_stop {
             phase = Phase::Error;
             text = STOPPED.into();
+        }
+        // cron 卡在客户端本地队列等太久被跳过：落 paused，不记 error——定时任务下一轮
+        // 自己会再来，计一次失败只会污染台账。文本前缀由客户端专属发送，模型不会产出。
+        if phase == Phase::Error && text.starts_with(rumi_core::protocol::QUEUE_SKIPPED) {
+            let Some(job) = self.jobs.remove(job_id) else {
+                return;
+            };
+            let runner = job.runner.clone();
+            self.archive(&job, "paused", &text);
+            self.ack_review(&job);
+            let ts = now_ms();
+            self.publish(
+                &ServerMsg::Prog {
+                    job_id: job.id.clone(),
+                    scope: job.scope,
+                    asker: job.asker.clone(),
+                    runner: shown_runner(&job),
+                    to: job.to.clone(),
+                    phase,
+                    text,
+                    ts,
+                    gateway_diag,
+                },
+                job.watch.as_deref(),
+            );
+            self.promote(&runner);
+            return;
         }
         if phase == Phase::Error
             && text == crate::agent::llm::EXECUTION_TOOLS_REQUIRED

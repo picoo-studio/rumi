@@ -29,6 +29,10 @@ pub(super) struct JobReq {
     pub(super) chat: bool,
     pub(super) task: bool,
     pub(super) foreground: bool,
+    /// 定时任务派发的卡：排队到线要跳过。
+    pub(super) cron: bool,
+    /// 进本地队列的时刻（毫秒），0 表示没进过队列。
+    pub(super) queued_ms: u64,
     pub(super) context_state: Option<String>,
     pub(super) execution_device: String,
     pub(super) execution_role: String,
@@ -54,6 +58,7 @@ impl JobReq {
             chat,
             task,
             foreground,
+            cron,
         } = msg
         else {
             return None;
@@ -89,6 +94,8 @@ impl JobReq {
             chat,
             task,
             foreground,
+            cron,
+            queued_ms: 0,
             context_state,
             execution_device: String::new(),
             execution_role: String::new(),
@@ -880,6 +887,8 @@ mod tests {
             chat: false,
             task: false,
             foreground: false,
+            cron: false,
+            queued_ms: 0,
             context_state: None,
             execution_device: String::new(),
             execution_role: String::new(),

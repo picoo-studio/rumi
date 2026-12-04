@@ -167,6 +167,7 @@ process.stdin.on("end", () => process.exit(0));
                 chat,
                 task,
                 foreground,
+                cron,
             } = recv(&mut runner).await
             {
                 break JobReq {
@@ -188,7 +189,9 @@ process.stdin.on("end", () => process.exit(0));
                     chat,
                     task,
                     foreground,
+                    cron,
                     reissue: false,
+                    queued_ms: 0,
                     context_state: None,
                     execution_device: "fictional-studio".into(),
                     execution_role: "tui".into(),

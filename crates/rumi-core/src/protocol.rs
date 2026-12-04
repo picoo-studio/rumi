@@ -764,6 +764,9 @@ pub enum ServerMsg {
         /// Independent conversation lane; execution must be deferred to the task pool.
         #[serde(default, skip_serializing_if = "is_false")]
         foreground: bool,
+        /// 定时任务派发的卡：客户端在本地队列等太久要跳过，不跟用户任务堆叠。
+        #[serde(default, skip_serializing_if = "is_false")]
+        cron: bool,
     },
     Prog {
         job_id: String,
@@ -1261,6 +1264,12 @@ pub struct TaskExternalLink {
 }
 
 pub const BACKGROUND_SLOTS: usize = 3;
+
+/// cron 卡在本地队列里的等候上限：到线就跳过等下一轮，不跟用户任务堆叠。
+pub const CRON_QUEUE_GRACE_MS: u64 = 30_000;
+
+/// 客户端跳过 cron 卡的终态前缀；hub 据它把卡落成 paused，不记 error。
+pub const QUEUE_SKIPPED: &str = "排队超时已跳过";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

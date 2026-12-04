@@ -253,6 +253,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     // 心跳 30s 一次：本地还攥着的 job（排队的、在跑的、语音的）都要上报，
     // 否则 hub 的 180s 租约到了就按失联杀回去排队。
     let mut job_heartbeat = tokio::time::interval(Duration::from_secs(30));
+    // cron 卡排队到线就跳过：定时任务下一轮自己再来，堆着只会让每一轮都迟到。
+    let mut cron_queue_check = tokio::time::interval(Duration::from_secs(5));
     let mut version_notified = false;
     let mut reload_pending = None;
     let mut update_running = false;
@@ -313,6 +315,20 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             result: String::new(),
                         });
                     }
+                }
+                continue;
+            }
+            _ = cron_queue_check.tick() => {
+                let skipped = skip_stale_cron(
+                    &mut queue,
+                    net_tx.as_ref(),
+                    rumi_core::protocol::now_ms(),
+                    rumi_core::protocol::CRON_QUEUE_GRACE_MS,
+                );
+                if skipped > 0 {
+                    ui.queued = queue.len();
+                    ui.toast = format!("{skipped} 张 cron 卡排队超时，已跳过");
+                    dirty = true;
                 }
                 continue;
             }
@@ -600,7 +616,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 backgrounds.insert(id, running);
                             }
                         } else {
-                            queue.push_back(req);
+                            enqueue(&mut queue, req);
                             ui.queued = queue.len();
                         }
                     } else {
@@ -613,7 +629,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             Admit::Skip => {}
                             Admit::Queue => {
                                 reissue_wait = reissue_wait.saturating_sub(1);
-                                queue.push_back(req);
+                                enqueue(&mut queue, req);
                                 ui.queued = queue.len();
                             }
                             Admit::Start => {

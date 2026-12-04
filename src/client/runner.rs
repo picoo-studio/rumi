@@ -904,6 +904,8 @@ mod tests {
             chat,
             task: false,
             foreground: false,
+            cron: false,
+            queued_ms: 0,
             context_state: state.map(str::to_string),
             execution_device: String::new(),
             execution_role: String::new(),

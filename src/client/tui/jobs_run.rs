@@ -278,6 +278,8 @@ mod tests {
             chat: false,
             task: false,
             foreground: false,
+            cron: false,
+            queued_ms: 0,
             context_state: None,
             execution_device: String::new(),
             execution_role: String::new(),
