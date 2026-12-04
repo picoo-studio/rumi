@@ -547,7 +547,7 @@ mod tests {
     #[test]
     fn rig_preamble_includes_slim_rumi_rules() {
         assert!(RIG_PREAMBLE.contains("rumi 是编排工作台"));
-        // 骨架上限 1.8KB：全文 1730B，留 50B 微调。这是硬闸——`agents/` 编进二进制
+        // 骨架上限 1.8KB：全文 1588B，留约 190B 微调。这是硬闸——`agents/` 编进二进制
         // （`include_str!`），改一次要重编重起；行为判据一律下沉到 R- 笔记（运行期可改、
         // 跨设备同步）。要加内容先删冗余或写进 R-，不要抬这个上限。
         assert!(
@@ -557,19 +557,30 @@ mod tests {
         );
     }
 
-    /// 权威顺序：细则冲突以 R- 为准。骨架只留身份、判定链编号与沟通形态。
+    /// 权威顺序只有一条：判定链在骨架，R- 只补细节、不改写链。
+    /// 早先「冲突以 R- 为准」与「本节 1-5 不动」并列，同一条链有两个版本，模型两边都能引。
     #[test]
-    fn rule_notes_win_over_skeleton_on_conflict() {
-        assert!(RIG_PREAMBLE.contains("以 R- 为准"));
-        assert!(RIG_PREAMBLE.contains("补读序"));
+    fn skeleton_owns_decision_chain_and_rules_only_add_detail() {
+        assert!(RIG_PREAMBLE.contains("R- 只补细节"));
+        assert!(RIG_PREAMBLE.contains("链未覆盖的按 R-"));
+        assert!(!RIG_PREAMBLE.contains("以 R- 为准"), "权威口径不能两说");
         assert!(RIG_PREAMBLE.contains("agents/tool-graph.md"));
+    }
+
+    /// 摘要不是全文：骨架必须点明注入块只有摘要、判据要按需读正文，
+    /// 并给出按意图的篇名映射，否则 40 多条 R- 摘要平铺，命中全靠撞。
+    #[test]
+    fn skeleton_maps_intent_to_rule_notes() {
+        assert!(RIG_PREAMBLE.contains("rumi_note get"));
+        assert!(RIG_PREAMBLE.contains("R-验收门禁"));
+        assert!(RIG_PREAMBLE.contains("R-工具调用形态"));
     }
 
     /// 决策段必须是单条有序判定链：命中即定、序号唯一，否则段与段之间的口径会打架。
     #[test]
     fn decision_section_is_one_ordered_chain() {
         assert!(RIG_PREAMBLE.contains("先命中先定"));
-        assert!(RIG_PREAMBLE.contains("互斥："));
+        assert!(RIG_PREAMBLE.contains("互斥取最小序号"));
         for n in 1..=5 {
             assert!(
                 RIG_PREAMBLE.contains(&format!("\n{n}. ")),
