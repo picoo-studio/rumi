@@ -340,7 +340,12 @@ impl Inner {
             self.send_to(
                 name,
                 &match reply {
-                    Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                    Ok(text) => ServerMsg::Sys {
+                        text,
+                        ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
+                    },
                     Err(message) => ServerMsg::Err { message },
                 },
             );
@@ -659,6 +664,8 @@ impl Inner {
             let msg = ServerMsg::Sys {
                 text: note,
                 ts: now_ms(),
+                tag: String::new(),
+                task_id: String::new(),
             };
             self.send_person(who, &msg);
         }
@@ -1090,7 +1097,15 @@ impl Inner {
                 }
                 if let Some(text) = warning {
                     let ts = now_ms();
-                    self.send_to(name, &ServerMsg::Sys { text, ts });
+                    self.send_to(
+                        name,
+                        &ServerMsg::Sys {
+                            text,
+                            ts,
+                            tag: String::new(),
+                            task_id: String::new(),
+                        },
+                    );
                 }
                 return name.into();
             }
@@ -1196,14 +1211,24 @@ impl Inner {
             }
             ClientMsg::CronControl { id, action, .. } => {
                 let msg = match self.cron_control(&who, &id, action) {
-                    Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                    Ok(text) => ServerMsg::Sys {
+                        text,
+                        ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
+                    },
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
             }
             ClientMsg::CronSave { def, .. } => {
                 let msg = match self.cron_put(&who, &def) {
-                    Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                    Ok(text) => ServerMsg::Sys {
+                        text,
+                        ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
+                    },
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
@@ -1299,6 +1324,8 @@ impl Inner {
                     &ServerMsg::Sys {
                         text: format!("任务 {id} 验收结论已写入"),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                 ),
                 Err(message) => self.send_to(name, &ServerMsg::Err { message }),
@@ -1309,6 +1336,8 @@ impl Inner {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("job {id} 已停止"),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     Err(message) => ServerMsg::Err { message },
                 };
@@ -1328,6 +1357,8 @@ impl Inner {
                         &ServerMsg::Sys {
                             text: format!("任务 {id} 已改派给 {runner}"),
                             ts: now_ms(),
+                            tag: String::new(),
+                            task_id: String::new(),
                         },
                     ),
                     Err(message) => {
@@ -1665,6 +1696,8 @@ impl Inner {
                             to: None,
                             text,
                             ts: now_ms(),
+                            tag: String::new(),
+                            task_id: String::new(),
                         },
                     );
                     return name.to_string();
@@ -1678,6 +1711,8 @@ impl Inner {
                     to: None,
                     text: shown.clone(),
                     ts,
+                    tag: String::new(),
+                    task_id: String::new(),
                 };
                 self.push_room(entry);
                 self.fanout(
@@ -1688,6 +1723,8 @@ impl Inner {
                         to: None,
                         text: shown,
                         ts,
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     None,
                 );
@@ -1762,6 +1799,8 @@ impl Inner {
                     to: Some(to.clone()),
                     text: shown.clone(),
                     ts,
+                    tag: String::new(),
+                    task_id: String::new(),
                 };
                 self.push_dm(&who, &to, hist);
                 let msg = ServerMsg::Msg {
@@ -1771,6 +1810,8 @@ impl Inner {
                     to: Some(to.clone()),
                     text: shown,
                     ts,
+                    tag: String::new(),
+                    task_id: String::new(),
                 };
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
@@ -2056,6 +2097,8 @@ impl Inner {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("任务 {id} 调度信息已更新"),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     Err(message) => ServerMsg::Err { message },
                 };
@@ -2077,6 +2120,8 @@ impl Inner {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("任务 {id} 验收结论已写入"),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     Err(message) => ServerMsg::Err { message },
                 };
@@ -2105,6 +2150,8 @@ impl Inner {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("job {id} 已停止"),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     Err(message) => ServerMsg::Err { message },
                 };
@@ -2123,6 +2170,8 @@ impl Inner {
                     Ok(_) => ServerMsg::Sys {
                         text: format!("任务 {id} 已{}", crate::dispatch_log::control::verb(action)),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     Err(message) => ServerMsg::Err { message },
                 };
@@ -2141,6 +2190,8 @@ impl Inner {
                     Ok(()) => ServerMsg::Sys {
                         text: format!("任务 {id} 已改派给 {runner}"),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                     Err(message) => ServerMsg::Err { message },
                 };
@@ -2156,7 +2207,12 @@ impl Inner {
                     }
                 } else {
                     match self.cron_control(&who, &id, action) {
-                        Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                        Ok(text) => ServerMsg::Sys {
+                        text,
+                        ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
+                    },
                         Err(message) => ServerMsg::Err { message },
                     }
                 };
@@ -2175,7 +2231,12 @@ impl Inner {
                 } else {
                     self.cron_put(&who, &def)
                 } {
-                    Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                    Ok(text) => ServerMsg::Sys {
+                        text,
+                        ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
+                    },
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
@@ -2274,15 +2335,23 @@ impl Inner {
             }
             let note = dispatch_notice(&from, &text);
             let ts = now_ms();
+            let tag = rumi_core::protocol::TAG_DISPATCH;
             self.push_dm(
                 &from,
                 &peer,
                 Hist::Sys {
                     text: note.clone(),
                     ts,
+                    tag: tag.into(),
+                    task_id: session.to_string(),
                 },
             );
-            let msg = ServerMsg::Sys { text: note, ts };
+            let msg = ServerMsg::Sys {
+                text: note,
+                ts,
+                tag: tag.into(),
+                task_id: session.to_string(),
+            };
             self.send_to(session, &msg);
             self.send_person(&peer, &msg);
             let mut flags = AskFlags::task(Some(session.to_string()));
@@ -2320,7 +2389,7 @@ impl Inner {
             (runner, None)
         };
         let preflight_issue = self.preflight_issue_for_dispatch(&runner, &text);
-        self.note(&dispatch_notice(&from, &text));
+        let note = dispatch_notice(&from, &text);
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.task = true;
         flags.managed = true;
@@ -2330,6 +2399,12 @@ impl Inner {
         flags.resources = resources;
         flags.depends_on = depends_on;
         let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
+        // 派发提示要带卡号：卡号就是 assign 落出来的 job id。
+        self.note_tagged(
+            &note,
+            rumi_core::protocol::TAG_DISPATCH,
+            assigned.as_deref().unwrap_or(""),
+        );
         if let (Some(job_id), Some(reason)) = (assigned.clone(), fallback_reason.as_deref()) {
             self.note_fallback_reason(&job_id, reason);
         }

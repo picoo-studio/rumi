@@ -372,6 +372,7 @@ pub(super) fn handle_key(
                     if !moved
                         && frame::in_transcript(ui, mouse.column, mouse.row)
                         && !hand_error(ui, net_tx, mouse.column, mouse.row)
+                        && !click_notice(ui, mouse.column, mouse.row)
                         && !click_reply(ui, mouse.column, mouse.row)
                     {
                         click_name(ui, mouse.column, mouse.row);
@@ -471,6 +472,9 @@ fn room_key_tracked(
     }
 
     reset_hint(ui);
+    if ui.tasks.page != tasks::Page::Tasks && notice_key_event(ui, &key) {
+        return false;
+    }
     if ui.tasks.page == tasks::Page::Tasks {
         if tasks::task_focused(ui)
             && matches!(key.code, KeyCode::Char('g' | 'G'))
@@ -734,12 +738,79 @@ fn room_key_tracked(
             }
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            ui.notice_focus = None;
             insert_at(&mut ui.input, &mut ui.cursor, c);
             *hist_pos = None;
         }
         _ => {}
     }
     ui.cursor = attachments::snap_cursor(&ui.input, ui.cursor);
+    false
+}
+
+/// 点折叠通知行：一下展开原文，再一下折回；同时记下选中，`t` 就能跳它的卡。
+pub(super) fn click_notice(ui: &mut UiState, col: u16, row: u16) -> bool {
+    let Some(hit) = ui
+        .notice_marks
+        .iter()
+        .find(|hit| row == hit.y && col >= hit.x && col < hit.x.saturating_add(hit.w))
+    else {
+        return false;
+    };
+    let key = hit.key;
+    if !ui.notice_open.remove(&key) {
+        ui.notice_open.insert(key);
+    }
+    ui.notice_focus = Some(key);
+    true
+}
+
+/// 折叠通知的键位：^o 一键展开/折回全部，`t` 跳选中通知的卡。
+fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+    if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if ui.notice_open.is_empty() {
+            ui.notice_open = ui
+                .bubbles
+                .iter()
+                .filter(|bubble| super::transcript::is_notice(bubble))
+                .map(super::transcript::notice_key)
+                .collect();
+        } else {
+            ui.notice_open.clear();
+        }
+        return true;
+    }
+    if key.code == KeyCode::Char('t')
+        && key.modifiers.is_empty()
+        && ui.input.is_empty()
+        && ui.notice_focus.is_some()
+    {
+        let Some(focus) = ui.notice_focus else {
+            return false;
+        };
+        let card = ui
+            .bubbles
+            .iter()
+            .find(|bubble| super::transcript::notice_key(bubble) == focus)
+            .map(|bubble| {
+                if bubble.task_id.is_empty() {
+                    rumi_core::protocol::legacy_task_id(&bubble.text)
+                } else {
+                    bubble.task_id.clone()
+                }
+            })
+            .unwrap_or_default();
+        ui.notice_focus = None;
+        if card.is_empty() {
+            ui.toast = "这条通知没有卡".into();
+        } else {
+            tasks::open_task(ui, &card);
+        }
+        return true;
+    }
     false
 }
 

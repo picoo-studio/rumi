@@ -198,6 +198,8 @@ mod tests {
             to: to.map(str::to_string),
             text: text.into(),
             ts,
+            tag: String::new(),
+            task_id: String::new(),
         }
     }
 

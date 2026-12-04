@@ -27,6 +27,10 @@ pub(super) struct Bubble {
     pub(super) status: String,
     pub(super) phase: Phase,
     pub(super) ts: u64,
+    /// 机器可识别标记：空＝人类/旧记录，`bot`＝bot 间通知，`dispatch`＝任务派发与建卡回报。
+    pub(super) tag: String,
+    /// 有任务卡时的卡号；折叠行的卡号从这里来。
+    pub(super) task_id: String,
 }
 
 pub(super) struct PendingSend {
@@ -120,6 +124,12 @@ pub(super) struct UiState {
     pub(super) ask_marks: Vec<AskHit>,
     pub(super) reply_marks: Vec<ReplyHit>,
     pub(super) name_marks: Vec<NameHit>,
+    /// 折叠通知行的可点区域（点一下展开/折回）。
+    pub(super) notice_marks: Vec<NoticeHit>,
+    /// 已展开的通知（键见 `transcript::notice_key`）；空 = 全部保持折叠。
+    pub(super) notice_open: std::collections::HashSet<u64>,
+    /// 刚点过的通知：选中行后按 `t` 跳它的卡。
+    pub(super) notice_focus: Option<u64>,
     pub(super) dictionary: super::dictionary::Dictionary,
     pub(super) tasks: tasks::State,
     pub(super) term_links: super::term_links::State,
@@ -147,4 +157,14 @@ pub(super) struct NameHit {
     pub(super) y: u16,
     pub(super) w: u16,
     pub(super) name: String,
+}
+
+pub(super) struct NoticeHit {
+    pub(super) x: u16,
+    pub(super) y: u16,
+    pub(super) w: u16,
+    /// 通知的稳定键，对应 `UiState::notice_open`。
+    pub(super) key: u64,
+    /// 卡号；空串表示这条通知没卡。
+    pub(super) task_id: String,
 }

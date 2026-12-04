@@ -208,6 +208,8 @@ pub(super) fn stored_msg(item: &Hist) -> Option<ServerMsg> {
             to,
             text,
             ts,
+            tag,
+            task_id,
         } => Some(ServerMsg::Msg {
             id: id.clone(),
             scope: *scope,
@@ -215,6 +217,8 @@ pub(super) fn stored_msg(item: &Hist) -> Option<ServerMsg> {
             to: to.clone(),
             text: text.clone(),
             ts: *ts,
+            tag: tag.clone(),
+            task_id: task_id.clone(),
         }),
         _ => None,
     }

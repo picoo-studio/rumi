@@ -242,6 +242,8 @@ pub(super) fn fallback_room_from_chat(dir: &Path, limit: usize) -> Vec<Hist> {
             to: None,
             text: unescape_chat(text),
             ts,
+            tag: String::new(),
+            task_id: String::new(),
         });
         while rows.len() > limit.max(1) {
             rows.pop_front();

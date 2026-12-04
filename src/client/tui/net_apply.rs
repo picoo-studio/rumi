@@ -32,6 +32,23 @@ pub(super) fn bubble_in_clear(bubble: &Bubble, scope: Scope, other: Option<&str>
     }
 }
 
+/// 旧记录没有 `tag` 时按文本前缀回退归类，读起来与新版一致。
+fn soft_tag(tag: &str, task_id: &str, text: &str) -> (String, String) {
+    if !tag.is_empty() {
+        return (tag.to_string(), task_id.to_string());
+    }
+    let legacy = rumi_core::protocol::legacy_tag(text);
+    if legacy.is_empty() {
+        return (String::new(), String::new());
+    }
+    let card = if task_id.is_empty() {
+        rumi_core::protocol::legacy_task_id(text)
+    } else {
+        task_id.to_string()
+    };
+    (legacy.to_string(), card)
+}
+
 pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
     match item {
         Hist::Msg { id, .. } => ui.bubbles.iter().any(|b| b.job_id.as_deref() == Some(id)),
@@ -51,7 +68,7 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
                     && b.text == *text
             })
         }
-        Hist::Sys { text, ts } => ui
+        Hist::Sys { text, ts, .. } => ui
             .bubbles
             .iter()
             .any(|b| b.kind == Kind::Sys && b.ts == *ts && b.text == *text),
@@ -92,6 +109,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     status: String::new(),
                     phase: Phase::Done,
                     ts,
+                    tag: String::new(),
+                    task_id: String::new(),
                 },
             );
         }
@@ -211,20 +230,30 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             save_name(&name);
             ui.toast = format!("已改名为 {name}");
         }
-        ServerMsg::Sys { text, ts } => park_above_live(
-            ui,
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Sys,
-                from: RUMI.into(),
-                text,
-                status: String::new(),
-                phase: Phase::Done,
-                ts,
-            },
-        ),
+        ServerMsg::Sys {
+            text,
+            ts,
+            tag,
+            task_id,
+        } => {
+            let (tag, task_id) = soft_tag(&tag, &task_id, &text);
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: None,
+                    scope: Scope::Room,
+                    peer: None,
+                    kind: Kind::Sys,
+                    from: RUMI.into(),
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts,
+                    tag,
+                    task_id,
+                },
+            )
+        }
         ServerMsg::Msg {
             id,
             scope,
@@ -232,6 +261,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             to,
             text,
             ts,
+            tag,
+            task_id,
         } => {
             if from == ui.name {
                 if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
@@ -255,6 +286,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
+            let (tag, task_id) = soft_tag(&tag, &task_id, &text);
             park_above_live(
                 ui,
                 Bubble {
@@ -267,6 +299,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     status: String::new(),
                     phase: Phase::Done,
                     ts,
+                    tag,
+                    task_id,
                 },
             );
         }
@@ -412,6 +446,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         phase
                     },
                     ts,
+                    tag: String::new(),
+                    task_id: String::new(),
                 };
                 if phase == Phase::Done {
                     park_above_live(ui, bubble);
@@ -555,7 +591,20 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
                 ts,
             },
         ),
-        Hist::Sys { text, ts } => apply_server(ui, ServerMsg::Sys { text, ts }),
+        Hist::Sys {
+            text,
+            ts,
+            tag,
+            task_id,
+        } => apply_server(
+            ui,
+            ServerMsg::Sys {
+                text,
+                ts,
+                tag,
+                task_id,
+            },
+        ),
         Hist::Msg {
             id,
             scope,
@@ -563,6 +612,8 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             to,
             text,
             ts,
+            tag,
+            task_id,
         } => apply_server(
             ui,
             ServerMsg::Msg {
@@ -572,6 +623,8 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
                 to,
                 text,
                 ts,
+                tag,
+                task_id,
             },
         ),
         Hist::Prog {

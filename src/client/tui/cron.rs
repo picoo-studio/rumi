@@ -745,6 +745,8 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         rumi_core::protocol::ServerMsg::Sys {
             text: say,
             ts: rumi_core::protocol::now_ms(),
+            tag: String::new(),
+            task_id: String::new(),
         },
     );
 }

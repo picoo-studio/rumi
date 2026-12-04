@@ -978,6 +978,8 @@ impl Inner {
                 to: job.to.clone(),
                 text: image_caption(&job.text, &job.images),
                 ts: now_ms(),
+                tag: String::new(),
+                task_id: String::new(),
             };
             let msg = self
                 .find_line(id)
@@ -1324,6 +1326,8 @@ impl Inner {
             to: to.clone(),
             text: format!("@{runner} {text}"),
             ts: now_ms(),
+            tag: String::new(),
+            task_id: String::new(),
         };
         if let ServerMsg::Msg {
             id,
@@ -1332,6 +1336,8 @@ impl Inner {
             to,
             text,
             ts,
+            tag,
+            task_id,
         } = &line
         {
             flags.submission_id = id.clone();
@@ -1342,6 +1348,8 @@ impl Inner {
                 to: to.clone(),
                 text: text.clone(),
                 ts: *ts,
+                tag: tag.clone(),
+                task_id: task_id.clone(),
             };
             if *scope == Scope::Room {
                 self.push_room(hist);
@@ -1432,6 +1440,8 @@ impl Inner {
                             payload
                         ),
                         ts: now_ms(),
+                        tag: String::new(),
+                        task_id: String::new(),
                     },
                 );
             }
@@ -1567,8 +1577,9 @@ impl Inner {
 
         let notice = format!("已并入 {}", record.id);
         let ts = now_ms();
+        let tag = rumi_core::protocol::TAG_BOT;
         if scope == Scope::Room {
-            self.note(&notice);
+            self.note_tagged(&notice, tag, &record.id);
         } else if let Some(peer) = to {
             self.push_dm(
                 asker,
@@ -1576,9 +1587,16 @@ impl Inner {
                 Hist::Sys {
                     text: notice.clone(),
                     ts,
+                    tag: tag.into(),
+                    task_id: record.id.clone(),
                 },
             );
-            let message = ServerMsg::Sys { text: notice, ts };
+            let message = ServerMsg::Sys {
+                text: notice,
+                ts,
+                tag: tag.into(),
+                task_id: record.id.clone(),
+            };
             self.send_person(asker, &message);
             self.send_person(peer, &message);
         }
@@ -2664,11 +2682,36 @@ impl Inner {
         self.push_room(Hist::Sys {
             text: text.to_string(),
             ts,
+            tag: String::new(),
+            task_id: String::new(),
         });
         self.fanout(
             &ServerMsg::Sys {
                 text: text.to_string(),
                 ts,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+            None,
+        );
+    }
+
+    /// 带机器可识别标记的房间提示：`tag`／`task_id` 按来源写进历史与广播，
+    /// TUI 靠它把这一行默认收成一条系统提示。
+    pub(super) fn note_tagged(&mut self, text: &str, tag: &str, task_id: &str) {
+        let ts = now_ms();
+        self.push_room(Hist::Sys {
+            text: text.to_string(),
+            ts,
+            tag: tag.to_string(),
+            task_id: task_id.to_string(),
+        });
+        self.fanout(
+            &ServerMsg::Sys {
+                text: text.to_string(),
+                ts,
+                tag: tag.to_string(),
+                task_id: task_id.to_string(),
             },
             None,
         );
@@ -2682,6 +2725,8 @@ impl Inner {
             &ServerMsg::Sys {
                 text: text.to_string(),
                 ts,
+                tag: String::new(),
+                task_id: String::new(),
             },
             None,
         );
@@ -2830,6 +2875,8 @@ impl Inner {
                 &ServerMsg::Sys {
                     text: receipt,
                     ts: now_ms(),
+                    tag: String::new(),
+                    task_id: String::new(),
                 },
             );
         }
@@ -4338,7 +4385,11 @@ impl Inner {
         self.tell(job, Phase::Handoff, &format!("交给 {target}"));
         let mut path = job.relay_path.clone();
         path.push(sender.clone());
-        self.note(&dispatch_notice(&sender, &format!("[{}] {task}", job.id)));
+        self.note_tagged(
+            &dispatch_notice(&sender, &format!("[{}] {task}", job.id)),
+            rumi_core::protocol::TAG_DISPATCH,
+            &job.id,
+        );
         let mut flags = AskFlags::task(None);
         flags.relay_path = path;
         flags.parent = if job.foreground && !linked.parent.is_empty() {
@@ -4452,7 +4503,11 @@ impl Inner {
         flags.parent = job.id.clone();
         flags.task = job.task;
         flags.managed = job.managed;
-        self.note(&dispatch_notice(&sender, body));
+        self.note_tagged(
+            &dispatch_notice(&sender, body),
+            rumi_core::protocol::TAG_DISPATCH,
+            &job.id,
+        );
         self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags)
             .is_some()
     }

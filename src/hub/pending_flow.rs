@@ -110,14 +110,17 @@ impl Inner {
         }
         self.publish_tasks();
         let receipt = format!("已建卡 {card_id}，结论在卡里");
+        let tag = rumi_core::protocol::TAG_DISPATCH;
         if scope == Scope::Room {
-            self.note(&receipt);
+            self.note_tagged(&receipt, tag, &card_id);
         } else {
             self.send_person(
                 asker,
                 &ServerMsg::Sys {
                     text: receipt,
                     ts: now_ms(),
+                    tag: tag.into(),
+                    task_id: card_id.clone(),
                 },
             );
         }

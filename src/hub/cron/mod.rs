@@ -852,6 +852,8 @@ mod permission_tests {
             inner.push_room(Hist::Sys {
                 text: "以前的一条系统消息".into(),
                 ts: 1,
+                tag: String::new(),
+                task_id: String::new(),
             });
             let before = std::fs::read(data.join("hist.json")).unwrap();
             let mut def = lane_def();

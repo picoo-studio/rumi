@@ -50,6 +50,8 @@ pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
             status: String::new(),
             phase: Phase::Done,
             ts: rumi_core::protocol::now_ms(),
+            tag: String::new(),
+            task_id: String::new(),
         },
     );
     ui.progress.submission = Some(Submission {

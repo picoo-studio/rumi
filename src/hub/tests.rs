@@ -922,6 +922,8 @@ async fn extra_device_join_sees_person_dm_history_even_if_old_seat_key_exists() 
                 to: Some("bob".into()),
                 text: "legacy dm".into(),
                 ts: now_ms(),
+                tag: String::new(),
+                task_id: String::new(),
             }]),
         );
     }
@@ -1191,4 +1193,43 @@ async fn extra_seat_same_device_receives_tasks_and_crons() {
 
     hub.shutdown().await;
     let _ = std::fs::remove_dir_all(data);
+}
+
+/// 派发落历史时写 `tag`／`task_id`：TUI 靠它把这一行默认收成一条系统提示。
+#[tokio::test]
+async fn dispatch_notice_carries_machine_tag() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    let _ = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut ada = Conn::enter(hub.addr, "ada", true, false).await;
+    let _ = until(&mut ada, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Assign {
+            text: "改文案".into(),
+            runner: Some("ada".into()),
+            from: Some("alice".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            to: None,
+        })
+        .await;
+    let job = until(&mut ada, |m| matches!(m, ServerMsg::Job { .. })).await;
+    let ServerMsg::Job { job_id, .. } = job else {
+        unreachable!()
+    };
+    let mut cara = Conn::join(hub.addr, "cara").await;
+    let ok = until(&mut cara, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let ServerMsg::Ok { room, .. } = ok else {
+        unreachable!()
+    };
+    let notice = room
+        .iter()
+        .find(|h| matches!(h, Hist::Sys { text, .. } if text.starts_with("从 alice 收到：")))
+        .unwrap_or_else(|| panic!("房间历史里没有派发提示：{room:?}"));
+    assert_eq!(notice.tag(), rumi_core::protocol::TAG_DISPATCH);
+    assert_eq!(notice.task_id(), job_id);
+    hub.shutdown().await;
 }

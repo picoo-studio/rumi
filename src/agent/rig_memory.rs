@@ -1312,6 +1312,8 @@ mod tests {
         let _ = Hist::Sys {
             text: "x".into(),
             ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
         };
         let _ = Phase::Done;
         let _ = Scope::Room;

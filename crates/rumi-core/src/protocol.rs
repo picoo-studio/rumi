@@ -717,6 +717,12 @@ pub enum ServerMsg {
     Sys {
         text: String,
         ts: u64,
+        /// 机器可识别标记：空＝人类/旧记录，`bot`＝bot 间通知，`dispatch`＝任务派发与建卡回报。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+        /// 有任务卡时填卡号。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task_id: String,
     },
     Msg {
         id: String,
@@ -725,6 +731,11 @@ pub enum ServerMsg {
         to: Option<String>,
         text: String,
         ts: u64,
+        /// 同 `Sys`：标记与卡号缺省为空串，老客户端照旧读。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task_id: String,
     },
     Job {
         job_id: String,
@@ -1399,6 +1410,12 @@ pub enum Hist {
     Sys {
         text: String,
         ts: u64,
+        /// 机器可识别标记：空＝人类/旧记录，`bot`＝bot 间通知，`dispatch`＝任务派发与建卡回报。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+        /// 有任务卡时填卡号。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task_id: String,
     },
     Msg {
         id: String,
@@ -1407,6 +1424,11 @@ pub enum Hist {
         to: Option<String>,
         text: String,
         ts: u64,
+        /// 同 `Sys`：标记与卡号缺省为空串，老客户端照旧读。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task_id: String,
     },
     Prog {
         job_id: String,
@@ -1420,6 +1442,81 @@ pub enum Hist {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_diag: Option<GatewayDiag>,
     },
+}
+
+/// 历史条目上的机器可识别标记。空串＝人类发言或旧记录。
+pub const TAG_BOT: &str = "bot";
+/// 任务派发与建卡回报。
+pub const TAG_DISPATCH: &str = "dispatch";
+
+impl Hist {
+    /// 标记；人类发言与旧记录为空串。
+    pub fn tag(&self) -> &str {
+        match self {
+            Hist::Sys { tag, .. } | Hist::Msg { tag, .. } => tag,
+            _ => "",
+        }
+    }
+
+    /// 卡号；没有时为空串。
+    pub fn task_id(&self) -> &str {
+        match self {
+            Hist::Sys { task_id, .. } | Hist::Msg { task_id, .. } => task_id,
+            _ => "",
+        }
+    }
+}
+
+impl ServerMsg {
+    /// 同 `Hist::tag`。
+    pub fn tag(&self) -> &str {
+        match self {
+            ServerMsg::Sys { tag, .. } | ServerMsg::Msg { tag, .. } => tag,
+            _ => "",
+        }
+    }
+
+    /// 同 `Hist::task_id`。
+    pub fn task_id(&self) -> &str {
+        match self {
+            ServerMsg::Sys { task_id, .. } | ServerMsg::Msg { task_id, .. } => task_id,
+            _ => "",
+        }
+    }
+}
+
+/// 旧记录没有 `tag` 时按文本前缀回退归类，读起来与新版一致。
+pub fn legacy_tag(text: &str) -> &'static str {
+    let t = text.trim();
+    if t.starts_with("从 ") && t.contains(" 收到：") {
+        return TAG_DISPATCH;
+    }
+    if t.starts_with("已建卡 ") || (t.starts_with("任务 ") && t.contains("有结果")) {
+        return TAG_DISPATCH;
+    }
+    if t.starts_with("已并入 ") {
+        return TAG_BOT;
+    }
+    ""
+}
+
+/// 旧记录里能认出来的卡号（`已建卡 <id>`、`任务 <id>`、`已并入 <id>`）；没有时为空串。
+pub fn legacy_task_id(text: &str) -> String {
+    let t = text.trim();
+    for prefix in ["已建卡 ", "已并入 "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            return rest
+                .split(['，', ' ', '（', '(', '·'])
+                .next()
+                .unwrap_or("")
+                .to_string();
+        }
+    }
+    if let Some(rest) = t.strip_prefix("任务 ") {
+        let id = rest.split(['「', ' ']).next().unwrap_or("");
+        return id.trim().to_string();
+    }
+    String::new()
 }
 
 pub fn now_ms() -> u64 {
@@ -1567,5 +1664,77 @@ mod libc_tm {
 
     extern "C" {
         pub fn localtime_r(clock: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    /// 旧格式没写 `tag`／`task_id`：照旧能读，读出来是空串。
+    #[test]
+    fn legacy_json_without_tag_still_parses() {
+        let sys: Hist =
+            serde_json::from_str(r#"{"t":"sys","text":"从 alice 收到：hi","ts":7}"#).unwrap();
+        assert_eq!(sys.tag(), "");
+        assert_eq!(sys.task_id(), "");
+        let Hist::Sys { text, ts, .. } = &sys else {
+            panic!("{sys:?}");
+        };
+        assert_eq!(text, "从 alice 收到：hi");
+        assert_eq!(*ts, 7);
+
+        let msg: Hist = serde_json::from_str(
+            r#"{"t":"msg","id":"m1","scope":"room","from":"alice","to":null,"text":"hi","ts":8}"#,
+        )
+        .unwrap();
+        assert_eq!(msg.tag(), "");
+        assert_eq!(msg.task_id(), "");
+
+        let wire: ServerMsg = serde_json::from_str(
+            r#"{"t":"sys","text":"已建卡 abc，结论在卡里","ts":9}"#,
+        )
+        .unwrap();
+        assert_eq!(wire.tag(), "");
+        assert_eq!(wire.task_id(), "");
+    }
+
+    /// 带标记的写出来能原样读回；空标记不占字节。
+    #[test]
+    fn tagged_entries_round_trip() {
+        let sys = ServerMsg::Sys {
+            text: "从 alice 收到：hi".into(),
+            ts: 1,
+            tag: TAG_DISPATCH.into(),
+            task_id: "1a23fb0b680-357".into(),
+        };
+        let json = serde_json::to_string(&sys).unwrap();
+        assert!(json.contains(r#""tag":"dispatch""#), "{json}");
+        let back: ServerMsg = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tag(), TAG_DISPATCH);
+        assert_eq!(back.task_id(), "1a23fb0b680-357");
+
+        let plain = ServerMsg::Sys {
+            text: "hi".into(),
+            ts: 2,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("\"tag\""), "空标记不写进 wire：{json}");
+    }
+
+    /// 旧记录按前缀回退归类，读起来和新版一致。
+    #[test]
+    fn legacy_text_falls_back_to_tag() {
+        assert_eq!(legacy_tag("从 alice 收到：hi"), TAG_DISPATCH);
+        assert_eq!(legacy_tag("已建卡 1a23fb0b680-357，结论在卡里"), TAG_DISPATCH);
+        assert_eq!(legacy_tag("任务 t1「改文案」有结果：好了"), TAG_DISPATCH);
+        assert_eq!(legacy_tag("已并入 1a23fb0b680-357"), TAG_BOT);
+        assert_eq!(legacy_tag("hello"), "");
+        assert_eq!(legacy_task_id("已建卡 1a23fb0b680-357，结论在卡里"), "1a23fb0b680-357");
+        assert_eq!(legacy_task_id("已并入 1a23fb0b680-357"), "1a23fb0b680-357");
+        assert_eq!(legacy_task_id("任务 t1「改文案」有结果：好了"), "t1");
+        assert_eq!(legacy_task_id("hello"), "");
     }
 }

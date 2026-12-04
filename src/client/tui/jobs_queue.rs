@@ -303,6 +303,8 @@ pub(super) fn note_retry_fail(ui: &mut UiState, why: &str) {
         status: String::new(),
         phase: Phase::Done,
         ts: rumi_core::protocol::now_ms(),
+        tag: String::new(),
+        task_id: String::new(),
     });
 }
 
@@ -324,6 +326,8 @@ pub(super) fn note_pump(ui: &mut UiState, pump: &Pump, again: bool, always: bool
             status: String::new(),
             phase: Phase::Done,
             ts: rumi_core::protocol::now_ms(),
+            tag: String::new(),
+            task_id: String::new(),
         });
         return;
     }

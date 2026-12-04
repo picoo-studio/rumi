@@ -97,6 +97,18 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         })
         .collect();
 
+    ui.notice_marks = window
+        .notices
+        .into_iter()
+        .map(|m| super::NoticeHit {
+            x: work.x.saturating_add(m.col),
+            y: work.y.saturating_add((m.line - start) as u16),
+            w: m.w,
+            key: m.key,
+            task_id: m.task_id,
+        })
+        .collect();
+
     let content_length = layout.total;
     let window = window.lines;
     ui.selectable_lines = window
@@ -365,6 +377,8 @@ mod tests {
                     status: String::new(),
                     phase: Phase::Done,
                     ts: 1_700_000_000_000,
+                    tag: String::new(),
+                    task_id: String::new(),
                 });
             }
             terminal.draw(|frame| draw(frame, &mut ui)).unwrap();

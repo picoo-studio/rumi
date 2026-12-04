@@ -249,7 +249,7 @@ pub fn open_turn_with_relay(
 /// Room and DM lines that survive the 80-entry window. One line, no rewrite.
 pub fn keep(dir: &Path, item: &Hist) {
     let (ts, scope, from, text) = match item {
-        Hist::Sys { text, ts } => (*ts, "room", "sys", text.as_str()),
+        Hist::Sys { text, ts, .. } => (*ts, "room", "sys", text.as_str()),
         Hist::TaskMerged {
             scope, text, ts, ..
         } => (*ts, scope_name(*scope), "sys", text.as_str()),

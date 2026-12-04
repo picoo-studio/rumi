@@ -195,6 +195,18 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         actions.extend([("/name", "起名"), ("tab", "本机名")]);
     } else if link.is_none() {
         actions.extend([("tab", "切页"), ("/", "命令")]);
+        if !ui.notice_open.is_empty() {
+            actions.push(("^o", "折回记录"));
+        } else if ui
+            .bubbles
+            .iter()
+            .any(super::transcript::is_notice)
+        {
+            actions.push(("^o", "展开记录"));
+        }
+        if ui.notice_focus.is_some() {
+            actions.push(("t", "看卡"));
+        }
     }
     shortcuts(ui, cols, &labels, &actions)
 }

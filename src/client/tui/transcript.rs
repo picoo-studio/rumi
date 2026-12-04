@@ -68,6 +68,7 @@ struct Block {
     ask: Vec<AskMark>,
     replies: Vec<ReplyMark>,
     names: Vec<NameMark>,
+    notices: Vec<NoticeMark>,
 }
 
 /// 视口里的内容：行已经裁好，可点区域带全局行号。
@@ -76,6 +77,8 @@ pub(super) struct Window {
     pub(super) marks: Vec<AskMark>,
     pub(super) replies: Vec<ReplyMark>,
     pub(super) names: Vec<NameMark>,
+    /// 折叠通知的可点区域（行号是全局行号）。
+    pub(super) notices: Vec<NoticeMark>,
 }
 
 impl Transcript {
@@ -86,6 +89,7 @@ impl Transcript {
             marks: Vec::new(),
             replies: Vec::new(),
             names: Vec::new(),
+            notices: Vec::new(),
         };
         if height == 0 || self.total == 0 {
             return out;
@@ -130,6 +134,15 @@ impl Transcript {
                 let line = block.start + mark.line;
                 if line >= start && line < end {
                     out.names.push(NameMark {
+                        line,
+                        ..mark.clone()
+                    });
+                }
+            }
+            for mark in &block.body.notices {
+                let line = block.start + mark.line;
+                if line >= start && line < end {
+                    out.notices.push(NoticeMark {
                         line,
                         ..mark.clone()
                     });
@@ -248,6 +261,7 @@ impl<'a> Builder<'a> {
                 ask: Vec::new(),
                 replies: Vec::new(),
                 names: Vec::new(),
+                notices: Vec::new(),
             }),
         }
     }
@@ -338,6 +352,15 @@ pub(super) struct ReplyMark {
 }
 
 #[derive(Clone)]
+pub(super) struct NoticeMark {
+    pub line: usize,
+    pub col: u16,
+    pub w: u16,
+    pub key: u64,
+    pub task_id: String,
+}
+
+#[derive(Clone)]
 pub(super) struct NameMark {
     pub line: usize,
     pub col: u16,
@@ -382,6 +405,19 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
     let mut i = 0;
     let mut prev_record = false;
     while i < shown.len() {
+        if is_notice(shown[i]) {
+            if !builder.is_empty() && !prev_record {
+                builder.blank();
+            }
+            let bubble = shown[i];
+            let open = ui.notice_open.contains(&notice_key(bubble));
+            builder.push(notice_cache_key(bubble, cols, open), || {
+                render_notice(ui, bubble, cols, open)
+            });
+            prev_record = true;
+            i += 1;
+            continue;
+        }
         if is_record(shown[i]) {
             if !builder.is_empty() && !prev_record {
                 builder.blank();
@@ -448,6 +484,8 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             status: String::new(),
             phase: Phase::Blocked,
             ts: task.updated_ms,
+            tag: String::new(),
+            task_id: String::new(),
         };
         if visible(&bubble, ui) {
             if !builder.is_empty() && !prev_record {
@@ -470,6 +508,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             ask: Vec::new(),
             replies: Vec::new(),
             names: Vec::new(),
+            notices: Vec::new(),
         });
     }
     builder.finish()
@@ -584,6 +623,136 @@ fn presence_tail(text: &str) -> bool {
     verb == "进入" || verb == "离开" || verb.starts_with("离开:")
 }
 
+/// 标记过的通知：`bot` 间通知、任务派发与建卡回报，旧记录按前缀回退。
+/// TUI 里默认收成一行，点一下展开原文、再点折回；展开后按 `t` 跳它的卡。
+pub(super) fn is_notice(b: &Bubble) -> bool {
+    !b.tag.is_empty() || !rumi_core::protocol::legacy_tag(&b.text).is_empty()
+}
+
+/// 通知的稳定键：钟点 + 来源 + 正文，重复渲染也能对上折叠状态。
+pub(super) fn notice_key(b: &Bubble) -> u64 {
+    signature(|h| {
+        b.ts.hash(h);
+        b.from.hash(h);
+        b.text.hash(h);
+    })
+}
+
+fn notice_cache_key(b: &Bubble, cols: usize, open: bool) -> u64 {
+    signature(|h| {
+        cols.hash(h);
+        open.hash(h);
+        b.tag.hash(h);
+        b.task_id.hash(h);
+        b.text.hash(h);
+        b.ts.hash(h);
+        b.from.hash(h);
+    })
+}
+
+fn notice_tag(b: &Bubble) -> &str {
+    if b.tag.is_empty() {
+        rumi_core::protocol::legacy_tag(&b.text)
+    } else {
+        b.tag.as_str()
+    }
+}
+
+fn notice_card(b: &Bubble) -> String {
+    if b.task_id.is_empty() {
+        rumi_core::protocol::legacy_task_id(&b.text)
+    } else {
+        b.task_id.clone()
+    }
+}
+
+/// 折叠行里的摘要：取首行，超宽截断。
+fn notice_brief(text: &str, max: usize) -> String {
+    let line = text.trim().lines().next().unwrap_or("").trim();
+    if UnicodeWidthStr::width(line) <= max || max == 0 {
+        return line.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in line.chars() {
+        let w = UnicodeWidthStr::width(ch.to_string().as_str());
+        if used + w > max.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// 卡号太长时只留后 8 位：折叠行要短，认卡靠尾段。
+fn notice_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 10 {
+        return id.to_string();
+    }
+    chars[chars.len() - 8..].iter().collect()
+}
+
+fn render_notice(ui: &UiState, b: &Bubble, cols: usize, open: bool) -> Block {
+    let style = Style::default().fg(ui.palette.dim);
+    let tag = notice_tag(b);
+    let card = notice_card(b);
+    let label = if tag == rumi_core::protocol::TAG_DISPATCH {
+        "派发"
+    } else {
+        "通知"
+    };
+    let indent = UnicodeWidthStr::width(PROMPT);
+    let wrap_w = cols.saturating_sub(indent).max(1);
+    let mut head = if open { "▾ " } else { "▸ " }.to_string();
+    head.push_str(&format!("[{label}] "));
+    if open {
+        if !card.is_empty() {
+            head.push_str(&format!("卡 {} · ", notice_id(&card)));
+        }
+        head.push_str(&format!("{} · ", hhmm(b.ts)));
+    } else {
+        let mut tail = String::new();
+        if !card.is_empty() {
+            tail.push_str(&format!(" · 卡 {}", notice_id(&card)));
+        }
+        tail.push_str(&format!(" · {}", hhmm(b.ts)));
+        // 摘要按剩余宽度截断：折叠行必须收成一整行。
+        let used = UnicodeWidthStr::width(head.as_str()) + UnicodeWidthStr::width(tail.as_str());
+        let budget = wrap_w.saturating_sub(used).max(8);
+        head.push_str(&notice_brief(&b.text, budget));
+        head.push_str(&tail);
+    }
+    let mut lines = Vec::new();
+    for row in wrap_spans(vec![Span::styled(head, style)], wrap_w) {
+        let mut spans = vec![Span::raw(" ".repeat(indent))];
+        spans.extend(row);
+        lines.push(Line::from(spans));
+    }
+    if open {
+        for row in wrap_spans(vec![Span::styled(b.text.trim().to_string(), style)], wrap_w) {
+            let mut spans = vec![Span::raw(" ".repeat(indent))];
+            spans.extend(row);
+            lines.push(Line::from(spans));
+        }
+    }
+    Block {
+        lines,
+        ask: Vec::new(),
+        replies: Vec::new(),
+        names: Vec::new(),
+        notices: vec![NoticeMark {
+            line: 0,
+            col: 0,
+            w: cols.min(u16::MAX as usize) as u16,
+            key: notice_key(b),
+            task_id: card,
+        }],
+    }
+}
+
 fn render_record(ui: &UiState, b: &Bubble, cols: usize, pending: bool) -> Block {
     let mut lines = Vec::new();
     let style = Style::default().fg(ui.palette.dim);
@@ -622,6 +791,7 @@ fn render_record(ui: &UiState, b: &Bubble, cols: usize, pending: bool) -> Block 
         ask: Vec::new(),
         replies: Vec::new(),
         names: Vec::new(),
+        notices: Vec::new(),
     }
 }
 
@@ -673,6 +843,7 @@ fn render_bubble(
             ask: marks,
             replies,
             names,
+            notices: Vec::new(),
         };
     };
     let color = speaker_color(&ui.palette);
@@ -899,6 +1070,7 @@ fn render_bubble(
         ask: marks,
         replies,
         names,
+        notices: Vec::new(),
     }
 }
 
@@ -1292,6 +1464,8 @@ mod tests {
             status: String::new(),
             phase: Phase::Done,
             ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
         };
         let quote = reply_quote(&[&b]).expect("quote");
         assert_eq!(quote, "> ↩ alice：第一句 @bob");
@@ -1420,6 +1594,8 @@ mod tests {
             status: "当前：正在思考中".into(),
             phase: Phase::Thinking,
             ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
         });
         let lines = all_lines(&ui, 80);
         let rendered: Vec<String> = lines
@@ -1447,6 +1623,8 @@ mod tests {
             status: String::new(),
             phase: Phase::Done,
             ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
         }];
         let lines = all_lines(&ui, 80);
         let rendered = lines
@@ -1476,6 +1654,8 @@ mod tests {
                 status: String::new(),
                 phase: Phase::Done,
                 ts: 1_700_000_000_000 + i as u64 * 60_000,
+                tag: String::new(),
+                task_id: String::new(),
             });
         }
         let layout = layout(&ui, 60);
@@ -1519,6 +1699,8 @@ mod tests {
                 status: String::new(),
                 phase: Phase::Done,
                 ts: 1_700_000_000_000 + i as u64 * 60_000,
+                tag: String::new(),
+                task_id: String::new(),
             });
         }
         let t = std::time::Instant::now();
@@ -1552,6 +1734,7 @@ mod tests {
             ask: Vec::new(),
             replies: Vec::new(),
             names: Vec::new(),
+            notices: Vec::new(),
         });
         let layout = Transcript {
             total: 20_000,
@@ -1585,6 +1768,7 @@ mod tests {
             ask: Vec::new(),
             replies: Vec::new(),
             names: Vec::new(),
+            notices: Vec::new(),
         });
         let layout = Transcript {
             total: 20_000,
@@ -1620,6 +1804,8 @@ mod tests {
                 status: String::new(),
                 phase: Phase::Done,
                 ts: 1_700_000_000_000 + i as u64 * 60_000,
+                tag: String::new(),
+                task_id: String::new(),
             });
         }
         let first = all_lines(&ui, 80);
@@ -1640,6 +1826,7 @@ mod tests {
             ask: Vec::new(),
             replies: Vec::new(),
             names: Vec::new(),
+            notices: Vec::new(),
         };
         let half = CACHE_LINES / 2 + 1;
         cache.body(1, || big(half));
@@ -1661,6 +1848,8 @@ mod tests {
             status: String::new(),
             phase: Phase::Done,
             ts: 1_700_000_000_000,
+            tag: String::new(),
+            task_id: String::new(),
         });
         let before = all_lines(&ui, 80);
         ui.transcript_cache.reset_stats();
@@ -1669,5 +1858,57 @@ mod tests {
         let (_, misses) = ui.transcript_cache.stats();
         assert_eq!(misses, 1, "只重建改动的那一段");
         assert_ne!(before, after);
+    }
+    fn notice_bubble(text: &str, tag: &str, task_id: &str) -> Bubble {
+        Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Sys,
+            from: RUMI.into(),
+            text: text.into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1,
+            tag: tag.into(),
+            task_id: task_id.into(),
+        }
+    }
+
+    /// 带标记的通知默认收成一行；展开后能看到原文。
+    #[test]
+    fn tagged_notice_folds_to_one_line_and_expands() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.bubbles = vec![notice_bubble(
+            &format!("从 bob 收到：{}", "长文本".repeat(80)),
+            rumi_core::protocol::TAG_DISPATCH,
+            "1a23fb0b680-357",
+        )];
+        let folded = layout(&ui, 100);
+        assert_eq!(folded.total, 1, "折叠后应只有一行");
+        ui.notice_open.insert(notice_key(&ui.bubbles[0]));
+        let open = layout(&ui, 100);
+        assert!(open.total > 1, "展开后要看得到原文：{}", open.total);
+    }
+
+    /// 旧历史没有 tag：按前缀回退，同样折叠；卡号从文本里认。
+    #[test]
+    fn legacy_notice_without_tag_still_folds() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.bubbles = vec![notice_bubble(
+            "已建卡 1a23fb0b680-357，结论在卡里",
+            "",
+            "",
+        )];
+        assert!(is_notice(&ui.bubbles[0]));
+        assert_eq!(layout(&ui, 100).total, 1);
+        // 人类发言与 rumi 正式回答照旧整段可见
+        let human = Bubble {
+            kind: Kind::Human,
+            from: "bob".into(),
+            text: "登录态用什么存".into(),
+            ..notice_bubble("登录态用什么存", "", "")
+        };
+        assert!(!is_notice(&human));
     }
 }

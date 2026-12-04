@@ -197,6 +197,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         ask_marks: Vec::new(),
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
+        notice_marks: Vec::new(),
+        notice_open: Default::default(),
+        notice_focus: None,
         dictionary: dictionary::Dictionary::default(),
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
@@ -826,6 +829,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     status: String::new(),
                     phase: Phase::Done,
                     ts: rumi_core::protocol::now_ms(),
+                    tag: String::new(),
+                    task_id: String::new(),
                 });
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;

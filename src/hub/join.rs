@@ -509,8 +509,18 @@ impl Inner {
         self.push_room(Hist::Sys {
             text: text.clone(),
             ts,
+            tag: String::new(),
+            task_id: String::new(),
         });
-        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        self.fanout(
+            &ServerMsg::Sys {
+                text,
+                ts,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+            None,
+        );
         self.fanout(&self.presence(), None);
         new
     }
@@ -636,8 +646,18 @@ impl Inner {
         self.push_room(Hist::Sys {
             text: text.clone(),
             ts,
+            tag: String::new(),
+            task_id: String::new(),
         });
-        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        self.fanout(
+            &ServerMsg::Sys {
+                text,
+                ts,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+            None,
+        );
         self.fanout(&self.presence(), None);
         self.schedule();
         caller_key
