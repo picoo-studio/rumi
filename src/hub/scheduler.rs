@@ -33,7 +33,7 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
     let jobs: Vec<Job> = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
     let mut queue = HashMap::new();
     for job in jobs {
-        if job.life != Life::Queued || job.foreground || job.chat || queue.contains_key(&job.id) {
+        if job.life != Life::Queued || interactive(data, &job) || queue.contains_key(&job.id) {
             return Err(std::io::Error::other("待处理队列快照无效"));
         }
         if crate::dispatch_log::task::owner(data, &job.id)
@@ -71,8 +71,7 @@ impl Inner {
             .values()
             .filter(|job| {
                 job.life == Life::Inflight
-                    && !job.foreground
-                    && !job.chat
+                    && !interactive(&self.data, job)
                     && self.execution_node(&job.host) == node
             })
             .count()
@@ -85,8 +84,7 @@ impl Inner {
             .values()
             .filter(|job| {
                 job.life == Life::Inflight
-                    && !job.foreground
-                    && !job.chat
+                    && !interactive(&self.data, job)
                     && !job.cron
                     && self.execution_node(&job.host) == node
             })
@@ -100,8 +98,7 @@ impl Inner {
             .values()
             .filter(|job| {
                 job.life == Life::Inflight
-                    && !job.foreground
-                    && !job.chat
+                    && !interactive(&self.data, job)
                     && job.cron
                     && self.execution_node(&job.host) == node
             })
@@ -249,8 +246,7 @@ impl Inner {
                         | crate::dispatch_log::task::TaskStatus::Cancelled
                 )
                 || self.jobs.values().any(|job| {
-                    !job.foreground
-                        && !job.chat
+                    !interactive(&self.data, job)
                         && crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
                             == Some(&record.id)
                 })
@@ -339,8 +335,7 @@ impl Inner {
                     confirmation.answer.is_some() && !confirmation.withdrawn
                 })
                 && !self.jobs.values().any(|job| {
-                    !job.foreground
-                        && !job.chat
+                    !interactive(&self.data, job)
                         && job.review_of.is_empty()
                         && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
                 })
@@ -392,7 +387,7 @@ impl Inner {
         let mut jobs: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
+            .filter(|job| job.life == Life::Queued && !interactive(&self.data, job))
             .collect();
         jobs.sort_by_key(|job| job.seq);
         let write = || -> std::io::Result<()> {
@@ -721,8 +716,7 @@ impl Inner {
                 _ => {}
             }
         }
-        if !job.foreground
-            && !job.chat
+        if !interactive(&self.data, job)
             && crate::dispatch_log::task::owner(&self.data, &job.id)
                 .as_deref()
                 .is_some_and(|task_id| self.task_has_pending_gate(task_id))
@@ -755,7 +749,8 @@ impl Inner {
             }
             return Some(format!("等待执行者 {runner} 接通（需在线且有执行定义）"));
         }
-        let foreground = job.foreground || job.chat;
+        // 交互 lane 只看有没有卡：有卡就排卡，没卡才算一场对话。
+        let foreground = interactive(&self.data, job);
         let active: Vec<_> = self
             .jobs
             .values()
@@ -768,13 +763,13 @@ impl Inner {
             let this_host = host.clone();
             return active
                 .iter()
-                .filter(|other| other.foreground || other.chat)
+                .filter(|other| interactive(&self.data, other))
                 .find(|other| shares_lane(&this_host, &self.runner_host_for_job(other)))
                 .map(|other| format!("等待对话任务 {}（{}）", other.id, shown_runner(other)));
         }
         let background: Vec<_> = active
             .into_iter()
-            .filter(|other| !other.foreground && !other.chat)
+            .filter(|other| !interactive(&self.data, other))
             .collect();
         if job.cron {
             // 定时任务走专用槽：不与用户任务抢，也不因任务排队而饿死。
@@ -890,7 +885,7 @@ pub(super) fn local_os_user() -> String {
 
 #[cfg(test)]
 mod lane_tests {
-    use super::shares_lane;
+    use super::*;
 
     /// 交互 lane 按设备分池：不同宿主的两个人不许互相排队。
     #[test]
@@ -902,5 +897,105 @@ mod lane_tests {
         assert!(!shares_lane(&mac, &None), "宿主管不出来的不挡路");
         assert!(!shares_lane(&None, &mac), "自己没宿主时也不去挡别人");
         assert!(!shares_lane(&None, &None), "都管不出来也互不排队");
+    }
+
+    async fn lane_hub() -> (crate::hub::Hub, PathBuf) {
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), crate::test_util::scratch())
+            .await
+            .unwrap();
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.editor = Some("workspace-owner".into());
+            inner.clients.insert("cron-runner".into(), Outbox::new());
+            let dir = data.join("log/bot");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bots.json"), r#"[{"bot":"cron-runner"}]"#).unwrap();
+        }
+        (hub, data)
+    }
+
+    async fn ask(inner: &mut Inner, text: &str) -> String {
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        inner
+            .assign(
+                "cron-runner",
+                Scope::Room,
+                "workspace-owner",
+                None,
+                text.to_string(),
+                flags,
+            )
+            .unwrap()
+    }
+
+    async fn card(inner: &mut Inner, text: &str) -> String {
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        inner
+            .assign(
+                "cron-runner",
+                Scope::Room,
+                "workspace-owner",
+                None,
+                text.to_string(),
+                flags,
+            )
+            .unwrap()
+    }
+
+    fn reason(inner: &Inner, id: &str) -> String {
+        inner
+            .waiting_reason(inner.jobs.get(id).unwrap())
+            .unwrap_or_default()
+    }
+
+    /// 一张长对话不许挡住后面的卡：一条真对话占住对话 lane，三张卡照旧排后台槽。
+    #[tokio::test]
+    async fn one_long_chat_never_blocks_cards() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.scheduling = true;
+            // 真对话：没有卡，占住对话 lane 的那一条。
+            let chat_id = ask(&mut inner, "聊两句").await;
+            inner.jobs.get_mut(&chat_id).unwrap().life = Life::Inflight;
+            // 房间一句话进来就建了卡：chat 旗标还挂着，但它排的是卡，不是对话。
+            let carded_id = ask(&mut inner, "顺手把这件事跟进一下").await;
+            crate::dispatch_log::task::on_job(
+                &data,
+                &crate::dispatch_log::task::JobEvent {
+                    id: &carded_id,
+                    from: "workspace-owner",
+                    runner: "cron-runner",
+                    phase: "Queued",
+                    text: "顺手把这件事跟进一下",
+                    kind: "managed_task",
+                    scope: "Room",
+                    ..Default::default()
+                },
+            )
+            .expect("卡应该建起来");
+            let text = reason(&inner, &carded_id);
+            assert!(!text.contains("等待对话任务"), "建了卡就该让出对话 lane：{text}");
+            for index in 0..3 {
+                let id = card(&mut inner, &format!("第 {index} 张卡")).await;
+                let text = reason(&inner, &id);
+                assert!(
+                    !text.contains("等待对话任务"),
+                    "第 {index} 张卡被一张对话挡住了：{text}"
+                );
+            }
+            // 交互 lane 自己仍然串行：排队的是对话，不是卡。
+            let next_chat = ask(&mut inner, "再说一句").await;
+            let text = reason(&inner, &next_chat);
+            assert!(text.contains("等待对话任务"), "{text}");
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

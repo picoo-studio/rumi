@@ -136,6 +136,47 @@ impl Job {
     }
 }
 
+/// 这张 job 挂在哪张任务卡上：自己按任务计，或已经登记了归属卡。
+pub(super) fn card_owner(data: &Path, job: &Job) -> Option<String> {
+    crate::dispatch_log::task::owner(data, &job.id)
+        .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
+}
+
+/// 这条 job 落到的卡（自己同名的那张，或已经收进名单的那张）。
+pub(super) fn card_record(data: &Path, job: &Job) -> Option<crate::dispatch_log::task::TaskRecord> {
+    if let Some(record) = crate::dispatch_log::task::load(data, &job.id) {
+        return Some(record);
+    }
+    let card = card_owner(data, job)?;
+    crate::dispatch_log::task::load(data, &card)
+}
+
+/// 有没有卡。
+///
+/// 三种算有：自己按任务计、卡就是这条 job 自己（id 同名）、已经收进某张卡的名单。
+/// 只是某张卡的前序（`parent`）不算——那种 job 还等在对话 lane 上，等着被退役。
+///
+/// 排队中的老 job 如果卡上已经有更晚的一条，就是被接替了，不算「排的是卡」：
+/// 它照旧按对话排队，等退役；把它推去后台槽会跟新的一条抢着跑同一件事。
+pub(super) fn carded(data: &Path, job: &Job) -> bool {
+    if job.task || job.managed {
+        return true;
+    }
+    let Some(record) = card_record(data, job) else {
+        return false;
+    };
+    job.life == Life::Inflight || record.jobs.last().map_or(true, |last| last == &job.id)
+}
+
+/// 交互 lane（chat / foreground）只接没有卡的那一轮问答。
+///
+/// 落到哪条线看有没有卡，不看到来渠道：房间/私信进来的一句话一旦建了卡，
+/// 排队的实体就是那张卡，必须让出对话 lane 去后台槽。否则一张长对话会把
+/// 后面所有卡都堵在「等待对话任务」上，而后台槽位全是空的。
+pub(super) fn interactive(data: &Path, job: &Job) -> bool {
+    (job.chat || job.foreground) && !carded(data, job)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ReviewEvent {
     pub(super) asker: String,

@@ -161,8 +161,7 @@ impl Inner {
             .values()
             .map(|job| {
                 let offline = job.life == Life::Queued
-                    && !job.foreground
-                    && !job.chat
+                    && !interactive(&self.data, job)
                     && !job.held
                     && rumi_core::protocol::is_device_agent_target(&shown_runner(job))
                     && self.runner_host(&shown_runner(job)).is_none();
@@ -2594,7 +2593,7 @@ impl Inner {
         let background: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| job.life == Life::Inflight && !job.foreground && !job.chat)
+            .filter(|job| job.life == Life::Inflight && !interactive(&self.data, job))
             .collect();
         crate::agent::backends::choose_runner(
             explicit,

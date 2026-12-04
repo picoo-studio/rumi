@@ -223,8 +223,7 @@ fn failure_reason(full: &str, fallback: &str) -> String {
 }
 
 fn task_owner(data: &Path, job: &Job) -> Option<String> {
-    crate::dispatch_log::task::owner(data, &job.id)
-        .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
+    card_owner(data, job)
 }
 
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
@@ -293,7 +292,7 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
 impl Inner {
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
         self.jobs.values().any(|job| {
-            if !matches!(job.life, Life::Inflight | Life::Queued) || job.foreground || job.chat {
+            if !matches!(job.life, Life::Inflight | Life::Queued) || interactive(&self.data, job) {
                 return false;
             }
             if task_owner(&self.data, job).as_deref() != Some(task_id) {
@@ -318,8 +317,7 @@ impl Inner {
         let mut changed = false;
         for job in self.jobs.values_mut() {
             if job.life != Life::Queued
-                || job.foreground
-                || job.chat
+                || interactive(&self.data, job)
                 || job.held
                 || task_owner(&self.data, job).as_deref() != Some(task_id)
             {
@@ -359,8 +357,9 @@ impl Inner {
             .values()
             .filter(|job| {
                 // 交互线（前台/对话）独占一条 lane：它不判死，后面所有对话永远显示
-                // 「等待对话任务 X」。所以判死必须覆盖 lane，后台仍只覆盖 task/managed。
-                let lane = job.foreground || job.chat;
+                // 「等待对话任务 X」。所以判死必须覆盖 lane；有卡的一律算在内，
+                // 后台仍只覆盖 task/managed。
+                let lane = job.foreground || job.chat || carded(&self.data, job);
                 if job.life != Life::Inflight || (!lane && !(job.task || job.managed)) {
                     return false;
                 }
