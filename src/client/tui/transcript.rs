@@ -92,16 +92,22 @@ impl Transcript {
         }
         let start = start.min(self.total.saturating_sub(height));
         let end = (start + height).min(self.total);
-        let first = self.blocks.partition_point(|block| block.end() <= start);
-        let Some(base) = self.blocks.get(first).map(|block| block.start) else {
+        let first = self
+            .blocks
+            .partition_point(|block| block.end() <= start);
+        if first >= self.blocks.len() {
             return out;
-        };
+        }
         let mut lines = Vec::with_capacity((end - start).min(height) + 8);
         for block in &self.blocks[first..] {
             if block.start >= end {
                 break;
             }
-            lines.extend(block.body.lines.iter().cloned());
+            // 只取落在视口内的那一段行：一段（一个气泡）可以上千行，
+            // 整段 clone 再 drain 会让每帧开销跟气泡长度成正比，滚动就卡。
+            let from = start.saturating_sub(block.start);
+            let to = block.end().min(end) - block.start;
+            lines.extend(block.body.lines[from..to].iter().cloned());
             for mark in &block.body.ask {
                 let line = block.start + mark.line;
                 if line >= start && line < end {
@@ -130,7 +136,6 @@ impl Transcript {
                 }
             }
         }
-        lines.drain(..start - base);
         lines.truncate(end - start);
         out.lines = lines;
         out
@@ -1495,6 +1500,110 @@ mod tests {
                 assert_eq!(plain(&window.lines), full[start..end], "{start}/{height}");
             }
         }
+    }
+
+    /// 手工探测用：量一遍布局冷/热与视口成本，不参与常规回归。
+    /// `cargo test --lib probe_layout_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_layout_cost() {
+        let mut ui = crate::client::tui::tests::sample();
+        for i in 0..300 {
+            ui.bubbles.push(Bubble {
+                job_id: Some(format!("job-{i}")),
+                scope: rumi_core::protocol::Scope::Room,
+                peer: None,
+                kind: if i % 2 == 0 { Kind::Human } else { Kind::Llm },
+                from: "bob".into(),
+                text: format!("第 {i} 段：**粗体** 与 `代码`\n\n- 列表\n- 第二项\n- 第三项\n\n> 引用一行\n\n正文继续，凑多一些字，看看折行成本。"),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000 + i as u64 * 60_000,
+            });
+        }
+        let t = std::time::Instant::now();
+        let cold = layout(&ui, 100);
+        let cold_ms = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = layout(&ui, 100);
+        }
+        let warm_ms = t.elapsed() / 20;
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = cold.window(cold.total / 2, 40);
+        }
+        let win_ms = t.elapsed() / 20;
+        println!(
+            "PROBE layout cold={cold_ms:?} warm={warm_ms:?} window={win_ms:?} total={} lines",
+            cold.total
+        );
+    }
+
+    /// 手工探测用：对比「切视口内行」与「整段克隆再 drain」的每帧开销。
+    /// `cargo test --lib probe_window_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_window_cost() {
+        let big = Arc::new(Block {
+            lines: (0..20_000)
+                .map(|i| Line::from(format!("第{i}行，带一点正文内容好让克隆有成本")))
+                .collect(),
+            ask: Vec::new(),
+            replies: Vec::new(),
+            names: Vec::new(),
+        });
+        let layout = Transcript {
+            total: 20_000,
+            blocks: vec![BlockRef {
+                start: 0,
+                body: Arc::clone(&big),
+            }],
+        };
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            let _ = layout.window(10_000, 40);
+        }
+        let now_ms = t.elapsed() / 200;
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            let mut lines: Vec<Line<'static>> = big.lines.iter().cloned().collect();
+            lines.drain(..10_000);
+            lines.truncate(40);
+        }
+        let old_ms = t.elapsed() / 200;
+        println!("PROBE per-frame window now={now_ms:?} old={old_ms:?}");
+    }
+
+    #[test]
+    fn window_slices_a_huge_block_instead_of_cloning_it() {
+        // 一个气泡就能上千行；窗口取中段时不能把整段搬一遍，否则滚动每帧都跟长度成正比。
+        let big = Arc::new(Block {
+            lines: (0..20_000)
+                .map(|i| Line::from(format!("第{i}行")))
+                .collect(),
+            ask: Vec::new(),
+            replies: Vec::new(),
+            names: Vec::new(),
+        });
+        let layout = Transcript {
+            total: 20_000,
+            blocks: vec![BlockRef { start: 0, body: big }],
+        };
+        let window = layout.window(10_000, 40);
+        assert_eq!(window.lines.len(), 40);
+        let first: String = window.lines[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(first, "第10000行");
+        let last: String = window.lines[39]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(last, "第10039行");
     }
 
     #[test]
