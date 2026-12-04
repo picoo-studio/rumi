@@ -71,10 +71,3 @@
 
 - `update` 只改 `patch` 里的白名单字段；`goal`／`scope_note`／`def` 建卡后不可改，要换目标就新建一张，不连试字段。
 - `machine` 是机器归属，不是设备 target：匹配规则见 `tool-graph-devices.md` › 别的工具里的设备字段。
-
-## 分域文件（按需读，不进开场）
-
-- `agents/tool-graph-devices.md`：要看哪台设备在线、派活到别的机器、查设备 target 或 MCP 名单时读（注册 · target 形态 · `rumi_reach` · 别的工具里的设备字段）。
-- `agents/tool-graph-mind.md`：读或写 `mind.maxiot-inc.com` 的文档、表格、目录时读（只经 mind MCP · 按输入形态选入口 · 整篇覆盖 · 连不上改道）。
-- `agents/tool-graph-android.md`：连真机、操作 App、读 UI 快照时读（android-mcp 口径 · UI 快照与错误码）。
-- `agents/tool-graph-trace.md`：导入 `.max_trace` 或跑 `trace_*` 时读（先 import 再查 · 判读口径）。
