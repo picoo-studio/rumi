@@ -316,6 +316,96 @@ def check_assertions(notes: dict, path: str = ASSERTIONS) -> list[dict]:
     return out
 
 
+AGENTS = os.path.join(REPO, "agents")
+DATA_AGENTS = os.path.expanduser("~/.rumi/agents")
+
+
+def sha256_of(path: str) -> str:
+    import hashlib
+
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def check_summary(notes: dict) -> list[dict]:
+    """summary 是开场总览的唯一内容，写成什么样就注入什么样，除了长度。
+
+    超过 80 字会被 hub 的 clip 静默截断（`src/agent/rule_notes.rs`），作者以为
+    写了全文、模型只看到前 79 字——这是没有报错的一类漂移，所以在这里数。
+    折叠空白后再数：多打空格、换行不影响截断结果。
+    """
+    out = []
+    for stem, note in notes.items():
+        if note["archived"] or not stem.startswith("R-"):
+            continue
+        raw = note["fm"].get("summary")
+        if raw is None:
+            continue  # 词条篇：不写 summary 就不进开场，合规
+        text = " ".join(raw.split())
+        if not text:
+            out.append({"kind": "summary", "note": stem,
+                        "detail": f"{stem} 的 summary 是空值：不进开场，等于这条规则不存在"})
+            continue
+        if len(text) > SUMMARY_MAX_CHARS:
+            out.append({"kind": "summary", "note": stem,
+                        "detail": f"{stem} 的 summary 写 {len(text)} 字，开场静默截到 "
+                                  f"{SUMMARY_MAX_CHARS}，第 {SUMMARY_MAX_CHARS + 1} 字起没人看见"})
+    return out
+
+
+def check_agents(notes: dict, agents_dir: str = AGENTS,
+                 data_dir: str = DATA_AGENTS) -> list[dict]:
+    """开场总览是现算的，规则改名/合并后它自己就变，无需同步。
+
+    会漂的是总览的引用面，三处脚本以前都没盖：
+      1. `agents/*.md` 里手写的 `R-`／`P-` 篇名——改篇名漏同步，模型读到死链。
+         笔记之间的引用归 check_refs，职责文档侧一直没人查。
+      2. `{data}/agents/` 的副本——仓库删了/改名，副本留成悬空链接或旧实文件；
+         `init_agent` 只建不清理，跑起来读的是过期职责文档。
+      3. 仓库有、副本缺——新增 agents 文档没被 symlink，模型 read 不到。
+    """
+    out: list[dict] = []
+    if not os.path.isdir(agents_dir):
+        return out
+    for name in sorted(os.listdir(agents_dir)):
+        if not name.endswith(".md"):
+            continue
+        path = os.path.join(agents_dir, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().split("\n")
+        except OSError:
+            continue
+        for i, line in enumerate(lines, 1):
+            if "→" in line:
+                continue  # 改名记录，指名旧篇是正文事实
+            for m in REF_RE.finditer(line):
+                ref = m.group(1).strip().strip("「」『』").rstrip(".")
+                if is_placeholder(ref) or ref in notes or ref.removesuffix(".md") in notes:
+                    continue
+                out.append({"kind": "agent", "note": name,
+                            "detail": f"agents/{name}:{i} 引用的笔记不存在：{ref}"})
+    if not os.path.isdir(data_dir):
+        return out
+    copies = sorted(os.listdir(data_dir))
+    for name in copies:
+        copy, origin = os.path.join(data_dir, name), os.path.join(agents_dir, name)
+        if not os.path.exists(origin):
+            state = "悬空链接" if os.path.islink(copy) else "多余副本"
+            out.append({"kind": "agent", "note": name,
+                        "detail": f"{data_dir}/{name} 是{state}：仓库没有 agents/{name}，"
+                                  f"init_agent 只建不清理"})
+        elif not os.path.islink(copy) and sha256_of(copy) != sha256_of(origin):
+            out.append({"kind": "agent", "note": name,
+                        "detail": f"{data_dir}/{name} 是实文件且与仓库不同：应当 symlink，"
+                                  f"跑起来读的是旧职责文档"})
+    for name in sorted(os.listdir(agents_dir)):
+        if name.endswith(".md") and name not in copies and os.path.isdir(data_dir):
+            out.append({"kind": "agent", "note": name,
+                        "detail": f"agents/{name} 没有同步到 {data_dir}：模型 read 不到"})
+    return out
+
+
 TURN_LOG = os.path.expanduser("~/.rumi/log/t")
 
 
@@ -377,7 +467,8 @@ def main() -> int:
         keep = {args.note}
         notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
     findings = (check_refs(notes) + check_sizes(notes) + check_shape(notes)
-                + check_names(notes) + check_fields(notes)
+                + check_names(notes) + check_fields(notes) + check_summary(notes)
+                + check_agents(notes)
                 + check_assertions(notes, args.assertions))
     budget_findings, info = check_budget(notes, show=args.budget)
     findings += budget_findings
@@ -400,7 +491,8 @@ def main() -> int:
                   f"trim {compact['trim']}／compact {compact['compact']}｜"
                   f"输入 p50 {compact.get('p50_tokens_before', '-')} token"
                   f"／峰值 {compact.get('max_tokens_before', '-')} token")
-        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field", "assert"):
+        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field",
+                     "summary", "agent", "assert"):
             for f in by_kind.get(kind, []):
                 print(f"  [{kind}] {f['detail']}")
     return 1 if (args.strict and findings) else 0
