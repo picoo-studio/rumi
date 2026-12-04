@@ -58,7 +58,11 @@ P_LINE = 5 * 1024
 OTHER_LINE = 8 * 1024
 SIZE_TOL = 50
 
-REF_RE = re.compile(r"`([RP]-[^`]*?)`")
+# 反引号引用：R-/P- 与 Archive- 都要查。Archive- 漏查过一次——8 处指向
+# 不存在的归档篇，fact-check 报 0 漂移，等于门禁没盖到收口那一层。
+REF_RE = re.compile(r"`((?:[RP]|Archive)-[^`]*?)`")
+# 裸写的 Archive- 名（无反引号）同样算引用：会话来源行就是这种写法。
+ARCHIVE_BARE_RE = re.compile(r"(?<!`)(Archive-[^\s`（）()「」『』，,、。；;:｜|\[\]]+)")
 NAME_OK_RE = re.compile(r"^[\u3400-\u9fff A-Za-z0-9._-]+$")
 SIZE_CLAIM_RE = re.compile(r"([RP]-[^\s`（）()，、。]{2,40})`?[ 　]*[（(]?([\d,]{3,7})B")
 
@@ -117,8 +121,13 @@ def check_refs(notes: dict) -> list[dict]:
         for i, line in enumerate(note["text"].split("\n"), 1):
             if "→" in line:
                 continue  # 改名/合并记录，指名旧篇是正文事实
-            for m in REF_RE.finditer(line):
-                ref = m.group(1).strip()
+            seen: set[str] = set()  # 反引号与裸写会重报同一个篇名
+            for cand in [m.group(1) for m in REF_RE.finditer(line)] + \
+                        [m.group(1) for m in ARCHIVE_BARE_RE.finditer(line)]:
+                ref = cand.strip().strip("「」『』").rstrip(".")  # 全角括注与句末点不算篇名
+                if ref in seen:
+                    continue
+                seen.add(ref)
                 if is_placeholder(ref):
                     continue
                 if ref in notes:
