@@ -254,6 +254,7 @@ pub(super) fn paint_markdown_with(
                     style,
                     !in_code_block,
                     link,
+                    note_links,
                 );
             }
             Event::Code(code) => {
@@ -290,6 +291,7 @@ pub(super) fn paint_markdown_with(
                         current_style(&styles),
                         false,
                         link_stack.last().cloned().flatten(),
+                        note_links,
                     );
                 }
             }
@@ -325,6 +327,7 @@ pub(super) fn paint_markdown_with(
                     current_style(&styles),
                     !in_code_block,
                     link_stack.last().cloned().flatten(),
+                    note_links,
                 );
             }
             Event::InlineMath(math) | Event::DisplayMath(math) => {
@@ -340,6 +343,7 @@ pub(super) fn paint_markdown_with(
                     current_style(&styles).fg(ui.palette.summary),
                     !in_code_block,
                     link_stack.last().cloned().flatten(),
+                    note_links,
                 );
             }
             Event::TaskListMarker(checked) => {
@@ -356,6 +360,7 @@ pub(super) fn paint_markdown_with(
                     current_style(&styles).fg(ui.palette.summary),
                     false,
                     link_stack.last().cloned().flatten(),
+                    note_links,
                 );
             }
             _ => {}
@@ -481,6 +486,7 @@ fn append_text(
     style: Style,
     collapse_spaces: bool,
     link: Option<DictLink>,
+    note_links: bool,
 ) {
     let text = strip_emoji(text, collapse_spaces);
     if let Some(table) = table {
@@ -506,6 +512,7 @@ fn append_text(
                 part,
                 style,
                 link.clone(),
+                note_links,
             );
         }
         if ends_nl {
@@ -523,6 +530,7 @@ fn append_text(
         &text,
         style,
         link,
+        note_links,
     );
 }
 
@@ -536,6 +544,7 @@ fn append_text_line(
     text: &str,
     style: Style,
     link: Option<DictLink>,
+    note_links: bool,
 ) {
     if *at_line_start {
         write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
@@ -543,7 +552,7 @@ fn append_text_line(
     }
     if let Some(line) = lines.last_mut() {
         // 词条自身的链接优先；链接文字里的普通文字继承外层 markdown 链接。
-        let pieces = paint_inline(ui, text, style, true)
+        let pieces = paint_inline(ui, text, style, true, note_links)
             .into_iter()
             .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
         line.extend_linked(pieces);
@@ -565,13 +574,24 @@ fn append_inline_code(
     let text = strip_emoji(text, false);
     let style = inline_code_style(ui, base);
     let pad = !matches!(ui.palette.code_bg, Color::Reset);
-    // 反引号里正好是笔记全名：整段挂 Note 链接，点了直接跳，不经过模型。
-    // 只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
-    let note = if note_links {
-        ui.dictionary.note_named(&text).map(|name| DictLink {
-            kind: LinkKind::Note,
-            target: name.to_string(),
-        })
+    // 反引号里正好是笔记全名或任务号：整段挂链接，点了直接跳，不经过模型。
+    // 名字只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
+    let target = if note_links {
+        ui.dictionary
+            .note_named(&text)
+            .map(|name| DictLink {
+                kind: LinkKind::Note,
+                target: name.to_string(),
+            })
+            .or_else(|| {
+                let trimmed = text.trim();
+                task_id_at(trimmed, 0)
+                    .filter(|(end, _)| *end == trimmed.len())
+                    .map(|(_, id)| DictLink {
+                        kind: LinkKind::Task,
+                        target: id.to_string(),
+                    })
+            })
     } else {
         None
     };
@@ -586,7 +606,7 @@ fn append_inline_code(
         }
     }
     // 反引号优先：`【词条】` 的裸词高亮照旧，但链接统一归这一段的笔记链接。
-    spans.extend(inner.into_iter().map(|span| (span, note.clone())));
+    spans.extend(inner.into_iter().map(|span| (span, target.clone())));
     if pad {
         spans.push((Span::styled(" ", style), None));
     }
@@ -615,10 +635,117 @@ fn inline_code_style(ui: &UiState, base: Style) -> Style {
 }
 
 fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
-    paint_inline(ui, text, base, false)
+    paint_inline(ui, text, base, false, false)
         .into_iter()
         .map(|(span, _)| span)
         .collect()
+}
+
+/// 任务号形态（如 `1a23fc527d1-5b3`）：首段 6 位以上小写 hex 且含字母，`-` 后 1–6 位小写 hex。
+/// 两侧要求非词字符，`2026-12-04`、`SI261124-0076157` 一类不会误认。
+fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    if at >= text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    if text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    let mut i = at;
+    while i < bytes.len() && is_hex(bytes[i]) {
+        i += 1;
+    }
+    let head = &text[at..i];
+    if head.len() < 6 || !head.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if i >= bytes.len() || bytes[i] != b'-' {
+        return None;
+    }
+    i += 1;
+    let tail = i;
+    while i < bytes.len() && is_hex(bytes[i]) {
+        i += 1;
+    }
+    if i == tail || i - tail > 6 {
+        return None;
+    }
+    if bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        return None;
+    }
+    Some((i, &text[at..i]))
+}
+
+/// 任务详情正文用：只认笔记全名与任务号两类，其余文字原样保留（不高亮普通词条）。
+pub(super) fn linked_plain_spans(
+    ui: &UiState,
+    text: &str,
+    base: Style,
+) -> (Vec<Span<'static>>, Vec<Option<DictLink>>) {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut links: Vec<Option<DictLink>> = Vec::new();
+    if text.is_empty() || !ui.note_links {
+        spans.push(Span::styled(text.to_string(), base));
+        links.push(None);
+        return (spans, links);
+    }
+    let link_style = base.add_modifier(Modifier::UNDERLINED);
+    let mut plain = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let hit = ui
+            .dictionary
+            .note_at(text, i)
+            .map(|(end, name)| {
+                (
+                    end,
+                    DictLink {
+                        kind: LinkKind::Note,
+                        target: name.to_string(),
+                    },
+                )
+            })
+            .or_else(|| {
+                task_id_at(text, i).map(|(end, id)| {
+                    (
+                        end,
+                        DictLink {
+                            kind: LinkKind::Task,
+                            target: id.to_string(),
+                        },
+                    )
+                })
+            });
+        let Some((end, link)) = hit else {
+            i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            continue;
+        };
+        if plain < i {
+            spans.push(Span::styled(text[plain..i].to_string(), base));
+            links.push(None);
+        }
+        spans.push(Span::styled(text[i..end].to_string(), link_style));
+        links.push(Some(link));
+        i = end;
+        plain = end;
+    }
+    if plain < text.len() {
+        spans.push(Span::styled(text[plain..].to_string(), base));
+        links.push(None);
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+        links.push(None);
+    }
+    (spans, links)
 }
 
 fn paint_inline(
@@ -626,6 +753,7 @@ fn paint_inline(
     text: &str,
     base: Style,
     autolink: bool,
+    note_links: bool,
 ) -> Vec<(Span<'static>, Option<DictLink>)> {
     let mut spans = Vec::new();
     let mut i = 0;
@@ -672,6 +800,23 @@ fn paint_inline(
                 ));
                 i = end;
                 plain = i;
+                continue;
+            }
+        }
+        if autolink && note_links {
+            if let Some((end, id)) = task_id_at(text, i) {
+                if plain < i {
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
+                }
+                spans.push((
+                    Span::styled(text[i..end].to_string(), term_style),
+                    Some(DictLink {
+                        kind: LinkKind::Task,
+                        target: id.to_string(),
+                    }),
+                ));
+                i = end;
+                plain = end;
                 continue;
             }
         }
@@ -1615,6 +1760,39 @@ mod tests {
             .into_iter()
             .find(|(content, _)| content == text)
             .and_then(|(_, link)| link)
+    }
+
+    #[test]
+    fn bare_task_id_gets_a_task_link_and_dates_do_not() {
+        let ui = note_ui(&[], true);
+        let lines = render_notes(
+            &ui,
+            "收市卡 1a23fc527d1-5b3 与 `1a240d1b1e1-5f`，日期 2026-12-04 不是卡号",
+        );
+        assert_eq!(
+            link_of(&lines, "1a23fc527d1-5b3"),
+            Some(DictLink {
+                kind: LinkKind::Task,
+                target: "1a23fc527d1-5b3".into(),
+            }),
+            "正文裸写任务号可点"
+        );
+        assert_eq!(
+            link_of(&lines, "1a240d1b1e1-5f"),
+            Some(DictLink {
+                kind: LinkKind::Task,
+                target: "1a240d1b1e1-5f".into(),
+            }),
+            "反引号里的任务号同样可点"
+        );
+        assert!(link_of(&lines, "2026-12-04").is_none(), "日期不是任务号");
+    }
+
+    #[test]
+    fn inline_links_off_keeps_task_ids_plain() {
+        let ui = note_ui(&[], false);
+        let lines = render_notes(&ui, "卡 1a23fc527d1-5b3 与 `1a240d1b1e1-5f`");
+        assert!(linked_spans(&lines).iter().all(|(_, link)| link.is_none()));
     }
 
     fn note_ui(names: &[&str], note_links: bool) -> UiState {

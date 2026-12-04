@@ -3146,6 +3146,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             )));
         }
     }
+    let inline_hits = inline_link_hits(ui, &lines, note_line_start, shell.body.width as usize);
     let mut scroll = ui.tasks.detail_scroll;
     let painted = shell.paint(frame, ui, &mut scroll, title_lines, lines, focused_row);
     ui.tasks.detail_scroll = scroll;
@@ -3169,6 +3170,25 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ));
         }
     }
+    for (line, sub, col, cells, link) in inline_hits {
+        let Some(&first) = painted.row_of.get(line) else {
+            continue;
+        };
+        let row = first.saturating_add(sub);
+        if row < painted.start || row >= painted.start.saturating_add(height) {
+            continue;
+        }
+        let y = (row - painted.start) as u16;
+        ui.tasks.hits.push((
+            Rect {
+                x: painted.body.x.saturating_add(col),
+                y: painted.body.y.saturating_add(y),
+                width: cells,
+                height: 1,
+            },
+            Action::DictLink(link),
+        ));
+    }
     if !linked.is_empty() {
         let mut row = note_line_start + 2; // skip blank + header
         for link in &linked {
@@ -3189,6 +3209,43 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             row += 1;
         }
     }
+}
+
+/// 详情正文的行内可点链接：只扫 `limit` 之前的正文行（底部「相关笔记」整行另有命中），
+/// 按与 `Shell::paint` 相同的折行口径预先算出每一行的折行序号与列区间，
+/// 回传 (正文行号, 折行序号, 列, 宽, 链接) 供点击命中换算。
+fn inline_link_hits(
+    ui: &UiState,
+    lines: &[Line<'static>],
+    limit: usize,
+    width: usize,
+) -> Vec<(usize, usize, u16, u16, super::dictionary::DictLink)> {
+    let mut hits = Vec::new();
+    if !ui.note_links || width == 0 {
+        return hits;
+    }
+    for (index, line) in lines.iter().take(limit).enumerate() {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut links: Vec<Option<super::dictionary::DictLink>> = Vec::new();
+        for span in &line.spans {
+            let (parts, part_links) =
+                super::markdown::linked_plain_spans(ui, span.content.as_ref(), span.style);
+            spans.extend(parts);
+            links.extend(part_links);
+        }
+        if links.iter().all(Option::is_none) {
+            continue;
+        }
+        for (sub, row) in paint::wrap_spans_links_hanging(spans, links, width, 0)
+            .iter()
+            .enumerate()
+        {
+            for (col, cells, link) in super::notes::link_cells(row) {
+                hits.push((index, sub, col, cells, link));
+            }
+        }
+    }
+    hits
 }
 
 pub(super) fn thinking_toggle_label(ui: &UiState) -> Option<&'static str> {
@@ -4770,6 +4827,68 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn detail_body_links_note_names_and_task_ids_inline() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        ui.note_links = true;
+        ui.dictionary.set_note_names(&["P-收市落库缺口"]);
+        let mut card = task("fictional-inline", "running");
+        card.result = "已修 P-收市落库缺口，卡号 1a23fc527d1-5b3。".into();
+        ui.tasks.records = vec![card];
+        ui.tasks.selected = Some("fictional-inline".into());
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let hits: Vec<(Rect, super::super::dictionary::DictLink)> = ui
+            .tasks
+            .hits
+            .iter()
+            .filter_map(|(rect, action)| match action {
+                Action::DictLink(link) => Some((*rect, link.clone())),
+                _ => None,
+            })
+            .collect();
+        let note = hits
+            .iter()
+            .find(|(_, link)| link.target == "P-收市落库缺口")
+            .expect("笔记全名可点");
+        assert_eq!(note.1.kind, super::super::dictionary::LinkKind::Note);
+        let id = hits
+            .iter()
+            .find(|(_, link)| link.target == "1a23fc527d1-5b3")
+            .expect("任务号可点");
+        assert_eq!(id.1.kind, super::super::dictionary::LinkKind::Task);
+        let buffer = terminal.backend().buffer();
+        for (rect, link) in [note, id] {
+            let text: String = (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect::<String>()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            assert_eq!(text, link.target, "命中矩形对着该片段");
+        }
+        // 关掉开关：同一个卡一个行内链接都不挂。
+        ui.note_links = false;
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        assert!(!ui
+            .tasks
+            .hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::DictLink(_))));
     }
 
     #[test]

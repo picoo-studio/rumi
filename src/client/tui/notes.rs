@@ -998,7 +998,7 @@ fn pending_options(
 }
 
 /// 折行后一行里各段链接的列区间；笔记详情用它换算点击命中矩形。
-fn link_cells(row: &paint::LinkedRow<DictLink>) -> Vec<(u16, u16, DictLink)> {
+pub(super) fn link_cells(row: &paint::LinkedRow<DictLink>) -> Vec<(u16, u16, DictLink)> {
     let mut cells = Vec::new();
     let mut col = 0u16;
     for (span, link) in row.spans.iter().zip(row.links.iter()) {

@@ -28,6 +28,10 @@ const ENTRY_EXT: &str = ".md";
 /// 绘制每帧都会调 refresh；词条目录按秒级节流，同一秒内的重绘不重复 stat。
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
+fn is_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum LinkKind {
     Url,
@@ -152,6 +156,32 @@ impl Dictionary {
             .iter()
             .find(|name| name.as_str() == stem)
             .map(String::as_str)
+    }
+
+    /// 正文里任意位置的笔记全名：从 `at` 起最长优先，两侧要求非词字符。
+    /// 与 `note_named` 同为整名匹配，不做前缀与模糊；任务详情、笔记正文用它挂行内链接。
+    pub(super) fn note_at(&self, text: &str, at: usize) -> Option<(usize, &str)> {
+        if at >= text.len() || !text.is_char_boundary(at) {
+            return None;
+        }
+        if text[..at].chars().next_back().is_some_and(is_name_char) {
+            return None;
+        }
+        let (_, names) = self.note_names.as_ref()?;
+        let mut best: Option<(usize, &str)> = None;
+        for name in names {
+            if name.is_empty() || !text[at..].starts_with(name.as_str()) {
+                continue;
+            }
+            let end = at + name.len();
+            if text[end..].chars().next().is_some_and(is_name_char) {
+                continue;
+            }
+            if best.is_none_or(|(best_end, _)| end > best_end) {
+                best = Some((end, name.as_str()));
+            }
+        }
+        best
     }
 
     /// 从 `at` 起最长匹配。纯 ASCII 词条要求前后是词边界。
@@ -966,6 +996,26 @@ mod tests {
         fs::write(dir.join("P-乙.md"), "# 乙\n").unwrap();
         let dict = rescanned_with(&dir, dict, true);
         assert_eq!(dict.note_named("P-乙"), Some("P-乙"), "新篇进索引");
+    }
+
+    #[test]
+    fn note_at_matches_whole_names_and_takes_the_longest() {
+        let mut dict = Dictionary::default();
+        dict.set_note_names(&["P-甲", "P-甲-更长的篇名"]);
+        let text = "见 P-甲-更长的篇名 与 P-甲。";
+        let long = text.find("P-甲-更长").unwrap();
+        assert_eq!(
+            dict.note_at(text, long),
+            Some((long + "P-甲-更长的篇名".len(), "P-甲-更长的篇名")),
+            "最长优先"
+        );
+        let short = text.rfind("P-甲").unwrap();
+        assert_eq!(
+            dict.note_at(text, short),
+            Some((short + "P-甲".len(), "P-甲"))
+        );
+        assert_eq!(dict.note_at("P-不存在", 0), None, "只认整名");
+        assert_eq!(dict.note_at("xP-甲", 1), None, "词内不切分");
     }
 
     /// 拿真实笔记目录量一次笔记内引用：精确命中多少条代码片段。

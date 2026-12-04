@@ -172,11 +172,12 @@ pub(super) struct NoticeHit {
     pub(super) task_id: String,
 }
 
-/// 开关 `notes.inline_links`：只有显式设 `RUMI_NOTE_INLINE_LINKS=1`（或 true/on）才算开。
-/// 默认关——关着时笔记渲染与旧版逐字节一致，退法就是置 0 或删掉这一处调用。
+/// 开关 `notes.inline_links`：任务详情与笔记详情的行内链接，默认开。
+/// 置 `RUMI_NOTE_INLINE_LINKS=0`（或 false/off）即退回旧渲染，
+/// 关着时正文不挂链接、字典不建篇名索引，与旧版逐字节一致。
 pub(super) fn note_inline_links() -> bool {
-    matches!(
+    !matches!(
         std::env::var("RUMI_NOTE_INLINE_LINKS").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
+        Ok("0") | Ok("false") | Ok("off")
     )
 }
