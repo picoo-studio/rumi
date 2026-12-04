@@ -432,6 +432,16 @@ impl Inner {
                 return Err("任务仍在执行或排队；未转交".into());
             }
         }
+        // 补充线索/证据要能到模型：执行端只在 job 存活期间接追问，卡片一结一轮就暂停，
+        // 下一轮的模型只看得到卡。所以先落进需求更新，后续每个 job 的任务线程都带得上。
+        if !text.trim().is_empty() && !is_continue_hint(text) {
+            let update = crate::dispatch_log::task::RequirementUpdate {
+                source: who.to_string(),
+                text: text.trim().to_string(),
+                acceptance: String::new(),
+            };
+            let _ = crate::dispatch_log::task::record_requirement(&self.data, id, update);
+        }
         if let Some(job_id) = self.task_job(id)? {
             return self.follow_running(who, id, &job_id, text);
         }
@@ -2682,6 +2692,15 @@ impl Inner {
     }
 
     // Archive this dispatch without publishing room/history chat.
+}
+
+/// 只是让人「接着干」的空话，不当补充落卡：落进去会被后面每个 job 反复读。
+fn is_continue_hint(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['。', '！', '!', '.', ' ']);
+    matches!(
+        text,
+        "继续" | "继续吧" | "接着做" | "接着干" | "往下" | "go on" | "continue" | "继续执行"
+    )
 }
 
 /// 客户端上报的构建版本和本 Hub 不一致时的提示；版本未知时不提示。

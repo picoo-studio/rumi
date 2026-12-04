@@ -2452,6 +2452,39 @@ pub fn merge_requirement(
     Ok(rec)
 }
 
+/// 执行途中收到的补充（线索、证据、口径）：只追加需求更新，不动 goal、不动验收。
+/// 与 `merge_requirement` 分工：改目标的走那条，纯补充走这条。
+/// 之所以要落卡：执行端只在 job 存活期间接追问，卡片一结一轮就暂停，
+/// 下一轮的模型只看得到卡，看不到上一轮 job 里的追问。
+pub fn record_requirement(
+    data: &Path,
+    task_id: &str,
+    update: RequirementUpdate,
+) -> Result<TaskRecord, String> {
+    let mut rec = load(data, task_id).ok_or("任务记录不存在")?;
+    if rec.deleted || rec.status == TaskStatus::Cancelled {
+        return Err("不能向已删除或停止的任务追加补充".into());
+    }
+    if update.text.trim().is_empty() {
+        return Err("补充内容不能为空".into());
+    }
+    let normalized = normalized_requirement(&update.text);
+    if rec
+        .requirement_updates
+        .iter()
+        .any(|existing| normalized_requirement(&existing.text) == normalized)
+    {
+        return Ok(rec);
+    }
+    if !rec.acceptance_result.is_empty() {
+        rec.acceptance_stale = true;
+    }
+    rec.requirement_updates.push(update);
+    rec.updated_ms = rumi_core::protocol::now_ms();
+    save(data, &rec).map_err(|error| format!("补充保存失败：{error}"))?;
+    Ok(rec)
+}
+
 /// plan 压栈时的「塞种子」入口：在续派基础上拒掉不该被改写意图的状态。
 /// 直接续跑（resume）不走这里，否则失败的任务就无法续跑了。
 pub fn seed_requirement(
@@ -4385,6 +4418,32 @@ mod card_size_tests {
         )
         .unwrap();
         assert_eq!(merged.requirement_updates.len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 途中补充只追加需求更新：goal 不动（不反复膨胀），重复文本不重记，旧验收结论标 stale。
+    #[test]
+    fn record_requirement_keeps_goal_and_dedups() {
+        let data = crate::test_util::scratch();
+        let mut rec = card("fictional-followup", "整理星砂档案", Vec::new());
+        rec.acceptance_result = vec![AcceptanceResult {
+            text: "目录附在末尾".into(),
+            result: "pass".into(),
+            evidence: "已附".into(),
+            step: 0,
+        }];
+        save(&data, &rec).unwrap();
+        let update = RequirementUpdate {
+            source: "fiction-1".into(),
+            text: "线索：入口在 improve.rs".into(),
+            acceptance: String::new(),
+        };
+        let first = record_requirement(&data, "fictional-followup", update.clone()).unwrap();
+        assert_eq!(first.goal, "整理星砂档案", "补充不改目标");
+        assert_eq!(first.requirement_updates.len(), 1);
+        assert!(first.acceptance_stale, "旧结论要标 stale");
+        let again = record_requirement(&data, "fictional-followup", update).unwrap();
+        assert_eq!(again.requirement_updates.len(), 1, "重复补充不重记");
         std::fs::remove_dir_all(data).unwrap();
     }
 }
