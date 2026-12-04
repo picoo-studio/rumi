@@ -230,8 +230,8 @@ fn task_owner(data: &Path, job: &Job) -> Option<String> {
 
 /// 会话 lane 终态尾部那一行：`⏱ 33s · 1 calls`，调用数超线再接「超线」。
 /// 只标注，不打断这一轮。
-fn with_turn_stats(job: &Job, text: &str) -> String {
-    match job.turn {
+fn with_turn_stats(turn: Option<rumi_core::protocol::TurnStats>, text: &str) -> String {
+    match turn {
         Some(stats) if !text.trim().is_empty() => format!("{text}\n{}", stats.suffix()),
         _ => text.to_string(),
     }
@@ -3588,7 +3588,7 @@ impl Inner {
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                with_turn_stats(&job, &conclusion),
+                with_turn_stats(job.turn, &conclusion),
                 // 归档留净文本：统计那一行只给会话看得见，不进 chat 日志。
                 Some(
                     gateway_archive_detail
@@ -6286,5 +6286,39 @@ mod card_size_gate_tests {
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod turn_stats_tests {
+    use super::with_turn_stats;
+    use rumi_core::protocol::TurnStats;
+
+    fn stats(tool_calls: u32, elapsed_ms: u64) -> Option<TurnStats> {
+        Some(TurnStats {
+            tool_calls,
+            elapsed_ms,
+        })
+    }
+
+    #[test]
+    fn terminal_gets_one_line_under_the_answer() {
+        assert_eq!(
+            with_turn_stats(stats(1, 33_000), "答完了。"),
+            "答完了。\n⏱ 33s · 1 calls"
+        );
+    }
+
+    #[test]
+    fn over_line_marks_but_keeps_the_whole_answer() {
+        let text = with_turn_stats(stats(12, 236_000), "查了十几次。");
+        assert!(text.starts_with("查了十几次。\n"), "{text}");
+        assert!(text.ends_with("⏱ 236s · 12 calls · 超线"), "{text}");
+    }
+
+    #[test]
+    fn missing_stats_or_empty_answer_leaves_text_untouched() {
+        assert_eq!(with_turn_stats(None, "原文"), "原文");
+        assert_eq!(with_turn_stats(stats(5, 1_000), "  "), "  ");
     }
 }
