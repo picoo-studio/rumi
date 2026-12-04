@@ -46,7 +46,7 @@ RULE_SPECS = {
     "决策边界": ("守护", (), ("决策边界",)),
     "验收与完结": ("守护", ("task:acceptance_result", "task:done"), ()),
     "会话与追问": ("守护", ("task:requirement_updates",), ("hist.json", "分流")),
-    "派发与回报": ("守护", ("tool:rumi_task", "task:remote"), ()),
+    "派发与回报": ("守护", ("tool:rumi_task", "task:remote"), ("prefer-hub", "--edit")),
     "代码改动": ("守护", ("task:commit_sha",), ("worktree",)),
     "规则与门禁": ("守护", (), ("compact", "压缩", "归档")),
     "跨设备": ("元规则", ("tool:rumi_reach",), ("note-sync", "hub-peek")),
@@ -55,10 +55,8 @@ RULE_SPECS = {
     "笔记规范": ("元规则", ("tool:rumi_note",), ("entry: true",)),
     "笔记治理": ("元规则", ("tool:rumi_note",), ()),
     "AIDE用法": ("查法", ("tool:rumi_aide",), ()),
-    "工具调用形态": ("查法", (), ("worktree",)),
     "外部通道准入": ("查法", (), ("mcp", "403", "tools/list")),
     "Chrome脚本": ("查法", (), ("osascript",)),
-    "权威Hub工作席": ("查法", (), ("prefer-hub", "--edit")),
 }
 
 ARCHIVE_PREFIX = "Archive-"
