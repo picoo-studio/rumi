@@ -469,9 +469,7 @@ impl MidCompactState {
         let tokens = self
             .context_tokens(&effective, event.prompt)
             .saturating_add(extra);
-        let should = settings
-            .compaction()
-            .should_compact(tokens, settings.context_window_tokens);
+        let should = settings.should_compact(tokens);
         if should {
             // 先做便宜的轮内压缩；砍不动才付摘要那一次网关调用。
             if let Some(history) = trim_tool_results(&effective, settings.keep_recent_tokens) {
@@ -999,6 +997,7 @@ mod trim_tests {
             context_window_tokens: 128_000,
             reserve_tokens: 32_000,
             keep_recent_tokens: 20_000,
+            compact_at_tokens: 48_000,
         }
     }
 

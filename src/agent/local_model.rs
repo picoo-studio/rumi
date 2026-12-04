@@ -82,6 +82,10 @@ pub(crate) struct ChatConfig {
     /// Newest history kept as original text when compacting.
     #[serde(default = "default_keep_recent_tokens")]
     pub keep_recent_tokens: u64,
+    /// Compact once the request input grows past this many tokens, well before the
+    /// model window fills; 0 falls back to the window-only rule.
+    #[serde(default = "default_compact_at_tokens")]
+    pub compact_at_tokens: u64,
     /// Max characters of R- rule-note summaries injected into the session preamble.
     #[serde(default = "default_rule_notes_preamble_max_chars")]
     pub rule_notes_preamble_max_chars: u64,
@@ -102,6 +106,10 @@ const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
 pub(crate) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 pub(crate) const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub(crate) const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+/// 输入涨过这个数就先压一轮。近 14 天 389 次实测：p50 17K、p90 37K、峰值 106K，
+/// 而窗口触发线是 128K-16K=112K，等于永不触发（7 天命中 0 次）；48K 只压最长的 6%，
+/// 不会把压缩那一次网关调用摊到每一次短轮上。
+pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 48_000;
 const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
@@ -123,7 +131,13 @@ fn default_keep_recent_tokens() -> u64 {
     DEFAULT_KEEP_RECENT_TOKENS
 }
 
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_000;
+fn default_compact_at_tokens() -> u64 {
+    DEFAULT_COMPACT_AT_TOKENS
+}
+
+/// 规则摘要注入上限。实测 30 条占 1956 字，贴住 2000 的线就必然靠合并腾挪，
+/// 而 400 字只占 42K token 输入的 0.3%，把余量留出来更划算。
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_400;
 
 fn default_rule_notes_preamble_max_chars() -> u64 {
     DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS
@@ -164,6 +178,7 @@ impl Default for ChatConfig {
             context_window_tokens: default_context_window_tokens(),
             reserve_tokens: default_reserve_tokens(),
             keep_recent_tokens: default_keep_recent_tokens(),
+            compact_at_tokens: default_compact_at_tokens(),
             rule_notes_preamble_max_chars: default_rule_notes_preamble_max_chars(),
             timeout_ms: default_gateway_timeout_ms(),
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),

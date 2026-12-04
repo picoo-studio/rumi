@@ -68,6 +68,9 @@ RULE_SPECS = {
     "权威Hub工作席": ("查法", (), ("prefer-hub", "--edit")),
     "agent职责源": ("查法", (), ("agents/",)),
     "rig注入": ("查法", (), ("hist.json", "hist.json")),
+    "会话分流": ("元规则", ("tool:rumi_task",), ("分流",)),
+    "沟通": ("偏好", (), ()),
+    "规则下线": ("元规则", ("tool:rumi_note",), ("archive", "归档")),
     "用户倾向": ("偏好", (), ()),
 }
 
@@ -191,6 +194,66 @@ def count_cron(log, since_ms):
     return len(seen)
 
 
+# 规则 → 可机械数出的「当前违规」计数器。这是零命中的反证面：
+# 命中数说的是「场景发生过几次」，违规数说的是「现在有多少东西该管而没管」。
+# 两个都是 0 才算候选；违规 > 0 说明规则正有活干，哪怕探针是 0。
+VIOLATION_MAP = {
+    "笔记规范": ("note:over_line",),
+    "笔记治理": ("note:meta_missing",),
+    "任务卡单一职责": ("task:steps_gt6",),
+    "验收门禁": ("task:no_acceptance",),
+}
+
+NOTE_LINES = (("R-", 6 * 1024), ("P-", 5 * 1024))
+
+
+def count_violations(notes, log):
+    """按当前状态数违规，不看窗口：违规是「现在存在多少」，不是「发生过几次」。"""
+    out = Counter()
+    try:
+        for name in os.listdir(notes):
+            if not name.endswith(".md"):
+                continue
+            stem = name[:-3]
+            if stem.startswith("Archive-"):
+                continue
+            text = (notes / name).read_text(encoding="utf-8", errors="replace")
+            size = len(text.encode("utf-8"))
+            limit = 8 * 1024
+            for prefix, line in NOTE_LINES:
+                if stem.startswith(prefix):
+                    limit = line
+                    break
+            if size > limit:
+                out["note:over_line"] += 1
+            if stem.startswith("R-"):
+                fm = frontmatter(text)
+                # 纯术语篇本就不写 summary，也不进词条注入；只有写了 summary 才要求 entry。
+                missing = not fm.get("date") or (fm.get("summary") and not fm.get("entry"))
+                if missing:
+                    out["note:meta_missing"] += 1
+    except OSError:
+        pass
+    try:
+        for path in (log / "task").glob("*.json"):
+            try:
+                card = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if card.get("deleted"):
+                continue
+            status = card.get("status")
+            if status in ("done", "cancelled"):
+                continue
+            if len(card.get("steps") or []) > 6:
+                out["task:steps_gt6"] += 1
+            if card.get("source") != "cron" and not (card.get("acceptance") or []):
+                out["task:no_acceptance"] += 1
+    except OSError:
+        pass
+    return out
+
+
 def frontmatter(text):
     match = FRONTMATTER_RE.match(text)
     if not match:
@@ -278,6 +341,7 @@ def build_report(args):
     cards = count_tasks(log, since_ms, local)
     crons = count_cron(log, since_ms)
 
+    violations = count_violations(notes, log)
     state = load_state(state_path)
     today = time.strftime("%Y-%m-%d")
     rows = []
@@ -285,12 +349,14 @@ def build_report(args):
         kind, keys, kws = RULE_SPECS.get(name, ("未分类", (), ()))
         hits = probe_value(keys, tools, cards, crons)
         mentions = sum(words[kw] for kw in kws)
+        checks = VIOLATION_MAP.get(name)
+        bad = sum(violations[key] for key in checks) if checks else None
         if kind in ("守护", "偏好", "未分类"):
             status = kind
+        elif (hits or 0) > 0 or (bad or 0) > 0:
+            status = "在用"
         elif hits is None:
             status = "不可判"
-        elif hits > 0:
-            status = "在用"
         else:
             status = "候选"
 
@@ -310,6 +376,7 @@ def build_report(args):
             "kind": kind,
             "status": status,
             "hits": hits,
+            "violations": bad,
             "probe": list(keys),
             "mentions": mentions,
             "first_seen": first_seen,
@@ -324,6 +391,7 @@ def build_report(args):
         "since": time.strftime("%Y-%m-%d %H:%M", time.localtime(since_ms / 1000)),
         "tasks": dict(cards),
         "tools": dict(tools),
+        "violations": dict(violations),
         "cron_runs": crons,
         "rules": rows,
         "injected": len(rows),
@@ -337,19 +405,22 @@ def print_report(report):
         report["window_days"], report["since"], report["injected"],
         tasks.get("task:created", 0), tasks.get("task:all", 0), report["cron_runs"]))
     print()
-    print("%-16s%-6s%6s%6s  %-6s%s" % ("规则", "类", "命中", "提及", "状态", "备注"))
+    print("%-16s%-6s%6s%6s%6s  %-6s%s" % ("规则", "类", "命中", "违规", "提及", "状态", "备注"))
     for row in rows:
         hits = "—" if row["hits"] is None else str(row["hits"])
+        bad = "—" if row["violations"] is None else str(row["violations"])
         note = ""
         if row["status"] == "候选":
             note = "自 %s%s" % (row["first_seen"],
                               "，已过冷却期，可 --archive" if row["cooled"] else "，冷却中")
         elif row["status"] == "未分类":
             note = "没登记类别，不算候选（先在 RULE_SPECS 补）"
+        elif (row["violations"] or 0) > 0:
+            note = "当前有 %d 处违规在管，不算候选" % row["violations"]
         elif row["hits"] is None:
             note = "无精确事件，只能人工判或 --force"
-        print("%-16s%-6s%6s%6d  %-6s%s" % (row["name"], row["kind"], hits,
-                                          row["mentions"], row["status"], note))
+        print("%-16s%-6s%6s%6s%6d  %-6s%s" % (row["name"], row["kind"], hits, bad,
+                                             row["mentions"], row["status"], note))
     cands = [r for r in rows if r["status"] == "候选"]
     ready = [r for r in cands if r["cooled"]]
     print()

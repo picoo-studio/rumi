@@ -133,6 +133,7 @@ def main() -> int:
         if ok:
             print(f"可落地：改 {len(dirty)} 个文件 / 测试 {len(tests)} 组 / commit {short.strip()}；"
                   f"落地后 git push origin HEAD:main，再确认 rev-list --count origin/main..HEAD 为 0")
+            print("落地后接着跑 scripts/deploy-check.py：它回答二进制是不是 HEAD 建的、在跑的 hub 是不是这个二进制")
     return 0 if ok else 1
 
 

@@ -98,6 +98,29 @@ mod tests {
     /// the entry file left that reference dangling at runtime, so restoring the
     /// entry alone is not enough: companions must come back and local overrides
     /// must survive.
+    /// 工具职责图按域拆开：主表只留路由，长细则落 `tool-graph-*.md`，按需读。
+    ///
+    /// 主表被引用的分域文件必须真实存在，否则模型照着主表去找会扑空；
+    /// 主表自己也要守住体量——它随每轮一起进上下文的那部分，涨回去就等于没拆。
+    #[test]
+    fn tool_graph_routes_to_existing_domain_files() {
+        assert!(
+            DEFAULT_TOOL_GRAPH.len() <= 8 * 1024,
+            "主表 {}B 超过 8KB，长细则该下沉到分域文件",
+            DEFAULT_TOOL_GRAPH.len()
+        );
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("agents");
+        let mut seen = 0;
+        for name in DEFAULT_TOOL_GRAPH
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.'))
+            .filter(|token| token.starts_with("tool-graph-") && token.ends_with(".md"))
+        {
+            seen += 1;
+            assert!(dir.join(name).exists(), "主表指向不存在的分域文件 {name}");
+        }
+        assert!(seen >= 4, "只找到 {seen} 个分域文件，拆分丢了引用");
+    }
+
     #[test]
     fn init_links_companion_docs_and_preserves_local_override() {
         let data = crate::test_util::scratch();

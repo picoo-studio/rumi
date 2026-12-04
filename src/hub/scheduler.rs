@@ -62,6 +62,13 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
     Ok(queue)
 }
 
+/// 两条交互任务是否抢同一条 lane：只有宿主解析得出且相同才算抢。
+///
+/// 宿主管不出来的一律不挡路——那是正在收尾或要判死的席位，拿它挡人只会白等。
+fn shares_lane(this_host: &Option<String>, other_host: &Option<String>) -> bool {
+    other_host.is_some() && other_host == this_host
+}
+
 impl Inner {
     pub(super) fn execution_node(&self, host: &str) -> String {
         self.seats
@@ -798,9 +805,14 @@ impl Inner {
             .filter(|other| other.id != job.id && other.life == Life::Inflight)
             .collect();
         if foreground {
+            // 交互 lane 按执行宿主分池：一台设备各留一条，别人的问话不排在自己前面。
+            // 对话行（`chat`）全部落在 `HUB_CHAT_HOST` 这个进程内席位，仍然共用一条——
+            // 那条是真资源上限，不是按人分的。宿主解析不出的在跑任务不挡路，交判死去收。
+            let this_host = host.clone();
             return active
                 .iter()
-                .find(|other| other.foreground || other.chat)
+                .filter(|other| other.foreground || other.chat)
+                .find(|other| shares_lane(&this_host, &self.runner_host_for_job(other)))
                 .map(|other| format!("等待对话任务 {}（{}）", other.id, shown_runner(other)));
         }
         let background: Vec<_> = active
@@ -917,4 +929,21 @@ pub(super) fn local_os_user() -> String {
         .map(|value| value.trim().to_string())
         .find(|value| !value.is_empty())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::shares_lane;
+
+    /// 交互 lane 按设备分池：不同宿主的两个人不许互相排队。
+    #[test]
+    fn lane_is_per_host_not_global() {
+        let mac = Some("briefguodeMac-Studio".to_string());
+        let smc = Some("SMC20502".to_string());
+        assert!(shares_lane(&mac, &mac), "同一台设备仍要互斥");
+        assert!(!shares_lane(&mac, &smc), "两台设备不该互相排队");
+        assert!(!shares_lane(&mac, &None), "宿主管不出来的不挡路");
+        assert!(!shares_lane(&None, &mac), "自己没宿主时也不去挡别人");
+        assert!(!shares_lane(&None, &None), "都管不出来也互不排队");
+    }
 }

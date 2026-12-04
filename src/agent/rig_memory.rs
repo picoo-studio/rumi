@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::archive::Rec;
 use crate::agent::local_model::{
-    ChatConfig, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
+    ChatConfig, DEFAULT_COMPACT_AT_TOKENS, DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
 };
 use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI};
 
@@ -31,6 +32,8 @@ pub(crate) struct MemorySettings {
     pub context_window_tokens: u64,
     pub reserve_tokens: u64,
     pub keep_recent_tokens: u64,
+    /// 软触发线：输入涨过它就压一轮，不等窗口塞满。0 表示只按窗口判。
+    pub compact_at_tokens: u64,
 }
 
 impl MemorySettings {
@@ -50,6 +53,11 @@ impl MemorySettings {
         } else {
             config.keep_recent_tokens
         };
+        let compact_at_tokens = if config.compact_at_tokens == 0 {
+            DEFAULT_COMPACT_AT_TOKENS
+        } else {
+            config.compact_at_tokens
+        };
         if reserve_tokens >= context_window_tokens {
             reserve_tokens = DEFAULT_RESERVE_TOKENS.min(context_window_tokens / 2).max(1);
         }
@@ -57,6 +65,7 @@ impl MemorySettings {
             context_window_tokens,
             reserve_tokens,
             keep_recent_tokens,
+            compact_at_tokens,
         }
     }
 
@@ -66,6 +75,16 @@ impl MemorySettings {
             reserve_tokens: self.reserve_tokens,
             keep_recent_tokens: self.keep_recent_tokens,
         }
+    }
+
+    /// 要不要压这一轮：软触发线到了就压，否则仍按窗口余量判。
+    /// 软线只让压缩更早发生，不改变窗口判断本身——溢出仍由原来的路兜。
+    pub(crate) fn should_compact(&self, tokens: u64) -> bool {
+        if self.compact_at_tokens > 0 && tokens > self.compact_at_tokens {
+            return true;
+        }
+        self.compaction()
+            .should_compact(tokens, self.context_window_tokens)
     }
 }
 
@@ -459,9 +478,7 @@ pub(crate) fn plan_context(
         };
     }
     let tokens_before = estimate_request(preamble, tools, &raw_messages, current_prompt);
-    let compaction = settings.compaction();
-    let under_budget =
-        !overflowed && !compaction.should_compact(tokens_before, settings.context_window_tokens);
+    let under_budget = !overflowed && !settings.should_compact(tokens_before);
 
     if under_budget {
         return PreparedContext {
@@ -491,8 +508,7 @@ pub(crate) fn plan_context(
 
     let seeded_history = messages_of(&conversation);
     let tokens_seeded = estimate_request(preamble, tools, &seeded_history, current_prompt);
-    let seeded_fits =
-        !overflowed && !compaction.should_compact(tokens_seeded, settings.context_window_tokens);
+    let seeded_fits = !overflowed && !settings.should_compact(tokens_seeded);
 
     if seeded_fits {
         return PreparedContext {
@@ -811,7 +827,32 @@ mod tests {
             context_window_tokens: window,
             reserve_tokens: reserve,
             keep_recent_tokens: keep,
+            compact_at_tokens: 0,
         }
+    }
+
+    /// 软触发线：窗口还空着也要先压，0 则退回只按窗口判。
+    #[test]
+    fn soft_threshold_compacts_before_the_window_fills() {
+        let window_only = settings(128_000, 16_384, 20_000);
+        assert!(
+            !window_only.should_compact(42_208),
+            "窗口线 112K 未到，不该压"
+        );
+
+        let soft = MemorySettings {
+            compact_at_tokens: 48_000,
+            ..settings(128_000, 16_384, 20_000)
+        };
+        assert!(soft.should_compact(50_578), "涨过 48K 就压");
+        assert!(!soft.should_compact(42_208), "42K 不压");
+        assert!(soft.should_compact(120_000), "窗口线仍生效");
+
+        let off = MemorySettings {
+            compact_at_tokens: 0,
+            ..settings(128_000, 16_384, 20_000)
+        };
+        assert!(!off.should_compact(60_000), "0 关闭软线");
     }
 
     #[test]

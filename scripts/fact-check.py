@@ -4,10 +4,12 @@
 只读。四类检查：
   ref     反引号内的笔记引用是否存在
   size    文中写的字节数（如 `R-x` 2711B）与文件实际大小是否一致
-  budget  开场注入的条数/字数是否超 2000 字预算（按渲染口径估算，见 --budget）
+  budget  开场注入的条数/字数是否超预算（预算从代码常量读，见 --budget）
   shape   R- 是否缺 summary/date、是否有篇越过体量线
   name    篇名只能用汉字/字母/数字/空格/._-，不能带括号，不能以「-续」续命
   field   frontmatter 字段：P- 不写 priority/status；priority 必须是整数；规则篇必须 entry: true
+  assert  登记过的可重算断言（笔记原文 ＋ 一条命令 ＋ 期望输出）重算一遍
+  compact 上下文回收是否真在发生（--compact，数转写里的 rig.memory 事件）
 
 用法：
   scripts/fact-check.py                # 全量，人读
@@ -21,16 +23,37 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 
 NOTES = os.path.expanduser("~/.rumi/notes")
-BUDGET_CHARS = 2000
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ASSERTIONS = os.path.expanduser("~/.rumi/log/fact-check/assertions.json")
+BUDGET_FALLBACK = 2400
+
+
+def budget_chars() -> int:
+    """注入预算从代码常量读，别在这里抄一份——抄了就是下一个漂移源。"""
+    path = os.path.join(REPO, "src/agent/local_model.rs")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return BUDGET_FALLBACK
+    m = re.search(r"DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = ([\d_]+)", text)
+    if not m:
+        return BUDGET_FALLBACK
+    return int(m.group(1).replace("_", ""))
+
+
+BUDGET_CHARS = budget_chars()
 # 与 src/agent/rule_notes.rs 逐字一致：块头 + 块尾 + 单条开销。字数按 char 计（汉字=1）。
 PREAMBLE_HEADER = "## 规则笔记\n"
 PREAMBLE_HINT = "需要全文时用 rumi_note 读。\n"
 SUMMARY_MAX_CHARS = 80
 ITEM_OVERHEAD = 2 + 1 + 1  # "- " + "：" + "\n"
-R_LINE = 5 * 1024
+R_LINE = 6 * 1024  # R- 允许到 6KB（P- 5KB、其他 8KB）
 P_LINE = 5 * 1024
 OTHER_LINE = 8 * 1024
 SIZE_TOL = 50
@@ -169,6 +192,11 @@ def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
     if omitted:
         out.append({"kind": "budget", "note": "-",
                     "detail": f"注入丢 {omitted} 条：{'、'.join(info['dropped'])}"})
+    elif chars * 10 > BUDGET_CHARS * 9:
+        # 90% 线报警：等撞到硬上限才发现就得现腾挪，那时最容易把低 priority 的整条挤掉。
+        out.append({"kind": "budget", "note": "-",
+                    "detail": f"注入 {chars}/{BUDGET_CHARS} 字已过 90% 线（余 {info['left']} 字）："
+                              f"新增规则先并进同概念篇，不先加篇"})
     if show:
         print(f"[budget] 规则 {len(rules)} 条，进开场 {len(kept)} 条，占 {chars}/{BUDGET_CHARS} 字，余 {info['left']}")
         if omitted:
@@ -225,6 +253,95 @@ def check_fields(notes: dict) -> list[dict]:
     return out
 
 
+def check_assertions(notes: dict, path: str = ASSERTIONS) -> list[dict]:
+    """重算登记过的断言：笔记里那句结论，配一条命令，对一次。
+
+    只认「可重算」的断言：结论能写成一句原文、真值能用一条命令取到。
+    登记表缺省在 ~/.rumi/log/fact-check/assertions.json，条目形如
+      {"note": "R-x", "says": "原文片段", "cmd": "命令", "want": "输出里必含", "why": "为什么"}
+    """
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            items = json.load(fh)
+    except (OSError, ValueError) as e:
+        return [{"kind": "assert", "note": "-", "detail": f"断言登记表读不了：{e}"}]
+    out = []
+    for index, item in enumerate(items, 1):
+        note, says = item.get("note"), (item.get("says") or "").strip()
+        cmd, want = item.get("cmd"), str(item.get("want") or "")
+        why = item.get("why") or f"第 {index} 条"
+        if not (note and cmd and want):
+            out.append({"kind": "assert", "note": "-",
+                        "detail": f"断言登记第 {index} 条缺 note/cmd/want"})
+            continue
+        target = notes.get(note)
+        if target is None:
+            out.append({"kind": "assert", "note": note,
+                        "detail": f"{why}：登记指向不存在的笔记 {note}"})
+            continue
+        if says and says not in target["text"]:
+            out.append({"kind": "assert", "note": note,
+                        "detail": f"{note} 里已找不到「{says}」，登记要更新（{why}）"})
+            continue
+        try:
+            proc = subprocess.run(cmd, shell=True, cwd=REPO, capture_output=True,
+                                  text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            out.append({"kind": "assert", "note": note, "detail": f"{why}：命令超时"})
+            continue
+        got = (proc.stdout + proc.stderr).strip()
+        if want not in got:
+            out.append({"kind": "assert", "note": note,
+                        "detail": f"{why}：{note} 的断言漂了——命令输出 {got[:120]!r}，期望含 {want!r}"})
+    return out
+
+
+TURN_LOG = os.path.expanduser("~/.rumi/log/t")
+
+
+def compact_stats(days: int) -> dict:
+    """数上下文回收事件：trim 是便宜的轮内砍，compact 是付摘要的那一次。
+
+    只看 `rig.memory` 事件，不解析别的行；按文件 mtime 框窗口，读不到就跳过。
+    """
+    cutoff = time.time() - days * 86400
+    stats = {"days": days, "runs": 0, "trim": 0, "compact": 0, "tokens_before": []}
+    for root, _dirs, files in os.walk(TURN_LOG):
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                continue
+            for line in lines:
+                if '"rig.memory"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("type") != "rig.memory":
+                    continue
+                stats["runs"] += 1
+                if event.get("compacted"):
+                    stats["compact"] += 1
+                if event.get("trimmed"):
+                    stats["trim"] += 1
+                before = event.get("tokens_before")
+                if isinstance(before, int):
+                    stats["tokens_before"].append(before)
+    tokens = sorted(stats.pop("tokens_before"))
+    if tokens:
+        stats["p50_tokens_before"] = tokens[len(tokens) // 2]
+        stats["max_tokens_before"] = tokens[-1]
+    return stats
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-d", "--dir", default=NOTES)
@@ -232,6 +349,9 @@ def main() -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--budget", action="store_true", help="打印注入预算明细")
     ap.add_argument("--strict", action="store_true", help="有漂移就 exit 1")
+    ap.add_argument("--assertions", default=ASSERTIONS, help="断言登记表路径")
+    ap.add_argument("--compact", type=int, nargs="?", const=7, default=None,
+                    metavar="DAYS", help="数上下文回收事件（默认近 7 天）")
     args = ap.parse_args()
 
     notes = load(args.dir)
@@ -239,19 +359,30 @@ def main() -> int:
         keep = {args.note}
         notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
     findings = (check_refs(notes) + check_sizes(notes) + check_shape(notes)
-                + check_names(notes) + check_fields(notes))
+                + check_names(notes) + check_fields(notes)
+                + check_assertions(notes, args.assertions))
     budget_findings, info = check_budget(notes, show=args.budget)
     findings += budget_findings
 
+    compact = compact_stats(args.compact) if args.compact is not None else None
+
     if args.json:
-        print(json.dumps({"findings": findings, "budget": info}, ensure_ascii=False, indent=2))
+        body = {"findings": findings, "budget": info}
+        if compact is not None:
+            body["compact"] = compact
+        print(json.dumps(body, ensure_ascii=False, indent=2))
     else:
         by_kind: dict[str, list[dict]] = {}
         for f in findings:
             by_kind.setdefault(f["kind"], []).append(f)
         print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 条 {info['chars']}/{BUDGET_CHARS} 字"
               f"｜漂移 {len(findings)} 处")
-        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field"):
+        if compact is not None:
+            print(f"[compact] 近 {compact['days']} 天 rig.memory 事件 {compact['runs']} 次｜"
+                  f"trim {compact['trim']}／compact {compact['compact']}｜"
+                  f"输入 p50 {compact.get('p50_tokens_before', '-')} token"
+                  f"／峰值 {compact.get('max_tokens_before', '-')} token")
+        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field", "assert"):
             for f in by_kind.get(kind, []):
                 print(f"  [{kind}] {f['detail']}")
     return 1 if (args.strict and findings) else 0
