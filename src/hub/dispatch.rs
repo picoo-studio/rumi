@@ -1748,12 +1748,16 @@ impl Inner {
                 let assigned = if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
-                    flags.submission_id = id;
+                    flags.submission_id = id.clone();
                     flags.chat = true;
                     self.assign(&runner, Scope::Room, &who, None, text, flags)
                 } else {
                     None
                 };
+                // 建了卡：这条发言收成一行系统通知，卡号挂上去。
+                if let Some(card_id) = assigned.as_deref() {
+                    self.retag_msg(Scope::Room, &id, &who, None, card_id);
+                }
                 if let (Some(job_id), Some(reason)) = (assigned, fallback_reason.as_deref()) {
                     self.note_fallback_reason(&job_id, reason);
                 }
@@ -1836,9 +1840,13 @@ impl Inner {
                 if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
-                    flags.submission_id = id;
+                    flags.submission_id = id.clone();
                     flags.chat = true;
-                    self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags);
+                    if let Some(card_id) =
+                        self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags)
+                    {
+                        self.retag_msg(Scope::Dm, &id, &who, Some(&to), &card_id);
+                    }
                 }
             }
             ClientMsg::Prog {

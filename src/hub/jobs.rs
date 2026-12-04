@@ -230,6 +230,33 @@ fn task_owner(data: &Path, job: &Job) -> Option<String> {
 
 /// 会话 lane 终态尾部那一行：`⏱ 33s · 1 calls`，调用数超线再接「超线」。
 /// 只标注，不打断这一轮。
+/// 在历史里找到同 id 的发言，标成 `assign` 并写上卡号；返回重投需要的字段。
+fn retag_in<'a, I>(items: I, id: &str, card_id: &str) -> Option<(String, String, Option<String>, u64)>
+where
+    I: Iterator<Item = &'a mut Hist>,
+{
+    for item in items {
+        if let Hist::Msg {
+            id: key,
+            tag,
+            task_id,
+            text,
+            from,
+            to,
+            ts,
+            ..
+        } = item
+        {
+            if key == id {
+                *tag = rumi_core::protocol::TAG_ASSIGN.to_string();
+                *task_id = card_id.to_string();
+                return Some((text.clone(), from.clone(), to.clone(), *ts));
+            }
+        }
+    }
+    None
+}
+
 fn with_turn_stats(turn: Option<rumi_core::protocol::TurnStats>, text: &str) -> String {
     match turn {
         Some(stats) if !text.trim().is_empty() => format!("{text}\n{}", stats.suffix()),
@@ -2722,6 +2749,49 @@ impl Inner {
             },
             None,
         );
+    }
+
+    /// 人类发言建了卡：把原消息改标成 `assign` + 卡号，并向看过它的席位重投同一条 id。
+    /// 客户端按 id 命中已有的那颗气泡，只换标记，正文与他人可见性不动。
+    pub(super) fn retag_msg(
+        &mut self,
+        scope: Scope,
+        id: &str,
+        from: &str,
+        peer: Option<&str>,
+        card_id: &str,
+    ) {
+        let touched = match scope {
+            Scope::Room => retag_in(self.room.iter_mut(), id, card_id),
+            Scope::Dm => match self.dms.get_mut(&super::util::pair(from, peer.unwrap_or_default()))
+            {
+                Some(log) => retag_in(log.iter_mut(), id, card_id),
+                None => None,
+            },
+        };
+        let Some((text, from, to, ts)) = touched else {
+            return;
+        };
+        self.save();
+        let msg = ServerMsg::Msg {
+            id: id.to_string(),
+            scope,
+            from: from.clone(),
+            to: to.clone(),
+            text,
+            ts,
+            tag: rumi_core::protocol::TAG_ASSIGN.into(),
+            task_id: card_id.to_string(),
+        };
+        match scope {
+            Scope::Room => self.fanout(&msg, None),
+            Scope::Dm => {
+                self.send_person(&from, &msg);
+                if let Some(to) = to.as_deref() {
+                    self.send_person(to, &msg);
+                }
+            }
+        }
     }
 
     /// 带机器可识别标记的房间提示：`tag`／`task_id` 按来源写进历史与广播，

@@ -1489,6 +1489,8 @@ pub enum Hist {
 pub const TAG_BOT: &str = "bot";
 /// 任务派发与建卡回报。
 pub const TAG_DISPATCH: &str = "dispatch";
+/// 人类发言形成了任务卡：原消息改标成一行系统通知，卡号进 `task_id`。
+pub const TAG_ASSIGN: &str = "assign";
 
 impl Hist {
     /// 标记；人类发言与旧记录为空串。
@@ -1527,6 +1529,7 @@ impl ServerMsg {
 }
 
 /// 旧记录没有 `tag` 时按文本前缀回退归类，读起来与新版一致。
+/// `assign` 不参与回退：旧记录里没有它的痕迹，多认一档只会误判。
 pub fn legacy_tag(text: &str) -> &'static str {
     let t = text.trim();
     if t.starts_with("从 ") && t.contains(" 收到：") {
@@ -1761,6 +1764,14 @@ mod tag_tests {
         };
         let json = serde_json::to_string(&plain).unwrap();
         assert!(!json.contains("\"tag\""), "空标记不写进 wire：{json}");
+    }
+
+    /// 新增的 `assign` 不从文本前缀回退：旧历史归类不变。
+    #[test]
+    fn assign_tag_never_comes_from_legacy_prefix() {
+        assert_eq!(TAG_ASSIGN, "assign");
+        assert_ne!(legacy_tag("指派 1a23fb0b680-357"), TAG_ASSIGN);
+        assert_eq!(legacy_task_id("指派 1a23fb0b680-357"), "");
     }
 
     /// 旧记录按前缀回退归类，读起来和新版一致。

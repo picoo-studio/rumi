@@ -1234,6 +1234,55 @@ async fn dispatch_notice_carries_machine_tag() {
     hub.shutdown().await;
 }
 
+/// 形成卡的人类发言：原消息回写 `assign` + 卡号，并向相关席位重投同一条 id。
+#[tokio::test]
+async fn ask_that_becomes_card_retags_the_original_message() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    let _ = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut ada = Conn::enter(hub.addr, "ada", true, false).await;
+    let _ = until(&mut ada, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Say {
+            text: "改文案".into(),
+            ask: true,
+            runner: Some("ada".into()),
+            id: String::new(),
+        })
+        .await;
+    let retag = until(&mut alice, |m| {
+        matches!(m, ServerMsg::Msg { tag, .. } if tag == rumi_core::protocol::TAG_ASSIGN)
+    })
+    .await;
+    let ServerMsg::Msg {
+        id,
+        tag,
+        task_id,
+        ..
+    } = retag
+    else {
+        unreachable!()
+    };
+    assert!(!id.is_empty(), "重投保留原消息 id");
+    assert_eq!(tag, rumi_core::protocol::TAG_ASSIGN);
+    assert!(!task_id.is_empty(), "卡号挂在重投上");
+    // 落库那条也带上了标记：重连照样折叠。
+    let mut cara = Conn::join(hub.addr, "cara").await;
+    let ok = until(&mut cara, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let ServerMsg::Ok { room, .. } = ok else {
+        unreachable!()
+    };
+    let original = room
+        .iter()
+        .find(|h| matches!(h, Hist::Msg { id: key, .. } if key == &id))
+        .unwrap_or_else(|| panic!("房间历史里没有这条发言：{room:?}"));
+    assert_eq!(original.tag(), rumi_core::protocol::TAG_ASSIGN);
+    assert_eq!(original.task_id(), task_id, "落库那条也带卡号");
+    hub.shutdown().await;
+}
+
 /// 落历史按来源定 tag：agent 席位说的话算 bot 间通知，人说的话留空。
 #[tokio::test]
 async fn agent_seat_speech_is_tagged_bot_and_human_speech_is_not() {

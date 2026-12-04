@@ -705,10 +705,10 @@ fn render_notice(ui: &UiState, b: &Bubble, cols: usize, open: bool) -> Block {
     let style = Style::default().fg(ui.palette.dim);
     let tag = notice_tag(b);
     let card = notice_card(b);
-    let label = if tag == rumi_core::protocol::TAG_DISPATCH {
-        "派发"
-    } else {
-        "通知"
+    let label = match tag {
+        rumi_core::protocol::TAG_DISPATCH => "派发",
+        rumi_core::protocol::TAG_ASSIGN => "指派",
+        _ => "通知",
     };
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
@@ -1933,5 +1933,40 @@ mod tests {
             ..notice_bubble("任务 1a23 有结果：全绿", "", "")
         };
         assert!(!is_notice(&answer), "rumi 正式回答不改可见性");
+    }
+
+    /// 形成了卡的人类发言：默认一行「指派」，^o 展开看原文，卡号留给 `t` 跳卡。
+    #[test]
+    fn assign_notice_folds_one_line_and_keeps_card() {
+        let mut ui = crate::client::tui::tests::sample();
+        let long = format!("登录态改成 cookie {}", "细节".repeat(80));
+        ui.bubbles = vec![Bubble {
+            job_id: Some("msg-1".into()),
+            kind: Kind::Human,
+            from: "bob".into(),
+            text: long.clone(),
+            ..notice_bubble(&long, rumi_core::protocol::TAG_ASSIGN, "1a23fb0b680-357")
+        }];
+        assert!(is_notice(&ui.bubbles[0]), "带标记的发言收成一行通知");
+        let text_of = |lines: Vec<Line<'static>>| -> Vec<String> {
+            lines
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| span.content.to_string())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        let folded = text_of(all_lines(&ui, 100));
+        assert_eq!(folded.len(), 1, "折叠后只占一行：{folded:?}");
+        assert!(folded[0].contains("指派"), "{folded:?}");
+        assert!(!folded[0].contains(&long), "折叠行只给摘要：{folded:?}");
+        ui.notice_open.insert(notice_key(&ui.bubbles[0]));
+        let open = text_of(all_lines(&ui, 100));
+        assert!(open.len() > 1, "展开后看得到原文：{open:?}");
+        assert!(open.iter().any(|line| line.contains("细节")), "展开是原文");
+        assert_eq!(ui.bubbles[0].task_id, "1a23fb0b680-357", "卡号留给 t 跳卡");
     }
 }

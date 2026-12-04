@@ -267,21 +267,23 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             if from == ui.name {
                 if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
                     ui.pending_send.remove(i);
-                    if let Some(bubble) = ui.bubbles.iter_mut().find(|bubble| {
-                        bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(&id)
-                    }) {
-                        bubble.text = text.clone();
-                        bubble.ts = ts;
-                        bubble.scope = scope;
-                        bubble.peer = dm_peer(&ui.name, scope, &from, to.as_deref());
-                    }
                     super::activity::acknowledged(ui, &id, scope);
                     super::activity::sync_submission(ui);
                 }
             }
-            if ui.bubbles.iter().any(|bubble| {
+            // 同一条 id 再投一次（建卡后补 tag/task_id、历史重放）：只改那颗气泡，不换行。
+            // 别人的设备也要认：卡号与折叠行对所有席位一致。
+            if let Some(bubble) = ui.bubbles.iter_mut().find(|bubble| {
                 bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(id.as_str())
             }) {
+                bubble.text = text;
+                bubble.ts = ts;
+                bubble.scope = scope;
+                bubble.peer = dm_peer(&ui.name, scope, &from, to.as_deref());
+                if !tag.is_empty() {
+                    bubble.tag = tag;
+                }
+                bubble.task_id = task_id;
                 return;
             }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
@@ -704,6 +706,46 @@ mod tests {
         let later = work_status(&mid, "正在整理结果中");
         assert!(later.starts_with("当前：正在整理结果中"), "{later}");
         assert!(later.contains("查询设备状态 · 完成（12ms）"), "{later}");
+    }
+
+    /// 同一 id 再投一次（建卡后补 tag/task_id）：那颗人类气泡就地改成折叠通知，不新增一行。
+    #[test]
+    fn same_id_redelivery_retags_human_bubble() {
+        let mut ui = crate::client::tui::tests::sample();
+        let msg = |tag: &str, task_id: &str| ServerMsg::Msg {
+            id: "msg-9".into(),
+            scope: Scope::Room,
+            from: "bob".into(),
+            to: None,
+            text: "登录态用什么存".into(),
+            ts: 7,
+            tag: tag.into(),
+            task_id: task_id.into(),
+        };
+        let before = ui.bubbles.len();
+        apply_server(&mut ui, msg("", ""));
+        assert_eq!(ui.bubbles.len(), before + 1);
+        let plain = ui
+            .bubbles
+            .iter()
+            .find(|b| b.job_id.as_deref() == Some("msg-9"))
+            .expect("人类气泡");
+        assert!(matches!(plain.kind, Kind::Human));
+        assert!(!super::transcript::is_notice(plain), "没建卡时照旧整段可见");
+        apply_server(
+            &mut ui,
+            msg(rumi_core::protocol::TAG_ASSIGN, "1a23fb0b680-357"),
+        );
+        assert_eq!(ui.bubbles.len(), before + 1, "同 id 不新增气泡");
+        let tagged = ui
+            .bubbles
+            .iter()
+            .find(|b| b.job_id.as_deref() == Some("msg-9"))
+            .expect("人类气泡");
+        assert!(matches!(tagged.kind, Kind::Human), "不改 kind");
+        assert_eq!(tagged.tag, rumi_core::protocol::TAG_ASSIGN);
+        assert_eq!(tagged.task_id, "1a23fb0b680-357");
+        assert!(super::transcript::is_notice(tagged), "收成一行通知");
     }
 
     #[test]
