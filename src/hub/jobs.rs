@@ -4635,8 +4635,8 @@ impl Inner {
             return text.to_string();
         }
         let head = if head.is_empty() { STOPPED } else { head };
-        let card = crate::dispatch_log::task::owner(&self.data, &job.id)
-            .unwrap_or_else(|| job.id.clone());
+        let card =
+            crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone());
         let reason = crate::agent::llm::one_line(job.status.trim());
         let reason = if reason.is_empty() {
             "执行者没给失败原因".to_string()

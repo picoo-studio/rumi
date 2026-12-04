@@ -1004,7 +1004,10 @@ mod lane_tests {
             )
             .expect("卡应该建起来");
             let text = reason(&inner, &carded_id);
-            assert!(!text.contains("等待对话任务"), "建了卡就该让出对话 lane：{text}");
+            assert!(
+                !text.contains("等待对话任务"),
+                "建了卡就该让出对话 lane：{text}"
+            );
             for index in 0..3 {
                 let id = card(&mut inner, &format!("第 {index} 张卡")).await;
                 let text = reason(&inner, &id);
@@ -1018,7 +1021,10 @@ mod lane_tests {
                 let id = ask(&mut inner, &format!("第 {index} 句对话")).await;
                 inline_inflight(&mut inner, &id);
                 let text = reason(&inner, &id);
-                assert!(!text.contains("等待对话任务"), "第 {index} 条对话被自己那条挡了：{text}");
+                assert!(
+                    !text.contains("等待对话任务"),
+                    "第 {index} 条对话被自己那条挡了：{text}"
+                );
             }
             let overflow = ask(&mut inner, "第 8 句对话").await;
             let text = reason(&inner, &overflow);

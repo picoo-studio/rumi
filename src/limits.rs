@@ -151,14 +151,21 @@ mod tests {
     #[test]
     fn session_lane_defaults_to_task_lane_and_can_be_tuned() {
         let dir = crate::test_util::scratch();
-        assert_eq!(session_limit(&dir, "alice/mbp").unwrap(), 8, "没配 session 就跟任务 lane 同容量");
+        assert_eq!(
+            session_limit(&dir, "alice/mbp").unwrap(),
+            8,
+            "没配 session 就跟任务 lane 同容量"
+        );
         write(&dir, r#"{"default":5,"nodes":{"alice/mbp":3}}"#);
         assert_eq!(session_limit(&dir, "alice/mbp").unwrap(), 3);
         assert_eq!(session_limit(&dir, "bob/studio").unwrap(), 5);
         write(&dir, r#"{"default":5,"session":2}"#);
         assert_eq!(session_limit(&dir, "bob/studio").unwrap(), 2);
         write(&dir, r#"{"session":0}"#);
-        assert!(session_limit(&dir, "bob/studio").is_err(), "0 也算配错，不派发");
+        assert!(
+            session_limit(&dir, "bob/studio").is_err(),
+            "0 也算配错，不派发"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

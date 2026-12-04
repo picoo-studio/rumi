@@ -351,14 +351,29 @@ mod tests {
                 published(&inner).await.slots[0],
                 Some(ExecutionState::Running)
             );
-            inner.finish_inflight(&first_runner, &first, Phase::Done, "结论：完成".into(), None);
+            inner.finish_inflight(
+                &first_runner,
+                &first,
+                Phase::Done,
+                "结论：完成".into(),
+                None,
+            );
             assert_eq!(published(&inner).await.queued, 0);
-            assert_eq!(published(&inner).await.slots.iter().flatten().count(), limit);
+            assert_eq!(
+                published(&inner).await.slots.iter().flatten().count(),
+                limit
+            );
             assert!(inner.jobs[&queued_id].life == Life::Inflight);
             for (runner, id) in background.into_iter().skip(1) {
                 inner.finish_inflight(&runner, &id, Phase::Done, "结论：完成".into(), None);
             }
-            inner.finish_inflight(&queued_runner, &queued_id, Phase::Done, "结论：完成".into(), None);
+            inner.finish_inflight(
+                &queued_runner,
+                &queued_id,
+                Phase::Done,
+                "结论：完成".into(),
+                None,
+            );
             assert!(published(&inner).await.slots.iter().all(Option::is_none));
             assert!(inner.jobs[&front].life == Life::Inflight);
             for id in [first, queued_id] {

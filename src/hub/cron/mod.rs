@@ -838,7 +838,10 @@ mod permission_tests {
                 rumi_core::protocol::STOPPED.into(),
                 None,
             );
-            assert!(!inner.jobs.contains_key(&job_id), "终态后 job 应离开 jobs 表");
+            assert!(
+                !inner.jobs.contains_key(&job_id),
+                "终态后 job 应离开 jobs 表"
+            );
             assert_eq!(
                 inner.room.len(),
                 1,
