@@ -242,15 +242,14 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
     let mut write = Some(write);
     if with(data, |state| {
         let path = data.join("log/jobs");
-        let before = stamp(&path);
         write.take().unwrap()();
+        // 事件是追加进已存在的文件，目录条目与 mtime 都不变；拿目录 stamp 当门禁会把这次写入
+        // 判成"没发生"，缓存 rows 缺行 → resume/start 报「任务链不完整」。写入已完成即入账。
         let after = stamp(&path);
-        if before != after {
-            let id = event.id.clone();
-            state.events.entry(id.clone()).or_default().push(event);
-            state.fold(&id);
-            state.files.insert(path, after);
-        }
+        let id = event.id.clone();
+        state.events.entry(id.clone()).or_default().push(event);
+        state.fold(&id);
+        state.files.insert(path, after);
     })
     .is_none()
     {
@@ -260,4 +259,60 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
 
 pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
     with(data, |state| state.rows.values().cloned().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(id: &str, phase: &str) -> Ev {
+        Ev {
+            submission_id: String::new(),
+            ts: 1,
+            rank: 1,
+            id: id.into(),
+            from: "owner".into(),
+            runner: "rumi".into(),
+            phase: phase.into(),
+            task: String::new(),
+            result: String::new(),
+            parent: String::new(),
+            kind: String::new(),
+            scope: String::new(),
+        }
+    }
+
+    /// 追加写不改目录 stamp：第二次写入必须照样入账，否则 rows 缺行 → resume/start 报「任务链不完整」。
+    #[test]
+    fn second_append_in_same_stamp_window_still_folds() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-cache-persist-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let jobs = data.join("log/jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let path = jobs.join("job1");
+        std::fs::write(&path, "one\n").unwrap();
+        enable(&data);
+        let first = stamp(&jobs);
+
+        persisted(&data, ev("1a0", "inflight"), || {
+            std::fs::write(&path, "one\ntwo\n").unwrap();
+        });
+        assert_eq!(stamp(&jobs), first, "追加写不该改动目录 stamp");
+        assert!(rows(&data).is_some_and(|rows| rows.len() == 1), "首次写入要入账");
+
+        persisted(&data, ev("1a0", "done"), || {
+            std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        });
+        let folded = rows(&data).expect("缓存应已启用");
+        assert_eq!(folded.len(), 1, "第二行仍应落在同一 job 上");
+        assert_eq!(
+            folded[0].phase, "done",
+            "同一 stamp 窗口内的第二次追加也必须 fold，否则行停在旧状态"
+        );
+        stores().lock().unwrap().remove(&data);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }

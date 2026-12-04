@@ -886,6 +886,10 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
             // 背景索引：只给 links，不给 events（events 只在 TUI 里看）。
             "links": crate::task_ops::links_note_first(&record),
             "steps": record.steps,
+            // 验收项要能读：门禁靠它，投影漏了会让「无验收项」与「有验收项」在读数上分不开。
+            "acceptance": record.acceptance,
+            "acceptance_result": record.acceptance_result,
+            "acceptance_stale": record.acceptance_stale,
             "result": record.result,
             "updated_ms": record.updated_ms
         }
