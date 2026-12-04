@@ -444,6 +444,18 @@ impl Inner {
             self.cron_record(def, run);
             return true;
         }
+        // 任务线还在跑就不派：cron 只占空当，不跟用户任务抢队列位。
+        // 记 Skipped 而不是排队——排队会在本地攒成多条 cron 卡，把任务线挤在后面。
+        if let Some(host) = self.runner_host(&runner) {
+            let busy = self.node_task_count(&host);
+            if busy > 0 {
+                run.status = RunStatus::Skipped;
+                run.reason = format!("任务线还有 {busy} 个在跑，本轮跳过");
+                run.ended_at = now;
+                self.cron_record(def, run);
+                return true;
+            }
+        }
         let text = match def.self_heal.clone() {
             Some(gate) => match self.self_heal_digest(def, &gate, now) {
                 Some((sigs, digest)) => {
@@ -953,6 +965,69 @@ mod permission_tests {
             assert_eq!(run.status, RunStatus::Started);
             let job = inner.jobs.get(&run.task_id).expect("cron job enqueued");
             assert!(job.background(), "定时任务必须落后台 lane");
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// 任务线还有在跑的就跳过：不在本地队列里攒 cron 卡。
+    #[tokio::test]
+    async fn cron_skips_when_task_lane_busy() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.scheduling = true;
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            let task_id = inner
+                .assign(
+                    "cron-runner",
+                    Scope::Room,
+                    "workspace-owner",
+                    None,
+                    "用户自己的活".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.jobs.get_mut(&task_id).unwrap().life = Life::Inflight;
+            let mut def = lane_def();
+            let now = now_ms() as i64;
+            assert!(inner.cron_fire(&mut def, now, Trigger::Manual, now, false));
+            let run = def.last().expect("run recorded");
+            assert_eq!(run.status, RunStatus::Skipped);
+            assert!(run.reason.contains("任务线"), "{}", run.reason);
+            assert!(run.task_id.is_empty(), "跳过的运行不该建卡");
+            assert!(
+                inner.node_cron_count("cron-runner") == 0,
+                "跳过的运行不该占 cron 槽"
+            );
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// cron 自己派出的卡占 cron 槽，不该把自己判成任务线忙而停摆。
+    #[tokio::test]
+    async fn cron_own_card_does_not_count_as_task_lane() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.scheduling = true;
+            let now = now_ms() as i64;
+            let mut def = lane_def();
+            assert!(inner.cron_fire(&mut def, now, Trigger::Manual, now, false));
+            assert_eq!(def.last().expect("run recorded").status, RunStatus::Started);
+            assert!(inner.cron_fire(&mut def, now + 1, Trigger::Manual, now + 1, false));
+            let run = def.last().expect("run recorded");
+            assert_eq!(
+                run.status,
+                RunStatus::Started,
+                "cron 自己的卡不该挡住下一轮：{}",
+                run.reason
+            );
             inner.scheduling = false;
         }
         hub.shutdown().await;
