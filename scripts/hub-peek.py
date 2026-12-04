@@ -7,7 +7,7 @@ join 对方 hub 看一眼，读完立刻断开。本脚本只发 join / tasks / 
 
 用法
   scripts/hub-peek.py                          # 本机 hub（读 ~/.rumi/hub.json）
-  scripts/hub-peek.py 100.112.144.127:8787     # 对端；token 默认沿用本机 ~/.rumi/hub.token
+  scripts/hub-peek.py 100.83.197.97:8787       # 对端 Mac；token 默认沿用本机 ~/.rumi/hub.token
   scripts/hub-peek.py --silent HOST:PORT       # 只探活：回 ok 即通，但拿不到列表
   scripts/hub-peek.py --status inflight,paused # 只列这些状态
   scripts/hub-peek.py --json                   # 原始帧

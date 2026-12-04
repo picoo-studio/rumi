@@ -10,7 +10,7 @@
 
 用法
   scripts/note-sync-check.py                       # 对端取 ~/.rumi/peer.json
-  scripts/note-sync-check.py -p smc                # -p 名字：~/.rumi/peer.json 的键
+  scripts/note-sync-check.py -p mac                # -p 名字：~/.rumi/peer.json 的键
   scripts/note-sync-check.py --peer user@host      # 直接给 ssh 目标
   scripts/note-sync-check.py --all                 # 比全部 *.md（含 P-、Archive-）
   scripts/note-sync-check.py --json                # 给机器读
@@ -18,7 +18,7 @@
 对端配置（任一即可，优先级从高到低）
   --peer user@host    命令行
   RUMI_PEER=user@host 环境变量
-  ~/.rumi/peer.json   形如 {"smc": "sm0397@100.112.144.127"}
+  ~/.rumi/peer.json   形如 {"mac": "briefguo@100.83.197.97"}
 
 退出码：0 逐篇一致；1 有漂移；2 连不上对端或参数有问题。
 """
