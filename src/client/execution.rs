@@ -742,6 +742,15 @@ pub(super) async fn drive(
                     .await;
                 continue;
             }
+            if let Ev::TurnStats(stats) = &ev {
+                let _ = net2
+                    .send(ClientMsg::TurnStats {
+                        job_id: meta.job_id.clone(),
+                        stats: *stats,
+                    })
+                    .await;
+                continue;
+            }
             if let Ev::ToolEvent {
                 action,
                 target,

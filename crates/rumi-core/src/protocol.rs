@@ -468,6 +468,12 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_diag: Option<GatewayDiag>,
     },
+    /// 会话 lane 每轮的执行侧统计：执行侧算好报上来，hub 只在终态用一次。
+    TurnStats {
+        job_id: String,
+        #[serde(default)]
+        stats: TurnStats,
+    },
     Rename {
         name: String,
     },
@@ -1397,6 +1403,38 @@ pub enum CronAction {
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.
+/// 会话 lane 一轮的调用预算。超过就在终态标超线，只观测不中断（R-会话分流）。
+pub const SESSION_CALL_BUDGET: u32 = 2;
+
+/// 一轮的执行侧统计：工具调用数是精确事件，耗时只做参考。
+///
+/// 秒数会把「一次长生成」误判成问题、又放过「十几次调用的查证」，
+/// 所以判据用调用数，耗时只用来报分布。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStats {
+    #[serde(default)]
+    pub tool_calls: u32,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+impl TurnStats {
+    /// 调用数超预算。
+    pub fn over_line(&self) -> bool {
+        self.tool_calls > SESSION_CALL_BUDGET
+    }
+
+    /// 终态尾部的一行：`⏱ 33s · 1 calls`；超线再接一个「超线」。
+    pub fn suffix(&self) -> String {
+        let tail = if self.over_line() { " · 超线" } else { "" };
+        format!(
+            "⏱ {}s · {} calls{tail}",
+            self.elapsed_ms / 1000,
+            self.tool_calls
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Hist {
@@ -1441,6 +1479,9 @@ pub enum Hist {
         ts: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_diag: Option<GatewayDiag>,
+        /// 这一轮的调用数与耗时。老记录没有，缺省不写进 hist.json。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnStats>,
     },
 }
 
@@ -1749,5 +1790,102 @@ mod tag_tests {
         );
         assert_eq!(legacy_task_id("任务 t1「改文案」有结果：好了"), "t1");
         assert_eq!(legacy_task_id("hello"), "");
+    }
+}
+
+#[cfg(test)]
+mod turn_stats_tests {
+    use super::*;
+
+    fn prog(turn: Option<TurnStats>) -> Hist {
+        Hist::Prog {
+            job_id: "j1".into(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            runner: "rumi".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "好了".into(),
+            ts: 5,
+            gateway_diag: None,
+            turn,
+        }
+    }
+
+    /// 旧 hist.json 里的 Prog 没有 turn：照旧读得出来，读出来是 None。
+    #[test]
+    fn legacy_prog_without_turn_still_parses() {
+        let hist: Hist = serde_json::from_str(
+            r#"{"t":"prog","job_id":"j1","scope":"room","asker":"alice","runner":"rumi","to":null,"phase":"done","text":"好了","ts":5}"#,
+        )
+        .unwrap();
+        let Hist::Prog { turn, text, .. } = &hist else {
+            panic!("{hist:?}");
+        };
+        assert!(turn.is_none(), "旧记录不该凭空长出统计");
+        assert_eq!(text, "好了");
+    }
+
+    /// 带统计写出来能原样读回；没有统计时一个字都不占。
+    #[test]
+    fn turn_round_trips_and_stays_out_when_absent() {
+        let stats = TurnStats {
+            tool_calls: 3,
+            elapsed_ms: 41_900,
+        };
+        let json = serde_json::to_string(&prog(Some(stats))).unwrap();
+        assert!(
+            json.contains(r##""turn":{"tool_calls":3,"elapsed_ms":41900}"##),
+            "统计要落进 hist.json：{json}"
+        );
+        let back: Hist = serde_json::from_str(&json).unwrap();
+        let Hist::Prog { turn, .. } = &back else {
+            panic!("{back:?}");
+        };
+        assert_eq!(*turn, Some(stats));
+
+        let plain = serde_json::to_string(&prog(None)).unwrap();
+        assert!(!plain.contains("\"turn\""), "没有统计就不写：{plain}");
+    }
+
+    /// 超线只看调用数：2 次以内不标，3 次起标；秒数不参与判定。
+    #[test]
+    fn over_line_counts_calls_only() {
+        assert!(!TurnStats {
+            tool_calls: 0,
+            elapsed_ms: 394_000
+        }
+        .over_line());
+        assert!(!TurnStats {
+            tool_calls: 2,
+            elapsed_ms: 50_000
+        }
+        .over_line());
+        assert!(TurnStats {
+            tool_calls: 3,
+            elapsed_ms: 900
+        }
+        .over_line());
+    }
+
+    /// 终态尾部那一行的样子：秒数向下取整，超线接在末尾。
+    #[test]
+    fn suffix_reads_as_one_line() {
+        assert_eq!(
+            TurnStats {
+                tool_calls: 1,
+                elapsed_ms: 33_400
+            }
+            .suffix(),
+            "⏱ 33s · 1 calls"
+        );
+        assert_eq!(
+            TurnStats {
+                tool_calls: 12,
+                elapsed_ms: 236_000
+            }
+            .suffix(),
+            "⏱ 236s · 12 calls · 超线"
+        );
     }
 }

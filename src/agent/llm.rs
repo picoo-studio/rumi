@@ -38,6 +38,8 @@ pub enum Ev {
     Milestone(String),
     /// 固定词表的公开工具状态；不携带参数、输出或推理。
     Activity(String),
+    /// 这一轮的执行侧统计：工具调用数与耗时。会话 lane 的判据用它，不用秒数。
+    TurnStats(rumi_core::protocol::TurnStats),
     /// Safe, structured summary of a completed tool call for task history.
     ToolEvent {
         action: String,
@@ -2436,11 +2438,16 @@ impl Engine {
         }
         timing["total_ms"] = json!(started.elapsed().as_millis());
         timing["success"] = json!(result.is_ok());
+        let stats = rumi_core::protocol::TurnStats {
+            tool_calls: u32::try_from(clock.tool_calls).unwrap_or(u32::MAX),
+            elapsed_ms: timing["total_ms"].as_u64().unwrap_or_default(),
+        };
         let timing = timing.to_string();
         if let Some(rec) = &opts.rec {
             rec.section("timing", &timing);
         }
         let _ = tx.send(Ev::Trace(format!("turn_timing {timing}"))).await;
+        let _ = tx.send(Ev::TurnStats(stats)).await;
         result
     }
 }

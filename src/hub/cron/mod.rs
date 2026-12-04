@@ -1042,6 +1042,7 @@ mod permission_tests {
                 text: "聊天答复：今天天气不错，随便聊聊".into(),
                 ts: 2,
                 gateway_diag: None,
+                turn: None,
             });
             let mut record = crate::dispatch_log::task::load(&data, &task_id).unwrap();
             record.status = TaskStatus::Done;

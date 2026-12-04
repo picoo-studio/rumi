@@ -1178,6 +1178,9 @@ impl Inner {
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
+            ClientMsg::TurnStats { job_id, stats } => {
+                self.note_turn_stats(name, &job_id, stats);
+            }
             ClientMsg::TaskAnswerWithdraw { answer } => {
                 let reply = self.withdraw_task_answer(&who, &answer);
                 self.send_to(

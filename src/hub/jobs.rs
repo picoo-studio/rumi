@@ -228,6 +228,23 @@ fn task_owner(data: &Path, job: &Job) -> Option<String> {
     card_owner(data, job)
 }
 
+/// 会话 lane 终态尾部那一行：`⏱ 33s · 1 calls`，调用数超线再接「超线」。
+/// 只标注，不打断这一轮。
+fn with_turn_stats(job: &Job, text: &str) -> String {
+    match job.turn {
+        Some(stats) if !text.trim().is_empty() => format!("{text}\n{}", stats.suffix()),
+        _ => text.to_string(),
+    }
+}
+
+/// 统计只落在交互 lane（会话与前台对话）的记录上；后台 lane 归任务卡管。
+fn interactive_turn(job: &Job) -> Option<rumi_core::protocol::TurnStats> {
+    if job.background() {
+        return None;
+    }
+    job.turn
+}
+
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
     match ev {
         crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
@@ -277,6 +294,12 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
             meta: update.meta,
             meta_only: update.meta_only,
         })),
+        crate::agent::llm::Ev::TurnStats(stats) => {
+            Some(LocalJobEvent::Client(ClientMsg::TurnStats {
+                job_id: job_id.into(),
+                stats,
+            }))
+        }
         crate::agent::llm::Ev::ToolEvent {
             action,
             target,
@@ -784,6 +807,22 @@ impl Inner {
         }
     }
 
+    /// 执行侧报上来的一轮统计：只记在 job 上，终态时用一次。
+    pub(super) fn note_turn_stats(
+        &mut self,
+        host: &str,
+        job_id: &str,
+        stats: rumi_core::protocol::TurnStats,
+    ) {
+        let Some(job) = self.jobs.get_mut(job_id) else {
+            return;
+        };
+        if job_host(job) != host || job.life != Life::Inflight {
+            return;
+        }
+        job.turn = Some(stats);
+    }
+
     pub(super) fn on_job_prog(
         &mut self,
         host: &str,
@@ -901,6 +940,7 @@ impl Inner {
                     ts: now_ms(),
                     gateway_diag: None,
                 },
+                None,
                 None,
                 None,
             );
@@ -2972,6 +3012,7 @@ impl Inner {
                 resources: flags.resources,
                 depends_on: flags.depends_on,
                 held: false,
+                turn: None,
             },
         );
         if let Err(message) = self.save_queue() {
@@ -3309,6 +3350,7 @@ impl Inner {
             },
             watch.as_deref(),
             lane,
+            interactive_turn(job),
         );
     }
 
@@ -3338,6 +3380,7 @@ impl Inner {
             },
             job.watch.as_deref(),
             Some(hidden_report(job)),
+            None,
         );
     }
 
@@ -3386,6 +3429,7 @@ impl Inner {
                 },
                 job.watch.as_deref(),
                 Some(hidden_report(&job)),
+                None,
             );
             self.promote(&runner);
             return;
@@ -3544,8 +3588,13 @@ impl Inner {
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                conclusion.clone(),
-                gateway_archive_detail.as_deref(),
+                with_turn_stats(&job, &conclusion),
+                // 归档留净文本：统计那一行只给会话看得见，不进 chat 日志。
+                Some(
+                    gateway_archive_detail
+                        .as_deref()
+                        .unwrap_or(conclusion.as_str()),
+                ),
                 gateway_diag.clone(),
             );
             if phase == Phase::Done {
@@ -4507,7 +4556,14 @@ impl Inner {
     }
 
     /// `lane`：终态的调用方带上 job 离开 jobs 表之前的 lane 判定，别指望这里再查一次表。
-    pub(super) fn publish(&mut self, msg: &ServerMsg, watch: Option<&str>, lane: Option<bool>) {
+    /// `turn`：本轮统计，只在交互 lane 带上，落进 hist.json 供 scripts/session-stats.py 统计。
+    pub(super) fn publish(
+        &mut self,
+        msg: &ServerMsg,
+        watch: Option<&str>,
+        lane: Option<bool>,
+        turn: Option<rumi_core::protocol::TurnStats>,
+    ) {
         let ServerMsg::Prog {
             job_id,
             scope,
@@ -4532,6 +4588,7 @@ impl Inner {
             text: text.clone(),
             ts: *ts,
             gateway_diag: gateway_diag.clone(),
+            turn,
         };
         // 后台 lane 的输不写聊天历史（hist.json 零新增）：定时、任务执行、agent 派发
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。

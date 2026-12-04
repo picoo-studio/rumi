@@ -126,6 +126,9 @@ pub(super) struct Job {
     pub(super) depends_on: Vec<String>,
     #[serde(default)]
     pub(super) held: bool,
+    /// 这一轮的调用数与耗时：终态用一次，缺省不落盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) turn: Option<rumi_core::protocol::TurnStats>,
 }
 
 impl Job {

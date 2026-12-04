@@ -642,6 +642,7 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             text,
             ts,
             gateway_diag,
+            turn: _,
         } => apply_server(
             ui,
             ServerMsg::Prog {

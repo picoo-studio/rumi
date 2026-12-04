@@ -293,6 +293,7 @@ impl Inner {
                 phase: Phase::Thinking,
                 text: job.status.clone(),
                 ts: now_ms(),
+                turn: None,
                 gateway_diag: None,
             };
             if job.scope == Scope::Room {
