@@ -25,8 +25,8 @@ const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 /// 篇数硬上限：达到后只允许覆盖已有笔记，不阻断改名与合并的内部写入。
 const MAX_NOTES: usize = 500;
-/// R- 规则笔记正文的软阈值：开场只注入 summary 行，正文在 `get` 时才进上下文。
-const WARN_RULE_BYTES: usize = 6 * 1024;
+/// R- 规则笔记正文的软阈值：与 P- 同为 8KB；开场只注入 summary 行，正文在 `get` 时才进上下文。
+const WARN_RULE_BYTES: usize = 8 * 1024;
 /// P- 项目笔记的软阈值：与通用阈值同为 8KB，超线只报 P- 一条；先删冗余，再按概念拆篇。
 const WARN_PROJECT_BYTES: usize = 8 * 1024;
 /// 目录总量软预算。
@@ -148,6 +148,12 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
                 "P- 项目笔记已 {bytes} 字节，超过 8KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
             ));
         }
+    } else if is_rule_name(&file) {
+        if bytes > WARN_RULE_BYTES {
+            warns.push(format!(
+                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
+            ));
+        }
     } else if bytes > WARN_CONTENT_BYTES {
         warns.push(format!(
             "已 {bytes} 字节，超过建议上限 {WARN_CONTENT_BYTES} 字节；notes 是召回层，大块文本请放工作区文件"
@@ -155,11 +161,6 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     }
     let stats = notes_stats(notes);
     if is_rule_name(&file) {
-        if bytes > WARN_RULE_BYTES {
-            warns.push(format!(
-                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
-            ));
-        }
         if !crate::agent::rule_notes::has_summary(
             &std::fs::read_to_string(notes.join(&file)).unwrap_or_default(),
         ) {
@@ -848,7 +849,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P- 与其他 ≤8KB、R- ≤6KB，到线不是拆「-续」，而是按序三步：删冗余 → 重组 → 按概念拆成各自的篇（名字只能带汉字/字母/数字/空格/._-，括号会被拒）；不把超限整篇落盘。R- 只有写了 `summary:` 才进开场注入，纯概念词条不写 summary 即不占预算（正文按需 get）。单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
+        "持久笔记、日记与长期规则的唯一入口，落在 {data}/notes/（默认 ~/.rumi/notes/）；日记就是同目录下的普通笔记，没有独立存储。写前定长：P-、R- 与其他都 ≤8KB，到线不是拆「-续」，而是按序三步：删冗余 → 重组 → 按概念拆成各自的篇（名字只能带汉字/字母/数字/空格/._-，括号会被拒）；不把超限整篇落盘。R- 只有写了 `summary:` 才进开场注入，纯概念词条不写 summary 即不占预算（正文按需 get）。单篇 32KB 硬限，篇数 200/500、目录 4MB 会带 warn。只操作 notes/ 内的路径，仓库文件用工作区工具；任务状态不在这里（用 rumi_task）。"
     }
 
     fn parameters(&self) -> Value {
@@ -879,7 +880,7 @@ impl super::Tool for Note {
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P- 或其他超 8KB、R- 超 6KB 时先删冗余、再按概念拆成独立篇（禁开「-续」）；超限仍会写入，只带 warn，工具不代拆）"
+                    "description": "笔记全文（write/merge 必填，非空，≤32KB；write 为整篇覆盖，merge 为合并后的全文。P-、R- 或其他超 8KB 时先删冗余、再按概念拆成独立篇（禁开「-续」）；超限仍会写入，只带 warn，工具不代拆）"
                 },
                 "old_text": {
                     "type": "string",
@@ -1364,9 +1365,14 @@ mod tests {
         write_note(&notes, "R-demo", "body\n").unwrap();
         let warns = write_warnings(&notes, "R-demo.md", WARN_RULE_BYTES + 1);
         assert!(warns.iter().any(|w| w.contains("R- 规则笔记")), "{warns:?}");
+        // R- 与通用阈值同为 8KB：超线只报 R- 一条，不再叠通用提示。
+        assert!(
+            !warns.iter().any(|w| w.contains("notes 是召回层")),
+            "{warns:?}"
+        );
         write_note(&notes, "P-demo", "body\n").unwrap();
-        // R- 的 6KB 线不作用于 P-：6KB+1 的 P- 此时一条提示都不该有。
-        let warns = write_warnings(&notes, "P-demo.md", WARN_RULE_BYTES + 1);
+        // R- 线不作用于 P-：正好压线的 P- 一条提示都不该有，只按 P- 自己的 8KB 判。
+        let warns = write_warnings(&notes, "P-demo.md", WARN_RULE_BYTES);
         assert!(
             !warns.iter().any(|w| w.contains("R- 规则笔记")),
             "{warns:?}"
@@ -1474,6 +1480,7 @@ mod tests {
         assert_eq!(MAX_CONTENT_BYTES, 32 * 1024);
         assert_eq!(WARN_CONTENT_BYTES, 8 * 1024);
         assert_eq!(WARN_PROJECT_BYTES, 8 * 1024);
+        assert_eq!(WARN_RULE_BYTES, 8 * 1024);
         assert_eq!(MAX_READ_BYTES, 128 * 1024);
     }
 
