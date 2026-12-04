@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """笔记事实校准：把笔记里的可反驳断言和真实状态对一遍。
 
-只读。四类检查：
-  ref     反引号内的笔记引用是否存在
+只读。检查项：
+  ref     笔记引用是否存在：反引号内的 R-/P-/Archive-，以及正文裸写的 Archive- 篇名
+          （通配、Archive-<..> 占位与「Archive-缺陷台账」式前缀枚举不算引用）
   size    文中写的字节数（如 `R-x` 2711B）与文件实际大小是否一致
   budget  开场注入的条数/字数是否超预算（预算从代码常量读，见 --budget）
   shape   R- 是否缺 summary/date、是否有篇越过体量线
@@ -113,6 +114,11 @@ def is_placeholder(name: str) -> bool:
     )
 
 
+def is_front_enum(ref: str, notes: dict) -> bool:
+    """裸写的「Archive-缺陷台账」这类前缀枚举：恰好是某篇名的开头，按写法放过，不算死链。"""
+    return any(stem.startswith(ref) for stem in notes)
+
+
 def check_refs(notes: dict) -> list[dict]:
     out = []
     for stem, note in notes.items():
@@ -122,13 +128,16 @@ def check_refs(notes: dict) -> list[dict]:
             if "→" in line:
                 continue  # 改名/合并记录，指名旧篇是正文事实
             seen: set[str] = set()  # 反引号与裸写会重报同一个篇名
-            for cand in [m.group(1) for m in REF_RE.finditer(line)] + \
-                        [m.group(1) for m in ARCHIVE_BARE_RE.finditer(line)]:
+            cands = [(m.group(1), False) for m in REF_RE.finditer(line)]
+            cands += [(m.group(1), True) for m in ARCHIVE_BARE_RE.finditer(line)]
+            for cand, bare in cands:
                 ref = cand.strip().strip("「」『』").rstrip(".")  # 全角括注与句末点不算篇名
                 if ref in seen:
                     continue
                 seen.add(ref)
                 if is_placeholder(ref):
+                    continue
+                if bare and is_front_enum(ref, notes):
                     continue
                 if ref in notes:
                     continue
