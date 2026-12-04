@@ -780,7 +780,7 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
             ui.notice_open = ui
                 .bubbles
                 .iter()
-                .filter(|bubble| super::transcript::is_notice(bubble))
+                .filter(|bubble| super::transcript::is_notice(ui, bubble))
                 .map(super::transcript::notice_key)
                 .collect();
         } else {

@@ -1234,10 +1234,12 @@ async fn dispatch_notice_carries_machine_tag() {
     hub.shutdown().await;
 }
 
-/// 形成卡的人类发言：原消息回写 `assign` + 卡号，并向相关席位重投同一条 id。
+/// 形成卡的人类发言：真建出卡之后才把原消息回写成 `assign` + 卡号，
+/// 并向相关席位重投同一条 id；没建卡时不写任何标记（旧行为会把 job 号当卡号写进去）。
 #[tokio::test]
-async fn ask_that_becomes_card_retags_the_original_message() {
-    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+async fn assign_tag_waits_for_real_card() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
     let mut alice = Conn::join(hub.addr, "alice").await;
@@ -1252,43 +1254,102 @@ async fn ask_that_becomes_card_retags_the_original_message() {
             id: String::new(),
         })
         .await;
-    let retag = until(&mut alice, |m| {
-        matches!(m, ServerMsg::Msg { tag, .. } if tag == rumi_core::protocol::TAG_ASSIGN)
-    })
-    .await;
-    let ServerMsg::Msg {
-        id,
-        tag,
-        task_id,
-        ..
-    } = retag
-    else {
-        unreachable!()
+    // 这一步只有执行链、没有卡：发言不带标记，也没有假卡号。
+    let job_id = {
+        let mut found = None;
+        for _ in 0..100 {
+            {
+                let inner = hub.inner.lock().await;
+                found = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.asker == "alice")
+                    .map(|job| job.id.clone());
+            }
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        found.expect("应该派出执行链")
     };
-    assert!(!id.is_empty(), "重投保留原消息 id");
-    assert_eq!(tag, rumi_core::protocol::TAG_ASSIGN);
-    assert!(!task_id.is_empty(), "卡号挂在重投上");
-    // 落库那条也带上了标记：重连照样折叠。
+    assert!(
+        crate::dispatch_log::task::owner(&data, &job_id).is_none(),
+        "这一步还不该有卡"
+    );
     let mut cara = Conn::join(hub.addr, "cara").await;
     let ok = until(&mut cara, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let ServerMsg::Ok { room, .. } = ok else {
         unreachable!()
     };
+    let (msg_id, tag) = room
+        .iter()
+        .find_map(|h| match h {
+            Hist::Msg { id, from, tag, .. } if from == "alice" => Some((id.clone(), tag.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("房间历史里没有 alice 的发言：{room:?}"));
+    assert_eq!(tag, "", "没建卡就不该给标记");
+    // 真建出卡之后：回写 `assign` + 卡号，并向相关席位重投同一条 id。
+    let card_id = {
+        let mut inner = hub.inner.lock().await;
+        let card = crate::dispatch_log::task::on_job(
+            &inner.data,
+            &crate::dispatch_log::task::JobEvent {
+                id: &job_id,
+                from: "alice",
+                runner: "ada",
+                phase: "queued",
+                text: "改文案",
+                kind: "task",
+                scope: "room",
+                submission_id: &msg_id,
+                ts: 1,
+                ..Default::default()
+            },
+        )
+        .expect("应该建出卡");
+        inner.tag_assign_for_job(&job_id);
+        card.id
+    };
+    let retag = until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Msg { tag, .. } if tag == rumi_core::protocol::TAG_ASSIGN),
+    )
+    .await;
+    let ServerMsg::Msg {
+        id, tag, task_id, ..
+    } = retag
+    else {
+        unreachable!()
+    };
+    assert_eq!(id, msg_id, "重投保留原消息 id");
+    assert_eq!(tag, rumi_core::protocol::TAG_ASSIGN);
+    assert_eq!(task_id, card_id, "挂的是卡号，不是 job 号");
+    // 落库那条也带上了标记：重连照样折叠。
+    let mut dora = Conn::join(hub.addr, "dora").await;
+    let ok = until(&mut dora, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let ServerMsg::Ok { room, .. } = ok else {
+        unreachable!()
+    };
     let original = room
         .iter()
-        .find(|h| matches!(h, Hist::Msg { id: key, .. } if key == &id))
+        .find(|h| matches!(h, Hist::Msg { id: key, .. } if key == &msg_id))
         .unwrap_or_else(|| panic!("房间历史里没有这条发言：{room:?}"));
     assert_eq!(original.tag(), rumi_core::protocol::TAG_ASSIGN);
-    assert_eq!(original.task_id(), task_id, "落库那条也带卡号");
+    assert_eq!(original.task_id(), card_id, "落库那条也带卡号");
     hub.shutdown().await;
 }
 
-/// 落历史按来源定 tag：agent 席位说的话算 bot 间通知，人说的话留空。
+/// 落历史按来源定 tag：已配置的 bot 说的话算 bot 间通知，人说的话留空。
+/// 判据是 bot 名册，不是 agent 席位：TUI 也是 agent 席位连上来的。
 #[tokio::test]
-async fn agent_seat_speech_is_tagged_bot_and_human_speech_is_not() {
-    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
-        .await
-        .unwrap();
+async fn bot_speech_is_tagged_bot_and_human_speech_is_not() {
+    let dir = scratch();
+    let bot_dir = dir.join("log").join("bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    std::fs::write(bot_dir.join("bots.json"), r#"[{"bot":"ada"}]"#).unwrap();
+    let hub = start_hub("127.0.0.1", 0, String::new(), dir).await.unwrap();
     let mut alice = Conn::join(hub.addr, "alice").await;
     let _ = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let mut ada = Conn::enter(hub.addr, "ada", true, false).await;
@@ -1308,6 +1369,16 @@ async fn agent_seat_speech_is_tagged_bot_and_human_speech_is_not() {
         id: String::new(),
     })
     .await;
+    // TUI 自己也是以 agent 席位连上来的：不是注册 bot，发言就不能折成通知。
+    let mut dora = Conn::enter(hub.addr, "dora", true, false).await;
+    let _ = until(&mut dora, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    dora.send(&ClientMsg::Say {
+        text: "人用 TUI 说的话".into(),
+        ask: false,
+        runner: None,
+        id: String::new(),
+    })
+    .await;
     let mut cara = Conn::join(hub.addr, "cara").await;
     let ok = until(&mut cara, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let ServerMsg::Ok { room, .. } = ok else {
@@ -1321,5 +1392,6 @@ async fn agent_seat_speech_is_tagged_bot_and_human_speech_is_not() {
     };
     assert_eq!(tag_of("ada"), rumi_core::protocol::TAG_BOT);
     assert_eq!(tag_of("alice"), "", "人类发言不带标记");
+    assert_eq!(tag_of("dora"), "", "agent 席位不等于 bot：人的话不折成通知");
     hub.shutdown().await;
 }

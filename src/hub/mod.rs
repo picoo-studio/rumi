@@ -467,6 +467,8 @@ mod types;
 mod util;
 
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod tests;
 
 use editors::*;

@@ -403,7 +403,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
     let mut i = 0;
     let mut prev_record = false;
     while i < shown.len() {
-        if is_notice(shown[i]) {
+        if is_notice(ui, shown[i]) {
             if !builder.is_empty() && !prev_record {
                 builder.blank();
             }
@@ -623,10 +623,18 @@ fn presence_tail(text: &str) -> bool {
 
 /// 标记过的通知：`bot` 间通知、任务派发与建卡回报，旧记录按前缀回退。
 /// TUI 里默认收成一行，点一下展开原文、再点折回；展开后按 `t` 跳它的卡。
-pub(super) fn is_notice(b: &Bubble) -> bool {
+pub(super) fn is_notice(ui: &UiState, b: &Bubble) -> bool {
     // rumi 正式回答永远整段可见，带上标记也不折。
     if b.kind == Kind::Llm {
         return false;
+    }
+    // 自己说的话不折：那是这轮对话本身，不是别人发来的通知。
+    if !ui.name.is_empty() && b.from == ui.name {
+        return false;
+    }
+    // 指派只在真建了卡（有卡号）时折；卡号还挂着 job 号的旧记录不折。
+    if b.tag == rumi_core::protocol::TAG_ASSIGN {
+        return !b.task_id.is_empty();
     }
     if !b.tag.is_empty() {
         return true;
@@ -1908,7 +1916,7 @@ mod tests {
     fn legacy_notice_without_tag_still_folds() {
         let mut ui = crate::client::tui::tests::sample();
         ui.bubbles = vec![notice_bubble("已建卡 1a23fb0b680-357，结论在卡里", "", "")];
-        assert!(is_notice(&ui.bubbles[0]));
+        assert!(is_notice(&ui, &ui.bubbles[0]));
         assert_eq!(layout(&ui, 100).total, 1);
         // 人类发言与 rumi 正式回答照旧整段可见
         let human = Bubble {
@@ -1917,7 +1925,7 @@ mod tests {
             text: "登录态用什么存".into(),
             ..notice_bubble("登录态用什么存", "", "")
         };
-        assert!(!is_notice(&human));
+        assert!(!is_notice(&ui, &human));
         // 正文像通知，但说话的是人 / rumi 正式回答：照旧整段可见。
         let human_like = Bubble {
             kind: Kind::Human,
@@ -1925,14 +1933,34 @@ mod tests {
             text: "已建卡 abc，结论在卡里".into(),
             ..notice_bubble("已建卡 abc，结论在卡里", "", "")
         };
-        assert!(!is_notice(&human_like), "人类发言不改可见性");
+        assert!(!is_notice(&ui, &human_like), "人类发言不改可见性");
         let answer = Bubble {
             kind: Kind::Llm,
             from: "rumi".into(),
             text: "任务 1a23 有结果：全绿".into(),
             ..notice_bubble("任务 1a23 有结果：全绿", "", "")
         };
-        assert!(!is_notice(&answer), "rumi 正式回答不改可见性");
+        assert!(!is_notice(&ui, &answer), "rumi 正式回答不改可见性");
+        // 自己说的话哪怕带了标记也不折：那是这轮对话本身。
+        let mine = Bubble {
+            kind: Kind::Human,
+            from: ui.name.clone(),
+            text: "我自己说的".into(),
+            ..notice_bubble(
+                "我自己说的",
+                rumi_core::protocol::TAG_ASSIGN,
+                "1a23fb0b680-357",
+            )
+        };
+        assert!(!is_notice(&ui, &mine), "自己的发言不折成通知");
+        // 卡号是 job 号的旧记录（没真建卡）也不折。
+        let phantom = Bubble {
+            kind: Kind::Human,
+            from: "bob".into(),
+            text: "假的指派".into(),
+            ..notice_bubble("假的指派", rumi_core::protocol::TAG_ASSIGN, "")
+        };
+        assert!(!is_notice(&ui, &phantom), "没卡号就不算指派");
     }
 
     /// 形成了卡的人类发言：默认一行「指派」，^o 展开看原文，卡号留给 `t` 跳卡。
@@ -1947,7 +1975,7 @@ mod tests {
             text: long.clone(),
             ..notice_bubble(&long, rumi_core::protocol::TAG_ASSIGN, "1a23fb0b680-357")
         }];
-        assert!(is_notice(&ui.bubbles[0]), "带标记的发言收成一行通知");
+        assert!(is_notice(&ui, &ui.bubbles[0]), "带标记的发言收成一行通知");
         let text_of = |lines: Vec<Line<'static>>| -> Vec<String> {
             lines
                 .into_iter()

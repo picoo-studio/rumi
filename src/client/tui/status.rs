@@ -197,7 +197,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         actions.extend([("tab", "切页"), ("/", "命令")]);
         if !ui.notice_open.is_empty() {
             actions.push(("^o", "折回记录"));
-        } else if ui.bubbles.iter().any(super::transcript::is_notice) {
+        } else if ui
+            .bubbles
+            .iter()
+            .any(|bubble| super::transcript::is_notice(ui, bubble))
+        {
             actions.push(("^o", "展开记录"));
         }
         if ui.notice_focus.is_some() {

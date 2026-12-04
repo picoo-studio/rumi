@@ -4,9 +4,13 @@ use super::*;
 use std::io::BufRead;
 
 impl Inner {
-    /// 按来源定会话记录的 tag：agent 席位发的话算 bot 间通知，人留空。
+    /// 按来源定会话记录的 tag：已配置的 bot 发的话算 bot 间通知，人留空。
+    /// 不能按 agent 席位判：TUI 自己也是 agent 席位连上来的，那样人的话会被当成通知折起来。
     pub(super) fn source_tag(&self, who: &str) -> &'static str {
-        if self.agents.contains(who) {
+        if crate::agent::tools::bot::list_active_names(&self.data)
+            .iter()
+            .any(|bot| bot == who)
+        {
             rumi_core::protocol::TAG_BOT
         } else {
             ""
@@ -207,6 +211,7 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
     let mut room = disk.room;
     room.retain(settled_hist);
     trim(&mut room);
+    normalize_tags(dir, room.iter_mut());
     let mut dms = HashMap::new();
     for mut item in disk.dms {
         item.a = super::util::person_hint(&item.a).to_string();
@@ -222,8 +227,40 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
     }
     for log in dms.values_mut() {
         trim(log);
+        normalize_tags(dir, log.iter_mut());
     }
     (room, dms, disk.contexts, disk.reviews)
+}
+
+/// 修旧数据：`bot` 标记按当前 bot 名册重算（以前按 agent 席位判，人说的话被误标），
+/// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。
+fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
+    let bots = crate::agent::tools::bot::list_active_names(dir);
+    for item in items {
+        let Hist::Msg {
+            from, tag, task_id, ..
+        } = item
+        else {
+            continue;
+        };
+        if tag == rumi_core::protocol::TAG_BOT && !bots.iter().any(|bot| bot == from) {
+            tag.clear();
+        }
+        if tag == rumi_core::protocol::TAG_ASSIGN {
+            let card = crate::dispatch_log::task::load(dir, task_id);
+            match card {
+                Some(_) => {}
+                // 卡号写成了 job 号：能找回真卡就更正，找不回就不挂标记。
+                None => match crate::dispatch_log::task::owner(dir, task_id) {
+                    Some(real) => *task_id = real,
+                    None => {
+                        tag.clear();
+                        task_id.clear();
+                    }
+                },
+            }
+        }
+    }
 }
 
 pub(super) fn fallback_room_from_chat(dir: &Path, limit: usize) -> Vec<Hist> {

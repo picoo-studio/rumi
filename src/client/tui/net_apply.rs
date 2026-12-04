@@ -731,7 +731,10 @@ mod tests {
             .find(|b| b.job_id.as_deref() == Some("msg-9"))
             .expect("人类气泡");
         assert!(matches!(plain.kind, Kind::Human));
-        assert!(!super::transcript::is_notice(plain), "没建卡时照旧整段可见");
+        assert!(
+            !super::transcript::is_notice(&ui, plain),
+            "没建卡时照旧整段可见"
+        );
         apply_server(
             &mut ui,
             msg(rumi_core::protocol::TAG_ASSIGN, "1a23fb0b680-357"),
@@ -745,7 +748,7 @@ mod tests {
         assert!(matches!(tagged.kind, Kind::Human), "不改 kind");
         assert_eq!(tagged.tag, rumi_core::protocol::TAG_ASSIGN);
         assert_eq!(tagged.task_id, "1a23fb0b680-357");
-        assert!(super::transcript::is_notice(tagged), "收成一行通知");
+        assert!(super::transcript::is_notice(&ui, tagged), "收成一行通知");
     }
 
     #[test]

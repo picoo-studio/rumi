@@ -231,7 +231,11 @@ fn task_owner(data: &Path, job: &Job) -> Option<String> {
 /// 会话 lane 终态尾部那一行：`⏱ 33s · 1 calls`，调用数超线再接「超线」。
 /// 只标注，不打断这一轮。
 /// 在历史里找到同 id 的发言，标成 `assign` 并写上卡号；返回重投需要的字段。
-fn retag_in<'a, I>(items: I, id: &str, card_id: &str) -> Option<(String, String, Option<String>, u64)>
+fn retag_in<'a, I>(
+    items: I,
+    id: &str,
+    card_id: &str,
+) -> Option<(String, String, Option<String>, u64)>
 where
     I: Iterator<Item = &'a mut Hist>,
 {
@@ -248,6 +252,10 @@ where
         } = item
         {
             if key == id {
+                // 已经是这颗卡：不重复重投。
+                if *tag == rumi_core::protocol::TAG_ASSIGN && *task_id == card_id {
+                    return None;
+                }
                 *tag = rumi_core::protocol::TAG_ASSIGN.to_string();
                 *task_id = card_id.to_string();
                 return Some((text.clone(), from.clone(), to.clone(), *ts));
@@ -925,9 +933,13 @@ impl Inner {
                 };
                 self.relay_prog(&msg, watch.as_deref());
             }
-            Phase::Other | Phase::Accepted | Phase::Blocked | Phase::Handoff | Phase::Continue => {}
+            Phase::Other | Phase::Accepted | Phase::Blocked | Phase::Handoff | Phase::Continue => {
+                // 卡可能是后来才建出来的：到这一刻再补标记，重复调用无副作用。
+                self.tag_assign_for_job(&job_id);
+            }
             Phase::Done | Phase::Error => {
                 self.finish_inflight(host, &job_id, phase, text, gateway_diag);
+                self.tag_assign_for_job(&job_id);
             }
         }
     }
@@ -2751,7 +2763,27 @@ impl Inner {
         );
     }
 
-    /// 人类发言建了卡：把原消息改标成 `assign` + 卡号，并向看过它的席位重投同一条 id。
+    /// 真建卡之后才把发起发言标成 `assign` + 卡号；没卡就不动。
+    /// job id 只是执行链号，写进 `task_id` 会让 `t` 跳卡报「找不到任务」。
+    pub(super) fn tag_assign_for_job(&mut self, job_id: &str) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        if job.submission_id.is_empty() {
+            return;
+        }
+        let Some(card_id) = crate::dispatch_log::task::owner(&self.data, job_id) else {
+            return;
+        };
+        let (scope, id, from, peer) = (
+            job.scope,
+            job.submission_id.clone(),
+            job.asker.clone(),
+            job.to.clone(),
+        );
+        self.retag_msg(scope, &id, &from, peer.as_deref(), &card_id);
+    }
+
     /// 客户端按 id 命中已有的那颗气泡，只换标记，正文与他人可见性不动。
     pub(super) fn retag_msg(
         &mut self,
@@ -2763,7 +2795,9 @@ impl Inner {
     ) {
         let touched = match scope {
             Scope::Room => retag_in(self.room.iter_mut(), id, card_id),
-            Scope::Dm => match self.dms.get_mut(&super::util::pair(from, peer.unwrap_or_default()))
+            Scope::Dm => match self
+                .dms
+                .get_mut(&super::util::pair(from, peer.unwrap_or_default()))
             {
                 Some(log) => retag_in(log.iter_mut(), id, card_id),
                 None => None,

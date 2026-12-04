@@ -1446,6 +1446,10 @@ impl Inner {
                         return name.to_string();
                     }
                 }
+                // 闲聊升级成卡：这时候才算真建卡，把原发言标成 `assign` + 卡号。
+                if !promoted {
+                    self.tag_assign_for_job(&job_id);
+                }
                 let agent = self
                     .jobs
                     .get(&job_id)
@@ -1754,9 +1758,9 @@ impl Inner {
                 } else {
                     None
                 };
-                // 建了卡：这条发言收成一行系统通知，卡号挂上去。
-                if let Some(card_id) = assigned.as_deref() {
-                    self.retag_msg(Scope::Room, &id, &who, None, card_id);
+                // 建了卡：这条发言收成一行系统通知，卡号挂上去。没建卡（闲聊）就不动。
+                if let Some(job_id) = assigned.as_deref() {
+                    self.tag_assign_for_job(job_id);
                 }
                 if let (Some(job_id), Some(reason)) = (assigned, fallback_reason.as_deref()) {
                     self.note_fallback_reason(&job_id, reason);
@@ -1842,10 +1846,10 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id.clone();
                     flags.chat = true;
-                    if let Some(card_id) =
+                    if let Some(job_id) =
                         self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags)
                     {
-                        self.retag_msg(Scope::Dm, &id, &who, Some(&to), &card_id);
+                        self.tag_assign_for_job(&job_id);
                     }
                 }
             }
