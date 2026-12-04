@@ -73,6 +73,8 @@ pub(super) struct Dictionary {
     table: Option<(PathBuf, Option<SystemTime>, Vec<DictEntry>)>,
     /// 词条篇缓存：目录签名与解析结果。
     notes: Option<NoteCache>,
+    /// 笔记名索引：全部 `.md` 的篇名（不只 `entry: true`），同样按签名缓存。
+    note_names: Option<NoteNameCache>,
     /// 上次扫目录的时刻，用于节流。
     checked_at: Option<Instant>,
 }
@@ -80,6 +82,8 @@ pub(super) struct Dictionary {
 /// 词条篇的缓存签名：逐篇（路径、mtime、字节数）。任一变化就重读该目录。
 type NoteSign = Vec<(PathBuf, Option<SystemTime>, u64)>;
 type NoteCache = (NoteSign, Vec<DictEntry>);
+/// 笔记名索引：签名 + 去 `.md` 的篇名，供反引号精确匹配。
+type NoteNameCache = (NoteSign, Vec<String>);
 
 impl Dictionary {
     pub(super) fn parse(markdown: &str) -> Self {
@@ -126,7 +130,31 @@ impl Dictionary {
             .find(|entry| eq_ignore_case(&entry.term, name))
     }
 
-    /// 从 `at` 起最长匹配。纯 ASCII 词条要求前后都是词边界。
+    /// 单测用：直接塞一份篇名索引，省得铺一个笔记目录。
+    #[cfg(test)]
+    pub(super) fn set_note_names(&mut self, names: &[&str]) {
+        self.note_names = Some((
+            Vec::new(),
+            names.iter().map(|name| (*name).to_string()).collect(),
+        ));
+    }
+
+    /// 反引号内容精确命中笔记全名时返回篇名（去 `.md`）。
+    /// 只认整名：不做前缀、不做模糊，`R-*` 一类模板占位符一律不命中。
+    pub(super) fn note_named(&self, text: &str) -> Option<&str> {
+        let text = text.trim();
+        let stem = text.strip_suffix(ENTRY_EXT).unwrap_or(text);
+        if stem.is_empty() {
+            return None;
+        }
+        let (_, names) = self.note_names.as_ref()?;
+        names
+            .iter()
+            .find(|name| name.as_str() == stem)
+            .map(String::as_str)
+    }
+
+    /// 从 `at` 起最长匹配。纯 ASCII 词条要求前后是词边界。
     pub(super) fn match_at(&self, text: &str, at: usize) -> Option<(usize, &DictEntry)> {
         if at >= text.len() || !text.is_char_boundary(at) {
             return None;
@@ -147,14 +175,16 @@ impl Dictionary {
         None
     }
 
-    pub(super) fn refresh_from_data_dir(&mut self, data: Option<&Path>) {
+    /// `note_names`：笔记内引用开关（`notes.inline_links`）开着才扫全量篇名——
+    /// 关着连目录都不多读一次，渲染与行为都与今天逐字节一致。
+    pub(super) fn refresh_from_data_dir(&mut self, data: Option<&Path>, note_names: bool) {
         let Some(dir) = data else {
             return;
         };
-        self.refresh_from_notes_dir(&dir.join("notes"));
+        self.refresh_from_notes_dir(&dir.join("notes"), note_names);
     }
 
-    fn refresh_from_notes_dir(&mut self, notes_dir: &Path) {
+    fn refresh_from_notes_dir(&mut self, notes_dir: &Path, note_names: bool) {
         if let Some(at) = self.checked_at {
             if at.elapsed() < SCAN_INTERVAL {
                 return;
@@ -163,6 +193,9 @@ impl Dictionary {
         self.checked_at = Some(Instant::now());
         self.refresh_table(&notes_dir.join(DICTIONARY_FILE));
         self.refresh_notes(notes_dir);
+        if note_names {
+            self.refresh_note_names(notes_dir);
+        }
         self.rebuild();
     }
 
@@ -197,6 +230,21 @@ impl Dictionary {
             })
             .collect();
         self.notes = Some((sign, parsed));
+    }
+
+    /// 全量 `.md` 篇名：`.md` 一个不少，`entry: true` 与否跟词条无关。
+    fn refresh_note_names(&mut self, dir: &Path) {
+        let sign = scan_note_files(dir);
+        if let Some((cached, _)) = &self.note_names {
+            if *cached == sign {
+                return;
+            }
+        }
+        let names = sign
+            .iter()
+            .filter_map(|(path, _, _)| Some(path.file_stem()?.to_string_lossy().into_owned()))
+            .collect();
+        self.note_names = Some((sign, names));
     }
 
     fn rebuild(&mut self) {
@@ -240,6 +288,26 @@ fn scan_entry_files(dir: &Path) -> NoteSign {
     let mut found: NoteSign = read
         .filter_map(Result::ok)
         .filter(|item| is_note_name(&item.file_name().to_string_lossy()))
+        .filter_map(|item| {
+            let meta = item.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((item.path(), meta.modified().ok(), meta.len()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// 全量 `.md` 的文件签名：笔记内引用要认所有篇，不按 `R-` 前缀过滤。
+fn scan_note_files(dir: &Path) -> NoteSign {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: NoteSign = read
+        .filter_map(Result::ok)
+        .filter(|item| item.file_name().to_string_lossy().ends_with(ENTRY_EXT))
         .filter_map(|item| {
             let meta = item.metadata().ok()?;
             if !meta.is_file() {
@@ -674,14 +742,23 @@ mod tests {
     }
 
     fn fresh(dir: &Path) -> Dictionary {
+        fresh_with(dir, false)
+    }
+
+    fn fresh_with(dir: &Path, note_names: bool) -> Dictionary {
         let mut dict = Dictionary::default();
-        dict.refresh_from_notes_dir(dir);
+        dict.refresh_from_notes_dir(dir, note_names);
         dict
     }
 
     fn rescanned(dir: &Path, mut dict: Dictionary) -> Dictionary {
+        rescanned_with(dir, dict, false)
+    }
+
+    fn rescanned_with(dir: &Path, dict: Dictionary, note_names: bool) -> Dictionary {
+        let mut dict = dict;
         dict.checked_at = None;
-        dict.refresh_from_notes_dir(dir);
+        dict.refresh_from_notes_dir(dir, note_names);
         dict
     }
 
@@ -800,7 +877,7 @@ mod tests {
         )
         .unwrap();
 
-        dict.refresh_from_notes_dir(&dir);
+        dict.refresh_from_notes_dir(&dir, false);
         assert_eq!(
             dict.lookup("TUI").unwrap().definition,
             "第一版定义",
@@ -828,13 +905,130 @@ mod tests {
         assert!(dict.lookup("B").is_none());
     }
 
+    #[test]
+    fn note_index_covers_every_markdown_not_only_entries() {
+        let dir = temp_notes("note-names");
+        fs::write(
+            dir.join("R-词条.md"),
+            "---\nentry: true\n---\n# 词条\n\n甲\n",
+        )
+        .unwrap();
+        fs::write(dir.join("P-会话lane隔离.md"), "# 会话 lane\n\n正文\n").unwrap();
+        fs::write(dir.join("Archive-旧事-2026-12-03.md"), "# 归档\n").unwrap();
+        fs::write(dir.join("notes.json"), "{}").unwrap();
+        let dict = fresh_with(&dir, true);
+        assert_eq!(dict.note_named("P-会话lane隔离"), Some("P-会话lane隔离"));
+        assert_eq!(dict.note_named("R-词条"), Some("R-词条"));
+        assert_eq!(
+            dict.note_named("Archive-旧事-2026-12-03"),
+            Some("Archive-旧事-2026-12-03")
+        );
+        assert_eq!(
+            dict.note_named("P-会话lane隔离.md"),
+            Some("P-会话lane隔离"),
+            "带 .md 的写法也认，返回的仍是篇名"
+        );
+        assert!(dict.note_named("notes.json").is_none(), "只认 .md");
+        assert_eq!(
+            dict.entries().len(),
+            1,
+            "篇名索引不扩 entry：entry: true 语义照旧"
+        );
+    }
+
+    #[test]
+    fn note_index_needs_whole_name_never_prefix_or_fuzzy() {
+        let dir = temp_notes("note-prefix");
+        fs::write(dir.join("P-自助餐-S1.md"), "# 自助餐\n").unwrap();
+        let dict = fresh_with(&dir, true);
+        assert_eq!(dict.note_named("P-自助餐-S1"), Some("P-自助餐-S1"));
+        for miss in [
+            "P-自助餐",
+            "P-自助餐-S",
+            "自助餐-S1",
+            "P-*",
+            "R-x.md",
+            "P-自助餐-S1.csv",
+        ] {
+            assert!(dict.note_named(miss).is_none(), "{miss} 不该命中");
+        }
+    }
+
+    #[test]
+    fn note_index_is_off_by_default_and_refreshes_on_change() {
+        let dir = temp_notes("note-switch");
+        fs::write(dir.join("P-甲.md"), "# 甲\n").unwrap();
+        let mut dict = fresh_with(&dir, false);
+        assert!(dict.note_named("P-甲").is_none(), "开关关着不建索引");
+        dict.checked_at = None;
+        dict.refresh_from_notes_dir(&dir, true);
+        assert_eq!(dict.note_named("P-甲"), Some("P-甲"));
+        fs::write(dir.join("P-乙.md"), "# 乙\n").unwrap();
+        let dict = rescanned_with(&dir, dict, true);
+        assert_eq!(dict.note_named("P-乙"), Some("P-乙"), "新篇进索引");
+    }
+
+    /// 拿真实笔记目录量一次笔记内引用：精确命中多少条代码片段。
+    /// `cargo test --lib measure_real_note_links -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_real_note_links() {
+        let dir = crate::agent::tools::note::notes_dir();
+        let mut dict = Dictionary::default();
+        dict.refresh_from_notes_dir(&dir, true);
+        let mut notes = 0usize;
+        let mut spans = 0usize;
+        let mut hits = 0usize;
+        let mut targets = std::collections::BTreeSet::new();
+        let Ok(read) = fs::read_dir(&dir) else {
+            return;
+        };
+        for item in read.filter_map(Result::ok) {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(ENTRY_EXT) {
+                continue;
+            }
+            notes += 1;
+            let Ok(body) = fs::read_to_string(item.path()) else {
+                continue;
+            };
+            let mut in_fence = false;
+            for line in body.lines() {
+                if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence {
+                    continue;
+                }
+                let mut parts = line.split('`');
+                parts.next();
+                let mut inside = true;
+                for part in parts {
+                    if inside {
+                        spans += 1;
+                        if let Some(hit) = dict.note_named(part) {
+                            hits += 1;
+                            targets.insert(hit.to_string());
+                        }
+                    }
+                    inside = !inside;
+                }
+            }
+        }
+        println!(
+            "notes={notes} code_spans={spans} exact_hits={hits} distinct_targets={}",
+            targets.len()
+        );
+    }
+
     /// 拿真实笔记目录量一次词条库：`cargo test --lib measure_real_dictionary -- --ignored --nocapture`。
     #[test]
     #[ignore]
     fn measure_real_dictionary() {
         let dir = crate::agent::tools::note::notes_dir();
         let mut dict = Dictionary::default();
-        dict.refresh_from_notes_dir(&dir);
+        dict.refresh_from_notes_dir(&dir, false);
         println!(
             "notes={} entries={} empty={}",
             dir.display(),

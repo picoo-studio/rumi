@@ -82,6 +82,7 @@ pub(super) fn sample() -> UiState {
         notice_open: Default::default(),
         notice_focus: None,
         dictionary: super::dictionary::Dictionary::default(),
+        note_links: false,
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: super::progress::State::default(),

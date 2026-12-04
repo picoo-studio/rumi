@@ -131,6 +131,9 @@ pub(super) struct UiState {
     /// 刚点过的通知：选中行后按 `t` 跳它的卡。
     pub(super) notice_focus: Option<u64>,
     pub(super) dictionary: super::dictionary::Dictionary,
+    /// 开关 `notes.inline_links`：笔记阅读页把反引号里精确命中的笔记名挂成可点链接。
+    /// 默认关；关着时渲染与旧版逐字节一致，要退就删这段或置 0。
+    pub(super) note_links: bool,
     pub(super) tasks: tasks::State,
     pub(super) term_links: super::term_links::State,
     pub(super) progress: super::progress::State,
@@ -167,4 +170,13 @@ pub(super) struct NoticeHit {
     pub(super) key: u64,
     /// 卡号；空串表示这条通知没卡。
     pub(super) task_id: String,
+}
+
+/// 开关 `notes.inline_links`：只有显式设 `RUMI_NOTE_INLINE_LINKS=1`（或 true/on）才算开。
+/// 默认关——关着时笔记渲染与旧版逐字节一致，退法就是置 0 或删掉这一处调用。
+pub(super) fn note_inline_links() -> bool {
+    matches!(
+        std::env::var("RUMI_NOTE_INLINE_LINKS").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
 }

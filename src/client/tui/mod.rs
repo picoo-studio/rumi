@@ -201,6 +201,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         notice_open: Default::default(),
         notice_focus: None,
         dictionary: dictionary::Dictionary::default(),
+        note_links: note_inline_links(),
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: progress::State::default(),

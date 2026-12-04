@@ -52,6 +52,18 @@ impl MdLine {
 }
 
 pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<MdLine> {
+    paint_markdown_with(ui, text, base, width, false)
+}
+
+/// 笔记阅读页专用入口：`note_links` 打开时，反引号里精确命中笔记全名的片段挂 Note 链接。
+/// 关着（默认）走的就是 `paint_markdown` 同一条路径，渲染与今天逐字节一致。
+pub(super) fn paint_markdown_with(
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    width: usize,
+    note_links: bool,
+) -> Vec<MdLine> {
     let text = &normalize_note_links(text);
     let mut lines: Vec<MdLine> = vec![MdLine::new(0)];
     let mut styles = vec![base];
@@ -255,6 +267,7 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     &mut at_line_start,
                     code.as_ref(),
                     current_style(&styles),
+                    note_links,
                 );
             }
             Event::SoftBreak => {
@@ -547,13 +560,24 @@ fn append_inline_code(
     at_line_start: &mut bool,
     text: &str,
     base: Style,
+    note_links: bool,
 ) {
     let text = strip_emoji(text, false);
     let style = inline_code_style(ui, base);
     let pad = !matches!(ui.palette.code_bg, Color::Reset);
-    let mut spans = Vec::new();
+    // 反引号里正好是笔记全名：整段挂 Note 链接，点了直接跳，不经过模型。
+    // 只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
+    let note = if note_links {
+        ui.dictionary.note_named(&text).map(|name| DictLink {
+            kind: LinkKind::Note,
+            target: name.to_string(),
+        })
+    } else {
+        None
+    };
+    let mut spans: Vec<(Span<'static>, Option<DictLink>)> = Vec::new();
     if pad {
-        spans.push(Span::styled(" ", style));
+        spans.push((Span::styled(" ", style), None));
     }
     let mut inner = paint_mentions(ui, &text, style);
     if !matches!(ui.palette.code_bg, Color::Reset) {
@@ -561,12 +585,15 @@ fn append_inline_code(
             span.style = span.style.bg(ui.palette.code_bg);
         }
     }
-    spans.extend(inner);
+    // 反引号优先：`【词条】` 的裸词高亮照旧，但链接统一归这一段的笔记链接。
+    spans.extend(inner.into_iter().map(|span| (span, note.clone())));
     if pad {
-        spans.push(Span::styled(" ", style));
+        spans.push((Span::styled(" ", style), None));
     }
     if let Some(table) = table {
-        table.current_cell.extend(spans);
+        table
+            .current_cell
+            .extend(spans.into_iter().map(|(span, _)| span));
         return;
     }
     if *at_line_start {
@@ -574,7 +601,7 @@ fn append_inline_code(
         *at_line_start = false;
     }
     if let Some(line) = lines.last_mut() {
-        line.extend_linked(spans.into_iter().map(|span| (span, None)));
+        line.extend_linked(spans);
     }
 }
 
@@ -1588,6 +1615,170 @@ mod tests {
             .into_iter()
             .find(|(content, _)| content == text)
             .and_then(|(_, link)| link)
+    }
+
+    fn note_ui(names: &[&str], note_links: bool) -> UiState {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.dictionary = super::super::dictionary::Dictionary::parse(dict_table());
+        ui.dictionary.set_note_names(names);
+        ui.note_links = note_links;
+        ui
+    }
+
+    fn render_notes(ui: &UiState, text: &str) -> Vec<MdLine> {
+        let base = Style::default().fg(ui.palette.self_corner);
+        paint_markdown_with(ui, text, base, 80, ui.note_links)
+    }
+
+    fn same_rows(left: &[MdLine], right: &[MdLine]) -> bool {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(a, b)| {
+                a.hang == b.hang
+                    && a.links == b.links
+                    && a.spans.len() == b.spans.len()
+                    && a.spans
+                        .iter()
+                        .zip(&b.spans)
+                        .all(|(x, y)| x.content == y.content && x.style == y.style)
+            })
+    }
+
+    #[test]
+    fn backticked_note_name_gets_a_note_link() {
+        let ui = note_ui(&["P-会话lane隔离"], true);
+        let lines = render_notes(&ui, "开工前先读 `P-会话lane隔离`，再读 `P-不存在`");
+        // 代码底色会加左右留白，比对文字时把留白折叠掉。
+        let squashed: String = lines
+            .iter()
+            .map(|line| {
+                line_text(line)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            squashed, "开工前先读 P-会话lane隔离 ，再读 P-不存在",
+            "文字本身不变"
+        );
+        assert_eq!(
+            link_of(&lines, "P-会话lane隔离"),
+            Some(DictLink {
+                kind: LinkKind::Note,
+                target: "P-会话lane隔离".into(),
+            })
+        );
+        assert_eq!(link_of(&lines, "P-不存在"), None, "未命中保持纯文本");
+    }
+
+    #[test]
+    fn backticked_note_name_never_matches_prefix_or_partial() {
+        let ui = note_ui(&["P-自助餐-S1"], true);
+        for text in [
+            "`P-自助餐`",
+            "`自助餐-S1`",
+            "`P-自助餐-S`",
+            "`R-*.md`",
+            "`P-自助餐-S1.md`",
+        ] {
+            let lines = render_notes(&ui, text);
+            let want = if text == "`P-自助餐-S1.md`" {
+                Some(DictLink {
+                    kind: LinkKind::Note,
+                    target: "P-自助餐-S1".into(),
+                })
+            } else {
+                None
+            };
+            let got: Option<DictLink> = lines
+                .iter()
+                .flat_map(|line| line.links.clone())
+                .flatten()
+                .next();
+            assert_eq!(got, want, "{text}");
+        }
+    }
+
+    #[test]
+    fn note_links_off_renders_exactly_as_before() {
+        let text = "见 `P-会话lane隔离`、`P-不存在` 与【rumi】";
+        let ui = note_ui(&["P-会话lane隔离"], false);
+        let base = Style::default().fg(ui.palette.self_corner);
+        let plain = paint_markdown(&ui, text, base, 80);
+        let off = render_notes(&ui, text);
+        assert!(same_rows(&plain, &off), "开关关着必须与今日渲染逐字节一致");
+        assert_eq!(link_of(&off, "P-会话lane隔离"), None, "关着不挂笔记链接");
+        assert_eq!(link_of(&off, "P-不存在"), None);
+    }
+
+    #[test]
+    fn note_link_wins_over_term_link_inside_backticks() {
+        // 篇名带 `#` 只能靠测试夹具造：验证同一段里反引号优先，不是靠真实篇名。
+        let ui = note_ui(&["#rumi"], true);
+        let lines = render_notes(&ui, "看 `#rumi` 与 #rumi");
+        let code = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().zip(line.links.iter()))
+            .find(|(span, _)| span.content.as_ref() == "#rumi")
+            .expect("code span");
+        assert_eq!(
+            code.1,
+            &Some(DictLink {
+                kind: LinkKind::Note,
+                target: "#rumi".into(),
+            }),
+            "反引号里挂笔记链接"
+        );
+        assert!(
+            code.0.style.add_modifier.contains(Modifier::UNDERLINED),
+            "词条下划线照旧，两套机制共存"
+        );
+        let prose = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().zip(line.links.iter()))
+            .filter(|(span, _)| span.content.as_ref() == "#rumi")
+            .last()
+            .expect("prose span");
+        assert!(
+            matches!(prose.1.as_ref().map(|link| &link.kind), Some(LinkKind::Url)),
+            "正文 #词条 的词条链接不受影响：{:?}",
+            prose.1
+        );
+    }
+
+    #[test]
+    fn note_link_and_term_highlight_coexist_in_one_line() {
+        let ui = note_ui(&["P-followup-attach"], true);
+        let lines = render_notes(&ui, "【rumi】见 `P-followup-attach`");
+        assert_eq!(
+            link_of(&lines, "P-followup-attach"),
+            Some(DictLink {
+                kind: LinkKind::Note,
+                target: "P-followup-attach".into(),
+            })
+        );
+        assert_eq!(
+            link_of(&lines, "rumi"),
+            Some(DictLink {
+                kind: LinkKind::Url,
+                target: "https://example.com/rumi".into(),
+            }),
+            "【rumi】的词条链接原样保留"
+        );
+        let term = linked_spans(&lines)
+            .into_iter()
+            .find(|(content, _)| content == "rumi")
+            .map(|(_, link)| link);
+        assert!(term.is_some());
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .any(|span| span.content.as_ref() == "rumi"
+                    && span.style.add_modifier.contains(Modifier::UNDERLINED)),
+            "裸词高亮仍在"
+        );
     }
 
     #[test]

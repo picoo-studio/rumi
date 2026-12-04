@@ -630,9 +630,13 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
     let mut body: Vec<Line<'static>> = Vec::new();
     let mut link_rows: Vec<(usize, u16, u16, DictLink)> = Vec::new();
     let mut option_rows: std::collections::BTreeMap<usize, Vec<OptionRow>> = Default::default();
-    for line in
-        super::markdown::paint_markdown(ui, &content, Style::default().fg(ui.palette.mist), width)
-    {
+    for line in super::markdown::paint_markdown_with(
+        ui,
+        &content,
+        Style::default().fg(ui.palette.mist),
+        width,
+        ui.note_links,
+    ) {
         if line.spans.is_empty() {
             body.push(Line::default());
             continue;
