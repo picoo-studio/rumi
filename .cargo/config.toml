@@ -1,0 +1,6 @@
+# 本机 14 逻辑核 / 10 性能核。cargo 默认吃满所有核，一次 build 能把整台
+# Mac Studio 按死几分钟，用户其它应用全部卡住（2026-12-04 用户反馈）。
+# 这里把并发钉在 4，任何入口（land-check.py、agent 手跑、我自己的 shell）都生效。
+# 要放开：删掉本文件即可；临时提高：CARGO_BUILD_JOBS=8 cargo build。
+[build]
+jobs = 4

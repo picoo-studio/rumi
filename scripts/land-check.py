@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -32,6 +33,16 @@ def git(*args: str, cwd: str | None = None) -> tuple[int, str]:
 def run(cmd: list[str], cwd: str | None = None, timeout: int | None = None) -> tuple[int, str]:
     proc = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout)
     return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def heavy(cmd: list[str]) -> list[str]:
+    """编译类命令降优先级：不抢用户前台应用（2026-12-04 用户反馈整机卡住）。
+
+    并发上限靠仓库 `.cargo/config.toml` 的 `build.jobs = 4`，这里只加 nice。
+    """
+    if sys.platform.startswith(("darwin", "linux")) and shutil.which("nice"):
+        return ["nice", "-n", "10", *cmd]
+    return cmd
 
 
 def main() -> int:
@@ -98,7 +109,7 @@ def main() -> int:
 
     # 编译
     if not args.no_build:
-        code, out = run(["cargo", "build", "--quiet"], cwd=cwd, timeout=1800)
+        code, out = run(heavy(["cargo", "build", "--quiet"]), cwd=cwd, timeout=1800)
         note("build_ok", code == 0)
         if code != 0:
             block("cargo build 失败：\n" + out[-2000:])
@@ -106,7 +117,7 @@ def main() -> int:
     # 定向测试
     tests = []
     for flt in args.test:
-        code, out = run(["cargo", "test", "--lib", flt, "--", "--test-threads=1"],
+        code, out = run(heavy(["cargo", "test", "--lib", flt, "--", "--test-threads=1"]),
                         cwd=cwd, timeout=3600)
         passed = re.search(r"(\d+) passed", out)
         tests.append({"filter": flt, "ok": code == 0,
