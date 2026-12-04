@@ -33,6 +33,10 @@ use crate::agent::rig_memory::{
 use crate::agent::tools::plan::PlanUpdate;
 use rumi_core::protocol::{Todo, STOPPED};
 
+/// 单个会话最多做几次摘要压缩。软触发线低于工具面固定开销时，压完仍然越线，
+/// 没上限就会每个边界压一次；到顶就照常跑，只留一行日志。
+const MAX_MID_COMPACTS: usize = 3;
+
 pub(crate) struct MidCompactHook {
     followups: Followups,
     config: ChatConfig,
@@ -45,9 +49,19 @@ pub(crate) struct MidCompactHook {
 }
 
 struct MidCompactState {
+    /// 会话级标定：服务端真值比「历史＋提示」估算多出的固定开销
+    /// （system 前言＋工具 schema）。之后所有比较统一用 估算＋overhead。
+    overhead_tokens: Option<u64>,
+    /// 上一次实际发出请求体的本地估算，下一次真值回来时用来重算标定。
+    sent_estimate: Option<u64>,
+    /// 服务端真值：只用来标定 overhead 和溢出兜底，不直接与软线比。
     last_real_input_tokens: Option<u64>,
     last_real_sent_len: usize,
     pending_sent_len: usize,
+    /// 上一次压缩失败时的 source_len：同一档不再重试，历史长出新消息才再试。
+    failed_source_len: Option<usize>,
+    /// 本会话已发起的摘要压缩次数。
+    compact_count: usize,
     view: Option<CompactedView>,
     started: Instant,
     plan: Option<PlanUpdate>,
@@ -94,9 +108,13 @@ impl MidCompactHook {
             rec,
             promotable,
             state: Mutex::new(MidCompactState {
+                overhead_tokens: None,
+                sent_estimate: None,
                 last_real_input_tokens: None,
                 last_real_sent_len: 0,
                 pending_sent_len: 0,
+                failed_source_len: None,
+                compact_count: 0,
                 view: None,
                 started: Instant::now(),
                 plan: None,
@@ -155,6 +173,7 @@ impl AgentHook for MidCompactHook {
                 )))
                 .await;
         }
+        let prompt_tokens = crate_estimate_one(event.prompt);
         let extra = self.followups.tokens();
         let plan = {
             let state = self.state.lock().unwrap();
@@ -168,7 +187,7 @@ impl AgentHook for MidCompactHook {
                     .map(|message| (**message).clone())
                     .collect();
                 if self.followups.is_empty() && long_task.is_none() {
-                    self.state.lock().unwrap().pending_sent_len = base.len();
+                    self.state.lock().unwrap().note_sent(&base, prompt_tokens);
                     return CompletionCallAction::Continue;
                 }
                 (Some(base), None)
@@ -205,7 +224,10 @@ impl AgentHook for MidCompactHook {
         if let Some(update) = long_task {
             history.push(Message::user(long_task_message(&update)));
         }
-        self.state.lock().unwrap().pending_sent_len = history.len();
+        self.state
+            .lock()
+            .unwrap()
+            .note_sent(&history, prompt_tokens);
         CompletionCallAction::Patch(RequestPatch::new().history(history))
     }
 
@@ -216,9 +238,7 @@ impl AgentHook for MidCompactHook {
         }
         if let Some(response) = event.completion() {
             if let Some(input_tokens) = response.usage.input_tokens {
-                let mut state = self.state.lock().unwrap();
-                state.last_real_input_tokens = Some(input_tokens);
-                state.last_real_sent_len = state.pending_sent_len;
+                self.state.lock().unwrap().calibrate(input_tokens);
             }
         }
         OutcomeAction::Proceed
@@ -284,6 +304,19 @@ impl MidCompactHook {
         tokens: u64,
         source_len: usize,
     ) -> Result<Vec<Message>, CompletionCallAction> {
+        let attempt = {
+            let mut state = self.state.lock().unwrap();
+            state.compact_count += 1;
+            state.compact_count
+        };
+        if attempt >= MAX_MID_COMPACTS {
+            self.log_skip(
+                "compact_cap",
+                tokens,
+                source_len,
+                format!("本会话已压缩 {attempt} 次，到顶后不再压缩"),
+            );
+        }
         let _ = self
             .tx
             .send(Ev::Milestone("正在压缩会话上下文".into()))
@@ -296,19 +329,31 @@ impl MidCompactHook {
                 let after = estimate_tokens_of_messages(&compacted);
                 self.log_compact(tokens, after, elapsed_ms, compacted.len());
                 let mut state = self.state.lock().unwrap();
-                state.last_real_input_tokens = None;
-                state.view = Some(CompactedView {
-                    history: compacted.clone(),
-                    source_len,
-                });
+                state.failed_source_len = None;
+                state.apply_view(&compacted, source_len);
                 Ok(compacted)
             }
             Err(error) if error == STOPPED => Err(CompletionCallAction::Stop(STOPPED.into())),
             Err(_) => {
+                // 失败退避：同一档 source_len 不再在每个边界重打网关，
+                // 等历史真的长出新消息再说。
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.failed_source_len = Some(source_len);
+                    state.sent_estimate = None;
+                    if state.view.is_none() {
+                        state.pending_sent_len = history.len();
+                    }
+                }
+                self.log_skip(
+                    "compact_failed",
+                    tokens,
+                    source_len,
+                    format!("压缩失败，{source_len} 条这段不再重试，历史变长后再试"),
+                );
                 if self.state.lock().unwrap().view.is_some() || !self.followups.is_empty() {
                     Ok(history)
                 } else {
-                    self.state.lock().unwrap().pending_sent_len = history.len();
                     Err(CompletionCallAction::Continue)
                 }
             }
@@ -321,11 +366,7 @@ impl MidCompactHook {
         let tokens_after = estimate_tokens_of_messages(history);
         {
             let mut state = self.state.lock().unwrap();
-            state.last_real_input_tokens = None;
-            state.view = Some(CompactedView {
-                history: history.to_vec(),
-                source_len,
-            });
+            state.apply_view(history, source_len);
         }
         self.log_trim(tokens_before, tokens_after, history.len());
         let _ = self
@@ -348,6 +389,22 @@ impl MidCompactHook {
             "history_messages": messages,
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
+        });
+        rec.event(&body.to_string());
+    }
+
+    fn log_skip(&self, reason: &str, tokens: u64, messages: usize, note: String) {
+        let Some(rec) = &self.rec else {
+            return;
+        };
+        let body = serde_json::json!({
+            "type": "rig.memory",
+            "mid_run": true,
+            "compacted": false,
+            "skipped": reason,
+            "note": note,
+            "tokens": tokens,
+            "history_messages": messages,
         });
         rec.event(&body.to_string());
     }
@@ -444,6 +501,38 @@ fn long_task_message(update: &PlanUpdate) -> String {
 }
 
 impl MidCompactState {
+    /// 记下实际发出去的请求体估算，下一次真值回来时用它标定 overhead。
+    fn note_sent(&mut self, history: &[Message], prompt_tokens: u64) {
+        self.pending_sent_len = history.len();
+        self.sent_estimate =
+            Some(estimate_tokens_of_messages(history).saturating_add(prompt_tokens));
+    }
+
+    /// 真值只做两件事：标定固定开销、溢出兜底。不再直接与软线比。
+    fn calibrate(&mut self, real: u64) {
+        self.last_real_input_tokens = Some(real);
+        self.last_real_sent_len = self.pending_sent_len;
+        if let Some(estimate) = self.sent_estimate {
+            self.overhead_tokens = Some(calibrate_overhead(real, estimate));
+        }
+    }
+
+    /// 压缩视图重建：标定连同真值一起作废，等下一次真值回来重算。
+    fn drop_calibration(&mut self) {
+        self.overhead_tokens = None;
+        self.sent_estimate = None;
+        self.last_real_input_tokens = None;
+    }
+
+    /// 压缩视图落地：替换视图并作废标定（等下一次真值回来重建）。
+    fn apply_view(&mut self, history: &[Message], source_len: usize) {
+        self.drop_calibration();
+        self.view = Some(CompactedView {
+            history: history.to_vec(),
+            source_len,
+        });
+    }
+
     /// 当前压缩视图覆盖的原历史范围：(视图条数, 被替换的原历史条数)。
     fn view_bounds(&self) -> Option<(usize, usize)> {
         self.view
@@ -469,25 +558,36 @@ impl MidCompactState {
         let tokens = self
             .context_tokens(&effective, event.prompt)
             .saturating_add(extra);
-        let should = settings.should_compact(tokens);
-        if should {
-            // 先做便宜的轮内压缩；砍不动才付摘要那一次网关调用。
-            if let Some(history) = trim_tool_results(&effective, settings.keep_recent_tokens) {
-                return MidPlan::Trim {
-                    history,
-                    tokens,
-                    source_len: event.history.len(),
-                };
-            }
-            MidPlan::Compact {
-                history: effective,
+        let should = settings.should_compact(tokens)
+            || self.real_overflow(&effective, event.prompt, settings);
+        if !should {
+            return if must_patch {
+                MidPlan::Reuse(effective)
+            } else {
+                MidPlan::Continue
+            };
+        }
+        let source_len = event.history.len();
+        // 先做便宜的轮内压缩；它只砍正文不发网关请求，所以既不算次数也不受退避限制。
+        if let Some(history) = trim_tool_results(&effective, settings.keep_recent_tokens) {
+            return MidPlan::Trim {
+                history,
                 tokens,
-                source_len: event.history.len(),
-            }
-        } else if must_patch {
-            MidPlan::Reuse(effective)
-        } else {
-            MidPlan::Continue
+                source_len,
+            };
+        }
+        // 到顶或这一段刚失败过：不再压，照原样继续跑（日志在计数/失败那一侧留过）。
+        if self.compact_count >= MAX_MID_COMPACTS || self.failed_source_len == Some(source_len) {
+            return if must_patch {
+                MidPlan::Reuse(effective)
+            } else {
+                MidPlan::Continue
+            };
+        }
+        MidPlan::Compact {
+            history: effective,
+            tokens,
+            source_len,
         }
     }
 
@@ -506,24 +606,43 @@ impl MidCompactState {
         }
     }
 
+    /// 统一口径：估算（历史＋提示）＋会话级标定开销。
+    /// 服务端真值含 system 前言与工具 schema，本地估算不含，两边直接比会形成
+    /// 「压一次→放行一步→再压」的锯齿；所以真值只标定成 overhead。
     fn context_tokens(&self, effective: &[Message], prompt: &Message) -> u64 {
         let estimated =
             estimate_tokens_of_messages(effective).saturating_add(crate_estimate_one(prompt));
+        estimated.saturating_add(self.overhead_tokens.unwrap_or(0))
+    }
+
+    /// 真值兜底：工具面比标定时更大这类差量只有服务端看得见，
+    /// 真值本身越过窗口时仍要压，但它不参与软线比较。
+    fn real_overflow(
+        &self,
+        effective: &[Message],
+        prompt: &Message,
+        settings: MemorySettings,
+    ) -> bool {
         let Some(real) = self.last_real_input_tokens else {
-            return estimated;
+            return false;
         };
         if effective.len() < self.last_real_sent_len {
-            return estimated;
+            return false;
         }
-        let skip = self.last_real_sent_len.saturating_add(1);
-        let suffix = if skip <= effective.len() {
-            estimate_tokens_of_messages(&effective[skip..])
-        } else {
-            0
-        };
-        real.saturating_add(suffix)
-            .saturating_add(crate_estimate_one(prompt))
+        let suffix = estimate_tokens_of_messages(&effective[self.last_real_sent_len..]);
+        let real_tokens = real
+            .saturating_add(suffix)
+            .saturating_add(crate_estimate_one(prompt));
+        settings
+            .compaction()
+            .should_compact(real_tokens, settings.context_window_tokens)
     }
+}
+
+/// 标定：真值减去上一次实际发出的请求体估算，剩下的就是固定开销。
+/// 真值比估算还小（估算偏高）时按 0 算，不用负开销去把判断往下拽。
+fn calibrate_overhead(real: u64, sent_estimate: u64) -> u64 {
+    real.saturating_sub(sent_estimate)
 }
 
 fn crate_estimate_one(message: &Message) -> u64 {
@@ -1037,15 +1156,30 @@ mod trim_tests {
     }
 
     fn plan_for(history: &[Message], real_tokens: u64) -> MidPlan {
-        let state = MidCompactState {
+        plan_state(&state_with(history, real_tokens), history)
+    }
+
+    /// 一个已标定过的会话状态：真值按「估算＋overhead」落到统一口径上。
+    fn state_with(history: &[Message], real_tokens: u64) -> MidCompactState {
+        let prompt = Message::user("继续");
+        let estimate =
+            estimate_tokens_of_messages(history).saturating_add(crate_estimate_one(&prompt));
+        MidCompactState {
+            overhead_tokens: Some(calibrate_overhead(real_tokens, estimate)),
+            sent_estimate: Some(estimate),
             last_real_input_tokens: Some(real_tokens),
-            last_real_sent_len: history.len().saturating_sub(2),
-            pending_sent_len: 0,
+            last_real_sent_len: history.len(),
+            pending_sent_len: history.len(),
+            failed_source_len: None,
+            compact_count: 0,
             view: None,
             started: Instant::now(),
             plan: None,
             gate: PromoteGate::new(),
-        };
+        }
+    }
+
+    fn plan_state(state: &MidCompactState, history: &[Message]) -> MidPlan {
         let arcs: Vec<Arc<Message>> = history.iter().cloned().map(Arc::new).collect();
         let prompt = Message::user("继续");
         let event = CompletionCallEvent {
@@ -1151,5 +1285,77 @@ mod trim_tests {
             plan_for(&history, 140_000),
             MidPlan::Compact { .. }
         ));
+    }
+
+    /// 口径一例：真值只标定成 overhead，视图一重建就作废，
+    /// 不会出现「压一次→放行一步→再压」的锯齿。
+    #[test]
+    fn compacted_view_drops_stale_real_tokens() {
+        let history = chain(40, 3_000);
+        let prompt = Message::user("继续");
+        let mut state = state_with(&history, 140_000);
+        assert_eq!(
+            state.context_tokens(&history, &prompt),
+            140_000,
+            "估算＋overhead 要和真值同尺度，而不是把真值再算一遍"
+        );
+        let MidPlan::Trim {
+            history: trimmed, ..
+        } = plan_state(&state, &history)
+        else {
+            panic!("越过预算应走轮内压缩");
+        };
+        state.apply_view(&trimmed, history.len());
+        assert!(
+            state.last_real_input_tokens.is_none() && state.overhead_tokens.is_none(),
+            "视图重建后标定与真值一起作废"
+        );
+        let tokens = state.context_tokens(&trimmed, &prompt);
+        assert!(
+            tokens < 140_000 && tokens <= settings().compact_at_tokens,
+            "压缩后同一段历史该落回软线下，tokens={tokens}"
+        );
+        assert!(
+            matches!(plan_state(&state, &trimmed), MidPlan::Reuse(_)),
+            "不再复压，只沿用压缩视图"
+        );
+    }
+
+    /// 退避一例：同一档 source_len 压失败后不再重打网关，历史长出新消息才再试。
+    #[test]
+    fn failed_compaction_backs_off_same_length() {
+        let history = chain(40, 600);
+        let mut state = state_with(&history, 140_000);
+        assert!(matches!(
+            plan_state(&state, &history),
+            MidPlan::Compact { .. }
+        ));
+        state.failed_source_len = Some(history.len());
+        assert!(
+            matches!(plan_state(&state, &history), MidPlan::Continue),
+            "同一档长度失败后跳过后续边界"
+        );
+        let mut grown = history.clone();
+        grown.extend(tool_turn(99, 600));
+        assert!(
+            matches!(plan_state(&state, &grown), MidPlan::Compact { .. }),
+            "历史变长到新值后重新允许压缩"
+        );
+    }
+
+    /// 上限一例：单会话压到顶就停，不再每步压一次。
+    #[test]
+    fn compaction_stops_at_session_cap() {
+        let history = chain(40, 600);
+        let mut state = state_with(&history, 140_000);
+        assert!(matches!(
+            plan_state(&state, &history),
+            MidPlan::Compact { .. }
+        ));
+        state.compact_count = MAX_MID_COMPACTS;
+        assert!(
+            matches!(plan_state(&state, &history), MidPlan::Continue),
+            "到顶后照常跑，不再压缩"
+        );
     }
 }
