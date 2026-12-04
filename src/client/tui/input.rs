@@ -551,6 +551,11 @@ fn room_key_tracked(
                                 tasks::notes_filter_key(ui, key.code == KeyCode::Char('F'));
                             }
                         }
+                        KeyCode::Char('g' | 'G') => {
+                            if one_shot.press(key) {
+                                tasks::notes_group_key(ui, key.code == KeyCode::Char('G'));
+                            }
+                        }
                         KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
                         | KeyCode::Char(' ') => {
                             ui.toast = "笔记只读".into();

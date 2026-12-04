@@ -52,6 +52,8 @@ pub(super) struct State {
     pub entries: Vec<Entry>,
     pub selected: Option<String>,
     pub filter: Filter,
+    /// 二级筛选：当前分类下按文件名前缀再收一层，`None` 表示「全部」（默认，不影响任何展示）。
+    pub group: Option<String>,
     pub query: String,
     pub searching: bool,
     pub offset: usize,
@@ -76,13 +78,72 @@ impl State {
         self.searching || !self.query.is_empty()
     }
 
-    /// 当前分类与搜索词叠加下的条目，按修改时间倒序。
+    /// 当前分类、二级前缀与搜索词叠加下的条目，按修改时间倒序。
     pub(super) fn visible(&self) -> impl Iterator<Item = &Entry> {
         let filter = self.filter;
+        let group = self.group.as_deref();
         let query = self.query.as_str();
-        self.entries
+        self.entries.iter().filter(move |entry| {
+            filter.matches(&entry.name)
+                && group.is_none_or(|group| {
+                    prefix_badge(stem(&entry.name)).is_some_and(|b| b.eq_ignore_ascii_case(group))
+                })
+                && query_matches(query, &entry.name)
+        })
+    }
+
+    /// 二级筛选项：当前分类下出现过的文件名前缀，`None` 打头表示「全部」。
+    /// 前缀不足两种时返回空，不给只有一种取值的列表占一行。
+    pub(super) fn groups(&self) -> Vec<Option<String>> {
+        let mut badges: Vec<String> = Vec::new();
+        for entry in self
+            .entries
             .iter()
-            .filter(move |entry| filter.matches(&entry.name) && query_matches(query, &entry.name))
+            .filter(|entry| self.filter.matches(&entry.name))
+        {
+            let Some(badge) = prefix_badge(stem(&entry.name)) else {
+                continue;
+            };
+            if !badges.iter().any(|known| known.eq_ignore_ascii_case(badge)) {
+                badges.push(badge.to_string());
+            }
+        }
+        if badges.len() < 2 {
+            return Vec::new();
+        }
+        badges.sort_by_key(|badge| badge.to_ascii_uppercase());
+        let mut groups = vec![None];
+        groups.extend(badges.into_iter().map(Some));
+        groups
+    }
+
+    /// 前缀在当前分类里还有效就留着，掉出可选集合就退回「全部」。
+    fn prune_group(&mut self) {
+        let Some(group) = self.group.as_deref() else {
+            return;
+        };
+        let alive = self.groups().iter().any(|candidate| {
+            candidate
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case(group))
+        });
+        if !alive {
+            self.group = None;
+        }
+    }
+
+    pub(super) fn set_group(&mut self, group: Option<String>) {
+        let same = match (&self.group, &group) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.group = group;
+        self.offset = 0;
+        self.reconcile_selected();
     }
 
     pub(super) fn visible_entries(&self) -> Vec<Entry> {
@@ -113,6 +174,7 @@ impl State {
             return;
         }
         self.filter = filter;
+        self.prune_group();
         self.offset = 0;
         self.reconcile_selected();
     }
@@ -147,6 +209,12 @@ impl State {
             self.filter = note_group(name);
             changed = true;
         }
+        if self.group.as_deref().is_some_and(|group| {
+            !prefix_badge(stem(name)).is_some_and(|b| b.eq_ignore_ascii_case(group))
+        }) {
+            self.group = None;
+            changed = true;
+        }
         if changed {
             self.offset = 0;
             self.reconcile_selected();
@@ -164,6 +232,7 @@ impl State {
         if !self.tabs().contains(&self.filter) {
             self.filter = Filter::Active;
         }
+        self.prune_group();
         self.reconcile_selected();
     }
 
@@ -419,6 +488,35 @@ fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     });
 }
 
+/// 二级筛选行：当前分类下按文件名前缀细分，默认「全部」。
+/// 与分类行同构，只是标签换成了前缀名。
+fn draw_groups(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let groups = ui.tasks.notes.groups();
+    if groups.is_empty() {
+        return;
+    }
+    let titles: Vec<&str> = groups
+        .iter()
+        .map(|group| group.as_deref().unwrap_or("全部"))
+        .collect();
+    let group = ui.tasks.notes.group.as_deref();
+    let selected = groups
+        .iter()
+        .position(|candidate| match (candidate.as_deref(), group) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+            _ => false,
+        })
+        .unwrap_or(0);
+    let groups_for_action = groups.clone();
+    super::tasks::draw_filter_row(frame, ui, area, "前缀", &titles, selected, &|index| {
+        Action::NoteGroup(groups_for_action[index].clone())
+    });
+}
+
 fn draw_search_bar(frame: &mut Frame, ui: &UiState, area: Rect, focused: bool) {
     if area.is_empty() {
         return;
@@ -459,7 +557,8 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.notes.offset = 0;
         return;
     }
-    // 有笔记时首行给筛选标签，搜索激活或有关键字时再占一行，列表落在剩下的行里。
+    // 有笔记时首行给筛选标签，前缀不止一种时再占一行，搜索激活或有关键字时再占一行，
+    // 列表落在剩下的行里。
     let has_notes = !ui.tasks.notes.entries.is_empty();
     let mut body = if has_notes && area.height > 1 {
         draw_filters(frame, ui, Rect { height: 1, ..area });
@@ -471,6 +570,15 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
     } else {
         area
     };
+    // 搜索框激活时前缀行让位：那几行列宽优先级给输入，搜完 Esc 就回来了。
+    if body.height > 1 && !ui.tasks.notes.has_search_bar() && !ui.tasks.notes.groups().is_empty() {
+        draw_groups(frame, ui, Rect { height: 1, ..body });
+        body = Rect {
+            y: body.y.saturating_add(1),
+            height: body.height.saturating_sub(1),
+            ..body
+        };
+    }
     if has_notes && ui.tasks.notes.has_search_bar() && body.height > 1 {
         draw_search_bar(frame, ui, Rect { height: 1, ..body }, focused);
         body = Rect {
@@ -950,6 +1058,61 @@ mod tests {
         assert_eq!(names(&state), ["loose.md", "P-plan.md", "A-area.md"]);
         let labels: Vec<_> = state.tabs().iter().map(|filter| filter.label()).collect();
         assert_eq!(labels, ["活跃", "规则", "归档"]);
+    }
+
+    #[test]
+    fn group_filters_active_notes_by_prefix_and_defaults_to_all() {
+        let mut state = State::default();
+        state.set_entries(vec![
+            entry("P-plan.md", 20),
+            entry("A-area.md", 15),
+            entry("loose.md", 30),
+            entry("R-rule.md", 10),
+        ]);
+        // 活跃里出现 P-/A- 两种前缀，二级筛选才会出现，「全部」排第一。
+        assert_eq!(
+            state.groups(),
+            vec![None, Some("A".to_string()), Some("P".to_string())]
+        );
+        assert_eq!(names(&state), ["loose.md", "P-plan.md", "A-area.md"]);
+        state.set_group(Some("P".to_string()));
+        assert_eq!(
+            names(&state),
+            ["P-plan.md"],
+            "选具体前缀后无前缀条目不混进来"
+        );
+        state.set_group(None);
+        assert_eq!(names(&state), ["loose.md", "P-plan.md", "A-area.md"]);
+    }
+
+    #[test]
+    fn single_prefix_category_hides_group_row() {
+        let mut state = State::default();
+        state.set_entries(vec![
+            entry("P-plan.md", 1),
+            entry("P-other.md", 2),
+            entry("R-rule.md", 3),
+        ]);
+        // 活跃只有 P- 一种前缀：不给只有一种取值的列表白占一行。
+        assert!(state.groups().is_empty());
+        state.set_filter(Filter::Resources);
+        assert!(state.groups().is_empty());
+    }
+
+    #[test]
+    fn switching_category_prunes_group_that_no_longer_exists() {
+        let mut state = State::default();
+        state.set_entries(vec![
+            entry("P-plan.md", 1),
+            entry("A-area.md", 2),
+            entry("R-one.md", 3),
+            entry("R-two.md", 4),
+        ]);
+        state.set_group(Some("A".to_string()));
+        assert_eq!(names(&state), ["A-area.md"]);
+        state.set_filter(Filter::Resources);
+        assert_eq!(state.group, None, "新分类里没有 A- 前缀就退回全部");
+        assert_eq!(names(&state), ["R-one.md", "R-two.md"]);
     }
 
     #[test]

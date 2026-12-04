@@ -206,6 +206,7 @@ struct DetailLayoutCache {
 pub(super) enum Action {
     PendingFilter(super::task_view::Filter),
     NoteFilter(super::notes::Filter),
+    NoteGroup(Option<String>),
     Select(String),
     AnswerChoice(usize),
     AnswerInput,
@@ -3861,7 +3862,44 @@ fn set_note_filter(ui: &mut UiState, filter: super::notes::Filter) {
     ui.tasks.notes.set_filter(filter);
     ui.tasks.detail_scroll = 0;
     ui.tasks.hits.clear();
-    ui.toast = format!("笔记 · {}（f/F 切分类 · / 搜索）", filter.label());
+    ui.toast = format!(
+        "笔记 · {}（f/F 切分类 · g/G 切前缀 · / 搜索）",
+        filter.label()
+    );
+}
+
+/// 笔记二级筛选：在当前分类里按文件名前缀再收一层。
+fn set_note_group(ui: &mut UiState, group: Option<String>) {
+    ui.tasks.notes.set_group(group);
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.hits.clear();
+    ui.toast = format!(
+        "笔记 · 前缀 {}（g/G 切前缀）",
+        ui.tasks.notes.group.as_deref().unwrap_or("全部")
+    );
+}
+
+/// g/G 在前缀标签之间前后循环；前缀不足两种时原地不动。
+pub(super) fn notes_group_key(ui: &mut UiState, back: bool) {
+    let groups = ui.tasks.notes.groups();
+    if groups.is_empty() {
+        ui.toast = "当前分类只有一种前缀".into();
+        return;
+    }
+    let current = groups
+        .iter()
+        .position(
+            |candidate| match (candidate.as_deref(), ui.tasks.notes.group.as_deref()) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                _ => false,
+            },
+        )
+        .unwrap_or(0) as isize;
+    let len = groups.len() as isize;
+    let step = if back { -1 } else { 1 };
+    let next = ((current + step + len) % len) as usize;
+    set_note_group(ui, groups[next].clone());
 }
 
 /// f/F 在分类标签之间前后循环。
@@ -4094,6 +4132,7 @@ pub(super) fn click_modified(
     match action {
         Some(Action::PendingFilter(index)) => set_pending_filter(ui, net, index),
         Some(Action::NoteFilter(filter)) => set_note_filter(ui, filter),
+        Some(Action::NoteGroup(group)) => set_note_group(ui, group),
         Some(Action::Select(id)) => {
             if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
                 if super::cron::is_booking(&id) {
@@ -5488,6 +5527,68 @@ mod ruminations_tests {
         let compact: String = text.chars().filter(|c| *c != ' ').collect();
         assert!(compact.contains("归档"), "{text}");
         assert!(!text.contains("P-project"), "{text}");
+    }
+
+    #[test]
+    fn notes_prefix_row_filters_by_group_and_click_works() {
+        let mut ui = super::super::tests::sample();
+        seed(&mut ui);
+        let note = |name: &str, mtime: i64| super::super::notes::Entry {
+            name: name.into(),
+            bytes: 10,
+            mtime,
+            priority: 0,
+        };
+        ui.tasks.notes.set_entries(vec![
+            note("P-one.md", 1_700_000_100),
+            note("A-two.md", 1_700_000_200),
+            note("P-three.md", 1_700_000_300),
+        ]);
+        let rows = render_rows_at(&mut ui, 160, 30);
+        let text = rows.join("\n");
+        let compact: String = text.chars().filter(|c| *c != ' ').collect();
+        assert!(compact.contains("前缀"), "前缀二级行要有标签：{text}");
+        assert!(compact.contains("全部"), "{text}");
+        // 二级行排在分类行下面一行。
+        let flat = |row: &String| -> String { row.chars().filter(|c| *c != ' ').collect() };
+        let group_row = rows
+            .iter()
+            .position(|row| flat(row).contains("前缀"))
+            .unwrap_or_else(|| panic!("前缀行缺失：{text}"));
+        let class_row = group_row.checked_sub(1).expect("前缀行要在分类行下面");
+        let class_text = flat(&rows[class_row]);
+        assert!(
+            class_text.contains("分类") && class_text.contains("活跃"),
+            "二级筛选要紧跟在活跃下方：{text}"
+        );
+
+        // 点 A 标签：只剩 A- 前缀的笔记。
+        ui.tasks.notes.set_entries(vec![
+            note("P-one.md", 1_700_000_100),
+            note("A-two.md", 1_700_000_200),
+            note("P-three.md", 1_700_000_300),
+        ]);
+        render_rows_at(&mut ui, 160, 30);
+        let (rect, _) = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| {
+                matches!(action, Action::NoteGroup(group) if group.as_deref() == Some("A"))
+            })
+            .expect("前缀标签要可点");
+        let (x, y) = (rect.x + 1, rect.y);
+        click_modified(&mut ui, None, x, y, crossterm::event::KeyModifiers::NONE);
+        assert_eq!(ui.tasks.notes.group.as_deref(), Some("A"));
+        let text = render_rows_at(&mut ui, 160, 30).join("\n");
+        assert!(text.contains("A-two"), "{text}");
+        assert!(!text.contains("P-one"), "{text}");
+
+        // g 按 全部 → A → P → 全部 循环。
+        notes_group_key(&mut ui, false);
+        assert_eq!(ui.tasks.notes.group.as_deref(), Some("P"));
+        notes_group_key(&mut ui, false);
+        assert_eq!(ui.tasks.notes.group, None, "再按一次 g 回到全部");
     }
 
     #[test]
