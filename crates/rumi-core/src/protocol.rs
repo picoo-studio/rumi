@@ -1406,7 +1406,7 @@ pub enum CronAction {
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.
-/// 会话 lane 一轮的调用预算。超过就在终态标超线，只观测不中断（R-会话分流）。
+/// 会话 lane 一轮的调用预算。超过就在终态标超线，只观测不中断（R-会话与追问 §六）。
 pub const SESSION_CALL_BUDGET: u32 = 2;
 
 /// 一轮的执行侧统计：工具调用数是精确事件，耗时只做参考。

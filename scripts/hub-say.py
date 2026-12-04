@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """hub-say — 往一台 rumi 的 hub 房间发一条消息，不建任务卡。
 
-默认形态是松散耦合（R-跨设备笔记归属 第五节）：各机 hub 各自跑，要同步信息就
+默认形态是松散耦合（R-跨设备 §4）：各机 hub 各自跑，要同步信息就
 临时 join 对方 hub，往 room 里说一句，说完断开。发的是 say 帧、ask=false，
 hub 只把它记进房间历史并广播（src/hub/dispatch.rs 的 say 分支），不走 assign，
 所以不会在对端板面新建任务卡、也不占执行位。

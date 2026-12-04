@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP 三层判：网络 → 配置 → tools/list，前一层没过，后一层结论不算数。
 
-判据照 R-MCP通道 §1：先只测连通；配置看 ~/.rumi/mcp.json 与 hub 的
+判据照 R-外部通道准入 §1：先只测连通；配置看 ~/.rumi/mcp.json 与 hub 的
 mcp-configs.json[<device>]（值是 JSON 内容，不是路径）；工具名以 tools/list 实测为准。
 本脚本只读，不改配置、不重启任何东西——改完配置要重连客户端/新 job 才生效。
 

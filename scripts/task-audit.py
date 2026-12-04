@@ -2,9 +2,9 @@
 """任务盘面机械核对：口径、尺寸、loop 断点、cron 定义。只读。
 
 判据不在这里发明，全部照规则：
-  · R-验收门禁   §7 盘点先滤软删、再滤收口（json 只打 deleted 标记不删文件）
-  · R-任务卡单一职责 §一/§二 尺寸上限与拆卡信号
-  · R-任务loop   三条断点判据
+  · R-验收与完结 §二.7 盘点先滤软删、再滤收口（json 只打 deleted 标记不删文件）
+  · R-任务卡 §一/§二 尺寸上限与拆卡信号
+  · R-任务卡 §七  三条断点判据
   · R-定时任务   machine 必须是实机名、card.steps/acceptance 非空
 
 用法：
@@ -79,7 +79,7 @@ def card_issues(card: dict, check_sizes: bool, include_terminal: bool = False) -
     terminal = status in TERMINAL
 
     if not terminal:
-        # cron 卡落库是 kind=simple、steps/acceptance 为空，验收按 R-验收门禁 §9 渲染进正文，
+        # cron 卡落库是 kind=simple、steps/acceptance 为空，验收按 R-验收与完结 §二.9 渲染进正文，
         # 结构上没有验收清单，不算断点（否则每张 cron 卡都误报）。
         if kind != "cron" and not (card.get("acceptance") or []):
             out.append({"kind": "break", "id": cid, "detail": f"{cid} 无验收清单（空=无门禁，永远无法 verify）"})
@@ -166,7 +166,7 @@ def main() -> int:
     findings: list[dict] = []
     for card in cards:
         if card.get("deleted"):
-            continue  # 软删＝退出流转，不参与清理（R-验收门禁 §7）
+            continue  # 软删＝退出流转，不参与清理（R-验收与完结 §二.7）
         findings += card_issues(card, check_sizes=args.all_cards or not args.card,
                                 include_terminal=args.all_cards)
     cron_findings, cron_info = ([], {"total": 0, "enabled": 0}) if args.card else cron_issues(local_names(), log)

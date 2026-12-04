@@ -2329,7 +2329,7 @@ fn normalized_requirement(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 建卡尺寸门禁的判据（口径见 R-任务卡单一职责）：只回警告，不拒绝。
+/// 建卡尺寸门禁的判据（口径见 R-任务卡）：只回警告，不拒绝。
 pub const CARD_GOAL_MAX_CHARS: usize = 2000;
 pub const CARD_ACCEPTANCE_MAX: usize = 5;
 pub const CARD_STEPS_MAX: usize = 6;
