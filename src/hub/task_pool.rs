@@ -338,7 +338,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_pool_tracks_three_slots_queue_tool_lifecycle_and_release() {
+    async fn task_pool_tracks_slots_queue_tool_lifecycle_and_release() {
+        let limit = rumi_core::protocol::BACKGROUND_SLOTS;
         let data = crate::test_util::scratch();
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
@@ -348,46 +349,55 @@ mod tests {
             inner.clients.insert("observer".into(), Outbox::new());
             inner.on_client("observer", ClientMsg::Tasks);
             assert!(published(&inner).await.slots.iter().all(Option::is_none));
-            let a = submit(&mut inner, "a", false);
-            let b = submit(&mut inner, "b", false);
-            let c = submit(&mut inner, "c", false);
-            let d = submit(&mut inner, "d", false);
-            let background_ids = [a.clone(), b.clone(), c.clone(), d.clone()];
+            let mut background: Vec<(String, String)> = Vec::new();
+            for i in 0..=limit {
+                let runner = format!("bg{i}");
+                let id = submit(&mut inner, &runner, false);
+                background.push((runner, id));
+            }
+            let (queued_runner, queued_id) = background.pop().unwrap();
+            let (first_runner, first) = background[0].clone();
             let front = submit(&mut inner, "dialogue", true);
             let pool = published(&inner).await;
-            assert_eq!(pool.slots, vec![Some(ExecutionState::Running); 3]);
+            assert_eq!(pool.slots, vec![Some(ExecutionState::Running); limit]);
             assert_eq!(pool.queued, 1);
-            assert_eq!(pool.turns.len(), 5);
+            assert_eq!(pool.turns.len(), limit + 2);
             assert_eq!(pool.devices.len(), 1);
-            assert_eq!(pool.devices[0].capacity, 3);
-            assert!(pool.turns.iter().any(|turn| turn.job_id == d));
+            assert_eq!(pool.devices[0].capacity, limit);
+            assert!(pool.turns.iter().any(|turn| turn.job_id == queued_id));
             let wait = ExecutionState::ToolWait {
                 tool: "view".into(),
                 started_ms: now_ms(),
             };
-            pulse(&mut inner, "outsider", &a, &wait);
+            pulse(&mut inner, "outsider", &first, &wait);
             assert_eq!(
                 published(&inner).await,
                 pool,
                 "wrong host changed slot state"
             );
-            pulse(&mut inner, "a", &a, &wait);
+            pulse(&mut inner, first_runner.as_str(), &first, &wait);
             assert_eq!(published(&inner).await.slots[0], Some(wait));
-            pulse(&mut inner, "a", &a, &ExecutionState::Running);
+            pulse(
+                &mut inner,
+                first_runner.as_str(),
+                &first,
+                &ExecutionState::Running,
+            );
             assert_eq!(
                 published(&inner).await.slots[0],
                 Some(ExecutionState::Running)
             );
-            inner.finish_inflight("a", &a, Phase::Done, "结论：完成".into(), None);
+            inner.finish_inflight(&first_runner, &first, Phase::Done, "结论：完成".into(), None);
             assert_eq!(published(&inner).await.queued, 0);
-            assert_eq!(published(&inner).await.slots.iter().flatten().count(), 3);
-            assert!(inner.jobs[&d].life == Life::Inflight);
-            for (runner, id) in [("b", b), ("c", c), ("d", d)] {
-                inner.finish_inflight(runner, &id, Phase::Done, "结论：完成".into(), None);
+            assert_eq!(published(&inner).await.slots.iter().flatten().count(), limit);
+            assert!(inner.jobs[&queued_id].life == Life::Inflight);
+            for (runner, id) in background.into_iter().skip(1) {
+                inner.finish_inflight(&runner, &id, Phase::Done, "结论：完成".into(), None);
             }
+            inner.finish_inflight(&queued_runner, &queued_id, Phase::Done, "结论：完成".into(), None);
             assert!(published(&inner).await.slots.iter().all(Option::is_none));
             assert!(inner.jobs[&front].life == Life::Inflight);
-            for id in background_ids {
+            for id in [first, queued_id] {
                 assert!(
                     crate::dispatch_log::task::load(&data, &id).is_some(),
                     "finished background task {id} must remain persisted"

@@ -1263,7 +1263,7 @@ pub struct TaskExternalLink {
     pub label: String,
 }
 
-pub const BACKGROUND_SLOTS: usize = 3;
+pub const BACKGROUND_SLOTS: usize = 5;
 
 /// cron 卡在本地队列里的等候上限：到线就跳过等下一轮，不跟用户任务堆叠。
 pub const CRON_QUEUE_GRACE_MS: u64 = 30_000;

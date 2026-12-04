@@ -1,5 +1,5 @@
 //! One conversation lane and non-preemptive background lanes per execution node.
-//! Optional `execution-nodes.json`: {"default":3,"nodes":{"owner/device":2}}.
+//! Optional `execution-nodes.json`: {"default":5,"nodes":{"owner/device":2}}.
 //! Missing limits use BACKGROUND_SLOTS; invalid or zero limits stop dispatch.
 
 use super::*;
