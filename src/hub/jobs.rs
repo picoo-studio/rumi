@@ -9,6 +9,8 @@
 mod control_tests;
 
 const DISCONNECTED: &str = "断线取消";
+/// 终态回报里的失败摘要限长：一行看完，不把执行日志搬进聊天历史。
+const REPORT_REASON_CHARS: usize = 80;
 /// 判死租约。心跳通道没有发送方，活性只能靠进度行与受理时间，所以按同一个租约判。
 const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 /// 同一张卡因执行端失联自动回排队的上限：超过就留在暂停，避免反复失联反复烧。
@@ -900,6 +902,7 @@ impl Inner {
                     gateway_diag: None,
                 },
                 None,
+                None,
             );
         }
         duplicate
@@ -1019,15 +1022,7 @@ impl Inner {
         if self.is_progress_job(job) {
             return;
         }
-        let kind = if job.managed {
-            "managed_task"
-        } else if !job.review_of.is_empty() {
-            "review"
-        } else if job.task {
-            "task"
-        } else {
-            ""
-        };
+        let kind = job_kind(job);
         let scope = if job.scope == Scope::Room {
             "room"
         } else {
@@ -1056,15 +1051,7 @@ impl Inner {
     /// `project_card=false`：只落 job 行与元数据，不动任务卡（卡片去向已由调用方写好）。
     fn archive_card(&self, job: &Job, phase: &str, result: &str, project_card: bool) {
         let ts = now_ms();
-        let kind = if job.managed {
-            "managed_task"
-        } else if !job.review_of.is_empty() {
-            "review"
-        } else if job.task {
-            "task"
-        } else {
-            ""
-        };
+        let kind = job_kind(job);
         let scope = if job.scope == Scope::Room {
             "room"
         } else {
@@ -3306,6 +3293,8 @@ impl Inner {
             return;
         }
         let watch = job.watch.clone();
+        let lane = Some(hidden_report(job));
+        let report = self.terminal_report(job, phase, &text);
         self.publish(
             &ServerMsg::Prog {
                 job_id: job.id.clone(),
@@ -3314,11 +3303,12 @@ impl Inner {
                 runner: shown_runner(job),
                 to: job.to.clone(),
                 phase,
-                text,
+                text: report,
                 ts: now_ms(),
                 gateway_diag,
             },
             watch.as_deref(),
+            lane,
         );
     }
 
@@ -3333,6 +3323,7 @@ impl Inner {
         // Prog 也会进 hist；ts 取在落盘之前，合并时同 id 以更晚/同时的 log/jobs 为准。
         let ts = now_ms();
         self.archive(job, "paused", &disconnect_pause_note(job, ts));
+        let report = DISCONNECTED.to_string();
         self.publish(
             &ServerMsg::Prog {
                 job_id: job.id.clone(),
@@ -3341,11 +3332,12 @@ impl Inner {
                 runner: shown_runner(job),
                 to: job.to.clone(),
                 phase: Phase::Error,
-                text: DISCONNECTED.into(),
+                text: report,
                 ts,
                 gateway_diag: None,
             },
             job.watch.as_deref(),
+            Some(hidden_report(job)),
         );
     }
 
@@ -3393,6 +3385,7 @@ impl Inner {
                     gateway_diag,
                 },
                 job.watch.as_deref(),
+                Some(hidden_report(&job)),
             );
             self.promote(&runner);
             return;
@@ -4513,7 +4506,8 @@ impl Inner {
             .is_some()
     }
 
-    pub(super) fn publish(&mut self, msg: &ServerMsg, watch: Option<&str>) {
+    /// `lane`：终态的调用方带上 job 离开 jobs 表之前的 lane 判定，别指望这里再查一次表。
+    pub(super) fn publish(&mut self, msg: &ServerMsg, watch: Option<&str>, lane: Option<bool>) {
         let ServerMsg::Prog {
             job_id,
             scope,
@@ -4541,8 +4535,8 @@ impl Inner {
         };
         // 后台 lane 的输不写聊天历史（hist.json 零新增）：定时、任务执行、agent 派发
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。
-        let background = self.jobs.get(job_id).is_some_and(|job| job.background());
-        if !background {
+        let hidden = self.report_hidden(job_id, lane);
+        if !hidden {
             if *scope == Scope::Room {
                 self.push_room(hist);
             } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
@@ -4550,6 +4544,49 @@ impl Inner {
             }
         }
         self.relay_prog(msg, watch);
+    }
+
+    /// 这条回报要不要挡在聊天历史之外。job 还在表里就按来源判；已经落幕的 job 由调用方
+    /// 带上离开表前的判定（`lane`，见 `hidden_report`）；两者都缺席时按 `dispatch_log`
+    /// 归属兜底——卡上那几类一律算后台，免得「已停止」这类回报漏进房间。
+    fn report_hidden(&self, job_id: &str, lane: Option<bool>) -> bool {
+        if let Some(hidden) = lane {
+            return hidden;
+        }
+        if let Some(job) = self.jobs.get(job_id) {
+            return hidden_report(job);
+        }
+        matches!(
+            crate::dispatch_log::find(&self.data, job_id),
+            crate::dispatch_log::Found::One(row)
+                if row.kind == "review"
+                    || (row.kind == "managed_task"
+                        && row
+                            .submission_id
+                            .starts_with(crate::dispatch_log::task::CRON_SUBMISSION))
+        )
+    }
+
+    /// 终态回报自己带出处：`phase=error` 只剩「已停止」「断线取消」或空串时，补上卡号与
+    /// 失败摘要，别让记录里只剩两个字。归档仍用原文本，卡片状态判定不变。
+    fn terminal_report(&self, job: &Job, phase: Phase, text: &str) -> String {
+        if phase != Phase::Error {
+            return text.to_string();
+        }
+        let head = text.trim();
+        if !head.is_empty() && head != STOPPED && head != DISCONNECTED {
+            return text.to_string();
+        }
+        let head = if head.is_empty() { STOPPED } else { head };
+        let card = crate::dispatch_log::task::owner(&self.data, &job.id)
+            .unwrap_or_else(|| job.id.clone());
+        let reason = crate::agent::llm::one_line(job.status.trim());
+        let reason = if reason.is_empty() {
+            "执行者没给失败原因".to_string()
+        } else {
+            crate::hub::util::clip_chars(&reason, REPORT_REASON_CHARS)
+        };
+        format!("{head}：{card}｜{reason}")
     }
 }
 

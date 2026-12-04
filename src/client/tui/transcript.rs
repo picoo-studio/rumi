@@ -914,6 +914,9 @@ fn render_bubble(
         }
         let body = if b.kind == Kind::Human {
             super::attachments::display(&b.text, 0).0
+        } else if b.phase == Phase::Error && b.text != STOPPED && b.text.starts_with(STOPPED) {
+            // hub 已经带上卡号与失败摘要，直接显示原文（裸「已停止」走下一支补出处）。
+            b.text.clone()
         } else if b.phase == Phase::Error && b.text == STOPPED {
             if let Some(task) = index.task_of(b) {
                 let title = crate::agent::llm::one_line(&task.title);
@@ -1295,7 +1298,7 @@ fn reply_quote(group: &[&Bubble]) -> Option<String> {
             continue;
         }
         let line = b.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if line.is_empty() || line == STOPPED {
+        if line.is_empty() || line.starts_with(STOPPED) {
             continue;
         }
         bits.push(line);
@@ -1345,7 +1348,7 @@ fn technical_error(phase: Phase, text: &str) -> bool {
         return false;
     }
     let t = text.trim();
-    if t.is_empty() || t == STOPPED {
+    if t.is_empty() || t.starts_with(STOPPED) {
         return false;
     }
     if phase == Phase::Error {

@@ -324,7 +324,8 @@ fn same_runner(expected: &str, actual: &str) -> bool {
 }
 
 fn hard_stop(text: &str) -> bool {
-    text == rumi_core::protocol::STOPPED || text == "断线取消"
+    // hub 的终态回报可能带卡号与原因（「已停止：卡号｜…」），前缀对就算硬停。
+    text.starts_with(rumi_core::protocol::STOPPED) || text.starts_with("断线取消")
 }
 
 fn same_column(watch: &Watch, scope: Scope, to: &Option<String>) -> bool {

@@ -136,6 +136,26 @@ impl Job {
     }
 }
 
+/// 这条快照行属于哪一种：卡上三种算后台，其余（对话、agent 派发）走聊天线。
+pub(super) fn job_kind(job: &Job) -> &'static str {
+    if job.managed {
+        "managed_task"
+    } else if !job.review_of.is_empty() {
+        "review"
+    } else if job.task {
+        "task"
+    } else {
+        ""
+    }
+}
+
+/// 终态回报要不要挡在聊天历史之外。按来源判，不看调度 lane：机器人自己派给自己的
+/// 活（定时任务、评审）是后台作业，只进任务线与日志；派给执行者的任务与对话
+/// 仍是给人看的正式回答，照旧落 hist。
+pub(super) fn hidden_report(job: &Job) -> bool {
+    job.cron || !job.review_of.is_empty()
+}
+
 /// 这张 job 挂在哪张任务卡上：自己按任务计，或已经登记了归属卡。
 pub(super) fn card_owner(data: &Path, job: &Job) -> Option<String> {
     crate::dispatch_log::task::owner(data, &job.id)

@@ -811,6 +811,89 @@ mod permission_tests {
         hub.shutdown().await;
     }
 
+    /// 后台 job 落幕时的终态回报不得写聊天历史：此时 job 已经离开 jobs 表，闸门不能
+    /// 靠「还在表里」判定；回报本身要带卡号与失败摘要，不能只剩「已停止」两字。
+    #[tokio::test]
+    async fn cron_terminal_report_leaves_chat_history_untouched() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.push_room(Hist::Sys {
+                text: "以前的一条系统消息".into(),
+                ts: 1,
+                tag: String::new(),
+                task_id: String::new(),
+            });
+            inner.scheduling = true;
+            let mut def = lane_def();
+            let now = now_ms() as i64;
+            assert!(inner.cron_fire(&mut def, now, Trigger::Manual, now, false));
+            let job_id = def.last().expect("run recorded").task_id.clone();
+            let host = super::super::util::job_host(&inner.jobs[&job_id]).to_string();
+            inner.jobs.get_mut(&job_id).expect("cron job enqueued").life = Life::Inflight;
+            inner.finish_inflight(
+                &host,
+                &job_id,
+                Phase::Error,
+                rumi_core::protocol::STOPPED.into(),
+                None,
+            );
+            assert!(!inner.jobs.contains_key(&job_id), "终态后 job 应离开 jobs 表");
+            assert_eq!(
+                inner.room.len(),
+                1,
+                "cron 终态回报进了房间记录：{:?}",
+                inner.room
+            );
+            assert_eq!(
+                room_rows(&data).len(),
+                1,
+                "cron 终态回报给主会话 hist.json 加了行"
+            );
+            let reports = prog_texts(&inner, "cron-runner");
+            let report = reports
+                .iter()
+                .find(|text| text.starts_with(rumi_core::protocol::STOPPED))
+                .unwrap_or_else(|| panic!("没有终态回报：{reports:?}"));
+            assert!(
+                report.contains(&job_id) && report.contains('｜'),
+                "终态回报没带卡号与失败摘要：{report}"
+            );
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// `hist.json` 里房间那一段（还没写盘时当空表）。
+    fn room_rows(data: &std::path::Path) -> Vec<serde_json::Value> {
+        let Ok(raw) = std::fs::read(data.join("hist.json")) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|disk| disk["room"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// 某个客户端队列里收到的 Prog 正文（从新到旧）。
+    fn prog_texts(inner: &super::super::Inner, name: &str) -> Vec<String> {
+        let Some(outbox) = inner.clients.get(name) else {
+            return Vec::new();
+        };
+        let q = outbox.inner.lock().unwrap();
+        q.q.iter()
+            .rev()
+            .filter_map(|item| {
+                serde_json::from_slice::<rumi_core::protocol::ServerMsg>(&item.frame[4..]).ok()
+            })
+            .filter_map(|msg| match msg {
+                rumi_core::protocol::ServerMsg::Prog { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
     async fn lane_hub() -> (Hub, PathBuf) {
         let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), crate::test_util::scratch())
             .await

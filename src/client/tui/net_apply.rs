@@ -341,7 +341,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ) {
                 return;
             }
-            if phase == Phase::Error && text == "断线取消" {
+            if phase == Phase::Error && text.starts_with("断线取消") {
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
                     b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
                 }) {
@@ -355,7 +355,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
                 return;
             }
-            if phase == Phase::Error && text == rumi_core::protocol::STOPPED {
+            if phase == Phase::Error && text.starts_with(rumi_core::protocol::STOPPED) {
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
                     b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
                 }) {
