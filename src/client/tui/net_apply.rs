@@ -286,7 +286,12 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
-            let (tag, task_id) = soft_tag(&tag, &task_id, &text);
+            // 人说的话不按正文前缀归类；旧记录里来源不是人名的，才算 bot 间通知。
+            let tag = if tag.is_empty() && !rumi_core::protocol::valid_name(&from) {
+                rumi_core::protocol::TAG_BOT.to_string()
+            } else {
+                tag
+            };
             park_above_live(
                 ui,
                 Bubble {

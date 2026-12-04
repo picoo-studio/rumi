@@ -1704,6 +1704,7 @@ impl Inner {
                 }
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
+                let tag = self.source_tag(&who).to_string();
                 let entry = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Room,
@@ -1711,7 +1712,7 @@ impl Inner {
                     to: None,
                     text: shown.clone(),
                     ts,
-                    tag: String::new(),
+                    tag: tag.clone(),
                     task_id: String::new(),
                 };
                 self.push_room(entry);
@@ -1723,7 +1724,7 @@ impl Inner {
                         to: None,
                         text: shown,
                         ts,
-                        tag: String::new(),
+                        tag,
                         task_id: String::new(),
                     },
                     None,
@@ -1792,6 +1793,7 @@ impl Inner {
                 }
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
+                let tag = self.source_tag(&who).to_string();
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,
@@ -1799,7 +1801,7 @@ impl Inner {
                     to: Some(to.clone()),
                     text: shown.clone(),
                     ts,
-                    tag: String::new(),
+                    tag: tag.clone(),
                     task_id: String::new(),
                 };
                 self.push_dm(&who, &to, hist);
@@ -1810,7 +1812,7 @@ impl Inner {
                     to: Some(to.clone()),
                     text: shown,
                     ts,
-                    tag: String::new(),
+                    tag,
                     task_id: String::new(),
                 };
                 self.send_person(&who, &msg);
@@ -2208,11 +2210,11 @@ impl Inner {
                 } else {
                     match self.cron_control(&who, &id, action) {
                         Ok(text) => ServerMsg::Sys {
-                        text,
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
+                            text,
+                            ts: now_ms(),
+                            tag: String::new(),
+                            task_id: String::new(),
+                        },
                         Err(message) => ServerMsg::Err { message },
                     }
                 };
@@ -2343,14 +2345,15 @@ impl Inner {
                     text: note.clone(),
                     ts,
                     tag: tag.into(),
-                    task_id: session.to_string(),
+                    // 卡号要 assign 之后才有；这里不拿会话键顶替。
+                    task_id: String::new(),
                 },
             );
             let msg = ServerMsg::Sys {
                 text: note,
                 ts,
                 tag: tag.into(),
-                task_id: session.to_string(),
+                task_id: String::new(),
             };
             self.send_to(session, &msg);
             self.send_person(&peer, &msg);

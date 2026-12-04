@@ -4,6 +4,15 @@ use super::*;
 use std::io::BufRead;
 
 impl Inner {
+    /// 按来源定会话记录的 tag：agent 席位发的话算 bot 间通知，人留空。
+    pub(super) fn source_tag(&self, who: &str) -> &'static str {
+        if self.agents.contains(who) {
+            rumi_core::protocol::TAG_BOT
+        } else {
+            ""
+        }
+    }
+
     pub(super) fn send_person(&mut self, person: &str, msg: &ServerMsg) {
         let keys = self.keys_of(person);
         if keys.is_empty() {

@@ -1319,6 +1319,7 @@ impl Inner {
         flags.depends_on = depends_on;
         flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
+        let tag = self.source_tag(who).to_string();
         let line = ServerMsg::Msg {
             id: nid(),
             scope,
@@ -1326,7 +1327,7 @@ impl Inner {
             to: to.clone(),
             text: format!("@{runner} {text}"),
             ts: now_ms(),
-            tag: String::new(),
+            tag,
             task_id: String::new(),
         };
         if let ServerMsg::Msg {
@@ -1577,7 +1578,7 @@ impl Inner {
 
         let notice = format!("已并入 {}", record.id);
         let ts = now_ms();
-        let tag = rumi_core::protocol::TAG_BOT;
+        let tag = rumi_core::protocol::TAG_DISPATCH;
         if scope == Scope::Room {
             self.note_tagged(&notice, tag, &record.id);
         } else if let Some(peer) = to {
@@ -2868,15 +2869,15 @@ impl Inner {
             );
         }
         if old.scope == Scope::Room {
-            self.note(&receipt);
+            self.note_tagged(&receipt, rumi_core::protocol::TAG_DISPATCH, &card_id);
         } else {
             self.send_person(
                 who,
                 &ServerMsg::Sys {
                     text: receipt,
                     ts: now_ms(),
-                    tag: String::new(),
-                    task_id: String::new(),
+                    tag: rumi_core::protocol::TAG_DISPATCH.into(),
+                    task_id: card_id.clone(),
                 },
             );
         }

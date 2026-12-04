@@ -1494,8 +1494,8 @@ pub fn legacy_tag(text: &str) -> &'static str {
     if t.starts_with("已建卡 ") || (t.starts_with("任务 ") && t.contains("有结果")) {
         return TAG_DISPATCH;
     }
-    if t.starts_with("已并入 ") {
-        return TAG_BOT;
+    if t.starts_with("已并入 ") || t.starts_with("上一件事已转任务 ") {
+        return TAG_DISPATCH;
     }
     ""
 }
@@ -1503,7 +1503,7 @@ pub fn legacy_tag(text: &str) -> &'static str {
 /// 旧记录里能认出来的卡号（`已建卡 <id>`、`任务 <id>`、`已并入 <id>`）；没有时为空串。
 pub fn legacy_task_id(text: &str) -> String {
     let t = text.trim();
-    for prefix in ["已建卡 ", "已并入 "] {
+    for prefix in ["已建卡 ", "已并入 ", "上一件事已转任务 "] {
         if let Some(rest) = t.strip_prefix(prefix) {
             return rest
                 .split(['，', ' ', '（', '(', '·'])
@@ -1691,10 +1691,8 @@ mod tag_tests {
         assert_eq!(msg.tag(), "");
         assert_eq!(msg.task_id(), "");
 
-        let wire: ServerMsg = serde_json::from_str(
-            r#"{"t":"sys","text":"已建卡 abc，结论在卡里","ts":9}"#,
-        )
-        .unwrap();
+        let wire: ServerMsg =
+            serde_json::from_str(r#"{"t":"sys","text":"已建卡 abc，结论在卡里","ts":9}"#).unwrap();
         assert_eq!(wire.tag(), "");
         assert_eq!(wire.task_id(), "");
     }
@@ -1728,12 +1726,27 @@ mod tag_tests {
     #[test]
     fn legacy_text_falls_back_to_tag() {
         assert_eq!(legacy_tag("从 alice 收到：hi"), TAG_DISPATCH);
-        assert_eq!(legacy_tag("已建卡 1a23fb0b680-357，结论在卡里"), TAG_DISPATCH);
+        assert_eq!(
+            legacy_tag("已建卡 1a23fb0b680-357，结论在卡里"),
+            TAG_DISPATCH
+        );
         assert_eq!(legacy_tag("任务 t1「改文案」有结果：好了"), TAG_DISPATCH);
-        assert_eq!(legacy_tag("已并入 1a23fb0b680-357"), TAG_BOT);
+        // 已并入 / 已转任务都是转卡回报，带卡号。
+        assert_eq!(legacy_tag("已并入 1a23fb0b680-357"), TAG_DISPATCH);
+        assert_eq!(
+            legacy_tag("上一件事已转任务 1a23fb0b680-357，结论会回到这里"),
+            TAG_DISPATCH
+        );
         assert_eq!(legacy_tag("hello"), "");
-        assert_eq!(legacy_task_id("已建卡 1a23fb0b680-357，结论在卡里"), "1a23fb0b680-357");
+        assert_eq!(
+            legacy_task_id("已建卡 1a23fb0b680-357，结论在卡里"),
+            "1a23fb0b680-357"
+        );
         assert_eq!(legacy_task_id("已并入 1a23fb0b680-357"), "1a23fb0b680-357");
+        assert_eq!(
+            legacy_task_id("上一件事已转任务 1a23fb0b680-357，结论会回到这里"),
+            "1a23fb0b680-357"
+        );
         assert_eq!(legacy_task_id("任务 t1「改文案」有结果：好了"), "t1");
         assert_eq!(legacy_task_id("hello"), "");
     }

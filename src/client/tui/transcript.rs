@@ -96,9 +96,7 @@ impl Transcript {
         }
         let start = start.min(self.total.saturating_sub(height));
         let end = (start + height).min(self.total);
-        let first = self
-            .blocks
-            .partition_point(|block| block.end() <= start);
+        let first = self.blocks.partition_point(|block| block.end() <= start);
         if first >= self.blocks.len() {
             return out;
         }
@@ -626,7 +624,15 @@ fn presence_tail(text: &str) -> bool {
 /// 标记过的通知：`bot` 间通知、任务派发与建卡回报，旧记录按前缀回退。
 /// TUI 里默认收成一行，点一下展开原文、再点折回；展开后按 `t` 跳它的卡。
 pub(super) fn is_notice(b: &Bubble) -> bool {
-    !b.tag.is_empty() || !rumi_core::protocol::legacy_tag(&b.text).is_empty()
+    // rumi 正式回答永远整段可见，带上标记也不折。
+    if b.kind == Kind::Llm {
+        return false;
+    }
+    if !b.tag.is_empty() {
+        return true;
+    }
+    // 旧记录没有 tag：只对系统记录按前缀回退，别把人的话认成通知。
+    b.kind == Kind::Sys && !rumi_core::protocol::legacy_tag(&b.text).is_empty()
 }
 
 /// 通知的稳定键：钟点 + 来源 + 正文，重复渲染也能对上折叠状态。
@@ -1772,7 +1778,10 @@ mod tests {
         });
         let layout = Transcript {
             total: 20_000,
-            blocks: vec![BlockRef { start: 0, body: big }],
+            blocks: vec![BlockRef {
+                start: 0,
+                body: big,
+            }],
         };
         let window = layout.window(10_000, 40);
         assert_eq!(window.lines.len(), 40);
@@ -1895,11 +1904,7 @@ mod tests {
     #[test]
     fn legacy_notice_without_tag_still_folds() {
         let mut ui = crate::client::tui::tests::sample();
-        ui.bubbles = vec![notice_bubble(
-            "已建卡 1a23fb0b680-357，结论在卡里",
-            "",
-            "",
-        )];
+        ui.bubbles = vec![notice_bubble("已建卡 1a23fb0b680-357，结论在卡里", "", "")];
         assert!(is_notice(&ui.bubbles[0]));
         assert_eq!(layout(&ui, 100).total, 1);
         // 人类发言与 rumi 正式回答照旧整段可见
@@ -1910,5 +1915,20 @@ mod tests {
             ..notice_bubble("登录态用什么存", "", "")
         };
         assert!(!is_notice(&human));
+        // 正文像通知，但说话的是人 / rumi 正式回答：照旧整段可见。
+        let human_like = Bubble {
+            kind: Kind::Human,
+            from: "bob".into(),
+            text: "已建卡 abc，结论在卡里".into(),
+            ..notice_bubble("已建卡 abc，结论在卡里", "", "")
+        };
+        assert!(!is_notice(&human_like), "人类发言不改可见性");
+        let answer = Bubble {
+            kind: Kind::Llm,
+            from: "rumi".into(),
+            text: "任务 1a23 有结果：全绿".into(),
+            ..notice_bubble("任务 1a23 有结果：全绿", "", "")
+        };
+        assert!(!is_notice(&answer), "rumi 正式回答不改可见性");
     }
 }

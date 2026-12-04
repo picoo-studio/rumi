@@ -1233,3 +1233,44 @@ async fn dispatch_notice_carries_machine_tag() {
     assert_eq!(notice.task_id(), job_id);
     hub.shutdown().await;
 }
+
+/// 落历史按来源定 tag：agent 席位说的话算 bot 间通知，人说的话留空。
+#[tokio::test]
+async fn agent_seat_speech_is_tagged_bot_and_human_speech_is_not() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    let _ = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut ada = Conn::enter(hub.addr, "ada", true, false).await;
+    let _ = until(&mut ada, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Say {
+            text: "人说的话".into(),
+            ask: false,
+            runner: None,
+            id: String::new(),
+        })
+        .await;
+    ada.send(&ClientMsg::Say {
+        text: "bot 间通知".into(),
+        ask: false,
+        runner: None,
+        id: String::new(),
+    })
+    .await;
+    let mut cara = Conn::join(hub.addr, "cara").await;
+    let ok = until(&mut cara, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let ServerMsg::Ok { room, .. } = ok else {
+        unreachable!()
+    };
+    let tag_of = |who: &str| {
+        room.iter()
+            .find(|h| matches!(h, Hist::Msg { from, .. } if from == who))
+            .map(|h| h.tag().to_string())
+            .unwrap_or_else(|| panic!("房间历史里没有 {who} 的话：{room:?}"))
+    };
+    assert_eq!(tag_of("ada"), rumi_core::protocol::TAG_BOT);
+    assert_eq!(tag_of("alice"), "", "人类发言不带标记");
+    hub.shutdown().await;
+}
