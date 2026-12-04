@@ -187,6 +187,9 @@ pub struct CronDef {
     pub on_miss: OnMiss,
     pub on_overlap: OnOverlap,
     pub on_fail: OnFail,
+    /// 任务线忙时延后重试（下个 tick 补跑），而不是记一条 skipped 丢掉这一轮。
+    /// 默认 false：保持「cron 只占空当」的旧行为。
+    pub defer_when_busy: bool,
     pub enabled: bool,
     pub dry_run: bool,
     pub confirm_first: bool,
@@ -217,6 +220,7 @@ impl Default for CronDef {
             on_miss: OnMiss::default(),
             on_overlap: OnOverlap::default(),
             on_fail: OnFail::default(),
+            defer_when_busy: false,
             enabled: true,
             dry_run: false,
             confirm_first: false,

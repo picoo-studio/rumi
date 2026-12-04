@@ -446,14 +446,26 @@ impl Inner {
         }
         // 任务线还在跑就不派：cron 只占空当，不跟用户任务抢队列位。
         // 记 Skipped 而不是排队——排队会在本地攒成多条 cron 卡，把任务线挤在后面。
+        // defer_when_busy=true 的卡改成延后重试：返回 false 由调用方回滚 last_due 并记 deferred，
+        // 下个 tick 强制补跑，避免任务线被长任务占住时巡检整轮停摆。
         if let Some(host) = self.runner_host(&runner) {
             let busy = self.node_task_count(&host);
-            if busy > 0 {
+            if busy > 0 && !def.defer_when_busy {
                 run.status = RunStatus::Skipped;
                 run.reason = format!("任务线还有 {busy} 个在跑，本轮跳过");
                 run.ended_at = now;
                 self.cron_record(def, run);
                 return true;
+            }
+            if busy > 0 {
+                // 只在第一次推迟时广播一次，避免每个 tick 刷屏。
+                if self.cron_deferred.get(&def.id) != Some(&due) {
+                    self.note_live(&format!(
+                        "⏰ 定时任务「{}」因任务线忙延后，空出后补跑",
+                        def.name
+                    ));
+                }
+                return false;
             }
         }
         let text = match def.self_heal.clone() {
@@ -1002,6 +1014,48 @@ mod permission_tests {
             assert!(
                 inner.node_cron_count("cron-runner") == 0,
                 "跳过的运行不该占 cron 槽"
+            );
+            inner.scheduling = false;
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// defer_when_busy=true：任务线忙时不记 skipped，返回 false 让调用方下个 tick 补跑。
+    #[tokio::test]
+    async fn cron_defers_when_task_lane_busy_if_flag_set() {
+        let (hub, data) = lane_hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.scheduling = true;
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            let task_id = inner
+                .assign(
+                    "cron-runner",
+                    Scope::Room,
+                    "workspace-owner",
+                    None,
+                    "用户自己的活".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.jobs.get_mut(&task_id).unwrap().life = Life::Inflight;
+            let mut def = lane_def();
+            def.defer_when_busy = true;
+            let now = now_ms() as i64;
+            assert!(
+                !inner.cron_fire(&mut def, now, Trigger::Manual, now, false),
+                "延后重试要返回 false，调用方才会回滚 last_due 并补跑"
+            );
+            assert!(
+                def.runs.is_empty(),
+                "延后不算一次运行，不能留下 skipped 记录"
+            );
+            assert!(
+                inner.node_cron_count("cron-runner") == 0,
+                "延后期间不占 cron 槽"
             );
             inner.scheduling = false;
         }

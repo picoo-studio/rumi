@@ -357,6 +357,7 @@ fn update_def(log: &Path, id: &str, patch: Value) -> Result<CronDef, String> {
                 | "on_miss"
                 | "on_overlap"
                 | "on_fail"
+                | "defer_when_busy"
                 | "enabled"
                 | "dry_run"
                 | "confirm_first"
