@@ -16,7 +16,7 @@
 用法：
   scripts/rule-usage.py                       # 近 14 天报告
   scripts/rule-usage.py --days 30 --json      # 机器可读
-  scripts/rule-usage.py --archive 网络准入     # 归档（须过冷却期；守护类须 --force）
+  scripts/rule-usage.py --archive 外部通道准入     # 归档（须过冷却期；守护类须 --force）
 """
 
 from __future__ import annotations
@@ -41,37 +41,24 @@ DEFAULT_STATE = HOME / ".rumi" / "log" / "rule-usage" / "state.json"
 #   元规则 = 写笔记/建卡怎么组织：写入行为可数
 #   偏好 = 手感偏好：不计
 # 精确探针：tool:<名> / task:<字段> / cron。空元组 = 数不到（不可判），不拿「数不到」当「没发生」。
+# 键名必须与现存笔记名逐字一致（`R-<名>.md`）：对不上就会被判「未分类」而永不进候选。
 RULE_SPECS = {
     "决策边界": ("守护", (), ("决策边界",)),
-    "验收门禁": ("守护", ("task:acceptance_result",), ()),
-    "追问注入通道": ("守护", ("task:requirement_updates",), ()),
+    "验收与完结": ("守护", ("task:acceptance_result", "task:done"), ()),
+    "会话与追问": ("守护", ("task:requirement_updates",), ("hist.json", "分流")),
     "派发与回报": ("守护", ("tool:rumi_task", "task:remote"), ()),
     "代码改动": ("守护", ("task:commit_sha",), ("worktree",)),
-    "刹车分线": ("守护", (), ("compact", "压缩")),
-    "跨设备笔记归属": ("元规则", ("tool:rumi_reach",), ("note-sync",)),
-    "任务loop": ("元规则", ("tool:rumi_task",), ()),
-    "任务卡单一职责": ("元规则", ("task:steps_gt6",), ()),
-    "任务完结与收尾": ("元规则", ("task:done",), ()),
+    "规则与门禁": ("守护", (), ("compact", "压缩", "归档")),
+    "跨设备": ("元规则", ("tool:rumi_reach",), ("note-sync", "hub-peek")),
+    "任务卡": ("元规则", ("task:steps_gt6", "tool:rumi_task"), ()),
     "定时任务": ("元规则", ("cron", "task:cron"), ()),
-    "笔记规范": ("元规则", ("tool:rumi_note",), ()),
+    "笔记规范": ("元规则", ("tool:rumi_note",), ("entry: true",)),
     "笔记治理": ("元规则", ("tool:rumi_note",), ()),
-    "词条": ("元规则", ("tool:rumi_note",), ("entry: true",)),
-    "技术判断自证": ("查法", ("tool:rumi_aide",), ()),
     "AIDE用法": ("查法", ("tool:rumi_aide",), ()),
-    "跨设备协作与探视": ("查法", (), ("hub-peek",)),
     "工具调用形态": ("查法", (), ("worktree",)),
-    "MCP通道": ("查法", (), ("mcp",)),
-    "网络准入": ("查法", (), ("403",)),
+    "外部通道准入": ("查法", (), ("mcp", "403", "tools/list")),
     "Chrome脚本": ("查法", (), ("osascript",)),
-    "工具schema预算": ("查法", (), ("schema",)),
-    "提示词组装": ("查法", (), ("prompt",)),
     "权威Hub工作席": ("查法", (), ("prefer-hub", "--edit")),
-    "agent职责源": ("查法", (), ("agents/",)),
-    "rig注入": ("查法", (), ("hist.json", "hist.json")),
-    "会话分流": ("元规则", ("tool:rumi_task",), ("分流",)),
-    "沟通": ("偏好", (), ()),
-    "规则下线": ("元规则", ("tool:rumi_note",), ("archive", "归档")),
-    "用户倾向": ("偏好", (), ()),
 }
 
 ARCHIVE_PREFIX = "Archive-"
@@ -200,8 +187,8 @@ def count_cron(log, since_ms):
 VIOLATION_MAP = {
     "笔记规范": ("note:over_line",),
     "笔记治理": ("note:meta_missing",),
-    "任务卡单一职责": ("task:steps_gt6",),
-    "验收门禁": ("task:no_acceptance",),
+    "任务卡": ("task:steps_gt6",),
+    "验收与完结": ("task:no_acceptance",),
 }
 
 NOTE_LINES = (("R-", 8 * 1024), ("P-", 8 * 1024))
