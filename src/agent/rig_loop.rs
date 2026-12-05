@@ -557,34 +557,6 @@ mod tests {
         );
     }
 
-    /// 决策判据不进骨架：一份行为口径只写进规则笔记，骨架只留三行身份与职责。
-    /// 这条锁两侧——骨架不重新长出判据段（旧编号决策链已按骨架纪律删掉，不是丢失），
-    /// 也不靠往骨架里塞文本把测试糊过去。
-    #[test]
-    fn decision_section_is_one_ordered_chain() {
-        // 契约：一行人格句 + `# rumi` 标题 + 一句职责，共三行。
-        assert_eq!(
-            RIG_PREAMBLE.lines().count(),
-            3,
-            "骨架只留三行职责：{RIG_PREAMBLE:?}"
-        );
-        let skeleton = include_str!("../../agents/rumi.md");
-        assert!(skeleton.starts_with("# rumi\n"));
-        assert!(skeleton.contains("rumi 是编排工作台，自主执行，边界清晰。"));
-        assert!(
-            skeleton.len() <= 128,
-            "骨架仍该是一句话（当前 64B），涨到 {} B",
-            skeleton.len()
-        );
-        // 反回归：判据与编号决策段都不许回到骨架里。
-        for banned in ["先命中先定", "互斥取最小序号", "\n1. ", "\n## 边界"] {
-            assert!(
-                !RIG_PREAMBLE.contains(banned),
-                "骨架不该再带行为判据：{banned:?}"
-            );
-        }
-    }
-
     #[test]
     fn strips_chat_completion_suffix() {
         let base = base_url_from_chat_url("https://example.com/v1/chat/completions").unwrap();

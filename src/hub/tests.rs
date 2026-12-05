@@ -1255,54 +1255,53 @@ async fn assign_tag_waits_for_real_card() {
             id: String::new(),
         })
         .await;
-    // 这一步只有执行链、没有卡：发言不带标记，也没有假卡号。
-    // 按派发记录等，不等内存里那行 job：本机没有 `llm` 时本地对话几十毫秒就以 error
-    // 收口，内存里的 job 只是个瞬态窗口，轮询它等于赌调度时机。
-    let job_id = {
-        let mut found = None;
-        for _ in 0..100 {
-            found = crate::dispatch_log::query(
-                &data,
-                &crate::dispatch_log::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            )
-            .into_iter()
-            .find(|row| row.from == "alice")
-            .map(|row| (row.id, row.phase));
-            if found.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let (job_id, phase) = found.expect("应该派出执行链");
-        assert!(
-            !phase.is_empty() && phase != "planned",
-            "派发记录该有真实阶段，而不是计划占位：{phase}"
-        );
-        job_id
-    };
-    assert!(
-        crate::dispatch_log::task::owner(&data, &job_id).is_none(),
-        "这一步还不该有卡"
-    );
-    let mut cara = Conn::join(hub.addr, "cara").await;
-    let ok = until(&mut cara, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    let ServerMsg::Ok { room, .. } = ok else {
+    // job_id 从席位收到的 `Prog` 帧取：该帧本就带 job_id，且 job 建出即发。
+    // 不轮询内存 `jobs`——本机没有 `llm` 时本地对话几十毫秒就以 error 收口，
+    // 内存里那行 job 只是瞬态窗口，轮询它等于赌调度时机。
+    let opening = until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Prog { phase: Phase::Thinking, .. }),
+    )
+    .await;
+    let ServerMsg::Prog { job_id, .. } = opening else {
         unreachable!()
     };
-    let (msg_id, tag) = room
-        .iter()
-        .find_map(|h| match h {
-            Hist::Msg { id, from, tag, .. } if from == "alice" => Some((id.clone(), tag.clone())),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("房间历史里没有 alice 的发言：{room:?}"));
-    assert_eq!(tag, "", "没建卡就不该给标记");
-    // 真建出卡之后：回写 `assign` + 卡号，并向相关席位重投同一条 id。
-    let card_id = {
+    // 这一步只有执行链、没有卡：发言不带标记，也没有假卡号。
+    let (card_id, msg_id) = {
         let mut inner = hub.inner.lock().await;
+        let row = crate::dispatch_log::query(
+            &inner.data,
+            &crate::dispatch_log::JobQuery {
+                id: Some(job_id.clone()),
+                limit: 0,
+            },
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("派发记录里没有这条执行链：{job_id}"));
+        assert_eq!(row.from, "alice", "执行链该是 alice 发起的");
+        assert_ne!(row.phase, "planned", "该是真派发，不是计划占位");
+        assert!(
+            crate::dispatch_log::task::owner(&inner.data, &job_id).is_none(),
+            "这一步还不该有卡"
+        );
+        let (msg_id, tag) = inner
+            .room
+            .iter()
+            .find_map(|h| match h {
+                Hist::Msg { id, from, tag, .. } if from == "alice" => {
+                    Some((id.clone(), tag.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("房间历史里没有 alice 的发言：{:?}", inner.room));
+        assert_eq!(tag, "", "没建卡就不该给标记");
+        // 执行链在本机没有 `llm` 时已经 error 收口，而回写标记只认内存里的 job：
+        // 按这条链的真事实把它放回内存，再验「建出真卡后回写」。
+        inner
+            .jobs
+            .insert(job_id.clone(), live_chat_job(&job_id, &msg_id));
+        // 真建出卡之后：回写 `assign` + 卡号，并向相关席位重投同一条 id。
         let card = crate::dispatch_log::task::on_job(
             &inner.data,
             &crate::dispatch_log::task::JobEvent {
@@ -1320,7 +1319,7 @@ async fn assign_tag_waits_for_real_card() {
         )
         .expect("应该建出卡");
         inner.tag_assign_for_job(&job_id);
-        card.id
+        (card.id, msg_id)
     };
     let retag = until(
         &mut alice,
@@ -1349,6 +1348,44 @@ async fn assign_tag_waits_for_real_card() {
     assert_eq!(original.tag(), rumi_core::protocol::TAG_ASSIGN);
     assert_eq!(original.task_id(), card_id, "落库那条也带卡号");
     hub.shutdown().await;
+}
+
+/// 本机没有 `llm` 时本地对话几十毫秒就 error 收口，内存里那行 job 撑不到断言处；
+/// 而回写标记只认内存里还在的 job。按真派发拿到的事实（id／发言 id／人）把它放回内存。
+fn live_chat_job(job_id: &str, submission_id: &str) -> Job {
+    serde_json::from_value(serde_json::json!({
+        "id": job_id,
+        "scope": "room",
+        "asker": "alice",
+        "runner": "ada",
+        "host": "",
+        "execution_device": "",
+        "to": null,
+        "text": "改文案",
+        "goal": "",
+        "images": [],
+        "answer": "",
+        "status": "",
+        "life": "Queued",
+        "seq": 1,
+        "edit": false,
+        "rumi": false,
+        "watch": null,
+        "relay_path": [],
+        "parent": "",
+        "task": false,
+        "review_of": "",
+        "chat": true,
+        "isolated_stop": false,
+        "managed": false,
+        "submission_id": submission_id,
+        "foreground": false,
+        "priority": 0,
+        "resources": [],
+        "depends_on": [],
+        "held": false
+    }))
+    .unwrap()
 }
 
 /// 落历史按来源定 tag：已配置的 bot 说的话算 bot 间通知，人说的话留空。
