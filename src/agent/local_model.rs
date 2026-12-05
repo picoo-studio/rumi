@@ -135,9 +135,10 @@ fn default_compact_at_tokens() -> u64 {
     DEFAULT_COMPACT_AT_TOKENS
 }
 
-/// 规则摘要注入上限。实测 30 条占 1956 字，贴住 2000 的线就必然靠合并腾挪，
-/// 而 400 字只占 42K token 输入的 0.3%，把余量留出来更划算。
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_400;
+/// 规则摘要注入上限。笔记合并后实测 14 条占 1135 字，2000 字给「全写满 80 字」留 800 余量，
+/// 也装得下 15 条全写满 120 字的形态（约 1920 字）。
+/// 旧注释里「30 条占 1956 字」是合并前的账，别再拿它当 2400 的依据。
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_000;
 
 fn default_rule_notes_preamble_max_chars() -> u64 {
     DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS

@@ -31,7 +31,7 @@ import time
 NOTES = os.path.expanduser("~/.rumi/notes")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSERTIONS = os.path.expanduser("~/.rumi/log/fact-check/assertions.json")
-BUDGET_FALLBACK = 2400
+BUDGET_FALLBACK = 2000
 
 
 def budget_chars() -> int:
