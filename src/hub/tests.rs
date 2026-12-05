@@ -1256,23 +1256,32 @@ async fn assign_tag_waits_for_real_card() {
         })
         .await;
     // 这一步只有执行链、没有卡：发言不带标记，也没有假卡号。
+    // 按派发记录等，不等内存里那行 job：本机没有 `llm` 时本地对话几十毫秒就以 error
+    // 收口，内存里的 job 只是个瞬态窗口，轮询它等于赌调度时机。
     let job_id = {
         let mut found = None;
         for _ in 0..100 {
-            {
-                let inner = hub.inner.lock().await;
-                found = inner
-                    .jobs
-                    .values()
-                    .find(|job| job.asker == "alice")
-                    .map(|job| job.id.clone());
-            }
+            found = crate::dispatch_log::query(
+                &data,
+                &crate::dispatch_log::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            )
+            .into_iter()
+            .find(|row| row.from == "alice")
+            .map(|row| (row.id, row.phase));
             if found.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        found.expect("应该派出执行链")
+        let (job_id, phase) = found.expect("应该派出执行链");
+        assert!(
+            !phase.is_empty() && phase != "planned",
+            "派发记录该有真实阶段，而不是计划占位：{phase}"
+        );
+        job_id
     };
     assert!(
         crate::dispatch_log::task::owner(&data, &job_id).is_none(),

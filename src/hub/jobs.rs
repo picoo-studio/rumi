@@ -2775,23 +2775,48 @@ impl Inner {
 
     /// 真建卡之后才把发起发言标成 `assign` + 卡号；没卡就不动。
     /// job id 只是执行链号，写进 `task_id` 会让 `t` 跳卡报「找不到任务」。
+    ///
+    /// job 可能已经收口（本地对话拉不起来、任务跑完、卡是收口后才建的），
+    /// 这时按派发记录取原发言——标记是持久事实，不该因为内存里没了那行 job 就丢。
     pub(super) fn tag_assign_for_job(&mut self, job_id: &str) {
-        let Some(job) = self.jobs.get(job_id) else {
-            return;
-        };
-        if job.submission_id.is_empty() {
-            return;
-        }
         let Some(card_id) = crate::dispatch_log::task::owner(&self.data, job_id) else {
             return;
         };
-        let (scope, id, from, peer) = (
-            job.scope,
-            job.submission_id.clone(),
-            job.asker.clone(),
-            job.to.clone(),
-        );
+        let (scope, id, from, peer) = match self.jobs.get(job_id) {
+            Some(job) => (
+                job.scope,
+                job.submission_id.clone(),
+                job.asker.clone(),
+                job.to.clone(),
+            ),
+            None => match self.dispatched_line(job_id) {
+                Some((scope, id, from)) => (scope, id, from, None),
+                None => return,
+            },
+        };
+        if id.is_empty() {
+            return;
+        }
         self.retag_msg(scope, &id, &from, peer.as_deref(), &card_id);
+    }
+
+    /// 派发记录里这条 job 的发言：作用域、原发言 id、发起人。job 已收口时唯一的事实来源。
+    fn dispatched_line(&self, job_id: &str) -> Option<(Scope, String, String)> {
+        let row = crate::dispatch_log::query(
+            &self.data,
+            &crate::dispatch_log::JobQuery {
+                id: Some(job_id.to_string()),
+                limit: 0,
+            },
+        )
+        .into_iter()
+        .next()?;
+        let scope = if row.scope == "room" {
+            Scope::Room
+        } else {
+            Scope::Dm
+        };
+        Some((scope, row.submission_id, row.from))
     }
 
     /// 客户端按 id 命中已有的那颗气泡，只换标记，正文与他人可见性不动。
@@ -2805,12 +2830,16 @@ impl Inner {
     ) {
         let touched = match scope {
             Scope::Room => retag_in(self.room.iter_mut(), id, card_id),
-            Scope::Dm => match self
-                .dms
-                .get_mut(&super::util::pair(from, peer.unwrap_or_default()))
-            {
-                Some(log) => retag_in(log.iter_mut(), id, card_id),
-                None => None,
+            Scope::Dm => match peer {
+                Some(peer) => match self.dms.get_mut(&super::util::pair(from, peer)) {
+                    Some(log) => retag_in(log.iter_mut(), id, card_id),
+                    None => None,
+                },
+                // 对端未知（job 已收口）：按原发言 id 在两个方向的私信里找。
+                None => self
+                    .dms
+                    .values_mut()
+                    .find_map(|log| retag_in(log.iter_mut(), id, card_id)),
             },
         };
         let Some((text, from, to, ts)) = touched else {
