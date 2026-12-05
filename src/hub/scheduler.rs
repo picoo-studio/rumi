@@ -328,6 +328,90 @@ impl Inner {
         }
     }
 
+    /// 待开始的卡自动进排队：口径是「所有待开始任务都可以进入排队」。
+    ///
+    /// 这里只负责把卡变成一条真实的 job。依赖未完成、待拍板问题、席位不足都由
+    /// `waiting_reason` 在队列里拦，不在这里各自重写一遍，避免两处口径打架。
+    pub(super) fn queue_planned_tasks(&mut self) {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let planned = task::matching(&self.data, |record| {
+            !record.deleted && record.status == TaskStatus::Planned && !record.pause_req
+        });
+        if planned.is_empty() {
+            return;
+        }
+        let rows = crate::dispatch_log::query(
+            &self.data,
+            &crate::dispatch_log::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        for record in planned {
+            let parent = record.jobs.last().cloned().unwrap_or_default();
+            // 卡上已经有活的 job：走既有调度路径，别重复开线。
+            if self.jobs.values().any(|job| {
+                job.parent == parent
+                    || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
+                        == Some(record.id.as_str())
+            }) {
+                continue;
+            }
+            // 没有历史执行链：续跑无从下手，留给人显式启动。
+            let Some(origin) = crate::dispatch_log::root(&rows, &parent) else {
+                continue;
+            };
+            let asker = if record.source.from.trim().is_empty() {
+                origin.from.clone()
+            } else {
+                record.source.from.clone()
+            };
+            let runner = pinned_runner_parts(
+                &record.runner,
+                &record.execution_device,
+                rumi_core::protocol::is_rumi(&record.runner),
+            );
+            if self.runner_host(&runner).is_none()
+                && !(rumi_core::protocol::is_device_agent_target(&runner)
+                    && self.resolve_runner(Some(&runner)).is_ok())
+            {
+                continue;
+            }
+            let (scope, peer) = match record.scope.as_str() {
+                "dm" if origin.from == asker => (Scope::Dm, Some(origin.runner.clone())),
+                "dm" => (Scope::Dm, Some(origin.from.clone())),
+                _ => (Scope::Room, None),
+            };
+            let mut flags = AskFlags::task(None);
+            flags.parent = parent;
+            flags.task = true;
+            flags.managed = true;
+            flags.goal = Some(record.goal.clone());
+            flags.priority = record.priority;
+            flags.resources = record.resources.clone();
+            flags.depends_on = record.depends_on.clone();
+            flags.edit = rumi_core::protocol::is_rumi(&runner) && self.editors.contains(&asker);
+            let text =
+                crate::dispatch_log::control::resume_prompt(&record.id, &record.goal, "", None);
+            if self
+                .assign(&runner, scope, &asker, peer, text, flags)
+                .is_none()
+            {
+                continue;
+            }
+            if let Some(mut current) = task::load(&self.data, &record.id) {
+                if current.status == TaskStatus::Planned {
+                    current.status = TaskStatus::Queued;
+                    current.result = format!("自动排队：待开始卡片已进入执行队列（{runner}）");
+                    current.updated_ms = rumi_core::protocol::now_ms();
+                    if let Err(error) = task::save(&self.data, &current) {
+                        self.review_error(&asker, &format!("待开始卡片入队状态保存失败：{error}"));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::dispatch_log::{control, task};
         crate::dispatch_log::enable_cache(&self.data);
@@ -843,6 +927,7 @@ impl Inner {
         let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
         self.activate_pending();
+        self.queue_planned_tasks();
         self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
         loop {
             let next = self

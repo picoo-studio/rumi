@@ -6359,6 +6359,84 @@ mod lane_reclaim_tests {
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
+
+    #[tokio::test]
+    async fn planned_card_queues_itself() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.status = TaskStatus::Planned;
+            rec.result = "已停止，等待再跑".into();
+            task::save(&data, &rec).unwrap();
+            // 模拟卡停在待开始、没有活的执行线。
+            inner.jobs.clear();
+            inner.queue_planned_tasks();
+            let rec = task::load(&data, &id).unwrap();
+            assert_ne!(rec.status, TaskStatus::Planned, "待开始卡片要自己进排队");
+            assert_eq!(
+                inner.jobs.values().filter(|job| job.parent == id).count(),
+                1,
+                "待开始卡片要真的派一条新 job"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manually_paused_planned_card_stays_planned() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.status = TaskStatus::Planned;
+            rec.pause_req = true;
+            task::save(&data, &rec).unwrap();
+            inner.jobs.clear();
+            inner.queue_planned_tasks();
+            let rec = task::load(&data, &id).unwrap();
+            assert_eq!(
+                rec.status,
+                TaskStatus::Planned,
+                "手动暂停的卡不许自己跑起来"
+            );
+            assert!(inner.jobs.is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn planned_card_with_live_job_does_not_double_queue() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            executor(&mut inner);
+            let id = task_job(&mut inner);
+            let mut rec = task::load(&data, &id).unwrap();
+            rec.status = TaskStatus::Planned;
+            task::save(&data, &rec).unwrap();
+            let before = inner.jobs.len();
+            inner.queue_planned_tasks();
+            assert_eq!(inner.jobs.len(), before, "已有活 job 的卡不重复开线");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }
 
 #[cfg(test)]
