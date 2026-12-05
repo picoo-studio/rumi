@@ -83,7 +83,8 @@ pub(crate) struct ChatConfig {
     #[serde(default = "default_keep_recent_tokens")]
     pub keep_recent_tokens: u64,
     /// Compact once the request input grows past this many tokens, well before the
-    /// model window fills; 0 falls back to the window-only rule.
+    /// model window fills; 0 and absent both mean the default, which is window-only
+    /// (the default sits far above any window, so the soft line stays off).
     #[serde(default = "default_compact_at_tokens")]
     pub compact_at_tokens: u64,
     /// Max characters of R- rule-note summaries injected into the session preamble.
@@ -106,10 +107,12 @@ const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
 pub(crate) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 pub(crate) const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub(crate) const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
-/// 输入涨过这个数就先压一轮。近 14 天 389 次实测：p50 17K、p90 37K、峰值 106K，
-/// 而窗口触发线是 128K-16K=112K，等于永不触发（7 天命中 0 次）；48K 只压最长的 6%，
-/// 不会把压缩那一次网关调用摊到每一次短轮上。
-pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 48_000;
+/// 输入涨过这个数就先压一轮；远大于任何窗口即等于关闭软线，只按窗口余量压。
+/// 旧值 48_000 的依据「只压最长 6%」已被 410 次实测推翻：压缩前 p50 58.6K、p90 96.1K，
+/// 压缩后仍高于 48K 的占 40.5%，且窗口线命中 0 次——软线成了唯一触发源，长会话逐边界重复压。
+/// 现取 1_000_000（≈任何窗口的 8 倍以上）先放到等于关闭，观察一段再定最终值；
+/// 需要软线时在 llm.json 显式写 compact_at_tokens 覆盖。
+pub(crate) const DEFAULT_COMPACT_AT_TOKENS: u64 = 1_000_000;
 const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";

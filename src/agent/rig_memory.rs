@@ -53,6 +53,7 @@ impl MemorySettings {
         } else {
             config.keep_recent_tokens
         };
+        // 0 与缺键都落到默认值；默认值远高于任何窗口，所以两者都等于关闭软线，只按窗口余量压。
         let compact_at_tokens = if config.compact_at_tokens == 0 {
             DEFAULT_COMPACT_AT_TOKENS
         } else {
