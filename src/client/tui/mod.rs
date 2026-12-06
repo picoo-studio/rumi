@@ -148,6 +148,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         comp_key: String::new(),
         stop_queued: false,
         stop_side: false,
+        exit_confirm: None,
         want_restart: false,
         want_reload: false,
         want_update: false,
@@ -267,7 +268,15 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             .bubbles
             .iter()
             .any(|b| visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
-        let confirmation_wait = term_links::confirmation_wait(&ui);
+        // 两个到点就重绘的 deadline 取最近的一个：term_links 的待确认回复、
+        // 空闲 Ctrl-C 的待确认退出。
+        let confirmation_wait = [
+            term_links::confirmation_wait(&ui),
+            exit_confirm_wait(&ui),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
@@ -330,6 +339,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 continue;
             }
             _ = tokio::time::sleep(confirmation_wait.unwrap_or_default()), if confirmation_wait.is_some() => {
+                expire_exit_confirm(&mut ui);
                 dirty = true;
                 continue;
             }

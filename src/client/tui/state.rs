@@ -111,6 +111,9 @@ pub(super) struct UiState {
     pub(super) comp_key: String,
     pub(super) stop_queued: bool,
     pub(super) stop_side: bool,
+    /// 空闲时 Ctrl-C 的待确认退出截止时刻。只在「没有可停目标」时置位；
+    /// 有东西可停时 Ctrl-C 仍是停止，不是退出。
+    pub(super) exit_confirm: Option<Instant>,
     pub(super) want_restart: bool,
     pub(super) want_reload: bool,
     pub(super) want_update: bool,

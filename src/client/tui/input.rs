@@ -4,6 +4,8 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 const INPUT_HISTORY_LIMIT: usize = 200;
+/// 空闲时 Ctrl-C 的二次确认窗口：第一次只提示，窗口内再按一次才退。
+const EXIT_CONFIRM_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct InputHist {
@@ -251,6 +253,31 @@ pub(super) fn submit_images(
     false
 }
 
+/// Ctrl-C 且不带 SUPER/SHIFT：退出确认的触发键，其余输入一律视为取消。
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
+        && key.code == KeyCode::Char('c')
+}
+
+/// 待确认退出还剩多久；主循环拿它和别的 deadline 取最近的一个。
+pub(super) fn exit_confirm_wait(ui: &UiState) -> Option<Duration> {
+    ui.exit_confirm
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
+/// 到点清掉待确认退出。返回是否真的清过，调用方据此重绘。
+pub(super) fn expire_exit_confirm(ui: &mut UiState) -> bool {
+    let Some(deadline) = ui.exit_confirm else {
+        return false;
+    };
+    if Instant::now() < deadline {
+        return false;
+    }
+    ui.exit_confirm = None;
+    true
+}
+
 pub(super) fn handle_key(
     ui: &mut UiState,
     ev: Event,
@@ -258,18 +285,18 @@ pub(super) fn handle_key(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
+    // 除了 Ctrl-C 自己，任何按键或鼠标动作都取消「待确认退出」：
+    // 用户改过别的东西之后，不该被下一次 Ctrl-C 直接带走。
+    if !matches!(&ev, Event::Key(key) if is_ctrl_c(key)) {
+        ui.exit_confirm = None;
+    }
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Release => {
             hist.one_shot.release(key);
             false
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
-                && key.code == KeyCode::Char('c')
-            {
+            if is_ctrl_c(&key) {
                 match super::commands::request_stop(
                     ui,
                     net_tx,
@@ -282,7 +309,19 @@ pub(super) fn handle_key(
                     }
                     super::commands::StopResult::NoTarget => {}
                 }
-                return true;
+                // 没有可停的东西：Ctrl-C 是退出请求，第一次只提示，窗口内第二次才退。
+                let now = Instant::now();
+                match ui.exit_confirm {
+                    Some(deadline) if now < deadline => {
+                        ui.exit_confirm = None;
+                        return true;
+                    }
+                    _ => {
+                        ui.exit_confirm = Some(now + EXIT_CONFIRM_WAIT);
+                        ui.toast = "再按一次 Ctrl-C 退出".into();
+                        return false;
+                    }
+                }
             }
             if is_copy_key(&key) && copy_selection(ui) {
                 return false;
