@@ -304,7 +304,10 @@ pub(crate) fn turns_as_messages(
     let prompt = current_prompt.trim();
     let mut selected: Vec<HistoryTurn> = turns.to_vec();
     if let Some(last) = selected.last() {
-        if last.from == asker && last.text.trim() == prompt && !prompt.is_empty() {
+        if rumi_core::protocol::same_agent(&last.from, asker)
+            && last.text.trim() == prompt
+            && !prompt.is_empty()
+        {
             selected.pop();
         }
     }
@@ -318,7 +321,7 @@ pub(crate) fn turns_as_messages(
 fn turn_message(turn: &HistoryTurn, asker: &str, runner: &str) -> Message {
     if is_assistant(&turn.from, runner) {
         Message::assistant(turn.text.clone())
-    } else if turn.from == asker {
+    } else if rumi_core::protocol::same_agent(&turn.from, asker) {
         Message::user(turn.text.clone())
     } else {
         Message::user(format!("{}：{}", turn.from, turn.text))
@@ -330,7 +333,9 @@ fn message_text(message: &Message) -> String {
 }
 
 fn is_assistant(from: &str, runner: &str) -> bool {
-    (!runner.is_empty() && from == runner)
+    // 身份按结构比：自己的回灌行写成 `*/<device>/<agent>` 时也是自己的话，
+    // 否则会被当成「别人说的」，正文前还挂着地址串。
+    (!runner.is_empty() && rumi_core::protocol::same_agent(from, runner))
         || from == RUMI
         || from == "rumi"
         || from.ends_with("·copilot")

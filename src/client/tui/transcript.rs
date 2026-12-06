@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
-use rumi_core::protocol::{hhmm, Phase, RUMI, STOPPED};
+use rumi_core::protocol::{hhmm, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::dictionary::DictLink;
@@ -474,7 +474,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         {
             j += 1;
         }
-        let mine = shown[i].kind == Kind::Human && shown[i].from == ui.name;
+        let mine = shown[i].kind == Kind::Human && same_agent(&shown[i].from, &ui.name);
         let cap = if mine {
             bubble_cap(cols)
         } else {
@@ -716,7 +716,8 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
         return true;
     }
     // 自己说的话不折：那是这轮对话本身，不是别人发来的通知。
-    if !ui.name.is_empty() && b.from == ui.name {
+    // 身份按结构比：`*/<device>/<agent>` 与裸 `<agent>` 是同一个人。
+    if !ui.name.is_empty() && same_agent(&b.from, &ui.name) {
         return false;
     }
     // 指派只在真建了卡（有卡号）时折；卡号还挂着 job 号的旧记录不折。
@@ -738,6 +739,8 @@ fn relayed(b: &Bubble) -> bool {
 
 /// 这一条是不是某张卡的回灌结论：认得出卡、且这轮不是聊天 lane。
 /// 终态（完成、异常）都算：一轮任务只对这两种留一行。
+///
+/// 新记录由写入端带上 `result` 标记与卡号，判据到此为止；反查 job 只服务没有标记的旧记录。
 fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
     if !matches!(b.phase, Phase::Done | Phase::Error) || b.text.trim().is_empty() {
         return false;
@@ -745,7 +748,13 @@ fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
     let Some(job) = b.job_id.as_deref().filter(|job| !job.is_empty()) else {
         return false;
     };
-    index.task_of(b).is_some() && !index.chat_live(job)
+    if index.chat_live(job) {
+        return false;
+    }
+    if b.tag == TAG_RESULT {
+        return true;
+    }
+    index.task_of(b).is_some()
 }
 
 fn notice_tag(b: &Bubble) -> &str {
@@ -1053,7 +1062,7 @@ fn render_bubble(
         };
     };
     let color = speaker_color(&ui.palette);
-    let own = head.from == ui.name;
+    let own = same_agent(&head.from, &ui.name);
     let name = if rumi_core::protocol::is_rumi(&head.from) {
         RUMI.to_string()
     } else if head.kind == Kind::Llm && own {

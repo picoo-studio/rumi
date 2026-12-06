@@ -321,6 +321,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
             gateway_diag: _,
+            tag,
+            task_id,
         } => {
             let peer = match scope {
                 Scope::Room => None,
@@ -408,6 +410,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         }
                         b.status.clear();
                         b.ts = ts;
+                        b.tag = tag;
+                        b.task_id = task_id;
                         settled = true;
                     }
                     Phase::Error => {
@@ -415,6 +419,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.text = text;
                         b.status.clear();
                         b.ts = ts;
+                        b.tag = tag;
+                        b.task_id = task_id;
                         settled = true;
                     }
                     Phase::Thinking
@@ -453,8 +459,8 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         phase
                     },
                     ts,
-                    tag: String::new(),
-                    task_id: String::new(),
+                    tag,
+                    task_id,
                 };
                 if phase == Phase::Done {
                     park_above_live(ui, bubble);
@@ -645,6 +651,8 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             ts,
             gateway_diag,
             turn: _,
+            tag,
+            task_id,
         } => apply_server(
             ui,
             ServerMsg::Prog {
@@ -657,6 +665,8 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
                 text,
                 ts,
                 gateway_diag,
+                tag,
+                task_id,
             },
         ),
     }

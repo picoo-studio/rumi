@@ -613,6 +613,29 @@ pub fn device_agent_parts(target: &str) -> Option<(String, String, String)> {
     ))
 }
 
+/// 同一个执行者的结构化判据：`*/<device>/<agent>` 与裸 `<agent>` 指同一个人。
+///
+/// 地址里的 owner 段是登录名，`*` 只是通配，都不参与比较——按 owner 比会把
+/// 「同一台设备换个登录名就换个人」写进判据；两边都带设备时仍要求设备段相同。
+///
+/// 只用于显示侧的「是不是我」。授权要更严：看 `dispatch_log::control::same_requester_identity`，
+/// 那里两边都必须是地址、owner 要相等，别把这里的放宽带过去。
+pub fn same_agent(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a == b {
+        return true;
+    }
+    match (device_agent_parts(a), device_agent_parts(b)) {
+        (Some((_, a_device, a_agent)), Some((_, b_device, b_agent))) => {
+            a_device == b_device && a_agent == b_agent
+        }
+        (Some((_, _, a_agent)), None) => a_agent == b,
+        (None, Some((_, _, b_agent))) => a == b_agent,
+        (None, None) => false,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -799,6 +822,12 @@ pub enum ServerMsg {
         ts: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_diag: Option<GatewayDiag>,
+        /// 同 `Sys`：写入端定的性质。空串＝普通回答，`result`＝任务终态回灌。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+        /// 有卡时填卡号，通知行靠它带标题，不必反查 job。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task_id: String,
     },
     /// Current column is gone. Room: `a` and `b` empty. DM: the two names.
     Cleared {
@@ -1485,6 +1514,11 @@ pub enum Hist {
         /// 这一轮的调用数与耗时。老记录没有，缺省不写进 hist.json。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnStats>,
+        /// 同 `Sys`：空串＝普通回答，`result`＝任务终态回灌。老记录没有，读成空串。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        tag: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task_id: String,
     },
 }
 
@@ -1497,12 +1531,15 @@ pub const TAG_ASSIGN: &str = "assign";
 /// 代发起人发的那条派发：正文是目标，`from` 是发起人，
 /// 但它不是发起人自己打的字，TUI 因此收成一行通知而不是对话气泡。
 pub const TAG_RELAY: &str = "relay";
+/// 任务终态回灌：这类行由写入端标明是系统提示，不是人发言。
+/// 显示端只认这个标记，不再从正文特征反推；地址前缀只是路由，不参与判据。
+pub const TAG_RESULT: &str = "result";
 
 impl Hist {
     /// 标记；人类发言与旧记录为空串。
     pub fn tag(&self) -> &str {
         match self {
-            Hist::Sys { tag, .. } | Hist::Msg { tag, .. } => tag,
+            Hist::Sys { tag, .. } | Hist::Msg { tag, .. } | Hist::Prog { tag, .. } => tag,
             _ => "",
         }
     }
@@ -1510,7 +1547,9 @@ impl Hist {
     /// 卡号；没有时为空串。
     pub fn task_id(&self) -> &str {
         match self {
-            Hist::Sys { task_id, .. } | Hist::Msg { task_id, .. } => task_id,
+            Hist::Sys { task_id, .. } | Hist::Msg { task_id, .. } | Hist::Prog { task_id, .. } => {
+                task_id
+            }
             _ => "",
         }
     }
@@ -1520,7 +1559,9 @@ impl ServerMsg {
     /// 同 `Hist::tag`。
     pub fn tag(&self) -> &str {
         match self {
-            ServerMsg::Sys { tag, .. } | ServerMsg::Msg { tag, .. } => tag,
+            ServerMsg::Sys { tag, .. }
+            | ServerMsg::Msg { tag, .. }
+            | ServerMsg::Prog { tag, .. } => tag,
             _ => "",
         }
     }
@@ -1528,7 +1569,9 @@ impl ServerMsg {
     /// 同 `Hist::task_id`。
     pub fn task_id(&self) -> &str {
         match self {
-            ServerMsg::Sys { task_id, .. } | ServerMsg::Msg { task_id, .. } => task_id,
+            ServerMsg::Sys { task_id, .. }
+            | ServerMsg::Msg { task_id, .. }
+            | ServerMsg::Prog { task_id, .. } => task_id,
             _ => "",
         }
     }

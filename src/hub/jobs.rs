@@ -729,6 +729,8 @@ impl Inner {
             text: job.status.clone(),
             ts: now_ms(),
             gateway_diag: None,
+            tag: String::new(),
+            task_id: String::new(),
         }
     }
 
@@ -933,6 +935,8 @@ impl Inner {
                     text: display_text,
                     ts,
                     gateway_diag: None,
+                    tag: String::new(),
+                    task_id: String::new(),
                 };
                 self.relay_prog(&msg, watch.as_deref());
             }
@@ -981,6 +985,8 @@ impl Inner {
                     text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                     ts: now_ms(),
                     gateway_diag: None,
+                    tag: String::new(),
+                    task_id: String::new(),
                 },
                 None,
                 None,
@@ -3499,6 +3505,7 @@ impl Inner {
         let watch = job.watch.clone();
         let lane = Some(hidden_report(job));
         let report = self.terminal_report(job, phase, &text);
+        let (tag, task_id) = self.result_marker(job);
         self.publish(
             &ServerMsg::Prog {
                 job_id: job.id.clone(),
@@ -3510,11 +3517,25 @@ impl Inner {
                 text: report,
                 ts: now_ms(),
                 gateway_diag,
+                tag,
+                task_id,
             },
             watch.as_deref(),
             lane,
             interactive_turn(job),
         );
+    }
+
+    /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。
+    ///
+    /// 写入端一次定性，显示端就不必再从正文里猜——猜法每来一个新写入方就要加一条。
+    /// 卡号有就带上（通知行靠它取卡名）；没有卡的维护类 job 也照样标成结果行。
+    fn result_marker(&self, job: &Job) -> (String, String) {
+        if !(job.task || job.managed) {
+            return (String::new(), String::new());
+        }
+        let card = crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or_default();
+        (rumi_core::protocol::TAG_RESULT.to_string(), card)
     }
 
     /// 客户端/执行者断线。任务类 job 落成 paused（可续跑，不记 error）；
@@ -3540,6 +3561,8 @@ impl Inner {
                 text: report,
                 ts,
                 gateway_diag: None,
+                tag: String::new(),
+                task_id: String::new(),
             },
             job.watch.as_deref(),
             Some(hidden_report(job)),
@@ -3589,6 +3612,8 @@ impl Inner {
                     text,
                     ts,
                     gateway_diag,
+                    tag: String::new(),
+                    task_id: String::new(),
                 },
                 job.watch.as_deref(),
                 Some(hidden_report(&job)),
@@ -4244,6 +4269,8 @@ impl Inner {
                 text: text.to_string(),
                 ts: now_ms(),
                 gateway_diag: None,
+                tag: String::new(),
+                task_id: String::new(),
             },
         );
     }
@@ -4329,6 +4356,8 @@ impl Inner {
             text,
             ts,
             gateway_diag,
+            tag,
+            task_id,
         } = msg
         else {
             return;
@@ -4344,6 +4373,8 @@ impl Inner {
             ts: *ts,
             gateway_diag: gateway_diag.clone(),
             turn,
+            tag: tag.clone(),
+            task_id: task_id.clone(),
         };
         // 后台 lane 的输不写聊天历史（hist.json 零新增）：定时、任务执行、agent 派发
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。

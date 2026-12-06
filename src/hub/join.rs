@@ -295,6 +295,8 @@ impl Inner {
                 ts: now_ms(),
                 turn: None,
                 gateway_diag: None,
+                tag: String::new(),
+                task_id: String::new(),
             };
             if job.scope == Scope::Room {
                 room.push(event);
