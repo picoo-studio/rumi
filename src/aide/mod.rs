@@ -97,7 +97,7 @@ impl Config {
     /// 只在点击或渲染任务卡时算一下，不发请求、不预取会话列表；参数按 AIDE 页面现有
     /// 口径拼（tenant / portfolio / 版本 / 语言 / 工作空间码）。
     pub fn session_link(&self, session_id: &str) -> String {
-        let base = self.url.trim_end_matches('/');
+        let base = self.page_origin();
         let mut pairs = vec![
             format!("tenantCode={}", self.tenant),
             format!("portfolioCode={}", self.portfolio),
@@ -117,6 +117,26 @@ impl Config {
             pairs.push(format!("sessionId={session_id}"));
         }
         format!("{base}/?{}", pairs.join("&"))
+    }
+
+    /// 浏览器看到的站点原点：配置里存的是 API 主机（`api.*`），页面在同域的 `aide.*` 上，
+    /// 与 WebSocket 侧 `ws_origin_and_cookie` 的 pre/正式判断同一口径。
+    fn page_origin(&self) -> String {
+        let raw = self.url.trim().trim_end_matches('/');
+        let Ok(url) = reqwest::Url::parse(raw) else {
+            return raw.to_string();
+        };
+        let Some(host) = url.host_str() else {
+            return raw.to_string();
+        };
+        let page_host = match host.strip_prefix("api.") {
+            Some(rest) => format!("aide.{rest}"),
+            None => host.to_string(),
+        };
+        match url.port() {
+            Some(port) => format!("{}://{page_host}:{port}", url.scheme()),
+            None => format!("{}://{page_host}", url.scheme()),
+        }
     }
 
     fn validate(&self) -> Result<reqwest::Url, Error> {
