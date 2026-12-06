@@ -1,6 +1,6 @@
 //! 主题和色深分开。默认彩色；弱终端降级，不发 `38;2`。
 //! 输入框上下的分割线用德古拉紫。
-//! 正文用白，不分自己和别人。↩ 仍用弱灰。256 色的灰走灰阶，不进色立方。
+//! 正文用略暗的白，加粗升到纯白；不分自己和别人。↩ 仍用弱灰。256 色的灰走灰阶，不进色立方。
 //! 人名一种颜色，走 mention。不按你、别人、rumi、copilot 分色。
 //!
 //! - `RUMI_COLOR=truecolor|256|16|0` 强制色深，盖过 `NO_COLOR` / `FORCE_COLOR`。
@@ -30,6 +30,8 @@ pub struct Palette {
     pub you: Color,
     pub peer: Color,
     pub self_corner: Color,
+    /// 正文：略暗于纯白，强于系统提示灰。加粗再升到 `self_corner`。
+    pub body: Color,
     pub dim: Color,
     pub gold: Color,
     pub mist: Color,
@@ -49,6 +51,8 @@ const ACCENT: (u8, u8, u8) = (186, 154, 255);
 const YOU: (u8, u8, u8) = (126, 214, 168);
 const PEER: (u8, u8, u8) = (126, 196, 232);
 const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
+/// 正文 232,234,240：比纯白暗一档，比 `SUMMARY`(211) 亮一档，留出加粗的余量。
+const BODY: (u8, u8, u8) = (232, 234, 240);
 const DIM: (u8, u8, u8) = (128, 128, 140);
 const GOLD: (u8, u8, u8) = (214, 178, 92);
 const MIST: (u8, u8, u8) = (168, 170, 178);
@@ -67,6 +71,8 @@ const REPLY: (u8, u8, u8) = (168, 168, 168);
 const CODE_BG: (u8, u8, u8) = (48, 48, 58);
 const CODE_BG_RAMP: u8 = 237;
 const REPLY_RAMP: u8 = 248;
+/// 灰阶 252 = 亮于 summary(248)，暗于 self_corner(255)。
+const BODY_RAMP: u8 = 252;
 
 pub struct ColorEnv {
     pub no_color: Option<String>,
@@ -193,6 +199,7 @@ impl Palette {
             you: Color::Reset,
             peer: Color::Reset,
             self_corner: Color::Reset,
+            body: Color::Reset,
             dim: Color::Reset,
             gold: Color::Reset,
             mist: Color::Reset,
@@ -214,6 +221,7 @@ impl Palette {
                 you: rgb(YOU),
                 peer: rgb(PEER),
                 self_corner: rgb(SELF_CORNER),
+                body: rgb(BODY),
                 dim: rgb(DIM),
                 gold: rgb(GOLD),
                 mist: rgb(MIST),
@@ -231,6 +239,7 @@ impl Palette {
                 you: idx(YOU),
                 peer: idx(PEER),
                 self_corner: idx(SELF_CORNER),
+                body: Color::Indexed(BODY_RAMP),
                 dim: idx(DIM),
                 gold: idx(GOLD),
                 mist: idx(MIST),
@@ -248,6 +257,8 @@ impl Palette {
                 you: Color::Green,
                 peer: Color::Cyan,
                 self_corner: Color::White,
+                // 16 色没有「亮白以下、灰以上」的一档：正文保持今天的白，不降级成系统灰。
+                body: Color::White,
                 dim: Color::DarkGray,
                 gold: Color::Yellow,
                 mist: Color::Gray,
@@ -269,6 +280,7 @@ impl Palette {
         match level {
             ColorLevel::Ansi256 | ColorLevel::TrueColor => Self {
                 self_corner: Color::Indexed(255),
+                body: Color::Indexed(BODY_RAMP),
                 accent: Color::Indexed(251),
                 you: Color::Indexed(249),
                 online: Color::Indexed(246),
@@ -286,6 +298,7 @@ impl Palette {
             },
             ColorLevel::Basic => Self {
                 self_corner: Color::White,
+                body: Color::White,
                 accent: Color::White,
                 you: Color::Gray,
                 online: Color::Gray,

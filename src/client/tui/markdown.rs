@@ -83,7 +83,17 @@ pub(super) fn paint_markdown_with(
     for event in Parser::new_ext(text, options) {
         match event {
             Event::Start(tag) => match tag {
-                Tag::Strong => styles.push(current_style(&styles).add_modifier(Modifier::BOLD)),
+                Tag::Strong => {
+                    let style = current_style(&styles).add_modifier(Modifier::BOLD);
+                    // 正文压暗之后，加粗靠亮度再上一层：只在正文色上抬到纯白，
+                    // 词条、提及、标题、代码各保持自己的颜色。
+                    let style = if style.fg == Some(ui.palette.body) {
+                        style.fg(ui.palette.self_corner)
+                    } else {
+                        style
+                    };
+                    styles.push(style);
+                }
                 Tag::Emphasis => styles.push(current_style(&styles).add_modifier(Modifier::ITALIC)),
                 Tag::Strikethrough => {
                     styles.push(current_style(&styles).add_modifier(Modifier::CROSSED_OUT));
@@ -1634,6 +1644,39 @@ mod tests {
             .expect("mention span");
         assert_eq!(mention.style.fg, Some(ui.palette.mention));
         assert!(mention.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn markdown_body_sits_between_system_gray_and_bold_white() {
+        let ui = crate::client::tui::tests::sample();
+        let base = Style::default().fg(ui.palette.body);
+        let rows: Vec<Span<'static>> = paint_markdown(&ui, "正文 **重点** 与 @bob", base, 80)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .collect();
+        let plain = rows
+            .iter()
+            .find(|span| span.content.trim() == "正文")
+            .expect("plain span");
+        assert_eq!(plain.style.fg, Some(ui.palette.body), "正文应比纯白暗一档");
+        let bold = rows
+            .iter()
+            .find(|span| span.content.as_ref() == "重点")
+            .expect("bold span");
+        assert_eq!(
+            bold.style.fg,
+            Some(ui.palette.self_corner),
+            "加粗应升到纯白"
+        );
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        let mention = rows
+            .iter()
+            .find(|span| span.content.as_ref() == "@bob")
+            .expect("mention span");
+        assert_eq!(mention.style.fg, Some(ui.palette.mention), "提及颜色不被正文改写");
+        // 三档必须真的分得开，否则压暗没有意义。
+        assert_ne!(ui.palette.body, ui.palette.summary);
+        assert_ne!(ui.palette.body, ui.palette.self_corner);
     }
 
     #[test]

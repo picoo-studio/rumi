@@ -359,7 +359,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
                 contents.push((bubble.status.clone(), ui.palette.summary, false));
             }
             if !bubble.text.is_empty() {
-                contents.push((bubble.text.clone(), ui.palette.self_corner, false));
+                contents.push((bubble.text.clone(), ui.palette.body, false));
             }
         }
         for step in &task.steps {
@@ -397,7 +397,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
             }
         }
         if !task.result.is_empty() && !contents.iter().any(|(text, _, _)| text == &task.result) {
-            contents.push((task.result.clone(), ui.palette.self_corner, false));
+            contents.push((task.result.clone(), ui.palette.body, false));
         }
         for (text, color, single_line) in contents {
             for line in text.lines() {

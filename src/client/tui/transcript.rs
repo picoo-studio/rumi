@@ -940,7 +940,7 @@ fn render_bubble(
         let style = if b.phase == Phase::Error {
             Style::default().fg(ui.palette.err)
         } else {
-            Style::default().fg(ui.palette.self_corner)
+            Style::default().fg(ui.palette.body)
         };
         let part = paint_body(ui, &body, style, wrap_w);
         // 折行后按这一条里最长的一行，不按最后一行。
