@@ -781,19 +781,13 @@ impl Inner {
                     )?
                     .ok_or("任务已并入现有任务，未新建任务")?;
                 // 验收项前移：建卡时就落库，否则完成门禁一直到收尾才第一次看到验收清单。
-                let clearance = if acceptance.is_empty() {
-                    String::new()
-                } else {
-                    match crate::dispatch_log::task::load(&self.data, &task_id) {
-                        Some(mut rec) => {
-                            rec.acceptance = acceptance;
-                            match crate::dispatch_log::task::save(&self.data, &rec) {
-                                Ok(()) => String::new(),
-                                Err(error) => format!("验收项未写入：{error}"),
-                            }
-                        }
-                        None => "验收项未写入：任务记录不可读".to_string(),
-                    }
+                let clearance = match crate::dispatch_log::task::write_acceptance(
+                    &self.data,
+                    &task_id,
+                    &acceptance,
+                ) {
+                    Ok(()) => String::new(),
+                    Err(error) => format!("验收项未写入：{error}"),
                 };
                 let mut out = serde_json::json!({
                     "task_id": task_id,

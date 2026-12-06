@@ -500,6 +500,19 @@ impl Inner {
         match self.assign(&runner, Scope::Room, &owner, None, text, flags) {
             Some(job_id) => {
                 run.task_id = job_id;
+                // 定义里的验收项同样前移进任务记录：cron 卡收尾要走同一道 verify 门禁。
+                if !def.card.acceptance.is_empty() {
+                    if let Err(error) = crate::dispatch_log::task::write_acceptance(
+                        &self.data,
+                        &run.task_id,
+                        &def.card.acceptance,
+                    ) {
+                        crate::log_err(
+                            &self.data,
+                            &format!("定时任务「{}」验收项未写入：{error}", def.name),
+                        );
+                    }
+                }
                 // 后台 lane：只广播系统消息，主会话 hist.json 零新增。
                 self.note_live(&format!(
                     "⏰ 定时任务「{}」开始运行{}",

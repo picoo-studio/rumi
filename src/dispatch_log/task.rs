@@ -1119,6 +1119,19 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 验收项前移：建卡当场就把验收清单落进任务记录，否则完成门禁到收尾才第一次看到它。
+/// cron 派发与 task 工具共用这一处写入口，避免两边的落库口径漂移。
+pub fn write_acceptance(data: &Path, id: &str, acceptance: &[String]) -> Result<(), String> {
+    if acceptance.is_empty() {
+        return Ok(());
+    }
+    let Some(mut rec) = load(data, id) else {
+        return Err("任务记录不可读".into());
+    };
+    rec.acceptance = acceptance.to_vec();
+    save(data, &rec).map_err(|error| error.to_string())
+}
+
 pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     if !safe(id) {
         return None;
