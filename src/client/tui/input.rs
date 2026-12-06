@@ -412,6 +412,7 @@ pub(super) fn handle_key(
                         && frame::in_transcript(ui, mouse.column, mouse.row)
                         && !hand_error(ui, net_tx, mouse.column, mouse.row)
                         && !click_notice(ui, mouse.column, mouse.row)
+                        && !click_link(ui, net_tx, mouse.column, mouse.row)
                         && !click_reply(ui, mouse.column, mouse.row)
                     {
                         click_name(ui, mouse.column, mouse.row);
@@ -806,6 +807,33 @@ pub(super) fn click_notice(ui: &mut UiState, col: u16, row: u16) -> bool {
         ui.notice_open.insert(key);
     }
     ui.notice_focus = Some(key);
+    true
+}
+
+/// 点聊天正文里的可点词条：任务号跳卡、笔记全名跳篇、AIDE 会话号开会话页。
+pub(super) fn click_link(
+    ui: &mut UiState,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    col: u16,
+    row: u16,
+) -> bool {
+    let Some(link) = ui
+        .link_marks
+        .iter()
+        .find(|hit| row == hit.y && col >= hit.x && col < hit.x.saturating_add(hit.w))
+        .map(|hit| hit.link.clone())
+    else {
+        return false;
+    };
+    // 任务与笔记都住在 Ruminations 页：先切页再跳，点完直接看到落点。
+    // 网址与 AIDE 会话只交给外部打开，不打断当前对话。
+    if matches!(
+        link.kind,
+        super::dictionary::LinkKind::Note | super::dictionary::LinkKind::Task
+    ) {
+        tasks::set_page(ui, tasks::Page::Tasks);
+    }
+    tasks::follow_dict_link(ui, net_tx, &link);
     true
 }
 

@@ -163,6 +163,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
         notice_marks: Vec::new(),
+        link_marks: Vec::new(),
         notice_open: Default::default(),
         notice_focus: None,
         dictionary: dictionary::Dictionary::default(),

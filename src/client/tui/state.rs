@@ -129,6 +129,7 @@ pub(super) struct UiState {
     pub(super) name_marks: Vec<NameHit>,
     /// 折叠通知行的可点区域（点一下展开/折回）。
     pub(super) notice_marks: Vec<NoticeHit>,
+    pub(super) link_marks: Vec<LinkHit>,
     /// 已展开的通知（键见 `transcript::notice_key`）；空 = 全部保持折叠。
     pub(super) notice_open: std::collections::HashSet<u64>,
     /// 刚点过的通知：选中行后按 `t` 跳它的卡。
@@ -171,6 +172,14 @@ pub(super) struct NoticeHit {
     pub(super) w: u16,
     /// 通知的稳定键，对应 `UiState::notice_open`。
     pub(super) key: u64,
+}
+
+/// 聊天正文里一个可点词条在屏幕上的位置：任务号、笔记全名、AIDE 会话号、网址。
+pub(super) struct LinkHit {
+    pub(super) x: u16,
+    pub(super) y: u16,
+    pub(super) w: u16,
+    pub(super) link: crate::client::tui::dictionary::DictLink,
 }
 
 /// 开关 `notes.inline_links`：任务详情与笔记详情的行内链接，默认开。

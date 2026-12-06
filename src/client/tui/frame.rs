@@ -109,6 +109,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
             key: m.key,
         })
         .collect();
+    ui.link_marks = window
+        .links
+        .into_iter()
+        .map(|m| super::LinkHit {
+            x: work.x.saturating_add(m.col),
+            y: work.y.saturating_add((m.line - start) as u16),
+            w: m.w,
+            link: m.link,
+        })
+        .collect();
 
     let content_length = layout.total;
     let window = window.lines;

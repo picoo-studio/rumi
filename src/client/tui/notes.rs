@@ -762,6 +762,28 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         )),
         Line::default(),
     ];
+    // frontmatter 的 links：显式登记的跳转入口，按 `<kind> <ref>` 解析，认不出的 kind 忽略。
+    let mut front_hits: Vec<(usize, u16, u16, DictLink)> = Vec::new();
+    let declared: Vec<DictLink> = crate::agent::tools::note::note_links(&content)
+        .into_iter()
+        .filter_map(|(kind, target)| super::dictionary::dict_link_from_frontmatter(&kind, &target))
+        .collect();
+    if !declared.is_empty() {
+        lines.push(super::detail::section_header("链接", &ui.palette));
+        for link in declared {
+            let row = lines.len();
+            let text = format!("› {}", dict_link_label(&link));
+            let cell_width = unicode_width::UnicodeWidthStr::width(text.as_str()).min(u16::MAX as usize) as u16;
+            lines.push(Line::from(Span::styled(
+                text,
+                Style::default()
+                    .fg(ui.palette.mention)
+                    .add_modifier(Modifier::UNDERLINED),
+            )));
+            front_hits.push((row, 0, cell_width, link));
+        }
+        lines.push(Line::default());
+    }
     let linked = linked_task_ids(records, &entry.name);
     let mut body: Vec<Line<'static>> = Vec::new();
     let mut link_rows: Vec<(usize, u16, u16, DictLink)> = Vec::new();
@@ -866,6 +888,23 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             super::tasks::Action::DictLink(link),
         ));
     }
+    for (row, col, cell_width, link) in front_hits {
+        let Some(&first) = painted.row_of.get(row) else {
+            continue;
+        };
+        if first < painted.start || first >= painted.start.saturating_add(view) {
+            continue;
+        }
+        ui.tasks.hits.push((
+            Rect {
+                x: painted.body.x.saturating_add(col),
+                y: painted.body.y + (first - painted.start) as u16,
+                width: cell_width,
+                height: 1,
+            },
+            super::tasks::Action::DictLink(link),
+        ));
+    }
     for (row, task_id) in related_hits {
         let Some(&first) = painted.row_of.get(row) else {
             continue;
@@ -882,6 +921,18 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
             },
             super::tasks::Action::JumpTask(task_id),
         ));
+    }
+}
+
+/// 一条登记链接在笔记页上的短标签：一眼看出跳到哪，不把整条网址铺出来。
+fn dict_link_label(link: &DictLink) -> String {
+    match &link.kind {
+        LinkKind::Note => format!("笔记 {}", link.target),
+        LinkKind::Task => format!("任务 {}", link.target),
+        LinkKind::Session => format!("AIDE 会话 {}", link.target),
+        LinkKind::Url => link.target.clone(),
+        LinkKind::Cmd => format!("命令 {}", link.target),
+        LinkKind::Other(kind) => format!("{kind} {}", link.target),
     }
 }
 

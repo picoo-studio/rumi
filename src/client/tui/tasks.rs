@@ -827,6 +827,7 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
     ui.ask_marks.clear();
     ui.reply_marks.clear();
     ui.name_marks.clear();
+    ui.link_marks.clear();
     ui.tasks.hits.clear();
 }
 
@@ -1884,9 +1885,9 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
     ui.tasks.marked.clear();
 }
 
-/// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器。
-/// cmd/session 一类只提示不执行，避免点一下就跑命令。
-fn follow_dict_link(
+/// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器，
+/// AIDE 会话 -> 浏览器跳到会话页；cmd 一类只提示不执行，避免点一下就跑命令。
+pub(super) fn follow_dict_link(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
     link: &super::dictionary::DictLink,
@@ -1900,10 +1901,81 @@ fn follow_dict_link(
             };
         }
         LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, net, &link.target),
-        LinkKind::Session => ui.toast = format!("AIDE 会话 {}", link.target),
+        LinkKind::Session => open_aide_session(ui, &link.target),
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
         LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
     }
+}
+
+/// AIDE 会话链接落地：找得到会话页网址就交给浏览器，找不到就说清楚缺什么，不静默。
+///
+/// 网址来源按顺序取：链接本身就是网址 -> 任务卡上 kind=aide 的登记（`ref` 对得上）
+/// -> 任务正文里带 `sessionId=<id>` 的 AIDE 网址。三处都没有就只报缺口，不乱跳。
+fn open_aide_session(ui: &mut UiState, target: &str) {
+    let wanted = target.trim();
+    if wanted.is_empty() {
+        ui.toast = "AIDE 会话 id 为空".into();
+        return;
+    }
+    let url = if super::term_links::is_external_url(wanted) {
+        Some(wanted.to_string())
+    } else {
+        aide_session_url(ui, wanted)
+    };
+    match url {
+        Some(url) => {
+            ui.toast = match super::term_links::open_in_browser(&url) {
+                Ok(()) => format!("已打开 AIDE 会话 {wanted}"),
+                Err(error) => error,
+            };
+        }
+        None => {
+            ui.toast = format!(
+                "找不到 AIDE 会话 {wanted} 的跳转网址：任务卡上没有登记带 sessionId 的链接"
+            )
+        }
+    }
+}
+
+/// 任务记录里找这个 AIDE 会话的可打开网址：先看登记的外链，再扫任务正文。
+fn aide_session_url(ui: &UiState, session_id: &str) -> Option<String> {
+    for task in ui.tasks.records() {
+        for link in &task.external_links {
+            if link.kind.eq_ignore_ascii_case("aide")
+                && (link.r#ref == session_id || link.r#ref.ends_with(session_id))
+                && super::term_links::is_external_url(&link.open)
+            {
+                return Some(link.open.clone());
+            }
+        }
+        if let Some(url) = aide_url_in_text(&task.goal, session_id) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// 任务正文里的 AIDE 网址：`sessionId=<id>` 命中即取整条，与 hub 侧提取链接同一口径。
+fn aide_url_in_text(text: &str, session_id: &str) -> Option<String> {
+    for token in text.split_whitespace().map(|token| {
+        token.trim_end_matches(|ch: char| {
+            !ch.is_ascii_alphanumeric() && !"?&=/_-.%".contains(ch)
+        })
+    }) {
+        if !token.starts_with("https://aide.maxiot.com/") || !token.contains("?") {
+            continue;
+        }
+        let Some((_, query)) = token.split_once("?") else {
+            continue;
+        };
+        if query.split("&").any(|pair| {
+            pair.split_once("=")
+                .is_some_and(|(key, value)| key == "sessionId" && value == session_id)
+        }) {
+            return Some(token.to_string());
+        }
+    }
+    None
 }
 
 /// 先按任务 id、再按任务标题精确匹配，最后退到同名笔记。

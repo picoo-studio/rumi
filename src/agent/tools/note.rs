@@ -687,6 +687,30 @@ pub(crate) fn order_notes(left: (&str, i64, i64), right: (&str, i64, i64)) -> st
         .then_with(|| left_stem.cmp(right_stem))
 }
 
+/// frontmatter `links:` 的跳转登记：`<kind> <ref>`，多组用分号或逗号隔开。
+///
+/// kind 对齐任务外链的取值（note / task / url / aide）；认不出的整条丢掉，
+/// 不因为一行写坏就把整篇笔记的入口藏起来。
+pub(crate) fn note_links(content: &str) -> Vec<(String, String)> {
+    let (fields, _body) = rule_notes::split_frontmatter(content);
+    let Some(raw) = fields.get("links") else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    for entry in raw.split(|ch: char| ch == ';' || ch == ',') {
+        let mut parts = entry.split_whitespace();
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        let target = parts.collect::<Vec<_>>().join(" ");
+        if target.is_empty() {
+            continue;
+        }
+        links.push((kind.to_ascii_lowercase(), target));
+    }
+    links
+}
+
 /// 读 frontmatter 的 `priority:`：认不出（无 frontmatter、写坏、文件读不了）一律 0，
 /// 排序退化回名字序，不因为坏字段把条目藏起来。
 fn note_priority(path: &Path) -> i64 {

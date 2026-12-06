@@ -13,7 +13,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::client::theme::Palette;
 use rumi_core::protocol::{hhmm, Phase, RUMI, STOPPED};
 
-use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, wrap_spans_hanging, PROMPT};
+use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
+use super::dictionary::DictLink;
 use super::progress::TaskIndex;
 use super::{visible, Bubble, Kind, UiState, View};
 
@@ -69,6 +70,8 @@ struct Block {
     replies: Vec<ReplyMark>,
     names: Vec<NameMark>,
     notices: Vec<NoticeMark>,
+    /// 正文里可点的任务号、笔记名、AIDE 会话号（行号相对本段首行）。
+    links: Vec<LinkMark>,
 }
 
 /// 视口里的内容：行已经裁好，可点区域带全局行号。
@@ -79,6 +82,8 @@ pub(super) struct Window {
     pub(super) names: Vec<NameMark>,
     /// 折叠通知的可点区域（行号是全局行号）。
     pub(super) notices: Vec<NoticeMark>,
+    /// 正文里可点的词条链接（行号是全局行号）。
+    pub(super) links: Vec<LinkMark>,
 }
 
 impl Transcript {
@@ -90,6 +95,7 @@ impl Transcript {
             replies: Vec::new(),
             names: Vec::new(),
             notices: Vec::new(),
+            links: Vec::new(),
         };
         if height == 0 || self.total == 0 {
             return out;
@@ -141,6 +147,15 @@ impl Transcript {
                 let line = block.start + mark.line;
                 if line >= start && line < end {
                     out.notices.push(NoticeMark {
+                        line,
+                        ..mark.clone()
+                    });
+                }
+            }
+            for mark in &block.body.links {
+                let line = block.start + mark.line;
+                if line >= start && line < end {
+                    out.links.push(LinkMark {
                         line,
                         ..mark.clone()
                     });
@@ -249,6 +264,7 @@ impl<'a> Builder<'a> {
                 replies: Vec::new(),
                 names: Vec::new(),
                 notices: Vec::new(),
+                links: Vec::new(),
             }),
         }
     }
@@ -288,6 +304,8 @@ fn global_key(ui: &UiState) -> u64 {
     ui.name.hash(&mut hasher);
     ui.peers.hash(&mut hasher);
     ui.dictionary.fingerprint().hash(&mut hasher);
+    // 行内链接开关会影响正文里的可点词条，关掉与开着必须分开缓存。
+    ui.note_links.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -352,6 +370,15 @@ pub(super) struct NameMark {
     pub col: u16,
     pub w: u16,
     pub name: String,
+}
+
+/// 正文里一个可点词条：任务号、笔记全名、AIDE 会话号、网址都走这一条路。
+#[derive(Clone)]
+pub(super) struct LinkMark {
+    pub line: usize,
+    pub col: u16,
+    pub w: u16,
+    pub link: DictLink,
 }
 
 struct NameChip {
@@ -495,6 +522,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             replies: Vec::new(),
             names: Vec::new(),
             notices: Vec::new(),
+            links: Vec::new(),
         });
     }
     builder.finish()
@@ -751,6 +779,7 @@ fn render_notice(ui: &UiState, b: &Bubble, cols: usize, open: bool) -> Block {
             w: cols.min(u16::MAX as usize) as u16,
             key: notice_key(b),
         }],
+        links: Vec::new(),
     }
 }
 
@@ -793,6 +822,7 @@ fn render_record(ui: &UiState, b: &Bubble, cols: usize, pending: bool) -> Block 
         replies: Vec::new(),
         names: Vec::new(),
         notices: Vec::new(),
+        links: Vec::new(),
     }
 }
 
@@ -838,6 +868,7 @@ fn render_bubble(
     let mut marks = Vec::new();
     let mut replies = Vec::new();
     let mut names = Vec::new();
+    let mut links = Vec::new();
     let Some(head) = group.first().copied() else {
         return Block {
             lines,
@@ -845,6 +876,7 @@ fn render_bubble(
             replies,
             names,
             notices: Vec::new(),
+            links: Vec::new(),
         };
     };
     let color = speaker_color(&ui.palette);
@@ -931,7 +963,7 @@ fn render_bubble(
         };
         let part = paint_body(ui, &body, style, wrap_w);
         // 折行后按这一条里最长的一行，不按最后一行。
-        let width = part.iter().map(|r| span_width(r)).max().unwrap_or(0);
+        let width = part.iter().map(|r| span_width(&r.spans)).max().unwrap_or(0);
         let ask = ask_for(b);
         parts.push((part, width, ask));
     }
@@ -951,11 +983,15 @@ fn render_bubble(
         let last = parts.len().saturating_sub(1);
         for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
             let block = GAP + width;
+            // 右对齐：正文整块停在右缘，短行左侧补空格，链接列从整块左缘起算。
+            let body_origin = cols.saturating_sub(block) + GAP;
             for row in rows {
+                let cells = super::notes::link_cells(&row);
                 let mut spans = vec![Span::raw(" ".repeat(GAP))];
-                spans.extend(row);
+                spans.extend(row.spans);
                 pad_spans(&mut spans, block);
                 push_side(&mut lines, spans, cols, true);
+                remember_links(&mut links, &lines, body_origin, cells);
             }
             let mut tail = vec![Span::styled(
                 "╰",
@@ -998,15 +1034,20 @@ fn render_bubble(
             let mut rows = rows;
             let last_row = rows.pop();
             for (r, row) in rows.into_iter().enumerate() {
+                let cells = super::notes::link_cells(&row);
                 let mut spans = peer_lead(indent, link_glyph(merged, end && !linked.1, r), color);
-                spans.extend(row);
+                let origin = span_width(&spans);
+                spans.extend(row.spans);
                 push_side(&mut lines, spans, cols, false);
+                remember_links(&mut links, &lines, origin, cells);
             }
             let r = n.saturating_sub(1);
             if end {
                 if let Some(row) = last_row {
+                    let cells = super::notes::link_cells(&row);
                     let mut spans = peer_lead(indent, link_glyph(merged, !linked.1, r), color);
-                    spans.extend(row);
+                    let origin = span_width(&spans);
+                    spans.extend(row.spans);
                     if parked {
                         spans.push(Span::raw("  ".to_string()));
                         spans.push(Span::styled(
@@ -1015,6 +1056,7 @@ fn render_bubble(
                         ));
                     }
                     push_side(&mut lines, spans, cols, false);
+                    remember_links(&mut links, &lines, origin, cells);
                 }
                 if parked || !settled {
                     continue;
@@ -1045,10 +1087,13 @@ fn render_bubble(
             let Some(row) = last_row else {
                 continue;
             };
+            let cells = super::notes::link_cells(&row);
             let mut spans = peer_lead(indent, link_glyph(merged, false, r), color);
-            spans.extend(row);
+            let origin = span_width(&spans);
+            spans.extend(row.spans);
             let Some(text) = ask else {
                 push_side(&mut lines, spans, cols, false);
+                remember_links(&mut links, &lines, origin, cells);
                 continue;
             };
             let ask_w = UnicodeWidthStr::width(ASK);
@@ -1058,8 +1103,10 @@ fn render_bubble(
                 spans.push(ask_button(ui));
                 push_side(&mut lines, spans, cols, false);
                 remember(&mut marks, &lines, at, ask_w, text);
+                remember_links(&mut links, &lines, origin, cells.clone());
             } else {
                 push_side(&mut lines, spans, cols, false);
+                remember_links(&mut links, &lines, origin, cells);
                 if indent + ask_w <= cols {
                     let mut tail = peer_lead(indent, Some("│"), color);
                     tail.push(ask_button(ui));
@@ -1075,6 +1122,7 @@ fn render_bubble(
         replies,
         names,
         notices: Vec::new(),
+        links,
     }
 }
 
@@ -1218,6 +1266,26 @@ fn remember_reply(marks: &mut Vec<ReplyMark>, lines: &[Line], col: usize, w: usi
         w: w as u16,
         text,
     });
+}
+
+/// 把一行正文里的可点词条记下来：`origin` 是正文起始列，列号按它右移。
+fn remember_links(
+    links: &mut Vec<LinkMark>,
+    lines: &[Line<'_>],
+    origin: usize,
+    cells: Vec<(u16, u16, DictLink)>,
+) {
+    let Some(line) = lines.len().checked_sub(1) else {
+        return;
+    };
+    for (col, w, link) in cells {
+        links.push(LinkMark {
+            line,
+            col: origin.saturating_add(col as usize).min(u16::MAX as usize) as u16,
+            w,
+            link,
+        });
+    }
 }
 
 fn remember_names(marks: &mut Vec<NameMark>, lines: &[Line], origin: usize, chips: &[NameChip]) {
@@ -1411,21 +1479,37 @@ fn speaker_color(palette: &Palette) -> Color {
     palette.mention
 }
 
-fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>> {
+/// 对话正文：折行时把可点词条一起带走，供点击命中换算列宽。
+/// 链接开关关着、正文里也没有命中时，渲染与只用 wrap_spans_hanging 逐字节一致。
+fn paint_body(
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    width: usize,
+) -> Vec<super::paint::LinkedRow<DictLink>> {
     let mut rows = Vec::new();
-    for mut line in super::markdown::paint_markdown(ui, text, base, width) {
+    for mut line in super::markdown::paint_markdown_with(ui, text, base, width, ui.note_links) {
         if line.spans.is_empty() {
             line.spans.push(Span::styled(String::new(), base));
+            line.links.push(None);
         }
         if super::markdown::line_plain(&line.spans).starts_with("↩ ") {
             for span in &mut line.spans {
                 span.style = Style::default().fg(ui.palette.dim);
             }
         }
-        rows.extend(wrap_spans_hanging(line.spans, width, line.hang));
+        rows.extend(super::paint::wrap_spans_links_hanging(
+            line.spans,
+            line.links,
+            width,
+            line.hang,
+        ));
     }
     if rows.is_empty() {
-        rows.push(vec![Span::styled(String::new(), base)]);
+        rows.push(super::paint::LinkedRow {
+            spans: vec![Span::styled(String::new(), base)],
+            links: vec![None],
+        });
     }
     rows
 }

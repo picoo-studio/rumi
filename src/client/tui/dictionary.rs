@@ -61,6 +61,28 @@ pub(super) struct DictLink {
     pub target: String,
 }
 
+/// 笔记 frontmatter `links:` 里的一种登记，转成可点的词条链接。
+///
+/// 只认能落地的四类：note 跳篇、task 跳卡、url 开浏览器、aide 开会话页；
+/// 其余 kind（pr、branch、llm 一类只是标记）忽略，不报错也不画死链。
+pub(super) fn dict_link_from_frontmatter(kind: &str, target: &str) -> Option<DictLink> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "note" => LinkKind::Note,
+        "task" => LinkKind::Task,
+        "url" => LinkKind::Url,
+        "aide" | "session" => LinkKind::Session,
+        _ => return None,
+    };
+    Some(DictLink {
+        kind,
+        target: target.to_string(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct DictEntry {
     pub term: String,

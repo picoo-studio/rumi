@@ -694,6 +694,36 @@ fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     Some((i, &text[at..i]))
 }
 
+/// AIDE 会话号形态（如 `SES_2129031078013440000`）：`SES_` 后 6–32 位数字，两侧非词字符。
+/// 与任务号同一套边界规则，`SI261124-0076157`、`SES_12` 一类不会误认。
+fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    const PREFIX: &str = "SES_";
+    if at >= text.len() || !text.is_char_boundary(at) || !text[at..].starts_with(PREFIX) {
+        return None;
+    }
+    if text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let head = at + PREFIX.len();
+    let mut i = head;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digits = i - head;
+    if !(6..=32).contains(&digits) {
+        return None;
+    }
+    if bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        return None;
+    }
+    Some((i, &text[at..i]))
+}
+
 /// 任务详情正文用：只认笔记全名与任务号两类，其余文字原样保留（不高亮普通词条）。
 pub(super) fn linked_plain_spans(
     ui: &UiState,
@@ -729,6 +759,17 @@ pub(super) fn linked_plain_spans(
                         end,
                         DictLink {
                             kind: LinkKind::Task,
+                            target: id.to_string(),
+                        },
+                    )
+                })
+            })
+            .or_else(|| {
+                session_id_at(text, i).map(|(end, id)| {
+                    (
+                        end,
+                        DictLink {
+                            kind: LinkKind::Session,
                             target: id.to_string(),
                         },
                     )
@@ -822,6 +863,21 @@ fn paint_inline(
                     Span::styled(text[i..end].to_string(), term_style),
                     Some(DictLink {
                         kind: LinkKind::Task,
+                        target: id.to_string(),
+                    }),
+                ));
+                i = end;
+                plain = end;
+                continue;
+            }
+            if let Some((end, id)) = session_id_at(text, i) {
+                if plain < i {
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
+                }
+                spans.push((
+                    Span::styled(text[i..end].to_string(), term_style),
+                    Some(DictLink {
+                        kind: LinkKind::Session,
                         target: id.to_string(),
                     }),
                 ));
@@ -948,6 +1004,17 @@ fn dict_link_from_dest(dest: &str) -> Option<DictLink> {
         }
         return Some(DictLink {
             kind: LinkKind::Task,
+            target: id.to_string(),
+        });
+    }
+    if let Some(id) = value.strip_prefix("rumi-session:") {
+        let id = id.replace("%20", " ");
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        return Some(DictLink {
+            kind: LinkKind::Session,
             target: id.to_string(),
         });
     }
