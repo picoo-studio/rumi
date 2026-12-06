@@ -191,12 +191,13 @@ fn default_compact_at_tokens() -> u64 {
 /// 规则块注入上限。运行期以 `~/.rumi/llm.json` 的 `rule_notes_preamble_max_chars` 为准，
 /// 这里只是没配时的缺省；`scripts/fact-check.py` 也按同一顺序取值，不另抄一份。
 ///
-/// 取 2200 的判据是「条数」，不是字数（2026-12-06 实测，17 篇 R-、130 个序号章节）：
-/// - 上限 5600：17 篇 130 条全进，3912 字，但 130 条判定机会对单条遵循率是负担。
-/// - 上限 2200：进 9 篇 67 条，约 2000 字，落在「60～80 条」这段；其余 8 篇整篇不进，
-///   块尾逐个点名，模型据此决定要不要 `rumi_note get`。
+/// 取 5600 的判据是「全量必进」：上限 5600 时 17 篇 R- 的 130 个序号章节全部进块
+/// （`scripts/fact-check.py` 报 3976/5600 字），不再出现「整篇默认未加载」；
+/// 代价是每会话多约 3.5k token。
+/// 上限 2200 时只进 9 篇 67 条，其余 8 篇整篇不进、只在块尾点名，模型要靠 `rumi_note get`
+/// 才看得到全文——2026-12-06 用户判定这是缺陷，故抬到 5600。
 /// 加一篇约 +200～300 字，超预算从末尾整篇丢，所以上限要按「篇数×每篇条目」估，不按篇数估。
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_200;
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
 
 pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
 /// 章节首句截断：0 ＝ 条目只出章节标题。
