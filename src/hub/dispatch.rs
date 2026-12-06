@@ -456,9 +456,12 @@ impl Inner {
                 .get(job_id)
                 .is_some_and(|job| job.life == Life::Inflight)
         });
+        // 暂停的卡还挂着一个 held 的 job：也算没有运行体，追问要把它拉起来而不是投进去。
+        let held = live_job
+            .as_ref()
+            .is_some_and(|job_id| self.jobs.get(job_id).is_some_and(|job| job.held));
         // 卡上没有运行体（待开始／暂停）：追问不是投递，是「带上输入重启」。
-        let restart = live_job
-            .is_none()
+        let restart = (live_job.is_none() || held)
             .then(|| Self::restart_action(record.status.as_str()))
             .flatten();
         // 没在跑但卡上已有排队的一轮：不重启（会多拉出一轮），只把要求并进卡。
@@ -493,10 +496,12 @@ impl Inner {
                     ))
                 }
                 Err(error) => {
-                    crate::log_err(
-                        &self.data,
-                        &format!("追问重启 {id} 未成，退回续跑一轮：{error}"),
-                    );
+                    crate::log_err(&self.data, &format!("追问重启 {id} 未成：{error}"));
+                    // 暂停中的卡还挂着 held 的 job：这时候再走下面的「续跑一轮」会多拉出一轮，
+                    // 宁愿把原因交回去，也不让同一张卡两份活并行。
+                    if held {
+                        return Err(format!("追问没能重启任务 {id}：{error}"));
+                    }
                 }
             }
         }
