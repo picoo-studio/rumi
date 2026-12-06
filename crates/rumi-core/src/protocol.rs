@@ -1534,9 +1534,32 @@ impl ServerMsg {
     }
 }
 
+/// 回灌正文前的设备目标前缀是路由，不是内容：`*/<device>/<agent>：` 或 `*/<device>/<agent>: `。
+/// 只剥认得出的那种：前缀得是设备目标，剥完还得是任务回报的样子，
+/// 免得把用户自己打的、正文里恰好含 `*/` 的话当成回灌。
+pub fn strip_relay_prefix(text: &str) -> &str {
+    let t = text.trim();
+    let Some((head, rest)) = t.split_once('：').or_else(|| t.split_once(": ")) else {
+        return t;
+    };
+    if !is_device_agent_target(head) {
+        return t;
+    }
+    let rest = rest.trim();
+    if tag_body(rest).is_empty() && task_id_body(rest).is_empty() {
+        return t;
+    }
+    rest
+}
+
 /// 旧记录没有 `tag` 时按文本前缀回退归类，读起来与新版一致。
 /// `assign` 不参与回退：旧记录里没有它的痕迹，多认一档只会误判。
 pub fn legacy_tag(text: &str) -> &'static str {
+    tag_body(strip_relay_prefix(text))
+}
+
+/// 同 `legacy_tag`，只是自己不再剥前缀，供 `strip_relay_prefix` 判剥后的正文。
+fn tag_body(text: &str) -> &'static str {
     let t = text.trim();
     if t.starts_with("从 ") && t.contains(" 收到：") {
         return TAG_DISPATCH;
@@ -1552,6 +1575,11 @@ pub fn legacy_tag(text: &str) -> &'static str {
 
 /// 旧记录里能认出来的卡号（`已建卡 <id>`、`任务 <id>`、`已并入 <id>`）；没有时为空串。
 pub fn legacy_task_id(text: &str) -> String {
+    task_id_body(strip_relay_prefix(text))
+}
+
+/// 同 `legacy_task_id`，只是自己不再剥前缀，供 `strip_relay_prefix` 判剥后的正文。
+fn task_id_body(text: &str) -> String {
     let t = text.trim();
     for prefix in ["已建卡 ", "已并入 ", "上一件事已转任务 "] {
         if let Some(rest) = t.strip_prefix(prefix) {

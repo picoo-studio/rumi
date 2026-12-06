@@ -722,7 +722,11 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
         return true;
     }
     // 旧记录没有 tag：只对系统记录按前缀回退，别把人的话认成通知。
-    b.kind == Kind::Sys && !rumi_core::protocol::legacy_tag(&b.text).is_empty()
+    // 顶着设备目标的回灌走同一档：地址剥掉后认得回报特征（任务结果、建卡回报）才折，
+    // 用户自己打的、正文里恰好含 `*/` 的话剥不动，仍按气泡渲染。
+    let relay = rumi_core::protocol::strip_relay_prefix(&b.text);
+    (b.kind == Kind::Sys || relay.len() != b.text.trim().len())
+        && !rumi_core::protocol::legacy_tag(&b.text).is_empty()
 }
 
 /// 这一条是不是某张卡的回灌结论：认得出卡、且这轮不是聊天 lane。
@@ -762,9 +766,9 @@ fn notice_title(index: &TaskIndex<'_>, card: &str) -> Option<String> {
     (!title.is_empty()).then(|| title.to_string())
 }
 
-/// 通知正文：去掉行首的 @执行者，那只是路由，不是内容。
+/// 通知正文：去掉行首的设备目标与 @执行者，那只是路由，不是内容。
 fn notice_body(b: &Bubble) -> &str {
-    let text = b.text.trim();
+    let text = rumi_core::protocol::strip_relay_prefix(b.text.trim());
     match text.strip_prefix('@').and_then(|rest| rest.split_once(' ')) {
         Some((name, rest)) if !name.is_empty() && !rest.trim().is_empty() => rest.trim(),
         _ => text,
