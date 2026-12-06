@@ -169,23 +169,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             ("/cron", "对话管理"),
         ]);
     } else if tasks {
-        // 顺序即使用频率：先导航，再切页，再状态控制，最后是低频的删除/改派。
-        let events = if super::tasks::events_open(ui) {
-            "回详情"
-        } else {
-            "事件"
-        };
-        actions.extend([
-            ("↑↓", "选择"),
-            ("tab", "切页"),
-            ("␣", toggle),
-            ("esc", "退输入"),
-            ("v", events),
-            ("dd", "删除"),
-            ("r", "改派"),
-        ]);
-        if let Some(label) = super::tasks::thinking_toggle_label(ui) {
-            actions.push(("t", label));
+        // 提示行只留导航与切页：低频键（esc／v／dd／r／t）键位照旧，只是不再占提示位。
+        // 事件面板开着时留一条退出提示，否则进得去出不来。
+        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", toggle)]);
+        if super::tasks::events_open(ui) {
+            actions.push(("v", "回详情"));
         }
     } else if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);

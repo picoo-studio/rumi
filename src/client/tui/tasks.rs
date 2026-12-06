@@ -3328,19 +3328,6 @@ fn inline_link_hits(
     hits
 }
 
-pub(super) fn thinking_toggle_label(ui: &UiState) -> Option<&'static str> {
-    if !ui.tasks.thinking_toggle {
-        return None;
-    }
-    Some(
-        if ui.tasks.expanded_thinking.as_ref() == ui.tasks.selected.as_ref() {
-            "收起推理"
-        } else {
-            "展开推理"
-        },
-    )
-}
-
 fn is_thinking_step(step_text: &str) -> bool {
     step_text.contains("轮推理") || step_text.contains("轮思路")
 }
