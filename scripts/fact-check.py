@@ -9,6 +9,8 @@
   shape   R- 是否缺 summary/date、是否有篇越过体量线
   name    篇名只能用汉字/字母/数字/空格/._-，不能带括号，不能以「-续」续命
   field   frontmatter 字段：P- 不写 priority/status；priority 必须是整数；规则篇必须 entry: true
+  section R- 正文能否进开场：无 `## 序号 概念` 章节则整篇只出一行 summary；
+          非序号 `##` 章节与无首句的序号章节都不进开场（等于判据没写）
   assert  登记过的可重算断言（笔记原文 ＋ 一条命令 ＋ 期望输出）重算一遍
   compact 上下文回收是否真在发生（--compact，数转写里的 rig.memory 事件）
 
@@ -218,7 +220,22 @@ def _lead_of(line: str, lead_max: int) -> str:
     head = body.split("\u3002")[0]
     if len(head) < 6:
         head = body
-    return clip_to(head, lead_max)
+    return clip_clause(head, lead_max)
+
+
+def clip_clause(text: str, limit: int) -> str:
+    """与 rule_notes::clip_clause 同判据：超长先回退到停顿标点，不在词中间切。"""
+    trimmed = " ".join(text.split())
+    if limit == 0 or not trimmed:
+        return ""
+    if len(trimmed) <= limit:
+        return trimmed
+    stops = "，、；： "
+    window = trimmed[:limit]
+    pos = max((window.rfind(ch) for ch in stops), default=-1)
+    if pos + 1 > limit // 2:
+        return trimmed[:pos]
+    return trimmed[: limit - 1] + "…"
 
 
 def _sections(text: str, lead_max: int) -> list[tuple[str, str]]:
@@ -428,6 +445,72 @@ def sha256_of(path: str) -> str:
         return hashlib.sha256(fh.read()).hexdigest()
 
 
+# 不进开场是设计的 `##` 章节：出处、附注、背景不是判据。写在这里等于豁免，
+# 别的非序号章节一律报，因为 hub 只收「序号＋概念」式章节名（rule_notes.rs::is_index_section）。
+SECTION_PASSTHROUGH = {"来源", "附注", "背景"}
+
+
+def _body_of(text: str) -> str:
+    if text.startswith("---"):
+        parts = text.split("\n---", 1)
+        if len(parts) == 2:
+            return parts[1]
+    return text
+
+
+def check_sections(notes: dict) -> list[dict]:
+    """章节是开场注入的唯一来源：没有 `## 序号 概念`，正文一个字都进不去。
+
+    2026-12-06 起开场默认形态是章节（`src/agent/rule_notes.rs::Mode::Outline`）：
+    每篇一节、条目取序号章节＋该节首句。判据写成散文段或 `1.` 列表，hub 不报错、
+    也不注入——这类漏没有声音，所以在这里数出来。
+    """
+    out = []
+    for stem, note in notes.items():
+        if note["archived"] or not stem.startswith("R-"):
+            continue
+        if str(note["fm"].get("status", "")).strip() in RETIRED_STATUS:
+            continue
+        body = _body_of(note["text"])
+        heads = [ln.rstrip()[3:].strip() for ln in body.splitlines() if ln.startswith("## ")]
+        numbered = [h for h in heads if _is_index_section(h)]
+        if not numbered:
+            if note["fm"].get("summary"):
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem} 没有 `## 序号 概念` 章节，开场只注入一行 summary"
+                                      f"（正文 {len(body)} 字不进）；改成分节即进开场"})
+            elif len(body) > 600:
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem} 既无序号章节也无 summary：{len(body)} 字正文整篇不进开场"})
+            continue
+        for head in heads:
+            if _is_index_section(head) or head in SECTION_PASSTHROUGH:
+                continue
+            out.append({"kind": "section", "note": stem,
+                        "detail": f"{stem} 的 `## {head}` 不是序号章节，开场不进："
+                                  f"判据写在这里等于没写（要豁免就改名成 来源/附注/背景）"})
+        for title, lead in _sections(note["text"], SECTION_LEAD_MAX):
+            if not lead:
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem} 的 `## {title}` 没有首句（首行是空行/表格/标题），"
+                                      f"开场只剩章节名"})
+    return out
+
+
+def clipped_leads(notes: dict) -> list[tuple[str, str, int]]:
+    """首句超长被截的条目：`(篇, 章节, 原句字数)`。--budget 里报数，不当漂移。"""
+    out = []
+    for stem, note in notes.items():
+        if note["archived"] or not stem.startswith("R-"):
+            continue
+        if str(note["fm"].get("status", "")).strip() in RETIRED_STATUS:
+            continue
+        for title, lead in _sections(note["text"], SECTION_LEAD_MAX):
+            if lead.endswith("…"):
+                out.append((stem, title, len(lead)))
+    return out
+
+
 def check_summary(notes: dict) -> list[dict]:
     """summary 是开场总览的唯一内容，写成什么样就注入什么样，除了长度。
 
@@ -569,6 +652,7 @@ def main() -> int:
         notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
     findings = (check_refs(notes) + check_sizes(notes) + check_shape(notes)
                 + check_names(notes) + check_fields(notes) + check_summary(notes)
+                + check_sections(notes)
                 + check_agents(notes)
                 + check_assertions(notes, args.assertions))
     budget_findings, info = check_budget(notes, show=args.budget)
@@ -593,7 +677,7 @@ def main() -> int:
                   f"输入 p50 {compact.get('p50_tokens_before', '-')} token"
                   f"／峰值 {compact.get('max_tokens_before', '-')} token")
         for kind in ("ref", "size", "budget", "shape", "meta", "name", "field",
-                     "summary", "agent", "assert"):
+                     "summary", "section", "agent", "assert"):
             for f in by_kind.get(kind, []):
                 print(f"  [{kind}] {f['detail']}")
     return 1 if (args.strict and findings) else 0

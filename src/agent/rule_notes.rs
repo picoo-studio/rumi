@@ -234,7 +234,30 @@ fn lead_of(line: &str, lead_max: usize) -> String {
     let body = body.replace("**", "").replace('`', "");
     let head = body.split('\u{3002}').next().unwrap_or(body.as_str());
     let head = if head.chars().count() >= 6 { head } else { body.as_str() };
-    clip(head, lead_max)
+    clip_clause(head, lead_max)
+}
+
+/// 首句超长时按停顿标点回退，不在词中间硬切：模型读到「三类按动作分：不做、问、自决」
+/// 比「三类按动作分：不做、问、自…」有用。停顿标点太靠前（不足半宽）或根本没有，
+/// 才退回硬切加省略号——宁可短，不留半句。
+fn clip_clause(text: &str, max_chars: usize) -> String {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed;
+    }
+    const STOPS: [char; 5] = ['，', '、', '；', '：', ' '];
+    if let Some(pos) = chars[..max_chars].iter().rposition(|c| STOPS.contains(c)) {
+        if pos + 1 > max_chars / 2 {
+            return chars[..pos].iter().collect();
+        }
+    }
+    let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+    out.push('…');
+    out
 }
 
 pub(crate) fn note_stem(name: &str) -> &str {
@@ -681,6 +704,19 @@ mod tests {
             "预算够就不该报略过"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lead_falls_back_to_pause_instead_of_cutting_mid_phrase() {
+        let line = "三类按动作分：不做、问、自决；固定顺序判，命中即停，后面还有很长很长的解释";
+        let got = lead_of(line, 28);
+        assert!(got.starts_with("三类按动作分"), "{got}");
+        assert!(!got.contains('…'), "有停顿标点就不该硬切：{got}");
+        assert!(got.chars().count() <= 28, "{got}");
+        // 停顿标点太靠前（不足半宽）时宁可硬切加省略号，也不交回一句过短的开头。
+        let dense = "没有标点的一长串文字没有标点的一长串文字没有标点的一长串文字";
+        let got = lead_of(dense, 12);
+        assert!(got.ends_with('…') && got.chars().count() == 12, "{got}");
     }
 
     #[test]
