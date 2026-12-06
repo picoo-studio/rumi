@@ -816,8 +816,8 @@ fn notice_mark(tag: &str) -> &'static str {
     match tag {
         rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "←",
         rumi_core::protocol::TAG_ASSIGN => "↳",
-        // 追问是往里加一条要求，方向与派发相反；两格宽，与 `←` 对齐同一列。
-        rumi_core::protocol::TAG_FOLLOWUP => ">>",
+        // 追问是往里加一条要求，方向与派发相反；两格宽，与 `←` 对齐同一列；入向用 `<<`。
+        rumi_core::protocol::TAG_FOLLOWUP => "<<",
         _ => "→",
     }
 }
@@ -904,7 +904,7 @@ fn render_notice(
         .map(|b| notice_device(b))
         .find(|name| !name.is_empty())
         .unwrap_or("");
-    // 追问回执形态是定案：`>> 追问 <卡名> · 卡 <卡号>`，不带钟点也不带次数。
+    // 追问回执形态是定案：`<< 追问 <卡名> · 卡 <卡号>`，不带钟点也不带次数。
     let followup = tag == rumi_core::protocol::TAG_FOLLOWUP;
     let mut lines = Vec::new();
     // 折叠行只以箭头起首，图标已表意；类别词下沉到展开的次行——追问是例外，
@@ -1858,7 +1858,7 @@ mod tests {
         assert_eq!(notice_card(&index, b), "", "旧记录挂不上卡号");
     }
 
-    /// 追问回执：折成一行 `>> 追问 <卡名> · 卡 <卡号>`，不登记命中区、不接展开。
+    /// 追问回执：折成一行 `<< 追问 <卡名> · 卡 <卡号>`，不登记命中区、不接展开。
     #[test]
     fn followup_receipt_folds_into_one_line_without_hit_area() {
         let mut ui = ui();
@@ -1888,8 +1888,8 @@ mod tests {
         assert!(
             out[0]
                 .trim_start()
-                .starts_with(&format!(">> 追问 {TITLE} · 卡 ")),
-            "形态是 `>> 追问 <卡名> · 卡 <卡号>`：{out:?}"
+                .starts_with(&format!("<< 追问 {TITLE} · 卡 ")),
+            "形态是 `<< 追问 <卡名> · 卡 <卡号>`：{out:?}"
         );
         assert!(out[0].contains(&notice_id(CARD)), "带上卡号：{out:?}");
         assert!(
