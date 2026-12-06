@@ -262,11 +262,9 @@ fn normalize_token(token: Option<String>) -> Option<String> {
     }
 }
 
+/// 本机 hub 口令：先 rumi.key 的 hub_token，再 {data}/hub.token 文件。
 fn local_hub_token(data: &Path) -> Option<String> {
-    let path = data.join("hub.token");
-    let bytes = std::fs::read(path).ok()?;
-    let token = String::from_utf8(bytes).ok()?;
-    normalize_token(Some(token))
+    crate::config::hub_token(data)
 }
 
 fn hub_dispatch_available() -> bool {

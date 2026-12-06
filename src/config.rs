@@ -1,0 +1,395 @@
+//! rumi 自有配置与密钥：`~/.rumi/rumi.config.json` 与 `~/.rumi/rumi.key`。
+//!
+//! 合并范围（与用户定，口径见 `docs/ONBOARDING.md`）：配置文件里五个节 ——
+//! `permissions`、`prefer_hub`、`notify`、`aide`，外加 `runtime`（原 `llm.json` 里
+//! 属于 rumi 自身的参数，不是 LLM 连接参数）；密钥文件里三个 —— `llm`、`hub_token`、`github`。
+//! **不并**：`mcp.json`（整份当字符串转发给 hub 与 llm 二进制）、`linked-devices.json`
+//! （device sync 写）、`mcp-configs.json`（hub 运行态按人分片）、`hub.token` 文件本身
+//! （`--token-file`／service／客户端候选链在用，保留回落）。
+//!
+//! 三条行为约定：
+//!
+//! 1. **逐节独立解析**：某节写错只影响这一节，其它节照旧生效。
+//! 2. **按需重读**：每次读都重新开文件，不在启动时缓存，改完下一轮就生效。
+//! 3. **新文件优先、旧文件保留**：新文件没有该节就回落旧文件；旧文件也没有用内建默认。
+//!    新旧都写了同一项时以新文件为准，并只提示一次「哪份在生效」。
+//!
+//! 密钥内容一律不外泄：报错只说键名与行列号，不带任何值。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// 合并后的配置文件，与 `permissions.json` 等同级放在数据目录下。
+pub(crate) const CONFIG_FILE: &str = "rumi.config.json";
+/// 合并后的密钥文件；权限建议 `0600`。
+pub(crate) const KEY_FILE: &str = "rumi.key";
+
+/// 五个节与它们各自回落的旧文件。`rumi config migrate` 也按这张表读旧文件。
+pub(crate) const SECTIONS: [(&str, &str); 5] = [
+    ("permissions", "permissions.json"),
+    ("prefer_hub", "prefer-hub.json"),
+    ("notify", "notify.json"),
+    ("aide", "aide.json"),
+    ("runtime", "llm.json"),
+];
+
+/// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
+/// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
+pub(crate) const RUNTIME_FIELDS: [&str; 9] = [
+    "turn_log_active_max_bytes",
+    "turn_log_archive_max_bytes",
+    "card_goal_max_chars",
+    "rule_notes_preamble_max_chars",
+    "rule_notes_preamble_mode",
+    "rule_notes_section_lead_max_chars",
+    "rule_notes_scope",
+    "shell_timeout_secs",
+    "shell_timeout_max_secs",
+];
+
+pub(crate) fn config_path(dir: &Path) -> PathBuf {
+    dir.join(CONFIG_FILE)
+}
+
+pub(crate) fn key_path(dir: &Path) -> PathBuf {
+    dir.join(KEY_FILE)
+}
+
+static WARNED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// 同一句提示进程内只出一次：TUI 每轮都会重读配置，不能刷屏。
+pub(crate) fn warn_section_error(name: &str, detail: &str) {
+    warn_once(
+        &format!("section:{name}"),
+        &format!("{CONFIG_FILE} 的 {name} 节无效（{detail}）"),
+    );
+}
+
+fn warn_once(key: &str, message: &str) {
+    {
+        let mut seen = WARNED
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if seen.iter().any(|known| known.as_str() == key) {
+            return;
+        }
+        seen.push(key.to_string());
+    }
+    eprintln!("rumi 配置：{message}");
+    crate::log_err_here(&format!("配置：{message}"));
+}
+
+/// 读 `{dir}/rumi.config.json` 里的一个节。
+///
+/// 返回 `None` 表示「新文件里没有这一节」或「整份文件读不了／格式不对」，调用方按旧文件回落。
+/// 整份坏了也只回落，不会连带别的节失败。
+pub(crate) fn section(dir: &Path, name: &str, legacy: &str) -> Option<Value> {
+    let path = config_path(dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn_once(
+                &format!("read:{name}"),
+                &format!("{CONFIG_FILE} 读不了（{error}），{name} 节回落 {legacy}"),
+            );
+            return None;
+        }
+    };
+    let doc: Value = match serde_json::from_slice(&bytes) {
+        Ok(doc) => doc,
+        Err(error) => {
+            warn_once(
+                &format!("parse:{name}"),
+                &format!(
+                    "{CONFIG_FILE} 整份格式不对（第 {} 行第 {} 列），{name} 节回落 {legacy}",
+                    error.line(),
+                    error.column()
+                ),
+            );
+            return None;
+        }
+    };
+    let Some(value) = doc.get(name).filter(|value| !value.is_null()) else {
+        return None;
+    };
+    if name != "runtime" && dir.join(legacy).exists() {
+        warn_once(
+            &format!("both:{name}"),
+            &format!("{name} 节：{CONFIG_FILE} 与 {legacy} 同时存在，以 {CONFIG_FILE} 为准"),
+        );
+    }
+    Some(value.clone())
+}
+
+/// `runtime` 节：原 `llm.json` 里属于 rumi 自身的参数。
+///
+/// 单独用 wrapper struct 解析，`deny_unknown_fields` 只作用在本节：字段名写错时报的是
+/// 「`rumi.config.json` 的 runtime 节 + 哪个字段」，既不会把 `llm.json` 的连接参数拖下水，
+/// 也不会因为一个笔误让整份配置失效。
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Runtime {
+    pub turn_log_active_max_bytes: Option<u64>,
+    pub turn_log_archive_max_bytes: Option<u64>,
+    pub card_goal_max_chars: Option<u64>,
+    pub rule_notes_preamble_max_chars: Option<u64>,
+    pub rule_notes_preamble_mode: Option<String>,
+    pub rule_notes_section_lead_max_chars: Option<u64>,
+    pub rule_notes_scope: Option<String>,
+    pub shell_timeout_secs: Option<u64>,
+    pub shell_timeout_max_secs: Option<u64>,
+}
+
+impl Runtime {
+    /// 把本节显式写了的字段盖到 `ChatConfig` 上；没写的保持 `llm.json` 或内建默认。
+    pub(crate) fn apply(&self, config: &mut crate::agent::local_model::ChatConfig) {
+        if let Some(value) = self.turn_log_active_max_bytes {
+            config.turn_log_active_max_bytes = value;
+        }
+        if let Some(value) = self.turn_log_archive_max_bytes {
+            config.turn_log_archive_max_bytes = value;
+        }
+        if let Some(value) = self.card_goal_max_chars {
+            config.card_goal_max_chars = value;
+        }
+        if let Some(value) = self.rule_notes_preamble_max_chars {
+            config.rule_notes_preamble_max_chars = value;
+        }
+        if let Some(value) = &self.rule_notes_preamble_mode {
+            config.rule_notes_preamble_mode = value.clone();
+        }
+        if let Some(value) = self.rule_notes_section_lead_max_chars {
+            config.rule_notes_section_lead_max_chars = value;
+        }
+        if let Some(value) = &self.rule_notes_scope {
+            config.rule_notes_scope = value.clone();
+        }
+        if let Some(value) = self.shell_timeout_secs {
+            config.shell_timeout_secs = value;
+        }
+        if let Some(value) = self.shell_timeout_max_secs {
+            config.shell_timeout_max_secs = value;
+        }
+    }
+}
+
+/// 读 `runtime` 节。节坏了只提示一次并整节回落 `llm.json`，别的节不受影响。
+pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
+    let value = section(dir, "runtime", "llm.json")?;
+    let runtime = match serde_json::from_value::<Runtime>(value.clone()) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            warn_section_error("runtime", &format!("{error}；该节整节回落 llm.json"));
+            return None;
+        }
+    };
+    if let Some(overlap) = runtime_overlap(dir, &value) {
+        warn_once(
+            "runtime:both",
+            &format!("runtime 节与 llm.json 都写了 {overlap}，以 {CONFIG_FILE} 为准"),
+        );
+    }
+    Some(runtime)
+}
+
+/// `runtime` 节与 `llm.json` 都写了的字段，顿号连成一句给提示用。
+fn runtime_overlap(dir: &Path, section: &Value) -> Option<String> {
+    let Ok(bytes) = std::fs::read(dir.join("llm.json")) else {
+        return None;
+    };
+    let Ok(llm) = serde_json::from_slice::<Value>(&bytes) else {
+        return None;
+    };
+    let mut both: Vec<&str> = RUNTIME_FIELDS
+        .iter()
+        .copied()
+        .filter(|field| section.get(*field).is_some() && llm.get(*field).is_some())
+        .collect();
+    both.sort_unstable();
+    (!both.is_empty()).then(|| both.join("、"))
+}
+
+/// `rumi.key` 里的一个密钥。
+///
+/// 文件缺失、不是 JSON 对象、键缺失或为空：一律 `None`，由调用方回落旧文件。
+/// 报错只说键名与行列号 —— 密钥内容不进日志、不进回执。
+pub(crate) fn secret(dir: &Path, key: &str) -> Option<String> {
+    let path = key_path(dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn_once(
+                &format!("key:read:{key}"),
+                &format!("{KEY_FILE} 读不了（{error}），{key} 回落旧文件"),
+            );
+            return None;
+        }
+    };
+    let doc: Value = match serde_json::from_slice(&bytes) {
+        Ok(doc) => doc,
+        Err(error) => {
+            warn_once(
+                &format!("key:parse:{key}"),
+                &format!(
+                    "{KEY_FILE} 格式不对（第 {} 行第 {} 列，须是 JSON 对象），{key} 回落旧文件",
+                    error.line(),
+                    error.column()
+                ),
+            );
+            return None;
+        }
+    };
+    let text = doc.get(key)?;
+    let Some(text) = text.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+        warn_once(
+            &format!("key:empty:{key}"),
+            &format!("{KEY_FILE} 的 {key} 须为非空字符串，该项回落旧文件"),
+        );
+        return None;
+    };
+    Some(text.to_string())
+}
+
+/// hub 口令：先 `rumi.key` 的 `hub_token`，再 `{dir}/hub.token` 文件（保留的回落）。
+pub(crate) fn hub_token(dir: &Path) -> Option<String> {
+    if let Some(token) = secret(dir, "hub_token") {
+        return Some(token);
+    }
+    let text = std::fs::read_to_string(dir.join("hub.token")).ok()?;
+    let token = text.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// LLM 密钥：先 `rumi.key` 的 `llm`，再 `key_file` 指的文件（默认 `~/.rumi/llm.key`）。
+pub(crate) fn llm_key(dir: &Path, key_file: &str) -> Option<String> {
+    if let Some(key) = secret(dir, "llm") {
+        return Some(key);
+    }
+    let text = std::fs::read_to_string(home_path(key_file)?).ok()?;
+    let key = text.trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// GitHub 令牌：先 `rumi.key` 的 `github`，再 `{dir}/llm.token`（原先唯一的来源）。
+pub(crate) fn github_token(dir: &Path) -> Option<String> {
+    if let Some(token) = secret(dir, "github") {
+        return Some(token);
+    }
+    let text = std::fs::read_to_string(dir.join("llm.token")).ok()?;
+    let token = text.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// `~/x` 展开成 `$HOME/x`，其余原样。
+pub(crate) fn home_path(path: &str) -> Option<PathBuf> {
+    match path.strip_prefix("~/") {
+        Some(rest) => {
+            let home = std::env::var_os("HOME")?;
+            Some(PathBuf::from(home).join(rest))
+        }
+        None => Some(PathBuf::from(path)),
+    }
+}
+
+/// 五个节与三个密钥各自由哪份文件在生效，`rumi config show` 用。
+pub(crate) fn describe_sources(dir: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (name, legacy) in SECTIONS {
+        let from_new = section(dir, name, legacy).is_some();
+        let legacy_existed = dir.join(legacy).exists();
+        let source = match (from_new, legacy_existed) {
+            (true, true) => format!("{CONFIG_FILE}（{legacy} 也在，新文件优先）"),
+            (true, false) => CONFIG_FILE.to_string(),
+            (false, true) => legacy.to_string(),
+            (false, false) => "内建默认".to_string(),
+        };
+        lines.push(format!("{name} 节：{source}"));
+    }
+    for (key, legacy) in [("llm", "llm.key"), ("hub_token", "hub.token"), ("github", "llm.token")] {
+        let source = if secret(dir, key).is_some() {
+            KEY_FILE.to_string()
+        } else if dir.join(legacy).exists() {
+            legacy.to_string()
+        } else {
+            "未配置".to_string()
+        };
+        lines.push(format!("密钥 {key}：{source}"));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-config-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 一节坏不拖累别的节：缺 runtime 节时其它节照读。
+    #[test]
+    fn sections_parse_independently() {
+        let dir = temp_dir("sections");
+        std::fs::write(
+            config_path(&dir),
+            r#"{"prefer_hub":{"host":"127.0.0.1"},"runtime":{"card_goal_max_chars":6000}}"#,
+        )
+        .expect("写配置");
+        assert!(section(&dir, "prefer_hub", "prefer-hub.json").is_some());
+        assert!(section(&dir, "notify", "notify.json").is_none());
+        assert_eq!(
+            runtime(&dir).and_then(|runtime| runtime.card_goal_max_chars),
+            Some(6000)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 整份 JSON 坏了只回落，不 panic 也不连带。
+    #[test]
+    fn broken_file_falls_back() {
+        let dir = temp_dir("broken");
+        std::fs::write(config_path(&dir), "{ not json").expect("写坏配置");
+        assert!(section(&dir, "permissions", "permissions.json").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// runtime 节缺省时返回 None，不覆盖 llm.json 的值。
+    #[test]
+    fn runtime_absent_returns_none() {
+        let dir = temp_dir("runtime");
+        assert!(runtime(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// runtime 节只认自己的字段，写错字段名整节回落而不是带病生效。
+    #[test]
+    fn runtime_unknown_field_is_rejected() {
+        let dir = temp_dir("runtime-typo");
+        std::fs::write(config_path(&dir), r#"{"runtime":{"turn_log_max":1}}"#).expect("写配置");
+        assert!(runtime(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 密钥：新文件优先，键缺失回落旧文件；空白当没配。
+    #[test]
+    fn secrets_prefer_new_file() {
+        let dir = temp_dir("secrets");
+        std::fs::write(key_path(&dir), r#"{"hub_token":"new-token","llm":"  "}"#).expect("写密钥");
+        std::fs::write(dir.join("hub.token"), "old-token").expect("写旧口令");
+        std::fs::write(dir.join("llm.key"), "old-key").expect("写旧密钥");
+        assert_eq!(hub_token(&dir).as_deref(), Some("new-token"));
+        let llm_file = dir.join("llm.key").display().to_string();
+        assert_eq!(llm_key(&dir, &llm_file).as_deref(), Some("old-key"));
+        assert_eq!(secret(&dir, "github"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

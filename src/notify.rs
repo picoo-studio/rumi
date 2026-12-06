@@ -37,9 +37,9 @@ impl Hook {
         let mut headers = HeaderMap::new();
         for (name, value) in &self.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| "notify.json 包含无效 header 名称（已脱敏）")?;
+                .map_err(|_| "通知配置包含无效 header 名称（已脱敏）")?;
             let mut value = HeaderValue::from_str(value)
-                .map_err(|_| "notify.json 包含无效 header 值（已脱敏）")?;
+                .map_err(|_| "通知配置包含无效 header 值（已脱敏）")?;
             value.set_sensitive(true);
             headers.insert(name, value);
         }
@@ -52,26 +52,42 @@ impl Hook {
 }
 
 fn config(data: &Path) -> Result<Config, String> {
-    let bytes = match std::fs::read(data.join("notify.json")) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
-        Err(_) => return Err("无法读取 notify.json（详情已脱敏）".into()),
-    };
-    // serde/reqwest 错误可能带原始值，绝不将其传给日志或 CLI。
-    let config: Config =
-        serde_json::from_slice(&bytes).map_err(|_| "notify.json 格式无效（详情已脱敏）")?;
+    // 合并文件的 notify 节优先；没有这一节才读单独的 notify.json。
+    let (config, source): (Config, &str) =
+        if let Some(value) = crate::config::section(data, "notify", "notify.json") {
+            let config = serde_json::from_value(value).map_err(|_| {
+                format!(
+                    "{} 的 notify 节格式无效（详情已脱敏）",
+                    crate::config::CONFIG_FILE
+                )
+            })?;
+            (config, "notify 节")
+        } else {
+            let bytes = match std::fs::read(data.join("notify.json")) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Config::default())
+                }
+                Err(_) => return Err("无法读取 notify.json（详情已脱敏）".into()),
+            };
+            // serde/reqwest 错误可能带原始值，绝不将其传给日志或 CLI。
+            let config: Config =
+                serde_json::from_slice(&bytes).map_err(|_| "notify.json 格式无效（详情已脱敏）")?;
+            (config, "notify.json")
+        };
     let mut names = HashSet::new();
     for hook in &config.hooks {
         if hook.name.trim().is_empty() || !names.insert(&hook.name) {
-            return Err("notify.json 的 hook name 须非空且唯一".into());
+            return Err(format!("{source} 的 hook name 须非空且唯一"));
         }
-        let url = reqwest::Url::parse(&hook.url).map_err(|_| "notify.json URL 无效（已脱敏）")?;
+        let url =
+            reqwest::Url::parse(&hook.url).map_err(|_| format!("{source} URL 无效（已脱敏）"))?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Err("notify.json URL 须为无内嵌凭据的 HTTP(S) 地址（已脱敏）".into());
+            return Err(format!("{source} URL 须为无内嵌凭据的 HTTP(S) 地址（已脱敏）"));
         }
         hook.headers()?;
     }
@@ -558,7 +574,7 @@ pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Err
             let queued = enqueue(&data, &event, &config, name)?;
             if queued.is_empty() {
                 return Err(
-                    "未找到启用 confirmation 的 webhook；请检查本机 notify.json 和 --name".into(),
+                    "未找到启用 confirmation 的 webhook；请检查本机通知配置（notify 节或 notify.json）和 --name".into(),
                 );
             }
             let client = client().map_err(|_| "无法建立出站通知 HTTP 客户端")?;
@@ -590,4 +606,25 @@ pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Err
         _ => return Err("用法：rumi notify test [--name NAME] | status".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合并文件的 notify 节生效。
+    #[test]
+    fn config_reads_notify_section() {
+        let dir = std::env::temp_dir().join(format!("rumi-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(
+            dir.join("rumi.config.json"),
+            r#"{"notify":{"hooks":[{"name":"a","url":"https://example.invalid/hook","events":["task"]}]}}"#,
+        )
+        .expect("写配置");
+        let config = config(&dir).expect("读到 notify 节");
+        assert_eq!(config.hooks.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

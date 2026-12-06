@@ -86,15 +86,23 @@ def default_goal_max() -> int:
 
 
 def goal_max(log: Path = LOG) -> int:
-    """与 Rust 侧同源：llm.json 的 card_goal_max_chars，缺字段/类型不对回落默认，0 ＝ 关闭该条检查。"""
-    try:
-        config = json.loads((log.parent / "llm.json").read_text(errors="replace"))
-    except (OSError, ValueError):
-        return default_goal_max()
-    value = config.get("card_goal_max_chars") if isinstance(config, dict) else None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return default_goal_max()
-    return value
+    """与 Rust 侧同源：先 rumi.config.json 的 runtime.card_goal_max_chars，其次 llm.json 的同名字段，
+    缺字段/类型不对回落默认，0 ＝ 关闭该条检查。"""
+    data = log.parent
+    for path, pick in (
+        (data / "rumi.config.json", lambda doc: doc.get("runtime")),
+        (data / "llm.json", lambda doc: doc),
+    ):
+        try:
+            doc = json.loads(path.read_text(errors="replace"))
+        except (OSError, ValueError):
+            continue
+        section = pick(doc) if isinstance(doc, dict) else None
+        value = section.get("card_goal_max_chars") if isinstance(section, dict) else None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        return value
+    return default_goal_max()
 
 
 def card_issues(card: dict, check_sizes: bool, include_terminal: bool = False,

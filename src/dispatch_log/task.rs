@@ -2288,6 +2288,10 @@ pub const CARD_STEPS_MAX: usize = 6;
 /// 读 `data/llm.json` 里的 `card_goal_max_chars`：文件缺失、格式错、类型不对一律回落默认值。
 /// 建卡时才读，改完配置对下一张卡生效，不用重启。
 pub fn card_goal_max_chars(data: &Path) -> usize {
+    // 优先 rumi.config.json 的 runtime 节，其次 llm.json 的同名字段，最后内置默认。
+    if let Some(chars) = crate::config::runtime(data).and_then(|runtime| runtime.card_goal_max_chars) {
+        return usize::try_from(chars).unwrap_or(usize::MAX);
+    }
     let Ok(bytes) = std::fs::read(data.join("llm.json")) else {
         return DEFAULT_CARD_GOAL_MAX_CHARS;
     };
@@ -3394,6 +3398,19 @@ mod card_goal_max_chars_tests {
         assert_eq!(card_goal_max_chars(&dir), 4000);
         std::fs::remove_file(dir.join("llm.json")).expect("删 llm.json");
         assert_eq!(card_goal_max_chars(&dir), 4000);
+
+        // 换到 rumi.config.json 的 runtime 节：新文件优先，缺这一节再回落 llm.json。
+        std::fs::write(
+            dir.join("rumi.config.json"),
+            r#"{"runtime":{"card_goal_max_chars":7000}}"#,
+        )
+        .expect("写 rumi.config.json");
+        std::fs::write(dir.join("llm.json"), r#"{"card_goal_max_chars":2000}"#)
+            .expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 7000);
+        std::fs::write(dir.join("rumi.config.json"), r#"{"notify":{"hooks":[]}}"#)
+            .expect("写 rumi.config.json");
+        assert_eq!(card_goal_max_chars(&dir), 2000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

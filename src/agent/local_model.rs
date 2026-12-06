@@ -58,6 +58,14 @@ pub(crate) struct HttpRecord {
     pub public_ip: Option<String>,
 }
 
+/// 网关密钥：先 `rumi.key` 的 `llm` 键，再 `key_file` 指的文件（默认 `~/.rumi/llm.key`）。
+fn read_gateway_key(key_file: &str, key_path: std::path::PathBuf) -> std::io::Result<String> {
+    if let Some(key) = crate::data_dir().and_then(|data| crate::config::llm_key(data, key_file)) {
+        return Ok(key);
+    }
+    std::fs::read_to_string(key_path)
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct GatewayHttpError {
     pub error: ModelError,
@@ -426,7 +434,7 @@ pub(crate) async fn chat_completion_with_http(
     } else {
         std::path::PathBuf::from(&config.key_file)
     };
-    let key = std::fs::read_to_string(key_path).map_err(|_| GatewayHttpError {
+    let key = read_gateway_key(&config.key_file, key_path).map_err(|_| GatewayHttpError {
         error: ModelError::InvalidResponse,
         http: HttpRecord {
             host: real_host.clone(),

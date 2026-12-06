@@ -598,6 +598,18 @@ fn fallback_token(
 }
 
 pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
+    // 合并文件的 prefer_hub 节优先；没有这一节才读单独的 prefer-hub.json。
+    if let Some(value) = crate::config::section(data, "prefer_hub", "prefer-hub.json") {
+        let label = format!("{} 的 prefer_hub 节", crate::config::CONFIG_FILE);
+        let mut hub: PreferredHub = serde_json::from_value(value).map_err(|e| {
+            format!("{label} 无效（{e}）：仅支持 host/token 字符串、port 整数（1-65535）、fallback 数组")
+        })?;
+        validate_preferred_hub(&label, &mut hub)?;
+        for fallback in &mut hub.fallback {
+            validate_preferred_hub(&label, fallback)?;
+        }
+        return Ok(hub);
+    }
     let path = data.join("prefer-hub.json");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -614,14 +626,15 @@ pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
             e.column()
         )
     })?;
-    validate_preferred_hub(&path, &mut hub)?;
+    let label = path.display().to_string();
+    validate_preferred_hub(&label, &mut hub)?;
     for fallback in &mut hub.fallback {
-        validate_preferred_hub(&path, fallback)?;
+        validate_preferred_hub(&label, fallback)?;
     }
     Ok(hub)
 }
 
-fn validate_preferred_hub(path: &Path, hub: &mut PreferredHub) -> Result<(), String> {
+fn validate_preferred_hub(label: &str, hub: &mut PreferredHub) -> Result<(), String> {
     if let Some(host) = &mut hub.host {
         *host = host.trim().to_string();
         let is_ip = host.parse::<std::net::IpAddr>().is_ok();
@@ -638,13 +651,12 @@ fn validate_preferred_hub(path: &Path, hub: &mut PreferredHub) -> Result<(), Str
             });
         if !is_ip && !is_hostname {
             return Err(format!(
-                "{} 的 host 无效：须为主机名或 IP，不含协议、端口或路径",
-                path.display()
+                "{label} 的 host 无效：须为主机名或 IP，不含协议、端口或路径"
             ));
         }
     }
     if hub.port == Some(0) {
-        return Err(format!("{} 的 port 须为 1-65535", path.display()));
+        return Err(format!("{label} 的 port 须为 1-65535"));
     }
     Ok(())
 }
@@ -1059,3 +1071,26 @@ fn normalize_mcp_servers(
     out
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合并文件的 prefer_hub 节生效，含 fallback 链。
+    #[test]
+    fn preferred_hub_reads_config_section() {
+        let dir = std::env::temp_dir().join(format!("rumi-hub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        std::fs::write(
+            dir.join("rumi.config.json"),
+            r#"{"prefer_hub":{"host":"10.1.2.3","port":8788,"token":"t","fallback":[{"host":"10.1.2.4"}]}}"#,
+        )
+        .expect("写配置");
+        let hub = load_preferred_hub(&dir).expect("读到 prefer_hub 节");
+        assert_eq!(hub.host.as_deref(), Some("10.1.2.3"));
+        assert_eq!(hub.port, Some(8788));
+        assert_eq!(hub.fallback.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

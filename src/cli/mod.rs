@@ -13,6 +13,7 @@ use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
 use rumi_core::protocol::valid_name;
 
+pub(crate) mod config;
 pub(crate) mod device;
 pub(crate) mod service;
 
@@ -74,6 +75,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if raw.first().map(String::as_str) == Some("worktree") {
         return crate::repo_policy::worktree_entry(&raw[1..]);
+    }
+    if raw.first().map(String::as_str) == Some("config") {
+        std::process::exit(crate::cli::config::entry(&raw[1..]));
     }
     if raw.first().map(String::as_str) == Some("notify") {
         return crate::notify::entry(&raw[1..]).await;
@@ -708,9 +712,9 @@ fn auto_local_loopback_token(
     if !is_loopback(host) {
         return Ok(None);
     }
-    let hub_token = read_trimmed_token_file(&data.join("hub.token"))?;
-    if hub_token.is_some() {
-        return Ok(hub_token);
+    // 口令先 rumi.key 的 hub_token，再 {data}/hub.token，最后 {data}/token。
+    if let Some(token) = crate::config::hub_token(data) {
+        return Ok(Some(token));
     }
     read_trimmed_token_file(&data.join("token"))
 }
@@ -789,6 +793,8 @@ rumi — 多客户端聊天室，驱动本机 LLM
 命令
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
+  rumi config show      五个配置节与三个密钥各自由哪份文件在生效
+  rumi config migrate   旧配置文件并进 rumi.config.json 与 rumi.key（旧文件留 .bak）
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
                         发布指定 agent 规则

@@ -34,18 +34,36 @@ NOTES = os.path.expanduser("~/.rumi/notes")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSERTIONS = os.path.expanduser("~/.rumi/log/fact-check/assertions.json")
 BUDGET_FALLBACK = 2200
-# 运行期取值在 ~/.rumi/llm.json：hub 先读配置、没配才用源码常量。这里按同一顺序取值，
-# 否则校准和实跑两套数——2026-12-06 就报过「14/17 篇 5596/5600」，而实际是「9 篇 1978/2000」。
-LLM_CONFIG = os.path.expanduser("~/.rumi/llm.json")
+# 运行期取值先 ~/.rumi/rumi.config.json 的 runtime 节，其次 ~/.rumi/llm.json：hub 先读配置、
+# 没配才用源码常量。这里按同一顺序取值，否则校准和实跑两套数——2026-12-06 就报过
+# 「14/17 篇 5596/5600」，而实际是「9 篇 1978/2000」。
+CONFIG_SOURCES = (
+    os.path.expanduser("~/.rumi/rumi.config.json"),
+    os.path.expanduser("~/.rumi/llm.json"),
+)
+
+
+def config_raw(key: str):
+    """按 rumi 的读法取一个 runtime 字段：新文件优先、其次 llm.json；读不到返回 None。"""
+    for path in CONFIG_SOURCES:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        runtime = doc.get("runtime")
+        if isinstance(runtime, dict):
+            doc = runtime
+        if key in doc:
+            return doc[key]
+    return None
 
 
 def config_value(key: str):
     """配置里的整数值；读不到或类型不对返回 None（bool 是 int 子类，要挡掉）。"""
-    try:
-        with open(LLM_CONFIG, encoding="utf-8") as fh:
-            value = json.load(fh).get(key)
-    except (OSError, ValueError):
-        return None
+    value = config_raw(key)
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
@@ -91,11 +109,7 @@ def section_lead_max() -> int:
 
 def preamble_mode() -> str:
     """`outline`（默认）或 `summary`；未知值按 outline，与 hub 侧一致。"""
-    try:
-        with open(LLM_CONFIG, encoding="utf-8") as fh:
-            value = str(json.load(fh).get("rule_notes_preamble_mode") or "")
-    except (OSError, ValueError):
-        return "outline"
+    value = str(config_raw("rule_notes_preamble_mode") or "")
     return value if value in ("outline", "summary") else "outline"
 
 

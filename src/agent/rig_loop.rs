@@ -520,6 +520,10 @@ async fn compact_with_gateway(
 }
 
 fn load_key(key_file: &str) -> Result<String, String> {
+    // 先 rumi.key 的 llm 键，再 key_file 指的文件。
+    if let Some(key) = crate::data_dir().and_then(|data| crate::config::llm_key(data, key_file)) {
+        return Ok(key);
+    }
     let path = resolve_home_path(key_file)?;
     let key = std::fs::read_to_string(path).map_err(|error| format!("llm.key 读不了：{error}"))?;
     let key = key.trim().to_string();

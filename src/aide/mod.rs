@@ -72,10 +72,29 @@ pub struct Config {
 }
 
 impl Config {
-    /// Loads ~/.rumi/aide.json, independently of shared task/MCP configuration.
+    /// Loads the `aide` section of `~/.rumi/rumi.config.json` first, then `~/.rumi/aide.json`.
+    /// Still independent of shared task/MCP configuration.
     pub fn load() -> Result<Self, Error> {
         let home = std::env::var_os("HOME").ok_or(Error::Config("HOME is not set"))?;
-        Self::from_file(&PathBuf::from(home).join(".rumi/aide.json"))
+        let dir = PathBuf::from(home).join(".rumi");
+        if let Some(value) = crate::config::section(&dir, "aide", "aide.json") {
+            return Self::from_value(value, &dir);
+        }
+        Self::from_file(&dir.join("aide.json"))
+    }
+
+    /// 合并文件里的 `aide` 节。相对 `key_file` 按数据目录展开，与读 `aide.json` 时一致；
+    /// 字段级详情只进一次性提示，不进错误类型，避免把凭据带到日志里。
+    fn from_value(value: Value, dir: &Path) -> Result<Self, Error> {
+        let mut config: Self = serde_json::from_value(value).map_err(|error| {
+            crate::config::warn_section_error("aide", &error.to_string());
+            Error::Config("invalid aide section of rumi.config.json")
+        })?;
+        config.validate()?;
+        if config.key_file.is_relative() {
+            config.key_file = dir.join(&config.key_file);
+        }
+        Ok(config)
     }
 
     pub fn from_file(path: &Path) -> Result<Self, Error> {
@@ -1477,3 +1496,20 @@ fn transport_error(error: reqwest::Error) -> Error {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合并文件的 aide 节：相对 key_file 按数据目录展开。
+    #[test]
+    fn aide_section_reads_relative_key_file() {
+        let dir = PathBuf::from("/tmp/rumi-aide-section");
+        let value: Value = serde_json::from_str(
+            r#"{"url":"https://aide.example.com","workspace":"w","tenant":"t","portfolio":"p","key_file":"k.json"}"#,
+        )
+        .expect("fixture");
+        let config = Config::from_value(value, &dir).expect("读到 aide 节");
+        assert_eq!(config.key_file, dir.join("k.json"));
+    }
+}

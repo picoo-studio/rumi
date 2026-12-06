@@ -1535,8 +1535,12 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
         return Ok(None);
     }
     let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
-    let config = serde_json::from_slice::<ChatConfig>(&bytes)
+    let mut config = serde_json::from_slice::<ChatConfig>(&bytes)
         .map_err(|error| format!("llm.json 格式不对：{error}"))?;
+    // rumi 自身的参数以 rumi.config.json 的 runtime 节为准；那一节没写的保持 llm.json 的值。
+    if let Some(runtime) = crate::config::runtime(&data) {
+        runtime.apply(&mut config);
+    }
     Ok(Some(config))
 }
 
@@ -1921,9 +1925,7 @@ fn fallback_token() -> Option<String> {
         }
     }
     let dir = crate::data_dir()?;
-    let t = std::fs::read_to_string(dir.join("llm.token")).ok()?;
-    let t = t.trim();
-    (!t.is_empty()).then(|| t.to_string())
+    crate::config::github_token(dir)
 }
 
 fn write_spawn_mcp_config(config: &str) -> Result<PathBuf, String> {
@@ -2001,7 +2003,8 @@ impl Engine {
             }
         }
         // SSH 等拿不到钥匙串的会话里，llm 读不到登录态。没设令牌变量时，
-        // 用数据目录里的 llm.token（权限 600，只读不写日志）补上。
+        // 用 rumi.key 的 github 键补上；旧位置是数据目录里的 llm.token（权限 600，
+        // 只读不写日志），两者都没有就返回 None。
         if let Some(tok) = fallback_token() {
             cmd.env("RUMI_GITHUB_TOKEN", tok);
         }

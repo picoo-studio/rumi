@@ -1,8 +1,9 @@
 //! 工具权限。copilot 每次要跑工具都会来问（`permission.request` /
 //! `permission.requested`），这里决定放行还是拒绝。
 //!
-//! 数据目录没有 `permissions.json` 时与以前一样全部放行。文件在，就只放行
-//! `allow` 里的名字或 `*` 模式。文件坏了则全部拒绝，避免写错配置变成全放行。
+//! 白名单优先读 `{data}/rumi.config.json` 的 `permissions` 节，没有这一节才读
+//! `{data}/permissions.json`。两处都没有时与以前一样全部放行；配置在，就只放行
+//! `allow` 里的名字或 `*` 模式；配置坏了则全部拒绝，避免写错配置变成全放行。
 
 use std::path::Path;
 
@@ -80,7 +81,7 @@ pub fn default_policy() -> Policy {
 /// 给人或日志看的当前策略，一行中文。
 pub fn describe(policy: &Policy) -> String {
     match policy {
-        Policy::AllowAll => "未配置 permissions.json，工具调用全部放行（与以前相同）".into(),
+        Policy::AllowAll => "未配置工具白名单（permissions 节或 permissions.json），工具调用全部放行（与以前相同）".into(),
         Policy::AllowList { patterns } if patterns.is_empty() => {
             "permissions.json 允许名单是空的，工具调用全部拒绝".into()
         }
@@ -94,11 +95,27 @@ pub fn describe(policy: &Policy) -> String {
 }
 
 /// 读 `{data}/permissions.json`。目录还没定、或文件不存在：全部放行。
+/// 合并文件里的 `permissions` 节优先，`load` 里先试它。
 pub fn load(dir: Option<&Path>) -> Policy {
     let Some(dir) = dir else {
         return default_policy();
     };
+    // 合并文件里的 permissions 节优先；没有这一节才读单独的 permissions.json。
+    if let Some(value) = crate::config::section(dir, "permissions", FILE_NAME) {
+        return section_policy(&value);
+    }
     load_file(&dir.join(FILE_NAME))
+}
+
+/// 合并文件里的 `permissions` 节：形状与 `permissions.json` 一样，坏了的待遇也一样 ——
+/// 全部拒绝，避免写错配置变成全放行。报错带上节名，指明是哪一份写错了。
+fn section_policy(value: &Value) -> Policy {
+    match parse_value(value) {
+        Policy::Broken { message } => Policy::Broken {
+            message: format!("{} 的 permissions 节：{message}", crate::config::CONFIG_FILE),
+        },
+        policy => policy,
+    }
 }
 
 pub fn load_file(path: &Path) -> Policy {
@@ -573,14 +590,16 @@ fn parse_config(text: &str) -> Policy {
             message: "文件是空的".into(),
         };
     }
-    let value: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => {
-            return Policy::Broken {
-                message: "不是合法的 JSON".into(),
-            }
-        }
-    };
+    match serde_json::from_str(text) {
+        Ok(value) => parse_value(&value),
+        Err(_) => Policy::Broken {
+            message: "不是合法的 JSON".into(),
+        },
+    }
+}
+
+/// 解析一份配置值：`{\"allow\": [...]}` 或裸数组。来源不同，判法只有这一套。
+fn parse_value(value: &Value) -> Policy {
     let allow = if let Some(arr) = value.as_array() {
         arr
     } else if let Some(obj) = value.as_object() {
@@ -789,3 +808,45 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     rec(&pattern, &text)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-perm-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 合并文件的 permissions 节生效；缺这一节也缺 permissions.json 时仍是全放行；
+    /// 这一节写坏了照样全部拒绝，报错指到节名。
+    #[test]
+    fn permissions_section_governs_policy() {
+        let dir = temp_dir("section");
+        std::fs::write(
+            dir.join("rumi.config.json"),
+            r#"{"permissions":{"allow":["read","shell"]}}"#,
+        )
+        .expect("写配置");
+        match load(Some(&dir)) {
+            Policy::AllowList { patterns } => assert_eq!(patterns.len(), 2),
+            _ => panic!("期望读合并文件的 permissions 节"),
+        }
+        let empty = temp_dir("empty");
+        assert!(matches!(load(Some(&empty)), Policy::AllowAll));
+        std::fs::write(
+            dir.join("rumi.config.json"),
+            r#"{"permissions":{"allow":"不是数组"}}"#,
+        )
+        .expect("写坏配置");
+        match load(Some(&dir)) {
+            Policy::Broken { message } => assert!(message.contains("permissions 节"), "{message}"),
+            _ => panic!("坏掉的 permissions 节应全部拒绝"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+}

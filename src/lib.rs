@@ -2,6 +2,7 @@ mod agent;
 pub(crate) mod aide;
 mod cli;
 mod client;
+mod config;
 mod device_state;
 mod dispatch_log;
 mod hub;
