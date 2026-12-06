@@ -527,6 +527,10 @@ fn room_key_tracked(
             }
             return false;
         }
+        // 底栏「更多操作」要先吃 Alt：否则 Alt+字会被追问行当文本收下。
+        if tasks::task_focused(ui) && tasks::alt_hints_key(ui, key) {
+            return false;
+        }
         if tasks::task_focused(ui) && tasks::answer_key_event(ui, key, net_tx) {
             return false;
         }

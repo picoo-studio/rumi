@@ -10,6 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use super::paint;
 use super::tasks::Action;
@@ -200,6 +201,41 @@ pub(super) fn footer_controls(
         x = x.saturating_add(w);
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), footer);
+}
+
+/// 底栏分隔线：宽度取详情列宽（与输入行同一份留白），字符与样式跟 current 页同源。
+pub(super) fn rule(frame: &mut Frame, ui: &UiState, row: Rect) {
+    let inner = paint::detail_inner(row);
+    if inner.is_empty() {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(ui.palette.rule),
+        ))),
+        inner,
+    );
+}
+
+/// 底栏操作提示行：首列对齐追问输入行的文字起点（跳过 `PROMPT` 宽度），单行 dim。
+pub(super) fn hint_row(frame: &mut Frame, ui: &UiState, row: Rect, text: &str) {
+    let inner = paint::detail_inner(row);
+    let pad = paint::PROMPT.width() as u16;
+    if inner.width <= pad {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text.to_string(),
+            Style::default().fg(ui.palette.dim),
+        ))),
+        Rect {
+            x: inner.x.saturating_add(pad),
+            width: inner.width - pad,
+            ..inner
+        },
+    );
 }
 
 /// 详情滚动统一口径：翻页步长 = 视口高度 - 2（至少 1 行），Home/End 直达两端。

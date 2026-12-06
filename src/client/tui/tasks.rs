@@ -3,7 +3,9 @@
 //! - 详情与抽屉渲染；
 //! - 操作提交与状态回写。
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseEventKind,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -42,6 +44,10 @@ pub(super) struct State {
     goal_toggle: bool,
     expanded_thinking: Option<String>,
     thinking_toggle: bool,
+    /// Alt 按住中：值是选中的卡 id，松开即清（要终端上报单独 Alt 才有值）。
+    detail_alt_hold: Option<String>,
+    /// 终端上报不了单独 Alt 时的退化开关：`alt+h` 按一次展开、再按一次收起。
+    detail_alt_pin: Option<String>,
     /// 事件只读面板：事件只在本机读、只在 TUI 里看，不进协议也不进 rumi_task。
     events: Option<EventsPane>,
     tabs: [Rect; 2],
@@ -825,6 +831,8 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
     }
     ui.tasks.page = page;
     ui.tasks.delete_confirm = None;
+    ui.tasks.detail_alt_hold = None;
+    ui.tasks.detail_alt_pin = None;
     ui.selection_anchor = None;
     ui.selection_end = None;
     ui.transcript_size = (0, 0);
@@ -2068,6 +2076,8 @@ fn select_task_row(ui: &mut UiState, id: String) {
     ui.tasks.goal_toggle = false;
     ui.tasks.expanded_thinking = None;
     ui.tasks.thinking_toggle = false;
+    ui.tasks.detail_alt_hold = None;
+    ui.tasks.detail_alt_pin = None;
     ui.tasks.events = None;
 }
 
@@ -2570,6 +2580,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if ui.tasks.expanded_thinking.as_ref() != Some(&task.id) {
         ui.tasks.expanded_thinking = None;
     }
+    // Alt 展开态跟着卡走：换了卡就收起，不留死状态。
+    if ui.tasks.detail_alt_hold.as_ref() != Some(&task.id) {
+        ui.tasks.detail_alt_hold = None;
+    }
+    if ui.tasks.detail_alt_pin.as_ref() != Some(&task.id) {
+        ui.tasks.detail_alt_pin = None;
+    }
     let updated = crate::dispatch_log::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id)
         .or_else(|| {
@@ -2699,7 +2716,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     // 草稿在这里补齐：有选中卡就默认聚焦，进来直接打字，不用先按键唤醒。
     super::task_followup::ensure(ui);
     let (column, followup_strip) = super::task_followup::reserve(detail_column);
-    let shell = super::detail::Shell::open(frame, column, !controls.is_empty());
+    // 四行都切出来时，可点控件改由底栏自己画，footer 不再单切一行；
+    // 区域太矮切不出底栏就退回今天的口径：正文优先，控件仍占正文底部一行。
+    let shell = super::detail::Shell::open(
+        frame,
+        column,
+        followup_strip.is_none() && !controls.is_empty(),
+    );
     let footer = shell.footer;
     let detail_area = shell.body;
     let width = detail_area.width.max(1) as usize;
@@ -3223,13 +3246,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         super::detail::footer_controls(frame, ui, footer, &controls);
     }
     if let Some(strip) = followup_strip {
-        super::task_followup::draw(frame, ui, strip);
-        let row = Rect {
-            y: strip.y + strip.height.saturating_sub(1),
-            height: 1,
-            ..strip
-        };
-        ui.tasks.hits.push((row, Action::FollowupInput));
+        // 底栏四行固定顺序：追问输入 → 分隔线 → 可点控件 → 操作提示。
+        // 控件行沿用 `footer_controls` 的「已套留白」口径，这里补一次 detail_inner。
+        let rows = super::task_followup::rows(strip);
+        let hints = detail_hint_line(ui, &task.id);
+        super::task_followup::draw(frame, ui, rows.input);
+        super::detail::rule(frame, ui, rows.rule);
+        super::detail::footer_controls(frame, ui, paint::detail_inner(rows.controls), &controls);
+        super::detail::hint_row(frame, ui, rows.hint, &hints);
+        ui.tasks.hits.push((rows.input, Action::FollowupInput));
     }
     let height = painted.body.height as usize;
     for (start, end, action) in answer_hits {
@@ -3959,6 +3984,49 @@ pub(super) fn toggle_thinking(ui: &mut UiState) {
         ui.tasks.selected.clone()
     };
     ui.tasks.hits.clear();
+}
+
+/// 详情页底栏「更多操作」：终端上报单独 Alt 时按住展开、松开收起；
+/// 上报不了单独 Alt 的终端（CSI-u 未生效）用 `alt+h` 按一次切换、再按一次收起。
+pub(super) fn alt_hints_key(ui: &mut UiState, key: KeyEvent) -> bool {
+    let Some(id) = ui.tasks.selected.clone() else {
+        return false;
+    };
+    match key.code {
+        KeyCode::Modifier(ModifierKeyCode::LeftAlt | ModifierKeyCode::RightAlt) => {
+            match key.kind {
+                KeyEventKind::Press => ui.tasks.detail_alt_hold = Some(id),
+                KeyEventKind::Release => ui.tasks.detail_alt_hold = None,
+                KeyEventKind::Repeat => {}
+            }
+            true
+        }
+        KeyCode::Char('h' | 'H') if key.modifiers.contains(KeyModifiers::ALT) => {
+            // 单独 Alt 已经能上报时按按住语义走：不再让 alt+h 把展开态钉住。
+            if key.kind == KeyEventKind::Press && ui.tasks.detail_alt_hold.is_none() {
+                let pinned = ui.tasks.detail_alt_pin.as_ref() == Some(&id);
+                ui.tasks.detail_alt_pin = (!pinned).then_some(id);
+                ui.toast = if pinned {
+                    "底栏操作已收起（alt+h 再展开）".into()
+                } else {
+                    "底栏操作已展开（alt+h 再收起）".into()
+                };
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 底栏操作提示：默认三条精简，Alt 展开后补上详情页已有的其余键位。
+fn detail_hint_line(ui: &UiState, task_id: &str) -> String {
+    let full = ui.tasks.detail_alt_pin.as_deref() == Some(task_id)
+        || ui.tasks.detail_alt_hold.as_deref() == Some(task_id);
+    if !full {
+        return "e 展开目标 · t 展开推理 · alt 更多".to_string();
+    }
+    "e 展开目标 · t 展开推理 · v 事件 · o 外部打开 · n 新建 · r 改派 · d 删除 · esc 退出输入 · alt 收起"
+        .to_string()
 }
 
 fn set_note_filter(ui: &mut UiState, filter: super::notes::Filter) {

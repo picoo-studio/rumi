@@ -18,8 +18,8 @@ use rumi_core::protocol::ClientMsg;
 
 use super::{attachments, composer, paint, UiState};
 
-/// 底栏让出的行数：输入行上面留一行空白。
-const RESERVE: u16 = 2;
+/// 底栏让出的行数：追问输入 → 分隔线 → 可点控件 → 操作提示。
+const RESERVE: u16 = 4;
 /// 正文最少保留的行数；低于这个数就不让位，正文优先。
 const MIN_BODY: u16 = 4;
 /// 卡上没有运行体：连发追问合成一次重启，最后一句话打完再等这么久。
@@ -56,6 +56,29 @@ pub(super) fn reserve(area: Rect) -> (Rect, Option<Rect>) {
         ..area
     };
     (body, Some(strip))
+}
+
+/// 底栏四行的位置：顺序固定，输入 → 分隔线 → 可点控件 → 操作提示。
+pub(super) struct Rows {
+    pub(super) input: Rect,
+    pub(super) rule: Rect,
+    pub(super) controls: Rect,
+    pub(super) hint: Rect,
+}
+
+/// 把 [`reserve`] 切出的 strip 摊成四行；各处自己套 `detail_inner` 留白。
+pub(super) fn rows(strip: Rect) -> Rows {
+    let row = |offset: u16| Rect {
+        y: strip.y.saturating_add(offset),
+        height: 1,
+        ..strip
+    };
+    Rows {
+        input: row(0),
+        rule: row(1),
+        controls: row(2),
+        hint: row(3),
+    }
 }
 
 /// 详情页有选中卡就有一行能打的输入：进来零按键，默认聚焦。
@@ -147,13 +170,8 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
 }
 
 /// 画那一行：聚焦时走 composer 的光标行，没有草稿（预约行）时只给一行 dim 占位。
-pub(super) fn draw(frame: &mut Frame, ui: &UiState, strip: Rect) {
-    frame.render_widget(Clear, strip);
-    let row = Rect {
-        y: strip.y + strip.height.saturating_sub(1),
-        height: 1,
-        ..strip
-    };
+pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect) {
+    frame.render_widget(Clear, row);
     let inner = paint::detail_inner(row);
     if inner.is_empty() {
         return;
@@ -314,5 +332,38 @@ fn clear_text(ui: &mut UiState) {
     if let Some(draft) = ui.tasks.followup.as_mut() {
         draft.text.clear();
         draft.cursor = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_has_four_rows_in_fixed_order() {
+        let area = Rect::new(2, 5, 40, 20);
+        let (body, strip) = reserve(area);
+        let strip = strip.expect("够高就该切出底栏");
+        assert_eq!(strip.height, RESERVE);
+        assert_eq!(body.height + RESERVE, area.height);
+        let rows = rows(strip);
+        assert_eq!(rows.input.y, strip.y);
+        assert_eq!(rows.rule.y, strip.y + 1);
+        assert_eq!(rows.controls.y, strip.y + 2);
+        assert_eq!(rows.hint.y, strip.y + 3);
+        assert_eq!(rows.hint.y + 1, strip.y + strip.height);
+        // 四行都按详情列宽排，宽度一致，不跨到整屏。
+        for row in [rows.input, rows.rule, rows.controls, rows.hint] {
+            assert_eq!((row.x, row.width, row.height), (area.x, area.width, 1));
+        }
+    }
+
+    #[test]
+    fn short_area_keeps_body_priority() {
+        let short = Rect::new(0, 0, 40, RESERVE + MIN_BODY - 1);
+        assert!(reserve(short).1.is_none());
+        assert_eq!(reserve(short).0, short);
+        let tall = Rect::new(0, 0, 40, RESERVE + MIN_BODY);
+        assert_eq!(reserve(tall).0.height, MIN_BODY);
     }
 }
