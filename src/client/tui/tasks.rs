@@ -2632,24 +2632,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         &updated,
         ui.note_links,
     );
+    // 标题占第一行，其余字段压在标题下方：Bot／会话／缺指派／来自定时 与
+    // task_view 产出的「优先级 · 上下文」并成一段顶部字段区。
+    let mut top_fields: Vec<super::task_view::Detail> = Vec::new();
     if let Some(executor) = task_execution_label(ui, task) {
-        detail.insert(
-            0,
-            super::task_view::Detail::Meta(format!("Bot：{executor}")),
-        );
+        top_fields.push(super::task_view::Detail::Meta(format!("Bot：{executor}")));
     }
     // 后台 lane 的条目用独立会话，不占聊天上下文，这里标出来。
     if background_lane(task) {
-        detail.insert(
-            0,
-            super::task_view::Detail::Meta("会话：后台 lane（独立会话，不写聊天历史）".into()),
-        );
+        top_fields.push(super::task_view::Detail::Meta(
+            "会话：后台 lane（独立会话，不写聊天历史）".into(),
+        ));
     }
     if live.as_deref().map_or(true, |text| {
         !text.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
     }) {
         if let Some(missing) = missing_assignee_label(task) {
-            detail.insert(0, super::task_view::Detail::Meta(missing));
+            top_fields.push(super::task_view::Detail::Meta(missing));
         }
     }
     if !task.cron.is_empty() && !super::cron::is_booking(&task.id) {
@@ -2659,10 +2658,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .name_of(&task.cron)
             .unwrap_or(&task.cron)
             .to_string();
-        detail.insert(
-            detail.len(),
-            super::task_view::Detail::Meta(format!("来自定时：{name}")),
-        );
+        top_fields.push(super::task_view::Detail::Meta(format!("来自定时：{name}")));
+    }
+    // 「优先级 · 上下文」那行由 task_view 紧跟标题产出，这里摘出来接在字段块末尾：
+    // 链接节会插在标题下一行，不摘的话两半字段区会被链接节隔开。
+    if let Some(index) = detail.iter().position(|row| {
+        matches!(row, super::task_view::Detail::Meta(text) if text.starts_with("优先级 "))
+    }) {
+        top_fields.push(detail.remove(index));
+    }
+    if !top_fields.is_empty() {
+        let at = detail
+            .iter()
+            .position(|row| matches!(row, super::task_view::Detail::Title(_)))
+            .map_or(0, |index| index + 1);
+        detail.splice(at..at, top_fields);
     }
 
     let events_open = ui
