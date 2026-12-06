@@ -724,6 +724,43 @@ fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     Some((i, &text[at..i]))
 }
 
+/// 裸网址形态：以 http:// 或 https:// 起头，到空白或非 ASCII 字符止，尾部标点剪掉。
+/// 只给任务详情与正文里的 AIDE 跳转行用，不做协议校验，点开交给浏览器。
+fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    if at >= text.len() || !text.is_char_boundary(at) {
+        return None;
+    }
+    let rest = &text[at..];
+    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
+        return None;
+    }
+    if text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let mut end = rest.len();
+    for (index, ch) in rest.char_indices() {
+        if ch.is_whitespace() || !ch.is_ascii() {
+            end = index;
+            break;
+        }
+    }
+    while let Some(ch) = rest[..end].chars().next_back() {
+        if ".,;:!?)]}".contains(ch) {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end <= "https://".len() {
+        return None;
+    }
+    Some((at + end, &text[at..at + end]))
+}
+
 /// 任务详情正文用：只认笔记全名与任务号两类，其余文字原样保留（不高亮普通词条）。
 pub(super) fn linked_plain_spans(
     ui: &UiState,
@@ -771,6 +808,17 @@ pub(super) fn linked_plain_spans(
                         DictLink {
                             kind: LinkKind::Session,
                             target: id.to_string(),
+                        },
+                    )
+                })
+            })
+            .or_else(|| {
+                url_at(text, i).map(|(end, href)| {
+                    (
+                        end,
+                        DictLink {
+                            kind: LinkKind::Url,
+                            target: href.to_string(),
                         },
                     )
                 })
@@ -879,6 +927,21 @@ fn paint_inline(
                     Some(DictLink {
                         kind: LinkKind::Session,
                         target: id.to_string(),
+                    }),
+                ));
+                i = end;
+                plain = end;
+                continue;
+            }
+            if let Some((end, href)) = url_at(text, i) {
+                if plain < i {
+                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
+                }
+                spans.push((
+                    Span::styled(text[i..end].to_string(), term_style),
+                    Some(DictLink {
+                        kind: LinkKind::Url,
+                        target: href.to_string(),
                     }),
                 ));
                 i = end;

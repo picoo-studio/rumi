@@ -1907,6 +1907,13 @@ pub(super) fn follow_dict_link(
     }
 }
 
+/// 旧版 AIDE 外链的命令形态：`rumi aide show <会话号> …` 取出会话号，别的命令不认。
+fn aide_command_session(open: &str) -> Option<String> {
+    let rest = open.trim().strip_prefix("rumi aide show ")?;
+    let id = rest.split_whitespace().next()?.trim();
+    (!id.is_empty() && id != "--since").then(|| id.to_string())
+}
+
 /// AIDE 会话链接落地：找得到会话页网址就交给浏览器，找不到就说清楚缺什么，不静默。
 ///
 /// 网址来源按顺序取：链接本身就是网址 -> 任务卡上 kind=aide 的登记（`ref` 对得上）
@@ -1937,8 +1944,11 @@ fn open_aide_session(ui: &mut UiState, target: &str) {
     }
 }
 
-/// 任务记录里找这个 AIDE 会话的可打开网址：先看登记的外链，再扫任务正文。
+/// 这个 AIDE 会话的可打开网址：先按 aide 配置的 url + workspace 拼，拼不出再翻任务记录。
 fn aide_session_url(ui: &UiState, session_id: &str) -> Option<String> {
+    if let Ok(config) = crate::aide::Config::load() {
+        return Some(config.session_link(session_id));
+    }
     for task in ui.tasks.records() {
         for link in &task.external_links {
             if link.kind.eq_ignore_ascii_case("aide")
@@ -4292,7 +4302,11 @@ pub(super) fn click_modified(
         }
         Some(Action::AnswerSubmit) => submit_answer(ui, net),
         Some(Action::ExternalLink(open)) => {
-            if let Err(error) = super::term_links::open_task_external(ui, &open) {
+            // 旧记录里 AIDE 外链存的是命令（`rumi aide show …`），那个子命令已移除：
+            // 统一改走浏览器跳会话页，不让点一下只弹一个报错的终端。
+            if let Some(id) = aide_command_session(&open) {
+                open_aide_session(ui, &id);
+            } else if let Err(error) = super::term_links::open_task_external(ui, &open) {
                 ui.toast = error;
             }
         }

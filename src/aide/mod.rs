@@ -92,6 +92,33 @@ impl Config {
         Ok(config)
     }
 
+    /// AIDE 浏览器跳转网址：`?…&code=<workspace>` 形态，会话号非空时补 `sessionId=`。
+    ///
+    /// 只在点击或渲染任务卡时算一下，不发请求、不预取会话列表；参数按 AIDE 页面现有
+    /// 口径拼（tenant / portfolio / 版本 / 语言 / 工作空间码）。
+    pub fn session_link(&self, session_id: &str) -> String {
+        let base = self.url.trim_end_matches('/');
+        let mut pairs = vec![
+            format!("tenantCode={}", self.tenant),
+            format!("portfolioCode={}", self.portfolio),
+        ];
+        if let Some(version) = self
+            .portfolio_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            pairs.push(format!("portfolioVersionCode={version}"));
+        }
+        pairs.push("lang=zh-CN".to_string());
+        pairs.push(format!("code={}", self.workspace));
+        let session_id = session_id.trim();
+        if !session_id.is_empty() {
+            pairs.push(format!("sessionId={session_id}"));
+        }
+        format!("{base}/?{}", pairs.join("&"))
+    }
+
     fn validate(&self) -> Result<reqwest::Url, Error> {
         let url = reqwest::Url::parse(&self.url).map_err(|_| Error::Config("invalid URL"))?;
         let local = url

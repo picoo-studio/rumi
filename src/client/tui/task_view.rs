@@ -446,11 +446,21 @@ fn extract_aide_sessions(text: &mut String) -> Vec<Detail> {
     details
 }
 
+/// AIDE 跳转模板：配置里的 url + workspace 优先，取不到才用任务正文里那条带 code 的网址。
+///
+/// 配置是本机权威，任务正文里的链接是建卡当时的快照，可能指向已过期的工作空间。
 fn aide_jump_template(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .map(|token| token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。')))
-        .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
-        .map(str::to_string)
+    crate::aide::Config::load()
+        .ok()
+        .map(|config| config.session_link(""))
+        .or_else(|| {
+            text.split_whitespace()
+                .map(|token| {
+                    token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。'))
+                })
+                .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
+                .map(str::to_string)
+        })
 }
 
 fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {
