@@ -530,6 +530,9 @@ fn room_key_tracked(
         if tasks::task_focused(ui) && tasks::answer_key_event(ui, key, net_tx) {
             return false;
         }
+        if tasks::task_focused(ui) && super::task_followup::key(ui, key, net_tx) {
+            return false;
+        }
         if tasks::note_focused(ui) && tasks::notes_search_key(ui, key) {
             return false;
         }

@@ -60,6 +60,8 @@ pub(super) struct State {
     last_answer: Option<rumi_core::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
+    /// 详情页底部追问行的草稿：只在这一页用，投递走 `c` 键同一条 continue 通道。
+    pub(super) followup: Option<super::task_followup::Draft>,
     detail_cache: Option<DetailLayoutCache>,
     detail_cache_hits: u64,
     detail_cache_full_builds: u64,
@@ -404,7 +406,7 @@ impl State {
         }
     }
 
-    fn selected_task(&self) -> Option<&Task> {
+    pub(super) fn selected_task(&self) -> Option<&Task> {
         let id = self.selected.as_deref()?;
         self.records
             .iter()
@@ -2690,7 +2692,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             controls.push((Action::AnswerSubmit, "重试回答"));
         }
     }
-    let shell = super::detail::Shell::open(frame, detail_column, !controls.is_empty());
+    // 底部常驻一行追问：正文先让出这一行，区域太矮时正文优先、不切。
+    let (column, followup_strip) = super::task_followup::reserve(detail_column);
+    let shell = super::detail::Shell::open(frame, column, !controls.is_empty());
     let footer = shell.footer;
     let detail_area = shell.body;
     let width = detail_area.width.max(1) as usize;
@@ -3206,6 +3210,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     ui.tasks.detail_scroll = scroll;
     if let Some(footer) = footer {
         super::detail::footer_controls(frame, ui, footer, &controls);
+    }
+    if let Some(strip) = followup_strip {
+        super::task_followup::draw(frame, ui, strip);
     }
     let height = painted.body.height as usize;
     for (start, end, action) in answer_hits {

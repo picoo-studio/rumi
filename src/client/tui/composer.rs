@@ -8,6 +8,10 @@ use super::paint::PROMPT;
 use super::{selected, UiState};
 
 const INPUT_MAX_ROWS: usize = 6;
+/// 详情页追问行未聚焦时的占位。
+const FOLLOWUP_HOLD: &str = "追问这张卡 · f 输入";
+/// 追问行聚焦后的占位：这时候该说怎么提交、怎么退。
+const FOLLOWUP_FOCUSED_HOLD: &str = "回车提交追问 · Esc 取消";
 
 pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let mut rows = input_lines(ui, cols);
@@ -33,29 +37,61 @@ pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
 }
 
 fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
-    let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
-    let room = cols.saturating_sub(prompt_w).max(1);
-    let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
-    if ui.input.is_empty() {
-        let hold = if ui.name.is_empty() && !ui.busy {
-            "/name"
-        } else {
-            "说点什么"
-        };
-        return vec![Line::from(vec![
-            Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
-            Span::styled(" ", cursor_style),
-            Span::styled(hold, Style::default().fg(ui.palette.dim)),
-        ])];
-    }
+    let hold = if ui.name.is_empty() && !ui.busy {
+        "/name"
+    } else {
+        "说点什么"
+    };
     let (text, cursor) = super::attachments::display(&ui.input, ui.cursor);
-    let chars: Vec<char> = text.chars().collect();
-    let cursor = cursor.min(chars.len());
     let ghost = if ui.cursor == ui.input.chars().count() {
         ghost_suffix(ui).unwrap_or_default()
     } else {
         String::new()
     };
+    draw_lines(ui, cols, &text, cursor, hold, &ghost, INPUT_MAX_ROWS)
+}
+
+/// 详情页底部的追问行：和对话页同一套提示符、光标与折行，文本由调用方给。
+pub(super) fn followup_lines(
+    ui: &UiState,
+    cols: usize,
+    text: &str,
+    cursor: usize,
+) -> Vec<Line<'static>> {
+    // 详情页只让出一行，长句跟着光标走尾巴，不在上面看不见的地方滚。
+    draw_lines(ui, cols, text, cursor, FOLLOWUP_FOCUSED_HOLD, "", 1)
+}
+
+/// 未聚焦的追问行：只画提示符与一行 dim 占位，不画光标。
+pub(super) fn followup_hold(ui: &UiState) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
+        Span::styled(FOLLOWUP_HOLD, Style::default().fg(ui.palette.dim)),
+    ])
+}
+
+/// 光标与折行的唯一一份实现：对话页与追问行都走这里。
+fn draw_lines(
+    ui: &UiState,
+    cols: usize,
+    text: &str,
+    cursor: usize,
+    hold: &str,
+    ghost: &str,
+    max_rows: usize,
+) -> Vec<Line<'static>> {
+    let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
+    let room = cols.saturating_sub(prompt_w).max(1);
+    let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
+    if text.is_empty() {
+        return vec![Line::from(vec![
+            Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
+            Span::styled(" ", cursor_style),
+            Span::styled(hold.to_string(), Style::default().fg(ui.palette.dim)),
+        ])];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
     let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
     let mut used = 0usize;
     let mut cursor_row = 0usize;
@@ -121,7 +157,7 @@ fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
         rows.push(Vec::new());
     }
     let total = rows.len();
-    let show = INPUT_MAX_ROWS.min(total);
+    let show = max_rows.max(1).min(total);
     let start = if total <= show {
         0
     } else {

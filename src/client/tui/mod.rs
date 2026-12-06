@@ -51,6 +51,7 @@ mod paint;
 mod progress;
 mod status;
 mod suggest;
+mod task_followup;
 mod task_view;
 mod tasks;
 mod term_links;
