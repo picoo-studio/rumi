@@ -205,7 +205,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：建卡、分派、状态与验收。resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号，被拒就整条复制原文重发；运行中的任务先 stop 才能 reassign。from 通常省略。"
+        "管理跨会话持久任务：建卡、分派、状态与验收。resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号，被拒就整条复制原文重发；运行中的任务先 stop 才能 reassign。from 通常省略。会话 lane（chat／foreground）不跑命令：需要 shell 就 create 建卡交任务 lane，会话里没有命令口子。"
     }
 
     fn parameters(&self) -> Value {

@@ -178,6 +178,12 @@ fn advertised_rig_for_at(
     tools
 }
 
+/// 会话 lane 只做对话：`chat` 主会话与 `foreground` 交互轮都不下发命令。
+/// 任务 lane（`review`／`bot` 等）不在此列，工具面与改动前一致。
+pub(crate) fn is_session_lane(kind: &str) -> bool {
+    matches!(kind, "chat" | "foreground")
+}
+
 fn advertised_rig_for_session_with_policy(
     policy: &dyn PermissionPolicy,
     kind: &str,
@@ -193,6 +199,11 @@ fn advertised_rig_for_session_with_policy(
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id);
     if kind == "foreground" {
         tools.retain(|tool| tool.name().as_str() == "rumi_task");
+    }
+    if is_session_lane(kind) {
+        // 会话 lane 不跑命令：shell 不进工具面，要跑就建卡转任务 lane（`R-执行器职责` §七）。
+        // 读与写文件类工具留着——改笔记、改规则仍在这条线上，但构建/测试/push 一律出卡。
+        tools.retain(|tool| tool.name().as_str() != "shell");
     }
     tools
 }
