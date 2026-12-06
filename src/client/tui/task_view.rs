@@ -636,6 +636,12 @@ pub(super) fn detail(
     };
     out.push(Detail::Title(display_title));
     goal(&mut out, title, task.goal.trim());
+    // 优先级与上下文跟着目标走、压到首屏：它们是选卡时的判据，不是执行态尾巴。
+    out.push(Detail::Meta(priority_meta(task.priority)));
+    out.push(Detail::Meta(format!(
+        "上下文 {}",
+        crate::dispatch_log::context::label(task.context_bytes)
+    )));
     let additions: Vec<_> = out
         .iter()
         .filter_map(|line| match line {
@@ -900,30 +906,27 @@ pub(super) fn detail(
         }
     }
     append_result(&mut out, &task.result);
-    out.push(Detail::Blank);
-    out.push(Detail::Meta(priority_meta(task.priority)));
-    out.push(Detail::Meta(format!(
-        "上下文 {}",
-        crate::dispatch_log::context::label(task.context_bytes)
-    )));
+    // 底部只剩执行态信息；四项全空时连分隔空行都不出，底部保持干净。
+    let mut exec_meta = Vec::new();
     if task.queue_order > 0 {
-        out.push(Detail::Meta(format!(
+        exec_meta.push(Detail::Meta(format!(
             "计划执行 · 排队 #{}（出队时重检冲突，不抢占）",
             task.queue_order
         )));
     }
     let waiting = waiting_targets(task, live);
     if !waiting.is_empty() {
-        out.push(Detail::Meta(format!("等待对象：{}", waiting.join(", "))));
+        exec_meta.push(Detail::Meta(format!("等待对象：{}", waiting.join(", "))));
     }
     if !task.resources.is_empty() {
-        out.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
+        exec_meta.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
     }
     if !task.depends_on.is_empty() {
-        out.push(Detail::Meta(format!(
-            "依赖：{}",
-            task.depends_on.join(", ")
-        )));
+        exec_meta.push(Detail::Meta(format!("依赖：{}", task.depends_on.join(", "))));
+    }
+    if !exec_meta.is_empty() {
+        out.push(Detail::Blank);
+        out.extend(exec_meta);
     }
     out
 }
@@ -1074,5 +1077,97 @@ mod tests {
             .position(|row| matches!(row, Detail::Goal(_)))
             .expect("目标正文");
         assert!(first < goal, "链接节应压在目标正文之前：{out:?}");
+    }
+
+    /// 优先级与上下文跟着目标走：目标段之后紧跟两行，底部不再重复。
+    #[test]
+    fn priority_and_context_follow_the_goal() {
+        let out = detail(&card(GOAL), &[], None, "", true);
+        let goal = out
+            .iter()
+            .position(|row| matches!(row, Detail::Goal(_)))
+            .expect("目标正文");
+        assert!(
+            matches!(out.get(goal + 1), Some(Detail::Meta(text)) if text.starts_with("优先级 ")),
+            "优先级应紧跟目标段：{out:?}"
+        );
+        assert!(
+            matches!(out.get(goal + 2), Some(Detail::Meta(text)) if text.starts_with("上下文 ")),
+            "上下文应紧跟优先级：{out:?}"
+        );
+        let priority = out
+            .iter()
+            .filter(|row| matches!(row, Detail::Meta(text) if text.starts_with("优先级 ")))
+            .count();
+        let context = out
+            .iter()
+            .filter(|row| matches!(row, Detail::Meta(text) if text.starts_with("上下文 ")))
+            .count();
+        assert_eq!(priority, 1, "优先级只该出一行：{out:?}");
+        assert_eq!(context, 1, "上下文只该出一行：{out:?}");
+        // 没有执行态可写时不补分隔空行：这两行就是末尾。
+        assert_eq!(goal + 2, out.len() - 1, "底部不该再有内容：{out:?}");
+    }
+
+    /// 底部只留执行态：队列、等待、资源、依赖；两行判据不再出现。
+    #[test]
+    fn bottom_meta_keeps_only_exec_state() {
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "1a24test-2",
+            "job_id": "job-2",
+            "scope": "room",
+            "peer": null,
+            "from": "me",
+            "runner": "mac",
+            "title": "底部只留执行态",
+            "status": "running",
+            "result": "",
+            "updated_ms": 1,
+            "goal": "做点事",
+            "queue_order": 3,
+            "resources": ["mac"],
+            "depends_on": ["1a24test-1"],
+        }))
+        .expect("task");
+        let out = detail(&task, &[], None, "", true);
+        let goal = out
+            .iter()
+            .position(|row| matches!(row, Detail::Goal(_)))
+            .expect("目标正文");
+        let mut index = goal + 1;
+        assert!(
+            matches!(out.get(index), Some(Detail::Meta(text)) if text.starts_with("优先级 ")),
+            "优先级应紧跟目标段：{out:?}"
+        );
+        index += 1;
+        assert!(
+            matches!(out.get(index), Some(Detail::Meta(text)) if text.starts_with("上下文 ")),
+            "上下文应紧跟优先级：{out:?}"
+        );
+        index += 1;
+        assert!(
+            matches!(out.get(index), Some(Detail::Blank)),
+            "执行态前留一行空：{out:?}"
+        );
+        index += 1;
+        let tail = &out[index..];
+        let exec: Vec<String> = tail
+            .iter()
+            .filter_map(|row| match row {
+                Detail::Meta(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exec.len(), tail.len(), "底部只该有 meta 行：{out:?}");
+        assert_eq!(exec.len(), 3, "队列／资源／依赖各一行：{exec:?}");
+        assert!(exec[0].starts_with("计划执行 · 排队 #3"), "{exec:?}");
+        assert!(exec[1].starts_with("资源：mac"), "{exec:?}");
+        assert!(exec[2].starts_with("依赖：1a24test-1"), "{exec:?}");
+        assert!(
+            !exec
+                .iter()
+                .any(|text| text.starts_with("优先级 ") || text.starts_with("上下文 ")),
+            "底部不再出现两行判据：{exec:?}"
+        );
     }
 }
