@@ -24,15 +24,22 @@ pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<Path
     {
         return Err("任务 id 不是安全路径组件".into());
     }
+    Ok(repo_root.join(".worktrees").join(task_id))
+}
+
+/// 旧布局：worktree 曾建在主仓父目录 `<name>-worktrees/<task>` 下。
+/// 仅用于让已登记的旧目录仍能被 prune 认出归属（不清它就永远堆着），不再用于新建。
+fn legacy_task_worktree_path(repo_root: &Path, task_id: &str) -> Option<PathBuf> {
     let name = repo_root
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .ok_or("主仓目录无效：无法推导 worktree 根目录".to_string())?;
-    let parent = repo_root
-        .parent()
-        .ok_or("主仓目录无效：无法推导父目录".to_string())?;
-    Ok(parent.join(format!("{name}-worktrees")).join(task_id))
+        .filter(|name| !name.is_empty())?;
+    Some(
+        repo_root
+            .parent()?
+            .join(format!("{name}-worktrees"))
+            .join(task_id),
+    )
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -269,8 +276,13 @@ fn register_worktree(repo: &Path, task: &str, data: &Path) -> Result<(), String>
 }
 
 fn prune_reason(repo: &Path, record: &ManagedWorktree, active: &[PathBuf]) -> Result<(), String> {
+    // 归属：新根 repo/.worktrees/<task>；旧根 ../<name>-worktrees/<task> 且目录仍在时也认，
+    // 这样改路径前排下的旧登记还能被清掉，不用批量 git worktree move。
+    let owned = same_path(&task_worktree_path(repo, &record.task)?, &record.path)
+        || legacy_task_worktree_path(repo, &record.task)
+            .is_some_and(|legacy| record.path.exists() && same_path(&legacy, &record.path));
     if !same_path(repo, &record.repo)
-        || !same_path(&task_worktree_path(repo, &record.task)?, &record.path)
+        || !owned
         || same_path(repo, &record.path)
         || !same_path(&common_dir(repo)?, &common_dir(&record.path)?)
     {

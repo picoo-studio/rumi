@@ -74,7 +74,7 @@ def main() -> int:
     code, branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)
     report |= {"root": top, "branch": branch, "linked_worktree": linked}
     if not linked:
-        block("主 checkout 里改代码：先 git worktree add ../rumi-worktrees/<task> -b <type>/<slug> main")
+        block("主 checkout 里改代码：先 git worktree add .worktrees/<task> -b <type>/<slug> main")
     if branch in ("main", "master", "HEAD"):
         block(f"当前分支是 {branch}，不是任务分支")
 

@@ -1,5 +1,5 @@
 /target
 .rumi/
 __pycache__
-.worktree/
+.worktrees/
 .rumi-reporting-test-*/
