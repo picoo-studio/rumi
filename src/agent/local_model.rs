@@ -149,10 +149,10 @@ fn default_compact_at_tokens() -> u64 {
 }
 
 /// 规则块注入上限。两种形态实测（2026-12-06，18 篇 R-、112 个序号章节）：
-/// - outline（默认）：全量 4758 字；只出章节名 1808 字。5200 装得下全量并留 440 余量。
+/// - outline（默认）：全量 4758 字；只出章节名 1808 字。5600 装得下全量并留 842 余量（够再加三篇）。
 /// - summary（旧形态）：1379 字，一篇一行 80 字。
 /// 加一篇约 +200～300 字，超预算从末尾整篇丢，所以上限要按「篇数×每篇条目」估，不按篇数估。
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_200;
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
 
 pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
 pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 28;

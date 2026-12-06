@@ -51,9 +51,13 @@ def budget_chars() -> int:
 BUDGET_CHARS = budget_chars()
 # 与 src/agent/rule_notes.rs 逐字一致：块头 + 块尾 + 单条开销。字数按 char 计（汉字=1）。
 PREAMBLE_HEADER = "## 规则笔记\n"
-PREAMBLE_HINT = "需要全文时用 rumi_note 读。\n"
+PREAMBLE_HINT = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n"
 SUMMARY_MAX_CHARS = 80
-ITEM_OVERHEAD = 2 + 1 + 1  # "- " + "：" + "\n"
+# 与 rule_notes.rs 的 SECTION_LEAD_MAX_CHARS 一致：章节首句截断长度。
+SECTION_LEAD_MAX = 28
+CHINESE_NUMERALS = "一二三四五六七八九十"
+RETIRED_STATUS = {"obsolete", "void", "voided", "retired", "deprecated", "cancelled",
+                  "canceled", "作废", "已作废", "已归档", "归档"}
 R_LINE = 8 * 1024  # R- 与 P- 同为 8KB
 P_LINE = 8 * 1024
 OTHER_LINE = 8 * 1024
@@ -183,42 +187,139 @@ def omitted_line(omitted: int) -> str:
     return f"另有 {omitted} 条未展示。\n" if omitted else ""
 
 
-def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
-    """按 hub 真实渲染逐条试放：块头+块尾+「- 名：摘要\n」+「另有 N 条未展示」。
+def _is_index_section(title: str) -> bool:
+    """与 rule_notes.rs::is_index_section 同判据：只收「序号＋概念」章节。"""
+    text = title.strip()
+    if not text:
+        return False
+    if text[0].isdigit():
+        rest = text.lstrip("0123456789.")
+    elif text[0] in CHINESE_NUMERALS:
+        rest = text.lstrip(CHINESE_NUMERALS)
+    else:
+        return False
+    return bool(rest.lstrip("、.． \u3000").strip())
 
-    上一版按每条 +3 算、且漏了块尾省略行，实测把「28 条全进」报成了 1977 字，
-    而 hub 自己报「1 条不进开场」——差 25 字。预算必须逐字复刻，否则这道门禁是假绿。
+
+def _lead_of(line: str, lead_max: int) -> str:
+    """与 rule_notes.rs::lead_of 同判据：去列表符与强调标记，取第一个句号前，截 lead_max。"""
+    if lead_max == 0:
+        return ""
+    body = line.strip()
+    for marker in ("- ", "* ", "+ "):
+        if body.startswith(marker):
+            body = body[len(marker):].lstrip()
+            break
+    if ". " in body:
+        head, rest = body.split(". ", 1)
+        if head.isdigit():
+            body = rest.lstrip()
+    body = body.replace("**", "").replace("`", "")
+    head = body.split("\u3002")[0]
+    if len(head) < 6:
+        head = body
+    return clip_to(head, lead_max)
+
+
+def _sections(text: str, lead_max: int) -> list[tuple[str, str]]:
+    """与 rule_notes.rs::sections_of 同判据：`## ` 开章节，非序号章节占位后滤掉。"""
+    body = text
+    if body.startswith("---"):
+        parts = body.split("\n---", 1)
+        if len(parts) == 2:
+            body = parts[1]
+    out: list[list[str]] = []
+    for raw in body.splitlines():
+        line = raw.rstrip()
+        if line.startswith("## "):
+            title = line[3:].strip()
+            out.append([title if _is_index_section(title) else "", ""])
+            continue
+        if not out or out[-1][1]:
+            continue
+        text_line = line.strip()
+        if not text_line or text_line.startswith("#") or text_line.startswith("|"):
+            continue
+        out[-1][1] = _lead_of(text_line, lead_max)
+    return [(t, lead) for t, lead in out if t]
+
+
+def clip_to(text: str, limit: int) -> str:
+    """复刻 rule_notes::clip：空白折叠，超长取 limit-1 字加省略号。"""
+    trimmed = " ".join(text.split())
+    if len(trimmed) <= limit:
+        return trimmed
+    return trimmed[: limit - 1] + "…"
+
+
+def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
+    """按 hub 真实渲染逐条试放：章节形态每篇 `### 名` + `- 章节：首句` 若干行。
+
+    2026-12-06 起默认形态是章节（`rule_notes.rs`），本函数与它逐字复刻：整篇进或整篇不进，
+    非序号章节（来源、背景）不进，无章节篇退回一行 summary；预算从代码常量读。
     """
     rules = [n for n in notes.values()
-             if n["stem"].startswith("R-") and not n["archived"] and n["fm"].get("summary")]
+             if n["stem"].startswith("R-") and not n["archived"]
+             and str(n["fm"].get("status", "")).strip() not in RETIRED_STATUS]
     rules.sort(key=lambda n: (-priority_of(n), n["stem"]))
-    total = len(PREAMBLE_HEADER) + len(PREAMBLE_HINT)
-    kept: list[str] = []
+    blocks: list[tuple[str, str, list[str]]] = []
     for n in rules:
-        omitted_if_take = len(rules) - (len(kept) + 1)
-        cost = len(n["stem"]) + len(clip_summary(n["fm"]["summary"])) + ITEM_OVERHEAD
-        candidate = total + cost + len(omitted_line(omitted_if_take))
-        if candidate > BUDGET_CHARS:
-            break
-        total += cost
-        kept.append(n["stem"])
-    omitted = len(rules) - len(kept)
-    chars = total + len(omitted_line(omitted))
-    info = {"rules": len(rules), "kept": len(kept), "chars": chars,
-            "left": BUDGET_CHARS - chars, "dropped": [n["stem"] for n in rules[len(kept):]]}
+        sections = _sections(n["text"], SECTION_LEAD_MAX)
+        if sections:
+            lines = []
+            for title, lead in sections:
+                text = f"{title}：{lead}" if lead else title
+                lines.append(f"- {text}\n")
+            blocks.append((n["stem"], f"### {n['stem']}\n", lines))
+        elif n["fm"].get("summary"):
+            lines = [f"- {clip_summary(n['fm']['summary'])}\n"]
+            blocks.append((n["stem"], f"### {n['stem']}\n", lines))
+
+    def render(taken: list[int]) -> str:
+        out = PREAMBLE_HEADER
+        for (_, head, lines), k in zip(blocks, taken):
+            if k == 0:
+                continue
+            out += head + "".join(lines[:k])
+        out += PREAMBLE_HINT
+        omitted = sum(1 for (_, _, lines), k in zip(blocks, taken) if k == 0 and lines)
+        if omitted:
+            out += f"另有 {omitted} 条未展示。\n"
+        return out
+
+    taken = [0] * len(blocks)
+    if len(render(taken)) > BUDGET_CHARS:
+        char_total = len(render(taken))
+    else:
+        for i, (_, _, lines) in enumerate(blocks):
+            got = 0
+            for k in range(1, len(lines) + 1):
+                taken[i] = k
+                if len(render(taken)) > BUDGET_CHARS:
+                    taken[i] = got
+                    break
+                got = k
+            taken[i] = got
+            if got < len(lines):
+                break
+        char_total = len(render(taken))
+
+    kept = [stem for (stem, _, _), k in zip(blocks, taken) if k]
+    dropped = [stem for (stem, _, _), k in zip(blocks, taken) if not k]
+    info = {"rules": len(blocks), "kept": len(kept), "chars": char_total,
+            "left": BUDGET_CHARS - char_total, "dropped": dropped}
     out = []
-    if omitted:
+    if dropped:
         out.append({"kind": "budget", "note": "-",
-                    "detail": f"注入丢 {omitted} 条：{'、'.join(info['dropped'])}"})
-    elif chars * 10 > BUDGET_CHARS * 9:
-        # 90% 线报警：等撞到硬上限才发现就得现腾挪，那时最容易把低 priority 的整条挤掉。
+                    "detail": f"注入丢 {len(dropped)} 篇：{'、'.join(dropped)}"})
+    elif char_total * 10 > BUDGET_CHARS * 9:
         out.append({"kind": "budget", "note": "-",
-                    "detail": f"注入 {chars}/{BUDGET_CHARS} 字已过 90% 线（余 {info['left']} 字）："
+                    "detail": f"注入 {char_total}/{BUDGET_CHARS} 字已过 90% 线（余 {info['left']} 字）："
                               f"新增规则先并进同概念篇，不先加篇"})
     if show:
-        print(f"[budget] 规则 {len(rules)} 条，进开场 {len(kept)} 条，占 {chars}/{BUDGET_CHARS} 字，余 {info['left']}")
-        if omitted:
-            print(f"[budget] 被丢：{'、'.join(info['dropped'])}")
+        print(f"[budget] 可注入 {len(blocks)} 篇，进开场 {len(kept)} 篇，占 {char_total}/{BUDGET_CHARS} 字，余 {info['left']}")
+        if dropped:
+            print(f"[budget] 被丢：{'、'.join(dropped)}")
     return out, info
 
 
@@ -484,7 +585,7 @@ def main() -> int:
         by_kind: dict[str, list[dict]] = {}
         for f in findings:
             by_kind.setdefault(f["kind"], []).append(f)
-        print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 条 {info['chars']}/{BUDGET_CHARS} 字"
+        print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 篇 {info['chars']}/{BUDGET_CHARS} 字"
               f"｜漂移 {len(findings)} 处")
         if compact is not None:
             print(f"[compact] 近 {compact['days']} 天 rig.memory 事件 {compact['runs']} 次｜"
