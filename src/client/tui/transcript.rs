@@ -868,10 +868,44 @@ fn notice_id(id: &str) -> String {
 
 /// 通知行的统一出口：首行缩进由 `PROMPT` 定，续行保持同一缩进。
 fn notice_row(lines: &mut Vec<Line<'static>>, text: String, style: Style, pad: usize, width: usize) {
-    for row in wrap_spans(vec![Span::styled(text, style)], width.max(1)) {
-        let mut spans = vec![Span::raw(" ".repeat(pad))];
-        spans.extend(row);
-        lines.push(Line::from(spans));
+    notice_row_spans(lines, vec![Span::styled(text, style)], pad, width);
+}
+
+/// 同上，但整行由调用方给 span：首行起首记号要单独上色，正文仍一片 dim。
+fn notice_row_spans(
+    lines: &mut Vec<Line<'static>>,
+    spans: Vec<Span<'static>>,
+    pad: usize,
+    width: usize,
+) {
+    for row in wrap_spans(spans.clone(), width.max(1)) {
+        let mut out = vec![Span::raw(" ".repeat(pad))];
+        out.extend(row);
+        lines.push(Line::from(out));
+    }
+}
+
+/// 起首记号的颜色：结果回来了用绿色，与既有勾号同色；其余仍 dim，方向靠字形表达。
+fn notice_mark_style(ui: &UiState, tag: &str) -> Style {
+    match tag {
+        rumi_core::protocol::TAG_RESULT => Style::default().fg(ui.palette.online),
+        _ => Style::default().fg(ui.palette.dim),
+    }
+}
+
+/// 首行按记号切成两段：记号一段、其余一段，宽度口径与整串一致。
+fn notice_head_spans(
+    text: &str,
+    mark: &str,
+    mark_style: Style,
+    style: Style,
+) -> Vec<Span<'static>> {
+    match text.strip_prefix(mark) {
+        Some(rest) => vec![
+            Span::styled(mark.to_string(), mark_style),
+            Span::styled(rest.to_string(), style),
+        ],
+        None => vec![Span::styled(text.to_string(), style)],
     }
 }
 
@@ -898,6 +932,7 @@ fn render_notice(
     // 方向按最新一次事件算：先派出去，回来结论，一轮就这两头。
     let tag = group.last().map(|b| notice_tag(b)).unwrap_or("");
     let mark = notice_mark(tag);
+    let mark_style = notice_mark_style(ui, tag);
     let label = notice_label(tag);
     let device = group
         .iter()
@@ -928,7 +963,12 @@ fn render_notice(
     if open {
         // 展开：标题整行给全，卡号另起一行，正文按时间追在后面。
         head.push_str(&title);
-        notice_row(&mut lines, head, style, indent, wrap_w);
+        notice_row_spans(
+            &mut lines,
+            notice_head_spans(&head, mark, mark_style, style),
+            indent,
+            wrap_w,
+        );
         let mut sub = String::new();
         sub.push_str(label);
         if !card.is_empty() {
@@ -980,7 +1020,12 @@ fn render_notice(
         let budget = wrap_w.saturating_sub(used).max(8);
         head.push_str(&notice_brief(&title, budget));
         head.push_str(&tail);
-        notice_row(&mut lines, head, style, indent, wrap_w);
+        notice_row_spans(
+            &mut lines,
+            notice_head_spans(&head, mark, mark_style, style),
+            indent,
+            wrap_w,
+        );
     }
     Block {
         lines,
