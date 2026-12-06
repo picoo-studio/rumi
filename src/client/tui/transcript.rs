@@ -715,6 +715,11 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
     if b.tag == rumi_core::protocol::TAG_RELAY {
         return true;
     }
+    // 指派真建了卡（有卡号）时，`from` 就是发起人也照样折：这一行是派发，
+    // 不是闲聊，要和同卡的结果回灌收在同一个容器里。无卡号的仍按人机二分走气泡。
+    if b.tag == rumi_core::protocol::TAG_ASSIGN && !b.task_id.is_empty() {
+        return true;
+    }
     // 自己说的话不折：那是这轮对话本身，不是别人发来的通知。
     // 身份按结构比：`*/<device>/<agent>` 与裸 `<agent>` 是同一个人。
     if !ui.name.is_empty() && same_agent(&b.from, &ui.name) {
@@ -1916,6 +1921,100 @@ mod tests {
         let index = TaskIndex::new(&ui);
         assert!(!is_notice(&ui, &index, b), "后面接了自己的话就不折");
         assert!(!followup_notice(b));
+    }
+
+    /// 自己发起的派单真建了卡：建卡后同一条 id 再投一次只补 tag/task_id，
+    /// 这一行要从气泡改成通知行，并与同卡的结果回灌落进同一个容器。
+    #[test]
+    fn own_dispatch_with_card_folds_and_shares_the_card_group() {
+        let mut ui = ui();
+        let text = "把这轮评审稿的跟进项全部落卡";
+        let msg = |tag: &str, task_id: &str| ServerMsg::Msg {
+            id: "m-9".to_string(),
+            scope: Scope::Room,
+            from: "mac".to_string(),
+            to: None,
+            text: text.to_string(),
+            ts: TS,
+            tag: tag.to_string(),
+            task_id: task_id.to_string(),
+        };
+        // 派发前：自己说的话，普通气泡。
+        super::super::net_apply::apply_server(&mut ui, msg("", ""));
+        let index = TaskIndex::new(&ui);
+        assert!(
+            !is_notice(&ui, &index, ui.bubbles.last().expect("气泡")),
+            "派发前还是气泡"
+        );
+        // 建卡后补标：同一颗气泡，不另起一行。
+        super::super::net_apply::apply_server(
+            &mut ui,
+            msg(rumi_core::protocol::TAG_ASSIGN, CARD),
+        );
+        let mine: Vec<&Bubble> = ui
+            .bubbles
+            .iter()
+            .filter(|b| b.job_id.as_deref() == Some("m-9"))
+            .collect();
+        assert_eq!(mine.len(), 1, "补标只改那颗气泡");
+        let b = mine[0];
+        assert_eq!(b.from, "mac", "发起人就是自己");
+        let index = TaskIndex::new(&ui);
+        assert!(is_notice(&ui, &index, b), "真建了卡的派发要折成通知行");
+        assert_eq!(notice_card(&index, b), CARD, "折叠行要带得出卡号");
+        let out = rows(&render_notice(&ui, &index, &[b], 120, false));
+        assert_eq!(out.len(), 1, "折叠后只占一行：{out:?}");
+        assert!(
+            out[0].trim_start().starts_with("↳ "),
+            "自己派发的方向是 `↳`：{out:?}"
+        );
+        assert!(out[0].contains(TITLE), "带上卡名：{out:?}");
+        assert!(
+            out[0].contains(&format!("· 卡 {}", notice_id(CARD))),
+            "带上卡号尾段：{out:?}"
+        );
+        // 结果回灌：同一张卡，键相同，落进同一个容器。
+        let result = Bubble {
+            job_id: Some("job-cron-1".to_string()),
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Llm,
+            from: RUMI.into(),
+            text: "跑完了".to_string(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: TS + 1,
+            tag: rumi_core::protocol::TAG_RESULT.to_string(),
+            task_id: CARD.to_string(),
+        };
+        assert!(is_notice(&ui, &index, &result), "回灌结论也是通知");
+        assert_eq!(
+            notice_key(&index, b),
+            notice_key(&index, &result),
+            "派发与同卡回灌同键，收在同一个容器"
+        );
+    }
+
+    /// 自己说的话带派发标记但没卡号（没真建卡）：仍走气泡，不因为标记就折。
+    #[test]
+    fn own_message_without_card_stays_a_bubble() {
+        let mut ui = ui();
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "m-8".to_string(),
+                scope: Scope::Room,
+                from: "mac".to_string(),
+                to: None,
+                text: TEXT.to_string(),
+                ts: TS,
+                tag: rumi_core::protocol::TAG_ASSIGN.to_string(),
+                task_id: String::new(),
+            },
+        );
+        let b = ui.bubbles.last().expect("气泡");
+        let index = TaskIndex::new(&ui);
+        assert!(!is_notice(&ui, &index, b), "无卡号的自己的话不折");
     }
 
     /// 自己说的话不折：这条不受上面的标记影响。
