@@ -766,7 +766,7 @@ impl Inner {
                 } else {
                     runner
                 };
-                let (task_id, _) = self
+                let (task_id, job_id) = self
                     .start_independent(
                         super::types::HUB_CHAT_HOST,
                         who,
@@ -780,6 +780,8 @@ impl Inner {
                         None,
                     )?
                     .ok_or("任务已并入现有任务，未新建任务")?;
+                // 派发行是 agent 代发起人发的：标 `relay` + 卡号，客户端据此收成一行通知。
+                self.tag_relay_for_job(&job_id);
                 // 验收项前移：建卡时就落库，否则完成门禁一直到收尾才第一次看到验收清单。
                 let clearance = match crate::dispatch_log::task::write_acceptance(
                     &self.data,

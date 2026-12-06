@@ -844,12 +844,15 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
     }
     if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if ui.notice_open.is_empty() {
-            ui.notice_open = ui
-                .bubbles
-                .iter()
-                .filter(|bubble| super::transcript::is_notice(ui, bubble))
-                .map(super::transcript::notice_key)
-                .collect();
+            let keys = {
+                let index = super::progress::TaskIndex::new(ui);
+                ui.bubbles
+                    .iter()
+                    .filter(|bubble| super::transcript::is_notice(ui, &index, bubble))
+                    .map(|bubble| super::transcript::notice_key(&index, bubble))
+                    .collect()
+            };
+            ui.notice_open = keys;
         } else {
             ui.notice_open.clear();
         }
@@ -863,18 +866,14 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
         let Some(focus) = ui.notice_focus else {
             return false;
         };
-        let card = ui
-            .bubbles
-            .iter()
-            .find(|bubble| super::transcript::notice_key(bubble) == focus)
-            .map(|bubble| {
-                if bubble.task_id.is_empty() {
-                    rumi_core::protocol::legacy_task_id(&bubble.text)
-                } else {
-                    bubble.task_id.clone()
-                }
-            })
-            .unwrap_or_default();
+        let card = {
+            let index = super::progress::TaskIndex::new(ui);
+            ui.bubbles
+                .iter()
+                .find(|bubble| super::transcript::notice_key(&index, bubble) == focus)
+                .map(|bubble| super::transcript::notice_card(&index, bubble))
+                .unwrap_or_default()
+        };
         ui.notice_focus = None;
         if card.is_empty() {
             ui.toast = "这条通知没有卡".into();

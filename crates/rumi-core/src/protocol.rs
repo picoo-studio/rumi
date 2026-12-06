@@ -1494,6 +1494,9 @@ pub const TAG_BOT: &str = "bot";
 pub const TAG_DISPATCH: &str = "dispatch";
 /// 人类发言形成了任务卡：原消息改标成一行系统通知，卡号进 `task_id`。
 pub const TAG_ASSIGN: &str = "assign";
+/// 代发起人发的那条派发：正文是目标，`from` 是发起人，
+/// 但它不是发起人自己打的字，TUI 因此收成一行通知而不是对话气泡。
+pub const TAG_RELAY: &str = "relay";
 
 impl Hist {
     /// 标记；人类发言与旧记录为空串。

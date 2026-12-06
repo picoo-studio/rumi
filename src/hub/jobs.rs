@@ -231,7 +231,8 @@ fn retag_in<'a, I>(
     items: I,
     id: &str,
     card_id: &str,
-) -> Option<(String, String, Option<String>, u64)>
+    mark: &str,
+) -> Option<(String, String, Option<String>, u64, String)>
 where
     I: Iterator<Item = &'a mut Hist>,
 {
@@ -249,12 +250,18 @@ where
         {
             if key == id {
                 // 已经是这颗卡：不重复重投。
-                if *tag == rumi_core::protocol::TAG_ASSIGN && *task_id == card_id {
+                if *task_id == card_id
+                    && (*tag == rumi_core::protocol::TAG_ASSIGN
+                        || *tag == rumi_core::protocol::TAG_RELAY)
+                {
                     return None;
                 }
-                *tag = rumi_core::protocol::TAG_ASSIGN.to_string();
+                // 派发行保持 `relay`：换成 `assign` 会被当成发起人自己说的话。
+                if *tag != rumi_core::protocol::TAG_RELAY {
+                    *tag = mark.to_string();
+                }
                 *task_id = card_id.to_string();
-                return Some((text.clone(), from.clone(), to.clone(), *ts));
+                return Some((text.clone(), from.clone(), to.clone(), *ts, tag.clone()));
             }
         }
     }
@@ -2723,6 +2730,16 @@ impl Inner {
     /// 真建卡之后才把发起发言标成 `assign` + 卡号；没卡就不动。
     /// job id 只是执行链号，写进 `task_id` 会让 `t` 跳卡报「找不到任务」。
     pub(super) fn tag_assign_for_job(&mut self, job_id: &str) {
+        self.tag_card_for_job(job_id, rumi_core::protocol::TAG_ASSIGN);
+    }
+
+    /// 建卡这一轮的派发行是 agent 代发起人发的：标 `relay` + 卡号，
+    /// 客户端据此收成一行通知，而不是当成发起人自己说的话。
+    pub(super) fn tag_relay_for_job(&mut self, job_id: &str) {
+        self.tag_card_for_job(job_id, rumi_core::protocol::TAG_RELAY);
+    }
+
+    fn tag_card_for_job(&mut self, job_id: &str, tag: &str) {
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
@@ -2738,7 +2755,7 @@ impl Inner {
             job.asker.clone(),
             job.to.clone(),
         );
-        self.retag_msg(scope, &id, &from, peer.as_deref(), &card_id);
+        self.retag_msg(scope, &id, &from, peer.as_deref(), &card_id, tag);
     }
 
     /// 客户端按 id 命中已有的那颗气泡，只换标记，正文与他人可见性不动。
@@ -2749,18 +2766,19 @@ impl Inner {
         from: &str,
         peer: Option<&str>,
         card_id: &str,
+        tag: &str,
     ) {
         let touched = match scope {
-            Scope::Room => retag_in(self.room.iter_mut(), id, card_id),
+            Scope::Room => retag_in(self.room.iter_mut(), id, card_id, tag),
             Scope::Dm => match self
                 .dms
                 .get_mut(&super::util::pair(from, peer.unwrap_or_default()))
             {
-                Some(log) => retag_in(log.iter_mut(), id, card_id),
+                Some(log) => retag_in(log.iter_mut(), id, card_id, tag),
                 None => None,
             },
         };
-        let Some((text, from, to, ts)) = touched else {
+        let Some((text, from, to, ts, tag)) = touched else {
             return;
         };
         self.save();
@@ -2771,7 +2789,7 @@ impl Inner {
             to: to.clone(),
             text,
             ts,
-            tag: rumi_core::protocol::TAG_ASSIGN.into(),
+            tag,
             task_id: card_id.to_string(),
         };
         match scope {

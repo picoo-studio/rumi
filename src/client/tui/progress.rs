@@ -44,6 +44,8 @@ fn visible(task: &Task, ui: &UiState) -> bool {
 /// 替代逐气泡线性扫 `tasks.records()` 的二次项。
 pub(super) struct TaskIndex<'a> {
     by_job: std::collections::HashMap<(u8, Option<&'a str>, &'a str), &'a Task>,
+    /// 卡号 → 任务：通知行只带卡号，不带 job 标识。
+    by_id: std::collections::HashMap<&'a str, &'a Task>,
     jobs: std::collections::HashSet<&'a str>,
     /// job id → 首个记录是否聊天任务。
     chat: std::collections::HashMap<&'a str, bool>,
@@ -53,6 +55,7 @@ impl<'a> TaskIndex<'a> {
     pub(super) fn new(ui: &'a UiState) -> Self {
         let records = ui.tasks.records();
         let mut by_job = std::collections::HashMap::with_capacity(records.len() * 3);
+        let mut by_id = std::collections::HashMap::with_capacity(records.len());
         let mut jobs = std::collections::HashSet::with_capacity(records.len());
         let mut chat = std::collections::HashMap::new();
         for task in records {
@@ -64,6 +67,7 @@ impl<'a> TaskIndex<'a> {
             if task.id.is_empty() {
                 continue;
             }
+            by_id.entry(task.id.as_str()).or_insert(task);
             let scope = scope_tag(task.scope);
             let peer = task.peer.as_deref();
             by_job
@@ -78,7 +82,12 @@ impl<'a> TaskIndex<'a> {
                 }
             }
         }
-        Self { by_job, jobs, chat }
+        Self {
+            by_job,
+            by_id,
+            jobs,
+            chat,
+        }
     }
 
     /// 气泡归属的任务。没有 job 标识、或作用域与对端不符时不算。
@@ -89,11 +98,20 @@ impl<'a> TaskIndex<'a> {
             .copied()
     }
 
+    /// 按卡号取任务：通知行只认卡号，不走 job 匹配。
+    pub(super) fn card(&self, id: &str) -> Option<&'a Task> {
+        if id.is_empty() {
+            return None;
+        }
+        self.by_id.get(id).copied()
+    }
+
     fn has_job(&self, job: &str) -> bool {
         self.jobs.contains(job)
     }
 
-    fn chat_live(&self, job: &str) -> bool {
+    /// 这一轮是不是聊天 lane：聊天的结论是这轮对话本身，不折成通知。
+    pub(super) fn chat_live(&self, job: &str) -> bool {
         self.chat.get(job).is_some_and(|chat| *chat)
     }
 }

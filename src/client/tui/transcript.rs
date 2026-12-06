@@ -415,17 +415,34 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         }
     }
     let mut builder = Builder::new(&ui.transcript_cache, global_key(ui));
+    // 同一张卡的回灌只留一个容器：先按组收齐位次，再只在最后一次出现处落一行。
+    let mut groups: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (at, bubble) in shown.iter().enumerate() {
+        if is_notice(ui, &index, bubble) {
+            groups
+                .entry(notice_key(&index, bubble))
+                .or_default()
+                .push(at);
+        }
+    }
     let mut i = 0;
     let mut prev_record = false;
     while i < shown.len() {
-        if is_notice(ui, shown[i]) {
+        if is_notice(ui, &index, shown[i]) {
+            let key = notice_key(&index, shown[i]);
+            let slots = groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            // 不是这组的落点：正文已经并进去了，这里不再占一行。
+            if slots.last().copied() != Some(i) {
+                i += 1;
+                continue;
+            }
+            let group: Vec<&Bubble> = slots.iter().map(|at| shown[*at]).collect();
             if !builder.is_empty() && !prev_record {
                 builder.blank();
             }
-            let bubble = shown[i];
-            let open = ui.notice_open.contains(&notice_key(bubble));
-            builder.push(notice_cache_key(bubble, cols, open), || {
-                render_notice(ui, bubble, cols, open)
+            let open = ui.notice_open.contains(&key);
+            builder.push(notice_cache_key(&index, &group, cols, open), || {
+                render_notice(ui, &index, &group, cols, open)
             });
             prev_record = true;
             i += 1;
@@ -637,12 +654,61 @@ fn presence_tail(text: &str) -> bool {
     verb == "进入" || verb == "离开" || verb.starts_with("离开:")
 }
 
-/// 标记过的通知：`bot` 间通知、任务派发与建卡回报，旧记录按前缀回退。
-/// TUI 里默认收成一行，点一下展开原文、再点折回；展开后按 `t` 跳它的卡。
-pub(super) fn is_notice(ui: &UiState, b: &Bubble) -> bool {
-    // rumi 正式回答永远整段可见，带上标记也不折。
+/// 通知归到哪个容器：先认卡号，再按 job 反查它属于哪张卡，都没有才自成一条。
+/// 键只看身份不看时间，所以同一张卡的每次回灌都落进同一个容器，跨卡不合并。
+fn notice_group(index: &TaskIndex<'_>, b: &Bubble) -> (u8, String) {
+    if !b.task_id.is_empty() {
+        return (0, b.task_id.clone());
+    }
+    if let Some(task) = index.task_of(b) {
+        return (0, task.id.clone());
+    }
+    let legacy = rumi_core::protocol::legacy_task_id(&b.text);
+    if !legacy.is_empty() {
+        return (0, legacy);
+    }
+    if let Some(job) = b.job_id.as_deref().filter(|job| !job.is_empty()) {
+        return (1, job.to_string());
+    }
+    (2, format!("{}\u{1}{}", b.from, b.text))
+}
+
+/// 通知的稳定键：同一张卡只有一个键，重复渲染与展开状态都对得上。
+pub(super) fn notice_key(index: &TaskIndex<'_>, b: &Bubble) -> u64 {
+    let (kind, key) = notice_group(index, b);
+    signature(|h| {
+        kind.hash(h);
+        key.hash(h);
+    })
+}
+
+fn notice_cache_key(index: &TaskIndex<'_>, group: &[&Bubble], cols: usize, open: bool) -> u64 {
+    signature(|h| {
+        cols.hash(h);
+        open.hash(h);
+        group.len().hash(h);
+        for b in group {
+            b.tag.hash(h);
+            b.task_id.hash(h);
+            b.text.hash(h);
+            b.ts.hash(h);
+            b.from.hash(h);
+            phase_tag(b.phase).hash(h);
+            notice_card(index, b).hash(h);
+        }
+    })
+}
+
+/// 标记过的通知：任务派发、建卡回报、任务结果回灌，默认收成一行。
+/// 点一下展开：同一张卡的回灌按时间追加在同一处，不再各起一条。
+pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool {
+    // 任务结果回灌：卡上的结论进通知，不占对话气泡。聊天 lane 的原话不是通知。
     if b.kind == Kind::Llm {
-        return false;
+        return task_result(index, b);
+    }
+    // 建卡派发是替你发起的：`from` 是你，话不是你写的，折成一行更不打扰。
+    if b.tag == rumi_core::protocol::TAG_RELAY {
+        return true;
     }
     // 自己说的话不折：那是这轮对话本身，不是别人发来的通知。
     if !ui.name.is_empty() && b.from == ui.name {
@@ -659,25 +725,16 @@ pub(super) fn is_notice(ui: &UiState, b: &Bubble) -> bool {
     b.kind == Kind::Sys && !rumi_core::protocol::legacy_tag(&b.text).is_empty()
 }
 
-/// 通知的稳定键：钟点 + 来源 + 正文，重复渲染也能对上折叠状态。
-pub(super) fn notice_key(b: &Bubble) -> u64 {
-    signature(|h| {
-        b.ts.hash(h);
-        b.from.hash(h);
-        b.text.hash(h);
-    })
-}
-
-fn notice_cache_key(b: &Bubble, cols: usize, open: bool) -> u64 {
-    signature(|h| {
-        cols.hash(h);
-        open.hash(h);
-        b.tag.hash(h);
-        b.task_id.hash(h);
-        b.text.hash(h);
-        b.ts.hash(h);
-        b.from.hash(h);
-    })
+/// 这一条是不是某张卡的回灌结论：认得出卡、且这轮不是聊天 lane。
+/// 终态（完成、异常）都算：一轮任务只对这两种留一行。
+fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
+    if !matches!(b.phase, Phase::Done | Phase::Error) || b.text.trim().is_empty() {
+        return false;
+    }
+    let Some(job) = b.job_id.as_deref().filter(|job| !job.is_empty()) else {
+        return false;
+    };
+    index.task_of(b).is_some() && !index.chat_live(job)
 }
 
 fn notice_tag(b: &Bubble) -> &str {
@@ -688,11 +745,37 @@ fn notice_tag(b: &Bubble) -> &str {
     }
 }
 
-fn notice_card(b: &Bubble) -> String {
-    if b.task_id.is_empty() {
-        rumi_core::protocol::legacy_task_id(&b.text)
-    } else {
-        b.task_id.clone()
+/// 卡号：先卡上字段，再按 job 反查，最后从旧记录正文里认。
+pub(super) fn notice_card(index: &TaskIndex<'_>, b: &Bubble) -> String {
+    if !b.task_id.is_empty() {
+        return b.task_id.clone();
+    }
+    if let Some(task) = index.task_of(b) {
+        return task.id.clone();
+    }
+    rumi_core::protocol::legacy_task_id(&b.text)
+}
+
+/// 卡名：通知行要带标题，光有卡号认不出是哪件事。
+fn notice_title(index: &TaskIndex<'_>, card: &str) -> Option<String> {
+    let title = index.card(card)?.title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
+/// 通知正文：去掉行首的 @执行者，那只是路由，不是内容。
+fn notice_body(b: &Bubble) -> &str {
+    let text = b.text.trim();
+    match text.strip_prefix('@').and_then(|rest| rest.split_once(' ')) {
+        Some((name, rest)) if !name.is_empty() && !rest.trim().is_empty() => rest.trim(),
+        _ => text,
+    }
+}
+
+fn notice_label(tag: &str) -> &'static str {
+    match tag {
+        rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "派发",
+        rumi_core::protocol::TAG_ASSIGN => "指派",
+        _ => "任务",
     }
 }
 
@@ -725,48 +808,99 @@ fn notice_id(id: &str) -> String {
     chars[chars.len() - 8..].iter().collect()
 }
 
-fn render_notice(ui: &UiState, b: &Bubble, cols: usize, open: bool) -> Block {
-    let style = Style::default().fg(ui.palette.dim);
-    let tag = notice_tag(b);
-    let card = notice_card(b);
-    let label = match tag {
-        rumi_core::protocol::TAG_DISPATCH => "派发",
-        rumi_core::protocol::TAG_ASSIGN => "指派",
-        _ => "通知",
-    };
-    let indent = UnicodeWidthStr::width(PROMPT);
-    let wrap_w = cols.saturating_sub(indent).max(1);
-    let mut head = if open { "▾ " } else { "▸ " }.to_string();
-    head.push_str(&format!("[{label}] "));
-    if open {
-        if !card.is_empty() {
-            head.push_str(&format!("卡 {} · ", notice_id(&card)));
-        }
-        head.push_str(&format!("{} · ", hhmm(b.ts)));
-    } else {
-        let mut tail = String::new();
-        if !card.is_empty() {
-            tail.push_str(&format!(" · 卡 {}", notice_id(&card)));
-        }
-        tail.push_str(&format!(" · {}", hhmm(b.ts)));
-        // 摘要按剩余宽度截断：折叠行必须收成一整行。
-        let used = UnicodeWidthStr::width(head.as_str()) + UnicodeWidthStr::width(tail.as_str());
-        let budget = wrap_w.saturating_sub(used).max(8);
-        head.push_str(&notice_brief(&b.text, budget));
-        head.push_str(&tail);
-    }
-    let mut lines = Vec::new();
-    for row in wrap_spans(vec![Span::styled(head, style)], wrap_w) {
-        let mut spans = vec![Span::raw(" ".repeat(indent))];
+/// 通知行的统一出口：首行缩进由 `PROMPT` 定，续行保持同一缩进。
+fn notice_row(lines: &mut Vec<Line<'static>>, text: String, style: Style, pad: usize, width: usize) {
+    for row in wrap_spans(vec![Span::styled(text, style)], width.max(1)) {
+        let mut spans = vec![Span::raw(" ".repeat(pad))];
         spans.extend(row);
         lines.push(Line::from(spans));
     }
+}
+
+fn render_notice(
+    ui: &UiState,
+    index: &TaskIndex<'_>,
+    group: &[&Bubble],
+    cols: usize,
+    open: bool,
+) -> Block {
+    let style = Style::default().fg(ui.palette.dim);
+    let indent = UnicodeWidthStr::width(PROMPT);
+    let wrap_w = cols.saturating_sub(indent).max(1);
+    let count = group.len();
+    let newest = group.last().map(|b| b.ts).unwrap_or(0);
+    let card = group
+        .iter()
+        .map(|b| notice_card(index, b))
+        .find(|card| !card.is_empty())
+        .unwrap_or_default();
+    let title = notice_title(index, &card)
+        .or_else(|| group.last().map(|b| notice_brief(notice_body(b), 80)))
+        .unwrap_or_default();
+    let label = group
+        .iter()
+        .map(|b| notice_tag(b))
+        .find(|tag| !tag.is_empty())
+        .map(notice_label)
+        .unwrap_or("任务");
+    let mut lines = Vec::new();
+    let mut head = if open { "▾ " } else { "▸ " }.to_string();
+    head.push_str(&format!("[{label}] "));
+    // 次数只在真重复时出现，一次就只说一次。
+    let mut tail = String::new();
+    if !card.is_empty() {
+        tail.push_str(&format!(" · 卡 {}", notice_id(&card)));
+    }
+    tail.push_str(&format!(" · {}", hhmm(newest)));
+    if count > 1 {
+        tail.push_str(&format!(" · 已更新 {count} 次"));
+    }
     if open {
-        for row in wrap_spans(vec![Span::styled(b.text.trim().to_string(), style)], wrap_w) {
-            let mut spans = vec![Span::raw(" ".repeat(indent))];
-            spans.extend(row);
-            lines.push(Line::from(spans));
+        // 展开：标题整行给全，卡号另起一行，正文按时间追在后面。
+        head.push_str(&title);
+        notice_row(&mut lines, head, style, indent, wrap_w);
+        let mut sub = String::new();
+        if !card.is_empty() {
+            sub.push_str(&format!("卡 {card}"));
         }
+        if count > 1 {
+            if !sub.is_empty() {
+                sub.push_str(" · ");
+            }
+            sub.push_str(&format!("共 {count} 次"));
+        }
+        if !sub.is_empty() {
+            notice_row(&mut lines, sub, style, indent, wrap_w);
+        }
+        let body_pad = indent + 2;
+        let body_w = wrap_w.saturating_sub(2);
+        for (at, bubble) in group.iter().enumerate() {
+            if at > 0 {
+                notice_row(&mut lines, String::new(), style, body_pad, body_w);
+            }
+            notice_row(
+                &mut lines,
+                format!("{} ·", hhmm(bubble.ts)),
+                style,
+                body_pad,
+                body_w,
+            );
+            for line in notice_body(bubble).lines() {
+                let text = line.trim_end();
+                if text.trim().is_empty() {
+                    notice_row(&mut lines, String::new(), style, body_pad, body_w);
+                } else {
+                    notice_row(&mut lines, text.to_string(), style, body_pad, body_w);
+                }
+            }
+        }
+    } else {
+        // 折叠：标题 + 卡尾号 + 最近一次钟点 + 次数，收成一整行。
+        let used = UnicodeWidthStr::width(head.as_str()) + UnicodeWidthStr::width(tail.as_str());
+        let budget = wrap_w.saturating_sub(used).max(8);
+        head.push_str(&notice_brief(&title, budget));
+        head.push_str(&tail);
+        notice_row(&mut lines, head, style, indent, wrap_w);
     }
     Block {
         lines,
@@ -777,7 +911,7 @@ fn render_notice(ui: &UiState, b: &Bubble, cols: usize, open: bool) -> Block {
             line: 0,
             col: 0,
             w: cols.min(u16::MAX as usize) as u16,
-            key: notice_key(b),
+            key: notice_key(index, group[0]),
         }],
         links: Vec::new(),
     }
