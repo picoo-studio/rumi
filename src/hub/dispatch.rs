@@ -406,6 +406,19 @@ impl Inner {
         name.to_string()
     }
 
+    /// 卡上没有运行体时，追问该用哪个控制动作把它拉起来。
+    ///
+    /// 暂停的走 `resume`，待开始／排队中的走 `start`；`blocked`（在等回答）与已结束的卡不走这条——
+    /// 重启会盖掉待确认问题或重跑已验收的活，它们仍走原来的「续跑一轮」。
+    fn restart_action(status: &str) -> Option<rumi_core::protocol::TaskAction> {
+        use rumi_core::protocol::TaskAction;
+        match status {
+            "paused" => Some(TaskAction::Resume),
+            "planned" | "queued" => Some(TaskAction::Start),
+            _ => None,
+        }
+    }
+
     /// 追问一个任务：只挂在这个任务自己的任务线上。
     /// 任务在跑：插进正在执行的这一轮；在排队：起跑时带上；已结束：在任务线上续跑一轮。
     pub(super) fn continue_task(
@@ -437,6 +450,19 @@ impl Inner {
                 return Err("任务仍在执行或排队；未转交".into());
             }
         }
+        let live_job = self.task_job(id)?;
+        let running = live_job.as_ref().is_some_and(|job_id| {
+            self.jobs
+                .get(job_id)
+                .is_some_and(|job| job.life == Life::Inflight)
+        });
+        // 卡上没有运行体（待开始／暂停）：追问不是投递，是「带上输入重启」。
+        let restart = live_job
+            .is_none()
+            .then(|| Self::restart_action(record.status.as_str()))
+            .flatten();
+        // 没在跑但卡上已有排队的一轮：不重启（会多拉出一轮），只把要求并进卡。
+        let merge_into_card = restart.is_some() || (live_job.is_some() && !running);
         // 补充线索/证据要能到模型：执行端只在 job 存活期间接追问，卡片一结一轮就暂停，
         // 下一轮的模型只看得到卡。所以先落进需求更新，后续每个 job 的任务线程都带得上。
         if !text.trim().is_empty() && !is_continue_hint(text) {
@@ -445,10 +471,34 @@ impl Inner {
                 text: text.trim().to_string(),
                 acceptance: String::new(),
             };
-            let _ = crate::dispatch_log::task::record_requirement(&self.data, id, update);
+            if merge_into_card {
+                // 卡正文里要看得见这条要求：走 merge，`新增要求（来源 …）` 落在 goal 末尾，
+                // 起跑／重启后的这一轮模型读得到；`record` 只进旁挂列表，正文一个字不变。
+                crate::dispatch_log::task::merge_requirement(&self.data, id, update)?;
+            } else {
+                let _ = crate::dispatch_log::task::record_requirement(&self.data, id, update);
+            }
         }
-        if let Some(job_id) = self.task_job(id)? {
+        if let Some(job_id) = live_job {
             return self.follow_running(who, id, &job_id, text);
+        }
+        // 待开始／暂停的卡：要求已追加进卡，按当前状态重启，不新建卡、不改原有目标与验收。
+        // 重启没成（任务链不完整等）就退回下面原有的「续跑一轮」：追问不能悄悄丢。
+        if let Some(action) = restart {
+            match self.control_task(who, id, action, None) {
+                Ok(status) => {
+                    return Ok(format!(
+                        "任务 {id} 已带上这条追问{}（状态 {status}）；未新建卡",
+                        crate::dispatch_log::control::verb(action)
+                    ))
+                }
+                Err(error) => {
+                    crate::log_err(
+                        &self.data,
+                        &format!("追问重启 {id} 未成，退回续跑一轮：{error}"),
+                    );
+                }
+            }
         }
         let request = crate::task_ops::continue_request(&record, Some(text))?;
         if self.runner_host(&record.runner).is_none() {
@@ -2813,4 +2863,32 @@ fn build_mismatch_warning(client: &str) -> Option<String> {
     Some(format!(
         "版本不一致：这台客户端是 {client}，Hub 是 {hub}。请重新安装最新版并重启客户端和 Hub，否则新功能和工具参数可能对不上。"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 没运行体的卡：暂停的 resume，待开始／排队中的 start，其余（等回答、已结束）不重启。
+    #[test]
+    fn restart_action_maps_card_status() {
+        use rumi_core::protocol::TaskAction;
+        assert_eq!(Inner::restart_action("paused"), Some(TaskAction::Resume));
+        assert_eq!(Inner::restart_action("planned"), Some(TaskAction::Start));
+        assert_eq!(Inner::restart_action("queued"), Some(TaskAction::Start));
+        for status in [
+            "blocked",
+            "done",
+            "accepted",
+            "cancelled",
+            "error",
+            "failed",
+        ] {
+            assert_eq!(
+                Inner::restart_action(status),
+                None,
+                "{status} 不该被追问拉起"
+            );
+        }
+    }
 }

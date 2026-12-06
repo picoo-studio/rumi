@@ -119,7 +119,10 @@ fn is_commit(token: &str) -> bool {
         && token.chars().any(|ch| ch.is_ascii_digit())
 }
 
-/// 任务卡号：`1a23976b053-46b` 这种 `<十位以上十六进制>-<2~4 位后缀>`。
+/// 任务卡号：`1a23976b053-46b` 这种 `<十位以上十六进制>-<1~8 位后缀>`。
+///
+/// 尾段位数不定：`nid()` 用 `{:x}` 打尾段，1 位（如 `1a24afafa07-e`）到 4 位都出现过。
+/// 按 2~4 位卡会把 1 位那批判成非卡号，一句话里点名这类卡就跟没点名一样。
 pub(crate) fn is_card_id(token: &str) -> bool {
     let mut parts = token.split('-');
     let (Some(head), Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -127,7 +130,7 @@ pub(crate) fn is_card_id(token: &str) -> bool {
     };
     head.chars().count() >= 10
         && head.chars().all(|ch| ch.is_ascii_hexdigit())
-        && (2..=4).contains(&tail.chars().count())
+        && (1..=8).contains(&tail.chars().count())
         && tail.chars().all(|ch| ch.is_ascii_alphanumeric())
 }
 
@@ -237,4 +240,40 @@ fn one_paragraph(text: &str) -> String {
         return "（空）".into();
     }
     crate::clip_head(text, 2000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 尾段 1／2／4／5 位都要认：1 位是历史上被漏掉的那档（`1a24afafa07-e`）。
+    #[test]
+    fn card_id_accepts_short_tail() {
+        for id in [
+            "1a24afafa07-e",
+            "1a23976b053-1f",
+            "1a23976b053-46b",
+            "1a24b25578f-156",
+            "1a23976b053-46b0e",
+            "1a23976b053-deadbeef",
+        ] {
+            assert!(is_card_id(id), "{id} 应判为卡号");
+        }
+    }
+
+    #[test]
+    fn card_id_rejects_other_shapes() {
+        for token in [
+            "",
+            "-e",
+            "1a24afafa-e",
+            "1a23976b053-",
+            "1a23976b053-46b0e1f9a",
+            "1a23976b053-46b-2",
+            "zzzzzzzzzzz-e",
+            "1a23976b053-46_",
+        ] {
+            assert!(!is_card_id(token), "{token} 不应判为卡号");
+        }
+    }
 }

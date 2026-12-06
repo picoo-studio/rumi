@@ -124,7 +124,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         bubbles: Vec::new(),
         task_pool: None,
         input: String::new(),
-        manual_continue_task_id: None,
         images: Vec::new(),
         cursor: 0,
         scroll: 0,
@@ -275,6 +274,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let confirmation_wait = [
             term_links::confirmation_wait(&ui),
             exit_confirm_wait(&ui),
+            // 卡没在跑时攒着的追问：静默窗口到点就带上输入重启，连发只拉一次。
+            task_followup::restart_wait(&ui),
         ]
         .into_iter()
         .flatten()
@@ -342,6 +343,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             _ = tokio::time::sleep(confirmation_wait.unwrap_or_default()), if confirmation_wait.is_some() => {
                 expire_exit_confirm(&mut ui);
+                task_followup::flush_restart(&mut ui, net_tx.as_ref());
                 dirty = true;
                 continue;
             }

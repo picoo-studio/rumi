@@ -3415,3 +3415,75 @@ mod card_goal_max_chars_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod requirement_merge_tests {
+    use super::{load, merge_requirement, save, RequirementUpdate, TaskRecord, TaskStatus};
+    use std::path::PathBuf;
+
+    /// 临时数据目录：只放这一张卡，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-req-merge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn card(dir: &PathBuf, status: TaskStatus) -> TaskRecord {
+        let rec = TaskRecord {
+            id: "1a24afafa07-e".into(),
+            title: "待开始卡追问".into(),
+            goal: "原来的目标：只改这一行".into(),
+            original_request: "原来的目标：只改这一行".into(),
+            status,
+            ..Default::default()
+        };
+        save(dir, &rec).expect("写卡");
+        rec
+    }
+
+    /// 没运行体的卡追问：要求以 `新增要求（来源 …）` 落进卡正文，原有目标与验收原文不动。
+    #[test]
+    fn requirement_lands_in_card_body() {
+        let dir = scratch("body");
+        let before = card(&dir, TaskStatus::Paused);
+        let after = merge_requirement(
+            &dir,
+            &before.id,
+            RequirementUpdate {
+                source: "mac".into(),
+                text: "再补一句：先看 README".into(),
+                acceptance: String::new(),
+            },
+        )
+        .expect("并进卡");
+        assert!(
+            after.goal.contains("新增要求（来源 mac）："),
+            "正文缺标记：{}",
+            after.goal
+        );
+        assert!(after.goal.contains("再补一句：先看 README"));
+        assert!(after.goal.starts_with(&before.goal), "原有目标被改写了");
+        assert_eq!(after.acceptance, before.acceptance);
+        let disk = load(&dir, &before.id).expect("读回");
+        assert_eq!(disk.goal, after.goal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一句话重复提交只落一次：连发追问不该把正文撑大两遍。
+    #[test]
+    fn requirement_merge_is_idempotent() {
+        let dir = scratch("twice");
+        let before = card(&dir, TaskStatus::Paused);
+        let update = RequirementUpdate {
+            source: "mac".into(),
+            text: "同一条".into(),
+            acceptance: String::new(),
+        };
+        let once = merge_requirement(&dir, &before.id, update.clone()).expect("第一次");
+        let twice = merge_requirement(&dir, &before.id, update).expect("第二次");
+        assert_eq!(once.goal, twice.goal);
+        assert_eq!(twice.goal.matches("新增要求（来源 mac）").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

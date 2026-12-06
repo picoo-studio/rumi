@@ -8,10 +8,10 @@ use super::paint::PROMPT;
 use super::{selected, UiState};
 
 const INPUT_MAX_ROWS: usize = 6;
-/// 详情页追问行未聚焦时的占位。
-const FOLLOWUP_HOLD: &str = "追问这张卡 · f 输入";
+/// 详情页追问行的占位（只有预约行这种只读行才落到这里）。
+const FOLLOWUP_HOLD: &str = "这张卡不能追问 · 换一张卡";
 /// 追问行聚焦后的占位：这时候该说怎么提交、怎么退。
-const FOLLOWUP_FOCUSED_HOLD: &str = "回车提交追问 · Esc 取消";
+const FOLLOWUP_FOCUSED_HOLD: &str = "回车提交追问 · Esc 退出输入";
 
 pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let mut rows = input_lines(ui, cols);

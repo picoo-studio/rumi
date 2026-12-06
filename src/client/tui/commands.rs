@@ -169,28 +169,10 @@ pub(super) fn handle_cmd(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
-    let plain = text.trim();
-    if !plain.is_empty() && !plain.starts_with('/') {
-        if let Some(task_id) = ui.manual_continue_task_id.take() {
-            let msg = crate::task_ops::continue_message(&task_id, "", plain);
-            ui.toast = match net_tx {
-                Some(tx) if tx.try_send(msg).is_ok() => {
-                    format!("追问已发给任务 {task_id}，不进聊天")
-                }
-                _ => {
-                    ui.manual_continue_task_id = Some(task_id);
-                    restore_draft(ui, plain);
-                    "续跑消息没发出去，请检查连接".into()
-                }
-            };
-            return false;
-        }
-    }
     if let Some(rest) = text
         .strip_prefix('/')
         .filter(|_| !attachments::starts_with_image(text))
     {
-        ui.manual_continue_task_id = None;
         let mut parts = rest.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
@@ -206,7 +188,6 @@ pub(super) fn handle_cmd(
                 cron::command(ui, net_tx, arg);
             }
             "task" | "chat" => {
-                ui.manual_continue_task_id = None;
                 if arg.is_empty() {
                     ui.toast = "聊天里直接说需求即可；脚本/排查请用 `rumi task`".into();
                 } else {

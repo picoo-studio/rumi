@@ -612,10 +612,6 @@ fn room_key_tracked(
                 tasks::begin_compose(ui, String::new());
                 return false;
             }
-            KeyCode::Char('c' | 'C') if key.modifiers.is_empty() => {
-                tasks::continue_key(ui);
-                return false;
-            }
             KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
                 tasks::open_external_in_terminal_key(ui);
                 return false;

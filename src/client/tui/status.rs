@@ -179,7 +179,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             ("↑↓", "选择"),
             ("tab", "切页"),
             ("␣", toggle),
-            ("c", "追问"),
+            ("esc", "退输入"),
             ("v", events),
             ("dd", "删除"),
             ("r", "改派"),

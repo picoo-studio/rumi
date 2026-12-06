@@ -60,8 +60,10 @@ pub(super) struct State {
     last_answer: Option<rumi_core::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
-    /// 详情页底部追问行的草稿：只在这一页用，投递走 `c` 键同一条 continue 通道。
+    /// 详情页底部追问行的草稿：只在这一页用，常驻且默认聚焦。
     pub(super) followup: Option<super::task_followup::Draft>,
+    /// 卡上没有运行体时攒着的追问：静默窗口到了合一次带上输入重启。
+    pub(super) restart: Option<super::task_followup::Restart>,
     detail_cache: Option<DetailLayoutCache>,
     detail_cache_hits: u64,
     detail_cache_full_builds: u64,
@@ -214,6 +216,8 @@ pub(super) enum Action {
     AnswerInput,
     AnswerSubmit,
     AnswerOpen,
+    /// 详情页底部追问行：点一下回到输入态。
+    FollowupInput,
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
@@ -1227,8 +1231,8 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
 }
 
 pub(super) fn begin_merge(ui: &mut UiState) {
-    // 并卡已下线：把新要求塞进存量任务用续派（goal 追加），不再造一张合并卡。
-    ui.toast = "并卡已下线：按住 Cmd 选任务后直接续派新增要求".into();
+    // 并卡已下线：把新要求塞进存量任务，走详情页底部那行追问（goal 追加），不再造一张合并卡。
+    ui.toast = "并卡已下线：到任务详情底部那行追问里直接说".into();
 }
 
 #[allow(dead_code)]
@@ -2694,6 +2698,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
     }
     // 底部常驻一行追问：正文先让出这一行，区域太矮时正文优先、不切。
+    // 草稿在这里补齐：有选中卡就默认聚焦，进来直接打字，不用先按键唤醒。
+    super::task_followup::ensure(ui);
     let (column, followup_strip) = super::task_followup::reserve(detail_column);
     let shell = super::detail::Shell::open(frame, column, !controls.is_empty());
     let footer = shell.footer;
@@ -3220,6 +3226,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     if let Some(strip) = followup_strip {
         super::task_followup::draw(frame, ui, strip);
+        let row = Rect {
+            y: strip.y + strip.height.saturating_sub(1),
+            height: 1,
+            ..strip
+        };
+        ui.tasks.hits.push((row, Action::FollowupInput));
     }
     let height = painted.body.height as usize;
     for (start, end, action) in answer_hits {
@@ -3768,24 +3780,6 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         Err(reason) => ui.toast = reason.into(),
     }
 }
-pub(super) fn continue_key(ui: &mut UiState) {
-    if !ui.input.is_empty() || !ui.images.is_empty() {
-        ui.toast = "先发送或清空草稿".into();
-        return;
-    }
-    let Some(task) = ui.tasks.selected_task() else {
-        ui.toast = "先选中任务".into();
-        return;
-    };
-    let task_id = task.id.clone();
-    ui.manual_continue_task_id = Some(task_id.clone());
-    ui.input = "继续".into();
-    ui.cursor = ui.input.chars().count();
-    set_page(ui, Page::Current);
-    ui.toast =
-        format!("追问任务 {task_id}：改写这句话后回车，只发给这个任务；在跑会插入当前这一轮");
-}
-
 /// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。
 pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     let Some(task) = ui.tasks.selected_task() else {
@@ -4282,7 +4276,7 @@ pub(super) fn click_modified(
                     ui.tasks.marked.push(id.clone());
                 }
                 ui.toast = format!(
-                    "已选 {} 项；Cmd+G 续派新增要求，Esc 清空",
+                    "已选 {} 项；追问在任务详情底部那行输入，Esc 清空",
                     ui.tasks.marked.len()
                 );
             } else {
@@ -4326,6 +4320,10 @@ pub(super) fn click_modified(
         }
         Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
         Some(Action::AnswerOpen) => focus_answer(ui, 0),
+        // 点底部追问行：回到输入态，已经打的字不动。
+        Some(Action::FollowupInput) => {
+            super::task_followup::focus(ui);
+        }
         Some(Action::ReassignPick(_) | Action::ReassignSubmit | Action::ReassignCancel) => {}
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }
