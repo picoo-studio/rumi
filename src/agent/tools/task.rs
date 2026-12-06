@@ -69,6 +69,8 @@ pub(crate) enum TaskToolRequest {
         priority: Option<i32>,
         resources: Option<Vec<String>>,
         depends_on: Option<Vec<String>>,
+        /// 给已存在的卡补写验收项（仅 paused 卡可用）。
+        acceptance: Option<Vec<String>>,
         from: String,
     },
     Control {
@@ -241,7 +243,7 @@ impl Tool for Task {
         });
         schema["properties"]["acceptance"] = json!({
             "type":"array",
-            "description":"创建任务时的验收项",
+            "description":"建卡时的验收项；update 时用于给已存在的卡（paused）补写",
             "items":{"type":"string"}
         });
         schema["properties"]["acceptance_result"] = json!({
@@ -384,6 +386,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     priority: args.priority,
                     resources: args.resources,
                     depends_on: args.depends_on,
+                    acceptance: args.acceptance.clone(),
                     from,
                 },
             )
@@ -526,6 +529,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                     priority: args.priority,
                     resources: args.resources,
                     depends_on: args.depends_on,
+                    acceptance: args.acceptance.clone(),
                     from,
                 },
             )
@@ -905,9 +909,14 @@ fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> 
 }
 
 fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
-    if args.priority.is_none() && args.resources.is_none() && args.depends_on.is_none() {
+    if args.priority.is_none()
+        && args.resources.is_none()
+        && args.depends_on.is_none()
+        && args.acceptance.is_none()
+    {
         return Err(
-            "update 至少需要 priority/resources/depends_on 之一（可用空数组清空）".to_string(),
+            "update 至少需要 priority/resources/depends_on/acceptance 之一（资源与依赖可用空数组清空）"
+                .to_string(),
         );
     }
     Ok(())
@@ -1350,6 +1359,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             priority,
             resources,
             depends_on,
+            acceptance,
             from,
         } => {
             client
@@ -1358,6 +1368,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     priority,
                     resources,
                     depends_on,
+                    acceptance,
                     from: Some(from),
                 })
                 .await

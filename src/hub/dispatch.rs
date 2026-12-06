@@ -909,13 +909,20 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
+                acceptance,
                 from,
             } => {
-                self.update_task(&from, &task_id, priority, resources, depends_on)?;
+                let acceptance_given = acceptance.is_some();
+                self.update_task(&from, &task_id, priority, resources, depends_on, acceptance)?;
+                let note = if acceptance_given {
+                    "任务调度信息与验收项已更新（需重启 hub 后会话侧才生效）"
+                } else {
+                    "任务调度信息已更新"
+                };
                 Ok(serde_json::json!({
                     "task_id": task_id,
                     "phase": "update",
-                    "note": "任务调度信息已更新"
+                    "note": note
                 }))
             }
             crate::agent::tools::task::TaskToolRequest::Control {
@@ -1363,9 +1370,12 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
+                acceptance,
                 ..
             } => {
-                if let Err(message) = self.update_task(&who, &id, priority, resources, depends_on) {
+                if let Err(message) =
+                    self.update_task(&who, &id, priority, resources, depends_on, acceptance)
+                {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
             }
@@ -2156,17 +2166,23 @@ impl Inner {
                 priority,
                 resources,
                 depends_on,
+                acceptance,
                 from,
             } => {
                 let who = from.unwrap_or_default().trim().to_string();
+                let acceptance_given = acceptance.is_some();
                 let reply = if who.is_empty() {
                     Err("缺少 --from".into())
                 } else {
-                    self.update_task(&who, &id, priority, resources, depends_on)
+                    self.update_task(&who, &id, priority, resources, depends_on, acceptance)
                 };
                 let msg = match reply {
                     Ok(()) => ServerMsg::Sys {
-                        text: format!("任务 {id} 调度信息已更新"),
+                        text: if acceptance_given {
+                            format!("任务 {id} 调度信息与验收项已更新（需重启 hub 后会话侧才生效）")
+                        } else {
+                            format!("任务 {id} 调度信息已更新")
+                        },
                         ts: now_ms(),
                         tag: String::new(),
                         task_id: String::new(),

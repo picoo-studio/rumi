@@ -51,6 +51,55 @@ fn blocking_dependency(data: &Path, depends_on: &[String]) -> Option<String> {
 /// 资源照旧：只要这条 job 已派发（Inflight）就拒，不看跑到哪一步。
 /// 只改依赖时收窄到「确实在跑工具轮次」：依赖只决定开跑前的放行，已派发的 job
 /// 不会再读它；等依赖、等槽位的 job 本来就是 `Life::Queued`，以前能改，现在照旧能改。
+/// 事后补写验收项：只在 paused 卡上开放。
+///
+/// 与 `write_acceptance` 分工：那条给建卡/派发/cron 用，不判状态也不判内容；
+/// 这条是改已存在的卡，写窄到 paused，且当场把空串、重复项、超限都拒掉，
+/// 免得脏验收项进到完成门禁里。
+fn apply_acceptance_update(
+    record: &mut crate::dispatch_log::task::TaskRecord,
+    acceptance: Vec<String>,
+) -> Result<bool, String> {
+    use crate::dispatch_log::task::TaskStatus;
+    if record.status != TaskStatus::Paused {
+        return Err(format!(
+            "当前状态为 {}，不能改验收项；请先暂停该任务再补写",
+            record.status.as_str()
+        ));
+    }
+    let mut items: Vec<String> = Vec::new();
+    for item in acceptance {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("验收项不能为空串".into());
+        }
+        if item.chars().any(char::is_control) {
+            return Err(format!("验收项不能包含控制字符：{item}"));
+        }
+        if items.iter().any(|existing| existing == item) {
+            return Err(format!("验收项重复：{item}"));
+        }
+        items.push(item.to_string());
+    }
+    if items.is_empty() {
+        return Err("验收项不能为空".into());
+    }
+    let limit = crate::dispatch_log::task::CARD_ACCEPTANCE_MAX;
+    if items.len() > limit {
+        return Err(format!(
+            "验收项 {} 条超过上限 {limit} 条；请合并后再补写",
+            items.len()
+        ));
+    }
+    record.acceptance = items;
+    // 旧结论不清空：清空会把已结案的卡打回重跑，按既有惯例只标 stale。
+    let stale = !record.acceptance_result.is_empty();
+    if stale {
+        record.acceptance_stale = true;
+    }
+    Ok(stale)
+}
+
 fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: bool) -> bool {
     if resources {
         return life == Life::Inflight;
@@ -556,9 +605,14 @@ impl Inner {
         priority: Option<i32>,
         resources: Option<Vec<String>>,
         depends_on: Option<Vec<String>>,
+        acceptance: Option<Vec<String>>,
     ) -> Result<(), String> {
-        if priority.is_none() && resources.is_none() && depends_on.is_none() {
-            return Err("缺少优先级、资源或依赖更新".into());
+        if priority.is_none()
+            && resources.is_none()
+            && depends_on.is_none()
+            && acceptance.is_none()
+        {
+            return Err("缺少优先级、资源、依赖或验收更新".into());
         }
         let rows = crate::dispatch_log::query(
             &self.data,
@@ -606,6 +660,10 @@ impl Inner {
         if let Some(dependencies) = depends_on {
             record.depends_on = self.validate_dependencies(who, &task.id, dependencies)?;
         }
+        let (acceptance_updated, acceptance_stale) = match acceptance {
+            Some(acceptance) => (true, apply_acceptance_update(&mut record, acceptance)?),
+            None => (false, false),
+        };
         let originals: Vec<_> = self
             .jobs
             .values()
@@ -639,10 +697,15 @@ impl Inner {
             self.save_queue()?;
             return Err(format!("任务调度信息保存失败：{error}"));
         }
+        let action = match (acceptance_updated, acceptance_stale) {
+            (true, true) => "schedule:update+acceptance:stale",
+            (true, false) => "schedule:update+acceptance",
+            (false, _) => "schedule:update",
+        };
         crate::dispatch_log::task::append_log(
             &self.data,
             &task.id,
-            "schedule:update",
+            action,
             None,
             &task.job_id,
             who,
@@ -1169,5 +1232,69 @@ mod tests {
         // 资源的旧口径不动：只要已派发就拒。
         assert!(blocks_task_update(true, false, Life::Inflight, false));
         assert!(blocks_task_update(true, true, Life::Inflight, false));
+    }
+
+    fn acceptance_record(status: TaskStatus) -> TaskRecord {
+        TaskRecord {
+            id: "1a24bd6a5ca-35".into(),
+            title: "补写验收".into(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn paused_card_takes_acceptance_update() {
+        let mut rec = acceptance_record(TaskStatus::Paused);
+        let stale = apply_acceptance_update(&mut rec, vec![" 收尾贴证据 ".into(), "跑单测".into()])
+            .expect("paused 卡可补验收");
+        assert_eq!(rec.acceptance, vec!["收尾贴证据".to_string(), "跑单测".to_string()]);
+        assert!(!stale, "没有旧结论就不用标 stale");
+        assert!(!rec.acceptance_stale);
+    }
+
+    #[test]
+    fn running_card_rejects_acceptance_update() {
+        for status in [
+            TaskStatus::Running,
+            TaskStatus::Queued,
+            TaskStatus::Done,
+            TaskStatus::Cancelled,
+        ] {
+            let mut rec = acceptance_record(status);
+            let error = apply_acceptance_update(&mut rec, vec!["一条".into()])
+                .expect_err("非 paused 状态该拒");
+            assert!(error.contains("请先暂停"), "{status:?}: {error}");
+            assert!(rec.acceptance.is_empty(), "被拒不该写进去");
+        }
+    }
+
+    #[test]
+    fn acceptance_update_rejects_dirty_items() {
+        let mut rec = acceptance_record(TaskStatus::Paused);
+        let over: Vec<String> = (1..=6).map(|i| format!("第 {i} 条")).collect();
+        let error = apply_acceptance_update(&mut rec, over).expect_err("超限该拒");
+        assert!(error.contains("超过上限 5"), "{error}");
+        let error = apply_acceptance_update(&mut rec, vec!["  ".into()]).expect_err("空串该拒");
+        assert!(error.contains("不能为空串"), "{error}");
+        let error = apply_acceptance_update(&mut rec, vec!["重复".into(), " 重复 ".into()])
+            .expect_err("重复该拒");
+        assert!(error.contains("验收项重复"), "{error}");
+        assert!(rec.acceptance.is_empty(), "三次被拒都不该落库");
+    }
+
+    #[test]
+    fn acceptance_update_marks_stale_when_results_exist() {
+        let mut rec = acceptance_record(TaskStatus::Paused);
+        rec.acceptance_result = vec![rumi_core::protocol::AcceptanceResult {
+            text: "旧结论".into(),
+            result: "pass".into(),
+            evidence: "旧证据".into(),
+            step: 0,
+        }];
+        let stale = apply_acceptance_update(&mut rec, vec!["新一条".into()]).expect("可补");
+        assert!(stale);
+        assert!(rec.acceptance_stale, "旧结论还在就得标 stale");
+        assert_eq!(rec.acceptance_result.len(), 1, "旧结论不清空");
     }
 }

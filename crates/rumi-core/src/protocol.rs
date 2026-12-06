@@ -343,6 +343,10 @@ pub enum ClientMsg {
         resources: Option<Vec<String>>,
         #[serde(default)]
         depends_on: Option<Vec<String>>,
+        /// 给已存在的卡补写验收项：只对 paused 卡生效，其它状态 hub 侧一律拒。
+        /// 旧 hub 读不到这个字段，按 serde 默认值忽略。
+        #[serde(default)]
+        acceptance: Option<Vec<String>>,
         #[serde(default)]
         from: Option<String>,
     },
