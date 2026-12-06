@@ -23,6 +23,9 @@ const SEND_ACK_CONFIRM_WINDOW: Duration = Duration::from_millis(1200);
 /// 回答前回读提问时最多翻几页历史：待确认提问就在最新一页，翻多了只是白花往返。
 const PENDING_QUESTION_PAGES: u32 = 3;
 const HISTORY_PAGE_SIZE: u32 = 200;
+/// 会话场景：与创建/查询工作空间与会话 payload 里的 `"scenario": "code"` 同源，
+/// 浏览器链接也必须带，否则 AIDE 页面不认这个工作空间。
+const SCENARIO: &str = "code";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -111,15 +114,18 @@ impl Config {
         Ok(config)
     }
 
-    /// AIDE 浏览器跳转网址：`?…&code=<workspace>` 形态，会话号非空时补 `sessionId=`。
+    /// AIDE 浏览器跳转网址：`?…&code=<workspace>&scenario=code` 形态，会话号非空时补 `sessionId=`。
     ///
-    /// 只在点击或渲染任务卡时算一下，不发请求、不预取会话列表；参数按 AIDE 页面现有
-    /// 口径拼（tenant / portfolio / 版本 / 语言 / 工作空间码）。
+    /// 只在点击或渲染任务卡时算一下，不发请求、不预取会话列表；参数按 AIDE 页面自己给出的
+    /// 链接顺序拼（tenant / portfolio / 语言 / 工作空间码 / 版本 / 场景 / 会话号）。
+    /// `scenario` 恒定拼上，空会话模板也带，否则之后再补 `sessionId` 仍缺参数。
     pub fn session_link(&self, session_id: &str) -> String {
         let base = self.page_origin();
         let mut pairs = vec![
             format!("tenantCode={}", self.tenant),
             format!("portfolioCode={}", self.portfolio),
+            "lang=zh-CN".to_string(),
+            format!("code={}", self.workspace),
         ];
         if let Some(version) = self
             .portfolio_version
@@ -129,8 +135,7 @@ impl Config {
         {
             pairs.push(format!("portfolioVersionCode={version}"));
         }
-        pairs.push("lang=zh-CN".to_string());
-        pairs.push(format!("code={}", self.workspace));
+        pairs.push(format!("scenario={SCENARIO}"));
         let session_id = session_id.trim();
         if !session_id.is_empty() {
             pairs.push(format!("sessionId={session_id}"));

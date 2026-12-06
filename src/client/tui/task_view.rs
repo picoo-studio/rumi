@@ -667,13 +667,16 @@ pub(super) fn detail(
         format!("{title} · {}", task.status)
     };
     out.push(Detail::Title(display_title));
+    // 优先级与上下文并入顶部字段：紧跟标题、压在目标段之前，选卡时先看到判据。
+    let context_label = crate::dispatch_log::context::label(task.context_bytes);
+    let context_label = context_label.trim();
+    let mut top_meta = priority_meta(task.priority);
+    if !context_label.is_empty() {
+        top_meta.push_str(" · 上下文 ");
+        top_meta.push_str(context_label);
+    }
+    out.push(Detail::Meta(top_meta));
     goal(&mut out, title, task.goal.trim());
-    // 优先级与上下文跟着目标走、压到首屏：它们是选卡时的判据，不是执行态尾巴。
-    out.push(Detail::Meta(priority_meta(task.priority)));
-    out.push(Detail::Meta(format!(
-        "上下文 {}",
-        crate::dispatch_log::context::label(task.context_bytes)
-    )));
     let additions: Vec<_> = out
         .iter()
         .filter_map(|line| match line {
@@ -1112,37 +1115,50 @@ mod tests {
         assert!(first < goal, "链接节应压在目标正文之前：{out:?}");
     }
 
-    /// 优先级与上下文跟着目标走：目标段之后紧跟两行，底部不再重复。
+    /// 优先级与上下文并成一行并入顶部字段：紧跟标题、压在目标段之前，底部不再重复。
     #[test]
     fn priority_and_context_follow_the_goal() {
-        let out = detail(&card(GOAL), &[], None, "", true);
+        // 目标里不带 AIDE 会话：链接节会插在标题之后，这里只判合并行的位置。
+        let mut task = card("做点事");
+        task.context_bytes = Some(12_595);
+        let out = detail(&task, &[], None, "", true);
+        let title = out
+            .iter()
+            .position(|row| matches!(row, Detail::Title(_)))
+            .expect("标题");
         let goal = out
             .iter()
             .position(|row| matches!(row, Detail::Goal(_)))
             .expect("目标正文");
         assert!(
-            matches!(out.get(goal + 1), Some(Detail::Meta(text)) if text.starts_with("优先级 ")),
-            "优先级应紧跟目标段：{out:?}"
+            matches!(out.get(title + 1), Some(Detail::Meta(text))
+                if text.starts_with("优先级 ") && text.ends_with(" · 上下文 [12.3KB]")),
+            "合并行应紧跟标题：{out:?}"
         );
+        assert!(title + 1 < goal, "合并行应压在目标段之前：{out:?}");
+        let merged = out
+            .iter()
+            .filter(|row| {
+                matches!(row, Detail::Meta(text)
+                    if text.starts_with("优先级 ") || text.contains("上下文 "))
+            })
+            .count();
+        assert_eq!(merged, 1, "该合并行全局只该出一条：{out:?}");
+
+        // 上下文为 None 时只出优先级段：不留尾随分隔符，也不出空的「上下文」。
+        let out = detail(&card("做点事"), &[], None, "", true);
+        let title = out
+            .iter()
+            .position(|row| matches!(row, Detail::Title(_)))
+            .expect("标题");
         assert!(
-            matches!(out.get(goal + 2), Some(Detail::Meta(text)) if text.starts_with("上下文 ")),
-            "上下文应紧跟优先级：{out:?}"
+            matches!(out.get(title + 1), Some(Detail::Meta(text))
+                if text.starts_with("优先级 ") && !text.contains('·') && !text.contains("上下文")),
+            "上下文为空时只出优先级：{out:?}"
         );
-        let priority = out
-            .iter()
-            .filter(|row| matches!(row, Detail::Meta(text) if text.starts_with("优先级 ")))
-            .count();
-        let context = out
-            .iter()
-            .filter(|row| matches!(row, Detail::Meta(text) if text.starts_with("上下文 ")))
-            .count();
-        assert_eq!(priority, 1, "优先级只该出一行：{out:?}");
-        assert_eq!(context, 1, "上下文只该出一行：{out:?}");
-        // 没有执行态可写时不补分隔空行：这两行就是末尾。
-        assert_eq!(goal + 2, out.len() - 1, "底部不该再有内容：{out:?}");
     }
 
-    /// 底部只留执行态：队列、等待、资源、依赖；两行判据不再出现。
+    /// 底部只留执行态：队列、等待、资源、依赖；判定用的一行已上移到顶部字段。
     #[test]
     fn bottom_meta_keeps_only_exec_state() {
         let task: Task = serde_json::from_value(serde_json::json!({
@@ -1169,15 +1185,9 @@ mod tests {
             .expect("目标正文");
         let mut index = goal + 1;
         assert!(
-            matches!(out.get(index), Some(Detail::Meta(text)) if text.starts_with("优先级 ")),
-            "优先级应紧跟目标段：{out:?}"
+            !matches!(out.get(index), Some(Detail::Meta(text)) if text.starts_with("优先级 ")),
+            "合并行不该落在目标段之后：{out:?}"
         );
-        index += 1;
-        assert!(
-            matches!(out.get(index), Some(Detail::Meta(text)) if text.starts_with("上下文 ")),
-            "上下文应紧跟优先级：{out:?}"
-        );
-        index += 1;
         assert!(
             matches!(out.get(index), Some(Detail::Blank)),
             "执行态前留一行空：{out:?}"
