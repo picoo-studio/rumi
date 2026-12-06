@@ -87,9 +87,19 @@ pub(crate) struct ChatConfig {
     /// (the default sits far above any window, so the soft line stays off).
     #[serde(default = "default_compact_at_tokens")]
     pub compact_at_tokens: u64,
-    /// Max characters of R- rule-note summaries injected into the session preamble.
+    /// Max characters of the R- rule-note block injected into the session preamble.
     #[serde(default = "default_rule_notes_preamble_max_chars")]
     pub rule_notes_preamble_max_chars: u64,
+    /// `outline`: one section per note, items taken from the note's `##` headings;
+    /// `summary`: one 80-char line per note. Unknown values fall back to `outline`.
+    #[serde(default = "default_rule_notes_preamble_mode")]
+    pub rule_notes_preamble_mode: String,
+    /// Max characters of a section's leading sentence; 0 keeps heading names only.
+    #[serde(default = "default_rule_notes_section_lead_max_chars")]
+    pub rule_notes_section_lead_max_chars: u64,
+    /// Executor scope for rule notes; empty injects every note.
+    #[serde(default)]
+    pub rule_notes_scope: String,
     pub timeout_ms: u64,
     #[serde(default = "default_turn_log_active_max_bytes")]
     pub turn_log_active_max_bytes: u64,
@@ -138,10 +148,39 @@ fn default_compact_at_tokens() -> u64 {
     DEFAULT_COMPACT_AT_TOKENS
 }
 
-/// 规则摘要注入上限。笔记合并后实测 14 条占 1135 字，2000 字给「全写满 80 字」留 800 余量，
-/// 也装得下 15 条全写满 120 字的形态（约 1920 字）。
-/// 旧注释里「30 条占 1956 字」是合并前的账，别再拿它当 2400 的依据。
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_000;
+/// 规则块注入上限。两种形态实测（2026-12-06，18 篇 R-、112 个序号章节）：
+/// - outline（默认）：全量 4758 字；只出章节名 1808 字。5200 装得下全量并留 440 余量。
+/// - summary（旧形态）：1379 字，一篇一行 80 字。
+/// 加一篇约 +200～300 字，超预算从末尾整篇丢，所以上限要按「篇数×每篇条目」估，不按篇数估。
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_200;
+
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
+pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 28;
+
+impl ChatConfig {
+    /// 规则笔记开场注入的形态与范围；读 JSON 时坏值不报错，退回 outline。
+    pub(crate) fn rule_notes_opts(&self) -> crate::agent::rule_notes::RenderOpts {
+        use crate::agent::rule_notes::{Mode, RenderOpts};
+        let mode = match self.rule_notes_preamble_mode.trim().to_ascii_lowercase().as_str() {
+            "summary" => Mode::Summary,
+            _ => Mode::Outline,
+        };
+        RenderOpts {
+            mode,
+            lead_max_chars: usize::try_from(self.rule_notes_section_lead_max_chars)
+                .unwrap_or(usize::MAX),
+            scope: self.rule_notes_scope.trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+fn default_rule_notes_preamble_mode() -> String {
+    DEFAULT_RULE_NOTES_PREAMBLE_MODE.to_string()
+}
+
+fn default_rule_notes_section_lead_max_chars() -> u64 {
+    DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS
+}
 
 fn default_rule_notes_preamble_max_chars() -> u64 {
     DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS
@@ -184,6 +223,9 @@ impl Default for ChatConfig {
             keep_recent_tokens: default_keep_recent_tokens(),
             compact_at_tokens: default_compact_at_tokens(),
             rule_notes_preamble_max_chars: default_rule_notes_preamble_max_chars(),
+            rule_notes_preamble_mode: default_rule_notes_preamble_mode(),
+            rule_notes_section_lead_max_chars: default_rule_notes_section_lead_max_chars(),
+            rule_notes_scope: String::new(),
             timeout_ms: default_gateway_timeout_ms(),
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),

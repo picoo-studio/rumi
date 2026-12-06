@@ -49,7 +49,11 @@ pub(crate) const RIG_PREAMBLE: &str =
 fn session_preamble(config: &ChatConfig) -> String {
     let mut text = RIG_PREAMBLE.to_string();
     let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let block = crate::agent::rule_notes::preamble_block(cap);
+    let block = crate::agent::rule_notes::preamble_block_with(
+        &crate::agent::tools::note::notes_dir(),
+        cap,
+        &config.rule_notes_opts(),
+    );
     if !block.is_empty() {
         if !text.ends_with('\n') {
             text.push('\n');

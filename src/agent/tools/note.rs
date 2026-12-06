@@ -161,11 +161,11 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     }
     let stats = notes_stats(notes);
     if is_rule_name(&file) {
-        if !crate::agent::rule_notes::has_summary(
+        if !crate::agent::rule_notes::injectable(
             &std::fs::read_to_string(notes.join(&file)).unwrap_or_default(),
         ) {
             warns.push(
-                "这篇 R- 没写 summary，开场不会注入；若它是规则就补 summary，纯概念词条可不管"
+                "这篇 R- 既没写 summary 也没有 `##` 章节，开场不会注入；要注入就补 `## <序号> <概念>` 章节，纯概念词条可不管"
                     .to_string(),
             );
         }
@@ -174,6 +174,7 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
             notes,
             usize::try_from(crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS)
                 .unwrap_or(usize::MAX),
+            &crate::agent::rule_notes::RenderOpts::default(),
         );
         if omitted > 0 {
             warns.push(format!(
@@ -1433,8 +1434,8 @@ mod tests {
     #[test]
     fn warns_when_summaries_exceed_preamble_budget() {
         let notes = temp_notes("budget");
-        for i in 0..30 {
-            // 每条顶到 80 字上限，30 条必然超过 2000 字开场预算
+        for i in 0..80 {
+            // 每条顶到 80 字上限，80 条必然超过 5200 字开场预算
             let summary = format!("第{i}条{}", "摘要".repeat(38));
             write_note(
                 &notes,
@@ -1448,7 +1449,7 @@ mod tests {
             warns.iter().any(|w| w.contains("不进开场")),
             "超开场预算要提示略过条数：{warns:?}"
         );
-        for i in 0..30 {
+        for i in 0..80 {
             let _ = std::fs::remove_file(notes.join(format!("R-{i:02}.md")));
         }
         write_note(&notes, "R-only", "---\nsummary: 一条\n---\n").unwrap();

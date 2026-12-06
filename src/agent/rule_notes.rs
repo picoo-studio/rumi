@@ -9,39 +9,89 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const HEADER: &str = "## 规则笔记\n";
-const HINT: &str = "需要全文时用 rumi_note 读。\n";
+const HINT: &str = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n";
 const SUMMARY_MAX_CHARS: usize = 80;
+/// 章节首句截断上限：取到第一个句号，最多这么多字；0 表示条目只出章节名。
+pub(crate) const SECTION_LEAD_MAX_CHARS: usize = 28;
 
-/// 从当前笔记目录组装规则摘要块；失败或没有可展示条目时返回空串。
-pub(crate) fn preamble_block(max_chars: usize) -> String {
-    preamble_block_from(&crate::agent::tools::note::notes_dir(), max_chars)
+/// 开场注入形态：`Summary` 每篇一行 80 字摘要；`Outline` 每篇一节、条目取自正文 `##` 章节。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Summary,
+    Outline,
 }
 
-pub(crate) fn preamble_block_from(notes: &Path, max_chars: usize) -> String {
+#[derive(Clone, Debug)]
+pub(crate) struct RenderOpts {
+    pub mode: Mode,
+    pub lead_max_chars: usize,
+    /// 执行器范围：空＝全给；非空只给 `scope` 取空值或同值的篇。
+    pub scope: String,
+}
+
+impl RenderOpts {
+    pub(crate) fn summary() -> Self {
+        Self {
+            mode: Mode::Summary,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Outline,
+            lead_max_chars: SECTION_LEAD_MAX_CHARS,
+            scope: String::new(),
+        }
+    }
+}
+
+/// 从当前笔记目录组装规则块；失败或没有可展示条目时返回空串。
+pub(crate) fn preamble_block(max_chars: usize) -> String {
+    preamble_block_with(
+        &crate::agent::tools::note::notes_dir(),
+        max_chars,
+        &RenderOpts::default(),
+    )
+}
+
+pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderOpts) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let rules = match collect_rules(notes) {
+    let rules = match collect_rules(notes, opts) {
         Some(rules) if !rules.is_empty() => rules,
         _ => return String::new(),
     };
     // 顺序固定：frontmatter 的 `priority:` 越大越靠前，同值按名，保证同输入同输出。
-    // 预算不够时 `fit_block` 从末尾丢，所以先丢的正是优先级最低的那些。
+    // 预算不够时从末尾丢，所以先丢的正是优先级最低的那些。
     let rules = sorted(rules);
-    fit_block(&rules, max_chars)
+    render_notes(&rules, max_chars, opts)
 }
 
+/// 摘要形态的旧入口：按篇一行 80 字，保留给需要逐条核对的调用点与测试。
+pub(crate) fn preamble_block_from(notes: &Path, max_chars: usize) -> String {
+    preamble_block_with(notes, max_chars, &RenderOpts::summary())
+}
+
+#[derive(Debug)]
+struct Section {
+    title: String,
+    lead: String,
+}
+
+#[derive(Debug)]
 struct RuleNote {
     name: String,
     summary: String,
     priority: i64,
+    sections: Vec<Section>,
 }
 
-fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
-    let entries = match std::fs::read_dir(notes) {
-        Ok(entries) => entries,
-        Err(_) => return None,
-    };
+fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
+    let entries = std::fs::read_dir(notes).ok()?;
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else {
@@ -51,30 +101,136 @@ fn collect_rules(notes: &Path) -> Option<Vec<RuleNote>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let stem = note_stem(&name);
-        if !is_rule_note(stem) || is_archived_name(stem) {
+        let stem = note_stem(&name).to_string();
+        if !is_rule_note(&stem) || is_archived_name(&stem) {
             continue;
         }
-        let path = entry.path();
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(_) => continue,
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
         };
-        let (fields, _body) = split_frontmatter(&content);
+        let (fields, body) = split_frontmatter(&content);
         if is_retired_status(fields.get("status").map(String::as_str)) {
             continue;
         }
-        let summary = rule_summary(&fields);
-        if summary.is_empty() {
+        if !scope_allows(&stem, &fields, opts.scope.as_str()) {
             continue;
         }
         out.push(RuleNote {
-            name: stem.to_string(),
-            summary,
+            summary: rule_summary(&fields),
             priority: priority_of(&fields),
+            sections: sections_of(body, opts.lead_max_chars),
+            name: stem,
         });
     }
     Some(out)
+}
+
+/// 执行器范围：文件名 `R-<执行器>-<概念>` 给默认值，frontmatter `scope:` 覆盖它。
+/// 空范围＝给所有执行器；写了范围的篇不再进其他执行器的开场。
+fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> bool {
+    let own = note_scope(stem, fields);
+    wanted.is_empty() || own.is_empty() || own.eq_ignore_ascii_case(wanted)
+}
+
+/// `R-TUI-xxx` → `tui`；`scope: runner` 直接取字段。都不是则返回空串（全给）。
+fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> String {
+    if let Some(scope) = fields.get("scope").map(|s| s.trim()) {
+        if !scope.is_empty() {
+            return scope.to_ascii_lowercase();
+        }
+    }
+    let rest = stem.strip_prefix("R-").unwrap_or(stem);
+    match rest.split_once('-') {
+        Some((tag, tail))
+            if !tail.is_empty()
+                && !tag.is_empty()
+                && tag.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            tag.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 正文 `##` 章节即条目：标题照抄，首句取该节第一行。
+fn sections_of(body: &str, lead_max: usize) -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_end();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            let title = rest.trim();
+            // 只收「序号＋概念」式章节：来源、背景这类非判据段落不进开场。
+            if is_index_section(title) {
+                out.push(Section {
+                    title: title.to_string(),
+                    lead: String::new(),
+                });
+            }
+            continue;
+        }
+        let Some(section) = out.last_mut() else {
+            continue;
+        };
+        if !section.lead.is_empty() {
+            continue;
+        }
+        let text = trimmed.trim();
+        if text.is_empty() || text.starts_with('#') || text.starts_with('|') {
+            continue;
+        }
+        section.lead = lead_of(text, lead_max);
+    }
+    out
+}
+
+/// 章节是否进开场：必须是「序号＋概念」形态（`一 `／`一、`／`1 `／`2.5 `）。
+/// 规则：严格到能机械判定，非序号段落（来源、背景、附注）一律不进开场。
+fn is_index_section(title: &str) -> bool {
+    let mut rest = title.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let numbered = if first.is_ascii_digit() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        true
+    } else if "一二三四五六七八九十".contains(first) {
+        rest = rest.trim_start_matches(|c: char| "一二三四五六七八九十".contains(c));
+        true
+    } else {
+        false
+    };
+    if !numbered {
+        return false;
+    }
+    let rest = rest.trim_start_matches(['、', '.', '．', ' ', '　']);
+    !rest.trim().is_empty()
+}
+
+/// 章节首句：去列表符号与强调标记，取到第一个句号；`lead_max` 为 0 时不出首句。
+fn lead_of(line: &str, lead_max: usize) -> String {
+    if lead_max == 0 {
+        return String::new();
+    }
+    let mut body = line.trim_start();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = body.strip_prefix(marker) {
+            body = rest.trim_start();
+            break;
+        }
+    }
+    if let Some((head, rest)) = body.split_once(". ") {
+        if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
+            body = rest.trim_start();
+        }
+    }
+    let body = body.replace("**", "").replace('`', "");
+    let head = body.split('\u{3002}').next().unwrap_or(body.as_str());
+    let head = if head.chars().count() >= 6 { head } else { body.as_str() };
+    clip(head, lead_max)
 }
 
 pub(crate) fn note_stem(name: &str) -> &str {
@@ -190,10 +346,10 @@ fn rule_summary(fields: &BTreeMap<String, String>) -> String {
         .unwrap_or_default()
 }
 
-/// 单篇正文是否会进开场：写笔记时用它给出「没写 summary 就不注入」的即时提示。
-pub(crate) fn has_summary(content: &str) -> bool {
-    let (fields, _) = split_frontmatter(content);
-    !rule_summary(&fields).is_empty()
+/// 单篇是否可能进开场：有 `summary:` 或正文有 `##` 章节，二者有一即可（章节形态用后者）。
+pub(crate) fn injectable(content: &str) -> bool {
+    let (fields, body) = split_frontmatter(content);
+    !rule_summary(&fields).is_empty() || body.lines().any(|line| line.starts_with("## "))
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -217,35 +373,74 @@ fn clip(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn item_line(note: &RuleNote) -> String {
-    format!("- {}：{}\n", note.name, note.summary)
+struct Block {
+    head: Option<String>,
+    lines: Vec<String>,
 }
 
-fn render(included: &[&RuleNote], omitted: usize) -> String {
-    let mut out = String::from(HEADER);
-    for note in included {
-        out.push_str(&item_line(note));
-    }
-    out.push_str(HINT);
-    if omitted > 0 {
-        out.push_str(&format!("另有 {omitted} 条未展示。\n"));
+fn blocks_of(rules: &[RuleNote], opts: &RenderOpts) -> Vec<Block> {
+    let mut out = Vec::new();
+    for note in rules {
+        let (head, lines) = match opts.mode {
+            Mode::Summary => {
+                if note.summary.is_empty() {
+                    continue;
+                }
+                (None, vec![format!("- {}：{}\n", note.name, note.summary)])
+            }
+            Mode::Outline => {
+                let head = Some(format!("### {}\n", note.name));
+                if note.sections.is_empty() {
+                    if note.summary.is_empty() {
+                        continue;
+                    }
+                    (head, vec![format!("- {}\n", note.summary)])
+                } else {
+                    (
+                        head,
+                        note.sections
+                            .iter()
+                            .map(|section| {
+                                format!("- {}\n", item_text(&section.title, &section.lead))
+                            })
+                            .collect(),
+                    )
+                }
+            }
+        };
+        out.push(Block { head, lines });
     }
     out
 }
 
-fn fit_block(rules: &[RuleNote], max_chars: usize) -> String {
-    fit(rules, max_chars).0
+fn item_text(title: &str, lead: &str) -> String {
+    if title.is_empty() {
+        return lead.to_string();
+    }
+    if lead.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}：{lead}")
+    }
 }
 
-/// 开场注入被略过的条目数；0 表示全部放得下。写笔记时据此提示预算已溢出。
-pub(crate) fn preamble_omitted(notes: &Path, max_chars: usize) -> usize {
-    let Some(rules) = collect_rules(notes) else {
-        return 0;
-    };
-    if rules.is_empty() || max_chars == 0 {
+fn render_notes(rules: &[RuleNote], max_chars: usize, opts: &RenderOpts) -> String {
+    let blocks = blocks_of(rules, opts);
+    fit_blocks(&blocks, max_chars).0
+}
+
+/// 开场注入被略过的篇数；0 表示全部放得下。写笔记时据此提示预算已溢出。
+pub(crate) fn preamble_omitted(notes: &Path, max_chars: usize, opts: &RenderOpts) -> usize {
+    if max_chars == 0 {
         return 0;
     }
-    fit(&sorted(rules), max_chars).1
+    let Some(rules) = collect_rules(notes, opts) else {
+        return 0;
+    };
+    if rules.is_empty() {
+        return 0;
+    }
+    fit_blocks(&blocks_of(&sorted(rules), opts), max_chars).1
 }
 
 fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
@@ -257,32 +452,59 @@ fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
     rules
 }
 
-fn fit(rules: &[RuleNote], max_chars: usize) -> (String, usize) {
-    if char_len(HEADER) + char_len(HINT) > max_chars {
-        return (String::new(), rules.len());
-    }
-    let mut included: Vec<&RuleNote> = Vec::new();
-    for note in rules {
-        let omitted_if_take = rules.len() - (included.len() + 1);
-        let candidate = render(
-            &included
-                .iter()
-                .copied()
-                .chain(std::iter::once(note))
-                .collect::<Vec<_>>(),
-            omitted_if_take,
-        );
-        if char_len(&candidate) <= max_chars {
-            included.push(note);
+fn render_blocks(blocks: &[Block], taken: &[usize]) -> String {
+    let mut out = String::from(HEADER);
+    for (i, block) in blocks.iter().enumerate() {
+        let n = taken[i].min(block.lines.len());
+        if n == 0 {
             continue;
         }
-        break;
+        if let Some(head) = &block.head {
+            out.push_str(head);
+        }
+        for line in &block.lines[..n] {
+            out.push_str(line);
+        }
     }
-    if included.is_empty() {
-        return (String::new(), rules.len());
+    out.push_str(HINT);
+    let omitted = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, block)| !block.lines.is_empty() && taken[*i] == 0)
+        .count();
+    if omitted > 0 {
+        out.push_str(&format!("另有 {omitted} 条未展示。\n"));
     }
-    let omitted = rules.len() - included.len();
-    (render(&included, omitted), omitted)
+    out
+}
+
+/// 逐条试放：一篇要么整篇进，要么整篇不进；进到一半即停，后面的优先级更低。
+fn fit_blocks(blocks: &[Block], max_chars: usize) -> (String, usize) {
+    let mut taken = vec![0usize; blocks.len()];
+    if char_len(&render_blocks(blocks, &taken)) > max_chars {
+        return (String::new(), blocks.len());
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        let mut got = 0;
+        for k in 1..=block.lines.len() {
+            taken[i] = k;
+            if char_len(&render_blocks(blocks, &taken)) > max_chars {
+                taken[i] = got;
+                break;
+            }
+            got = k;
+        }
+        taken[i] = got;
+        if got < block.lines.len() {
+            break;
+        }
+    }
+    let omitted = blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, block)| !block.lines.is_empty() && taken[*i] == 0)
+        .count();
+    (render_blocks(blocks, &taken), omitted)
 }
 
 fn char_len(text: &str) -> usize {
@@ -336,7 +558,7 @@ mod tests {
         assert!(!block.contains("Archive-old"));
         assert!(!block.contains("R-retired"));
         assert!(!block.contains("P-project"));
-        assert!(block.contains("需要全文时用 rumi_note 读。"));
+        assert!(block.contains("判据细节用 rumi_note 读全文。"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -446,20 +668,103 @@ mod tests {
         }
         let block = preamble_block_from(&dir, 150);
         assert!(block.contains("另有"), "超预算要报略过条数：{block}");
-        let omitted = preamble_omitted(&dir, 150);
+        let opts = RenderOpts::summary();
+        let omitted = preamble_omitted(&dir, 150, &opts);
         assert!(omitted >= 2, "150 字预算装不下三条：omitted={omitted}");
-        assert_eq!(preamble_omitted(&dir, 2000), 0, "预算够就不该报略过");
+        assert_eq!(
+            preamble_omitted(&dir, 2000, &opts),
+            0,
+            "预算够就不该报略过"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn has_summary_matches_injection_gate() {
-        assert!(has_summary("---\nsummary: 有\n---\n正文\n"));
-        assert!(!has_summary("---\npriority: 1\n---\n正文\n"));
+    fn injectable_accepts_summary_or_sections() {
+        assert!(injectable("---\nsummary: 有\n---\n正文\n"));
         assert!(
-            !has_summary("# 标题\n\n正文\n"),
-            "无 frontmatter 即无 summary"
+            injectable("---\npriority: 1\n---\n## 一 有章节\n\n- 内容\n"),
+            "章节形态不靠 summary 也能注入"
         );
+        assert!(!injectable("---\npriority: 1\n---\n正文\n"));
+        assert!(!injectable("# 标题\n\n正文\n"), "无 frontmatter 也无章节");
+    }
+
+    #[test]
+    fn outline_renders_one_section_per_note_with_heading_items() {
+        let dir = scratch("outline");
+        write_note(
+            &dir,
+            "R-alpha.md",
+            "---\npriority: 5\n---\n# 甲\n\n## 一 先判动作\n\n- 按动作分三类，命中即停。后面还有细节，不该展开。\n\n## 二 可逆\n\n- 一条命令能退就算可逆。\n",
+        );
+        let opts = RenderOpts::default();
+        let block = preamble_block_with(&dir, 4000, &opts);
+        assert!(block.contains("### R-alpha"), "每篇一个章节：{block}");
+        assert!(block.contains("- 一 先判动作：按动作分三类，命中即停"), "条目取章节名＋首句：{block}");
+        assert!(block.contains("- 二 可逆：一条命令能退就算可逆"), "{block}");
+        assert!(!block.contains("后面还有细节"), "首句之后不再展开：{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outline_falls_back_to_summary_without_sections() {
+        let dir = scratch("outline-flat");
+        write_note(
+            &dir,
+            "R-flat.md",
+            "---\nsummary: 平铺篇只有一句\n---\n# 平铺\n\n1. 第一项\n",
+        );
+        let block = preamble_block_with(&dir, 4000, &RenderOpts::default());
+        assert!(block.contains("### R-flat"), "{block}");
+        assert!(block.contains("- 平铺篇只有一句"), "无章节退回一行摘要：{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scope_filters_by_name_prefix_or_frontmatter() {
+        let dir = scratch("scope");
+        write_note(&dir, "R-共用.md", "---\nsummary: 谁都给\n---\n");
+        write_note(&dir, "R-TUI-派单.md", "---\nsummary: 只给 tui\n---\n");
+        write_note(&dir, "R-runner-跑卡.md", "---\npriority: 9\nsummary: 只给 runner\n---\n");
+        write_note(&dir, "R-字段.md", "---\nscope: runner\nsummary: 字段指定 runner\n---\n");
+        let all = preamble_block_with(&dir, 4000, &RenderOpts::summary());
+        assert!(all.contains("R-TUI-派单") && all.contains("R-runner-跑卡"), "{all}");
+        let tui = RenderOpts {
+            scope: "tui".into(),
+            ..RenderOpts::summary()
+        };
+        let block = preamble_block_with(&dir, 4000, &tui);
+        assert!(block.contains("R-共用") && block.contains("R-TUI-派单"), "{block}");
+        assert!(!block.contains("R-runner-跑卡"), "限定篇不进别的执行器：{block}");
+        assert!(!block.contains("R-字段"), "{block}");
+        let runner = RenderOpts {
+            scope: "runner".into(),
+            ..RenderOpts::summary()
+        };
+        let block = preamble_block_with(&dir, 4000, &runner);
+        assert!(block.contains("R-runner-跑卡") && block.contains("R-字段"), "{block}");
+        assert!(!block.contains("R-TUI-派单"), "{block}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outline_drops_whole_low_priority_note_over_budget() {
+        let dir = scratch("outline-budget");
+        write_note(
+            &dir,
+            "R-high.md",
+            "---\npriority: 9\n---\n## 一 高\n\n- 高优先级要保住。\n",
+        );
+        write_note(
+            &dir,
+            "R-low.md",
+            "---\npriority: 1\n---\n## 一 低\n\n- 低优先级先丢。\n",
+        );
+        let block = preamble_block_with(&dir, 90, &RenderOpts::default());
+        assert!(block.contains("高优先级要保住"), "{block}");
+        assert!(!block.contains("低优先级先丢"), "预算不够整篇丢：{block}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// 拿真实笔记目录量一次开场块：`cargo test --lib measure_real_notes -- --ignored --nocapture`。
@@ -467,15 +772,25 @@ mod tests {
     #[ignore]
     fn measure_real_notes() {
         let dir = crate::agent::tools::note::notes_dir();
-        let block = preamble_block_from(
-            &dir,
-            crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS as usize,
-        );
-        println!(
-            "notes={} block_chars={}",
-            dir.display(),
-            block.chars().count()
-        );
-        println!("{block}");
+        let cap = crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS as usize;
+        let total = preamble_block_with(&dir, usize::MAX, &RenderOpts::default());
+        println!("notes={} 全量outline={} 字", dir.display(), total.chars().count());
+        let heads_only = RenderOpts {
+            lead_max_chars: 0,
+            ..RenderOpts::default()
+        };
+        let bare = preamble_block_with(&dir, usize::MAX, &heads_only);
+        println!("只出章节名={} 字", bare.chars().count());
+        for mode in [RenderOpts::default(), RenderOpts::summary()] {
+            let block = preamble_block_with(&dir, cap, &mode);
+            println!(
+                "mode={:?} cap={} 实际={} 字 略过={}",
+                mode.mode,
+                cap,
+                block.chars().count(),
+                preamble_omitted(&dir, cap, &mode)
+            );
+        }
+        println!("{total}");
     }
 }
