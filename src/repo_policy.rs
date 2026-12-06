@@ -300,18 +300,15 @@ fn prune_reason(repo: &Path, record: &ManagedWorktree, active: &[PathBuf]) -> Re
     {
         return Err("工作目录仍活跃".into());
     }
+    // 只看真正的改动与未跟踪文件：target/ 等被忽略产物是编译副产物，
+    // 带上 --ignored 会让任何编译过的 worktree 永远清不掉。
     if !git(
         &record.path,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignored",
-        ],
+        &["status", "--porcelain", "--untracked-files=all"],
     )?
     .is_empty()
     {
-        return Err("有未提交或忽略文件".into());
+        return Err("有未提交或未跟踪文件".into());
     }
     let head = git_text(&record.path, &["rev-parse", "HEAD"])?;
     let refs = git_text(
