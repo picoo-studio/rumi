@@ -412,14 +412,46 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
     (!id.trim().is_empty() && round > 0).then(|| ((id.to_string(), round), body.to_string()))
 }
 
-fn append_result(out: &mut Vec<Detail>, result: &str) {
+/// 追问落地后上一轮的结论已经不作数：这一段只留一行说明，等这一轮的结论写回来。
+const SUPERSEDED_RESULT: &str = "上一轮结论已作废，等这一轮结束再更新";
+
+fn append_result(out: &mut Vec<Detail>, result: &str, superseded: bool) {
     let result = result.trim();
     if result.is_empty() {
         return;
     }
     out.push(Detail::Blank);
     out.push(Detail::Head("结果".into()));
+    if superseded {
+        out.push(Detail::Meta(SUPERSEDED_RESULT.into()));
+        return;
+    }
     out.push(Detail::Result(result.to_string()));
+}
+
+/// 结论段判据：卡上挂着一条「新增要求」（追问），而这一轮还没结出结论。
+///
+/// 只看轮次事实——卡上有没有更晚的追问、这一轮是否已经结束；`done`／`failed`／
+/// `cancelled` 三种终态才算这一轮的结论写回来了。不从结论文本反推：追问正文里
+/// 写什么都不影响判据。没有追问的卡直接返回 false，结论段渲染逐字节不变。
+fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
+    if task.result.trim().is_empty() {
+        return false;
+    }
+    if !rows
+        .iter()
+        .any(|row| matches!(row, Detail::Addition { .. }))
+    {
+        return false;
+    }
+    !matches!(
+        crate::dispatch_log::task::TaskStatus::from_phase(&task.status, &task.result),
+        Some(
+            crate::dispatch_log::task::TaskStatus::Done
+                | crate::dispatch_log::task::TaskStatus::Failed
+                | crate::dispatch_log::task::TaskStatus::Cancelled
+        )
+    )
 }
 
 fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
@@ -905,7 +937,8 @@ pub(super) fn detail(
             decision(&mut out, confirmation);
         }
     }
-    append_result(&mut out, &task.result);
+    let superseded = superseded_by_addition(task, &out);
+    append_result(&mut out, &task.result, superseded);
     // 底部只剩执行态信息；四项全空时连分隔空行都不出，底部保持干净。
     let mut exec_meta = Vec::new();
     if task.queue_order > 0 {
@@ -1168,6 +1201,86 @@ mod tests {
                 .iter()
                 .any(|text| text.starts_with("优先级 ") || text.starts_with("上下文 ")),
             "底部不再出现两行判据：{exec:?}"
+        );
+    }
+
+    /// 带追问的卡：`新增要求（来源 …）` 落在目标末尾，正文与结论分开判。
+    const FOLLOWED_UP: &str = "做点事\n\n新增要求（来源 mac）：\n上一轮之后又补了一条";
+
+    fn card_with(status: &str, result: &str, goal: &str) -> Task {
+        let mut task = card(goal);
+        task.status = status.to_string();
+        task.result = result.to_string();
+        task
+    }
+
+    /// 追问落地后旧结论不再显示：结论段换成一行作废说明，等这一轮结束再更新。
+    #[test]
+    fn followup_hides_previous_conclusion() {
+        for status in ["planned", "queued", "running", "blocked", "paused"] {
+            let out = detail(
+                &card_with(status, "上一轮的结论", FOLLOWED_UP),
+                &[],
+                None,
+                "",
+                true,
+            );
+            assert!(
+                !out.iter()
+                    .any(|row| matches!(row, Detail::Result(text) if text == "上一轮的结论")),
+                "{status}：追问之后旧结论不该再显示：{out:?}"
+            );
+            assert!(
+                out.iter()
+                    .any(|row| matches!(row, Detail::Meta(text) if text == SUPERSEDED_RESULT)),
+                "{status}：结论段要留一行作废说明：{out:?}"
+            );
+        }
+    }
+
+    /// 这一轮结束、结论写回来了：照旧显示新结论，不留作废说明。
+    #[test]
+    fn conclusion_after_followup_is_shown_as_before() {
+        for status in ["done", "failed", "cancelled"] {
+            let out = detail(
+                &card_with(status, "这一轮的结论", FOLLOWED_UP),
+                &[],
+                None,
+                "",
+                true,
+            );
+            assert!(
+                out.iter()
+                    .any(|row| matches!(row, Detail::Result(text) if text == "这一轮的结论")),
+                "{status}：结论写回来了就照旧显示：{out:?}"
+            );
+            assert!(
+                !out.iter()
+                    .any(|row| matches!(row, Detail::Meta(text) if text == SUPERSEDED_RESULT)),
+                "{status}：不留作废说明：{out:?}"
+            );
+        }
+    }
+
+    /// 没有追问的卡：结论段逐行不变。
+    #[test]
+    fn card_without_followup_keeps_its_result() {
+        let out = detail(
+            &card_with("running", "这一轮的结论", "做点事"),
+            &[],
+            None,
+            "",
+            true,
+        );
+        assert!(
+            out.iter()
+                .any(|row| matches!(row, Detail::Result(text) if text == "这一轮的结论")),
+            "{out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|row| matches!(row, Detail::Meta(text) if text == SUPERSEDED_RESULT)),
+            "{out:?}"
         );
     }
 }
