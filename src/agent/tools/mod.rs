@@ -30,7 +30,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
 use crate::agent::shell_timeout::ShellTimeoutSettings;
-use crate::security::perm::PermissionPolicy;
+use crate::security::perm::{Lane, PermissionPolicy};
 
 /// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
 /// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
@@ -172,9 +172,10 @@ fn advertised_rig_for_at(
     shell_timeout: ShellTimeoutSettings,
     task_id: Option<&str>,
     job_id: Option<&str>,
+    lane: Lane,
 ) -> Vec<DynamicTool> {
     let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id);
-    tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id));
+    tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id, lane));
     tools
 }
 
@@ -196,12 +197,18 @@ fn advertised_rig_for_session_with_policy(
     if !allow_tools {
         return Vec::new();
     }
-    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id);
+    let lane = if is_session_lane(kind) {
+        Lane::Session
+    } else {
+        Lane::Task
+    };
+    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
     if kind == "foreground" {
         tools.retain(|tool| tool.name().as_str() == "rumi_task");
     }
-    if is_session_lane(kind) {
-        // 会话 lane 不跑命令：shell 不进工具面，要跑就建卡转任务 lane（`R-执行器职责` §七）。
+    if lane == Lane::Session && policy.shell_allow().is_none() {
+        // 会话 lane 默认不跑命令：permissions 没配 `shell` 白名单时 shell 不进工具面，
+        // 要跑就建卡转任务 lane（`R-执行器职责` §七）。配了白名单才下发，且只放行白名单内的命令。
         // 读与写文件类工具留着——改笔记、改规则仍在这条线上，但构建/测试/push 一律出卡。
         tools.retain(|tool| tool.name().as_str() != "shell");
     }
@@ -263,6 +270,7 @@ fn coding_tools_for(
     cwd: Option<&Path>,
     shell_timeout: ShellTimeoutSettings,
     job_id: Option<&str>,
+    lane: Lane,
 ) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
     let root = coding_root();
@@ -276,6 +284,7 @@ fn coding_tools_for(
         policy,
         shell_timeout,
         job_id,
+        lane,
     );
     push_coding_tool(
         &mut tools,
@@ -286,6 +295,7 @@ fn coding_tools_for(
         policy,
         shell_timeout,
         job_id,
+        lane,
     );
     push_coding_tool(
         &mut tools,
@@ -296,6 +306,7 @@ fn coding_tools_for(
         policy,
         shell_timeout,
         job_id,
+        lane,
     );
     push_coding_tool(
         &mut tools,
@@ -303,6 +314,7 @@ fn coding_tools_for(
         policy,
         shell_timeout,
         job_id,
+        lane,
     );
     push_coding_tool(
         &mut tools,
@@ -310,12 +322,13 @@ fn coding_tools_for(
         policy,
         shell_timeout,
         job_id,
+        lane,
     );
     let mut shell = rig_tools::Shell::default();
     if let Some(cwd) = cwd {
         shell.launcher.cwd = Some(cwd.to_path_buf());
     }
-    push_coding_tool(&mut tools, shell, policy, shell_timeout, job_id);
+    push_coding_tool(&mut tools, shell, policy, shell_timeout, job_id, lane);
     tools
 }
 
@@ -334,6 +347,7 @@ fn push_coding_tool<T>(
     policy: &dyn PermissionPolicy,
     shell_timeout: ShellTimeoutSettings,
     job_id: Option<&str>,
+    lane: Lane,
 ) where
     T: RigTool + Send + Sync + 'static,
 {
@@ -347,7 +361,7 @@ fn push_coding_tool<T>(
     // 让位后这一轮只读：hub 已把写入权转给接管的任务卡，两个 job 不能改同一个 checkout。
     let yield_job = job_id.map(str::to_owned);
     let description = if T::NAME == "shell" {
-        shell_tool_description(shell_timeout)
+        shell_tool_description(shell_timeout, lane)
     } else if matches!(T::NAME, "read" | "write" | "edit" | "search" | "list") {
         scoped_tool_description(&adapter.tool().description())
     } else {
@@ -380,7 +394,7 @@ fn push_coding_tool<T>(
                     );
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
-                        crate::security::perm::reply(&current_policy(), &request).denial
+                        crate::security::perm::reply_in(&current_policy(), &request, lane).denial
                     {
                         return Err(ToolExecutionError::refused(denial));
                     }
@@ -444,11 +458,17 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
-fn shell_tool_description(timeout: ShellTimeoutSettings) -> String {
-    format!(
+fn shell_tool_description(timeout: ShellTimeoutSettings, lane: Lane) -> String {
+    let base = format!(
         "在工作区执行 shell 命令：整行命令作为字符串 command 传入（sh -c 执行），可给 cwd 与 timeout_secs；默认超时 {} 秒，最大 {} 秒。",
         timeout.default_secs, timeout.max_secs
-    )
+    );
+    match lane {
+        Lane::Task => base,
+        Lane::Session => format!(
+            "{base}会话 lane 仅允许白名单内只读命令（permissions.shell 的 commands／scripts），越界会被拒并给出原因。"
+        ),
+    }
 }
 
 pub(crate) fn apply_shell_timeout(args: Value, default_secs: u64, max_secs: u64) -> Value {
@@ -633,4 +653,3 @@ pub fn tool_call_result(params: &Value) -> Value {
         .and_then(session_task);
     json!({ "result": invoke_builtin(name, &args, task_ctx.as_deref()).wire() })
 }
-
