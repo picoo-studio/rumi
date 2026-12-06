@@ -806,12 +806,21 @@ fn notice_device(b: &Bubble) -> &str {
     head.rsplit('/').next().unwrap_or("").trim()
 }
 
-/// 起首符即方向，文字标签保留；三类只在这里判一次，别处不再各判一套。
-fn notice_marks(tag: &str) -> (&'static str, &'static str) {
+/// 起首符即方向，三类只在这里判一次，别处不再各判一套。
+fn notice_mark(tag: &str) -> &'static str {
     match tag {
-        rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => ("←", "派发"),
-        rumi_core::protocol::TAG_ASSIGN => ("↳", "指派"),
-        _ => ("→", "任务"),
+        rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "←",
+        rumi_core::protocol::TAG_ASSIGN => "↳",
+        _ => "→",
+    }
+}
+
+/// 类别词不进折叠行首，下沉到展开后的次行首段，语义不丢。
+fn notice_label(tag: &str) -> &'static str {
+    match tag {
+        rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "派发",
+        rumi_core::protocol::TAG_ASSIGN => "指派",
+        _ => "任务",
     }
 }
 
@@ -874,17 +883,17 @@ fn render_notice(
         .or_else(|| group.last().map(|b| notice_brief(notice_body(b), 80)))
         .unwrap_or_default();
     // 方向按最新一次事件算：先派出去，回来结论，一轮就这两头。
-    let (mark, label) = group
-        .last()
-        .map(|b| notice_marks(notice_tag(b)))
-        .unwrap_or(("→", "任务"));
+    let tag = group.last().map(|b| notice_tag(b)).unwrap_or("");
+    let mark = notice_mark(tag);
+    let label = notice_label(tag);
     let device = group
         .iter()
         .map(|b| notice_device(b))
         .find(|name| !name.is_empty())
         .unwrap_or("");
     let mut lines = Vec::new();
-    let mut head = format!("{mark} [{label}] ");
+    // 折叠行只以箭头起首，图标已表意；类别词下沉到展开的次行。
+    let mut head = format!("{mark} ");
     // 次数只在真重复时出现，一次就只说一次。
     let mut tail = String::new();
     if !card.is_empty() {
@@ -899,8 +908,9 @@ fn render_notice(
         head.push_str(&title);
         notice_row(&mut lines, head, style, indent, wrap_w);
         let mut sub = String::new();
+        sub.push_str(label);
         if !card.is_empty() {
-            sub.push_str(&format!("卡 {card}"));
+            sub.push_str(&format!(" · 卡 {card}"));
         }
         if !sub.is_empty() {
             sub.push_str(&format!(" · {}", hhmm(newest)));
