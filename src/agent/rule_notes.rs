@@ -12,7 +12,10 @@ const HEADER: &str = "## 规则笔记\n";
 const HINT: &str = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n";
 const SUMMARY_MAX_CHARS: usize = 80;
 /// 章节首句截断上限：取到第一个句号，最多这么多字；0 表示条目只出章节名。
-pub(crate) const SECTION_LEAD_MAX_CHARS: usize = 28;
+/// 缺省取 `local_model` 的那份（现为 0，标题已是判据句），否则写笔记时的预算告警会用
+/// 一套数（带首句，只装得下 6 篇）、实跑用另一套（不带首句，10 篇），两边对不上。
+pub(crate) const SECTION_LEAD_MAX_CHARS: usize =
+    crate::agent::local_model::DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS as usize;
 
 /// 开场注入形态：`Summary` 每篇一行 80 字摘要；`Outline` 每篇一节、条目取自正文 `##` 章节。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +404,7 @@ fn clip(text: &str, max_chars: usize) -> String {
 }
 
 struct Block {
+    name: String,
     head: Option<String>,
     lines: Vec<String>,
 }
@@ -435,7 +439,11 @@ fn blocks_of(rules: &[RuleNote], opts: &RenderOpts) -> Vec<Block> {
                 }
             }
         };
-        out.push(Block { head, lines });
+        out.push(Block {
+            name: note.name.clone(),
+            head,
+            lines,
+        });
     }
     out
 }
@@ -494,13 +502,19 @@ fn render_blocks(blocks: &[Block], taken: &[usize]) -> String {
         }
     }
     out.push_str(HINT);
-    let omitted = blocks
+    // 只写条数，模型不知道该去读哪篇——丢掉的篇名必须逐个点名，否则那几条等于不存在。
+    let omitted: Vec<&str> = blocks
         .iter()
         .enumerate()
         .filter(|(i, block)| !block.lines.is_empty() && taken[*i] == 0)
-        .count();
-    if omitted > 0 {
-        out.push_str(&format!("另有 {omitted} 条未展示。\n"));
+        .map(|(_, block)| block.name.as_str())
+        .collect();
+    if !omitted.is_empty() {
+        out.push_str(&format!(
+            "另有 {} 篇未展示：{}。\n",
+            omitted.len(),
+            omitted.join("、")
+        ));
     }
     out
 }
@@ -629,7 +643,12 @@ mod tests {
         );
         let block = preamble_block_from(&dir, 100);
         assert!(block.contains("R-zeta"), "高优先级必须留下：{block}");
-        assert!(!block.contains("R-alpha"), "预算不够先丢低优先级：{block}");
+        assert!(
+            !block.contains("很长的摘要内容"),
+            "预算不够先丢低优先级：{block}"
+        );
+        // 名字出现在块尾不算「留下」：那是点名它被丢了。
+        assert!(block.contains("未展示：R-alpha"), "丢掉的篇名要点出来：{block}");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -695,6 +714,8 @@ mod tests {
         }
         let block = preamble_block_from(&dir, 150);
         assert!(block.contains("另有"), "超预算要报略过条数：{block}");
+        // 只写条数，模型不知道该读哪篇；丢掉的篇名必须逐个点名。
+        assert!(block.contains("未展示：R-"), "块尾要点名丢掉的篇：{block}");
         let opts = RenderOpts::summary();
         let omitted = preamble_omitted(&dir, 150, &opts);
         assert!(omitted >= 2, "150 字预算装不下三条：omitted={omitted}");
@@ -738,7 +759,11 @@ mod tests {
             "R-alpha.md",
             "---\npriority: 5\n---\n# 甲\n\n## 一 先判动作\n\n- 按动作分三类，命中即停。后面还有细节，不该展开。\n\n## 二 可逆\n\n- 一条命令能退就算可逆。\n",
         );
-        let opts = RenderOpts::default();
+        // 缺省 lead 为 0（只出章节名）；要测「章节名＋首句」就得显式给 28。
+        let opts = RenderOpts {
+            lead_max_chars: 28,
+            ..RenderOpts::default()
+        };
         let block = preamble_block_with(&dir, 4000, &opts);
         assert!(block.contains("### R-alpha"), "每篇一个章节：{block}");
         assert!(block.contains("- 一 先判动作：按动作分三类，命中即停"), "条目取章节名＋首句：{block}");
@@ -801,7 +826,11 @@ mod tests {
             "R-low.md",
             "---\npriority: 1\n---\n## 一 低\n\n- 低优先级先丢。\n",
         );
-        let block = preamble_block_with(&dir, 90, &RenderOpts::default());
+        let opts = RenderOpts {
+            lead_max_chars: 28,
+            ..RenderOpts::default()
+        };
+        let block = preamble_block_with(&dir, 90, &opts);
         assert!(block.contains("高优先级要保住"), "{block}");
         assert!(!block.contains("低优先级先丢"), "预算不够整篇丢：{block}");
         let _ = fs::remove_dir_all(dir);

@@ -5,7 +5,7 @@
   ref     笔记引用是否存在：反引号内的 R-/P-/Archive-，以及正文裸写的 Archive- 篇名
           （通配、Archive-<..> 占位与「Archive-缺陷台账」式前缀枚举不算引用）
   size    文中写的字节数（如 `R-x` 2711B）与文件实际大小是否一致
-  budget  开场注入的条数/字数是否超预算（预算从代码常量读，见 --budget）
+  budget  开场注入的条数/字数是否超预算（预算先读 ~/.rumi/llm.json，其次源码常量，见 --budget）
   shape   R- 是否缺 summary/date、是否有篇越过体量线
   name    篇名只能用汉字/字母/数字/空格/._-，不能带括号，不能以「-续」续命
   field   frontmatter 字段：P- 不写 priority/status；priority 必须是整数；规则篇必须 entry: true
@@ -33,30 +33,75 @@ import time
 NOTES = os.path.expanduser("~/.rumi/notes")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSERTIONS = os.path.expanduser("~/.rumi/log/fact-check/assertions.json")
-BUDGET_FALLBACK = 2000
+BUDGET_FALLBACK = 2200
+# 运行期取值在 ~/.rumi/llm.json：hub 先读配置、没配才用源码常量。这里按同一顺序取值，
+# 否则校准和实跑两套数——2026-12-06 就报过「14/17 篇 5596/5600」，而实际是「9 篇 1978/2000」。
+LLM_CONFIG = os.path.expanduser("~/.rumi/llm.json")
 
 
-def budget_chars() -> int:
-    """注入预算从代码常量读，别在这里抄一份——抄了就是下一个漂移源。"""
+def config_value(key: str):
+    """配置里的整数值；读不到或类型不对返回 None（bool 是 int 子类，要挡掉）。"""
+    try:
+        with open(LLM_CONFIG, encoding="utf-8") as fh:
+            value = json.load(fh).get(key)
+    except (OSError, ValueError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def constant_value(name: str, fallback: int) -> int:
+    """源码常量：配置没写时的缺省，与 local_model.rs 同值。"""
     path = os.path.join(REPO, "src/agent/local_model.rs")
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
     except OSError:
-        return BUDGET_FALLBACK
-    m = re.search(r"DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = ([\d_]+)", text)
+        return fallback
+    m = re.search(rf"{name}: u64 = ([\d_]+)", text)
     if not m:
-        return BUDGET_FALLBACK
+        return fallback
     return int(m.group(1).replace("_", ""))
 
+
+def budget_chars() -> int:
+    """注入预算：配置优先，其次源码常量，都不行才用兜底。"""
+    value = config_value("rule_notes_preamble_max_chars")
+    if value is not None:
+        return value
+    return constant_value("DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS", BUDGET_FALLBACK)
+
+
+# 必过段下限：开场里 priority ≥ 这一档的篇被丢才算事故，其余是设计的尾部丢弃。
+MUST_PASS_PRIORITY = 49
 
 BUDGET_CHARS = budget_chars()
 # 与 src/agent/rule_notes.rs 逐字一致：块头 + 块尾 + 单条开销。字数按 char 计（汉字=1）。
 PREAMBLE_HEADER = "## 规则笔记\n"
 PREAMBLE_HINT = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n"
 SUMMARY_MAX_CHARS = 80
-# 与 rule_notes.rs 的 SECTION_LEAD_MAX_CHARS 一致：章节首句截断长度。
-SECTION_LEAD_MAX = 28
+def section_lead_max() -> int:
+    """章节首句截断：配置优先，其次源码常量。"""
+    value = config_value("rule_notes_section_lead_max_chars")
+    if value is not None:
+        return value
+    return constant_value("DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS", 0)
+
+
+def preamble_mode() -> str:
+    """`outline`（默认）或 `summary`；未知值按 outline，与 hub 侧一致。"""
+    try:
+        with open(LLM_CONFIG, encoding="utf-8") as fh:
+            value = str(json.load(fh).get("rule_notes_preamble_mode") or "")
+    except (OSError, ValueError):
+        return "outline"
+    return value if value in ("outline", "summary") else "outline"
+
+
+SECTION_LEAD_MAX = section_lead_max()
+PREAMBLE_MODE = preamble_mode()
+SECTION_TITLE_MAX = 70
 CHINESE_NUMERALS = "一二三四五六七八九十"
 RETIRED_STATUS = {"obsolete", "void", "voided", "retired", "deprecated", "cancelled",
                   "canceled", "作废", "已作废", "已归档", "归档"}
@@ -185,8 +230,11 @@ def clip_summary(text: str) -> str:
     return trimmed[: SUMMARY_MAX_CHARS - 1] + "…"
 
 
-def omitted_line(omitted: int) -> str:
-    return f"另有 {omitted} 条未展示。\n" if omitted else ""
+def omitted_line(names: list[str]) -> str:
+    """块尾点名：只写条数模型不知道该读哪篇，等于那几条不存在。"""
+    if not names:
+        return ""
+    return f"另有 {len(names)} 篇未展示：{'、'.join(names)}。\n"
 
 
 def _is_index_section(title: str) -> bool:
@@ -281,7 +329,7 @@ def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
     rules.sort(key=lambda n: (-priority_of(n), n["stem"]))
     blocks: list[tuple[str, str, list[str]]] = []
     for n in rules:
-        sections = _sections(n["text"], SECTION_LEAD_MAX)
+        sections = [] if PREAMBLE_MODE == "summary" else _sections(n["text"], SECTION_LEAD_MAX)
         if sections:
             lines = []
             for title, lead in sections:
@@ -299,9 +347,8 @@ def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
                 continue
             out += head + "".join(lines[:k])
         out += PREAMBLE_HINT
-        omitted = sum(1 for (_, _, lines), k in zip(blocks, taken) if k == 0 and lines)
-        if omitted:
-            out += f"另有 {omitted} 条未展示。\n"
+        out += omitted_line([stem for (stem, _, lines), k in zip(blocks, taken)
+                             if k == 0 and lines])
         return out
 
     taken = [0] * len(blocks)
@@ -326,10 +373,16 @@ def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
     info = {"rules": len(blocks), "kept": len(kept), "chars": char_total,
             "left": BUDGET_CHARS - char_total, "dropped": dropped}
     out = []
-    if dropped:
+    # 尾部丢篇是设计（块尾点名，模型按需 get），报成告警就变成每次都响的噪音。
+    # 真事故只有一种：必过段（priority ≥ MUST_PASS_PRIORITY）被挤掉。
+    must_dropped = [stem for stem in dropped
+                    if priority_of(next(n for n in rules if n["stem"] == stem))
+                    >= MUST_PASS_PRIORITY]
+    if must_dropped:
         out.append({"kind": "budget", "note": "-",
-                    "detail": f"注入丢 {len(dropped)} 篇：{'、'.join(dropped)}"})
-    elif char_total * 10 > BUDGET_CHARS * 9:
+                    "detail": f"注入丢必过篇 {len(must_dropped)} 篇：{'、'.join(must_dropped)}；"
+                              f"预算 {BUDGET_CHARS} 字装不下，先并进同概念篇，不加篇"})
+    elif not dropped and char_total * 10 > BUDGET_CHARS * 9:
         out.append({"kind": "budget", "note": "-",
                     "detail": f"注入 {char_total}/{BUDGET_CHARS} 字已过 90% 线（余 {info['left']} 字）："
                               f"新增规则先并进同概念篇，不先加篇"})
@@ -459,11 +512,15 @@ def _body_of(text: str) -> str:
 
 
 def check_sections(notes: dict) -> list[dict]:
-    """章节是开场注入的唯一来源：没有 `## 序号 概念`，正文一个字都进不去。
+    """章节是开场注入的唯一来源，三件事一起判：进不进得去、标题读不读得通、首句有没有。
 
-    2026-12-06 起开场默认形态是章节（`src/agent/rule_notes.rs::Mode::Outline`）：
-    每篇一节、条目取序号章节＋该节首句。判据写成散文段或 `1.` 列表，hub 不报错、
-    也不注入——这类漏没有声音，所以在这里数出来。
+    2026-12-06 起开场默认形态是章节（`src/agent/rule_notes.rs::Mode::Outline`），
+    条目默认只出章节标题（首句截断置 0）。所以：没有序号章节 → 整篇不进；标题带 `：`
+    → 与渲染补的那个冒号串成三段；标题超 70 字 → 把同节其余判据挤出开场。判据写成
+    散文段或 `1.` 列表，hub 不报错也不注入——这类漏没有声音，所以在这里数出来。
+
+    合并前这两个检查各自一个 `check_sections`，同名后定义盖掉前定义，冒号与超长那套
+    静默失效；现在合成一个函数，三套判据同轮生效。
     """
     out = []
     for stem, note in notes.items():
@@ -484,13 +541,23 @@ def check_sections(notes: dict) -> list[dict]:
                             "detail": f"{stem} 既无序号章节也无 summary：{len(body)} 字正文整篇不进开场"})
             continue
         for head in heads:
-            if _is_index_section(head) or head in SECTION_PASSTHROUGH:
+            if not _is_index_section(head):
+                if head not in SECTION_PASSTHROUGH:
+                    out.append({"kind": "section", "note": stem,
+                                "detail": f"{stem} 的 `## {head}` 不是序号章节，开场不进："
+                                          f"判据写在这里等于没写（要豁免就改名成 来源/附注/背景）"})
                 continue
-            out.append({"kind": "section", "note": stem,
-                        "detail": f"{stem} 的 `## {head}` 不是序号章节，开场不进："
-                                  f"判据写在这里等于没写（要豁免就改名成 来源/附注/背景）"})
+            # 序号章节进得了开场，标题本身就得能直接读：标题带上 `：` 会与渲染追加的
+            # 那个冒号串成三段；超 70 字会把同节其余判据挤出开场，该拆节。
+            if "\uff1a" in head or ":" in head:
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem} 的 `## {head}` 标题带冒号，渲染会串成三段"})
+            if len(head) > SECTION_TITLE_MAX:
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem} 的 `## {head}` 标题 {len(head)} 字超 {SECTION_TITLE_MAX}，该拆节"})
+        # 首句截断关掉时（lead_max == 0）本来就取不到首句，不是缺漏。
         for title, lead in _sections(note["text"], SECTION_LEAD_MAX):
-            if not lead:
+            if SECTION_LEAD_MAX and not lead:
                 out.append({"kind": "section", "note": stem,
                             "detail": f"{stem} 的 `## {title}` 没有首句（首行是空行/表格/标题），"
                                       f"开场只剩章节名"})
@@ -676,8 +743,8 @@ def main() -> int:
                   f"trim {compact['trim']}／compact {compact['compact']}｜"
                   f"输入 p50 {compact.get('p50_tokens_before', '-')} token"
                   f"／峰值 {compact.get('max_tokens_before', '-')} token")
-        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field",
-                     "summary", "section", "agent", "assert"):
+        for kind in ("ref", "size", "budget", "shape", "meta", "name", "section",
+                     "field", "summary", "agent", "assert"):
             for f in by_kind.get(kind, []):
                 print(f"  [{kind}] {f['detail']}")
     return 1 if (args.strict and findings) else 0

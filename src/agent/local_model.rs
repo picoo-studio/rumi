@@ -148,14 +148,22 @@ fn default_compact_at_tokens() -> u64 {
     DEFAULT_COMPACT_AT_TOKENS
 }
 
-/// 规则块注入上限。两种形态实测（2026-12-06，18 篇 R-、112 个序号章节）：
-/// - outline（默认）：全量 4758 字；只出章节名 1808 字。5600 装得下全量并留 842 余量（够再加三篇）。
-/// - summary（旧形态）：1379 字，一篇一行 80 字。
+/// 规则块注入上限。运行期以 `~/.rumi/llm.json` 的 `rule_notes_preamble_max_chars` 为准，
+/// 这里只是没配时的缺省；`scripts/fact-check.py` 也按同一顺序取值，不另抄一份。
+///
+/// 取 2200 的判据是「条数」，不是字数（2026-12-06 实测，17 篇 R-、130 个序号章节）：
+/// - 上限 5600：17 篇 130 条全进，3912 字，但 130 条判定机会对单条遵循率是负担。
+/// - 上限 2200：进 9 篇 67 条，约 2000 字，落在「60～80 条」这段；其余 8 篇整篇不进，
+///   块尾逐个点名，模型据此决定要不要 `rumi_note get`。
 /// 加一篇约 +200～300 字，超预算从末尾整篇丢，所以上限要按「篇数×每篇条目」估，不按篇数估。
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
+pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 2_200;
 
 pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
-pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 28;
+/// 章节首句截断：0 ＝ 条目只出章节标题。
+///
+/// 标题已写成判据句（`## 一、<触发条件＋动作>`），首句只是重复，带上去既占预算又把
+/// 标题截成半句；关掉后每行都是一条完整判据，且 17 篇全进。
+pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 0;
 
 impl ChatConfig {
     /// 规则笔记开场注入的形态与范围；读 JSON 时坏值不报错，退回 outline。
