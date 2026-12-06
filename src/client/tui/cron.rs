@@ -372,10 +372,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let footer = shell.footer;
     use super::tasks::Action;
     // 只留定时专属动作：回对话走 tab（状态栏有提示）。
-    let controls: &[(Action, &str)] = &[
-        (Action::CronToggle, "停用/继续"),
-        (Action::CronRunTask, "看任务"),
-    ];
+    let controls: &[(Action, &str)] = &[(Action::CronToggle, "停用/继续")];
     if ui.tasks.cron.items.is_empty() {
         super::detail::empty(
             frame,
@@ -445,6 +442,21 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             Style::default().fg(ui.palette.err),
         )));
     }
+    let mut link_hits: Vec<(usize, String)> = Vec::new();
+    let linked = linked_task_ids(&c);
+    if !linked.is_empty() {
+        out.push(Line::from(""));
+        out.push(super::detail::section_header("链接", &ui.palette));
+        for task_id in linked {
+            link_hits.push((out.len(), task_id.clone()));
+            out.push(Line::from(Span::styled(
+                format!("› 卡 {task_id}"),
+                Style::default()
+                    .fg(ui.palette.mention)
+                    .add_modifier(Modifier::UNDERLINED),
+            )));
+        }
+    }
     if !c.goal.is_empty() {
         out.push(Line::from(""));
         out.push(super::detail::section_header("目标", &ui.palette));
@@ -505,7 +517,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if let Some(footer) = footer {
         super::detail::footer_controls(frame, ui, footer, controls);
     }
-    for (row, task_id) in run_hits {
+    // 两个来源共用一个动作：「最近运行」带卡号的行与「链接」节的行都跳任务卡。
+    for (row, task_id) in run_hits.into_iter().chain(link_hits) {
         let Some(&first) = painted.row_of.get(row) else {
             continue;
         };
@@ -592,7 +605,7 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     send(ui, net, action, &id);
 }
 
-/// 定时段按键（停用/继续、Enter 看任务、详情滚动）。返回 true = 已处理。
+/// 定时段按键（停用/继续、详情滚动）。返回 true = 已处理。
 pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     use crossterm::event::KeyCode;
     match code {
@@ -602,24 +615,21 @@ pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
             let st = &mut ui.tasks.cron;
             super::detail::scroll_key(&mut st.detail_scroll, st.detail_max, st.detail.height, code);
         }
-        KeyCode::Enter => open_latest_task(ui),
         _ => return false,
     }
     true
 }
 
-/// Enter / footer「看任务」：跳到最近一次运行产生的任务。
-pub(super) fn open_latest_task(ui: &mut UiState) {
-    let task = ui
-        .tasks
-        .cron
-        .current()
-        .and_then(|c| c.runs.iter().rev().find(|r| !r.task_id.is_empty()))
-        .map(|r| r.task_id.clone());
-    match task {
-        Some(id) => super::tasks::open_task(ui, &id),
-        None => ui.toast = "这条还没跑出任务".into(),
+/// 「链接」节的关联卡：最近几次运行产生的卡，最新优先，同一个卡号只留一行。
+fn linked_task_ids(c: &CronItem) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for r in c.runs.iter().rev() {
+        if r.task_id.is_empty() || ids.contains(&r.task_id) {
+            continue;
+        }
+        ids.push(r.task_id.clone());
     }
+    ids
 }
 
 /// `/cron` 打开 Ruminations 的定时段；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
@@ -709,3 +719,36 @@ fn prefill(ui: &mut UiState) {
     ui.cursor = ui.input.len();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rumi_core::protocol::CronRunItem;
+
+    fn run(task_id: &str) -> CronRunItem {
+        CronRunItem {
+            status: "ok".into(),
+            trigger: "schedule".into(),
+            task_id: task_id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn item(runs: Vec<CronRunItem>) -> CronItem {
+        CronItem {
+            runs,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn linked_cards_are_newest_first_and_unique() {
+        let c = item(vec![run("t1"), run(""), run("t2"), run("t1")]);
+        assert_eq!(linked_task_ids(&c), vec!["t1".to_string(), "t2".to_string()]);
+    }
+
+    #[test]
+    fn no_task_id_means_no_link_rows() {
+        assert!(linked_task_ids(&item(Vec::new())).is_empty());
+        assert!(linked_task_ids(&item(vec![run("")])).is_empty());
+    }
+}

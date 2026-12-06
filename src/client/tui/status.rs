@@ -161,13 +161,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
         labels.insert(0, note_hint);
     } else if tasks && super::tasks::cron_focused(ui) {
-        actions.extend([
-            ("↑↓", "选择"),
-            ("tab", "切页"),
-            ("␣", "停用/继续"),
-            ("enter", "看任务"),
-            ("/cron", "对话管理"),
-        ]);
+        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", "停用/继续")]);
     } else if tasks {
         // 提示行只留导航与切页：低频键（esc／v／dd／r／t）键位照旧，只是不再占提示位。
         // 事件面板开着时留一条退出提示，否则进得去出不来。

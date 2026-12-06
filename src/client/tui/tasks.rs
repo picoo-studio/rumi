@@ -234,8 +234,6 @@ pub(super) enum Action {
     NoteAnswer(super::term_links::TermTarget),
     /// 定时详情 footer：停用/继续当前项。
     CronToggle,
-    /// 定时详情 footer：跳到最近一次运行产生的任务。
-    CronRunTask,
 }
 
 /// 左栏约占内容宽度的比例，再夹在最小/最大列数之间。
@@ -4282,7 +4280,6 @@ pub(super) fn click_modified(
             super::term_links::activate(ui, net, target);
         }
         Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
-        Some(Action::CronRunTask) => super::cron::open_latest_task(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);
