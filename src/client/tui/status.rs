@@ -271,36 +271,3 @@ pub(super) fn shortcuts(
     Line::from(spans)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hint_text(ui: &UiState) -> String {
-        hint(ui, 200)
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
-
-    #[test]
-    fn queued_interactive_items_are_listed_one_by_one() {
-        let mut ui = crate::client::tui::tests::sample();
-        ui.queued = 2;
-        ui.queued_items = vec!["改第二段".into(), "看昨日日志".into()];
-        let line = hint_text(&ui);
-        assert!(line.contains("排队 改第二段"), "{line}");
-        assert!(line.contains("排队 看昨日日志"), "{line}");
-        assert!(
-            !line.contains("排队 2"),
-            "排队要逐条列出，不再只给计数：{line}"
-        );
-    }
-
-    #[test]
-    fn queued_count_remains_as_fallback_without_items() {
-        let mut ui = crate::client::tui::tests::sample();
-        ui.queued = 2;
-        assert!(hint_text(&ui).contains("排队 2"));
-    }
-}

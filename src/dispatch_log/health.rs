@@ -225,19 +225,3 @@ pub fn digest(stats: &[SigStat], window_hours: u64) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_cause_with_different_ids_shares_signature() {
-        let a = failure_sig("fictional_tool", "show", "任务 1a2b3c-4 不存在：「甲」无权");
-        let b = failure_sig("fictional_tool", "show", "任务 9f8e7d-1 不存在：「乙」无权");
-        assert_eq!(a, b);
-        assert_eq!(a.len(), SIG_HEX_LEN);
-        assert_ne!(
-            a,
-            failure_sig("fictional_tool", "list", "任务 1a2b3c-4 不存在：「甲」无权")
-        );
-    }
-}

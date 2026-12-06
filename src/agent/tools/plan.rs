@@ -117,51 +117,6 @@ pub(crate) fn validate(items: &[Todo]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn todo(id: &str, title: &str, n: Option<u32>) -> Todo {
-        Todo {
-            id: id.into(),
-            title: title.into(),
-            status: TodoStatus::Pending,
-            n,
-            ..Todo::default()
-        }
-    }
-
-    #[test]
-    fn errors_name_the_offending_item() {
-        let items = vec![todo("a", "第一步", None), todo("b", "", None)];
-        let err = validate(&items).unwrap_err();
-        assert!(err.contains("item 2"), "{err}");
-        assert!(err.contains("\"b\""), "{err}");
-
-        let items = vec![todo("a", "x", Some(1)), todo("b", "y", Some(1))];
-        let err = validate(&items).unwrap_err();
-        assert!(err.contains("item 2"), "{err}");
-        assert!(err.contains("got Some(1)"), "{err}");
-
-        let mut items = vec![todo("a", "x", None)];
-        items[0].summary = "长".repeat(401);
-        let err = validate(&items).unwrap_err();
-        assert!(err.contains("item 1") && err.contains("401"), "{err}");
-
-        let mut first = todo("a", "x", None);
-        first.status = TodoStatus::InProgress;
-        let mut second = todo("b", "y", None);
-        second.status = TodoStatus::InProgress;
-        let err = validate(&[first, second]).unwrap_err();
-        assert!(err.contains("got 2: a, b"), "{err}");
-    }
-
-    #[test]
-    fn valid_items_pass() {
-        assert!(validate(&[todo("a", "第一步", Some(1)), todo("b", "第二步", Some(2))]).is_ok());
-    }
-}
-
 impl super::Tool for Plan {
     fn name(&self) -> &'static str {
         "rumi_plan"

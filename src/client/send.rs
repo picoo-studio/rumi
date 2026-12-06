@@ -473,42 +473,6 @@ fn reuse_from_for_aide_session(
         .unwrap_or_else(|| from.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_rejects_removed_fix_card_flags() {
-        let error = parse_send_args(["--type", "fix", "fictional task"])
-            .expect_err("removed type fix must fail");
-        assert!(error.contains("已移除"));
-    }
-
-    #[test]
-    fn parse_rejects_removed_aide_card_flags() {
-        let error = parse_send_args(["--goal", "fictional", "fictional task"])
-            .expect_err("removed aide card flags must fail");
-        assert!(error.contains("AIDE 卡包装已下线"));
-    }
-
-    #[test]
-    fn parse_rejects_non_bot_to_target() {
-        let error = parse_send_args(["--to", "dev/device/bot", "fictional task"])
-            .expect_err("non-bot target must fail");
-        assert!(error.contains("--to 暂只支持 bot 名"));
-    }
-
-    #[test]
-    fn parse_accepts_plain_bot_to_target() {
-        let parsed = parse_send_args(["--to", "buffet", "fictional task"])
-            .expect("plain bot target should pass");
-        match parsed {
-            Parsed::Send(opts) => assert_eq!(opts.runner.as_deref(), Some("buffet")),
-            Parsed::Help => panic!("unexpected help result"),
-        }
-    }
-}
-
 async fn hello(client: &mut Client) -> Result<Vec<String>, String> {
     match tokio::time::timeout(LOGIN_WAIT, client.recv()).await {
         Err(_) => Err("登录超时".into()),

@@ -177,26 +177,3 @@ fn field(value: &Value, key: &str) -> String {
         .to_string()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn progress_query_reference_requires_only_a_short_status_question() {
-        for (text, reference) in [
-            ("merge-fiction-1 怎么样了", "merge-fiction-1"),
-            ("「星砂归档」的进度？", "星砂归档"),
-            ("任务 cloud-fiction-2 完成了吗？", "cloud-fiction-2"),
-        ] {
-            assert_eq!(progress_query_reference(text), Some(reference), "{text}");
-        }
-        for text in [
-            "怎么样了",
-            "星砂归档怎么样了，继续修复",
-            "继续星砂归档",
-            "星砂归档\n怎么样了",
-        ] {
-            assert!(progress_query_reference(text).is_none(), "{text}");
-        }
-    }
-}

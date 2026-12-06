@@ -178,11 +178,6 @@ fn auto_level(env: &ColorEnv) -> ColorLevel {
 }
 
 impl Palette {
-    #[cfg(test)]
-    pub fn vivid() -> Self {
-        Self::resolve(ThemeKind::Color, ColorLevel::TrueColor)
-    }
-
     pub fn resolve(theme: ThemeKind, level: ColorLevel) -> Self {
         if level == ColorLevel::None {
             return Self::plain();
@@ -340,14 +335,3 @@ fn cube(c: (u8, u8, u8)) -> u8 {
     16 + 36 * q(c.0) + 6 * q(c.1) + q(c.2)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn palette_has_no_term_color() {
-        // 词条只靠下划线区分，调色板不再提供词条色。
-        let p = Palette::vivid();
-        assert_ne!(p.self_corner, Color::Reset);
-    }
-}

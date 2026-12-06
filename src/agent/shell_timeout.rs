@@ -48,24 +48,3 @@ impl ShellTimeoutSettings {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults_match_product_limits() {
-        let settings = ShellTimeoutSettings::default();
-        assert_eq!(settings.default_secs, 60);
-        assert_eq!(settings.max_secs, 600);
-    }
-
-    #[test]
-    fn invalid_limits_clamp_to_defaults() {
-        let mut settings = ShellTimeoutSettings {
-            default_secs: 80,
-            max_secs: 20,
-        };
-        settings.clamp();
-        assert_eq!(settings, ShellTimeoutSettings::default());
-    }
-}

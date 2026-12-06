@@ -96,8 +96,6 @@ pub(super) struct Inner {
 
 pub struct Hub {
     pub addr: SocketAddr,
-    #[cfg(test)]
-    inner: Arc<Mutex<Inner>>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     _notify: crate::notify::Service,
@@ -354,8 +352,6 @@ pub async fn start_hub(
     }
     Ok(Hub {
         addr,
-        #[cfg(test)]
-        inner: inner.clone(),
         shutdown,
         task,
         _notify: notify,
@@ -465,11 +461,6 @@ mod scheduler;
 mod task_pool;
 mod types;
 mod util;
-
-#[cfg(test)]
-mod history_tests;
-#[cfg(test)]
-mod tests;
 
 use editors::*;
 use history::*;

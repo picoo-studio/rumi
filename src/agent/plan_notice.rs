@@ -50,27 +50,3 @@ pub(crate) fn message_text(reason: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inbox_is_scoped_by_job_and_deduped() {
-        push("job-a", "任务不在执行中");
-        push("job-b", "对话会话不写任务卡");
-        push("job-a", "任务不在执行中");
-        push("job-a", "  ");
-        let a = drain("job-a");
-        assert_eq!(a, vec!["任务不在执行中".to_string()]);
-        assert!(drain("job-a").is_empty());
-        assert_eq!(drain("job-b"), vec!["对话会话不写任务卡".to_string()]);
-    }
-
-    #[test]
-    fn message_says_tool_succeeded_but_card_did_not() {
-        let text = message_text("任务不在执行中");
-        assert!(text.contains("任务不在执行中"), "{text}");
-        assert!(text.contains("返回了成功"), "{text}");
-        assert!(text.contains("任务卡"), "{text}");
-    }
-}

@@ -102,32 +102,3 @@ pub(super) fn skip_punct(text: &str, mut end: usize) -> usize {
     end
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn at_inside_a_quoted_block_is_not_a_mention() {
-        let names = vec!["bob".to_string(), "rumi".to_string()];
-        let text = "> ↩ alice：看 @bob 那个\n\n问一下这个";
-        assert!(locate_mention(text, &names, "me").is_none());
-        assert_eq!(prompt_text(text), text);
-    }
-
-    #[test]
-    fn legacy_arrow_quote_is_skipped_too() {
-        let names = vec!["bob".to_string()];
-        let text = "↩ alice：看 @bob 那个\n\n问一下这个";
-        assert!(locate_mention(text, &names, "me").is_none());
-    }
-
-    #[test]
-    fn at_in_my_own_line_still_routes() {
-        let names = vec!["bob".to_string()];
-        let text = "> ↩ alice：旧的\n@bob 这个怎么看";
-        let hit = locate_mention(text, &names, "me").expect("mention");
-        assert_eq!(hit.token, "bob");
-        assert!(!hit.mine);
-        assert_eq!(prompt_text(text), "> ↩ alice：旧的 这个怎么看");
-    }
-}

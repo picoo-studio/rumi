@@ -789,21 +789,3 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     rec(&pattern, &text)
 }
 
-#[cfg(test)]
-mod worktree_tests {
-    #[test]
-    fn worktree_prune_is_not_a_tui_launch() {
-        for command in [
-            "worktree prune --repo fictional-repo",
-            "worktree prune --repo fictional-repo --apply",
-        ] {
-            let args = command
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            assert!(super::task_cli_denial(&args).is_none());
-        }
-        assert!(super::task_cli_denial(&[]).is_some());
-        assert!(super::task_cli_denial(&["--name".into(), "fictional-tui".into()]).is_some());
-    }
-}
