@@ -8,8 +8,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) const PROMPT: &str = "❯ ";
-/// 1 列内容间距 + 1 列滚动条 + 1 列右边距。
-pub(super) const SCROLLBAR_RESERVE: u16 = 3;
+/// 1 列内容间距 + 1 列滚动条（滚动条贴最右列，右边距归零）。
+pub(super) const SCROLLBAR_RESERVE: u16 = 2;
 /// 详情正文左右各留的空白列数（右侧滚动条预留另计）。
 pub(super) const DETAIL_PAD_X: u16 = 2;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
@@ -89,10 +89,8 @@ fn render_scrollbar(
     thumb_color: ratatui::style::Color,
 ) {
     let viewport = area.height as usize;
-    let bar_area = Rect {
-        width: area.width.saturating_sub(1),
-        ..area
-    };
+    // 直接用整块 area：VerticalRight 落在 area 最右列，右侧不再留空白列。
+    let bar_area = area;
     let max_scroll = content_length.saturating_sub(viewport);
     // Ratatui 0.29 adds the viewport when calculating the thumb's size.
     let mut state = ScrollbarState::new(max_scroll + 1)
