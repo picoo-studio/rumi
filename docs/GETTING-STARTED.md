@@ -591,7 +591,7 @@ rumi config show/migrate
 
 ### Q10 磁盘一直涨
 
-先看 §附录 A 的清理安全性表。两个可调上限在 `runtime` 节：`turn_log_active_max_bytes`、`turn_log_archive_max_bytes`。`log/out`、`log/plan`、`log/index`、`log/cron`、`log/archive` 属**无上限增长**，要靠人看。
+先看 `docs/MAINTENANCE.md` 的清理安全性表。两个可调上限在 `runtime` 节：`turn_log_active_max_bytes`、`turn_log_archive_max_bytes`。`log/out`、`log/plan`、`log/index`、`log/cron`、`log/archive` 属**无上限增长**，要靠人看。
 
 ### Q11 `rumi.key` 里的 `github` 改完要不要重启
 
@@ -626,84 +626,7 @@ rumi config show/migrate
 
 ---
 
-## 附录 A：`~/.rumi` 里都是什么，能不能删
-
-只读盘点取值 2026-12-06 19:14（本机实测）；`log/jobs`、`log/chat` 是追加写的，数字会变。
-
-### A.1 目录语义与清理安全性
-
-| 路径 | 写入方（源文件） | 增长方式 | 清理安全性 |
-|---|---|---|---|
-| `log/t/` | `src/agent/archive.rs:180-247`（一轮一个文件） | 每轮追加；**有自动轮转**：活动目录超 `turn_log_active_max_bytes`（默认 50 MiB）就把最旧文件 gz 进 `t-archive`（`:512-517`） | 可删（丢历史全文） |
-| `log/t-archive/` | `archive.rs:500-524` | **有自动轮转**：超 `turn_log_archive_max_bytes`（默认 200 MiB）删最旧（`:519-524`） | 可删 |
-| `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | **无上限增长**，一个超长输出一个 `.txt` | 可删（日志里仍留头尾摘要） |
-| `log/chat` | `archive.rs:607-632`（一行一条） | 追加；**有自动轮转**：超 `CHAT_MAX_BYTES = 10 MiB` 截断只留尾部（`src/hub/prune.rs:10`、`:242-266`） | 需保留（房间回放数据源，`src/hub/history.rs:266`） |
-| `log/jobs` | `archive.rs:296-390`（TSV 一行一次状态变化） | 追加；**有自动轮转**：每日 `prune_jobs` 只留活跃任务行（`prune.rs:296-326`） | 需保留（派发留档） |
-| `log/task/` | `src/dispatch_log/task.rs:3-5` | 一张卡一组文件；**有自动轮转**：每日清非活跃卡的 `.log`／`.event` 等，`<id>.json` 快照保留（`prune.rs:329-395`） | 需保留（任务卡本体） |
-| `log/cron/` | `src/dispatch_log/cron.rs:275-290` | **无上限增长**（＝定时任务数） | 需保留 |
-| `log/plan/` | `src/dispatch_log/plan.rs:5-19` | **无上限增长**，一 job 一文件 | 可删，但丢步骤进度 |
-| `log/queue.json` | `src/hub/scheduler.rs:471-489`（tmp+rename） | 有界 | 需保留（队列快照） |
-| `log/index` | `archive.rs:622` | **无上限增长**，一行一轮 | 可删，但丢轮次→文件映射 |
-| `log/index.lock` | `archive.rs:198-204`（0 字节） | 不增长 | 需保留（锁文件） |
-| `log/archive/<date>/` | `src/dispatch_log/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | **无上限增长**，无 TTL | 可删（已校验副本） |
-| `error.log` | `src/lib.rs:37-52` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`（`prune.rs:11`、`:221-240`） | 可删 |
-| `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
-| `log/bot/` | `src/agent/tools/bot.rs:574-588` | 按 bot 与消息数增长，无轮转 | 需保留（用了 bot 才存在） |
-| `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
-| `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
-| `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`copilot.token`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
-| `runtime/*.json`、`aide-transports/`、`backup/`、`notes.bak.*` | 心跳／AIDE 传输／备份 | 有 TTL 清理（`prune.rs:8-12`、`:87`、`:101-160`） | 可删 |
-
-**一句话**：只有 `log/t`、`log/t-archive`、`log/chat`、`log/jobs`、`log/task`、`error.log` 有自动轮转或清理；`log/out`、`log/plan`、`log/index`、`log/cron`、`log/archive` 属无上限增长，要靠人看；其余可删但多是留档。
-
-### A.2 本机实测体积（2026-12-06 19:14，只读）
-
-`~/.rumi` 合计 **1,783,222,272 B（约 1.7 GiB）**，直属文件 62 个（547,203 B）。
-
-| 目录 | 字节 | 文件数 |
-|---|---|---|
-| `rooms/` | 1,383,710,720 | 815 |
-| `log/` | 382,423,040 | 4,557 |
-| `bin/` | 9,736,192 | 3 |
-| `backup/` | 5,935,104 | 7 |
-| `notes/` | 1,024,000 | 173 |
-| `notes.bak.20261203-124450-orig/` | 335,872 | 56 |
-| `aide-transports/` | 221,184 | 54 |
-| `app-trace/` | 86,016 | 20 |
-| `notes-migration/` | 32,768 | 3 |
-| `archive/`、`runtime/` | 各 8,192 | 1、2 |
-| `hub-tunnel/`、`secrets/` | 各 4,096 | 各 1 |
-| `agents/`、`spool/` | 0 | 0（`agents/` 是指向仓库的符号链接） |
-
-`log/` 合计 **382,423,040 B（约 365 MiB）**：
-
-| 子目录 / 文件 | 字节 | 文件数 |
-|---|---|---|
-| `jobs`（文件） | 132,998,434 | 1 |
-| `archive/` | 116,215,808 | 679 |
-| `t/` | 54,386,688 | 900 |
-| `task/` | 40,251,392 | 2,676 |
-| `out/` | 15,302,656 | 33 |
-| `dev/` | 1,843,200 | 149 |
-| `chat`（文件） | 2,609,752 | 1 |
-| `cron/` | 520,192 | 11 |
-| `index`（文件） | 341,775 | 1 |
-| `notes-backup/` | 282,624 | 3 |
-| `rule-summary-backup-20261205-003039/` | 159,744 | 30 |
-| `plan/` | 151,552 | 37 |
-| `r-drift-2026-12-03/` | 98,304 | 15 |
-| `cfg-sync-20261204/` | 73,728 | 1 |
-| `notes-bak-20261203-2215/` | 69,632 | 1 |
-| `fact-check/` | 20,480 | 5 |
-| `queue.json`（文件） | 9,399 | 1 |
-| `mcp-backup-20261203-233000/` | 12,288 | 2 |
-| `rule-usage/` | 4,096 | 1 |
-| `index.lock`（文件） | 0 | 1 |
-| 5 个 `*.tgz` + 4 个 `hub-*.log`／`maxqa-*.log` | 约 663,000 | 9 |
-
-单个最大文件 top 3：`log/jobs`（127 MiB）、`rooms/smc20502/log/t/relay/1a1ce614a27-66.jsonl`（20 MiB）、`rooms/smc20502/log/t/relay/1a1c4e7bd3c-29.jsonl`（19 MiB）。
-
----
+## 附录 A：~/.rumi 里都是什么 → 见 docs/MAINTENANCE.md
 
 ## 附录 B：本文的未核实清单
 
@@ -714,15 +637,3 @@ rumi config show/migrate
 | `rooms/`、`log/dev/` 等目录的写入方 | 全仓 grep 无匹配，语义未核实 |
 | 各节示例配置的端到端实机验证 | 按源码写成，**未逐条实机跑过** |
 
----
-
-## 与旧文档的关系
-
-本文合并自：
-
-| 旧文 | 原内容 | 现在在哪 |
-|---|---|---|
-| `docs/ONBOARDING.md` | 依赖、编译、四条命令、`~/.rumi` 盘点 | 第一章、第二章、附录 A |
-| `docs/CONFIG-GUIDE.md` | `permissions`／`rumi.key`／`llm.json`／五个节详解、报错对照 | 第三章、第五章 Q12 |
-
-架构定位与核心概念另见 `README.md`；agent 角色模板见 `agents/*.md`。

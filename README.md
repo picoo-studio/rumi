@@ -1,8 +1,15 @@
 # rumi
 
-**多客户端协作聊天室**：一台机器跑 Hub，桌面端运行 rumi（LLM + rig + 内置工具构成的执行体）负责执行与编辑，其他客户端只聊天。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
+**让 LLM 真正干活的执行工作台**：一台机器跑 Hub 当权威中心，桌面端带着「LLM + rig + 内置工具」的执行体接任务、改代码、验收结案。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
 
-## 一句话架构
+## 它能给你什么
+
+- **把 LLM 变成会改代码的执行体**：不是聊天框——它读仓库、一任务一 worktree，改完自己跑检查，落地只在 worktree 内。
+- **任务卡带验收能结案**：建卡必须写 `acceptance`，步骤由 `rumi_plan` 产生，`verify` 逐条比对原文，全 pass 才算完结。
+- **cron 定时自己跑**：到点只建一张 `source=cron` 的普通卡，走同一套记录、验收与清理。
+- **跨设备派单**：Mac 跑 rumi 自身、非 Mac 跑业务，跨机只做看状态与单向发消息，不用来回切窗口。
+
+## 一张图
 
 ```
 [桌面 TUI/runner] ──TCP──> [Hub (rumi serve)] <──HTTP── [外部调用方]
@@ -10,87 +17,99 @@
         └── 本地 rumi 执行端
 ```
 
-- **Hub**：权威中心，管路由、任务队列、设备注册、AIDE 会话桥。
-- **桌面端**：带 rumi 执行端，接任务并编辑。
-- **Runner**：无界面执行端，同机多端只一个持执行权。
-- **rumi-core crate**：线协议 + TCP 客户端，被 `rumi` 二进制复用。
+## 5 分钟跑起来
 
-## 快速开始
+只求能跑，其余节留空也能用。数据目录默认 `~/.rumi/`，可用 `--data` 或 `RUMI_DATA` 换。
 
-```sh
-# 构建
-cargo build --release
+`~/.rumi/rumi.config.json`：
 
-# 启动 Hub
-./target/release/rumi serve --host 0.0.0.0 --port 8787 --token secret
-
-# 连接桌面端（可编辑）
-rumi --host 127.0.0.1 --port 8787 --token secret --edit
-
-# 无界面 runner（后台执行）
-rumi runner
+```json
+{
+  "permissions": {
+    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_cron", "rumi_plan", "rumi_aide", "rumi_reach", "rumi_bot"]
+  }
+}
 ```
 
-## 核心概念
+`~/.rumi/rumi.key`：
 
-| 概念 | 说明 |
+```json
+{ "hub_token": "换成你自己的口令" }
+```
+
+```bash
+chmod 600 ~/.rumi/rumi.key                               # 口令文件只给自己读
+cargo build --release                                    # 1. 编译
+./target/release/rumi serve --port 8787 --token secret   # 2. 起 Hub
+rumi --host 127.0.0.1 --port 8787 --token secret --edit  # 3. 连桌面端（可编辑）
+```
+
+**顶部看到 `Rumi v<版本>.<7 位提交ID>` 就算通。**
+
+> LLM 还需二选一：写 `llm.json`，或让 `PATH` 里有 `llm` 二进制。起不来先看 FAQ Q9。
+
+## 部件与概念速查
+
+| 部件／概念 | 一句话 |
 |---|---|
-| **Hub** | 单点权威，管任务调度、设备、执行路由 |
-| **Task** | `/task` 或 `rumi send` 创建，持久化到 `log/queue.json`，支持优先级与资源锁 |
-| **rumi** | 唯一执行者（LLM + rig + 内置工具），随编辑工作区在桌面/runner 上运行，别名 `@rumi` |
-| **AIDE** | 原生 HTTP/WS 桥接 MaxIOT AIDE 会话，由 `rumi_aide` 工具调用 |
-| **rumi_plan** | 结构化 todo 上报工具，桌面显示步骤与完成比例 |
-| **Custom tools** | `src/agent/tools/` 注册的本地工具，模型可调用（含 `rumi_bot` / `rumi_task` / `rumi_plan` / `rumi_cron` / `rumi_note` / `rumi_aide` / `rumi_reach`） |
-| **rumi_note** | 持久笔记、日记与长期规则的唯一入口，根固定 `{data}/notes/`，`write`/`edit`/`rename`/`merge`/`delete`/`list`/`get`；不越出笔记目录；不要写进 rumi_bot 或 agent |
+| Hub（`rumi serve`） | 单点权威：路由、任务队列、设备注册、AIDE 会话桥 |
+| 桌面端（`rumi --edit`） | 带执行体，接任务并编辑，默认形态 |
+| Runner（`rumi runner`） | 无界面执行端，同机多端只一个持执行权 |
+| 执行体 `@rumi` | 唯一执行者（LLM + rig + 内置工具），随编辑工作区运行 |
+| 任务卡 Task | 一切活的单位：建卡 → 写步骤 → 执行 → verify → 结案 |
+| 两条 lane | 会话 lane 默认没有 shell；任务 lane 拿全量工具面 |
+| 7 个工具 | `rumi_task`／`rumi_plan`／`rumi_note`／`rumi_cron`／`rumi_aide`／`rumi_reach`／`rumi_bot`，`rumi_*` 前缀避开 rig 内置工具 |
+| `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 
-## 目录结构
+## 接下来读哪里
 
-```
-src/
-├── main.rs / lib.rs     # 入口
-├── cli/                 # 主 CLI 分发与子命令
-├── hub/                 # Hub 实现
-├── client/              # 桌面 TUI + runner
-├── agent/               # agent 管理、工具注册、权限
-│   └── tools/           # 自定义工具 (rumi_reach, rumi_bot, rumi_task, rumi_plan, rumi_cron, rumi_note, rumi_aide)
-├── aide/                # AIDE 会话客户端
-├── dispatch_log/        # 任务记录、归档、查询与分栏
-├── notify.rs            # 待确认 webhook 通知
-└── ...
-crates/rumi-core/        # 线协议 + TCP 客户端库
-agents/rumi.md           # agent 角色描述模板
-```
+| 你想做什么 | 去哪 |
+|---|---|
+| 把配置配对（`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime`／`aide`） | `docs/GETTING-STARTED.md` §三、配置示例 |
+| 跑不起来、报错对不上 | `docs/GETTING-STARTED.md` §二、§五 FAQ |
+| 弄清 `~/.rumi` 里都是什么、哪个能删、占了多大 | `docs/MAINTENANCE.md` |
+| 改代码 | 本文件 §开发 |
 
 ## 主要 CLI 子命令
 
 ```sh
-rumi serve              # 启动 Hub
-rumi --edit             # 连接桌面端（可编辑）
-rumi runner             # 无界面执行端
-rumi send               # 向 agent 派发任务
-rumi notify test/status # 测试/查看 webhook
-rumi device list/sync   # 设备列表与同步
-rumi service status     # 守护状态
+rumi serve               # 启动 Hub
+rumi --edit              # 连接桌面端（可编辑）
+rumi runner              # 无界面执行端
+rumi send                # 向 agent 派发任务
+rumi config show/migrate # 看哪个文件在生效 / 旧配置并进新文件
+rumi agent pull/publish  # 拉取/发布 agent 规则
+rumi worktree land/prune # 任务 worktree rebase 后推远端 / 只读盘点
+rumi update              # 拉 origin/main、编译并原子安装
+rumi open URI            # 把终端词条链接交回来源窗口
+rumi notify test/status  # 测试/查看 webhook
+rumi device list/sync    # 设备列表与同步
+rumi service status      # 守护状态
 ```
 
-已移除的 CLI 壳：`rumi task`、`rumi cron`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`。  
-任务、定时任务与 AIDE 操作由工具面承接（`rumi_task` / `rumi_cron` / `rumi_aide`）。
+分发见 `src/cli/mod.rs:70`、`:76`、`:79`、`:85`、`:120`。
+
+已移除的 CLI 壳：`rumi task`、`rumi cron`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`、`rumi prefs`（`src/cli/mod.rs:94-119`）。任务、定时任务、AIDE、长期偏好分别由 `rumi_task`／`rumi_cron`／`rumi_aide`／`rumi_note` 承接。
+
+## 权限模型
+
+自定义工具由 `rumi.config.json` 的 `permissions` 节做白名单控制（`src/config.rs:31-38`）；没有这一节才回落去读单独的 `permissions.json`（`src/security/perm.rs:141-145`）。未配置 = 全允许。工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
+
+## 数据目录
+
+默认 `~/.rumi/`：合并配置 `rumi.config.json` 装 `permissions`／`prefer_hub`／`notify`／`aide`／`runtime` 五节（`src/config.rs:31-38`），口令与密钥在 `rumi.key`，另有 `mcp.json`（**刻意不并**，整份当字符串转发给 hub 与 llm 二进制，`src/config.rs:6`）、`hub.token`、`notes/`（笔记与长期规则）、`log/`（任务、聊天、轮次日志）。
+
+早期的 `aide.json`／`notify.json`／`permissions.json` 已并入 `rumi.config.json`，旧文件只在缺对应节时兜底；`rumi config migrate` 一次性搬迁，旧文件改名 `.bak` 保留。每个目录能不能删、本机实测占多少，见 `docs/MAINTENANCE.md`。
 
 ## 开发
+
+源码按角色分区：`src/cli/`（子命令分发）、`src/hub/`（权威中心）、`src/client/`（TUI + runner）、`src/agent/`（agent、工具注册与权限）、`crates/rumi-core/`（线协议 + TCP 客户端）。
 
 ```sh
 cargo build             # 构建
 cargo test --workspace  # 全量测试
 cargo test --lib agent  # agent 模块测试
 ```
-
-## 权限模型
-
-所有自定义工具经 `permissions.json`（数据目录）白名单控制。未配置 = 全允许。工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
-
-## 数据目录
-
-默认 `~/.rumi/`，含：`mcp.json`、`aide.json`、`notify.json`、`permissions.json`、`log/`（任务、聊天、轮次日志）。
 
 ## 版本
 
