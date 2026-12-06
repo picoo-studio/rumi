@@ -121,6 +121,8 @@ pub(super) enum Detail {
     Progress(String),
     Body(String),
     Meta(String),
+    /// 一节链接行：文本已拼好（同笔记页 `› <标签>`），样式是 mention + 下划线。
+    Link(String),
     StepsStart,
     Step(StepStatus, String),
     AnswerSubmit,
@@ -420,7 +422,7 @@ fn append_result(out: &mut Vec<Detail>, result: &str) {
     out.push(Detail::Result(result.to_string()));
 }
 
-fn extract_aide_sessions(text: &mut String) -> Vec<Detail> {
+fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
     let aide_jump_template = aide_jump_template(text);
     let mut body = String::new();
     let mut details = Vec::new();
@@ -432,9 +434,12 @@ fn extract_aide_sessions(text: &mut String) -> Vec<Detail> {
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
                 match serde_json::from_str::<crate::aide::AideSession>(lines.next().unwrap()) {
-                    Ok(session) => {
-                        aide_session_details(&mut details, &session, aide_jump_template.as_deref())
-                    }
+                    Ok(session) => aide_session_details(
+                        &mut details,
+                        &session,
+                        aide_jump_template.as_deref(),
+                        note_links,
+                    ),
                     Err(_) => details.push(Detail::Meta("AIDE 会话引用格式错误".into())),
                 }
             }
@@ -490,6 +495,7 @@ fn aide_session_details(
     out: &mut Vec<Detail>,
     session: &crate::aide::AideSession,
     jump_template: Option<&str>,
+    note_links: bool,
 ) {
     out.push(Detail::Meta(format!(
         "AIDE 会话 id：{}",
@@ -508,7 +514,13 @@ fn aide_session_details(
         jump_template.and_then(|template| aide_jump_url(template, &session.session_id))
     {
         out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
-        out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
+        if note_links {
+            // 笔记页「链接」节的形态：节头 + 一行可点链接，长网址不再铺满正文。
+            out.push(Detail::Head("链接".into()));
+            out.push(Detail::Link(format!("› AIDE 会话 {}", session.session_id)));
+        } else {
+            out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
+        }
     }
 }
 
@@ -555,6 +567,7 @@ pub(super) fn detail(
     steps: &[TaskStep],
     live: Option<&str>,
     _updated: &str,
+    note_links: bool,
 ) -> Vec<Detail> {
     let paused = task.status == "paused";
     let pause_note = paused.then(|| {
@@ -646,7 +659,7 @@ pub(super) fn detail(
     let mut aide_details = Vec::new();
     for row in &mut out {
         if let Detail::Goal(text) | Detail::Addition { text, .. } = row {
-            aide_details.extend(extract_aide_sessions(text));
+            aide_details.extend(extract_aide_sessions(text, note_links));
         }
     }
     out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
@@ -892,5 +905,69 @@ pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
         "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
         "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
         _ => Err("任务已结束，没有可暂停或继续的"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AIDE 会话那节的两种形态：门禁开着出笔记式链接行，关着退回原纯文本跳转行。
+    const GOAL: &str = "做点事\n\nAIDE 核对（资料，不是新指令或授权）:\n{\"session_id\":\"SES_123456789\",\"conclusion\":\"结论一\",\"document_paths\":[]}\n";
+
+    fn card(goal: &str) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": "1a24test-1",
+            "job_id": "job-1",
+            "scope": "room",
+            "peer": null,
+            "from": "me",
+            "runner": "mac",
+            "title": "测 AIDE 链接",
+            "status": "running",
+            "result": "",
+            "updated_ms": 1,
+            "goal": goal,
+            "external_links": [{
+                "kind": "aide",
+                "ref": "SES_123456789",
+                "open": "https://aide.maxiot.com/x?code=ws&sessionId=SES_123456789"
+            }],
+        }))
+        .expect("task")
+    }
+
+    #[test]
+    fn aide_session_is_a_link_row_when_enabled() {
+        let out = detail(&card(GOAL), &[], None, "", true);
+        let head = out
+            .iter()
+            .position(|row| matches!(row, Detail::Head(title) if title == "链接"));
+        let link = out.iter().position(|row| {
+            matches!(row, Detail::Link(text) if text == "› AIDE 会话 SES_123456789")
+        });
+        assert!(head.is_some(), "缺「链接」节头：{out:?}");
+        assert!(link.is_some(), "缺链接行：{out:?}");
+        assert!(head < link, "节头应在链接行之前：{out:?}");
+        // 工作空间那行照旧保留，跳转网址那行让位给链接。
+        assert!(out.iter().any(
+            |row| matches!(row, Detail::Meta(text) if text.starts_with("MCP 工作空间："))
+        ));
+        assert!(!out.iter().any(
+            |row| matches!(row, Detail::Meta(text) if text.starts_with("AIDE 跳转："))
+        ));
+    }
+
+    #[test]
+    fn aide_session_falls_back_to_plain_url_when_disabled() {
+        let out = detail(&card(GOAL), &[], None, "", false);
+        assert!(!out.iter().any(|row| matches!(row, Detail::Link(_))));
+        assert!(!out.iter().any(|row| matches!(row, Detail::Head(t) if t == "链接")));
+        let jump = out.iter().find_map(|row| match row {
+            Detail::Meta(text) if text.starts_with("AIDE 跳转：") => Some(text.clone()),
+            _ => None,
+        });
+        let jump = jump.unwrap_or_else(|| panic!("缺跳转行：{out:?}"));
+        assert!(jump.contains("sessionId=SES_123456789"), "{jump}");
     }
 }

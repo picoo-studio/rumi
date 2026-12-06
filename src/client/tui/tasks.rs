@@ -2601,7 +2601,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
     }
     let steps = super::task_view::steps_or_plan(&task_display, plan);
-    let mut detail = super::task_view::detail(&task_display, &steps, live.as_deref(), &updated);
+    let mut detail =
+        super::task_view::detail(&task_display, &steps, live.as_deref(), &updated, ui.note_links);
     if let Some(executor) = task_execution_label(ui, task) {
         detail.insert(
             0,
@@ -2913,6 +2914,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
+                Detail::Link(t) => (
+                    t,
+                    Style::default()
+                        .fg(ui.palette.mention)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
                 Detail::AnswerSubmit => {
                     // 正文只留状态，不留按钮：作答入口统一在底部操作区。
                     let waiting = draft.sent_ms.is_some_and(|sent| {
