@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use reqwest::header::HeaderMap;
 use reqwest::Client;
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -127,6 +128,45 @@ const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
 pub(crate) const GATEWAY_NO_PROXY: bool = true;
+
+/// 私网段判定：网关落在这些段里只能直连，任何系统代理都会把它挡在门外。
+/// 返回应加进代理 Bypass 的 CIDR，用于给出可执行的修法而不只是描述现象。
+fn bypass_cidr(ip: std::net::IpAddr) -> Option<&'static str> {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() {
+                Some("127.0.0.0/8")
+            } else if o[0] == 100 && (64..128).contains(&o[1]) {
+                Some("100.64.0.0/10")
+            } else if o[0] == 10 {
+                Some("10.0.0.0/8")
+            } else if o[0] == 172 && (16..32).contains(&o[1]) {
+                Some("172.16.0.0/12")
+            } else if o[0] == 192 && o[1] == 168 {
+                Some("192.168.0.0/16")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback().then_some("::1/128"),
+    }
+}
+
+/// 5xx 失败诊断：网关是私网地址时，常见成因是本地代理（SSR/Clash 增强模式）劫持了私网段，
+/// 服务端在公网回不到这台机器。只补成因与修法，不改判定。
+pub(crate) fn gateway_hint(config: &ChatConfig) -> Option<String> {
+    let url = Url::parse(&config.url).ok()?;
+    let host = url.host_str()?.to_string();
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    let cidr = bypass_cidr(ip)?;
+    if !GATEWAY_NO_PROXY {
+        return None;
+    }
+    Some(format!(
+        "网关 {host} 是私网地址，rumi 已禁用代理；若同时开着系统代理或 SSR/Clash 增强模式，把 {cidr} 加进 Bypass 再试"
+    ))
+}
 
 fn default_gateway_timeout_ms() -> u64 {
     DEFAULT_GATEWAY_TIMEOUT_MS
@@ -955,14 +995,60 @@ fn redact_host(host: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clip_reason, default_failure_public_ip_probe_url, default_gateway_timeout_ms,
-        extract_failure_reason, gateway_timeout, redact_host, ChatConfig, ModelError,
+        bypass_cidr, clip_reason, default_failure_public_ip_probe_url, default_gateway_timeout_ms,
+        extract_failure_reason, gateway_hint, gateway_timeout, redact_host, ChatConfig, ModelError,
         DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL,
     };
     use crate::agent::shell_timeout::{
         ShellTimeoutSettings, DEFAULT_SHELL_TIMEOUT_MAX_SECS, DEFAULT_SHELL_TIMEOUT_SECS,
     };
     use std::time::Duration;
+
+    fn config_pointing_at(url: &str) -> ChatConfig {
+        serde_json::from_str(&format!(
+            r#"{{"url":"{url}","model":"test-model","key_file":"./llm.key"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn tailscale_gateway_gets_bypass_hint() {
+        // 100.64/10 是 Tailscale 常用段：代理劫持它时现象正是 503，且没有 body 可判。
+        let hint = gateway_hint(&config_pointing_at(
+            "http://100.83.197.97:3425/v1/chat/completions",
+        ))
+        .expect("私网网关应有诊断");
+        assert!(hint.contains("100.83.197.97"));
+        assert!(hint.contains("100.64.0.0/10"));
+    }
+
+    #[test]
+    fn private_ranges_map_to_their_cidr() {
+        let cases = [
+            ("127.0.0.1", "127.0.0.0/8"),
+            ("10.2.3.4", "10.0.0.0/8"),
+            ("172.20.1.1", "172.16.0.0/12"),
+            ("192.168.3.4", "192.168.0.0/16"),
+            ("::1", "::1/128"),
+        ];
+        for (ip, cidr) in cases {
+            assert_eq!(bypass_cidr(ip.parse().unwrap()), Some(cidr), "{ip}");
+        }
+    }
+
+    #[test]
+    fn public_gateway_gets_no_hint() {
+        assert!(bypass_cidr("8.8.8.8".parse().unwrap()).is_none());
+        assert!(gateway_hint(&config_pointing_at(
+            "https://llm-gw.example.com/v1/chat/completions"
+        ))
+        .is_none());
+        // 域名解析前不当成私网，避免误报。
+        assert!(gateway_hint(&config_pointing_at(
+            "http://gateway.internal/v1/chat/completions"
+        ))
+        .is_none());
+    }
 
     #[test]
     fn redacts_domain_host() {

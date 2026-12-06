@@ -305,7 +305,8 @@ impl AgentHook for ObservabilityHook {
                     "usage": usage,
                     "thinking_note": thinking_note,
                 });
-                self.log_event(payload.clone());
+                // 只落 section，不再同时写一条 event：同一份 payload（含整段 thinking_note）
+                // 曾每轮写两遍，日志体积与排查噪声都翻倍。
                 self.log_section("rig_completion", &payload);
                 OutcomeAction::Proceed
             }

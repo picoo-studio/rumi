@@ -90,6 +90,27 @@ fn strip_think_blocks(text: &str) -> String {
     out
 }
 
+/// 网关 5xx：只有这里会附加私网/代理诊断，其余错误原样抛出。
+/// 判定靠状态码字面（`status 503` 与 `HTTP 503` 两种写法都有），不猜语义。
+fn is_gateway_5xx(message: &str) -> bool {
+    const PHRASES: [&str; 3] = ["Service Unavailable", "Bad Gateway", "Gateway Timeout"];
+    if PHRASES.iter().any(|phrase| message.contains(phrase)) {
+        return true;
+    }
+    ["status ", "HTTP "].iter().any(|prefix| {
+        let mut rest = message;
+        while let Some(at) = rest.find(prefix) {
+            let tail = &rest[at + prefix.len()..];
+            let code: String = tail.chars().take(3).collect();
+            if matches!(code.as_str(), "500" | "502" | "503" | "504") {
+                return true;
+            }
+            rest = tail;
+        }
+        false
+    })
+}
+
 fn cleaned_answer_text(raw: &str) -> String {
     strip_think_blocks(raw).trim().to_string()
 }
@@ -297,7 +318,14 @@ pub(crate) async fn run(
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
-                let message = format!("Rig loop 失败：{error}");
+                let mut message = format!("Rig loop 失败：{error}");
+                // 5xx 的空原因对排障没用：网关是私网地址时把「可能是代理劫持」和修法一起带上。
+                if is_gateway_5xx(&message) {
+                    if let Some(hint) = crate::agent::local_model::gateway_hint(config) {
+                        message.push('｜');
+                        message.push_str(&hint);
+                    }
+                }
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
                     continue;
@@ -537,6 +565,26 @@ mod tests {
     use crate::agent::rig_rmcp::Loaded;
 
     /// 让位收口不是失败：停止原因里要能取回接管写入权的卡号。
+    /// 5xx 才需要附私网/代理诊断，别的错误要原样抛出，不能都被括进去。
+    #[test]
+    fn only_gateway_5xx_triggers_proxy_diagnosis() {
+        for message in [
+            "Rig loop 失败：ProviderResponseError: status 503 Service Unavailable:",
+            "网关 HTTP 502",
+            "status 504",
+        ] {
+            assert!(is_gateway_5xx(message), "{message}");
+        }
+        for message in [
+            "status 401 Unauthorized",
+            "status 413 Payload Too Large",
+            "User quota exhausted",
+            "",
+        ] {
+            assert!(!is_gateway_5xx(message), "{message}");
+        }
+    }
+
     #[test]
     fn yield_stop_reason_maps_back_to_the_card() {
         let reason = format!(
