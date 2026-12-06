@@ -663,7 +663,7 @@ fn notice_group(index: &TaskIndex<'_>, b: &Bubble) -> (u8, String) {
     if let Some(task) = index.task_of(b) {
         return (0, task.id.clone());
     }
-    let legacy = rumi_core::protocol::legacy_task_id(&b.text);
+    let legacy = rumi_core::protocol::legacy_task_id(notice_body(b));
     if !legacy.is_empty() {
         return (0, legacy);
     }
@@ -706,6 +706,11 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
     if b.kind == Kind::Llm {
         return task_result(index, b);
     }
+    // 事件特征优先于身份：带设备路由头的自动化消息剥掉前缀就认得出事件，
+    // 直接画事件行，不再过 `is_rumi` 的人机二分（`from` 落在「人」侧也一样）。
+    if relayed(b) && !rumi_core::protocol::legacy_tag(&b.text).is_empty() {
+        return true;
+    }
     // 建卡派发是替你发起的：`from` 是你，话不是你写的，折成一行更不打扰。
     if b.tag == rumi_core::protocol::TAG_RELAY {
         return true;
@@ -722,11 +727,13 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
         return true;
     }
     // 旧记录没有 tag：只对系统记录按前缀回退，别把人的话认成通知。
-    // 顶着设备目标的回灌走同一档：地址剥掉后认得回报特征（任务结果、建卡回报）才折，
-    // 用户自己打的、正文里恰好含 `*/` 的话剥不动，仍按气泡渲染。
-    let relay = rumi_core::protocol::strip_relay_prefix(&b.text);
-    (b.kind == Kind::Sys || relay.len() != b.text.trim().len())
-        && !rumi_core::protocol::legacy_tag(&b.text).is_empty()
+    b.kind == Kind::Sys && !rumi_core::protocol::legacy_tag(&b.text).is_empty()
+}
+
+/// 正文顶着设备目标？两条件同时成立才算：形如设备目标、剥完仍认得事件特征。
+/// 用户手打、正文里恰好含 `*/` 的话剥不动。
+fn relayed(b: &Bubble) -> bool {
+    rumi_core::protocol::strip_relay_prefix(&b.text).len() != b.text.trim().len()
 }
 
 /// 这一条是不是某张卡的回灌结论：认得出卡、且这轮不是聊天 lane。
@@ -743,7 +750,7 @@ fn task_result(index: &TaskIndex<'_>, b: &Bubble) -> bool {
 
 fn notice_tag(b: &Bubble) -> &str {
     if b.tag.is_empty() {
-        rumi_core::protocol::legacy_tag(&b.text)
+        rumi_core::protocol::legacy_tag(notice_body(b))
     } else {
         b.tag.as_str()
     }
@@ -757,7 +764,7 @@ pub(super) fn notice_card(index: &TaskIndex<'_>, b: &Bubble) -> String {
     if let Some(task) = index.task_of(b) {
         return task.id.clone();
     }
-    rumi_core::protocol::legacy_task_id(&b.text)
+    rumi_core::protocol::legacy_task_id(notice_body(b))
 }
 
 /// 卡名：通知行要带标题，光有卡号认不出是哪件事。
@@ -768,18 +775,34 @@ fn notice_title(index: &TaskIndex<'_>, card: &str) -> Option<String> {
 
 /// 通知正文：去掉行首的设备目标与 @执行者，那只是路由，不是内容。
 fn notice_body(b: &Bubble) -> &str {
-    let text = rumi_core::protocol::strip_relay_prefix(b.text.trim());
+    let text = strip_mention(b.text.trim());
+    rumi_core::protocol::strip_relay_prefix(text).trim()
+}
+
+/// 行首 @执行者：那是路由不是内容。
+fn strip_mention(text: &str) -> &str {
     match text.strip_prefix('@').and_then(|rest| rest.split_once(' ')) {
         Some((name, rest)) if !name.is_empty() && !rest.trim().is_empty() => rest.trim(),
-        _ => text,
+        _ => text.trim(),
     }
 }
 
-fn notice_label(tag: &str) -> &'static str {
+/// 被剥掉的设备段只留末段短名，放次行；主行不留地址串。
+fn notice_device(b: &Bubble) -> &str {
+    let text = strip_mention(b.text.trim());
+    if rumi_core::protocol::strip_relay_prefix(text).len() == text.len() {
+        return "";
+    }
+    let head = text.split(['：', ':']).next().unwrap_or("").trim();
+    head.rsplit('/').next().unwrap_or("").trim()
+}
+
+/// 起首符即方向，文字标签保留；三类只在这里判一次，别处不再各判一套。
+fn notice_marks(tag: &str) -> (&'static str, &'static str) {
     match tag {
-        rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "派发",
-        rumi_core::protocol::TAG_ASSIGN => "指派",
-        _ => "任务",
+        rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => ("←", "派发"),
+        rumi_core::protocol::TAG_ASSIGN => ("↳", "指派"),
+        _ => ("→", "任务"),
     }
 }
 
@@ -841,15 +864,18 @@ fn render_notice(
     let title = notice_title(index, &card)
         .or_else(|| group.last().map(|b| notice_brief(notice_body(b), 80)))
         .unwrap_or_default();
-    let label = group
+    // 方向按最新一次事件算：先派出去，回来结论，一轮就这两头。
+    let (mark, label) = group
+        .last()
+        .map(|b| notice_marks(notice_tag(b)))
+        .unwrap_or(("→", "任务"));
+    let device = group
         .iter()
-        .map(|b| notice_tag(b))
-        .find(|tag| !tag.is_empty())
-        .map(notice_label)
-        .unwrap_or("任务");
+        .map(|b| notice_device(b))
+        .find(|name| !name.is_empty())
+        .unwrap_or("");
     let mut lines = Vec::new();
-    let mut head = if open { "▾ " } else { "▸ " }.to_string();
-    head.push_str(&format!("[{label}] "));
+    let mut head = format!("{mark} [{label}] ");
     // 次数只在真重复时出现，一次就只说一次。
     let mut tail = String::new();
     if !card.is_empty() {
@@ -866,6 +892,15 @@ fn render_notice(
         let mut sub = String::new();
         if !card.is_empty() {
             sub.push_str(&format!("卡 {card}"));
+        }
+        if !sub.is_empty() {
+            sub.push_str(&format!(" · {}", hhmm(newest)));
+        }
+        if !device.is_empty() {
+            if !sub.is_empty() {
+                sub.push_str(" · ");
+            }
+            sub.push_str(device);
         }
         if count > 1 {
             if !sub.is_empty() {
