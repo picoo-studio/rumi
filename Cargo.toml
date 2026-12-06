@@ -9,6 +9,12 @@ edition = "2021"
 publish = false
 description = "Multi-client chat room that drives a persistent local agent (LLM + rig + built-in tools)"
 
+[lib]
+path = "src/lib.rs"
+# 全量测试已移除（8aa5b2c）；doctest 也不留，避免 rustdoc --test 只为收集 0 条用例
+# 而重新链接整棵依赖树（Rig 0 条 doctest，纯开销且会放大 target/ 陈旧问题）。
+doctest = false
+
 [[bin]]
 name = "rumi"
 path = "src/main.rs"

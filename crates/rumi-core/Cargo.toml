@@ -5,6 +5,9 @@ edition = "2021"
 publish = false
 description = "rumi wire format, message types, and a chat-only TCP client"
 
+[lib]
+doctest = false
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
