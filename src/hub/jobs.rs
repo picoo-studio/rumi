@@ -2936,12 +2936,15 @@ impl Inner {
         flags.task = true;
         flags.managed = true;
         flags.chat = false;
-        flags.submission_id = format!("lane-yield:{job_id}");
+        flags.submission_id = format!("{}{job_id}", super::lane_yield::SUBMISSION_PREFIX);
         let card_id = self.assign(&runner, old.scope, who, None, body, flags)?;
-        // 交接卡直接开跑（status=queued 即调度）：被让位的那一轮已经在跑，不该再等确认。
+        // 交接卡先停一步（planned，不 queued）：老 job 手上的工具调用还在跑，
+        // 这一卡立刻开跑就是两轮并发做同一件事（实测：AIDE 里建出两个会话）。
+        // 释放交给 `release_yielded_cards`，判据只看「老 job 还在不在跑」。
         if let Some(mut record) = crate::dispatch_log::task::load(&self.data, &card_id) {
             record.title = super::lane_yield::card_title(&old.text);
-            record.status = crate::dispatch_log::task::TaskStatus::Queued;
+            record.status = crate::dispatch_log::task::TaskStatus::Planned;
+            record.result = "等待被让位的那一轮收口（工具边界停一步），收口后自动开跑".into();
             record.acceptance =
                 vec!["按交接正文里的落点核对现状，接着做完未完成部分，给出可核对结论".to_string()];
             if record.steps.is_empty() {
@@ -2989,6 +2992,87 @@ impl Inner {
         }
         self.publish_tasks();
         Some(card_id)
+    }
+
+    /// 让位交接卡的释放：被让位的那一轮真的收口了才把卡放出去。
+    ///
+    /// 判据只看一条：老 job 是否还在跑。老 job 在工具边界收口之前，它手上那个
+    /// 工具调用还会跑完；卡这时候动手就是同一件事做两遍——建会话、写笔记这类
+    /// 写操作不留文件落点，重复执行就等于多做一次。
+    ///
+    /// 事实清单也在这里重算：收口之后 `tool_event_lines` 才含老 job 的全部落点。
+    /// 每次调度都扫一遍，自然也是重启后的自愈：老 job 不在队列里就当场放卡。
+    ///
+    /// 返回这一轮是否放出过卡（调用方据此广播任务视图）。
+    pub(super) fn release_yielded_cards(&mut self) -> bool {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let ready: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Queued)
+            .filter(|job| {
+                super::lane_yield::yielded_job_of(&job.submission_id).is_some_and(|old| {
+                    !self
+                        .jobs
+                        .get(old)
+                        .is_some_and(|old| old.life == Life::Inflight)
+                })
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        let mut released = false;
+        for job_id in ready {
+            let Some(card_id) = task::owner(&self.data, &job_id) else {
+                continue;
+            };
+            let Some(mut record) = task::load(&self.data, &card_id) else {
+                continue;
+            };
+            // 已经放出去过的卡不再重算：正文一改，接手者手上的现场就对不上了。
+            if record.status != TaskStatus::Planned {
+                continue;
+            }
+            let Some(old_id) = self
+                .jobs
+                .get(&job_id)
+                .and_then(|job| super::lane_yield::yielded_job_of(&job.submission_id))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let facts =
+                super::lane_yield::landed_facts(&task::tool_event_lines(&self.data, &old_id));
+            record.goal = super::lane_yield::refresh_facts(&record.goal, &facts);
+            record.original_request = record.goal.clone();
+            record.status = TaskStatus::Queued;
+            record.result = "被让位的那一轮已收口，交接卡放行开跑".into();
+            record.updated_ms = now_ms();
+            if let Err(error) = task::save(&self.data, &record) {
+                crate::log_err(
+                    &self.data,
+                    &format!("让位交接卡释放失败 {card_id}: {error}"),
+                );
+                continue;
+            }
+            task::append_log(
+                &self.data,
+                &card_id,
+                "lane_yield_release",
+                None,
+                &old_id,
+                &format!(
+                    "老 job {old_id} 已收口，交接卡放行（落点 {} 条）",
+                    facts.len()
+                ),
+            );
+            if let Some(job) = self.jobs.get_mut(&job_id) {
+                // 卡还没开跑，改正文不影响任何在途的东西。
+                job.text = record.goal.clone();
+                job.goal = record.goal.clone();
+            }
+            released = true;
+        }
+        released
     }
 
     pub(super) fn assign(

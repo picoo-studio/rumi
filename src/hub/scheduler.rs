@@ -766,6 +766,19 @@ impl Inner {
         if job.held {
             return Some("已暂停，等待显式继续".into());
         }
+        // 让位交接卡：老 job 还在跑就不开跑。它手上那个工具调用会跑完，
+        // 这时候并行干同一件事会建出两份产物（实测：AIDE 里两个会话）。
+        if let Some(old) = super::lane_yield::yielded_job_of(&job.submission_id) {
+            if self
+                .jobs
+                .get(old)
+                .is_some_and(|old| old.life == Life::Inflight)
+            {
+                return Some(format!(
+                    "等待被让位的那一轮 {old} 收口（工具边界停一步，避免同一件事跑两遍）"
+                ));
+            }
+        }
         if let Some(id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
             let sources = crate::dispatch_log::task::merge_sources(&self.data, &id);
             if !sources.is_empty()
@@ -921,6 +934,8 @@ impl Inner {
         let reconciled = self.reconcile_running_task_liveness(None, now_ms());
         let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
+        // 先放行老 job 已收口的交接卡，再进派发循环：顺序反了就会拿旧正文先跑一步。
+        let released = self.release_yielded_cards();
         self.activate_pending();
         self.queue_planned_tasks();
         self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
@@ -966,7 +981,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || retired || reconciled {
+        if changed || settled || retired || reconciled || released {
             self.publish_tasks();
         }
     }
