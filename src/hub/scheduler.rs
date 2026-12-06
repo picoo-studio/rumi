@@ -19,6 +19,45 @@ pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>,
     Ok(keys)
 }
 
+/// 依赖里已经失效的条目：记录缺失或已删除。失效不再拦启动，只留痕。
+///
+/// 用户口径：「已不存在的情况应该也可以启动」。这类依赖改不动也管不着，
+/// 拦着只会把卡钉死在「等待依赖」上。
+fn stale_dependencies(data: &Path, depends_on: &[String]) -> Vec<(String, &'static str)> {
+    depends_on
+        .iter()
+        .filter_map(|id| match crate::dispatch_log::task::load(data, id) {
+            None => Some((id.clone(), "记录缺失")),
+            Some(record) if record.deleted => Some((id.clone(), "已删除")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 依赖里第一个还该等的：存在、未删、未 Done。原文不变，防把真正的前置工序放过。
+fn blocking_dependency(data: &Path, depends_on: &[String]) -> Option<String> {
+    depends_on.iter().find_map(|id| {
+        let record = crate::dispatch_log::task::load(data, id)?;
+        if record.deleted {
+            return None;
+        }
+        (record.status != crate::dispatch_log::task::TaskStatus::Done)
+            .then(|| format!("等待依赖 {id}（{}）", record.status.as_str()))
+    })
+}
+
+/// 改调度信息要不要拒。
+///
+/// 资源照旧：只要这条 job 已派发（Inflight）就拒，不看跑到哪一步。
+/// 只改依赖时收窄到「确实在跑工具轮次」：依赖只决定开跑前的放行，已派发的 job
+/// 不会再读它；等依赖、等槽位的 job 本来就是 `Life::Queued`，以前能改，现在照旧能改。
+fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: bool) -> bool {
+    if resources {
+        return life == Life::Inflight;
+    }
+    depends_on && life == Life::Inflight && tool_wait
+}
+
 pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
     let path = data.join("log/queue.json");
     let bytes = match std::fs::read(path) {
@@ -545,11 +584,17 @@ impl Inner {
             &task.id
         })?;
         let old_job = live.as_ref().and_then(|id| self.jobs.get(id)).cloned();
-        if (resources.is_some() || depends_on.is_some())
-            && old_job
-                .as_ref()
-                .is_some_and(|job| job.life == Life::Inflight)
-        {
+        if old_job.as_ref().is_some_and(|job| {
+            blocks_task_update(
+                resources.is_some(),
+                depends_on.is_some(),
+                job.life,
+                matches!(
+                    job.execution,
+                    rumi_core::protocol::ExecutionState::ToolWait { .. }
+                ),
+            )
+        }) {
             return Err("执行中的资源或依赖不能修改；请明确暂停该任务后再更新".into());
         }
         if let Some(priority) = priority {
@@ -802,17 +847,11 @@ impl Inner {
         {
             return Some("确认回答已撤回，等待重新确认".into());
         }
-        for id in &job.depends_on {
-            match crate::dispatch_log::task::load(&self.data, id) {
-                None => return Some(format!("等待依赖 {id}（记录缺失或无法读取）")),
-                Some(record) if record.deleted => {
-                    return Some(format!("等待依赖 {id}（已删除，需调整依赖）"));
-                }
-                Some(record) if record.status != crate::dispatch_log::task::TaskStatus::Done => {
-                    return Some(format!("等待依赖 {id}（{}）", record.status.as_str()));
-                }
-                _ => {}
-            }
+        // 依赖只剩一档：还该等的照原文拦。记录缺失或已删除的不再阻断
+        // （用户口径：「已不存在的情况应该也可以启动」），留痕见
+        // `trace_stale_dependencies`。
+        if let Some(reason) = blocking_dependency(&self.data, &job.depends_on) {
+            return Some(reason);
         }
         if !interactive(&self.data, job)
             && crate::dispatch_log::task::owner(&self.data, &job.id)
@@ -924,6 +963,52 @@ impl Inner {
         None
     }
 
+    /// 失效依赖放行后留痕：任务日志一行 + 卡 result 一行，不静默。
+    ///
+    /// 卡上 `depends_on` 保持原样，用户自己去清；同一行写过就不再重复。
+    fn trace_stale_dependencies(&self) -> bool {
+        let mut wrote = false;
+        for job in self.jobs.values() {
+            let stale = stale_dependencies(&self.data, &job.depends_on);
+            if stale.is_empty() {
+                continue;
+            }
+            let Some(card) = card_owner(&self.data, job) else {
+                continue;
+            };
+            let Some(mut record) = crate::dispatch_log::task::load(&self.data, &card) else {
+                continue;
+            };
+            let mut notes = Vec::new();
+            for (id, why) in stale {
+                let line = format!("依赖 {id} 已失效，放行（{why}）");
+                if record.result.contains(&line) {
+                    continue;
+                }
+                crate::dispatch_log::task::append_log(
+                    &self.data,
+                    &card,
+                    "dependency_stale",
+                    None,
+                    &job.id,
+                    &line,
+                );
+                notes.push(line);
+            }
+            if notes.is_empty() {
+                continue;
+            }
+            record.result =
+                crate::dispatch_log::task_fold::with_note(&record.result, &notes.join("\n"));
+            if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+                let _ = crate::log_err(&self.data, &format!("失效依赖留痕写入失败：{error}"));
+                continue;
+            }
+            wrote = true;
+        }
+        wrote
+    }
+
     /// Re-evaluate every candidate, rather than blocking independent work behind
     /// a higher-priority job that currently conflicts.
     pub(super) fn schedule(&mut self) {
@@ -936,6 +1021,7 @@ impl Inner {
         let settled = self.settle_answered_confirmations();
         // 先放行老 job 已收口的交接卡，再进派发循环：顺序反了就会拿旧正文先跑一步。
         let released = self.release_yielded_cards();
+        let traced = self.trace_stale_dependencies();
         self.activate_pending();
         self.queue_planned_tasks();
         self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
@@ -981,7 +1067,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || retired || reconciled || released {
+        if changed || settled || retired || reconciled || released || traced {
             self.publish_tasks();
         }
     }
@@ -998,3 +1084,90 @@ pub(super) fn local_os_user() -> String {
         .unwrap_or_default()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch_log::task::{TaskRecord, TaskStatus};
+
+    /// 临时目录造卡：只在这里落地，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-dependency-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("临时目录");
+        dir
+    }
+
+    fn put(data: &Path, id: &str, status: TaskStatus, deleted: bool) {
+        let record = TaskRecord {
+            id: id.into(),
+            title: id.into(),
+            status,
+            deleted,
+            ..Default::default()
+        };
+        crate::dispatch_log::task::save(data, &record).expect("造卡");
+    }
+
+    #[test]
+    fn missing_dependency_does_not_block() {
+        let data = scratch("missing");
+        let deps = vec!["aa000000001-dep".to_string()];
+        assert_eq!(
+            stale_dependencies(&data, &deps),
+            vec![("aa000000001-dep".to_string(), "记录缺失")]
+        );
+        assert!(blocking_dependency(&data, &deps).is_none());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn deleted_dependency_does_not_block() {
+        let data = scratch("deleted");
+        put(&data, "aa000000002-dep", TaskStatus::Paused, true);
+        let deps = vec!["aa000000002-dep".to_string()];
+        assert_eq!(
+            stale_dependencies(&data, &deps),
+            vec![("aa000000002-dep".to_string(), "已删除")]
+        );
+        assert!(blocking_dependency(&data, &deps).is_none());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn unfinished_dependency_still_blocks() {
+        let data = scratch("unfinished");
+        put(&data, "aa000000003-dep", TaskStatus::Paused, false);
+        let deps = vec!["aa000000003-dep".to_string()];
+        assert!(stale_dependencies(&data, &deps).is_empty());
+        assert_eq!(
+            blocking_dependency(&data, &deps),
+            Some("等待依赖 aa000000003-dep（paused）".into())
+        );
+        // 失效项夹在中间：跳过后仍按原顺序拦第一个真该等的。
+        let mixed = vec!["aa000000004-gone".to_string(), "aa000000003-dep".to_string()];
+        assert_eq!(
+            blocking_dependency(&data, &mixed),
+            Some("等待依赖 aa000000003-dep（paused）".into())
+        );
+        put(&data, "aa000000005-done", TaskStatus::Done, false);
+        assert!(blocking_dependency(&data, &["aa000000005-done".to_string()]).is_none());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn waiting_card_can_clear_dependencies() {
+        // 等依赖、等槽位的 job 是 Queued：清 depends_on 直接放行。
+        assert!(!blocks_task_update(false, true, Life::Queued, false));
+        assert!(!blocks_task_update(false, true, Life::Queued, true));
+        // 已在跑工具轮次：照原文拒，不因这次收窄放宽。
+        assert!(blocks_task_update(false, true, Life::Inflight, true));
+        // 资源的旧口径不动：只要已派发就拒。
+        assert!(blocks_task_update(true, false, Life::Inflight, false));
+        assert!(blocks_task_update(true, true, Life::Inflight, false));
+    }
+}
