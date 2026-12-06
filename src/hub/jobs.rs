@@ -1651,6 +1651,17 @@ impl Inner {
             }
         }
 
+        // 合并这条路径不新建 job，`tag_relay_for_job` 不会跑到这里：派发行留在
+        // 发起人名下且 tag 为空，显示端就按 `from` 认成他自己打的字，回执旁边
+        // 多冒一颗正文气泡。合并成功时在这一处补标，正文与可见性不动。
+        self.retag_msg(
+            scope,
+            submission_id,
+            asker,
+            to,
+            &record.id,
+            rumi_core::protocol::TAG_RELAY,
+        );
         let notice = format!("已并入 {}", record.id);
         let ts = now_ms();
         let tag = rumi_core::protocol::TAG_DISPATCH;
