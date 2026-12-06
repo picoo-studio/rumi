@@ -445,12 +445,20 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let mut link_hits: Vec<(usize, String)> = Vec::new();
     let linked = linked_task_ids(&c);
     if !linked.is_empty() {
+        // 卡名：只给卡号认不出是哪件事，取名口径同通知行；查不到就回退卡号。
+        let titles: Vec<Option<String>> = {
+            let index = super::progress::TaskIndex::new(ui);
+            linked
+                .iter()
+                .map(|id| index.card(id).map(|task| task.title.clone()))
+                .collect()
+        };
         out.push(Line::from(""));
         out.push(super::detail::section_header("链接", &ui.palette));
-        for task_id in linked {
+        for (task_id, title) in linked.iter().zip(&titles) {
             link_hits.push((out.len(), task_id.clone()));
             out.push(Line::from(Span::styled(
-                format!("› 卡 {task_id}"),
+                link_row(title.as_deref(), task_id),
                 Style::default()
                     .fg(ui.palette.mention)
                     .add_modifier(Modifier::UNDERLINED),
@@ -620,6 +628,15 @@ pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     true
 }
 
+/// 「链接」节的一行：有卡名就带名字，形态同通知行（`<卡名> · 卡 <卡号>`）；
+/// 卡名取不到时回退成只带卡号，不许出现空行。超宽由 paint 折行，不另做截断。
+fn link_row(title: Option<&str>, task_id: &str) -> String {
+    match title.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(title) => format!("› {title} · 卡 {task_id}"),
+        None => format!("› 卡 {task_id}"),
+    }
+}
+
 /// 「链接」节的关联卡：最近几次运行产生的卡，最新优先，同一个卡号只留一行。
 fn linked_task_ids(c: &CronItem) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
@@ -750,5 +767,46 @@ mod tests {
     fn no_task_id_means_no_link_rows() {
         assert!(linked_task_ids(&item(Vec::new())).is_empty());
         assert!(linked_task_ids(&item(vec![run("")])).is_empty());
+    }
+
+    /// 「链接」节整节文案：卡名优先、取不到回退卡号；改前只有 `› 卡 <卡号>`。
+    #[test]
+    fn link_section_shows_card_titles() {
+        let c = item(vec![run("1a24bb48f84-7f"), run("1a24zzz-0"), run("1a24bb48f84-7f")]);
+        let linked = linked_task_ids(&c);
+        let titles = |id: &str| match id {
+            "1a24bb48f84-7f" => Some("任务详情页：优先级、上下文移到顶部目标下方".to_string()),
+            // 卡名是空白也当取不到，不许渲染成空行。
+            "1a24zzz-0" => Some("   ".to_string()),
+            _ => None,
+        };
+        let mut section = vec![String::new(), "链接".to_string()];
+        section.extend(
+            linked
+                .iter()
+                .map(|id| link_row(titles(id).as_deref(), id)),
+        );
+        assert_eq!(
+            section,
+            vec![
+                String::new(),
+                "链接".to_string(),
+                "› 任务详情页：优先级、上下文移到顶部目标下方 · 卡 1a24bb48f84-7f".to_string(),
+                "› 卡 1a24zzz-0".to_string(),
+            ],
+            "{section:?}"
+        );
+    }
+
+    /// 卡名查不到时仍保住条目与卡号，点击靠行号登记的卡号不变。
+    #[test]
+    fn link_row_falls_back_to_card_id() {
+        assert_eq!(link_row(None, "1a24abc-1"), "› 卡 1a24abc-1");
+        assert_eq!(link_row(Some(""), "1a24abc-1"), "› 卡 1a24abc-1");
+        assert_eq!(link_row(Some("  "), "1a24abc-1"), "› 卡 1a24abc-1");
+        assert_eq!(
+            link_row(Some(" 改名  "), "1a24abc-1"),
+            "› 改名 · 卡 1a24abc-1"
+        );
     }
 }
