@@ -57,6 +57,7 @@ RULE_SPECS = {
     "AIDE用法": ("查法", ("tool:rumi_aide",), ()),
     "外部通道准入": ("查法", (), ("mcp", "403", "tools/list")),
     "Chrome脚本": ("查法", (), ("osascript",)),
+    "目标透传": ("守护", ("tool:rumi_task",), ("透传", "workflow-route", "prd")),
 }
 
 ARCHIVE_PREFIX = "Archive-"
