@@ -2278,9 +2278,31 @@ fn normalized_requirement(text: &str) -> String {
 }
 
 /// 建卡尺寸门禁的判据（口径见 R-任务卡）：只回警告，不拒绝。
-pub const CARD_GOAL_MAX_CHARS: usize = 2000;
+///
+/// 目标字数这条不是常量：默认值只有这一份，运行期可由 `llm.json` 的
+/// `card_goal_max_chars` 覆盖（0 ＝ 关闭该条检查），`scripts/task-audit.py` 也取这个默认。
+pub const DEFAULT_CARD_GOAL_MAX_CHARS: usize = 4000;
 pub const CARD_ACCEPTANCE_MAX: usize = 5;
 pub const CARD_STEPS_MAX: usize = 6;
+
+/// 读 `data/llm.json` 里的 `card_goal_max_chars`：文件缺失、格式错、类型不对一律回落默认值。
+/// 建卡时才读，改完配置对下一张卡生效，不用重启。
+pub fn card_goal_max_chars(data: &Path) -> usize {
+    let Ok(bytes) = std::fs::read(data.join("llm.json")) else {
+        return DEFAULT_CARD_GOAL_MAX_CHARS;
+    };
+    // 整份配置读得通就用配置里的值（网关也读这份，口径一致）；读不通再宽松取这一个字段。
+    if let Ok(config) = serde_json::from_slice::<crate::agent::local_model::ChatConfig>(&bytes) {
+        return config.card_goal_max_chars();
+    }
+    match serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|config| config.get("card_goal_max_chars").and_then(serde_json::Value::as_u64))
+    {
+        Some(chars) => usize::try_from(chars).unwrap_or(usize::MAX),
+        None => DEFAULT_CARD_GOAL_MAX_CHARS,
+    }
+}
 
 /// 标题里的并列动宾段数：按「并」「和」「＋」切开后，还剩内容的段数。
 fn parallel_clauses(title: &str) -> usize {
@@ -2303,11 +2325,13 @@ pub fn split_suggestion(
     goal: &str,
     acceptance: usize,
     steps: usize,
+    goal_max_chars: usize,
 ) -> Option<String> {
     let mut hits: Vec<String> = Vec::new();
     let goal_chars = goal.trim().chars().count();
-    if goal_chars > CARD_GOAL_MAX_CHARS {
-        hits.push(format!("目标 {goal_chars} 字 >{CARD_GOAL_MAX_CHARS}"));
+    // 0 ＝ 关闭这条检查，不能落成「任何字数都超」。
+    if goal_max_chars > 0 && goal_chars > goal_max_chars {
+        hits.push(format!("目标 {goal_chars} 字 >{goal_max_chars}"));
     }
     if acceptance == 0 {
         hits.push("验收 0 项，请补门禁".to_string());
@@ -2341,6 +2365,7 @@ pub fn create_split_warning(data: &Path, task_id: &str) -> Option<String> {
         &rec.goal,
         rec.acceptance.len(),
         display_steps(&rec).len(),
+        card_goal_max_chars(data),
     )
 }
 
@@ -3324,3 +3349,52 @@ pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
     false
 }
 
+
+#[cfg(test)]
+mod card_goal_max_chars_tests {
+    use super::{card_goal_max_chars, split_suggestion, DEFAULT_CARD_GOAL_MAX_CHARS};
+    use std::path::PathBuf;
+
+    /// 临时目录造 `llm.json`，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-card-goal-max-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    #[test]
+    fn goal_max_chars_reads_config_and_falls_back() {
+        assert_eq!(DEFAULT_CARD_GOAL_MAX_CHARS, 4000);
+        let dir = scratch("cards");
+
+        // 缺字段 → 默认 4000；5000 字超线。
+        std::fs::write(dir.join("llm.json"), r#"{"url":"http://gw"}"#).expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 4000);
+        let goal = "字".repeat(5000);
+        assert!(split_suggestion("标题", &goal, 1, 1, 4000).is_some());
+        assert!(split_suggestion("标题", &goal, 1, 1, 6000).is_none());
+
+        // 设 6000 → 5000 字不超线。
+        std::fs::write(dir.join("llm.json"), r#"{"card_goal_max_chars":6000}"#)
+            .expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 6000);
+
+        // 设 0 → 关闭该条检查，不能反成「任何字数都超」。
+        std::fs::write(dir.join("llm.json"), r#"{"card_goal_max_chars":0}"#).expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 0);
+        let long = "字".repeat(9000);
+        assert!(split_suggestion("标题", &long, 1, 1, 0).is_none());
+
+        // 格式错、文件缺失 → 回落默认。
+        std::fs::write(dir.join("llm.json"), b"{ not json").expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 4000);
+        std::fs::remove_file(dir.join("llm.json")).expect("删 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 4000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

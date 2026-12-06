@@ -112,6 +112,11 @@ pub(crate) struct ChatConfig {
     pub shell_timeout_secs: u64,
     #[serde(default = "default_shell_timeout_max_secs")]
     pub shell_timeout_max_secs: u64,
+    /// 建卡目标字数的提醒线（R-任务卡）：0 ＝ 关闭该条检查，缺省取
+    /// `dispatch_log::task::DEFAULT_CARD_GOAL_MAX_CHARS`，不在这里另写一个数。
+    /// 建卡时由 `dispatch_log::task::card_goal_max_chars` 读同一个值，改完对下一张卡生效。
+    #[serde(default = "default_card_goal_max_chars")]
+    pub card_goal_max_chars: u64,
 }
 
 const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
@@ -207,6 +212,12 @@ pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
 pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 0;
 
 impl ChatConfig {
+    /// 建卡目标字数提醒线；0 ＝ 关闭该条检查。建卡侧经
+    /// `dispatch_log::task::card_goal_max_chars` 读同一路径取这个值。
+    pub(crate) fn card_goal_max_chars(&self) -> usize {
+        usize::try_from(self.card_goal_max_chars).unwrap_or(usize::MAX)
+    }
+
     /// 规则笔记开场注入的形态与范围；读 JSON 时坏值不报错，退回 outline。
     pub(crate) fn rule_notes_opts(&self) -> crate::agent::rule_notes::RenderOpts {
         use crate::agent::rule_notes::{Mode, RenderOpts};
@@ -259,6 +270,10 @@ fn default_shell_timeout_max_secs() -> u64 {
     crate::agent::shell_timeout::DEFAULT_SHELL_TIMEOUT_MAX_SECS
 }
 
+fn default_card_goal_max_chars() -> u64 {
+    u64::try_from(crate::dispatch_log::task::DEFAULT_CARD_GOAL_MAX_CHARS).unwrap_or(u64::MAX)
+}
+
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
@@ -281,6 +296,7 @@ impl Default for ChatConfig {
             failure_public_ip_probe_url: default_failure_public_ip_probe_url(),
             shell_timeout_secs: default_shell_timeout_secs(),
             shell_timeout_max_secs: default_shell_timeout_max_secs(),
+            card_goal_max_chars: default_card_goal_max_chars(),
         }
     }
 }

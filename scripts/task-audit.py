@@ -19,13 +19,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 LOG = Path(os.path.expanduser("~/.rumi/log"))
-GOAL_MAX = 2000
+REPO_ROOT = Path(__file__).resolve().parent.parent
 ACC_MAX = 5
 STEPS_MAX = 6
 EVENTS_HINT = 120
@@ -71,7 +72,33 @@ def count_words(text: str) -> int:
     return len(text or "")
 
 
-def card_issues(card: dict, check_sizes: bool, include_terminal: bool = False) -> list[dict]:
+def default_goal_max() -> int:
+    """目标字数提醒线的默认值不在这里写第二份：直接取 Rust 侧的 DEFAULT_CARD_GOAL_MAX_CHARS。"""
+    src = REPO_ROOT / "src" / "dispatch_log" / "task.rs"
+    try:
+        text = src.read_text(errors="replace")
+    except OSError:
+        sys.exit(f"读不到 {src}，取不到 card_goal_max_chars 默认值")
+    hit = re.search(r"DEFAULT_CARD_GOAL_MAX_CHARS\s*:\s*usize\s*=\s*(\d+)", text)
+    if not hit:
+        sys.exit(f"{src} 里找不到 DEFAULT_CARD_GOAL_MAX_CHARS，阈值来源断了")
+    return int(hit.group(1))
+
+
+def goal_max(log: Path = LOG) -> int:
+    """与 Rust 侧同源：llm.json 的 card_goal_max_chars，缺字段/类型不对回落默认，0 ＝ 关闭该条检查。"""
+    try:
+        config = json.loads((log.parent / "llm.json").read_text(errors="replace"))
+    except (OSError, ValueError):
+        return default_goal_max()
+    value = config.get("card_goal_max_chars") if isinstance(config, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return default_goal_max()
+    return value
+
+
+def card_issues(card: dict, check_sizes: bool, include_terminal: bool = False,
+                goal_chars_max: int = 0) -> list[dict]:
     out = []
     cid = str(card.get("id") or "?")
     status = str(card.get("status") or "?")
@@ -91,9 +118,9 @@ def card_issues(card: dict, check_sizes: bool, include_terminal: bool = False) -
         return out
 
     goal = str(card.get("goal") or "")
-    if count_words(goal) > GOAL_MAX:
+    if goal_chars_max > 0 and count_words(goal) > goal_chars_max:  # 0 ＝ 关闭该条检查
         out.append({"kind": "size", "id": cid,
-                    "detail": f"{cid} 目标 {count_words(goal)} 字 > {GOAL_MAX}（背景移进笔记，卡里留目标+指针）"})
+                    "detail": f"{cid} 目标 {count_words(goal)} 字 > {goal_chars_max}（背景移进笔记，卡里留目标+指针）"})
     acc = card.get("acceptance") or []
     if len(acc) > ACC_MAX:
         out.append({"kind": "size", "id": cid, "detail": f"{cid} 验收 {len(acc)} 项 > {ACC_MAX}"})
@@ -164,11 +191,12 @@ def main() -> int:
         by_status[status] = by_status.get(status, 0) + 1
 
     findings: list[dict] = []
+    goal_chars_max = goal_max(log)
     for card in cards:
         if card.get("deleted"):
             continue  # 软删＝退出流转，不参与清理（R-验收与完结 §二.7）
         findings += card_issues(card, check_sizes=args.all_cards or not args.card,
-                                include_terminal=args.all_cards)
+                                include_terminal=args.all_cards, goal_chars_max=goal_chars_max)
     cron_findings, cron_info = ([], {"total": 0, "enabled": 0}) if args.card else cron_issues(local_names(), log)
     findings += cron_findings
 
