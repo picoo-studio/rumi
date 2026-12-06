@@ -90,6 +90,18 @@ fn strip_think_blocks(text: &str) -> String {
     out
 }
 
+/// 失败回执：只有 5xx 追加私网/代理诊断，其余错误原样抛出。
+fn failure_message(error: &str, config: &ChatConfig) -> String {
+    let mut message = format!("Rig loop 失败：{error}");
+    if is_gateway_5xx(&message) {
+        if let Some(hint) = crate::agent::local_model::gateway_hint(config) {
+            message.push('｜');
+            message.push_str(&hint);
+        }
+    }
+    message
+}
+
 /// 网关 5xx：只有这里会附加私网/代理诊断，其余错误原样抛出。
 /// 判定靠状态码字面（`status 503` 与 `HTTP 503` 两种写法都有），不猜语义。
 fn is_gateway_5xx(message: &str) -> bool {
@@ -318,14 +330,7 @@ pub(crate) async fn run(
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
-                let mut message = format!("Rig loop 失败：{error}");
-                // 5xx 的空原因对排障没用：网关是私网地址时把「可能是代理劫持」和修法一起带上。
-                if is_gateway_5xx(&message) {
-                    if let Some(hint) = crate::agent::local_model::gateway_hint(config) {
-                        message.push('｜');
-                        message.push_str(&hint);
-                    }
-                }
+                let message = failure_message(&error.to_string(), config);
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
                     continue;
@@ -565,6 +570,31 @@ mod tests {
     use crate::agent::rig_rmcp::Loaded;
 
     /// 让位收口不是失败：停止原因里要能取回接管写入权的卡号。
+    /// 用户看到的那一句：503 加私网网关时，必须自带修法。
+    #[test]
+    fn failure_message_carries_proxy_hint_for_private_gateway_503() {
+        let config: ChatConfig = serde_json::from_str(
+            r#"{"url":"http://100.83.197.97:3425/v1/chat/completions","model":"m","key_file":"./k"}"#,
+        )
+        .unwrap();
+        let message = failure_message(
+            "ProviderResponseError: status 503 Service Unavailable:",
+            &config,
+        );
+        assert!(message.starts_with("Rig loop 失败：ProviderResponseError"));
+        assert!(message.contains("100.83.197.97"));
+        assert!(message.contains("100.64.0.0/10"));
+
+        let config: ChatConfig = serde_json::from_str(
+            r#"{"url":"https://llm-gw.example.com/v1/chat/completions","model":"m","key_file":"./k"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            failure_message("ProviderResponseError: status 503:", &config),
+            "Rig loop 失败：ProviderResponseError: status 503:"
+        );
+    }
+
     /// 5xx 才需要附私网/代理诊断，别的错误要原样抛出，不能都被括进去。
     #[test]
     fn only_gateway_5xx_triggers_proxy_diagnosis() {
