@@ -1,4 +1,4 @@
-//! 详情页底部的追问行：常驻一行、默认聚焦，进来就能直接打字。
+//! 详情页底部的追问行：常驻一行占位，按 `i` 进输入（评论／追加）。
 //!
 //! 这一页不新造协议：渲染复用 `composer` 的提示符与光标口径，编辑复用 `attachments`
 //! 的字符与光标原语，投递复用 `task_ops::continue_message` → hub `continue_task` 那条路。
@@ -18,8 +18,8 @@ use rumi_core::protocol::ClientMsg;
 
 use super::{attachments, composer, paint, UiState};
 
-/// 底栏让出的行数：空一行间距 → 追问输入 → 分隔线 → 可点控件 → 操作提示。
-const RESERVE: u16 = 5;
+/// 底栏最少几行：上线 → 一行输入 → 下线。提示行在全局底行，不占详情列。
+const MIN_ROWS: u16 = 3;
 /// 正文最少保留的行数；低于这个数就不让位，正文优先。
 const MIN_BODY: u16 = 4;
 /// 卡上没有运行体：连发追问合成一次重启，最后一句话打完再等这么久。
@@ -41,48 +41,69 @@ pub(super) struct Restart {
     due_ms: u64,
 }
 
-/// 从详情列底部切出追问行。区域太矮就不切。
-pub(super) fn reserve(area: Rect) -> (Rect, Option<Rect>) {
-    if area.height < RESERVE + MIN_BODY {
+/// 从详情列底部切出追问底栏：`band` 行（上线 + 输入行 + 下线 + 可选控件行）。
+///
+/// 区域太矮就把底栏压到「正文最少保留」为止，压不到三行就不切，正文优先。
+pub(super) fn reserve(area: Rect, band: u16) -> (Rect, Option<Rect>) {
+    let band = band.min(area.height.saturating_sub(MIN_BODY));
+    if band < MIN_ROWS {
         return (area, None);
     }
     let body = Rect {
-        height: area.height - RESERVE,
+        height: area.height - band,
         ..area
     };
     let strip = Rect {
         y: area.y + body.height,
-        height: RESERVE,
+        height: band,
         ..area
     };
     (body, Some(strip))
 }
 
-/// 底栏四行的位置：顺序固定，输入 → 分隔线 → 可点控件 → 操作提示；
-/// 第 0 行留空当间距，正文与输入行之间不贴着。
-pub(super) struct Rows {
-    pub(super) input: Rect,
-    pub(super) rule: Rect,
-    pub(super) controls: Rect,
-    pub(super) hint: Rect,
-}
-
-/// 把 [`reserve`] 切出的 strip 摊成四行；各处自己套 `detail_inner` 留白。
-pub(super) fn rows(strip: Rect) -> Rows {
-    let row = |offset: u16| Rect {
-        y: strip.y.saturating_add(offset),
-        height: 1,
-        ..strip
-    };
-    Rows {
-        input: row(1),
-        rule: row(2),
-        controls: row(3),
-        hint: row(4),
+/// 追问输入要占几行：没聚焦就是一行占位，聚焦时跟对话页一样按折行数算。
+pub(super) fn input_rows(ui: &UiState, cols: u16) -> u16 {
+    let cols = cols.max(1) as usize;
+    match &ui.tasks.followup {
+        Some(draft) => {
+            composer::followup_rows(ui, cols, &draft.text, draft.cursor, draft.focused) as u16
+        }
+        None => 1,
     }
 }
 
-/// 详情页有选中卡就有一行能打的输入：进来零按键，默认聚焦。
+/// 详情列底部整条带要几行：上线 + 输入行 + 下线 + 控件行（有待确认才有）。
+pub(super) fn band_rows(ui: &UiState, cols: u16, controls: bool) -> u16 {
+    2 + input_rows(ui, cols) + u16::from(controls)
+}
+
+/// 底栏各行位置：顺序固定，上线 → 追问输入（1..6 行）→ 下线 → 可点控件。
+/// 跟 current 页一个排法：上方一条线、输入、下方一条线，底部贴着提示行不动。
+pub(super) struct Rows {
+    pub(super) rule_top: Rect,
+    pub(super) input: Rect,
+    pub(super) rule_bottom: Rect,
+    pub(super) controls: Rect,
+}
+
+/// 把 [`reserve`] 切出的 strip 摊成各行；控件行没有时高度为 0。
+pub(super) fn rows(strip: Rect, input_rows: u16, controls: bool) -> Rows {
+    let input_rows = input_rows.max(1);
+    let row = |offset: u16, height: u16| Rect {
+        y: strip.y.saturating_add(offset),
+        height,
+        ..strip
+    };
+    let rule_bottom = 1 + input_rows;
+    Rows {
+        rule_top: row(0, 1),
+        input: row(1, input_rows),
+        rule_bottom: row(rule_bottom, 1),
+        controls: row(rule_bottom + 1, u16::from(controls)),
+    }
+}
+
+/// 详情页有选中卡就有一行追问占位：默认不聚焦，按 `i`／回车才进输入。
 ///
 /// 换卡即作废（旧草稿不投给新卡），作废时把上一张卡没提交的字说一声，不静默吞掉。
 pub(super) fn ensure(ui: &mut UiState) {
@@ -117,7 +138,7 @@ pub(super) fn ensure(ui: &mut UiState) {
         task_id: id,
         text: String::new(),
         cursor: 0,
-        focused: true,
+        focused: false,
     });
 }
 
@@ -140,11 +161,15 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
         return false;
     };
     if !draft.focused {
-        // 退了焦点：只认回车回到输入，其余键一个都不吃，j／k／PgUp／PgDn 全部恢复。
-        if key.kind == KeyEventKind::Press && key.code == KeyCode::Enter {
-            return focus(ui);
+        // 没在输入：只认 i／回车进来，其余键一个都不吃，j／k／PgUp／PgDn 全部照旧。
+        if key.kind != KeyEventKind::Press {
+            return false;
         }
-        return false;
+        return match key.code {
+            KeyCode::Enter => focus(ui),
+            KeyCode::Char('i' | 'I') if !key.modifiers.contains(KeyModifiers::CONTROL) => focus(ui),
+            _ => false,
+        };
     }
     if key.kind != KeyEventKind::Press {
         return true;
@@ -154,7 +179,7 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
             if let Some(draft) = ui.tasks.followup.as_mut() {
                 draft.focused = false;
             }
-            ui.toast = "已退出输入（内容还在）：j／k 翻卡，回车回到输入".into();
+            ui.toast = "已退出输入（内容还在）：j／k 翻卡，i 或回车回到输入".into();
         }
         KeyCode::Enter => submit(ui, net),
         KeyCode::Backspace => erase(ui, false),
@@ -170,7 +195,8 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
     true
 }
 
-/// 画那一行：聚焦时走 composer 的光标行，没有草稿（预约行）时只给一行 dim 占位。
+/// 画追问输入这几行：聚焦时走 composer 的光标行（多行向上撑开），
+/// 没聚焦只给一行 dim 提示（预约行另一套），不画光标。
 pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect) {
     frame.render_widget(Clear, row);
     let inner = paint::detail_inner(row);
@@ -179,7 +205,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect) {
     }
     let cols = inner.width.max(1) as usize;
     let lines = match &ui.tasks.followup {
-        Some(draft) => composer::followup_lines(ui, cols, &draft.text, draft.cursor),
+        Some(draft) if draft.focused => {
+            composer::followup_lines(ui, cols, &draft.text, draft.cursor)
+        }
+        Some(draft) => vec![composer::followup_idle(ui, &draft.text)],
         None => vec![composer::followup_hold(ui)],
     };
     frame.render_widget(Paragraph::new(lines), inner);
@@ -333,6 +362,8 @@ fn clear_text(ui: &mut UiState) {
     if let Some(draft) = ui.tasks.followup.as_mut() {
         draft.text.clear();
         draft.cursor = 0;
+        // 投递完就收起：再写按 i，不把焦点留在输入行上。
+        draft.focused = false;
     }
 }
 
@@ -341,31 +372,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bar_has_four_rows_in_fixed_order() {
+    fn bar_is_two_rules_around_the_input() {
         let area = Rect::new(2, 5, 40, 20);
-        let (body, strip) = reserve(area);
+        let (body, strip) = reserve(area, MIN_ROWS);
         let strip = strip.expect("够高就该切出底栏");
-        assert_eq!(strip.height, RESERVE);
-        assert_eq!(body.height + RESERVE, area.height);
-        let rows = rows(strip);
-        // 第 0 行留空当间距，输入行不贴着正文。
+        assert_eq!(strip.height, MIN_ROWS);
+        assert_eq!(body.height + MIN_ROWS, area.height);
+        let rows = rows(strip, 1, false);
+        // 跟 current 页一个排法：线 → 输入 → 线。
+        assert_eq!(rows.rule_top.y, strip.y);
         assert_eq!(rows.input.y, strip.y + 1);
-        assert_eq!(rows.rule.y, strip.y + 2);
-        assert_eq!(rows.controls.y, strip.y + 3);
-        assert_eq!(rows.hint.y, strip.y + 4);
-        assert_eq!(rows.hint.y + 1, strip.y + strip.height);
-        // 四行都按详情列宽排，宽度一致，不跨到整屏。
-        for row in [rows.input, rows.rule, rows.controls, rows.hint] {
-            assert_eq!((row.x, row.width, row.height), (area.x, area.width, 1));
+        assert_eq!(rows.input.height, 1);
+        assert_eq!(rows.rule_bottom.y, strip.y + 2);
+        assert_eq!(rows.rule_bottom.y + 1, strip.y + strip.height);
+        assert_eq!(rows.controls.height, 0);
+        for row in [rows.rule_top, rows.input, rows.rule_bottom] {
+            assert_eq!((row.x, row.width), (area.x, area.width));
         }
     }
 
     #[test]
+    fn multi_line_input_grows_upward_and_controls_take_one_row() {
+        let strip = Rect::new(0, 10, 40, 6);
+        let rows = rows(strip, 3, true);
+        assert_eq!(rows.input.height, 3);
+        assert_eq!(rows.input.y, strip.y + 1);
+        assert_eq!(rows.rule_bottom.y, strip.y + 4);
+        assert_eq!(rows.controls.y, strip.y + 5);
+        assert_eq!(rows.controls.y + 1, strip.y + strip.height);
+    }
+
+    #[test]
     fn short_area_keeps_body_priority() {
-        let short = Rect::new(0, 0, 40, RESERVE + MIN_BODY - 1);
-        assert!(reserve(short).1.is_none());
-        assert_eq!(reserve(short).0, short);
-        let tall = Rect::new(0, 0, 40, RESERVE + MIN_BODY);
-        assert_eq!(reserve(tall).0.height, MIN_BODY);
+        let short = Rect::new(0, 0, 40, MIN_ROWS + MIN_BODY - 1);
+        assert!(reserve(short, MIN_ROWS).1.is_none());
+        assert_eq!(reserve(short, MIN_ROWS).0, short);
+        let tall = Rect::new(0, 0, 40, MIN_ROWS + MIN_BODY);
+        assert_eq!(reserve(tall, MIN_ROWS).0.height, MIN_BODY);
+        // 底栏想占更多，最多占到「正文最少保留」为止。
+        let squashed = reserve(Rect::new(0, 0, 40, 8), 6);
+        assert_eq!(squashed.1.expect("压到 4 行仍够切").height, 4);
     }
 }

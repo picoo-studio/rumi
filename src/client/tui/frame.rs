@@ -286,9 +286,8 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         if term_links::confirmation_pending(ui) {
             lines.extend(term_links::banner_line(ui, cols));
         }
-        // 底部操作行与正文之间留 2 行空白，不再贴着内容。
-        lines.push(Line::from(""));
-        lines.push(Line::from(""));
+        // 非 current 页的底栏就是一行提示：详情列自己的底栏在正文里画，
+        // 两页的底部高度、离窗口的距离都对齐 current 页。
         lines.push(status::hint(ui, cols));
         return lines;
     }
@@ -321,4 +320,3 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     lines.push(status::hint(ui, cols));
     lines
 }
-

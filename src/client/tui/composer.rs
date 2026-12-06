@@ -7,7 +7,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::paint::PROMPT;
 use super::{selected, UiState};
 
-const INPUT_MAX_ROWS: usize = 6;
+pub(super) const INPUT_MAX_ROWS: usize = 6;
 /// 详情页追问行的占位（只有预约行这种只读行才落到这里）。
 const FOLLOWUP_HOLD: &str = "这张卡不能追问 · 换一张卡";
 /// 追问行聚焦后的占位：这时候该说怎么提交、怎么退。
@@ -58,11 +58,48 @@ pub(super) fn followup_lines(
     text: &str,
     cursor: usize,
 ) -> Vec<Line<'static>> {
-    // 详情页只让出一行，长句跟着光标走尾巴，不在上面看不见的地方滚。
-    draw_lines(ui, cols, text, cursor, FOLLOWUP_FOCUSED_HOLD, "", 1)
+    // 与对话页同一个上限：多行向上撑开，超上限跟着光标滚，不在看不见的地方长。
+    draw_lines(
+        ui,
+        cols,
+        text,
+        cursor,
+        FOLLOWUP_FOCUSED_HOLD,
+        "",
+        INPUT_MAX_ROWS,
+    )
 }
 
-/// 未聚焦的追问行：只画提示符与一行 dim 占位，不画光标。
+/// 追问行现在要几行：没聚焦、或手上没字就一行；聚焦时跟对话页一样按折行数算。
+pub(super) fn followup_rows(
+    ui: &UiState,
+    cols: usize,
+    text: &str,
+    cursor: usize,
+    focused: bool,
+) -> usize {
+    if !focused || text.is_empty() {
+        return 1;
+    }
+    followup_lines(ui, cols, text, cursor)
+        .len()
+        .clamp(1, INPUT_MAX_ROWS)
+}
+
+/// 没聚焦的追问行：一行 dim 提示怎么进来，草稿里有字就带首行预览，不画光标。
+pub(super) fn followup_idle(ui: &UiState, text: &str) -> Line<'static> {
+    let preview = text.lines().find(|line| !line.trim().is_empty());
+    let label = match preview {
+        Some(line) => format!("{}  ·  i 继续", line.trim()),
+        None => "i 评论 · 追加".to_string(),
+    };
+    Line::from(vec![
+        Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
+        Span::styled(label, Style::default().fg(ui.palette.dim)),
+    ])
+}
+
+/// 预约行这类只读行：只画提示符与一行 dim 占位，不画光标。
 pub(super) fn followup_hold(ui: &UiState) -> Line<'static> {
     Line::from(vec![
         Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),

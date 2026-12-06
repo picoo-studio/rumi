@@ -1949,9 +1949,8 @@ fn open_aide_session(ui: &mut UiState, target: &str) {
             };
         }
         None => {
-            ui.toast = format!(
-                "找不到 AIDE 会话 {wanted} 的跳转网址：任务卡上没有登记带 sessionId 的链接"
-            )
+            ui.toast =
+                format!("找不到 AIDE 会话 {wanted} 的跳转网址：任务卡上没有登记带 sessionId 的链接")
         }
     }
 }
@@ -1980,9 +1979,7 @@ fn aide_session_url(ui: &UiState, session_id: &str) -> Option<String> {
 /// 任务正文里的 AIDE 网址：`sessionId=<id>` 命中即取整条，与 hub 侧提取链接同一口径。
 fn aide_url_in_text(text: &str, session_id: &str) -> Option<String> {
     for token in text.split_whitespace().map(|token| {
-        token.trim_end_matches(|ch: char| {
-            !ch.is_ascii_alphanumeric() && !"?&=/_-.%".contains(ch)
-        })
+        token.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && !"?&=/_-.%".contains(ch))
     }) {
         if !token.starts_with("https://aide.maxiot.com/") || !token.contains("?") {
             continue;
@@ -2620,8 +2617,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
     }
     let steps = super::task_view::steps_or_plan(&task_display, plan);
-    let mut detail =
-        super::task_view::detail(&task_display, &steps, live.as_deref(), &updated, ui.note_links);
+    let mut detail = super::task_view::detail(
+        &task_display,
+        &steps,
+        live.as_deref(),
+        &updated,
+        ui.note_links,
+    );
     if let Some(executor) = task_execution_label(ui, task) {
         detail.insert(
             0,
@@ -2712,10 +2714,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             controls.push((Action::AnswerSubmit, "重试回答"));
         }
     }
-    // 底部常驻一行追问：正文先让出这一行，区域太矮时正文优先、不切。
-    // 草稿在这里补齐：有选中卡就默认聚焦，进来直接打字，不用先按键唤醒。
+    // 底部追问底栏：行数跟着草稿折行与控件走，多行向上撑开、底部不动。
+    // 草稿在这里补齐：有选中卡就有一行占位，按 i 才进输入。
     super::task_followup::ensure(ui);
-    let (column, followup_strip) = super::task_followup::reserve(detail_column);
+    let followup_cols = paint::detail_inner(detail_column).width.max(1);
+    let band = super::task_followup::band_rows(ui, followup_cols, !controls.is_empty());
+    let (column, followup_strip) = super::task_followup::reserve(detail_column, band);
     // 四行都切出来时，可点控件改由底栏自己画，footer 不再单切一行；
     // 区域太矮切不出底栏就退回今天的口径：正文优先，控件仍占正文底部一行。
     let shell = super::detail::Shell::open(
@@ -3054,9 +3058,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 {
                     dot_column + 2
                 }
-                Detail::AnswerSubmit if in_steps => {
-                    dot_column + 2
-                }
+                Detail::AnswerSubmit if in_steps => dot_column + 2,
                 _ => 0,
             };
             let indent = indent.min(width.saturating_sub(1));
@@ -3246,15 +3248,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         super::detail::footer_controls(frame, ui, footer, &controls);
     }
     if let Some(strip) = followup_strip {
-        // 底栏固定顺序：空行间距 → 追问输入 → 分隔线 → 可点控件 → 操作提示。
-        // 线顶到详情列两头（跟 current 页一样通栏），其余各行套 detail_inner 留白。
-        // 控件行沿用 `footer_controls` 的「已套留白」口径，这里补一次 detail_inner。
-        let rows = super::task_followup::rows(strip);
-        let hints = detail_hint_line(ui, &task.id);
+        // 详情列底栏跟 current 页同一个排法：上线 → 追问输入 → 下线 → 可点控件。
+        // 线顶到详情列两头，控件行沿用 `footer_controls` 的「已套留白」口径，补一次留白。
+        let rows = super::task_followup::rows(
+            strip,
+            super::task_followup::input_rows(ui, followup_cols),
+            !controls.is_empty(),
+        );
+        super::detail::rule(frame, ui, rows.rule_top);
         super::task_followup::draw(frame, ui, rows.input);
-        super::detail::rule(frame, ui, rows.rule);
-        super::detail::footer_controls(frame, ui, paint::detail_inner(rows.controls), &controls);
-        super::detail::hint_row(frame, ui, rows.hint, &hints);
+        super::detail::rule(frame, ui, rows.rule_bottom);
+        if !controls.is_empty() {
+            super::detail::footer_controls(
+                frame,
+                ui,
+                paint::detail_inner(rows.controls),
+                &controls,
+            );
+        }
         ui.tasks.hits.push((rows.input, Action::FollowupInput));
     }
     let height = painted.body.height as usize;
@@ -4019,15 +4030,13 @@ pub(super) fn alt_hints_key(ui: &mut UiState, key: KeyEvent) -> bool {
     }
 }
 
-/// 底栏操作提示：默认三条精简，Alt 展开后补上详情页已有的其余键位。
-fn detail_hint_line(ui: &UiState, task_id: &str) -> String {
-    let full = ui.tasks.detail_alt_pin.as_deref() == Some(task_id)
-        || ui.tasks.detail_alt_hold.as_deref() == Some(task_id);
-    if !full {
-        return "e 展开目标 · t 展开推理 · alt 更多".to_string();
-    }
-    "e 展开目标 · t 展开推理 · v 事件 · o 外部打开 · n 新建 · r 改派 · d 删除 · esc 退出输入 · alt 收起"
-        .to_string()
+/// 底栏「更多操作」是否展开：按住单独 Alt，或 alt+h 钉住（终端上报不了单独 Alt 时用）。
+pub(super) fn detail_alt_full(ui: &UiState) -> bool {
+    let Some(id) = ui.tasks.selected.as_deref() else {
+        return false;
+    };
+    ui.tasks.detail_alt_hold.as_deref() == Some(id)
+        || ui.tasks.detail_alt_pin.as_deref() == Some(id)
 }
 
 fn set_note_filter(ui: &mut UiState, filter: super::notes::Filter) {
@@ -4662,5 +4671,3 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
         value.saturating_add(amount).min(max)
     };
 }
-
-

@@ -165,9 +165,24 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if tasks {
         // 提示行只留导航与切页：低频键（esc／v／dd／r／t）键位照旧，只是不再占提示位。
         // 事件面板开着时留一条退出提示，否则进得去出不来。
+        // 详情列追问的入口是 i；按住 alt（或 alt+h）再把详情页已有的其余键位摊开。
         actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", toggle)]);
         if super::tasks::events_open(ui) {
             actions.push(("v", "回详情"));
+        }
+        if super::tasks::detail_alt_full(ui) {
+            actions.extend([
+                ("i", "评论/追加"),
+                ("e", "展开目标"),
+                ("t", "展开推理"),
+                ("n", "新建"),
+                ("r", "改派"),
+                ("d", "删除"),
+                ("esc", "退出输入"),
+            ]);
+        } else {
+            actions.push(("i", "评论/追加"));
+            actions.push(("alt", "更多"));
         }
     } else if completing {
         actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
@@ -252,4 +267,3 @@ pub(super) fn shortcuts(
     }
     Line::from(spans)
 }
-
