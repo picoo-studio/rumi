@@ -852,6 +852,8 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
                 ui.bubbles
                     .iter()
                     .filter(|bubble| super::transcript::is_notice(ui, &index, bubble))
+                    // 追问回执不接展开控件：^o 不把它算进展开清单（定案）。
+                    .filter(|bubble| !super::transcript::followup_notice(bubble))
                     .map(|bubble| super::transcript::notice_key(&index, bubble))
                     .collect()
             };

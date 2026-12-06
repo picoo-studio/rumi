@@ -775,6 +775,14 @@ fn can_incremental_append_additions<'a>(
     }
 }
 
+/// 「新增要求」正文的样式：追问句本体加粗，与详情页分区标题同源（mist + BOLD）。
+/// `<< 来源` 那段前缀仍是 dim，加粗只落在追问原文上。
+fn addition_style(palette: &super::theme::Palette) -> Style {
+    Style::default()
+        .fg(palette.mist)
+        .add_modifier(Modifier::BOLD)
+}
+
 fn render_addition_lines(
     source: &str,
     text: &str,
@@ -2786,7 +2794,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             text,
                             width,
                             Style::default().fg(ui.palette.dim),
-                            Style::default().fg(ui.palette.mist),
+                            addition_style(&ui.palette),
                         ));
                     }
                 }
@@ -2878,7 +2886,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     text,
                     width,
                     Style::default().fg(ui.palette.dim),
-                    Style::default().fg(ui.palette.mist),
+                    addition_style(&ui.palette),
                 ));
                 continue;
             }
@@ -4670,4 +4678,40 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
     } else {
         value.saturating_add(amount).min(max)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 「新增要求」正文加粗，`<< 来源` 前缀仍 dim：加粗只落在追问原文上，不整行。
+    #[test]
+    fn addition_text_is_bold_and_prefix_is_not() {
+        let palette = super::super::theme::Palette::resolve(
+            super::super::theme::ThemeKind::Color,
+            super::super::theme::ColorLevel::TrueColor,
+        );
+        let style = addition_style(&palette);
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(style.fg, Some(palette.mist), "加粗与分区标题同源：mist");
+        let lines = render_addition_lines(
+            "1a24b34746a-1cb",
+            "换个字符吧",
+            40,
+            Style::default().fg(palette.dim),
+            style,
+        );
+        let spans = &lines[0].spans;
+        assert!(
+            !spans[0].style.add_modifier.contains(Modifier::BOLD),
+            "前缀不加粗"
+        );
+        assert!(
+            spans
+                .iter()
+                .skip(1)
+                .any(|span| span.style.add_modifier.contains(Modifier::BOLD)),
+            "追问句本体加粗"
+        );
+    }
 }

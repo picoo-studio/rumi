@@ -811,6 +811,8 @@ fn notice_mark(tag: &str) -> &'static str {
     match tag {
         rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "←",
         rumi_core::protocol::TAG_ASSIGN => "↳",
+        // 追问是往里加一条要求，方向与派发相反；两格宽，与 `←` 对齐同一列。
+        rumi_core::protocol::TAG_FOLLOWUP => ">>",
         _ => "→",
     }
 }
@@ -820,8 +822,14 @@ fn notice_label(tag: &str) -> &'static str {
     match tag {
         rumi_core::protocol::TAG_RELAY | rumi_core::protocol::TAG_DISPATCH => "派发",
         rumi_core::protocol::TAG_ASSIGN => "指派",
+        rumi_core::protocol::TAG_FOLLOWUP => "追问",
         _ => "任务",
     }
+}
+
+/// 追问回执：只作一行通知显示，不登记命中区、不接展开控件（定案）。
+pub(super) fn followup_notice(b: &Bubble) -> bool {
+    notice_tag(b) == rumi_core::protocol::TAG_FOLLOWUP
 }
 
 /// 折叠行里的摘要：取首行，超宽截断。
@@ -891,17 +899,26 @@ fn render_notice(
         .map(|b| notice_device(b))
         .find(|name| !name.is_empty())
         .unwrap_or("");
+    // 追问回执形态是定案：`>> 追问 <卡名> · 卡 <卡号>`，不带钟点也不带次数。
+    let followup = tag == rumi_core::protocol::TAG_FOLLOWUP;
     let mut lines = Vec::new();
-    // 折叠行只以箭头起首，图标已表意；类别词下沉到展开的次行。
-    let mut head = format!("{mark} ");
+    // 折叠行只以箭头起首，图标已表意；类别词下沉到展开的次行——追问是例外，
+    // 它认的是「往里加了一条要求」这件事本身，两格箭头不足以表意，类别词留在头里。
+    let mut head = if followup {
+        format!("{mark} {label} ")
+    } else {
+        format!("{mark} ")
+    };
     // 次数只在真重复时出现，一次就只说一次。
     let mut tail = String::new();
     if !card.is_empty() {
         tail.push_str(&format!(" · 卡 {}", notice_id(&card)));
     }
-    tail.push_str(&format!(" · {}", hhmm(newest)));
-    if count > 1 {
-        tail.push_str(&format!(" · 已更新 {count} 次"));
+    if !followup {
+        tail.push_str(&format!(" · {}", hhmm(newest)));
+        if count > 1 {
+            tail.push_str(&format!(" · 已更新 {count} 次"));
+        }
     }
     if open {
         // 展开：标题整行给全，卡号另起一行，正文按时间追在后面。
@@ -965,12 +982,17 @@ fn render_notice(
         ask: Vec::new(),
         replies: Vec::new(),
         names: Vec::new(),
-        notices: vec![NoticeMark {
-            line: 0,
-            col: 0,
-            w: cols.min(u16::MAX as usize) as u16,
-            key: notice_key(index, group[0]),
-        }],
+        // 追问行不登记命中区：点不了，也不响应展开（定案）。
+        notices: if followup {
+            Vec::new()
+        } else {
+            vec![NoticeMark {
+                line: 0,
+                col: 0,
+                w: cols.min(u16::MAX as usize) as u16,
+                key: notice_key(index, group[0]),
+            }]
+        },
         links: Vec::new(),
     }
 }
@@ -1829,6 +1851,71 @@ mod tests {
         let index = TaskIndex::new(&ui);
         assert!(!is_notice(&ui, &index, b), "无标记的旧记录不动");
         assert_eq!(notice_card(&index, b), "", "旧记录挂不上卡号");
+    }
+
+    /// 追问回执：折成一行 `>> 追问 <卡名> · 卡 <卡号>`，不登记命中区、不接展开。
+    #[test]
+    fn followup_receipt_folds_into_one_line_without_hit_area() {
+        let mut ui = ui();
+        let receipt = format!("任务 {CARD} 正在执行：追问会在它下一次模型调用前插入这一轮");
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Sys {
+                text: receipt,
+                ts: TS,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
+        let b = ui.bubbles.last().expect("气泡");
+        let index = TaskIndex::new(&ui);
+        assert_eq!(
+            notice_tag(b),
+            rumi_core::protocol::TAG_FOLLOWUP,
+            "回执正文要认成追问"
+        );
+        assert_eq!(notice_card(&index, b), CARD, "卡号从正文里取得出来");
+        assert!(is_notice(&ui, &index, b), "追问回执要折");
+        assert!(followup_notice(b), "这类行不接展开控件");
+        let block = render_notice(&ui, &index, &[b], 120, false);
+        let out = rows(&block);
+        assert_eq!(out.len(), 1, "折叠后只占一行：{out:?}");
+        assert!(
+            out[0]
+                .trim_start()
+                .starts_with(&format!(">> 追问 {TITLE} · 卡 ")),
+            "形态是 `>> 追问 <卡名> · 卡 <卡号>`：{out:?}"
+        );
+        assert!(out[0].contains(&notice_id(CARD)), "带上卡号：{out:?}");
+        assert!(
+            !out[0].contains("正在执行"),
+            "折叠行只留通知，不留回执全文：{out:?}"
+        );
+        assert!(block.notices.is_empty(), "追问行不登记点击命中区");
+    }
+
+    /// 用户手打的话里恰好带着回执字样、后面还接自己的话：不认成追问，仍走气泡。
+    #[test]
+    fn own_message_that_merely_starts_like_a_receipt_stays_a_bubble() {
+        let mut ui = ui();
+        let text = format!("任务 {CARD} 已带上这条追问继续（状态 running）；未新建卡 我还想说两句");
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "m-2".to_string(),
+                scope: Scope::Room,
+                from: "mac".to_string(),
+                to: None,
+                text,
+                ts: TS,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
+        let b = ui.bubbles.last().expect("气泡");
+        let index = TaskIndex::new(&ui);
+        assert!(!is_notice(&ui, &index, b), "后面接了自己的话就不折");
+        assert!(!followup_notice(b));
     }
 
     /// 自己说的话不折：这条不受上面的标记影响。

@@ -1534,6 +1534,9 @@ pub const TAG_RELAY: &str = "relay";
 /// 任务终态回灌：这类行由写入端标明是系统提示，不是人发言。
 /// 显示端只认这个标记，不再从正文特征反推；地址前缀只是路由，不参与判据。
 pub const TAG_RESULT: &str = "result";
+/// 追问回执：卡收到追问后的那行回执（`任务 <卡号> 正在执行：追问会…`）。
+/// 写入端不改，显示端按正文特征认；折叠行的类别词是「追问」，与派发分开。
+pub const TAG_FOLLOWUP: &str = "followup";
 
 impl Hist {
     /// 标记；人类发言与旧记录为空串。
@@ -1613,7 +1616,32 @@ fn tag_body(text: &str) -> &'static str {
     if t.starts_with("已并入 ") || t.starts_with("上一件事已转任务 ") {
         return TAG_DISPATCH;
     }
+    if followup_receipt(t) {
+        return TAG_FOLLOWUP;
+    }
     ""
+}
+
+/// 追问回执：`任务 <卡号> ` 之后必须正好是 hub 的那句回执尾句。
+/// 判窄一点：同一行后面再跟别的话（用户原话被拼进来的旧记录）就不认，
+/// 宁可漏折也不把用户说的话折走。
+fn followup_receipt(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("任务 ") else {
+        return false;
+    };
+    let Some((id, tail)) = rest.split_once(' ') else {
+        return false;
+    };
+    if !id.contains('-') || id.chars().count() < 6 {
+        return false;
+    }
+    if tail == "正在执行：追问会在它下一次模型调用前插入这一轮"
+        || tail == "正在执行，但执行端连接不在；这条追问已记在任务线，这一轮结束时会带进下一轮"
+        || tail == "在排队：开始执行时会带上这条追问"
+    {
+        return true;
+    }
+    tail.starts_with("已带上这条追问") && tail.ends_with("；未新建卡")
 }
 
 /// 旧记录里能认出来的卡号（`已建卡 <id>`、`任务 <id>`、`已并入 <id>`）；没有时为空串。
@@ -1788,3 +1816,46 @@ mod libc_tm {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARD: &str = "1a24b34746a-1cb";
+
+    /// hub 的四句追问回执都认成追问，卡号从正文里取得出来。
+    #[test]
+    fn followup_receipts_are_recognized() {
+        for tail in [
+            "正在执行：追问会在它下一次模型调用前插入这一轮",
+            "正在执行，但执行端连接不在；这条追问已记在任务线，这一轮结束时会带进下一轮",
+            "在排队：开始执行时会带上这条追问",
+            "已带上这条追问继续（状态 running）；未新建卡",
+        ] {
+            let text = format!("任务 {CARD} {tail}");
+            assert_eq!(legacy_tag(&text), TAG_FOLLOWUP, "{text}");
+            assert_eq!(legacy_task_id(&text), CARD, "{text}");
+        }
+    }
+
+    /// 回执后面再接别的话（用户原话被拼进同一行的旧记录）不认：宁可漏折，也不折走人的话。
+    #[test]
+    fn receipt_with_extra_words_is_not_a_followup() {
+        let text =
+            format!("任务 {CARD} 已带上这条追问继续（状态 running）；未新建卡 我还想说两句");
+        assert_eq!(legacy_tag(&text), "");
+        let text = format!("任务 {CARD} 正在执行：追问会在它下一次模型调用前插入这一轮 补一句");
+        assert_eq!(legacy_tag(&text), "");
+    }
+
+    /// 派发那一档一字不动：旧的派发／建卡回执仍按派发认。
+    #[test]
+    fn dispatch_tags_stay_as_before() {
+        assert_eq!(
+            legacy_tag(&format!("已建卡 {CARD}，结论在卡里")),
+            TAG_DISPATCH
+        );
+        assert_eq!(legacy_tag(&format!("任务 {CARD} 有结果")), TAG_DISPATCH);
+        assert_eq!(legacy_tag("已并入 1a24baaeb90-38"), TAG_DISPATCH);
+    }
+}
