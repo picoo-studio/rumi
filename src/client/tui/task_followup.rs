@@ -18,8 +18,8 @@ use rumi_core::protocol::ClientMsg;
 
 use super::{attachments, composer, paint, UiState};
 
-/// 底栏让出的行数：追问输入 → 分隔线 → 可点控件 → 操作提示。
-const RESERVE: u16 = 4;
+/// 底栏让出的行数：空一行间距 → 追问输入 → 分隔线 → 可点控件 → 操作提示。
+const RESERVE: u16 = 5;
 /// 正文最少保留的行数；低于这个数就不让位，正文优先。
 const MIN_BODY: u16 = 4;
 /// 卡上没有运行体：连发追问合成一次重启，最后一句话打完再等这么久。
@@ -58,7 +58,8 @@ pub(super) fn reserve(area: Rect) -> (Rect, Option<Rect>) {
     (body, Some(strip))
 }
 
-/// 底栏四行的位置：顺序固定，输入 → 分隔线 → 可点控件 → 操作提示。
+/// 底栏四行的位置：顺序固定，输入 → 分隔线 → 可点控件 → 操作提示；
+/// 第 0 行留空当间距，正文与输入行之间不贴着。
 pub(super) struct Rows {
     pub(super) input: Rect,
     pub(super) rule: Rect,
@@ -74,10 +75,10 @@ pub(super) fn rows(strip: Rect) -> Rows {
         ..strip
     };
     Rows {
-        input: row(0),
-        rule: row(1),
-        controls: row(2),
-        hint: row(3),
+        input: row(1),
+        rule: row(2),
+        controls: row(3),
+        hint: row(4),
     }
 }
 
@@ -347,10 +348,11 @@ mod tests {
         assert_eq!(strip.height, RESERVE);
         assert_eq!(body.height + RESERVE, area.height);
         let rows = rows(strip);
-        assert_eq!(rows.input.y, strip.y);
-        assert_eq!(rows.rule.y, strip.y + 1);
-        assert_eq!(rows.controls.y, strip.y + 2);
-        assert_eq!(rows.hint.y, strip.y + 3);
+        // 第 0 行留空当间距，输入行不贴着正文。
+        assert_eq!(rows.input.y, strip.y + 1);
+        assert_eq!(rows.rule.y, strip.y + 2);
+        assert_eq!(rows.controls.y, strip.y + 3);
+        assert_eq!(rows.hint.y, strip.y + 4);
         assert_eq!(rows.hint.y + 1, strip.y + strip.height);
         // 四行都按详情列宽排，宽度一致，不跨到整屏。
         for row in [rows.input, rows.rule, rows.controls, rows.hint] {

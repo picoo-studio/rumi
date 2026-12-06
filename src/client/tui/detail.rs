@@ -203,18 +203,19 @@ pub(super) fn footer_controls(
     frame.render_widget(Paragraph::new(Line::from(spans)), footer);
 }
 
-/// 底栏分隔线：宽度取详情列宽（与输入行同一份留白），字符与样式跟 current 页同源。
+/// 底栏分隔线：宽度取详情列宽，顶到列的两头，字符与样式跟 current 页同源。
+///
+/// 这里不套 `detail_inner`：current 页的线是通栏的，详情页对齐它就顶到列边。
 pub(super) fn rule(frame: &mut Frame, ui: &UiState, row: Rect) {
-    let inner = paint::detail_inner(row);
-    if inner.is_empty() {
+    if row.is_empty() {
         return;
     }
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
+            "─".repeat(row.width as usize),
             Style::default().fg(ui.palette.rule),
         ))),
-        inner,
+        row,
     );
 }
 

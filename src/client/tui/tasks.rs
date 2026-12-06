@@ -3246,7 +3246,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         super::detail::footer_controls(frame, ui, footer, &controls);
     }
     if let Some(strip) = followup_strip {
-        // 底栏四行固定顺序：追问输入 → 分隔线 → 可点控件 → 操作提示。
+        // 底栏固定顺序：空行间距 → 追问输入 → 分隔线 → 可点控件 → 操作提示。
+        // 线顶到详情列两头（跟 current 页一样通栏），其余各行套 detail_inner 留白。
         // 控件行沿用 `footer_controls` 的「已套留白」口径，这里补一次 detail_inner。
         let rows = super::task_followup::rows(strip);
         let hints = detail_hint_line(ui, &task.id);
@@ -4661,4 +4662,5 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
         value.saturating_add(amount).min(max)
     };
 }
+
 
