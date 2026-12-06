@@ -298,21 +298,6 @@ fn runner_restart_data_dir(tokens: &[String]) -> PathBuf {
         .unwrap_or_else(|| data_dir(None))
 }
 
-pub(crate) fn update_runner_candidate(
-    process: &crate::client::device::RuntimeProcessInfo,
-    data: &Path,
-) -> bool {
-    if process.role != "runner" {
-        return false;
-    }
-    let tokens = split_command_tokens(&process.command);
-    let runner_data = runner_restart_data_dir(&tokens);
-    matches!((std::fs::canonicalize(&runner_data), std::fs::canonicalize(data)),
-        (Ok(a), Ok(b)) if a == b)
-        && !crate::update::protected_data_dir(&runner_data)
-        && command_option(&tokens, "--port").as_deref() != Some("18787")
-}
-
 fn process_runner_restart_plan(
     process: &crate::client::device::RuntimeProcessInfo,
     release_binary: &Path,
@@ -1147,10 +1132,6 @@ pub(crate) fn active_running_jobs(data: &Path) -> usize {
     .iter()
     .filter(|record| job_is_running(&record.phase, record.updated_ms, now_ms))
     .count()
-}
-
-fn hub_reload_deferred_reason(active: usize) -> Option<String> {
-    (active > 0).then(|| format!("有 {active} 个 running 任务，hub 延后重启"))
 }
 
 fn note_stale_hub(data: &Path) {

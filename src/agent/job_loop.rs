@@ -116,21 +116,6 @@ pub(crate) fn acceptance_results(
     Ok(None)
 }
 
-pub(crate) fn resume_task(job: &crate::dispatch_log::JobRecord, update: &str) -> String {
-    format!(
-        "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\
-         优先重评这项未完成任务。新消息是条件更新，不代表已经验收。\
-         先确认它是否补齐卡点；条件具备就继续执行并按原任务验收，\
-         仍缺条件或新消息与任务无关则保持 blocked，不盲目重跑，不把新消息的答复当作原任务验收。\
-         用户明确停止或改方向时遵从当前消息。原验收标准不能被摘要或本次答复替代。",
-        job.id,
-        crate::clip_head(&job.task, 6_000),
-        crate::clip_head(&job.result, 1_200),
-        job.from,
-        update,
-    )
-}
-
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
     if input.failed {
         Verdict::Blocked {
@@ -141,10 +126,6 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
     } else {
         Verdict::Pass
     }
-}
-
-pub(crate) fn is_review_followup_noise(_text: &str) -> bool {
-    false
 }
 
 pub(crate) fn task_result_status(text: &str) -> Option<String> {
@@ -166,14 +147,5 @@ pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
 
 pub(crate) fn public_text(text: &str) -> String {
     text.to_string()
-}
-
-fn field(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string()
 }
 

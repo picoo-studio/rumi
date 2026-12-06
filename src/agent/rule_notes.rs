@@ -33,12 +33,6 @@ pub(crate) struct RenderOpts {
 }
 
 impl RenderOpts {
-    pub(crate) fn summary() -> Self {
-        Self {
-            mode: Mode::Summary,
-            ..Self::default()
-        }
-    }
 }
 
 impl Default for RenderOpts {
@@ -52,14 +46,6 @@ impl Default for RenderOpts {
 }
 
 /// 从当前笔记目录组装规则块；失败或没有可展示条目时返回空串。
-pub(crate) fn preamble_block(max_chars: usize) -> String {
-    preamble_block_with(
-        &crate::agent::tools::note::notes_dir(),
-        max_chars,
-        &RenderOpts::default(),
-    )
-}
-
 pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderOpts) -> String {
     if max_chars == 0 {
         return String::new();
@@ -75,10 +61,6 @@ pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderO
 }
 
 /// 摘要形态的旧入口：按篇一行 80 字，保留给需要逐条核对的调用点与测试。
-pub(crate) fn preamble_block_from(notes: &Path, max_chars: usize) -> String {
-    preamble_block_with(notes, max_chars, &RenderOpts::summary())
-}
-
 #[derive(Debug)]
 struct Section {
     title: String,

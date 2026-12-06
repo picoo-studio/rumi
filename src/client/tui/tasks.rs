@@ -212,12 +212,9 @@ pub(super) enum Action {
     AnswerInput,
     AnswerSubmit,
     AnswerOpen,
-    ToggleGoal,
-    ToggleThinking,
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
-    BeginReassign,
     ReassignPick(usize),
     ReassignSubmit,
     ReassignCancel,
@@ -2725,8 +2722,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         }
                         super::task_view::Detail::Meta(_)
                         | super::task_view::Detail::Body(_)
-                        | super::task_view::Detail::Choice(..)
-                        | super::task_view::Detail::AnswerInput
                         | super::task_view::Detail::AnswerSubmit => {}
                         _ => break,
                     }
@@ -2787,7 +2782,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 continue;
             }
-            let mut action = None;
+            // 详情行不再自带动作（Choice/AnswerInput 两行已随未接上的作答入口删除），
+            // 显式标注类型：没有赋值点时推断不出第二个分量。
+            let action: Option<(Action, usize)> = None;
             let rendered;
             let (text, mut style) = match line {
                 Detail::StepsStart => {
@@ -2830,31 +2827,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-                Detail::Choice(index, label) => {
-                    let selected = question
-                        .and_then(|q| q.options.get(*index))
-                        .is_some_and(|option| draft.choice.as_ref() == Some(&option.id));
-                    rendered = format!(
-                        "{} {}. {label}",
-                        if selected { "●" } else { "○" },
-                        index + 1
-                    );
-                    action = Some((Action::AnswerChoice(*index), *index));
-                    (&rendered, Style::default())
-                }
-                Detail::AnswerInput => {
-                    let mut text = draft.text.clone();
-                    if draft.submission.is_none() {
-                        let byte = text
-                            .char_indices()
-                            .nth(draft.cursor)
-                            .map_or(text.len(), |(i, _)| i);
-                        text.insert_str(byte, "▏");
-                    }
-                    rendered = format!("输入：{text}");
-                    action = Some((Action::AnswerInput, question.map_or(0, |q| q.options.len())));
-                    (&rendered, Style::default())
-                }
                 Detail::AnswerSubmit => {
                     // 正文只留状态，不留按钮：作答入口统一在底部操作区。
                     let waiting = draft.sent_ms.is_some_and(|sent| {
@@ -2929,7 +2901,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             body.strip_prefix("· ").unwrap_or(body)
                         );
                     }
-                    Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit => {
+                    Detail::AnswerSubmit => {
                         let lead = if current_step_last { "  " } else { "│ " };
                         text = format!("{lead}{}  {text}", " ".repeat(dot_column - 2));
                     }
@@ -2962,7 +2934,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 {
                     dot_column + 2
                 }
-                Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit if in_steps => {
+                Detail::AnswerSubmit if in_steps => {
                     dot_column + 2
                 }
                 _ => 0,
@@ -4234,9 +4206,6 @@ pub(super) fn click_modified(
         }
         Some(Action::CronToggle) => super::cron::toggle_key(ui, net),
         Some(Action::CronRunTask) => super::cron::open_latest_task(ui),
-        Some(Action::ToggleGoal) => toggle_goal(ui),
-        Some(Action::ToggleThinking) => toggle_thinking(ui),
-        Some(Action::BeginReassign) => begin_reassign(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);

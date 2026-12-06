@@ -622,53 +622,6 @@ pub(super) fn open_latest_task(ui: &mut UiState) {
     }
 }
 
-pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
-    let st = &mut ui.tasks.cron;
-    if !st.list.contains((x, y).into()) {
-        return false;
-    }
-    if let Some((_, id)) = st
-        .hits
-        .iter()
-        .find(|(rect, _)| rect.contains((x, y).into()))
-    {
-        st.selected = Some(id.clone());
-        st.detail_scroll = 0;
-    }
-    true
-}
-
-pub(super) fn wheel(
-    ui: &mut UiState,
-    x: u16,
-    y: u16,
-    kind: crossterm::event::MouseEventKind,
-) -> bool {
-    use crossterm::event::MouseEventKind;
-    let st = &mut ui.tasks.cron;
-    if st.list.contains((x, y).into()) {
-        match kind {
-            MouseEventKind::ScrollUp => move_selection(ui, -1),
-            MouseEventKind::ScrollDown => move_selection(ui, 1),
-            _ => return true,
-        }
-        return true;
-    }
-    if !st.detail.contains((x, y).into()) {
-        return false;
-    }
-    match kind {
-        MouseEventKind::ScrollDown => {
-            st.detail_scroll = st.detail_scroll.saturating_add(3).min(st.detail_max);
-        }
-        MouseEventKind::ScrollUp => {
-            st.detail_scroll = st.detail_scroll.saturating_sub(3);
-        }
-        _ => return true,
-    }
-    true
-}
-
 /// `/cron` 打开 Ruminations 的定时段；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
 pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     use crate::agent::cron_wizard::{Step, Wizard};

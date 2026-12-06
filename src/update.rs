@@ -1,8 +1,7 @@
 //! Shared CLI/TUI update and reload helpers.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 const RUMI_BIN_NAME: &str = "rumi";
@@ -15,10 +14,6 @@ fn short_sha(sha: &str) -> &str {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UpdateOptions {
     pub restart: bool,
-}
-
-pub(crate) fn run() -> Result<String, String> {
-    run_with_options(UpdateOptions::default())
 }
 
 pub(crate) fn run_with_options(options: UpdateOptions) -> Result<String, String> {
@@ -37,14 +32,6 @@ pub(crate) fn run_at_with_options(data: &Path, options: UpdateOptions) -> Result
         None,
         options,
     )
-}
-
-pub(crate) fn run_target(
-    data: &Path,
-    cwd: &Path,
-    expected: Option<&str>,
-) -> Result<String, String> {
-    run_target_with_options(data, cwd, expected, UpdateOptions::default())
 }
 
 pub(crate) fn run_target_with_options(
@@ -327,116 +314,6 @@ fn hub_action(data: &Path, meta: &crate::cli::HubMeta, binary: &Path) -> Result<
         return Ok(HubAction::Unchanged);
     }
     Ok(HubAction::Deferred)
-}
-
-fn request_hub(
-    binary: &Path,
-    data: &Path,
-    connection: Option<(&str, u16, &str)>,
-) -> Result<String, String> {
-    if connection
-        .is_some_and(|(host, port, _)| !crate::cli::is_loopback(host) || protected_hub(data, port))
-    {
-        return Ok("无需（远端或 18787，已跳过）".into());
-    }
-    let Some(meta) = crate::cli::read_hub_meta(data) else {
-        return Ok("无需（非本机 hub）".into());
-    };
-    match hub_action(data, &meta, binary)? {
-        HubAction::Skip => return Ok("无需（受保护或缺少启动配置，已跳过）".into()),
-        HubAction::Unchanged => return Ok("无需".into()),
-        HubAction::Deferred => {}
-    }
-    let launch = meta.launch.as_ref().ok_or("缺少 hub 启动配置")?;
-    if connection.is_some_and(|(_, port, _)| port != launch.port) {
-        return Err("hub.json 端口与当前连接不符，未重启".into());
-    }
-    let processes = crate::client::device::collect_runtime_processes(data)?;
-    let process = processes
-        .iter()
-        .find(|process| process.pid == meta.pid && process.role == "hub")
-        .ok_or("hub.json PID 不属于本机 hub，未重启")?;
-    let tokens = crate::cli::split_command_tokens(&process.command);
-    let token = if let Some((_, _, token)) = connection {
-        token.to_owned()
-    } else {
-        match launch
-            .token_file
-            .clone()
-            .or_else(|| crate::cli::command_option(&tokens, "--token-file").map(PathBuf::from))
-        {
-            Some(path) => std::fs::read_to_string(path)
-                .map_err(|e| format!("读取 hub token 文件失败：{e}"))?,
-            None => crate::cli::command_option(&tokens, "--token").unwrap_or_default(),
-        }
-    };
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data.join("reload.log"))
-        .map_err(|e| e.to_string())?;
-    let mut command = Command::new(binary);
-    command
-        .arg("__reload-hub")
-        .arg(data)
-        .arg(meta.pid.to_string())
-        .arg(&meta.build)
-        .arg(&process.started_at)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(log);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("启动延后重载失败：{e}"))?;
-    let result = child
-        .stdin
-        .take()
-        .ok_or("无法写入重载凭据")?
-        .write_all(token.as_bytes());
-    if let Err(error) = result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("传递重载凭据失败：{error}"));
-    }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(data.join("reload.lock"))
-        .map_err(|e| e.to_string())?;
-    for _ in 0..40 {
-        match lock.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Ok("延后（空闲后重启）".into());
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
-            Ok(()) => lock.unlock().map_err(|e| e.to_string())?,
-        }
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            if !status.success() {
-                return Err(format!("延后重载进程失败：{status}，详见 reload.log"));
-            }
-            let current = crate::cli::read_hub_meta(data).ok_or("重载后缺少 hub.json")?;
-            if current.pid != meta.pid {
-                return Ok("已重启".into());
-            }
-            return Err("延后重载未接管，详见 reload.log".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    child
-        .kill()
-        .map_err(|e| format!("停止未就绪重载进程失败：{e}"))?;
-    child.wait().map_err(|e| e.to_string())?;
-    Err("延后重载进程未在 2 秒内就绪，已停止".into())
 }
 
 pub(crate) async fn worker(args: &[String]) -> Result<(), String> {

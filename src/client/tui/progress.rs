@@ -105,14 +105,6 @@ fn scope_tag(scope: Scope) -> u8 {
     }
 }
 
-pub(super) fn managed(ui: &UiState, bubble: &Bubble) -> bool {
-    bubble.kind == Kind::Llm
-        && bubble
-            .job_id
-            .as_deref()
-            .is_some_and(|id| managed_job(ui, id))
-}
-
 pub(super) fn managed_job(ui: &UiState, id: &str) -> bool {
     ui.progress.jobs.contains(id) || ui.tasks.records().iter().any(|task| task.job_id == id)
 }

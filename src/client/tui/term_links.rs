@@ -27,19 +27,11 @@ const ACTIVE_QUESTIONS: usize = 2;
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
-enum ExternalOpenMode {
-    Default,
-    Copy,
-}
-
-#[derive(Clone, Copy)]
 struct ExternalLinkOps {
-    copy_command: fn(&str) -> Result<(), String>,
     open_command_in_terminal: fn(&str) -> Result<(), String>,
 }
 
 const EXTERNAL_LINK_OPS: ExternalLinkOps = ExternalLinkOps {
-    copy_command: copy_command_clipboard,
     open_command_in_terminal: open_command_new_terminal,
 };
 
@@ -85,17 +77,12 @@ pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
 }
 
 pub(super) fn open_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {
-    open_task_external_with(ui, open, ExternalOpenMode::Default, &EXTERNAL_LINK_OPS)
-}
-
-pub(super) fn copy_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {
-    open_task_external_with(ui, open, ExternalOpenMode::Copy, &EXTERNAL_LINK_OPS)
+    open_task_external_with(ui, open, &EXTERNAL_LINK_OPS)
 }
 
 fn open_task_external_with(
     ui: &mut UiState,
     open: &str,
-    mode: ExternalOpenMode,
     ops: &ExternalLinkOps,
 ) -> Result<(), String> {
     let value = open.trim();
@@ -109,18 +96,9 @@ fn open_task_external_with(
         ui.toast = "由终端打开：Cmd/Ctrl+点击标签；捕获冲突可用 RUMI_NO_MOUSE=1 rumi".into();
         return Ok(());
     }
-    match mode {
-        ExternalOpenMode::Copy => {
-            (ops.copy_command)(value)?;
-            ui.toast = "已复制命令".into();
-            Ok(())
-        }
-        ExternalOpenMode::Default => {
-            (ops.open_command_in_terminal)(value)?;
-            ui.toast = "已在新终端窗口打开".into();
-            Ok(())
-        }
-    }
+    (ops.open_command_in_terminal)(value)?;
+    ui.toast = "已在新终端窗口打开".into();
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -135,13 +113,6 @@ fn spawn_command(program: &str, args: &[&str]) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("启动 {program} 失败: {error}"))
-}
-
-fn copy_command_clipboard(command: &str) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
-    clipboard
-        .set_text(command.to_string())
-        .map_err(|e| format!("复制命令失败: {e}"))
 }
 
 #[cfg(target_os = "macos")]

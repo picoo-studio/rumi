@@ -840,12 +840,6 @@ fn public_ip_cache() -> &'static Mutex<HashMap<String, (tokio::time::Instant, St
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn clear_public_ip_probe_cache() {
-    if let Ok(mut cache) = public_ip_cache().lock() {
-        cache.clear();
-    }
-}
-
 pub(crate) fn extract_failure_reason(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.is_empty() {

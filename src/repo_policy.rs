@@ -82,66 +82,6 @@ pub(crate) fn preflight(repo: &Path, task_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn verify_commit(
-    repo: &Path,
-    task: &str,
-    sha: &str,
-    message: &str,
-    files: &[String],
-) -> Result<(), String> {
-    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|ch| ch.is_ascii_hexdigit()) {
-        return Err("提交回执须使用完整 Git SHA".into());
-    }
-    let _ = git(repo, &["fetch", "origin", "--prune"]);
-    let subject = git_text(repo, &["show", "-s", "--format=%s", sha])?;
-    if subject != message
-        || !message.contains(task)
-        || !message
-            .chars()
-            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
-    {
-        return Err("提交回执须匹配真实中文标题并包含任务卡号".into());
-    }
-    let changed = git(
-        repo,
-        &[
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "-z",
-            sha,
-        ],
-    )?;
-    let mut actual = changed
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| {
-            std::str::from_utf8(path)
-                .map(str::to_string)
-                .map_err(|_| "提交路径不是 UTF-8".to_string())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut reported = files.to_vec();
-    actual.sort();
-    reported.sort();
-    if actual.is_empty() || actual != reported {
-        return Err("提交回执文件清单与真实提交不一致".into());
-    }
-    git(
-        repo,
-        &[
-            "merge-base",
-            "--is-ancestor",
-            sha,
-            "refs/remotes/origin/main",
-        ],
-    )
-    .map_err(|_| "未推送到 origin/main 的改动不算进度，不能标 done".to_string())?;
-    Ok(())
-}
-
 pub(crate) fn prepare_task_worktree(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
     let data = crate::cli::data_dir(crate::data_dir().and_then(Path::to_str));
     prepare_with_data(repo_root, task_id, &data)

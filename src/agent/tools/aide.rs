@@ -108,10 +108,6 @@ impl Tool for Aide {
     }
 }
 
-pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
-    call_async_task(args, None).await
-}
-
 pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let action: Action = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;

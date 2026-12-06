@@ -227,11 +227,6 @@ impl State {
         }
     }
 
-    pub(super) fn set_entries(&mut self, entries: Vec<Entry>) {
-        self.frozen = true;
-        self.replace_entries(entries);
-    }
-
     fn replace_entries(&mut self, entries: Vec<Entry>) {
         self.entries = entries;
         sort_entries(&mut self.entries);

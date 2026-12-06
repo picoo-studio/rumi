@@ -86,20 +86,6 @@ pub(super) fn terminal_line(job: &Job, full: &str, fallback: &str) -> String {
     }
 }
 
-pub(super) fn canon_agent(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if rumi_core::protocol::is_device_agent_target(name) {
-        return Some(name.to_string());
-    }
-    if rumi_core::protocol::is_rumi(name) {
-        return Some(RUMI.to_string());
-    }
-    valid_name(name).then(|| name.to_string())
-}
-
 pub(super) fn shown_runner(job: &Job) -> String {
     if job.rumi && !rumi_core::protocol::is_device_agent_target(&job.runner) {
         RUMI.to_string()

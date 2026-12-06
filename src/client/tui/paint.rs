@@ -10,9 +10,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(super) const PROMPT: &str = "❯ ";
 /// 1 列内容间距 + 1 列滚动条 + 1 列右边距。
 pub(super) const SCROLLBAR_RESERVE: u16 = 3;
-/// 左栏列表行的正文起始列：选中标记 2 列 + 状态字符 1 列 + 间隔 1 列。
-/// Cron / Tasks / Notes 三段共用，各自的标记都在这一列对齐。
-pub(super) const LIST_LEAD: usize = 4;
 /// 详情正文左右各留的空白列数（右侧滚动条预留另计）。
 pub(super) const DETAIL_PAD_X: u16 = 2;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。

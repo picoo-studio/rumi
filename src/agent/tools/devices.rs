@@ -29,15 +29,6 @@ type HubDispatch =
 static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
 const WAIT: Duration = Duration::from_secs(8);
 
-pub(crate) fn configure(host: &str, port: u16, token: &str) {
-    CONNECTION.get_or_init(|| Connection {
-        host: host.into(),
-        port,
-        token: token.into(),
-        owner: Mutex::new(String::new()),
-    });
-}
-
 pub(crate) fn set_owner(name: &str) {
     if let Some(connection) = CONNECTION.get() {
         *connection.owner.lock().unwrap() = name.into();

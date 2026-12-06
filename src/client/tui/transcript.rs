@@ -225,17 +225,6 @@ impl Cache {
         }
     }
 
-    /// （命中，重建）段数，测速和测试用。
-    pub(super) fn stats(&self) -> (u64, u64) {
-        let inner = self.inner.borrow();
-        (inner.hits, inner.misses)
-    }
-
-    pub(super) fn reset_stats(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.hits = 0;
-        inner.misses = 0;
-    }
 }
 
 struct Builder<'a> {
@@ -355,7 +344,6 @@ pub(super) struct NoticeMark {
     pub col: u16,
     pub w: u16,
     pub key: u64,
-    pub task_id: String,
 }
 
 #[derive(Clone)]
@@ -762,7 +750,6 @@ fn render_notice(ui: &UiState, b: &Bubble, cols: usize, open: bool) -> Block {
             col: 0,
             w: cols.min(u16::MAX as usize) as u16,
             key: notice_key(b),
-            task_id: card,
         }],
     }
 }

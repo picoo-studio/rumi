@@ -179,8 +179,6 @@ pub struct CreatedSession {
         alias = "ws_url"
     )]
     pub magic_link: Option<String>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
 }
 
 impl Client {
@@ -867,7 +865,6 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
         return Ok(CreatedSession {
             session_id,
             magic_link,
-            extra: serde_json::Map::new(),
         });
     }
     if contains_any_key(&data, &["sessionId", "session_id"]) || magic_link.is_some() {

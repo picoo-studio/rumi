@@ -25,7 +25,6 @@ pub(super) struct JobReq {
     pub(super) reissue: bool,
     pub(super) voice: String,
     pub(super) prior: String,
-    pub(super) duty: String,
     pub(super) chat: bool,
     pub(super) task: bool,
     pub(super) foreground: bool,
@@ -54,7 +53,7 @@ impl JobReq {
             review,
             voice,
             prior,
-            duty,
+            duty: _,
             chat,
             task,
             foreground,
@@ -90,7 +89,6 @@ impl JobReq {
             reissue: false,
             voice,
             prior,
-            duty,
             chat,
             task,
             foreground,
@@ -534,36 +532,6 @@ fn resolve_rumi_tool_access(
 }
 
 pub(super) fn light_chat(job: &JobReq, asked: &str) -> bool {
-    let _ = (job, asked);
-    false
-}
-
-pub(super) fn chat_context(job: &JobReq) -> Option<bool> {
-    if job.review || !job.images.is_empty() || !job.prior.is_empty() || !job.voice.is_empty() {
-        return None;
-    }
-    let mut has_tasks = false;
-    for line in &job.transcript {
-        if line.from != crate::hub::TASK_FROM {
-            continue;
-        }
-        let Ok(state) = serde_json::from_str::<serde_json::Value>(&line.text) else {
-            return None;
-        };
-        if state["related_task"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-        {
-            return None;
-        }
-        has_tasks |= state["tasks"]
-            .as_array()
-            .is_none_or(|tasks| !tasks.is_empty());
-    }
-    Some(has_tasks)
-}
-
-pub(super) fn local_chat_candidate(job: &JobReq, asked: &str) -> bool {
     let _ = (job, asked);
     false
 }

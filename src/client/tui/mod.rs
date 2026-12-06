@@ -947,7 +947,7 @@ fn frame_wait(drawn_at: Option<Instant>) -> Duration {
         .unwrap_or_default()
 }
 
-pub(super) fn handle_cmd(
+fn handle_cmd(
     ui: &mut UiState,
     text: &str,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,

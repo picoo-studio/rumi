@@ -286,13 +286,6 @@ pub fn verify(data: &Path, root: &Path) -> Result<Vec<Entry>, String> {
     Ok(index)
 }
 
-/// 第 5 步（数据部分）：校验通过后删任务自己的 t/、out/ 文件，记录标 deleted + archived。
-/// 共享日志不动。调用方先经 hub 删除（cleared），这里再落盘。返回移除的任务数。
-pub fn remove(data: &Path, root: &Path) -> Result<usize, String> {
-    let index = verify(data, root)?;
-    remove_verified(data, root, &index)
-}
-
 /// 同 [`remove`]，但复用调用方已校验过的索引。
 ///
 /// 调用方先经 hub 删除再落盘，hub 会改写任务记录（`deleted` / `updated_ms`），

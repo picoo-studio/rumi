@@ -5,11 +5,6 @@
 
 use super::*;
 
-pub(super) fn spawn_freshness(inner: &Arc<Mutex<Inner>>, cwd: PathBuf) {
-    let _ = inner;
-    let _ = cwd;
-}
-
 pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
     for key in resources {

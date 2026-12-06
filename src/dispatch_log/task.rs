@@ -152,15 +152,6 @@ pub fn infer_priority(text: &str) -> i32 {
     PriorityTier::P1.scheduler_value()
 }
 
-pub fn priority_from_code(code: i32) -> Option<i32> {
-    match code {
-        0 => Some(PriorityTier::P0.scheduler_value()),
-        1 => Some(PriorityTier::P1.scheduler_value()),
-        2 => Some(PriorityTier::P2.scheduler_value()),
-        _ => None,
-    }
-}
-
 fn aide_session_ids_from_text(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     for token in text.split_whitespace().map(|token| {
@@ -745,41 +736,6 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     save_snapshot(data, rec)
 }
 
-pub fn file_manually(
-    data: &Path,
-    id: &str,
-    para: super::filing::Para,
-    bucket: &str,
-) -> std::io::Result<()> {
-    if bucket.len() > 200
-        || bucket.chars().any(char::is_control)
-        || (para != super::filing::Para::Inbox && bucket.trim().is_empty())
-    {
-        return Err(std::io::Error::other(
-            "bucket 不合法（最长200字节、不能含控制字符，非 inbox 不可为空）",
-        ));
-    }
-    let _lock = snapshot_lock(data, id)?;
-    let mut rec = load_disk(data, id).ok_or_else(|| std::io::Error::other("任务不存在"))?;
-    rec.filing = Some(super::filing::Filing {
-        para,
-        bucket: bucket.trim().into(),
-        confidence: 100,
-        source: super::filing::Source::Manual,
-        closed_at: rec.filing.as_ref().map_or_else(
-            || {
-                if super::filing::terminal(&rec) {
-                    rumi_core::protocol::now_ms()
-                } else {
-                    0
-                }
-            },
-            |f| f.closed_at,
-        ),
-    });
-    save_snapshot(data, rec)
-}
-
 pub(crate) fn bind_aide(
     data: &Path,
     id: &str,
@@ -1197,10 +1153,6 @@ pub fn display_steps(rec: &TaskRecord) -> &[TaskStep] {
     }
 }
 
-pub fn merged_ids(data: &Path) -> std::collections::HashSet<String> {
-    all(data).into_iter().flat_map(|r| r.merged_from).collect()
-}
-
 pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String> {
     let mut sources = std::collections::HashSet::new();
     let mut pending = vec![id.to_string()];
@@ -1214,23 +1166,6 @@ pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String>
         }
     }
     sources
-}
-
-/// 并卡已下线（保留签名只为旧调用点编译）。
-///
-/// 理由：「把新要求塞进存量任务」的正确做法是 [`merge_requirement`] / [`seed_requirement`]，
-/// 它只动 goal 不动任务身份；而并卡会把两条线的产出搅进同一张卡，`merged_from`
-/// 只能查血缘、不能自动拆回，一条命令退不回原状。原实现见本提交的父版本，
-/// 旧任务的 `merged_from` 字段与血缘读取（`merge_sources`）均保留。
-pub fn merge(
-    _data: &Path,
-    _who: &str,
-    _goal: &str,
-    _runner: &str,
-    _to: Option<&str>,
-    _ids: &[String],
-) -> Result<TaskRecord, String> {
-    Err("并卡已下线：请用续派新增要求，或另开独立任务".into())
 }
 
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。

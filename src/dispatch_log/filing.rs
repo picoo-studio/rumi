@@ -16,13 +16,6 @@ pub enum Para {
     Archive,
 }
 
-impl Para {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        serde_json::from_value(serde_json::Value::String(text.into()))
-            .map_err(|_| "para 必须是 inbox|project|area|resource|archive".into())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {

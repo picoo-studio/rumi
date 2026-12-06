@@ -113,14 +113,6 @@ impl Inner {
             }
         }
     }
-
-    pub(super) fn apply_freshness(&mut self, sha: &str) {
-        if sha.is_empty() {
-            return;
-        }
-        let _ = sha;
-        self.fanout(&self.presence(), None);
-    }
 }
 
 struct Endpoint {

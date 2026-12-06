@@ -738,16 +738,6 @@ pub(crate) fn device_roles(data: &Path, device: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn device_has_role(data: &Path, device: &str, role: &str) -> bool {
-    let role = normalize_role(role);
-    if role.is_empty() {
-        return false;
-    }
-    device_roles(data, device)
-        .iter()
-        .any(|current| current == &role)
-}
-
 pub(crate) fn set_device_roles(
     data: &Path,
     device: &str,
@@ -893,14 +883,6 @@ pub(crate) fn save_mcp_config(data: &Path, config: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("保存 MCP 配置失败: {e}")
     })
-}
-
-pub(crate) fn apply_mcp_config(data: &Path, config: Option<&str>) -> Result<(), String> {
-    let _ = data;
-    if let Some(config) = config {
-        validate_mcp_config(config)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn import_mcp_config_if_missing(data: &Path, config: &str) -> Result<bool, String> {

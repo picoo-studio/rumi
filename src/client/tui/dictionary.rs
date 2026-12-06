@@ -90,27 +90,12 @@ type NoteCache = (NoteSign, Vec<DictEntry>);
 type NoteNameCache = (NoteSign, Vec<String>);
 
 impl Dictionary {
-    pub(super) fn parse(markdown: &str) -> Self {
-        Self {
-            entries: finish_entries(parse_entries(markdown)),
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// 内容指纹：词条库变了，正文的缓存段落就要重算。
     pub(super) fn fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.entries.hash(&mut hasher);
         hasher.finish()
-    }
-
-    pub(super) fn entries(&self) -> &[DictEntry] {
-        &self.entries
     }
 
     /// `#` 补全：忽略大小写按词条名前缀过滤；空前缀返回全部，按词条名排序。

@@ -107,7 +107,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
             y: work.y.saturating_add((m.line - start) as u16),
             w: m.w,
             key: m.key,
-            task_id: m.task_id,
         })
         .collect();
 

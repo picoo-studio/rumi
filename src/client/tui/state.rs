@@ -168,8 +168,6 @@ pub(super) struct NoticeHit {
     pub(super) w: u16,
     /// 通知的稳定键，对应 `UiState::notice_open`。
     pub(super) key: u64,
-    /// 卡号；空串表示这条通知没卡。
-    pub(super) task_id: String,
 }
 
 /// 开关 `notes.inline_links`：任务详情与笔记详情的行内链接，默认开。

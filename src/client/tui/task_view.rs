@@ -123,8 +123,6 @@ pub(super) enum Detail {
     Meta(String),
     StepsStart,
     Step(StepStatus, String),
-    Choice(usize, String),
-    AnswerInput,
     AnswerSubmit,
     Blank,
 }
