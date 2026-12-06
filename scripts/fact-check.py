@@ -53,8 +53,21 @@ BUDGET_CHARS = budget_chars()
 PREAMBLE_HEADER = "## 规则笔记\n"
 PREAMBLE_HINT = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n"
 SUMMARY_MAX_CHARS = 80
-# 与 rule_notes.rs 的 SECTION_LEAD_MAX_CHARS 一致：章节首句截断长度。
-SECTION_LEAD_MAX = 28
+def section_lead_max() -> int:
+    """章节首句截断从代码常量读，别在这里抄一份——抄了就是下一个漂移源。"""
+    path = os.path.join(REPO, "src/agent/local_model.rs")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return 28
+    m = re.search(r"DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = ([\d_]+)", text)
+    if not m:
+        return 28
+    return int(m.group(1).replace("_", ""))
+
+
+SECTION_LEAD_MAX = section_lead_max()
 CHINESE_NUMERALS = "一二三四五六七八九十"
 RETIRED_STATUS = {"obsolete", "void", "voided", "retired", "deprecated", "cancelled",
                   "canceled", "作废", "已作废", "已归档", "归档"}

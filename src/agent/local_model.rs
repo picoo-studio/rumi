@@ -148,14 +148,19 @@ fn default_compact_at_tokens() -> u64 {
     DEFAULT_COMPACT_AT_TOKENS
 }
 
-/// 规则块注入上限。两种形态实测（2026-12-06，18 篇 R-、112 个序号章节）：
-/// - outline（默认）：全量 4758 字；只出章节名 1808 字。5600 装得下全量并留 842 余量（够再加三篇）。
-/// - summary（旧形态）：1379 字，一篇一行 80 字。
+/// 规则块注入上限。两种形态实测（2026-12-06，17 篇 R-、130 个序号章节）：
+/// - outline（默认，章节标题写判据、首句关掉）：3912 字，17 篇全进，余 1688。
+/// - outline 带首句（`lead` = 28）：5561 字，装不下 17 篇，尾两篇被整篇丢。
+/// - summary（旧形态）：一篇一行 80 字。
 /// 加一篇约 +200～300 字，超预算从末尾整篇丢，所以上限要按「篇数×每篇条目」估，不按篇数估。
 pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
 
 pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
-pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 28;
+/// 章节首句截断：0 ＝ 条目只出章节标题。
+///
+/// 标题已写成判据句（`## 一、<触发条件＋动作>`），首句只是重复，带上去既占预算又把
+/// 标题截成半句；关掉后每行都是一条完整判据，且 17 篇全进。
+pub(crate) const DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS: u64 = 0;
 
 impl ChatConfig {
     /// 规则笔记开场注入的形态与范围；读 JSON 时坏值不报错，退回 outline。
