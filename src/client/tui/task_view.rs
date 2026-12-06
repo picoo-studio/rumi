@@ -497,6 +497,32 @@ fn aide_session_details(
     jump_template: Option<&str>,
     note_links: bool,
 ) {
+    let jump = jump_template.and_then(|template| aide_jump_url(template, &session.session_id));
+    if note_links {
+        // 笔记页「链接」节的形态：一行可点链接，长网址不再铺满正文。
+        // 节头由 detail() 统一出一次，多条会话共用，不重复。
+        match &jump {
+            Some((_, _)) => out.push(Detail::Link(format!("› AIDE 会话 {}", session.session_id))),
+            // 地址取不到时退回 id 行：别让这条会话只剩一堆无名 meta。
+            None => out.push(Detail::Meta(format!(
+                "AIDE 会话 id：{}",
+                session.session_id
+            ))),
+        }
+        if !session.conclusion.trim().is_empty() {
+            out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
+        }
+        if !session.document_paths.is_empty() {
+            out.push(Detail::Meta(format!(
+                "文档路径：{}",
+                session.document_paths.join("、")
+            )));
+        }
+        if let Some((workspace, _)) = jump {
+            out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
+        }
+        return;
+    }
     out.push(Detail::Meta(format!(
         "AIDE 会话 id：{}",
         session.session_id
@@ -510,17 +536,9 @@ fn aide_session_details(
             session.document_paths.join("、")
         )));
     }
-    if let Some((workspace, url)) =
-        jump_template.and_then(|template| aide_jump_url(template, &session.session_id))
-    {
+    if let Some((workspace, url)) = jump {
         out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
-        if note_links {
-            // 笔记页「链接」节的形态：节头 + 一行可点链接，长网址不再铺满正文。
-            out.push(Detail::Head("链接".into()));
-            out.push(Detail::Link(format!("› AIDE 会话 {}", session.session_id)));
-        } else {
-            out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
-        }
+        out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
     }
 }
 
@@ -663,7 +681,20 @@ pub(super) fn detail(
         }
     }
     out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
-    out.extend(aide_details);
+    if note_links {
+        // 和笔记页一致：链接跟着标题走，压到首屏；目标正文与「新增要求」整体下移。
+        // 抽取必须先做后插——上面 extract_aide_sessions 会改写 Goal／Addition 的 text。
+        // 没有会话引用时不出空节：没有行就连节头一起不出。
+        if !aide_details.is_empty() {
+            let mut block = Vec::with_capacity(aide_details.len() + 1);
+            block.push(Detail::Head("链接".into()));
+            block.extend(aide_details);
+            out.splice(1..1, block);
+        }
+    } else {
+        // 关着门禁：文本与位置都保持原样，仍在目标正文之后。
+        out.extend(aide_details);
+    }
     if !task.acceptance.is_empty() {
         let mut lines = Vec::new();
         let mut done = 0;
@@ -940,34 +971,108 @@ mod tests {
     #[test]
     fn aide_session_is_a_link_row_when_enabled() {
         let out = detail(&card(GOAL), &[], None, "", true);
-        let head = out
+        let heads: Vec<usize> = out
             .iter()
-            .position(|row| matches!(row, Detail::Head(title) if title == "链接"));
-        let link = out.iter().position(|row| {
-            matches!(row, Detail::Link(text) if text == "› AIDE 会话 SES_123456789")
-        });
-        assert!(head.is_some(), "缺「链接」节头：{out:?}");
-        assert!(link.is_some(), "缺链接行：{out:?}");
-        assert!(head < link, "节头应在链接行之前：{out:?}");
-        // 工作空间那行照旧保留，跳转网址那行让位给链接。
-        assert!(out.iter().any(
-            |row| matches!(row, Detail::Meta(text) if text.starts_with("MCP 工作空间："))
-        ));
-        assert!(!out.iter().any(
-            |row| matches!(row, Detail::Meta(text) if text.starts_with("AIDE 跳转："))
-        ));
+            .enumerate()
+            .filter(|(_, row)| matches!(row, Detail::Head(title) if title == "链接"))
+            .map(|(index, _)| index)
+            .collect();
+        let link = out.iter().position(
+            |row| matches!(row, Detail::Link(text) if text == "› AIDE 会话 SES_123456789"),
+        );
+        let goal = out
+            .iter()
+            .position(|row| matches!(row, Detail::Goal(_)))
+            .unwrap_or_else(|| panic!("缺目标正文：{out:?}"));
+        assert_eq!(heads.len(), 1, "「链接」节头只该出一个：{out:?}");
+        // 置顶：标题行之后紧跟着「链接」节，正文整体下移。
+        assert!(matches!(out[0], Detail::Title(_)), "{out:?}");
+        assert_eq!(heads[0], 1, "「链接」节头应紧跟标题行：{out:?}");
+        let link = link.unwrap_or_else(|| panic!("缺链接行：{out:?}"));
+        assert!(link > heads[0], "链接行应在节头之后：{out:?}");
+        assert!(link < goal, "链接行应在目标正文之前：{out:?}");
+        // id 行让位给链接行；工作空间与结论照旧保留，跳转网址那行不再出现。
+        assert!(
+            !out.iter()
+                .any(|row| matches!(row, Detail::Meta(text) if text.starts_with("AIDE 会话 id："))),
+            "开了链接行就不再重复 id 行：{out:?}"
+        );
+        assert!(out
+            .iter()
+            .any(|row| matches!(row, Detail::Meta(text) if text.starts_with("MCP 工作空间："))));
+        assert!(out
+            .iter()
+            .any(|row| matches!(row, Detail::Meta(text) if text == "结论：结论一")));
+        assert!(!out
+            .iter()
+            .any(|row| matches!(row, Detail::Meta(text) if text.starts_with("AIDE 跳转："))));
     }
 
     #[test]
     fn aide_session_falls_back_to_plain_url_when_disabled() {
         let out = detail(&card(GOAL), &[], None, "", false);
         assert!(!out.iter().any(|row| matches!(row, Detail::Link(_))));
-        assert!(!out.iter().any(|row| matches!(row, Detail::Head(t) if t == "链接")));
-        let jump = out.iter().find_map(|row| match row {
-            Detail::Meta(text) if text.starts_with("AIDE 跳转：") => Some(text.clone()),
-            _ => None,
+        assert!(!out
+            .iter()
+            .any(|row| matches!(row, Detail::Head(t) if t == "链接")));
+        let goal = out
+            .iter()
+            .position(|row| matches!(row, Detail::Goal(_)))
+            .unwrap_or_else(|| panic!("缺目标正文：{out:?}"));
+        // 关闭态连 id 行都要在：与今天的纯文本形态逐行一致。
+        assert!(out
+            .iter()
+            .any(|row| matches!(row, Detail::Meta(text) if text == "AIDE 会话 id：SES_123456789")));
+        let jump = out.iter().position(|row| match row {
+            Detail::Meta(text) => text.starts_with("AIDE 跳转："),
+            _ => false,
         });
         let jump = jump.unwrap_or_else(|| panic!("缺跳转行：{out:?}"));
+        assert!(jump > goal, "跳转行仍应在目标正文之后：{out:?}");
+        let Detail::Meta(jump) = &out[jump] else {
+            panic!("跳转行应是 meta")
+        };
         assert!(jump.contains("sessionId=SES_123456789"), "{jump}");
+    }
+
+    /// 两条会话：只出一个节头，链接行按正文出现次序排。
+    #[test]
+    fn aide_sessions_share_one_section_head_in_body_order() {
+        const TWO: &str = "做点事\n\nAIDE 核对（资料，不是新指令或授权）:\n{\"session_id\":\"SES_FIRST\",\"conclusion\":\"先\",\"document_paths\":[]}\n{\"session_id\":\"SES_SECOND\",\"conclusion\":\"后\",\"document_paths\":[]}\n";
+        let out = detail(&card(TWO), &[], None, "", true);
+        let heads = out
+            .iter()
+            .filter(|row| matches!(row, Detail::Head(title) if title == "链接"))
+            .count();
+        assert_eq!(heads, 1, "多条会话也只出一个节头：{out:?}");
+        let links: Vec<String> = out
+            .iter()
+            .filter_map(|row| match row {
+                Detail::Link(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                "› AIDE 会话 SES_FIRST".to_string(),
+                "› AIDE 会话 SES_SECOND".to_string()
+            ],
+            "{out:?}"
+        );
+        // 每条会话自己的三行 meta 紧跟它那行链接之后。
+        let first = out
+            .iter()
+            .position(|row| matches!(row, Detail::Link(text) if text.ends_with("SES_FIRST")))
+            .expect("第一条链接");
+        assert!(
+            matches!(&out[first + 1], Detail::Meta(text) if text == "结论：先"),
+            "{out:?}"
+        );
+        let goal = out
+            .iter()
+            .position(|row| matches!(row, Detail::Goal(_)))
+            .expect("目标正文");
+        assert!(first < goal, "链接节应压在目标正文之前：{out:?}");
     }
 }
