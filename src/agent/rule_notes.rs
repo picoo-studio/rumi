@@ -160,12 +160,15 @@ fn sections_of(body: &str, lead_max: usize) -> Vec<Section> {
         if let Some(rest) = trimmed.strip_prefix("## ") {
             let title = rest.trim();
             // 只收「序号＋概念」式章节：来源、背景这类非判据段落不进开场。
-            if is_index_section(title) {
-                out.push(Section {
-                    title: title.to_string(),
-                    lead: String::new(),
-                });
-            }
+            // 非序号段落也占位（标题留空、末尾滤掉），否则它的首行会被算进上一节。
+            out.push(Section {
+                title: if is_index_section(title) {
+                    title.to_string()
+                } else {
+                    String::new()
+                },
+                lead: String::new(),
+            });
             continue;
         }
         let Some(section) = out.last_mut() else {
@@ -180,6 +183,7 @@ fn sections_of(body: &str, lead_max: usize) -> Vec<Section> {
         }
         section.lead = lead_of(text, lead_max);
     }
+    out.retain(|section| !section.title.is_empty());
     out
 }
 
