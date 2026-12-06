@@ -1,6 +1,6 @@
 //! rumi 自有配置与密钥：`~/.rumi/rumi.config.json` 与 `~/.rumi/rumi.key`。
 //!
-//! 合并范围（与用户定，口径见 `docs/ONBOARDING.md`）：配置文件里五个节 ——
+//! 合并范围（与用户定，口径见 `docs/GETTING-STARTED.md`）：配置文件里五个节 ——
 //! `permissions`、`prefer_hub`、`notify`、`aide`，外加 `runtime`（原 `llm.json` 里
 //! 属于 rumi 自身的参数，不是 LLM 连接参数）；密钥文件里三个 —— `llm`、`hub_token`、`github`。
 //! **不并**：`mcp.json`（整份当字符串转发给 hub 与 llm 二进制）、`linked-devices.json`
