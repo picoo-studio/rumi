@@ -68,6 +68,7 @@ def section_lead_max() -> int:
 
 
 SECTION_LEAD_MAX = section_lead_max()
+SECTION_TITLE_MAX = 70
 CHINESE_NUMERALS = "一二三四五六七八九十"
 RETIRED_STATUS = {"obsolete", "void", "voided", "retired", "deprecated", "cancelled",
                   "canceled", "作废", "已作废", "已归档", "归档"}
@@ -352,6 +353,31 @@ def check_shape(notes: dict) -> list[dict]:
     return out
 
 
+def check_sections(notes: dict) -> list[dict]:
+    """章节标题的形态门禁：进得了开场的那一行必须能直接读。
+
+    `：` 禁入标题——渲染时条目就是「标题：首句」，标题自带冒号会串成三段；
+    标题超过 70 字会在开场里挤掉重点，也说明这一节该拆。
+    """
+    out = []
+    for stem, note in notes.items():
+        if note["archived"] or not stem.startswith("R-"):
+            continue
+        for i, line in enumerate(note["text"].split("\n"), 1):
+            if not line.startswith("## "):
+                continue
+            title = line[3:].strip()
+            if not _is_index_section(title):
+                continue
+            if "\uff1a" in title or ":" in title:
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem}:{i} 标题带冒号，渲染会串成三段：{title}"})
+            if len(title) > SECTION_TITLE_MAX:
+                out.append({"kind": "section", "note": stem,
+                            "detail": f"{stem}:{i} 标题 {len(title)} 字超 {SECTION_TITLE_MAX}：{title}"})
+    return out
+
+
 def check_names(notes: dict) -> list[dict]:
     out = []
     for stem, note in notes.items():
@@ -581,7 +607,8 @@ def main() -> int:
         keep = {args.note}
         notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
     findings = (check_refs(notes) + check_sizes(notes) + check_shape(notes)
-                + check_names(notes) + check_fields(notes) + check_summary(notes)
+                + check_names(notes) + check_sections(notes) + check_fields(notes)
+                + check_summary(notes)
                 + check_agents(notes)
                 + check_assertions(notes, args.assertions))
     budget_findings, info = check_budget(notes, show=args.budget)
@@ -605,8 +632,8 @@ def main() -> int:
                   f"trim {compact['trim']}／compact {compact['compact']}｜"
                   f"输入 p50 {compact.get('p50_tokens_before', '-')} token"
                   f"／峰值 {compact.get('max_tokens_before', '-')} token")
-        for kind in ("ref", "size", "budget", "shape", "meta", "name", "field",
-                     "summary", "agent", "assert"):
+        for kind in ("ref", "size", "budget", "shape", "meta", "name", "section",
+                     "field", "summary", "agent", "assert"):
             for f in by_kind.get(kind, []):
                 print(f"  [{kind}] {f['detail']}")
     return 1 if (args.strict and findings) else 0
