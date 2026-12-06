@@ -2844,13 +2844,19 @@ impl Inner {
     /// 只广播、不写历史：后台 lane 的提示以系统消息即时可见，但不进 hist.json，
     /// 不污染聊天上下文，也不给对方聊天会话增加任何一行。
     pub(super) fn note_live(&mut self, text: &str) {
+        self.note_live_card(text, "", "");
+    }
+
+    /// 同 `note_live`，只是把标记与卡号一并广播出去：客户端据此把这行收成一条通知，
+    /// 并按卡号带出卡名与跳转。仍然只广播、不写 hist.json（后台 lane 的既有语义）。
+    pub(super) fn note_live_card(&mut self, text: &str, tag: &str, task_id: &str) {
         let ts = now_ms();
         self.fanout(
             &ServerMsg::Sys {
                 text: text.to_string(),
                 ts,
-                tag: String::new(),
-                task_id: String::new(),
+                tag: tag.to_string(),
+                task_id: task_id.to_string(),
             },
             None,
         );

@@ -514,11 +514,16 @@ impl Inner {
                     }
                 }
                 // 后台 lane：只广播系统消息，主会话 hist.json 零新增。
-                self.note_live(&format!(
-                    "⏰ 定时任务「{}」开始运行{}",
-                    def.name,
-                    if dry { "（试跑）" } else { "" }
-                ));
+                // 带派发标记与卡号：客户端把它收成和派发同一形态的一行通知。
+                self.note_live_card(
+                    &format!(
+                        "⏰ 定时任务「{}」开始运行{}",
+                        def.name,
+                        if dry { "（试跑）" } else { "" }
+                    ),
+                    rumi_core::protocol::TAG_DISPATCH,
+                    &run.task_id,
+                );
             }
             None => {
                 // 不记 skipped，留给调用方下次再试或进程起来后补跑。

@@ -1727,3 +1727,129 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
     format!("{spin} {current}")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rumi_core::protocol::{Scope, ServerMsg, Task};
+
+    const CARD: &str = "1a24test-9f";
+    const TITLE: &str = "自助餐 全量待完成跟进（按 MVP 评审稿）";
+    const TEXT: &str = "⏰ 定时任务「自助餐 全量待完成跟进（按 MVP 评审稿）」开始运行";
+    const TS: u64 = 1_796_562_208_000;
+
+    fn card() -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": CARD,
+            "job_id": "job-cron-1",
+            "scope": "room",
+            "peer": null,
+            "from": "mac",
+            "runner": "mac",
+            "title": TITLE,
+            "status": "running",
+            "result": "",
+            "created_ms": 1,
+            "updated_ms": 2,
+        }))
+        .expect("卡")
+    }
+
+    /// 用户自己的名字是 mac，hub 侧 Sys 到客户端后 `from` 固定记 `RUMI`：两者不同，
+    /// 所以带标记的 Sys 能走到折叠分支，不会被 `same_agent` 当成自己说的话。
+    fn ui() -> UiState {
+        let mut ui = super::super::state::bare("mac");
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Tasks {
+                tasks: vec![card()],
+                pool: None,
+            },
+        );
+        ui
+    }
+
+    /// 走真实收发路径：hub 的 Sys 帧 → 客户端气泡。cron 提示的 tag/task_id 就这两个口子。
+    fn sys(ui: &mut UiState, tag: &str, task_id: &str) {
+        super::super::net_apply::apply_server(
+            ui,
+            ServerMsg::Sys {
+                text: TEXT.to_string(),
+                ts: TS,
+                tag: tag.to_string(),
+                task_id: task_id.to_string(),
+            },
+        );
+    }
+
+    fn rows(block: &Block) -> Vec<String> {
+        block
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// 定时任务提示带上派发标记与卡号：折成和派发同一形态的一行，带卡名与卡号。
+    #[test]
+    fn cron_notice_with_tag_folds_into_a_dispatch_line() {
+        let mut ui = ui();
+        sys(&mut ui, rumi_core::protocol::TAG_DISPATCH, CARD);
+        let b = ui.bubbles.last().expect("气泡");
+        assert_eq!(b.from, RUMI, "Sys 到客户端后 from 固定是 rumi");
+        let index = TaskIndex::new(&ui);
+        assert!(is_notice(&ui, &index, b), "带派发标记的定时任务提示应折叠");
+        assert_eq!(notice_tag(b), rumi_core::protocol::TAG_DISPATCH);
+        assert_eq!(notice_card(&index, b), CARD, "折叠行要带得出卡号");
+        let out = rows(&render_notice(&ui, &index, &[b], 120, false));
+        assert!(out.len() == 1, "折叠后只占一行：{out:?}");
+        assert!(out[0].trim_start().starts_with("← "), "行首是派发箭头：{out:?}");
+        assert!(out[0].contains(TITLE), "带上卡名：{out:?}");
+        assert!(
+            out[0].contains(&format!("· 卡 {}", notice_id(CARD))),
+            "带上卡号尾段：{out:?}"
+        );
+        // 展开后原「⏰ 定时任务…」正文逐字可见，类别词回到次行行首。
+        let open = rows(&render_notice(&ui, &index, &[b], 120, true));
+        assert!(open[0].contains(TITLE), "{open:?}");
+        assert!(open[1].trim_start().starts_with("派发 · 卡 "), "{open:?}");
+        assert!(open.iter().any(|row| row.contains(TEXT)), "正文要能展开：{open:?}");
+    }
+
+    /// 不带标记的旧记录（`note_live` 从前的形态）与今天一模一样：普通系统气泡，不折。
+    #[test]
+    fn cron_notice_without_tag_stays_a_plain_bubble() {
+        let mut ui = ui();
+        sys(&mut ui, "", "");
+        let b = ui.bubbles.last().expect("气泡");
+        let index = TaskIndex::new(&ui);
+        assert!(!is_notice(&ui, &index, b), "无标记的旧记录不动");
+        assert_eq!(notice_card(&index, b), "", "旧记录挂不上卡号");
+    }
+
+    /// 自己说的话不折：这条不受上面的标记影响。
+    #[test]
+    fn own_message_is_not_a_notice() {
+        let mut ui = ui();
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "m-1".to_string(),
+                scope: Scope::Room,
+                from: "mac".to_string(),
+                to: None,
+                text: TEXT.to_string(),
+                ts: TS,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
+        let b = ui.bubbles.last().expect("气泡");
+        let index = TaskIndex::new(&ui);
+        assert!(!is_notice(&ui, &index, b));
+    }
+}
