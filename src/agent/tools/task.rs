@@ -207,7 +207,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：建卡、分派、状态与验收。resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号（卡片没有步骤就省略），被拒就整条复制原文重发；运行中的任务先 stop 才能 reassign。from 通常省略。会话 lane（chat／foreground）不跑命令：需要 shell 就 create 建卡交任务 lane，会话里没有命令口子。"
+        "管理跨会话持久任务：建卡、分派、状态与验收。create 必带 acceptance（至少一条可核对判据），缺则不建卡并回失败；resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号（卡片没有步骤就省略），被拒就整条复制原文重发；运行中的任务先 stop 才能 reassign。from 通常省略。会话 lane（chat／foreground）不跑命令：需要 shell 就 create 建卡交任务 lane，会话里没有命令口子。"
     }
 
     fn parameters(&self) -> Value {
@@ -243,7 +243,7 @@ impl Tool for Task {
         });
         schema["properties"]["acceptance"] = json!({
             "type":"array",
-            "description":"建卡时的验收项；update 时用于给已存在的卡（paused）补写",
+            "description":"建卡时的验收项，create 必填至少一条可核对判据；update 时用于给已存在的卡（paused）补写",
             "items":{"type":"string"}
         });
         schema["properties"]["acceptance_result"] = json!({
@@ -316,6 +316,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
+            let acceptance = require_create_acceptance(&args)?;
             let duplicate = duplicate_open_task(data, &text);
             let from = args.from.clone().unwrap_or_default();
             let mut out = request_mutating(
@@ -330,7 +331,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
-                    acceptance: args.acceptance.clone().unwrap_or_default(),
+                    acceptance,
                 },
             )?;
             note_duplicate(&mut out, duplicate);
@@ -456,6 +457,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
+            let acceptance = require_create_acceptance(&args)?;
             let duplicate = duplicate_open_task(data, &text);
             let from = args.from.clone().unwrap_or_default();
             let mut out = request_mutating_async(
@@ -470,7 +472,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
-                    acceptance: args.acceptance.clone().unwrap_or_default(),
+                    acceptance,
                 },
             )
             .await?;
@@ -647,6 +649,26 @@ fn require_create_text(args: &TaskArgs) -> Result<String, String> {
         .filter(|text| !text.is_empty())
         .ok_or("create 需要非空 text")?;
     Ok(text.to_string())
+}
+
+/// 建卡必须当场带验收项：完成门禁只认卡片上这份清单，事后补写要重跑一轮。
+/// 缺了就不建卡——工具层是模型建卡唯一入口，在这里拦才拦得住。
+fn require_create_acceptance(args: &TaskArgs) -> Result<Vec<String>, String> {
+    let items: Vec<String> = args
+        .acceptance
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Err(
+            "create 缺 acceptance：至少一条可核对的验收判据（交付物是什么、怎么算验过），本次未建卡"
+                .into(),
+        );
+    }
+    Ok(items)
 }
 
 fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
@@ -1429,3 +1451,89 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_data(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-task-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 缺 acceptance 就在建卡之前被拒：不落半张卡，回执说清缺什么。
+    #[test]
+    fn create_without_acceptance_is_rejected_before_card() {
+        let data = temp_data("no-acceptance");
+        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"})).unwrap_err();
+        assert!(error.contains("缺 acceptance"), "回执要点名缺什么：{error}");
+        assert!(
+            crate::dispatch_log::task::list(&data).is_empty(),
+            "被拒不该留下半张卡"
+        );
+    }
+
+    #[test]
+    fn create_with_blank_acceptance_items_is_rejected() {
+        let data = temp_data("blank-acceptance");
+        let error = execute(
+            &data,
+            &json!({"action":"create","text":"只跑个命令","acceptance":["  ",""]}),
+        )
+        .unwrap_err();
+        assert!(error.contains("缺 acceptance"), "全空白等于没写：{error}");
+    }
+
+    #[test]
+    fn create_acceptance_items_are_trimmed_and_kept() {
+        let args: TaskArgs = serde_json::from_value(json!({
+            "action":"create","text":"写一张卡","acceptance":[" 回读卡片原文 ","","跑定向测试"]
+        }))
+        .expect("参数可解析");
+        assert_eq!(
+            require_create_acceptance(&args).expect("有非空验收项就该放行"),
+            vec!["回读卡片原文".to_string(), "跑定向测试".to_string()]
+        );
+    }
+
+    /// 失败回执的口径：`result_type` 为 failure，错误文本原样带回给模型。
+    #[test]
+    fn create_without_acceptance_returns_failure_receipt() {
+        let data = temp_data("probe");
+        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"}))
+            .expect_err("缺 acceptance 该被拒");
+        // 字段口径同 tools::ToolReply::failure + wire()：失败回执带 resultType 与 error。
+        let wire = json!({
+            "textResultForLlm": error,
+            "resultType": "failure",
+            "isError": true,
+            "error": error,
+        });
+        assert_eq!(wire["resultType"], json!("failure"));
+        assert_eq!(wire["isError"], json!(true));
+        assert!(
+            wire["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("缺 acceptance")
+        );
+    }
+
+    /// 异步入口（模型实际走的 `call_async`）同一道门：两条路都不能漏。
+    #[test]
+    fn create_without_acceptance_is_rejected_on_async_path() {
+        let data = temp_data("no-acceptance-async");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("建运行时");
+        let error = runtime
+            .block_on(execute_async(
+                &data,
+                &json!({"action":"create","text":"只跑个命令"}),
+            ))
+            .expect_err("缺 acceptance 该被拒");
+        assert!(error.contains("缺 acceptance"), "异步入口也要拦：{error}");
+    }
+}

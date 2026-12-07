@@ -20,15 +20,15 @@ const MAX_NAME_BYTES: usize = 120;
 /// 单篇硬上限：notes 是注入与召回层，不是存储层；大块文本放工作区文件。
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
 /// 软告警阈值：写入照常成功，只在结果里提示拆分。
-const WARN_CONTENT_BYTES: usize = 8 * 1024;
+const WARN_CONTENT_BYTES: usize = 5 * 1024;
 const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 /// 篇数硬上限：达到后只允许覆盖已有笔记，不阻断改名与合并的内部写入。
 const MAX_NOTES: usize = 500;
-/// R- 规则笔记正文的软阈值：与 P- 同为 8KB；开场只注入 summary 行，正文在 `get` 时才进上下文。
-const WARN_RULE_BYTES: usize = 8 * 1024;
-/// P- 项目笔记的软阈值：与通用阈值同为 8KB，超线只报 P- 一条；先删冗余，再按概念拆篇。
-const WARN_PROJECT_BYTES: usize = 8 * 1024;
+/// R- 规则笔记正文的软阈值：与 P- 同为 5KB（R-笔记规范 §五 的拆篇线）；开场只注入 summary 行，正文在 `get` 时才进上下文。
+const WARN_RULE_BYTES: usize = 5 * 1024;
+/// P- 项目笔记的软阈值：与通用阈值同为 5KB，超线只报 P- 一条；先删冗余，再按概念拆篇。
+const WARN_PROJECT_BYTES: usize = 5 * 1024;
 /// 目录总量软预算。
 const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -145,18 +145,18 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     if is_project_name(&file) {
         if bytes > WARN_PROJECT_BYTES {
             warns.push(format!(
-                "P- 项目笔记已 {bytes} 字节，超过 8KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
+                "P- 项目笔记已 {bytes} 字节，超过 5KB（{WARN_PROJECT_BYTES} 字节）；先删冗余，把独立议题拆成自己的 P- 篇，禁开「<名>-续」"
             ));
         }
     } else if is_rule_name(&file) {
         if bytes > WARN_RULE_BYTES {
             warns.push(format!(
-                "R- 规则笔记已 {bytes} 字节，超过建议上限 {WARN_RULE_BYTES} 字节；开场只注入 summary 行，正文先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
+                "R- 规则笔记已 {bytes} 字节，超过 5KB（{WARN_RULE_BYTES} 字节）；开场只注入 summary 行，正文先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
             ));
         }
     } else if bytes > WARN_CONTENT_BYTES {
         warns.push(format!(
-            "已 {bytes} 字节，超过建议上限 {WARN_CONTENT_BYTES} 字节；notes 是召回层，大块文本请放工作区文件"
+            "已 {bytes} 字节，超过 5KB（{WARN_CONTENT_BYTES} 字节）；notes 是召回层，先删冗余再按概念拆篇，大块文本请放工作区文件"
         ));
     }
     let stats = notes_stats(notes);
@@ -874,7 +874,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "管理持久笔记和长期规则；普通笔记建议不超过 8KB，超过时按概念拆分，单篇最多 32KB。"
+        "管理持久笔记和长期规则；一篇到 5KB 就按概念拆篇（禁开「名-续」），写入过 5KB 回执里告警，32KB 硬拒。"
     }
 
     fn parameters(&self) -> Value {
@@ -1064,3 +1064,29 @@ impl super::Tool for Note {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_notes(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-note-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 5KB 线：过线要在写入回执里就提示拆篇，等不到 8KB 才说话。
+    #[test]
+    fn note_over_five_kb_warns_about_splitting() {
+        let notes = temp_notes("warn");
+        let body = format!("## 1 探针\n\n{}", "填充正文。".repeat(600));
+        std::fs::write(notes.join("R-探针.md"), &body).expect("写笔记");
+        let bytes = body.len();
+        assert!(bytes > 5 * 1024 && bytes < MAX_CONTENT_BYTES, "样本要落在两条线之间：{bytes}");
+        let warns = write_warnings(&notes, "R-探针", bytes);
+        assert!(
+            warns.iter().any(|warn| warn.contains("5KB")),
+            "过 5KB 就该提示拆篇：{warns:?}"
+        );
+    }
+}
