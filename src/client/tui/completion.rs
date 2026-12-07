@@ -90,18 +90,53 @@ pub(super) fn hits_for(ui: &UiState, slot: &Slot) -> Vec<Hit> {
     }
 }
 
+/// `#` 两路候选合一：词条库（R- 且 `entry: true`，正文也认它做高亮）与
+/// R-／P-／A- 全部笔记篇。同一条篇经两路命中时只留词条那路，形态仍是 `#词条名`。
 pub(super) fn hash_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
-    ui.dictionary
-        .completions(typed)
+    let mut seen: Vec<String> = Vec::new();
+    let mut found: Vec<dictionary::Completion<'_>> = Vec::new();
+    for item in ui.dictionary.entry_completions(typed) {
+        // 词条篇在笔记那路也叫 `R-<词条>`，一并占位，免得同篇出两条。
+        seen.push(item.name.to_lowercase());
+        seen.push(format!("{}{}", dictionary::ENTRY_PREFIX, item.name).to_lowercase());
+        found.push(item);
+    }
+    for item in ui
+        .dictionary
+        .note_completions(typed, dictionary::HASH_PREFIXES)
+    {
+        let key = item.name.to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        found.push(item);
+    }
+    found.sort_by(by_recency);
+    found
         .into_iter()
-        .map(|entry| Hit {
-            show: format!("#{}", entry.term),
-            hint: entry.definition.clone(),
-            replace: format!("#{} ", entry.term),
+        .map(|item| Hit {
+            show: format!("#{}", item.name),
+            hint: item.hint.to_string(),
+            replace: format!("#{} ", item.name),
             start,
             end,
         })
         .collect()
+}
+
+/// 近改的在前；同 mtime 按篇名升序；查不到 mtime（`R-dictionary.md` 表行）排最后。
+fn by_recency(
+    a: &dictionary::Completion<'_>,
+    b: &dictionary::Completion<'_>,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.mtime, b.mtime) {
+        (Some(x), Some(y)) => y.cmp(&x).then_with(|| a.name.cmp(b.name)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.name.cmp(b.name),
+    }
 }
 
 pub(super) fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
@@ -414,3 +449,200 @@ pub(super) fn is_name_cmd(word: &str) -> bool {
     matches!(word, "/name" | "/名称")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const BASE_SECS: u64 = 1_700_000_000;
+
+    fn temp_data(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-comp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).expect("temp notes");
+        dir
+    }
+
+    /// 写一篇笔记；`secs` 为 `None` 时不动 mtime。
+    fn note(notes: &Path, name: &str, content: &str, secs: Option<u64>) {
+        let path = notes.join(format!("{name}.md"));
+        std::fs::write(&path, content).expect("write note");
+        if let Some(secs) = secs {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open note");
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(BASE_SECS + secs))
+                .expect("set mtime");
+        }
+    }
+
+    fn ui_with(data: &Path) -> UiState {
+        let mut ui = super::state::bare("tester");
+        ui.dictionary.refresh_from_data_dir(Some(data), true);
+        ui
+    }
+
+    fn shows(hits: &[Hit]) -> Vec<String> {
+        hits.iter().map(|hit| hit.show.clone()).collect()
+    }
+
+    /// `#P-` 收窄到 P- 篇，hint 是 summary 第一分句，插入仍是 `#篇名 `。
+    #[test]
+    fn hash_p_prefix_yields_p_notes_with_summary_hint() {
+        let data = temp_data("p-prefix");
+        note(
+            &data.join("notes"),
+            "P-决策板",
+            "---\nsummary: 唯一决策入口：待拍板 3 项；合并冻结到 S7 完成\ndate: 2026-12-04\n---\n\n# 决策板\n\n正文首句不该被选。\n",
+            Some(10),
+        );
+        let ui = ui_with(&data);
+        let hits = hash_hits(&ui, "P-", 0, 2);
+        assert_eq!(shows(&hits), vec!["#P-决策板"]);
+        assert_eq!(hits[0].hint, "唯一决策入口：待拍板 3 项");
+        assert_eq!(hits[0].replace, "#P-决策板 ");
+        assert_eq!((hits[0].start, hits[0].end), (0, 2));
+        assert_eq!(
+            shows(&hash_hits(&ui, "p-", 0, 2)),
+            vec!["#P-决策板"],
+            "前缀过滤忽略大小写"
+        );
+    }
+
+    /// 全量列表按 mtime 从新到旧。
+    #[test]
+    fn hash_list_is_newest_first() {
+        let data = temp_data("order");
+        let notes = data.join("notes");
+        note(
+            &notes,
+            "P-旧",
+            "---\nsummary: 旧的一篇\n---\n\n正文\n",
+            Some(0),
+        );
+        note(
+            &notes,
+            "P-中",
+            "---\nsummary: 中间一篇\n---\n\n正文\n",
+            Some(10),
+        );
+        note(
+            &notes,
+            "P-新",
+            "---\nsummary: 新的一篇\n---\n\n正文\n",
+            Some(20),
+        );
+        let ui = ui_with(&data);
+        assert_eq!(
+            shows(&hash_hits(&ui, "", 0, 1)),
+            vec!["#P-新", "#P-中", "#P-旧"]
+        );
+    }
+
+    /// 同 mtime 按篇名升序。
+    #[test]
+    fn hash_same_mtime_is_ordered_by_name() {
+        let data = temp_data("same-mtime");
+        let notes = data.join("notes");
+        note(&notes, "P-b", "---\nsummary: b\n---\n\n正文\n", Some(5));
+        note(&notes, "P-a", "---\nsummary: a\n---\n\n正文\n", Some(5));
+        let ui = ui_with(&data);
+        assert_eq!(shows(&hash_hits(&ui, "", 0, 1)), vec!["#P-a", "#P-b"]);
+    }
+
+    /// 查不到 mtime 的表行排在有 mtime 的篇之后。
+    #[test]
+    fn hash_table_rows_without_mtime_come_last() {
+        let data = temp_data("no-mtime");
+        let notes = data.join("notes");
+        note(
+            &notes,
+            "P-新",
+            "---\nsummary: 新的一篇\n---\n\n正文\n",
+            Some(20),
+        );
+        note(
+            &notes,
+            "R-dictionary",
+            "| 词条 | 定义 | 来源 | 登记日 |\n| --- | --- | --- | --- |\n| 表行词 | 表里的定义 | 手册 | 2026-12-01 |\n",
+            Some(0),
+        );
+        let ui = ui_with(&data);
+        assert_eq!(
+            shows(&hash_hits(&ui, "", 0, 1)),
+            vec!["#P-新", "#R-dictionary", "#表行词"]
+        );
+    }
+
+    /// `#A-` 零篇时为空且不 panic（空库、有库两种情况都试）。
+    #[test]
+    fn hash_a_prefix_is_empty_without_a_notes() {
+        let empty = super::state::bare("tester");
+        assert!(hash_hits(&empty, "A-", 0, 2).is_empty());
+        assert!(hash_hits(&empty, "", 0, 1).is_empty(), "空库给空列表");
+
+        let data = temp_data("a-prefix");
+        note(
+            &data.join("notes"),
+            "P-一件事",
+            "---\nsummary: 一件进行中的事\n---\n\n正文\n",
+            Some(1),
+        );
+        let ui = ui_with(&data);
+        assert!(hash_hits(&ui, "A-", 0, 2).is_empty());
+    }
+
+    /// 同一条篇经词条与笔记两路命中只出一条：全量走 `#词条名`，打 `#R-` 时走 `#R-篇名`。
+    #[test]
+    fn hash_entry_note_never_shows_twice() {
+        let data = temp_data("dedupe");
+        let notes = data.join("notes");
+        note(
+            &notes,
+            "R-规则甲",
+            "---\nentry: true\nsummary: 规则甲管什么。\ndate: 2026-12-01\n---\n\n正文\n",
+            Some(1),
+        );
+        note(
+            &notes,
+            "R-notes档案",
+            "---\ndate: 2026-12-02\n---\n\n笔记档案。\n",
+            Some(2),
+        );
+        let ui = ui_with(&data);
+        assert_eq!(
+            shows(&hash_hits(&ui, "", 0, 1)),
+            vec!["#R-notes档案", "#规则甲"]
+        );
+        assert_eq!(
+            shows(&hash_hits(&ui, "R-", 0, 2)),
+            vec!["#R-notes档案", "#R-规则甲"]
+        );
+        assert_eq!(
+            shows(&hash_hits(&ui, "R-规", 0, 4)),
+            vec!["#R-规则甲"],
+            "打前缀时词条篇也在，改名形态不丢"
+        );
+    }
+
+    /// 原有 R- 词条一条不丢：全量列表里每个词条名都在。
+    #[test]
+    fn hash_keeps_every_entry_term() {
+        let data = temp_data("entries-kept");
+        note(
+            &data.join("notes"),
+            "R-规则甲",
+            "---\nentry: true\nsummary: 规则甲管什么。\n---\n\n正文\n",
+            Some(1),
+        );
+        let ui = ui_with(&data);
+        let all = shows(&hash_hits(&ui, "", 0, 1));
+        assert!(
+            all.contains(&"#规则甲".to_string()),
+            "词条名原样保留：{all:?}"
+        );
+        assert!(ui.dictionary.lookup("规则甲").is_some(), "词条库照旧");
+    }
+}
