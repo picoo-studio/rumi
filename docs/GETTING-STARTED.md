@@ -14,7 +14,7 @@
 |---|---|---|
 | Rust（edition 2021） | 必需，编 `rumi` 与 `rumi-core` | `Cargo.toml:8`；workspace 成员 `Cargo.toml:1-3` |
 | git（仓库内构建） | 必需，`build.rs` 编译期读 `HEAD` | `build.rs:7`（`expect("Git is required …")`）、`:31`（HEAD 必须是 commit id）、`:35`（前 7 位写进 `RUMI_BUILD_COMMIT`） |
-| `llm` 二进制（`PATH` 或 `RUMI_LLM_BIN`）**或** `llm.json` 网关 | 二选一，否则 agent 起不来 | `src/agent/llm.rs:3082-3086`；`:1529-1541`（有 `llm.json` 走网关）、`:1390`（没有才拉外部 `llm`） |
+| `llm` 二进制（`PATH` 或 `RUMI_LLM_BIN`）**或** `llm.json` 网关 | 二选一，否则 agent 起不来；推荐用 magpie 作网关，见 §3.4 | `src/agent/llm.rs:3082-3086`；`:1529-1541`（有 `llm.json` 走网关）、`:1390`（没有才拉外部 `llm`） |
 | python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py:1` 等 |
 | macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron/mod.rs:37`、`src/client/tui/agents.rs:6` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
@@ -292,6 +292,8 @@ chmod 600 ~/.rumi/rumi.key
   "key_file": "~/.rumi/llm.key"
 }
 ```
+
+**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。只写这三个键——这个结构体带 `deny_unknown_fields`，多写一个不认识的键就解析失败。
 
 其余键走 `#[serde(default)]`，缺省（`src/agent/local_model.rs:285` 的 `impl Default`）：
 
