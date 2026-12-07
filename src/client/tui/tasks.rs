@@ -2322,9 +2322,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let notes_rows = if notes_empty {
         0
     } else {
-        // 分类标签占一行，搜索栏激活或有关键字时再占一行，列表至少留一行放空提示。
-        let header_rows = 1 + usize::from(ui.tasks.notes.has_search_bar());
-        ui.tasks.notes.visible_len().max(1) + header_rows
+        // 分类标签 / 分组 / 搜索框 / 截断提示各占几行由 notes 自己算，这里不重复推导。
+        ui.tasks.notes.visible_len().max(1) + ui.tasks.notes.header_rows()
     };
     let needed = [
         content_section_height(

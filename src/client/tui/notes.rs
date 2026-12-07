@@ -61,6 +61,11 @@ pub(super) struct State {
     pub list_max: usize,
     /// 测试夹具：为 true 时 refresh 不会覆盖 entries。
     pub frozen: bool,
+    /// 最近一次扫目录的总篇数（截断前）。大于 `entries` 长度说明列表被上限截断。
+    pub total: usize,
+    /// 搜索用正文索引：键是笔记名（不含 `.md`），值是（mtime，小写正文）。
+    /// 只有查询非空时才建，刷新按 mtime 增量补齐，所以停在一个词上不会反复读盘。
+    bodies: std::collections::HashMap<String, (i64, String)>,
     /// 上次扫笔记目录的时刻。列表每帧都画，扫一次要 readdir + stat 200 个文件。
     refreshed_at: Option<Instant>,
     content_cache: Option<(String, i64, Result<String, String>)>,
@@ -78,16 +83,106 @@ impl State {
         self.searching || !self.query.is_empty()
     }
 
-    /// 当前分类、二级域词与搜索词叠加下的条目，按修改时间倒序。
+    /// 搜索是否改变了列表范围：查询非空时分类与二级域词都不再收窄。
+    pub(super) fn searching_scope(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// 目录篇数超过一次能列出的上限：列表被截断，界面要说明缺了多少。
+    pub(super) fn truncated(&self) -> bool {
+        self.total > self.entries.len()
+    }
+
+    /// 左栏列表区上方的头部占几行：分类标签、分组、搜索框、截断提示。
+    /// `tasks.rs` 排左栏高度用同一个数，改这里不必两边对账。
+    pub(super) fn header_rows(&self) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut rows = 1; // 分类标签行（搜索时这一行换成范围提示）
+        if self.has_search_bar() {
+            rows += 1;
+        } else if !self.groups().is_empty() {
+            rows += 1;
+        }
+        if self.truncated() {
+            rows += 1;
+        }
+        rows
+    }
+
+    /// 当前可见条目，按修改时间倒序。
+    /// 查询为空时按分类与二级域词收窄；查询非空时**忽略**两者，全目录一起搜——
+    /// 否则在「活跃」tab 下永远搜不到 R- 与 Archive- 里的关键字。
     pub(super) fn visible(&self) -> impl Iterator<Item = &Entry> {
         let filter = self.filter;
         let group = self.group.as_deref();
         let query = self.query.as_str();
+        let scope = self.searching_scope();
+        let bodies = &self.bodies;
         self.entries.iter().filter(move |entry| {
+            if scope {
+                let body = bodies
+                    .get(stem(&entry.name))
+                    .map(|(_, body)| body.as_str());
+                return search_matches(query, &entry.name, body);
+            }
             filter.matches(&entry.name)
                 && group.is_none_or(|group| group_matches(group, &entry.name))
-                && query_matches(query, &entry.name)
         })
+    }
+
+    /// 查询非空时把正文读进索引（按 mtime 增量）。目录扫描已按秒节流，
+    /// 首次搜一遍几十篇在毫秒级，之后每次只比 mtime，不动盘。
+    fn ensure_bodies(&mut self) {
+        self.ensure_bodies_in(&notes_dir());
+    }
+
+    /// 同上，换一个笔记目录：单测拿临时目录走同一条读盘路径，不用碰全局 `data_dir`。
+    fn ensure_bodies_in(&mut self, dir: &std::path::Path) {
+        if !self.searching_scope() {
+            return;
+        }
+        let alive: std::collections::HashSet<&str> =
+            self.entries.iter().map(|entry| stem(&entry.name)).collect();
+        self.bodies.retain(|key, _| alive.contains(key.as_str()));
+        let stale: Vec<(String, i64)> = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let key = stem(&entry.name);
+                match self.bodies.get(key) {
+                    Some((mtime, _)) if *mtime == entry.mtime => None,
+                    _ => Some((key.to_string(), entry.mtime)),
+                }
+            })
+            .collect();
+        for (key, mtime) in stale {
+            let Ok((_, content)) = crate::agent::tools::note::read_note(dir, &key) else {
+                continue;
+            };
+            self.bodies.insert(key, (mtime, content.to_lowercase()));
+        }
+    }
+
+    /// 单篇是否命中当前搜索词：正文优先取索引，索引没有就地读一次（跳转进来时用）。
+    fn matches_query(&mut self, name: &str) -> bool {
+        if !self.searching_scope() {
+            return true;
+        }
+        let key = stem(name).to_string();
+        if !self.bodies.contains_key(&key) {
+            let mtime = self
+                .entries
+                .iter()
+                .find(|entry| same_note(&entry.name, name))
+                .map_or(0, |entry| entry.mtime);
+            if let Ok((_, content)) = crate::agent::tools::note::read_note(&notes_dir(), &key) {
+                self.bodies.insert(key.clone(), (mtime, content.to_lowercase()));
+            }
+        }
+        let body = self.bodies.get(&key).map(|(_, body)| body.as_str());
+        search_matches(&self.query, name, body)
     }
 
     /// 二级筛选项：当前分类下出现两次及以上的文件名域词，`None` 打头表示「全部」。
@@ -188,6 +283,7 @@ impl State {
             return;
         }
         self.query = query;
+        self.ensure_bodies();
         self.offset = 0;
         self.reconcile_selected();
     }
@@ -204,7 +300,7 @@ impl State {
     /// 切到能看到这篇笔记的视图：从任务链接跳进来时不被当前分类或搜索词挡住。
     pub(super) fn reveal(&mut self, name: &str) {
         let mut changed = false;
-        if !query_matches(&self.query, name) {
+        if !self.matches_query(name) {
             self.query.clear();
             self.searching = false;
             changed = true;
@@ -234,6 +330,7 @@ impl State {
             self.filter = Filter::Active;
         }
         self.prune_group();
+        self.ensure_bodies();
         self.reconcile_selected();
     }
 
@@ -313,16 +410,20 @@ fn note_group(name: &str) -> Filter {
     }
 }
 
-/// 标题关键字匹配：忽略大小写，空白分词后全部命中即通过。
-fn query_matches(query: &str, name: &str) -> bool {
+/// 搜索词判定：忽略大小写，空白分词后**任一命中**即算。
+/// 取 OR 不取 AND：搜索是「找回来」不是「筛下去」，多加一个词只会更宽，
+/// 不会把已经看到的条目挤掉。命中范围含文件名与正文——关键字常常只写在正文里。
+/// 搜索行的范围提示与这条语义一一对应，改语义要同步改提示文案。
+fn search_matches(query: &str, name: &str, body: Option<&str>) -> bool {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return true;
     }
     let hay = stem(name).to_lowercase();
-    trimmed
-        .split_whitespace()
-        .all(|token| hay.contains(&token.to_lowercase()))
+    trimmed.split_whitespace().any(|token| {
+        let token = token.to_lowercase();
+        hay.contains(&token) || body.is_some_and(|body| body.contains(&token))
+    })
 }
 
 /// 顺序与 `rumi_note list` 同一套：R- 规则按权重高→低（同权按名），其余按修改时间新→旧。
@@ -384,18 +485,20 @@ pub(super) fn refresh(state: &mut State) {
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| crate::cli::data_dir(None))
         .join("notes");
-    let entries = match crate::agent::tools::note::list_notes(&dir) {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|entry| Entry {
-                name: entry.name,
-                bytes: entry.bytes,
-                mtime: entry.mtime,
-                priority: entry.priority,
-            })
-            .collect(),
+    let (notes, total) = match crate::agent::tools::note::list_notes_with_total(&dir) {
+        Ok(pair) => pair,
         Err(_) => return,
     };
+    state.total = total;
+    let entries = notes
+        .into_iter()
+        .map(|entry| Entry {
+            name: entry.name,
+            bytes: entry.bytes,
+            mtime: entry.mtime,
+            priority: entry.priority,
+        })
+        .collect();
     state.replace_entries(entries);
 }
 
@@ -516,6 +619,42 @@ fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     });
 }
 
+/// 搜索时的分类行：分类 tab 被忽略，这一行把搜索范围与分词口径写明，
+/// 免得用户以为结果被当前 tab 夹住、或者以为少了一个词是丢数据。
+fn draw_scope_hint(frame: &mut Frame, ui: &UiState, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let text = fit_plain(
+        "  搜索：全部分类 · 正文亦匹配 · 空格分词任一命中",
+        area.width as usize,
+    );
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().fg(ui.palette.dim)),
+        area,
+    );
+}
+
+/// 目录篇数超过一次能列出的上限：把截断明说出来，别让人以为笔记被删了。
+fn draw_truncated_hint(frame: &mut Frame, ui: &UiState, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let notes = &ui.tasks.notes;
+    let text = fit_plain(
+        &format!(
+            "目录共 {} 篇，列表只含前 {} 篇；归档或清理旧笔记后重试",
+            notes.total,
+            notes.entries.len()
+        ),
+        area.width as usize,
+    );
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().fg(ui.palette.gold)),
+        area,
+    );
+}
+
 /// 二级筛选行：当前分类下按域词（文件名第二个词）细分，默认「全部」。
 /// 与分类行同构，只是标签换成了域词。
 fn draw_groups(frame: &mut Frame, ui: &mut UiState, area: Rect) {
@@ -585,11 +724,16 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.notes.offset = 0;
         return;
     }
-    // 有笔记时首行给分类标签，可分组的域词不止一个时再占一行，搜索激活或有关键字时再占一行，
-    // 列表落在剩下的行里。
+    // 有笔记时首行给分类标签（搜索时这一行换成范围提示），可分组的域词不止一个时再占一行，
+    // 搜索激活或有关键字时再占一行，截断时再占一行，列表落在剩下的行里。
     let has_notes = !ui.tasks.notes.entries.is_empty();
+    let searching = ui.tasks.notes.searching_scope();
     let mut body = if has_notes && area.height > 1 {
-        draw_filters(frame, ui, Rect { height: 1, ..area });
+        if searching {
+            draw_scope_hint(frame, ui, Rect { height: 1, ..area });
+        } else {
+            draw_filters(frame, ui, Rect { height: 1, ..area });
+        }
         Rect {
             y: area.y.saturating_add(1),
             height: area.height.saturating_sub(1),
@@ -609,6 +753,14 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
     }
     if has_notes && ui.tasks.notes.has_search_bar() && body.height > 1 {
         draw_search_bar(frame, ui, Rect { height: 1, ..body }, focused);
+        body = Rect {
+            y: body.y.saturating_add(1),
+            height: body.height.saturating_sub(1),
+            ..body
+        };
+    }
+    if has_notes && ui.tasks.notes.truncated() && body.height > 1 {
+        draw_truncated_hint(frame, ui, Rect { height: 1, ..body });
         body = Rect {
             y: body.y.saturating_add(1),
             height: body.height.saturating_sub(1),
@@ -676,7 +828,12 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         };
         let time_w = unicode_width::UnicodeWidthStr::width(time.as_str());
         let mark_w = unicode_width::UnicodeWidthStr::width(mark);
-        let badge_text = badge.map(|b| format!("{b} ")).unwrap_or_default();
+        // 搜索跨全分类，徽标位置换成明确的分类标签，一眼看出这条来自哪一类。
+        let badge_text = if searching {
+            format!("{} ", note_group(&entry.name).label())
+        } else {
+            badge.map(|b| format!("{b} ")).unwrap_or_default()
+        };
         let badge_w = unicode_width::UnicodeWidthStr::width(badge_text.as_str());
         let name_budget = width.saturating_sub(mark_w + badge_w + time_w + 1).max(1);
         let name = fit_plain(display, name_budget);
@@ -1078,3 +1235,136 @@ fn fit_plain(text: &str, max: usize) -> String {
     out
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, mtime: i64) -> Entry {
+        Entry {
+            name: name.to_string(),
+            bytes: 0,
+            mtime,
+            priority: 0,
+        }
+    }
+
+    /// 直接摆字段、不走 refresh/set_query：那两个会读真实笔记目录，单测不碰盘。
+    fn state(entries: Vec<Entry>) -> State {
+        let mut st = State::default();
+        st.total = entries.len();
+        st.entries = entries;
+        sort_entries(&mut st.entries);
+        st
+    }
+
+    fn body(st: &mut State, name: &str, text: &str) {
+        let mtime = st
+            .entries
+            .iter()
+            .find(|entry| same_note(&entry.name, name))
+            .map_or(0, |entry| entry.mtime);
+        st.bodies.insert(stem(name).to_string(), (mtime, text.to_string()));
+    }
+
+    fn names(st: &State) -> Vec<String> {
+        st.visible().map(|entry| entry.name.clone()).collect()
+    }
+
+    /// 关键字只在正文里，文件名不含它，也必须列出来。
+    #[test]
+    fn search_matches_body_not_only_name() {
+        let mut st = state(vec![entry("P-某主题.md", 10)]);
+        body(&mut st, "P-某主题.md", "正文里出现 zeta关键字 一次");
+        st.query = "zeta关键字".into();
+        assert_eq!(names(&st), vec!["P-某主题.md".to_string()]);
+    }
+
+    /// 查询非空时分类 tab 不再收窄：停在「活跃」也能搜到 R- 与 Archive-。
+    #[test]
+    fn search_ignores_category_tab() {
+        let mut st = state(vec![
+            entry("P-项目甲.md", 10),
+            entry("R-规则乙.md", 11),
+            entry("Archive-旧丙.md", 12),
+        ]);
+        body(&mut st, "R-规则乙.md", "正文提到 hello");
+        body(&mut st, "Archive-旧丙.md", "正文提到 hello");
+        st.filter = Filter::Active;
+        assert!(!names(&st).iter().any(|name| name.starts_with("R-")));
+        st.query = "hello".into();
+        let found = names(&st);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|name| name.starts_with("R-")));
+        assert!(found.iter().any(|name| name.starts_with("Archive-")));
+        // 结果行用这些标签标注归属，保证与匹配口径一致。
+        assert_eq!(note_group("R-规则乙.md").label(), "规则");
+        assert_eq!(note_group("Archive-旧丙.md").label(), "归档");
+        assert_eq!(note_group("P-项目甲.md").label(), "活跃");
+    }
+
+    /// 多词是「任一命中」：加词只变宽，不会把已看到的条目挤掉。
+    #[test]
+    fn multi_word_is_or() {
+        let mut st = state(vec![entry("P-甲.md", 10), entry("P-乙.md", 11)]);
+        body(&mut st, "P-甲.md", "alpha");
+        body(&mut st, "P-乙.md", "beta");
+        st.query = "alpha beta".into();
+        assert_eq!(names(&st).len(), 2);
+        assert!(search_matches("alpha beta", "P-甲.md", Some("alpha")));
+        assert!(search_matches("alpha beta", "x.md", Some("beta")));
+        // 文件名也参与匹配，大小写不敏感。
+        assert!(search_matches("ALPHA", "P-Alpha主题.md", None));
+        assert!(!search_matches("alpha beta", "x.md", Some("gamma")));
+        assert!(!search_matches("alpha", "x.md", None));
+    }
+
+    /// 走真盘：关键字只写在正文里的笔记，搜索能列出来；读盘路径与线上一致。
+    #[test]
+    fn search_reads_body_from_disk() {
+        let dir = std::env::temp_dir().join(format!("rumi-notes-search-{}", std::process::id()));
+        let notes = dir.join("notes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("P-选题簿.md"), "正文在这里提到 quokka 一次\n").unwrap();
+        std::fs::write(notes.join("P-别的.md"), "无关内容\n").unwrap();
+        let (listed, total) = crate::agent::tools::note::list_notes_with_total(&notes).unwrap();
+        let mut st = State::default();
+        st.total = total;
+        st.entries = listed
+            .into_iter()
+            .map(|entry| Entry {
+                name: entry.name,
+                bytes: entry.bytes,
+                mtime: entry.mtime,
+                priority: entry.priority,
+            })
+            .collect();
+        sort_entries(&mut st.entries);
+        // 顺序照抄线上：查询先落，再按查询建索引。
+        st.query = "quokka".into();
+        st.ensure_bodies_in(&notes);
+        assert_eq!(names(&st), vec!["P-选题簿.md".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空查询照旧按分类与二级域词收窄，行为不变。
+    #[test]
+    fn empty_query_still_respects_filter() {
+        let st = state(vec![entry("P-项目甲.md", 10), entry("R-规则乙.md", 11)]);
+        assert_eq!(names(&st), vec!["P-项目甲.md".to_string()]);
+        assert!(!st.truncated());
+        assert_eq!(st.header_rows(), 1);
+    }
+
+    /// 头部行数与 draw_list 实际占行一致：分类 / 搜索框 / 截断提示。
+    #[test]
+    fn header_rows_tracks_search_and_truncation() {
+        let mut st = state(vec![entry("P-甲.md", 10)]);
+        st.query = "命中".into();
+        assert_eq!(st.header_rows(), 2); // 范围提示 + 搜索框
+        st.total = 250;
+        assert_eq!(st.header_rows(), 3); // 再压一行截断提示
+        assert!(st.truncated());
+    }
+}
