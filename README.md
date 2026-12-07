@@ -41,6 +41,7 @@
 | macOS：`scutil`、`launchd` | 装开机守护才需要 | `scutil` 取电脑名，`launchd` 装守护；Linux 走 `systemd`（`src/hub/cron/mod.rs:37`、`src/cli/service.rs:487`） |
 | python3 | 只在跑 `scripts/` 下的开发脚本时需要 | 跑 rumi 本身不需要（`scripts/land-check.py:1`） |
 | Tailscale CLI | 可选 | 跨机设备同步与可达性探测；不跨机可不装（`src/cli/mod.rs:795`） |
+| 钉钉 DWS（`dingtalk-workspace-cli`） | 可选 | 发钉钉消息（`dws chat +dm`）、读钉钉工作区数据；不碰钉钉可不装。装（macOS/Linux，实测 v1.0.71 落 `~/.local/bin/dws`）：`curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh \| sh`；装完 `dws auth login` 认证，需浏览器或扫码 |
 
 两条命令能出结果就算前置通过：`cargo --version`、`git rev-parse HEAD`。
 
