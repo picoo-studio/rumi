@@ -148,12 +148,25 @@ pub(super) fn wrap_spans_hanging(
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
             if used + cw > width && used > 0 {
-                flush_span(&mut row, &mut buf, buf_style);
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-                if hang > 0 {
-                    row.push(Span::raw(" ".repeat(hang)));
-                    used = hang;
+                if let Some(i) = word_break_at(&buf, ch, cw, width, hang) {
+                    // 正在切断一个 ASCII 词：整词搬到下一行，本行在词前断开
+                    let tail = buf.split_off(i);
+                    flush_span(&mut row, &mut buf, buf_style);
+                    rows.push(std::mem::take(&mut row));
+                    buf = tail;
+                    used = UnicodeWidthStr::width(buf.as_str());
+                    if hang > 0 {
+                        row.push(Span::raw(" ".repeat(hang)));
+                        used += hang;
+                    }
+                } else {
+                    flush_span(&mut row, &mut buf, buf_style);
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                    if hang > 0 {
+                        row.push(Span::raw(" ".repeat(hang)));
+                        used = hang;
+                    }
                 }
             }
             if !buf.is_empty() && span.style != buf_style {
@@ -206,16 +219,33 @@ pub(super) fn wrap_spans_links_hanging<T: Clone + PartialEq>(
         for ch in span.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
             if used + cw > width && used > 0 {
-                flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
-                rows.push(LinkedRow {
-                    spans: std::mem::take(&mut row),
-                    links: std::mem::take(&mut row_links),
-                });
-                used = 0;
-                if hang > 0 {
-                    row.push(Span::raw(" ".repeat(hang)));
-                    row_links.push(None);
-                    used = hang;
+                if let Some(i) = word_break_at(&buf, ch, cw, width, hang) {
+                    // 与 wrap_spans_hanging 同规则：整词搬到下一行，链接标记随行不拆
+                    let tail = buf.split_off(i);
+                    flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+                    rows.push(LinkedRow {
+                        spans: std::mem::take(&mut row),
+                        links: std::mem::take(&mut row_links),
+                    });
+                    buf = tail;
+                    used = UnicodeWidthStr::width(buf.as_str());
+                    if hang > 0 {
+                        row.push(Span::raw(" ".repeat(hang)));
+                        row_links.push(None);
+                        used += hang;
+                    }
+                } else {
+                    flush_linked(&mut row, &mut row_links, &mut buf, buf_style, &buf_link);
+                    rows.push(LinkedRow {
+                        spans: std::mem::take(&mut row),
+                        links: std::mem::take(&mut row_links),
+                    });
+                    used = 0;
+                    if hang > 0 {
+                        row.push(Span::raw(" ".repeat(hang)));
+                        row_links.push(None);
+                        used = hang;
+                    }
                 }
             }
             if !buf.is_empty() && (span.style != buf_style || link != buf_link) {
@@ -257,6 +287,37 @@ fn flush_linked<T: Clone>(
 fn flush_span(row: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
     if !buf.is_empty() {
         row.push(Span::styled(std::mem::take(buf), style));
+    }
+}
+
+/// buf 尾部是不完整的 ASCII 词时返回该词字节起点；整段都是词或末尾非词字符返回 None。
+fn trailing_word_start(buf: &str) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    let end = bytes.len();
+    if end == 0 || !bytes[end - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut start = end - 1;
+    while start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        start -= 1;
+    }
+    if start > 0 {
+        Some(start)
+    } else {
+        None
+    }
+}
+
+/// 满行断点在 ASCII 词中间时，返回该词在 buf 内的起点（仅当整词能连同 ch 一起搬到下一行）。
+fn word_break_at(buf: &str, ch: char, cw: usize, width: usize, hang: usize) -> Option<usize> {
+    if !ch.is_ascii_alphanumeric() {
+        return None;
+    }
+    let start = trailing_word_start(buf)?;
+    if hang + UnicodeWidthStr::width(&buf[start..]) + cw <= width {
+        Some(start)
+    } else {
+        None
     }
 }
 
@@ -344,6 +405,55 @@ pub(super) fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrap_rows(text: &str, width: usize) -> Vec<String> {
+        wrap_spans(vec![Span::raw(text.to_string())], width)
+            .iter()
+            .map(|row| row.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect()
+    }
+
+    /// 满行正好落在 ASCII 词中间时整词搬到下一行：`inflight` 不再被切成 `· i` / `nflight`。
+    #[test]
+    fn wrap_keeps_ascii_word_whole() {
+        let text = "中文标题 · inflight";
+        // 12 列：逐字符贪心时第一行停在 "中文标题 · i"（宽 12），下一行以 "nflight" 起
+        let width = 12;
+        let rows = wrap_rows(text, width);
+        assert!(
+            rows.iter().any(|row| row.contains("inflight")),
+            "词被拆行：{rows:?}"
+        );
+        for pair in rows.windows(2) {
+            let (head, tail) = (&pair[0], &pair[1]);
+            assert!(
+                !(head.ends_with('i') && tail.starts_with("nflight")),
+                "词被切断：{rows:?}"
+            );
+        }
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= width,
+                "超宽行：{row:?}"
+            );
+        }
+    }
+
+    /// 词本身比行宽还宽时回落逐字符断，不推超宽行、不死循环。
+    #[test]
+    fn wrap_falls_back_for_word_wider_than_row() {
+        let word = "a".repeat(30);
+        let width = 10;
+        let rows = wrap_rows(&word, width);
+        assert!(rows.len() >= 3, "行数过少：{rows:?}");
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= width,
+                "超宽行：{row:?}"
+            );
+        }
+        assert_eq!(rows.concat(), word, "字符丢失或重排：{rows:?}");
+    }
 
     fn detail_area(x: u16, width: u16) -> Rect {
         Rect {
