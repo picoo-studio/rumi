@@ -584,9 +584,10 @@ fn append_inline_code(
     let text = strip_emoji(text, false);
     let style = inline_code_style(ui, base);
     let pad = !matches!(ui.palette.code_bg, Color::Reset);
-    // 反引号里正好是笔记全名或任务号：整段挂链接，点了直接跳，不经过模型。
+    // 反引号里正好是笔记全名、任务号或 AIDE 会话号：整段挂链接，点了直接跳，不经过模型。
     // 名字只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
     let target = if note_links {
+        let trimmed = text.trim();
         ui.dictionary
             .note_named(&text)
             .map(|name| DictLink {
@@ -594,11 +595,18 @@ fn append_inline_code(
                 target: name.to_string(),
             })
             .or_else(|| {
-                let trimmed = text.trim();
                 task_id_at(trimmed, 0)
                     .filter(|(end, _)| *end == trimmed.len())
                     .map(|(_, id)| DictLink {
                         kind: LinkKind::Task,
+                        target: id.to_string(),
+                    })
+            })
+            .or_else(|| {
+                session_id_at(trimmed, 0)
+                    .filter(|(end, _)| *end == trimmed.len())
+                    .map(|(_, id)| DictLink {
+                        kind: LinkKind::Session,
                         target: id.to_string(),
                     })
             })
@@ -1446,3 +1454,90 @@ fn is_emoji_base(ch: char) -> bool {
     ) || (0x1F000..=0x1FAFF).contains(&unit)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = "SES_2129031078013440000";
+
+    fn test_ui() -> UiState {
+        let mut ui = super::super::state::bare("mac");
+        ui.note_links = true;
+        ui
+    }
+
+    fn render(text: &str) -> Vec<MdLine> {
+        paint_markdown_with(&test_ui(), text, Style::default(), 200, true)
+    }
+
+    /// 正文里所有 AIDE 会话链接目标，按出现顺序。
+    fn sessions(text: &str) -> Vec<String> {
+        render(text)
+            .into_iter()
+            .flat_map(|line| line.links)
+            .flatten()
+            .filter(|link| matches!(link.kind, LinkKind::Session))
+            .map(|link| link.target)
+            .collect()
+    }
+
+    /// 可见字（去掉代码底色垫的空白）的样式序列，用来核对底色没被链接改动。
+    fn visible_styles(lines: &[MdLine]) -> Vec<Style> {
+        lines
+            .iter()
+            .flat_map(|line| {
+                line.spans
+                    .iter()
+                    .filter(|span| !span.content.trim().is_empty())
+                    .map(|span| span.style)
+            })
+            .collect()
+    }
+
+    /// 反引号里的会话号整段命中就挂 Session 链接，与裸文同一口径。
+    #[test]
+    fn inline_code_session_id_becomes_link() {
+        assert_eq!(
+            sessions(&format!("看 `{SESSION}` 这条")),
+            vec![SESSION.to_string()]
+        );
+        assert_eq!(
+            sessions(&format!("看 {SESSION} 这条")),
+            vec![SESSION.to_string()],
+            "裸文照旧可点"
+        );
+    }
+
+    /// 字数不够、带前缀、尾巴多字的都不挂：整段命中才算会话号。
+    #[test]
+    fn inline_code_session_id_needs_full_match() {
+        for text in [
+            "`SES_12`",
+            "`XSES_2129031078013440000`",
+            "`SES_2129031078013440000x`",
+            "`SES_`",
+            "`rumi aide show SES_2129031078013440000`",
+        ] {
+            assert!(sessions(text).is_empty(), "{text} 不该挂链接");
+        }
+    }
+
+    /// 挂上链接后还是代码形态：字色与底色跟同样的普通反引号片段逐项相同。
+    #[test]
+    fn inline_code_session_link_keeps_code_style() {
+        let linked = render(&format!("`{SESSION}`"));
+        let plain = render("`SES_12`");
+        assert!(
+            !visible_styles(&plain).is_empty(),
+            "普通反引号片段有可见字，比对不是空对空"
+        );
+        assert_eq!(visible_styles(&linked), visible_styles(&plain));
+        let linked_session = linked.iter().any(|line| {
+            line.links
+                .iter()
+                .flatten()
+                .any(|link| matches!(link.kind, LinkKind::Session))
+        });
+        assert!(linked_session, "整段挂上 Session 链接");
+    }
+}
