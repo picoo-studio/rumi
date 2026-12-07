@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
-use rumi_core::protocol::{hhmm, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
+use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::dictionary::DictLink;
@@ -955,7 +955,7 @@ fn render_notice(
         tail.push_str(&format!(" · 卡 {}", notice_id(&card)));
     }
     if !followup {
-        tail.push_str(&format!(" · {}", hhmm(newest)));
+        tail.push_str(&format!(" · {}", hhmmss(newest)));
         if count > 1 {
             tail.push_str(&format!(" · 已更新 {count} 次"));
         }
@@ -975,7 +975,7 @@ fn render_notice(
             sub.push_str(&format!(" · 卡 {card}"));
         }
         if !sub.is_empty() {
-            sub.push_str(&format!(" · {}", hhmm(newest)));
+            sub.push_str(&format!(" · {}", hhmmss(newest)));
         }
         if !device.is_empty() {
             if !sub.is_empty() {
@@ -1000,7 +1000,7 @@ fn render_notice(
             }
             notice_row(
                 &mut lines,
-                format!("{} ·", hhmm(bubble.ts)),
+                format!("{} ·", hhmmss(bubble.ts)),
                 style,
                 body_pad,
                 body_w,
@@ -1052,7 +1052,7 @@ fn render_record(ui: &UiState, b: &Bubble, cols: usize, pending: bool) -> Block 
     let style = Style::default().fg(ui.palette.dim);
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
-    let text = format!("{}  {}", b.text.trim(), hhmm(b.ts));
+    let text = format!("{}  {}", b.text.trim(), hhmmss(b.ts));
     let stop = stop_record(&b.text);
     for (index, row) in wrap_spans(vec![Span::styled(text, style)], wrap_w)
         .into_iter()
@@ -1163,7 +1163,7 @@ fn render_bubble(
         .find(|b| speech_settled(b.phase) && !b.text.trim().is_empty());
     let parked = open && spoken.is_some();
     let spoken_ts = spoken.map(|b| b.ts).unwrap_or(head.ts);
-    let beat = if open { String::new() } else { hhmm(head.ts) };
+    let beat = if open { String::new() } else { hhmmss(head.ts) };
     let reserve = if beat.is_empty() { 0 } else { 8 };
     let shown = if name.is_empty() {
         String::new()
@@ -1315,7 +1315,7 @@ fn render_bubble(
                     if parked {
                         spans.push(Span::raw("  ".to_string()));
                         spans.push(Span::styled(
-                            hhmm(spoken_ts),
+                            hhmmss(spoken_ts),
                             Style::default().fg(ui.palette.dim),
                         ));
                     }
@@ -2082,5 +2082,15 @@ mod tests {
         let b = ui.bubbles.last().expect("气泡");
         let index = TaskIndex::new(&ui);
         assert!(!is_notice(&ui, &index, b));
+        // 定稿气泡表头的钟点带秒；`hhmm` 本体不动，cron 列表与详情页步骤时间仍是 HH:MM。
+        let out = rows(&render_bubble(&ui, &index, &[b], 120, peer_cap(120), true, (false, false)));
+        let clock = rumi_core::protocol::hhmmss(TS);
+        assert_eq!(clock.len(), 8, "形如 HH:MM:SS：{clock}");
+        assert_eq!(
+            rumi_core::protocol::hhmm(TS),
+            clock[..5],
+            "秒只是接在分后面，HH:MM 一个字不变"
+        );
+        assert!(out[0].contains(&clock), "表头钟点带秒：{out:?}");
     }
 }

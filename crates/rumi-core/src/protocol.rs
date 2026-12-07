@@ -1765,6 +1765,16 @@ pub fn hhmm(ts: u64) -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+pub fn hhmmss(ts: u64) -> String {
+    let secs = (ts / 1000) as i64;
+    let mut tm = libc_tm::zero();
+    let ptr = unsafe { libc_tm::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return "--:--:--".into();
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
 pub fn stamp() -> String {
     let secs = (now_ms() / 1000) as i64;
     let mut tm = libc_tm::zero();
