@@ -13,13 +13,14 @@ use ratatui::layout::Rect;
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 
 use rumi_core::protocol::ClientMsg;
 
 use super::{attachments, composer, paint, UiState};
 
-/// 底栏最少几行：上线 → 一行输入 → 下线。提示行在全局底行，不占详情列。
-const MIN_ROWS: u16 = 3;
+/// 底栏最少几行：空一行 → 上线 → 一行输入 → 下线。提示行在全局底行，不占详情列。
+const MIN_ROWS: u16 = 4;
 /// 正文最少保留的行数；低于这个数就不让位，正文优先。
 const MIN_BODY: u16 = 4;
 /// 卡上没有运行体：连发追问合成一次重启，最后一句话打完再等这么久。
@@ -72,13 +73,14 @@ pub(super) fn input_rows(ui: &UiState, cols: u16) -> u16 {
     }
 }
 
-/// 详情列底部整条带要几行：上线 + 输入行 + 下线 + 控件行（有待确认才有）。
+/// 详情列底部整条带要几行：空一行 + 上线 + 输入行 + 下线 + 控件行（有待确认才有）。
 pub(super) fn band_rows(ui: &UiState, cols: u16, controls: bool) -> u16 {
-    2 + input_rows(ui, cols) + u16::from(controls)
+    3 + input_rows(ui, cols) + u16::from(controls)
 }
 
-/// 底栏各行位置：顺序固定，上线 → 追问输入（1..6 行）→ 下线 → 可点控件。
-/// 跟 current 页一个排法：上方一条线、输入、下方一条线，底部贴着提示行不动。
+/// 底栏各行位置：顺序固定，空一行 → 上线 → 追问输入（1..6 行）→ 下线 → 可点控件。
+/// 跟 current 页一个排法：上方一条线、输入、下方一条线，底部贴着提示行不动；
+/// 顶上那一行空着，正文末行不贴着分隔线。
 pub(super) struct Rows {
     pub(super) rule_top: Rect,
     pub(super) input: Rect,
@@ -87,6 +89,7 @@ pub(super) struct Rows {
 }
 
 /// 把 [`reserve`] 切出的 strip 摊成各行；控件行没有时高度为 0。
+/// 首行是空行，不占任何矩形：正文末行与上分隔线之间就靠它隔开。
 pub(super) fn rows(strip: Rect, input_rows: u16, controls: bool) -> Rows {
     let input_rows = input_rows.max(1);
     let row = |offset: u16, height: u16| Rect {
@@ -94,12 +97,31 @@ pub(super) fn rows(strip: Rect, input_rows: u16, controls: bool) -> Rows {
         height,
         ..strip
     };
-    let rule_bottom = 1 + input_rows;
+    let rule_top = 1;
+    let input = rule_top + 1;
+    let rule_bottom = input + input_rows;
     Rows {
-        rule_top: row(0, 1),
-        input: row(1, input_rows),
+        rule_top: row(rule_top, 1),
+        input: row(input, input_rows),
         rule_bottom: row(rule_bottom, 1),
         controls: row(rule_bottom + 1, u16::from(controls)),
+    }
+}
+
+/// 提示符宽度（列）：追问行的字从提示符后面起，绘制要把这一截让到左边去。
+pub(super) fn prompt_width() -> u16 {
+    UnicodeWidthStr::width(paint::PROMPT).max(1) as u16
+}
+
+/// 追问行的绘制区：正文阅读区再左移一个提示符宽、宽度加同宽，
+/// 让 `❯` 挂在正文左留白里、打出的字首列正好落在正文左缘，右缘与正文右缘齐。
+/// 详情列贴到终端最左（左移不出去）时按能移的列数移，不越界。
+pub(super) fn paint_band(inner: Rect) -> Rect {
+    let x = inner.x.saturating_sub(prompt_width());
+    Rect {
+        x,
+        width: inner.width.saturating_add(inner.x.saturating_sub(x)),
+        ..inner
     }
 }
 
@@ -197,13 +219,17 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
 
 /// 画追问输入这几行：聚焦时走 composer 的光标行（多行向上撑开），
 /// 没聚焦只给一行 dim 提示（预约行另一套），不画光标。
-pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect) {
-    frame.render_widget(Clear, row);
+///
+/// `cols` 是折行宽度，由调用方按正文宽（`detail_inner(strip).width`）给：
+/// 绘制区为了放下提示符往左加宽了一截，折行不能跟着加宽，否则右缘会压到右留白。
+pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect, cols: u16) {
     let inner = paint::detail_inner(row);
     if inner.is_empty() {
         return;
     }
-    let cols = inner.width.max(1) as usize;
+    let band = paint_band(inner);
+    frame.render_widget(Clear, band);
+    let cols = cols.max(1) as usize;
     let lines = match &ui.tasks.followup {
         Some(draft) if draft.focused => {
             composer::followup_lines(ui, cols, &draft.text, draft.cursor)
@@ -211,7 +237,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &UiState, row: Rect) {
         Some(draft) => vec![composer::followup_idle(ui, &draft.text)],
         None => vec![composer::followup_hold(ui)],
     };
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), band);
 }
 
 /// 攒着的重启还差多久：主循环拿它当定时器；没有攒着的返回 None。
@@ -379,11 +405,11 @@ mod tests {
         assert_eq!(strip.height, MIN_ROWS);
         assert_eq!(body.height + MIN_ROWS, area.height);
         let rows = rows(strip, 1, false);
-        // 跟 current 页一个排法：线 → 输入 → 线。
-        assert_eq!(rows.rule_top.y, strip.y);
-        assert_eq!(rows.input.y, strip.y + 1);
+        // 空一行 → 线 → 输入 → 线。
+        assert_eq!(rows.rule_top.y, strip.y + 1);
+        assert_eq!(rows.input.y, strip.y + 2);
         assert_eq!(rows.input.height, 1);
-        assert_eq!(rows.rule_bottom.y, strip.y + 2);
+        assert_eq!(rows.rule_bottom.y, strip.y + 3);
         assert_eq!(rows.rule_bottom.y + 1, strip.y + strip.height);
         assert_eq!(rows.controls.height, 0);
         for row in [rows.rule_top, rows.input, rows.rule_bottom] {
@@ -393,13 +419,55 @@ mod tests {
 
     #[test]
     fn multi_line_input_grows_upward_and_controls_take_one_row() {
-        let strip = Rect::new(0, 10, 40, 6);
+        let strip = Rect::new(0, 10, 40, 7);
         let rows = rows(strip, 3, true);
         assert_eq!(rows.input.height, 3);
-        assert_eq!(rows.input.y, strip.y + 1);
-        assert_eq!(rows.rule_bottom.y, strip.y + 4);
-        assert_eq!(rows.controls.y, strip.y + 5);
+        assert_eq!(rows.input.y, strip.y + 2);
+        assert_eq!(rows.rule_bottom.y, strip.y + 5);
+        assert_eq!(rows.controls.y, strip.y + 6);
         assert_eq!(rows.controls.y + 1, strip.y + strip.height);
+    }
+
+    #[test]
+    fn followup_text_starts_at_body_left_edge() {
+        let area = Rect::new(0, 0, 100, 20);
+        let (body_area, strip) = reserve(area, MIN_ROWS);
+        let strip = strip.expect("够高就该切出底栏");
+        let body = paint::detail_inner(body_area);
+        let rows = rows(strip, 1, false);
+        let band = paint_band(paint::detail_inner(strip));
+        // 提示符挂在正文左留白里，打出的字首列正好是正文左缘。
+        assert_eq!(band.x + prompt_width(), body.x);
+        // 右缘不越过正文右缘：绘制区盖得住正文宽，折行宽仍按正文宽算。
+        assert!(band.x + band.width >= body.x + body.width);
+        // 两条分隔线跟正文同宽，不再通栏。
+        for rule in [rows.rule_top, rows.rule_bottom] {
+            let line = paint::detail_inner(rule);
+            assert_eq!((line.x, line.width), (body.x, body.width));
+        }
+        // 正文末行与上分隔线之间正好一行空行。
+        assert_eq!(rows.rule_top.y, strip.y + 1);
+        assert_eq!(strip.y, body_area.y + body_area.height);
+    }
+
+    #[test]
+    fn narrow_columns_keep_followup_inside_the_column() {
+        for width in [30u16, 24, 10] {
+            let area = Rect::new(0, 0, width, 20);
+            let (body_area, strip) = reserve(area, MIN_ROWS);
+            let Some(strip) = strip else { continue };
+            let body = paint::detail_inner(body_area);
+            let band = paint_band(paint::detail_inner(strip));
+            assert!(band.width >= 1, "宽度 {width} 宽度归零");
+            assert!(
+                band.x >= area.x && band.x + band.width <= area.right(),
+                "宽度 {width} 绘制区越出详情列：{band:?}"
+            );
+            assert!(
+                band.x + prompt_width() <= body.x + body.width,
+                "宽度 {width} 字压在正文外面：{band:?}"
+            );
+        }
     }
 
     #[test]

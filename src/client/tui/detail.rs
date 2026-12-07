@@ -202,9 +202,10 @@ pub(super) fn footer_controls(
     frame.render_widget(Paragraph::new(Line::from(spans)), footer);
 }
 
-/// 底栏分隔线：宽度取详情列宽，顶到列的两头，字符与样式跟 current 页同源。
+/// 底栏分隔线：宽度取传进来的 `row`，字符与样式跟 current 页同源。
 ///
-/// 这里不套 `detail_inner`：current 页的线是通栏的，详情页对齐它就顶到列边。
+/// 这里不套 `detail_inner`：宽度由调用方定——current 页的线是通栏的，
+/// 详情页传 `detail_inner` 出来的 Rect，线就跟正文同宽。
 pub(super) fn rule(frame: &mut Frame, ui: &UiState, row: Rect) {
     if row.is_empty() {
         return;

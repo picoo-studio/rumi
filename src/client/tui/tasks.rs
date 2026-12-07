@@ -3279,16 +3279,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         super::detail::footer_controls(frame, ui, footer, &controls);
     }
     if let Some(strip) = followup_strip {
-        // 详情列底栏跟 current 页同一个排法：上线 → 追问输入 → 下线 → 可点控件。
-        // 线顶到详情列两头，控件行沿用 `footer_controls` 的「已套留白」口径，补一次留白。
+        // 详情列底栏：空一行 → 上线 → 追问输入 → 下线 → 可点控件。
+        // 两条线与输入行都套 `detail_inner`，跟正文左右同宽（线不再顶到列两头）；
+        // 整条带先 Clear 一遍，留白那几列才不会留着上一帧的线。
+        frame.render_widget(Clear, strip);
         let rows = super::task_followup::rows(
             strip,
             super::task_followup::input_rows(ui, followup_cols),
             !controls.is_empty(),
         );
-        super::detail::rule(frame, ui, rows.rule_top);
-        super::task_followup::draw(frame, ui, rows.input);
-        super::detail::rule(frame, ui, rows.rule_bottom);
+        super::detail::rule(frame, ui, paint::detail_inner(rows.rule_top));
+        super::task_followup::draw(frame, ui, rows.input, followup_cols);
+        super::detail::rule(frame, ui, paint::detail_inner(rows.rule_bottom));
         if !controls.is_empty() {
             super::detail::footer_controls(
                 frame,
