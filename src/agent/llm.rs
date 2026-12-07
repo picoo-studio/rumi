@@ -1673,7 +1673,7 @@ async fn run_gateway_turn(
                 .to_string(),
             );
             let _ = crate::agent::archive::enforce_turn_log_cap(
-                &opts.cwd,
+                &turn_log_data_dir(rec),
                 Some(rec.turn_path()),
                 crate::agent::archive::TurnLogCap {
                     active_max_bytes: config.turn_log_active_max_bytes,
@@ -1773,7 +1773,7 @@ async fn run_gateway_turn(
             .to_string(),
         );
         let _ = crate::agent::archive::enforce_turn_log_cap(
-            &opts.cwd,
+            &turn_log_data_dir(rec),
             Some(rec.turn_path()),
             crate::agent::archive::TurnLogCap {
                 active_max_bytes: config.turn_log_active_max_bytes,
@@ -3314,6 +3314,15 @@ fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
+}
+
+/// turn log 限额作用在写入端的同一个目录：以本轮落盘位置为准，
+/// 取不到才退回进程数据目录；不再用 `opts.cwd`（那是进程当前目录，与落盘位置无关）。
+fn turn_log_data_dir(rec: &crate::agent::archive::Rec) -> PathBuf {
+    crate::agent::archive::turn_log_dir(rec.turn_path())
+        .map(Path::to_path_buf)
+        .or_else(|| crate::data_dir().map(Path::to_path_buf))
+        .unwrap_or_else(|| crate::cli::data_dir(None))
 }
 
 pub fn cwd() -> PathBuf {

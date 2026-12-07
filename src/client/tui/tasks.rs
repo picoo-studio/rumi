@@ -1944,44 +1944,56 @@ fn open_aide_session(ui: &mut UiState, target: &str) {
         ui.toast = "AIDE 会话 id 为空".into();
         return;
     }
-    let url = if super::term_links::is_external_url(wanted) {
-        Some(wanted.to_string())
-    } else {
-        aide_session_url(ui, wanted)
-    };
+    if super::term_links::is_external_url(wanted) {
+        ui.toast = match super::term_links::open_in_browser(wanted) {
+            Ok(()) => format!("已打开 AIDE 会话 {wanted}"),
+            Err(error) => error,
+        };
+        return;
+    }
+    let (url, warn) = aide_session_url(ui, wanted);
     match url {
         Some(url) => {
             ui.toast = match super::term_links::open_in_browser(&url) {
-                Ok(()) => format!("已打开 AIDE 会话 {wanted}"),
+                Ok(()) => match warn {
+                    Some(warn) => format!("已打开 AIDE 会话 {wanted} · {warn}"),
+                    None => format!("已打开 AIDE 会话 {wanted}"),
+                },
                 Err(error) => error,
             };
         }
         None => {
-            ui.toast =
-                format!("找不到 AIDE 会话 {wanted} 的跳转网址：任务卡上没有登记带 sessionId 的链接")
+            ui.toast = format!(
+                "找不到 AIDE 会话 {wanted} 的跳转网址：任务卡上没有登记带 sessionId 的链接"
+            );
+            if let Some(warn) = warn {
+                ui.toast = format!("{} · {}", ui.toast, warn);
+            }
         }
     }
 }
 
 /// 这个 AIDE 会话的可打开网址：先按 aide 配置的 url + workspace 拼，拼不出再翻任务记录。
-fn aide_session_url(ui: &UiState, session_id: &str) -> Option<String> {
-    if let Ok(config) = crate::aide::Config::load() {
-        return Some(config.session_link(session_id));
-    }
+/// 配置读不到时不静默：带回固定提示，界面说清楚「用的是旧快照」。
+fn aide_session_url(ui: &UiState, session_id: &str) -> (Option<String>, Option<&'static str>) {
+    let warn = match crate::aide::Config::load() {
+        Ok(config) => return (Some(config.session_link(session_id)), None),
+        Err(_) => Some(crate::aide::CONFIG_UNREADABLE),
+    };
     for task in ui.tasks.records() {
         for link in &task.external_links {
             if link.kind.eq_ignore_ascii_case("aide")
                 && (link.r#ref == session_id || link.r#ref.ends_with(session_id))
                 && super::term_links::is_external_url(&link.open)
             {
-                return Some(link.open.clone());
+                return (Some(link.open.clone()), warn);
             }
         }
         if let Some(url) = aide_url_in_text(&task.goal, session_id) {
-            return Some(url);
+            return (Some(url), warn);
         }
     }
-    None
+    (None, warn)
 }
 
 /// 任务正文里的 AIDE 网址：`sessionId=<id>` 命中即取整条，与 hub 侧提取链接同一口径。
@@ -2468,12 +2480,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     lead.push(Span::styled(" · ", style));
                     lead.push(Span::styled(label, external_link_style(&ui.palette, style)));
                     let line = Line::from(lead);
+                    let open = crate::aide::resolve_link(&link.kind, &link.open);
                     mark_external_spans(
                         &mut ui.tasks.external_links,
                         &mut ui.tasks.hits,
                         &line,
                         Rect::new(list_area.x, list_area.y + i as u16, width as u16, 1),
-                        &link.open,
+                        &open,
                     );
                     row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
                     lines.push(line);
@@ -3886,15 +3899,8 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
 
 /// Ruminations 中任务段 Enter：预约行或定时来源的任务 → 跳到定时段。返回 true = 已处理。
 pub(super) fn enter_key(ui: &mut UiState) -> bool {
-    if let Some(open) = ui
-        .tasks
-        .selected_task()
-        .and_then(|task| task.external_links.first())
-        .map(|link| link.open.clone())
-    {
-        if let Err(error) = super::term_links::open_task_external(ui, &open) {
-            ui.toast = error;
-        }
+    if let Some(link) = selected_task_link(ui) {
+        open_task_link(ui, &link);
         return true;
     }
     let Some(cron) = ui
@@ -3910,15 +3916,31 @@ pub(super) fn enter_key(ui: &mut UiState) -> bool {
 }
 
 pub(super) fn open_external_in_terminal_key(ui: &mut UiState) {
-    let Some(open) = ui
-        .tasks
-        .selected_task()
-        .and_then(|task| task.external_links.first())
-        .map(|link| link.open.clone())
-    else {
+    let Some(link) = selected_task_link(ui) else {
         ui.toast = "任务没有外部链接".into();
         return;
     };
+    open_task_link(ui, &link);
+}
+
+fn selected_task_link(ui: &UiState) -> Option<rumi_core::protocol::TaskExternalLink> {
+    ui.tasks
+        .selected_task()
+        .and_then(|task| task.external_links.first())
+        .cloned()
+}
+
+/// 选中任务的那条外链按当前配置打开：AIDE 链接取到会话号就按本机配置重算网址再开浏览器，
+/// 旧卡上的 `rumi aide show <id>` 命令形态同样落在这里，不再让已移除的子命令去终端报错。
+/// 取不到会话号时行为不变：网址交终端处理，命令形态才开新终端。
+fn open_task_link(ui: &mut UiState, link: &rumi_core::protocol::TaskExternalLink) {
+    let open = crate::aide::resolve_link(&link.kind, &link.open);
+    if link.kind.eq_ignore_ascii_case("aide") {
+        if let Some(session_id) = crate::aide::session_id_of(&open) {
+            open_aide_session(ui, &session_id);
+            return;
+        }
+    }
     if let Err(error) = super::term_links::open_task_external(ui, &open) {
         ui.toast = error;
     }
@@ -4392,7 +4414,10 @@ pub(super) fn click_modified(
         Some(Action::ExternalLink(open)) => {
             // 旧记录里 AIDE 外链存的是命令（`rumi aide show …`），那个子命令已移除：
             // 统一改走浏览器跳会话页，不让点一下只弹一个报错的终端。
-            if let Some(id) = aide_command_session(&open) {
+            // 列表行上带会话号的链接已被 `resolve_link` 重算成网址，同样落在这里。
+            if let Some(id) =
+                aide_command_session(&open).or_else(|| crate::aide::session_id_of(&open))
+            {
                 open_aide_session(ui, &id);
             } else if let Err(error) = super::term_links::open_task_external(ui, &open) {
                 ui.toast = error;

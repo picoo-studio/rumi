@@ -497,6 +497,21 @@ fn clip_store(s: &str, n: usize) -> String {
     out
 }
 
+/// 一轮 turn log 实际所在的 data 目录：`open_turn` 落在 `{data}/log/t/<file>`，
+/// 限额端要作用在同一个目录上，所以从本轮落盘位置往上取，而不是进程当前目录。
+/// 形态对不上就返回 `None`，让调用方退回进程数据目录，不在这里猜路径。
+pub(crate) fn turn_log_dir(turn_path: &Path) -> Option<&Path> {
+    let t = turn_path.parent()?;
+    if t.file_name()? != "t" {
+        return None;
+    }
+    let log = t.parent()?;
+    if log.file_name()? != "log" {
+        return None;
+    }
+    log.parent()
+}
+
 pub(crate) fn enforce_turn_log_cap(
     dir: &Path,
     keep_active: Option<&Path>,
@@ -784,5 +799,105 @@ fn escape_into(out: &mut String, text: &str) {
             '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rumi-archive-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn write_turn(dir: &Path, name: &str, bytes: usize) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![b'x'; bytes]).expect("写 turn 文件");
+        path
+    }
+
+    fn file_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    /// 落盘位置 `{data}/log/t/<file>` 往上三级就是限额端要用的 data 目录。
+    #[test]
+    fn turn_log_dir_follows_write_layout() {
+        let data = PathBuf::from("/tmp/rumi-data");
+        let turn = data.join("log/t/abc.1.jsonl");
+        assert_eq!(turn_log_dir(&turn), Some(data.as_path()));
+        assert_eq!(turn_log_dir(Path::new("abc.jsonl")), None);
+        assert_eq!(turn_log_dir(Path::new("/tmp/x/log/other/f")), None);
+        assert_eq!(turn_log_dir(Path::new("/tmp/x/t/f")), None);
+    }
+
+    /// 写入端 `open_turn` 的落盘位置，反查回来必须正是它拿到的 data 目录：
+    /// 限额端与写入端作用在同一处，这一条是「不再作用在进程 cwd」的直接证据。
+    #[test]
+    fn cap_dir_matches_open_turn_data_dir() {
+        let dir = temp_dir("open");
+        let rec = open_turn(&dir, "probe1", "tester", "hi").expect("开一轮 turn log");
+        assert!(
+            rec.turn_path().starts_with(dir.join("log/t")),
+            "turn log 落在 {{data}}/log/t 下"
+        );
+        assert_eq!(turn_log_dir(rec.turn_path()), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目录或 `log/t` 不存在：直接 Ok，不报错也不建空目录。
+    #[test]
+    fn missing_active_dir_is_a_no_op() {
+        let dir = temp_dir("missing");
+        enforce_turn_log_cap(
+            &dir,
+            None,
+            TurnLogCap {
+                active_max_bytes: 1,
+                archive_max_bytes: 1,
+            },
+        )
+        .expect("缺目录不该报错");
+        assert!(!dir.join("log").exists(), "不该建 log 目录");
+        assert!(!dir.join("log/t-archive").exists(), "不该建 archive 目录");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 越线后最老的轮次进 `log/t-archive`，活跃目录回落，正在跑的这轮不被动。
+    #[test]
+    fn over_cap_archives_oldest_and_keeps_active() {
+        let dir = temp_dir("over");
+        let active = dir.join("log/t");
+        std::fs::create_dir_all(&active).expect("建 log/t");
+        write_turn(&active, "001.1.jsonl", 400);
+        write_turn(&active, "002.1.jsonl", 400);
+        write_turn(&active, "003.1.jsonl", 400);
+        let keep = write_turn(&active, "004.1.jsonl", 400);
+        enforce_turn_log_cap(
+            &dir,
+            Some(&keep),
+            TurnLogCap {
+                active_max_bytes: 800,
+                archive_max_bytes: 10_000,
+            },
+        )
+        .expect("限额结算");
+        let archive = dir.join("log/t-archive");
+        assert!(archive.exists(), "越线要建出 log/t-archive");
+        assert!(
+            total_size(&active).unwrap() <= 800,
+            "活跃目录要回落到阈值内"
+        );
+        assert!(keep.exists(), "正在跑的这轮不能归档");
+        assert!(file_count(&archive) > 0, "归档目录里要有压好的轮次");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -455,9 +455,10 @@ fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
 }
 
 fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
-    let aide_jump_template = aide_jump_template(text);
+    let (aide_jump_template, jump_warn) = aide_jump_template(text);
     let mut body = String::new();
     let mut details = Vec::new();
+    let mut warned = false;
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
         if line.trim() == crate::aide::task_session::HEADING.trim() {
@@ -466,12 +467,20 @@ fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
                 match serde_json::from_str::<crate::aide::AideSession>(lines.next().unwrap()) {
-                    Ok(session) => aide_session_details(
-                        &mut details,
-                        &session,
-                        aide_jump_template.as_deref(),
-                        note_links,
-                    ),
+                    Ok(session) => {
+                        if !warned {
+                            if let Some(warn) = jump_warn {
+                                details.push(Detail::Meta(warn.to_string()));
+                                warned = true;
+                            }
+                        }
+                        aide_session_details(
+                            &mut details,
+                            &session,
+                            aide_jump_template.as_deref(),
+                            note_links,
+                        )
+                    }
                     Err(_) => details.push(Detail::Meta("AIDE 会话引用格式错误".into())),
                 }
             }
@@ -486,18 +495,19 @@ fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
 /// AIDE 跳转模板：配置里的 url + workspace 优先，取不到才用任务正文里那条带 code 的网址。
 ///
 /// 配置是本机权威，任务正文里的链接是建卡当时的快照，可能指向已过期的工作空间。
-fn aide_jump_template(text: &str) -> Option<String> {
-    crate::aide::Config::load()
-        .ok()
-        .map(|config| config.session_link(""))
-        .or_else(|| {
+fn aide_jump_template(text: &str) -> (Option<String>, Option<&'static str>) {
+    match crate::aide::Config::load() {
+        Ok(config) => (Some(config.session_link("")), None),
+        Err(_) => (
             text.split_whitespace()
                 .map(|token| {
                     token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。'))
                 })
                 .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
-                .map(str::to_string)
-        })
+                .map(str::to_string),
+            Some(crate::aide::CONFIG_UNREADABLE),
+        ),
+    }
 }
 
 fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {

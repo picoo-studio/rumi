@@ -27,6 +27,45 @@ const HISTORY_PAGE_SIZE: u32 = 200;
 /// 浏览器链接也必须带，否则 AIDE 页面不认这个工作空间。
 const SCENARIO: &str = "code";
 
+/// 配置读不到时给界面的提示：链接退回落任务里的旧快照，不是当前的 url/workspace。
+/// 只写这一句固定的原因，不把凭据或配置字段带到界面与日志里。
+pub(crate) const CONFIG_UNREADABLE: &str = "aide 配置读不到，AIDE 链接用的是任务里的旧快照";
+
+/// 任务外链里的 AIDE 会话号，两种形态都认：
+/// 浏览器网址的 `sessionId=` 参数，以及旧卡上的命令 `rumi aide show <id>`。取不到返回 None。
+pub(crate) fn session_id_of(open: &str) -> Option<String> {
+    let open = open.trim();
+    if let Some(rest) = open.strip_prefix("rumi aide show ") {
+        return rest
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+            .filter(|id| !id.is_empty() && id != "--since");
+    }
+    let (_, query) = open.split_once('?')?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "sessionId")
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// 任务外链实际要打开的网址：`kind=aide` 且链接里带会话号时按当前配置重算，
+/// 配置读不到或取不到会话号就原样返回卡上登记的网址。
+pub(crate) fn resolve_link(kind: &str, open: &str) -> String {
+    if !kind.eq_ignore_ascii_case("aide") {
+        return open.to_string();
+    }
+    let Some(session_id) = session_id_of(open) else {
+        return open.to_string();
+    };
+    match Config::load() {
+        Ok(config) => config.session_link(&session_id),
+        Err(_) => open.to_string(),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Config(&'static str),
@@ -1516,5 +1555,46 @@ mod tests {
         .expect("fixture");
         let config = Config::from_value(value, &dir).expect("读到 aide 节");
         assert_eq!(config.key_file, dir.join("k.json"));
+    }
+
+    fn fixture() -> Config {
+        Config {
+            url: "https://api.maxiot.com".into(),
+            workspace: "WKS_1".into(),
+            tenant: "TNT_1".into(),
+            portfolio: "POC_1".into(),
+            portfolio_version: Some("PVC_1".into()),
+            key_file: PathBuf::from("k.json"),
+        }
+    }
+
+    /// 浏览器链接固定七参、顺序固定，`scenario=code` 与 `sessionId` 都不能缺。
+    #[test]
+    fn session_link_keeps_param_order() {
+        assert_eq!(
+            fixture().session_link("S1"),
+            "https://aide.maxiot.com/?tenantCode=TNT_1&portfolioCode=POC_1&lang=zh-CN&code=WKS_1&portfolioVersionCode=PVC_1&scenario=code&sessionId=S1"
+        );
+        assert_eq!(
+            fixture().session_link("  "),
+            "https://aide.maxiot.com/?tenantCode=TNT_1&portfolioCode=POC_1&lang=zh-CN&code=WKS_1&portfolioVersionCode=PVC_1&scenario=code"
+        );
+    }
+
+    /// 从任务卡上的旧链接里取会话号；取不到的（旧命令形态）一律不动。
+    #[test]
+    fn session_id_of_reads_task_links_only() {
+        assert_eq!(
+            session_id_of("https://aide.maxiot.com/?tenantCode=T&sessionId=S1&code=W").as_deref(),
+            Some("S1")
+        );
+        assert_eq!(session_id_of("https://aide.maxiot.com/?code=W"), None);
+        assert_eq!(
+            session_id_of("rumi aide show SES_2129610656167628800 --since 0").as_deref(),
+            Some("SES_2129610656167628800")
+        );
+        assert_eq!(session_id_of("rumi aide show --since 0"), None);
+        assert_eq!(session_id_of("rumi aide list"), None);
+        assert_eq!(session_id_of("https://aide.maxiot.com/?sessionId="), None);
     }
 }
