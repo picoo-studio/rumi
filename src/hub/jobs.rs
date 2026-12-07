@@ -1332,6 +1332,9 @@ impl Inner {
         )
     }
 
+    /// `record` 为 false 时不往会话记录里写派发行（不构消息、不落库、不广播），
+    /// 但仍生成 submission_id 供同一轮去重与合并定位；`assign` 入队与回执照旧。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_independent(
         &mut self,
         name: &str,
@@ -1344,6 +1347,7 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         fallback_reason: Option<String>,
+        record: bool,
     ) -> Result<Option<(String, String)>, String> {
         let text = text.trim().to_string();
         let runner = runner.trim();
@@ -1394,48 +1398,52 @@ impl Inner {
         flags.depends_on = depends_on;
         flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
-        let tag = self.source_tag(who).to_string();
-        let line = ServerMsg::Msg {
-            id: nid(),
-            scope,
-            from: who.into(),
-            to: to.clone(),
-            text: format!("@{runner} {text}"),
-            ts: now_ms(),
-            tag,
-            task_id: String::new(),
-        };
-        if let ServerMsg::Msg {
-            id,
-            scope,
-            from,
-            to,
-            text,
-            ts,
-            tag,
-            task_id,
-        } = &line
-        {
-            flags.submission_id = id.clone();
-            let hist = Hist::Msg {
-                id: id.clone(),
-                scope: *scope,
-                from: from.clone(),
+        // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
+        let submission_id = nid();
+        if record {
+            let tag = self.source_tag(who).to_string();
+            let line = ServerMsg::Msg {
+                id: submission_id.clone(),
+                scope,
+                from: who.into(),
                 to: to.clone(),
-                text: text.clone(),
-                ts: *ts,
-                tag: tag.clone(),
-                task_id: task_id.clone(),
+                text: format!("@{runner} {text}"),
+                ts: now_ms(),
+                tag,
+                task_id: String::new(),
             };
-            if *scope == Scope::Room {
-                self.push_room(hist);
-                self.fanout(&line, None);
-            } else if let Some(peer) = to {
-                self.push_dm(who, peer, hist);
-                self.send_person(who, &line);
-                self.send_person(peer, &line);
+            if let ServerMsg::Msg {
+                id,
+                scope,
+                from,
+                to,
+                text,
+                ts,
+                tag,
+                task_id,
+            } = &line
+            {
+                let hist = Hist::Msg {
+                    id: id.clone(),
+                    scope: *scope,
+                    from: from.clone(),
+                    to: to.clone(),
+                    text: text.clone(),
+                    ts: *ts,
+                    tag: tag.clone(),
+                    task_id: task_id.clone(),
+                };
+                if *scope == Scope::Room {
+                    self.push_room(hist);
+                    self.fanout(&line, None);
+                } else if let Some(peer) = to {
+                    self.push_dm(who, peer, hist);
+                    self.send_person(who, &line);
+                    self.send_person(peer, &line);
+                }
             }
         }
+        flags.submission_id = submission_id;
         if self.duplicate_submission(
             runner,
             scope,
@@ -1651,9 +1659,10 @@ impl Inner {
             }
         }
 
-        // 合并这条路径不新建 job，`tag_relay_for_job` 不会跑到这里：派发行留在
-        // 发起人名下且 tag 为空，显示端就按 `from` 认成他自己打的字，回执旁边
-        // 多冒一颗正文气泡。合并成功时在这一处补标，正文与可见性不动。
+        // 工具建卡已不再写派发行，走不到这里；这一处补的是「用户手打、被并进
+        // 现有卡」那条真消息：它留在发起人名下且 tag 为空，显示端就按 `from`
+        // 认成他自己打的字，回执旁边多冒一颗正文气泡。合并成功时在这一处补标，
+        // 正文与可见性不动。
         self.retag_msg(
             scope,
             submission_id,
@@ -2748,12 +2757,6 @@ impl Inner {
     /// job id 只是执行链号，写进 `task_id` 会让 `t` 跳卡报「找不到任务」。
     pub(super) fn tag_assign_for_job(&mut self, job_id: &str) {
         self.tag_card_for_job(job_id, rumi_core::protocol::TAG_ASSIGN);
-    }
-
-    /// 建卡这一轮的派发行是 agent 代发起人发的：标 `relay` + 卡号，
-    /// 客户端据此收成一行通知，而不是当成发起人自己说的话。
-    pub(super) fn tag_relay_for_job(&mut self, job_id: &str) {
-        self.tag_card_for_job(job_id, rumi_core::protocol::TAG_RELAY);
     }
 
     fn tag_card_for_job(&mut self, job_id: &str, tag: &str) {

@@ -821,7 +821,7 @@ impl Inner {
                 } else {
                     runner
                 };
-                let (task_id, job_id) = self
+                let (task_id, _) = self
                     .start_independent(
                         super::types::HUB_CHAT_HOST,
                         who,
@@ -833,10 +833,9 @@ impl Inner {
                         resources,
                         depends_on,
                         None,
+                        false,
                     )?
                     .ok_or("任务已并入现有任务，未新建任务")?;
-                // 派发行是 agent 代发起人发的：标 `relay` + 卡号，客户端据此收成一行通知。
-                self.tag_relay_for_job(&job_id);
                 // 验收项前移：建卡时就落库，否则完成门禁一直到收尾才第一次看到验收清单。
                 let clearance = match crate::dispatch_log::task::write_acceptance(
                     &self.data,
@@ -1349,6 +1348,7 @@ impl Inner {
                     resources,
                     depends_on,
                     fallback_reason,
+                    true,
                 );
             }
             ClientMsg::Talk { text, runner, to } => {
@@ -1363,6 +1363,7 @@ impl Inner {
                     Vec::new(),
                     Vec::new(),
                     None,
+                    true,
                 );
             }
             ClientMsg::TaskUpdate {
@@ -2142,6 +2143,7 @@ impl Inner {
             resources,
             depends_on,
             fallback_reason,
+            false,
         )? {
             Some(_) => Ok(()),
             None => Err("任务已并入现有任务，未新建任务".into()),
@@ -2910,6 +2912,145 @@ mod tests {
                 None,
                 "{status} 不该被追问拉起"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod relay_record_tests {
+    use super::super::types::HUB_CHAT_HOST;
+    use super::*;
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    /// 临时数据目录造一个 hub：不碰 `~/.rumi`。`scheduling` 置真，拦住真去拉起执行。
+    fn scratch_inner(tag: &str) -> Inner {
+        let dir = std::env::temp_dir().join(format!("rumi-relay-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let (local_job_tx, _local_job_rx) = tokio::sync::mpsc::unbounded_channel();
+        Inner {
+            token: String::new(),
+            clients: HashMap::new(),
+            silent: HashSet::new(),
+            seats: HashMap::new(),
+            seat_gen: 0,
+            device_probes: HashMap::new(),
+            local_device: None,
+            freshness_sent: HashSet::new(),
+            draining_runners: HashSet::new(),
+            toolless_seats: HashMap::new(),
+            agents: HashSet::new(),
+            editor: Some("smc".into()),
+            editors: HashSet::new(),
+            room: VecDeque::new(),
+            dms: HashMap::new(),
+            contexts: HashMap::new(),
+            reviews: HashMap::new(),
+            jobs: HashMap::new(),
+            mcp_configs: HashMap::new(),
+            scheduling: true,
+            task_subscribers: HashSet::new(),
+            cron_subscribers: HashSet::new(),
+            turn_chunk_seq: HashMap::new(),
+            local_job_tx,
+            local_job_cancels: HashMap::new(),
+            followups: HashMap::new(),
+            yield_cards: HashMap::new(),
+            data: dir,
+            seq: 1,
+            machine: Vec::new(),
+            last_prune_ms: 0,
+            cron_deferred: HashMap::new(),
+        }
+    }
+
+    fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Value {
+        inner
+            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                text: text.into(),
+                runner: "rumi".into(),
+                to,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                from: "smc".into(),
+                acceptance: vec!["回读常量原文".into()],
+            })
+            .expect("工具建卡应成功")
+    }
+
+    /// 工具建卡（房间）不再往会话记录里写 `@runner` 派发行，卡本身照建、submission_id 照旧有值。
+    #[test]
+    fn tool_create_writes_no_relay_line_in_room() {
+        let mut inner = scratch_inner("tool-create-room");
+        let out = create(&mut inner, "只查这一处留白", None);
+        assert!(inner.room.is_empty(), "工具建卡不该往房间历史写派发行");
+        assert!(inner.dms.is_empty(), "工具建卡不该写私信历史");
+
+        let task_id = out["task_id"].as_str().expect("回执应带 task_id");
+        let card = crate::dispatch_log::task::load(&inner.data, task_id).expect("卡应可 show 到");
+        assert!(
+            card.original_request.contains("只查这一处留白"),
+            "卡面应存住目标：{}",
+            card.original_request
+        );
+        assert_eq!(card.acceptance, vec!["回读常量原文".to_string()]);
+
+        let job = inner
+            .jobs
+            .values()
+            .find(|job| {
+                crate::dispatch_log::task::owner(&inner.data, &job.id).as_deref() == Some(task_id)
+            })
+            .expect("建卡应留下一路 job");
+        assert!(
+            !job.submission_id.is_empty(),
+            "submission_id 必须照旧生成，否则同一轮去重与合并定位退化"
+        );
+    }
+
+    /// 私信建卡同样不落库，但卡照建。
+    #[test]
+    fn tool_create_writes_no_relay_line_in_dm() {
+        let mut inner = scratch_inner("tool-create-dm");
+        let out = create(&mut inner, "私信这一处", Some("rumi".into()));
+        assert!(inner.room.is_empty(), "私信建卡不该写房间历史");
+        assert!(inner.dms.is_empty(), "私信建卡不该写私信历史");
+        let task_id = out["task_id"].as_str().expect("回执应带 task_id");
+        assert!(crate::dispatch_log::task::load(&inner.data, task_id).is_some());
+    }
+
+    /// 用户手打的 `Talk` 仍照旧落库，正文与 tag 与改动前一致。
+    #[test]
+    fn manual_talk_still_records_line() {
+        let mut inner = scratch_inner("manual-talk");
+        let expected_tag = inner.source_tag("smc");
+        let created = inner
+            .start_independent(
+                HUB_CHAT_HOST,
+                "smc",
+                "手打一句".into(),
+                "rumi".into(),
+                None,
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+                None,
+                true,
+            )
+            .expect("手打消息应成功");
+        assert!(created.is_some(), "手打消息应建卡");
+        assert_eq!(inner.room.len(), 1, "手打消息仍要落进房间历史");
+        match inner.room.front().expect("应有一条记录") {
+            Hist::Msg {
+                text, tag, task_id, ..
+            } => {
+                assert_eq!(text, "@rumi 手打一句");
+                assert_eq!(tag, expected_tag, "tag 与改动前一致（人发的留空）");
+                assert!(task_id.is_empty(), "刚发出时还没有卡号");
+            }
+            other => panic!("手打消息应是 Hist::Msg，实际 {other:?}"),
         }
     }
 }
