@@ -47,15 +47,19 @@ enum PendingKind {
 pub(crate) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
+    /// 任务 lane：`rumi_plan` 成功就发 `Ev::Plan` 让 hub 写卡。对话 lane 不走这里——
+    /// 对话的计划由 mid-compact 在补全边界按阈值转卡/刷新，hub 也不收对话会话的计划。
+    plan_to_hub: bool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
 
 impl ObservabilityHook {
-    pub(crate) fn new(tx: mpsc::Sender<Ev>, rec: Option<Arc<Rec>>) -> Self {
+    pub(crate) fn new(tx: mpsc::Sender<Ev>, rec: Option<Arc<Rec>>, plan_to_hub: bool) -> Self {
         Self {
             tx,
             rec,
+            plan_to_hub,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -194,6 +198,15 @@ impl AgentHook for ObservabilityHook {
 
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
+                // `rumi_plan` 的成功只回到模型手里时，hub 永远收不到计划：卡上的 steps 是
+                // hub 侧 `ClientMsg::Plan` 的单向映射（`dispatch_log::task::on_plan_update`），
+                // 所以任务 lane 在这里补一次事件。参数与工具本身同口径；解析失败按模型写错
+                // 处理，不回执、不改工具结果。
+                if self.plan_to_hub {
+                    if let Some(update) = plan_update_for(&name, args, failed) {
+                        self.emit(Ev::Plan(update)).await;
+                    }
+                }
                 let output = event.tool_result().map(|result| result.output());
                 let raw = tool_output_text(event);
                 let original_bytes = raw.len();
@@ -340,6 +353,18 @@ fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
         .unwrap_or(0)
+}
+
+/// 这一条工具结果要不要作为计划发给 hub。
+///
+/// 只有任务 lane 的 `rumi_plan` 成功才有值：对话 lane 的计划由 mid-compact 在补全边界
+/// 按阈值转卡/刷新。参数解析不出来按模型写错处理，不回执、不改工具结果。
+fn plan_update_for(name: &str, args: &str, failed: bool) -> Option<crate::agent::tools::plan::PlanUpdate> {
+    if failed || name != "rumi_plan" {
+        return None;
+    }
+    let args = serde_json::from_str::<Value>(args).ok()?;
+    crate::agent::tools::plan::parse(&args).ok()
 }
 
 fn tool_output_text(event: OutcomeEvent<'_>) -> String {
@@ -1049,6 +1074,28 @@ mod tests {
         assert!(value["items"][2]["value"]["echo"]
             .as_str()
             .is_some_and(|echo| echo.contains("…（+")), "兄弟长字段应照旧被压短");
+    }
+
+    /// 任务 lane 的 `rumi_plan` 成功要变成一条计划事件；失败、别的工具、坏参数都不发。
+    #[test]
+    fn plan_call_becomes_plan_event() {
+        let args = json!({
+            "goal": "把追问接上",
+            "items": [
+                {"id": "s1", "title": "第一步", "status": "pending"},
+                {"id": "s2", "title": "第二步", "status": "pending"},
+            ],
+        })
+        .to_string();
+        let update = plan_update_for("rumi_plan", &args, false).expect("成功调用该发计划");
+        assert_eq!(update.items.len(), 2);
+        assert_eq!(update.meta.as_ref().map(|meta| meta.goal.as_str()), Some("把追问接上"));
+        assert!(plan_update_for("rumi_plan", &args, true).is_none(), "工具失败不该发计划");
+        assert!(plan_update_for("rumi_task", &args, false).is_none(), "别的工具不该发计划");
+        assert!(
+            plan_update_for("rumi_plan", "{ not json", false).is_none(),
+            "参数解析不出来不该发计划"
+        );
     }
 
     /// 含图片的返回：图片块原样进上下文，只有同一结果里的文本部分按上限裁剪。

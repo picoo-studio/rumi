@@ -242,6 +242,9 @@ pub(crate) async fn run(
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
+                // 任务 lane 的 `rumi_plan` 要落卡；对话/交互 lane 由 mid-compact 转卡，
+                // hub 也不收这两个 lane 的计划（ClientMsg::Plan 只认 `!job.chat`）。
+                !crate::agent::tools::is_session_lane(opts.kind),
             ))
             .build();
 

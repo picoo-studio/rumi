@@ -2754,7 +2754,7 @@ pub fn validate_plan_results(
 pub fn apply_acceptance_results(
     data: &Path,
     task_id: &str,
-    results: Vec<rumi_core::protocol::AcceptanceResult>,
+    mut results: Vec<rumi_core::protocol::AcceptanceResult>,
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
     let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
@@ -2767,9 +2767,18 @@ pub fn apply_acceptance_results(
         if !checks.contains(&normalize_check(&result.text)) {
             return Err("核对结果包含未约定验收项".into());
         }
-        if result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step) {
-            return Err("核对结果关联的步骤不存在".into());
+    }
+    if rec.steps.is_empty() {
+        // 没有步骤的卡按任务级验收落结论（step=0）：没有步骤可挂，也就没有步骤能卡住
+        // 收口。这样这类卡的 verify 能受理，settle_after_verify 只按验收清单判完成。
+        for result in &mut results {
+            result.step = 0;
         }
+    } else if results
+        .iter()
+        .any(|result| result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step))
+    {
+        return Err("核对结果关联的步骤不存在".into());
     }
     rec.acceptance_result = results;
     let checks: Vec<String> = rec
@@ -3484,6 +3493,128 @@ mod requirement_merge_tests {
         let twice = merge_requirement(&dir, &before.id, update).expect("第二次");
         assert_eq!(once.goal, twice.goal);
         assert_eq!(twice.goal.matches("新增要求（来源 mac）").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod verify_without_steps_tests {
+    use super::{apply_acceptance_results, save, TaskRecord, TaskStatus};
+    use rumi_core::protocol::{AcceptanceResult, StepStatus, TaskStep};
+    use std::path::{Path, PathBuf};
+
+    /// 临时数据目录：只放这一张卡，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-nosteps-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn card(dir: &Path, tag: &str, steps: Vec<TaskStep>) -> TaskRecord {
+        let rec = TaskRecord {
+            id: format!("1a25nosteps-{tag}"),
+            title: "追问后的卡".into(),
+            goal: "把这件事做完".into(),
+            status: TaskStatus::Paused,
+            acceptance: vec!["甲项".into(), "乙项".into()],
+            steps,
+            ..Default::default()
+        };
+        save(dir, &rec).expect("写卡");
+        rec
+    }
+
+    fn result(text: &str, step: u32) -> AcceptanceResult {
+        AcceptanceResult {
+            text: text.into(),
+            result: "pass".into(),
+            evidence: format!("{text}的证据"),
+            step,
+        }
+    }
+
+    /// 没有步骤的卡：模型给的步骤号落不下来，按任务级验收收下，结论能写、卡能收口。
+    #[test]
+    fn no_steps_card_accepts_results_and_settles() {
+        let dir = scratch("empty");
+        let rec = card(&dir, "empty", Vec::new());
+        let after = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 3), result("乙项", 0)])
+            .expect("无步骤的卡该受理 verify");
+        assert_eq!(after.acceptance_result.len(), 2);
+        assert!(after.acceptance_result.iter().all(|item| item.step == 0));
+        assert_eq!(after.status, TaskStatus::Done);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有步骤的卡口径不变：指到不存在的步骤仍被拒，不许拿任务级结论糊过去。
+    #[test]
+    fn stepped_card_still_rejects_unknown_step() {
+        let dir = scratch("stepped");
+        let step = TaskStep {
+            n: 1,
+            title: "第一步".into(),
+            status: StepStatus::Done,
+            ..TaskStep::default()
+        };
+        let rec = card(&dir, "stepped", vec![step]);
+        let error = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 5)])
+            .expect_err("步骤号不存在该拒");
+        assert_eq!(error, "核对结果关联的步骤不存在");
+        let after = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 1)])
+            .expect("指到已有步骤该受理");
+        assert_eq!(after.acceptance_result.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plan_lands_steps_tests {
+    use super::{on_plan_update, save, TaskKind, TaskRecord, TaskStatus};
+    use rumi_core::protocol::{Todo, TodoStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-plan-steps-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 任务的 `ClientMsg::Plan` 一进来，卡上就该有步骤：这条映射以前只有对话转卡那条线在走，
+    /// 任务 lane 自己发的计划没人接，卡就一直是 `simple` + `steps=[]`。
+    #[test]
+    fn plan_update_fills_card_steps() {
+        let dir = scratch("fills");
+        let rec = TaskRecord {
+            id: "1a25plan-1".into(),
+            title: "追问后的卡".into(),
+            goal: "把这件事做完".into(),
+            status: TaskStatus::Running,
+            ..Default::default()
+        };
+        save(&dir, &rec).expect("写卡");
+        super::link(&dir, "1a25plan-1", &rec.id);
+        let items = vec![
+            Todo {
+                id: "s1".into(),
+                title: "第一步".into(),
+                status: TodoStatus::InProgress,
+                ..Default::default()
+            },
+            Todo {
+                id: "s2".into(),
+                title: "第二步".into(),
+                status: TodoStatus::Pending,
+                ..Default::default()
+            },
+        ];
+        let after = on_plan_update(&dir, "1a25plan-1", "smc", Some(&items), None).expect("计划该写进卡");
+        assert_eq!(after.steps.len(), 2);
+        assert_eq!(after.steps[0].n, 1);
+        assert_eq!(after.steps[0].status, super::StepStatus::Running);
+        assert_eq!(after.cursor, 1);
+        assert_eq!(after.kind, TaskKind::Planned);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
