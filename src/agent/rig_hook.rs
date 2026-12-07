@@ -18,9 +18,10 @@ use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
-/// 回给模型的单条工具输出上限（字符）。16K 是实测口径：日志里工具输出中位 11.3KB、
-/// 超限占 14%，只有结构复杂的畸形输出才走到下面的结构化瘦身。
-pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 16 * 1024;
+/// 回给模型的单条工具输出上限（字符）。1M 口径：单张 30 万字节级 PNG 的 base64 就有
+/// 40 万字符，16K 会把它切成不可读；1M 容得下单图，只有真正畸形的超大输出才走到
+/// 下面的结构化瘦身。
+pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 1_000_000;
 /// 结构化裁剪时单个字符串字段的保留上限（字符）。
 const TOOL_RESULT_FIELD_MAX_CHARS: usize = 400;
 /// 留给「已裁剪」提示的字符数。
@@ -380,11 +381,24 @@ fn clip_strings(value: &mut Value, max_chars: usize) {
         Value::Array(items) => items
             .iter_mut()
             .for_each(|item| clip_strings(item, max_chars)),
+        // 图片 payload 整块跳过：base64 按字符切一刀就还原不出图，让它去顶整条返回上限。
+        Value::Object(map) if is_image_payload(map) => {}
         Value::Object(map) => map
             .values_mut()
             .for_each(|item| clip_strings(item, max_chars)),
         _ => {}
     }
+}
+
+/// 图片 payload 判定：`{"type":"base64","value":…}` 的 base64 源，或带
+/// `media_type: image/*` 的图片对象（rig 的 `read` 读图就是这两种形状）。
+fn is_image_payload(map: &serde_json::Map<String, Value>) -> bool {
+    if map.get("type").and_then(Value::as_str) == Some("base64") {
+        return map.get("value").is_some_and(Value::is_string);
+    }
+    map.get("media_type")
+        .and_then(Value::as_str)
+        .is_some_and(|media| media.starts_with("image/"))
 }
 
 /// 从最大的数组头部丢一个元素；只在对象/数组里向下找，深度有限避免病态结构。
@@ -903,3 +917,57 @@ fn redact_prefix(text: &str, prefix: &str) -> String {
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 读 PNG 的真实形状：文本块 + 图片块，base64 落在 `data.value`。
+    fn image_result_json(base64_len: usize, sibling_len: usize) -> String {
+        json!([
+            {"type": "text", "text": "/tmp/a.png: a PNG image of 295 KB"},
+            {
+                "type": "image",
+                "data": {"type": "base64", "value": "A".repeat(base64_len)},
+                "media_type": "image/png",
+            },
+            {"type": "json", "value": {"echo": "B".repeat(sibling_len)}},
+        ])
+        .to_string()
+    }
+
+    /// 上限容得下图、容不下兄弟字段：结构化裁剪照跑，但图片 base64 一个字都不能少。
+    #[test]
+    fn image_base64_survives_structural_clip() {
+        let base64_len = 401_942;
+        let text = image_result_json(base64_len, 200_000);
+        let max_chars = 405_000;
+        assert!(text.chars().count() > max_chars);
+
+        let (clipped, truncated) = clip_tool_result(&text, max_chars);
+        assert!(truncated);
+        let value: Value = serde_json::from_str(&clipped).expect("裁剪后仍是合法 JSON");
+        let item = &value["items"][1];
+        let kept = item["data"]["value"].as_str().expect("base64 仍是字符串");
+        assert_eq!(kept.chars().count(), base64_len, "图片 base64 被切断了");
+        assert!(!kept.contains("…（+"), "图片 base64 带了截断标记");
+        assert_eq!(value["truncated"], json!(true));
+        assert!(value["items"][2]["value"]["echo"]
+            .as_str()
+            .is_some_and(|echo| echo.contains("…（+")), "兄弟长字段应照旧被压短");
+    }
+
+    /// 超 1M 的普通大返回照旧结构化裁剪并打标记，不因放宽上限就整条放过。
+    #[test]
+    fn oversized_return_still_structured_clip() {
+        let text = json!({"output": "x".repeat(1_200_000), "total_lines": 2}).to_string();
+        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
+
+        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
+        assert!(truncated);
+        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
+        let value: Value = serde_json::from_str(&clipped).expect("裁剪后仍是合法 JSON");
+        assert_eq!(value["truncated"], json!(true));
+        assert!(value.get("truncated_note").is_some(), "超限返回应带裁剪提示");
+        assert_eq!(value["total_lines"], json!(2), "非字符串字段原样保留");
+    }
+}
