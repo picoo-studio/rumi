@@ -124,6 +124,8 @@ pub(super) struct UiState {
     pub(super) hub_explicit: bool,
     /// `/hub <host[:port]>` 登记的目标；主循环真去连，连上之前不动旧连接。
     pub(super) hub_switch: Option<crate::client::device::HubCandidate>,
+    /// `/hub` 的懒探测缓存（tailscale 快照 + 每跳端口状态）：后台线程写，下一次 `/hub` 读。
+    pub(super) hub_peek: std::sync::Arc<std::sync::Mutex<super::hub::HubPeek>>,
     pub(super) palette: Palette,
     pub(super) selectable_lines: Vec<String>,
     pub(super) transcript_origin: (u16, u16),
@@ -198,6 +200,7 @@ pub(super) fn bare(name: &str) -> UiState {
         hub_chain: Default::default(),
         hub_explicit: Default::default(),
         hub_switch: Default::default(),
+        hub_peek: Default::default(),
         palette: crate::client::theme::load(),
         selectable_lines: Default::default(),
         transcript_origin: Default::default(),

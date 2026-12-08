@@ -369,6 +369,102 @@ fn ssh_result(target: &str, output: Output) -> Result<Value, String> {
     }))
 }
 
+/// Peer 表的一行快照：`/hub` 的「仅发现」段与候选链比对都读这一份，不重跑解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerNode {
+    /// Peer 表的键（节点稳定 ID）：名字字段全空时兜底显示，保证不留空。
+    pub(crate) key: String,
+    pub(crate) host: String,
+    pub(crate) dns_name: String,
+    pub(crate) online: bool,
+    pub(crate) ips: Vec<String>,
+}
+
+impl PeerNode {
+    fn from_summary(key: String, node: Value) -> Self {
+        let text = |field: &str| {
+            node.get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let ips = node
+            .get("tailscale_ips")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        PeerNode {
+            key,
+            host: text("host"),
+            dns_name: text("dns_name"),
+            online: node.get("online").and_then(Value::as_bool).unwrap_or(false),
+            ips,
+        }
+    }
+
+    /// 显示名：HostName → DNSName（去结尾点）→ 首个 Tailscale IP，都不留空、不写「—」。
+    pub(crate) fn display_name(&self) -> String {
+        let dns = self.dns_name.trim().trim_end_matches('.');
+        for name in [self.host.trim(), dns, self.primary_ip().unwrap_or_default()] {
+            if !name.is_empty() && name != "-" {
+                return name.to_string();
+            }
+        }
+        self.key.clone()
+    }
+
+    /// 探测地址：先用 Tailscale IP（不依赖 MagicDNS 解析），再 DNSName，最后 HostName。
+    pub(crate) fn probe_host(&self) -> Option<&str> {
+        if let Some(ip) = self.primary_ip() {
+            return Some(ip);
+        }
+        [self.dns_name.trim().trim_end_matches('.'), self.host.trim()]
+            .into_iter()
+            .find(|name| !name.is_empty())
+    }
+
+    pub(crate) fn primary_ip(&self) -> Option<&str> {
+        self.ips
+            .iter()
+            .map(String::as_str)
+            .find(|ip| ip.parse::<IpAddr>().is_ok())
+    }
+
+    /// 候选链上的 host 是否就是这台节点：主机名、MagicDNS（含首段）或 Tailscale IP 任一命中。
+    pub(crate) fn matches(&self, host: &str) -> bool {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self
+                .ips
+                .iter()
+                .any(|known| known.parse::<IpAddr>() == Ok(ip));
+        }
+        let query = normalize_host(host);
+        if query.is_empty() {
+            return false;
+        }
+        let dns = normalize_host(&self.dns_name);
+        let dns_leaf = dns.split('.').next().unwrap_or_default();
+        normalize_host(&self.host) == query || dns == query || dns_leaf == query
+    }
+}
+
+/// 只读快照：Peer 表里的节点（HostName／DNSName／Online／TailscaleIPs）。
+/// `run_status` 保持私有：外面只拿快照，不直接碰原始 JSON。
+pub(crate) fn peer_nodes() -> Result<Vec<PeerNode>, String> {
+    let status = run_status()?;
+    let peers = status
+        .get("Peer")
+        .and_then(Value::as_object)
+        .ok_or("[target_resolution_failed] tailscale status 缺少有效 Peer 列表")?;
+    Ok(peers
+        .iter()
+        .map(|(key, peer)| PeerNode::from_summary(key.clone(), node_summary(peer)))
+        .collect())
+}
+
 fn node_summary(node: &Value) -> Value {
     json!({
         "host": node.get("HostName").and_then(Value::as_str).unwrap_or(""),
@@ -387,4 +483,105 @@ fn clip_utf8(bytes: &[u8], max_chars: usize) -> String {
     }
     let head: String = text.chars().take(max_chars).collect();
     format!("{head}...(truncated)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(host: &str, dns: &str, online: bool, ips: &[&str]) -> PeerNode {
+        let raw = json!({
+            "HostName": host,
+            "DNSName": dns,
+            "Online": online,
+            "TailscaleIPs": ips,
+        });
+        PeerNode::from_summary("nodekey".into(), node_summary(&raw))
+    }
+
+    /// 快照与 node_summary 同源：HostName／DNSName／Online／TailscaleIPs 一个不落。
+    #[test]
+    fn peer_snapshot_reuses_node_summary_fields() {
+        let node = peer(
+            "mac-studio",
+            "mac-studio.tail.ts.net.",
+            true,
+            &["100.64.0.5"],
+        );
+        assert_eq!(node.host, "mac-studio");
+        assert_eq!(node.dns_name, "mac-studio.tail.ts.net.");
+        assert!(node.online);
+        assert_eq!(node.ips, vec!["100.64.0.5".to_string()]);
+    }
+
+    /// 名称对不上就回退 DNSName（去结尾点）；再不行用 Tailscale IP；全空兜底 key，不留空、不写「—」。
+    #[test]
+    fn display_name_falls_back_to_dns_then_ip() {
+        assert_eq!(
+            peer(
+                "mac-studio",
+                "mac-studio.tail.ts.net.",
+                true,
+                &["100.64.0.5"]
+            )
+            .display_name(),
+            "mac-studio"
+        );
+        assert_eq!(
+            peer("", "mac-studio.tail.ts.net.", true, &["100.64.0.5"]).display_name(),
+            "mac-studio.tail.ts.net"
+        );
+        assert_eq!(
+            peer("-", "", true, &["100.64.0.5"]).display_name(),
+            "100.64.0.5"
+        );
+        let nameless = PeerNode::from_summary("nodekey".into(), node_summary(&json!({})));
+        assert_eq!(nameless.display_name(), "nodekey", "全空兜底 key，不留空");
+    }
+
+    /// 链上 host 与 Peer 的比对：主机名、MagicDNS 全名／首段、Tailscale IP 任一命中。
+    #[test]
+    fn matches_accepts_host_dns_leaf_and_ip() {
+        let node = peer(
+            "mac-studio",
+            "mac-studio.tail1234.ts.net.",
+            true,
+            &["100.64.0.5"],
+        );
+        for host in [
+            "mac-studio",
+            "MAC-STUDIO",
+            "mac-studio.tail1234.ts.net",
+            "mac-studio.tail1234.ts.net.",
+            "100.64.0.5",
+        ] {
+            assert!(node.matches(host), "{host} 应命中");
+        }
+        for host in ["mac-mini", "100.64.0.6", ""] {
+            assert!(!node.matches(host), "{host} 不该命中");
+        }
+    }
+
+    /// 探测地址优先 Tailscale IP，缺 IP 才用 DNSName（去结尾点）与 HostName。
+    #[test]
+    fn probe_host_prefers_tailscale_ip() {
+        assert_eq!(
+            peer(
+                "mac-studio",
+                "mac-studio.tail.ts.net.",
+                true,
+                &["100.64.0.5"]
+            )
+            .probe_host(),
+            Some("100.64.0.5")
+        );
+        assert_eq!(
+            peer("mac-studio", "mac-studio.tail.ts.net.", true, &[]).probe_host(),
+            Some("mac-studio.tail.ts.net")
+        );
+        assert_eq!(
+            peer("mac-studio", "", true, &[]).probe_host(),
+            Some("mac-studio")
+        );
+    }
 }

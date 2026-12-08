@@ -158,6 +158,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         hub_chain: Vec::new(),
         hub_explicit: opts.host_explicit,
         hub_switch: None,
+        hub_peek: Default::default(),
         palette: theme::load(),
         selectable_lines: Vec::new(),
         transcript_origin: (0, 0),
