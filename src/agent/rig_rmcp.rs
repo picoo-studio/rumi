@@ -2,20 +2,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use reqwest::header::{HeaderName, HeaderValue};
 use rig_core::message::ToolName;
 use rig_core::tool::DynamicTool;
 use rig_rmcp::rmcp::transport::{
     which_command, ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
 };
 use rig_rmcp::rmcp::ServiceExt;
-use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 
 use crate::security::perm::PermissionPolicy;
 
 static CACHE: OnceLock<tokio::sync::Mutex<BTreeMap<String, Loaded>>> = OnceLock::new();
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
-const LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(1200);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
+const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
 
 #[derive(Clone)]
 pub(crate) struct Loaded {
@@ -40,6 +40,14 @@ struct ServerConfig {
     url: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default, rename = "connectTimeoutMs", alias = "connect_timeout_ms")]
+    connect_timeout_ms: Option<u64>,
+    #[serde(
+        default,
+        rename = "listToolsTimeoutMs",
+        alias = "list_tools_timeout_ms"
+    )]
+    list_tools_timeout_ms: Option<u64>,
     /// 工具白名单：缺省或空列表表示不限制；支持 `*` 通配（含前缀/后缀）。
     #[serde(default, alias = "allowedTools", alias = "allow")]
     tools: Option<Vec<String>>,
@@ -51,6 +59,34 @@ struct ServerConfig {
 impl ServerConfig {
     fn is_disabled(&self) -> bool {
         self.disabled || self.enabled.is_some_and(|enabled| !enabled)
+    }
+
+    fn timeouts(&self) -> Result<ServerTimeouts, String> {
+        Ok(ServerTimeouts {
+            connect: timeout_from_ms(
+                self.connect_timeout_ms,
+                DEFAULT_CONNECT_TIMEOUT,
+                "connectTimeoutMs",
+            )?,
+            list_tools: timeout_from_ms(
+                self.list_tools_timeout_ms,
+                DEFAULT_LIST_TOOLS_TIMEOUT,
+                "listToolsTimeoutMs",
+            )?,
+        })
+    }
+}
+
+struct ServerTimeouts {
+    connect: Duration,
+    list_tools: Duration,
+}
+
+fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {
+    match ms {
+        None => Ok(default),
+        Some(0) => Err(format!("{field} 必须大于 0")),
+        Some(value) => Ok(Duration::from_millis(value)),
     }
 }
 
@@ -121,11 +157,12 @@ async fn load_one(
     policy: crate::security::perm::Policy,
     used_names: &mut HashSet<String>,
 ) -> Result<(Vec<DynamicTool>, rig_rmcp::McpConnection, Vec<String>), String> {
-    let connection = connect(cfg).await?;
+    let timeouts = cfg.timeouts()?;
+    let connection = connect(cfg, &timeouts).await?;
     let mut out = Vec::new();
-    let tools = tokio::time::timeout(LIST_TOOLS_TIMEOUT, connection.tools())
+    let tools = tokio::time::timeout(timeouts.list_tools, connection.tools())
         .await
-        .map_err(|_| format!("获取工具列表超时（{}ms）", LIST_TOOLS_TIMEOUT.as_millis()))?
+        .map_err(|_| format!("获取工具列表超时（{}ms）", timeouts.list_tools.as_millis()))?
         .map_err(|error| format!("获取工具列表失败：{error}"))?;
     let mut warnings = Vec::new();
     let patterns = cfg.tools.as_deref().unwrap_or_default();
@@ -208,16 +245,19 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     true
 }
 
-async fn connect(cfg: &ServerConfig) -> Result<rig_rmcp::McpConnection, String> {
+async fn connect(
+    cfg: &ServerConfig,
+    timeouts: &ServerTimeouts,
+) -> Result<rig_rmcp::McpConnection, String> {
     if let Some(command) = cfg
         .command
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
-        return connect_stdio(command, &cfg.args, &cfg.env).await;
+        return connect_stdio(command, &cfg.args, &cfg.env, timeouts).await;
     }
     if let Some(url) = cfg.url.as_deref().filter(|value| !value.trim().is_empty()) {
-        return connect_streamable_http(url, &cfg.headers).await;
+        return connect_streamable_http(url, &cfg.headers, timeouts).await;
     }
     Err("缺少 command 或 url".into())
 }
@@ -226,6 +266,7 @@ async fn connect_stdio(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
+    timeouts: &ServerTimeouts,
 ) -> Result<rig_rmcp::McpConnection, String> {
     let cmd = which_command(command).unwrap_or_else(|_| tokio::process::Command::new(command));
     let transport = TokioChildProcess::new(cmd.configure(|process| {
@@ -236,11 +277,11 @@ async fn connect_stdio(
     }))
     .map_err(|error| format!("启动 stdio MCP 进程失败：{error}"))?;
     let service = tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        timeouts.connect,
         rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),
     )
     .await
-    .map_err(|_| format!("stdio MCP 握手超时（{}ms）", CONNECT_TIMEOUT.as_millis()))?
+    .map_err(|_| format!("stdio MCP 握手超时（{}ms）", timeouts.connect.as_millis()))?
     .map_err(|error| format!("stdio MCP 握手失败：{error}"))?;
     Ok(rig_rmcp::McpConnection::new(service))
 }
@@ -248,6 +289,7 @@ async fn connect_stdio(
 async fn connect_streamable_http(
     url: &str,
     headers: &BTreeMap<String, String>,
+    timeouts: &ServerTimeouts,
 ) -> Result<rig_rmcp::McpConnection, String> {
     let mut config =
         rig_rmcp::rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url.to_string());
@@ -264,14 +306,14 @@ async fn connect_streamable_http(
     }
     let transport = StreamableHttpClientTransport::from_config(config);
     let service = tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        timeouts.connect,
         rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),
     )
     .await
     .map_err(|_| {
         format!(
             "streamable HTTP MCP 握手超时（{}ms）",
-            CONNECT_TIMEOUT.as_millis()
+            timeouts.connect.as_millis()
         )
     })?
     .map_err(|error| format!("streamable HTTP MCP 握手失败：{error}"))?;
@@ -327,4 +369,3 @@ fn unique_name(used: &HashSet<String>, mut base: String, valid: impl Fn(&str) ->
     }
     base
 }
-

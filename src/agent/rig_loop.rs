@@ -149,6 +149,17 @@ pub(crate) async fn run(
         connections: rmcp_connections,
         warnings: rmcp_warnings,
     } = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
+    if let Some(first_warning) = rmcp_warnings.first() {
+        let summary = if rmcp_warnings.len() == 1 {
+            format!("MCP 警告：{first_warning}")
+        } else {
+            format!(
+                "MCP 警告：{first_warning}（另 {} 条见日志）",
+                rmcp_warnings.len() - 1
+            )
+        };
+        let _ = tx.send(Ev::Milestone(summary)).await;
+    }
     for warning in &rmcp_warnings {
         crate::log_err_here(warning);
     }
@@ -568,4 +579,3 @@ fn trim_trailing_slash(mut url: Url) -> Url {
     }
     url
 }
-
