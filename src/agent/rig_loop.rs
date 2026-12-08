@@ -210,7 +210,7 @@ pub(crate) async fn run(
         opts.task_id.as_deref(),
         opts.source_job_id.as_deref(),
     );
-    let mcp_tools = if opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind) {
+    let mcp_tools = if opts.allow_tools {
         rmcp.tools.clone()
     } else {
         Vec::new()

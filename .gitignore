@@ -3,3 +3,6 @@
 __pycache__
 .worktrees/
 .rumi-reporting-test-*/
+engineering/
+third_party/
+skills/
