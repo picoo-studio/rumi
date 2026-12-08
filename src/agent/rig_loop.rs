@@ -137,7 +137,6 @@ pub(crate) async fn run(
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
     let key = load_key(&config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
-    let model_ids = crate::agent::model_catalog::available_ids(&base_url, &key).await;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = openai.chat(config.model.clone());
     let history_key = if opts.history_key.is_empty() {
@@ -224,7 +223,6 @@ pub(crate) async fn run(
         let (tools, deferred) = tool_face.split();
         let tools_blob = compose_tools_blob(&tools);
         let mut preamble = session_preamble(config);
-        preamble.push_str(&crate::agent::model_catalog::block(&model_ids));
         preamble.push_str(&deferred_tools_block(&deferred));
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
