@@ -60,9 +60,19 @@ def transport(spec: dict) -> str:
     return "unknown"
 
 
-def http_call(url: str, payload: dict, timeout: float) -> dict:
+def merged_headers(spec: dict) -> dict[str, str]:
+    headers = dict(HTTP_HEADERS)
+    extra = spec.get("headers")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            if isinstance(key, str) and isinstance(value, str) and key.strip():
+                headers[key] = value
+    return headers
+
+
+def http_call(url: str, payload: dict, timeout: float, headers: dict[str, str]) -> dict:
     body = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=body, headers=HTTP_HEADERS)
+    req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         text = resp.read().decode("utf-8", "replace")
         ctype = resp.headers.get("content-type", "")
@@ -127,9 +137,10 @@ def probe(name: str, spec: dict, device_servers_map: dict, timeout: float, local
     # 第一层 网络/可执行
     started = time.time()
     if kind == "http":
+        headers = merged_headers(spec)
         try:
             http_call(spec["url"], {"jsonrpc": "2.0", "id": 0, "method": "initialize",
-                                    "params": INIT_PARAMS}, timeout)
+                                    "params": INIT_PARAMS}, timeout, headers)
             out["layers"].append({"layer": "network", "ok": True,
                                   "detail": f"HTTP 连通 {int((time.time() - started) * 1000)}ms"})
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, OSError) as exc:
@@ -162,7 +173,7 @@ def probe(name: str, spec: dict, device_servers_map: dict, timeout: float, local
     try:
         if kind == "http":
             resp = http_call(spec["url"], {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                             max(timeout, LIST_TOOLS_TIMEOUT_MS / 1000))
+                             max(timeout, LIST_TOOLS_TIMEOUT_MS / 1000), merged_headers(spec))
         else:
             resp = stdio_call(spec["command"], spec.get("args") or [], max(timeout, 1.0))
         tools = [t.get("name") for t in ((resp.get("result") or {}).get("tools") or [])]

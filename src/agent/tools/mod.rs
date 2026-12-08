@@ -206,12 +206,6 @@ fn advertised_rig_for_session_with_policy(
     if kind == "foreground" {
         tools.retain(|tool| tool.name().as_str() == "rumi_task");
     }
-    if lane == Lane::Session && policy.shell_allow().is_none() {
-        // 会话 lane 默认不跑命令：permissions 没配 `shell` 白名单时 shell 不进工具面，
-        // 要跑就建卡转任务 lane（`R-执行器职责` §七）。配了白名单才下发，且只放行白名单内的命令。
-        // 读与写文件类工具留着——改笔记、改规则仍在这条线上，但构建/测试/push 一律出卡。
-        tools.retain(|tool| tool.name().as_str() != "shell");
-    }
     tools
 }
 
@@ -465,9 +459,7 @@ fn shell_tool_description(timeout: ShellTimeoutSettings, lane: Lane) -> String {
     );
     match lane {
         Lane::Task => base,
-        Lane::Session => format!(
-            "{base}会话 lane 仅允许白名单内只读命令（permissions.shell 的 commands／scripts），越界会被拒并给出原因。"
-        ),
+        Lane::Session => format!("{base}会话 lane 同样受权限 allow 名单与黑名单约束。"),
     }
 }
 

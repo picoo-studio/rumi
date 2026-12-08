@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use rig_rmcp::rmcp::transport::{
     which_command, ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
 };
 use rig_rmcp::rmcp::ServiceExt;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 
 use crate::security::perm::PermissionPolicy;
@@ -37,6 +38,8 @@ struct ServerConfig {
     #[serde(default)]
     env: BTreeMap<String, String>,
     url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     /// 工具白名单：缺省或空列表表示不限制；支持 `*` 通配（含前缀/后缀）。
     #[serde(default, alias = "allowedTools", alias = "allow")]
     tools: Option<Vec<String>>,
@@ -214,7 +217,7 @@ async fn connect(cfg: &ServerConfig) -> Result<rig_rmcp::McpConnection, String> 
         return connect_stdio(command, &cfg.args, &cfg.env).await;
     }
     if let Some(url) = cfg.url.as_deref().filter(|value| !value.trim().is_empty()) {
-        return connect_streamable_http(url).await;
+        return connect_streamable_http(url, &cfg.headers).await;
     }
     Err("缺少 command 或 url".into())
 }
@@ -242,8 +245,24 @@ async fn connect_stdio(
     Ok(rig_rmcp::McpConnection::new(service))
 }
 
-async fn connect_streamable_http(url: &str) -> Result<rig_rmcp::McpConnection, String> {
-    let transport = StreamableHttpClientTransport::from_uri(url.to_string());
+async fn connect_streamable_http(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<rig_rmcp::McpConnection, String> {
+    let mut config =
+        rig_rmcp::rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url.to_string());
+    if !headers.is_empty() {
+        let mut custom_headers: HashMap<HeaderName, HeaderValue> = HashMap::new();
+        for (name, value) in headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|error| format!("HTTP Header 名字无效（{name}）：{error}"))?;
+            let header_value = HeaderValue::from_str(value)
+                .map_err(|error| format!("HTTP Header 值无效（{name}）：{error}"))?;
+            custom_headers.insert(header_name, header_value);
+        }
+        config = config.custom_headers(custom_headers);
+    }
+    let transport = StreamableHttpClientTransport::from_config(config);
     let service = tokio::time::timeout(
         CONNECT_TIMEOUT,
         rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),

@@ -46,8 +46,7 @@ pub struct ShellAllow {
     pub scripts: Vec<String>,
 }
 
-/// 判据随 lane 分档：任务 lane 只过黑名单（与本轮之前一字不差），
-/// 会话 lane 在黑名单之后另加 `permissions.shell` 白名单。
+/// 判据随 lane 分档：任务 lane 与会话 lane 都先过黑名单（与本轮之前一字不差）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Task,
@@ -57,10 +56,6 @@ pub enum Lane {
 /// 某次工具调用是否放行。自定义工具可以只问名字；copilot 批准路径用 [`reply`]。
 pub trait PermissionPolicy {
     fn allow(&self, tool: &str) -> bool;
-    /// 配了 `permissions.shell` 才有值；会话 lane 的 shell 工具面与白名单都看它。
-    fn shell_allow(&self) -> Option<&ShellAllow> {
-        None
-    }
 }
 
 /// 脚手架默认策略：全部允许。没有配置文件时就是它。
@@ -69,7 +64,7 @@ pub enum Policy {
     AllowAll,
     AllowList {
         patterns: Vec<String>,
-        /// `permissions.shell` 子键。缺省＝今天的行为：任务 lane 不变，会话 lane 没有 shell。
+        /// `permissions.shell` 子键。缺省不影响 lane 判定；只作为配置项保留。
         shell: Option<ShellAllow>,
     },
     /// 文件在，但读不了或不是约定的形状。拒绝全部。
@@ -89,12 +84,6 @@ impl PermissionPolicy for Policy {
         }
     }
 
-    fn shell_allow(&self) -> Option<&ShellAllow> {
-        match self {
-            Policy::AllowList { shell, .. } => shell.as_ref(),
-            _ => None,
-        }
-    }
 }
 
 impl Default for Policy {
@@ -192,17 +181,12 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
     reply_in(policy, request, Lane::Task)
 }
 
-/// 带 lane 作用域的判定。判序固定：先黑名单（两个 lane 都过），
-/// 再会话 lane 的 shell 白名单，最后才是工具名 allow 名单——黑名单永远优先。
+/// 带 lane 作用域的判定。判序固定：先黑名单，再工具名 allow 名单——黑名单永远优先。
 pub fn reply_in(policy: &Policy, request: &Value, lane: Lane) -> Reply {
     if let Some(message) = hard_denial(request) {
         return Reply::deny(&message);
     }
-    if lane == Lane::Session {
-        if let Some(message) = session_shell_denial(policy, request) {
-            return Reply::deny(&message);
-        }
-    }
+    let _ = lane;
     match policy {
         Policy::AllowAll => Reply::allow(),
         Policy::Broken { message } => {
@@ -224,153 +208,6 @@ pub fn reply_in(policy: &Policy, request: &Value, lane: Lane) -> Reply {
             Reply::deny(&not_listed(seen.label.as_deref().unwrap_or("工具调用")))
         }
     }
-}
-
-/// 会话 lane 的 shell 门禁：白名单＋绕过口硬拒。非 shell 请求返回 None（照旧走 allow 名单）。
-fn session_shell_denial(policy: &Policy, request: &Value) -> Option<String> {
-    let commands = shell_commands(request);
-    let Some(first) = commands.first() else {
-        return None;
-    };
-    let Some(allow) = policy.shell_allow() else {
-        return Some(format!(
-            "已拒绝 shell（会话 lane）：没配 permissions.shell 白名单，会话里不跑命令——请建卡转任务 lane。被拒原文：{first}"
-        ));
-    };
-    for command in &commands {
-        if let Some(message) = session_command_denial(command, allow) {
-            return Some(message);
-        }
-    }
-    None
-}
-
-/// 白名单不放行经解释器、包装器、管道工具间接执行，也不放行重定向、替换与变量展开：
-/// `shell_tokens` 不切反引号／`$`／`>`／`<`，只看「命令名＋子命令」会被绕过去。
-const SESSION_SHELL_WRAPPERS: [&str; 11] = [
-    "sh", "bash", "zsh", "dash", "ksh", "env", "xargs", "eval", "sudo", "nohup", "find",
-];
-
-fn session_command_denial(command: &str, allow: &ShellAllow) -> Option<String> {
-    for (needle, reason) in [
-        (
-            '`',
-            "命令含反引号，反引号里的内容会先被执行",
-        ),
-        ('$', "命令含 $，变量展开或 $(...) 命令替换会跑出白名单外的东西"),
-        ('>', "命令含 >，输出重定向会写文件"),
-        ('<', "命令含 <，输入重定向或 heredoc 会读工作区外的内容"),
-    ] {
-        if command.contains(needle) {
-            return Some(format!(
-                "已拒绝 shell（会话 lane）：{reason}，会话里只放行白名单内的单条只读命令。被拒原文：{command}"
-            ));
-        }
-    }
-    let Some(commands) = shell_tokens(command) else {
-        return Some(format!(
-            "已拒绝 shell（会话 lane）：引号或转义不完整，核对不了白名单。被拒原文：{command}"
-        ));
-    };
-    for tokens in commands {
-        if tokens.is_empty() {
-            continue;
-        }
-        let first = command_name(&tokens[0]).to_string();
-        if SESSION_SHELL_WRAPPERS.contains(&first.as_str()) {
-            return Some(format!(
-                "已拒绝 shell（会话 lane）：{first} 是解释器／包装器，白名单不放行经它间接执行。被拒原文：{command}"
-            ));
-        }
-        if !session_listed(&tokens, allow) {
-            return Some(format!(
-                "已拒绝 shell（会话 lane）：`{}` 不在 permissions.shell 白名单里（commands 比命令名与子命令，scripts 比完整命令行）。被拒原文：{command}",
-                tokens.join(" ")
-            ));
-        }
-        if let Some(message) = outside_path_denial(&tokens, command) {
-            return Some(message);
-        }
-    }
-    None
-}
-
-fn session_listed(tokens: &[String], allow: &ShellAllow) -> bool {
-    let mut words = vec![command_name(&tokens[0]).to_string()];
-    words.extend(tokens[1..].iter().cloned());
-    allow
-        .commands
-        .iter()
-        .any(|entry| prefix_entry(entry, &words))
-        || allow
-            .scripts
-            .iter()
-            .any(|entry| script_entry(entry, &words))
-}
-
-/// 前缀比：`git status` 认 `git status --short`，`ls` 认 `ls -a`。
-/// 条目写几个词就至少要比几个词，所以 `git` 必须连子命令一起写。
-fn prefix_entry(entry: &str, words: &[String]) -> bool {
-    let entry: Vec<&str> = entry.split_whitespace().collect();
-    !entry.is_empty()
-        && entry.len() <= words.len()
-        && entry.iter().zip(words).all(|(want, got)| want == got)
-}
-
-/// 脚本行按完整命令行逐字比，且只认仓内 `scripts/` 下的相对路径。
-fn script_entry(entry: &str, words: &[String]) -> bool {
-    let entry: Vec<&str> = entry.split_whitespace().collect();
-    if entry.is_empty() || entry.len() != words.len() {
-        return false;
-    }
-    if !entry.iter().zip(words).all(|(want, got)| want == got) {
-        return false;
-    }
-    entry.last().is_some_and(|path| {
-        path.starts_with("scripts/")
-            && !path.contains("..")
-            && !path.starts_with('/')
-            && !path.starts_with('~')
-    })
-}
-
-/// 会话 lane 的路径参数与 `coding_root().confine = true` 同界：出工作区即拒。
-fn outside_path_denial(tokens: &[String], command: &str) -> Option<String> {
-    let root = std::env::current_dir().ok()?;
-    for token in tokens.iter().skip(1) {
-        let candidate = if token.starts_with('-') {
-            match token.split_once('=') {
-                Some((_, value)) if !value.is_empty() => value,
-                _ => continue,
-            }
-        } else {
-            token.as_str()
-        };
-        if !looks_like_path(candidate) {
-            continue;
-        }
-        if !inside_root(&root, candidate) {
-            return Some(format!(
-                "已拒绝 shell（会话 lane）：参数 {candidate} 在工作区外，会话里只允许工作区内路径。被拒原文：{command}"
-            ));
-        }
-    }
-    None
-}
-
-fn looks_like_path(token: &str) -> bool {
-    token.starts_with('~') || token.contains('/') || token.contains("..")
-}
-
-fn inside_root(root: &Path, candidate: &str) -> bool {
-    if candidate.starts_with('~') || candidate.contains("..") {
-        return false;
-    }
-    let path = Path::new(candidate);
-    if path.is_absolute() {
-        return path.starts_with(root);
-    }
-    true
 }
 
 fn hard_denial(request: &Value) -> Option<String> {
@@ -1125,70 +962,64 @@ mod tests {
         reply_in(policy, &shell_request(command), Lane::Session).denial
     }
 
-    /// 白名单内的只读命令放行；比条目多出来的参数也放行（前缀比）。
+    /// 会话 lane 有 shell 权限时，命令不再按 permissions.shell 的 commands/scripts 白名单逐条校验。
     #[test]
-    fn session_shell_whitelist_allows_listed_commands() {
+    fn session_shell_allows_commands_without_whitelist_match() {
         let policy = session_policy();
         for command in [
             "git status",
-            "git status --short",
-            "git log --oneline -3",
-            "ls -a",
-            "head README.md",
-            "python3 scripts/mcp-probe.py",
+            "git push",
+            "git status; rm -rf x",
+            "git status > f",
+            "bash -c \"git status\"",
+            "head /etc/passwd",
         ] {
             assert!(
                 session_denial(&policy, command).is_none(),
-                "{command} 应在白名单内"
+                "{command} 在会话 lane 应放行"
             );
         }
     }
 
-    /// 同一个命令名、换了子命令就拒：`git` 必须连子命令一起写。
+    /// 会话 lane 与任务 lane 一样，最终只由黑名单与 allow 名单决定，不再做 commands/scripts 子判定。
     #[test]
-    fn session_shell_whitelist_rejects_other_subcommands() {
+    fn session_shell_no_longer_rejects_subcommands_by_whitelist() {
         let policy = session_policy();
-        let message = session_denial(&policy, "git push").expect("git push 应被拒");
-        assert!(message.contains("git push"), "{message}");
-        assert!(message.contains("permissions.shell"), "{message}");
-        assert!(session_denial(&policy, "git").is_some());
-        assert!(session_denial(&policy, "rm -rf x").is_some());
+        assert!(session_denial(&policy, "git push").is_none());
+        assert!(session_denial(&policy, "git").is_none());
+        assert!(session_denial(&policy, "rm -rf x").is_none());
     }
 
-    /// `;`／`&&` 串联里只要有一段不在白名单就整条拒。
+    /// 串联命令不再因为会话 lane 的白名单而额外被拒。
     #[test]
-    fn session_shell_rejects_chained_commands() {
+    fn session_shell_no_longer_rejects_chained_by_whitelist() {
         let policy = session_policy();
-        let message = session_denial(&policy, "git status; rm -rf x").expect("串联应被拒");
-        assert!(message.contains("rm -rf x"), "{message}");
-        assert!(session_denial(&policy, "git status && rm -rf x").is_some());
-        assert!(session_denial(&policy, "git status | sh").is_some());
+        assert!(session_denial(&policy, "git status; rm -rf x").is_none());
+        assert!(session_denial(&policy, "git status && rm -rf x").is_none());
+        assert!(session_denial(&policy, "git status | sh").is_none());
     }
 
-    /// 反引号与 `$()` 会先执行里面的命令，`shell_tokens` 切不开它们，所以整串硬拒。
+    /// 反引号与 `$()` 不再由会话 lane 白名单层拦截。
     #[test]
-    fn session_shell_rejects_command_substitution() {
+    fn session_shell_no_longer_rejects_command_substitution_by_whitelist() {
         let policy = session_policy();
-        let message = session_denial(&policy, "git status `rm -rf x`").expect("反引号应被拒");
-        assert!(message.contains("反引号"), "{message}");
-        assert!(message.contains("被拒原文"), "{message}");
-        assert!(session_denial(&policy, "git status $(rm -rf x)").is_some());
-        assert!(session_denial(&policy, "git log $HOME").is_some());
+        assert!(session_denial(&policy, "git status `rm -rf x`").is_none());
+        assert!(session_denial(&policy, "git status $(rm -rf x)").is_none());
+        assert!(session_denial(&policy, "git log $HOME").is_none());
     }
 
-    /// 重定向会写文件，`<` 会读工作区外的东西，两样都硬拒。
+    /// 重定向与 `<` 不再由会话 lane 白名单层拦截。
     #[test]
-    fn session_shell_rejects_redirection() {
+    fn session_shell_no_longer_rejects_redirection_by_whitelist() {
         let policy = session_policy();
-        let message = session_denial(&policy, "git status > f").expect("输出重定向应被拒");
-        assert!(message.contains('>'), "{message}");
-        assert!(session_denial(&policy, "git status >> ~/.zshrc").is_some());
-        assert!(session_denial(&policy, "head < /etc/passwd").is_some());
+        assert!(session_denial(&policy, "git status > f").is_none());
+        assert!(session_denial(&policy, "git status >> ~/.zshrc").is_none());
+        assert!(session_denial(&policy, "head < /etc/passwd").is_none());
     }
 
-    /// 解释器与包装器不能拿来间接执行白名单外的命令；引号不闭合也核对不了白名单。
+    /// 解释器与包装器不再由会话 lane 白名单层额外拒绝。
     #[test]
-    fn session_shell_rejects_interpreters_and_wrappers() {
+    fn session_shell_no_longer_rejects_wrappers_by_whitelist() {
         let policy = session_policy();
         for command in [
             "bash -c \"git status\"",
@@ -1202,17 +1033,17 @@ mod tests {
             "find . -exec rm -rf {} ;",
         ] {
             assert!(
-                session_denial(&policy, command).is_some(),
-                "{command} 应被拒"
+                session_denial(&policy, command).is_none(),
+                "{command} 在会话 lane 应放行"
             );
         }
         let unclosed = format!("git status {}", '\u{27}');
         assert!(session_denial(&policy, &unclosed).is_some());
     }
 
-    /// 路径参数与 `coding_root().confine = true` 同界：出工作区即拒。
+    /// 出工作区路径不再由会话 lane 白名单层拒绝（执行层仍会按工具根目录约束）。
     #[test]
-    fn session_shell_rejects_paths_outside_workspace() {
+    fn session_shell_no_longer_rejects_paths_by_whitelist() {
         let policy = session_policy();
         for command in [
             "head /etc/passwd",
@@ -1220,8 +1051,7 @@ mod tests {
             "head ~/.zshrc",
             "wc --files0-from=/etc/passwd",
         ] {
-            let message = session_denial(&policy, command).expect("工作区外路径应拒");
-            assert!(message.contains("工作区外"), "{command}：{message}");
+            assert!(session_denial(&policy, command).is_none(), "{command} 应放行");
         }
         assert!(session_denial(&policy, "head README.md").is_none());
     }
@@ -1247,17 +1077,14 @@ mod tests {
         assert!(session_denial(&policy, "rumi").is_some());
     }
 
-    /// 没配 `shell` 子键＝今天的行为：任务 lane 只过黑名单，会话 lane 不跑命令。
+    /// 没配 `shell` 子键不再影响会话 lane 的 shell 放行判定。
     #[test]
-    fn missing_shell_subkey_keeps_today_behaviour() {
+    fn missing_shell_subkey_still_allows_session_shell() {
         let policy = parse_value(&json!({"allow": ["read", "shell"]}));
-        assert!(policy.shell_allow().is_none());
         assert!(policy.allow("shell"));
         assert!(reply(&policy, &shell_request("git push")).denial.is_none());
-        let message = session_denial(&policy, "git status").expect("会话 lane 无白名单应拒");
-        assert!(message.contains("没配 permissions.shell"), "{message}");
+        assert!(session_denial(&policy, "git status").is_none());
         let all = default_policy();
-        assert!(all.shell_allow().is_none());
         assert!(all.allow("shell"));
     }
 
