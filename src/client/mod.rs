@@ -21,6 +21,8 @@ pub struct ClientOpts {
     pub host: String,
     pub port: u16,
     pub token: String,
+    /// `--host` 是命令行显式给的：此时不读也不写 prefer-hub.json。
+    pub host_explicit: bool,
     pub name: Option<String>,
     pub allow_tools: bool,
     pub accept_dm: bool,

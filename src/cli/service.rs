@@ -326,6 +326,7 @@ fn build_spec(target: Target, mut args: ServiceArgs) -> Result<ServiceSpec, Stri
                 host: args.host.clone(),
                 port: args.port,
                 token: String::new(),
+                host_explicit: true,
                 name: args.name,
                 allow_tools: true,
                 accept_dm: args.accept_dm,

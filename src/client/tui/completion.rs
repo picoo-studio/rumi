@@ -46,6 +46,7 @@ pub(super) enum Slot {
 
 pub(super) const CMDS: &[(&str, &str, bool)] = &[
     ("name", "起名或改名", true),
+    ("hub", "列候选或切 hub", true),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
     ("restart", "只重启当前 TUI", false),

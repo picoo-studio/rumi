@@ -367,7 +367,7 @@ fn option_arg(tokens: &[&str], flag: &str) -> Option<String> {
     None
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let normalized = host
         .trim()
         .trim_matches(&['[', ']'][..])
@@ -505,7 +505,7 @@ fn hostname_label() -> String {
     normalize_device(&text)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreferredHub {
     pub host: Option<String>,
@@ -588,10 +588,8 @@ fn fallback_token(
         return token;
     }
     if is_loopback_host(host) {
-        for name in ["hub.token", "token"] {
-            if let Ok(Some(token)) = crate::cli::read_trimmed_token_file(&data.join(name)) {
-                return token;
-            }
+        if let Some(token) = local_hub_token(data) {
+            return token;
         }
     }
     own(preferred.token.as_deref()).unwrap_or_else(|| main_token.to_string())
@@ -637,19 +635,7 @@ pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
 fn validate_preferred_hub(label: &str, hub: &mut PreferredHub) -> Result<(), String> {
     if let Some(host) = &mut hub.host {
         *host = host.trim().to_string();
-        let is_ip = host.parse::<std::net::IpAddr>().is_ok();
-        let is_hostname = !host.is_empty()
-            && host.len() <= 253
-            && host.trim_end_matches('.').split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            });
-        if !is_ip && !is_hostname {
+        if !valid_hub_host(host) {
             return Err(format!(
                 "{label} 的 host 无效：须为主机名或 IP，不含协议、端口或路径"
             ));
@@ -659,6 +645,71 @@ fn validate_preferred_hub(label: &str, hub: &mut PreferredHub) -> Result<(), Str
         return Err(format!("{label} 的 port 须为 1-65535"));
     }
     Ok(())
+}
+
+/// 本机 hub 的口令口径：先 `hub.token` 再 `token`，都没有就 None（与 fallback 同一套）。
+pub(crate) fn local_hub_token(data: &Path) -> Option<String> {
+    for name in ["hub.token", "token"] {
+        match crate::cli::read_trimmed_token_file(&data.join(name)) {
+            Ok(Some(token)) => return Some(token),
+            Ok(None) => {}
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// host 只认主机名或 IP：`/hub <host[:port]>` 与 prefer-hub.json 共用这一套规则。
+pub(crate) fn valid_hub_host(host: &str) -> bool {
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let is_hostname = !host.is_empty()
+        && host.len() <= 253
+        && host.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    is_ip || is_hostname
+}
+
+/// 写回 prefer-hub.json：只换主地址（host/port/token），原 fallback 数组原样保留，权限 600。
+/// 合并文件有 `prefer_hub` 节时这份文件读不到，要不要写由调用方判（这里只负责写）。
+pub(crate) fn save_preferred_hub(
+    data: &Path,
+    host: &str,
+    port: u16,
+    token: &str,
+) -> Result<(), String> {
+    std::fs::create_dir_all(data).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    let path = data.join("prefer-hub.json");
+    let mut hub: PreferredHub = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{} 现在不是合法 JSON（{e}），不覆盖", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PreferredHub::default(),
+        Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+    };
+    hub.host = Some(host.to_string());
+    hub.port = Some(port);
+    hub.token = (!token.trim().is_empty()).then(|| token.trim().to_string());
+    let mut text = serde_json::to_string_pretty(&hub)
+        .map_err(|e| format!("序列化 prefer-hub.json 失败: {e}"))?;
+    text.push('\n');
+    let tmp = data.join("prefer-hub.json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入 prefer-hub.json 失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 prefer-hub.json 权限失败: {e}"))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存 prefer-hub.json 失败: {e}")
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1071,7 +1122,6 @@ fn normalize_mcp_servers(
     out
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1142,84 @@ mod tests {
         assert_eq!(hub.port, Some(8788));
         assert_eq!(hub.fallback.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-hub-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 写回只换主地址：fallback 数组保留，权限 600。
+    #[test]
+    fn save_preferred_hub_keeps_fallback_and_is_private() {
+        let dir = temp_dir("save");
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"10.0.0.1","port":8787,"token":"old","fallback":[{"host":"10.0.0.9","port":8788}]}"#,
+        )
+        .expect("写旧配置");
+        save_preferred_hub(&dir, "10.0.0.2", 9000, "new").expect("写回");
+        let hub = load_preferred_hub(&dir).expect("回读");
+        assert_eq!(hub.host.as_deref(), Some("10.0.0.2"));
+        assert_eq!(hub.port, Some(9000));
+        assert_eq!(hub.token.as_deref(), Some("new"));
+        assert_eq!(hub.fallback.len(), 1, "fallback 链不丢");
+        assert_eq!(hub.fallback[0].host.as_deref(), Some("10.0.0.9"));
+        assert_eq!(hub.fallback[0].port, Some(8788));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("prefer-hub.json"))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "口令在文件里，必须 600");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没有旧文件时新建一份，字段齐 host/port/token/fallback。
+    #[test]
+    fn save_preferred_hub_creates_file() {
+        let dir = temp_dir("create");
+        save_preferred_hub(&dir, "127.0.0.1", 8787, "t").expect("写回");
+        let raw = std::fs::read_to_string(dir.join("prefer-hub.json")).expect("读文件");
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("合法 JSON");
+        assert_eq!(value["host"], "127.0.0.1");
+        assert_eq!(value["port"], 8787);
+        assert_eq!(value["token"], "t");
+        assert_eq!(value["fallback"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 显式换主地址后候选链跟着重算：新址在链首，旧址作为 fallback 只出现一次。
+    #[test]
+    fn hub_candidates_recompute_from_new_base() {
+        let dir = temp_dir("chain");
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"10.0.0.1","port":8787,"token":"old","fallback":[{"host":"10.0.0.9","port":8788}]}"#,
+        )
+        .expect("写配置");
+        let chain = hub_candidates(&dir, "10.0.0.2", 9000, "t");
+        assert_eq!(chain[0].label(), "10.0.0.2:9000", "主地址始终在链首");
+        assert_eq!(chain.len(), 2, "同址不重复打：{chain:?}");
+        assert_eq!(chain[1].label(), "10.0.0.9:8788", "fallback 数组原样在链上");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// host 规则只有一套：`/hub` 的入参与 prefer-hub.json 同源。
+    #[test]
+    fn valid_hub_host_rejects_scheme_and_path() {
+        assert!(valid_hub_host("127.0.0.1"));
+        assert!(valid_hub_host("studio.local"));
+        assert!(valid_hub_host("::1"));
+        assert!(!valid_hub_host(""));
+        assert!(!valid_hub_host("http://a"));
+        assert!(!valid_hub_host("a/b"));
+        assert!(!valid_hub_host(" host"));
     }
 }

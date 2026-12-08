@@ -68,6 +68,7 @@ mod agents;
 mod commands;
 mod completion;
 mod cron;
+mod hub;
 mod input;
 mod jobs_queue;
 mod jobs_run;
@@ -82,6 +83,7 @@ use agents::*;
 use commands as base_commands;
 use commands::{hand_error, restore_pending_send};
 use completion::*;
+use hub::*;
 use input::*;
 use jobs_queue::*;
 use jobs_run::*;
@@ -153,6 +155,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_reload: false,
         want_update: false,
         want_reconnect: false,
+        hub_chain: Vec::new(),
+        hub_explicit: opts.host_explicit,
+        hub_switch: None,
         palette: theme::load(),
         selectable_lines: Vec::new(),
         transcript_origin: (0, 0),
@@ -191,6 +196,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let recon_gen = Arc::new(AtomicU64::new(0));
     let mut job_gen = 0u64;
     let mut reissue_wait: u32 = 0;
+    // `/hub` 已登记、正在连的切换：连上才清旧状态并换链，连不上留在原 hub。
+    let mut hub_switch: Option<HubSwitch> = None;
     let mut queue: VecDeque<JobReq> = VecDeque::new();
     let mut inflight: Option<Inflight> = None;
     let mut backgrounds: HashMap<String, Inflight> = HashMap::new();
@@ -209,7 +216,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut input_hist_saved_len = input_hist.items.len();
     input_hist.one_shot.track_releases = term.iterm_key_releases;
     // L2 候选链：主地址在链首，其后是 prefer-hub.json 的 fallback（老文件没有就是一条）。
-    let candidates =
+    // 链本身可变：`/hub` 切过之后按新目标重算，重连从新链首重跑。
+    ui.hub_chain =
         crate::client::device::hub_candidates(&opts.data, &opts.host, opts.port, &opts.token);
 
     if !ui.login.is_empty() {
@@ -217,7 +225,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         ui.toast = "连接中".into();
         spawn_boot(
             tx.clone(),
-            candidates.clone(),
+            ui.hub_chain.clone(),
             ui.login.clone(),
             ui.session.clone(),
             opts.data.clone(),
@@ -441,7 +449,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         ui.toast = format!("正在以 {name} 连接");
                         spawn_boot(
                             tx.clone(),
-                            candidates.clone(),
+                            ui.hub_chain.clone(),
                             name,
                             ui.session.clone(),
                             opts.data.clone(),
@@ -469,7 +477,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = "重连中".into();
                             spawn_boot(
                                 tx.clone(),
-                                candidates.clone(),
+                                ui.hub_chain.clone(),
                                 who,
                                 ui.session.clone(),
                                 opts.data.clone(),
@@ -478,11 +486,69 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         }
                     }
                 }
+                // `/hub <host[:port]>`：只登记目标，真连在主循环。
+                // 旧连接此刻不断，连上才切；连不上就在原 hub 上把原因说清。
+                if let Some(target) = ui.hub_switch.take() {
+                    let who = if ui.name.is_empty() {
+                        ui.login.clone()
+                    } else {
+                        ui.name.clone()
+                    };
+                    if who.is_empty() {
+                        ui.toast = "先起名，再切 hub".into();
+                    } else {
+                        let chain = crate::client::device::hub_candidates(
+                            &opts.data,
+                            &target.host,
+                            target.port,
+                            &target.token,
+                        );
+                        recon_fails = 0;
+                        recon_gen.fetch_add(1, Ordering::SeqCst);
+                        ui.login = who.clone();
+                        ui.busy = true;
+                        ui.toast = format!("正在切到 {}", target.label());
+                        hub_switch = Some(HubSwitch {
+                            chain: chain.clone(),
+                        });
+                        spawn_boot(
+                            tx.clone(),
+                            chain,
+                            who,
+                            ui.session.clone(),
+                            opts.data.clone(),
+                            opts.edit,
+                        );
+                    }
+                }
             }
             Note::Boot(result) => {
                 ui.busy = false;
+                let switching = hub_switch.take();
+                if let (Some(switch), Err(e)) = (&switching, &result) {
+                    // 切换失败：不碰现有连接、不排重连、不写 prefer-hub.json。
+                    crate::log_err(&opts.data, &format!("切换 hub 失败: {e}"));
+                    ui.toast = format!(
+                        "切不到 {}：{e} · 仍连 {}",
+                        switch.label(),
+                        ui.hub_chain
+                            .first()
+                            .map_or_else(String::new, |known| known.label())
+                    );
+                }
                 match result {
                     Ok((read, write)) => {
+                        let switch_toast = match switching {
+                            Some(switch) => {
+                                // 断了旧连接（旧 net_loop 见 sender 关上即退出）、清了旧缓存，
+                                // 才换成新链；写回也在连上之后。
+                                drop(net_tx.take());
+                                clear_cache(&mut ui);
+                                ui.hub_chain = switch.chain;
+                                Some(after_switch(&opts.data, &ui.hub_chain, ui.hub_explicit))
+                            }
+                            None => None,
+                        };
                         let again = recon_fails > 0;
                         ui.conn_error = None;
                         if !ui.login.is_empty() {
@@ -531,7 +597,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         );
                         ui.queued = queue.len();
                         note_pump(&mut ui, &pump, again, true);
-                        if let Some(note) = crate::cli::take_hub_note() {
+                        if let Some(note) = switch_toast {
+                            ui.toast = note;
+                        } else if let Some(note) = crate::cli::take_hub_note() {
                             ui.toast = note;
                         }
                     }
@@ -539,20 +607,23 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         // 常驻记下原因：任务页、定时页此刻只能靠 hub 推数据，
                         // 空列表必须能说出为什么，不只靠一句几秒后消失的 toast。
                         crate::log_err(&opts.data, &format!("连接 hub 失败: {e}"));
-                        ui.conn_error = Some(e.clone());
-                        if ui.name.is_empty() {
-                            ui.toast = e;
-                        } else {
-                            let why = format!("重连失败: {e}");
-                            schedule_reconnect(
-                                &mut ui,
-                                &mut recon_fails,
-                                &recon_gen,
-                                &tx,
-                                &opts,
-                                &candidates,
-                                &why,
-                            );
+                        if switching.is_none() {
+                            ui.conn_error = Some(e.clone());
+                            if ui.name.is_empty() {
+                                ui.toast = e;
+                            } else {
+                                let why = format!("重连失败: {e}");
+                                let chain = ui.hub_chain.clone();
+                                schedule_reconnect(
+                                    &mut ui,
+                                    &mut recon_fails,
+                                    &recon_gen,
+                                    &tx,
+                                    &opts,
+                                    &chain,
+                                    &why,
+                                );
+                            }
                         }
                     }
                 }
@@ -819,13 +890,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         recon_fails = 0;
                     }
                     let why = ui.toast.clone();
+                    let chain = ui.hub_chain.clone();
                     schedule_reconnect(
                         &mut ui,
                         &mut recon_fails,
                         &recon_gen,
                         &tx,
                         &opts,
-                        &candidates,
+                        &chain,
                         &why,
                     );
                 }

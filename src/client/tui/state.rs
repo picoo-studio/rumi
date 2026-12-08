@@ -117,6 +117,13 @@ pub(super) struct UiState {
     pub(super) want_reload: bool,
     pub(super) want_update: bool,
     pub(super) want_reconnect: bool,
+    /// 当前 hub 候选链：链首是正在连的地址，其后是 prefer-hub.json 的 fallback。
+    /// 启动时由 `hub_candidates` 算，`/hub` 切换后按新目标重算。
+    pub(super) hub_chain: Vec<crate::client::device::HubCandidate>,
+    /// 启动时显式给了 `--host`：不读写 prefer-hub.json（沿用命令行语义）。
+    pub(super) hub_explicit: bool,
+    /// `/hub <host[:port]>` 登记的目标；主循环真去连，连上之前不动旧连接。
+    pub(super) hub_switch: Option<crate::client::device::HubCandidate>,
     pub(super) palette: Palette,
     pub(super) selectable_lines: Vec<String>,
     pub(super) transcript_origin: (u16, u16),
@@ -188,6 +195,9 @@ pub(super) fn bare(name: &str) -> UiState {
         want_reload: Default::default(),
         want_update: Default::default(),
         want_reconnect: Default::default(),
+        hub_chain: Default::default(),
+        hub_explicit: Default::default(),
+        hub_switch: Default::default(),
         palette: crate::client::theme::load(),
         selectable_lines: Default::default(),
         transcript_origin: Default::default(),

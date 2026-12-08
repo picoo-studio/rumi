@@ -234,12 +234,14 @@ pub(super) fn handle_cmd(
                 }
             },
             "reconnect" => ui.want_reconnect = true,
+            "hub" => super::hub::command(ui, arg),
             "name" | "名称" => set_name(ui, net_tx, arg),
             "help" => {
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空".into()
+                    "/hub 列候选或切 hub  /reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空"
+                        .into()
                 };
             }
             _ => {

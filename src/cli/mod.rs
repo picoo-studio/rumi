@@ -34,6 +34,8 @@ struct Args {
     auto_spawn_hub: bool,
     data: Option<String>,
     help: bool,
+    /// `--host` 是显式给的：TUI 的 `/hub` 据此不写 prefer-hub.json。
+    host_explicit: bool,
 }
 
 pub(crate) const DEFAULT_CLIENT_HOST: &str = "127.0.0.1";
@@ -180,6 +182,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         host: args.host,
         port: args.port,
         token: args.token,
+        host_explicit: args.host_explicit,
         name: args.name,
         allow_tools: args.allow_tools,
         accept_dm: args.accept_dm,
@@ -585,6 +588,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         auto_spawn_hub: true,
         data: None,
         help: false,
+        host_explicit: false,
     };
     let mut explicit_host = false;
     let mut explicit_port = false;
@@ -686,6 +690,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     if args.serve && !explicit_host {
         args.host = DEFAULT_HUB_BIND_HOST.into();
     }
+    args.host_explicit = explicit_host;
     Ok(args)
 }
 
