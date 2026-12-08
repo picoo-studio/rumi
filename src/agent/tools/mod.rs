@@ -653,3 +653,67 @@ pub fn tool_call_result(params: &Value) -> Value {
         .and_then(session_task);
     json!({ "result": invoke_builtin(name, &args, task_ctx.as_deref()).wire() })
 }
+
+/// 描述长度预算：描述是发给模型的常驻上下文，加句子前先看这里还有没有余量。
+///
+/// 上限＝本轮实测字节数＋一小截余量，不是软提示：要加句子就先把数字改大，
+/// 顺带想一遍这句子该不该进描述（能落到 schema 字段上的优先落字段）。
+/// 单篇上限防某一件工具无限膨胀，总和上限防「每件加一点」合起来吃掉窗口。
+#[cfg(test)]
+mod tool_description_budget_tests {
+    use super::*;
+
+    /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
+    const BUDGET: [(&str, usize, usize); 8] = [
+        ("rumi_task", 989, 1008),
+        ("rumi_plan", 160, 176),
+        ("rumi_note", 271, 288),
+        ("rumi_aide", 340, 352),
+        ("rumi_bot", 130, 144),
+        ("rumi_cron", 428, 444),
+        ("rumi_reach", 130, 144),
+        ("list", 164, 176),
+    ];
+
+    /// 8 个入口描述的总字节上限。
+    const TOTAL_BUDGET: usize = 2688;
+
+    fn measured() -> Vec<(&'static str, usize)> {
+        vec![
+            ("rumi_task", task::Task.description().len()),
+            ("rumi_plan", plan::Plan.description().len()),
+            ("rumi_note", note::Note.description().len()),
+            ("rumi_aide", aide::Aide.description().len()),
+            ("rumi_bot", bot::Bot.description().len()),
+            ("rumi_cron", cron::Cron.description().len()),
+            ("rumi_reach", reach::Reach.description().len()),
+            ("list", list::BoundedList::default().description().len()),
+        ]
+    }
+
+    #[test]
+    fn each_description_within_budget() {
+        let got = measured();
+        assert_eq!(got.len(), BUDGET.len(), "入口数与预算表不一致");
+        for (name, base, cap) in BUDGET {
+            let found = got
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, b)| *b)
+                .unwrap_or_else(|| panic!("{name} 不在 measured() 里"));
+            assert!(
+                found <= cap,
+                "{name} 描述 {found} 字节超过上限 {cap}（基线 {base}）；要加句子先改 BUDGET"
+            );
+        }
+    }
+
+    #[test]
+    fn total_description_within_budget() {
+        let total: usize = measured().iter().map(|(_, b)| *b).sum();
+        assert!(
+            total <= TOTAL_BUDGET,
+            "8 个描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET"
+        );
+    }
+}

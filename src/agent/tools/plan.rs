@@ -123,7 +123,7 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "维护当前会话的目标、范围、步骤、进度和验收项。"
+        "维护当前会话的目标、范围、步骤、进度和验收项。步骤在这里定；升任务时单向映射成卡上 steps/cursor，卡上不改 steps。"
     }
 
     fn parameters(&self) -> Value {
