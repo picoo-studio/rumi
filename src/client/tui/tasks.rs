@@ -2382,6 +2382,39 @@ fn split_detail_chat_columns(total: Rect) -> (Rect, Rect) {
     (columns[0], columns[2])
 }
 
+fn layout_task_columns(content: Rect, pane_mode: PaneMode) -> (Rect, Rect, Rect) {
+    let (list_column, raw_detail_column) = match pane_mode {
+        PaneMode::Split => {
+            let list_width = list_column_width(content.width);
+            let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
+            let columns = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(list_width),
+                    Constraint::Length(gap),
+                    Constraint::Min(0),
+                ])
+                .split(content);
+            (columns[0], columns[2])
+        }
+        PaneMode::ListOnly => (content, Rect::default()),
+        PaneMode::DetailOnly => (Rect::default(), fullscreen_detail_column(content)),
+        // DetailChat 不走全屏详情阅读宽上限，直接按外层全宽再做详情/对话分栏。
+        PaneMode::DetailChat => (Rect::default(), content),
+    };
+    let raw_detail_column = Rect {
+        y: raw_detail_column.y + raw_detail_column.height.min(1),
+        height: raw_detail_column.height.saturating_sub(1),
+        ..raw_detail_column
+    };
+    let (detail_column, chat_column) = if pane_mode == PaneMode::DetailChat {
+        split_detail_chat_columns(raw_detail_column)
+    } else {
+        (raw_detail_column, Rect::default())
+    };
+    (list_column, detail_column, chat_column)
+}
+
 fn draw_notes_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
@@ -2439,35 +2472,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.pane_mode = PaneMode::DetailOnly;
     }
     let content = inner;
-    let (list_column, raw_detail_column) = match ui.tasks.pane_mode {
-        PaneMode::Split => {
-            let list_width = list_column_width(content.width);
-            let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
-            let columns = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Length(list_width),
-                    Constraint::Length(gap),
-                    Constraint::Min(0),
-                ])
-                .split(content);
-            (columns[0], columns[2])
-        }
-        PaneMode::ListOnly => (content, Rect::default()),
-        PaneMode::DetailOnly | PaneMode::DetailChat => {
-            (Rect::default(), fullscreen_detail_column(content))
-        }
-    };
-    let raw_detail_column = Rect {
-        y: raw_detail_column.y + raw_detail_column.height.min(1),
-        height: raw_detail_column.height.saturating_sub(1),
-        ..raw_detail_column
-    };
-    let (detail_column, chat_column) = if ui.tasks.pane_mode == PaneMode::DetailChat {
-        split_detail_chat_columns(raw_detail_column)
-    } else {
-        (raw_detail_column, Rect::default())
-    };
+    let (list_column, detail_column, chat_column) =
+        layout_task_columns(content, ui.tasks.pane_mode);
     let tasks_empty = pending_task_refs(ui, &records).is_empty();
     let cron_empty = ui.tasks.cron.items.is_empty();
     let notes_empty = ui.tasks.notes.entries.is_empty();
@@ -4959,6 +4965,25 @@ mod tests {
         let (detail, chat) = split_detail_chat_columns(total);
         assert!(detail.width >= DETAIL_CHAT_MIN_COLS);
         assert!(chat.width >= CHAT_MIN_COLS);
+    }
+
+    #[test]
+    fn detail_chat_outer_layout_uses_fullwidth_before_split() {
+        let content = Rect::new(0, 0, 260, 24);
+        let (list, detail, chat) = layout_task_columns(content, PaneMode::DetailChat);
+        assert!(list.is_empty());
+        assert!(detail.width >= DETAIL_CHAT_MIN_COLS);
+        assert!(chat.width >= CHAT_MIN_COLS);
+        assert!(detail.width > 132, "DetailChat 不应受全屏阅读宽上限约束");
+    }
+
+    #[test]
+    fn detail_chat_outer_layout_degrades_when_total_width_below_threshold() {
+        let total_width = PANE_GAP + DETAIL_CHAT_MIN_COLS + CHAT_MIN_COLS - 1;
+        let content = Rect::new(0, 0, total_width, 24);
+        let (_, detail, chat) = layout_task_columns(content, PaneMode::DetailChat);
+        assert!(chat.is_empty());
+        assert_eq!(detail.width, content.width);
     }
 
     #[test]
