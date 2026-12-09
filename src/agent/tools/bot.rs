@@ -295,7 +295,17 @@ fn bot_view_with_duty(data: &Path, entry: &BotRecord) -> Value {
 
 /// 职责正文落盘位置：`{data}/bots/{bot}/duty.md`。
 pub(crate) fn duty_path(data: &Path, bot: &str) -> PathBuf {
-    data.join("bots").join(bot).join("duty.md")
+    data.join("bots")
+        .join(duty_dir_bot(bot))
+        .join("duty.md")
+}
+
+fn duty_dir_bot(bot: &str) -> &str {
+    if bot == "rumi-tui" || rumi_core::protocol::is_rumi(bot) {
+        rumi_core::protocol::RUMI
+    } else {
+        bot
+    }
 }
 
 /// 读职责正文；文件缺失或全空白返回 `None`。正文原样返回，不做裁剪。
@@ -833,6 +843,19 @@ mod tests {
         let (duty, scope) = prompt_for(&data, rumi_core::protocol::RUMI);
         assert_eq!(duty, EMBEDDED_RUMI_DUTY, "盘上没有 duty 时退回内嵌人格");
         assert!(scope.is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn prompt_for_rumi_tui_uses_rumi_duty_file() {
+        let data = temp_dir("rumi-tui-duty-alias");
+        let duty = "# rumi\n盘上人格\n";
+        let path = duty_path(&data, rumi_core::protocol::RUMI);
+        std::fs::create_dir_all(path.parent().expect("有父目录")).expect("建目录");
+        std::fs::write(&path, duty).expect("写 rumi duty");
+        let (got, _) = prompt_for(&data, "rumi-tui");
+        assert_eq!(got, duty, "rumi-tui 应读取 bots/rumi/duty.md");
+        assert!(!got.is_empty(), "duty 不应为空");
         let _ = std::fs::remove_dir_all(&data);
     }
 
