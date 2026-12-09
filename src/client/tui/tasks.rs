@@ -253,8 +253,6 @@ const PANE_GAP: u16 = 3;
 const NOTES_CHAT_OUTER_GUTTER: u16 = 1;
 /// Notes 会话列宽（窄屏自动收缩）。
 const NOTES_CHAT_COLS: u16 = 80;
-/// 详情区左右固定留白。
-const DETAIL_SIDE_GUTTER: u16 = 4;
 /// 「最近删除」这一档的组标题：标题行同时是分类标签的落点，没有标题就没有翻档入口。
 const RECENTLY_DELETED: &str = "最近删除";
 /// 详情至少保留的列数；空间不够时优先压缩列表。
@@ -3516,14 +3514,15 @@ fn styled_step_prefix(prefix: &str, style: Style, connector_style: Style) -> Vec
 }
 
 fn fullscreen_detail_column(content: Rect) -> Rect {
-    if content.width <= DETAIL_SIDE_GUTTER.saturating_mul(2) {
+    if content.width < 48 {
         return content;
     }
-    let width = content
-        .width
-        .saturating_sub(DETAIL_SIDE_GUTTER.saturating_mul(2));
+    let gutter = (content.width / 24).clamp(2, 8);
+    let usable = content.width.saturating_sub(gutter.saturating_mul(2));
+    let width = usable.min(132).max(24);
+    let x = content.x + (content.width.saturating_sub(width)) / 2;
     Rect {
-        x: content.x + DETAIL_SIDE_GUTTER,
+        x,
         width,
         ..content
     }
@@ -3545,7 +3544,7 @@ fn notes_chat_columns(content: Rect) -> (Rect, Rect) {
         width: chat_x.saturating_sub(area.x),
         ..area
     };
-    (fullscreen_detail_column(left), chat)
+    (left, chat)
 }
 
 fn inset_horizontal(content: Rect, gutter: u16) -> Rect {
@@ -4892,11 +4891,11 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_detail_column_uses_fixed_four_cols_per_side() {
+    fn fullscreen_detail_column_keeps_centered_reading_width() {
         let content = Rect::new(10, 2, 60, 20);
         let got = fullscreen_detail_column(content);
-        assert_eq!(got.x, 14);
-        assert_eq!(got.width, 52);
+        assert_eq!(got.x, 12);
+        assert_eq!(got.width, 56);
         assert_eq!(got.y, content.y);
         assert_eq!(got.height, content.height);
     }
@@ -4913,8 +4912,22 @@ mod tests {
             78,
             "会话正文与滚动条之间保留 1 列"
         );
-        assert_eq!(detail.x, 5, "左侧详情区额外内缩 4 列");
-        assert_eq!(detail.width, 50);
+        assert_eq!(detail.x, 1, "整体左外缘仅留 1 列");
+        assert_eq!(detail.width, 58);
+    }
+
+    #[test]
+    fn notes_chat_detail_uses_four_cols_per_side() {
+        let content = Rect::new(0, 0, 140, 30);
+        let (detail, _) = notes_chat_columns(content);
+        let inner = paint::notes_chat_detail_inner(detail);
+        assert_eq!(inner.x, detail.x + paint::NOTES_CHAT_DETAIL_PAD_LEFT);
+        let right_gap = detail.right() - inner.right() - 1;
+        assert_eq!(right_gap, paint::NOTES_CHAT_DETAIL_PAD_RIGHT);
+
+        let narrow = paint::notes_chat_detail_inner(Rect::new(0, 0, 6, 8));
+        assert!(narrow.width >= 1);
+        assert_eq!(narrow.right() + 1, 6);
     }
 
     #[test]
