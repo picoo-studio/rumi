@@ -28,7 +28,7 @@ pub(crate) enum Mode {
 pub(crate) struct RenderOpts {
     pub mode: Mode,
     pub lead_max_chars: usize,
-    /// 执行器范围：空＝全给；非空只给 `scope` 取空值或同值的篇。
+    /// 执行器范围：空＝全给；非空只给 `scope` 与她有交集的篇（双方都可写逗号多值）。
     pub scope: String,
 }
 
@@ -111,17 +111,20 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
 }
 
 /// 执行器范围：文件名 `R-<执行器>-<概念>` 给默认值，frontmatter `scope:` 覆盖它。
-/// 空范围＝给所有执行器；写了范围的篇不再进其他执行器的开场。
+/// 两边都是集合、取交集：任一侧为空＝给所有执行器；两侧都非空时有一个共同执行器才进开场。
 fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> bool {
     let own = note_scope(stem, fields);
-    wanted.is_empty() || own.is_empty() || own.eq_ignore_ascii_case(wanted)
+    let wanted = scope_set(wanted);
+    wanted.is_empty() || own.is_empty() || own.iter().any(|one| wanted.contains(one))
 }
 
-/// `R-TUI-xxx` → `tui`；`scope: runner` 直接取字段。都不是则返回空串（全给）。
-fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> String {
-    if let Some(scope) = fields.get("scope").map(|s| s.trim()) {
+/// `R-TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,copilot` 取多值。
+/// 都不是则返回空集（全给）。
+fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
+    if let Some(scope) = fields.get("scope") {
+        let scope = scope_set(scope);
         if !scope.is_empty() {
-            return scope.to_ascii_lowercase();
+            return scope;
         }
     }
     let rest = stem.strip_prefix("R-").unwrap_or(stem);
@@ -131,10 +134,18 @@ fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> String {
                 && !tag.is_empty()
                 && tag.chars().all(|c| c.is_ascii_alphabetic()) =>
         {
-            tag.to_ascii_lowercase()
+            vec![tag.to_ascii_lowercase()]
         }
-        _ => String::new(),
+        _ => Vec::new(),
     }
+}
+
+/// 逗号分隔的执行器名 → 集合，去空白、落小写、丢空项；仅空白即空集。
+fn scope_set(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|one| one.trim().to_ascii_lowercase())
+        .filter(|one| !one.is_empty())
+        .collect()
 }
 
 /// 正文 `##` 章节即条目：标题照抄，首句取该节第一行。
@@ -534,3 +545,118 @@ fn char_len(text: &str) -> usize {
     text.chars().count()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn fields(scope: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        out.insert("scope".to_string(), scope.to_string());
+        out
+    }
+
+    /// 多值 scope 命中其中之一即注入：`scope: rumi,copilot` 两个执行器都拿得到。
+    #[test]
+    fn multi_scope_matches_each_listed_executor() {
+        let fields = fields("rumi,copilot");
+        assert!(scope_allows("R-通用-纪律.md", &fields, "copilot"));
+        assert!(scope_allows("R-通用-纪律.md", &fields, "rumi"));
+        assert_eq!(
+            note_scope("R-通用-纪律.md", &fields),
+            vec!["rumi".to_string(), "copilot".to_string()]
+        );
+    }
+
+    /// 多值 scope 不命中：交集为空就不进开场，不退化成全给。
+    #[test]
+    fn multi_scope_misses_unlisted_executor() {
+        let fields = fields("rumi,copilot");
+        assert!(!scope_allows("R-通用-纪律.md", &fields, "aide"));
+        assert!(!scope_allows("R-通用-纪律.md", &fields, "runner"));
+    }
+
+    /// 空 scope 全给：没有 `scope:` 且文件名推导不出执行器时，任何执行器都注入。
+    #[test]
+    fn empty_scope_goes_to_everyone() {
+        let none = BTreeMap::new();
+        assert_eq!(note_scope("R-任务卡.md", &none), Vec::<String>::new());
+        for wanted in ["copilot", "rumi", "aide", ""] {
+            assert!(
+                scope_allows("R-任务卡.md", &none, wanted),
+                "wanted={wanted}"
+            );
+        }
+        // 只写残缺的 `scope:`（空串／纯逗号）也退回文件名推导，不另开特例。
+        assert!(scope_allows("R-任务卡.md", &fields(" , "), "copilot"));
+    }
+
+    /// `scope:` 覆盖文件名推导：文件名写 copilot，字段写 rumi 就只给 rumi。
+    #[test]
+    fn frontmatter_scope_overrides_filename_tag() {
+        let fields = fields("rumi");
+        assert!(scope_allows("R-Copilot-纪律.md", &fields, "rumi"));
+        assert!(!scope_allows("R-Copilot-纪律.md", &fields, "copilot"));
+        // 没有字段时仍按文件名单值推导，行为不变。
+        let none = BTreeMap::new();
+        assert_eq!(note_scope("R-Copilot-纪律.md", &none), vec!["copilot"]);
+        assert!(scope_allows("R-Copilot-纪律.md", &none, "Copilot"));
+    }
+
+    /// 空白与大小写不敏感，两侧都成立；`rules_scope` 侧同样可写逗号多值。
+    #[test]
+    fn scope_match_ignores_case_and_spaces() {
+        let fields = fields(" Rumi , COPILOT ");
+        assert!(scope_allows("R-通用-纪律.md", &fields, "copilot"));
+        assert!(scope_allows("R-通用-纪律.md", &fields, "RUMI"));
+        assert!(scope_allows(
+            "R-Copilot-纪律.md",
+            &BTreeMap::new(),
+            " copilot "
+        ));
+        assert!(scope_allows(
+            "R-AIDE-用法.md",
+            &BTreeMap::new(),
+            "copilot,aide"
+        ));
+        assert!(!scope_allows(
+            "R-AIDE-用法.md",
+            &BTreeMap::new(),
+            "copilot,runner"
+        ));
+    }
+
+    /// 端到端：同一篇 `scope: rumi,copilot` 在两份执行器开场里都出现，别的执行器没有。
+    #[test]
+    fn preamble_injects_multi_scope_note_to_both_executors() {
+        let dir = std::env::temp_dir().join(format!(
+            "note-scope-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时笔记目录");
+        std::fs::write(
+            dir.join("R-通用-纪律.md"),
+            "---\nsummary: 通用纪律\nscope: rumi,copilot\n---\n## 1 通用\n\n判据一句话。\n",
+        )
+        .expect("写笔记");
+        let render = |scope: &str| {
+            preamble_block_with(
+                &dir,
+                100_000,
+                &RenderOpts {
+                    scope: scope.to_string(),
+                    ..RenderOpts::default()
+                },
+            )
+        };
+        assert!(render("copilot").contains("R-通用-纪律"));
+        assert!(render("rumi").contains("R-通用-纪律"));
+        assert!(render("").contains("R-通用-纪律"));
+        assert!(!render("aide").contains("R-通用-纪律"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
