@@ -447,7 +447,10 @@ impl Inner {
             }
             // 转交不是追问：任务还在跑或排队时不插入，保持原来的拒绝。
             if self.task_job(id)?.is_some() {
-                return Err("任务仍在执行或排队；未转交".into());
+                return Err(
+                    "任务仍在执行或排队，不能 handoff；如需改派请先 stop 再 handoff/reassign；如需补充要求请走追问"
+                        .into(),
+                );
             }
         }
         let live_job = self.task_job(id)?;
