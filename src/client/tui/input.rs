@@ -256,7 +256,9 @@ pub(super) fn submit_images(
 /// Ctrl-C 且不带 SUPER/SHIFT：退出确认的触发键，其余输入一律视为取消。
 fn is_ctrl_c(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
         && key.code == KeyCode::Char('c')
 }
 
@@ -516,6 +518,7 @@ fn room_key_tracked(
         return false;
     }
     if ui.tasks.page == tasks::Page::Tasks {
+        let note_chat = tasks::notes_chat_mode(ui);
         if tasks::task_focused(ui)
             && matches!(key.code, KeyCode::Char('g' | 'G'))
             && key
@@ -537,7 +540,7 @@ fn room_key_tracked(
         if tasks::task_focused(ui) && super::task_followup::key(ui, key, net_tx) {
             return false;
         }
-        if tasks::note_focused(ui) && tasks::notes_search_key(ui, key) {
+        if tasks::note_focused(ui) && !note_chat && tasks::notes_search_key(ui, key) {
             return false;
         }
         match key.code {
@@ -552,19 +555,39 @@ fn room_key_tracked(
                 return false;
             }
             KeyCode::Up => {
-                tasks::move_selection(ui, -1);
-                return false;
+                if !note_chat {
+                    tasks::move_selection(ui, -1);
+                    return false;
+                }
             }
             KeyCode::Down => {
-                tasks::move_selection(ui, 1);
+                if !note_chat {
+                    tasks::move_selection(ui, 1);
+                    return false;
+                }
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::cycle_pane_key(ui, false);
+                return false;
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::cycle_pane_key(ui, true);
                 return false;
             }
             KeyCode::Left if key.modifiers.is_empty() => {
-                tasks::horizontal_pane_key(ui, false);
-                return false;
+                if ui.input.trim().is_empty() {
+                    tasks::horizontal_pane_key(ui, false);
+                    return false;
+                }
             }
             KeyCode::Right if key.modifiers.is_empty() => {
-                tasks::horizontal_pane_key(ui, true);
+                if ui.input.trim().is_empty() {
+                    tasks::horizontal_pane_key(ui, true);
+                    return false;
+                }
+            }
+            KeyCode::Esc if note_chat => {
+                tasks::leave_notes_chat(ui);
                 return false;
             }
             KeyCode::Esc if tasks::task_focused(ui) && tasks::clear_marks(ui) => return false,
@@ -573,7 +596,7 @@ fn room_key_tracked(
                 cron::key(ui, key.code);
                 return false;
             }
-            _ if !tasks::task_focused(ui) => {
+            _ if !tasks::task_focused(ui) && !note_chat => {
                 if tasks::cron_focused(ui) {
                     match key.code {
                         KeyCode::Char(' ')
@@ -604,7 +627,9 @@ fn room_key_tracked(
                             }
                         }
                         KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
-                        | KeyCode::Char(' ') => {
+                        | KeyCode::Char(' ')
+                            if !note_chat =>
+                        {
                             ui.toast = "笔记只读".into();
                         }
                         _ => {}
@@ -612,48 +637,48 @@ fn room_key_tracked(
                 }
                 return false;
             }
-            KeyCode::Char('n' | 'N') => {
+            KeyCode::Char('n' | 'N') if !note_chat => {
                 tasks::begin_compose(ui, String::new());
                 return false;
             }
-            KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
+            KeyCode::Char('o' | 'O') if !note_chat && key.modifiers.is_empty() => {
                 tasks::open_external_in_terminal_key(ui);
                 return false;
             }
-            KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(' ') if !note_chat && !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle_key(ui, net_tx);
                 return false;
             }
-            KeyCode::Char('d' | 'D') => {
+            KeyCode::Char('d' | 'D') if !note_chat => {
                 tasks::delete_key(ui, net_tx);
                 return false;
             }
-            KeyCode::Char('r' | 'R') if key.modifiers.is_empty() => {
+            KeyCode::Char('r' | 'R') if !note_chat && key.modifiers.is_empty() => {
                 tasks::begin_reassign(ui);
                 return false;
             }
-            KeyCode::Char('e') if key.modifiers.is_empty() => {
+            KeyCode::Char('e') if !note_chat && key.modifiers.is_empty() => {
                 if one_shot.press(key) {
                     tasks::toggle_goal(ui);
                 }
                 return false;
             }
-            KeyCode::Char('t' | 'T') if key.modifiers.is_empty() => {
+            KeyCode::Char('t' | 'T') if !note_chat && key.modifiers.is_empty() => {
                 if one_shot.press(key) {
                     tasks::toggle_thinking(ui);
                 }
                 return false;
             }
-            KeyCode::Char('v' | 'V') if key.modifiers.is_empty() => {
+            KeyCode::Char('v' | 'V') if !note_chat && key.modifiers.is_empty() => {
                 if one_shot.press(key) {
                     tasks::toggle_events(ui);
                 }
                 return false;
             }
-            KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
+            KeyCode::Enter if !note_chat && ui.input.trim().is_empty() && tasks::enter_key(ui) => {
                 return false;
             }
-            KeyCode::Char('g') if key.modifiers.is_empty() => {
+            KeyCode::Char('g') if !note_chat && key.modifiers.is_empty() => {
                 if !tasks::enter_key(ui) {
                     ui.toast = "这条不是定时任务".into();
                 }
@@ -1106,4 +1131,3 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
         }
     })
 }
-

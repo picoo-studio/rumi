@@ -166,6 +166,7 @@ enum PaneMode {
     #[default]
     Split,
     DetailOnly,
+    NotesChat,
 }
 
 struct Plan {
@@ -852,11 +853,24 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
 }
 
 pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
+    if right {
+        if ui.tasks.pane_mode == PaneMode::NotesChat {
+            ui.tasks.pane_mode = PaneMode::Split;
+        }
+        return;
+    }
+    if note_focused(ui) && ui.tasks.notes.selected.is_some() {
+        ui.tasks.pane_mode = PaneMode::NotesChat;
+    }
+}
+
+pub(super) fn cycle_pane_key(ui: &mut UiState, right: bool) {
     ui.tasks.pane_mode = match (ui.tasks.pane_mode, right) {
         (PaneMode::Split, true) => PaneMode::DetailOnly,
         (PaneMode::Split, false) => PaneMode::ListOnly,
         (PaneMode::ListOnly, true) => PaneMode::Split,
         (PaneMode::DetailOnly, false) => PaneMode::Split,
+        (PaneMode::NotesChat, _) => PaneMode::Split,
         (mode, _) => mode,
     };
 }
@@ -1864,6 +1878,19 @@ pub(super) fn note_focused(ui: &UiState) -> bool {
     ui.tasks.page == Page::Tasks && ui.tasks.focus == ListFocus::Notes
 }
 
+pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
+    ui.tasks.page == Page::Tasks
+        && ui.tasks.pane_mode == PaneMode::NotesChat
+        && ui.tasks.focus == ListFocus::Notes
+        && ui.tasks.notes.selected.is_some()
+}
+
+pub(super) fn leave_notes_chat(ui: &mut UiState) {
+    if ui.tasks.pane_mode == PaneMode::NotesChat {
+        ui.tasks.pane_mode = PaneMode::Split;
+    }
+}
+
 pub(super) fn select_note(ui: &mut UiState, name: &str) {
     super::notes::refresh(&mut ui.tasks.notes);
     if !ui
@@ -2083,6 +2110,16 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
     }
 }
 
+pub(super) fn note_chat_sent(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    if !notes_chat_mode(ui) {
+        return;
+    }
+    let Some(task_id) = ui.tasks.selected.clone() else {
+        return;
+    };
+    remember_note_link(ui, net, &task_id);
+}
+
 fn select_task_row(ui: &mut UiState, id: String) {
     ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id);
@@ -2275,6 +2312,53 @@ fn list_column_width(total: u16) -> u16 {
         .min(remaining)
 }
 
+fn draw_notes_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let title = super::notes::active_note(ui)
+        .map(|name| super::notes::stem(&name).to_string())
+        .unwrap_or_else(|| "未选中笔记".to_string());
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("  {title}"),
+            Style::default()
+                .fg(ui.palette.mist)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        Rect { height: 1, ..area },
+    );
+    let body = Rect {
+        y: area.y.saturating_add(1),
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    if body.is_empty() {
+        return;
+    }
+    let mut composer_lines = super::composer::lines(ui, body.width.max(1) as usize);
+    if composer_lines.len() > super::composer::INPUT_MAX_ROWS {
+        composer_lines =
+            composer_lines.split_off(composer_lines.len() - super::composer::INPUT_MAX_ROWS);
+    }
+    let composer_rows = composer_lines.len().max(1) as u16;
+    let input_height = composer_rows.min(body.height);
+    let transcript_height = body.height.saturating_sub(input_height);
+    let transcript_area = Rect {
+        height: transcript_height,
+        ..body
+    };
+    let input_area = Rect {
+        y: body.y.saturating_add(transcript_height),
+        height: input_height,
+        ..body
+    };
+    super::frame::draw_panel(frame, ui, transcript_area);
+    if !input_area.is_empty() {
+        frame.render_widget(Paragraph::new(composer_lines), input_area);
+    }
+}
+
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
     let previous_list = ui.tasks.list;
     ui.tasks.list = Rect::default();
@@ -2292,9 +2376,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.pending_filter = super::task_view::Filter::Active;
     }
     reconcile_ruminations(ui, &records);
+    if ui.tasks.pane_mode == PaneMode::NotesChat
+        && !(ui.tasks.focus == ListFocus::Notes && ui.tasks.notes.selected.is_some())
+    {
+        ui.tasks.pane_mode = PaneMode::Split;
+    }
     let content = inner;
     let (list_column, detail_column) = match ui.tasks.pane_mode {
-        PaneMode::Split => {
+        PaneMode::Split | PaneMode::NotesChat => {
             let list_width = list_column_width(content.width);
             let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
             let columns = Layout::default()
@@ -2539,7 +2628,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
-        super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
+        if notes_chat_mode(ui) {
+            draw_notes_chat(frame, ui, notes_list);
+        } else {
+            super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
+        }
     }
     if !sections[0].is_empty() {
         let cron_list = draw_section_chrome(
@@ -2674,9 +2767,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     // 「优先级 · 上下文」那行由 task_view 紧跟标题产出，这里摘出来接在字段块末尾：
     // 链接节会插在标题下一行，不摘的话两半字段区会被链接节隔开。
-    if let Some(index) = detail.iter().position(|row| {
-        matches!(row, super::task_view::Detail::Meta(text) if text.starts_with("优先级 "))
-    }) {
+    if let Some(index) = detail.iter().position(
+        |row| matches!(row, super::task_view::Detail::Meta(text) if text.starts_with("优先级 ")),
+    ) {
         top_fields.push(detail.remove(index));
     }
     if !top_fields.is_empty() {
@@ -4484,6 +4577,14 @@ pub(super) fn wheel(
             _ => return true,
         };
         set_pending_filter(ui, net, filters[next]);
+        return true;
+    }
+    if notes_chat_mode(ui) && super::frame::in_transcript(ui, x, y) {
+        match kind {
+            MouseEventKind::ScrollDown => ui.scroll = ui.scroll.saturating_add(3),
+            MouseEventKind::ScrollUp => ui.scroll = ui.scroll.saturating_sub(3),
+            _ => {}
+        }
         return true;
     }
     let (value, max) = if ui.tasks.detail.contains((x, y).into()) {

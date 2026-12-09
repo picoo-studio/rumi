@@ -50,30 +50,55 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         height: work.height.saturating_sub(2),
         ..work
     };
-    let scrollbar_area = work;
-    let work = Rect {
-        width: work.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
-        ..work
+    draw_panel(frame, ui, work);
+    frame.render_widget(Paragraph::new(foot), chunks[1]);
+    super::progress::draw_hint(
+        frame,
+        ui,
+        Rect::new(
+            chunks[1].x,
+            chunks[1].bottom().saturating_sub(1),
+            chunks[1].width,
+            chunks[1].height.min(1),
+        ),
+    );
+    term_links::draw_drawer(frame, ui);
+    super::progress::draw_drawer(frame, ui);
+}
+
+pub(super) fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    let scrollbar_area = area;
+    let transcript_area = Rect {
+        width: area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
+        ..area
     };
-    let layout = transcript::layout(ui, work.width);
     ui.term_links.clear_frame_marks();
-    if ui.follow {
-        ui.scroll = 0;
-    }
-    let height = work.height as usize;
-    ui.scroll = ui.scroll.min(layout.total.saturating_sub(height));
-    let start = layout.total.saturating_sub(height + ui.scroll);
-    let window = layout.window(start, height);
-    let transcript_area = work;
     ui.view_h = transcript_area.height;
     ui.transcript_origin = (transcript_area.x, transcript_area.y);
     ui.transcript_size = (transcript_area.width, transcript_area.height);
+    if transcript_area.is_empty() {
+        ui.ask_marks.clear();
+        ui.reply_marks.clear();
+        ui.name_marks.clear();
+        ui.notice_marks.clear();
+        ui.link_marks.clear();
+        ui.selectable_lines.clear();
+        return;
+    }
+    let layout = transcript::layout(ui, transcript_area.width);
+    if ui.follow {
+        ui.scroll = 0;
+    }
+    let height = transcript_area.height as usize;
+    ui.scroll = ui.scroll.min(layout.total.saturating_sub(height));
+    let start = layout.total.saturating_sub(height + ui.scroll);
+    let window = layout.window(start, height);
     ui.ask_marks = window
         .marks
         .into_iter()
         .map(|m| super::AskHit {
-            x: work.x.saturating_add(m.col),
-            y: work.y.saturating_add((m.line - start) as u16),
+            x: transcript_area.x.saturating_add(m.col),
+            y: transcript_area.y.saturating_add((m.line - start) as u16),
             w: m.w,
             text: m.text,
         })
@@ -82,8 +107,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .replies
         .into_iter()
         .map(|m| super::ReplyHit {
-            x: work.x.saturating_add(m.col),
-            y: work.y.saturating_add((m.line - start) as u16),
+            x: transcript_area.x.saturating_add(m.col),
+            y: transcript_area.y.saturating_add((m.line - start) as u16),
             w: m.w,
             text: m.text,
         })
@@ -92,19 +117,18 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .names
         .into_iter()
         .map(|m| super::NameHit {
-            x: work.x.saturating_add(m.col),
-            y: work.y.saturating_add((m.line - start) as u16),
+            x: transcript_area.x.saturating_add(m.col),
+            y: transcript_area.y.saturating_add((m.line - start) as u16),
             w: m.w,
             name: m.name,
         })
         .collect();
-
     ui.notice_marks = window
         .notices
         .into_iter()
         .map(|m| super::NoticeHit {
-            x: work.x.saturating_add(m.col),
-            y: work.y.saturating_add((m.line - start) as u16),
+            x: transcript_area.x.saturating_add(m.col),
+            y: transcript_area.y.saturating_add((m.line - start) as u16),
             w: m.w,
             key: m.key,
         })
@@ -113,8 +137,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .links
         .into_iter()
         .map(|m| super::LinkHit {
-            x: work.x.saturating_add(m.col),
-            y: work.y.saturating_add((m.line - start) as u16),
+            x: transcript_area.x.saturating_add(m.col),
+            y: transcript_area.y.saturating_add((m.line - start) as u16),
             w: m.w,
             link: m.link,
         })
@@ -147,19 +171,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         start,
         &ui.palette,
     );
-    frame.render_widget(Paragraph::new(foot), chunks[1]);
-    super::progress::draw_hint(
-        frame,
-        ui,
-        Rect::new(
-            chunks[1].x,
-            chunks[1].bottom().saturating_sub(1),
-            chunks[1].width,
-            chunks[1].height.min(1),
-        ),
-    );
-    term_links::draw_drawer(frame, ui);
-    super::progress::draw_drawer(frame, ui);
 }
 
 pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {

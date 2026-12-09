@@ -134,7 +134,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     };
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
-    let note_hint = "笔记只读";
+    let note_hint = if super::tasks::notes_chat_mode(ui) {
+        "→/Esc 退出对话"
+    } else {
+        "笔记只读"
+    };
     for q in &queued {
         labels.push(q.as_str());
     }
@@ -158,7 +162,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
     }
     if tasks && super::tasks::note_focused(ui) {
-        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
+        if super::tasks::notes_chat_mode(ui) {
+            actions.extend([("enter", "发送"), ("tab", "切页"), ("←/→", "光标/切换")]);
+        } else {
+            actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
+        }
         labels.insert(0, note_hint);
     } else if tasks && super::tasks::cron_focused(ui) {
         actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", "停用/继续")]);

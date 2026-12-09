@@ -336,6 +336,9 @@ fn send_chat(
     } else {
         send_current(ui, net_tx, text, false, &id)
     };
+    if ok {
+        tasks::note_chat_sent(ui, net_tx);
+    }
     sent(ui, text, ok, room, id);
 }
 
@@ -462,4 +465,3 @@ pub(super) fn send_ask(
     })
     .is_ok()
 }
-
