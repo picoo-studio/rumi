@@ -253,10 +253,10 @@ const PANE_GAP: u16 = 3;
 const RECENTLY_DELETED: &str = "最近删除";
 /// 详情至少保留的列数；空间不够时优先压缩列表。
 const DETAIL_MIN_COLS: u16 = 36;
-/// 全屏详情下右侧聊天区占比与最小宽度。
+/// DetailChat 视图下右侧聊天区占比与最小宽度。
 const CHAT_PERCENT: u16 = 36;
-const CHAT_MIN_COLS: u16 = 32;
-const DETAIL_CHAT_MIN_COLS: u16 = 32;
+const CHAT_MIN_COLS: u16 = 80;
+const DETAIL_CHAT_MIN_COLS: u16 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListRow {
@@ -2359,16 +2359,16 @@ fn split_detail_chat_columns(total: Rect) -> (Rect, Rect) {
     if total.is_empty() {
         return (Rect::default(), Rect::default());
     }
-    if total.width <= PANE_GAP + DETAIL_CHAT_MIN_COLS + 1 {
+    let min_total = PANE_GAP
+        .saturating_add(DETAIL_CHAT_MIN_COLS)
+        .saturating_add(CHAT_MIN_COLS);
+    if total.width < min_total {
         return (total, Rect::default());
     }
     let remaining = total.width.saturating_sub(PANE_GAP);
-    if remaining <= DETAIL_CHAT_MIN_COLS {
-        return (total, Rect::default());
-    }
     let max_chat = remaining.saturating_sub(DETAIL_CHAT_MIN_COLS);
     let desired = remaining.saturating_mul(CHAT_PERCENT) / 100;
-    let chat_width = desired.clamp(CHAT_MIN_COLS.min(max_chat.max(1)), max_chat.max(1));
+    let chat_width = desired.clamp(CHAT_MIN_COLS, max_chat);
     let gap = PANE_GAP.min(total.width.saturating_sub(chat_width));
     let left_width = total.width.saturating_sub(gap).saturating_sub(chat_width);
     let columns = Layout::default()
@@ -4935,6 +4935,30 @@ mod tests {
         assert_eq!(got.width, 56);
         assert_eq!(got.y, content.y);
         assert_eq!(got.height, content.height);
+    }
+
+    #[test]
+    fn detail_chat_hides_chat_when_width_cannot_fit_both_minimums() {
+        let total = Rect::new(0, 0, PANE_GAP + DETAIL_CHAT_MIN_COLS + CHAT_MIN_COLS - 1, 8);
+        let (detail, chat) = split_detail_chat_columns(total);
+        assert_eq!(detail, total);
+        assert!(chat.is_empty());
+    }
+
+    #[test]
+    fn detail_chat_uses_exact_minimum_widths_at_threshold() {
+        let total = Rect::new(0, 0, PANE_GAP + DETAIL_CHAT_MIN_COLS + CHAT_MIN_COLS, 8);
+        let (detail, chat) = split_detail_chat_columns(total);
+        assert_eq!(detail.width, DETAIL_CHAT_MIN_COLS);
+        assert_eq!(chat.width, CHAT_MIN_COLS);
+    }
+
+    #[test]
+    fn detail_chat_keeps_both_minimums_with_extra_width() {
+        let total = Rect::new(0, 0, 400, 8);
+        let (detail, chat) = split_detail_chat_columns(total);
+        assert!(detail.width >= DETAIL_CHAT_MIN_COLS);
+        assert!(chat.width >= CHAT_MIN_COLS);
     }
 
     #[test]
