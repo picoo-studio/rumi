@@ -2758,17 +2758,9 @@ impl Inner {
             }
         }
         let mut names = self.dispatch_agents();
-        for name in &names {
-            let _ = crate::agent::backends::duty(&self.data, name);
-        }
         names.extend(self.device_backends().into_iter().map(|row| row.name));
         if explicit.is_none() {
             names.retain(|name| !name.contains('/'));
-        }
-        if let Some(name) = explicit.as_deref() {
-            if !rumi_core::protocol::is_rumi(name) {
-                let _ = crate::agent::backends::duty(&self.data, name);
-            }
         }
         let background: Vec<_> = self
             .jobs

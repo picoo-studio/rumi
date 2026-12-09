@@ -194,9 +194,8 @@ impl Inner {
             .filter(|n| self.live(n))
             .cloned()
             .collect();
-        if crate::agent::backends::duty(&self.data, RUMI).is_some() {
-            names.push(RUMI.to_string());
-        }
+        // rumi 的 duty 有内嵌兜底，本机恒有人格可用，所以恒在列。
+        names.push(RUMI.to_string());
         names.sort();
         names.dedup();
         names
@@ -247,21 +246,17 @@ impl Inner {
             return None;
         }
         if runner == RUMI {
-            return self
-                .editor
-                .as_ref()
-                .filter(|_| crate::agent::backends::duty(&self.data, RUMI).is_some())
-                .and_then(|person| {
-                    let mut hosts: Vec<_> = self
-                        .keys_of(person)
-                        .into_iter()
-                        .filter(|key| self.seats.get(key).is_some_and(|seat| seat.editor))
-                        .collect();
-                    if self.clients.contains_key(person) && !self.seats.contains_key(person) {
-                        hosts.push(person.clone());
-                    }
-                    self.idle_runner_host(hosts, true)
-                });
+            return self.editor.as_ref().and_then(|person| {
+                let mut hosts: Vec<_> = self
+                    .keys_of(person)
+                    .into_iter()
+                    .filter(|key| self.seats.get(key).is_some_and(|seat| seat.editor))
+                    .collect();
+                if self.clients.contains_key(person) && !self.seats.contains_key(person) {
+                    hosts.push(person.clone());
+                }
+                self.idle_runner_host(hosts, true)
+            });
         }
         if self.is_configured_bot(runner) {
             return self.runner_host_unselected(RUMI);

@@ -43,17 +43,56 @@ macro_rules! preamble_line {
 
 pub(crate) const PREAMBLE_LINE: &str = preamble_line!();
 
-pub(crate) const RIG_PREAMBLE: &str =
-    concat!(preamble_line!(), "\n", include_str!("../../agents/rumi.md"));
+/// 职责正文：job 带来的优先；其次盘上 `bots/rumi/duty.md`（改盘下一轮即生效）；
+/// 最后退回编译期内嵌，保证没人格文件也能启动。
+pub(crate) fn duty_body(opts: &Opts) -> String {
+    duty_body_in(crate::data_dir().as_deref(), opts)
+}
 
-fn session_preamble(config: &ChatConfig) -> String {
-    let mut text = RIG_PREAMBLE.to_string();
-    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let block = crate::agent::rule_notes::preamble_block_with(
+/// 职责正文的取值顺序：job 带过来的 → 盘上 `bots/{bot}/duty.md` → 内嵌兜底。
+pub(crate) fn duty_body_in(data: Option<&std::path::Path>, opts: &Opts) -> String {
+    let duty = opts.duty.trim();
+    if !duty.is_empty() {
+        return duty.to_string();
+    }
+    let from_disk = data.and_then(|dir| {
+        crate::agent::tools::bot::read_duty(dir, rumi_core::protocol::RUMI)
+    });
+    match from_disk {
+        Some(text) => text.trim().to_string(),
+        None => crate::agent::tools::bot::EMBEDDED_RUMI_DUTY
+            .trim()
+            .to_string(),
+    }
+}
+
+/// 开场提示：人格句 → 职责正文 → 规则块。rig 循环与 gateway 回退共用一份，
+/// 避免两条路径各自漂移。
+pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
+    compose_prompt(
         &crate::agent::tools::note::notes_dir(),
-        cap,
-        &config.rule_notes_opts(),
-    );
+        config,
+        &duty_body(opts),
+        opts.rules_scope.trim(),
+    )
+}
+
+/// 拼装本身：职责正文 → 规则块；`rules_scope` 非空时按执行器收窄规则块，
+/// 空时沿用全局 `rule_notes_scope`（现状）。
+pub(crate) fn compose_prompt(
+    notes: &std::path::Path,
+    config: &ChatConfig,
+    duty: &str,
+    rules_scope: &str,
+) -> String {
+    let mut text = format!("{}\n{}", PREAMBLE_LINE, duty);
+    let mut render = config.rule_notes_opts();
+    let scope = rules_scope.trim().to_ascii_lowercase();
+    if !scope.is_empty() {
+        render.scope = scope;
+    }
+    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
+    let block = crate::agent::rule_notes::preamble_block_with(notes, cap, &render);
     if !block.is_empty() {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -233,7 +272,7 @@ pub(crate) async fn run(
         // 工具面每轮重建：按需装载的 MCP 工具下一轮就进 schema。
         let (tools, deferred) = tool_face.split();
         let tools_blob = compose_tools_blob(&tools);
-        let mut preamble = session_preamble(config);
+        let mut preamble = system_prompt(config, opts);
         preamble.push_str(&deferred_tools_block(&deferred));
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
@@ -578,4 +617,77 @@ fn trim_trailing_slash(mut url: Url) -> Url {
         }
     }
     url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_notes(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rumi-rigloop-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn write_rule(notes: &std::path::Path, name: &str, heading: &str) {
+        let body = format!("---\nsummary: {heading}\n---\n## 1 {heading}\n\n判据一句话。\n");
+        std::fs::write(notes.join(name), body).expect("写规则笔记");
+    }
+
+    /// 开场顺序固定：人格句 → duty 正文 → 规则块；规则块按 job 的执行器 scope 收窄。
+    #[test]
+    fn preamble_puts_duty_first_and_narrows_rules_by_scope() {
+        let notes = temp_notes("preamble");
+        write_rule(&notes, "R-Copilot-改代码.md", "worktrees 改代码");
+        write_rule(&notes, "R-Runner-回报.md", "回报格式");
+        let config = ChatConfig::default();
+        let text = compose_prompt(&notes, &config, "duty 正文：代码执行器", "copilot");
+        assert!(text.starts_with(PREAMBLE_LINE), "首条仍是人格句");
+        let duty_at = text.find("duty 正文：代码执行器").expect("duty 进开场");
+        let copilot_at = text.find("worktrees 改代码").expect("本执行器的规则进开场");
+        assert!(duty_at < copilot_at, "顺序 duty → 规则块");
+        assert!(
+            !text.contains("回报格式"),
+            "别的执行器的规则不进这张卡的开场：{text}"
+        );
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    /// duty 取值顺序：job 带过来的 → 盘上 `bots/rumi/duty.md`（改盘即生效）→ 内嵌兜底。
+    #[test]
+    fn duty_body_prefers_job_then_disk_then_embedded() {
+        let data = temp_notes("duty-body");
+        let mut opts = crate::agent::llm::Opts::for_test();
+        assert_eq!(
+            duty_body_in(Some(&data), &opts),
+            crate::agent::tools::bot::EMBEDDED_RUMI_DUTY.trim(),
+            "盘上没有 duty 时走内嵌兜底"
+        );
+        std::fs::create_dir_all(data.join("bots/rumi")).expect("建 duty 目录");
+        std::fs::write(data.join("bots/rumi/duty.md"), "# rumi\n盘上人格\n").expect("写 duty");
+        assert_eq!(duty_body_in(Some(&data), &opts), "# rumi\n盘上人格");
+        opts.duty = "job 带来的 duty".into();
+        assert_eq!(duty_body_in(Some(&data), &opts), "job 带来的 duty");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 没有 rules_scope 时保持现状：全量注入，不退化成空规则块。
+    #[test]
+    fn empty_scope_keeps_every_rule() {
+        let notes = temp_notes("scope-empty");
+        write_rule(&notes, "R-Copilot-改代码.md", "worktrees 改代码");
+        write_rule(&notes, "R-Runner-回报.md", "回报格式");
+        let config = ChatConfig::default();
+        let text = compose_prompt(&notes, &config, "duty 正文", "");
+        assert!(text.contains("worktrees 改代码"));
+        assert!(text.contains("回报格式"));
+        let _ = std::fs::remove_dir_all(&notes);
+    }
 }

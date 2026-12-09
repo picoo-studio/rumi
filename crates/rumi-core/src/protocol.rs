@@ -801,9 +801,12 @@ pub enum ServerMsg {
         /// Where the other rumi turn is, if this job is the second slot.
         #[serde(default)]
         prior: String,
-        /// Duty from `agents/{voice}.md`. Empty when this voice has no paired file.
+        /// 执行器 bot 的职责正文（`bots/{bot}/duty.md`）。bot 没登记时为空。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         duty: String,
+        /// 执行器 bot 的 rules 归属：只把同 scope 的 R- 笔记注入开场。空＝全量。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        rules_scope: String,
         #[serde(default, skip_serializing_if = "is_false")]
         chat: bool,
         #[serde(default, skip_serializing_if = "is_false")]

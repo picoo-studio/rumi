@@ -781,6 +781,7 @@ impl Inner {
             let rec = crate::agent::archive::open_turn(&data, &id, &asker, &text);
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (duty, rules_scope) = crate::agent::tools::bot::prompt_for(&data, RUMI);
             let opts = crate::agent::llm::Opts {
                 bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),
@@ -800,6 +801,8 @@ impl Inner {
                 runner: runner.clone(),
                 gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
+                duty,
+                rules_scope,
             };
             let forward = async {
                 while let Some(ev) = ev_rx.recv().await {
@@ -3419,7 +3422,7 @@ impl Inner {
                     let duty = if backend.name == RUMI {
                         None
                     } else {
-                        crate::agent::backends::duty(&self.data, &backend.name)
+                        crate::agent::tools::bot::read_duty(&self.data, &backend.name)
                             .map(|body| crate::clip_head(&body, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
@@ -3453,13 +3456,10 @@ impl Inner {
         } else {
             String::new()
         };
-        let duty = if rumi {
-            crate::agent::backends::duty(&self.data, RUMI).unwrap_or_default()
-        } else if voice.is_empty() {
-            String::new()
-        } else {
-            crate::agent::backends::duty(&self.data, &voice).unwrap_or_default()
-        };
+        // 执行器提示词挂在 bot 上：duty 正文（`bots/{bot}/duty.md`）与 rules 归属都按
+        // 派单目标执行器取。bot 没登记就让两个字段空着，派单照常，不因此失败。
+        let (duty, rules_scope) =
+            crate::agent::tools::bot::executor_prompt(&self.data, rumi, &voice, &runner);
         Ok(Some((
             host,
             ServerMsg::Job {
@@ -3477,6 +3477,7 @@ impl Inner {
                 voice,
                 prior,
                 duty,
+                rules_scope,
                 chat,
                 task,
                 foreground,

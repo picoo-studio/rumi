@@ -8,8 +8,14 @@ use super::Tool;
 pub struct Bot;
 
 /// bot 身份只存短文本；可复用的知识进 `rumi_note` 笔记，不塞进 bot 记录。
+/// duty 正文不进 `bots.json`，落盘 `{data}/bots/{bot}/duty.md`：它是执行器提示词
+/// 本体的全文，体量按提示词算，不受身份短文本上限约束。
 const MAX_DISPLAY_NAME_CHARS: usize = 40;
 const MAX_DESCRIPTION_CHARS: usize = 200;
+
+/// 内嵌兜底人格：仓库里的 `bots/rumi/duty.md` 编译进来。盘上文件缺失时用它，
+/// 保证 rumi 不会因为少一个文件就无人格启动。
+pub(crate) const EMBEDDED_RUMI_DUTY: &str = include_str!("../../../bots/rumi/duty.md");
 
 fn identity_error(label: &str, value: &str, max: usize) -> Option<String> {
     let chars = value.trim().chars().count();
@@ -31,6 +37,12 @@ struct Args {
     display_name: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    /// 执行器归属：只给写了同值 scope（或没写 scope）的 R- 笔记进开场。
+    #[serde(default)]
+    rules_scope: Option<String>,
+    /// 职责正文全文；落盘 `bots/{bot}/duty.md`，不进 `bots.json`。
+    #[serde(default)]
+    duty: Option<String>,
     #[serde(default)]
     include_archived: bool,
     #[serde(default)]
@@ -89,6 +101,8 @@ struct BotRecord {
     bot: String,
     display_name: String,
     description: String,
+    /// 执行器归属（同 `RenderOpts.scope`）；空＝全量注入。
+    rules_scope: String,
     archived: bool,
     created_ms: u64,
     updated_ms: u64,
@@ -100,6 +114,7 @@ impl Default for BotRecord {
             bot: String::new(),
             display_name: String::new(),
             description: String::new(),
+            rules_scope: String::new(),
             archived: false,
             created_ms: 0,
             updated_ms: 0,
@@ -167,7 +182,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "管理 bot 身份、会话和消息。start_session 只开普通会话；任务会话里拒绝 send，任务交流走 rumi_task。"
+        "管理 bot 身份、会话和消息。bot 就是执行器身份：duty 写职责正文、rules_scope 定 R- 笔记归属，派 job 时按这两个字段拼开场。start_session 只开普通会话；任务会话里拒绝 send，任务交流走 rumi_task。"
     }
 
     fn parameters(&self) -> Value {
@@ -179,6 +194,8 @@ impl Tool for Bot {
                 "bot":{"type":"string","description":"bot 名"},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
+                "rules_scope":{"type":"string","description":"执行器归属：只把同 scope 的 R- 笔记注入开场；空＝全量"},
+                "duty":{"type":"string","description":"职责正文全文，落盘 bots/{bot}/duty.md"},
                 "include_archived":{"type":"boolean","description":"是否包含已归档 bot"},
                 "session_id":{"type":"string","description":"会话 ID"},
                 "title":{"type":"string","description":"会话标题"},
@@ -241,7 +258,7 @@ fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, S
     match action {
         Action::Create => create_bot(data, &mut bots, &args),
         Action::List => list_bots(&bots, args.include_archived, args.limit),
-        Action::Get => get_bot(&bots, &args),
+        Action::Get => get_bot(data, &bots, &args),
         Action::Update => update_bot(data, &mut bots, &args),
         Action::Archive => archive_bot(data, &mut bots, &args),
         Action::StartSession => start_session(data, &bots, &mut sessions, &args),
@@ -257,10 +274,132 @@ fn bot_view(entry: &BotRecord) -> Value {
         "bot": entry.bot,
         "display_name": entry.display_name,
         "description": entry.description,
+        "rules_scope": entry.rules_scope,
         "archived": entry.archived,
         "created_ms": entry.created_ms,
         "updated_ms": entry.updated_ms,
     })
+}
+
+/// 单条回读：多带 duty 全文（列表不带，避免把整份提示词塞进列表回执）。
+fn bot_view_with_duty(data: &Path, entry: &BotRecord) -> Value {
+    let mut view = bot_view(entry);
+    if let Some(object) = view.as_object_mut() {
+        object.insert(
+            "duty".into(),
+            json!(read_duty(data, &entry.bot).unwrap_or_default()),
+        );
+    }
+    view
+}
+
+/// 职责正文落盘位置：`{data}/bots/{bot}/duty.md`。
+pub(crate) fn duty_path(data: &Path, bot: &str) -> PathBuf {
+    data.join("bots").join(bot).join("duty.md")
+}
+
+/// 读职责正文；文件缺失或全空白返回 `None`。正文原样返回，不做裁剪。
+pub(crate) fn read_duty(data: &Path, bot: &str) -> Option<String> {
+    let bot = bot.trim();
+    // rumi 自身也算执行器身份，`valid_name` 会把它排除，这里按路径安全性判。
+    if !safe_bot_dir(bot) {
+        return None;
+    }
+    let text = std::fs::read_to_string(duty_path(data, bot)).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// bot 名要能直接当目录名用：非空、无空白、无分隔符、不含 `..`。
+fn safe_bot_dir(bot: &str) -> bool {
+    !bot.is_empty()
+        && !bot
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+        && !bot.contains("..")
+}
+
+fn write_duty(data: &Path, bot: &str, text: &str) -> Result<(), String> {
+    if !safe_bot_dir(bot) {
+        return Err(format!("bot 名不能当目录用：{bot}"));
+    }
+    let path = duty_path(data, bot);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建目录 {} 失败：{error}", parent.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|error| format!("写入 {} 失败：{error}", path.display()))
+}
+
+/// 落一份 rumi 的 duty 到盘上（只在文件缺失时写）：新机器开箱就有一份可编辑的人格，
+/// 已有文件一律不动，本地改动下一轮即生效。
+pub(crate) fn sync_rumi_duty(data: &Path) {
+    if read_duty(data, rumi_core::protocol::RUMI).is_some() {
+        return;
+    }
+    let _ = write_duty(data, rumi_core::protocol::RUMI, EMBEDDED_RUMI_DUTY);
+}
+
+/// 执行器的开场材料：`(duty 正文, rules scope)`。
+///
+/// bot 没登记、也没落盘 duty 时两字段都为空——派单照常，不因为没有 bot 就失败。
+/// rumi 例外：盘上没有 duty 文件时退回内嵌人格，保证本机永远有人格可用。
+pub(crate) fn prompt_for(data: &Path, bot: &str) -> (String, String) {
+    let bot = bot.trim();
+    if bot.is_empty() {
+        return (String::new(), String::new());
+    }
+    let scope = rules_scope_of(data, bot);
+    if let Some(duty) = read_duty(data, bot) {
+        return (duty, scope);
+    }
+    if rumi_core::protocol::is_rumi(bot) {
+        return (EMBEDDED_RUMI_DUTY.to_string(), scope);
+    }
+    (String::new(), scope)
+}
+
+/// 派单侧的解析：rumi → rumi 自己的 bot；有 voice（设备端点 agent 名）就用它；
+/// 都没有就用 runner。解析出的名字交给 `prompt_for` 取 duty 与 rules scope。
+pub(crate) fn executor_prompt(
+    data: &Path,
+    rumi: bool,
+    voice: &str,
+    runner: &str,
+) -> (String, String) {
+    let executor = if rumi {
+        rumi_core::protocol::RUMI
+    } else if !voice.trim().is_empty() {
+        voice.trim()
+    } else {
+        runner.trim()
+    };
+    prompt_for(data, executor)
+}
+
+/// bot 的执行器归属；bot 没登记时为空（＝全量注入，保持现状）。
+pub(crate) fn rules_scope_of(data: &Path, bot: &str) -> String {
+    let bot = bot.trim();
+    if bot.is_empty() {
+        return String::new();
+    }
+    load_json::<BotRecord>(&bots_path(data))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|entry| entry.bot == bot && !entry.archived)
+        .map(|entry| entry.rules_scope)
+        .unwrap_or_default()
+}
+
+fn normalized_scope(raw: &str) -> Result<String, String> {
+    let scope = raw.trim().to_ascii_lowercase();
+    if scope.chars().any(char::is_whitespace) {
+        return Err("rules_scope 不能含空白（写执行器名，如 copilot）".into());
+    }
+    Ok(scope)
 }
 
 fn create_bot(data: &Path, bots: &mut Vec<BotRecord>, args: &Args) -> Result<Value, String> {
@@ -286,18 +425,31 @@ fn create_bot(data: &Path, bots: &mut Vec<BotRecord>, args: &Args) -> Result<Val
     if let Some(error) = identity_error("description", &description, MAX_DESCRIPTION_CHARS) {
         return Err(error);
     }
+    let rules_scope = match args.rules_scope.as_deref() {
+        Some(raw) => normalized_scope(raw)?,
+        None => String::new(),
+    };
+    if let Some(duty) = args.duty.as_deref() {
+        if duty.trim().is_empty() {
+            return Err("duty 不能为空（不给就不传这个字段）".into());
+        }
+    }
     let now = rumi_core::protocol::now_ms();
     let record = BotRecord {
         bot: bot.clone(),
         display_name,
         description,
+        rules_scope,
         archived: false,
         created_ms: now,
         updated_ms: now,
     };
+    if let Some(duty) = args.duty.as_deref() {
+        write_duty(data, &bot, duty)?;
+    }
     bots.push(record.clone());
     save_json(&bots_path(data), bots)?;
-    Ok(json!({"ok":true,"bot":bot_view(&record)}))
+    Ok(json!({"ok":true,"bot":bot_view_with_duty(data, &record)}))
 }
 
 fn list_bots(
@@ -319,11 +471,11 @@ fn list_bots(
     Ok(json!({"count":capped.len(),"items":capped}))
 }
 
-fn get_bot(bots: &[BotRecord], args: &Args) -> Result<Value, String> {
+fn get_bot(data: &Path, bots: &[BotRecord], args: &Args) -> Result<Value, String> {
     let bot = required_bot(args.bot.clone(), "get")?;
     let found = bots.iter().find(|entry| entry.bot == bot);
     match found {
-        Some(entry) => Ok(json!({"bot":bot_view(entry)})),
+        Some(entry) => Ok(json!({"bot":bot_view_with_duty(data, entry)})),
         None => Err(format!("bot 不存在：{bot}")),
     }
 }
@@ -346,8 +498,17 @@ fn update_bot(data: &Path, bots: &mut [BotRecord], args: &Args) -> Result<Value,
         }
         entry.description = description.trim().to_string();
     }
+    if let Some(raw) = args.rules_scope.as_deref() {
+        entry.rules_scope = normalized_scope(raw)?;
+    }
+    if let Some(duty) = args.duty.as_deref() {
+        if duty.trim().is_empty() {
+            return Err("duty 不能为空（清空职责请用 archive）".into());
+        }
+        write_duty(data, &bot, duty)?;
+    }
     entry.updated_ms = rumi_core::protocol::now_ms();
-    let updated = bot_view(entry);
+    let updated = bot_view_with_duty(data, entry);
     save_json(&bots_path(data), bots)?;
     Ok(json!({"ok":true,"bot":updated}))
 }
@@ -516,7 +677,8 @@ fn required_bot(raw: Option<String>, field: &str) -> Result<String, String> {
     if bot.is_empty() {
         return Err(format!("{field} 需要 bot"));
     }
-    if !rumi_core::protocol::valid_name(&bot) {
+    // 允许 rumi 自身：它的 duty 与 rules 也挂在 bot 上，只是不进 peer 列表。
+    if !rumi_core::protocol::valid_runner(&bot) {
         return Err(format!("{field} 的 bot 名无效（1-24，不能含空白或 /）"));
     }
     Ok(bot)
@@ -588,3 +750,134 @@ fn messages_path(data: &Path) -> PathBuf {
     bot_root(data).join("messages.json")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rumi-bot-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// duty 正文按原文落盘 `bots/{bot}/duty.md`，get 回读逐字一致，过 5KB 不截断。
+    #[test]
+    fn duty_and_rules_scope_round_trip_verbatim() {
+        let data = temp_dir("duty-round-trip");
+        let duty = format!(
+            "# copilot\n{}\n",
+            "改代码走 .worktrees/，一条 commit 推 main。\n".repeat(400)
+        );
+        assert!(duty.len() > 5 * 1024, "样本要过 5KB：{}", duty.len());
+        execute(
+            &data,
+            &json!({"action":"create","bot":"copilot","rules_scope":"Copilot","duty":duty}),
+            None,
+        )
+        .expect("建 bot");
+        let got = execute(&data, &json!({"action":"get","bot":"copilot"}), None).expect("读 bot");
+        assert_eq!(got["bot"]["rules_scope"], "copilot", "scope 落小写");
+        assert_eq!(got["bot"]["duty"], duty, "duty 回读要逐字一致");
+        assert_eq!(
+            std::fs::read_to_string(duty_path(&data, "copilot")).expect("读落盘 duty"),
+            duty,
+            "duty 落盘在 bots/{{bot}}/duty.md"
+        );
+        let changed = "新职责：只改 rumi 自身 src/。";
+        execute(
+            &data,
+            &json!({"action":"update","bot":"copilot","rules_scope":"runner","duty":changed}),
+            None,
+        )
+        .expect("改 bot");
+        let got = execute(&data, &json!({"action":"get","bot":"copilot"}), None).expect("读 bot");
+        assert_eq!(got["bot"]["duty"], changed);
+        assert_eq!(got["bot"]["rules_scope"], "runner");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 两个 bot 的开场材料各自不同；没登记的 bot 两字段为空，调用本身不报错。
+    #[test]
+    fn prompt_for_each_bot_and_unknown_bot_is_empty() {
+        let data = temp_dir("prompt-for");
+        execute(
+            &data,
+            &json!({"action":"create","bot":"copilot","duty":"代码职责","rules_scope":"copilot"}),
+            None,
+        )
+        .expect("建 copilot");
+        execute(
+            &data,
+            &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
+            None,
+        )
+        .expect("建 aide");
+        assert_eq!(
+            prompt_for(&data, "copilot"),
+            ("代码职责".to_string(), "copilot".to_string())
+        );
+        assert_eq!(
+            prompt_for(&data, "aide"),
+            ("资产职责".to_string(), "aide".to_string())
+        );
+        assert_eq!(
+            prompt_for(&data, "nobody"),
+            (String::new(), String::new()),
+            "没有 bot 时两字段留空，派单不失败"
+        );
+        let (duty, scope) = prompt_for(&data, rumi_core::protocol::RUMI);
+        assert_eq!(duty, EMBEDDED_RUMI_DUTY, "盘上没有 duty 时退回内嵌人格");
+        assert!(scope.is_empty());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 派单解析：不同执行器给出各自不同的 duty／scope，没有 bot 时两字段为空。
+    #[test]
+    fn executor_prompt_differs_per_executor() {
+        let data = temp_dir("executor-prompt");
+        execute(
+            &data,
+            &json!({"action":"create","bot":"copilot","duty":"代码职责","rules_scope":"copilot"}),
+            None,
+        )
+        .expect("建 copilot");
+        execute(
+            &data,
+            &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
+            None,
+        )
+        .expect("建 aide");
+        let copilot = executor_prompt(&data, false, "copilot", "mac");
+        let aide = executor_prompt(&data, false, "aide", "mac");
+        assert_eq!(copilot, ("代码职责".to_string(), "copilot".to_string()));
+        assert_eq!(aide, ("资产职责".to_string(), "aide".to_string()));
+        assert_ne!(copilot, aide, "两个执行器的开场材料必须不同");
+        // 只有 runner、没有 voice 且 runner 不是 bot：两字段留空，派单照常。
+        assert_eq!(
+            executor_prompt(&data, false, "", "mac/briefguodeMac-Studio/mac"),
+            (String::new(), String::new())
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 盘上 `bots/rumi/duty.md` 优先于内嵌；改盘即生效，不需要重编译。
+    #[test]
+    fn rumi_duty_prefers_disk_file() {
+        let data = temp_dir("rumi-disk");
+        assert_eq!(
+            prompt_for(&data, rumi_core::protocol::RUMI).0,
+            EMBEDDED_RUMI_DUTY
+        );
+        write_duty(&data, rumi_core::protocol::RUMI, "# rumi\n盘上人格\n").expect("写盘 duty");
+        assert_eq!(
+            prompt_for(&data, rumi_core::protocol::RUMI).0,
+            "# rumi\n盘上人格\n"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

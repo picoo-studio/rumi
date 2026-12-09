@@ -25,6 +25,10 @@ pub(super) struct JobReq {
     pub(super) reissue: bool,
     pub(super) voice: String,
     pub(super) prior: String,
+    /// 执行器 bot 的职责正文；空时按盘上 `bots/rumi/duty.md` 现读。
+    pub(super) duty: String,
+    /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`。
+    pub(super) rules_scope: String,
     pub(super) chat: bool,
     pub(super) task: bool,
     pub(super) foreground: bool,
@@ -53,7 +57,8 @@ impl JobReq {
             review,
             voice,
             prior,
-            duty: _,
+            duty,
+            rules_scope,
             chat,
             task,
             foreground,
@@ -89,6 +94,8 @@ impl JobReq {
             reissue: false,
             voice,
             prior,
+            duty,
+            rules_scope,
             chat,
             task,
             foreground,
@@ -651,6 +658,8 @@ pub(super) fn packed(
         runner: String::new(),
         gateway_diag: None,
         task_id: None,
+        duty: String::new(),
+        rules_scope: String::new(),
     }
 }
 
@@ -668,6 +677,8 @@ pub(super) async fn drive(
     Option<rumi_core::protocol::GatewayDiag>,
 ) {
     opts.images = job.images.clone();
+    opts.duty = job.duty.clone();
+    opts.rules_scope = job.rules_scope.clone();
     opts.source_device = job.execution_device.clone();
     opts.source_role = job.execution_role.clone();
     opts.source_job_id = if job.job_id.is_empty() {

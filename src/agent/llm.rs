@@ -295,6 +295,39 @@ pub struct Opts {
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub task_id: Option<String>,
+    /// 执行器 bot 的职责正文；空时按 `bots/rumi/duty.md` 现读，再退回内嵌。
+    pub duty: String,
+    /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`（现状）。
+    pub rules_scope: String,
+}
+
+#[cfg(test)]
+impl Opts {
+    /// 只给单测：字段全默认，按需改。
+    pub(crate) fn for_test() -> Self {
+        Self {
+            bin: PathBuf::from("rumi"),
+            cwd: PathBuf::from("."),
+            prompt: String::new(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: None,
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
+            gateway_diag: None,
+            task_id: None,
+            duty: String::new(),
+            rules_scope: String::new(),
+        }
+    }
 }
 
 /// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
@@ -1684,17 +1717,7 @@ async fn run_gateway_turn(
         return result;
     }
     let request_time = rumi_core::protocol::stamp();
-    let mut system = String::from(crate::agent::rig_loop::PREAMBLE_LINE);
-    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let block = crate::agent::rule_notes::preamble_block_with(
-        &crate::agent::tools::note::notes_dir(),
-        cap,
-        &config.rule_notes_opts(),
-    );
-    if !block.is_empty() {
-        system.push('\n');
-        system.push_str(&block);
-    }
+    let system = crate::agent::rig_loop::system_prompt(&config, &opts);
     let messages = json!([
         {"role":"system","content":system},
         {"role":"user","content":opts.prompt}

@@ -120,8 +120,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则".into());
     }
     if raw.first().map(String::as_str) == Some("agent") {
-        let code = agent_entry(&raw[1..]);
-        std::process::exit(code);
+        return Err(
+            "rumi agent 已移除：执行器提示词挂在 bot 上，用 rumi_bot create/update 写 duty 与 rules_scope".into(),
+        );
     }
     let args = parse_args()?;
     if args.help {
@@ -133,7 +134,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
-    crate::agent::init_agent(&data)?;
     if args.serve {
         let _runtime = crate::device_state::Registration::new(&data, "hub")?;
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
@@ -742,49 +742,6 @@ fn next(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, Str
     it.next().ok_or_else(|| format!("缺少 {flag}"))
 }
 
-fn agent_entry(args: &[String]) -> i32 {
-    let mut it = args.iter();
-    let action = it.next().map(String::as_str).unwrap_or("help");
-    let name = it.next().map(String::as_str);
-    match action {
-        "pull" => match crate::agent::backends::git_pull(
-            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-        ) {
-            Ok(root) => {
-                println!("已从 git 拉取 agent 规则：{root}");
-                0
-            }
-            Err(message) => {
-                eprintln!("{message}");
-                1
-            }
-        },
-        "publish" => match name {
-            Some(name) => match crate::agent::backends::git_publish(
-                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                name,
-            ) {
-                Ok(text) => {
-                    println!("{text}");
-                    0
-                }
-                Err(message) => {
-                    eprintln!("{message}");
-                    1
-                }
-            },
-            None => {
-                eprintln!("用法: rumi agent publish NAME");
-                1
-            }
-        },
-        _ => {
-            println!("用法: rumi agent pull | rumi agent publish NAME");
-            1
-        }
-    }
-}
-
 pub(crate) fn print_help() {
     println!(
         "\
@@ -800,9 +757,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
                         测试本机出站 webhook；status 查看最近投递结果
   rumi config show      五个配置节与三个密钥各自由哪份文件在生效
   rumi config migrate   旧配置文件并进 rumi.config.json 与 rumi.key（旧文件留 .bak）
-  rumi agent pull       从 git 拉取 agent 规则
-  rumi agent publish NAME
-                        发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）

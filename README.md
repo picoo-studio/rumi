@@ -145,7 +145,6 @@ rumi --edit              # 连接桌面端（可编辑）
 rumi runner              # 无界面执行端
 rumi send                # 向 agent 派发任务
 rumi config show/migrate # 看哪个文件在生效 / 旧配置并进新文件
-rumi agent pull/publish  # 拉取/发布 agent 规则
 rumi worktree land/prune # 任务 worktree rebase 后推远端 / 只读盘点
 rumi update              # 拉 origin/main、编译并原子安装
 rumi open URI            # 把终端词条链接交回来源窗口

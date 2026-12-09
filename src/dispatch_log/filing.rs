@@ -103,7 +103,7 @@ fn metadata_rule(rec: &TaskRecord, closed_at: u64) -> Option<Filing> {
     if rec.commit_files.iter().any(|file| {
         file.starts_with("src/hub/")
             || file.starts_with("crates/rumi-core/")
-            || file == "agents/rumi.md"
+            || file.starts_with("bots/")
     }) {
         return Some(project("rumi", closed_at));
     }
