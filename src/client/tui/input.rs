@@ -676,7 +676,8 @@ fn room_key_tracked(
                 }
                 return false;
             }
-            _ => return false,
+            _ if !note_chat => return false,
+            _ => {}
         }
     }
     match key.code {
@@ -1122,4 +1123,93 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
             Err(_) => break,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note_chat_ui() -> UiState {
+        let mut ui = bare("tester");
+        tasks::set_page(&mut ui, tasks::Page::Tasks);
+        ui.tasks.focus = tasks::ListFocus::Notes;
+        ui.tasks.notes.selected = Some("demo-note".into());
+        tasks::horizontal_pane_key(&mut ui, false);
+        assert!(tasks::notes_chat_mode(&ui));
+        ui
+    }
+
+    #[test]
+    fn notes_chat_allows_char_input() {
+        let mut ui = note_chat_ui();
+        let mut history = Vec::new();
+        let mut hist_pos = None;
+        let mut inflight = None;
+        let mut one_shot = OneShotKeys::default();
+
+        let quit = room_key_tracked(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &mut history,
+            &mut hist_pos,
+            None,
+            &mut inflight,
+            &mut one_shot,
+        );
+
+        assert!(!quit);
+        assert_eq!(ui.input, "a");
+        assert_eq!(ui.cursor, 1);
+    }
+
+    #[test]
+    fn notes_chat_enter_submits_like_current() {
+        let mut ui = note_chat_ui();
+        ui.input = "hello".into();
+        ui.cursor = 5;
+        let mut history = Vec::new();
+        let mut hist_pos = None;
+        let mut inflight = None;
+        let mut one_shot = OneShotKeys::default();
+        let (tx, mut rx) = mpsc::channel(8);
+
+        let quit = room_key_tracked(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut history,
+            &mut hist_pos,
+            Some(&tx),
+            &mut inflight,
+            &mut one_shot,
+        );
+
+        assert!(!quit);
+        assert!(ui.input.is_empty());
+        assert_eq!(ui.cursor, 0);
+        assert_eq!(history, vec!["hello".to_string()]);
+        assert!(ui.pending_send.back().is_some_and(|p| p.text == "hello"));
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { .. })));
+    }
+
+    #[test]
+    fn notes_chat_esc_leaves_fullscreen_chat() {
+        let mut ui = note_chat_ui();
+        let mut history = Vec::new();
+        let mut hist_pos = None;
+        let mut inflight = None;
+        let mut one_shot = OneShotKeys::default();
+
+        let quit = room_key_tracked(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut history,
+            &mut hist_pos,
+            None,
+            &mut inflight,
+            &mut one_shot,
+        );
+
+        assert!(!quit);
+        assert!(!tasks::notes_chat_mode(&ui));
+    }
 }
