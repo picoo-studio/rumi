@@ -16,10 +16,6 @@ const SCROLLBAR_COLS: u16 = 1;
 pub(super) const DETAIL_PAD_LEFT: u16 = 10;
 /// 详情正文右侧留白：正文右边缘到滚动条之间的列数（滚动条另占最右 1 列）。
 pub(super) const DETAIL_PAD_RIGHT: u16 = 9;
-/// Notes+会话组合视图的详情正文左侧留白。
-pub(super) const NOTES_CHAT_DETAIL_PAD_LEFT: u16 = 4;
-/// Notes+会话组合视图的详情正文右侧留白。
-pub(super) const NOTES_CHAT_DETAIL_PAD_RIGHT: u16 = 4;
 /// 详情正文的最小内容宽度（列）：窄终端先压留白，压到底仍不够才退化。
 pub(super) const DETAIL_MIN_CONTENT: u16 = 20;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
@@ -33,15 +29,6 @@ pub(super) const SUGGEST_MAX_WIDTH: usize = 72;
 /// 退化为「左边距 0、右留白 0、只留最右 1 列滚动条」，返回宽度至少 1 列，不 panic。
 pub(super) fn detail_inner(area: Rect) -> Rect {
     detail_inner_with_pads(area, DETAIL_PAD_LEFT, DETAIL_PAD_RIGHT)
-}
-
-/// Notes+会话组合视图专用正文区：左/右各 4 列留白，窄终端退化口径与 `detail_inner` 一致。
-pub(super) fn notes_chat_detail_inner(area: Rect) -> Rect {
-    detail_inner_with_pads(
-        area,
-        NOTES_CHAT_DETAIL_PAD_LEFT,
-        NOTES_CHAT_DETAIL_PAD_RIGHT,
-    )
 }
 
 fn detail_inner_with_pads(area: Rect, left_pad: u16, right_pad: u16) -> Rect {

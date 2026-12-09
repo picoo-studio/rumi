@@ -914,11 +914,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         return;
     }
     // 笔记详情没有底部动作：回对话统一走 tab（状态栏有提示），不占 footer 行。
-    let shell = if super::tasks::notes_chat_mode(ui) {
-        super::detail::Shell::open_with_inner(frame, area, false, paint::notes_chat_detail_inner)
-    } else {
-        super::detail::Shell::open(frame, area, false)
-    };
+    let shell = super::detail::Shell::open(frame, area, false);
     let Some(entry) = ui.tasks.notes.selected_entry().cloned() else {
         super::detail::empty(frame, ui, shell.body, "暂无笔记");
         return;

@@ -135,7 +135,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
     let note_hint = if super::tasks::notes_chat_mode(ui) {
-        "←/→/Esc 收起对话"
+        "→/Esc 回默认视图"
     } else {
         "笔记只读"
     };
@@ -166,7 +166,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             ("enter", "发送"),
             ("↑↓", "历史"),
             ("tab", "切页"),
-            ("←/→", "光标/收起"),
+            ("←/→", "光标/回默认"),
         ]);
         labels.insert(0, note_hint);
     } else if tasks && super::tasks::note_focused(ui) {

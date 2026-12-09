@@ -41,28 +41,22 @@ pub(super) struct Painted {
 }
 
 impl Shell {
-    pub(super) fn open_with_inner(
-        frame: &mut Frame,
-        area: Rect,
-        footer: bool,
-        inner: fn(Rect) -> Rect,
-    ) -> Self {
+    /// 开页：先 Clear，再按 `[Min(0), Length(1)]` 切出 footer，最后统一套阅读区留白。
+    pub(super) fn open(frame: &mut Frame, area: Rect, footer: bool) -> Self {
         frame.render_widget(Clear, area);
         let (body, footer) = if footer && area.height > 1 {
             let parts = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(0), Constraint::Length(1)])
                 .split(area);
-            (inner(parts[0]), Some(inner(parts[1])))
+            (
+                paint::detail_inner(parts[0]),
+                Some(paint::detail_inner(parts[1])),
+            )
         } else {
-            (inner(area), None)
+            (paint::detail_inner(area), None)
         };
         Self { area, body, footer }
-    }
-
-    /// 开页：先 Clear，再按 `[Min(0), Length(1)]` 切出 footer，最后统一套阅读区留白。
-    pub(super) fn open(frame: &mut Frame, area: Rect, footer: bool) -> Self {
-        Self::open_with_inner(frame, area, footer, paint::detail_inner)
     }
 
     /// 收尾：统一折行（续行顶格，悬挂缩进由调用方先折好）、补底部留白、算滚动上限、

@@ -160,14 +160,13 @@ pub(super) enum ListFocus {
     Notes,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneMode {
     ListOnly,
     #[default]
     Split,
     DetailOnly,
     DetailChat,
-    NotesChat,
 }
 
 struct Plan {
@@ -250,10 +249,6 @@ const LIST_MIN_COLS: u16 = 24;
 const LIST_MAX_COLS: u16 = 56;
 /// 列表与详情之间的空白列数。
 const PANE_GAP: u16 = 3;
-/// Notes 会话形态：整体左右只留 1 列外边距。
-const NOTES_CHAT_OUTER_GUTTER: u16 = 1;
-/// Notes 会话列宽（窄屏自动收缩）。
-const NOTES_CHAT_COLS: u16 = 80;
 /// 「最近删除」这一档的组标题：标题行同时是分类标签的落点，没有标题就没有翻档入口。
 const RECENTLY_DELETED: &str = "最近删除";
 /// 详情至少保留的列数；空间不够时优先压缩列表。
@@ -862,23 +857,34 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
 }
 
 pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
-    if right {
-        if ui.tasks.pane_mode == PaneMode::NotesChat {
+    if note_focused(ui) && ui.tasks.notes.selected.is_some() {
+        // Notes 两态：← 恒等到 DetailChat（左详情＋右对话），→ 恒等到 Split，幂等；无中间态。
+        ui.tasks.pane_mode = if right {
+            PaneMode::Split
+        } else {
+            PaneMode::DetailChat
+        };
+        return;
+    }
+    if note_focused(ui) {
+        // Notes 段未选中：全屏详情不可达，残留态归位 Split；其余只在 ListOnly / Split 间循环。
+        if ui.tasks.pane_mode == PaneMode::DetailOnly {
             ui.tasks.pane_mode = PaneMode::Split;
             return;
         }
+        ui.tasks.pane_mode = match (ui.tasks.pane_mode, right) {
+            (PaneMode::Split, false) => PaneMode::ListOnly,
+            (PaneMode::ListOnly, true) => PaneMode::Split,
+            (mode, _) => mode,
+        };
+        return;
+    }
+    if right {
         if ui.tasks.pane_mode == PaneMode::DetailOnly && can_open_detail_chat(ui) {
             ui.tasks.pane_mode = PaneMode::DetailChat;
             return;
         }
         cycle_pane_key(ui, true);
-        return;
-    }
-    if ui.tasks.pane_mode != PaneMode::DetailChat
-        && note_focused(ui)
-        && ui.tasks.notes.selected.is_some()
-    {
-        ui.tasks.pane_mode = PaneMode::NotesChat;
         return;
     }
     cycle_pane_key(ui, false);
@@ -891,7 +897,6 @@ pub(super) fn cycle_pane_key(ui: &mut UiState, right: bool) {
         (PaneMode::ListOnly, true) => PaneMode::Split,
         (PaneMode::DetailOnly, false) => PaneMode::Split,
         (PaneMode::DetailChat, _) => PaneMode::DetailOnly,
-        (PaneMode::NotesChat, _) => PaneMode::Split,
         (mode, _) => mode,
     };
 }
@@ -1900,19 +1905,22 @@ pub(super) fn note_focused(ui: &UiState) -> bool {
 }
 
 pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
+    // Tasks/Cron 的 DetailChat 输入路径不变；Notes 段只在有选中笔记时生效。
     ui.tasks.page == Page::Tasks
-        && (ui.tasks.pane_mode == PaneMode::DetailChat
-            || (ui.tasks.pane_mode == PaneMode::NotesChat
-                && ui.tasks.focus == ListFocus::Notes
-                && ui.tasks.notes.selected.is_some()))
+        && ui.tasks.pane_mode == PaneMode::DetailChat
+        && (ui.tasks.focus != ListFocus::Notes || ui.tasks.notes.selected.is_some())
 }
 
 pub(super) fn leave_notes_chat(ui: &mut UiState) {
-    match ui.tasks.pane_mode {
-        PaneMode::DetailChat => ui.tasks.pane_mode = PaneMode::DetailOnly,
-        PaneMode::NotesChat => ui.tasks.pane_mode = PaneMode::Split,
-        _ => {}
+    if ui.tasks.pane_mode != PaneMode::DetailChat {
+        return;
     }
+    // Notes 段没有全屏详情中间态：直接回默认 Split；Tasks/Cron 保持原退出路径。
+    ui.tasks.pane_mode = if note_focused(ui) {
+        PaneMode::Split
+    } else {
+        PaneMode::DetailOnly
+    };
 }
 
 pub(super) fn select_note(ui: &mut UiState, name: &str) {
@@ -2418,15 +2426,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.pending_filter = super::task_view::Filter::Active;
     }
     reconcile_ruminations(ui, &records);
-    if ui.tasks.pane_mode == PaneMode::NotesChat
-        && !(ui.tasks.focus == ListFocus::Notes && ui.tasks.notes.selected.is_some())
+    if ui.tasks.focus == ListFocus::Notes
+        && ui.tasks.notes.selected.is_none()
+        && matches!(
+            ui.tasks.pane_mode,
+            PaneMode::DetailChat | PaneMode::DetailOnly
+        )
     {
+        // Notes 段没有全屏详情：取消选中后残留态归位默认 Split。
         ui.tasks.pane_mode = PaneMode::Split;
     } else if ui.tasks.pane_mode == PaneMode::DetailChat && !can_open_detail_chat(ui) {
         ui.tasks.pane_mode = PaneMode::DetailOnly;
     }
     let content = inner;
-    let mut notes_chat_column = Rect::default();
     let (list_column, raw_detail_column) = match ui.tasks.pane_mode {
         PaneMode::Split => {
             let list_width = list_column_width(content.width);
@@ -2440,11 +2452,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ])
                 .split(content);
             (columns[0], columns[2])
-        }
-        PaneMode::NotesChat => {
-            let (detail, chat) = notes_chat_columns(content);
-            notes_chat_column = chat;
-            (Rect::default(), detail)
         }
         PaneMode::ListOnly => (content, Rect::default()),
         PaneMode::DetailOnly | PaneMode::DetailChat => {
@@ -2677,9 +2684,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.list_max = 0;
         ui.tasks.offset = 0;
     }
-    if !notes_chat_column.is_empty() {
-        draw_notes_chat(frame, ui, notes_chat_column);
-    } else if !sections[0].is_empty() {
+    if !sections[0].is_empty() {
         let notes_list = draw_section_chrome(
             frame,
             ui,
@@ -3586,36 +3591,6 @@ fn fullscreen_detail_column(content: Rect) -> Rect {
     Rect {
         x,
         width,
-        ..content
-    }
-}
-
-fn notes_chat_columns(content: Rect) -> (Rect, Rect) {
-    let area = inset_horizontal(content, NOTES_CHAT_OUTER_GUTTER);
-    if area.is_empty() {
-        return (Rect::default(), Rect::default());
-    }
-    let chat_width = area.width.min(NOTES_CHAT_COLS);
-    let chat_x = area.x + area.width.saturating_sub(chat_width);
-    let chat = Rect {
-        x: chat_x,
-        width: chat_width,
-        ..area
-    };
-    let left = Rect {
-        width: chat_x.saturating_sub(area.x),
-        ..area
-    };
-    (left, chat)
-}
-
-fn inset_horizontal(content: Rect, gutter: u16) -> Rect {
-    if content.width <= gutter.saturating_mul(2) {
-        return Rect::default();
-    }
-    Rect {
-        x: content.x + gutter,
-        width: content.width.saturating_sub(gutter.saturating_mul(2)),
         ..content
     }
 }
@@ -4963,66 +4938,92 @@ mod tests {
     }
 
     #[test]
-    fn detail_chat_left_key_does_not_enter_notes_chat() {
+    fn notes_left_key_enters_detail_chat_directly_and_is_idempotent() {
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Notes;
+        ui.tasks.notes.selected = Some("demo-note".into());
+        ui.tasks.pane_mode = PaneMode::Split;
+
+        horizontal_pane_key(&mut ui, false);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailChat);
+        horizontal_pane_key(&mut ui, false);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailChat);
+    }
+
+    #[test]
+    fn notes_right_key_restores_split_directly_and_is_idempotent() {
         let mut ui = super::super::state::bare("tester");
         set_page(&mut ui, Page::Tasks);
         ui.tasks.focus = ListFocus::Notes;
         ui.tasks.notes.selected = Some("demo-note".into());
         ui.tasks.pane_mode = PaneMode::DetailChat;
 
-        horizontal_pane_key(&mut ui, false);
-
-        assert!(ui.tasks.pane_mode == PaneMode::DetailOnly);
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
     }
 
     #[test]
-    fn detail_chat_keeps_chat_input_and_exit_behavior() {
+    fn notes_esc_leaves_chat_to_split_not_detail_only() {
         let mut ui = super::super::state::bare("tester");
         set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Notes;
+        ui.tasks.notes.selected = Some("demo-note".into());
         ui.tasks.pane_mode = PaneMode::DetailChat;
 
         assert!(notes_chat_mode(&ui));
         leave_notes_chat(&mut ui);
-
-        assert!(ui.tasks.pane_mode == PaneMode::DetailOnly);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
     }
 
     #[test]
-    fn notes_chat_columns_pin_80_col_chat_to_right_with_outer_gutter() {
-        let content = Rect::new(0, 0, 140, 30);
-        let (detail, chat) = notes_chat_columns(content);
-        assert_eq!(chat.x, 59, "右侧会话贴边，外侧仅 1 列");
-        assert_eq!(chat.width, 80);
-        assert_eq!(chat.right(), content.right().saturating_sub(1));
-        assert_eq!(
-            chat.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
-            78,
-            "会话正文与滚动条之间保留 1 列"
-        );
-        assert_eq!(detail.x, 1, "整体左外缘仅留 1 列");
-        assert_eq!(detail.width, 58);
+    fn notes_without_selection_never_reaches_detail_only() {
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Notes;
+        ui.tasks.notes.selected = None;
+
+        ui.tasks.pane_mode = PaneMode::Split;
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
+        horizontal_pane_key(&mut ui, false);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::ListOnly);
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
+
+        // 残留态（带选中进过全屏详情后取消选中）：任一键都归位 Split。
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        horizontal_pane_key(&mut ui, false);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::Split);
     }
 
     #[test]
-    fn notes_chat_detail_uses_four_cols_per_side() {
-        let content = Rect::new(0, 0, 140, 30);
-        let (detail, _) = notes_chat_columns(content);
-        let inner = paint::notes_chat_detail_inner(detail);
-        assert_eq!(inner.x, detail.x + paint::NOTES_CHAT_DETAIL_PAD_LEFT);
-        let right_gap = detail.right() - inner.right() - 1;
-        assert_eq!(right_gap, paint::NOTES_CHAT_DETAIL_PAD_RIGHT);
+    fn tasks_and_cron_cycle_behavior_is_unchanged() {
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
 
-        let narrow = paint::notes_chat_detail_inner(Rect::new(0, 0, 6, 8));
-        assert!(narrow.width >= 1);
-        assert_eq!(narrow.right() + 1, 6);
-    }
+        ui.tasks.focus = ListFocus::Tasks;
+        ui.tasks.pane_mode = PaneMode::Split;
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailOnly);
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailChat);
+        horizontal_pane_key(&mut ui, false);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailOnly);
+        ui.tasks.pane_mode = PaneMode::Split;
+        horizontal_pane_key(&mut ui, false);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::ListOnly);
 
-    #[test]
-    fn notes_chat_columns_shrink_chat_on_narrow_screen() {
-        let content = Rect::new(0, 0, 60, 18);
-        let (detail, chat) = notes_chat_columns(content);
-        assert_eq!(chat.x, 1);
-        assert_eq!(chat.width, 58);
-        assert!(detail.is_empty());
+        ui.tasks.focus = ListFocus::Cron;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        horizontal_pane_key(&mut ui, true);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailChat);
+        leave_notes_chat(&mut ui);
+        assert_eq!(ui.tasks.pane_mode, PaneMode::DetailOnly);
     }
 }
