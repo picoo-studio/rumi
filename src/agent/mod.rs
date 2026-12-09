@@ -17,4 +17,3 @@ pub(crate) mod rule_notes;
 pub(crate) mod shell_timeout;
 pub(crate) mod task_thread;
 pub(crate) mod tools;
-

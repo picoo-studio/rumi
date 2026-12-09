@@ -849,4 +849,3 @@ pub(super) fn prog_with_diag(
         gateway_diag,
     }
 }
-

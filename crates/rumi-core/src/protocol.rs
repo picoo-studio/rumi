@@ -1837,7 +1837,6 @@ mod libc_tm {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1862,8 +1861,7 @@ mod tests {
     /// 回执后面再接别的话（用户原话被拼进同一行的旧记录）不认：宁可漏折，也不折走人的话。
     #[test]
     fn receipt_with_extra_words_is_not_a_followup() {
-        let text =
-            format!("任务 {CARD} 已带上这条追问继续（状态 running）；未新建卡 我还想说两句");
+        let text = format!("任务 {CARD} 已带上这条追问继续（状态 running）；未新建卡 我还想说两句");
         assert_eq!(legacy_tag(&text), "");
         let text = format!("任务 {CARD} 正在执行：追问会在它下一次模型调用前插入这一轮 补一句");
         assert_eq!(legacy_tag(&text), "");

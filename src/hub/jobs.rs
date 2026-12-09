@@ -4489,4 +4489,3 @@ fn gateway_diag_archive_detail(result: &str, diag: &rumi_core::protocol::Gateway
         "{result}\n\n--- gateway_diag\n设备: {device}\n角色: {role}\n状态码: {status}\n原因摘要: {reason}\n公网出口: {public_ip}\n请求编号: {request_id}"
     )
 }
-

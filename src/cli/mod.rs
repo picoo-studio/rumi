@@ -1342,4 +1342,3 @@ fn serve_command(
     }
     Ok(cmd)
 }
-

@@ -55,9 +55,8 @@ pub(crate) fn duty_body_in(data: Option<&std::path::Path>, opts: &Opts) -> Strin
     if !duty.is_empty() {
         return duty.to_string();
     }
-    let from_disk = data.and_then(|dir| {
-        crate::agent::tools::bot::read_duty(dir, rumi_core::protocol::RUMI)
-    });
+    let from_disk =
+        data.and_then(|dir| crate::agent::tools::bot::read_duty(dir, rumi_core::protocol::RUMI));
     match from_disk {
         Some(text) => text.trim().to_string(),
         None => crate::agent::tools::bot::EMBEDDED_RUMI_DUTY
