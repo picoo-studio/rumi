@@ -2190,7 +2190,7 @@ fn content_section_height(empty: bool, content_rows: usize) -> u16 {
     }
 }
 
-/// 按内容所需高度，入参顺序即左栏渲染顺序：Cron / Tasks / Notes。
+/// 按内容所需高度，入参顺序即左栏渲染顺序：Notes / Tasks / Cron。
 /// 总高未超出时不拉高任何一段，空白留在底部；超出时先压最高的一段，
 /// 每段保底 min(内容, 6) 行，仍放不下再继续压到至少 1 行。
 fn section_heights(total: u16, needed: [u16; 3]) -> [u16; 3] {
@@ -2407,7 +2407,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let tasks_empty = pending_task_refs(ui, &records).is_empty();
     let cron_empty = ui.tasks.cron.items.is_empty();
     let notes_empty = ui.tasks.notes.entries.is_empty();
-    // 顺序即左栏渲染顺序：Cron / Tasks / Notes。
+    // 顺序即左栏渲染顺序：Notes / Tasks / Cron。
     let notes_rows = if notes_empty {
         0
     } else {
@@ -2415,12 +2415,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.notes.visible_len().max(1) + ui.tasks.notes.header_rows()
     };
     let needed = [
+        content_section_height(notes_empty, notes_rows),
+        content_section_height(tasks_empty, ui.tasks.list_rows(&records).len()),
         content_section_height(
             cron_empty,
             super::cron::list_row_count(&ui.tasks.cron.items),
         ),
-        content_section_height(tasks_empty, ui.tasks.list_rows(&records).len()),
-        content_section_height(notes_empty, notes_rows),
     ];
     let sections = if list_column.is_empty() {
         [Rect::default(); 3]
@@ -2620,11 +2620,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.list_max = 0;
         ui.tasks.offset = 0;
     }
-    if !sections[2].is_empty() {
+    if !sections[0].is_empty() {
         let notes_list = draw_section_chrome(
             frame,
             ui,
-            sections[2],
+            sections[0],
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
@@ -2634,11 +2634,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
         }
     }
-    if !sections[0].is_empty() {
+    if !sections[2].is_empty() {
         let cron_list = draw_section_chrome(
             frame,
             ui,
-            sections[0],
+            sections[2],
             "Cron",
             ui.tasks.focus == ListFocus::Cron,
         );
@@ -4643,18 +4643,18 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
         .map(|entry| entry.name.clone())
         .collect();
     let has = [
-        !task_ids.is_empty(),
         !note_names.is_empty(),
+        !task_ids.is_empty(),
         !cron_ids.is_empty(),
     ];
     let focus_index = match ui.tasks.focus {
-        ListFocus::Tasks => 0,
-        ListFocus::Notes => 1,
+        ListFocus::Notes => 0,
+        ListFocus::Tasks => 1,
         ListFocus::Cron => 2,
     };
     let ids = [
-        task_ids.as_slice(),
         note_names.as_slice(),
+        task_ids.as_slice(),
         cron_ids.as_slice(),
     ];
     let current_ids = ids[focus_index];
@@ -4704,10 +4704,10 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
 }
 
 fn next_focus(from: ListFocus, down: bool, has: [bool; 3]) -> Option<ListFocus> {
-    let order = [ListFocus::Tasks, ListFocus::Notes, ListFocus::Cron];
+    let order = [ListFocus::Notes, ListFocus::Tasks, ListFocus::Cron];
     let start = match from {
-        ListFocus::Tasks => 0,
-        ListFocus::Notes => 1,
+        ListFocus::Notes => 0,
+        ListFocus::Tasks => 1,
         ListFocus::Cron => 2,
     };
     let step: isize = if down { 1 } else { -1 };

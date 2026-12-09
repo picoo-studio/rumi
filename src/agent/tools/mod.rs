@@ -396,11 +396,80 @@ fn push_coding_tool<T>(
                         .run_with(context, request["arguments"].clone())
                         .await;
                 }
-                adapter.run_with(context, args).await
+                let result = adapter.run_with(context, args).await;
+                if matches!(T::NAME, "read" | "write" | "edit" | "search" | "list") {
+                    return with_outside_root_guidance(result);
+                }
+                result
             })
         })
         .with_annotations(annotations);
     dst.push(tool);
+}
+
+fn with_outside_root_guidance(
+    result: Result<ToolOutput, ToolExecutionError>,
+) -> Result<ToolOutput, ToolExecutionError> {
+    result.map_err(|error| {
+        let Some(path) = outside_path_in(error.message()) else {
+            return error;
+        };
+        let hint = if is_rumi_notes_path(path) {
+            "~/.rumi/notes 下路径请改用 rumi_note get/write。"
+        } else {
+            "其余目录外路径请改用 shell。"
+        };
+        append_tool_error_hint(error, hint)
+    })
+}
+
+fn outside_path_in(message: &str) -> Option<&str> {
+    let (path, rest) = message.split_once(" is outside ")?;
+    if !rest.contains(", the only directory this tool works in") {
+        return None;
+    }
+    Some(path.trim().trim_matches('"').trim_matches('\''))
+}
+
+fn is_rumi_notes_path(path: &str) -> bool {
+    if path == "~/.rumi/notes" || path.starts_with("~/.rumi/notes/") {
+        return true;
+    }
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    let prefix = format!("{home}/.rumi/notes");
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn append_tool_error_hint(error: ToolExecutionError, hint: &str) -> ToolExecutionError {
+    let original = error.message().to_string();
+    let appended = format!("{original}；{hint}");
+    let mut mapped = if error.is_refusal() {
+        ToolExecutionError::refused(appended.clone())
+    } else {
+        ToolExecutionError::new(error.kind(), appended.clone())
+    };
+    if let Some(retryable) = error.retryable() {
+        mapped = mapped.with_retryable(retryable);
+    }
+    if let Some(code) = error.code() {
+        mapped = mapped.with_code(code.to_string());
+    }
+    if let Some(status) = error.http_status() {
+        mapped = mapped.with_http_status(status);
+    }
+    if let Some(feedback) = error.model_feedback() {
+        let feedback = if feedback == original {
+            appended
+        } else {
+            format!("{feedback}；{hint}")
+        };
+        mapped = mapped.with_model_feedback(feedback);
+    } else {
+        mapped = mapped.with_model_output(error.model_output().clone());
+    }
+    mapped
 }
 
 /// 路径类工具只能在进程工作目录内操作；把目录写进描述，避免模型拿目录外的路径（如其他 worktree）试错。
@@ -603,6 +672,40 @@ fn text_of(value: Value) -> String {
     match value {
         Value::String(text) => text,
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod outside_root_guidance_tests {
+    use super::*;
+
+    #[test]
+    fn appends_note_hint_for_notes_path() {
+        let original = "~/.rumi/notes/x.md is outside /repo, the only directory this tool works in";
+        let mapped = with_outside_root_guidance(Err(ToolExecutionError::refused(original)))
+            .expect_err("should stay error");
+        let message = mapped.message();
+        assert!(message.starts_with(original));
+        assert!(message.contains("rumi_note get/write"));
+        assert!(mapped.is_refusal());
+    }
+
+    #[test]
+    fn appends_shell_hint_for_other_path() {
+        let original = "/tmp/x.md is outside /repo, the only directory this tool works in";
+        let mapped = with_outside_root_guidance(Err(ToolExecutionError::other(original)))
+            .expect_err("should stay error");
+        let message = mapped.message();
+        assert!(message.starts_with(original));
+        assert!(message.contains("改用 shell"));
+    }
+
+    #[test]
+    fn keeps_non_outside_error_unchanged() {
+        let original = "permission denied";
+        let mapped = with_outside_root_guidance(Err(ToolExecutionError::other(original)))
+            .expect_err("should stay error");
+        assert_eq!(mapped.message(), original);
     }
 }
 
