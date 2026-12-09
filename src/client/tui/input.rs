@@ -151,21 +151,7 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
         return;
     }
     if ui.tasks.page == tasks::Page::Tasks {
-        if tasks::notes_chat_input(ui) {
-            match content {
-                Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
-                Ok(clipboard::Content::Image(image)) => {
-                    ui.images.push(image);
-                    if let Err(e) = validate_images(&ui.images) {
-                        ui.images.pop();
-                        ui.toast = e;
-                    } else {
-                        ui.toast = format!("已粘贴图片，共 {} 张，Enter 发送", ui.images.len());
-                    }
-                }
-                Err(error) => ui.toast = error,
-            }
-        } else if tasks::task_focused(ui) {
+        if tasks::task_focused(ui) {
             match content {
                 Ok(clipboard::Content::Text(text)) => {
                     if !tasks::merge_paste(ui, &text) {
@@ -258,7 +244,6 @@ pub(super) fn submit_images(
     *hist_pos = None;
     super::activity::sending(ui, &text, room, &id);
     ui.pending_send.push_back(PendingSend { id, text });
-    tasks::remember_notes_chat_link(ui, net_tx);
     ui.input.clear();
     ui.images.clear();
     ui.cursor = 0;
@@ -271,9 +256,7 @@ pub(super) fn submit_images(
 /// Ctrl-C 且不带 SUPER/SHIFT：退出确认的触发键，其余输入一律视为取消。
 fn is_ctrl_c(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key
-            .modifiers
-            .intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
+        && !key.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
         && key.code == KeyCode::Char('c')
 }
 
@@ -453,10 +436,7 @@ pub(super) fn handle_key(
             false
         }
         Event::Paste(text) if ui.tasks.page == tasks::Page::Tasks => {
-            if tasks::notes_chat_input(ui) {
-                paste_text(ui, &text);
-                hist.pos = None;
-            } else if !tasks::merge_paste(ui, &text) {
+            if !tasks::merge_paste(ui, &text) {
                 tasks::answer_paste(ui, &text);
             }
             false
@@ -536,34 +516,6 @@ fn room_key_tracked(
         return false;
     }
     if ui.tasks.page == tasks::Page::Tasks {
-        if tasks::notes_chat_input(ui) {
-            match key.code {
-                KeyCode::Esc => {
-                    if tasks::exit_notes_chat(ui) {
-                        return false;
-                    }
-                }
-                KeyCode::Right if key.modifiers.is_empty() => {
-                    tasks::exit_notes_chat(ui);
-                    return false;
-                }
-                KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    tasks::toggle(ui);
-                    refresh_task_pages(ui);
-                    return false;
-                }
-                KeyCode::BackTab => {
-                    tasks::toggle_back(ui);
-                    refresh_task_pages(ui);
-                    return false;
-                }
-                KeyCode::PageUp | KeyCode::PageDown => {
-                    tasks::scroll_page(ui, key.code == KeyCode::PageUp);
-                    return false;
-                }
-                _ => {}
-            }
-        }
         if tasks::task_focused(ui)
             && matches!(key.code, KeyCode::Char('g' | 'G'))
             && key
@@ -585,135 +537,129 @@ fn room_key_tracked(
         if tasks::task_focused(ui) && super::task_followup::key(ui, key, net_tx) {
             return false;
         }
-        if tasks::note_focused(ui)
-            && !tasks::notes_chat_active(ui)
-            && tasks::notes_search_key(ui, key)
-        {
+        if tasks::note_focused(ui) && tasks::notes_search_key(ui, key) {
             return false;
         }
-        if !tasks::notes_chat_input(ui) {
-            match key.code {
-                KeyCode::BackTab => {
-                    tasks::toggle_back(ui);
-                    refresh_task_pages(ui);
-                    return false;
-                }
-                KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    tasks::toggle(ui);
-                    refresh_task_pages(ui);
-                    return false;
-                }
-                KeyCode::Up => {
-                    tasks::move_selection(ui, -1);
-                    return false;
-                }
-                KeyCode::Down => {
-                    tasks::move_selection(ui, 1);
-                    return false;
-                }
-                KeyCode::Left if key.modifiers.is_empty() => {
-                    tasks::horizontal_pane_key(ui, false);
-                    return false;
-                }
-                KeyCode::Right if key.modifiers.is_empty() => {
-                    tasks::horizontal_pane_key(ui, true);
-                    return false;
-                }
-                KeyCode::Esc if tasks::task_focused(ui) && tasks::clear_marks(ui) => return false,
-                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
-                KeyCode::Home | KeyCode::End if tasks::cron_focused(ui) => {
-                    cron::key(ui, key.code);
-                    return false;
-                }
-                _ if !tasks::task_focused(ui) => {
-                    if tasks::cron_focused(ui) {
-                        match key.code {
-                            KeyCode::Char(' ')
-                                if key.modifiers.is_empty()
-                                    || key.modifiers == KeyModifiers::SHIFT =>
-                            {
-                                if one_shot.press(key) {
-                                    cron::toggle_key(ui, net_tx);
-                                }
-                            }
-                            KeyCode::Enter => {
-                                cron::key(ui, KeyCode::Enter);
-                            }
-                            KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R') => {
-                                ui.toast = "请先选中任务".into();
-                            }
-                            _ => {}
-                        }
-                    } else if tasks::note_focused(ui) {
-                        match key.code {
-                            KeyCode::Char('f' | 'F') => {
-                                if one_shot.press(key) {
-                                    tasks::notes_filter_key(ui, key.code == KeyCode::Char('F'));
-                                }
-                            }
-                            KeyCode::Char('g' | 'G') => {
-                                if one_shot.press(key) {
-                                    tasks::notes_group_key(ui, key.code == KeyCode::Char('G'));
-                                }
-                            }
-                            KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
-                            | KeyCode::Char(' ') => {
-                                ui.toast = "笔记只读".into();
-                            }
-                            _ => {}
-                        }
-                    }
-                    return false;
-                }
-                KeyCode::Char('n' | 'N') => {
-                    tasks::begin_compose(ui, String::new());
-                    return false;
-                }
-                KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
-                    tasks::open_external_in_terminal_key(ui);
-                    return false;
-                }
-                KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    tasks::toggle_key(ui, net_tx);
-                    return false;
-                }
-                KeyCode::Char('d' | 'D') => {
-                    tasks::delete_key(ui, net_tx);
-                    return false;
-                }
-                KeyCode::Char('r' | 'R') if key.modifiers.is_empty() => {
-                    tasks::begin_reassign(ui);
-                    return false;
-                }
-                KeyCode::Char('e') if key.modifiers.is_empty() => {
-                    if one_shot.press(key) {
-                        tasks::toggle_goal(ui);
-                    }
-                    return false;
-                }
-                KeyCode::Char('t' | 'T') if key.modifiers.is_empty() => {
-                    if one_shot.press(key) {
-                        tasks::toggle_thinking(ui);
-                    }
-                    return false;
-                }
-                KeyCode::Char('v' | 'V') if key.modifiers.is_empty() => {
-                    if one_shot.press(key) {
-                        tasks::toggle_events(ui);
-                    }
-                    return false;
-                }
-                KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
-                    return false;
-                }
-                KeyCode::Char('g') if key.modifiers.is_empty() => {
-                    if !tasks::enter_key(ui) {
-                        ui.toast = "这条不是定时任务".into();
-                    }
-                    return false;
-                }
-                _ => return false,
+        match key.code {
+            KeyCode::BackTab => {
+                tasks::toggle_back(ui);
+                refresh_task_pages(ui);
+                return false;
             }
+            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::toggle(ui);
+                refresh_task_pages(ui);
+                return false;
+            }
+            KeyCode::Up => {
+                tasks::move_selection(ui, -1);
+                return false;
+            }
+            KeyCode::Down => {
+                tasks::move_selection(ui, 1);
+                return false;
+            }
+            KeyCode::Left if key.modifiers.is_empty() => {
+                tasks::horizontal_pane_key(ui, false);
+                return false;
+            }
+            KeyCode::Right if key.modifiers.is_empty() => {
+                tasks::horizontal_pane_key(ui, true);
+                return false;
+            }
+            KeyCode::Esc if tasks::task_focused(ui) && tasks::clear_marks(ui) => return false,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
+            KeyCode::Home | KeyCode::End if tasks::cron_focused(ui) => {
+                cron::key(ui, key.code);
+                return false;
+            }
+            _ if !tasks::task_focused(ui) => {
+                if tasks::cron_focused(ui) {
+                    match key.code {
+                        KeyCode::Char(' ')
+                            if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                        {
+                            if one_shot.press(key) {
+                                cron::toggle_key(ui, net_tx);
+                            }
+                        }
+                        KeyCode::Enter => {
+                            cron::key(ui, KeyCode::Enter);
+                        }
+                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R') => {
+                            ui.toast = "请先选中任务".into();
+                        }
+                        _ => {}
+                    }
+                } else if tasks::note_focused(ui) {
+                    match key.code {
+                        KeyCode::Char('f' | 'F') => {
+                            if one_shot.press(key) {
+                                tasks::notes_filter_key(ui, key.code == KeyCode::Char('F'));
+                            }
+                        }
+                        KeyCode::Char('g' | 'G') => {
+                            if one_shot.press(key) {
+                                tasks::notes_group_key(ui, key.code == KeyCode::Char('G'));
+                            }
+                        }
+                        KeyCode::Char('n' | 'N' | 'c' | 'C' | 'd' | 'D' | 'r' | 'R')
+                        | KeyCode::Char(' ') => {
+                            ui.toast = "笔记只读".into();
+                        }
+                        _ => {}
+                    }
+                }
+                return false;
+            }
+            KeyCode::Char('n' | 'N') => {
+                tasks::begin_compose(ui, String::new());
+                return false;
+            }
+            KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
+                tasks::open_external_in_terminal_key(ui);
+                return false;
+            }
+            KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::toggle_key(ui, net_tx);
+                return false;
+            }
+            KeyCode::Char('d' | 'D') => {
+                tasks::delete_key(ui, net_tx);
+                return false;
+            }
+            KeyCode::Char('r' | 'R') if key.modifiers.is_empty() => {
+                tasks::begin_reassign(ui);
+                return false;
+            }
+            KeyCode::Char('e') if key.modifiers.is_empty() => {
+                if one_shot.press(key) {
+                    tasks::toggle_goal(ui);
+                }
+                return false;
+            }
+            KeyCode::Char('t' | 'T') if key.modifiers.is_empty() => {
+                if one_shot.press(key) {
+                    tasks::toggle_thinking(ui);
+                }
+                return false;
+            }
+            KeyCode::Char('v' | 'V') if key.modifiers.is_empty() => {
+                if one_shot.press(key) {
+                    tasks::toggle_events(ui);
+                }
+                return false;
+            }
+            KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
+                return false;
+            }
+            KeyCode::Char('g') if key.modifiers.is_empty() => {
+                if !tasks::enter_key(ui) {
+                    ui.toast = "这条不是定时任务".into();
+                }
+                return false;
+            }
+            _ => return false,
         }
     }
     match key.code {
@@ -1160,3 +1106,4 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
         }
     })
 }
+

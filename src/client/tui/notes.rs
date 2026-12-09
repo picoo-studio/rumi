@@ -59,11 +59,6 @@ pub(super) struct State {
     pub offset: usize,
     pub list: Rect,
     pub list_max: usize,
-    /// Notes 段的「嵌入 chat」模式：左栏这段换成全局对话 + 输入框。
-    pub chat_mode: bool,
-    /// 嵌入 chat 的滚动位置（0 = 跟随底部）。
-    pub chat_scroll: usize,
-    pub chat_max: usize,
     /// 测试夹具：为 true 时 refresh 不会覆盖 entries。
     pub frozen: bool,
     /// 最近一次扫目录的总篇数（截断前）。大于 `entries` 长度说明列表被上限截断。
@@ -127,7 +122,9 @@ impl State {
         let bodies = &self.bodies;
         self.entries.iter().filter(move |entry| {
             if scope {
-                let body = bodies.get(stem(&entry.name)).map(|(_, body)| body.as_str());
+                let body = bodies
+                    .get(stem(&entry.name))
+                    .map(|(_, body)| body.as_str());
                 return search_matches(query, &entry.name, body);
             }
             filter.matches(&entry.name)
@@ -181,8 +178,7 @@ impl State {
                 .find(|entry| same_note(&entry.name, name))
                 .map_or(0, |entry| entry.mtime);
             if let Ok((_, content)) = crate::agent::tools::note::read_note(&notes_dir(), &key) {
-                self.bodies
-                    .insert(key.clone(), (mtime, content.to_lowercase()));
+                self.bodies.insert(key.clone(), (mtime, content.to_lowercase()));
             }
         }
         let body = self.bodies.get(&key).map(|(_, body)| body.as_str());
@@ -348,11 +344,6 @@ impl State {
             return;
         }
         self.selected = visible.into_iter().next();
-        if self.selected.is_none() {
-            self.chat_mode = false;
-            self.chat_scroll = 0;
-            self.chat_max = 0;
-        }
         self.content_cache = None;
         self.offset = 0;
     }
@@ -939,8 +930,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         for link in declared {
             let row = lines.len();
             let text = format!("› {}", dict_link_label(&link));
-            let cell_width =
-                unicode_width::UnicodeWidthStr::width(text.as_str()).min(u16::MAX as usize) as u16;
+            let cell_width = unicode_width::UnicodeWidthStr::width(text.as_str()).min(u16::MAX as usize) as u16;
             lines.push(Line::from(Span::styled(
                 text,
                 Style::default()
@@ -1245,6 +1235,7 @@ fn fit_plain(text: &str, max: usize) -> String {
     out
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1273,8 +1264,7 @@ mod tests {
             .iter()
             .find(|entry| same_note(&entry.name, name))
             .map_or(0, |entry| entry.mtime);
-        st.bodies
-            .insert(stem(name).to_string(), (mtime, text.to_string()));
+        st.bodies.insert(stem(name).to_string(), (mtime, text.to_string()));
     }
 
     fn names(st: &State) -> Vec<String> {
