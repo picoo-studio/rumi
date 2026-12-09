@@ -122,7 +122,8 @@ pub(crate) async fn run_from_server_job(
     req.execution_device = execution_device;
     req.execution_role = "hub".into();
     let rumi = req.rumi;
-    let bin = crate::agent::llm::which_bin();
+    // 执行器钉死了 CLI 的（copilot），这里就取那个绝对路径；其余执行器仍是 which_bin()。
+    let bin = crate::agent::llm::which_bin_for(&req.voice);
     let cwd = crate::agent::llm::cwd();
     if rumi {
         run_rumi(
@@ -303,6 +304,8 @@ async fn run_manual_continue(
     opts.mcp_config = job.mcp_config.clone();
     opts.task_id = Some(request.task_id.clone());
     opts.source_job_id = (!job.job_id.is_empty()).then(|| job.job_id.clone());
+    // 钉死走 CLI 的执行器（copilot）：续跑也只用那个绝对路径。
+    llm::apply_pinned_bin(&mut opts, &job.voice);
     prepare_task_context(&mut opts, job);
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
@@ -688,6 +691,8 @@ pub(super) async fn drive(
     };
     let gateway_diag = Arc::new(Mutex::new(None));
     opts.gateway_diag = Some(gateway_diag.clone());
+    // 执行器钉死了 CLI 的（copilot），bin 在这里按执行器名定，不走调用方给的 which_bin()。
+    llm::apply_pinned_bin(&mut opts, &job.voice);
     prepare_task_context(&mut opts, job);
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();

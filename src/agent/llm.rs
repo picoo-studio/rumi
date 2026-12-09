@@ -1370,7 +1370,7 @@ pub fn finish(acc: &Acc) -> Result<String, String> {
 }
 
 pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
-    if load_gateway_config_if_present()?.is_some() {
+    if gateway_config_for(&bin)?.is_some() {
         return Ok(());
     }
     engine_for(&bin, full, None).await.map(|_| ())
@@ -1419,7 +1419,7 @@ pub async fn run(
         return Err(STOPPED.into());
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    if let Some(config) = load_gateway_config_if_present()? {
+    if let Some(config) = gateway_config_for(&opts.bin)? {
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
@@ -1432,15 +1432,16 @@ pub async fn run(
 pub(crate) async fn resume(
     voice: &str,
     session: &str,
-    opts: Opts,
+    mut opts: Opts,
     tx: mpsc::Sender<Ev>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
     if session.trim().is_empty() {
         return Err("LLM 原会话 ID 为空；未新建会话".into());
     }
-    if let Some(config) = load_gateway_config_if_present()? {
-        let _ = voice;
+    // 钉死的执行器（copilot）bin 由执行器名定，续跑也不能换成别的入口。
+    apply_pinned_bin(&mut opts, voice);
+    if let Some(config) = gateway_config_for(&opts.bin)? {
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
@@ -1479,7 +1480,7 @@ pub async fn run_side(
     }
     opts.allow_tools = false;
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    if let Some(config) = load_gateway_config_if_present()? {
+    if let Some(config) = gateway_config_for(&opts.bin)? {
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
@@ -1497,16 +1498,17 @@ fn side_key(bin: &Path, mcp_config: Option<&str>) -> String {
 /// One llm process per mounted agent. Does not share the chat engine.
 pub async fn run_voice(
     voice: &str,
-    opts: Opts,
+    mut opts: Opts,
     tx: mpsc::Sender<Ev>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
     if *cancel.borrow() {
         return Err(STOPPED.into());
     }
+    // 钉死的执行器（copilot）bin 由执行器名定；调用方传进来的 bin 只给没钉死的执行器用。
+    apply_pinned_bin(&mut opts, voice);
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    if let Some(config) = load_gateway_config_if_present()? {
-        let _ = voice;
+    if let Some(config) = gateway_config_for(&opts.bin)? {
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
@@ -1981,7 +1983,24 @@ fn validate_spawn_cwd(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 钉死路径不可用时的报错：必须带路径与 bot 名，并且明确不回退（否则会静默跑别的入口）。
+fn pinned_missing_error(bot: &str, bin: &Path) -> String {
+    format!(
+        "拉不起 {bot} CLI：钉死的可执行文件 `{}` 不存在或不可执行（{bot} 执行器只认这个路径，不回退到 PATH 里的其他入口）。请按实际安装位置改 `PINNED_CLI_BOTS`。",
+        bin.display()
+    )
+}
+
+/// 报错里的通道名：钉死的执行器点名 copilot CLI，其余仍叫 llm。
+fn spawn_label(bin: &Path) -> String {
+    match pinned_bot_for_bin(bin) {
+        Some(bot) => format!("{bot} CLI"),
+        None => "llm".to_string(),
+    }
+}
+
 fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -> String {
+    let label = spawn_label(bin);
     if error.kind() == std::io::ErrorKind::NotFound {
         if let Some(dir) = cwd {
             if let Err(reason) = validate_spawn_cwd(dir) {
@@ -1990,12 +2009,12 @@ fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -
         }
         if !is_executable_file(bin) {
             return format!(
-                "拉不起 llm：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+                "拉不起 {label}：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
                 bin.display()
             );
         }
     }
-    format!("拉不起 llm（{}）: {error}", bin.display())
+    format!("拉不起 {label}（{}）: {error}", bin.display())
 }
 
 impl Engine {
@@ -3111,7 +3130,67 @@ pub fn which_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("llm"))
 }
 
+/// 钉死走 CLI 的执行器：bot 名 → 二进制绝对路径。
+///
+/// 命中这里的 bot，实施只由这个 CLI 产出：不读 `llm.json` 网关，也就进不了 rig 循环；
+/// bin 一律取这里的绝对路径，不看 `RUMI_LLM_BIN`、也不靠 PATH 里碰巧叫 `llm` 的东西。
+/// 用户口径：「copilot 这个 bot 只能用 <该路径> 来进行任务实施」。
+/// 其余执行器（rumi 自身、runner、AIDE 等）不受影响：仍走 [`which_bin`] 与网关。
+const PINNED_CLI_BOTS: &[(&str, &str)] = &[(
+    "copilot",
+    "/Users/sm0397/.nvm/versions/node/v24.13.1/bin/copilot",
+)];
+
+/// 钉死的 CLI 路径；bot 名去空白、忽略大小写，没命中返回 `None`。
+pub fn pinned_bin(bot: &str) -> Option<PathBuf> {
+    let bot = bot.trim();
+    if bot.is_empty() {
+        return None;
+    }
+    let bot = bot.to_ascii_lowercase();
+    PINNED_CLI_BOTS
+        .iter()
+        .find(|(name, _)| *name == bot)
+        .map(|(_, bin)| PathBuf::from(bin))
+}
+
+/// 这枚 bin 是不是某个执行器钉死的 CLI；是则给出那个 bot 名。
+fn pinned_bot_for_bin(bin: &Path) -> Option<&'static str> {
+    PINNED_CLI_BOTS
+        .iter()
+        .find(|(_, path)| Path::new(path) == bin)
+        .map(|(bot, _)| *bot)
+}
+
+/// 按执行器取 bin：钉死的走绝对路径，其余沿用 [`which_bin`]。
+pub fn which_bin_for(bot: &str) -> PathBuf {
+    pinned_bin(bot).unwrap_or_else(which_bin)
+}
+
+/// 把钉死的 bin 盖到本轮 opts 上；执行器名空着或没钉死就保持调用方给的 bin。
+pub(crate) fn apply_pinned_bin(opts: &mut Opts, bot: &str) {
+    if let Some(bin) = pinned_bin(bot) {
+        opts.bin = bin;
+    }
+}
+
+/// 钉死的执行器不碰网关：`llm.json` 在也不读。rig 循环只活在网关路径里，
+/// 所以这一条同时把 copilot 名下的 rig 循环关掉，实施只能由 CLI 产出。
+fn gateway_config_for(bin: &Path) -> Result<Option<ChatConfig>, String> {
+    if pinned_bot_for_bin(bin).is_some() {
+        return Ok(None);
+    }
+    load_gateway_config_if_present()
+}
+
 fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
+    if let Some(bot) = pinned_bot_for_bin(bin) {
+        return if is_executable_file(bin) {
+            Ok(bin.to_path_buf())
+        } else {
+            Err(pinned_missing_error(bot, bin))
+        };
+    }
     let configured = std::env::var_os("RUMI_LLM_BIN").map(PathBuf::from);
     if configured.as_deref() == Some(bin) {
         return resolve_configured_bin(bin);
@@ -3367,4 +3446,61 @@ pub fn session_id() -> String {
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COPILOT_BIN: &str = "/Users/sm0397/.nvm/versions/node/v24.13.1/bin/copilot";
+
+    /// copilot 的 bin 是钉死的绝对路径，不看 PATH、不看大小写与空白。
+    #[test]
+    fn copilot_bin_is_pinned_to_absolute_path() {
+        assert_eq!(pinned_bin("copilot"), Some(PathBuf::from(COPILOT_BIN)));
+        assert_eq!(pinned_bin(" COPILOT "), Some(PathBuf::from(COPILOT_BIN)));
+        assert_eq!(which_bin_for("copilot"), PathBuf::from(COPILOT_BIN));
+        // 其余执行器一律不改：没钉死就沿用 which_bin()。
+        assert_eq!(pinned_bin("rumi"), None);
+        assert_eq!(pinned_bin("aide"), None);
+        assert_eq!(pinned_bin(""), None);
+        assert_eq!(which_bin_for("rumi"), which_bin());
+    }
+
+    /// 钉死的 bin 不是 PATH 里叫 llm 的东西，网关闸门按 bin 就能认出来。
+    #[test]
+    fn pinned_bin_is_recognised_and_skips_gateway() {
+        let bin = pinned_bin("copilot").expect("copilot 钉死了");
+        assert_eq!(pinned_bot_for_bin(&bin), Some("copilot"));
+        assert_eq!(pinned_bot_for_bin(Path::new("llm")), None);
+        assert_eq!(spawn_label(&bin), "copilot CLI");
+        assert_eq!(spawn_label(Path::new("llm")), "llm");
+        // 网关不读：rig 循环只活在网关路径里，这里返回 None 就是 copilot 名下关掉 rig。
+        assert!(gateway_config_for(&bin)
+            .expect("钉死的 bin 不该报错")
+            .is_none());
+    }
+
+    /// apply_pinned_bin 会把执行器的钉死路径盖到 opts 上；没钉的保持调用方的 bin。
+    #[test]
+    fn apply_pinned_bin_overrides_only_pinned_executors() {
+        let mut copilot = Opts::for_test();
+        apply_pinned_bin(&mut copilot, "copilot");
+        assert_eq!(copilot.bin, PathBuf::from(COPILOT_BIN));
+
+        let mut rumi = Opts::for_test();
+        let before = rumi.bin.clone();
+        apply_pinned_bin(&mut rumi, "rumi");
+        assert_eq!(rumi.bin, before);
+    }
+
+    /// 钉死路径不可用时，报错必须带路径与 copilot 字样，且不暗示回退到别的入口。
+    #[test]
+    fn missing_pinned_bin_error_names_path_and_bot() {
+        let bin = Path::new(COPILOT_BIN);
+        let error = pinned_missing_error("copilot", bin);
+        assert!(error.contains(COPILOT_BIN), "报错要带路径：{error}");
+        assert!(error.contains("copilot"), "报错要带 copilot 字样：{error}");
+        assert!(error.contains("不回退"), "报错要说明不回退：{error}");
+    }
 }
