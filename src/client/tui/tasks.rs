@@ -852,6 +852,19 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
 }
 
 pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
+    if note_focused(ui) {
+        if right {
+            if ui.tasks.notes.chat_mode {
+                ui.tasks.notes.chat_mode = false;
+                ui.tasks.notes.chat_scroll = 0;
+                ui.tasks.notes.chat_max = 0;
+                ui.tasks.hits.clear();
+                return;
+            }
+        } else if enter_notes_chat(ui) {
+            return;
+        }
+    }
     ui.tasks.pane_mode = match (ui.tasks.pane_mode, right) {
         (PaneMode::Split, true) => PaneMode::DetailOnly,
         (PaneMode::Split, false) => PaneMode::ListOnly,
@@ -1864,6 +1877,43 @@ pub(super) fn note_focused(ui: &UiState) -> bool {
     ui.tasks.page == Page::Tasks && ui.tasks.focus == ListFocus::Notes
 }
 
+pub(super) fn notes_chat_active(ui: &UiState) -> bool {
+    ui.tasks.page == Page::Tasks
+        && ui.tasks.focus == ListFocus::Notes
+        && ui.tasks.notes.chat_mode
+        && ui.tasks.notes.selected_entry().is_some()
+}
+
+pub(super) fn notes_chat_input(ui: &UiState) -> bool {
+    notes_chat_active(ui) && note_focused(ui)
+}
+
+fn enter_notes_chat(ui: &mut UiState) -> bool {
+    if !note_focused(ui) {
+        return false;
+    }
+    if ui.tasks.notes.selected_entry().is_none() {
+        ui.toast = "先选一篇笔记".into();
+        return true;
+    }
+    ui.tasks.notes.chat_mode = true;
+    ui.tasks.notes.chat_scroll = 0;
+    ui.tasks.notes.chat_max = 0;
+    ui.tasks.hits.clear();
+    true
+}
+
+pub(super) fn exit_notes_chat(ui: &mut UiState) -> bool {
+    if !ui.tasks.notes.chat_mode {
+        return false;
+    }
+    ui.tasks.notes.chat_mode = false;
+    ui.tasks.notes.chat_scroll = 0;
+    ui.tasks.notes.chat_max = 0;
+    ui.tasks.hits.clear();
+    true
+}
+
 pub(super) fn select_note(ui: &mut UiState, name: &str) {
     super::notes::refresh(&mut ui.tasks.notes);
     if !ui
@@ -2033,7 +2083,7 @@ fn follow_note_or_task(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     if let Some(id) = hit {
         remember_note_link(ui, net, &id);
         ui.tasks.marked.clear();
-        select_task_row(ui, id);
+        select_task_row(ui, net, id);
         return;
     }
     super::notes::refresh_now(&mut ui.tasks.notes);
@@ -2083,7 +2133,50 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
     }
 }
 
-fn select_task_row(ui: &mut UiState, id: String) {
+/// Notes chat 里发消息后，给当前选中的任务卡补一条 kind=note 链接。
+/// 没选任务卡、选中的是预约行、或已有关联都直接跳过，不挡发送。
+pub(super) fn remember_notes_chat_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    if !notes_chat_active(ui) {
+        return;
+    }
+    let Some(task_id) = ui
+        .tasks
+        .selected
+        .clone()
+        .filter(|id| !super::cron::is_booking(id))
+    else {
+        return;
+    };
+    if !ui.tasks.records.iter().any(|task| task.id == task_id) {
+        return;
+    }
+    remember_note_link(ui, net, &task_id);
+}
+
+fn align_filter_for_task(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, id: &str) {
+    let target = if ui.tasks.deleted.iter().any(|task| task.id == id) {
+        Some(super::task_view::Filter::Deleted)
+    } else {
+        ui.tasks
+            .records
+            .iter()
+            .chain(&ui.tasks.bookings)
+            .find(|task| task.id == id)
+            .map(|task| {
+                if super::task_view::ended(super::task_view::list_status(task)) {
+                    super::task_view::Filter::Ended
+                } else {
+                    super::task_view::Filter::Active
+                }
+            })
+    };
+    if let Some(filter) = target.filter(|filter| *filter != ui.tasks.pending_filter) {
+        set_pending_filter(ui, net, filter);
+    }
+}
+
+fn select_task_row(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, id: String) {
+    align_filter_for_task(ui, net, &id);
     ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id);
     ui.tasks.detail_scroll = 0;
@@ -2273,6 +2366,83 @@ fn list_column_width(total: u16) -> u16 {
         .clamp(LIST_MIN_COLS, LIST_MAX_COLS)
         .min(max_for_detail.max(1))
         .min(remaining)
+}
+
+fn draw_notes_chat(frame: &mut Frame, ui: &mut UiState, area: Rect, focused: bool) {
+    if area.is_empty() {
+        return;
+    }
+    let Some(entry) = ui.tasks.notes.selected_entry().cloned() else {
+        super::notes::draw_list(frame, ui, area, focused);
+        return;
+    };
+    let style = if focused {
+        Style::default()
+            .fg(ui.palette.mist)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ui.palette.dim)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("  {}", super::notes::stem(&entry.name)),
+            style,
+        ))),
+        Rect { height: 1, ..area },
+    );
+    let body = Rect {
+        x: area.x.saturating_add(2),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(1),
+    };
+    if body.is_empty() {
+        return;
+    }
+    let input = super::composer::lines(ui, body.width as usize);
+    let input_h = (input.len() as u16).clamp(1, body.height);
+    let transcript_h = body.height.saturating_sub(input_h + 1);
+    let transcript_outer = Rect {
+        height: transcript_h,
+        ..body
+    };
+    let rule = Rect {
+        y: transcript_outer.bottom(),
+        height: usize::from(body.height > transcript_outer.height) as u16,
+        ..body
+    };
+    let input_area = Rect {
+        y: rule.bottom(),
+        height: body.bottom().saturating_sub(rule.bottom()),
+        ..body
+    };
+    if !transcript_outer.is_empty() {
+        let scrollbar_area = transcript_outer;
+        let transcript_area = Rect {
+            width: transcript_outer
+                .width
+                .saturating_sub(paint::SCROLLBAR_RESERVE),
+            ..transcript_outer
+        };
+        let mut scroll = ui.tasks.notes.chat_scroll;
+        ui.tasks.notes.chat_max = super::frame::draw_transcript(
+            frame,
+            ui,
+            transcript_area,
+            scrollbar_area,
+            &mut scroll,
+            false,
+        );
+        ui.tasks.notes.chat_scroll = scroll;
+    } else {
+        ui.tasks.notes.chat_max = 0;
+    }
+    if !rule.is_empty() {
+        super::detail::rule(frame, ui, rule);
+    }
+    if !input_area.is_empty() {
+        frame.render_widget(Paragraph::new(input), input_area);
+    }
 }
 
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
@@ -2531,6 +2701,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.list_max = 0;
         ui.tasks.offset = 0;
     }
+    let mut notes_chat_area = None;
     if !sections[2].is_empty() {
         let notes_list = draw_section_chrome(
             frame,
@@ -2539,7 +2710,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
-        super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
+        if notes_chat_active(ui) {
+            notes_chat_area = Some(notes_list);
+        } else {
+            super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
+        }
     }
     if !sections[0].is_empty() {
         let cron_list = draw_section_chrome(
@@ -2557,13 +2732,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ListFocus::Notes => {
                 let related = ui.tasks.records().to_vec();
                 super::notes::draw_detail(frame, ui, detail_column, &related);
-                return;
             }
             ListFocus::Cron => {
                 super::cron::draw_detail(frame, ui, detail_column);
+                if let Some(area) = notes_chat_area {
+                    draw_notes_chat(frame, ui, area, ui.tasks.focus == ListFocus::Notes);
+                }
                 return;
             }
             ListFocus::Tasks => {}
+        }
+    }
+    if let Some(area) = notes_chat_area {
+        draw_notes_chat(frame, ui, area, ui.tasks.focus == ListFocus::Notes);
+        if ui.tasks.focus == ListFocus::Notes {
+            return;
         }
     }
     let Some(task) = records
@@ -2674,9 +2857,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     // 「优先级 · 上下文」那行由 task_view 紧跟标题产出，这里摘出来接在字段块末尾：
     // 链接节会插在标题下一行，不摘的话两半字段区会被链接节隔开。
-    if let Some(index) = detail.iter().position(|row| {
-        matches!(row, super::task_view::Detail::Meta(text) if text.starts_with("优先级 "))
-    }) {
+    if let Some(index) = detail.iter().position(
+        |row| matches!(row, super::task_view::Detail::Meta(text) if text.starts_with("优先级 ")),
+    ) {
         top_fields.push(detail.remove(index));
     }
     if !top_fields.is_empty() {
@@ -4386,12 +4569,12 @@ pub(super) fn click_modified(
             } else {
                 ui.tasks.marked.clear();
             }
-            select_task_row(ui, id);
+            select_task_row(ui, net, id);
         }
         Some(Action::JumpNote(name)) => select_note(ui, &name),
         Some(Action::JumpTask(id)) => {
             ui.tasks.marked.clear();
-            select_task_row(ui, id);
+            select_task_row(ui, net, id);
         }
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
         Some(Action::DictLink(link)) => follow_dict_link(ui, net, &link),
@@ -4484,6 +4667,23 @@ pub(super) fn wheel(
             _ => return true,
         };
         set_pending_filter(ui, net, filters[next]);
+        return true;
+    }
+    if notes_chat_active(ui) && super::frame::in_transcript(ui, x, y) {
+        match kind {
+            MouseEventKind::ScrollDown => {
+                ui.tasks.notes.chat_scroll = ui
+                    .tasks
+                    .notes
+                    .chat_scroll
+                    .saturating_add(3)
+                    .min(ui.tasks.notes.chat_max)
+            }
+            MouseEventKind::ScrollUp => {
+                ui.tasks.notes.chat_scroll = ui.tasks.notes.chat_scroll.saturating_sub(3)
+            }
+            _ => {}
+        }
         return true;
     }
     let (value, max) = if ui.tasks.detail.contains((x, y).into()) {
@@ -4592,7 +4792,7 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let id = current_ids[next as usize].clone();
     match ui.tasks.focus {
         ListFocus::Tasks => {
-            select_task_row(ui, id);
+            select_task_row(ui, None, id);
             ensure_task_visible(ui, &records);
         }
         ListFocus::Cron => {
@@ -4637,7 +4837,7 @@ fn enter_focus(
     match focus {
         ListFocus::Tasks => {
             if let Some(id) = pick(task_ids) {
-                select_task_row(ui, id);
+                select_task_row(ui, None, id);
             }
         }
         ListFocus::Cron => {
@@ -4686,6 +4886,19 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
     if ui.tasks.page != Page::Tasks {
         return;
     }
+    if notes_chat_input(ui) {
+        let amount = (ui.transcript_size.1.saturating_sub(2) as usize).max(1);
+        ui.tasks.notes.chat_scroll = if back {
+            ui.tasks.notes.chat_scroll.saturating_sub(amount)
+        } else {
+            ui.tasks
+                .notes
+                .chat_scroll
+                .saturating_add(amount)
+                .min(ui.tasks.notes.chat_max)
+        };
+        return;
+    }
     let (value, max, amount) = if ui.tasks.focus == ListFocus::Notes
         || (ui.tasks.focus == ListFocus::Tasks
             && ui.tasks.list.is_empty()
@@ -4719,6 +4932,26 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::tui::task_view::Filter;
+    use serde_json::json;
+
+    fn card(id: &str, status: &str) -> Task {
+        serde_json::from_value(json!({
+            "id": id,
+            "job_id": format!("job-{id}"),
+            "scope": "room",
+            "peer": null,
+            "from": "me",
+            "runner": "mac",
+            "title": format!("任务 {id}"),
+            "status": status,
+            "result": "",
+            "updated_ms": 1,
+            "goal": "goal",
+            "external_links": [],
+        }))
+        .expect("task")
+    }
 
     /// 「新增要求」正文加粗，`<< 来源` 前缀仍 dim：加粗只落在追问原文上，不整行。
     #[test]
@@ -4749,5 +4982,48 @@ mod tests {
                 .any(|span| span.style.add_modifier.contains(Modifier::BOLD)),
             "追问句本体加粗"
         );
+    }
+
+    #[test]
+    fn selecting_ended_task_switches_to_ended_filter() {
+        let mut ui = super::super::bare("me");
+        ui.tasks.sync(vec![
+            card("task-active", "running"),
+            card("task-done", "done"),
+        ]);
+        ui.tasks.pending_filter = Filter::Active;
+        select_task_row(&mut ui, None, "task-done".to_string());
+        assert_eq!(ui.tasks.pending_filter, Filter::Ended);
+        assert_eq!(ui.tasks.selected.as_deref(), Some("task-done"));
+    }
+
+    #[test]
+    fn notes_left_enters_chat_and_right_exits() {
+        let mut ui = super::super::bare("me");
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = ListFocus::Notes;
+        ui.tasks.notes.entries.push(super::super::notes::Entry {
+            name: "P-demo.md".into(),
+            bytes: 1,
+            mtime: 1,
+            priority: 0,
+        });
+        ui.tasks.notes.selected = Some("P-demo.md".into());
+        let before = ui.tasks.pane_mode;
+        horizontal_pane_key(&mut ui, false);
+        assert!(ui.tasks.notes.chat_mode);
+        assert!(ui.tasks.pane_mode == before, "Notes 段 ← 不改 PaneMode");
+        horizontal_pane_key(&mut ui, true);
+        assert!(!ui.tasks.notes.chat_mode, "→ 退回 Notes 列表");
+    }
+
+    #[test]
+    fn tasks_left_keeps_original_pane_mode_semantics() {
+        let mut ui = super::super::bare("me");
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.focus = ListFocus::Tasks;
+        ui.tasks.pane_mode = PaneMode::Split;
+        horizontal_pane_key(&mut ui, false);
+        assert!(ui.tasks.pane_mode == PaneMode::ListOnly);
     }
 }

@@ -158,8 +158,17 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
     }
     if tasks && super::tasks::note_focused(ui) {
-        actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
-        labels.insert(0, note_hint);
+        if super::tasks::notes_chat_active(ui) {
+            actions.extend([
+                ("enter", "发送"),
+                ("→/esc", "退列表"),
+                ("pgup/dn", "滚对话"),
+            ]);
+            labels.insert(0, "笔记聊天");
+        } else {
+            actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
+            labels.insert(0, note_hint);
+        }
     } else if tasks && super::tasks::cron_focused(ui) {
         actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", "停用/继续")]);
     } else if tasks {

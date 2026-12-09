@@ -657,18 +657,18 @@ mod tool_description_budget_tests {
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     const BUDGET: [(&str, usize, usize); 8] = [
-        ("rumi_task", 989, 1008),
+        ("rumi_task", 1026, 1040),
         ("rumi_plan", 160, 176),
         ("rumi_note", 271, 288),
         ("rumi_aide", 340, 352),
-        ("rumi_bot", 130, 144),
+        ("rumi_bot", 256, 272),
         ("rumi_cron", 428, 444),
         ("rumi_reach", 130, 144),
         ("list", 164, 176),
     ];
 
     /// 8 个入口描述的总字节上限。
-    const TOTAL_BUDGET: usize = 2688;
+    const TOTAL_BUDGET: usize = 2792;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![

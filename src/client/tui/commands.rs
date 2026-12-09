@@ -348,6 +348,7 @@ fn sent(ui: &mut UiState, text: &str, ok: bool, room: bool, id: String) {
             id,
             text: text.into(),
         });
+        tasks::remember_notes_chat_link(ui, None);
     } else {
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
         restore_draft(ui, text);
@@ -462,4 +463,3 @@ pub(super) fn send_ask(
     })
     .is_ok()
 }
-
