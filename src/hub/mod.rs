@@ -105,6 +105,7 @@ impl Hub {
     pub async fn shutdown(mut self) {
         crate::agent::tools::devices::clear_hub_dispatch();
         crate::agent::tools::task::clear_hub_dispatch();
+        crate::agent::tools::note::clear_hub_dispatch();
         let _ = self.shutdown.send(true);
         self.task.abort();
         self._notify.shutdown().await;
@@ -345,6 +346,21 @@ pub async fn start_hub(
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err("本机 Hub 正忙，任务工具稍后重试".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }));
+    }
+    {
+        let local = Arc::clone(&inner);
+        crate::agent::tools::note::install_hub_dispatch(Arc::new(move |request| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Ok(mut hub) = local.try_lock() {
+                    return hub.note_tool_local(request);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("本机 Hub 正忙，笔记工具稍后重试".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }

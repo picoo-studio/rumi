@@ -279,6 +279,13 @@ pub enum ClientMsg {
         deployment: Option<DeploymentState>,
     },
     Tasks,
+    /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
+    Note {
+        id: String,
+        action: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
     /// 最近删除：只在用户翻「最近删除」这一档时按需取，不随常规任务快照推送。
     /// 软删卡有百来条，放进每次快照会把推送撑大一个量级。
     DeletedTasks,
@@ -696,6 +703,14 @@ pub enum ServerMsg {
         tasks: Vec<Task>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<TaskPool>,
+    },
+    /// 笔记工具回执：按请求 id 对齐。
+    NoteResult {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
     DeletedTasks {

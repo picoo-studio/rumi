@@ -69,6 +69,8 @@ pub(super) struct State {
     /// 上次扫笔记目录的时刻。列表每帧都画，扫一次要 readdir + stat 200 个文件。
     refreshed_at: Option<Instant>,
     content_cache: Option<(String, i64, Result<String, String>)>,
+    /// 连上 hub 时读远端笔记；断开回退本机目录。
+    pub remote: bool,
 }
 
 impl State {
@@ -122,9 +124,7 @@ impl State {
         let bodies = &self.bodies;
         self.entries.iter().filter(move |entry| {
             if scope {
-                let body = bodies
-                    .get(stem(&entry.name))
-                    .map(|(_, body)| body.as_str());
+                let body = bodies.get(stem(&entry.name)).map(|(_, body)| body.as_str());
                 return search_matches(query, &entry.name, body);
             }
             filter.matches(&entry.name)
@@ -135,7 +135,11 @@ impl State {
     /// 查询非空时把正文读进索引（按 mtime 增量）。目录扫描已按秒节流，
     /// 首次搜一遍几十篇在毫秒级，之后每次只比 mtime，不动盘。
     fn ensure_bodies(&mut self) {
-        self.ensure_bodies_in(&notes_dir());
+        if self.remote {
+            self.ensure_bodies_remote();
+        } else {
+            self.ensure_bodies_in(&notes_dir());
+        }
     }
 
     /// 同上，换一个笔记目录：单测拿临时目录走同一条读盘路径，不用碰全局 `data_dir`。
@@ -165,6 +169,32 @@ impl State {
         }
     }
 
+    fn ensure_bodies_remote(&mut self) {
+        if !self.searching_scope() {
+            return;
+        }
+        let alive: std::collections::HashSet<&str> =
+            self.entries.iter().map(|entry| stem(&entry.name)).collect();
+        self.bodies.retain(|key, _| alive.contains(key.as_str()));
+        let stale: Vec<(String, i64)> = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let key = stem(&entry.name);
+                match self.bodies.get(key) {
+                    Some((mtime, _)) if *mtime == entry.mtime => None,
+                    _ => Some((key.to_string(), entry.mtime)),
+                }
+            })
+            .collect();
+        for (key, mtime) in stale {
+            let Ok(content) = crate::agent::tools::note::read_note_for_ui(true, &key) else {
+                continue;
+            };
+            self.bodies.insert(key, (mtime, content.to_lowercase()));
+        }
+    }
+
     /// 单篇是否命中当前搜索词：正文优先取索引，索引没有就地读一次（跳转进来时用）。
     fn matches_query(&mut self, name: &str) -> bool {
         if !self.searching_scope() {
@@ -177,8 +207,9 @@ impl State {
                 .iter()
                 .find(|entry| same_note(&entry.name, name))
                 .map_or(0, |entry| entry.mtime);
-            if let Ok((_, content)) = crate::agent::tools::note::read_note(&notes_dir(), &key) {
-                self.bodies.insert(key.clone(), (mtime, content.to_lowercase()));
+            if let Ok(content) = crate::agent::tools::note::read_note_for_ui(self.remote, &key) {
+                self.bodies
+                    .insert(key.clone(), (mtime, content.to_lowercase()));
             }
         }
         let body = self.bodies.get(&key).map(|(_, body)| body.as_str());
@@ -481,11 +512,7 @@ pub(super) fn refresh(state: &mut State) {
         return;
     }
     state.refreshed_at = Some(Instant::now());
-    let dir = crate::data_dir()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None))
-        .join("notes");
-    let (notes, total) = match crate::agent::tools::note::list_notes_with_total(&dir) {
+    let (notes, total) = match crate::agent::tools::note::list_notes_for_ui(state.remote) {
         Ok(pair) => pair,
         Err(_) => return,
     };
@@ -596,8 +623,7 @@ fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
             return cached.clone();
         }
     }
-    let result = crate::agent::tools::note::read_note(&notes_dir(), stem(&entry.name))
-        .map(|(_, content)| content);
+    let result = crate::agent::tools::note::read_note_for_ui(state.remote, stem(&entry.name));
     state.content_cache = Some((entry.name.clone(), entry.mtime, result.clone()));
     result
 }
@@ -930,7 +956,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         for link in declared {
             let row = lines.len();
             let text = format!("› {}", dict_link_label(&link));
-            let cell_width = unicode_width::UnicodeWidthStr::width(text.as_str()).min(u16::MAX as usize) as u16;
+            let cell_width =
+                unicode_width::UnicodeWidthStr::width(text.as_str()).min(u16::MAX as usize) as u16;
             lines.push(Line::from(Span::styled(
                 text,
                 Style::default()
@@ -1235,7 +1262,6 @@ fn fit_plain(text: &str, max: usize) -> String {
     out
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1264,7 +1290,8 @@ mod tests {
             .iter()
             .find(|entry| same_note(&entry.name, name))
             .map_or(0, |entry| entry.mtime);
-        st.bodies.insert(stem(name).to_string(), (mtime, text.to_string()));
+        st.bodies
+            .insert(stem(name).to_string(), (mtime, text.to_string()));
     }
 
     fn names(st: &State) -> Vec<String> {

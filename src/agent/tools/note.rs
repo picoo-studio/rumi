@@ -9,12 +9,35 @@
 //! `rename`/`merge` 会同步其他笔记里对旧名的引用；`delete` 只列出仍引用它的笔记，不自动改。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use std::{net::IpAddr, str::FromStr};
 
+use rumi_core::client::Client;
+use rumi_core::protocol::{ClientMsg, ServerMsg};
 use serde_json::{json, Value};
 
 use crate::agent::rule_notes;
 
 pub struct Note;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Connection {
+    host: String,
+    port: u16,
+    token: String,
+}
+
+pub(crate) type HubDispatch = Arc<dyn Fn(NoteToolRequest) -> Result<Value, String> + Send + Sync>;
+static HUB_DISPATCH: Mutex<Option<HubDispatch>> = Mutex::new(None);
+static CONNECTION: OnceLock<Connection> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub(crate) struct NoteToolRequest {
+    pub action: String,
+    pub args: Value,
+}
 
 const MAX_NAME_BYTES: usize = 120;
 /// 单篇硬上限：notes 是注入与召回层，不是存储层；大块文本放工作区文件。
@@ -41,6 +64,38 @@ fn data_dir() -> PathBuf {
 
 pub(crate) fn notes_dir() -> PathBuf {
     data_dir().join("notes")
+}
+
+pub(crate) fn configure(host: &str, port: u16, token: &str) {
+    CONNECTION.get_or_init(|| Connection {
+        host: normalize_host(host),
+        port,
+        token: token.into(),
+    });
+}
+
+fn normalize_host(host: &str) -> String {
+    let host = host.trim().trim_matches(['[', ']']).to_string();
+    if IpAddr::from_str(&host).is_ok_and(|ip| ip.is_unspecified()) {
+        "127.0.0.1".into()
+    } else {
+        host
+    }
+}
+
+pub(crate) fn install_hub_dispatch(dispatch: HubDispatch) {
+    *HUB_DISPATCH.lock().unwrap() = Some(dispatch);
+}
+
+pub(crate) fn clear_hub_dispatch() {
+    HUB_DISPATCH.lock().unwrap().take();
+}
+
+pub(crate) fn request_local(request: NoteToolRequest) -> Result<Value, String> {
+    let Some(dispatch) = HUB_DISPATCH.lock().unwrap().clone() else {
+        return Err("本机 Hub 未就绪，rumi_note 不可用".into());
+    };
+    dispatch(request)
 }
 
 /// 笔记名规则：字母或数字开头（天然排除 `.` 开头的隐藏文件与 `..`），
@@ -868,6 +923,311 @@ fn sync_task_links(old: &str, new: &str) -> usize {
     crate::dispatch_log::task::rewrite_note_links(data, old, new)
 }
 
+fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("rumi_note 需要 action：write|edit|rename|merge|delete|list|get")?;
+    match action {
+        "write" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note write 需要 name")?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or("rumi_note write 需要 content")?;
+            let existed = notes.join(file_name(name)).is_file();
+            if !existed && notes_stats(notes).count >= MAX_NOTES {
+                return Err(format!(
+                    "notes 已有 {MAX_NOTES} 篇，达到硬上限；请归档或删除后再新建"
+                ));
+            }
+            let path = write_note(notes, name, content)?;
+            let mut out = json!({
+                "ok": true,
+                "path": crate::short_path(&path),
+                "created": !existed,
+                "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            });
+            attach_warnings(&mut out, notes, name, content.len());
+            Ok(out)
+        }
+        "edit" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note edit 需要 name")?;
+            let old_text = args
+                .get("old_text")
+                .and_then(Value::as_str)
+                .ok_or("rumi_note edit 需要 old_text")?;
+            let new_text = args
+                .get("new_text")
+                .and_then(Value::as_str)
+                .ok_or("rumi_note edit 需要 new_text")?;
+            let (path, bytes) = edit_note(notes, name, old_text, new_text)?;
+            let mut out = json!({
+                "ok": true,
+                "path": crate::short_path(&path),
+                "bytes": bytes,
+                "created": false,
+            });
+            attach_warnings(&mut out, notes, name, bytes);
+            Ok(out)
+        }
+        "rename" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note rename 需要 name")?;
+            let new_name = args
+                .get("new_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note rename 需要 new_name")?;
+            let (from, to, updated_refs) = rename_note(notes, name, new_name)?;
+            let task_links = sync_task_links(stem(&file_name(name)), stem(&file_name(new_name)));
+            Ok(json!({
+                "ok": true,
+                "from": file_name(name),
+                "to": file_name(new_name),
+                "from_path": crate::short_path(&from),
+                "path": crate::short_path(&to),
+                "updated_refs": updated_refs,
+                "updated_task_links": task_links,
+            }))
+        }
+        "merge" => {
+            let sources = parse_sources(args.get("sources"))?;
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note merge 需要 target")?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or("rumi_note merge 需要 content")?;
+            let (path, deleted, updated_refs) = merge_notes(notes, &sources, target, content)?;
+            let target_stem = stem(&file_name(target)).to_string();
+            let task_links: usize = sources
+                .iter()
+                .map(|source| sync_task_links(stem(&file_name(source)), &target_stem))
+                .sum();
+            let mut out = json!({
+                "ok": true,
+                "path": crate::short_path(&path),
+                "target": file_name(target),
+                "deleted": deleted,
+                "updated_refs": updated_refs,
+                "updated_task_links": task_links,
+            });
+            attach_warnings(&mut out, notes, target, content.len());
+            Ok(out)
+        }
+        "delete" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note delete 需要 name")?;
+            let (path, referenced_by) = delete_note(notes, name)?;
+            Ok(json!({
+                "ok": true,
+                "deleted": file_name(name),
+                "path": crate::short_path(&path),
+                "referenced_by": referenced_by,
+            }))
+        }
+        "get" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("rumi_note get 需要 name")?;
+            let (path, content) = read_note(notes, name)?;
+            Ok(json!({
+                "name": file_name(name),
+                "path": crate::short_path(&path),
+                "content": content,
+            }))
+        }
+        "list" => list_action_in(notes),
+        other => Err(format!(
+            "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get"
+        )),
+    }
+}
+
+fn is_remote_unavailable(error: &str) -> bool {
+    [
+        "连接 Hub 失败：",
+        "Hub 登录读取失败：",
+        "Hub 已断开",
+        "Hub 未确认",
+        "rumi_note 操作超时",
+    ]
+    .iter()
+    .any(|token| error.contains(token))
+}
+
+fn request_remote(request: NoteToolRequest) -> Result<Value, String> {
+    let connection = CONNECTION
+        .get()
+        .ok_or("当前进程没有 Rumi 连接，rumi_note 不可用")?;
+    let host = connection.host.clone();
+    let port = connection.port;
+    let token = connection.token.clone();
+    super::run_async_in_new_thread(
+        "rumi_note 运行时创建失败",
+        "rumi_note 线程异常退出",
+        move || request_remote_inner(host, port, token, request),
+    )
+}
+
+async fn request_remote_inner(
+    host: String,
+    port: u16,
+    token: String,
+    request: NoteToolRequest,
+) -> Result<Value, String> {
+    tokio::time::timeout(WAIT, async {
+        let mut client = Client::connect_silent(&host, port, &token)
+            .await
+            .map_err(|error| format!("连接 Hub 失败：{error}"))?;
+        match client.recv().await {
+            Some(Ok(ServerMsg::Ok { .. })) => {}
+            Some(Ok(ServerMsg::Err { message })) => return Err(message),
+            Some(Ok(_)) => return Err("Hub 未确认 rumi_note 登录".into()),
+            Some(Err(error)) => return Err(format!("Hub 登录读取失败：{error}")),
+            None => return Err("Hub 已断开，未取得登录回执".into()),
+        }
+        let id = rumi_core::protocol::nid();
+        client
+            .send(ClientMsg::Note {
+                id: id.clone(),
+                action: request.action,
+                args: request.args,
+            })
+            .await
+            .map_err(|error| format!("笔记请求写出失败：{error}"))?;
+        loop {
+            match client.recv().await {
+                Some(Ok(ServerMsg::NoteResult {
+                    id: rid,
+                    result,
+                    error,
+                })) if rid == id => {
+                    if let Some(message) = error {
+                        return Err(message);
+                    }
+                    return Ok(result.unwrap_or_else(|| json!({})));
+                }
+                Some(Ok(ServerMsg::Err { message })) => return Err(message),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(format!("Hub 响应读取失败：{error}")),
+                None => return Err("Hub 已断开，未取得笔记回执".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "rumi_note 操作超时，结果未知；请稍后重试".to_string())?
+}
+
+fn execute_routed(args: &Value, prefer_remote: bool) -> Result<Value, String> {
+    if prefer_remote {
+        let request = NoteToolRequest {
+            action: args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            args: args.clone(),
+        };
+        if HUB_DISPATCH.lock().unwrap().is_some() {
+            return request_local(request);
+        }
+        if CONNECTION.get().is_some() {
+            match request_remote(request) {
+                Ok(result) => return Ok(result),
+                Err(error) if !is_remote_unavailable(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+    execute_action_in(&notes_dir(), args)
+}
+
+pub(crate) fn execute_request_in(
+    data: &Path,
+    mut request: NoteToolRequest,
+) -> Result<Value, String> {
+    if request
+        .args
+        .get("action")
+        .and_then(Value::as_str)
+        .is_none_or(|action| action.is_empty())
+    {
+        request.args["action"] = Value::String(request.action);
+    }
+    execute_action_in(&data.join("notes"), &request.args)
+}
+
+pub(crate) fn list_notes_for_ui(remote: bool) -> Result<(Vec<NoteEntry>, usize), String> {
+    if !remote {
+        return list_notes_with_total(&notes_dir());
+    }
+    let out = execute_routed(&json!({"action":"list"}), true)?;
+    let notes = out
+        .get("notes")
+        .and_then(Value::as_array)
+        .ok_or("远端笔记列表缺少 notes")?;
+    let total = out
+        .get("total")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(notes.len());
+    let mut entries = Vec::with_capacity(notes.len());
+    for item in notes {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("远端笔记列表字段无效：name")?;
+        let bytes = item
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .ok_or("远端笔记列表字段无效：bytes")?;
+        let mtime = item
+            .get("mtime")
+            .and_then(Value::as_i64)
+            .ok_or("远端笔记列表字段无效：mtime")?;
+        let priority = item.get("priority").and_then(Value::as_i64).unwrap_or(0);
+        entries.push(NoteEntry {
+            name: name.to_string(),
+            bytes,
+            mtime,
+            priority,
+        });
+    }
+    Ok((entries, total))
+}
+
+pub(crate) fn read_note_for_ui(remote: bool, name: &str) -> Result<String, String> {
+    if !remote {
+        return read_note(&notes_dir(), name).map(|(_, content)| content);
+    }
+    let out = execute_routed(&json!({"action":"get","name":name}), true)?;
+    out.get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "远端笔记回执缺少 content".to_string())
+}
+
 impl super::Tool for Note {
     fn name(&self) -> &'static str {
         "rumi_note"
@@ -921,152 +1281,15 @@ impl super::Tool for Note {
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or("rumi_note 需要 action：write|edit|rename|merge|delete|list|get")?;
-        let notes = notes_dir();
-        match action {
-            "write" => {
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note write 需要 name")?;
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or("rumi_note write 需要 content")?;
-                let existed = notes.join(file_name(name)).is_file();
-                if !existed && notes_stats(&notes).count >= MAX_NOTES {
-                    return Err(format!(
-                        "notes 已有 {MAX_NOTES} 篇，达到硬上限；请归档或删除后再新建"
-                    ));
-                }
-                let path = write_note(&notes, name, content)?;
-                let mut out = json!({
-                    "ok": true,
-                    "path": crate::short_path(&path),
-                    "created": !existed,
-                    "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                });
-                attach_warnings(&mut out, &notes, name, content.len());
-                Ok(out)
-            }
-            "edit" => {
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note edit 需要 name")?;
-                let old_text = args
-                    .get("old_text")
-                    .and_then(Value::as_str)
-                    .ok_or("rumi_note edit 需要 old_text")?;
-                let new_text = args
-                    .get("new_text")
-                    .and_then(Value::as_str)
-                    .ok_or("rumi_note edit 需要 new_text")?;
-                let (path, bytes) = edit_note(&notes, name, old_text, new_text)?;
-                let mut out = json!({
-                    "ok": true,
-                    "path": crate::short_path(&path),
-                    "bytes": bytes,
-                    "created": false,
-                });
-                attach_warnings(&mut out, &notes, name, bytes);
-                Ok(out)
-            }
-            "rename" => {
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note rename 需要 name")?;
-                let new_name = args
-                    .get("new_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note rename 需要 new_name")?;
-                let (from, to, updated_refs) = rename_note(&notes, name, new_name)?;
-                let task_links =
-                    sync_task_links(stem(&file_name(name)), stem(&file_name(new_name)));
-                Ok(json!({
-                    "ok": true,
-                    "from": file_name(name),
-                    "to": file_name(new_name),
-                    "from_path": crate::short_path(&from),
-                    "path": crate::short_path(&to),
-                    "updated_refs": updated_refs,
-                    "updated_task_links": task_links,
-                }))
-            }
-            "merge" => {
-                let sources = parse_sources(args.get("sources"))?;
-                let target = args
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note merge 需要 target")?;
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or("rumi_note merge 需要 content")?;
-                let (path, deleted, updated_refs) = merge_notes(&notes, &sources, target, content)?;
-                let target_stem = stem(&file_name(target)).to_string();
-                let task_links: usize = sources
-                    .iter()
-                    .map(|source| sync_task_links(stem(&file_name(source)), &target_stem))
-                    .sum();
-                let mut out = json!({
-                    "ok": true,
-                    "path": crate::short_path(&path),
-                    "target": file_name(target),
-                    "deleted": deleted,
-                    "updated_refs": updated_refs,
-                    "updated_task_links": task_links,
-                });
-                attach_warnings(&mut out, &notes, target, content.len());
-                Ok(out)
-            }
-            "delete" => {
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note delete 需要 name")?;
-                let (path, referenced_by) = delete_note(&notes, name)?;
-                Ok(json!({
-                    "ok": true,
-                    "deleted": file_name(name),
-                    "path": crate::short_path(&path),
-                    "referenced_by": referenced_by,
-                }))
-            }
-            "get" => {
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("rumi_note get 需要 name")?;
-                let (path, content) = read_note(&notes, name)?;
-                Ok(json!({
-                    "name": file_name(name),
-                    "path": crate::short_path(&path),
-                    "content": content,
-                }))
-            }
-            "list" => list_action_in(&notes),
-            other => Err(format!(
-                "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get"
-            )),
-        }
+        execute_routed(args, true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rumi_core::client::Client;
+    use rumi_core::protocol::{ClientMsg, ServerMsg};
 
     fn temp_notes(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-note-{tag}-{}", std::process::id()));
@@ -1082,11 +1305,144 @@ mod tests {
         let body = format!("## 1 探针\n\n{}", "填充正文。".repeat(600));
         std::fs::write(notes.join("R-探针.md"), &body).expect("写笔记");
         let bytes = body.len();
-        assert!(bytes > 5 * 1024 && bytes < MAX_CONTENT_BYTES, "样本要落在两条线之间：{bytes}");
+        assert!(
+            bytes > 5 * 1024 && bytes < MAX_CONTENT_BYTES,
+            "样本要落在两条线之间：{bytes}"
+        );
         let warns = write_warnings(&notes, "R-探针", bytes);
         assert!(
             warns.iter().any(|warn| warn.contains("5KB")),
             "过 5KB 就该提示拆篇：{warns:?}"
         );
+    }
+
+    #[test]
+    fn write_edit_list_get_roundtrip_keeps_behavior() {
+        let notes = temp_notes("roundtrip");
+        execute_action_in(
+            &notes,
+            &json!({
+                "action":"write",
+                "name":"P-共享笔记",
+                "content":"第一版"
+            }),
+        )
+        .expect("write");
+
+        execute_action_in(
+            &notes,
+            &json!({
+                "action":"edit",
+                "name":"P-共享笔记",
+                "old_text":"第一版",
+                "new_text":"第二版"
+            }),
+        )
+        .expect("edit");
+
+        let listed = execute_action_in(&notes, &json!({"action":"list"})).expect("list");
+        let names: Vec<_> = listed
+            .get("notes")
+            .and_then(Value::as_array)
+            .expect("notes")
+            .iter()
+            .filter_map(|item| item.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"P-共享笔记.md"));
+
+        let got = execute_action_in(
+            &notes,
+            &json!({
+                "action":"get",
+                "name":"P-共享笔记"
+            }),
+        )
+        .expect("get");
+        assert_eq!(got.get("content").and_then(Value::as_str), Some("第二版"));
+    }
+
+    async fn wait_login(client: &mut Client) {
+        match client.recv().await {
+            Some(Ok(ServerMsg::Ok { .. })) => {}
+            other => panic!("登录回执异常: {other:?}"),
+        }
+    }
+
+    async fn wait_note_result(client: &mut Client, id: &str) -> Value {
+        loop {
+            match client.recv().await {
+                Some(Ok(ServerMsg::NoteResult {
+                    id: rid,
+                    result,
+                    error,
+                })) if rid == id => {
+                    if let Some(error) = error {
+                        panic!("note 回执报错: {error}");
+                    }
+                    return result.expect("note 回执缺结果");
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("读取 hub 回执失败: {error}"),
+                None => panic!("hub 连接提前断开"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_note_roundtrip_across_two_clients() {
+        let data = temp_notes("hub-roundtrip");
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .expect("启动 hub");
+        let port = hub.addr.port();
+
+        let mut a = Client::connect_silent("127.0.0.1", port, "")
+            .await
+            .expect("A 连接 hub");
+        wait_login(&mut a).await;
+
+        let mut b = Client::connect_silent("127.0.0.1", port, "")
+            .await
+            .expect("B 连接 hub");
+        wait_login(&mut b).await;
+
+        a.send(ClientMsg::Note {
+            id: "a-write".into(),
+            action: "write".into(),
+            args: json!({"action":"write","name":"P-共享","content":"跨端内容"}),
+        })
+        .await
+        .expect("A 写 note");
+        let _ = wait_note_result(&mut a, "a-write").await;
+
+        b.send(ClientMsg::Note {
+            id: "b-list".into(),
+            action: "list".into(),
+            args: json!({"action":"list"}),
+        })
+        .await
+        .expect("B list note");
+        let listed = wait_note_result(&mut b, "b-list").await;
+        let names: Vec<_> = listed
+            .get("notes")
+            .and_then(Value::as_array)
+            .expect("notes")
+            .iter()
+            .filter_map(|item| item.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"P-共享.md"), "B 端应看见 A 写入");
+
+        b.send(ClientMsg::Note {
+            id: "b-get".into(),
+            action: "get".into(),
+            args: json!({"action":"get","name":"P-共享"}),
+        })
+        .await
+        .expect("B get note");
+        let got = wait_note_result(&mut b, "b-get").await;
+        assert_eq!(got.get("content").and_then(Value::as_str), Some("跨端内容"));
+
+        assert!(data.join("notes").join("P-共享.md").exists());
+        hub.shutdown().await;
     }
 }
