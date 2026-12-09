@@ -158,7 +158,7 @@ async fn load_one(
     used_names: &mut HashSet<String>,
 ) -> Result<(Vec<DynamicTool>, rig_rmcp::McpConnection, Vec<String>), String> {
     let timeouts = cfg.timeouts()?;
-    let connection = connect(cfg, &timeouts).await?;
+    let connection = connect(server, cfg, &timeouts).await?;
     let mut out = Vec::new();
     let tools = tokio::time::timeout(timeouts.list_tools, connection.tools())
         .await
@@ -246,6 +246,7 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 }
 
 async fn connect(
+    server: &str,
     cfg: &ServerConfig,
     timeouts: &ServerTimeouts,
 ) -> Result<rig_rmcp::McpConnection, String> {
