@@ -249,6 +249,12 @@ const LIST_MIN_COLS: u16 = 24;
 const LIST_MAX_COLS: u16 = 56;
 /// 列表与详情之间的空白列数。
 const PANE_GAP: u16 = 3;
+/// Notes 会话形态：整体左右只留 1 列外边距。
+const NOTES_CHAT_OUTER_GUTTER: u16 = 1;
+/// Notes 会话列宽（窄屏自动收缩）。
+const NOTES_CHAT_COLS: u16 = 80;
+/// 详情区左右固定留白。
+const DETAIL_SIDE_GUTTER: u16 = 4;
 /// 「最近删除」这一档的组标题：标题行同时是分类标签的落点，没有标题就没有翻档入口。
 const RECENTLY_DELETED: &str = "最近删除";
 /// 详情至少保留的列数；空间不够时优先压缩列表。
@@ -2382,8 +2388,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.pane_mode = PaneMode::Split;
     }
     let content = inner;
+    let mut notes_chat_column = Rect::default();
     let (list_column, detail_column) = match ui.tasks.pane_mode {
-        PaneMode::Split | PaneMode::NotesChat => {
+        PaneMode::Split => {
             let list_width = list_column_width(content.width);
             let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
             let columns = Layout::default()
@@ -2395,6 +2402,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ])
                 .split(content);
             (columns[0], columns[2])
+        }
+        PaneMode::NotesChat => {
+            let (detail, chat) = notes_chat_columns(content);
+            notes_chat_column = chat;
+            (Rect::default(), detail)
         }
         PaneMode::ListOnly => (content, Rect::default()),
         PaneMode::DetailOnly => (Rect::default(), fullscreen_detail_column(content)),
@@ -2620,7 +2632,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.list_max = 0;
         ui.tasks.offset = 0;
     }
-    if !sections[0].is_empty() {
+    if !notes_chat_column.is_empty() {
+        draw_notes_chat(frame, ui, notes_chat_column);
+    } else if !sections[0].is_empty() {
         let notes_list = draw_section_chrome(
             frame,
             ui,
@@ -2628,11 +2642,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
-        if notes_chat_mode(ui) {
-            draw_notes_chat(frame, ui, notes_list);
-        } else {
-            super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
-        }
+        super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
     }
     if !sections[2].is_empty() {
         let cron_list = draw_section_chrome(
@@ -3506,16 +3516,45 @@ fn styled_step_prefix(prefix: &str, style: Style, connector_style: Style) -> Vec
 }
 
 fn fullscreen_detail_column(content: Rect) -> Rect {
-    if content.width < 48 {
+    if content.width <= DETAIL_SIDE_GUTTER.saturating_mul(2) {
         return content;
     }
-    let gutter = (content.width / 24).clamp(2, 8);
-    let usable = content.width.saturating_sub(gutter.saturating_mul(2));
-    let width = usable.min(132).max(24);
-    let x = content.x + (content.width.saturating_sub(width)) / 2;
+    let width = content
+        .width
+        .saturating_sub(DETAIL_SIDE_GUTTER.saturating_mul(2));
     Rect {
-        x,
+        x: content.x + DETAIL_SIDE_GUTTER,
         width,
+        ..content
+    }
+}
+
+fn notes_chat_columns(content: Rect) -> (Rect, Rect) {
+    let area = inset_horizontal(content, NOTES_CHAT_OUTER_GUTTER);
+    if area.is_empty() {
+        return (Rect::default(), Rect::default());
+    }
+    let chat_width = area.width.min(NOTES_CHAT_COLS);
+    let chat_x = area.x + area.width.saturating_sub(chat_width);
+    let chat = Rect {
+        x: chat_x,
+        width: chat_width,
+        ..area
+    };
+    let left = Rect {
+        width: chat_x.saturating_sub(area.x),
+        ..area
+    };
+    (fullscreen_detail_column(left), chat)
+}
+
+fn inset_horizontal(content: Rect, gutter: u16) -> Rect {
+    if content.width <= gutter.saturating_mul(2) {
+        return Rect::default();
+    }
+    Rect {
+        x: content.x + gutter,
+        width: content.width.saturating_sub(gutter.saturating_mul(2)),
         ..content
     }
 }
@@ -4850,5 +4889,40 @@ mod tests {
                 .any(|span| span.style.add_modifier.contains(Modifier::BOLD)),
             "追问句本体加粗"
         );
+    }
+
+    #[test]
+    fn fullscreen_detail_column_uses_fixed_four_cols_per_side() {
+        let content = Rect::new(10, 2, 60, 20);
+        let got = fullscreen_detail_column(content);
+        assert_eq!(got.x, 14);
+        assert_eq!(got.width, 52);
+        assert_eq!(got.y, content.y);
+        assert_eq!(got.height, content.height);
+    }
+
+    #[test]
+    fn notes_chat_columns_pin_80_col_chat_to_right_with_outer_gutter() {
+        let content = Rect::new(0, 0, 140, 30);
+        let (detail, chat) = notes_chat_columns(content);
+        assert_eq!(chat.x, 59, "右侧会话贴边，外侧仅 1 列");
+        assert_eq!(chat.width, 80);
+        assert_eq!(chat.right(), content.right().saturating_sub(1));
+        assert_eq!(
+            chat.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
+            78,
+            "会话正文与滚动条之间保留 1 列"
+        );
+        assert_eq!(detail.x, 5, "左侧详情区额外内缩 4 列");
+        assert_eq!(detail.width, 50);
+    }
+
+    #[test]
+    fn notes_chat_columns_shrink_chat_on_narrow_screen() {
+        let content = Rect::new(0, 0, 60, 18);
+        let (detail, chat) = notes_chat_columns(content);
+        assert_eq!(chat.x, 1);
+        assert_eq!(chat.width, 58);
+        assert!(detail.is_empty());
     }
 }
