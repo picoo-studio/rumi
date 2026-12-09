@@ -166,7 +166,7 @@ enum PaneMode {
     #[default]
     Split,
     DetailOnly,
-    NotesChat,
+    DetailChat,
 }
 
 struct Plan {
@@ -253,6 +253,10 @@ const PANE_GAP: u16 = 3;
 const RECENTLY_DELETED: &str = "最近删除";
 /// 详情至少保留的列数；空间不够时优先压缩列表。
 const DETAIL_MIN_COLS: u16 = 36;
+/// 全屏详情下右侧聊天区占比与最小宽度。
+const CHAT_PERCENT: u16 = 36;
+const CHAT_MIN_COLS: u16 = 32;
+const DETAIL_CHAT_MIN_COLS: u16 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListRow {
@@ -854,14 +858,14 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
 
 pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
     if right {
-        if ui.tasks.pane_mode == PaneMode::NotesChat {
-            ui.tasks.pane_mode = PaneMode::Split;
+        if ui.tasks.pane_mode == PaneMode::DetailOnly && can_open_detail_chat(ui) {
+            ui.tasks.pane_mode = PaneMode::DetailChat;
+            return;
         }
+        cycle_pane_key(ui, true);
         return;
     }
-    if note_focused(ui) && ui.tasks.notes.selected.is_some() {
-        ui.tasks.pane_mode = PaneMode::NotesChat;
-    }
+    cycle_pane_key(ui, false);
 }
 
 pub(super) fn cycle_pane_key(ui: &mut UiState, right: bool) {
@@ -870,7 +874,7 @@ pub(super) fn cycle_pane_key(ui: &mut UiState, right: bool) {
         (PaneMode::Split, false) => PaneMode::ListOnly,
         (PaneMode::ListOnly, true) => PaneMode::Split,
         (PaneMode::DetailOnly, false) => PaneMode::Split,
-        (PaneMode::NotesChat, _) => PaneMode::Split,
+        (PaneMode::DetailChat, _) => PaneMode::DetailOnly,
         (mode, _) => mode,
     };
 }
@@ -1879,15 +1883,12 @@ pub(super) fn note_focused(ui: &UiState) -> bool {
 }
 
 pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
-    ui.tasks.page == Page::Tasks
-        && ui.tasks.pane_mode == PaneMode::NotesChat
-        && ui.tasks.focus == ListFocus::Notes
-        && ui.tasks.notes.selected.is_some()
+    ui.tasks.page == Page::Tasks && ui.tasks.pane_mode == PaneMode::DetailChat
 }
 
 pub(super) fn leave_notes_chat(ui: &mut UiState) {
-    if ui.tasks.pane_mode == PaneMode::NotesChat {
-        ui.tasks.pane_mode = PaneMode::Split;
+    if ui.tasks.pane_mode == PaneMode::DetailChat {
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
     }
 }
 
@@ -2111,7 +2112,10 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
 }
 
 pub(super) fn note_chat_sent(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
-    if !notes_chat_mode(ui) {
+    if !notes_chat_mode(ui)
+        || ui.tasks.focus != ListFocus::Notes
+        || ui.tasks.notes.selected.is_none()
+    {
         return;
     }
     let Some(task_id) = ui.tasks.selected.clone() else {
@@ -2312,46 +2316,61 @@ fn list_column_width(total: u16) -> u16 {
         .min(remaining)
 }
 
+fn can_open_detail_chat(ui: &UiState) -> bool {
+    ui.tasks.page == Page::Tasks
+        && matches!(
+            ui.tasks.focus,
+            ListFocus::Tasks | ListFocus::Cron | ListFocus::Notes
+        )
+}
+
+fn split_detail_chat_columns(total: Rect) -> (Rect, Rect) {
+    if total.is_empty() {
+        return (Rect::default(), Rect::default());
+    }
+    if total.width <= PANE_GAP + DETAIL_CHAT_MIN_COLS + 1 {
+        return (total, Rect::default());
+    }
+    let remaining = total.width.saturating_sub(PANE_GAP);
+    if remaining <= DETAIL_CHAT_MIN_COLS {
+        return (total, Rect::default());
+    }
+    let max_chat = remaining.saturating_sub(DETAIL_CHAT_MIN_COLS);
+    let desired = remaining.saturating_mul(CHAT_PERCENT) / 100;
+    let chat_width = desired.clamp(CHAT_MIN_COLS.min(max_chat.max(1)), max_chat.max(1));
+    let gap = PANE_GAP.min(total.width.saturating_sub(chat_width));
+    let left_width = total.width.saturating_sub(gap).saturating_sub(chat_width);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(left_width),
+            Constraint::Length(gap),
+            Constraint::Length(chat_width),
+        ])
+        .split(total);
+    (columns[0], columns[2])
+}
+
 fn draw_notes_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let title = super::notes::active_note(ui)
-        .map(|name| super::notes::stem(&name).to_string())
-        .unwrap_or_else(|| "未选中笔记".to_string());
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("  {title}"),
-            Style::default()
-                .fg(ui.palette.mist)
-                .add_modifier(Modifier::BOLD),
-        ))),
-        Rect { height: 1, ..area },
-    );
-    let body = Rect {
-        y: area.y.saturating_add(1),
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    if body.is_empty() {
-        return;
-    }
-    let mut composer_lines = super::composer::lines(ui, body.width.max(1) as usize);
+    let mut composer_lines = super::composer::lines(ui, area.width.max(1) as usize);
     if composer_lines.len() > super::composer::INPUT_MAX_ROWS {
         composer_lines =
             composer_lines.split_off(composer_lines.len() - super::composer::INPUT_MAX_ROWS);
     }
     let composer_rows = composer_lines.len().max(1) as u16;
-    let input_height = composer_rows.min(body.height);
-    let transcript_height = body.height.saturating_sub(input_height);
+    let input_height = composer_rows.min(area.height);
+    let transcript_height = area.height.saturating_sub(input_height);
     let transcript_area = Rect {
         height: transcript_height,
-        ..body
+        ..area
     };
     let input_area = Rect {
-        y: body.y.saturating_add(transcript_height),
+        y: area.y.saturating_add(transcript_height),
         height: input_height,
-        ..body
+        ..area
     };
     super::frame::draw_panel(frame, ui, transcript_area);
     if !input_area.is_empty() {
@@ -2376,14 +2395,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.pending_filter = super::task_view::Filter::Active;
     }
     reconcile_ruminations(ui, &records);
-    if ui.tasks.pane_mode == PaneMode::NotesChat
-        && !(ui.tasks.focus == ListFocus::Notes && ui.tasks.notes.selected.is_some())
-    {
-        ui.tasks.pane_mode = PaneMode::Split;
+    if ui.tasks.pane_mode == PaneMode::DetailChat && !can_open_detail_chat(ui) {
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
     }
     let content = inner;
-    let (list_column, detail_column) = match ui.tasks.pane_mode {
-        PaneMode::Split | PaneMode::NotesChat => {
+    let (list_column, raw_detail_column) = match ui.tasks.pane_mode {
+        PaneMode::Split => {
             let list_width = list_column_width(content.width);
             let gap = PANE_GAP.min(content.width.saturating_sub(list_width));
             let columns = Layout::default()
@@ -2397,12 +2414,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             (columns[0], columns[2])
         }
         PaneMode::ListOnly => (content, Rect::default()),
-        PaneMode::DetailOnly => (Rect::default(), fullscreen_detail_column(content)),
+        PaneMode::DetailOnly | PaneMode::DetailChat => {
+            (Rect::default(), fullscreen_detail_column(content))
+        }
     };
-    let detail_column = Rect {
-        y: detail_column.y + detail_column.height.min(1),
-        height: detail_column.height.saturating_sub(1),
-        ..detail_column
+    let raw_detail_column = Rect {
+        y: raw_detail_column.y + raw_detail_column.height.min(1),
+        height: raw_detail_column.height.saturating_sub(1),
+        ..raw_detail_column
+    };
+    let (detail_column, chat_column) = if ui.tasks.pane_mode == PaneMode::DetailChat {
+        split_detail_chat_columns(raw_detail_column)
+    } else {
+        (raw_detail_column, Rect::default())
     };
     let tasks_empty = pending_task_refs(ui, &records).is_empty();
     let cron_empty = ui.tasks.cron.items.is_empty();
@@ -2628,11 +2652,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "Notes",
             ui.tasks.focus == ListFocus::Notes,
         );
-        if notes_chat_mode(ui) {
-            draw_notes_chat(frame, ui, notes_list);
-        } else {
-            super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
-        }
+        super::notes::draw_list(frame, ui, notes_list, ui.tasks.focus == ListFocus::Notes);
     }
     if !sections[2].is_empty() {
         let cron_list = draw_section_chrome(
@@ -2650,10 +2670,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ListFocus::Notes => {
                 let related = ui.tasks.records().to_vec();
                 super::notes::draw_detail(frame, ui, detail_column, &related);
+                if !chat_column.is_empty() {
+                    draw_notes_chat(frame, ui, chat_column);
+                }
                 return;
             }
             ListFocus::Cron => {
                 super::cron::draw_detail(frame, ui, detail_column);
+                if !chat_column.is_empty() {
+                    draw_notes_chat(frame, ui, chat_column);
+                }
                 return;
             }
             ListFocus::Tasks => {}
@@ -2681,6 +2707,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 Paragraph::new(empty).style(Style::default().fg(ui.palette.dim)),
                 paint::detail_inner(detail_column),
             );
+        }
+        if !chat_column.is_empty() {
+            draw_notes_chat(frame, ui, chat_column);
         }
         return;
     };
@@ -2800,6 +2829,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_max = 0;
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
+        if !chat_column.is_empty() {
+            draw_notes_chat(frame, ui, chat_column);
+        }
         return;
     }
     let draft = task
@@ -3448,6 +3480,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
             row += 1;
         }
+    }
+    if !chat_column.is_empty() {
+        draw_notes_chat(frame, ui, chat_column);
     }
 }
 

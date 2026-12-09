@@ -566,14 +566,6 @@ fn room_key_tracked(
                     return false;
                 }
             }
-            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                tasks::cycle_pane_key(ui, false);
-                return false;
-            }
-            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                tasks::cycle_pane_key(ui, true);
-                return false;
-            }
             KeyCode::Left if key.modifiers.is_empty() => {
                 if ui.input.trim().is_empty() {
                     tasks::horizontal_pane_key(ui, false);
