@@ -469,7 +469,10 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
             }
         }
-        ServerMsg::Job { .. } | ServerMsg::Compact { .. } | ServerMsg::McpConfig { .. } => {}
+        ServerMsg::Job { .. }
+        | ServerMsg::Compact { .. }
+        | ServerMsg::McpConfig { .. }
+        | ServerMsg::NoteResult { .. } => {}
         ServerMsg::Compacted { .. } => {}
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }
@@ -703,4 +706,3 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
         View::Dm(peer) => b.scope == Scope::Dm && b.peer.as_deref() == Some(peer.as_str()),
     }
 }
-

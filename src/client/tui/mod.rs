@@ -101,6 +101,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         crate::device_state::Registration::new(&opts.data, "tui").map_err(io::Error::other)?;
     let mut _device_reporter = None;
     crate::agent::tools::task::configure(&opts.host, opts.port, &opts.token);
+    crate::agent::tools::note::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
     let _keys = spawn_keys(tx.clone());
@@ -565,6 +566,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             sx.clone(),
                         ));
                         net_tx = Some(sx);
+                        ui.tasks.notes.remote = true;
                         let notes = tx.clone();
                         tokio::spawn(net_loop(read, write, sr, notes));
                         retain_replayable(&mut queue, &ui.name);
@@ -847,6 +849,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Down(why) => {
                 ui.task_pool = None;
+                ui.tasks.notes.remote = false;
                 commands::restore_pending_sends(&mut ui);
                 let had_voices = !voices.is_empty();
                 if suspend(&mut inflight, &mut side, &mut backgrounds, &mut queue) || had_voices {
@@ -1049,4 +1052,3 @@ fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
         Err(e) => ui.toast = e,
     }
 }
-

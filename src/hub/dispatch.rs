@@ -956,6 +956,13 @@ impl Inner {
         }
     }
 
+    pub(super) fn note_tool_local(
+        &mut self,
+        request: crate::agent::tools::note::NoteToolRequest,
+    ) -> Result<serde_json::Value, String> {
+        crate::agent::tools::note::execute_request_in(&self.data, request)
+    }
+
     fn on_turn_chunk(&mut self, job: &Job, target: &str, result: &str) -> Result<(), String> {
         let meta: TurnChunkMeta =
             serde_json::from_str(target).map_err(|error| format!("全文块元数据不合法：{error}"))?;
@@ -1255,6 +1262,28 @@ impl Inner {
             }
             ClientMsg::TaskAnswer { answer, .. } => {
                 self.submit_task_answer(name, &who, answer);
+            }
+            ClientMsg::Note { id, action, args } => {
+                let result = self
+                    .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args });
+                match result {
+                    Ok(result) => self.send_to(
+                        name,
+                        &ServerMsg::NoteResult {
+                            id,
+                            result: Some(result),
+                            error: None,
+                        },
+                    ),
+                    Err(error) => self.send_to(
+                        name,
+                        &ServerMsg::NoteResult {
+                            id,
+                            result: None,
+                            error: Some(error),
+                        },
+                    ),
+                }
             }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
@@ -2164,6 +2193,24 @@ impl Inner {
             ClientMsg::TaskAnswer { answer, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
                 self.submit_task_answer(name, &who, answer);
+                name.to_string()
+            }
+            ClientMsg::Note { id, action, args } => {
+                let result = self
+                    .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args });
+                let msg = match result {
+                    Ok(result) => ServerMsg::NoteResult {
+                        id,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => ServerMsg::NoteResult {
+                        id,
+                        result: None,
+                        error: Some(error),
+                    },
+                };
+                self.send_to(name, &msg);
                 name.to_string()
             }
             ClientMsg::TaskUpdate {
