@@ -254,7 +254,7 @@ async fn connect(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
-        return connect_stdio(command, &cfg.args, &cfg.env, timeouts).await;
+        return connect_stdio(server, command, &cfg.args, &cfg.env, timeouts).await;
     }
     if let Some(url) = cfg.url.as_deref().filter(|value| !value.trim().is_empty()) {
         return connect_streamable_http(url, &cfg.headers, timeouts).await;
@@ -263,18 +263,24 @@ async fn connect(
 }
 
 async fn connect_stdio(
+    server: &str,
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     timeouts: &ServerTimeouts,
 ) -> Result<rig_rmcp::McpConnection, String> {
     let cmd = which_command(command).unwrap_or_else(|_| tokio::process::Command::new(command));
-    let transport = TokioChildProcess::new(cmd.configure(|process| {
+    // stderr 默认 inherit 会把子进程日志盖到 TUI 终端上；改接数据目录下的
+    // 日志文件保留诊断输出。stdin/stdout 仍是 builder 默认的管道，不动。
+    let stderr = mcp_stderr_stdio(server);
+    let (transport, _stderr) = TokioChildProcess::builder(cmd.configure(|process| {
         process.args(args);
         if !env.is_empty() {
             process.envs(env);
         }
     }))
+    .stderr(stderr)
+    .spawn()
     .map_err(|error| format!("启动 stdio MCP 进程失败：{error}"))?;
     let service = tokio::time::timeout(
         timeouts.connect,
@@ -284,6 +290,42 @@ async fn connect_stdio(
     .map_err(|_| format!("stdio MCP 握手超时（{}ms）", timeouts.connect.as_millis()))?
     .map_err(|error| format!("stdio MCP 握手失败：{error}"))?;
     Ok(rig_rmcp::McpConnection::new(service))
+}
+
+/// stdio MCP 子进程的 stderr 去处：`{data}/logs/mcp-{server}.log` 追加写。
+/// 打不开文件时降级为 null（宁可丢日志也不污染 TUI），并记一条 error.log。
+fn mcp_stderr_stdio(server: &str) -> std::process::Stdio {
+    let dir = crate::data_dir()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| crate::cli::data_dir(None))
+        .join("logs");
+    let name = sanitize_log_name(server);
+    let path = dir.join(format!("mcp-{name}.log"));
+    let opened = std::fs::create_dir_all(&dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    });
+    match opened {
+        Ok(file) => std::process::Stdio::from(file),
+        Err(error) => {
+            crate::log_err_here(&format!(
+                "stdio MCP {server} stderr 日志打开失败（{}）：{error}",
+                path.display()
+            ));
+            std::process::Stdio::null()
+        }
+    }
+}
+
+fn sanitize_log_name(server: &str) -> String {
+    let mut out = String::new();
+    push_token(&mut out, server);
+    if out.is_empty() {
+        out.push_str("unnamed");
+    }
+    out
 }
 
 async fn connect_streamable_http(
