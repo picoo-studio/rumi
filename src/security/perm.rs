@@ -83,7 +83,6 @@ impl PermissionPolicy for Policy {
             }
         }
     }
-
 }
 
 impl Default for Policy {
@@ -99,7 +98,10 @@ pub fn default_policy() -> Policy {
 /// 给人或日志看的当前策略，一行中文。
 pub fn describe(policy: &Policy) -> String {
     match policy {
-        Policy::AllowAll => "未配置工具白名单（permissions 节或 permissions.json），工具调用全部放行（与以前相同）".into(),
+        Policy::AllowAll => {
+            "未配置工具白名单（permissions 节或 permissions.json），工具调用全部放行（与以前相同）"
+                .into()
+        }
         Policy::AllowList { patterns, .. } if patterns.is_empty() => {
             "permissions.json 允许名单是空的，工具调用全部拒绝".into()
         }
@@ -140,7 +142,10 @@ pub fn load(dir: Option<&Path>) -> Policy {
 fn section_policy(value: &Value) -> Policy {
     match parse_value(value) {
         Policy::Broken { message } => Policy::Broken {
-            message: format!("{} 的 permissions 节：{message}", crate::config::CONFIG_FILE),
+            message: format!(
+                "{} 的 permissions 节：{message}",
+                crate::config::CONFIG_FILE
+            ),
         },
         policy => policy,
     }
@@ -898,7 +903,6 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     rec(&pattern, &text)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,7 +1055,10 @@ mod tests {
             "head ~/.zshrc",
             "wc --files0-from=/etc/passwd",
         ] {
-            assert!(session_denial(&policy, command).is_none(), "{command} 应放行");
+            assert!(
+                session_denial(&policy, command).is_none(),
+                "{command} 应放行"
+            );
         }
         assert!(session_denial(&policy, "head README.md").is_none());
     }

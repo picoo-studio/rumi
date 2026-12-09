@@ -359,7 +359,11 @@ fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
 ///
 /// 只有任务 lane 的 `rumi_plan` 成功才有值：对话 lane 的计划由 mid-compact 在补全边界
 /// 按阈值转卡/刷新。参数解析不出来按模型写错处理，不回执、不改工具结果。
-fn plan_update_for(name: &str, args: &str, failed: bool) -> Option<crate::agent::tools::plan::PlanUpdate> {
+fn plan_update_for(
+    name: &str,
+    args: &str,
+    failed: bool,
+) -> Option<crate::agent::tools::plan::PlanUpdate> {
     if failed || name != "rumi_plan" {
         return None;
     }
@@ -1071,9 +1075,12 @@ mod tests {
         assert_eq!(kept.chars().count(), base64_len, "图片 base64 被切断了");
         assert!(!kept.contains("…（+"), "图片 base64 带了截断标记");
         assert_eq!(value["truncated"], json!(true));
-        assert!(value["items"][2]["value"]["echo"]
-            .as_str()
-            .is_some_and(|echo| echo.contains("…（+")), "兄弟长字段应照旧被压短");
+        assert!(
+            value["items"][2]["value"]["echo"]
+                .as_str()
+                .is_some_and(|echo| echo.contains("…（+")),
+            "兄弟长字段应照旧被压短"
+        );
     }
 
     /// 任务 lane 的 `rumi_plan` 成功要变成一条计划事件；失败、别的工具、坏参数都不发。
@@ -1089,9 +1096,18 @@ mod tests {
         .to_string();
         let update = plan_update_for("rumi_plan", &args, false).expect("成功调用该发计划");
         assert_eq!(update.items.len(), 2);
-        assert_eq!(update.meta.as_ref().map(|meta| meta.goal.as_str()), Some("把追问接上"));
-        assert!(plan_update_for("rumi_plan", &args, true).is_none(), "工具失败不该发计划");
-        assert!(plan_update_for("rumi_task", &args, false).is_none(), "别的工具不该发计划");
+        assert_eq!(
+            update.meta.as_ref().map(|meta| meta.goal.as_str()),
+            Some("把追问接上")
+        );
+        assert!(
+            plan_update_for("rumi_plan", &args, true).is_none(),
+            "工具失败不该发计划"
+        );
+        assert!(
+            plan_update_for("rumi_task", &args, false).is_none(),
+            "别的工具不该发计划"
+        );
         assert!(
             plan_update_for("rumi_plan", "{ not json", false).is_none(),
             "参数解析不出来不该发计划"
@@ -1140,11 +1156,7 @@ mod tests {
     fn image_result_under_limit_proceeds() {
         let output = ToolOutput::content(vec![
             ToolResultContent::text("/tmp/a.png: a PNG image of 295 KB"),
-            ToolResultContent::image_base64(
-                "A".repeat(401_712),
-                Some(ImageMediaType::PNG),
-                None,
-            ),
+            ToolResultContent::image_base64("A".repeat(401_712), Some(ImageMediaType::PNG), None),
         ])
         .unwrap();
         assert!(clip_text_blocks(&output, TOOL_RESULT_MAX_CHARS).is_none());
@@ -1165,7 +1177,10 @@ mod tests {
         assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
         let value: Value = serde_json::from_str(&clipped).expect("裁剪后仍是合法 JSON");
         assert_eq!(value["truncated"], json!(true));
-        assert!(value.get("truncated_note").is_some(), "超限返回应带裁剪提示");
+        assert!(
+            value.get("truncated_note").is_some(),
+            "超限返回应带裁剪提示"
+        );
         assert_eq!(value["total_lines"], json!(2), "非字符串字段原样保留");
     }
 }

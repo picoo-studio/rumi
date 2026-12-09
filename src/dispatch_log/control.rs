@@ -588,4 +588,3 @@ pub fn record(
     task::append_log(data, id, event, cursor, job_id, who);
     Ok(())
 }
-

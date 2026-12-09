@@ -825,4 +825,3 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
             .collect(),
     }
 }
-

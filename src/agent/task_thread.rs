@@ -236,4 +236,3 @@ impl Thread<'_> {
 fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
-

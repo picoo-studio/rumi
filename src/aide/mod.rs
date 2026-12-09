@@ -1540,7 +1540,6 @@ fn transport_error(error: reqwest::Error) -> Error {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -49,4 +49,3 @@ pub(crate) fn message_text(reason: &str) -> String {
         reason.trim()
     )
 }
-

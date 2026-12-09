@@ -481,9 +481,7 @@ fn inspect_card_patch(card: &serde_json::Map<String, Value>) -> Result<Value, St
     }
     for key in ["goal", "scope_note"] {
         if let Some(value) = card.get(key) {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("{key} 应是字符串"))?;
+            let text = value.as_str().ok_or_else(|| format!("{key} 应是字符串"))?;
             if text.trim().is_empty() {
                 return Err(format!("{key} 不能为空"));
             }
@@ -528,7 +526,10 @@ fn validate_steps(steps: &[CardStep]) -> Result<(), String> {
     for step in steps {
         for dep in &step.deps {
             if *dep == step.n {
-                return Err(format!("steps 第 {} 条（n={}）不能依赖自己", step.n, step.n));
+                return Err(format!(
+                    "steps 第 {} 条（n={}）不能依赖自己",
+                    step.n, step.n
+                ));
             }
             if !numbers.contains(dep) {
                 return Err(format!(
@@ -560,7 +561,8 @@ fn update_def(log: &Path, id: &str, patch: Value) -> Result<(CronDef, Value), St
         })
         .unwrap_or_default();
     merge_update(&mut merged, patch)?;
-    let def = serde_json::from_value(merged).map_err(|error| format!("更新字段类型不对：{error}"))?;
+    let def =
+        serde_json::from_value(merged).map_err(|error| format!("更新字段类型不对：{error}"))?;
     // 回执贴改后现值，便于回读核对。
     let mut changed = changed;
     let current = serde_json::to_value(&def).map_err(|error| error.to_string())?;
@@ -660,7 +662,6 @@ async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, Stri
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,7 +715,10 @@ mod tests {
         assert_eq!(def.card.steps.len(), 2);
         assert_eq!(def.card.steps[1].deps, vec![1]);
         assert_eq!(changed["card"]["steps"]["count"], json!(2));
-        assert_eq!(changed["card"]["steps"]["items"][0]["title"], json!("第1步"));
+        assert_eq!(
+            changed["card"]["steps"]["items"][0]["title"],
+            json!("第1步")
+        );
         // 发给 hub 的正文与内存一致：序列化再读回还是同样两条
         let text = serde_json::to_string(&def).expect("序列化");
         let roundtrip: CronDef = serde_json::from_str(&text).expect("回读");
@@ -754,8 +758,12 @@ mod tests {
     fn non_contiguous_steps_rejected() {
         let log = temp_log("gap");
         probe(&log);
-        let error = update_def(&log, "c-probe", json!({"steps":[step(1, vec![]), step(3, vec![])]}))
-            .unwrap_err();
+        let error = update_def(
+            &log,
+            "c-probe",
+            json!({"steps":[step(1, vec![]), step(3, vec![])]}),
+        )
+        .unwrap_err();
         assert!(error.contains("必须从 1 起连续"), "{error}");
         assert!(error.contains("缺 n=2"), "{error}");
         // 拒了就不动盘
@@ -768,8 +776,7 @@ mod tests {
     fn dangling_and_self_deps_rejected() {
         let log = temp_log("deps");
         probe(&log);
-        let error =
-            update_def(&log, "c-probe", json!({"steps":[step(1, vec![9])]})).unwrap_err();
+        let error = update_def(&log, "c-probe", json!({"steps":[step(1, vec![9])]})).unwrap_err();
         assert!(error.contains("deps 指向不存在的 n=9"), "{error}");
         let error = update_def(
             &log,
@@ -778,8 +785,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("不能依赖自己"), "{error}");
-        let error =
-            update_def(&log, "c-probe", json!({"steps":[step(2, vec![])]})).unwrap_err();
+        let error = update_def(&log, "c-probe", json!({"steps":[step(2, vec![])]})).unwrap_err();
         assert!(error.contains("缺 n=1"), "{error}");
     }
 
@@ -817,8 +823,8 @@ mod tests {
     fn existing_whitelist_fields_still_work() {
         let log = temp_log("whitelist");
         probe(&log);
-        let (def, changed) =
-            update_def(&log, "c-probe", json!({"enabled":false,"machine":"mac"})).expect("照旧可改");
+        let (def, changed) = update_def(&log, "c-probe", json!({"enabled":false,"machine":"mac"}))
+            .expect("照旧可改");
         assert!(!def.enabled);
         assert_eq!(def.machine, "mac");
         // 只改调度字段时不编造 card 摘要，但贴出被改字段的新值

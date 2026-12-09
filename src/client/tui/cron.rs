@@ -760,7 +760,10 @@ mod tests {
     #[test]
     fn linked_cards_are_newest_first_and_unique() {
         let c = item(vec![run("t1"), run(""), run("t2"), run("t1")]);
-        assert_eq!(linked_task_ids(&c), vec!["t1".to_string(), "t2".to_string()]);
+        assert_eq!(
+            linked_task_ids(&c),
+            vec!["t1".to_string(), "t2".to_string()]
+        );
     }
 
     #[test]
@@ -772,7 +775,11 @@ mod tests {
     /// 「链接」节整节文案：卡名优先、取不到回退卡号；改前只有 `› 卡 <卡号>`。
     #[test]
     fn link_section_shows_card_titles() {
-        let c = item(vec![run("1a24bb48f84-7f"), run("1a24zzz-0"), run("1a24bb48f84-7f")]);
+        let c = item(vec![
+            run("1a24bb48f84-7f"),
+            run("1a24zzz-0"),
+            run("1a24bb48f84-7f"),
+        ]);
         let linked = linked_task_ids(&c);
         let titles = |id: &str| match id {
             "1a24bb48f84-7f" => Some("任务详情页：优先级、上下文移到顶部目标下方".to_string()),
@@ -781,11 +788,7 @@ mod tests {
             _ => None,
         };
         let mut section = vec![String::new(), "链接".to_string()];
-        section.extend(
-            linked
-                .iter()
-                .map(|id| link_row(titles(id).as_deref(), id)),
-        );
+        section.extend(linked.iter().map(|id| link_row(titles(id).as_deref(), id)));
         assert_eq!(
             section,
             vec![

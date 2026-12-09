@@ -224,4 +224,3 @@ pub fn digest(stats: &[SigStat], window_hours: u64) -> String {
     );
     out
 }
-

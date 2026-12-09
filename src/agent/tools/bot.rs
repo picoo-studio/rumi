@@ -295,9 +295,7 @@ fn bot_view_with_duty(data: &Path, entry: &BotRecord) -> Value {
 
 /// 职责正文落盘位置：`{data}/bots/{bot}/duty.md`。
 pub(crate) fn duty_path(data: &Path, bot: &str) -> PathBuf {
-    data.join("bots")
-        .join(duty_dir_bot(bot))
-        .join("duty.md")
+    data.join("bots").join(duty_dir_bot(bot)).join("duty.md")
 }
 
 fn duty_dir_bot(bot: &str) -> &str {

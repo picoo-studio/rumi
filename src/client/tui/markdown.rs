@@ -726,7 +726,10 @@ fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     if !(6..=32).contains(&digits) {
         return None;
     }
-    if bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+    if bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
         return None;
     }
     Some((i, &text[at..i]))

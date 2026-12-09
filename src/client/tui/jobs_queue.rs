@@ -404,4 +404,3 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
         }
     }
 }
-

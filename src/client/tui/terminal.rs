@@ -218,4 +218,3 @@ fn emit_links<B: Backend + Write>(backend: &mut B, runs: &[LinkRun]) -> io::Resu
     crossterm::queue!(backend, crossterm::cursor::RestorePosition)?;
     Write::flush(backend)
 }
-

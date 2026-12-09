@@ -188,7 +188,11 @@ impl Inner {
                 device.name.clone(),
                 device.node.clone(),
                 device.capacity,
-                device.slots.iter().filter(|slot| slot.state.is_some()).count(),
+                device
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.state.is_some())
+                    .count(),
             )
         });
         // 槽位是各设备 capacity 之和：配置放大到 8 就画 8 格，不再按常量截断/补齐。
@@ -239,4 +243,3 @@ impl Inner {
         }
     }
 }
-

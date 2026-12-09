@@ -954,4 +954,3 @@ async fn compact_messages(
     apply_message_compact(&mut conversation, &preparation, summary, prefix)
         .ok_or_else(|| "摘要为空或应用失败".into())
 }
-

@@ -258,4 +258,3 @@ pub(super) fn held_job_ids(
     }
     ids
 }
-

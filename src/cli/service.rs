@@ -565,4 +565,3 @@ fn ensure_macos() -> Result<(), String> {
 fn usage() -> &'static str {
     "用法: rumi service <install|uninstall|status> [hub|runner] [--data DIR] [--host HOST] [--port PORT] [--token-file FILE] [--name NAME] [--edit|--chat]\n       install hub 未指定 --host 时默认监听 0.0.0.0；install runner 未指定时默认连 127.0.0.1"
 }
-

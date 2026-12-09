@@ -2336,7 +2336,9 @@ pub const CARD_STEPS_MAX: usize = 6;
 /// 建卡时才读，改完配置对下一张卡生效，不用重启。
 pub fn card_goal_max_chars(data: &Path) -> usize {
     // 优先 rumi.config.json 的 runtime 节，其次 llm.json 的同名字段，最后内置默认。
-    if let Some(chars) = crate::config::runtime(data).and_then(|runtime| runtime.card_goal_max_chars) {
+    if let Some(chars) =
+        crate::config::runtime(data).and_then(|runtime| runtime.card_goal_max_chars)
+    {
         return usize::try_from(chars).unwrap_or(usize::MAX);
     }
     let Ok(bytes) = std::fs::read(data.join("llm.json")) else {
@@ -2348,8 +2350,11 @@ pub fn card_goal_max_chars(data: &Path) -> usize {
     }
     match serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
-        .and_then(|config| config.get("card_goal_max_chars").and_then(serde_json::Value::as_u64))
-    {
+        .and_then(|config| {
+            config
+                .get("card_goal_max_chars")
+                .and_then(serde_json::Value::as_u64)
+        }) {
         Some(chars) => usize::try_from(chars).unwrap_or(usize::MAX),
         None => DEFAULT_CARD_GOAL_MAX_CHARS,
     }
@@ -3410,7 +3415,6 @@ pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
     false
 }
 
-
 #[cfg(test)]
 mod card_goal_max_chars_tests {
     use super::{card_goal_max_chars, split_suggestion, DEFAULT_CARD_GOAL_MAX_CHARS};
@@ -3418,10 +3422,8 @@ mod card_goal_max_chars_tests {
 
     /// 临时目录造 `llm.json`，不碰 `~/.rumi`。
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-card-goal-max-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rumi-card-goal-max-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
@@ -3587,8 +3589,9 @@ mod verify_without_steps_tests {
     fn no_steps_card_accepts_results_and_settles() {
         let dir = scratch("empty");
         let rec = card(&dir, "empty", Vec::new());
-        let after = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 3), result("乙项", 0)])
-            .expect("无步骤的卡该受理 verify");
+        let after =
+            apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 3), result("乙项", 0)])
+                .expect("无步骤的卡该受理 verify");
         assert_eq!(after.acceptance_result.len(), 2);
         assert!(after.acceptance_result.iter().all(|item| item.step == 0));
         assert_eq!(after.status, TaskStatus::Done);
@@ -3622,10 +3625,8 @@ mod verification_repair_loop_tests {
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-verify-repair-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rumi-verify-repair-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
@@ -3704,7 +3705,11 @@ mod verification_repair_loop_tests {
         )
         .expect("start");
         let after_start = load(&dir, id).expect("读 start 后卡");
-        assert_eq!(after_start.acceptance_result.len(), 1, "修复轮内不清已有 verify");
+        assert_eq!(
+            after_start.acceptance_result.len(),
+            1,
+            "修复轮内不清已有 verify"
+        );
         assert!(after_start.verification_repair_attempted);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3747,7 +3752,8 @@ mod plan_lands_steps_tests {
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rumi-plan-steps-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rumi-plan-steps-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
@@ -3781,7 +3787,8 @@ mod plan_lands_steps_tests {
                 ..Default::default()
             },
         ];
-        let after = on_plan_update(&dir, "1a25plan-1", "smc", Some(&items), None).expect("计划该写进卡");
+        let after =
+            on_plan_update(&dir, "1a25plan-1", "smc", Some(&items), None).expect("计划该写进卡");
         assert_eq!(after.steps.len(), 2);
         assert_eq!(after.steps[0].n, 1);
         assert_eq!(after.steps[0].status, super::StepStatus::Running);

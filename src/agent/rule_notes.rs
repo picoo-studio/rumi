@@ -32,8 +32,7 @@ pub(crate) struct RenderOpts {
     pub scope: String,
 }
 
-impl RenderOpts {
-}
+impl RenderOpts {}
 
 impl Default for RenderOpts {
     fn default() -> Self {
@@ -229,7 +228,11 @@ fn lead_of(line: &str, lead_max: usize) -> String {
     }
     let body = body.replace("**", "").replace('`', "");
     let head = body.split('\u{3002}').next().unwrap_or(body.as_str());
-    let head = if head.chars().count() >= 6 { head } else { body.as_str() };
+    let head = if head.chars().count() >= 6 {
+        head
+    } else {
+        body.as_str()
+    };
     clip_clause(head, lead_max)
 }
 

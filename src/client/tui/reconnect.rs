@@ -240,4 +240,3 @@ pub(super) fn read_why(e: &std::io::Error) -> String {
     };
     format!("{kind} ({e})")
 }
-

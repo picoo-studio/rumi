@@ -101,4 +101,3 @@ pub(super) fn skip_punct(text: &str, mut end: usize) -> usize {
     }
     end
 }
-

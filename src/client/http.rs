@@ -759,4 +759,3 @@ fn poll_deadline(
     }
     Idle::Keep(wait_deadline.saturating_duration_since(now))
 }
-

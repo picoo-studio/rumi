@@ -38,8 +38,8 @@ impl Hook {
         for (name, value) in &self.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| "通知配置包含无效 header 名称（已脱敏）")?;
-            let mut value = HeaderValue::from_str(value)
-                .map_err(|_| "通知配置包含无效 header 值（已脱敏）")?;
+            let mut value =
+                HeaderValue::from_str(value).map_err(|_| "通知配置包含无效 header 值（已脱敏）")?;
             value.set_sensitive(true);
             headers.insert(name, value);
         }
@@ -53,28 +53,27 @@ impl Hook {
 
 fn config(data: &Path) -> Result<Config, String> {
     // 合并文件的 notify 节优先；没有这一节才读单独的 notify.json。
-    let (config, source): (Config, &str) =
-        if let Some(value) = crate::config::section(data, "notify", "notify.json") {
-            let config = serde_json::from_value(value).map_err(|_| {
-                format!(
-                    "{} 的 notify 节格式无效（详情已脱敏）",
-                    crate::config::CONFIG_FILE
-                )
-            })?;
-            (config, "notify 节")
-        } else {
-            let bytes = match std::fs::read(data.join("notify.json")) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Config::default())
-                }
-                Err(_) => return Err("无法读取 notify.json（详情已脱敏）".into()),
-            };
-            // serde/reqwest 错误可能带原始值，绝不将其传给日志或 CLI。
-            let config: Config =
-                serde_json::from_slice(&bytes).map_err(|_| "notify.json 格式无效（详情已脱敏）")?;
-            (config, "notify.json")
+    let (config, source): (Config, &str) = if let Some(value) =
+        crate::config::section(data, "notify", "notify.json")
+    {
+        let config = serde_json::from_value(value).map_err(|_| {
+            format!(
+                "{} 的 notify 节格式无效（详情已脱敏）",
+                crate::config::CONFIG_FILE
+            )
+        })?;
+        (config, "notify 节")
+    } else {
+        let bytes = match std::fs::read(data.join("notify.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(_) => return Err("无法读取 notify.json（详情已脱敏）".into()),
         };
+        // serde/reqwest 错误可能带原始值，绝不将其传给日志或 CLI。
+        let config: Config =
+            serde_json::from_slice(&bytes).map_err(|_| "notify.json 格式无效（详情已脱敏）")?;
+        (config, "notify.json")
+    };
     let mut names = HashSet::new();
     for hook in &config.hooks {
         if hook.name.trim().is_empty() || !names.insert(&hook.name) {
@@ -87,7 +86,9 @@ fn config(data: &Path) -> Result<Config, String> {
             || !url.username().is_empty()
             || url.password().is_some()
         {
-            return Err(format!("{source} URL 须为无内嵌凭据的 HTTP(S) 地址（已脱敏）"));
+            return Err(format!(
+                "{source} URL 须为无内嵌凭据的 HTTP(S) 地址（已脱敏）"
+            ));
         }
         hook.headers()?;
     }

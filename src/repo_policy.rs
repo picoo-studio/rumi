@@ -498,4 +498,3 @@ pub(crate) fn worktree_entry(args: &[String]) -> Result<(), Box<dyn std::error::
     );
     Ok(())
 }
-

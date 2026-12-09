@@ -148,4 +148,3 @@ pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
 pub(crate) fn public_text(text: &str) -> String {
     text.to_string()
 }
-

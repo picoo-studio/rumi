@@ -455,4 +455,3 @@ fn cleanup_legacy_files(data: &Path) -> usize {
     }
     removed
 }
-

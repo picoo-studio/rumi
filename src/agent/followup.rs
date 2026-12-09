@@ -111,4 +111,3 @@ pub(crate) fn message_text(text: &str) -> String {
         crate::clip_head(text.trim(), TEXT_MAX_CHARS)
     )
 }
-

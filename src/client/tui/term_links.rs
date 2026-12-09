@@ -12,12 +12,12 @@ use ratatui::Frame;
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::paint::fit;
+use super::UiState;
 use crate::client::term_uri::{LinkKind, TermUri};
 use rumi_core::protocol::{
     ClientMsg, TaskExplanation, TaskExplanationKind, TaskQuestion, TaskReferenceTarget,
 };
-use super::paint::fit;
-use super::UiState;
 
 const FULLWIDTH_OPEN: char = '（';
 const FULLWIDTH_CLOSE: char = '）';
@@ -2100,4 +2100,3 @@ fn cycle_focus(ui: &mut UiState, reverse: bool) {
         ui.toast = label;
     }
 }
-

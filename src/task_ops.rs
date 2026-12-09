@@ -339,4 +339,3 @@ pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
         _ => None,
     }
 }
-

@@ -813,4 +813,3 @@ pub(crate) fn log_memory(
     });
     rec.event(&body.to_string());
 }
-

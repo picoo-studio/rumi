@@ -607,10 +607,7 @@ impl Inner {
         depends_on: Option<Vec<String>>,
         acceptance: Option<Vec<String>>,
     ) -> Result<(), String> {
-        if priority.is_none()
-            && resources.is_none()
-            && depends_on.is_none()
-            && acceptance.is_none()
+        if priority.is_none() && resources.is_none() && depends_on.is_none() && acceptance.is_none()
         {
             return Err("缺少优先级、资源、依赖或验收更新".into());
         }
@@ -1147,7 +1144,6 @@ pub(super) fn local_os_user() -> String {
         .unwrap_or_default()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,7 +1208,10 @@ mod tests {
             Some("等待依赖 aa000000003-dep（paused）".into())
         );
         // 失效项夹在中间：跳过后仍按原顺序拦第一个真该等的。
-        let mixed = vec!["aa000000004-gone".to_string(), "aa000000003-dep".to_string()];
+        let mixed = vec![
+            "aa000000004-gone".to_string(),
+            "aa000000003-dep".to_string(),
+        ];
         assert_eq!(
             blocking_dependency(&data, &mixed),
             Some("等待依赖 aa000000003-dep（paused）".into())
@@ -1248,7 +1247,10 @@ mod tests {
         let mut rec = acceptance_record(TaskStatus::Paused);
         let stale = apply_acceptance_update(&mut rec, vec![" 收尾贴证据 ".into(), "跑单测".into()])
             .expect("paused 卡可补验收");
-        assert_eq!(rec.acceptance, vec!["收尾贴证据".to_string(), "跑单测".to_string()]);
+        assert_eq!(
+            rec.acceptance,
+            vec!["收尾贴证据".to_string(), "跑单测".to_string()]
+        );
         assert!(!stale, "没有旧结论就不用标 stale");
         assert!(!rec.acceptance_stale);
     }

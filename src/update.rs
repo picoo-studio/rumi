@@ -506,4 +506,3 @@ fn install_binary(source: &std::path::Path, target: &std::path::Path) -> Result<
     }
     result.map_err(|e| format!("原子替换 {} 失败: {e}", target.display()))
 }
-

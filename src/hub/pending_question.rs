@@ -405,4 +405,3 @@ fn clean_option_text(rest: &str) -> Option<String> {
     }
     Some(crate::clip_head(text, 80))
 }
-

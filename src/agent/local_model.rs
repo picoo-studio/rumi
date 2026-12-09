@@ -229,7 +229,12 @@ impl ChatConfig {
     /// 规则笔记开场注入的形态与范围；读 JSON 时坏值不报错，退回 outline。
     pub(crate) fn rule_notes_opts(&self) -> crate::agent::rule_notes::RenderOpts {
         use crate::agent::rule_notes::{Mode, RenderOpts};
-        let mode = match self.rule_notes_preamble_mode.trim().to_ascii_lowercase().as_str() {
+        let mode = match self
+            .rule_notes_preamble_mode
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "summary" => Mode::Summary,
             _ => Mode::Outline,
         };
@@ -1010,4 +1015,3 @@ fn redact_host(host: Option<&str>) -> String {
         [first, .., tld] => format!("{first}.***.{tld}"),
     }
 }
-

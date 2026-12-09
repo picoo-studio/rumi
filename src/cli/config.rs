@@ -126,8 +126,7 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
         if !path.exists() {
             continue;
         }
-        let bytes =
-            std::fs::read(&path).map_err(|error| format!("读不了 {legacy}：{error}"))?;
+        let bytes = std::fs::read(&path).map_err(|error| format!("读不了 {legacy}：{error}"))?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
             format!(
                 "{legacy} 不是合法 JSON（第 {} 行第 {} 列），先修好再迁移",
@@ -177,11 +176,7 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
         return Err(format!("{} 里没有可迁移的旧配置", data.display()));
     }
     if !config.is_empty() {
-        write_private(
-            &target_config,
-            &pretty(&Value::Object(config)),
-            false,
-        )?;
+        write_private(&target_config, &pretty(&Value::Object(config)), false)?;
         notes.push(format!("已写 {}", target_config.display()));
     }
     if !keys.is_empty() {
@@ -324,9 +319,8 @@ mod tests {
         assert!(llm.get("card_goal_max_chars").is_none());
         assert!(dir.join("llm.json.bak").exists());
 
-        let keys: Value =
-            serde_json::from_slice(&std::fs::read(key_path(&dir)).expect("读密钥"))
-                .expect("密钥是 JSON");
+        let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).expect("读密钥"))
+            .expect("密钥是 JSON");
         assert_eq!(keys["llm"], "sk-test");
         assert_eq!(keys["hub_token"], "hub-token");
         assert!(dir.join("hub.token").exists(), "hub.token 文件原地保留");

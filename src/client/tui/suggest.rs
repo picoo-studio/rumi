@@ -162,4 +162,3 @@ fn mention_spans(name: &str, query: &str, color: Color, room: usize) -> Vec<Span
     spans.push(Span::styled(name.to_string(), style));
     clip_spans(spans, room)
 }
-

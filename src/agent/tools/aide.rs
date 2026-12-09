@@ -476,4 +476,3 @@ fn validated_magic_link(value: Option<String>) -> Result<String, crate::aide::Er
     }
     Ok(value)
 }
-

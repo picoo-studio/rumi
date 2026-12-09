@@ -357,4 +357,3 @@ async fn request_inner(
     .await
     .map_err(|_| "设备操作超时，未取得回执；派发结果未知时不可直接重发".to_string())?
 }
-

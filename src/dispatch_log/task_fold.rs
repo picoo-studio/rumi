@@ -428,4 +428,3 @@ fn compose(
     }
     text.trim_end().to_string()
 }
-

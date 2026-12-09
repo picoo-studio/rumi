@@ -13,8 +13,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::client::theme::Palette;
 use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
-use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::dictionary::DictLink;
+use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::progress::TaskIndex;
 use super::{visible, Bubble, Kind, UiState, View};
 
@@ -239,7 +239,6 @@ impl Cache {
             }
         }
     }
-
 }
 
 struct Builder<'a> {
@@ -867,7 +866,13 @@ fn notice_id(id: &str) -> String {
 }
 
 /// 通知行的统一出口：首行缩进由 `PROMPT` 定，续行保持同一缩进。
-fn notice_row(lines: &mut Vec<Line<'static>>, text: String, style: Style, pad: usize, width: usize) {
+fn notice_row(
+    lines: &mut Vec<Line<'static>>,
+    text: String,
+    style: Style,
+    pad: usize,
+    width: usize,
+) {
     notice_row_spans(lines, vec![Span::styled(text, style)], pad, width);
 }
 
@@ -1763,10 +1768,7 @@ fn paint_body(
             }
         }
         rows.extend(super::paint::wrap_spans_links_hanging(
-            line.spans,
-            line.links,
-            width,
-            line.hang,
+            line.spans, line.links, width, line.hang,
         ));
     }
     if rows.is_empty() {
@@ -1879,7 +1881,10 @@ mod tests {
         assert_eq!(notice_card(&index, b), CARD, "折叠行要带得出卡号");
         let out = rows(&render_notice(&ui, &index, &[b], 120, false));
         assert!(out.len() == 1, "折叠后只占一行：{out:?}");
-        assert!(out[0].trim_start().starts_with("← "), "行首是派发箭头：{out:?}");
+        assert!(
+            out[0].trim_start().starts_with("← "),
+            "行首是派发箭头：{out:?}"
+        );
         assert!(out[0].contains(TITLE), "带上卡名：{out:?}");
         assert!(
             out[0].contains(&format!("· 卡 {}", notice_id(CARD))),
@@ -1889,7 +1894,10 @@ mod tests {
         let open = rows(&render_notice(&ui, &index, &[b], 120, true));
         assert!(open[0].contains(TITLE), "{open:?}");
         assert!(open[1].trim_start().starts_with("派发 · 卡 "), "{open:?}");
-        assert!(open.iter().any(|row| row.contains(TEXT)), "正文要能展开：{open:?}");
+        assert!(
+            open.iter().any(|row| row.contains(TEXT)),
+            "正文要能展开：{open:?}"
+        );
     }
 
     /// 不带标记的旧记录（`note_live` 从前的形态）与今天一模一样：普通系统气泡，不折。
@@ -1992,10 +2000,7 @@ mod tests {
             "派发前还是气泡"
         );
         // 建卡后补标：同一颗气泡，不另起一行。
-        super::super::net_apply::apply_server(
-            &mut ui,
-            msg(rumi_core::protocol::TAG_ASSIGN, CARD),
-        );
+        super::super::net_apply::apply_server(&mut ui, msg(rumi_core::protocol::TAG_ASSIGN, CARD));
         let mine: Vec<&Bubble> = ui
             .bubbles
             .iter()
@@ -2083,7 +2088,15 @@ mod tests {
         let index = TaskIndex::new(&ui);
         assert!(!is_notice(&ui, &index, b));
         // 定稿气泡表头的钟点带秒；`hhmm` 本体不动，cron 列表与详情页步骤时间仍是 HH:MM。
-        let out = rows(&render_bubble(&ui, &index, &[b], 120, peer_cap(120), true, (false, false)));
+        let out = rows(&render_bubble(
+            &ui,
+            &index,
+            &[b],
+            120,
+            peer_cap(120),
+            true,
+            (false, false),
+        ));
         let clock = rumi_core::protocol::hhmmss(TS);
         assert_eq!(clock.len(), 8, "形如 HH:MM:SS：{clock}");
         assert_eq!(

@@ -311,7 +311,11 @@ pub(crate) fn describe_sources(dir: &Path) -> Vec<String> {
         };
         lines.push(format!("{name} 节：{source}"));
     }
-    for (key, legacy) in [("llm", "llm.key"), ("hub_token", "hub.token"), ("github", "llm.token")] {
+    for (key, legacy) in [
+        ("llm", "llm.key"),
+        ("hub_token", "hub.token"),
+        ("github", "llm.token"),
+    ] {
         let source = if secret(dir, key).is_some() {
             KEY_FILE.to_string()
         } else if dir.join(legacy).exists() {

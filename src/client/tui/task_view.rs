@@ -968,7 +968,10 @@ pub(super) fn detail(
         exec_meta.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
     }
     if !task.depends_on.is_empty() {
-        exec_meta.push(Detail::Meta(format!("依赖：{}", task.depends_on.join(", "))));
+        exec_meta.push(Detail::Meta(format!(
+            "依赖：{}",
+            task.depends_on.join(", ")
+        )));
     }
     if !exec_meta.is_empty() {
         out.push(Detail::Blank);

@@ -260,4 +260,3 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
 pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
     with(data, |state| state.rows.values().cloned().collect())
 }
-

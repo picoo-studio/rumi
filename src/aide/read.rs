@@ -443,4 +443,3 @@ pub(crate) fn take_recent_events(events: &[Value], max_chars: usize) -> EventWin
 fn event_seq(event: &Value) -> Option<u64> {
     event["ts"].as_u64().or_else(|| event["timestamp"].as_u64())
 }
-

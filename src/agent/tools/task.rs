@@ -1509,7 +1509,8 @@ mod tests {
     #[test]
     fn create_without_acceptance_is_rejected_before_card() {
         let data = temp_data("no-acceptance");
-        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"}), None).unwrap_err();
+        let error =
+            execute(&data, &json!({"action":"create","text":"只跑个命令"}), None).unwrap_err();
         assert!(error.contains("缺 acceptance"), "回执要点名缺什么：{error}");
         assert!(
             crate::dispatch_log::task::list(&data).is_empty(),
@@ -1556,12 +1557,10 @@ mod tests {
         });
         assert_eq!(wire["resultType"], json!("failure"));
         assert_eq!(wire["isError"], json!(true));
-        assert!(
-            wire["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("缺 acceptance")
-        );
+        assert!(wire["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("缺 acceptance"));
     }
 
     /// 异步入口（模型实际走的 `call_async`）同一道门：两条路都不能漏。

@@ -153,7 +153,6 @@ pub(super) struct UiState {
     pub(super) transcript_cache: super::transcript::Cache,
 }
 
-
 /// 单测用的空状态：只把判据读到的字段置上值，其余取默认；全程不读盘、不碰 ~/.rumi。
 #[cfg(test)]
 pub(super) fn bare(name: &str) -> UiState {
