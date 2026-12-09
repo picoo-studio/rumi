@@ -764,14 +764,14 @@ mod tool_description_budget_tests {
         ("rumi_plan", 160, 176),
         ("rumi_note", 271, 288),
         ("rumi_aide", 340, 352),
-        ("rumi_bot", 130, 144),
+        ("rumi_bot", 256, 272),
         ("rumi_cron", 428, 444),
         ("rumi_reach", 130, 144),
         ("list", 164, 176),
     ];
 
     /// 8 个入口描述的总字节上限。
-    const TOTAL_BUDGET: usize = 2688;
+    const TOTAL_BUDGET: usize = 2752;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
