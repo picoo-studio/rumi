@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 
-use rumi_core::protocol::{Phase, Scope, TaskPoolSlot};
+use rumi_core::protocol::{Phase, Scope};
 
 use super::{paint, visible, Bubble, Kind, UiState};
 
@@ -439,54 +439,83 @@ fn legacy_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     spans
 }
 
-fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
+/// 设备池一格：显示名、是否在线、每格是否占用。
+///
+/// 分组键是设备身份 `owner/device`：同机两个 agent 机名相同，只按名字分组会把第 n 条
+/// 同名条目贴给第 n 个 owner，快照顺序一翻就变成闪烁。
+fn pool_device_cells<'a>(
+    pool_devices: &[rumi_core::protocol::TaskPoolDevice],
+    seats: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<(String, bool, Vec<bool>)> {
     fn base_device_name(label: &str) -> &str {
         label.split_once(" 超额").map_or(label, |(base, _)| base)
     }
 
+    // 同一台机器上每个 agent 各是一条 seat：node 不同、机名相同。
+    let mut owner_by_node: HashMap<String, String> = HashMap::new();
+    // 旧 hub 不下发 node，按机名回退，保持单 agent 机器的显示不变。
+    let mut owner_by_machine: HashMap<String, String> = HashMap::new();
+    for (name, device) in seats {
+        if name.is_empty() || device.is_empty() {
+            continue;
+        }
+        owner_by_node
+            .entry(rumi_core::protocol::device_agent_target(name, device, ""))
+            .or_insert_with(|| name.to_string());
+        owner_by_machine
+            .entry(device.to_string())
+            .or_insert_with(|| name.to_string());
+    }
+
+    let mut grouped: BTreeMap<(String, String), (bool, Vec<bool>)> = BTreeMap::new();
+    for device in pool_devices {
+        let node = device.node.trim();
+        let identity = if node.is_empty() {
+            base_device_name(&device.name).to_string()
+        } else {
+            node.to_string()
+        };
+        let owner = if node.is_empty() {
+            owner_by_machine.get(&identity)
+        } else {
+            owner_by_node.get(&identity)
+        };
+        let label = owner.cloned().unwrap_or_else(|| device.name.clone());
+        let entry = grouped
+            .entry((label, identity))
+            .or_insert_with(|| (false, Vec::new()));
+        entry.0 |= device.online;
+        entry
+            .1
+            .extend(device.slots.iter().map(|slot| slot.state.is_some()));
+    }
+    grouped
+        .into_iter()
+        .map(|((label, _), (online, occupied))| (label, online, occupied))
+        .collect()
+}
+
+fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let Some(pool) = &ui.task_pool else {
         return legacy_pool_spans(ui);
     };
 
-    let mut owners_by_device: HashMap<&str, Vec<&str>> = HashMap::new();
-    for seat in &ui.devices {
-        if seat.name.is_empty() || seat.device.is_empty() {
-            continue;
-        }
-        let owners = owners_by_device.entry(seat.device.as_str()).or_default();
-        if !owners.iter().any(|owner| *owner == seat.name.as_str()) {
-            owners.push(seat.name.as_str());
-        }
-    }
-    let mut owner_pick: HashMap<&str, usize> = HashMap::new();
-    let mut grouped: BTreeMap<String, (bool, Vec<TaskPoolSlot>)> = BTreeMap::new();
-    for device in &pool.devices {
-        let label = base_device_name(&device.name);
-        let name = owners_by_device.get(label).and_then(|owners| {
-            if owners.is_empty() {
-                return None;
-            }
-            let index = owner_pick.entry(label).or_insert(0);
-            let picked = owners[*index % owners.len()];
-            *index += 1;
-            Some(picked.to_string())
-        });
-        let key = name.unwrap_or_else(|| device.name.clone());
-        let entry = grouped.entry(key).or_insert_with(|| (false, Vec::new()));
-        entry.0 |= device.online;
-        entry.1.extend(device.slots.iter().cloned());
-    }
-    if grouped.values().all(|(_, slots)| slots.is_empty()) {
+    let cells = pool_device_cells(
+        &pool.devices,
+        ui.devices
+            .iter()
+            .map(|seat| (seat.name.as_str(), seat.device.as_str())),
+    );
+    if cells.iter().all(|(_, _, occupied)| occupied.is_empty()) {
         return legacy_pool_spans(ui);
     }
 
-    let mut rendered = 0usize;
-    for (name, (online, slots)) in grouped {
-        if name.is_empty() && slots.is_empty() {
+    for (name, online, occupied) in cells {
+        if name.is_empty() && occupied.is_empty() {
             continue;
         }
-        if rendered > 0 {
+        if !spans.is_empty() {
             spans.push(Span::raw("  "));
         }
         let name_color = if online {
@@ -496,8 +525,8 @@ fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
         };
         spans.push(Span::styled(name, Style::default().fg(name_color)));
         spans.push(Span::raw(" "));
-        for slot in slots {
-            let (symbol, color) = if slot.state.is_some() {
+        for occupied_slot in occupied {
+            let (symbol, color) = if occupied_slot {
                 (
                     "●",
                     if online {
@@ -511,11 +540,115 @@ fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
             };
             spans.push(Span::styled(symbol, Style::default().fg(color)));
         }
-        rendered += 1;
     }
     if spans.is_empty() {
         legacy_pool_spans(ui)
     } else {
         spans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rumi_core::protocol::{ExecutionState, TaskPoolDevice, TaskPoolSlot};
+
+    const SEATS: [(&str, &str); 3] = [
+        ("copilot", "briefguodeMac-Studio"),
+        ("mac", "briefguodeMac-Studio"),
+        ("smc", "SMC20502"),
+    ];
+
+    fn device(name: &str, node: &str, online: bool, occupied: &[bool]) -> TaskPoolDevice {
+        TaskPoolDevice {
+            name: name.to_string(),
+            node: node.to_string(),
+            online,
+            capacity: occupied.len(),
+            slots: occupied
+                .iter()
+                .map(|occupied| TaskPoolSlot {
+                    state: occupied.then_some(ExecutionState::Running),
+                    task_id: occupied.then(|| "job".to_string()),
+                })
+                .collect(),
+        }
+    }
+
+    fn cells(devices: &[TaskPoolDevice]) -> Vec<(String, bool, Vec<bool>)> {
+        pool_device_cells(devices, SEATS.into_iter())
+    }
+
+    /// 同机双 agent：名字各归各位，槽位占用跟着身份走。
+    #[test]
+    fn same_machine_agents_keep_their_own_name_and_slots() {
+        let copilot = device(
+            "briefguodeMac-Studio",
+            "copilot/briefguodeMac-Studio",
+            true,
+            &[true, false],
+        );
+        let mac = device(
+            "briefguodeMac-Studio",
+            "mac/briefguodeMac-Studio",
+            true,
+            &[false, false],
+        );
+        assert_eq!(
+            cells(&[copilot, mac]),
+            vec![
+                ("copilot".to_string(), true, vec![true, false]),
+                ("mac".to_string(), true, vec![false, false]),
+            ]
+        );
+    }
+
+    /// 打乱输入顺序 N 次，渲染出的（名字, 槽位占用）配对恒定：不再随快照顺序翻。
+    #[test]
+    fn shuffled_device_order_keeps_name_slot_pairs() {
+        let base = vec![
+            device(
+                "briefguodeMac-Studio",
+                "copilot/briefguodeMac-Studio",
+                true,
+                &[true, false],
+            ),
+            device(
+                "briefguodeMac-Studio",
+                "mac/briefguodeMac-Studio",
+                true,
+                &[false, true],
+            ),
+            device("SMC20502", "smc/SMC20502", true, &[false]),
+        ];
+        let expected = vec![
+            ("copilot".to_string(), true, vec![true, false]),
+            ("mac".to_string(), true, vec![false, true]),
+            ("smc".to_string(), true, vec![false]),
+        ];
+        assert_eq!(cells(&base), expected);
+        for round in 0..24usize {
+            let mut shuffled = base.clone();
+            // 固定公式的伪随机排列：每轮给一个不同的输入顺序。
+            let mut seed = (round as u64 + 1).wrapping_mul(6364136223846793005);
+            for i in (1..shuffled.len()).rev() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = (seed >> 33) as usize % (i + 1);
+                shuffled.swap(i, j);
+            }
+            assert_eq!(cells(&shuffled), expected, "round {round}");
+        }
+    }
+
+    /// 旧 hub 不带 node：退回按机名归属，单 agent 机器的显示不变。
+    #[test]
+    fn legacy_hub_without_node_falls_back_to_machine_name() {
+        let legacy = device("briefguodeMac-Studio", "", true, &[true]);
+        assert_eq!(
+            pool_device_cells(&[legacy], SEATS.into_iter()),
+            vec![("copilot".to_string(), true, vec![true])]
+        );
     }
 }

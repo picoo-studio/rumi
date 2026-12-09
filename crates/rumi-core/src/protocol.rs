@@ -1354,6 +1354,10 @@ pub struct TaskPoolSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPoolDevice {
     pub name: String,
+    /// 设备身份 `owner/device`：同一台机器上跑多个 agent 时靠它区分槽位归属。
+    /// 旧 hub 不下发，缺省空串。
+    #[serde(default)]
+    pub node: String,
     pub online: bool,
     pub capacity: usize,
     #[serde(default)]

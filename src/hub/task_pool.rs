@@ -22,6 +22,8 @@ struct DeviceView {
     capacity: usize,
     overflow: usize,
     name: String,
+    /// 设备身份 `owner/device`；`name` 只是机名，同机多 agent 会重名。
+    node: String,
     slots: Vec<TaskPoolSlot>,
 }
 
@@ -99,6 +101,7 @@ impl Inner {
                     } else {
                         seat.device.clone()
                     },
+                    node: node.clone(),
                     slots: Vec::new(),
                 })
                 .capacity = limit;
@@ -109,6 +112,7 @@ impl Inner {
                 capacity: (*limit).max(1),
                 overflow: 0,
                 name: node_label(node),
+                node: node.clone(),
                 slots: Vec::new(),
             });
         }
@@ -133,6 +137,7 @@ impl Inner {
                 } else {
                     job.execution_device.clone()
                 },
+                node: node.clone(),
                 slots: Vec::new(),
             });
             while entry.online && entry.slots.len() < entry.capacity {
@@ -170,13 +175,22 @@ impl Inner {
                 }
                 TaskPoolDevice {
                     name: device.name,
+                    node: device.node,
                     online: device.online,
                     capacity: device.capacity,
                     slots: device.slots,
                 }
             })
             .collect();
-        devices.sort_by_key(|device| device.name.clone());
+        // 快照要可复现：name 只是机名，同机多 agent 会重名，逐字段比较由 node 兜住顺序。
+        devices.sort_by_key(|device| {
+            (
+                device.name.clone(),
+                device.node.clone(),
+                device.capacity,
+                device.slots.iter().filter(|slot| slot.state.is_some()).count(),
+            )
+        });
         // 槽位是各设备 capacity 之和：配置放大到 8 就画 8 格，不再按常量截断/补齐。
         let slots: Vec<_> = devices
             .iter()
