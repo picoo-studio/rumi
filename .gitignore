@@ -7,3 +7,4 @@ engineering/
 third_party/
 skills/
 tmp/
+.chain**/
