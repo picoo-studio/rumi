@@ -3136,10 +3136,7 @@ pub fn which_bin() -> PathBuf {
 /// bin 一律取这里的绝对路径，不看 `RUMI_LLM_BIN`、也不靠 PATH 里碰巧叫 `llm` 的东西。
 /// 用户口径：「copilot 这个 bot 只能用 <该路径> 来进行任务实施」。
 /// 其余执行器（rumi 自身、runner、AIDE 等）不受影响：仍走 [`which_bin`] 与网关。
-const PINNED_CLI_BOTS: &[(&str, &str)] = &[(
-    "copilot",
-    "/Users/sm0397/.nvm/versions/node/v24.13.1/bin/copilot",
-)];
+const PINNED_CLI_BOTS: &[(&str, &str)] = &[("copilot", "/usr/local/bin/copilot")];
 
 /// 钉死的 CLI 路径；bot 名去空白、忽略大小写，没命中返回 `None`。
 pub fn pinned_bin(bot: &str) -> Option<PathBuf> {
@@ -3452,7 +3449,7 @@ pub fn session_id() -> String {
 mod tests {
     use super::*;
 
-    const COPILOT_BIN: &str = "/Users/sm0397/.nvm/versions/node/v24.13.1/bin/copilot";
+    const COPILOT_BIN: &str = "/usr/local/bin/copilot";
 
     /// copilot 的 bin 是钉死的绝对路径，不看 PATH、不看大小写与空白。
     #[test]
