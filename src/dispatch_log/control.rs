@@ -37,6 +37,9 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         if rec.status == TaskStatus::Cancelled {
             return "cancelled".into();
         }
+        if rec.needs_orchestrator {
+            return "blocked".into();
+        }
         if rec.status == TaskStatus::Paused {
             return "paused".into();
         }
@@ -555,8 +558,10 @@ pub fn record(
                 rec.empty_continue_streak = 0;
                 rec.technical_continue_streak = 0;
                 rec.technical_continue_error.clear();
-                rec.acceptance_result.clear();
-                rec.verification_repair_attempted = false;
+                if !task::keep_verification_repair_context(rec) {
+                    rec.acceptance_result.clear();
+                    task::reset_verification_repair(rec);
+                }
                 if rec.status != TaskStatus::Running {
                     rec.status = TaskStatus::Queued;
                 }

@@ -567,7 +567,7 @@ async fn invoke_builtin_async_task(name: &str, args: &Value, task_ctx: Option<&s
     let result = match name {
         "rumi_aide" => aide::call_async_task(args, task_ctx).await,
         "rumi_bot" => bot::call_async_task(args, task_ctx).await,
-        "rumi_task" => task::call_async(args).await,
+        "rumi_task" => task::call_async_task(args, task_ctx).await,
         "rumi_cron" => cron::call_async(args).await,
         "rumi_reach" => reach::call_async(args).await,
         _ => return invoke_builtin(name, args, task_ctx),

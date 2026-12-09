@@ -267,15 +267,22 @@ impl Tool for Task {
         let data = crate::data_dir()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| crate::cli::data_dir(None));
-        execute(&data, args)
+        execute(&data, args, None)
+    }
+
+    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+        let data = crate::data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::cli::data_dir(None));
+        execute(&data, args, task_ctx)
     }
 }
 
-pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
+pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let data = crate::data_dir()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| crate::cli::data_dir(None));
-    execute_async(&data, args).await
+    execute_async(&data, args, task_ctx).await
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
@@ -301,7 +308,7 @@ pub(crate) fn clear_hub_dispatch() {
     HUB_DISPATCH.lock().unwrap().take();
 }
 
-pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
+pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
@@ -406,7 +413,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
         | Action::Resume
         | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from)?;
+            let from = resolve_control_from(data, &task_id, args.from, task_ctx)?;
             let action = match action {
                 Action::Stop | Action::Cancel => TaskAction::Stop,
                 Action::Pause => TaskAction::Pause,
@@ -442,7 +449,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
     }
 }
 
-async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
+async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
@@ -551,7 +558,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
         | Action::Resume
         | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from)?;
+            let from = resolve_control_from(data, &task_id, args.from, task_ctx)?;
             let action = match action {
                 Action::Stop | Action::Cancel => TaskAction::Stop,
                 Action::Pause => TaskAction::Pause,
@@ -768,6 +775,42 @@ fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<Stri
         return Err("from 非法（长度需 1-24，且不能含 /）".into());
     }
     Ok(from)
+}
+
+fn resolve_control_from(
+    data: &Path,
+    task_id: &str,
+    from: Option<String>,
+    task_ctx: Option<&str>,
+) -> Result<String, String> {
+    if let Some(explicit) = from
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    {
+        if !rumi_core::protocol::valid_source(&explicit) {
+            return Err("from 非法（长度需 1-24，且不能含 /）".into());
+        }
+        return Ok(explicit);
+    }
+    if let Some(runner) = task_ctx
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| crate::dispatch_log::task::load(data, id))
+        .map(|record| record.runner)
+        .map(|runner| {
+            if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner.trim()) {
+                agent
+            } else {
+                runner.trim().to_string()
+            }
+        })
+        .filter(|runner| !runner.is_empty() && rumi_core::protocol::valid_source(runner))
+    {
+        return Ok(runner);
+    }
+    resolve_from(data, task_id, from)
 }
 
 /// When the model is rumi acting for the user, do not keep rumi as the
@@ -1466,7 +1509,7 @@ mod tests {
     #[test]
     fn create_without_acceptance_is_rejected_before_card() {
         let data = temp_data("no-acceptance");
-        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"})).unwrap_err();
+        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"}), None).unwrap_err();
         assert!(error.contains("缺 acceptance"), "回执要点名缺什么：{error}");
         assert!(
             crate::dispatch_log::task::list(&data).is_empty(),
@@ -1480,6 +1523,7 @@ mod tests {
         let error = execute(
             &data,
             &json!({"action":"create","text":"只跑个命令","acceptance":["  ",""]}),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("缺 acceptance"), "全空白等于没写：{error}");
@@ -1501,7 +1545,7 @@ mod tests {
     #[test]
     fn create_without_acceptance_returns_failure_receipt() {
         let data = temp_data("probe");
-        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"}))
+        let error = execute(&data, &json!({"action":"create","text":"只跑个命令"}), None)
             .expect_err("缺 acceptance 该被拒");
         // 字段口径同 tools::ToolReply::failure + wire()：失败回执带 resultType 与 error。
         let wire = json!({
@@ -1532,8 +1576,50 @@ mod tests {
             .block_on(execute_async(
                 &data,
                 &json!({"action":"create","text":"只跑个命令"}),
+                None,
             ))
             .expect_err("缺 acceptance 该被拒");
         assert!(error.contains("缺 acceptance"), "异步入口也要拦：{error}");
+    }
+
+    fn write_task(data: &Path, id: &str, from: &str, runner: &str) {
+        let rec = crate::dispatch_log::task::TaskRecord {
+            id: id.into(),
+            source: crate::dispatch_log::task::TaskSource {
+                from: from.into(),
+                ..Default::default()
+            },
+            runner: runner.into(),
+            ..Default::default()
+        };
+        crate::dispatch_log::task::save(data, &rec).expect("写任务记录");
+    }
+
+    #[test]
+    fn control_from_prefers_agent_runner_from_task_ctx() {
+        let data = temp_data("control-from-task-ctx");
+        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "ctx1", "smc", "rumi");
+        let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 runner");
+        assert_eq!(from, "rumi");
+    }
+
+    #[test]
+    fn control_from_unwraps_device_target_runner() {
+        let data = temp_data("control-from-device-target");
+        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "ctx1", "smc", "smc/MBP/rumi");
+        let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 agent 名");
+        assert_eq!(from, "rumi");
+    }
+
+    #[test]
+    fn control_from_keeps_explicit_from() {
+        let data = temp_data("control-from-explicit");
+        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "ctx1", "smc", "rumi");
+        let from = resolve_control_from(&data, "t1", Some("operator".into()), Some("ctx1"))
+            .expect("显式 from 应优先");
+        assert_eq!(from, "operator");
     }
 }
