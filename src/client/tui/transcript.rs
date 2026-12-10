@@ -297,52 +297,16 @@ impl<'a> Builder<'a> {
 }
 
 /// 调色板、自己的名字、在线名单、词条库变了，所有正文都得重画。
-fn global_key(ui: &UiState) -> u64 {
+fn global_key(ui: &UiState, check: &RefCheck<'_>) -> u64 {
     let mut hasher = DefaultHasher::new();
     format!("{:?}", ui.palette).hash(&mut hasher);
     ui.name.hash(&mut hasher);
     ui.peers.hash(&mut hasher);
     ui.dictionary.fingerprint().hash(&mut hasher);
-    validation_fingerprint(ui).hash(&mut hasher);
+    check.hash_known_refs(&mut hasher);
     // 行内链接开关会影响正文里的可点词条，关掉与开着必须分开缓存。
     ui.note_links.hash(&mut hasher);
     hasher.finish()
-}
-
-fn validation_fingerprint(ui: &UiState) -> u64 {
-    signature(|h| {
-        let mut task_ids: HashSet<String> = HashSet::new();
-        let mut session_ids: HashSet<String> = HashSet::new();
-        for task in ui.tasks.records() {
-            if !task.id.is_empty() {
-                task_ids.insert(task.id.clone());
-            }
-            for link in &task.external_links {
-                let kind = link.kind.trim();
-                if kind.eq_ignore_ascii_case("aide") {
-                    let id = link.r#ref.trim();
-                    if !id.is_empty() {
-                        session_ids.insert(id.to_string());
-                    }
-                }
-                if let Some(id) = crate::aide::session_id_of(&link.open) {
-                    if !id.is_empty() {
-                        session_ids.insert(id);
-                    }
-                }
-            }
-        }
-        let mut task_ids: Vec<_> = task_ids.into_iter().collect();
-        task_ids.sort_unstable();
-        for id in task_ids {
-            id.hash(h);
-        }
-        let mut session_ids: Vec<_> = session_ids.into_iter().collect();
-        session_ids.sort_unstable();
-        for id in session_ids {
-            id.hash(h);
-        }
-    })
 }
 
 fn phase_tag(phase: Phase) -> &'static str {
@@ -450,7 +414,8 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             }
         }
     }
-    let mut builder = Builder::new(&ui.transcript_cache, global_key(ui));
+    let mut check = RefCheck::new(ui);
+    let mut builder = Builder::new(&ui.transcript_cache, global_key(ui, &check));
     // 同一张卡的回灌只留一个容器：先按组收齐位次，再只在最后一次出现处落一行。
     let mut groups: HashMap<u64, Vec<usize>> = HashMap::new();
     for (at, bubble) in shown.iter().enumerate() {
@@ -529,7 +494,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         }
         let linked = (links[i].0, links[j - 1].1);
         builder.push(bubble_key(&index, group, cols, cap, mine, linked), || {
-            render_bubble(ui, &index, group, cols, cap, mine, linked)
+            render_bubble(ui, &index, group, cols, mine, linked, &mut check)
         });
         i = j;
     }
@@ -1166,10 +1131,15 @@ fn render_bubble(
     index: &TaskIndex,
     group: &[&Bubble],
     cols: usize,
-    cap: usize,
     mine: bool,
     linked: (bool, bool),
+    check: &mut RefCheck<'_>,
 ) -> Block {
+    let cap = if mine {
+        bubble_cap(cols)
+    } else {
+        peer_cap(cols)
+    };
     let mut lines = Vec::new();
     let mut marks = Vec::new();
     let mut replies = Vec::new();
@@ -1267,7 +1237,7 @@ fn render_bubble(
         } else {
             Style::default().fg(ui.palette.body)
         };
-        let part = paint_body(ui, &body, style, wrap_w);
+        let part = paint_body_with_check(ui, &body, style, wrap_w, check);
         // 折行后按这一条里最长的一行，不按最后一行。
         let width = part.iter().map(|r| span_width(&r.spans)).max().unwrap_or(0);
         let ask = ask_for(b);
@@ -1787,13 +1757,14 @@ fn speaker_color(palette: &Palette) -> Color {
 
 /// 对话正文：折行时把可点词条一起带走，供点击命中换算列宽。
 /// 链接开关关着、正文里也没有命中时，渲染与只用 wrap_spans_hanging 逐字节一致。
+#[cfg(test)]
 fn paint_body(
     ui: &UiState,
     text: &str,
     base: Style,
     width: usize,
 ) -> Vec<super::paint::LinkedRow<DictLink>> {
-    paint_body_with_check(ui, text, base, width, RefCheck::new(ui))
+    paint_body_with_check(ui, text, base, width, &mut RefCheck::new(ui))
 }
 
 fn paint_body_with_check(
@@ -1801,25 +1772,17 @@ fn paint_body_with_check(
     text: &str,
     base: Style,
     width: usize,
-    mut check: RefCheck<'_>,
+    check: &mut RefCheck<'_>,
 ) -> Vec<super::paint::LinkedRow<DictLink>> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    let mut notes = HashMap::new();
     let lines = super::markdown::paint_markdown_with_note_check(
         ui,
         text,
         base,
         width,
         ui.note_links,
-        Some(&mut |name| {
-            if let Some(&missing) = notes.get(name) {
-                return missing;
-            }
-            let missing = check.missing_note(name);
-            notes.insert(name.to_owned(), missing);
-            missing
-        }),
+        Some(&mut |name| check.missing_note(name)),
     );
     for mut line in lines {
         if line.spans.is_empty() {
@@ -1832,15 +1795,14 @@ fn paint_body_with_check(
                 span.style = Style::default().fg(ui.palette.dim);
             }
         }
-        let mut wrapped = super::paint::wrap_spans_links_hanging(
-            line.spans, line.links, width, line.hang,
-        );
+        let mut wrapped =
+            super::paint::wrap_spans_links_hanging(line.spans, line.links, width, line.hang);
         annotate_missing_refs(
             ui,
             &mut wrapped,
             &plain,
             line.hang.min(width.saturating_sub(1)),
-            &mut check,
+            check,
             &mut seen,
         );
         rows.extend(wrapped);
@@ -1866,6 +1828,8 @@ struct RefCheck<'a> {
     known_sessions: HashSet<String>,
     task_cache: HashMap<String, bool>,
     session_cache: HashMap<String, bool>,
+    note_cache: HashMap<String, bool>,
+    commit_cache: HashMap<String, bool>,
     data: Option<&'a std::path::Path>,
     repo: Option<std::path::PathBuf>,
 }
@@ -1898,8 +1862,18 @@ impl<'a> RefCheck<'a> {
             known_sessions,
             task_cache: HashMap::new(),
             session_cache: HashMap::new(),
+            note_cache: HashMap::new(),
+            commit_cache: HashMap::new(),
             data: crate::data_dir(),
             repo: None,
+        }
+    }
+
+    fn hash_known_refs(&self, hasher: &mut DefaultHasher) {
+        for refs in [&self.known_tasks, &self.known_sessions] {
+            let mut sorted: Vec<_> = refs.iter().collect();
+            sorted.sort_unstable();
+            sorted.hash(hasher);
         }
     }
 
@@ -1956,26 +1930,36 @@ impl<'a> RefCheck<'a> {
         hit
     }
 
-    fn missing_note(&self, name: &str) -> bool {
+    fn missing_note(&mut self, name: &str) -> bool {
+        if let Some(&missing) = self.note_cache.get(name) {
+            return missing;
+        }
         let Some(data) = self.data else {
             return false;
         };
         let path = data.join("notes").join(format!("{name}.md"));
-        match path.metadata() {
+        let missing = match path.metadata() {
             Ok(metadata) => !metadata.is_file(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => {
                 crate::log_err_here(&format!("核验笔记 {name} 失败：{error}"));
-                false
+                return false;
             }
-        }
+        };
+        self.note_cache.insert(name.to_owned(), missing);
+        missing
     }
 
     fn missing_commit(&mut self, hash: &str) -> bool {
+        if let Some(&missing) = self.commit_cache.get(hash) {
+            return missing;
+        }
         let repo = match &self.repo {
             Some(repo) => repo,
             None => match std::env::current_dir() {
-                Ok(cwd) => self.repo.insert(crate::client::device::resolved_update_repo(&cwd)),
+                Ok(cwd) => self
+                    .repo
+                    .insert(crate::client::device::resolved_update_repo(&cwd)),
                 Err(error) => {
                     crate::log_err_here(&format!("核验提交 {hash} 失败：{error}"));
                     return false;
@@ -1988,7 +1972,11 @@ impl<'a> RefCheck<'a> {
             .args(["cat-file", "-e", &format!("{hash}^{{commit}}")])
             .output();
         match result {
-            Ok(output) => !output.status.success(),
+            Ok(output) => {
+                let missing = !output.status.success();
+                self.commit_cache.insert(hash.to_owned(), missing);
+                missing
+            }
             Err(error) => {
                 crate::log_err_here(&format!("核验提交 {hash} 失败：{error}"));
                 false
@@ -2044,8 +2032,7 @@ fn annotate_missing_refs(
                 continue;
             }
             if let Some((end, id)) = super::markdown::session_id_at(&plain, at) {
-                if !check.session_exists(id)
-                    && seen.insert((MissingKind::Session, id.to_string()))
+                if !check.session_exists(id) && seen.insert((MissingKind::Session, id.to_string()))
                 {
                     markers.push("（查无此会话）");
                 }
@@ -2384,9 +2371,9 @@ mod tests {
             &index,
             &[b],
             120,
-            peer_cap(120),
             true,
             (false, false),
+            &mut RefCheck::new(&ui),
         ));
         let clock = rumi_core::protocol::hhmmss(TS);
         assert_eq!(clock.len(), 8, "形如 HH:MM:SS：{clock}");
@@ -2528,8 +2515,13 @@ mod tests {
         }
         let mut check = RefCheck::new(ui);
         check.data = Some(&dir);
-        let rows =
-            paint_body_with_check(ui, text, Style::default().fg(ui.palette.body), width, check);
+        let rows = paint_body_with_check(
+            ui,
+            text,
+            Style::default().fg(ui.palette.body),
+            width,
+            &mut check,
+        );
         if existing {
             std::fs::remove_file(note).unwrap();
         }
@@ -2621,8 +2613,13 @@ mod tests {
         let rows = paint_note_fixture(&ui, "existing", text, true, 11);
         let mut check = RefCheck::new(&ui);
         check.data = None;
-        let baseline =
-            paint_body_with_check(&ui, text, Style::default().fg(ui.palette.body), 11, check);
+        let baseline = paint_body_with_check(
+            &ui,
+            text,
+            Style::default().fg(ui.palette.body),
+            11,
+            &mut check,
+        );
         assert_eq!(rows.len(), baseline.len());
         assert!(rows.len() > 1);
         assert!(rows.iter().any(|row| row.links.iter().any(Option::is_some)));
@@ -2654,6 +2651,22 @@ mod tests {
 
         let narrow = paint_body(&ui, "deadbeef1234567", Style::default(), 6);
         assert_eq!(body_text(&narrow).matches(marker).count(), 1);
+    }
+
+    #[test]
+    fn missing_commit_lookup_is_shared_without_suppressing_other_bodies() {
+        let ui = ui();
+        let mut check = RefCheck::new(&ui);
+        let hash = "deadbeef1234567";
+        let first = paint_body_with_check(&ui, hash, Style::default(), 200, &mut check);
+        assert_eq!(check.commit_cache.get(hash), Some(&true));
+
+        let uppercase = hash.to_ascii_uppercase();
+        let second = paint_body_with_check(&ui, &uppercase, Style::default(), 200, &mut check);
+        assert_eq!(check.commit_cache.len(), 1);
+        let marker = "（查无此提交）";
+        assert_eq!(body_text(&first), format!("{hash} {marker}"));
+        assert_eq!(body_text(&second), format!("{uppercase} {marker}"));
     }
 
     #[test]
