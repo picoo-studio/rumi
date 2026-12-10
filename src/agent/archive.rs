@@ -423,7 +423,7 @@ fn jobs_mu() -> &'static Mutex<HashMap<PathBuf, JobSnapshots>> {
     M.get_or_init(Mutex::default)
 }
 
-fn parse_job_line(raw: &str) -> Option<JobLine> {
+pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
     if raw.is_empty() {
         return None;
     }

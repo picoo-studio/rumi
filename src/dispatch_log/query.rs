@@ -353,7 +353,7 @@ pub(super) fn push_ev(by_id: &mut HashMap<String, Vec<Ev>>, ev: Ev) {
     by_id.entry(ev.id.clone()).or_default().push(ev);
 }
 
-fn line_ev(line: JobLine) -> Ev {
+pub(super) fn line_ev(line: JobLine) -> Ev {
     Ev {
         submission_id: line.submission_id,
         ts: line.ts,

@@ -2,12 +2,14 @@
 //! Successful writes replace entries; external atomic writes are refreshed off the hub lock.
 
 use super::{query::Ev, task::TaskRecord, JobRecord};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 type Stamp = (u64, Option<SystemTime>);
+const JOB_TAIL_BYTES: usize = 256;
 
 fn stamp(path: &Path) -> Option<Stamp> {
     std::fs::metadata(path)
@@ -23,9 +25,19 @@ pub(super) struct State {
     events: HashMap<String, Vec<Ev>>,
     rows: HashMap<String, JobRecord>,
     files: HashMap<PathBuf, Option<Stamp>>,
+    jobs: JobCursor,
 }
 
 type Cache = Arc<Mutex<State>>;
+
+#[derive(Default)]
+struct JobCursor {
+    offset: u64,
+    /// 未闭合（无换行）的末尾；补齐后再尝试解析。
+    carry: Vec<u8>,
+    /// offset 前一段尾巴，用于校验「仍是同一前缀」后才增量解析。
+    tail: Vec<u8>,
+}
 
 fn stores() -> &'static Mutex<HashMap<PathBuf, Cache>> {
     static STORES: OnceLock<Mutex<HashMap<PathBuf, Cache>>> = OnceLock::new();
@@ -50,6 +62,13 @@ impl State {
         events.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
         self.rows.insert(id.into(), super::query::fold(id, events));
     }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        for id in self.events.keys().cloned().collect::<Vec<_>>() {
+            self.fold(&id);
+        }
+    }
 }
 
 pub(crate) fn enable(data: &Path) {
@@ -65,10 +84,11 @@ pub(crate) fn enable(data: &Path) {
         events: super::query::archive_events(data),
         rows: HashMap::new(),
         files: HashMap::new(),
+        jobs: JobCursor::default(),
     };
-    for id in state.events.keys().cloned().collect::<Vec<_>>() {
-        state.fold(&id);
-    }
+    state.rebuild_rows();
+    let jobs_path = data.join("log/jobs");
+    state.jobs = load_job_cursor(&jobs_path);
     for record in super::task::all_disk(data) {
         state.record(record);
     }
@@ -140,7 +160,7 @@ fn refresh(data: &Path, cache: &Cache) {
             (path, version)
         })
         .collect();
-    let changed: std::collections::HashSet<_> = current
+    let changed: HashSet<_> = current
         .keys()
         .chain(state.files.keys())
         .filter(|path| current.get(*path) != state.files.get(*path))
@@ -148,8 +168,9 @@ fn refresh(data: &Path, cache: &Cache) {
         .collect();
     let mut archive_changed = false;
     let mut history_changed = false;
+    let jobs_path = data.join("log/jobs");
     for path in changed {
-        if path == data.join("log/jobs") {
+        if path == jobs_path {
             archive_changed = true;
         } else if path == data.join("hist.json") {
             history_changed = true;
@@ -180,23 +201,13 @@ fn refresh(data: &Path, cache: &Cache) {
         }
     }
     if archive_changed {
-        state.events = super::query::archive_events(data);
-        state.rows.clear();
-        for id in state.events.keys().cloned().collect::<Vec<_>>() {
-            state.fold(&id);
+        let next = current.get(&jobs_path).copied().flatten();
+        refresh_jobs(data, &mut state, next);
+        if history_changed {
+            refresh_history(data, &mut state);
         }
     } else if history_changed {
-        for events in state.events.values_mut() {
-            events.retain(|event| event.rank != 0);
-        }
-        state.events.retain(|_, events| !events.is_empty());
-        for event in super::query::hist_events(data) {
-            super::query::push_ev(&mut state.events, event);
-        }
-        state.rows.clear();
-        for id in state.events.keys().cloned().collect::<Vec<_>>() {
-            state.fold(&id);
-        }
+        refresh_history(data, &mut state);
     }
     state.files = current;
 }
@@ -249,6 +260,11 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
         let id = event.id.clone();
         state.events.entry(id.clone()).or_default().push(event);
         state.fold(&id);
+        if let Some((offset, _)) = after {
+            state.jobs.offset = offset;
+            state.jobs.tail = read_tail(&path, offset);
+            state.jobs.carry.clear();
+        }
         state.files.insert(path, after);
     })
     .is_none()
@@ -259,4 +275,297 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
 
 pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
     with(data, |state| state.rows.values().cloned().collect())
+}
+
+fn refresh_jobs(data: &Path, state: &mut State, next: Option<Stamp>) {
+    let path = data.join("log/jobs");
+    let Some((next_len, _)) = next else {
+        state.jobs = JobCursor::default();
+        rebuild_jobs_full(data, state);
+        return;
+    };
+    if can_incremental(&path, &state.jobs, next_len) {
+        if let Ok(delta) = read_range(&path, state.jobs.offset, next_len) {
+            let mut lines = parse_chunk(&mut state.jobs.carry, &delta);
+            parse_carry_line(&mut lines, &mut state.jobs.carry);
+            let mut changed_ids = HashSet::new();
+            for line in lines {
+                let ev = super::query::line_ev(line);
+                changed_ids.insert(ev.id.clone());
+                super::query::push_ev(&mut state.events, ev);
+            }
+            for id in changed_ids {
+                state.fold(&id);
+            }
+            state.jobs.offset = next_len;
+            state.jobs.tail = read_tail(&path, next_len);
+            return;
+        }
+    }
+    rebuild_jobs_full(data, state);
+}
+
+fn refresh_history(data: &Path, state: &mut State) {
+    for events in state.events.values_mut() {
+        events.retain(|event| event.rank != 0);
+    }
+    state.events.retain(|_, events| !events.is_empty());
+    for event in super::query::hist_events(data) {
+        super::query::push_ev(&mut state.events, event);
+    }
+    state.rebuild_rows();
+}
+
+fn rebuild_jobs_full(data: &Path, state: &mut State) {
+    for events in state.events.values_mut() {
+        events.retain(|event| event.rank == 0);
+    }
+    state.events.retain(|_, events| !events.is_empty());
+    let path = data.join("log/jobs");
+    let Ok(bytes) = std::fs::read(&path) else {
+        state.jobs = JobCursor::default();
+        state.rebuild_rows();
+        return;
+    };
+    let mut carry = Vec::new();
+    let mut lines = parse_chunk(&mut carry, &bytes);
+    parse_carry_line(&mut lines, &mut carry);
+    for line in lines {
+        super::query::push_ev(&mut state.events, super::query::line_ev(line));
+    }
+    state.jobs.offset = bytes.len() as u64;
+    state.jobs.tail = tail(&bytes);
+    state.jobs.carry = carry;
+    state.rebuild_rows();
+}
+
+fn load_job_cursor(path: &Path) -> JobCursor {
+    let Ok(bytes) = std::fs::read(path) else {
+        return JobCursor::default();
+    };
+    let mut carry = Vec::new();
+    let mut lines = parse_chunk(&mut carry, &bytes);
+    parse_carry_line(&mut lines, &mut carry);
+    JobCursor {
+        offset: bytes.len() as u64,
+        carry,
+        tail: tail(&bytes),
+    }
+}
+
+fn parse_chunk(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<crate::agent::archive::JobLine> {
+    if chunk.is_empty() && carry.is_empty() {
+        return Vec::new();
+    }
+    let mut merged = Vec::with_capacity(carry.len() + chunk.len());
+    merged.extend_from_slice(carry);
+    merged.extend_from_slice(chunk);
+    carry.clear();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, byte) in merged.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let mut line = &merged[start..idx];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len().saturating_sub(1)];
+        }
+        if let Some(row) = parse_line(line) {
+            out.push(row);
+        }
+        start = idx + 1;
+    }
+    if start < merged.len() {
+        carry.extend_from_slice(&merged[start..]);
+    }
+    out
+}
+
+fn parse_carry_line(lines: &mut Vec<crate::agent::archive::JobLine>, carry: &mut Vec<u8>) {
+    if let Some(row) = parse_line(carry) {
+        lines.push(row);
+        carry.clear();
+    }
+}
+
+fn parse_line(raw: &[u8]) -> Option<crate::agent::archive::JobLine> {
+    if raw.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(raw);
+    crate::agent::archive::parse_job_line(text.trim_end_matches('\r'))
+}
+
+fn can_incremental(path: &Path, cursor: &JobCursor, next_len: u64) -> bool {
+    // The stamp changed; an unchanged length can hide a rewrite before the tail.
+    if next_len <= cursor.offset {
+        return false;
+    }
+    if cursor.offset == 0 {
+        return true;
+    }
+    if cursor.tail.is_empty() {
+        return true;
+    }
+    let start = cursor.offset.saturating_sub(cursor.tail.len() as u64);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut probe = vec![0u8; cursor.tail.len()];
+    if file.read_exact(&mut probe).is_err() {
+        return false;
+    }
+    probe == cursor.tail
+}
+
+fn read_range(path: &Path, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut chunk = Vec::with_capacity((end - start) as usize);
+    file.take(end - start).read_to_end(&mut chunk)?;
+    Ok(chunk)
+}
+
+fn read_tail(path: &Path, end: u64) -> Vec<u8> {
+    let Ok(bytes) = read_range(path, end.saturating_sub(JOB_TAIL_BYTES as u64), end) else {
+        return Vec::new();
+    };
+    bytes
+}
+
+fn tail(bytes: &[u8]) -> Vec<u8> {
+    let keep = bytes.len().saturating_sub(JOB_TAIL_BYTES);
+    bytes[keep..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, FileTimes, OpenOptions};
+    use std::io::Write;
+    use std::time::Duration;
+
+    const INITIAL: &str = "100\tfirst\towner\trunner\tqueued\tDo work\t\t\t\ttask\troom\t\n";
+    const DONE: &str = "200\tfirst\towner\trunner\tdone\tDo work\tOK\t\t\ttask\troom\t\n";
+    const REPLACEMENT: &str = "100\tother\towner\trunner\tqueued\tDo work\t\t\t\ttask\troom\t\n";
+
+    struct Fixture {
+        data: PathBuf,
+        jobs: PathBuf,
+        cache: Cache,
+    }
+
+    impl Fixture {
+        fn new(name: &str, contents: &str) -> Self {
+            let data =
+                std::env::temp_dir().join(format!("rumi-jobs-{name}-{}", std::process::id()));
+            fs::create_dir(&data).unwrap();
+            let jobs = data.join("log/jobs");
+            fs::create_dir(jobs.parent().unwrap()).unwrap();
+            fs::write(&jobs, contents).unwrap();
+            enable(&data);
+            let cache = stores().lock().unwrap().get(&data).unwrap().clone();
+            Self { data, jobs, cache }
+        }
+
+        fn refresh(&self) {
+            refresh(&self.data, &self.cache);
+            let mut cached = rows(&self.data).unwrap();
+            cached.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut disk: Vec<_> = super::super::query::archive_events(&self.data)
+                .into_iter()
+                .map(|(id, mut events)| {
+                    events.sort_by_key(|ev| (ev.ts, ev.rank));
+                    super::super::query::fold(&id, &events)
+                })
+                .collect();
+            disk.sort_by(|a, b| a.id.cmp(&b.id));
+            assert_eq!(cached, disk);
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            stores().lock().unwrap().remove(&self.data);
+            fs::remove_file(&self.jobs).unwrap();
+            fs::remove_dir(self.jobs.parent().unwrap()).unwrap();
+            fs::remove_dir(&self.data).unwrap();
+        }
+    }
+
+    #[test]
+    fn jobs_append_advances_cursor_and_folds_new_event() {
+        let fixture = Fixture::new("append", INITIAL);
+        let offset = fixture.cache.lock().unwrap().jobs.offset;
+        OpenOptions::new()
+            .append(true)
+            .open(&fixture.jobs)
+            .unwrap()
+            .write_all(DONE.as_bytes())
+            .unwrap();
+        let len = fs::metadata(&fixture.jobs).unwrap().len();
+        assert!(can_incremental(
+            &fixture.jobs,
+            &fixture.cache.lock().unwrap().jobs,
+            len
+        ));
+
+        fixture.refresh();
+
+        let state = fixture.cache.lock().unwrap();
+        assert_eq!(state.jobs.offset, offset + DONE.len() as u64);
+        assert_eq!(state.rows["first"].phase, "done");
+        assert_eq!(state.rows["first"].result, "OK");
+    }
+
+    #[test]
+    fn jobs_truncate_rebuilds_without_removed_events() {
+        let fixture = Fixture::new("truncate", &format!("{INITIAL}{DONE}"));
+        OpenOptions::new()
+            .write(true)
+            .open(&fixture.jobs)
+            .unwrap()
+            .set_len(INITIAL.len() as u64)
+            .unwrap();
+
+        fixture.refresh();
+
+        let state = fixture.cache.lock().unwrap();
+        assert_eq!(state.jobs.offset, INITIAL.len() as u64);
+        assert_eq!(state.rows["first"].phase, "queued");
+        assert_eq!(state.events["first"].len(), 1);
+    }
+
+    #[test]
+    fn jobs_same_length_rewrite_rebuilds_on_mtime_change() {
+        let unchanged_tail = INITIAL.replace("Do work", &"x".repeat(JOB_TAIL_BYTES));
+        let fixture = Fixture::new("rewrite", &format!("{INITIAL}{unchanged_tail}"));
+        let (len, mtime) = stamp(&fixture.jobs).unwrap();
+        fs::write(&fixture.jobs, format!("{REPLACEMENT}{unchanged_tail}")).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&fixture.jobs)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(mtime.unwrap() + Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(stamp(&fixture.jobs).unwrap().0, len);
+        assert_eq!(
+            read_tail(&fixture.jobs, len),
+            fixture.cache.lock().unwrap().jobs.tail
+        );
+
+        fixture.refresh();
+
+        let state = fixture.cache.lock().unwrap();
+        assert_eq!(state.jobs.offset, len);
+        assert_eq!(state.events["first"].len(), 1);
+        assert_eq!(state.rows["other"].phase, "queued");
+    }
 }
