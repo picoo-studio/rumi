@@ -1,9 +1,8 @@
-//! Hub-only read model. CLI readers keep their on-disk semantics.
-//! Successful writes replace entries; external atomic writes are refreshed off the hub lock.
+//! Cached dispatch reads for Hub and TUI. Other CLI readers read directly from disk.
 
 use super::{query::Ev, task::TaskRecord, JobRecord};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -17,6 +16,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
         .map(|meta| (meta.len(), meta.modified().ok()))
 }
 
+#[derive(Default)]
 pub(super) struct State {
     pub records: HashMap<String, TaskRecord>,
     pub bytes: HashMap<String, u64>,
@@ -42,6 +42,45 @@ struct JobCursor {
 fn stores() -> &'static Mutex<HashMap<PathBuf, Cache>> {
     static STORES: OnceLock<Mutex<HashMap<PathBuf, Cache>>> = OnceLock::new();
     STORES.get_or_init(Mutex::default)
+}
+
+fn tui_stores() -> &'static Mutex<HashMap<PathBuf, Cache>> {
+    static STORES: OnceLock<Mutex<HashMap<PathBuf, Cache>>> = OnceLock::new();
+    STORES.get_or_init(Mutex::default)
+}
+
+pub(crate) struct TuiJobsCache(PathBuf);
+
+impl TuiJobsCache {
+    pub(crate) async fn open(data: PathBuf) -> std::io::Result<Self> {
+        tokio::task::spawn_blocking(move || Self::load(data))
+            .await
+            .map_err(std::io::Error::other)
+    }
+
+    fn load(data: PathBuf) -> Self {
+        let jobs = data.join("log/jobs");
+        let hist = data.join("hist.json");
+        let mut state = State::default();
+        let jobs_version = stamp(&jobs);
+        state.files.insert(jobs, jobs_version);
+        state.files.insert(hist.clone(), stamp(&hist));
+        for event in super::query::hist_events(&data) {
+            super::query::push_ev(&mut state.events, event);
+        }
+        rebuild_jobs_full(&data, &mut state, jobs_version);
+        tui_stores()
+            .lock()
+            .unwrap()
+            .insert(data.clone(), Arc::new(Mutex::new(state)));
+        Self(data)
+    }
+}
+
+impl Drop for TuiJobsCache {
+    fn drop(&mut self) {
+        tui_stores().lock().unwrap().remove(&self.0);
+    }
 }
 
 pub(super) fn with<T>(data: &Path, f: impl FnOnce(&mut State) -> T) -> Option<T> {
@@ -77,14 +116,8 @@ pub(crate) fn enable(data: &Path) {
         return;
     }
     let mut state = State {
-        records: HashMap::new(),
-        bytes: HashMap::new(),
-        owners: HashMap::new(),
-        plans: HashMap::new(),
         events: super::query::archive_events(data),
-        rows: HashMap::new(),
-        files: HashMap::new(),
-        jobs: JobCursor::default(),
+        ..State::default()
     };
     state.rebuild_rows();
     let jobs_path = data.join("log/jobs");
@@ -274,17 +307,33 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
 }
 
 pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
-    with(data, |state| state.rows.values().cloned().collect())
+    if let Some(rows) = with(data, |state| state.rows.values().cloned().collect()) {
+        return Some(rows);
+    }
+    // Keep the TUI cache separate: this process must observe writes by the hub and
+    // runners, rather than marking those bytes as read when it writes an event itself.
+    let cache = tui_stores().lock().unwrap().get(data).cloned()?;
+    let mut state = cache.lock().unwrap();
+    let jobs = data.join("log/jobs");
+    let hist = data.join("hist.json");
+    let next_jobs = stamp(&jobs);
+    let next_hist = stamp(&hist);
+    if state.files.insert(jobs, next_jobs) != Some(next_jobs) {
+        refresh_jobs(data, &mut state, next_jobs);
+    }
+    if state.files.insert(hist, next_hist) != Some(next_hist) {
+        refresh_history(data, &mut state);
+    }
+    Some(state.rows.values().cloned().collect())
 }
 
 fn refresh_jobs(data: &Path, state: &mut State, next: Option<Stamp>) {
     let path = data.join("log/jobs");
     let Some((next_len, _)) = next else {
-        state.jobs = JobCursor::default();
-        rebuild_jobs_full(data, state);
+        rebuild_jobs_full(data, state, None);
         return;
     };
-    if can_incremental(&path, &state.jobs, next_len) {
+    if state.jobs.offset > 0 && can_incremental(&path, &state.jobs, next_len) {
         if let Ok(delta) = read_range(&path, state.jobs.offset, next_len) {
             let mut lines = parse_chunk(&mut state.jobs.carry, &delta);
             parse_carry_line(&mut lines, &mut state.jobs.carry);
@@ -302,7 +351,7 @@ fn refresh_jobs(data: &Path, state: &mut State, next: Option<Stamp>) {
             return;
         }
     }
-    rebuild_jobs_full(data, state);
+    rebuild_jobs_full(data, state, next);
 }
 
 fn refresh_history(data: &Path, state: &mut State) {
@@ -316,27 +365,62 @@ fn refresh_history(data: &Path, state: &mut State) {
     state.rebuild_rows();
 }
 
-fn rebuild_jobs_full(data: &Path, state: &mut State) {
+fn rebuild_jobs_full(data: &Path, state: &mut State, version: Option<Stamp>) {
     for events in state.events.values_mut() {
         events.retain(|event| event.rank == 0);
     }
     state.events.retain(|_, events| !events.is_empty());
-    let path = data.join("log/jobs");
-    let Ok(bytes) = std::fs::read(&path) else {
-        state.jobs = JobCursor::default();
-        state.rebuild_rows();
-        return;
+    state.jobs = match version {
+        None => JobCursor::default(),
+        Some((limit, _)) => match stream_jobs(&data.join("log/jobs"), limit, &mut state.events) {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                for events in state.events.values_mut() {
+                    events.retain(|event| event.rank == 0);
+                }
+                state.events.retain(|_, events| !events.is_empty());
+                crate::log_err(data, &format!("读取任务日志失败：{error}"));
+                JobCursor::default()
+            }
+        },
     };
-    let mut carry = Vec::new();
-    let mut lines = parse_chunk(&mut carry, &bytes);
-    parse_carry_line(&mut lines, &mut carry);
-    for line in lines {
-        super::query::push_ev(&mut state.events, super::query::line_ev(line));
-    }
-    state.jobs.offset = bytes.len() as u64;
-    state.jobs.tail = tail(&bytes);
-    state.jobs.carry = carry;
     state.rebuild_rows();
+}
+
+fn stream_jobs(
+    path: &Path,
+    limit: u64,
+    events: &mut HashMap<String, Vec<Ev>>,
+) -> std::io::Result<JobCursor> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::new(file.take(limit));
+    let mut offset = 0;
+    let mut carry = Vec::new();
+    loop {
+        let count = reader.read_until(b'\n', &mut carry)?;
+        offset += count as u64;
+        if count == 0 {
+            break;
+        }
+        let complete = carry.last() == Some(&b'\n');
+        let raw = carry.strip_suffix(b"\n").unwrap_or(&carry);
+        if let Some(line) = parse_line(raw) {
+            super::query::push_ev(events, super::query::line_ev(line));
+            carry.clear();
+        } else if complete {
+            carry.clear();
+        }
+    }
+    let mut file = reader.into_inner().into_inner();
+    let tail_len = offset.min(JOB_TAIL_BYTES as u64);
+    let mut tail = vec![0; tail_len as usize];
+    file.seek(SeekFrom::Start(offset - tail_len))?;
+    file.read_exact(&mut tail)?;
+    Ok(JobCursor {
+        offset,
+        carry,
+        tail,
+    })
 }
 
 fn load_job_cursor(path: &Path) -> JobCursor {
@@ -448,6 +532,7 @@ fn tail(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch_log::{query, JobQuery};
     use std::fs::{self, FileTimes, OpenOptions};
     use std::io::Write;
     use std::time::Duration;
@@ -567,5 +652,53 @@ mod tests {
         assert_eq!(state.jobs.offset, len);
         assert_eq!(state.events["first"].len(), 1);
         assert_eq!(state.rows["other"].phase, "queued");
+    }
+
+    #[tokio::test]
+    async fn tui_jobs_cache_matches_disk_after_external_append_and_truncate() {
+        let data = std::env::temp_dir().join(format!("rumi-tui-jobs-{}", std::process::id()));
+        let jobs = data.join("log/jobs");
+        fs::create_dir_all(jobs.parent().unwrap()).unwrap();
+        let line = INITIAL.replace("Do work", &"x".repeat(64 * 1024));
+        let archive = line.repeat(128);
+        fs::write(&jobs, &archive).unwrap();
+        let filter = JobQuery {
+            id: Some("first".into()),
+            limit: 1,
+        };
+        let expected = query(&data, &filter);
+        assert_eq!(expected[0].phase, "queued");
+
+        let tui = TuiJobsCache::open(data.clone()).await.unwrap();
+        assert!(
+            with(&data, |_| ()).is_none(),
+            "TUI must not cache task records"
+        );
+        assert_eq!(query(&data, &filter), expected);
+        assert_eq!(query(&data, &filter), expected);
+
+        OpenOptions::new()
+            .append(true)
+            .open(&jobs)
+            .unwrap()
+            .write_all(DONE.as_bytes())
+            .unwrap();
+        let updated = query(&data, &filter);
+        assert_eq!(updated[0].phase, "done");
+        assert_eq!(updated[0].result, "OK");
+        let state = tui_stores().lock().unwrap().get(&data).cloned().unwrap();
+        assert_eq!(
+            state.lock().unwrap().jobs.offset,
+            (archive.len() + DONE.len()) as u64
+        );
+
+        fs::write(&jobs, &line).unwrap();
+        assert_eq!(query(&data, &filter), expected);
+        drop(tui);
+        assert!(rows(&data).is_none());
+        assert_eq!(query(&data, &filter), expected);
+        fs::remove_file(&jobs).unwrap();
+        fs::remove_dir(jobs.parent().unwrap()).unwrap();
+        fs::remove_dir(&data).unwrap();
     }
 }

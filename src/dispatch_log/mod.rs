@@ -23,7 +23,7 @@ pub mod step_summary;
 pub mod task;
 pub mod task_fold;
 
-pub(crate) use cache::enable as enable_cache;
+pub(crate) use cache::{enable as enable_cache, TuiJobsCache};
 pub use persist::persist_meta;
 pub(crate) use plan::{load_plan, save_plan};
 pub(crate) use query::{

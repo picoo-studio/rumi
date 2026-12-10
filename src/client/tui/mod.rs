@@ -99,6 +99,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         .and_then(|meta| meta.modified())?;
     let _runtime =
         crate::device_state::Registration::new(&opts.data, "tui").map_err(io::Error::other)?;
+    let _jobs_cache = crate::dispatch_log::TuiJobsCache::open(opts.data.clone()).await?;
     let mut _device_reporter = None;
     crate::agent::tools::task::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::note::configure(&opts.host, opts.port, &opts.token);
