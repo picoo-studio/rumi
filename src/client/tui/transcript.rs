@@ -1793,22 +1793,42 @@ fn paint_body(
     base: Style,
     width: usize,
 ) -> Vec<super::paint::LinkedRow<DictLink>> {
+    paint_body_with_check(ui, text, base, width, RefCheck::new(ui))
+}
+
+fn paint_body_with_check(
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    width: usize,
+    mut check: RefCheck<'_>,
+) -> Vec<super::paint::LinkedRow<DictLink>> {
     let mut rows = Vec::new();
+    let mut seen = HashSet::new();
     for mut line in super::markdown::paint_markdown_with(ui, text, base, width, ui.note_links) {
         if line.spans.is_empty() {
             line.spans.push(Span::styled(String::new(), base));
             line.links.push(None);
         }
-        if super::markdown::line_plain(&line.spans).starts_with("↩ ") {
+        let plain = super::markdown::line_plain(&line.spans);
+        if plain.starts_with("↩ ") {
             for span in &mut line.spans {
                 span.style = Style::default().fg(ui.palette.dim);
             }
         }
-        rows.extend(super::paint::wrap_spans_links_hanging(
+        let mut wrapped = super::paint::wrap_spans_links_hanging(
             line.spans, line.links, width, line.hang,
-        ));
+        );
+        annotate_missing_refs(
+            ui,
+            &mut wrapped,
+            &plain,
+            line.hang.min(width.saturating_sub(1)),
+            &mut check,
+            &mut seen,
+        );
+        rows.extend(wrapped);
     }
-    annotate_missing_refs(ui, &mut rows);
     if rows.is_empty() {
         rows.push(super::paint::LinkedRow {
             spans: vec![Span::styled(String::new(), base)],
@@ -1822,6 +1842,8 @@ fn paint_body(
 enum MissingKind {
     Task,
     Session,
+    Note,
+    Commit,
 }
 
 struct RefCheck<'a> {
@@ -1830,6 +1852,7 @@ struct RefCheck<'a> {
     task_cache: HashMap<String, bool>,
     session_cache: HashMap<String, bool>,
     data: Option<&'a std::path::Path>,
+    repo: Option<std::path::PathBuf>,
 }
 
 impl<'a> RefCheck<'a> {
@@ -1861,6 +1884,7 @@ impl<'a> RefCheck<'a> {
             task_cache: HashMap::new(),
             session_cache: HashMap::new(),
             data: crate::data_dir(),
+            repo: None,
         }
     }
 
@@ -1916,18 +1940,85 @@ impl<'a> RefCheck<'a> {
         self.session_cache.insert(id.to_string(), hit);
         hit
     }
+
+    fn missing_note(&self, name: &str) -> bool {
+        let Some(data) = self.data else {
+            return false;
+        };
+        let path = data.join("notes").join(format!("{name}.md"));
+        match path.metadata() {
+            Ok(metadata) => !metadata.is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                crate::log_err_here(&format!("核验笔记 {name} 失败：{error}"));
+                false
+            }
+        }
+    }
+
+    fn missing_commit(&mut self, hash: &str) -> bool {
+        let repo = match &self.repo {
+            Some(repo) => repo,
+            None => match std::env::current_dir() {
+                Ok(cwd) => self.repo.insert(crate::client::device::resolved_update_repo(&cwd)),
+                Err(error) => {
+                    crate::log_err_here(&format!("核验提交 {hash} 失败：{error}"));
+                    return false;
+                }
+            },
+        };
+        let result = std::process::Command::new("git")
+            .current_dir(repo)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["cat-file", "-e", &format!("{hash}^{{commit}}")])
+            .output();
+        match result {
+            Ok(output) => !output.status.success(),
+            Err(error) => {
+                crate::log_err_here(&format!("核验提交 {hash} 失败：{error}"));
+                false
+            }
+        }
+    }
 }
 
-fn annotate_missing_refs(ui: &UiState, rows: &mut [super::paint::LinkedRow<DictLink>]) {
-    let mut check = RefCheck::new(ui);
-    let mut tagged: HashSet<(MissingKind, String)> = HashSet::new();
-    for row in rows.iter_mut() {
+fn note_and_commit_refs(line: &str) -> impl Iterator<Item = (usize, MissingKind, &str)> {
+    let mut chars = line.char_indices().peekable();
+    std::iter::from_fn(move || {
+        for (at, _) in chars.by_ref() {
+            let found = super::markdown::note_name_at(line, at)
+                .map(|(end, name)| (end, MissingKind::Note, name))
+                .or_else(|| {
+                    super::markdown::commit_hash_at(line, at)
+                        .map(|(end, hash)| (end, MissingKind::Commit, hash))
+                });
+            if let Some((end, _, _)) = found {
+                while chars.next_if(|(at, _)| *at < end).is_some() {}
+                return found;
+            }
+        }
+        None
+    })
+}
+
+fn annotate_missing_refs(
+    ui: &UiState,
+    rows: &mut [super::paint::LinkedRow<DictLink>],
+    line: &str,
+    hang: usize,
+    check: &mut RefCheck<'_>,
+    seen: &mut HashSet<(MissingKind, String)>,
+) {
+    // Match whole tokens before wrapping; attach each marker to the row where it ends.
+    let mut refs = note_and_commit_refs(line).peekable();
+    let mut end_of_row = 0;
+    for (index, row) in rows.iter_mut().enumerate() {
         let mut markers = Vec::new();
         for link in row.links.iter().flatten() {
             let Some((kind, target, label)) = check.missing_marker(link) else {
                 continue;
             };
-            if tagged.insert((kind, target)) {
+            if seen.insert((kind, target)) {
                 markers.push(label);
             }
         }
@@ -1935,7 +2026,7 @@ fn annotate_missing_refs(ui: &UiState, rows: &mut [super::paint::LinkedRow<DictL
         let mut at = 0usize;
         while at < plain.len() {
             if let Some((end, id)) = super::markdown::task_id_at(&plain, at) {
-                if !check.task_exists(id) && tagged.insert((MissingKind::Task, id.to_string())) {
+                if !check.task_exists(id) && seen.insert((MissingKind::Task, id.to_string())) {
                     markers.push("（查无此卡）");
                 }
                 at = end;
@@ -1943,7 +2034,7 @@ fn annotate_missing_refs(ui: &UiState, rows: &mut [super::paint::LinkedRow<DictL
             }
             if let Some((end, id)) = super::markdown::session_id_at(&plain, at) {
                 if !check.session_exists(id)
-                    && tagged.insert((MissingKind::Session, id.to_string()))
+                    && seen.insert((MissingKind::Session, id.to_string()))
                 {
                     markers.push("（查无此会话）");
                 }
@@ -1951,6 +2042,23 @@ fn annotate_missing_refs(ui: &UiState, rows: &mut [super::paint::LinkedRow<DictL
                 continue;
             }
             at += plain[at..].chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+        end_of_row += plain.len() - if index == 0 { 0 } else { hang };
+        while let Some((_, kind, target)) = refs.next_if(|(end, _, _)| *end <= end_of_row) {
+            let target = match kind {
+                MissingKind::Note => target.strip_suffix(".md").unwrap_or(target).to_owned(),
+                MissingKind::Commit => target.to_ascii_lowercase(),
+                _ => unreachable!(),
+            };
+            if seen.insert((kind, target.clone())) {
+                match kind {
+                    MissingKind::Note if check.missing_note(&target) => markers.push("（查无此笔记）"),
+                    MissingKind::Commit if check.missing_commit(&target) => {
+                        markers.push("（查无此提交）")
+                    }
+                    _ => {}
+                }
+            }
         }
         for label in markers {
             row.spans.push(Span::styled(
@@ -2399,5 +2507,72 @@ mod tests {
             !text.contains("（查无此会话）"),
             "存在会话不该报查无：{text}"
         );
+    }
+
+    fn paint_note_fixture(
+        text: &str,
+        existing: bool,
+        width: usize,
+    ) -> (UiState, Vec<super::super::paint::LinkedRow<DictLink>>) {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-tui-note-ref-{}-{existing}",
+            std::process::id()
+        ));
+        let notes = dir.join("notes");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        let note = notes.join("R-Rumi-任务卡.md");
+        if existing {
+            std::fs::write(&note, "# 任务卡").unwrap();
+        }
+        let ui = super::super::state::bare("mac");
+        let mut check = RefCheck::new(&ui);
+        check.data = Some(&dir);
+        let rows = paint_body_with_check(&ui, text, Style::default(), width, check);
+        if existing {
+            std::fs::remove_file(note).unwrap();
+        }
+        std::fs::remove_dir(notes).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        (ui, rows)
+    }
+
+    #[test]
+    fn missing_note_name_is_marked_in_red_once() {
+        let text = "笔记 R-Rumi-任务卡-编排建卡，再见 R-Rumi-任务卡-编排建卡.md。";
+        let (ui, rows) = paint_note_fixture(text, false, 200);
+        let marker = "（查无此笔记）";
+        assert_eq!(body_text(&rows), format!("{text} {marker}"));
+        assert!(has_marker_style(&rows, marker, ui.palette.err));
+        assert_eq!(rows[0].links.last(), Some(&None));
+    }
+
+    #[test]
+    fn existing_note_name_has_no_missing_marker_even_when_wrapped() {
+        let (_, rows) = paint_note_fixture("笔记 R-Rumi-任务卡.md", true, 11);
+        assert!(rows.len() > 1);
+        assert!(!body_text(&rows).contains("（查无此笔记）"));
+    }
+
+    #[test]
+    fn missing_commit_hash_is_marked_in_red_once() {
+        let ui = super::super::state::bare("mac");
+        let text = "提交 deadbeef1234567，再见 DEADBEEF1234567。";
+        let rows = paint_body(&ui, text, Style::default(), 200);
+        let marker = "（查无此提交）";
+        assert_eq!(body_text(&rows), format!("{text} {marker}"));
+        assert!(has_marker_style(&rows, marker, ui.palette.err));
+        assert_eq!(rows[0].links.last(), Some(&None));
+
+        let narrow = paint_body(&ui, "deadbeef1234567", Style::default(), 6);
+        assert_eq!(body_text(&narrow).matches(marker).count(), 1);
+    }
+
+    #[test]
+    fn existing_commit_hash_has_no_missing_marker() {
+        let ui = super::super::state::bare("mac");
+        let text = format!("提交 {} 已完成。", env!("RUMI_BUILD_COMMIT"));
+        let rows = paint_body(&ui, &text, Style::default(), 200);
+        assert_eq!(body_text(&rows), text);
     }
 }

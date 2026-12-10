@@ -735,6 +735,46 @@ pub(super) fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     Some((i, &text[at..i]))
 }
 
+fn is_ref_word(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+pub(super) fn note_name_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    let rest = text.get(at..)?;
+    let prefix = ["R-", "P-", "A-", "Archive-"]
+        .into_iter()
+        .find(|prefix| rest.starts_with(prefix))?;
+    if text[..at].ends_with(is_ref_word) {
+        return None;
+    }
+    let name = &rest[prefix.len()..];
+    let len = name
+        .find(|ch: char| !ch.is_alphanumeric() && ch != '-')
+        .unwrap_or(name.len());
+    if len == 0 || name[len..].starts_with(is_ref_word) {
+        return None;
+    }
+    let end = at + prefix.len() + len;
+    let end = if text[end..].starts_with(".md") && !text[end + 3..].starts_with(is_ref_word) {
+        end + 3
+    } else {
+        end
+    };
+    Some((end, &text[at..end]))
+}
+
+pub(super) fn commit_hash_at(text: &str, at: usize) -> Option<(usize, &str)> {
+    let rest = text.get(at..)?;
+    if !rest.starts_with(|ch: char| ch.is_ascii_hexdigit()) || text[..at].ends_with(is_ref_word) {
+        return None;
+    }
+    let len = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if !(7..=40).contains(&len) || rest[len..].starts_with(is_ref_word) {
+        return None;
+    }
+    Some((at + len, &rest[..len]))
+}
+
 /// 裸网址形态：以 http:// 或 https:// 起头，到空白或非 ASCII 字符止，尾部标点剪掉。
 /// 只给任务详情与正文里的 AIDE 跳转行用，不做协议校验，点开交给浏览器。
 fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
@@ -1462,6 +1502,43 @@ mod tests {
     use super::*;
 
     const SESSION: &str = "SES_2129031078013440000";
+
+    #[test]
+    fn note_names_are_complete_tokens() {
+        for name in ["R-Rumi-任务卡", "P-项目2.md", "A-build-2", "Archive-记录"] {
+            let text = format!("笔记（{name}），已完成");
+            let at = "笔记（".len();
+            assert_eq!(note_name_at(&text, at), Some((at + name.len(), name)));
+        }
+        assert_eq!(note_name_at("wordR-任务卡", 4), None);
+        assert_eq!(note_name_at("R-任务卡_extra", 0), None);
+        assert_eq!(note_name_at("R-.md", 0), None);
+    }
+
+    #[test]
+    fn commit_hashes_are_complete_hex_tokens() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        for hash in ["fa8ab0b", "54e5b50", "DEADBEEF1234567", full] {
+            let text = format!("提交：{hash}。");
+            let at = "提交：".len();
+            assert_eq!(commit_hash_at(&text, at), Some((at + hash.len(), hash)));
+        }
+        let overlong = format!("{full}a");
+        for text in [
+            "fa8ab0",
+            "fa8ab0bg",
+            "zfa8ab0b",
+            "fa8ab0b_suffix",
+            "1a25d522e35-2b61",
+            &overlong,
+        ] {
+            assert!(
+                text.char_indices()
+                    .all(|(at, _)| commit_hash_at(text, at).is_none()),
+                "{text}"
+            );
+        }
+    }
 
     fn test_ui() -> UiState {
         let mut ui = super::super::state::bare("mac");
