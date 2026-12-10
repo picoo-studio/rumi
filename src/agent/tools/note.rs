@@ -8,6 +8,7 @@
 //! `write` 新建或整篇覆盖；`edit` 按原文精确替换一处；`rename` 整理名字；`merge` 多篇合成一篇；`delete` 删除不要的笔记；`get` 读全文；`list` 列目录。
 //! `rename`/`merge` 会同步其他笔记里对旧名的引用；`delete` 只列出仍引用它的笔记，不自动改。
 
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -16,6 +17,7 @@ use std::{net::IpAddr, str::FromStr};
 use rumi_core::client::Client;
 use rumi_core::protocol::{ClientMsg, ServerMsg};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::agent::rule_notes;
 
@@ -125,8 +127,27 @@ fn name_error(name: &str) -> String {
     )
 }
 
-/// 写入（同名覆盖）。返回落盘绝对路径。
-pub(crate) fn write_note(notes: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
+fn notes_lock(notes: &Path, shared: bool) -> std::io::Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(notes.join(".rumi.lock"))?;
+    if shared {
+        lock.lock_shared()?;
+    } else {
+        lock.lock()?;
+    }
+    Ok(lock)
+}
+
+fn note_sha256(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+/// 写入（同名覆盖）。由上层持写锁。返回落盘绝对路径。
+fn write_note(notes: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
     if !valid_name(name) {
         return Err(name_error(name));
     }
@@ -138,7 +159,6 @@ pub(crate) fn write_note(notes: &Path, name: &str, content: &str) -> Result<Path
             "rumi_note content 超过 {MAX_CONTENT_BYTES} 字节，请精简或拆分多篇"
         ));
     }
-    std::fs::create_dir_all(notes).map_err(|e| format!("创建笔记目录失败：{e}"))?;
     let path = notes.join(file_name(name));
     std::fs::write(&path, content).map_err(|e| format!("写入笔记失败：{e}"))?;
     Ok(path)
@@ -271,17 +291,27 @@ pub(crate) fn read_note(notes: &Path, name: &str) -> Result<(PathBuf, String), S
 }
 
 /// 在已有笔记中把恰好出现一次的 `old_text` 换成 `new_text`。找不到或多于一次都报错，不改文件。
-pub(crate) fn edit_note(
+fn edit_note(
     notes: &Path,
     name: &str,
     old_text: &str,
     new_text: &str,
+    expected_sha256: &str,
 ) -> Result<(PathBuf, usize), String> {
     if old_text.is_empty() {
         return Err("rumi_note edit 需要非空 old_text，且必须从笔记里原样复制".into());
     }
     let (path, content) = read_note(notes, name)?;
-    let next = replace_unique(&content, old_text, new_text)?;
+    let current_sha = note_sha256(&content);
+    let version = || format!("当前 bytes={}，sha256={current_sha}", content.len());
+    if !expected_sha256.eq_ignore_ascii_case(&current_sha) {
+        return Err(format!(
+            "笔记版本冲突，未改动。{}。请先 get，再按新版重新编辑。",
+            version()
+        ));
+    }
+    let next = replace_unique(&content, old_text, new_text)
+        .map_err(|error| format!("{error} {}", version()))?;
     if next.is_empty() {
         return Err("rumi_note edit 不能把笔记改成空文；删除笔记请用 delete".into());
     }
@@ -347,7 +377,7 @@ fn existing_note(notes: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 /// 改名。目标已存在则报错，不覆盖。随后同步其他笔记里的引用。
-pub(crate) fn rename_note(
+fn rename_note(
     notes: &Path,
     name: &str,
     new_name: &str,
@@ -408,7 +438,7 @@ pub(crate) fn rename_note(
 }
 
 /// 删除已有笔记。若其他笔记仍引用它，只列出，不自动改。
-pub(crate) fn delete_note(notes: &Path, name: &str) -> Result<(PathBuf, Vec<String>), String> {
+fn delete_note(notes: &Path, name: &str) -> Result<(PathBuf, Vec<String>), String> {
     let path = existing_note(notes, name)?;
     let referenced_by = find_refs(notes, stem(&file_name(name)), &[file_name(name)]);
     std::fs::remove_file(&path).map_err(|e| format!("删除笔记失败：{e}"))?;
@@ -417,7 +447,7 @@ pub(crate) fn delete_note(notes: &Path, name: &str) -> Result<(PathBuf, Vec<Stri
 
 /// 把多篇源笔记合并为 `target` 的全文（由调用方写好）。成功后删除各源；`target` 可以是其中一个源。
 /// 先写目标、再同步引用、最后删源；任一步失败则尽量把已改文件恢复原状。
-pub(crate) fn merge_notes(
+fn merge_notes(
     notes: &Path,
     sources: &[String],
     target: &str,
@@ -928,6 +958,13 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
         .get("action")
         .and_then(Value::as_str)
         .ok_or("rumi_note 需要 action：write|edit|rename|merge|delete|list|get")?;
+    // 改名和合并也会写其他笔记的引用，必须与单篇编辑共用同一把锁。
+    let _lock = match action {
+        "edit" | "rename" | "merge" | "delete" => {
+            Some(notes_lock(notes, false).map_err(|e| format!("获取笔记写锁失败：{e}"))?)
+        }
+        _ => None,
+    };
     match action {
         "write" => {
             let name = args
@@ -939,6 +976,8 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or("rumi_note write 需要 content")?;
+            std::fs::create_dir_all(notes).map_err(|e| format!("创建笔记目录失败：{e}"))?;
+            let _lock = notes_lock(notes, false).map_err(|e| format!("获取笔记写锁失败：{e}"))?;
             let existed = notes.join(file_name(name)).is_file();
             if !existed && notes_stats(notes).count >= MAX_NOTES {
                 return Err(format!(
@@ -969,7 +1008,12 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .get("new_text")
                 .and_then(Value::as_str)
                 .ok_or("rumi_note edit 需要 new_text")?;
-            let (path, bytes) = edit_note(notes, name, old_text, new_text)?;
+            let expected_sha256 = args
+                .get("expected_sha256")
+                .and_then(Value::as_str)
+                .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("rumi_note edit 需要 expected_sha256：请先 get 并传回该次回执的 sha256")?;
+            let (path, bytes) = edit_note(notes, name, old_text, new_text, expected_sha256)?;
             let mut out = json!({
                 "ok": true,
                 "path": crate::short_path(&path),
@@ -1050,10 +1094,16 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("rumi_note get 需要 name")?;
+            let _lock = notes_lock(notes, true).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => format!("笔记不存在：{}", file_name(name)),
+                _ => format!("获取笔记读锁失败：{error}"),
+            })?;
             let (path, content) = read_note(notes, name)?;
             Ok(json!({
                 "name": file_name(name),
                 "path": crate::short_path(&path),
+                "bytes": content.len(),
+                "sha256": note_sha256(&content),
                 "content": content,
             }))
         }
@@ -1153,9 +1203,10 @@ fn execute_routed(args: &Value, prefer_remote: bool) -> Result<Value, String> {
             return request_local(request);
         }
         if CONNECTION.get().is_some() {
+            let is_edit = request.action == "edit";
             match request_remote(request) {
                 Ok(result) => return Ok(result),
-                Err(error) if !is_remote_unavailable(&error) => return Err(error),
+                Err(error) if is_edit || !is_remote_unavailable(&error) => return Err(error),
                 Err(_) => {}
             }
         }
@@ -1271,6 +1322,10 @@ impl super::Tool for Note {
                     "type": "string",
                     "description": "要替换的原文"
                 },
+                "expected_sha256": {
+                    "type": "string",
+                    "description": "edit 必填：先 get，原样传入该次回执的 sha256"
+                },
                 "new_text": {
                     "type": "string",
                     "description": "替换后的文本"
@@ -1328,6 +1383,10 @@ mod tests {
             }),
         )
         .expect("write");
+        let first = execute_action_in(&notes, &json!({"action":"get","name":"P-共享笔记"}))
+            .expect("get before edit");
+        assert_eq!(first["bytes"], "第一版".len());
+        assert_eq!(first["sha256"], note_sha256("第一版"));
 
         execute_action_in(
             &notes,
@@ -1335,7 +1394,8 @@ mod tests {
                 "action":"edit",
                 "name":"P-共享笔记",
                 "old_text":"第一版",
-                "new_text":"第二版"
+                "new_text":"第二版",
+                "expected_sha256": first["sha256"],
             }),
         )
         .expect("edit");
@@ -1359,6 +1419,83 @@ mod tests {
         )
         .expect("get");
         assert_eq!(got.get("content").and_then(Value::as_str), Some("第二版"));
+        assert_ne!(got["sha256"], first["sha256"]);
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    #[test]
+    fn edit_diagnostics_distinguish_conflict_from_bad_excerpt() {
+        let notes = temp_notes("bad-excerpt");
+        let content = "正文不应回显\n重复 重复";
+        execute_action_in(
+            &notes,
+            &json!({"action":"write","name":"P-笔记","content":content}),
+        )
+        .unwrap();
+        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-笔记"})).unwrap();
+        let edit = |old_text, version: Value| {
+            execute_action_in(
+                &notes,
+                &json!({"action":"edit","name":"P-笔记","old_text":old_text,
+                       "new_text":"修改","expected_sha256":version}),
+            )
+            .unwrap_err()
+        };
+        for (old_text, reason) in [("无此段", "未找到"), ("重复", "出现 2 次")] {
+            let error = edit(old_text, got["sha256"].clone());
+            assert!(error.contains(reason), "{error}");
+            assert!(
+                error.contains(&format!("bytes={}", content.len())),
+                "{error}"
+            );
+            assert!(error.contains(got["sha256"].as_str().unwrap()), "{error}");
+            assert!(!error.contains("正文不应回显"));
+        }
+        assert!(edit("正文", Value::Null).contains("需要 expected_sha256"));
+        assert_eq!(
+            std::fs::read_to_string(notes.join("P-笔记.md")).unwrap(),
+            content
+        );
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    #[test]
+    fn concurrent_edits_from_one_version_cannot_both_commit() {
+        let notes = temp_notes("concurrent");
+        let get = json!({"action":"get","name":"P-并发"});
+        execute_action_in(
+            &notes,
+            &json!({"action":"write","name":"P-并发","content":"left right"}),
+        )
+        .unwrap();
+        let initial = execute_action_in(&notes, &get).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let edit = |old, new| {
+                start.wait();
+                execute_action_in(
+                    &notes,
+                    &json!({"action":"edit","name":"P-并发","old_text":old,"new_text":new,
+                            "expected_sha256":initial["sha256"]}),
+                )
+            };
+            let left = scope.spawn(move || edit("left", "LEFT"));
+            let right = edit("right", "RIGHT");
+            (left.join().unwrap(), right)
+        });
+        let actual = execute_action_in(&notes, &get).unwrap();
+        match (left, right) {
+            (Ok(_), Err(error)) => {
+                assert!(error.contains("版本冲突"), "{error}");
+                assert_eq!(actual["content"], "LEFT right");
+            }
+            (Err(error), Ok(_)) => {
+                assert!(error.contains("版本冲突"), "{error}");
+                assert_eq!(actual["content"], "left RIGHT");
+            }
+            other => panic!("同一版本只许提交一次：{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&notes);
     }
 
     async fn wait_login(client: &mut Client) {
@@ -1368,7 +1505,7 @@ mod tests {
         }
     }
 
-    async fn wait_note_result(client: &mut Client, id: &str) -> Value {
+    async fn wait_note_result(client: &mut Client, id: &str) -> Result<Value, String> {
         loop {
             match client.recv().await {
                 Some(Ok(ServerMsg::NoteResult {
@@ -1376,10 +1513,10 @@ mod tests {
                     result,
                     error,
                 })) if rid == id => {
-                    if let Some(error) = error {
-                        panic!("note 回执报错: {error}");
-                    }
-                    return result.expect("note 回执缺结果");
+                    return match error {
+                        Some(error) => Err(error),
+                        None => Ok(result.expect("note 回执缺结果")),
+                    };
                 }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => panic!("读取 hub 回执失败: {error}"),
@@ -1413,7 +1550,7 @@ mod tests {
         })
         .await
         .expect("A 写 note");
-        let _ = wait_note_result(&mut a, "a-write").await;
+        wait_note_result(&mut a, "a-write").await.unwrap();
 
         b.send(ClientMsg::Note {
             id: "b-list".into(),
@@ -1422,7 +1559,7 @@ mod tests {
         })
         .await
         .expect("B list note");
-        let listed = wait_note_result(&mut b, "b-list").await;
+        let listed = wait_note_result(&mut b, "b-list").await.unwrap();
         let names: Vec<_> = listed
             .get("notes")
             .and_then(Value::as_array)
@@ -1439,10 +1576,38 @@ mod tests {
         })
         .await
         .expect("B get note");
-        let got = wait_note_result(&mut b, "b-get").await;
+        let got = wait_note_result(&mut b, "b-get").await.unwrap();
         assert_eq!(got.get("content").and_then(Value::as_str), Some("跨端内容"));
 
-        assert!(data.join("notes").join("P-共享.md").exists());
+        a.send(ClientMsg::Note {
+            id: "a-update".into(),
+            action: "write".into(),
+            args: json!({"name":"P-共享","content":"跨端内容\nA 的追加"}),
+        })
+        .await
+        .unwrap();
+        wait_note_result(&mut a, "a-update").await.unwrap();
+        b.send(ClientMsg::Note {
+            id: "b-edit".into(),
+            action: "edit".into(),
+            args: json!({"name":"P-共享","old_text":"跨端内容","new_text":"B 的修改",
+                         "expected_sha256":got["sha256"]}),
+        })
+        .await
+        .unwrap();
+        let error = wait_note_result(&mut b, "b-edit").await.unwrap_err();
+        let current = "跨端内容\nA 的追加";
+        assert!(error.contains("版本冲突"), "{error}");
+        assert!(error.contains(&note_sha256(current)), "{error}");
+        assert!(
+            error.contains(&format!("bytes={}", current.len())),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("notes/P-共享.md")).unwrap(),
+            current
+        );
         hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
