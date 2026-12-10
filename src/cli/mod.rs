@@ -947,6 +947,28 @@ fn hub_start_fail_msg(status: impl std::fmt::Display, stderr_path: &Path) -> Str
     }
 }
 
+const HUB_START_TIMEOUT: Duration = Duration::from_secs(30);
+const HUB_START_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn wait_for_hub_ready<F>(mut probe: impl FnMut() -> F) -> Result<bool, String>
+where
+    F: std::future::Future<Output = Result<bool, String>>,
+{
+    match timeout(HUB_START_TIMEOUT, async {
+        loop {
+            if probe().await? {
+                return Ok(true);
+            }
+            tokio::time::sleep(HUB_START_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Ok(false),
+    }
+}
+
 async fn start_and_wait(
     host: &str,
     token: &str,
@@ -955,25 +977,60 @@ async fn start_and_wait(
 ) -> Result<(), String> {
     let stderr_path = spawn_stderr_path(data);
     let mut child = spawn_serve(token, data, launch, &stderr_path)?;
-    for _ in 0..40 {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| format!("检查 hub 失败: {e}"))?
-        {
-            return Err(hub_start_fail_msg(status, &stderr_path));
+    let pid = child.id();
+    let ready = wait_for_hub_ready(|| {
+        let status = child.try_wait();
+        let stderr_path = stderr_path.as_path();
+        async move {
+            if let Some(status) = status.map_err(|e| format!("检查 hub 失败: {e}"))? {
+                return Err(hub_start_fail_msg(status, stderr_path));
+            }
+            Ok(read_hub_meta(data).is_some_and(|meta| meta.pid == pid)
+                && can_connect(host, launch.port).await)
         }
-        if read_hub_meta(data).is_some_and(|meta| meta.pid == child.id())
-            && can_connect(host, launch.port).await
-        {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    })
+    .await?;
+    if ready {
+        return Ok(());
+    }
+    if let Some(status) = child
+        .try_wait()
+        .map_err(|e| format!("检查 hub 失败: {e}"))?
+    {
+        return Err(hub_start_fail_msg(status, &stderr_path));
     }
     let detail = read_spawn_stderr_tail(&stderr_path);
+    let message = format!(
+        "hub 启动等待超时（{} 秒，PID {pid} 尚未就绪），日志：{}",
+        HUB_START_TIMEOUT.as_secs(),
+        stderr_path.display()
+    );
     if detail.is_empty() {
-        Err("hub 起不来".into())
-    } else {
-        Err(format!("hub 起不来: {detail}"))
+        return Err(message);
+    }
+    Err(format!("{message}：{detail}"))
+}
+
+#[cfg(test)]
+mod hub_start_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hub_readiness_allows_slow_start() {
+        let started = tokio::time::Instant::now();
+        let ready =
+            wait_for_hub_ready(|| async { Ok(started.elapsed() >= Duration::from_secs(3)) })
+                .await
+                .unwrap();
+        assert!(ready);
+    }
+
+    #[tokio::test]
+    async fn hub_readiness_returns_probe_failure() {
+        let error = wait_for_hub_ready(|| async { Err("hub 已退出".into()) })
+            .await
+            .unwrap_err();
+        assert_eq!(error, "hub 已退出");
     }
 }
 
