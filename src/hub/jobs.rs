@@ -1242,7 +1242,7 @@ impl Inner {
     }
 
     pub(super) fn send_tasks(&self, name: &str) {
-        if let Some(snapshot) = self.task_publication(name) {
+        if let Some(snapshot) = self.task_publication(name, &self.queue_positions()) {
             if tokio::runtime::Handle::try_current().is_ok() {
                 queue_task_publication(snapshot);
             } else {
@@ -1251,7 +1251,11 @@ impl Inner {
         }
     }
 
-    fn task_publication(&self, name: &str) -> Option<TaskPublication> {
+    fn task_publication(
+        &self,
+        name: &str,
+        positions: &HashMap<&str, u64>,
+    ) -> Option<TaskPublication> {
         let out = self.clients.get(name)?.clone();
         let person = self.person_of(name);
         let mut active = HashMap::new();
@@ -1280,7 +1284,7 @@ impl Inner {
                                     .unwrap_or_else(|| "等待调度派发".into()),
                             },
                         ),
-                        queue_order: self.queue_order(id),
+                        queue_order: positions.get(id.as_str()).copied().unwrap_or(0),
                     },
                 )
             })
@@ -1296,8 +1300,12 @@ impl Inner {
     }
 
     pub(super) fn publish_tasks(&self) {
+        if self.task_subscribers.is_empty() {
+            return;
+        }
+        let positions = self.queue_positions();
         for name in &self.task_subscribers {
-            if let Some(snapshot) = self.task_publication(name) {
+            if let Some(snapshot) = self.task_publication(name, &positions) {
                 queue_task_publication(snapshot);
             }
         }

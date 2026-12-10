@@ -579,23 +579,24 @@ impl Inner {
     }
 }
 
+fn rank_queue<'a>(pending: impl IntoIterator<Item = (&'a str, i32, u64)>) -> HashMap<&'a str, u64> {
+    let mut pending: Vec<_> = pending.into_iter().collect();
+    pending.sort_unstable_by_key(|&(id, priority, seq)| (std::cmp::Reverse(priority), seq, id));
+    pending
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, _, _))| (id, index as u64 + 1))
+        .collect()
+}
+
 impl Inner {
-    pub(super) fn queue_order(&self, id: &str) -> u64 {
-        let mut pending: Vec<_> = self
+    pub(super) fn queue_positions(&self) -> HashMap<&str, u64> {
+        let pending = self
             .jobs
             .values()
             .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat && !job.held)
-            .collect();
-        pending.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then(a.seq.cmp(&b.seq))
-                .then(a.id.cmp(&b.id))
-        });
-        pending
-            .iter()
-            .position(|job| job.id == id)
-            .map_or(0, |i| i as u64 + 1)
+            .map(|job| (job.id.as_str(), job.priority, job.seq));
+        rank_queue(pending)
     }
 
     pub(super) fn update_task(
@@ -1149,6 +1150,23 @@ pub(super) fn local_os_user() -> String {
 mod tests {
     use super::*;
     use crate::dispatch_log::task::{TaskRecord, TaskStatus};
+
+    #[test]
+    fn send_tab_queue_positions_preserve_priority_fifo_and_tie_break() {
+        let ranks = rank_queue([
+            ("low", -1, 0),
+            ("later", 7, 9),
+            ("tie-b", 7, 3),
+            ("tie-a", 7, 3),
+            ("highest", 8, 15),
+        ]);
+        for (index, id) in ["highest", "tie-a", "tie-b", "later", "low"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(ranks[id], index as u64 + 1);
+        }
+    }
 
     /// 临时目录造卡：只在这里落地，不碰 `~/.rumi`。
     fn scratch(tag: &str) -> PathBuf {

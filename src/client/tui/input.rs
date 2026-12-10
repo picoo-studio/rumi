@@ -484,6 +484,9 @@ fn room_key_tracked(
     one_shot: &mut OneShotKeys,
 ) -> bool {
     let refresh_task_pages = |ui: &mut UiState| {
+        if ui.tasks.page != tasks::Page::Tasks {
+            return;
+        }
         if let Some(net) = net_tx {
             if net.try_send(ClientMsg::Tasks).is_err() {
                 ui.toast = "任务页数据请求没发出去".into();
@@ -1137,6 +1140,40 @@ mod tests {
         tasks::horizontal_pane_key(&mut ui, false);
         assert!(tasks::notes_chat_mode(&ui));
         ui
+    }
+
+    #[test]
+    fn send_tab_refreshes_tasks_only_when_entering_the_task_page() {
+        let mut ui = bare("tester");
+        ui.name = "tester".into();
+        ui.input = "hello".into();
+        ui.cursor = 5;
+        let mut history = Vec::new();
+        let mut hist_pos = None;
+        let mut inflight = None;
+        let mut one_shot = OneShotKeys::default();
+        let (tx, mut rx) = mpsc::channel(8);
+
+        for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::BackTab] {
+            assert!(!room_key_tracked(
+                &mut ui,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &mut history,
+                &mut hist_pos,
+                Some(&tx),
+                &mut inflight,
+                &mut one_shot,
+            ));
+        }
+        assert!(ui.tasks.page == tasks::Page::Current);
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { .. })));
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Tasks)));
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Crons)));
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::DeletedTasks)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
