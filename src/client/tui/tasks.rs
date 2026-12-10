@@ -2402,7 +2402,6 @@ fn layout_task_columns(content: Rect, pane_mode: PaneMode, focus: ListFocus) -> 
         }
         PaneMode::ListOnly => (content, Rect::default()),
         PaneMode::DetailOnly => (Rect::default(), fullscreen_detail_column(content)),
-        PaneMode::DetailChat if notes_detail_chat => split_notes_detail_chat_layout(content),
         // DetailChat 不走全屏详情阅读宽上限，直接按外层全宽再做详情/对话分栏。
         PaneMode::DetailChat => (Rect::default(), content),
     };
@@ -2421,33 +2420,6 @@ fn layout_task_columns(content: Rect, pane_mode: PaneMode, focus: ListFocus) -> 
     (list_column, detail_column, chat_column)
 }
 
-fn split_notes_detail_chat_layout(total: Rect) -> (Rect, Rect) {
-    if total.is_empty() {
-        return (Rect::default(), Rect::default());
-    }
-    let required = NOTES_DETAIL_CHAT_DETAIL_MIN_COLS + NOTES_DETAIL_CHAT_CHAT_MIN_COLS;
-    let max_list = total.width.saturating_sub(required.saturating_add(PANE_GAP));
-    let list_width = list_column_width(total.width).min(max_list);
-    if list_width == 0 {
-        return (Rect::default(), total);
-    }
-    let gap = PANE_GAP.min(total.width.saturating_sub(list_width));
-    let list = Rect {
-        x: total.x,
-        y: total.y,
-        width: list_width,
-        height: total.height,
-    };
-    let pair_x = list.right().saturating_add(gap);
-    let pair = Rect {
-        x: pair_x,
-        y: total.y,
-        width: total.right().saturating_sub(pair_x),
-        height: total.height,
-    };
-    (list, pair)
-}
-
 fn split_notes_detail_chat_columns(total: Rect) -> (Rect, Rect) {
     if total.is_empty() {
         return (Rect::default(), Rect::default());
@@ -2455,7 +2427,9 @@ fn split_notes_detail_chat_columns(total: Rect) -> (Rect, Rect) {
     let required = NOTES_DETAIL_CHAT_DETAIL_MIN_COLS + NOTES_DETAIL_CHAT_CHAT_MIN_COLS;
     let (detail_width, chat_width) = if total.width >= required {
         let desired = total.width.saturating_mul(CHAT_PERCENT) / 100;
-        let max_chat = total.width.saturating_sub(NOTES_DETAIL_CHAT_DETAIL_MIN_COLS);
+        let max_chat = total
+            .width
+            .saturating_sub(NOTES_DETAIL_CHAT_DETAIL_MIN_COLS);
         let chat = desired.clamp(
             NOTES_DETAIL_CHAT_CHAT_MIN_COLS,
             max_chat.max(NOTES_DETAIL_CHAT_CHAT_MIN_COLS),
@@ -2542,16 +2516,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let content = inner;
     let (list_column, detail_column, chat_column) =
         layout_task_columns(content, ui.tasks.pane_mode, ui.tasks.focus);
-    let (detail_column, chat_column) = if ui.tasks.focus == ListFocus::Notes
-        && ui.tasks.pane_mode == PaneMode::DetailChat
-    {
-        (
-            detail_column.intersection(content),
-            chat_column.intersection(content),
-        )
-    } else {
-        (detail_column, chat_column)
-    };
+    let (detail_column, chat_column) =
+        if ui.tasks.focus == ListFocus::Notes && ui.tasks.pane_mode == PaneMode::DetailChat {
+            (
+                detail_column.intersection(content),
+                chat_column.intersection(content),
+            )
+        } else {
+            (detail_column, chat_column)
+        };
     let tasks_empty = pending_task_refs(ui, &records).is_empty();
     let cron_empty = ui.tasks.cron.items.is_empty();
     let notes_empty = ui.tasks.notes.entries.is_empty();
@@ -5048,7 +5021,8 @@ mod tests {
     #[test]
     fn detail_chat_outer_layout_uses_fullwidth_before_split() {
         let content = Rect::new(0, 0, 260, 24);
-        let (list, detail, chat) = layout_task_columns(content, PaneMode::DetailChat, ListFocus::Tasks);
+        let (list, detail, chat) =
+            layout_task_columns(content, PaneMode::DetailChat, ListFocus::Tasks);
         assert!(list.is_empty());
         assert!(detail.width >= DETAIL_CHAT_MIN_COLS);
         assert!(chat.width >= CHAT_MIN_COLS);
@@ -5059,25 +5033,60 @@ mod tests {
     fn detail_chat_outer_layout_degrades_when_total_width_below_threshold() {
         let total_width = PANE_GAP + DETAIL_CHAT_MIN_COLS + CHAT_MIN_COLS - 1;
         let content = Rect::new(0, 0, total_width, 24);
-        let (_, detail, chat) = layout_task_columns(content, PaneMode::DetailChat, ListFocus::Tasks);
+        let (_, detail, chat) =
+            layout_task_columns(content, PaneMode::DetailChat, ListFocus::Tasks);
         assert!(chat.is_empty());
         assert_eq!(detail.width, content.width);
     }
 
     #[test]
-    fn notes_detail_chat_keeps_120_80_min_and_squeezes_list_first() {
-        let content = Rect::new(0, 0, 210, 24);
-        let (list, detail, chat) = layout_task_columns(content, PaneMode::DetailChat, ListFocus::Notes);
-        assert_eq!(list.width, 7, "列表先被压缩到最小可用");
-        assert_eq!(detail.width, 120);
+    fn notes_detail_chat_uses_full_width_at_207_columns() {
+        let content = Rect::new(0, 0, 207, 50);
+        let (list, detail, chat) =
+            layout_task_columns(content, PaneMode::DetailChat, ListFocus::Notes);
+        assert!(list.is_empty());
+        assert_eq!(detail.x, content.x);
+        assert_eq!(detail.width, 127);
         assert_eq!(chat.width, 80);
+        assert_eq!(detail.right(), chat.x);
         assert_eq!(chat.right(), content.right());
+        assert_eq!(chat.bottom(), content.bottom());
+    }
+
+    #[test]
+    fn detail_chat_clears_previous_page_across_the_terminal() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut terminal = Terminal::new(TestBackend::new(207, 50)).unwrap();
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Cron;
+        ui.tasks.pane_mode = PaneMode::DetailChat;
+        let previous = "\u{e000}".repeat(207);
+        terminal
+            .draw(|frame| {
+                for y in 0..50 {
+                    frame
+                        .buffer_mut()
+                        .set_string(0, y, &previous, Style::default());
+                }
+                super::super::frame::draw(frame, &mut ui);
+            })
+            .unwrap();
+        assert!(terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .all(|cell| cell.symbol() != "\u{e000}"));
     }
 
     #[test]
     fn notes_detail_chat_hides_list_when_space_cannot_fit() {
         let content = Rect::new(0, 0, 200, 24);
-        let (list, detail, chat) = layout_task_columns(content, PaneMode::DetailChat, ListFocus::Notes);
+        let (list, detail, chat) =
+            layout_task_columns(content, PaneMode::DetailChat, ListFocus::Notes);
         assert!(list.is_empty());
         assert_eq!(detail.x, content.x);
         assert_eq!(detail.width, 120);
@@ -5088,7 +5097,8 @@ mod tests {
     #[test]
     fn notes_detail_chat_under_200_keeps_hard_min_with_clipping() {
         let content = Rect::new(0, 0, 180, 24);
-        let (list, detail, chat) = layout_task_columns(content, PaneMode::DetailChat, ListFocus::Notes);
+        let (list, detail, chat) =
+            layout_task_columns(content, PaneMode::DetailChat, ListFocus::Notes);
         assert!(list.is_empty());
         assert_eq!(detail.width, 120);
         assert_eq!(chat.width, 80);

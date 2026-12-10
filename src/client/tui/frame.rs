@@ -3,7 +3,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
@@ -11,6 +11,10 @@ use super::paint::scrollbar_always;
 use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
+    let area = frame.area();
+    if tasks::notes_chat_mode(ui) {
+        frame.render_widget(Clear, area);
+    }
     term_links::expire_confirmation(ui);
     ui.term_links.hits.clear();
     let note_links = ui.note_links;
@@ -18,7 +22,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .refresh_from_data_dir(crate::data_dir(), note_links);
     ui.progress.clear_frame_marks();
     sync_comp(ui);
-    let area = frame.area();
     let foot = footer(ui, area.width);
     let foot_h = (foot.len() as u16).clamp(1, area.height.max(1));
     let chunks = Layout::default()
