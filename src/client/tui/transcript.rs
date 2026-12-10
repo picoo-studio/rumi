@@ -1797,14 +1797,7 @@ fn paint_body_with_check(
         }
         let mut wrapped =
             super::paint::wrap_spans_links_hanging(line.spans, line.links, width, line.hang);
-        annotate_missing_refs(
-            ui,
-            &mut wrapped,
-            &plain,
-            line.hang.min(width.saturating_sub(1)),
-            check,
-            &mut seen,
-        );
+        annotate_missing_refs(ui, &mut wrapped, check, &mut seen);
         rows.extend(wrapped);
     }
     if rows.is_empty() {
@@ -1819,16 +1812,13 @@ fn paint_body_with_check(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MissingKind {
     Task,
-    Commit,
 }
 
 struct RefCheck<'a> {
     known_tasks: HashSet<String>,
     task_cache: HashMap<String, bool>,
     note_cache: HashMap<String, bool>,
-    commit_cache: HashMap<String, bool>,
     data: Option<&'a std::path::Path>,
-    repo: Option<std::path::PathBuf>,
 }
 
 impl<'a> RefCheck<'a> {
@@ -1844,9 +1834,7 @@ impl<'a> RefCheck<'a> {
             known_tasks,
             task_cache: HashMap::new(),
             note_cache: HashMap::new(),
-            commit_cache: HashMap::new(),
             data: crate::data_dir(),
-            repo: None,
         }
     }
 
@@ -1905,68 +1893,15 @@ impl<'a> RefCheck<'a> {
         missing
     }
 
-    fn missing_commit(&mut self, hash: &str) -> bool {
-        if let Some(&missing) = self.commit_cache.get(hash) {
-            return missing;
-        }
-        let repo = match &self.repo {
-            Some(repo) => repo,
-            None => match std::env::current_dir() {
-                Ok(cwd) => self
-                    .repo
-                    .insert(crate::client::device::resolved_update_repo(&cwd)),
-                Err(error) => {
-                    crate::log_err_here(&format!("核验提交 {hash} 失败：{error}"));
-                    return false;
-                }
-            },
-        };
-        let result = std::process::Command::new("git")
-            .current_dir(repo)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["cat-file", "-e", &format!("{hash}^{{commit}}")])
-            .output();
-        match result {
-            Ok(output) => {
-                let missing = !output.status.success();
-                self.commit_cache.insert(hash.to_owned(), missing);
-                missing
-            }
-            Err(error) => {
-                crate::log_err_here(&format!("核验提交 {hash} 失败：{error}"));
-                false
-            }
-        }
-    }
-}
-
-fn commit_refs(line: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut chars = line.char_indices().peekable();
-    std::iter::from_fn(move || {
-        while let Some((at, _)) = chars.next() {
-            if let Some((end, _)) = super::markdown::note_name_at(line, at) {
-                while chars.next_if(|(at, _)| *at < end).is_some() {}
-            } else if let Some((end, hash)) = super::markdown::commit_hash_at(line, at) {
-                while chars.next_if(|(at, _)| *at < end).is_some() {}
-                return Some((end, hash));
-            }
-        }
-        None
-    })
 }
 
 fn annotate_missing_refs(
     ui: &UiState,
     rows: &mut [super::paint::LinkedRow<DictLink>],
-    line: &str,
-    hang: usize,
     check: &mut RefCheck<'_>,
     seen: &mut HashSet<(MissingKind, String)>,
 ) {
-    // Match whole tokens before wrapping; attach each marker to the row where it ends.
-    let mut refs = commit_refs(line).peekable();
-    let mut end_of_row = 0;
-    for (index, row) in rows.iter_mut().enumerate() {
+    for row in rows.iter_mut() {
         let mut markers = Vec::new();
         for link in row.links.iter().flatten() {
             let Some((kind, target, label)) = check.missing_marker(link) else {
@@ -1987,13 +1922,6 @@ fn annotate_missing_refs(
                 continue;
             }
             at += plain[at..].chars().next().map(char::len_utf8).unwrap_or(1);
-        }
-        end_of_row += plain.len() - if index == 0 { 0 } else { hang };
-        while let Some((_, hash)) = refs.next_if(|(end, _)| *end <= end_of_row) {
-            let target = hash.to_ascii_lowercase();
-            if seen.insert((MissingKind::Commit, target.clone())) && check.missing_commit(&target) {
-                markers.push("（查无此提交）");
-            }
         }
         for label in markers {
             row.spans.push(Span::styled(
@@ -2588,39 +2516,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_commit_hash_is_marked_in_red_once() {
+    fn commit_hash_has_no_missing_marker() {
         let ui = super::super::state::bare("mac");
         let text = "提交 deadbeef1234567，再见 DEADBEEF1234567。";
-        let rows = paint_body(&ui, text, Style::default(), 200);
-        let marker = "（查无此提交）";
-        assert_eq!(body_text(&rows), format!("{text} {marker}"));
-        assert!(has_marker_style(&rows, marker, ui.palette.err));
-        assert_eq!(rows[0].links.last(), Some(&None));
-
-        let narrow = paint_body(&ui, "deadbeef1234567", Style::default(), 6);
-        assert_eq!(body_text(&narrow).matches(marker).count(), 1);
-    }
-
-    #[test]
-    fn missing_commit_lookup_is_shared_without_suppressing_other_bodies() {
-        let ui = ui();
-        let mut check = RefCheck::new(&ui);
-        let hash = "deadbeef1234567";
-        let first = paint_body_with_check(&ui, hash, Style::default(), 200, &mut check);
-        assert_eq!(check.commit_cache.get(hash), Some(&true));
-
-        let uppercase = hash.to_ascii_uppercase();
-        let second = paint_body_with_check(&ui, &uppercase, Style::default(), 200, &mut check);
-        assert_eq!(check.commit_cache.len(), 1);
-        let marker = "（查无此提交）";
-        assert_eq!(body_text(&first), format!("{hash} {marker}"));
-        assert_eq!(body_text(&second), format!("{uppercase} {marker}"));
-    }
-
-    #[test]
-    fn existing_commit_hash_has_no_missing_marker() {
-        let ui = super::super::state::bare("mac");
-        let text = format!("提交 {} 已完成。", env!("RUMI_BUILD_COMMIT"));
         let rows = paint_body(&ui, &text, Style::default(), 200);
         assert_eq!(body_text(&rows), text);
     }

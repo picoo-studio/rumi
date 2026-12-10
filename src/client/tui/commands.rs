@@ -330,16 +330,46 @@ fn send_chat(
     runner: Option<&str>,
     room: bool,
 ) {
+    let wire = note_chat_payload(ui, text);
     let id = super::activity::message_id();
     let ok = if room {
-        send_ask(net_tx, text, runner, &id)
+        send_ask(net_tx, &wire, runner, &id)
     } else {
-        send_current(ui, net_tx, text, false, &id)
+        send_current(ui, net_tx, &wire, false, &id)
     };
     if ok {
         tasks::note_chat_sent(ui, net_tx);
     }
     sent(ui, text, ok, room, id);
+}
+
+const NOTE_CONTEXT_MAX_CHARS: usize = 6000;
+
+fn note_chat_payload(ui: &UiState, text: &str) -> String {
+    let Some((note, content)) = super::notes::selected_note_content(ui) else {
+        return text.to_string();
+    };
+    compose_note_chat_payload(text, &note, &content)
+}
+
+fn compose_note_chat_payload(text: &str, note: &str, content: &str) -> String {
+    let content = content.trim();
+    if note.trim().is_empty() || content.is_empty() {
+        return text.to_string();
+    }
+    let clipped = crate::clip_head(content, NOTE_CONTEXT_MAX_CHARS);
+    let truncated = clipped.chars().count() < content.chars().count();
+    let mut out = String::new();
+    out.push_str("【当前笔记】");
+    out.push_str(note.trim());
+    out.push('\n');
+    out.push_str(&clipped);
+    if truncated {
+        out.push_str("\n（笔记内容已截断）");
+    }
+    out.push_str("\n\n【用户消息】\n");
+    out.push_str(text);
+    out
 }
 
 /// 发送失败不静默：提示并把原文放回输入框。
@@ -464,4 +494,28 @@ pub(super) fn send_ask(
         id: id.into(),
     })
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_note_chat_payload_wraps_note_context() {
+        let payload = compose_note_chat_payload("请总结", "P-demo", "正文第一行\n第二行");
+        assert!(payload.starts_with("【当前笔记】P-demo\n正文第一行\n第二行\n\n【用户消息】\n请总结"));
+    }
+
+    #[test]
+    fn compose_note_chat_payload_skips_empty_context() {
+        assert_eq!(compose_note_chat_payload("hello", "P-demo", "   "), "hello");
+        assert_eq!(compose_note_chat_payload("hello", "   ", "note"), "hello");
+    }
+
+    #[test]
+    fn compose_note_chat_payload_marks_truncation() {
+        let long = "a".repeat(NOTE_CONTEXT_MAX_CHARS + 10);
+        let payload = compose_note_chat_payload("hello", "P-demo", &long);
+        assert!(payload.contains("（笔记内容已截断）"));
+    }
 }

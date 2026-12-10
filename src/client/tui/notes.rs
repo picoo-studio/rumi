@@ -669,6 +669,20 @@ pub(super) fn active_note(ui: &UiState) -> Option<String> {
     ui.tasks.notes.selected.clone()
 }
 
+pub(super) fn selected_note_content(ui: &UiState) -> Option<(String, String)> {
+    if !super::tasks::notes_chat_mode(ui) || ui.tasks.focus != super::tasks::ListFocus::Notes {
+        return None;
+    }
+    let entry = ui.tasks.notes.selected_entry()?;
+    let title = stem(&entry.name).to_string();
+    let content = match cached_content(&ui.tasks.notes, entry) {
+        Some(Ok(text)) => text.clone(),
+        Some(Err(_)) => return None,
+        None => crate::agent::tools::note::read_note_for_ui(ui.tasks.notes.remote, &title).ok()?,
+    };
+    Some((title, content))
+}
+
 /// 任务卡上是否已经登记了指向这篇笔记的 kind=note 链接。
 pub(super) fn has_note_link(task: &Task, note: &str) -> bool {
     task.external_links
