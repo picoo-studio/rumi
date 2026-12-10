@@ -1,4 +1,4 @@
-//! A runner and a TUI on the same device share one execution seat.
+//! Connections for the same person, device, and capability share one execution seat.
 
 use super::*;
 use crate::client::runner::SESSION;
@@ -110,10 +110,9 @@ impl Inner {
 
 impl Inner {
     pub(super) fn execution_host(&self, host: String, editor: bool) -> String {
-        if !self.has_runner_pair(&host) {
+        let Some(seat) = self.seats.get(&host).filter(|seat| !seat.device.is_empty()) else {
             return host;
-        }
-        let seat = &self.seats[&host];
+        };
         // Keep the first capable connection until it leaves; a second login
         // must not move running jobs or steal the next slot.
         self.seats

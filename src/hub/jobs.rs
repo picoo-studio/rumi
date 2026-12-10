@@ -3144,21 +3144,18 @@ impl Inner {
         };
         let host = match self.runner_host(runner) {
             Some(host) => host,
-            None if rumi_core::protocol::device_agent_parts(runner)
-                .is_some_and(|(owner, _, _)| owner == "*")
-                && self.resolve_runner(Some(runner)).is_ok() =>
-            {
-                String::new()
-            }
-            None if !runner.contains('/') && self.assignee_rejection(runner).is_none() => {
-                String::new()
-            }
             None => {
-                let why = self
-                    .assignee_rejection(runner)
-                    .unwrap_or_else(|| format!("无法解析执行 agent 或机器：{runner}"));
-                self.review_error(asker, &format!("{why}；任务未入队"));
-                return None;
+                let rejection = if runner.contains('/') {
+                    // Only wildcard device targets can resolve without a live seat.
+                    self.resolve_runner(Some(runner)).err()
+                } else {
+                    self.assignee_rejection(runner)
+                };
+                if let Some(why) = rejection {
+                    self.review_error(asker, &format!("{why}；任务未入队"));
+                    return None;
+                }
+                String::new()
             }
         };
         let seq = self.seq;
