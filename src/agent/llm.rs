@@ -3148,13 +3148,13 @@ pub fn which_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("llm"))
 }
 
-/// 钉死走 CLI 的执行器：bot 名 → 二进制绝对路径。
+/// 钉死走 CLI 的执行器：bot 名 → 二进制裸名（启动时按 PATH 解析）。
 ///
 /// 命中这里的 bot，实施只由这个 CLI 产出：不读 `llm.json` 网关，也就进不了 rig 循环；
-/// bin 一律取这里的绝对路径，不看 `RUMI_LLM_BIN`、也不靠 PATH 里碰巧叫 `llm` 的东西。
-/// 用户口径：「copilot 这个 bot 只能用 <该路径> 来进行任务实施」。
+/// bin 取这里的裸名，不看 `RUMI_LLM_BIN`。用户口径（2026-12-10）：copilot 不再钉死
+/// 绝对路径，按 PATH 解析裸名 `copilot`。
 /// 其余执行器（rumi 自身、runner、AIDE 等）不受影响：仍走 [`which_bin`] 与网关。
-const PINNED_CLI_BOTS: &[(&str, &str)] = &[("copilot", "/usr/local/bin/copilot")];
+const PINNED_CLI_BOTS: &[(&str, &str)] = &[("copilot", "copilot")];
 
 /// 钉死的 CLI 路径；bot 名去空白、忽略大小写，没命中返回 `None`。
 pub fn pinned_bin(bot: &str) -> Option<PathBuf> {
@@ -3200,6 +3200,16 @@ fn gateway_config_for(bin: &Path) -> Result<Option<ChatConfig>, String> {
 
 fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
     if let Some(bot) = pinned_bot_for_bin(bin) {
+        // 裸名：按 PATH 解析（与 llm 同一套查找：PATH -> 登录 shell -> 常见安装位置）。
+        if is_single_name(bin) {
+            return resolve_single_name_with_fallback(bin).ok_or_else(|| {
+                format!(
+                    "拉不起 {bot} CLI：在 PATH、登录 shell 与常见安装位置中未找到 `{}`。已尝试：{}。",
+                    bin.display(),
+                    attempted_locations(bin).join("；")
+                )
+            });
+        }
         return if is_executable_file(bin) {
             Ok(bin.to_path_buf())
         } else {
@@ -3467,9 +3477,9 @@ pub fn session_id() -> String {
 mod tests {
     use super::*;
 
-    const COPILOT_BIN: &str = "/usr/local/bin/copilot";
+    const COPILOT_BIN: &str = "copilot";
 
-    /// copilot 的 bin 是钉死的绝对路径，不看 PATH、不看大小写与空白。
+    /// copilot 的 bin 是裸名，启动时按 PATH 解析，不看大小写与空白。
     #[test]
     fn copilot_bin_is_pinned_to_absolute_path() {
         assert_eq!(pinned_bin("copilot"), Some(PathBuf::from(COPILOT_BIN)));
