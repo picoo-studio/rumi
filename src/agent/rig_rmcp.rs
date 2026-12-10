@@ -16,12 +16,14 @@ use crate::security::perm::PermissionPolicy;
 static CACHE: OnceLock<tokio::sync::Mutex<BTreeMap<String, Loaded>>> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
+const MIND_READ_TOOL: &str = "get_document";
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Loaded {
     pub(crate) tools: Vec<DynamicTool>,
     pub(crate) connections: Vec<rig_rmcp::McpConnection>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) mind_read_tool: Option<ToolName>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,6 +59,21 @@ struct ServerConfig {
 }
 
 impl ServerConfig {
+    fn stdio_command(&self) -> Option<&str> {
+        self.command
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    fn serves_mind(&self) -> bool {
+        self.stdio_command().is_none()
+            && self
+                .url
+                .as_deref()
+                .and_then(|url| reqwest::Url::parse(url).ok())
+                .is_some_and(|url| crate::links::is_mind(&url))
+    }
+
     fn is_disabled(&self) -> bool {
         self.disabled || self.enabled.is_some_and(|enabled| !enabled)
     }
@@ -92,11 +109,7 @@ fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Du
 
 pub(crate) async fn load(config: Option<&str>) -> Loaded {
     let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
-        return Loaded {
-            tools: Vec::new(),
-            connections: Vec::new(),
-            warnings: Vec::new(),
-        };
+        return Loaded::default();
     };
     let policy = crate::security::perm::load(crate::data_dir());
     let key = format!("{config}\n{:?}", policy);
@@ -114,11 +127,7 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
             guard.remove(&key);
         }
     }
-    let mut loaded = Loaded {
-        tools: Vec::new(),
-        connections: Vec::new(),
-        warnings: Vec::new(),
-    };
+    let mut loaded = Loaded::default();
     let parsed: McpConfig = match serde_json::from_str(config) {
         Ok(value) => value,
         Err(error) => {
@@ -137,10 +146,13 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
             continue;
         }
         match load_one(&server, &cfg, policy.clone(), &mut used_names).await {
-            Ok((mut tools, connection, warnings)) => {
-                loaded.tools.append(&mut tools);
-                loaded.connections.push(connection);
-                loaded.warnings.extend(warnings);
+            Ok(server) => {
+                loaded.tools.extend(server.tools);
+                loaded.connections.extend(server.connections);
+                loaded.warnings.extend(server.warnings);
+                if loaded.mind_read_tool.is_none() {
+                    loaded.mind_read_tool = server.mind_read_tool;
+                }
             }
             Err(error) => loaded
                 .warnings
@@ -156,15 +168,15 @@ async fn load_one(
     cfg: &ServerConfig,
     policy: crate::security::perm::Policy,
     used_names: &mut HashSet<String>,
-) -> Result<(Vec<DynamicTool>, rig_rmcp::McpConnection, Vec<String>), String> {
+) -> Result<Loaded, String> {
     let timeouts = cfg.timeouts()?;
     let connection = connect(server, cfg, &timeouts).await?;
-    let mut out = Vec::new();
     let tools = tokio::time::timeout(timeouts.list_tools, connection.tools())
         .await
         .map_err(|_| format!("获取工具列表超时（{}ms）", timeouts.list_tools.as_millis()))?
         .map_err(|error| format!("获取工具列表失败：{error}"))?;
-    let mut warnings = Vec::new();
+    let mut loaded = Loaded::default();
+    let serves_mind = cfg.serves_mind();
     let patterns = cfg.tools.as_deref().unwrap_or_default();
     let mut matched = vec![false; patterns.len()];
     for tool in tools {
@@ -197,19 +209,23 @@ async fn load_one(
         let dynamic = DynamicTool::try_from(tool).map_err(|error| error.to_string())?;
         let dyn_name = dynamic.name().to_string();
         if used_names.insert(dyn_name) {
-            out.push(dynamic);
+            if serves_mind && mcp_name == MIND_READ_TOOL {
+                loaded.mind_read_tool = Some(dynamic.name().clone());
+            }
+            loaded.tools.push(dynamic);
         }
     }
     if !patterns.is_empty() {
         for (pattern, hit) in patterns.iter().zip(matched) {
             if !hit && !pattern.trim().is_empty() {
-                warnings.push(format!(
+                loaded.warnings.push(format!(
                     "rig-rmcp {server} 的 tools 白名单条目「{pattern}」未命中任何工具"
                 ));
             }
         }
     }
-    Ok((out, connection, warnings))
+    loaded.connections.push(connection);
+    Ok(loaded)
 }
 
 /// 白名单匹配：精确名，或含 `*` 的通配（`*` 匹配任意串，可出现在任意位置）。
@@ -250,11 +266,7 @@ async fn connect(
     cfg: &ServerConfig,
     timeouts: &ServerTimeouts,
 ) -> Result<rig_rmcp::McpConnection, String> {
-    if let Some(command) = cfg
-        .command
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
+    if let Some(command) = cfg.stdio_command() {
         return connect_stdio(server, command, &cfg.args, &cfg.env, timeouts).await;
     }
     if let Some(url) = cfg.url.as_deref().filter(|value| !value.trim().is_empty()) {

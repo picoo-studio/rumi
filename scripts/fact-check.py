@@ -5,12 +5,11 @@
   ref     笔记引用是否存在：反引号内的 R-/P-/Archive-，以及正文裸写的 Archive- 篇名
           （通配、Archive-<..> 占位与「Archive-缺陷台账」式前缀枚举不算引用）
   size    文中写的字节数（如 `R-x` 2711B）与文件实际大小是否一致
-  budget  开场注入的条数/字数是否超预算（预算先读 ~/.rumi/llm.json，其次源码常量，见 --budget）
-  shape   R- 是否缺 summary/date、是否有篇越过体量线
+  budget  开场注入的篇数/字数；大纲和摘要还查是否超预算（见 --budget）
+  shape   笔记元数据与体量线
   name    篇名只能用汉字/字母/数字/空格/._-，不能带括号，不能以「-续」续命
   field   frontmatter 字段：P- 不写 priority/status；priority 必须是整数；规则篇必须 entry: true
-  section R- 正文能否进开场：无 `## 序号 概念` 章节则整篇只出一行 summary；
-          非序号 `##` 章节与无首句的序号章节都不进开场（等于判据没写）
+  section 大纲模式下，检查章节是否会进开场
   assert  登记过的可重算断言（笔记原文 ＋ 一条命令 ＋ 期望输出）重算一遍
   compact 上下文回收是否真在发生（--compact，数转写里的 rig.memory 事件）
 
@@ -108,16 +107,16 @@ def section_lead_max() -> int:
 
 
 def preamble_mode() -> str:
-    """`outline`（默认）或 `summary`；未知值按 outline，与 hub 侧一致。"""
-    value = str(config_raw("rule_notes_preamble_mode") or "")
-    return value if value in ("outline", "summary") else "outline"
+    """与 hub 一致，默认使用完整正文。"""
+    value = str(config_raw("rule_notes_preamble_mode") or "").strip().lower()
+    return value if value in ("outline", "summary") else "full"
 
 
 SECTION_LEAD_MAX = section_lead_max()
 PREAMBLE_MODE = preamble_mode()
 SECTION_TITLE_MAX = 70
 CHINESE_NUMERALS = "一二三四五六七八九十"
-RETIRED_STATUS = {"obsolete", "void", "voided", "retired", "deprecated", "cancelled",
+RETIRED_STATUS = {"archived", "archive", "obsolete", "void", "voided", "retired", "deprecated", "cancelled",
                   "canceled", "作废", "已作废", "已归档", "归档"}
 R_LINE = 8 * 1024  # R- 与 P- 同为 8KB
 P_LINE = 8 * 1024
@@ -332,15 +331,25 @@ def clip_to(text: str, limit: int) -> str:
 
 
 def check_budget(notes: dict, show: bool = False) -> tuple[list[dict], dict]:
-    """按 hub 真实渲染逐条试放：章节形态每篇 `### 名` + `- 章节：首句` 若干行。
-
-    2026-12-06 起默认形态是章节（`rule_notes.rs`），本函数与它逐字复刻：整篇进或整篇不进，
-    非序号章节（来源、背景）不进，无章节篇退回一行 summary；预算从代码常量读。
-    """
+    """全文只报体量，旧形态继续检查预算。"""
     rules = [n for n in notes.values()
-             if n["stem"].startswith("R-") and not n["archived"]
-             and str(n["fm"].get("status", "")).strip() not in RETIRED_STATUS]
+             if n["stem"][:2].lower() == "r-" and len(n["stem"]) > 2
+             and str(n["fm"].get("status", "")).strip().strip("'\"") not in RETIRED_STATUS]
     rules.sort(key=lambda n: (-priority_of(n), n["stem"]))
+    if PREAMBLE_MODE == "full":
+        bodies = [(n["stem"], _body_of(n["text"])) for n in rules]
+        bodies = [(stem, body.rstrip("\r\n")) for stem, body in bodies if body.strip()]
+        enabled = BUDGET_CHARS != 0
+        text = PREAMBLE_HEADER + "".join(
+            f"### {stem}\n{body}\n\n" for stem, body in bodies
+        ) if enabled and bodies else ""
+        info = {"rules": len(bodies), "kept": len(bodies) if enabled else 0,
+                "chars": len(text), "left": None,
+                "dropped": [] if enabled else [stem for stem, _ in bodies]}
+        if show:
+            print(f"[budget] 全文注入 {info['kept']}/{info['rules']} 篇，{info['chars']} 字"
+                  + ("，不限字数" if enabled else "（已关闭）"))
+        return [], info
     blocks: list[tuple[str, str, list[str]]] = []
     for n in rules:
         sections = [] if PREAMBLE_MODE == "summary" else _sections(n["text"], SECTION_LEAD_MAX)
@@ -518,18 +527,18 @@ SECTION_PASSTHROUGH = {"来源", "附注", "背景"}
 
 
 def _body_of(text: str) -> str:
-    if text.startswith("---"):
-        parts = text.split("\n---", 1)
+    text = text.removeprefix("\ufeff")
+    if text.startswith("---\n"):
+        parts = text[4:].split("\n---\n", 1)
         if len(parts) == 2:
-            return parts[1]
+            return parts[1].lstrip("\r\n")
     return text
 
 
 def check_sections(notes: dict) -> list[dict]:
     """章节是开场注入的唯一来源，三件事一起判：进不进得去、标题读不读得通、首句有没有。
 
-    2026-12-06 起开场默认形态是章节（`src/agent/rule_notes.rs::Mode::Outline`），
-    条目默认只出章节标题（首句截断置 0）。所以：没有序号章节 → 整篇不进；标题带 `：`
+    大纲模式默认只出章节标题（首句截断置 0）。所以：没有序号章节 → 整篇不进；标题带 `：`
     → 与渲染补的那个冒号串成三段；标题超 70 字 → 把同节其余判据挤出开场。判据写成
     散文段或 `1.` 列表，hub 不报错也不注入——这类漏没有声音，所以在这里数出来。
 
@@ -732,10 +741,13 @@ def main() -> int:
         keep = {args.note}
         notes = {k: v for k, v in notes.items() if k in keep or not v["archived"]}
     findings = (check_refs(notes) + check_sizes(notes) + check_shape(notes)
-                + check_names(notes) + check_fields(notes) + check_summary(notes)
-                + check_sections(notes)
+                + check_names(notes) + check_fields(notes)
                 + check_agents(notes)
                 + check_assertions(notes, args.assertions))
+    if PREAMBLE_MODE != "full":
+        findings += check_summary(notes)
+    if PREAMBLE_MODE == "outline":
+        findings += check_sections(notes)
     budget_findings, info = check_budget(notes, show=args.budget)
     findings += budget_findings
 
@@ -750,7 +762,8 @@ def main() -> int:
         by_kind: dict[str, list[dict]] = {}
         for f in findings:
             by_kind.setdefault(f["kind"], []).append(f)
-        print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 篇 {info['chars']}/{BUDGET_CHARS} 字"
+        size = f"{info['chars']} 字（全文）" if PREAMBLE_MODE == "full" else f"{info['chars']}/{BUDGET_CHARS} 字"
+        print(f"笔记 {len(notes)} 篇｜注入 {info['kept']}/{info['rules']} 篇 {size}"
               f"｜漂移 {len(findings)} 处")
         if compact is not None:
             print(f"[compact] 近 {compact['days']} 天 rig.memory 事件 {compact['runs']} 次｜"

@@ -360,9 +360,9 @@ rumi notify status                  # 看最近投递结果
 | `card_goal_max_chars` | 4000（`0` ＝ 关掉检查） | 建卡目标字数提醒线 |
 | `turn_log_active_max_bytes` | 50 MiB（`local_model.rs:140`） | 单轮日志活动目录上限，超了自动压缩轮转 |
 | `turn_log_archive_max_bytes` | 200 MiB（`:141`） | 归档上限，超了删最旧 |
-| `rule_notes_preamble_max_chars` | 5600（`:213`） | 规则笔记注入块字数上限 |
-| `rule_notes_preamble_mode` | `outline`（`:215`） | 注入形态：`outline`／`summary` |
-| `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名（`:220`） | 每节引导句字数 |
+| `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
+| `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
+| `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
 | `rule_notes_scope` | 空 ＝ 全量 | 按执行器收窄注入范围 |
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |

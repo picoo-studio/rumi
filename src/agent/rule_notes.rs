@@ -1,9 +1,4 @@
-//! 把 PARA 规则类笔记（`R-` 前缀）的摘要注入开场提示。
-//!
-//! 每次生成开场提示时从笔记目录现读。目录不存在、为空或读取失败时静默跳过。
-//!
-//! 只注入显式写了 `summary:` 的 R- 篇：纯概念词条不写 summary，就不占开场预算；
-//! 正文永不进开场，按需 `rumi_note get`。
+//! 开场提示从磁盘现读有效 `R-` 规则笔记，默认按执行器范围注入完整正文。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,15 +6,9 @@ use std::path::Path;
 const HEADER: &str = "## 规则笔记\n";
 const HINT: &str = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n";
 const SUMMARY_MAX_CHARS: usize = 80;
-/// 章节首句截断上限：取到第一个句号，最多这么多字；0 表示条目只出章节名。
-/// 缺省取 `local_model` 的那份（现为 0，标题已是判据句），否则写笔记时的预算告警会用
-/// 一套数（带首句，只装得下 6 篇）、实跑用另一套（不带首句，10 篇），两边对不上。
-pub(crate) const SECTION_LEAD_MAX_CHARS: usize =
-    crate::agent::local_model::DEFAULT_RULE_NOTES_SECTION_LEAD_MAX_CHARS as usize;
-
-/// 开场注入形态：`Summary` 每篇一行 80 字摘要；`Outline` 每篇一节、条目取自正文 `##` 章节。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
+    Full,
     Summary,
     Outline,
 }
@@ -32,18 +21,6 @@ pub(crate) struct RenderOpts {
     pub scope: String,
 }
 
-impl RenderOpts {}
-
-impl Default for RenderOpts {
-    fn default() -> Self {
-        Self {
-            mode: Mode::Outline,
-            lead_max_chars: SECTION_LEAD_MAX_CHARS,
-            scope: String::new(),
-        }
-    }
-}
-
 /// 从当前笔记目录组装规则块；失败或没有可展示条目时返回空串。
 pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderOpts) -> String {
     if max_chars == 0 {
@@ -54,12 +31,10 @@ pub(crate) fn preamble_block_with(notes: &Path, max_chars: usize, opts: &RenderO
         _ => return String::new(),
     };
     // 顺序固定：frontmatter 的 `priority:` 越大越靠前，同值按名，保证同输入同输出。
-    // 预算不够时从末尾丢，所以先丢的正是优先级最低的那些。
     let rules = sorted(rules);
     render_notes(&rules, max_chars, opts)
 }
 
-/// 摘要形态的旧入口：按篇一行 80 字，保留给需要逐条核对的调用点与测试。
 #[derive(Debug)]
 struct Section {
     title: String,
@@ -72,6 +47,7 @@ struct RuleNote {
     summary: String,
     priority: i64,
     sections: Vec<Section>,
+    body: String,
 }
 
 fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
@@ -102,7 +78,16 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
         out.push(RuleNote {
             summary: rule_summary(&fields),
             priority: priority_of(&fields),
-            sections: sections_of(body, opts.lead_max_chars),
+            sections: if opts.mode == Mode::Outline {
+                sections_of(body, opts.lead_max_chars)
+            } else {
+                Vec::new()
+            },
+            body: if opts.mode == Mode::Full {
+                body.to_string()
+            } else {
+                String::new()
+            },
             name: stem,
         });
     }
@@ -361,8 +346,7 @@ fn unquote(value: &str) -> &str {
     value
 }
 
-/// 只有 frontmatter 写了 `summary:` 才注入；没有 summary 视为纯概念词条，不进开场。
-/// 不回退正文首段：正文长度不该决定注入内容，纯概念篇也就不必为了上开场而写摘要。
+/// 摘要和大纲模式的摘要只取 frontmatter，不从正文猜测。
 fn rule_summary(fields: &BTreeMap<String, String>) -> String {
     fields
         .get("summary")
@@ -370,12 +354,6 @@ fn rule_summary(fields: &BTreeMap<String, String>) -> String {
         .filter(|s| !s.is_empty())
         .map(|s| clip(s, SUMMARY_MAX_CHARS))
         .unwrap_or_default()
-}
-
-/// 单篇是否可能进开场：有 `summary:` 或正文有 `##` 章节，二者有一即可（章节形态用后者）。
-pub(crate) fn injectable(content: &str) -> bool {
-    let (fields, body) = split_frontmatter(content);
-    !rule_summary(&fields).is_empty() || body.lines().any(|line| line.starts_with("## "))
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -409,6 +387,15 @@ fn blocks_of(rules: &[RuleNote], opts: &RenderOpts) -> Vec<Block> {
     let mut out = Vec::new();
     for note in rules {
         let (head, lines) = match opts.mode {
+            Mode::Full => {
+                if note.body.trim().is_empty() {
+                    continue;
+                }
+                (
+                    Some(format!("### {}\n", note.name)),
+                    vec![format!("{}\n\n", note.body.trim_end_matches(['\r', '\n']))],
+                )
+            }
             Mode::Summary => {
                 if note.summary.is_empty() {
                     continue;
@@ -457,21 +444,20 @@ fn item_text(title: &str, lead: &str) -> String {
 
 fn render_notes(rules: &[RuleNote], max_chars: usize, opts: &RenderOpts) -> String {
     let blocks = blocks_of(rules, opts);
-    fit_blocks(&blocks, max_chars).0
-}
-
-/// 开场注入被略过的篇数；0 表示全部放得下。写笔记时据此提示预算已溢出。
-pub(crate) fn preamble_omitted(notes: &Path, max_chars: usize, opts: &RenderOpts) -> usize {
-    if max_chars == 0 {
-        return 0;
+    if opts.mode == Mode::Full {
+        if blocks.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(HEADER);
+        for block in blocks {
+            out.push_str(block.head.as_deref().unwrap_or_default());
+            for line in block.lines {
+                out.push_str(&line);
+            }
+        }
+        return out;
     }
-    let Some(rules) = collect_rules(notes, opts) else {
-        return 0;
-    };
-    if rules.is_empty() {
-        return 0;
-    }
-    fit_blocks(&blocks_of(&sorted(rules), opts), max_chars).1
+    fit_blocks(&blocks, max_chars)
 }
 
 fn sorted(mut rules: Vec<RuleNote>) -> Vec<RuleNote> {
@@ -516,10 +502,10 @@ fn render_blocks(blocks: &[Block], taken: &[usize]) -> String {
 }
 
 /// 逐条试放：一篇要么整篇进，要么整篇不进；进到一半即停，后面的优先级更低。
-fn fit_blocks(blocks: &[Block], max_chars: usize) -> (String, usize) {
+fn fit_blocks(blocks: &[Block], max_chars: usize) -> String {
     let mut taken = vec![0usize; blocks.len()];
     if char_len(&render_blocks(blocks, &taken)) > max_chars {
-        return (String::new(), blocks.len());
+        return String::new();
     }
     for (i, block) in blocks.iter().enumerate() {
         let mut got = 0;
@@ -536,12 +522,7 @@ fn fit_blocks(blocks: &[Block], max_chars: usize) -> (String, usize) {
             break;
         }
     }
-    let omitted = blocks
-        .iter()
-        .enumerate()
-        .filter(|(i, block)| !block.lines.is_empty() && taken[*i] == 0)
-        .count();
-    (render_blocks(blocks, &taken), omitted)
+    render_blocks(blocks, &taken)
 }
 
 fn char_len(text: &str) -> usize {
@@ -551,9 +532,21 @@ fn char_len(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::local_model::ChatConfig;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_notes() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-rule-notes-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时笔记目录");
+        dir
+    }
 
     fn fields(scope: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
@@ -634,13 +627,7 @@ mod tests {
     /// 端到端：同一篇 `scope: rumi,copilot` 在两份执行器开场里都出现，别的执行器没有。
     #[test]
     fn preamble_injects_multi_scope_note_to_both_executors() {
-        let dir = std::env::temp_dir().join(format!(
-            "note-scope-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("建临时笔记目录");
+        let dir = temp_notes();
         std::fs::write(
             dir.join("R-通用-纪律.md"),
             "---\nsummary: 通用纪律\nscope: rumi,copilot\n---\n## 1 通用\n\n判据一句话。\n",
@@ -652,7 +639,7 @@ mod tests {
                 100_000,
                 &RenderOpts {
                     scope: scope.to_string(),
-                    ..RenderOpts::default()
+                    ..ChatConfig::default().rule_notes_opts()
                 },
             )
         };
@@ -660,6 +647,61 @@ mod tests {
         assert!(render("rumi").contains("R-通用-纪律"));
         assert!(render("").contains("R-通用-纪律"));
         assert!(!render("aide").contains("R-通用-纪律"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_preamble_includes_complete_active_bodies_despite_the_legacy_cap() {
+        let dir = temp_notes();
+        let body = "首段原文\n\n## 背景\n\n| 规则 | 原文 |\n| --- | --- |\n| A | B |\n\n末尾规则。";
+        for (name, content) in [
+            ("R-A.md", "另一篇没有摘要，也没有标题。".into()),
+            (
+                "R-Z.md",
+                format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n"),
+            ),
+            ("R-Runner-规则.md", "别的执行器正文。".into()),
+            ("R-废弃.md", "---\nstatus: retired\n---\n废弃正文。".into()),
+            ("P-项目.md", "项目正文。".into()),
+        ] {
+            std::fs::write(dir.join(name), content).expect("写笔记");
+        }
+        let config = ChatConfig {
+            rule_notes_preamble_max_chars: 12,
+            ..ChatConfig::default()
+        };
+        let prompt = crate::agent::rig_loop::compose_prompt(&dir, &config, "职责", "rumi");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(prompt.contains(&format!("### R-Z\n{body}")));
+        assert!(prompt.contains("### R-A\n另一篇没有摘要，也没有标题。"));
+        assert!(prompt.find("### R-Z").unwrap() < prompt.find("### R-A").unwrap());
+        for absent in ["priority:", "别的执行器正文", "废弃正文", "项目正文"] {
+            assert!(!prompt.contains(absent), "{absent}");
+        }
+    }
+
+    #[test]
+    fn explicit_legacy_modes_and_disable_switch_still_work() {
+        let dir = temp_notes();
+        std::fs::write(
+            dir.join("R-规则.md"),
+            "---\nsummary: 摘要材料\n---\n## 1 章节要点\n\n完整正文",
+        )
+        .expect("写笔记");
+        let config = ChatConfig::default();
+        assert!(preamble_block_with(&dir, 0, &config.rule_notes_opts()).is_empty());
+        for (mode, expected) in [("outline", "章节要点"), ("summary", "摘要材料")] {
+            let config = ChatConfig {
+                rule_notes_preamble_mode: mode.into(),
+                ..ChatConfig::default()
+            };
+            let opts = config.rule_notes_opts();
+            let text = preamble_block_with(&dir, 1000, &opts);
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("完整正文"), "{text}");
+            assert!(preamble_block_with(&dir, 1, &opts).is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

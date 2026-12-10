@@ -63,8 +63,7 @@ enum Extractor {
 
 pub(super) fn detect(data: &Path, text: &str) -> Option<LinkMcpBinding> {
     let table = load_routes(data);
-    let urls = extract_urls(text);
-    for url in urls {
+    for url in crate::links::urls(text) {
         let host = url
             .host_str()?
             .trim()
@@ -173,45 +172,6 @@ fn load_routes(data: &Path) -> RouteTable {
     } else {
         table
     }
-}
-
-fn extract_urls(text: &str) -> Vec<Url> {
-    text.split_whitespace()
-        .filter_map(clean_url_candidate)
-        .filter(|candidate| candidate.starts_with("http://") || candidate.starts_with("https://"))
-        .filter_map(|candidate| Url::parse(candidate).ok())
-        .collect()
-}
-
-fn clean_url_candidate(token: &str) -> Option<&str> {
-    let trimmed = token.trim_matches(|ch: char| {
-        matches!(
-            ch,
-            '"' | '\''
-                | '`'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '（'
-                | '）'
-                | '，'
-                | '。'
-                | '！'
-                | '？'
-                | '；'
-                | ','
-                | '.'
-                | '!'
-                | '?'
-                | ';'
-        )
-    });
-    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn extract_alidocs_node(url: &Url) -> Option<String> {

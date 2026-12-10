@@ -96,11 +96,11 @@ pub(crate) struct ChatConfig {
     /// (the default sits far above any window, so the soft line stays off).
     #[serde(default = "default_compact_at_tokens")]
     pub compact_at_tokens: u64,
-    /// Max characters of the R- rule-note block injected into the session preamble.
+    /// Character cap for outline/summary. Zero disables rule-note injection in all modes.
     #[serde(default = "default_rule_notes_preamble_max_chars")]
     pub rule_notes_preamble_max_chars: u64,
-    /// `outline`: one section per note, items taken from the note's `##` headings;
-    /// `summary`: one 80-char line per note. Unknown values fall back to `outline`.
+    /// `full`: complete Markdown bodies (default); `outline`: `##` headings;
+    /// `summary`: one 80-char line per note. Unknown values fall back to `full`.
     #[serde(default = "default_rule_notes_preamble_mode")]
     pub rule_notes_preamble_mode: String,
     /// Max characters of a section's leading sentence; 0 keeps heading names only.
@@ -201,18 +201,9 @@ fn default_compact_at_tokens() -> u64 {
     DEFAULT_COMPACT_AT_TOKENS
 }
 
-/// 规则块注入上限。运行期以 `~/.rumi/llm.json` 的 `rule_notes_preamble_max_chars` 为准，
-/// 这里只是没配时的缺省；`scripts/fact-check.py` 也按同一顺序取值，不另抄一份。
-///
-/// 取 5600 的判据是「全量必进」：上限 5600 时 17 篇 R- 的 130 个序号章节全部进块
-/// （`scripts/fact-check.py` 报 3976/5600 字），不再出现「整篇默认未加载」；
-/// 代价是每会话多约 3.5k token。
-/// 上限 2200 时只进 9 篇 67 条，其余 8 篇整篇不进、只在块尾点名，模型要靠 `rumi_note get`
-/// 才看得到全文——2026-12-06 用户判定这是缺陷，故抬到 5600。
-/// 加一篇约 +200～300 字，超预算从末尾整篇丢，所以上限要按「篇数×每篇条目」估，不按篇数估。
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
+const DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS: u64 = 5_600;
 
-pub(crate) const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "outline";
+const DEFAULT_RULE_NOTES_PREAMBLE_MODE: &str = "full";
 /// 章节首句截断：0 ＝ 条目只出章节标题。
 ///
 /// 标题已写成判据句（`## 一、<触发条件＋动作>`），首句只是重复，带上去既占预算又把
@@ -226,7 +217,7 @@ impl ChatConfig {
         usize::try_from(self.card_goal_max_chars).unwrap_or(usize::MAX)
     }
 
-    /// 规则笔记开场注入的形态与范围；读 JSON 时坏值不报错，退回 outline。
+    /// 规则笔记开场注入的形态与范围；未知形态用全文。
     pub(crate) fn rule_notes_opts(&self) -> crate::agent::rule_notes::RenderOpts {
         use crate::agent::rule_notes::{Mode, RenderOpts};
         let mode = match self
@@ -236,7 +227,8 @@ impl ChatConfig {
             .as_str()
         {
             "summary" => Mode::Summary,
-            _ => Mode::Outline,
+            "outline" => Mode::Outline,
+            _ => Mode::Full,
         };
         RenderOpts {
             mode,

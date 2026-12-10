@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use rig_agent::completion::PromptError;
 use rig_agent::AgentBuilder;
+use rig_core::message::ToolName;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::tool::DynamicTool;
 use serde_json::json;
@@ -182,31 +183,21 @@ pub(crate) async fn run(
     } else {
         opts.history_key.clone()
     };
-    let crate::agent::rig_rmcp::Loaded {
-        tools: rmcp_tools,
-        connections: rmcp_connections,
-        warnings: rmcp_warnings,
-    } = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
-    if let Some(first_warning) = rmcp_warnings.first() {
-        let summary = if rmcp_warnings.len() == 1 {
+    let rmcp = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
+    if let Some(first_warning) = rmcp.warnings.first() {
+        let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
         } else {
             format!(
                 "MCP 警告：{first_warning}（另 {} 条见日志）",
-                rmcp_warnings.len() - 1
+                rmcp.warnings.len() - 1
             )
         };
         let _ = tx.send(Ev::Milestone(summary)).await;
     }
-    for warning in &rmcp_warnings {
+    for warning in &rmcp.warnings {
         crate::log_err_here(warning);
     }
-    let rmcp = crate::agent::rig_rmcp::Loaded {
-        tools: rmcp_tools,
-        connections: Vec::new(),
-        warnings: Vec::new(),
-    };
-    let _rmcp_connections = rmcp_connections;
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let thread_task = crate::agent::task_thread::task_of_key(&history_key).map(str::to_owned);
@@ -265,6 +256,7 @@ pub(crate) async fn run(
         Vec::new()
     };
     let mut tool_face = ToolFace::new(core_tools, mcp_tools);
+    let mind_hint = tool_face.mind_document_hint(&opts.prompt, rmcp.mind_read_tool.as_ref());
 
     let mut overflowed = false;
     loop {
@@ -272,6 +264,9 @@ pub(crate) async fn run(
         let (tools, deferred) = tool_face.split();
         let tools_blob = compose_tools_blob(&tools);
         let mut preamble = system_prompt(config, opts);
+        if let Some(hint) = &mind_hint {
+            preamble.push_str(hint);
+        }
         preamble.push_str(&deferred_tools_block(&deferred));
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
@@ -474,6 +469,21 @@ impl ToolFace {
         Self { core, mcp, active }
     }
 
+    fn mind_document_hint(&mut self, prompt: &str, reader: Option<&ToolName>) -> Option<String> {
+        let reader = reader.filter(|name| self.mcp.iter().any(|tool| tool.name() == *name))?;
+        let ids: BTreeSet<String> = crate::links::urls(prompt)
+            .filter_map(|url| crate::links::mind_document_id(&url).map(str::to_owned))
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        self.active.insert(reader.to_string());
+        let ids = ids.into_iter().collect::<Vec<_>>().join("、");
+        Some(format!(
+            "\n执行提示：需要读取本轮 Mind 文档时，先调用 `{reader}`，每次在 `resourceId` 填一个文档 ID：{ids}。读取失败就回报工具错误，不要改派 AIDE。"
+        ))
+    }
+
     /// 这一轮下发的工具，以及被压成名字清单的 MCP 工具名。
     fn split(&self) -> (Vec<DynamicTool>, Vec<String>) {
         let mut tools = self.core.clone();
@@ -625,6 +635,53 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    const MIND_DOC_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    fn mock_mcp_tool(name: &str) -> DynamicTool {
+        DynamicTool::new(ToolName::new(name).unwrap(), "", json!({}), |_| {
+            Box::pin(async { Ok(rig_core::tool::ToolOutput::text("")) })
+        })
+    }
+
+    #[test]
+    fn mind_link_advertises_only_the_loaded_reader() {
+        let reader = mock_mcp_tool("published_mind_reader");
+        let name = reader.name().clone();
+        let mut mcp = vec![reader];
+        mcp.extend((1..DEFER_MCP_TOOLS_MIN).map(|i| mock_mcp_tool(&format!("other_{i}"))));
+        let mut face = ToolFace::new(Vec::new(), mcp);
+        let prompt =
+            format!("读一下 （https://mind.maxiot-inc.com/docs/{MIND_DOC_ID}/?from=chat）。");
+
+        assert!(face.split().0.is_empty());
+        let hint = face.mind_document_hint(&prompt, Some(&name)).unwrap();
+        assert!(hint.contains(&format!("`{name}`")));
+        assert!(hint.contains("`resourceId`"));
+        assert!(hint.contains(MIND_DOC_ID));
+        let (active, deferred) = face.split();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name(), &name);
+        assert_eq!(deferred.len(), DEFER_MCP_TOOLS_MIN - 1);
+    }
+
+    #[test]
+    fn mind_hint_ignores_invalid_links_and_unavailable_readers() {
+        let reader = mock_mcp_tool("get_document");
+        let name = reader.name().clone();
+        let mut face = ToolFace::new(Vec::new(), vec![reader]);
+        let valid = format!("https://mind.maxiot-inc.com/docs/{MIND_DOC_ID}");
+        for invalid in [
+            format!("https://mind.maxiot-inc.com.evil.example/docs/{MIND_DOC_ID}"),
+            format!("{valid}/edit"),
+            "https://mind.maxiot-inc.com/docs/not-a-uuid".into(),
+        ] {
+            assert!(face.mind_document_hint(&invalid, Some(&name)).is_none());
+        }
+        assert!(face.mind_document_hint(&valid, None).is_none());
+        let mut no_tools = ToolFace::new(Vec::new(), Vec::new());
+        assert!(no_tools.mind_document_hint(&valid, Some(&name)).is_none());
+    }
 
     fn temp_notes(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);

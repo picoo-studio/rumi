@@ -50,7 +50,7 @@ const MAX_READ_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 /// 篇数硬上限：达到后只允许覆盖已有笔记，不阻断改名与合并的内部写入。
 const MAX_NOTES: usize = 500;
-/// R- 规则笔记正文的软阈值：与 P- 同为 5KB（R-笔记规范 §五 的拆篇线）；开场只注入 summary 行，正文在 `get` 时才进上下文。
+/// R- 规则笔记正文的软阈值：与 P- 同为 5KB（R-笔记规范 §五 的拆篇线）。
 const WARN_RULE_BYTES: usize = 5 * 1024;
 /// P- 项目笔记的软阈值：与通用阈值同为 5KB，超线只报 P- 一条；先删冗余，再按概念拆篇。
 const WARN_PROJECT_BYTES: usize = 5 * 1024;
@@ -226,7 +226,7 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
     } else if is_rule_name(&file) {
         if bytes > WARN_RULE_BYTES {
             warns.push(format!(
-                "R- 规则笔记已 {bytes} 字节，超过 5KB（{WARN_RULE_BYTES} 字节）；开场只注入 summary 行，正文先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
+                "R- 规则笔记已 {bytes} 字节，超过 5KB（{WARN_RULE_BYTES} 字节）；先删冗余、再按概念拆成独立篇，禁开「<名>-续」"
             ));
         }
     } else if bytes > WARN_CONTENT_BYTES {
@@ -235,29 +235,6 @@ fn write_warnings(notes: &Path, name: &str, bytes: usize) -> Vec<String> {
         ));
     }
     let stats = notes_stats(notes);
-    if is_rule_name(&file) {
-        if !crate::agent::rule_notes::injectable(
-            &std::fs::read_to_string(notes.join(&file)).unwrap_or_default(),
-        ) {
-            warns.push(
-                "这篇 R- 既没写 summary 也没有 `##` 章节，开场不会注入；要注入就补 `## <序号> <概念>` 章节，纯概念词条可不管"
-                    .to_string(),
-            );
-        }
-        // 篇数不是判据：纯概念词条不写 summary 就不占预算，只有摘要总量会顶开场。
-        let omitted = crate::agent::rule_notes::preamble_omitted(
-            notes,
-            usize::try_from(crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS)
-                .unwrap_or(usize::MAX),
-            &crate::agent::rule_notes::RenderOpts::default(),
-        );
-        if omitted > 0 {
-            warns.push(format!(
-                "开场规则摘要已超 {} 字预算，{omitted} 条不进开场；请精简 summary，或让纯概念词条不写 summary",
-                crate::agent::local_model::DEFAULT_RULE_NOTES_PREAMBLE_MAX_CHARS
-            ));
-        }
-    }
     if stats.bytes > WARN_DIR_BYTES {
         warns.push(format!(
             "notes 目录已 {} 字节，超过软预算 {WARN_DIR_BYTES} 字节；请归档或外迁大文件",
