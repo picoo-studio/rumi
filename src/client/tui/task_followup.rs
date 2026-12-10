@@ -174,6 +174,13 @@ pub(super) fn focus(ui: &mut UiState) -> bool {
     true
 }
 
+pub(super) fn focused(ui: &UiState) -> bool {
+    ui.tasks
+        .followup
+        .as_ref()
+        .is_some_and(|draft| draft.focused)
+}
+
 /// 这一页的追问键：命中返回 true，其余交回既有键位（翻页、换卡、切页照旧）。
 pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<ClientMsg>>) -> bool {
     // 回答焦点在前一步已把键吃走（`answer_key_event` 先跑），这里不必再判。

@@ -28,20 +28,30 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
-    let Some(work) = tasks::layout(frame, ui, chunks[0]) else {
-        frame.render_widget(Paragraph::new(footer(ui, area.width)), chunks[1]);
-        super::progress::draw_hint(
-            frame,
-            ui,
-            Rect::new(
-                chunks[1].x,
-                chunks[1].bottom().saturating_sub(1),
-                chunks[1].width,
-                chunks[1].height.min(1),
-            ),
-        );
-        return;
+    let foot = if let Some(work) = tasks::layout(frame, ui, chunks[0]) {
+        draw_chat_body(frame, ui, work);
+        foot
+    } else {
+        footer(ui, area.width)
     };
+    frame.render_widget(Paragraph::new(foot), chunks[1]);
+    super::progress::draw_hint(
+        frame,
+        ui,
+        Rect::new(
+            chunks[1].x,
+            chunks[1].bottom().saturating_sub(1),
+            chunks[1].width,
+            chunks[1].height.min(1),
+        ),
+    );
+    if ui.tasks.page == tasks::Page::Current || tasks::notes_chat_mode(ui) {
+        term_links::draw_drawer(frame, ui);
+        super::progress::draw_drawer(frame, ui);
+    }
+}
+
+fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
     let pool_area = Rect {
         y: work.y + work.height.saturating_sub(1),
         height: work.height.min(1),
@@ -54,22 +64,32 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         ..work
     };
     draw_panel(frame, ui, work);
-    frame.render_widget(Paragraph::new(foot), chunks[1]);
-    super::progress::draw_hint(
-        frame,
-        ui,
-        Rect::new(
-            chunks[1].x,
-            chunks[1].bottom().saturating_sub(1),
-            chunks[1].width,
-            chunks[1].height.min(1),
-        ),
-    );
-    term_links::draw_drawer(frame, ui);
-    super::progress::draw_drawer(frame, ui);
 }
 
-pub(super) fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+pub(super) fn draw_detail_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    let lines = composer_bar(ui, area.width);
+    let visible = lines.len().min(area.height as usize);
+    let hidden = lines.len() - visible;
+    let chat_height = area.height - visible as u16;
+    draw_chat_body(
+        frame,
+        ui,
+        Rect {
+            height: chat_height,
+            ..area
+        },
+    );
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().skip(hidden).collect::<Vec<_>>()),
+        Rect {
+            y: area.y + chat_height,
+            height: visible as u16,
+            ..area
+        },
+    );
+}
+
+fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let scrollbar_area = area;
     let transcript_area = Rect {
         width: area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
@@ -305,6 +325,13 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         lines.push(status::hint(ui, cols));
         return lines;
     }
+    let mut lines = composer_bar(ui, width);
+    lines.push(status::hint(ui, cols));
+    lines
+}
+
+fn composer_bar(ui: &UiState, width: u16) -> Vec<Line<'static>> {
+    let cols = width as usize;
     let rule = Line::from(Span::styled(
         "─".repeat(cols),
         Style::default().fg(ui.palette.rule),
@@ -317,7 +344,9 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         lines.extend(suggest);
     }
-    if let Some(banner) = term_links::banner_line(ui, cols) {
+    if let Some(banner) =
+        term_links::banner_line(ui, cols).filter(|_| ui.tasks.page == tasks::Page::Current)
+    {
         let mut spans = vec![Span::styled("─ ", Style::default().fg(ui.palette.rule))];
         spans.extend(banner.spans);
         let padding = cols.saturating_sub(super::paint::span_width(&spans));
@@ -331,6 +360,5 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     }
     lines.extend(composer::lines(ui, cols));
     lines.push(rule);
-    lines.push(status::hint(ui, cols));
     lines
 }

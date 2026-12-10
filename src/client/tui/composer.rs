@@ -146,10 +146,8 @@ fn draw_lines(
                     .unwrap()
                     .push(Span::styled(" ", cursor_style));
             }
-            push_break(&mut rows, &mut used);
-            if i == cursor {
-                cursor_row = rows.len() - 1;
-            }
+            rows.push(Vec::new());
+            used = 0;
             continue;
         }
         let w = UnicodeWidthChar::width(*ch).unwrap_or(0).max(1);

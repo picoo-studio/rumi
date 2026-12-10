@@ -1908,10 +1908,17 @@ pub(super) fn notes_detail_visible(ui: &UiState) -> bool {
 }
 
 pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
-    // Tasks/Cron 的 DetailChat 输入路径不变；Notes 段只在有选中笔记时生效。
     ui.tasks.page == Page::Tasks
         && ui.tasks.pane_mode == PaneMode::DetailChat
         && (ui.tasks.focus != ListFocus::Notes || ui.tasks.notes.selected.is_some())
+}
+
+pub(super) fn detail_chat_input_active(ui: &UiState) -> bool {
+    notes_chat_mode(ui)
+        && ui.tasks.merge.is_none()
+        && ui.tasks.reassign.is_none()
+        && ui.tasks.answer_focus.is_none()
+        && !super::task_followup::focused(ui)
 }
 
 pub(super) fn leave_notes_chat(ui: &mut UiState) {
@@ -2458,33 +2465,6 @@ fn split_notes_detail_chat_columns(total: Rect) -> (Rect, Rect) {
     (detail, chat)
 }
 
-fn draw_notes_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    if area.is_empty() {
-        return;
-    }
-    let mut composer_lines = super::composer::lines(ui, area.width.max(1) as usize);
-    if composer_lines.len() > super::composer::INPUT_MAX_ROWS {
-        composer_lines =
-            composer_lines.split_off(composer_lines.len() - super::composer::INPUT_MAX_ROWS);
-    }
-    let composer_rows = composer_lines.len().max(1) as u16;
-    let input_height = composer_rows.min(area.height);
-    let transcript_height = area.height.saturating_sub(input_height);
-    let transcript_area = Rect {
-        height: transcript_height,
-        ..area
-    };
-    let input_area = Rect {
-        y: area.y.saturating_add(transcript_height),
-        height: input_height,
-        ..area
-    };
-    super::frame::draw_panel(frame, ui, transcript_area);
-    if !input_area.is_empty() {
-        frame.render_widget(Paragraph::new(composer_lines), input_area);
-    }
-}
-
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
     let previous_list = ui.tasks.list;
     ui.tasks.list = Rect::default();
@@ -2769,14 +2749,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 let related = ui.tasks.records().to_vec();
                 super::notes::draw_detail(frame, ui, detail_column, &related);
                 if !chat_column.is_empty() {
-                    draw_notes_chat(frame, ui, chat_column);
+                    super::frame::draw_detail_chat(frame, ui, chat_column);
                 }
                 return;
             }
             ListFocus::Cron => {
                 super::cron::draw_detail(frame, ui, detail_column);
                 if !chat_column.is_empty() {
-                    draw_notes_chat(frame, ui, chat_column);
+                    super::frame::draw_detail_chat(frame, ui, chat_column);
                 }
                 return;
             }
@@ -2807,7 +2787,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             );
         }
         if !chat_column.is_empty() {
-            draw_notes_chat(frame, ui, chat_column);
+            super::frame::draw_detail_chat(frame, ui, chat_column);
         }
         return;
     };
@@ -2928,7 +2908,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
         if !chat_column.is_empty() {
-            draw_notes_chat(frame, ui, chat_column);
+            super::frame::draw_detail_chat(frame, ui, chat_column);
         }
         return;
     }
@@ -3580,7 +3560,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
     }
     if !chat_column.is_empty() {
-        draw_notes_chat(frame, ui, chat_column);
+        super::frame::draw_detail_chat(frame, ui, chat_column);
     }
 }
 
@@ -3912,7 +3892,8 @@ pub(super) fn answer_key_event(
     net: Option<&mpsc::Sender<ClientMsg>>,
 ) -> bool {
     if ui.tasks.answer_focus.is_none() {
-        if key.code == KeyCode::Char('i')
+        if !notes_chat_mode(ui)
+            && key.code == KeyCode::Char('i')
             && key.modifiers.is_empty()
             && ui
                 .tasks
@@ -4657,7 +4638,11 @@ pub(super) fn click_modified(
             super::task_followup::focus(ui);
         }
         Some(Action::ReassignPick(_) | Action::ReassignSubmit | Action::ReassignCancel) => {}
-        None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
+        None => {
+            return ui.tasks.page == Page::Tasks
+                && ui.tasks.page_area.contains((x, y).into())
+                && !(notes_chat_mode(ui) && super::frame::in_transcript(ui, x, y));
+        }
     }
     true
 }
@@ -4713,11 +4698,7 @@ pub(super) fn wheel(
         return true;
     }
     if notes_chat_mode(ui) && super::frame::in_transcript(ui, x, y) {
-        match kind {
-            MouseEventKind::ScrollDown => ui.scroll = ui.scroll.saturating_add(3),
-            MouseEventKind::ScrollUp => ui.scroll = ui.scroll.saturating_sub(3),
-            _ => {}
-        }
+        super::input::wheel(ui, kind);
         return true;
     }
     let (value, max) = if ui.tasks.detail.contains((x, y).into()) {
@@ -5080,6 +5061,44 @@ mod tests {
             .content
             .iter()
             .all(|cell| cell.symbol() != "\u{e000}"));
+    }
+
+    #[test]
+    fn detail_chat_composer_matches_current_at_207_by_50() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let (_, _, chat) = layout_task_columns(
+            Rect::new(0, 2, 207, 47),
+            PaneMode::DetailChat,
+            ListFocus::Cron,
+        );
+        let mut combined = Terminal::new(TestBackend::new(207, 50)).unwrap();
+        let mut current = Terminal::new(TestBackend::new(chat.width, 50)).unwrap();
+        let mut ui = super::super::state::bare("tester");
+        for input in ["/na", "first\n\nlast"] {
+            ui.input = input.into();
+            ui.cursor = input.chars().count();
+            set_page(&mut ui, Page::Current);
+            current
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            set_page(&mut ui, Page::Tasks);
+            ui.tasks.focus = ListFocus::Cron;
+            ui.tasks.pane_mode = PaneMode::DetailChat;
+            combined
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let bottom_rule = chat.bottom() - 1;
+            let current = current.backend().buffer();
+            let combined = combined.backend().buffer();
+            assert_eq!(combined[(chat.x, bottom_rule)].symbol(), "─");
+            for y in (bottom_rule - 4)..=bottom_rule {
+                for x in 0..chat.width {
+                    assert_eq!(current[(x, y)], combined[(chat.x + x, y)], "{x},{y}");
+                }
+            }
+        }
     }
 
     #[test]

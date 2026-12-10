@@ -103,8 +103,9 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             Style::default().fg(ui.palette.dim),
         ));
     }
-    let completing = !tasks && !hits(ui).is_empty();
-    let holding = !tasks && !ui.images.is_empty();
+    let detail_chat = super::tasks::notes_chat_mode(ui);
+    let completing = (!tasks || detail_chat) && !hits(ui).is_empty();
+    let holding = (!tasks || detail_chat) && !ui.images.is_empty();
     // 交互 lane 排队：逐条列出条目；拿不到原文时才退回计数。
     let queued: Vec<String> = if ui.queued_items.is_empty() {
         (ui.queued > 0)
@@ -134,11 +135,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     };
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
-    let note_hint = if super::tasks::notes_chat_mode(ui) {
-        "→/Esc 回默认视图"
-    } else {
-        "笔记只读"
-    };
     for q in &queued {
         labels.push(q.as_str());
     }
@@ -161,17 +157,23 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             }
         }
     }
-    if tasks && super::tasks::notes_chat_mode(ui) {
-        actions.extend([
-            ("enter", "发送"),
-            ("↑↓", "历史"),
-            ("tab", "切页"),
-            ("←/→", "光标/回默认"),
-        ]);
-        labels.insert(0, note_hint);
+    if detail_chat {
+        actions.push(("esc", "回详情"));
+        if completing {
+            actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
+        } else if holding {
+            actions.extend([("enter", "发送图片"), ("backspace", "移除")]);
+        } else {
+            actions.extend([
+                ("enter", "发送"),
+                ("shift+enter", "换行"),
+                ("⌘c/^⇧c", "复制"),
+                ("tab", "切页"),
+            ]);
+        }
     } else if tasks && super::tasks::note_focused(ui) {
         actions.extend([("↑↓", "选择"), ("tab", "切页"), ("pgup/dn", "滚详情")]);
-        labels.insert(0, note_hint);
+        labels.insert(0, "笔记只读");
     } else if tasks && super::tasks::cron_focused(ui) {
         actions.extend([("↑↓", "选择"), ("tab", "切页"), ("␣", "停用/继续")]);
     } else if tasks {

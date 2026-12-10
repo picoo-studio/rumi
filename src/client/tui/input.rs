@@ -138,6 +138,10 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     ui.comp_key.clear();
 }
 
+fn chat_input_active(ui: &UiState) -> bool {
+    ui.tasks.page == tasks::Page::Current || tasks::detail_chat_input_active(ui)
+}
+
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
     if term_links::confirmation_pending(ui) {
         ui.toast = "请先按 Enter 确认或 Esc 取消".into();
@@ -150,7 +154,7 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
         };
         return;
     }
-    if ui.tasks.page == tasks::Page::Tasks {
+    if !chat_input_active(ui) {
         if tasks::task_focused(ui) {
             match content {
                 Ok(clipboard::Content::Text(text)) => {
@@ -325,7 +329,7 @@ pub(super) fn handle_key(
                     }
                 }
             }
-            if is_copy_key(&key) && copy_selection(ui) {
+            if is_copy_key(&key) && copy_chat(ui, copy_text) {
                 return false;
             }
             room_key_tracked(
@@ -372,11 +376,10 @@ pub(super) fn handle_key(
         }
         Event::Mouse(mouse) => {
             match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left)
-                    if frame::in_transcript(ui, mouse.column, mouse.row) =>
-                {
-                    ui.selection_anchor = Some((mouse.column, mouse.row));
-                    ui.selection_end = Some((mouse.column, mouse.row));
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let inside = frame::in_transcript(ui, mouse.column, mouse.row);
+                    ui.selection_anchor = inside.then_some((mouse.column, mouse.row));
+                    ui.selection_end = ui.selection_anchor;
                 }
                 MouseEventKind::Drag(MouseButton::Left) if ui.selection_anchor.is_some() => {
                     ui.selection_end = Some((mouse.column, mouse.row));
@@ -399,13 +402,14 @@ pub(super) fn handle_key(
                         ui.selection_end = None;
                     }
                     if !moved
-                        && (tasks::click_modified(
-                            ui,
-                            net_tx,
-                            mouse.column,
-                            mouse.row,
-                            mouse.modifiers,
-                        ) || super::progress::click(ui, mouse.column, mouse.row)
+                        && (super::progress::click(ui, mouse.column, mouse.row)
+                            || tasks::click_modified(
+                                ui,
+                                net_tx,
+                                mouse.column,
+                                mouse.row,
+                                mouse.modifiers,
+                            )
                             || term_links::click(ui, net_tx, mouse.column, mouse.row))
                     {
                         return false;
@@ -437,7 +441,7 @@ pub(super) fn handle_key(
             apply_paste(ui, Ok(clipboard::Content::Text(text)));
             false
         }
-        Event::Paste(text) if ui.tasks.page == tasks::Page::Tasks => {
+        Event::Paste(text) if !chat_input_active(ui) => {
             if !tasks::merge_paste(ui, &text) {
                 tasks::answer_paste(ui, &text);
             }
@@ -460,18 +464,45 @@ pub(super) fn is_copy_key(key: &KeyEvent) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
 }
 
-pub(super) fn copy_selection(ui: &mut UiState) -> bool {
-    let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
+fn selected_chat_text(ui: &UiState) -> Option<String> {
+    let (start, end) = ui.selection_anchor.zip(ui.selection_end)?;
+    if start == end {
+        return None;
+    }
+    frame::selected_text(ui, start, end).filter(|text| !text.is_empty())
+}
+
+fn copy_selection(ui: &mut UiState) {
+    if let Some(text) = selected_chat_text(ui) {
+        copy_text(ui, text, "已复制选中文案");
+    }
+}
+
+fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) -> bool {
+    if term_links::confirmation_pending(ui)
+        || term_links::drawer_open(ui)
+        || super::progress::open(ui)
+    {
         return false;
-    };
-    let Some(text) = frame::selected_text(ui, start, end).filter(|text| !text.is_empty()) else {
+    }
+    if let Some(text) = selected_chat_text(ui) {
+        copy(ui, text, "已复制选中文案");
+        return true;
+    }
+    if !chat_input_active(ui) {
         return false;
-    };
-    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
-        Ok(()) => ui.toast = "已复制选中文案".into(),
-        Err(e) => ui.toast = format!("复制失败: {e}"),
+    }
+    if !ui.input.is_empty() {
+        copy(ui, ui.input.clone(), "已复制输入内容");
     }
     true
+}
+
+fn copy_text(ui: &mut UiState, text: String, success: &str) {
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+        Ok(()) => ui.toast = success.into(),
+        Err(e) => ui.toast = format!("复制失败: {e}"),
+    }
 }
 
 fn room_key_tracked(
@@ -540,19 +571,25 @@ fn room_key_tracked(
         if tasks::task_focused(ui) && tasks::answer_key_event(ui, key, net_tx) {
             return false;
         }
-        if tasks::task_focused(ui) && super::task_followup::key(ui, key, net_tx) {
+        if tasks::task_focused(ui)
+            && (!note_chat || super::task_followup::focused(ui))
+            && super::task_followup::key(ui, key, net_tx)
+        {
             return false;
         }
         if tasks::note_focused(ui) && !note_chat && tasks::notes_search_key(ui, key) {
             return false;
         }
         match key.code {
-            KeyCode::BackTab => {
+            KeyCode::BackTab if !note_chat || hits(ui).is_empty() => {
                 tasks::toggle_back(ui);
                 refresh_task_pages(ui);
                 return false;
             }
-            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Tab
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && (!note_chat || hits(ui).is_empty()) =>
+            {
                 tasks::toggle(ui);
                 refresh_task_pages(ui);
                 return false;
@@ -587,7 +624,7 @@ fn room_key_tracked(
             }
             KeyCode::Esc if tasks::task_focused(ui) && tasks::clear_marks(ui) => return false,
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
-            KeyCode::Home | KeyCode::End if tasks::cron_focused(ui) => {
+            KeyCode::Home | KeyCode::End if !note_chat && tasks::cron_focused(ui) => {
                 cron::key(ui, key.code);
                 return false;
             }
@@ -1197,6 +1234,76 @@ mod tests {
         assert!(!quit);
         assert_eq!(ui.input, "a");
         assert_eq!(ui.cursor, 1);
+    }
+
+    #[test]
+    fn detail_chat_uses_current_editing_and_paste_in_all_sections() {
+        for focus in [
+            tasks::ListFocus::Tasks,
+            tasks::ListFocus::Cron,
+            tasks::ListFocus::Notes,
+        ] {
+            let mut ui = note_chat_ui();
+            ui.tasks.focus = focus;
+            let mut history = InputHist::default();
+            let mut inflight = None;
+            apply_paste(&mut ui, Ok(clipboard::Content::Text("first".into())));
+            ui.cursor = 0;
+            for event in [
+                Event::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+                Event::Paste("last\r\nend".into()),
+            ] {
+                assert!(!handle_key(
+                    &mut ui,
+                    event,
+                    &mut history,
+                    None,
+                    &mut inflight
+                ));
+            }
+            assert_eq!(ui.input, "first\n\nlast\nend");
+            assert_eq!(composer::lines(&ui, 80).len(), 4);
+            assert!(ui.pending_send.is_empty());
+            assert!(tasks::notes_chat_mode(&ui));
+        }
+    }
+
+    #[test]
+    fn detail_chat_tab_completes_before_switching_page() {
+        let mut ui = note_chat_ui();
+        ui.input = "/na".into();
+        ui.cursor = 3;
+        let mut history = InputHist::default();
+        assert!(!handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            &mut history,
+            None,
+            &mut None,
+        ));
+        assert_eq!(ui.input, "/name ");
+        assert!(tasks::notes_chat_mode(&ui));
+    }
+
+    #[test]
+    fn detail_chat_copy_prefers_selection_then_copies_multiline_draft() {
+        let mut ui = note_chat_ui();
+        ui.input = "first\nsecond".into();
+        ui.transcript_origin = (127, 2);
+        ui.transcript_size = (8, 1);
+        ui.selectable_lines = vec!["history".into()];
+        ui.selection_anchor = Some((127, 2));
+        ui.selection_end = Some((134, 2));
+        let mut copied = String::new();
+        assert!(copy_chat(&mut ui, |_, text, _| copied = text));
+        assert_eq!(copied, "history");
+        ui.selection_anchor = None;
+        ui.selection_end = None;
+        assert!(copy_chat(&mut ui, |_, text, _| copied = text));
+        assert_eq!(copied, "first\nsecond");
+        assert_eq!(ui.input, copied);
     }
 
     #[test]
