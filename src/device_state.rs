@@ -162,13 +162,37 @@ pub(crate) fn processes(data: &Path) -> Result<Vec<ProcessState>, String> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
+        let Some(pid_from_name) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<u32>().ok())
+        else {
+            continue;
+        };
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("读取进程状态失败：{error}")),
         };
-        let process: ProcessState =
-            serde_json::from_slice(&bytes).map_err(|error| format!("进程状态无效：{error}"))?;
+        let process: ProcessState = match serde_json::from_slice(&bytes) {
+            Ok(process) => process,
+            Err(error) => {
+                crate::log_err_here(&format!(
+                    "忽略坏进程状态 {}：{error}",
+                    crate::short_path(&path)
+                ));
+                continue;
+            }
+        };
+        if process.pid != pid_from_name {
+            crate::log_err_here(&format!(
+                "忽略进程状态 {}：pid 不匹配（文件名 {}，内容 {}）",
+                crate::short_path(&path),
+                pid_from_name,
+                process.pid
+            ));
+            continue;
+        }
         // PID alone is not an identity: a stale record must not describe a replacement process.
         if process_start(process.pid).is_ok_and(|start| start == process.started_at) {
             processes.push(process);
@@ -295,4 +319,58 @@ pub(crate) fn report(
             }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-device-state-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    #[test]
+    fn processes_ignore_non_pid_json() {
+        let data = temp_dir("ignore-non-pid");
+        let runtime = data.join("runtime");
+        std::fs::create_dir_all(&runtime).expect("创建 runtime");
+        std::fs::write(runtime.join("figma-export.json"), "[[1,2],[3,4]]").expect("写坏文件");
+        let rows = processes(&data).expect("读取进程状态");
+        assert!(rows.is_empty(), "非 pid 文件应被忽略");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn processes_keep_valid_pid_record() {
+        let data = temp_dir("valid-pid");
+        let runtime = data.join("runtime");
+        std::fs::create_dir_all(&runtime).expect("创建 runtime");
+
+        let pid = std::process::id();
+        let started_at = process_start(pid).expect("读取当前进程启动时间");
+        let process = ProcessState {
+            role: "tui".into(),
+            pid,
+            version: "rumi test".into(),
+            sha: "deadbee".into(),
+            started_at,
+            started_at_ms: 1,
+        };
+        let bytes = serde_json::to_vec(&process).expect("序列化进程");
+        std::fs::write(runtime.join(format!("{pid}.json")), bytes).expect("写进程状态");
+
+        let rows = processes(&data).expect("读取进程状态");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], process);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }
