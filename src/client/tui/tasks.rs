@@ -257,6 +257,8 @@ const DETAIL_MIN_COLS: u16 = 36;
 const CHAT_PERCENT: u16 = 36;
 const CHAT_MIN_COLS: u16 = 32;
 const DETAIL_CHAT_MIN_COLS: u16 = 32;
+const NOTES_DETAIL_CHAT_DETAIL_MIN_COLS: u16 = 120;
+const NOTES_DETAIL_CHAT_CHAT_MIN_COLS: u16 = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListRow {
@@ -2382,6 +2384,68 @@ fn split_detail_chat_columns(total: Rect) -> (Rect, Rect) {
     (columns[0], columns[2])
 }
 
+fn split_notes_detail_chat_layout(total: Rect) -> (Rect, Rect) {
+    if total.is_empty() {
+        return (Rect::default(), Rect::default());
+    }
+    let required = NOTES_DETAIL_CHAT_DETAIL_MIN_COLS + NOTES_DETAIL_CHAT_CHAT_MIN_COLS;
+    let max_list = total.width.saturating_sub(required.saturating_add(PANE_GAP));
+    let list_width = list_column_width(total.width).min(max_list);
+    if list_width == 0 {
+        return (Rect::default(), total);
+    }
+    let gap = PANE_GAP.min(total.width.saturating_sub(list_width));
+    let list = Rect {
+        x: total.x,
+        y: total.y,
+        width: list_width,
+        height: total.height,
+    };
+    let pair_x = list.right().saturating_add(gap);
+    let pair = Rect {
+        x: pair_x,
+        y: total.y,
+        width: total.right().saturating_sub(pair_x),
+        height: total.height,
+    };
+    (list, pair)
+}
+
+fn split_notes_detail_chat_columns(total: Rect) -> (Rect, Rect) {
+    if total.is_empty() {
+        return (Rect::default(), Rect::default());
+    }
+    let required = NOTES_DETAIL_CHAT_DETAIL_MIN_COLS + NOTES_DETAIL_CHAT_CHAT_MIN_COLS;
+    let (detail_width, chat_width) = if total.width >= required {
+        let desired = total.width.saturating_mul(CHAT_PERCENT) / 100;
+        let max_chat = total.width.saturating_sub(NOTES_DETAIL_CHAT_DETAIL_MIN_COLS);
+        let chat = desired.clamp(
+            NOTES_DETAIL_CHAT_CHAT_MIN_COLS,
+            max_chat.max(NOTES_DETAIL_CHAT_CHAT_MIN_COLS),
+        );
+        (total.width.saturating_sub(chat), chat)
+    } else {
+        // 小于 200 列时仍按 120/80 硬下限绘制，超出的部分交给终端裁剪。
+        (
+            NOTES_DETAIL_CHAT_DETAIL_MIN_COLS,
+            NOTES_DETAIL_CHAT_CHAT_MIN_COLS,
+        )
+    };
+    let detail = Rect {
+        x: total.x,
+        y: total.y,
+        width: detail_width,
+        height: total.height,
+    };
+    let chat = Rect {
+        x: detail.right(),
+        y: total.y,
+        width: chat_width,
+        height: total.height,
+    };
+    (detail, chat)
+}
+
 fn draw_notes_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
@@ -2439,6 +2503,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.pane_mode = PaneMode::DetailOnly;
     }
     let content = inner;
+    let notes_detail_chat =
+        ui.tasks.pane_mode == PaneMode::DetailChat && ui.tasks.focus == ListFocus::Notes;
     let (list_column, raw_detail_column) = match ui.tasks.pane_mode {
         PaneMode::Split => {
             let list_width = list_column_width(content.width);
@@ -2454,7 +2520,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             (columns[0], columns[2])
         }
         PaneMode::ListOnly => (content, Rect::default()),
-        PaneMode::DetailOnly | PaneMode::DetailChat => {
+        PaneMode::DetailOnly => (Rect::default(), fullscreen_detail_column(content)),
+        PaneMode::DetailChat if notes_detail_chat => split_notes_detail_chat_layout(content),
+        PaneMode::DetailChat => {
             (Rect::default(), fullscreen_detail_column(content))
         }
     };
@@ -2464,7 +2532,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ..raw_detail_column
     };
     let (detail_column, chat_column) = if ui.tasks.pane_mode == PaneMode::DetailChat {
-        split_detail_chat_columns(raw_detail_column)
+        if notes_detail_chat {
+            split_notes_detail_chat_columns(raw_detail_column)
+        } else {
+            split_detail_chat_columns(raw_detail_column)
+        }
     } else {
         (raw_detail_column, Rect::default())
     };
@@ -4935,6 +5007,39 @@ mod tests {
         assert_eq!(got.width, 56);
         assert_eq!(got.y, content.y);
         assert_eq!(got.height, content.height);
+    }
+
+    #[test]
+    fn notes_detail_chat_keeps_120_80_min_and_squeezes_list_first() {
+        let content = Rect::new(0, 0, 210, 24);
+        let (list, pair) = split_notes_detail_chat_layout(content);
+        let (detail, chat) = split_notes_detail_chat_columns(pair);
+        assert_eq!(list.width, 7, "列表先被压缩到最小可用");
+        assert_eq!(detail.width, 120);
+        assert_eq!(chat.width, 80);
+        assert_eq!(chat.right(), content.right());
+    }
+
+    #[test]
+    fn notes_detail_chat_hides_list_when_space_cannot_fit() {
+        let content = Rect::new(0, 0, 200, 24);
+        let (list, pair) = split_notes_detail_chat_layout(content);
+        let (detail, chat) = split_notes_detail_chat_columns(pair);
+        assert!(list.is_empty());
+        assert_eq!(pair, content);
+        assert_eq!(detail.width, 120);
+        assert_eq!(chat.width, 80);
+    }
+
+    #[test]
+    fn notes_detail_chat_under_200_keeps_hard_min_with_clipping() {
+        let content = Rect::new(0, 0, 180, 24);
+        let (list, pair) = split_notes_detail_chat_layout(content);
+        let (detail, chat) = split_notes_detail_chat_columns(pair);
+        assert!(list.is_empty());
+        assert_eq!(detail.width, 120);
+        assert_eq!(chat.width, 80);
+        assert!(chat.right() > content.right(), "窄屏允许终端裁剪右侧");
     }
 
     #[test]
