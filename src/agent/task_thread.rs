@@ -125,7 +125,7 @@ fn build(
             "continue_result" if !note.is_empty() => {
                 out.push(RUMI, ts, note.to_string());
             }
-            "phase:done" | "phase:blocked" | "phase:error" => {
+            "phase:done" | "phase:blocked" | "phase:error" | "phase:paused" => {
                 if job.is_empty()
                     || current_job == Some(job)
                     || covered.contains(job)

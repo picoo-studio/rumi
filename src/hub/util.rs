@@ -166,11 +166,27 @@ pub(super) fn hist_line(h: &Hist) -> Option<Line> {
             runner,
             text,
             phase,
+            tool_actions,
             ..
-        } if *phase == Phase::Done && !text.trim().is_empty() => Some(Line {
-            from: format!("{runner}·copilot"),
-            text: text.clone(),
-        }),
+        } if (*phase == Phase::Done && !text.trim().is_empty())
+            || (matches!(phase, Phase::Done | Phase::Error) && !tool_actions.is_empty()) =>
+        {
+            let body = if *phase == Phase::Done {
+                text.as_str()
+            } else {
+                "本轮未完成。"
+            };
+            let text = if tool_actions.is_empty() {
+                body.to_string()
+            } else {
+                let recent = &tool_actions[tool_actions.len().saturating_sub(2)..];
+                format!("本轮工具回执：{}。\n{body}", recent.join("；"))
+            };
+            Some(Line {
+                from: format!("{runner}·copilot"),
+                text,
+            })
+        }
         _ => None,
     }
 }

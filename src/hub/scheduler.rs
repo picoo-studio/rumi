@@ -717,7 +717,7 @@ impl Inner {
         who: &str,
         id: &str,
         results: Vec<rumi_core::protocol::AcceptanceResult>,
-    ) -> Result<(), String> {
+    ) -> Result<crate::dispatch_log::task::TaskRecord, String> {
         let record = if let Some(record) = crate::dispatch_log::task::load(&self.data, id) {
             record
         } else {
@@ -727,9 +727,10 @@ impl Inner {
                 .ok_or("任务不存在或不可见；请指定完整任务 id")?
         };
         self.ensure_verify_allowed(who, &record)?;
-        crate::dispatch_log::task::apply_acceptance_results(&self.data, &record.id, results)?;
+        let record =
+            crate::dispatch_log::task::apply_acceptance_results(&self.data, &record.id, results)?;
         self.publish_tasks();
-        Ok(())
+        Ok(record)
     }
 
     fn ensure_verify_allowed(

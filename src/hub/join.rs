@@ -294,6 +294,8 @@ impl Inner {
                 text: job.status.clone(),
                 ts: now_ms(),
                 turn: None,
+                tool_actions: Vec::new(),
+                card_status: None,
                 gateway_diag: None,
                 tag: String::new(),
                 task_id: String::new(),

@@ -1470,7 +1470,32 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 })
                 .await
                 .map_err(|error| format!("验收结论写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "verify").await
+            wait_verify_receipt(client, &task_id).await
+        }
+    }
+}
+
+async fn wait_verify_receipt(client: &mut Client, requested_id: &str) -> Result<Value, String> {
+    let expected = format!("任务 {requested_id} 验收结论已写入");
+    loop {
+        match client.recv().await {
+            Some(Ok(ServerMsg::Sys {
+                text, tag, task_id, ..
+            })) if text == expected => {
+                if let Some(status) = tag.strip_prefix(rumi_core::protocol::TASK_VERIFY_RECEIPT) {
+                    return Ok(json!({
+                        "task_id": task_id, "phase": "verify", "status": status, "note": text
+                    }));
+                }
+                // Older hubs acknowledge the write without reporting the card's status.
+                if tag.is_empty() {
+                    return Ok(json!({"task_id": requested_id, "phase": "verify", "note": text}));
+                }
+            }
+            Some(Ok(ServerMsg::Err { message })) => return Err(message),
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(format!("Hub 响应读取失败：{error}")),
+            None => return Err("Hub 已断开，未取得验收回执".into()),
         }
     }
 }

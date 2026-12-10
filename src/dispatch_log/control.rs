@@ -26,6 +26,15 @@ pub fn pending_confirmation(rec: &TaskRecord) -> Option<&rumi_core::protocol::Ta
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
     if let Some(rec) = rec {
         let completed = task::completion_error(rec).is_none();
+        if rec.status == TaskStatus::Done
+            && completed
+            && !matches!(
+                status,
+                "queued" | "inflight" | "running" | "continue" | "handoff"
+            )
+        {
+            return "done".into();
+        }
         let verified = completed
             && (rec.status == TaskStatus::Done
                 || rec.acceptance.iter().any(|check| !check.trim().is_empty()));
@@ -566,6 +575,7 @@ pub fn record(
                     rec.acceptance_result.clear();
                     task::reset_verification_repair(rec);
                 }
+                rec.needs_orchestrator = false;
                 if rec.status != TaskStatus::Running {
                     rec.status = TaskStatus::Queued;
                 }

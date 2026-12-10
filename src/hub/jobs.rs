@@ -994,6 +994,7 @@ impl Inner {
                 None,
                 None,
                 None,
+                None,
             );
         }
         duplicate
@@ -1140,7 +1141,13 @@ impl Inner {
     }
 
     /// `project_card=false`：只落 job 行与元数据，不动任务卡（卡片去向已由调用方写好）。
-    fn archive_card(&self, job: &Job, phase: &str, result: &str, project_card: bool) {
+    fn archive_card(
+        &self,
+        job: &Job,
+        phase: &str,
+        result: &str,
+        project_card: bool,
+    ) -> Option<crate::dispatch_log::task::TaskRecord> {
         let ts = now_ms();
         let kind = job_kind(job);
         let scope = if job.scope == Scope::Room {
@@ -1158,7 +1165,7 @@ impl Inner {
                             == Some(&owner)
                 })
             });
-        let record = (project_card && !self.is_progress_job(job) && !isolated_stop)
+        let mut record = (project_card && !self.is_progress_job(job) && !isolated_stop)
             .then(|| {
                 crate::dispatch_log::task::on_job(
                     &self.data,
@@ -1180,7 +1187,7 @@ impl Inner {
                 )
             })
             .flatten();
-        if let Some(mut record) = record {
+        if let Some(record) = &mut record {
             if phase == "queued"
                 && self.jobs.values().any(|other| {
                     other.id != job.id
@@ -1196,10 +1203,17 @@ impl Inner {
             record.resources = job.resources.clone();
             record.depends_on = job.depends_on.clone();
             record.queue_seq = job.seq;
-            if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+            if let Err(error) = crate::dispatch_log::task::save(&self.data, record) {
                 crate::log_err(&self.data, &format!("任务调度信息保存失败：{error}"));
             }
         }
+        let rejected = record.as_ref().filter(|record| {
+            matches!(phase, "done" | "accepted")
+                && job.review_of.is_empty()
+                && record.status != crate::dispatch_log::task::TaskStatus::Done
+        });
+        let failure = rejected.map(unsettled_card_report);
+        let phase = rejected.map_or(phase, |record| record.status.as_str());
         crate::dispatch_log::persist_meta(
             &self.data,
             &job.id,
@@ -1207,7 +1221,7 @@ impl Inner {
             &runner,
             phase,
             &job.text,
-            result,
+            failure.as_deref().unwrap_or(result),
             ts,
             &job.parent,
             kind,
@@ -1216,6 +1230,7 @@ impl Inner {
         );
         // 普通对话进行中也列在 tasks 里，结束时要撤下，所以每次都推。
         self.publish_tasks();
+        record
     }
 
     /// 最近删除只回给点开这一档的客户端：软删卡上百条，进常规快照会把推送撑大一个量级。
@@ -3507,18 +3522,29 @@ impl Inner {
     fn emit_terminal_with_archive_detail(
         &mut self,
         job: &Job,
-        phase: Phase,
-        text: String,
+        mut phase: Phase,
+        mut text: String,
         archive_detail: Option<&str>,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
-    ) {
-        self.archive(
+    ) -> Phase {
+        let record = self.archive_card(
             job,
             crate::dispatch_log::phase_name(phase),
             archive_detail.unwrap_or(&text),
+            true,
         );
+        let rejected = record.as_ref().filter(|record| {
+            phase == Phase::Done
+                && !job.chat
+                && job.review_of.is_empty()
+                && record.status != crate::dispatch_log::task::TaskStatus::Done
+        });
+        if let Some(record) = rejected {
+            phase = Phase::Error;
+            text = unsettled_card_report(record);
+        }
         if !job.review_of.is_empty() && text.is_empty() {
-            return;
+            return phase;
         }
         let watch = job.watch.clone();
         let lane = Some(hidden_report(job));
@@ -3541,7 +3567,9 @@ impl Inner {
             watch.as_deref(),
             lane,
             interactive_turn(job),
+            rejected.map(|record| record.status.as_str()),
         );
+        phase
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。
@@ -3584,6 +3612,7 @@ impl Inner {
             },
             job.watch.as_deref(),
             Some(hidden_report(job)),
+            None,
             None,
         );
     }
@@ -3636,6 +3665,7 @@ impl Inner {
                 job.watch.as_deref(),
                 Some(hidden_report(&job)),
                 None,
+                None,
             );
             self.promote(&runner);
             return;
@@ -3656,6 +3686,14 @@ impl Inner {
                 let job = job.clone();
                 self.record_guard(&job, &reason);
                 return;
+            }
+        }
+        if phase == Phase::Done {
+            if let Some(claim) =
+                crate::dispatch_log::task::unsupported_completion(&self.data, job_id, &text)
+            {
+                phase = Phase::Error;
+                text = format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执");
             }
         }
         let stop = phase == Phase::Error && text == STOPPED;
@@ -3695,7 +3733,7 @@ impl Inner {
             match request {
                 Ok(Some(request)) => {
                     let conclusion = crate::agent::job_loop::public_text(&full);
-                    self.emit_terminal_with_archive_detail(
+                    let reported = self.emit_terminal_with_archive_detail(
                         &job,
                         phase,
                         conclusion.clone(),
@@ -3705,6 +3743,11 @@ impl Inner {
                     if let Some(mut record) =
                         crate::dispatch_log::task::load(&self.data, &request.task_id)
                     {
+                        let conclusion = if reported == phase {
+                            conclusion
+                        } else {
+                            unsettled_card_report(&record)
+                        };
                         let note = format!(
                             "你说了什么：\n{}\n→ 得到什么结论：\n{conclusion}",
                             request.text
@@ -3727,7 +3770,7 @@ impl Inner {
                             summary: note,
                             job_id: job.id.clone(),
                             agent: job.runner.clone(),
-                            status: if phase == Phase::Done {
+                            status: if reported == Phase::Done {
                                 crate::dispatch_log::task::StepStatus::Done
                             } else {
                                 crate::dispatch_log::task::StepStatus::Failed
@@ -3920,45 +3963,45 @@ impl Inner {
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
                 let shown = terminal_line(&job, &full, "已完成");
-                self.emit_terminal_with_archive_detail(
+                let reported = self.emit_terminal_with_archive_detail(
                     &job,
                     phase,
                     shown,
                     gateway_archive_detail.as_deref(),
                     gateway_diag.clone(),
                 );
-                let relayed = phase == Phase::Done
+                let relayed = reported == Phase::Done
                     && job.scope == Scope::Room
                     && self.relay_answer(&job, &full);
-                if !relayed {
+                if reported == phase && !relayed {
                     self.queue_review(&job, phase, &full);
                 }
                 self.ack_review(&job);
-                if phase == Phase::Done {
+                if reported == Phase::Done {
                     self.retire_superseded_queued_jobs(&job);
                 }
             }
             crate::agent::job_loop::Verdict::Accept => {
                 let shown = terminal_line(&job, &full, "已验收");
-                self.emit_terminal_with_archive_detail(
+                let reported = self.emit_terminal_with_archive_detail(
                     &job,
                     phase,
                     shown.clone(),
                     gateway_archive_detail.as_deref(),
                     gateway_diag.clone(),
                 );
-                if job.task {
+                if job.task && reported == Phase::Done {
                     self.archive(&job, "accepted", "");
                     self.tell(&job, Phase::Accepted, &shown);
                 }
-                let relayed = phase == Phase::Done
+                let relayed = reported == Phase::Done
                     && job.scope == Scope::Room
                     && self.relay_answer(&job, &full);
-                if !relayed {
+                if reported == phase && !relayed {
                     self.queue_review(&job, phase, &full);
                 }
                 self.ack_review(&job);
-                if phase == Phase::Done {
+                if reported == Phase::Done {
                     self.retire_superseded_queued_jobs(&job);
                 }
             }
@@ -4363,6 +4406,7 @@ impl Inner {
         watch: Option<&str>,
         lane: Option<bool>,
         turn: Option<rumi_core::protocol::TurnStats>,
+        card_status: Option<&str>,
     ) {
         let ServerMsg::Prog {
             job_id,
@@ -4380,24 +4424,30 @@ impl Inner {
         else {
             return;
         };
-        let hist = Hist::Prog {
-            job_id: job_id.clone(),
-            scope: *scope,
-            asker: asker.clone(),
-            runner: runner.clone(),
-            to: to.clone(),
-            phase: *phase,
-            text: text.clone(),
-            ts: *ts,
-            gateway_diag: gateway_diag.clone(),
-            turn,
-            tag: tag.clone(),
-            task_id: task_id.clone(),
-        };
         // 后台 lane 的输不写聊天历史（hist.json 零新增）：定时、任务执行、agent 派发
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。
         let hidden = self.report_hidden(job_id, lane);
         if !hidden {
+            let hist = Hist::Prog {
+                job_id: job_id.clone(),
+                scope: *scope,
+                asker: asker.clone(),
+                runner: runner.clone(),
+                to: to.clone(),
+                phase: *phase,
+                text: text.clone(),
+                ts: *ts,
+                gateway_diag: gateway_diag.clone(),
+                turn,
+                tool_actions: if matches!(phase, Phase::Done | Phase::Error) {
+                    crate::dispatch_log::task::tool_history(&self.data, job_id)
+                } else {
+                    Vec::new()
+                },
+                card_status: card_status.map(str::to_string),
+                tag: tag.clone(),
+                task_id: task_id.clone(),
+            };
             if *scope == Scope::Room {
                 self.push_room(hist);
             } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
@@ -4449,6 +4499,12 @@ impl Inner {
         };
         format!("{head}：{card}｜{reason}")
     }
+}
+
+fn unsettled_card_report(record: &crate::dispatch_log::task::TaskRecord) -> String {
+    let status = record.status.as_str();
+    let reason = crate::dispatch_log::task::completion_error(record).unwrap_or("任务尚未结案");
+    format!("本轮未结案：{}（{status}）｜{reason}", record.id)
 }
 
 /// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。

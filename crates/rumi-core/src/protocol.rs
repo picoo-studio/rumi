@@ -1540,6 +1540,10 @@ pub enum Hist {
         /// 这一轮的调用数与耗时。老记录没有，缺省不写进 hist.json。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnStats>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_actions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_status: Option<String>,
         /// 同 `Sys`：空串＝普通回答，`result`＝任务终态回灌。老记录没有，读成空串。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         tag: String,
@@ -1560,6 +1564,7 @@ pub const TAG_RELAY: &str = "relay";
 /// 任务终态回灌：这类行由写入端标明是系统提示，不是人发言。
 /// 显示端只认这个标记，不再从正文特征反推；地址前缀只是路由，不参与判据。
 pub const TAG_RESULT: &str = "result";
+pub const TASK_VERIFY_RECEIPT: &str = "task_verify:";
 /// 追问回执：卡收到追问后的那行回执（`任务 <卡号> 正在执行：追问会…`）。
 /// 写入端不改，显示端按正文特征认；折叠行的类别词是「追问」，与派发分开。
 pub const TAG_FOLLOWUP: &str = "followup";

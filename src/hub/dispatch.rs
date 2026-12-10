@@ -3,6 +3,19 @@
 
 use super::*;
 
+fn verify_receipt(id: &str, record: &crate::dispatch_log::task::TaskRecord) -> ServerMsg {
+    ServerMsg::Sys {
+        text: format!("任务 {id} 验收结论已写入"),
+        ts: now_ms(),
+        tag: format!(
+            "{}{}",
+            rumi_core::protocol::TASK_VERIFY_RECEIPT,
+            record.status.as_str()
+        ),
+        task_id: record.id.clone(),
+    }
+}
+
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT: u64 = 3 * 60 * 60 * 1000;
@@ -946,10 +959,11 @@ impl Inner {
                 acceptance_result,
                 from,
             } => {
-                self.verify_task(&from, &task_id, acceptance_result)?;
+                let record = self.verify_task(&from, &task_id, acceptance_result)?;
                 Ok(serde_json::json!({
-                    "task_id": task_id,
+                    "task_id": record.id,
                     "phase": "verify",
+                    "status": record.status.as_str(),
                     "note": "任务验收结论已写入"
                 }))
             }
@@ -1417,15 +1431,7 @@ impl Inner {
                 acceptance_result,
                 ..
             } => match self.verify_task(&who, &id, acceptance_result) {
-                Ok(()) => self.send_to(
-                    name,
-                    &ServerMsg::Sys {
-                        text: format!("任务 {id} 验收结论已写入"),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                ),
+                Ok(record) => self.send_to(name, &verify_receipt(&id, &record)),
                 Err(message) => self.send_to(name, &ServerMsg::Err { message }),
             },
             ClientMsg::JobCancel { id, .. } => {
@@ -2256,12 +2262,7 @@ impl Inner {
                     self.verify_task(&who, &id, acceptance_result)
                 };
                 let msg = match reply {
-                    Ok(()) => ServerMsg::Sys {
-                        text: format!("任务 {id} 验收结论已写入"),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
+                    Ok(record) => verify_receipt(&id, &record),
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
@@ -3019,6 +3020,142 @@ mod relay_record_tests {
                 acceptance: vec!["回读常量原文".into()],
             })
             .expect("工具建卡应成功")
+    }
+
+    #[test]
+    fn completion_claim_uses_current_receipts_and_preserves_them_in_history() {
+        let mut inner = scratch_inner("completion-receipt");
+        let answer = "已写入笔记，回读命中。";
+        for (events, phase, expected) in [
+            (
+                vec![
+                    ("管理笔记", "write sample", "完成（2ms）"),
+                    ("管理笔记", "get sample", "完成（已截断，5ms）"),
+                ],
+                Phase::Done,
+                answer,
+            ),
+            (vec![], Phase::Error, "写笔记缺少本轮"),
+            (
+                vec![
+                    ("管理笔记", "write sample", "完成"),
+                    ("管理笔记", "get sample", "失败"),
+                ],
+                Phase::Error,
+                "回读缺少本轮",
+            ),
+            (
+                vec![("管理笔记", "get sample", "完成")],
+                Phase::Error,
+                "写笔记缺少本轮",
+            ),
+            (
+                vec![("管理定时", "show schedule", "完成")],
+                Phase::Error,
+                "写笔记缺少本轮",
+            ),
+        ] {
+            let id = inner
+                .assign(
+                    "rumi",
+                    Scope::Room,
+                    "smc",
+                    None,
+                    "请记录这个例子".into(),
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .expect("queued chat");
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.host = HUB_CHAT_HOST.into();
+            job.life = Life::Inflight;
+            for (action, target, result) in events {
+                inner.on_task_event(HUB_CHAT_HOST, &id, action, target, result);
+            }
+            inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer.into(), None);
+            let Some(Hist::Prog {
+                phase: actual,
+                text,
+                ..
+            }) = inner.room.back()
+            else {
+                panic!("missing chat result");
+            };
+            assert_eq!(*actual, phase);
+            assert!(text.contains(expected), "{text}");
+        }
+        let hist = inner.data.join("hist.json");
+        let turns = crate::agent::rig_memory::load_turns(&hist, "room", "smc", "", "rumi");
+        assert!(turns.iter().any(|turn| turn.text.contains(answer)
+            && turn.text.contains("管理笔记 write")
+            && turn.text.contains("管理笔记 get")));
+        assert_eq!(
+            turns
+                .iter()
+                .filter(|turn| turn.text.contains(answer))
+                .count(),
+            1
+        );
+        assert!(inner
+            .transcript(Scope::Room, "smc", "rumi")
+            .iter()
+            .any(|line| {
+                line.text.starts_with("本轮工具回执：") && line.text.contains(answer)
+            }));
+        let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
+    #[test]
+    fn task_completion_report_does_not_claim_a_rejected_card_is_done() {
+        let mut inner = scratch_inner("rejected-completion");
+        let created = create(&mut inner, "核对常量原文并汇报结论", None);
+        let task_id = created["task_id"].as_str().unwrap();
+        let job = inner.jobs.values_mut().next().unwrap();
+        let id = job.id.clone();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+        inner.finish_inflight(
+            HUB_CHAT_HOST,
+            &id,
+            Phase::Done,
+            "结论：常量原文一致。".into(),
+            None,
+        );
+        let record = crate::dispatch_log::task::load(&inner.data, task_id).unwrap();
+        assert_eq!(record.status.as_str(), "paused");
+        assert!(matches!(crate::dispatch_log::find(&inner.data, &id),
+            crate::dispatch_log::Found::One(row) if row.phase == "paused"));
+        assert!(
+            matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
+            if text.contains("本轮未结案") && text.contains("paused"))
+        );
+        crate::dispatch_log::task::record_tool_event(
+            &inner.data,
+            &id,
+            "读取文件",
+            "sample",
+            "完成",
+            "rumi",
+        )
+        .unwrap();
+        let receipt = inner
+            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Verify {
+                task_id: task_id.into(),
+                acceptance_result: vec![rumi_core::protocol::AcceptanceResult {
+                    text: "回读常量原文".into(),
+                    result: "pass".into(),
+                    evidence: "sample 回读到完整常量".into(),
+                    step: 0,
+                }],
+                from: "smc".into(),
+            })
+            .unwrap();
+        let shown = crate::dispatch_log::task::projected(&inner.data, task_id).unwrap();
+        assert_eq!(receipt["status"], shown.status.as_str());
+        assert_eq!(receipt["status"], "done");
+        let _ = std::fs::remove_dir_all(&inner.data);
     }
 
     /// 工具建卡（房间）不再往会话记录里写 `@runner` 派发行，卡本身照建、submission_id 照旧有值。

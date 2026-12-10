@@ -24,7 +24,7 @@ use rumi_core::protocol::{Todo, TodoStatus};
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
 const VERIFY_MISSING_REASON: &str = "验收依据未逐条回报，不能标记完成";
 const VERIFY_REPAIR_INSTRUCTION: &str =
-    "修复指令：按卡上 acceptance 原文逐字重发 verify（acceptance_result[].text 必须与卡片 acceptance 原文逐字一致）";
+    "修复指令：退回后先用工具补验，再按卡上 acceptance 提交 verify；未通过的验收项必须提供新证据，不能只重抄验收原文";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -466,6 +466,8 @@ pub struct TaskRecord {
     pub verification_repair_attempted: bool,
     /// Last job id that triggered verification-repair downgrade/escalation.
     pub verification_repair_job: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub verification_rejected_ms: u64,
     /// Escalated to orchestrator after repeated missing verification.
     pub needs_orchestrator: bool,
     pub refs: Vec<String>,
@@ -495,6 +497,10 @@ pub struct TaskRecord {
     pub archived: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn checkpoint_or_default<'de, D>(
@@ -1572,8 +1578,14 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.pending.is_empty() || super::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
-    let checks: Vec<String> = rec
-        .acceptance
+    if rec.verification_repair_attempted {
+        return Some("验收已退回，必须补验并提交新证据");
+    }
+    acceptance_error(&rec.acceptance, &rec.acceptance_result)
+}
+
+fn acceptance_error(checks: &[String], results: &[AcceptanceResult]) -> Option<&'static str> {
+    let checks: Vec<String> = checks
         .iter()
         .map(|check| normalize_check(check))
         .filter(|check| !check.is_empty())
@@ -1581,8 +1593,7 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if checks.is_empty() {
         return None;
     }
-    let results: Vec<(String, &AcceptanceResult)> = rec
-        .acceptance_result
+    let results: Vec<(String, &AcceptanceResult)> = results
         .iter()
         .map(|result| (normalize_check(&result.text), result))
         .collect();
@@ -1615,12 +1626,13 @@ fn verification_escalation_note(reason: &str) -> String {
 }
 
 pub(crate) fn keep_verification_repair_context(rec: &TaskRecord) -> bool {
-    rec.verification_repair_attempted && !rec.needs_orchestrator
+    rec.verification_repair_attempted
 }
 
 pub(crate) fn reset_verification_repair(rec: &mut TaskRecord) {
     rec.verification_repair_attempted = false;
     rec.verification_repair_job.clear();
+    rec.verification_rejected_ms = 0;
     rec.needs_orchestrator = false;
 }
 
@@ -1962,7 +1974,13 @@ fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind> {
             let has_ms = result
                 .strip_suffix("）")
                 .and_then(|text| text.rsplit_once('（'))
-                .is_some_and(|(_, suffix)| suffix.ends_with("ms"));
+                .and_then(|(_, suffix)| suffix.strip_suffix("ms"))
+                .is_some_and(|ms| {
+                    ms.strip_prefix("已截断，")
+                        .unwrap_or(ms)
+                        .parse::<u64>()
+                        .is_ok()
+                });
             if !has_ms {
                 return None;
             }
@@ -1975,6 +1993,155 @@ fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind> {
             }
         }
     }
+}
+
+impl ToolEvent {
+    fn succeeded(&self) -> bool {
+        tool_event_result_kind(&self.result) == Some(ToolEventResultKind::Success)
+    }
+
+    fn operation(&self) -> &str {
+        self.target.split_whitespace().next().unwrap_or_default()
+    }
+
+    fn is_readback(&self) -> bool {
+        matches!(
+            (self.action.as_str(), self.operation()),
+            ("管理笔记", "get") | ("管理任务" | "管理定时", "show")
+        ) || self.action == "读取文件"
+    }
+}
+
+pub(crate) fn tool_history(data: &Path, job_id: &str) -> Vec<String> {
+    const MAX_ACTIONS: usize = 12;
+    let events = read_tool_events(data, job_id);
+    events[events.len().saturating_sub(MAX_ACTIONS)..]
+        .iter()
+        .map(|event| {
+            let operation = event.operation();
+            if matches!(event.action.as_str(), "管理任务" | "管理笔记" | "管理定时")
+                && matches!(
+                    operation,
+                    "create" | "write" | "edit" | "update" | "verify" | "get" | "show" | "list"
+                )
+            {
+                format!("{} {operation} → {}", event.action, event.result)
+            } else {
+                format!("{} → {}", event.action, event.result)
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn unsupported_completion(
+    data: &Path,
+    job_id: &str,
+    text: &str,
+) -> Option<&'static str> {
+    let mut claims = Vec::new();
+    let mut fenced = false;
+    let text = text
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fenced = !fenced;
+                return false;
+            }
+            !fenced && !line.starts_with('>')
+        })
+        .map(without_quoted_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for clause in text.split(['\n', '。', '；', '，', ';', ',']) {
+        let clause = clause.replace('*', "").replace("已经", "已");
+        let has = |phrases: &[&str]| phrases.iter().any(|phrase| clause.contains(phrase));
+        let created = has(&[
+            "已创建",
+            "已建立",
+            "已新建",
+            "已建 ",
+            "创建成功",
+            "新建成功",
+        ]);
+        let wrote = has(&["已写", "已落盘", "已更新", "写入成功", "保存成功"]);
+        if has(&["已建卡", "建卡成功", "任务卡已建"]) || created && has(&["任务卡", "卡片"])
+        {
+            claims.push(("建卡", "管理任务", &["create"][..]));
+        }
+        if (created || wrote || has(&["笔记已保存"])) && has(&["笔记"]) {
+            claims.push(("写笔记", "管理笔记", &["write", "edit"][..]));
+        }
+        if (created || wrote || has(&["定时已建", "定时已配", "已设好", "已设置"]))
+            && has(&["定时", "cron", "Cron"])
+        {
+            claims.push(("设置定时", "管理定时", &["create", "update", "builtin"][..]));
+        }
+        let bare_write = clause
+            .trim_start_matches([' ', '-', '•'])
+            .strip_prefix("已写")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '：', ':']));
+        if (has(&[
+            "已写入",
+            "已写好",
+            "已写完",
+            "已写文件",
+            "已落盘",
+            "写入成功",
+        ]) || bare_write)
+            && !has(&["笔记", "定时", "cron", "Cron"])
+        {
+            claims.push(("写入", "写入文件", &[][..]));
+        }
+        if has(&["回读命中", "已回读", "回读成功"]) {
+            claims.push(("回读", "", &[][..]));
+        }
+    }
+    if claims.is_empty() {
+        return None;
+    }
+    let events = read_tool_events(data, job_id);
+    claims.into_iter().find_map(|(claim, action, operations)| {
+        (!events.iter().any(|event| {
+            event.succeeded()
+                && match claim {
+                    "回读" => event.is_readback(),
+                    "写入" => {
+                        matches!(event.action.as_str(), "写入文件" | "修改文件" | "修改")
+                            || (event.action == "管理笔记"
+                                && matches!(event.operation(), "write" | "edit"))
+                    }
+                    _ => event.action == action && operations.contains(&event.operation()),
+                }
+        }))
+        .then_some(claim)
+    })
+}
+
+fn without_quoted_text(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((start, opener)) = rest
+        .char_indices()
+        .find(|&(_, ch)| matches!(ch, '「' | '『' | '“' | '"'))
+    {
+        let closer = match opener {
+            '「' => '」',
+            '『' => '』',
+            '“' => '”',
+            other => other,
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + opener.len_utf8()..];
+        if let Some(end) = rest.find(closer) {
+            out.push(' ');
+            rest = &rest[end + closer.len_utf8()..];
+        } else {
+            out.push(opener);
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 让位快照用：按发生顺序取该 job 的工具事件「动作 + 结果」行。
@@ -1997,6 +2164,9 @@ pub fn tool_event_lines(data: &Path, job_id: &str) -> Vec<String> {
 }
 
 fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
+    if !safe(job_id) {
+        return Vec::new();
+    }
     let path = event_dir(data).join(format!("{job_id}.jsonl"));
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -2191,10 +2361,13 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     let pause_receipt = rec.status == TaskStatus::Paused
         && (rec.pause_req || (ev.phase == "error" && ev.result == rumi_core::protocol::STOPPED));
+    let late_failure = rec.status == TaskStatus::Done
+        && matches!(ev.phase, "error" | "failed")
+        && completion_error(&rec).is_none();
     // 折写要并上一轮的「已做」，先留一份覆盖前的正文。
     let previous_result = rec.result.clone();
     // 完成校验必须看到本次终态携带的提交回执，不能先落 paused 再被投影锁住。
-    if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
+    if !ev.result.is_empty() && !confirmation_review && !pause_receipt && !late_failure {
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
@@ -2216,19 +2389,23 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             TaskStatus::Paused if ev.phase == "cleared" && rec.status == TaskStatus::Cancelled => {
                 TaskStatus::Cancelled
             }
-            TaskStatus::Paused | TaskStatus::Cancelled
+            TaskStatus::Paused | TaskStatus::Cancelled | TaskStatus::Failed
                 if rec.status == TaskStatus::Done && completion_error(&rec).is_none() =>
             {
                 TaskStatus::Done
             }
             TaskStatus::Done if !rec.pending.is_empty() => TaskStatus::Queued,
             TaskStatus::Done if completion_error(&rec).is_some() => match completion_error(&rec) {
-                Some(reason) if reason == VERIFY_MISSING_REASON => {
+                Some(reason)
+                    if rec.verification_repair_attempted
+                        || acceptance_error(&rec.acceptance, &rec.acceptance_result).is_some() =>
+                {
                     if rec.verification_repair_job == ev.id {
                         rec.status
                     } else if !rec.verification_repair_attempted {
                         rec.verification_repair_attempted = true;
                         rec.verification_repair_job = ev.id.to_string();
+                        rec.verification_rejected_ms = next_event_ts();
                         rec.needs_orchestrator = false;
                         let note = verification_repair_note(reason);
                         rec.result = super::task_fold::with_note(&rec.result, &note);
@@ -2237,6 +2414,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                     } else {
                         rec.needs_orchestrator = true;
                         rec.verification_repair_job = ev.id.to_string();
+                        rec.verification_rejected_ms = next_event_ts();
                         let note = verification_escalation_note(reason);
                         rec.result = super::task_fold::with_note(&rec.result, &note);
                         append_log(data, &rec.id, "verify_escalated", None, ev.id, &note);
@@ -2312,7 +2490,13 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     } else {
         ""
     };
-    append_log(data, &id, &format!("phase:{}", ev.phase), None, ev.id, note);
+    let phase = if !confirmation_review && (matches!(ev.phase, "done" | "accepted") || late_failure)
+    {
+        rec.status.as_str()
+    } else {
+        ev.phase
+    };
+    append_log(data, &id, &format!("phase:{phase}"), None, ev.id, note);
     Some(rec)
 }
 
@@ -2832,17 +3016,17 @@ pub fn apply_acceptance_results(
     {
         return Err("核对结果关联的步骤不存在".into());
     }
+    if rec.verification_repair_attempted {
+        ensure_fresh_verification(data, &rec, &results)?;
+    }
     rec.acceptance_result = results;
-    let checks: Vec<String> = rec
-        .acceptance
-        .iter()
-        .map(|check| normalize_check(check))
-        .collect();
-    rec.acceptance_result
-        .retain(|result| checks.contains(&normalize_check(&result.text)));
+    rec.acceptance_stale = false;
     reset_verification_repair(&mut rec);
     let now = rumi_core::protocol::now_ms();
     update_step_checks(&mut rec, now);
+    if rec.status == TaskStatus::Done && completion_error(&rec).is_some() {
+        rec.status = TaskStatus::Paused;
+    }
     let settled = settle_after_verify(&mut rec);
     rec.updated_ms = now;
     save(data, &rec).map_err(|error| format!("验收结论保存失败：{error}"))?;
@@ -2852,12 +3036,95 @@ pub fn apply_acceptance_results(
         "verify",
         None,
         &rec.id,
-        &format!("验收结论 {} 项", rec.acceptance_result.len()),
+        &format!(
+            "验收结论 {} 项；任务状态 {}",
+            rec.acceptance_result.len(),
+            rec.status.as_str()
+        ),
     );
     if let Some(note) = settled {
         append_log(data, &rec.id, "verify", None, &rec.id, note);
     }
     Ok(rec)
+}
+
+fn ensure_fresh_verification(
+    data: &Path,
+    rec: &TaskRecord,
+    results: &[AcceptanceResult],
+) -> Result<(), String> {
+    if let Some(error) = acceptance_error(&rec.acceptance, results) {
+        return Err(format!("验收退回后须提交完整的通过结论：{error}"));
+    }
+    let prior_evidence = |result: &AcceptanceResult| {
+        let evidence = normalize_check(&result.evidence);
+        evidence.is_empty()
+            || evidence == normalize_check(&result.text)
+            || rec
+                .acceptance_result
+                .iter()
+                .any(|old| normalize_check(&old.evidence) == evidence)
+    };
+    let was_passed = |result: &AcceptanceResult| {
+        let mut previous = rec
+            .acceptance_result
+            .iter()
+            .filter(|old| normalize_check(&old.text) == normalize_check(&result.text));
+        let passed = previous
+            .next()
+            .is_some_and(|old| old.result == "pass" && !old.evidence.trim().is_empty());
+        passed && previous.next().is_none()
+    };
+    if !results.iter().any(|result| !prior_evidence(result))
+        || results
+            .iter()
+            .any(|result| !was_passed(result) && prior_evidence(result))
+    {
+        return Err("验收退回后必须补交新证据，不能重用旧证据或照抄验收项".into());
+    }
+    let rejected_ms = if rec.verification_rejected_ms != 0 {
+        rec.verification_rejected_ms
+    } else {
+        read_log(data, &rec.id)
+            .iter()
+            .filter(|line| {
+                line["job_id"].as_str() == Some(rec.verification_repair_job.as_str())
+                    && matches!(line["event"].as_str(), Some("verify" | "verify_escalated"))
+            })
+            .filter_map(|line| line["ts"].as_u64())
+            .max()
+            .unwrap_or(rec.created_ms)
+    };
+    let has_fresh_receipt = rec
+        .jobs
+        .iter()
+        .map(String::as_str)
+        .chain([rec.id.as_str()])
+        .any(|job| {
+            read_tool_events(data, job).iter().any(|event| {
+                event.ts > rejected_ms
+                    && event.succeeded()
+                    && (event.is_readback()
+                        || matches!(
+                            event.action.as_str(),
+                            "检查/测试"
+                                | "测试"
+                                | "执行命令"
+                                | "执行"
+                                | "检索"
+                                | "检索代码"
+                                | "网络取证"
+                                | "浏览器检查"
+                                | "界面检查"
+                                | "查询资料"
+                                | "子代理状态核对"
+                        ))
+            })
+        });
+    if !has_fresh_receipt {
+        return Err("验收退回后缺少补验成功的工具回执".into());
+    }
+    Ok(())
 }
 
 /// 验收一过就结案：口径是「干完就显示已完成」，而不是等人再确认一句。
@@ -3595,6 +3862,10 @@ mod verify_without_steps_tests {
         assert_eq!(after.acceptance_result.len(), 2);
         assert!(after.acceptance_result.iter().all(|item| item.step == 0));
         assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(
+            super::super::control::effective("failed", "旧执行失败", Some(&after)),
+            "done"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3650,6 +3921,55 @@ mod verification_repair_loop_tests {
             evidence: "证据".into(),
             step: 0,
         }
+    }
+
+    #[test]
+    fn rejected_verification_requires_fresh_evidence_and_fresh_tool_receipt() {
+        let dir = scratch("fresh-evidence");
+        let id = "1a25repair-fresh";
+        let mut card = base_card(id);
+        let old = AcceptanceResult {
+            result: "fail".into(),
+            ..result("甲项")
+        };
+        card.acceptance_result = vec![old];
+        save(&dir, &card).unwrap();
+        super::record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
+        let rejected = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                kind: "managed_task",
+                result: "本轮完成",
+                ts: 1,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected.status, TaskStatus::Paused);
+        let fresh = AcceptanceResult {
+            evidence: "sample 第二次核对通过".into(),
+            ..result("甲项")
+        };
+        assert!(
+            super::apply_acceptance_results(&dir, id, vec![fresh.clone()])
+                .unwrap_err()
+                .contains("缺少补验成功")
+        );
+        super::record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
+        for evidence in ["证据", "甲项。"] {
+            let claimed = AcceptanceResult {
+                evidence: evidence.into(),
+                ..result("甲项")
+            };
+            assert!(super::apply_acceptance_results(&dir, id, vec![claimed])
+                .unwrap_err()
+                .contains("必须补交新证据"));
+        }
+        let verified = super::apply_acceptance_results(&dir, id, vec![fresh]).unwrap();
+        assert_eq!(verified.status, TaskStatus::Done);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

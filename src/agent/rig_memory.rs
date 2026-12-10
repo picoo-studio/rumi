@@ -275,14 +275,25 @@ fn turns_from_hist(
                 phase,
                 text,
                 ts,
+                tool_actions,
                 ..
-            } if *phase == Phase::Done && !text.trim().is_empty() => {
+            } if (*phase == Phase::Done && !text.trim().is_empty())
+                || (matches!(phase, Phase::Done | Phase::Error) && !tool_actions.is_empty()) =>
+            {
                 let from = if job_runner.is_empty() {
                     runner.to_string()
                 } else {
                     job_runner.clone()
                 };
-                let text = task_line(job_id, text).unwrap_or_else(|| text.clone());
+                let mut text = if *phase == Phase::Done {
+                    task_line(job_id, text).unwrap_or_else(|| text.clone())
+                } else {
+                    "本轮未完成。".into()
+                };
+                if !tool_actions.is_empty() {
+                    text.push_str("\n本轮工具回执：");
+                    text.push_str(&tool_actions.join("；"));
+                }
                 Some(HistoryTurn {
                     id: job_id.clone(),
                     ts: *ts,

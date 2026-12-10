@@ -526,6 +526,7 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         text,
         ts,
         scope,
+        card_status,
         ..
     } = item
     else {
@@ -544,7 +545,7 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         id: job_id.clone(),
         from: asker.clone(),
         runner: runner.clone(),
-        phase: phase_name(*phase).to_string(),
+        phase: card_status.as_deref().unwrap_or(phase_name(*phase)).into(),
         task: String::new(),
         result: if *phase == Phase::Accepted {
             String::new()

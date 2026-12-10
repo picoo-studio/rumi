@@ -76,6 +76,7 @@ pub struct Acc {
 #[derive(Debug)]
 struct ToolRun {
     label: &'static str,
+    receipt: Option<(String, String)>,
     name: Option<String>,
     keyword: Option<String>,
     path: Option<String>,
@@ -493,16 +494,21 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
                 let fallback = tool_step(data);
+                let (action, target) = run.receipt.as_ref().cloned().unwrap_or_else(|| {
+                    (
+                        run.label.to_string(),
+                        run.path
+                            .clone()
+                            .or_else(|| {
+                                let target = tool_target(&run, fallback);
+                                (!target.is_empty()).then(|| target.to_string())
+                            })
+                            .unwrap_or_default(),
+                    )
+                });
                 out.push(Ev::ToolEvent {
-                    action: run.label.to_string(),
-                    target: run
-                        .path
-                        .clone()
-                        .or_else(|| {
-                            let target = tool_target(&run, fallback);
-                            (!target.is_empty()).then(|| target.to_string())
-                        })
-                        .unwrap_or_default(),
+                    action,
+                    target,
                     result: match state {
                         "完成" => "过",
                         "失败" => "失败",
@@ -697,6 +703,18 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     };
     ToolRun {
         label,
+        receipt: matches!(name, "rumi_task" | "rumi_note" | "rumi_cron").then(|| {
+            let args = serde_json::json!({
+                "action": arg_str(data, "action"),
+                "task_id": arg_str(data, "task_id"),
+                "id": arg_str(data, "id"),
+                "name": arg_str(data, "name"),
+            });
+            (
+                crate::agent::rig_hook::tool_action_name(name),
+                crate::agent::rig_hook::tool_event_target(name, &args.to_string()),
+            )
+        }),
         name: safe_tool_name(&raw_name),
         keyword,
         path,
