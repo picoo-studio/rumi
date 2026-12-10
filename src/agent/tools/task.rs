@@ -207,7 +207,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：建卡、分派、状态与验收。create 必带 acceptance（至少一条可核对判据），缺则不建卡并回失败；resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号（卡片没有步骤就省略），被拒就整条复制原文重发；运行中的任务先 stop 才能 handoff/reassign。from 通常省略。会话 lane 的 shell 受权限 allow 名单与黑名单约束；复杂执行仍建议建卡转任务 lane。create 遇到同名未完结卡会回 `duplicate_of`，先判续跑再新开。update 只碰 acceptance/priority/resources/depends_on，goal/steps/title 建卡后不改；新要求走追问。目标 >4000 字、验收 >5、步骤 >6 都在建卡回执里附「建议拆」。"
+        "管理跨会话持久任务：建卡、分派、状态与验收。create 必带 acceptance（至少一条可核对判据），缺则不建卡并回失败；resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号（卡片没有步骤就省略）；原文不一致才复制原文重发，权限拒绝则请有权者写入。运行中的任务先 stop 才能 handoff/reassign。from 通常省略。会话 lane 的 shell 受权限 allow 名单与黑名单约束；复杂执行仍建议建卡转任务 lane。create 遇到同名未完结卡会回 `duplicate_of`，先判续跑再新开。update 只碰 acceptance/priority/resources/depends_on，goal/steps/title 建卡后不改；新要求走追问。目标 >4000 字、验收 >5、步骤 >6 都在建卡回执里附「建议拆」。"
     }
 
     fn parameters(&self) -> Value {

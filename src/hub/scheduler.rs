@@ -741,7 +741,7 @@ impl Inner {
         if self.may_write_acceptance(who, record) {
             Ok(())
         } else {
-            Err("只有工作区主人或该任务的负责人可以写入验收结论".into())
+            Err("权限拒绝：无权写入本卡验收结论。重发 verify 无效；请由有权者写入。".into())
         }
     }
 
