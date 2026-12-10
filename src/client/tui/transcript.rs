@@ -1805,7 +1805,23 @@ fn paint_body_with_check(
 ) -> Vec<super::paint::LinkedRow<DictLink>> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    for mut line in super::markdown::paint_markdown_with(ui, text, base, width, ui.note_links) {
+    let mut notes = HashMap::new();
+    let lines = super::markdown::paint_markdown_with_note_check(
+        ui,
+        text,
+        base,
+        width,
+        ui.note_links,
+        Some(&mut |name| {
+            if let Some(&missing) = notes.get(name) {
+                return missing;
+            }
+            let missing = check.missing_note(name);
+            notes.insert(name.to_owned(), missing);
+            missing
+        }),
+    );
+    for mut line in lines {
         if line.spans.is_empty() {
             line.spans.push(Span::styled(String::new(), base));
             line.links.push(None);
@@ -1842,7 +1858,6 @@ fn paint_body_with_check(
 enum MissingKind {
     Task,
     Session,
-    Note,
     Commit,
 }
 
@@ -1982,19 +1997,15 @@ impl<'a> RefCheck<'a> {
     }
 }
 
-fn note_and_commit_refs(line: &str) -> impl Iterator<Item = (usize, MissingKind, &str)> {
+fn commit_refs(line: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut chars = line.char_indices().peekable();
     std::iter::from_fn(move || {
-        for (at, _) in chars.by_ref() {
-            let found = super::markdown::note_name_at(line, at)
-                .map(|(end, name)| (end, MissingKind::Note, name))
-                .or_else(|| {
-                    super::markdown::commit_hash_at(line, at)
-                        .map(|(end, hash)| (end, MissingKind::Commit, hash))
-                });
-            if let Some((end, _, _)) = found {
+        while let Some((at, _)) = chars.next() {
+            if let Some((end, _)) = super::markdown::note_name_at(line, at) {
                 while chars.next_if(|(at, _)| *at < end).is_some() {}
-                return found;
+            } else if let Some((end, hash)) = super::markdown::commit_hash_at(line, at) {
+                while chars.next_if(|(at, _)| *at < end).is_some() {}
+                return Some((end, hash));
             }
         }
         None
@@ -2010,7 +2021,7 @@ fn annotate_missing_refs(
     seen: &mut HashSet<(MissingKind, String)>,
 ) {
     // Match whole tokens before wrapping; attach each marker to the row where it ends.
-    let mut refs = note_and_commit_refs(line).peekable();
+    let mut refs = commit_refs(line).peekable();
     let mut end_of_row = 0;
     for (index, row) in rows.iter_mut().enumerate() {
         let mut markers = Vec::new();
@@ -2044,20 +2055,10 @@ fn annotate_missing_refs(
             at += plain[at..].chars().next().map(char::len_utf8).unwrap_or(1);
         }
         end_of_row += plain.len() - if index == 0 { 0 } else { hang };
-        while let Some((_, kind, target)) = refs.next_if(|(end, _, _)| *end <= end_of_row) {
-            let target = match kind {
-                MissingKind::Note => target.strip_suffix(".md").unwrap_or(target).to_owned(),
-                MissingKind::Commit => target.to_ascii_lowercase(),
-                _ => unreachable!(),
-            };
-            if seen.insert((kind, target.clone())) {
-                match kind {
-                    MissingKind::Note if check.missing_note(&target) => markers.push("（查无此笔记）"),
-                    MissingKind::Commit if check.missing_commit(&target) => {
-                        markers.push("（查无此提交）")
-                    }
-                    _ => {}
-                }
+        while let Some((_, hash)) = refs.next_if(|(end, _)| *end <= end_of_row) {
+            let target = hash.to_ascii_lowercase();
+            if seen.insert((MissingKind::Commit, target.clone())) && check.missing_commit(&target) {
+                markers.push("（查无此提交）");
             }
         }
         for label in markers {
@@ -2510,14 +2511,14 @@ mod tests {
     }
 
     fn paint_note_fixture(
+        ui: &UiState,
+        tag: &str,
         text: &str,
         existing: bool,
         width: usize,
-    ) -> (UiState, Vec<super::super::paint::LinkedRow<DictLink>>) {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-tui-note-ref-{}-{existing}",
-            std::process::id()
-        ));
+    ) -> Vec<super::super::paint::LinkedRow<DictLink>> {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-tui-note-ref-{}-{tag}", std::process::id()));
         let notes = dir.join("notes");
         std::fs::create_dir(&dir).unwrap();
         std::fs::create_dir(&notes).unwrap();
@@ -2525,32 +2526,119 @@ mod tests {
         if existing {
             std::fs::write(&note, "# 任务卡").unwrap();
         }
-        let ui = super::super::state::bare("mac");
-        let mut check = RefCheck::new(&ui);
+        let mut check = RefCheck::new(ui);
         check.data = Some(&dir);
-        let rows = paint_body_with_check(&ui, text, Style::default(), width, check);
+        let rows =
+            paint_body_with_check(ui, text, Style::default().fg(ui.palette.body), width, check);
         if existing {
             std::fs::remove_file(note).unwrap();
         }
         std::fs::remove_dir(notes).unwrap();
         std::fs::remove_dir(dir).unwrap();
-        (ui, rows)
+        rows
+    }
+
+    fn note_fixture_ui(level: crate::client::theme::ColorLevel) -> UiState {
+        let mut ui = super::super::state::bare("mac");
+        ui.palette = Palette::resolve(crate::client::theme::ThemeKind::Color, level);
+        ui
     }
 
     #[test]
-    fn missing_note_name_is_marked_in_red_once() {
+    fn missing_note_names_are_dimmed_without_suffix() {
+        let mut ui = note_fixture_ui(crate::client::theme::ColorLevel::TrueColor);
         let text = "笔记 R-Rumi-任务卡-编排建卡，再见 R-Rumi-任务卡-编排建卡.md。";
-        let (ui, rows) = paint_note_fixture(text, false, 200);
-        let marker = "（查无此笔记）";
-        assert_eq!(body_text(&rows), format!("{text} {marker}"));
-        assert!(has_marker_style(&rows, marker, ui.palette.err));
-        assert_eq!(rows[0].links.last(), Some(&None));
+        let rows = paint_note_fixture(&ui, "missing", text, false, 200);
+        let rendered = body_text(&rows);
+        assert_eq!(rendered, text);
+        assert!(!rendered.contains("（查无此笔记）"));
+        let dimmed: Vec<_> = rows[0]
+            .spans
+            .iter()
+            .filter(|span| span.style.fg == Some(ui.palette.dim))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(
+            dimmed,
+            ["R-Rumi-任务卡-编排建卡", "R-Rumi-任务卡-编排建卡.md"]
+        );
+        ui.transcript_origin = (0, 0);
+        ui.transcript_size = (200, 1);
+        ui.selectable_lines = vec![rendered];
+        assert_eq!(
+            super::super::frame::selected_text(&ui, (0, 0), (199, 0)).as_deref(),
+            Some(text)
+        );
     }
 
     #[test]
-    fn existing_note_name_has_no_missing_marker_even_when_wrapped() {
-        let (_, rows) = paint_note_fixture("笔记 R-Rumi-任务卡.md", true, 11);
+    fn missing_note_name_stays_dimmed_across_inline_styles_and_wrap() {
+        let ui = note_fixture_ui(crate::client::theme::ColorLevel::TrueColor);
+        let rows = paint_note_fixture(&ui, "wrapped", "R-Rumi-**任务卡**.md", false, 6);
         assert!(rows.len() > 1);
+        assert_eq!(body_text(&rows), "R-Rumi-任务卡.md");
+        assert!(rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .all(|span| span.style.fg == Some(ui.palette.dim)));
+        assert!(rows.iter().flat_map(|row| &row.spans).any(|span| {
+            span.content.contains('任') && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+    }
+
+    #[test]
+    fn missing_note_name_stays_dimmed_in_wrapped_table_header() {
+        let ui = note_fixture_ui(crate::client::theme::ColorLevel::TrueColor);
+        let rows = paint_note_fixture(
+            &ui,
+            "table",
+            "| R-Rumi-任务卡 |\n| --- |\n| 内容 |",
+            false,
+            10,
+        );
+        let headers: Vec<_> = rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+            .collect();
+        assert!(headers.len() > 1);
+        assert!(headers
+            .iter()
+            .all(|span| span.style.fg == Some(ui.palette.dim)));
+        assert_eq!(
+            headers
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "R-Rumi-任务卡"
+        );
+    }
+
+    #[test]
+    fn existing_note_name_keeps_markdown_style_and_links() {
+        let ui = note_fixture_ui(crate::client::theme::ColorLevel::TrueColor);
+        let text = "笔记 [[R-Rumi-任务卡.md]]";
+        let rows = paint_note_fixture(&ui, "existing", text, true, 11);
+        let mut check = RefCheck::new(&ui);
+        check.data = None;
+        let baseline =
+            paint_body_with_check(&ui, text, Style::default().fg(ui.palette.body), 11, check);
+        assert_eq!(rows.len(), baseline.len());
+        assert!(rows.len() > 1);
+        assert!(rows.iter().any(|row| row.links.iter().any(Option::is_some)));
+        for (row, baseline) in rows.iter().zip(baseline) {
+            assert_eq!(row.spans, baseline.spans);
+            assert_eq!(row.links, baseline.links);
+        }
+    }
+
+    #[test]
+    fn missing_note_name_in_colorless_theme_has_no_suffix() {
+        let ui = note_fixture_ui(crate::client::theme::ColorLevel::None);
+        let text = "笔记 R-Rumi-任务卡.md";
+        let rows = paint_note_fixture(&ui, "colorless", text, false, 200);
+        assert_eq!(ui.palette.dim, Color::Reset);
+        assert_eq!(body_text(&rows), text);
         assert!(!body_text(&rows).contains("（查无此笔记）"));
     }
 

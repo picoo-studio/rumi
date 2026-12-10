@@ -49,6 +49,62 @@ impl MdLine {
         self.links = vec![None; spans.len()];
         self.spans = spans;
     }
+
+    fn dim_missing_notes(&mut self, dim: Color, missing_note: &mut dyn FnMut(&str) -> bool) {
+        let text = line_plain(&self.spans);
+        // Match the visible title across inline spans, before wrapping can split it.
+        let mut ranges = text
+            .char_indices()
+            .filter_map(|(start, _)| {
+                let (end, name) = note_name_at(&text, start)?;
+                missing_note(name.strip_suffix(".md").unwrap_or(name)).then_some((start, end))
+            })
+            .peekable();
+        if ranges.peek().is_none() {
+            return;
+        }
+
+        let mut offset = 0;
+        let spans = std::mem::take(&mut self.spans);
+        let links = std::mem::take(&mut self.links);
+        for (span, link) in spans.into_iter().zip(links) {
+            let content = span.content.as_ref();
+            let end = offset + content.len();
+            let mut at = offset;
+            while let Some(&(start, stop)) = ranges.peek().filter(|(start, _)| *start < end) {
+                if at < start {
+                    self.push_linked(
+                        Span::styled(content[at - offset..start - offset].to_owned(), span.style),
+                        link.clone(),
+                    );
+                }
+                let from = at.max(start);
+                at = stop.min(end);
+                if from < at {
+                    self.push_linked(
+                        Span::styled(
+                            content[from - offset..at - offset].to_owned(),
+                            span.style.fg(dim),
+                        ),
+                        link.clone(),
+                    );
+                }
+                if stop > end {
+                    break;
+                }
+                ranges.next();
+            }
+            if at == offset {
+                self.push_linked(span, link);
+            } else if at < end {
+                self.push_linked(
+                    Span::styled(content[at - offset..].to_owned(), span.style),
+                    link,
+                );
+            }
+            offset = end;
+        }
+    }
 }
 
 pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<MdLine> {
@@ -64,6 +120,17 @@ pub(super) fn paint_markdown_with(
     width: usize,
     note_links: bool,
 ) -> Vec<MdLine> {
+    paint_markdown_with_note_check(ui, text, base, width, note_links, None)
+}
+
+pub(super) fn paint_markdown_with_note_check(
+    ui: &UiState,
+    text: &str,
+    base: Style,
+    width: usize,
+    note_links: bool,
+    mut missing_note: Option<&mut dyn FnMut(&str) -> bool>,
+) -> Vec<MdLine> {
     let text = &normalize_note_links(text);
     let mut lines: Vec<MdLine> = vec![MdLine::new(0)];
     let mut styles = vec![base];
@@ -75,6 +142,7 @@ pub(super) fn paint_markdown_with(
     let mut link_stack: Vec<Option<DictLink>> = vec![None];
     let mut at_line_start = true;
     let mut table: Option<TableBuild> = None;
+    let mut first_unstyled_line = 0;
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
@@ -244,7 +312,20 @@ pub(super) fn paint_markdown_with(
                 }
                 TagEnd::Table => {
                     if let Some(built) = table.take() {
-                        flush_table(ui, &mut lines, built, width, &mut at_line_start);
+                        if let Some(check) = missing_note.as_deref_mut() {
+                            for line in &mut lines[first_unstyled_line..] {
+                                line.dim_missing_notes(ui.palette.dim, check);
+                            }
+                        }
+                        flush_table(
+                            ui,
+                            &mut lines,
+                            built,
+                            width,
+                            &mut at_line_start,
+                            &mut missing_note,
+                        );
+                        first_unstyled_line = lines.len() - 1;
                     }
                 }
                 _ => {}
@@ -379,6 +460,11 @@ pub(super) fn paint_markdown_with(
 
     while lines.last().is_some_and(|line| line.spans.is_empty()) && lines.len() > 1 {
         lines.pop();
+    }
+    if let Some(check) = missing_note {
+        for line in lines.iter_mut().skip(first_unstyled_line) {
+            line.dim_missing_notes(ui.palette.dim, check);
+        }
     }
     lines
 }
@@ -1236,9 +1322,10 @@ fn flush_table(
     mut table: TableBuild,
     width: usize,
     at_line_start: &mut bool,
+    missing_note: &mut Option<&mut dyn FnMut(&str) -> bool>,
 ) {
     table.push_row();
-    let rendered = render_table(ui, table, width);
+    let rendered = render_table(ui, table, width, missing_note);
     for spans in rendered {
         ensure_line_start(lines, at_line_start, 0);
         if let Some(line) = lines.last_mut() {
@@ -1250,7 +1337,12 @@ fn flush_table(
     }
 }
 
-fn render_table(ui: &UiState, table: TableBuild, width: usize) -> Vec<Vec<Span<'static>>> {
+fn render_table(
+    ui: &UiState,
+    table: TableBuild,
+    width: usize,
+    missing_note: &mut Option<&mut dyn FnMut(&str) -> bool>,
+) -> Vec<Vec<Span<'static>>> {
     let columns = table.alignments.len().max(
         table
             .rows
@@ -1284,6 +1376,12 @@ fn render_table(ui: &UiState, table: TableBuild, width: usize) -> Vec<Vec<Span<'
                         .fg(ui.palette.summary)
                         .add_modifier(Modifier::BOLD);
                 }
+            }
+            if let Some(check) = missing_note.as_deref_mut() {
+                let mut line = MdLine::new(0);
+                line.set_spans(cell);
+                line.dim_missing_notes(ui.palette.dim, check);
+                cell = line.spans;
             }
             let wrapped = wrap_spans(cell, widths[col].max(1));
             height = height.max(wrapped.len().max(1));
