@@ -342,6 +342,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
                 },
             )?;
             note_duplicate(&mut out, duplicate);
+            note_executor_prefix(&mut out, &text);
             Ok(out)
         }
         Action::Handoff => {
@@ -484,6 +485,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             )
             .await?;
             note_duplicate(&mut out, duplicate);
+            note_executor_prefix(&mut out, &text);
             Ok(out)
         }
         Action::Handoff => {
@@ -646,6 +648,53 @@ fn note_duplicate(out: &mut Value, duplicate: Option<String>) {
             "同名未完结任务 {id} 仍在进行；先确认它是否需要 resume，避免重复建卡"
         )),
     );
+}
+
+/// 标题执行器前缀的七类取值，顺序与 `R-执行器职责` §二 表格一致，改这里就够。
+const EXECUTOR_PREFIXES: [&str; 7] = [
+    "用户",
+    "Rumi TUI",
+    "Rumi runner",
+    "AIDE",
+    "cron",
+    "Chrome 脚本",
+    "DWS",
+];
+
+/// 标题前缀只提示、不拦：缺前缀建议补 `[Rumi runner]`，前缀不在七类就说可选值。
+fn executor_prefix_hint(text: &str) -> Option<String> {
+    let title = crate::clip_head(crate::first_line(text), 200);
+    if title.is_empty() {
+        return None;
+    }
+    let missing = || format!("建议标题加执行器前缀：[Rumi runner] {title}");
+    let Some(rest) = title.strip_prefix('[') else {
+        return Some(missing());
+    };
+    let Some((name, _)) = rest.split_once(']') else {
+        return Some(missing());
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Some(missing());
+    }
+    if EXECUTOR_PREFIXES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    Some(format!(
+        "未知执行器 {name}，可选：{}",
+        EXECUTOR_PREFIXES.join("／")
+    ))
+}
+
+fn note_executor_prefix(out: &mut Value, text: &str) {
+    let (Some(hint), Some(map)) = (executor_prefix_hint(text), out.as_object_mut()) else {
+        return;
+    };
+    map.insert("executor_hint".into(), json!(hint));
 }
 
 fn require_create_text(args: &TaskArgs) -> Result<String, String> {
