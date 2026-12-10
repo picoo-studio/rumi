@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -303,9 +303,46 @@ fn global_key(ui: &UiState) -> u64 {
     ui.name.hash(&mut hasher);
     ui.peers.hash(&mut hasher);
     ui.dictionary.fingerprint().hash(&mut hasher);
+    validation_fingerprint(ui).hash(&mut hasher);
     // 行内链接开关会影响正文里的可点词条，关掉与开着必须分开缓存。
     ui.note_links.hash(&mut hasher);
     hasher.finish()
+}
+
+fn validation_fingerprint(ui: &UiState) -> u64 {
+    signature(|h| {
+        let mut task_ids: HashSet<String> = HashSet::new();
+        let mut session_ids: HashSet<String> = HashSet::new();
+        for task in ui.tasks.records() {
+            if !task.id.is_empty() {
+                task_ids.insert(task.id.clone());
+            }
+            for link in &task.external_links {
+                let kind = link.kind.trim();
+                if kind.eq_ignore_ascii_case("aide") {
+                    let id = link.r#ref.trim();
+                    if !id.is_empty() {
+                        session_ids.insert(id.to_string());
+                    }
+                }
+                if let Some(id) = crate::aide::session_id_of(&link.open) {
+                    if !id.is_empty() {
+                        session_ids.insert(id);
+                    }
+                }
+            }
+        }
+        let mut task_ids: Vec<_> = task_ids.into_iter().collect();
+        task_ids.sort_unstable();
+        for id in task_ids {
+            id.hash(h);
+        }
+        let mut session_ids: Vec<_> = session_ids.into_iter().collect();
+        session_ids.sort_unstable();
+        for id in session_ids {
+            id.hash(h);
+        }
+    })
 }
 
 fn phase_tag(phase: Phase) -> &'static str {
@@ -1771,6 +1808,7 @@ fn paint_body(
             line.spans, line.links, width, line.hang,
         ));
     }
+    annotate_missing_refs(ui, &mut rows);
     if rows.is_empty() {
         rows.push(super::paint::LinkedRow {
             spans: vec![Span::styled(String::new(), base)],
@@ -1778,6 +1816,150 @@ fn paint_body(
         });
     }
     rows
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MissingKind {
+    Task,
+    Session,
+}
+
+struct RefCheck<'a> {
+    known_tasks: HashSet<String>,
+    known_sessions: HashSet<String>,
+    task_cache: HashMap<String, bool>,
+    session_cache: HashMap<String, bool>,
+    data: Option<&'a std::path::Path>,
+}
+
+impl<'a> RefCheck<'a> {
+    fn new(ui: &UiState) -> Self {
+        let mut known_tasks = HashSet::new();
+        let mut known_sessions = HashSet::new();
+        for task in ui.tasks.records() {
+            let id = task.id.trim();
+            if !id.is_empty() {
+                known_tasks.insert(id.to_string());
+            }
+            for link in &task.external_links {
+                if link.kind.trim().eq_ignore_ascii_case("aide") {
+                    let id = link.r#ref.trim();
+                    if !id.is_empty() {
+                        known_sessions.insert(id.to_string());
+                    }
+                }
+                if let Some(id) = crate::aide::session_id_of(&link.open) {
+                    if !id.is_empty() {
+                        known_sessions.insert(id);
+                    }
+                }
+            }
+        }
+        Self {
+            known_tasks,
+            known_sessions,
+            task_cache: HashMap::new(),
+            session_cache: HashMap::new(),
+            data: crate::data_dir(),
+        }
+    }
+
+    fn missing_marker(&mut self, link: &DictLink) -> Option<(MissingKind, String, &'static str)> {
+        match &link.kind {
+            super::dictionary::LinkKind::Task => {
+                let id = link.target.trim();
+                if id.is_empty() || self.task_exists(id) {
+                    None
+                } else {
+                    Some((MissingKind::Task, id.to_string(), "（查无此卡）"))
+                }
+            }
+            super::dictionary::LinkKind::Session => {
+                let id = link.target.trim();
+                if id.is_empty() || self.session_exists(id) {
+                    None
+                } else {
+                    Some((MissingKind::Session, id.to_string(), "（查无此会话）"))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn task_exists(&mut self, id: &str) -> bool {
+        if self.known_tasks.contains(id) {
+            return true;
+        }
+        if let Some(hit) = self.task_cache.get(id) {
+            return *hit;
+        }
+        let hit = self
+            .data
+            .is_some_and(|data| crate::task_ops::resolve_task_id(data, id).is_some());
+        self.task_cache.insert(id.to_string(), hit);
+        hit
+    }
+
+    fn session_exists(&mut self, id: &str) -> bool {
+        if self.known_sessions.contains(id) {
+            return true;
+        }
+        if let Some(hit) = self.session_cache.get(id) {
+            return *hit;
+        }
+        let hit = self.data.is_some_and(|data| {
+            crate::dispatch_log::task::aide_bound_task(data, id)
+                .ok()
+                .flatten()
+                .is_some()
+        });
+        self.session_cache.insert(id.to_string(), hit);
+        hit
+    }
+}
+
+fn annotate_missing_refs(ui: &UiState, rows: &mut [super::paint::LinkedRow<DictLink>]) {
+    let mut check = RefCheck::new(ui);
+    let mut tagged: HashSet<(MissingKind, String)> = HashSet::new();
+    for row in rows.iter_mut() {
+        let mut markers = Vec::new();
+        for link in row.links.iter().flatten() {
+            let Some((kind, target, label)) = check.missing_marker(link) else {
+                continue;
+            };
+            if tagged.insert((kind, target)) {
+                markers.push(label);
+            }
+        }
+        let plain = super::markdown::line_plain(&row.spans);
+        let mut at = 0usize;
+        while at < plain.len() {
+            if let Some((end, id)) = super::markdown::task_id_at(&plain, at) {
+                if !check.task_exists(id) && tagged.insert((MissingKind::Task, id.to_string())) {
+                    markers.push("（查无此卡）");
+                }
+                at = end;
+                continue;
+            }
+            if let Some((end, id)) = super::markdown::session_id_at(&plain, at) {
+                if !check.session_exists(id)
+                    && tagged.insert((MissingKind::Session, id.to_string()))
+                {
+                    markers.push("（查无此会话）");
+                }
+                at = end;
+                continue;
+            }
+            at += plain[at..].chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+        for label in markers {
+            row.spans.push(Span::styled(
+                format!(" {label}"),
+                Style::default().fg(ui.palette.err),
+            ));
+            row.links.push(None);
+        }
+    }
 }
 
 pub(super) fn working_line(ui: &UiState, status: &str) -> String {
@@ -2105,5 +2287,117 @@ mod tests {
             "秒只是接在分后面，HH:MM 一个字不变"
         );
         assert!(out[0].contains(&clock), "表头钟点带秒：{out:?}");
+    }
+
+    fn body_text(rows: &[super::super::paint::LinkedRow<DictLink>]) -> String {
+        rows.iter()
+            .flat_map(|row| row.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    fn has_marker_style(
+        rows: &[super::super::paint::LinkedRow<DictLink>],
+        marker: &str,
+        color: Color,
+    ) -> bool {
+        rows.iter()
+            .flat_map(|row| row.spans.iter())
+            .any(|span| span.content.contains(marker) && span.style.fg == Some(color))
+    }
+
+    #[test]
+    fn missing_task_id_is_marked_in_red() {
+        let ui = super::super::state::bare("mac");
+        let rows = paint_body(
+            &ui,
+            "已完成任务 1a25d522e35-2b61，请验收。",
+            Style::default(),
+            200,
+        );
+        let text = body_text(&rows);
+        assert!(text.contains("（查无此卡）"), "缺失任务要标红提示：{text}");
+        assert!(
+            has_marker_style(&rows, "（查无此卡）", ui.palette.err),
+            "缺失任务提示要走错误色"
+        );
+    }
+
+    #[test]
+    fn existing_task_id_has_no_missing_marker() {
+        let ui = ui();
+        let rows = paint_body(
+            &ui,
+            &format!("已完成任务 {CARD}，请验收。"),
+            Style::default(),
+            200,
+        );
+        let text = body_text(&rows);
+        assert!(!text.contains("（查无此卡）"), "存在任务不该报查无：{text}");
+        // 防止未来改动把 CARD 从默认任务集中移走，留一个显式断言。
+        assert!(ui.tasks.records().iter().any(|task| task.id == CARD));
+    }
+
+    #[test]
+    fn missing_session_id_is_marked_in_red() {
+        let ui = super::super::state::bare("mac");
+        let rows = paint_body(
+            &ui,
+            "AIDE 会话 SES_2129031078013440000 已处理完成。",
+            Style::default(),
+            200,
+        );
+        let text = body_text(&rows);
+        assert!(
+            text.contains("（查无此会话）"),
+            "缺失会话要标红提示：{text}"
+        );
+        assert!(
+            has_marker_style(&rows, "（查无此会话）", ui.palette.err),
+            "缺失会话提示要走错误色"
+        );
+    }
+
+    #[test]
+    fn existing_session_id_has_no_missing_marker() {
+        let mut ui = super::super::state::bare("mac");
+        let session = "SES_2129031078013440000";
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Tasks {
+                tasks: vec![serde_json::from_value(serde_json::json!({
+                    "id": "1a24session-9f",
+                    "job_id": "job-session-1",
+                    "scope": "room",
+                    "peer": null,
+                    "from": "mac",
+                    "runner": "mac",
+                    "title": "会话校验",
+                    "status": "running",
+                    "result": "",
+                    "created_ms": 1,
+                    "updated_ms": 2,
+                    "external_links": [{
+                        "kind": "aide",
+                        "ref": session,
+                        "open": format!("https://aide.maxiot.com/?code=ws&sessionId={session}"),
+                        "label": "AIDE 会话"
+                    }]
+                }))
+                .expect("任务")],
+                pool: None,
+            },
+        );
+        let rows = paint_body(
+            &ui,
+            &format!("AIDE 会话 {session} 已处理完成。"),
+            Style::default(),
+            200,
+        );
+        let text = body_text(&rows);
+        assert!(
+            !text.contains("（查无此会话）"),
+            "存在会话不该报查无：{text}"
+        );
     }
 }

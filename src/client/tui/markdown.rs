@@ -661,7 +661,7 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
 
 /// 任务号形态（如 `1a23fc527d1-5b3`）：首段 6 位以上小写 hex 且含字母，`-` 后 1–6 位小写 hex。
 /// 两侧要求非词字符，`2026-12-04`、`SI261124-0076157` 一类不会误认。
-fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
+pub(super) fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     if at >= text.len() || !text.is_char_boundary(at) {
         return None;
     }
@@ -704,7 +704,7 @@ fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
 
 /// AIDE 会话号形态（如 `SES_2129031078013440000`）：`SES_` 后 6–32 位数字，两侧非词字符。
 /// 与任务号同一套边界规则，`SI261124-0076157`、`SES_12` 一类不会误认。
-fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
+pub(super) fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     const PREFIX: &str = "SES_";
     if at >= text.len() || !text.is_char_boundary(at) || !text[at..].starts_with(PREFIX) {
         return None;
