@@ -325,6 +325,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
             let duplicate = duplicate_open_task(data, &text);
+            let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
             let mut out = request_mutating(
                 data,
@@ -342,7 +343,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
                 },
             )?;
             note_duplicate(&mut out, duplicate);
-            note_executor_prefix(&mut out, &text);
+            note_executor_prefix(&mut out, executor_hint);
             Ok(out)
         }
         Action::Handoff => {
@@ -467,6 +468,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
             let duplicate = duplicate_open_task(data, &text);
+            let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
             let mut out = request_mutating_async(
                 data,
@@ -485,7 +487,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             )
             .await?;
             note_duplicate(&mut out, duplicate);
-            note_executor_prefix(&mut out, &text);
+            note_executor_prefix(&mut out, executor_hint);
             Ok(out)
         }
         Action::Handoff => {
@@ -690,8 +692,8 @@ fn executor_prefix_hint(text: &str) -> Option<String> {
     ))
 }
 
-fn note_executor_prefix(out: &mut Value, text: &str) {
-    let (Some(hint), Some(map)) = (executor_prefix_hint(text), out.as_object_mut()) else {
+fn note_executor_prefix(out: &mut Value, hint: Option<String>) {
+    let (Some(hint), Some(map)) = (hint, out.as_object_mut()) else {
         return;
     };
     map.insert("executor_hint".into(), json!(hint));
@@ -1571,6 +1573,18 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executor_hint_uses_title_and_omits_known_prefixes() {
+        assert_eq!(
+            executor_prefix_hint("写一张卡\n[cron] 正文").as_deref(),
+            Some("建议标题加执行器前缀：[Rumi runner] 写一张卡")
+        );
+        assert!(executor_prefix_hint("[rumi tui] 写一张卡").is_none());
+        assert!(executor_prefix_hint("[unknown] 写一张卡")
+            .unwrap()
+            .starts_with("未知执行器 unknown"));
+    }
 
     fn temp_data(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-task-{tag}-{}", std::process::id()));
