@@ -1842,7 +1842,6 @@ fn paint_body_with_check(
 enum MissingKind {
     Task,
     Session,
-    Note,
     Commit,
 }
 
@@ -1982,23 +1981,98 @@ impl<'a> RefCheck<'a> {
     }
 }
 
-fn note_and_commit_refs(line: &str) -> impl Iterator<Item = (usize, MissingKind, &str)> {
+fn commit_refs(line: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut chars = line.char_indices().peekable();
     std::iter::from_fn(move || {
         for (at, _) in chars.by_ref() {
-            let found = super::markdown::note_name_at(line, at)
-                .map(|(end, name)| (end, MissingKind::Note, name))
-                .or_else(|| {
-                    super::markdown::commit_hash_at(line, at)
-                        .map(|(end, hash)| (end, MissingKind::Commit, hash))
-                });
-            if let Some((end, _, _)) = found {
+            let found = super::markdown::commit_hash_at(line, at);
+            if let Some((end, _)) = found {
                 while chars.next_if(|(at, _)| *at < end).is_some() {}
                 return found;
             }
         }
         None
     })
+}
+
+fn missing_note_ranges(line: &str, check: &RefCheck<'_>) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, _)) = chars.next() {
+        let Some((end, name)) = super::markdown::note_name_at(line, at) else {
+            continue;
+        };
+        while chars.next_if(|(next, _)| *next < end).is_some() {}
+        let target = name.strip_suffix(".md").unwrap_or(name);
+        if check.missing_note(target) {
+            ranges.push((at, end));
+        }
+    }
+    ranges
+}
+
+fn dim_note_ranges(
+    row: &mut super::paint::LinkedRow<DictLink>,
+    ranges: &[(usize, usize)],
+    color: Color,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    let spans = std::mem::take(&mut row.spans);
+    let links = std::mem::take(&mut row.links);
+    let mut out_spans = Vec::with_capacity(spans.len() + ranges.len());
+    let mut out_links = Vec::with_capacity(links.len() + ranges.len());
+    let mut pos = 0usize;
+    let mut ridx = 0usize;
+    for (span, link) in spans.into_iter().zip(links.into_iter()) {
+        let text = span.content.to_string();
+        let span_start = pos;
+        let span_end = span_start + text.len();
+        pos = span_end;
+        while ridx < ranges.len() && ranges[ridx].1 <= span_start {
+            ridx += 1;
+        }
+        let mut local = 0usize;
+        let mut cursor = ridx;
+        while cursor < ranges.len() {
+            let (start, end) = ranges[cursor];
+            if start >= span_end {
+                break;
+            }
+            let overlap_start = start.max(span_start);
+            let overlap_end = end.min(span_end);
+            if overlap_start >= overlap_end {
+                if end <= span_end {
+                    cursor += 1;
+                    continue;
+                }
+                break;
+            }
+            let rel_start = overlap_start - span_start;
+            let rel_end = overlap_end - span_start;
+            if local < rel_start {
+                out_spans.push(Span::styled(text[local..rel_start].to_string(), span.style));
+                out_links.push(link.clone());
+            }
+            let style = span.style.fg(color);
+            out_spans.push(Span::styled(text[rel_start..rel_end].to_string(), style));
+            out_links.push(link.clone());
+            local = rel_end;
+            if end <= span_end {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        if local < text.len() {
+            out_spans.push(Span::styled(text[local..].to_string(), span.style));
+            out_links.push(link);
+        }
+        ridx = cursor;
+    }
+    row.spans = out_spans;
+    row.links = out_links;
 }
 
 fn annotate_missing_refs(
@@ -2009,8 +2083,9 @@ fn annotate_missing_refs(
     check: &mut RefCheck<'_>,
     seen: &mut HashSet<(MissingKind, String)>,
 ) {
+    let note_ranges = missing_note_ranges(line, check);
     // Match whole tokens before wrapping; attach each marker to the row where it ends.
-    let mut refs = note_and_commit_refs(line).peekable();
+    let mut commits = commit_refs(line).peekable();
     let mut end_of_row = 0;
     for (index, row) in rows.iter_mut().enumerate() {
         let mut markers = Vec::new();
@@ -2043,21 +2118,26 @@ fn annotate_missing_refs(
             }
             at += plain[at..].chars().next().map(char::len_utf8).unwrap_or(1);
         }
+        let start_of_row = end_of_row;
         end_of_row += plain.len() - if index == 0 { 0 } else { hang };
-        while let Some((_, kind, target)) = refs.next_if(|(end, _, _)| *end <= end_of_row) {
-            let target = match kind {
-                MissingKind::Note => target.strip_suffix(".md").unwrap_or(target).to_owned(),
-                MissingKind::Commit => target.to_ascii_lowercase(),
-                _ => unreachable!(),
-            };
-            if seen.insert((kind, target.clone())) {
-                match kind {
-                    MissingKind::Note if check.missing_note(&target) => markers.push("（查无此笔记）"),
-                    MissingKind::Commit if check.missing_commit(&target) => {
-                        markers.push("（查无此提交）")
-                    }
-                    _ => {}
-                }
+        let row_ranges: Vec<(usize, usize)> = note_ranges
+            .iter()
+            .filter_map(|(start, end)| {
+                let overlap_start = (*start).max(start_of_row);
+                let overlap_end = (*end).min(end_of_row);
+                (overlap_start < overlap_end).then_some((
+                    overlap_start - start_of_row,
+                    overlap_end - start_of_row,
+                ))
+            })
+            .collect();
+        dim_note_ranges(row, &row_ranges, ui.palette.dim);
+        while let Some((_, hash)) = commits.next_if(|(end, _)| *end <= end_of_row) {
+            let target = hash.to_ascii_lowercase();
+            if seen.insert((MissingKind::Commit, target.clone()))
+                && check.missing_commit(&target)
+            {
+                markers.push("（查无此提交）");
             }
         }
         for label in markers {
@@ -2095,11 +2175,13 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
 mod tests {
     use super::*;
     use rumi_core::protocol::{Scope, ServerMsg, Task};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const CARD: &str = "1a24test-9f";
     const TITLE: &str = "自助餐 全量待完成跟进（按 MVP 评审稿）";
     const TEXT: &str = "⏰ 定时任务「自助餐 全量待完成跟进（按 MVP 评审稿）」开始运行";
     const TS: u64 = 1_796_562_208_000;
+    static NOTE_FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn card() -> Task {
         serde_json::from_value(serde_json::json!({
@@ -2414,6 +2496,48 @@ mod tests {
             .any(|span| span.content.contains(marker) && span.style.fg == Some(color))
     }
 
+    fn ansi_proof_line(rows: &[super::super::paint::LinkedRow<DictLink>], dim: Color) -> String {
+        let mut out = String::new();
+        for span in rows.iter().flat_map(|row| row.spans.iter()) {
+            if span.style.fg == Some(dim) {
+                out.push_str("\u{1b}[2m");
+            }
+            out.push_str(span.content.as_ref());
+            if span.style.fg == Some(dim) {
+                out.push_str("\u{1b}[0m");
+            }
+        }
+        out
+    }
+
+    fn count_occurrences_with_fg(
+        rows: &[super::super::paint::LinkedRow<DictLink>],
+        needle: &str,
+        color: Color,
+    ) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        let mut text = String::new();
+        let mut fgs = Vec::new();
+        for span in rows.iter().flat_map(|row| row.spans.iter()) {
+            let content = span.content.as_ref();
+            text.push_str(content);
+            fgs.extend(std::iter::repeat_n(span.style.fg, content.len()));
+        }
+        let mut count = 0usize;
+        let mut at = 0usize;
+        while let Some(hit) = text[at..].find(needle) {
+            let start = at + hit;
+            let end = start + needle.len();
+            if fgs[start..end].iter().all(|fg| *fg == Some(color)) {
+                count += 1;
+            }
+            at = end;
+        }
+        count
+    }
+
     #[test]
     fn missing_task_id_is_marked_in_red() {
         let ui = super::super::state::bare("mac");
@@ -2514,9 +2638,10 @@ mod tests {
         existing: bool,
         width: usize,
     ) -> (UiState, Vec<super::super::paint::LinkedRow<DictLink>>) {
+        let seq = NOTE_FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rumi-tui-note-ref-{}-{existing}",
-            std::process::id()
+            "rumi-tui-note-ref-{}-{existing}-{seq}",
+            std::process::id(),
         ));
         let notes = dir.join("notes");
         std::fs::create_dir(&dir).unwrap();
@@ -2538,20 +2663,41 @@ mod tests {
     }
 
     #[test]
-    fn missing_note_name_is_marked_in_red_once() {
+    fn missing_note_name_is_dimmed_without_suffix() {
         let text = "笔记 R-Rumi-任务卡-编排建卡，再见 R-Rumi-任务卡-编排建卡.md。";
         let (ui, rows) = paint_note_fixture(text, false, 200);
-        let marker = "（查无此笔记）";
-        assert_eq!(body_text(&rows), format!("{text} {marker}"));
-        assert!(has_marker_style(&rows, marker, ui.palette.err));
-        assert_eq!(rows[0].links.last(), Some(&None));
+        assert_eq!(body_text(&rows), text);
+        assert!(
+            !body_text(&rows).contains("（查无此笔记）"),
+            "失效笔记不再追加文字后缀"
+        );
+        assert_eq!(
+            count_occurrences_with_fg(&rows, "R-Rumi-任务卡-编排建卡", ui.palette.dim),
+            2
+        );
+        println!(
+            "ANSI_PROOF_ESCAPED: {:?}",
+            ansi_proof_line(&rows, ui.palette.dim)
+        );
     }
 
     #[test]
-    fn existing_note_name_has_no_missing_marker_even_when_wrapped() {
+    fn existing_note_name_keeps_text_without_missing_marker_when_wrapped() {
         let (_, rows) = paint_note_fixture("笔记 R-Rumi-任务卡.md", true, 11);
         assert!(rows.len() > 1);
         assert!(!body_text(&rows).contains("（查无此笔记）"));
+    }
+
+    #[test]
+    fn missing_note_name_stays_dimmed_after_wrap() {
+        let text = "笔记 R-Rumi-任务卡-编排建卡";
+        let (ui, rows) = paint_note_fixture(text, false, 9);
+        assert!(rows.len() > 1);
+        assert_eq!(body_text(&rows), text);
+        assert_eq!(
+            count_occurrences_with_fg(&rows, "R-Rumi-任务卡-编排建卡", ui.palette.dim),
+            1
+        );
     }
 
     #[test]
