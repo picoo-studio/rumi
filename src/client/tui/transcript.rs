@@ -1819,15 +1819,12 @@ fn paint_body_with_check(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MissingKind {
     Task,
-    Session,
     Commit,
 }
 
 struct RefCheck<'a> {
     known_tasks: HashSet<String>,
-    known_sessions: HashSet<String>,
     task_cache: HashMap<String, bool>,
-    session_cache: HashMap<String, bool>,
     note_cache: HashMap<String, bool>,
     commit_cache: HashMap<String, bool>,
     data: Option<&'a std::path::Path>,
@@ -1837,31 +1834,15 @@ struct RefCheck<'a> {
 impl<'a> RefCheck<'a> {
     fn new(ui: &UiState) -> Self {
         let mut known_tasks = HashSet::new();
-        let mut known_sessions = HashSet::new();
         for task in ui.tasks.records() {
             let id = task.id.trim();
             if !id.is_empty() {
                 known_tasks.insert(id.to_string());
             }
-            for link in &task.external_links {
-                if link.kind.trim().eq_ignore_ascii_case("aide") {
-                    let id = link.r#ref.trim();
-                    if !id.is_empty() {
-                        known_sessions.insert(id.to_string());
-                    }
-                }
-                if let Some(id) = crate::aide::session_id_of(&link.open) {
-                    if !id.is_empty() {
-                        known_sessions.insert(id);
-                    }
-                }
-            }
         }
         Self {
             known_tasks,
-            known_sessions,
             task_cache: HashMap::new(),
-            session_cache: HashMap::new(),
             note_cache: HashMap::new(),
             commit_cache: HashMap::new(),
             data: crate::data_dir(),
@@ -1870,11 +1851,9 @@ impl<'a> RefCheck<'a> {
     }
 
     fn hash_known_refs(&self, hasher: &mut DefaultHasher) {
-        for refs in [&self.known_tasks, &self.known_sessions] {
-            let mut sorted: Vec<_> = refs.iter().collect();
-            sorted.sort_unstable();
-            sorted.hash(hasher);
-        }
+        let mut sorted: Vec<_> = self.known_tasks.iter().collect();
+        sorted.sort_unstable();
+        sorted.hash(hasher);
     }
 
     fn missing_marker(&mut self, link: &DictLink) -> Option<(MissingKind, String, &'static str)> {
@@ -1887,14 +1866,7 @@ impl<'a> RefCheck<'a> {
                     Some((MissingKind::Task, id.to_string(), "（查无此卡）"))
                 }
             }
-            super::dictionary::LinkKind::Session => {
-                let id = link.target.trim();
-                if id.is_empty() || self.session_exists(id) {
-                    None
-                } else {
-                    Some((MissingKind::Session, id.to_string(), "（查无此会话）"))
-                }
-            }
+            // AIDE sessions can exist without any local task binding.
             _ => None,
         }
     }
@@ -1910,23 +1882,6 @@ impl<'a> RefCheck<'a> {
             .data
             .is_some_and(|data| crate::task_ops::resolve_task_id(data, id).is_some());
         self.task_cache.insert(id.to_string(), hit);
-        hit
-    }
-
-    fn session_exists(&mut self, id: &str) -> bool {
-        if self.known_sessions.contains(id) {
-            return true;
-        }
-        if let Some(hit) = self.session_cache.get(id) {
-            return *hit;
-        }
-        let hit = self.data.is_some_and(|data| {
-            crate::dispatch_log::task::aide_bound_task(data, id)
-                .ok()
-                .flatten()
-                .is_some()
-        });
-        self.session_cache.insert(id.to_string(), hit);
         hit
     }
 
@@ -2027,14 +1982,6 @@ fn annotate_missing_refs(
             if let Some((end, id)) = super::markdown::task_id_at(&plain, at) {
                 if !check.task_exists(id) && seen.insert((MissingKind::Task, id.to_string())) {
                     markers.push("（查无此卡）");
-                }
-                at = end;
-                continue;
-            }
-            if let Some((end, id)) = super::markdown::session_id_at(&plain, at) {
-                if !check.session_exists(id) && seen.insert((MissingKind::Session, id.to_string()))
-                {
-                    markers.push("（查无此会话）");
                 }
                 at = end;
                 continue;
@@ -2435,23 +2382,24 @@ mod tests {
     }
 
     #[test]
-    fn missing_session_id_is_marked_in_red() {
-        let ui = super::super::state::bare("mac");
-        let rows = paint_body(
-            &ui,
-            "AIDE 会话 SES_2129031078013440000 已处理完成。",
-            Style::default(),
-            200,
-        );
-        let text = body_text(&rows);
-        assert!(
-            text.contains("（查无此会话）"),
-            "缺失会话要标红提示：{text}"
-        );
-        assert!(
-            has_marker_style(&rows, "（查无此会话）", ui.palette.err),
-            "缺失会话提示要走错误色"
-        );
+    fn unbound_aide_session_remains_clickable_without_a_missing_marker() {
+        let mut ui = super::super::state::bare("mac");
+        ui.note_links = true;
+        let session = "SES_2129031078013440000";
+        for text in [
+            format!("AIDE 会话 {session} 已处理完成。"),
+            format!("AIDE 会话 `{session}` 已处理完成。"),
+        ] {
+            let rows = paint_body(&ui, &text, Style::default(), 200);
+            assert!(!body_text(&rows).contains("（查无此会话）"));
+            assert!(rows
+                .iter()
+                .flat_map(|row| row.links.iter().flatten())
+                .any(
+                    |link| matches!(link.kind, super::super::dictionary::LinkKind::Session)
+                        && link.target == session
+                ));
+        }
     }
 
     #[test]

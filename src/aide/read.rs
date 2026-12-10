@@ -126,6 +126,10 @@ fn condense_event(event: &Value) -> Value {
     if clipped {
         row["clipped"] = json!(true);
     }
+    let attachments = event_attachments(event);
+    if !attachments.is_empty() {
+        row["attachments"] = json!(attachments);
+    }
     row
 }
 
@@ -133,12 +137,82 @@ fn event_text(event: &Value) -> String {
     if let Some(message) = event_message(event) {
         return message.to_string();
     }
+    if let Some(text) = message_item_text(event) {
+        return text;
+    }
     for key in ["text", "content"] {
         if let Some(text) = event[key].as_str() {
             return text.to_string();
         }
     }
     event.to_string()
+}
+
+fn message_items(event: &Value) -> Option<&[Value]> {
+    event["message"]
+        .as_array()
+        .or_else(|| event["message_content"].as_array())
+        .map(Vec::as_slice)
+}
+
+fn message_item_text(event: &Value) -> Option<String> {
+    let items = message_items(event)?;
+    Some(
+        items
+            .iter()
+            .filter(|item| item["type"] == "text")
+            .filter_map(|item| item["displayText"].as_str())
+            .collect(),
+    )
+}
+
+fn event_attachments(event: &Value) -> Vec<Value> {
+    let mut attachments = Vec::new();
+    for item in message_items(event).unwrap_or_default() {
+        let payload = &item["payload"];
+        let (kind, key) = match item["type"].as_str() {
+            Some("asset") if payload["sub_type"] == "file" => ("file", "path"),
+            Some("image") => ("image", "url"),
+            _ => continue,
+        };
+        let Some(reference) = payload[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            continue;
+        };
+        let mut attachment = json!({"type":kind});
+        attachment[key] = json!(reference);
+        if let Some(name) = payload["name"]
+            .as_str()
+            .or_else(|| item["displayText"].as_str())
+        {
+            attachment["name"] = json!(name);
+        }
+        if !attachments.contains(&attachment) {
+            attachments.push(attachment);
+        }
+    }
+    if event["type"] == "ai_message" {
+        for part in event_message(event)
+            .unwrap_or_default()
+            .split("<ref_file>")
+            .skip(1)
+        {
+            let Some((path, _)) = part.split_once("</ref_file>") else {
+                continue;
+            };
+            let path = path.trim();
+            if !path.is_empty()
+                && !attachments
+                    .iter()
+                    .any(|attachment| attachment["path"] == path)
+            {
+                attachments.push(json!({"type":"file", "path":path}));
+            }
+        }
+    }
+    attachments
 }
 
 fn clip_line(text: &str) -> (String, bool) {
@@ -261,6 +335,19 @@ pub(crate) fn condense_get_event(event: &Value) -> Value {
         };
         out.insert("text".into(), json!(text));
     }
+    let attachments = event_attachments(event);
+    if !attachments.is_empty() {
+        if let Some(text) = message_item_text(event) {
+            if out.get("message").is_some_and(Value::is_array) {
+                out.remove("message");
+            }
+            out.remove("message_content");
+            if !text.is_empty() {
+                out.entry("text").or_insert_with(|| json!(text));
+            }
+        }
+        out.insert("attachments".into(), json!(attachments));
+    }
     let cap = match kind.as_str() {
         "ai_message" => EVENT_MESSAGE_MAX_CHARS,
         "tool_use" => EVENT_TOOL_USE_MAX_CHARS,
@@ -334,6 +421,7 @@ fn summarize(
     });
     let mut last_state = None;
     let mut last_message = None;
+    let mut last_attachments = Vec::new();
     let mut question = Value::Null;
     let mut limit = false;
     let mut failed = false;
@@ -346,10 +434,18 @@ fn summarize(
                     limit = false;
                     failed = false;
                     last_message = None;
+                    last_attachments.clear();
                 }
             }
             Some("ai_message") => {
-                last_message = event_message(event);
+                last_message = event_message(event)
+                    .map(str::to_owned)
+                    .or_else(|| message_item_text(event).filter(|text| !text.is_empty()));
+                for attachment in event_attachments(event) {
+                    if !last_attachments.contains(&attachment) {
+                        last_attachments.push(attachment);
+                    }
+                }
             }
             Some("ai_question") => question = event.clone(),
             Some("status_bar")
@@ -388,7 +484,7 @@ fn summarize(
     let condensed: Vec<Value> = incremental.iter().map(condense_get_event).collect();
     let window = take_recent_events(&condensed, GET_EVENTS_MAX_CHARS);
     // 最终回复单独给足额度：尾部事件里的 ai_message 只留摘要，正文靠这个字段。
-    let last_message = last_message.map(|text| clip_text(text, LAST_AI_MESSAGE_MAX_CHARS));
+    let last_message = last_message.map(|text| clip_text(&text, LAST_AI_MESSAGE_MAX_CHARS));
     let mut body = json!({
         "session_id":session.session_id, "title":session.title,
         "effective_state":effective, "last_state":last_state,
@@ -399,6 +495,9 @@ fn summarize(
     });
     if window.omitted > 0 {
         body["events_note"] = json!("仅保留最近增量；更早事件已省略。可用 since/last_seq 续读。");
+    }
+    if !last_attachments.is_empty() {
+        body["last_ai_attachments"] = json!(last_attachments);
     }
     Ok(body)
 }
@@ -442,4 +541,54 @@ pub(crate) fn take_recent_events(events: &[Value], max_chars: usize) -> EventWin
 
 fn event_seq(event: &Value) -> Option<u64> {
     event["ts"].as_u64().or_else(|| event["timestamp"].as_u64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_and_get_keep_attachment_locations_separate_from_clipped_text() {
+        let path = "/mnt/nas/cloud_data/attachments/report.csv";
+        let url = "https://example.com/preview.png?version=1";
+        let event = json!({
+            "type":"user_message","timestamp":10,"message":[
+                {"type":"text","displayText":"x".repeat(500)},
+                {"type":"asset","displayText":"report.csv","payload":{"sub_type":"file","path":path}},
+                {"type":"image","displayText":"preview.png","payload":{"url":url}}
+            ]
+        });
+        let history = condense_history(&[json!({"event":event})], HISTORY_MAX_CHARS);
+        let row = &history["messages"][0];
+        assert_eq!(row["clipped"], true);
+        assert_eq!(row["attachments"][0]["path"], path);
+        assert_eq!(row["attachments"][1]["url"], url);
+        let compact = condense_get_event(&event);
+        assert_eq!(compact["attachments"], row["attachments"]);
+        assert!(compact.get("message").is_none());
+    }
+
+    #[test]
+    fn latest_reply_keeps_file_references_beyond_text_limit_and_cursor() {
+        let path = "artifacts/result.csv";
+        let reply = json!({
+            "type":"ai_message","timestamp":20,"ops":[
+                {"op":"set","path":"/message",
+                 "value":format!("{} <ref_file>{path}</ref_file>", "x".repeat(2500))}
+            ]
+        });
+        let session = Session {
+            session_id: "SES_123456".into(),
+            title: None,
+            status: Some("IDLE".into()),
+            extra: Default::default(),
+        };
+        let body = summarize(session, &[reply], 20, true).unwrap();
+        assert_eq!(body["events"], json!([]));
+        assert!(!body["last_ai_message"].as_str().unwrap().contains(path));
+        assert_eq!(
+            body["last_ai_attachments"],
+            json!([{"type":"file","path":path}])
+        );
+    }
 }

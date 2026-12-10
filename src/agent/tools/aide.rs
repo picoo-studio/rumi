@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::Tool;
-use crate::aide::Client;
+use crate::aide::{Client, PromptAttachment};
 
 pub struct Aide;
 
@@ -17,6 +17,9 @@ pub(crate) enum Action {
     },
     Create {
         title: String,
+    },
+    Upload {
+        local_path: std::path::PathBuf,
     },
     Get {
         session_id: String,
@@ -35,7 +38,10 @@ pub(crate) enum Action {
         session_id: Option<String>,
         #[serde(default)]
         magic_link: Option<String>,
+        #[serde(default)]
         text: String,
+        #[serde(default)]
+        attachments: Vec<PromptAttachment>,
     },
     Answer {
         #[serde(default)]
@@ -58,31 +64,45 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话和消息。绑定任务的会话只在还没发过消息时允许 send 一次，之后 send／answer 会被拒；任务卡的待确认项走 rumi_task.answer。create 只收 title；answer 自动带 question_id，不在待确认状态或与选项不符时直接报错，别重试。工具返回不代表工作已完成。"
+        "管理 AIDE 会话和消息。upload 上传当前工作目录内的本机文件，返回可交给 send.attachments 的 attachment，不发消息。send 可带 AIDE 工作区已有文件或 HTTPS 图片；get/history 返回附件引用。绑定任务的会话只允许首次 send，之后 send／answer 会被拒；任务卡待确认项走 rumi_task.answer。answer 自动带 question_id，不在待确认状态或与选项不符时报错，别重试。"
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["list","create","get","history","send","answer","stop"]},
+                "action":{"type":"string","enum":["list","create","upload","get","history","send","answer","stop"]},
                 "page":{"type":"integer","minimum":1},
                 "size":{"type":"integer","minimum":1,"maximum":200},
                 "title":{"type":"string"},
+                "local_path":{"type":"string","minLength":1,"description":"待上传的本机文件路径，须在 Rumi 当前工作目录内（最多 20 MiB）"},
                 "session_id":{"type":"string"},
                 "since":{"type":"integer","minimum":0},
-                "text":{"type":"string"}
+                "text":{"type":"string"},
+                "attachments":{
+                    "type":"array","minItems":1,
+                    "items":{"oneOf":[
+                        {"type":"object","additionalProperties":false,
+                         "properties":{"type":{"const":"file"},"path":{"type":"string","description":"AIDE 工作区或已上传附件的路径，不是本机文件路径"},"name":{"type":"string"}},
+                         "required":["type","path"]},
+                        {"type":"object","additionalProperties":false,
+                         "properties":{"type":{"const":"image"},"url":{"type":"string","description":"AIDE 可访问的 HTTPS 图片 URL"},"name":{"type":"string"}},
+                         "required":["type","url"]}
+                    ]}
+                }
             },
             "required":["action"],
             "additionalProperties":false,
             "oneOf":[
-                {"properties":{"action":{"const":"list"},"size":{"maximum":100}}},
-                {"properties":{"action":{"const":"create"}},"required":["title"]},
-                {"properties":{"action":{"const":"get"}},"required":["session_id"]},
-                {"properties":{"action":{"const":"history"}},"required":["session_id"]},
-                {"properties":{"action":{"const":"send"}},"required":["session_id","text"]},
-                {"properties":{"action":{"const":"answer"}},"required":["session_id","text"]},
-                {"properties":{"action":{"const":"stop"}},"required":["session_id"]}
+                {"properties":{"action":{"const":"list"},"size":{"maximum":100},"attachments":false,"local_path":false}},
+                {"properties":{"action":{"const":"create"},"attachments":false,"local_path":false},"required":["title"]},
+                {"properties":{"action":{"const":"upload"},"attachments":false},"required":["local_path"]},
+                {"properties":{"action":{"const":"get"},"attachments":false,"local_path":false},"required":["session_id"]},
+                {"properties":{"action":{"const":"history"},"attachments":false,"local_path":false},"required":["session_id"]},
+                {"properties":{"action":{"const":"send"},"local_path":false},"required":["session_id"],
+                 "anyOf":[{"required":["text"]},{"required":["attachments"]}]},
+                {"properties":{"action":{"const":"answer"},"attachments":false,"local_path":false},"required":["session_id","text"]},
+                {"properties":{"action":{"const":"stop"},"attachments":false,"local_path":false},"required":["session_id"]}
             ]
         })
     }
@@ -149,6 +169,12 @@ pub(crate) async fn execute_with_task(
             body["stage"] = json!(get_stage(&body));
             Ok(body)
         }
+        Action::Upload { local_path } => {
+            let cwd = std::env::current_dir()
+                .map_err(|_| crate::aide::Error::InvalidRequest("无法取得 Rumi 当前工作目录"))?;
+            let receipt = client.upload_attachment(&cwd, &local_path).await?;
+            serde_json::to_value(receipt).map_err(|_| crate::aide::Error::Response)
+        }
         Action::History {
             session_id,
             page,
@@ -168,6 +194,7 @@ pub(crate) async fn execute_with_task(
             session_id,
             magic_link,
             text,
+            attachments,
         } => {
             if let Some(session_id) = non_empty(session_id.clone()) {
                 // 挂到任务的会话只放行第一条指令：我们这边还没发过消息，且本进程没放行过。
@@ -181,7 +208,7 @@ pub(crate) async fn execute_with_task(
                     });
                     match sent {
                         Ok(false) => {
-                            client.send_prompt(&session_id, &text).await?;
+                            client.send_prompt(&session_id, &text, &attachments).await?;
                             claim.keep();
                             return Ok(send_result(Some(&session_id)));
                         }
@@ -195,13 +222,13 @@ pub(crate) async fn execute_with_task(
             }
             let session_id = match non_empty(session_id) {
                 Some(session_id) => {
-                    client.send_prompt(&session_id, &text).await?;
+                    client.send_prompt(&session_id, &text, &attachments).await?;
                     Some(session_id)
                 }
                 None => {
                     let magic_link = validated_magic_link(magic_link)?;
                     client
-                        .send_prompt_with_magic_link(&magic_link, &text)
+                        .send_prompt_with_magic_link(&magic_link, &text, &attachments)
                         .await?;
                     None
                 }
@@ -475,4 +502,24 @@ fn validated_magic_link(value: Option<String>) -> Result<String, crate::aide::Er
         ));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_arguments_accept_an_attachment_without_text() {
+        let action: Action = serde_json::from_value(json!({
+            "action":"send",
+            "session_id":"SES_123456",
+            "attachments":[{"type":"file","path":"docs/report.csv"}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            action,
+            Action::Send { text, attachments, .. }
+                if text.is_empty() && matches!(attachments.as_slice(), [PromptAttachment::File { path, .. }] if path == "docs/report.csv")
+        ));
+    }
 }

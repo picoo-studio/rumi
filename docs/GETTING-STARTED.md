@@ -515,6 +515,9 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 ### 4.8 AIDE 桥
 
 - 由 `rumi_aide` 工具调用，原生 HTTP/WS 桥接 MaxIOT AIDE 会话。
+- `upload` 接收 `local_path`，把 Rumi 当前工作目录内的普通文件上传到已配置的 AIDE 工作区，不发消息。上限 20 MiB，不接受隐藏路径；回执包含 `attachment`、`bytes` 和服务端返回的 `file_id`（若有），把 `attachment` 放入 `send.attachments` 即可。
+- `send` 的 `attachments` 可传 `{"type":"file","path":"docs/report.csv"}`（AIDE 工作区已有文件）或 `{"type":"image","url":"https://example.com/preview.png"}`（AIDE 可访问的图片），可省略 `text`。这不会上传本机文件。
+- `get` / `history` 在事件里返回 `attachments`；最新回复的文件引用另见 `get.last_ai_attachments`，不受正文截断影响。
 - 会话 URL 由 `Config::session_link` 一处产出，参数 7 个：`tenantCode` → `portfolioCode` → `lang` → `code` → `portfolioVersionCode`（有版本才拼）→ `scenario=code` → `sessionId`（非空才拼）。
 - 同时 STREAMING 的会话 ≤ 5；同一事项续用原会话。
 - 工作区 `PAUSED` 时 `send` 会被拒：**先重载页面等待**，别急着报「不可恢复」。

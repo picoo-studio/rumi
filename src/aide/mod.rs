@@ -15,6 +15,7 @@ mod read;
 pub(crate) use read::{collect, condense_history, HISTORY_MAX_CHARS};
 pub(crate) mod task_session;
 pub use task_session::AideSession;
+mod upload;
 
 pub(crate) const NO_USABLE_LOCAL_SENDING_LINK: &str =
     "original session has no usable local sending link; no session was created";
@@ -274,6 +275,74 @@ pub struct HistoryPage {
     pub total: u64,
 }
 
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PromptAttachment {
+    File { path: String, name: Option<String> },
+    Image { url: String, name: Option<String> },
+}
+
+impl PromptAttachment {
+    fn message_item(&self) -> Result<Value, Error> {
+        fn valid(value: &str) -> bool {
+            !value.trim().is_empty() && !value.chars().any(char::is_control)
+        }
+
+        match self {
+            Self::File { path, name } => {
+                let path = path.trim();
+                let Some(basename) = path.rsplit('/').next().filter(|name| valid(name)) else {
+                    return Err(Error::InvalidRequest(
+                        "file attachment needs an AIDE file path",
+                    ));
+                };
+                if !valid(path) || path.contains("://") {
+                    return Err(Error::InvalidRequest(
+                        "file attachment needs an AIDE file path",
+                    ));
+                }
+                let name = name.as_deref().map(str::trim).unwrap_or(basename);
+                if !valid(name) {
+                    return Err(Error::InvalidRequest("invalid attachment name"));
+                }
+                let mut payload = json!({
+                    "id": random_uuid_v4()?, "sub_type": "file", "name": name, "path": path
+                });
+                if let Some((_, ext)) = basename.rsplit_once('.') {
+                    if !ext.is_empty() {
+                        payload["ext"] = json!(ext);
+                    }
+                }
+                Ok(json!({"type":"asset", "displayText":name, "payload":payload}))
+            }
+            Self::Image { url, name } => {
+                let url = url.trim();
+                let parsed = reqwest::Url::parse(url)
+                    .ok()
+                    .filter(|url| {
+                        url.scheme() == "https"
+                            && url.host_str().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
+                    .filter(|_| valid(url))
+                    .ok_or(Error::InvalidRequest("image attachment needs an HTTPS URL"))?;
+                let basename = parsed
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("image");
+                let name = name.as_deref().map(str::trim).unwrap_or(basename);
+                if !valid(name) {
+                    return Err(Error::InvalidRequest("invalid attachment name"));
+                }
+                Ok(json!({"type":"image", "displayText":name, "payload":{"url":url}}))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedSession {
@@ -491,9 +560,9 @@ impl Client {
         }
         let since = before["last_seq"].as_u64().ok_or(Error::Response)?;
         if let Some(link) = magic_link {
-            self.send_prompt_with_magic_link(&link, text).await?;
+            self.send_prompt_with_magic_link(&link, text, &[]).await?;
         } else {
-            self.send_prompt(session_id, text).await?;
+            self.send_prompt(session_id, text, &[]).await?;
         }
         // One user-requested turn, not an automatic continuation loop.
         let read_result = async {
@@ -525,35 +594,35 @@ impl Client {
             .map_err(|_| Error::Timeout)?
     }
 
-    pub async fn send_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
+    pub(crate) async fn send_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[PromptAttachment],
+    ) -> Result<(), Error> {
         if session_id.trim().is_empty() {
             return Err(Error::InvalidRequest("session_id must not be empty"));
-        }
-        if text.trim().is_empty() {
-            return Err(Error::InvalidRequest("text must not be empty"));
         }
         self.send_event(
             SendTarget::Session,
             "chat:prompt",
-            build_prompt_payload(session_id, text, &random_uuid_v4()?),
+            build_prompt_payload(session_id, text, attachments, &random_uuid_v4()?)?,
         )
         .await
     }
 
-    pub async fn send_prompt_with_magic_link(
+    pub(crate) async fn send_prompt_with_magic_link(
         &self,
         magic_link: &str,
         text: &str,
+        attachments: &[PromptAttachment],
     ) -> Result<(), Error> {
-        if text.trim().is_empty() {
-            return Err(Error::InvalidRequest("text must not be empty"));
-        }
         let url = parse_magic_link(magic_link)?;
         let session_id = session_id_from_magic_link(&url).unwrap_or_default();
         self.send_event(
             SendTarget::MagicLink(url),
             "chat:prompt",
-            build_prompt_payload(&session_id, text, &random_uuid_v4()?),
+            build_prompt_payload(&session_id, text, attachments, &random_uuid_v4()?)?,
         )
         .await
     }
@@ -723,7 +792,23 @@ impl Client {
 
     async fn post_envelope(&self, method: &str, body: Value) -> Result<Value, Error> {
         let body = body.to_string();
-        let (timestamp, nonce, signature) = self.sign_request_values(&body)?;
+        let response = self
+            .http
+            .post(format!(
+                "{}/v3/max/orca/public/session/{method}",
+                self.config.url.trim_end_matches('/')
+            ))
+            .headers(self.signed_headers(&body)?)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        Self::read_envelope(response).await
+    }
+
+    fn signed_headers(&self, body: &str) -> Result<HeaderMap, Error> {
+        let (timestamp, nonce, signature) = self.sign_request_values(body)?;
         let mut headers = HeaderMap::new();
         headers.insert("x-token", self.token.clone());
         let mut sign = HeaderValue::from_str(&signature).map_err(|_| Error::Signing)?;
@@ -736,24 +821,16 @@ impl Client {
             ("x-client-version", "0.0.1"),
             ("x-language", "zh-CN"),
             ("x-timezone", "Asia/Shanghai"),
-            ("content-type", "application/json"),
         ] {
             headers.insert(
                 name,
                 HeaderValue::from_str(value).map_err(|_| Error::Signing)?,
             );
         }
-        let response = self
-            .http
-            .post(format!(
-                "{}/v3/max/orca/public/session/{method}",
-                self.config.url.trim_end_matches('/')
-            ))
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(transport_error)?;
+        Ok(headers)
+    }
+
+    async fn read_envelope(response: reqwest::Response) -> Result<Value, Error> {
         if !response.status().is_success() {
             return Err(Error::Http(response.status().as_u16()));
         }
@@ -1069,8 +1146,23 @@ enum SendTarget {
     MagicLink(reqwest::Url),
 }
 
-fn build_prompt_payload(session_id: &str, text: &str, prompt_id: &str) -> Value {
-    json!({
+fn build_prompt_payload(
+    session_id: &str,
+    text: &str,
+    attachments: &[PromptAttachment],
+    prompt_id: &str,
+) -> Result<Value, Error> {
+    let mut content = Vec::new();
+    if !text.trim().is_empty() {
+        content.push(json!({"type":"text","displayText":text}));
+    }
+    for attachment in attachments {
+        content.push(attachment.message_item()?);
+    }
+    if content.is_empty() {
+        return Err(Error::InvalidRequest("send needs text or attachments"));
+    }
+    Ok(json!({
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
@@ -1079,8 +1171,8 @@ fn build_prompt_payload(session_id: &str, text: &str, prompt_id: &str) -> Value 
         "prompt_id": prompt_id,
         "lang": "zh-CN",
         "scenario": "code",
-        "message_content": [{"type":"text","displayText": text}]
-    })
+        "message_content": content
+    }))
 }
 
 fn build_answer_payload(session_id: &str, answers: &[Value], prompt_id: &str) -> Value {
@@ -1543,6 +1635,58 @@ fn transport_error(error: reqwest::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_sends_native_file_and_image_items_without_reading_local_files() {
+        let payload = build_prompt_payload(
+            "SES_123456",
+            "对照附件",
+            &[
+                PromptAttachment::File {
+                    path: "/mnt/nas/cloud_data/attachments/report.csv".into(),
+                    name: None,
+                },
+                PromptAttachment::Image {
+                    url: "https://example.com/preview.png?version=1".into(),
+                    name: Some("预览".into()),
+                },
+            ],
+            "prompt",
+        )
+        .unwrap();
+        let items = payload["message_content"].as_array().unwrap();
+        assert_eq!(items[0], json!({"type":"text","displayText":"对照附件"}));
+        assert_eq!(items[1]["type"], "asset");
+        assert_eq!(items[1]["payload"]["sub_type"], "file");
+        assert_eq!(items[1]["payload"]["name"], "report.csv");
+        assert_eq!(items[1]["payload"]["ext"], "csv");
+        assert_eq!(
+            items[1]["payload"]["path"],
+            "/mnt/nas/cloud_data/attachments/report.csv"
+        );
+        assert_eq!(
+            items[2],
+            json!({
+                "type":"image","displayText":"预览","payload":{"url":"https://example.com/preview.png?version=1"}
+            })
+        );
+    }
+
+    #[test]
+    fn prompt_allows_attachments_only_but_rejects_empty_or_invalid_input() {
+        let file = PromptAttachment::File {
+            path: "docs/report.csv".into(),
+            name: None,
+        };
+        let payload = build_prompt_payload("SES_123456", "", &[file], "prompt").unwrap();
+        assert_eq!(payload["message_content"].as_array().unwrap().len(), 1);
+        assert!(build_prompt_payload("SES_123456", " ", &[], "prompt").is_err());
+        let image = PromptAttachment::Image {
+            url: "data:image/png;base64,abc".into(),
+            name: None,
+        };
+        assert!(build_prompt_payload("SES_123456", "text", &[image], "prompt").is_err());
+    }
 
     /// 合并文件的 aide 节：相对 key_file 按数据目录展开。
     #[test]
