@@ -14,7 +14,7 @@ use super::paint;
 use super::tasks::Action;
 use super::UiState;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Entry {
     pub name: String,
     pub bytes: u64,
@@ -68,12 +68,25 @@ pub(super) struct State {
     bodies: std::collections::HashMap<String, (i64, String)>,
     /// 上次扫笔记目录的时刻。列表每帧都画，扫一次要 readdir + stat 200 个文件。
     refreshed_at: Option<Instant>,
+    list_request: Option<u64>,
+    content_request: Option<u64>,
     content_cache: Option<(String, i64, Result<String, String>)>,
     /// 连上 hub 时读远端笔记；断开回退本机目录。
     pub remote: bool,
 }
 
 impl State {
+    pub(super) fn set_remote(&mut self, remote: bool) {
+        if self.remote != remote {
+            self.remote = remote;
+            self.refreshed_at = None;
+            self.list_request = None;
+            self.content_request = None;
+            self.content_cache = None;
+            self.bodies.clear();
+        }
+    }
+
     pub(super) fn selected_entry(&self) -> Option<&Entry> {
         let name = self.selected.as_deref()?;
         self.entries
@@ -512,10 +525,15 @@ pub(super) fn refresh(state: &mut State) {
         return;
     }
     state.refreshed_at = Some(Instant::now());
+    state.list_request = None;
     let (notes, total) = match crate::agent::tools::note::list_notes_for_ui(state.remote) {
         Ok(pair) => pair,
         Err(_) => return,
     };
+    apply_list(state, notes, total);
+}
+
+fn apply_list(state: &mut State, notes: Vec<crate::agent::tools::note::NoteEntry>, total: usize) {
     state.total = total;
     let entries = notes
         .into_iter()
@@ -526,7 +544,81 @@ pub(super) fn refresh(state: &mut State) {
             priority: entry.priority,
         })
         .collect();
-    state.replace_entries(entries);
+    if state.entries != entries {
+        state.replace_entries(entries);
+    }
+}
+
+pub(super) enum Loaded {
+    List(
+        u64,
+        Result<(Vec<crate::agent::tools::note::NoteEntry>, usize), String>,
+    ),
+    Content(u64, String, i64, Result<String, String>),
+}
+
+fn request_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn request_visible(
+    state: &mut State,
+    fetch_content: bool,
+    tx: &tokio::sync::mpsc::UnboundedSender<super::Note>,
+) {
+    let remote = state.remote;
+    if scan_due(state) && state.list_request.is_none() && !state.searching_scope() {
+        state.refreshed_at = Some(Instant::now());
+        let id = request_id();
+        state.list_request = Some(id);
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::agent::tools::note::list_notes_for_ui(remote);
+            let _ = tx.send(super::Note::Notes(Loaded::List(id, result)));
+        });
+    }
+    if fetch_content && state.content_request.is_none() && state.list_request.is_none() {
+        if let Some(entry) = state
+            .selected_entry()
+            .filter(|entry| cached_content(state, entry).is_none())
+        {
+            let name = entry.name.clone();
+            let mtime = entry.mtime;
+            let id = request_id();
+            state.content_request = Some(id);
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = crate::agent::tools::note::read_note_for_ui(remote, stem(&name));
+                let _ = tx.send(super::Note::Notes(Loaded::Content(id, name, mtime, result)));
+            });
+        }
+    }
+}
+
+pub(super) fn apply_loaded(state: &mut State, loaded: Loaded) {
+    match loaded {
+        Loaded::List(id, result) if state.list_request == Some(id) => {
+            state.list_request = None;
+            state.refreshed_at = Some(Instant::now());
+            match result {
+                Ok((notes, total)) if !state.searching_scope() => apply_list(state, notes, total),
+                Ok(_) => {}
+                Err(error) => crate::log_err_here(&format!("刷新笔记列表失败：{error}")),
+            }
+        }
+        Loaded::Content(id, name, mtime, result) if state.content_request == Some(id) => {
+            state.content_request = None;
+            if state
+                .selected_entry()
+                .is_some_and(|entry| same_note(&entry.name, &name) && entry.mtime == mtime)
+            {
+                state.content_cache = Some((name, mtime, result));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 刚写完、刚点开某篇笔记这类必须看到新结果的调用，跳过节流。
@@ -617,15 +709,12 @@ pub(super) fn attach_note_link(records: &mut [Task], task_id: &str, note: &str) 
     });
 }
 
-fn load_content(state: &mut State, entry: &Entry) -> Result<String, String> {
-    if let Some((name, mtime, cached)) = &state.content_cache {
-        if same_note(name, &entry.name) && *mtime == entry.mtime {
-            return cached.clone();
-        }
-    }
-    let result = crate::agent::tools::note::read_note_for_ui(state.remote, stem(&entry.name));
-    state.content_cache = Some((entry.name.clone(), entry.mtime, result.clone()));
-    result
+fn cached_content<'a>(state: &'a State, entry: &Entry) -> Option<&'a Result<String, String>> {
+    state
+        .content_cache
+        .as_ref()
+        .filter(|(name, mtime, _)| same_note(name, &entry.name) && *mtime == entry.mtime)
+        .map(|(_, _, result)| result)
 }
 
 /// 笔记分类标签行：默认「在办」，Archive 需主动切过去。
@@ -920,9 +1009,13 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         return;
     };
     let width = shell.body.width.max(1) as usize;
-    let content = match load_content(&mut ui.tasks.notes, &entry) {
-        Ok(text) => text,
-        Err(error) => format!("无法读取笔记：{error}"),
+    let content = match cached_content(&ui.tasks.notes, &entry) {
+        Some(Ok(text)) => text.clone(),
+        Some(Err(error)) => format!("无法读取笔记：{error}"),
+        None => {
+            super::detail::empty(frame, ui, shell.body, "正在读取笔记…");
+            return;
+        }
     };
     let head = Style::default()
         .fg(ui.palette.mist)
@@ -1296,6 +1389,60 @@ mod tests {
 
     fn names(st: &State) -> Vec<String> {
         st.visible().map(|entry| entry.name.clone()).collect()
+    }
+
+    #[test]
+    fn ruminations_ignores_note_results_from_the_previous_source() {
+        let mut st = state(vec![entry("P-demo.md", 10)]);
+        st.selected = Some("P-demo".into());
+        let list = request_id();
+        let content = request_id();
+        st.list_request = Some(list);
+        st.content_request = Some(content);
+        st.set_remote(true);
+
+        apply_loaded(&mut st, Loaded::List(list, Ok((Vec::new(), 0))));
+        apply_loaded(
+            &mut st,
+            Loaded::Content(content, "P-demo.md".into(), 10, Ok("old".into())),
+        );
+        assert_eq!(names(&st), ["P-demo.md"]);
+        assert!(cached_content(&st, st.selected_entry().unwrap()).is_none());
+
+        let current = request_id();
+        st.content_request = Some(current);
+        apply_loaded(
+            &mut st,
+            Loaded::Content(current, "P-demo.md".into(), 10, Ok("new".into())),
+        );
+        assert_eq!(
+            cached_content(&st, st.selected_entry().unwrap()),
+            Some(&Ok("new".into()))
+        );
+    }
+
+    #[test]
+    fn ruminations_draws_while_note_content_is_pending() {
+        use ratatui::backend::TestBackend;
+
+        let mut ui = super::super::state::bare("tester");
+        super::super::tasks::set_page(&mut ui, super::super::tasks::Page::Tasks);
+        ui.tasks.focus = super::super::tasks::ListFocus::Notes;
+        ui.tasks.notes = state(vec![entry("P-demo.md", 10)]);
+        ui.tasks.notes.selected = Some("P-demo".into());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(207, 50)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .filter(|cell| cell.symbol() != " ")
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("正在读取笔记…"), "{rendered}");
     }
 
     /// 关键字只在正文里，文件名不含它，也必须列出来。

@@ -276,6 +276,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             dirty = false;
             drawn_at = Some(Instant::now());
         }
+        if ui.tasks.page == tasks::Page::Tasks {
+            let fetch_content = tasks::notes_detail_visible(&ui);
+            notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
+        }
         let thinking = ui
             .bubbles
             .iter()
@@ -567,7 +571,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             sx.clone(),
                         ));
                         net_tx = Some(sx);
-                        ui.tasks.notes.remote = true;
+                        ui.tasks.notes.set_remote(true);
                         let notes = tx.clone();
                         tokio::spawn(net_loop(read, write, sr, notes));
                         retain_replayable(&mut queue, &ui.name);
@@ -850,7 +854,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Down(why) => {
                 ui.task_pool = None;
-                ui.tasks.notes.remote = false;
+                ui.tasks.notes.set_remote(false);
                 commands::restore_pending_sends(&mut ui);
                 let had_voices = !voices.is_empty();
                 if suspend(&mut inflight, &mut side, &mut backgrounds, &mut queue) || had_voices {
@@ -907,6 +911,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     );
                 }
             }
+            Note::Notes(loaded) => notes::apply_loaded(&mut ui.tasks.notes, loaded),
             Note::Update(result) => {
                 update_running = false;
                 apply_update_result(&mut ui, result);

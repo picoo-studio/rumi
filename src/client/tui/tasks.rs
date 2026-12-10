@@ -939,9 +939,6 @@ pub(super) fn tab_style(ui: &UiState, selected: bool) -> Style {
 }
 
 pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<Rect> {
-    if ui.tasks.page == Page::Tasks {
-        super::notes::refresh(&mut ui.tasks.notes);
-    }
     ui.tasks.hits.clear();
     ui.tasks.external_links.clear();
     let areas = Layout::default()
@@ -1906,6 +1903,10 @@ pub(super) fn note_focused(ui: &UiState) -> bool {
     ui.tasks.page == Page::Tasks && ui.tasks.focus == ListFocus::Notes
 }
 
+pub(super) fn notes_detail_visible(ui: &UiState) -> bool {
+    note_focused(ui) && ui.tasks.pane_mode != PaneMode::ListOnly
+}
+
 pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
     // Tasks/Cron 的 DetailChat 输入路径不变；Notes 段只在有选中笔记时生效。
     ui.tasks.page == Page::Tasks
@@ -2535,24 +2536,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         // 分类标签 / 分组 / 搜索框 / 截断提示各占几行由 notes 自己算，这里不重复推导。
         ui.tasks.notes.visible_len().max(1) + ui.tasks.notes.header_rows()
     };
-    let needed = [
-        content_section_height(notes_empty, notes_rows),
-        content_section_height(tasks_empty, ui.tasks.list_rows(&records).len()),
-        content_section_height(
-            cron_empty,
-            super::cron::list_row_count(&ui.tasks.cron.items),
-        ),
-    ];
-    let sections = if list_column.is_empty() {
-        [Rect::default(); 3]
+    let (sections, rows) = if list_column.is_empty() {
+        ([Rect::default(); 3], Vec::new())
     } else {
-        split_left_sections(list_column, needed)
+        let rows = ui.tasks.list_rows(&records);
+        let needed = [
+            content_section_height(notes_empty, notes_rows),
+            content_section_height(tasks_empty, rows.len()),
+            content_section_height(
+                cron_empty,
+                super::cron::list_row_count(&ui.tasks.cron.items),
+            ),
+        ];
+        (split_left_sections(list_column, needed), rows)
     };
     if !list_column.is_empty() {
         draw_dividers(frame, ui, list_column, &sections);
     }
     let task_section = sections[1];
-    let rows = ui.tasks.list_rows(&records);
     if !task_section.is_empty() {
         let list_area = draw_section_chrome(
             frame,
@@ -4746,7 +4747,6 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     if ui.tasks.page != Page::Tasks || delta == 0 {
         return;
     }
-    super::notes::refresh(&mut ui.tasks.notes);
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
