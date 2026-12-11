@@ -477,7 +477,9 @@ fn scoped_tool_description(base: &str) -> String {
     let root = std::env::current_dir()
         .map(|dir| dir.display().to_string())
         .unwrap_or_else(|_| "当前工作目录".into());
-    format!("{base}；仅访问 {root} 内路径，目录外用 shell；此限制不是安全边界。")
+    format!(
+        "{base}；仅访问 {root} 内路径；~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内；目录外用 shell；此限制不是安全边界。"
+    )
 }
 
 /// shell 只认字符串 `command`。模型常见的写法（cmd/script、argv 数组）在这里归一，
@@ -706,6 +708,13 @@ mod outside_root_guidance_tests {
         let mapped = with_outside_root_guidance(Err(ToolExecutionError::other(original)))
             .expect_err("should stay error");
         assert_eq!(mapped.message(), original);
+    }
+
+    #[test]
+    fn scoped_description_mentions_rumi_note_for_notes() {
+        let desc = scoped_tool_description("test");
+        assert!(desc.contains("~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内"));
+        assert!(desc.contains("目录外用 shell"));
     }
 }
 

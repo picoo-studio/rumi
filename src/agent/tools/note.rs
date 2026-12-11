@@ -930,6 +930,18 @@ fn sync_task_links(old: &str, new: &str) -> usize {
     crate::dispatch_log::task::rewrite_note_links(data, old, new)
 }
 
+fn missing_expected_sha256_error(notes: &Path, name: &str) -> String {
+    let base = "rumi_note edit 需要 expected_sha256";
+    match read_note(notes, name) {
+        Ok((_, content)) => format!(
+            "{base}：请先 get；当前 bytes={}，sha256={}；带上该 sha256 重发即可",
+            content.len(),
+            note_sha256(&content)
+        ),
+        Err(_) => format!("{base}：请先 get 并传回该次回执的 sha256"),
+    }
+}
+
 fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
     let action = args
         .get("action")
@@ -989,7 +1001,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .get("expected_sha256")
                 .and_then(Value::as_str)
                 .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("rumi_note edit 需要 expected_sha256：请先 get 并传回该次回执的 sha256")?;
+                .ok_or_else(|| missing_expected_sha256_error(notes, name))?;
             let (path, bytes) = edit_note(notes, name, old_text, new_text, expected_sha256)?;
             let mut out = json!({
                 "ok": true,
@@ -1428,7 +1440,21 @@ mod tests {
             assert!(error.contains(got["sha256"].as_str().unwrap()), "{error}");
             assert!(!error.contains("正文不应回显"));
         }
-        assert!(edit("正文", Value::Null).contains("需要 expected_sha256"));
+        let missing_sha = edit("正文", Value::Null);
+        assert!(missing_sha.contains("需要 expected_sha256"), "{missing_sha}");
+        assert!(
+            missing_sha.contains(&format!("bytes={}", content.len())),
+            "{missing_sha}"
+        );
+        assert!(missing_sha.contains("带上该 sha256 重发即可"), "{missing_sha}");
+        let sha = missing_sha
+            .split("sha256=")
+            .nth(1)
+            .expect("error should contain sha256=<hex>")
+            .chars()
+            .take_while(|ch| ch.is_ascii_hexdigit())
+            .collect::<String>();
+        assert_eq!(sha.len(), 64, "{missing_sha}");
         assert_eq!(
             std::fs::read_to_string(notes.join("P-笔记.md")).unwrap(),
             content
