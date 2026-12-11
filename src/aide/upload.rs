@@ -76,7 +76,7 @@ impl Client {
             .send()
             .await
             .map_err(transport_error)?;
-        let envelope = Self::read_envelope(response).await?;
+        let envelope = self.read_envelope(response).await?;
         let uploaded: Uploaded =
             serde_json::from_value(envelope["data"].clone()).map_err(|_| Error::Response)?;
         let path = uploaded

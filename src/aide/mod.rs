@@ -77,7 +77,16 @@ pub enum Error {
     Timeout,
     Transport,
     Http(u16),
-    Business,
+    BusinessDetail {
+        code: String,
+        msg: String,
+    },
+    WorkspaceAccess {
+        code: String,
+        msg: String,
+        workspace_code: String,
+        tenant_code: String,
+    },
     Response,
     WebSocket,
 }
@@ -93,7 +102,18 @@ impl std::fmt::Display for Error {
             Self::Timeout => f.write_str("AIDE request timed out"),
             Self::Transport => f.write_str("AIDE transport failed"),
             Self::Http(status) => write!(f, "AIDE HTTP {status}"),
-            Self::Business => f.write_str("AIDE API reported a business error"),
+            Self::BusinessDetail { code, msg } => {
+                write!(f, "AIDE API business error: code={code}, msg={msg}")
+            }
+            Self::WorkspaceAccess {
+                code,
+                msg,
+                workspace_code,
+                tenant_code,
+            } => write!(
+                f,
+                "AIDE workspace access error: code={code}, msg={msg}；凭据账号不属于该工作空间，需要更新 token（workspaceCode={workspace_code}, tenantCode={tenant_code}）"
+            ),
             Self::Response => f.write_str("AIDE response has an invalid shape"),
             Self::WebSocket => f.write_str("AIDE WebSocket failed"),
         }
@@ -573,7 +593,9 @@ impl Client {
                 if matches!(state, "ERROR" | "STOPPED" | "LIMIT_REACHED")
                     || state.starts_with("AWAITING_")
                 {
-                    return Err(Error::Business);
+                    return Err(Error::Rejected(format!(
+                        "session ended in state {state}"
+                    )));
                 }
                 let fresh_message = reply["events"]
                     .as_array()
@@ -804,7 +826,7 @@ impl Client {
             .send()
             .await
             .map_err(transport_error)?;
-        Self::read_envelope(response).await
+        self.read_envelope(response).await
     }
 
     fn signed_headers(&self, body: &str) -> Result<HeaderMap, Error> {
@@ -830,14 +852,14 @@ impl Client {
         Ok(headers)
     }
 
-    async fn read_envelope(response: reqwest::Response) -> Result<Value, Error> {
+    async fn read_envelope(&self, response: reqwest::Response) -> Result<Value, Error> {
         if !response.status().is_success() {
             return Err(Error::Http(response.status().as_u16()));
         }
         let bytes = response.bytes().await.map_err(transport_error)?;
         let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
-        if envelope["success"] != true && envelope["code"] != 1 && envelope["code"] != "1" {
-            return Err(Error::Business);
+        if let Some(error) = business_error_from_envelope(&envelope, &self.config) {
+            return Err(error);
         }
         Ok(envelope)
     }
@@ -1577,6 +1599,73 @@ fn response_code_as_i64(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|v| v.parse::<i64>().ok()))
 }
 
+fn business_error_from_envelope(envelope: &Value, config: &Config) -> Option<Error> {
+    if envelope["success"] == true || envelope["code"] == 1 || envelope["code"] == "1" {
+        return None;
+    }
+    let code = envelope_business_code(envelope).unwrap_or_else(|| "UNKNOWN".to_string());
+    let msg = envelope_business_msg(envelope).unwrap_or_else(|| "unknown".to_string());
+    if is_workspace_access_error(&code, &msg) {
+        return Some(Error::WorkspaceAccess {
+            code,
+            msg,
+            workspace_code: config.workspace.clone(),
+            tenant_code: config.tenant.clone(),
+        });
+    }
+    Some(Error::BusinessDetail { code, msg })
+}
+
+fn envelope_business_code(envelope: &Value) -> Option<String> {
+    envelope
+        .get("code")
+        .and_then(value_as_non_empty_string)
+        .or_else(|| {
+            envelope
+                .get("error")
+                .and_then(Value::as_object)
+                .and_then(|error| error.get("code"))
+                .and_then(value_as_non_empty_string)
+        })
+}
+
+fn envelope_business_msg(envelope: &Value) -> Option<String> {
+    envelope
+        .get("msg")
+        .and_then(value_as_non_empty_string)
+        .or_else(|| envelope.get("message").and_then(value_as_non_empty_string))
+        .or_else(|| {
+            envelope
+                .get("error")
+                .and_then(Value::as_object)
+                .and_then(|error| {
+                    error
+                        .get("msg")
+                        .or_else(|| error.get("message"))
+                        .or_else(|| error.get("errorMessage"))
+                })
+                .and_then(value_as_non_empty_string)
+        })
+}
+
+fn value_as_non_empty_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn is_workspace_access_error(code: &str, msg: &str) -> bool {
+    code == "MAX0211201"
+        || code.starts_with("MAX02112")
+        || msg.contains("不属于您")
+        || msg.contains("不属于该工作空间")
+}
+
 fn session_accepted_by_event(value: &Value, session_id: Option<&str>) -> bool {
     let Some(session_id) = session_id.filter(|value| !value.is_empty()) else {
         return false;
@@ -1739,5 +1828,65 @@ mod tests {
         assert_eq!(session_id_of("rumi aide show --since 0"), None);
         assert_eq!(session_id_of("rumi aide list"), None);
         assert_eq!(session_id_of("https://aide.maxiot.com/?sessionId="), None);
+    }
+
+    #[test]
+    fn business_error_keeps_server_code_and_message() {
+        let error = business_error_from_envelope(
+            &json!({
+                "success": false,
+                "code": "MAX0001001",
+                "msg": "上游原话"
+            }),
+            &fixture(),
+        )
+        .expect("should classify as business error");
+        assert_eq!(
+            error.to_string(),
+            "AIDE API business error: code=MAX0001001, msg=上游原话"
+        );
+        assert!(matches!(
+            error,
+            Error::BusinessDetail { ref code, ref msg }
+            if code == "MAX0001001" && msg == "上游原话"
+        ));
+    }
+
+    #[test]
+    fn workspace_access_error_has_token_hint_and_workspace_clues() {
+        let error = business_error_from_envelope(
+            &json!({
+                "success": false,
+                "code": "MAX0211201",
+                "msg": "这个工作空间不属于您"
+            }),
+            &fixture(),
+        )
+        .expect("should classify as workspace access error");
+        let text = error.to_string();
+        assert!(text.contains("code=MAX0211201, msg=这个工作空间不属于您"));
+        assert!(text.contains("凭据账号不属于该工作空间，需要更新 token"));
+        assert!(text.contains("workspaceCode=WKS_1"));
+        assert!(text.contains("tenantCode=TNT_1"));
+        assert!(matches!(error, Error::WorkspaceAccess { .. }));
+    }
+
+    #[test]
+    fn business_classifier_keeps_success_path_unchanged() {
+        assert!(business_error_from_envelope(
+            &json!({"success": true, "code": "MAX0211201", "msg": "这个工作空间不属于您"}),
+            &fixture()
+        )
+        .is_none());
+        assert!(business_error_from_envelope(
+            &json!({"success": false, "code": 1, "msg": "ignored"}),
+            &fixture()
+        )
+        .is_none());
+        assert!(business_error_from_envelope(
+            &json!({"success": false, "code": "1", "msg": "ignored"}),
+            &fixture()
+        )
+        .is_none());
     }
 }
