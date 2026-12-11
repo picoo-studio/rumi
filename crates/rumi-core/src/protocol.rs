@@ -308,6 +308,15 @@ pub enum ClientMsg {
         #[serde(default)]
         depends_on: Vec<String>,
     },
+    TaskCreate {
+        text: String,
+        runner: String,
+        to: Option<String>,
+        priority: i32,
+        resources: Vec<String>,
+        depends_on: Vec<String>,
+        acceptance: Vec<String>,
+    },
     TaskMerge {
         goal: String,
         sources: Vec<String>,

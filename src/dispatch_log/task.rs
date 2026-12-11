@@ -457,6 +457,10 @@ pub struct TaskRecord {
     pub acceptance_result: Vec<AcceptanceResult>,
     /// 塞种子后旧结论仍保留可核对，但已不覆盖新要求：标 stale，下一次 verify 清掉。
     pub acceptance_stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) artifact_write: Option<ArtifactWrite>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) delivery_job: String,
     /// Commit sha reported by executor output (RUMI_COMMIT marker).
     pub commit_sha: String,
     /// Files reported with commit sha.
@@ -469,6 +473,8 @@ pub struct TaskRecord {
     pub verification_repair_job: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub verification_rejected_ms: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) verification_rejected_checks: Vec<String>,
     /// Consecutive completion-gate failures in current repair loop.
     pub verification_repair_failures: u32,
     /// Escalated to orchestrator after repeated missing verification.
@@ -500,6 +506,58 @@ pub struct TaskRecord {
     pub archived: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ArtifactWrite {
+    job_id: String,
+    action: String,
+    target: String,
+    ts: u64,
+}
+
+impl TaskRecord {
+    pub(crate) fn delivery_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "artifact_written": self.artifact_write,
+            "execution_delivered": (!self.delivery_job.is_empty()).then_some(&self.delivery_job),
+            "acceptance_passed": !self.acceptance_stale
+                && self.acceptance.iter().any(|check| !normalize_check(check).is_empty())
+                && acceptance_error(&self.acceptance, &self.acceptance_result).is_none(),
+            "gate_released": self.status == TaskStatus::Done && completion_error(self).is_none(),
+        })
+    }
+
+    pub(crate) fn verification_return(&self) -> Option<serde_json::Value> {
+        (!self.verification_repair_job.is_empty()).then(|| {
+            serde_json::json!({
+                "id": format!("verify:{}", self.verification_repair_job),
+                "job_id": self.verification_repair_job,
+                "checks": self.verification_rejected_checks,
+            })
+        })
+    }
+
+    fn observe_artifact_write(&mut self, event: &ToolEvent) {
+        let writes_artifact = matches!(event.action.as_str(), "写入文件" | "修改文件")
+            || (event.action == "管理笔记"
+                && matches!(event.target.split_once(' '), Some(("write" | "edit", name)) if !name.is_empty()));
+        if writes_artifact
+            && event.succeeded()
+            && !event.target.is_empty()
+            && self
+                .artifact_write
+                .as_ref()
+                .is_none_or(|write| write.ts < event.ts)
+        {
+            self.artifact_write = Some(ArtifactWrite {
+                job_id: event.job_id.clone(),
+                action: event.action.clone(),
+                target: event.target.clone(),
+                ts: event.ts,
+            });
+        }
+    }
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -1577,12 +1635,46 @@ pub(crate) fn normalize_check(text: &str) -> String {
     out
 }
 
+pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String> {
+    for (index, check) in checks.iter().enumerate() {
+        let normalized = normalize_check(check);
+        let text = normalized.trim_matches([
+            '.', ',', ';', ':', '!', '?', '"', '\'', '「', '」', '“', '”',
+        ]);
+        if matches!(
+            text.to_ascii_lowercase().as_str(),
+            "" | "完成"
+                | "已完成"
+                | "任务已完成"
+                | "符合要求"
+                | "满足要求"
+                | "按要求完成"
+                | "文件已生成"
+                | "产物已生成"
+                | "验收通过"
+                | "通过"
+                | "done"
+                | "completed"
+        ) {
+            return Err(format!(
+                "第 {} 条 acceptance「{}」不是可观察判据；请写明核对对象和可见的通过条件",
+                index + 1,
+                check
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.pending.is_empty() || super::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
     if rec.verification_repair_attempted {
         return Some("验收已退回，必须补验并提交新证据");
+    }
+    if rec.acceptance_stale && !rec.acceptance.is_empty() {
+        return Some("验收结论已过期，必须重新核验");
     }
     acceptance_error(&rec.acceptance, &rec.acceptance_result)
 }
@@ -1596,39 +1688,47 @@ fn acceptance_error(checks: &[String], results: &[AcceptanceResult]) -> Option<&
     if checks.is_empty() {
         return None;
     }
-    let results: Vec<(String, &AcceptanceResult)> = results
-        .iter()
-        .map(|result| (normalize_check(&result.text), result))
-        .collect();
     for check in &checks {
-        let mut hits = results.iter().filter(|(text, _)| text == check);
-        let Some((_, result)) = hits.next() else {
-            return Some(VERIFY_MISSING_REASON);
-        };
-        if hits.next().is_some() {
-            return Some("验收依据重复回报，不能标记完成");
-        }
-        if result.result != "pass" || result.evidence.trim().is_empty() {
-            return Some("验收依据未通过或缺少证据，不能标记完成");
+        if let Some(error) = acceptance_item_error(check, results) {
+            return Some(error);
         }
     }
-    if results.iter().any(|(text, _)| !checks.contains(text)) {
+    if results
+        .iter()
+        .any(|result| !checks.contains(&normalize_check(&result.text)))
+    {
         return Some("验收回报包含未约定依据，不能标记完成");
     }
     None
 }
 
-fn verification_repair_note(reason: &str) -> String {
+fn acceptance_item_error(check: &str, results: &[AcceptanceResult]) -> Option<&'static str> {
+    let mut hits = results
+        .iter()
+        .filter(|result| normalize_check(&result.text) == check);
+    let Some(result) = hits.next() else {
+        return Some(VERIFY_MISSING_REASON);
+    };
+    if hits.next().is_some() {
+        return Some("验收依据重复回报，不能标记完成");
+    }
+    if result.result != "pass" || result.evidence.trim().is_empty() {
+        return Some("验收依据未通过或缺少证据，不能标记完成");
+    }
+    None
+}
+
+fn verification_repair_note(rec: &TaskRecord, reason: &str) -> String {
     format!(
         "完成被退回暂停：{reason}\n{VERIFY_REPAIR_INSTRUCTION}\n{}",
-        verification_missing_payload(reason)
+        verification_missing_payload(rec, reason)
     )
 }
 
-fn verification_escalation_note(reason: &str) -> String {
+fn verification_escalation_note(rec: &TaskRecord, reason: &str) -> String {
     format!(
         "验收修复仍缺失，已升级编排席：{reason}\n自动续跑已熔断（needs_orchestrator=true）；请编排席介入后再决定是否 start\n{}",
-        verification_missing_payload(reason)
+        verification_missing_payload(rec, reason)
     )
 }
 
@@ -1640,6 +1740,7 @@ pub(crate) fn reset_verification_repair(rec: &mut TaskRecord) {
     rec.verification_repair_attempted = false;
     rec.verification_repair_job.clear();
     rec.verification_rejected_ms = 0;
+    rec.verification_rejected_checks.clear();
     rec.verification_repair_failures = 0;
     rec.needs_orchestrator = false;
 }
@@ -1652,10 +1753,27 @@ fn seed_acceptance_draft(rec: &mut TaskRecord) {
         rumi_core::protocol::acceptance_checks(&rec.acceptance, &rec.acceptance_result);
 }
 
-fn verification_missing_payload(reason: &str) -> String {
+fn mark_verification_return(rec: &mut TaskRecord, job_id: &str) {
+    rec.verification_repair_attempted = true;
+    rec.verification_repair_job = job_id.to_string();
+    rec.verification_rejected_ms = next_event_ts();
+    rec.verification_repair_failures = rec.verification_repair_failures.saturating_add(1);
+    rec.verification_rejected_checks = rec
+        .acceptance
+        .iter()
+        .filter(|check| {
+            rec.acceptance_stale
+                || acceptance_item_error(&normalize_check(check), &rec.acceptance_result).is_some()
+        })
+        .cloned()
+        .collect();
+}
+
+fn verification_missing_payload(rec: &TaskRecord, reason: &str) -> String {
     let payload = serde_json::json!({
         "type": "verify_missing",
         "reason": reason,
+        "return_ref": rec.verification_return(),
     });
     format!("验收缺口(JSON)：{}", payload)
 }
@@ -1890,6 +2008,7 @@ pub fn record_tool_event(
     let Some(mut rec) = load(data, &id) else {
         return Err(format!("任务工具事件关联记录不存在 {id}"));
     };
+    rec.observe_artifact_write(&event);
     let summary = event_summary(&event);
     if rec.events.iter().any(|step| {
         step.job_id == job_id
@@ -2238,6 +2357,14 @@ fn source_of(ev: &JobEvent) -> SourceKind {
 
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
 pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
+    on_job_with_acceptance(data, ev, None)
+}
+
+pub(crate) fn on_job_with_acceptance(
+    data: &Path,
+    ev: &JobEvent,
+    acceptance: Option<Vec<String>>,
+) -> Option<TaskRecord> {
     let joined = owner(data, ev.id)
         .or_else(|| {
             (!ev.parent.is_empty())
@@ -2313,6 +2440,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         title: crate::clip_head(crate::first_line(ev.text), 200),
         goal: ev.text.to_string(),
         original_request: ev.text.to_string(),
+        acceptance: acceptance.unwrap_or_default(),
         source: TaskSource {
             kind: source_of(ev),
             from: ev.from.to_string(),
@@ -2330,6 +2458,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     for job in rec.jobs.clone() {
         for event in read_tool_events(data, &job) {
+            rec.observe_artifact_write(&event);
             let summary = event_summary(&event);
             if !rec.events.iter().any(|step| {
                 step.job_id == event.job_id
@@ -2402,6 +2531,9 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
     if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
+        if !ev.review && ev.kind != "review" {
+            rec.delivery_job = ev.id.to_string();
+        }
         let rows = super::query(
             data,
             &super::JobQuery {
@@ -2428,26 +2560,23 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             TaskStatus::Done if completion_error(&rec).is_some() => match completion_error(&rec) {
                 Some(reason)
                     if rec.verification_repair_attempted
+                        || (rec.acceptance_stale && !rec.acceptance.is_empty())
                         || acceptance_error(&rec.acceptance, &rec.acceptance_result).is_some() =>
                 {
                     if rec.verification_repair_job == ev.id {
                         rec.status
                     } else {
+                        mark_verification_return(&mut rec, ev.id);
                         seed_acceptance_draft(&mut rec);
-                        rec.verification_repair_attempted = true;
-                        rec.verification_repair_job = ev.id.to_string();
-                        rec.verification_rejected_ms = next_event_ts();
-                        rec.verification_repair_failures =
-                            rec.verification_repair_failures.saturating_add(1);
                         if rec.verification_repair_failures < VERIFY_ESCALATE_THRESHOLD {
                             rec.needs_orchestrator = false;
-                            let note = verification_repair_note(reason);
+                            let note = verification_repair_note(&rec, reason);
                             rec.result = super::task_fold::with_note(&rec.result, &note);
                             append_log(data, &rec.id, "verify", None, ev.id, &note);
                             TaskStatus::Paused
                         } else {
                             rec.needs_orchestrator = true;
-                            let note = verification_escalation_note(reason);
+                            let note = verification_escalation_note(&rec, reason);
                             rec.result = super::task_fold::with_note(&rec.result, &note);
                             append_log(data, &rec.id, "verify_escalated", None, ev.id, &note);
                             TaskStatus::Blocked
@@ -2461,7 +2590,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                         "verify",
                         None,
                         ev.id,
-                        &format!("完成被退回暂停：{reason}"),
+                        &format!("完成被退回暂停：{reason}（执行编号：{}）", ev.id),
                     );
                     TaskStatus::Paused
                 }
@@ -3010,11 +3139,11 @@ pub fn validate_plan_results(
     meta: Option<&rumi_core::protocol::PlanMeta>,
 ) -> Result<(), String> {
     let _ = (data, job_id, items);
-    if meta
-        .and_then(|meta| meta.acceptance_result.as_ref())
-        .is_some()
-    {
-        return Err("验收结论请用 rumi_task.verify 写入，rumi_plan 只保留待验清单".into());
+    if let Some(meta) = meta {
+        if meta.acceptance_result.is_some() {
+            return Err("验收结论请用 rumi_task.verify 写入，rumi_plan 只保留待验清单".into());
+        }
+        validate_observable_checks(&meta.acceptance)?;
     }
     Ok(())
 }
@@ -3057,9 +3186,22 @@ pub fn apply_acceptance_results(
     reset_verification_repair(&mut rec);
     let now = rumi_core::protocol::now_ms();
     update_step_checks(&mut rec, now);
-    if rec.status == TaskStatus::Done && completion_error(&rec).is_some() {
-        rec.status = TaskStatus::Paused;
-    }
+    let returned = if rec.status == TaskStatus::Done {
+        completion_error(&rec).map(|reason| {
+            rec.status = TaskStatus::Paused;
+            let job_id = if rec.delivery_job.is_empty() {
+                rec.id.clone()
+            } else {
+                rec.delivery_job.clone()
+            };
+            mark_verification_return(&mut rec, &job_id);
+            let note = verification_repair_note(&rec, reason);
+            rec.result = super::task_fold::with_note(&rec.result, &note);
+            (job_id, note)
+        })
+    } else {
+        None
+    };
     let settled = settle_after_verify(&mut rec);
     rec.updated_ms = now;
     save(data, &rec).map_err(|error| format!("验收结论保存失败：{error}"))?;
@@ -3077,6 +3219,9 @@ pub fn apply_acceptance_results(
     );
     if let Some(note) = settled {
         append_log(data, &rec.id, "verify", None, &rec.id, note);
+    }
+    if let Some((job_id, note)) = returned {
+        append_log(data, &rec.id, "verify", None, &job_id, &note);
     }
     Ok(rec)
 }
@@ -3099,6 +3244,13 @@ fn ensure_fresh_verification(
                 .any(|old| normalize_check(&old.evidence) == evidence)
     };
     let was_passed = |result: &AcceptanceResult| {
+        if rec
+            .verification_rejected_checks
+            .iter()
+            .any(|check| normalize_check(check) == normalize_check(&result.text))
+        {
+            return false;
+        }
         let mut previous = rec
             .acceptance_result
             .iter()
@@ -3960,6 +4112,22 @@ mod verify_without_steps_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn passing_acceptance_does_not_release_gate_while_execution_is_running() {
+        let dir = scratch("running-verified");
+        let mut rec = card(&dir, "running", Vec::new());
+        rec.status = TaskStatus::Running;
+        save(&dir, &rec).unwrap();
+        let verified =
+            apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 0), result("乙项", 0)])
+                .unwrap();
+        let state = verified.delivery_state();
+        assert_eq!(state["acceptance_passed"], true);
+        assert_eq!(state["gate_released"], false);
+        assert!(state["execution_delivered"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 有步骤的卡口径不变：指到不存在的步骤仍被拒，不许拿任务级结论糊过去。
     #[test]
     fn stepped_card_still_rejects_unknown_step() {
@@ -4019,13 +4187,16 @@ mod verification_repair_loop_tests {
         let dir = scratch("fresh-evidence");
         let id = "1a25repair-fresh";
         let mut card = base_card(id);
+        card.acceptance.push("乙项".into());
         let old = AcceptanceResult {
             result: "fail".into(),
             ..result("甲项")
         };
-        card.acceptance_result = vec![old];
+        card.acceptance_result = vec![old, result("乙项")];
         save(&dir, &card).unwrap();
+        super::record_tool_event(&dir, id, "写入文件", "sample", "失败", "rumi").unwrap();
         super::record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
+        assert!(load(&dir, id).unwrap().delivery_state()["artifact_written"].is_null());
         let rejected = on_job(
             &dir,
             &JobEvent {
@@ -4039,27 +4210,63 @@ mod verification_repair_loop_tests {
         )
         .unwrap();
         assert_eq!(rejected.status, TaskStatus::Paused);
+        let persisted = load(&dir, id).unwrap();
+        assert_eq!(
+            persisted.verification_return().unwrap()["checks"],
+            serde_json::json!(["甲项"])
+        );
+        assert_eq!(persisted.delivery_state()["execution_delivered"], id);
+        assert_eq!(persisted.delivery_state()["acceptance_passed"], false);
+        assert_eq!(persisted.delivery_state()["gate_released"], false);
+        let prompt =
+            super::super::control::resume_prompt(id, "原目标", "补了新证据再交", Some(&persisted));
+        assert!(prompt.contains("甲项") && !prompt.contains("乙项"));
         let fresh = AcceptanceResult {
             evidence: "sample 第二次核对通过".into(),
             ..result("甲项")
         };
         assert!(
-            super::apply_acceptance_results(&dir, id, vec![fresh.clone()])
+            super::apply_acceptance_results(&dir, id, vec![fresh.clone(), result("乙项")])
                 .unwrap_err()
                 .contains("缺少补验成功")
         );
+        super::record_tool_event(&dir, id, "写入文件", "sample", "完成", "rumi").unwrap();
         super::record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
         for evidence in ["证据", "甲项。"] {
             let claimed = AcceptanceResult {
                 evidence: evidence.into(),
                 ..result("甲项")
             };
-            assert!(super::apply_acceptance_results(&dir, id, vec![claimed])
-                .unwrap_err()
-                .contains("必须补交新证据"));
+            assert!(
+                super::apply_acceptance_results(&dir, id, vec![claimed, result("乙项")])
+                    .unwrap_err()
+                    .contains("必须补交新证据")
+            );
         }
-        let verified = super::apply_acceptance_results(&dir, id, vec![fresh]).unwrap();
+        let verified =
+            super::apply_acceptance_results(&dir, id, vec![fresh, result("乙项")]).unwrap();
         assert_eq!(verified.status, TaskStatus::Done);
+        let state = verified.delivery_state();
+        assert_eq!(state["artifact_written"]["target"], "sample");
+        assert_eq!(state["acceptance_passed"], true);
+        assert_eq!(state["gate_released"], true);
+        let reopen = super::super::control::resume_prompt(id, "原目标", "", Some(&verified));
+        assert!(
+            reopen.contains("重开核对引用") && reopen.contains("甲项") && reopen.contains("乙项")
+        );
+        let request = crate::task_ops::continue_request(&verified, Some("补了新证据再交")).unwrap();
+        assert!(request.text.contains("重开核对引用") && request.text.contains("甲项"));
+        let failed = AcceptanceResult {
+            result: "fail".into(),
+            ..result("乙项")
+        };
+        let returned =
+            super::apply_acceptance_results(&dir, id, vec![result("甲项"), failed]).unwrap();
+        assert_eq!(returned.status, TaskStatus::Paused);
+        assert_eq!(
+            returned.verification_return().unwrap()["checks"],
+            serde_json::json!(["乙项"])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

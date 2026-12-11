@@ -850,26 +850,15 @@ impl Inner {
                         depends_on,
                         None,
                         false,
+                        Some(acceptance),
                     )?
                     .ok_or("任务已并入现有任务，未新建任务")?;
-                // 验收项前移：建卡时就落库，否则完成门禁一直到收尾才第一次看到验收清单。
-                let clearance = match crate::dispatch_log::task::write_acceptance(
-                    &self.data,
-                    &task_id,
-                    &acceptance,
-                ) {
-                    Ok(()) => String::new(),
-                    Err(error) => format!("验收项未写入：{error}"),
-                };
                 let mut out = serde_json::json!({
                     "task_id": task_id,
                     "phase": "created",
                     "status": "queued",
                     "note": "已创建后台任务并开始排队/执行，尚未完成"
                 });
-                if !clearance.is_empty() {
-                    out["acceptance_warning"] = serde_json::json!(clearance);
-                }
                 // 尺寸门禁只提醒：卡照建，回执里带一行「建议拆：…」。
                 if let Some(warning) =
                     crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
@@ -1395,8 +1384,15 @@ impl Inner {
                     depends_on,
                     fallback_reason,
                     true,
+                    None,
                 );
             }
+            ClientMsg::TaskCreate { .. } => self.send_to(
+                name,
+                &ServerMsg::Err {
+                    message: "任务工具建卡须使用静默连接".into(),
+                },
+            ),
             ClientMsg::Talk { text, runner, to } => {
                 let _ = self.start_independent(
                     name,
@@ -1410,6 +1406,7 @@ impl Inner {
                     Vec::new(),
                     None,
                     true,
+                    None,
                 );
             }
             ClientMsg::TaskUpdate {
@@ -2142,6 +2139,7 @@ impl Inner {
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,
+        acceptance: Vec<String>,
         name: &str,
     ) -> Result<(), String> {
         let who = self
@@ -2182,6 +2180,7 @@ impl Inner {
             depends_on,
             fallback_reason,
             false,
+            Some(acceptance),
         )? {
             Some(_) => Ok(()),
             None => Err("任务已并入现有任务，未新建任务".into()),
@@ -2389,20 +2388,30 @@ impl Inner {
             }
             // 在任务里执行的 rumi 经 rumi_task.create 新建任务：静默连接没有登录身份，
             // 提出人记为工作区主人（第一个 --edit 连接），没有主人时拒绝。
-            ClientMsg::Task {
+            ClientMsg::TaskCreate {
                 text,
                 runner,
                 to,
                 priority,
                 resources,
                 depends_on,
+                acceptance,
             } => {
                 let reply = self.create_task_from_silent(
-                    text, runner, to, priority, resources, depends_on, name,
+                    text, runner, to, priority, resources, depends_on, acceptance, name,
                 );
                 if let Err(message) = reply {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
+                name.to_string()
+            }
+            ClientMsg::Task { .. } => {
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "任务工具建卡必须提交 acceptance；请更新执行端后重试".into(),
+                    },
+                );
                 name.to_string()
             }
             _ => {
@@ -3022,6 +3031,38 @@ mod relay_record_tests {
             .expect("工具建卡应成功")
     }
 
+    #[tokio::test]
+    async fn silent_create_validates_checks_and_persists_them_with_the_card() {
+        let mut inner = scratch_inner("silent-create-acceptance");
+        let outbox = super::super::outbox::Outbox::new();
+        inner.clients.insert("silent".into(), outbox.clone());
+        inner.silent.insert("silent".into());
+        let create = |acceptance| {
+            let msg = ClientMsg::TaskCreate {
+                text: "生成清单".into(),
+                runner: "rumi".into(),
+                to: None,
+                priority: 0,
+                resources: vec![],
+                depends_on: vec![],
+                acceptance,
+            };
+            serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap()
+        };
+        inner.on_dispatch("silent", create(vec!["已完成".into()]));
+        let bad = outbox.inner.lock().unwrap().q.pop_front().unwrap();
+        let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut bad.frame.as_ref()).await;
+        assert!(matches!(reply, Ok(ServerMsg::Err { message })
+            if message.contains("不是可观察判据")));
+        assert!(inner.jobs.is_empty());
+        let acceptance = vec!["out.csv 首行为 id,name".into()];
+        inner.on_dispatch("silent", create(acceptance.clone()));
+        let job = inner.jobs.values().next().unwrap();
+        let card = crate::dispatch_log::task::load(&inner.data, &job.id).unwrap();
+        assert_eq!(card.acceptance, acceptance);
+        let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
     #[test]
     fn completion_claim_uses_current_receipts_and_preserves_them_in_history() {
         let mut inner = scratch_inner("completion-receipt");
@@ -3129,7 +3170,7 @@ mod relay_record_tests {
             crate::dispatch_log::Found::One(row) if row.phase == "paused"));
         assert!(
             matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
-            if text.contains("本轮未结案") && text.contains("paused"))
+            if text.contains("本轮未结案") && text.contains("paused") && text.contains("回读常量原文"))
         );
         crate::dispatch_log::task::record_tool_event(
             &inner.data,
@@ -3217,6 +3258,7 @@ mod relay_record_tests {
                 Vec::new(),
                 None,
                 true,
+                None,
             )
             .expect("手打消息应成功");
         assert!(created.is_some(), "手打消息应建卡");

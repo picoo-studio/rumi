@@ -28,6 +28,7 @@ pub(super) struct AskFlags {
     pub(super) priority: i32,
     pub(super) resources: Vec<String>,
     pub(super) depends_on: Vec<String>,
+    pub(super) create_acceptance: Option<Vec<String>>,
 }
 
 impl AskFlags {
@@ -50,6 +51,7 @@ impl AskFlags {
             priority: crate::dispatch_log::task::AUTO_PRIORITY,
             resources: Vec::new(),
             depends_on: Vec::new(),
+            create_acceptance: None,
         }
     }
 }

@@ -91,6 +91,7 @@ fn apply_acceptance_update(
             items.len()
         ));
     }
+    crate::dispatch_log::task::validate_observable_checks(&items)?;
     record.acceptance = items;
     // 旧结论不清空：清空会把已结案的卡打回重跑，按既有惯例只标 stale。
     let stale = !record.acceptance_result.is_empty();

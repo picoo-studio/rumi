@@ -45,7 +45,7 @@ pub(crate) enum TaskToolRequest {
         resources: Vec<String>,
         depends_on: Vec<String>,
         from: String,
-        /// 建卡即带验收项；空表示由后续 rumi_plan 补。
+        /// 建卡即带可观察的验收项。
         acceptance: Vec<String>,
     },
     /// 转交给另一个执行者（仅 action=handoff 使用）。
@@ -93,6 +93,7 @@ enum Action {
     List,
     Board,
     Show,
+    Wait,
     Handoff,
     Reassign,
     Update,
@@ -114,6 +115,7 @@ impl Action {
             "list" => Ok(Self::List),
             "board" => Ok(Self::Board),
             "show" => Ok(Self::Show),
+            "wait" => Ok(Self::Wait),
             "handoff" => Ok(Self::Handoff),
             "reassign" => Ok(Self::Reassign),
             "update" => Ok(Self::Update),
@@ -127,7 +129,7 @@ impl Action {
             "start" => Ok(Self::Start),
             "verify" => Ok(Self::Verify),
             other => Err(format!(
-                "未知 action: {other}；可用 action: create/list/board/show/handoff/reassign/\
+                "未知 action: {other}；可用 action: create/list/board/show/wait/handoff/reassign/\
                  update/link/answer/pause/stop/delete/resume/start/verify。\
                  本工具没有 continue/send：续跑用 resume 或 start，补充说明用 update"
             )),
@@ -207,7 +209,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理跨会话持久任务：建卡、分派、状态与验收。create 必带 acceptance（至少一条可核对判据），缺则不建卡并回失败；resume 从首个未完成步骤继续，start 用于启动计划中/排队/暂停/阻塞或已取消的任务，没有 continue；正在执行的任务不要对自己 resume/start。verify 的 acceptance_result[].text 须与卡片 acceptance 原文逐字一致，step 只填卡片已有步骤号（卡片没有步骤就省略）；原文不一致才复制原文重发，权限拒绝则请有权者写入。运行中的任务先 stop 才能 handoff/reassign。from 通常省略。会话 lane 的 shell 受权限 allow 名单与黑名单约束；复杂执行仍建议建卡转任务 lane。create 遇到同名未完结卡会回 `duplicate_of`，先判续跑再新开。update 只碰 acceptance/priority/resources/depends_on，goal/steps/title 建卡后不改；新要求走追问。目标 >4000 字、验收 >5、步骤 >6 都在建卡回执里附「建议拆」。"
+        "管理持久任务。create 必带可观察的 acceptance；拒绝「已完成」等空话。委派给产物落点、唯一输入基线和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败、不重派。resume 续跑，start 启动；不要对正在执行的本卡 wait/resume/start。verify 复制验收项原文，step 填现有步骤号或省略；退回按 verification_return 补验，权限不足则请有权者写入。运行中先 stop 再 handoff/reassign。from 通常省略。create 回 duplicate_of 时先判断能否续跑。update 只改 acceptance/priority/resources/depends_on，新要求走追问。"
     }
 
     fn parameters(&self) -> Value {
@@ -215,7 +217,7 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
+                "action":{"type":"string","enum":["create","list","board","show","wait","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"任务 ID"},
                 "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
                 "assignee_bot":{"type":"string","description":"创建、交接或改派的目标 bot"},
@@ -321,6 +323,15 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
         ),
         Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
+        Action::Wait => {
+            let id = wait_target(data, &args, task_ctx)?;
+            let data = data.to_path_buf();
+            super::run_async_in_new_thread(
+                "wait 运行时创建失败",
+                "wait 线程异常退出",
+                move || async move { wait_task(&data, &id, WAIT).await },
+            )
+        }
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
@@ -464,6 +475,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
         ),
         Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
+        Action::Wait => wait_task(data, &wait_target(data, &args, task_ctx)?, WAIT).await,
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
@@ -726,6 +738,7 @@ fn require_create_acceptance(args: &TaskArgs) -> Result<Vec<String>, String> {
                 .into(),
         );
     }
+    crate::dispatch_log::task::validate_observable_checks(&items)?;
     Ok(items)
 }
 
@@ -1010,10 +1023,56 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
             "acceptance": record.acceptance,
             "acceptance_result": record.acceptance_result,
             "acceptance_stale": record.acceptance_stale,
+            "delivery_state": record.delivery_state(),
+            "verification_return": record.verification_return(),
             "result": record.result,
             "updated_ms": record.updated_ms
         }
     }))
+}
+
+fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<String, String> {
+    let task_id = resolve_task(data, require_task_id(args)?)?;
+    if task_ctx == Some(task_id.as_str())
+        || task_ctx
+            .and_then(|id| crate::dispatch_log::task::owner(data, id))
+            .as_deref()
+            == Some(task_id.as_str())
+    {
+        return Err("不能等待自己正在执行的任务".into());
+    }
+    Ok(task_id)
+}
+
+async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value, String> {
+    use crate::dispatch_log::task::{projected, TaskStatus};
+    use tokio::time::{sleep_until, Instant};
+    let deadline = Instant::now() + budget;
+    loop {
+        let record = projected(data, task_id).ok_or_else(|| format!("找不到任务: {task_id}"))?;
+        if matches!(
+            record.status,
+            TaskStatus::Done
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+                | TaskStatus::Paused
+                | TaskStatus::Blocked
+        ) {
+            return Ok(json!({
+                "phase": "observed", "task_id": task_id, "status": record.status.as_str(),
+                "delivery_state": record.delivery_state(), "verification_return": record.verification_return()
+            }));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(json!({
+                "phase": "wait_timeout", "task_id": task_id, "status": "unknown",
+                "last_observed_status": record.status.as_str(),
+                "note": "等待超时，执行状态未知；不会判失败或重派，请按原任务 ID 核对"
+            }));
+        }
+        sleep_until(deadline.min(now + Duration::from_millis(250))).await;
+    }
 }
 
 fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> {
@@ -1360,7 +1419,7 @@ async fn request_inner(
         send_request(&mut client, req).await
     })
     .await
-    .map_err(|_| "rumi_task 操作超时，结果未知；请先核对任务记录".to_string())?
+    .map_err(|_| "rumi_task 回执超时，执行状态未知；请先核对原任务，不要重派".to_string())?
 }
 
 async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value, String> {
@@ -1372,16 +1431,18 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             priority,
             resources,
             depends_on,
+            acceptance,
             ..
         } => {
             client
-                .send(ClientMsg::Task {
+                .send(ClientMsg::TaskCreate {
                     text,
                     runner,
                     to,
                     priority,
                     resources,
                     depends_on,
+                    acceptance,
                 })
                 .await
                 .map_err(|error| format!("创建任务写出失败：{error}"))?;
@@ -1616,6 +1677,67 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("缺 acceptance"), "全空白等于没写：{error}");
+    }
+
+    #[test]
+    fn create_rejects_vague_acceptance_even_with_other_valid_checks() {
+        let data = temp_data("vague-acceptance");
+        for vague in [" 「已完成。」 ", "符合要求！", "文件已生成", "ＤＯＮＥ"]
+        {
+            let error = execute(
+                &data,
+                &json!({
+                    "action": "create", "text": "生成清单",
+                    "acceptance": ["out.csv 首行是 id,name", vague]
+                }),
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("第 2 条 acceptance"), "{error}");
+        }
+        assert!(crate::dispatch_log::task::list(&data).is_empty());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_timeout_does_not_mutate_card_and_late_delivery_is_observable() {
+        use crate::dispatch_log::task::{load, on_job, save, JobEvent, TaskRecord, TaskStatus};
+        let data = temp_data("wait-timeout");
+        let id = "1a25watch-1";
+        let card = TaskRecord {
+            id: id.into(),
+            status: TaskStatus::Running,
+            ..Default::default()
+        };
+        save(&data, &card).unwrap();
+        let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
+        assert_eq!(receipt["status"], "unknown");
+        assert_eq!(receipt["task_id"], id);
+        assert_eq!(load(&data, id).unwrap(), card);
+        assert!(
+            execute_async(&data, &json!({"action": "wait", "task_id": id}), Some(id))
+                .await
+                .unwrap_err()
+                .contains("不能等待自己")
+        );
+        on_job(
+            &data,
+            &JobEvent {
+                id,
+                phase: "done",
+                kind: "managed_task",
+                result: "已回报",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let receipt = execute_async(&data, &json!({"action": "wait", "task_id": id}), None)
+            .await
+            .unwrap();
+        assert_eq!(receipt["status"], "done");
+        assert_eq!(receipt["delivery_state"]["execution_delivered"], id);
+        assert_eq!(receipt["delivery_state"]["acceptance_passed"], false);
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

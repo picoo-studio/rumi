@@ -308,12 +308,14 @@ pub(crate) fn continue_request(
         Some(link) => (link.kind, link.r#ref, link.open),
         None => (THREAD_KIND.to_string(), String::new(), String::new()),
     };
+    let mut text = text.to_string();
+    crate::dispatch_log::control::append_return_reference(&mut text, record);
     Ok(ContinueRequest {
         task_id: record.id.clone(),
         kind,
         session_id,
         open,
-        text: text.into(),
+        text,
         previous: record.result.clone(),
     })
 }

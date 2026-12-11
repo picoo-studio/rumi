@@ -460,7 +460,7 @@ impl Inner {
                     queue_changed |= self.hold_task_queue(&task_id);
                     let (queued, note) = self.settle_lost_task(&task_id, &mut requeued_tasks);
                     queue_changed |= queued;
-                    self.archive_card(&job, "paused", &note, false);
+                    self.archive_card(&job, "paused", &note, false, None);
                     changed = true;
                     continue;
                 }
@@ -693,6 +693,9 @@ impl Inner {
             && job.images.is_empty()
             && (self.is_progress_query(&job.asker, job.scope, &job.text)
                 || self.is_progress_query(&job.asker, job.scope, &job.goal))
+            && !self
+                .task_record_for_gate(job)
+                .is_some_and(|record| !record.acceptance.is_empty())
     }
 
     fn is_progress_query(&self, asker: &str, scope: Scope, text: &str) -> bool {
@@ -1137,7 +1140,7 @@ impl Inner {
     }
 
     pub(super) fn archive(&self, job: &Job, phase: &str, result: &str) {
-        self.archive_card(job, phase, result, true);
+        self.archive_card(job, phase, result, true, None);
     }
 
     /// `project_card=false`：只落 job 行与元数据，不动任务卡（卡片去向已由调用方写好）。
@@ -1147,6 +1150,7 @@ impl Inner {
         phase: &str,
         result: &str,
         project_card: bool,
+        acceptance: Option<Vec<String>>,
     ) -> Option<crate::dispatch_log::task::TaskRecord> {
         let ts = now_ms();
         let kind = job_kind(job);
@@ -1165,28 +1169,34 @@ impl Inner {
                             == Some(&owner)
                 })
             });
-        let mut record = (project_card && !self.is_progress_job(job) && !isolated_stop)
-            .then(|| {
-                crate::dispatch_log::task::on_job(
-                    &self.data,
-                    &crate::dispatch_log::task::JobEvent {
-                        id: &job.id,
-                        parent: &job.parent,
-                        from: &job.asker,
-                        runner: &runner,
-                        execution_device: &job.execution_device,
-                        phase,
-                        text: &job.text,
-                        result,
-                        kind,
-                        scope,
-                        submission_id: &job.submission_id,
-                        review: !job.review_of.is_empty(),
-                        ts,
-                    },
-                )
-            })
-            .flatten();
+        let requires_card = acceptance.is_some();
+        let mut record =
+            (project_card && (requires_card || !self.is_progress_job(job)) && !isolated_stop)
+                .then(|| {
+                    crate::dispatch_log::task::on_job_with_acceptance(
+                        &self.data,
+                        &crate::dispatch_log::task::JobEvent {
+                            id: &job.id,
+                            parent: &job.parent,
+                            from: &job.asker,
+                            runner: &runner,
+                            execution_device: &job.execution_device,
+                            phase,
+                            text: &job.text,
+                            result,
+                            kind,
+                            scope,
+                            submission_id: &job.submission_id,
+                            review: !job.review_of.is_empty(),
+                            ts,
+                        },
+                        acceptance,
+                    )
+                })
+                .flatten();
+        if requires_card && record.is_none() {
+            return None;
+        }
         if let Some(record) = &mut record {
             if phase == "queued"
                 && self.jobs.values().any(|other| {
@@ -1374,7 +1384,14 @@ impl Inner {
         depends_on: Vec<String>,
         fallback_reason: Option<String>,
         record: bool,
+        acceptance: Option<Vec<String>>,
     ) -> Result<Option<(String, String)>, String> {
+        if let Some(checks) = &acceptance {
+            if checks.is_empty() {
+                return Err("create 缺 acceptance：本次未建卡".into());
+            }
+            crate::dispatch_log::task::validate_observable_checks(checks)?;
+        }
         let text = text.trim().to_string();
         let runner = runner.trim();
         let resources = match super::scheduler::normalize_resources(resources) {
@@ -1422,6 +1439,7 @@ impl Inner {
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
+        flags.create_acceptance = acceptance;
         flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
@@ -1522,42 +1540,40 @@ impl Inner {
                 MergeOutcome::NotMerged => {}
             }
         }
-        if let Some(job_id) = self.assign(runner, scope, who, to, text, flags) {
-            if let Some(reason) = fallback_reason.as_deref() {
-                self.note_fallback_reason(&job_id, reason);
-            }
-            let task_id =
-                crate::dispatch_log::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
-            if self.silent.contains(name) {
-                let mut payload = serde_json::json!({
-                    "task_id": task_id,
-                    "job_id": job_id,
-                    "phase": "created",
-                    "status": "queued",
-                    "note": "已创建后台任务并开始排队/执行，尚未完成"
-                });
-                if let Some(warning) =
-                    crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
-                {
-                    payload["split_warning"] = serde_json::json!(warning);
-                }
-                self.send_to(
-                    name,
-                    &ServerMsg::Sys {
-                        text: format!(
-                            "{}{}",
-                            crate::agent::tools::task::CREATE_RECEIPT_PREFIX,
-                            payload
-                        ),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                );
-            }
-            return Ok(Some((task_id, job_id)));
+        let job_id = self.assign_checked(runner, scope, who, to, text, flags)?;
+        if let Some(reason) = fallback_reason.as_deref() {
+            self.note_fallback_reason(&job_id, reason);
         }
-        Err("任务未入队".into())
+        let task_id =
+            crate::dispatch_log::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
+        if self.silent.contains(name) {
+            let mut payload = serde_json::json!({
+                "task_id": task_id,
+                "job_id": job_id,
+                "phase": "created",
+                "status": "queued",
+                "note": "已创建后台任务并开始排队/执行，尚未完成"
+            });
+            if let Some(warning) =
+                crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
+            {
+                payload["split_warning"] = serde_json::json!(warning);
+            }
+            self.send_to(
+                name,
+                &ServerMsg::Sys {
+                    text: format!(
+                        "{}{}",
+                        crate::agent::tools::task::CREATE_RECEIPT_PREFIX,
+                        payload
+                    ),
+                    ts: now_ms(),
+                    tag: String::new(),
+                    task_id: String::new(),
+                },
+            );
+        }
+        Ok(Some((task_id, job_id)))
     }
 
     fn merge_similar_task(
@@ -3134,18 +3150,32 @@ impl Inner {
         asker: &str,
         to: Option<String>,
         text: String,
-        mut flags: AskFlags,
+        flags: AskFlags,
     ) -> Option<String> {
+        self.assign_checked(runner, scope, asker, to, text, flags)
+            .ok()
+    }
+
+    fn assign_checked(
+        &mut self,
+        runner: &str,
+        scope: Scope,
+        asker: &str,
+        to: Option<String>,
+        text: String,
+        mut flags: AskFlags,
+    ) -> Result<String, String> {
         // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
         // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
         if flags.chat && flags.review_of.is_empty() && flags.images.is_empty() {
             if let Some(card_id) =
                 self.answer_pending_question(runner, scope, asker, to.as_deref(), &text)
             {
-                return Some(card_id);
+                return Ok(card_id);
             }
         }
-        if flags.review_of.is_empty()
+        if flags.create_acceptance.is_none()
+            && flags.review_of.is_empty()
             && flags.images.is_empty()
             && self.is_progress_query(asker, scope, &text)
         {
@@ -3175,8 +3205,9 @@ impl Inner {
                     self.assignee_rejection(runner)
                 };
                 if let Some(why) = rejection {
-                    self.review_error(asker, &format!("{why}；任务未入队"));
-                    return None;
+                    let message = format!("{why}；任务未入队");
+                    self.review_error(asker, &message);
+                    return Err(message);
                 }
                 String::new()
             }
@@ -3229,8 +3260,13 @@ impl Inner {
         );
         if let Err(message) = self.save_queue() {
             self.jobs.remove(&job_id);
-            self.send_person(asker, &ServerMsg::Err { message });
-            return None;
+            self.send_person(
+                asker,
+                &ServerMsg::Err {
+                    message: message.clone(),
+                },
+            );
+            return Err(message);
         }
         if let Some(event) = self.reviews.get_mut(&review_of) {
             let previous = event.review_id.clone();
@@ -3241,15 +3277,39 @@ impl Inner {
                     self.review_error(asker, &message);
                 }
                 self.reviews.get_mut(&review_of).unwrap().review_id = previous;
-                self.review_error(asker, &format!("回传投递保存失败：{error}"));
-                return None;
+                let message = format!("回传投递保存失败：{error}");
+                self.review_error(asker, &message);
+                return Err(message);
             }
         }
-        self.remember_job(&job_id, "queued", "");
+        if let Some(acceptance) = flags.create_acceptance {
+            let job = &self.jobs[&job_id];
+            let waiting = self.waiting_reason(job);
+            if self
+                .archive_card(
+                    job,
+                    "queued",
+                    waiting.as_deref().unwrap_or(""),
+                    true,
+                    Some(acceptance),
+                )
+                .is_none()
+            {
+                self.jobs.remove(&job_id);
+                if let Err(message) = self.save_queue() {
+                    self.review_error(asker, &message);
+                }
+                let message = "任务卡或验收清单保存失败，未派发";
+                self.review_error(asker, message);
+                return Err(message.into());
+            }
+        } else {
+            self.remember_job(&job_id, "queued", "");
+        }
         let runner = shown_runner(self.jobs.get(&job_id).unwrap());
         self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
         self.schedule();
-        Some(job_id)
+        Ok(job_id)
     }
 
     pub(super) fn launch(&mut self, id: &str) {
@@ -3540,6 +3600,7 @@ impl Inner {
             crate::dispatch_log::phase_name(phase),
             archive_detail.unwrap_or(&text),
             true,
+            None,
         );
         let rejected = record.as_ref().filter(|record| {
             phase == Phase::Done
@@ -4512,7 +4573,14 @@ impl Inner {
 fn unsettled_card_report(record: &crate::dispatch_log::task::TaskRecord) -> String {
     let status = record.status.as_str();
     let reason = crate::dispatch_log::task::completion_error(record).unwrap_or("任务尚未结案");
-    format!("本轮未结案：{}（{status}）｜{reason}", record.id)
+    let reference = record.verification_return().map_or_else(
+        || format!("completion:{}", record.id),
+        |reference| reference.to_string(),
+    );
+    format!(
+        "本轮未结案：{}（{status}）｜{reason}｜引用：{reference}",
+        record.id
+    )
 }
 
 /// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。
