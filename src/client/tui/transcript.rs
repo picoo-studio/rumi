@@ -1892,7 +1892,6 @@ impl<'a> RefCheck<'a> {
         self.note_cache.insert(name.to_owned(), missing);
         missing
     }
-
 }
 
 fn annotate_missing_refs(

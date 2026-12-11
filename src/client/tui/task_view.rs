@@ -103,6 +103,22 @@ pub(super) fn priority_meta(priority: i32) -> String {
     format!("优先级 {}（{}）", tier.code(), tier.note())
 }
 
+fn flat_title(raw: &str) -> String {
+    let mut parts = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    let mut out = String::new();
+    while let Some(part) = parts.next() {
+        out.push_str(part);
+        if parts.peek().is_some() {
+            out.push(' ');
+        }
+    }
+    out
+}
+
 /// 详情的一行，按层次着色（tasks.rs 负责配色）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Detail {
@@ -669,12 +685,12 @@ pub(super) fn detail(
         })
         .or_else(|| steps.last().map(|s| s.n));
     let target_visible = true;
-    let title = task.title.trim();
+    let title = flat_title(&task.title);
     let mut out = Vec::new();
     let display_title = if task.status.trim().is_empty() {
-        title.to_string()
+        title.clone()
     } else {
-        format!("{title} · {}", task.status)
+        format!("{} · {}", title, task.status)
     };
     out.push(Detail::Title(display_title));
     // 优先级与上下文并入顶部字段：紧跟标题、压在目标段之前，选卡时先看到判据。
@@ -686,7 +702,7 @@ pub(super) fn detail(
         top_meta.push_str(context_label);
     }
     out.push(Detail::Meta(top_meta));
-    goal(&mut out, title, task.goal.trim());
+    goal(&mut out, &title, task.goal.trim());
     let additions: Vec<_> = out
         .iter()
         .filter_map(|line| match line {
@@ -1168,6 +1184,18 @@ mod tests {
             matches!(out.get(title + 1), Some(Detail::Meta(text))
                 if text.starts_with("优先级 ") && !text.contains('·') && !text.contains("上下文")),
             "上下文为空时只出优先级：{out:?}"
+        );
+    }
+
+    #[test]
+    fn multiline_title_is_flattened_in_detail_title() {
+        let mut task = card("前半段");
+        task.title = "前半段\n后半段".into();
+        task.status = "inflight".into();
+        let out = detail(&task, &[], None, "", true);
+        assert!(
+            out.iter().any(|row| matches!(row, Detail::Title(text) if text == "前半段 后半段 · inflight")),
+            "{out:?}"
         );
     }
 

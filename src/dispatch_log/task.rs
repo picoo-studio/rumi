@@ -25,6 +25,7 @@ pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
 const VERIFY_MISSING_REASON: &str = "验收依据未逐条回报，不能标记完成";
 const VERIFY_REPAIR_INSTRUCTION: &str =
     "修复指令：退回后先用工具补验，再按卡上 acceptance 提交 verify；未通过的验收项必须提供新证据，不能只重抄验收原文";
+const VERIFY_ESCALATE_THRESHOLD: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -468,6 +469,8 @@ pub struct TaskRecord {
     pub verification_repair_job: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub verification_rejected_ms: u64,
+    /// Consecutive completion-gate failures in current repair loop.
+    pub verification_repair_failures: u32,
     /// Escalated to orchestrator after repeated missing verification.
     pub needs_orchestrator: bool,
     pub refs: Vec<String>,
@@ -1616,24 +1619,45 @@ fn acceptance_error(checks: &[String], results: &[AcceptanceResult]) -> Option<&
 }
 
 fn verification_repair_note(reason: &str) -> String {
-    format!("完成被退回暂停：{reason}\n{VERIFY_REPAIR_INSTRUCTION}")
+    format!(
+        "完成被退回暂停：{reason}\n{VERIFY_REPAIR_INSTRUCTION}\n{}",
+        verification_missing_payload(reason)
+    )
 }
 
 fn verification_escalation_note(reason: &str) -> String {
     format!(
-        "验收修复仍缺失，已升级编排席：{reason}\n自动续跑已熔断（needs_orchestrator=true）；请编排席介入后再决定是否 start"
+        "验收修复仍缺失，已升级编排席：{reason}\n自动续跑已熔断（needs_orchestrator=true）；请编排席介入后再决定是否 start\n{}",
+        verification_missing_payload(reason)
     )
 }
 
 pub(crate) fn keep_verification_repair_context(rec: &TaskRecord) -> bool {
-    rec.verification_repair_attempted
+    rec.verification_repair_attempted || rec.verification_repair_failures > 0
 }
 
 pub(crate) fn reset_verification_repair(rec: &mut TaskRecord) {
     rec.verification_repair_attempted = false;
     rec.verification_repair_job.clear();
     rec.verification_rejected_ms = 0;
+    rec.verification_repair_failures = 0;
     rec.needs_orchestrator = false;
+}
+
+fn seed_acceptance_draft(rec: &mut TaskRecord) {
+    if rec.acceptance.is_empty() {
+        return;
+    }
+    rec.acceptance_result =
+        rumi_core::protocol::acceptance_checks(&rec.acceptance, &rec.acceptance_result);
+}
+
+fn verification_missing_payload(reason: &str) -> String {
+    let payload = serde_json::json!({
+        "type": "verify_missing",
+        "reason": reason,
+    });
+    format!("验收缺口(JSON)：{}", payload)
 }
 
 fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
@@ -2100,6 +2124,12 @@ pub(crate) fn unsupported_completion(
     if claims.is_empty() {
         return None;
     }
+    if owner(data, job_id)
+        .and_then(|task_id| load(data, &task_id))
+        .is_some_and(|rec| !rec.acceptance_result.is_empty() && completion_error(&rec).is_none())
+    {
+        return None;
+    }
     let events = read_tool_events(data, job_id);
     claims.into_iter().find_map(|(claim, action, operations)| {
         (!events.iter().any(|event| {
@@ -2402,23 +2432,26 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                 {
                     if rec.verification_repair_job == ev.id {
                         rec.status
-                    } else if !rec.verification_repair_attempted {
+                    } else {
+                        seed_acceptance_draft(&mut rec);
                         rec.verification_repair_attempted = true;
                         rec.verification_repair_job = ev.id.to_string();
                         rec.verification_rejected_ms = next_event_ts();
-                        rec.needs_orchestrator = false;
-                        let note = verification_repair_note(reason);
-                        rec.result = super::task_fold::with_note(&rec.result, &note);
-                        append_log(data, &rec.id, "verify", None, ev.id, &note);
-                        TaskStatus::Paused
-                    } else {
-                        rec.needs_orchestrator = true;
-                        rec.verification_repair_job = ev.id.to_string();
-                        rec.verification_rejected_ms = next_event_ts();
-                        let note = verification_escalation_note(reason);
-                        rec.result = super::task_fold::with_note(&rec.result, &note);
-                        append_log(data, &rec.id, "verify_escalated", None, ev.id, &note);
-                        TaskStatus::Blocked
+                        rec.verification_repair_failures =
+                            rec.verification_repair_failures.saturating_add(1);
+                        if rec.verification_repair_failures < VERIFY_ESCALATE_THRESHOLD {
+                            rec.needs_orchestrator = false;
+                            let note = verification_repair_note(reason);
+                            rec.result = super::task_fold::with_note(&rec.result, &note);
+                            append_log(data, &rec.id, "verify", None, ev.id, &note);
+                            TaskStatus::Paused
+                        } else {
+                            rec.needs_orchestrator = true;
+                            let note = verification_escalation_note(reason);
+                            rec.result = super::task_fold::with_note(&rec.result, &note);
+                            append_log(data, &rec.id, "verify_escalated", None, ev.id, &note);
+                            TaskStatus::Blocked
+                        }
                     }
                 }
                 Some(reason) => {
@@ -3815,6 +3848,64 @@ mod requirement_merge_tests {
 }
 
 #[cfg(test)]
+mod completion_claim_guard_tests {
+    use super::{link, save, unsupported_completion, AcceptanceResult, TaskRecord, TaskStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-claim-guard-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    #[test]
+    fn verified_task_skips_completion_claim_guard() {
+        let dir = scratch("verified");
+        let task_id = "1a-claim-verified";
+        let job_id = "job-claim-verified";
+        let mut rec = TaskRecord {
+            id: task_id.into(),
+            status: TaskStatus::Running,
+            acceptance: vec!["甲项".into()],
+            acceptance_result: vec![AcceptanceResult {
+                text: "甲项".into(),
+                result: "pass".into(),
+                evidence: "已有证据".into(),
+                step: 0,
+            }],
+            ..Default::default()
+        };
+        rec.updated_ms = 1;
+        save(&dir, &rec).expect("写卡");
+        link(&dir, job_id, task_id);
+        assert_eq!(
+            unsupported_completion(&dir, job_id, "已写入并完成"),
+            None,
+            "已通过验收的卡不应再被声明回执门禁覆盖"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_task_still_requires_tool_receipt() {
+        let dir = scratch("unverified");
+        let task_id = "1a-claim-unverified";
+        let job_id = "job-claim-unverified";
+        let rec = TaskRecord {
+            id: task_id.into(),
+            status: TaskStatus::Running,
+            acceptance: vec!["甲项".into()],
+            ..Default::default()
+        };
+        save(&dir, &rec).expect("写卡");
+        link(&dir, job_id, task_id);
+        assert_eq!(unsupported_completion(&dir, job_id, "已写入并完成"), Some("写入"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod verify_without_steps_tests {
     use super::{apply_acceptance_results, save, TaskRecord, TaskStatus};
     use rumi_core::protocol::{AcceptanceResult, StepStatus, TaskStep};
@@ -3998,10 +4089,14 @@ mod verification_repair_loop_tests {
         let rec = load(&dir, id).expect("读卡");
         assert_eq!(rec.status, TaskStatus::Paused);
         assert!(rec.verification_repair_attempted);
+        assert_eq!(rec.verification_repair_failures, 1);
         assert_eq!(rec.verification_repair_job, id);
+        assert_eq!(rec.acceptance_result.len(), 1, "首轮失败应补齐验收草稿");
+        assert_eq!(rec.acceptance_result[0].result, "unverified");
         let log = std::fs::read_to_string(dir.join("log/task").join(format!("{id}.log")))
             .expect("读日志");
         assert_eq!(log.matches("完成被退回暂停").count(), 1);
+        assert!(log.contains("验收缺口(JSON)："));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4040,6 +4135,7 @@ mod verification_repair_loop_tests {
         let id = "1a25repair-up2";
         let mut rec = base_card(id);
         rec.verification_repair_attempted = true;
+        rec.verification_repair_failures = 1;
         rec.status = TaskStatus::Running;
         save(&dir, &rec).expect("写卡");
 
@@ -4057,10 +4153,35 @@ mod verification_repair_loop_tests {
         let upgraded = load(&dir, id).expect("读升级后卡");
         assert_eq!(upgraded.status, TaskStatus::Blocked);
         assert!(upgraded.needs_orchestrator);
+        assert_eq!(upgraded.verification_repair_failures, 2);
         assert!(
             upgraded.result.contains("needs_orchestrator=true"),
             "卡上要可见熔断标记"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_missing_verify_stays_paused_without_orchestrator() {
+        let dir = scratch("pause-first");
+        let id = "1a25repair-first";
+        save(&dir, &base_card(id)).expect("写卡");
+        on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                result: "本轮完成",
+                kind: "managed_task",
+                ts: 1,
+                ..JobEvent::default()
+            },
+        )
+        .expect("首轮 done");
+        let rec = load(&dir, id).expect("读卡");
+        assert_eq!(rec.status, TaskStatus::Paused);
+        assert!(!rec.needs_orchestrator);
+        assert_eq!(rec.verification_repair_failures, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
