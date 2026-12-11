@@ -3161,9 +3161,27 @@ pub fn apply_acceptance_results(
         .iter()
         .map(|check| normalize_check(check))
         .collect();
+    if checks.is_empty() && !results.is_empty() {
+        return Err("核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task update 补写".into());
+    }
     for result in &results {
         if !checks.contains(&normalize_check(&result.text)) {
-            return Err("核对结果包含未约定验收项".into());
+            let acceptance_preview = rec
+                .acceptance
+                .iter()
+                .take(5)
+                .map(std::string::String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let detail = if acceptance_preview.is_empty() {
+                format!("核对结果包含未约定验收项：{}\n该卡验收 0 项，先用 rumi_task update 补写", result.text)
+            } else {
+                format!(
+                    "核对结果包含未约定验收项：{}\n该卡验收项原文清单（最多 5 条）：\n{}",
+                    result.text, acceptance_preview
+                )
+            };
+            return Err(detail);
         }
     }
     if rec.steps.is_empty() {
@@ -4145,6 +4163,44 @@ mod verify_without_steps_tests {
         let after = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 1)])
             .expect("指到已有步骤该受理");
         assert_eq!(after.acceptance_result.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mismatch_acceptance_reports_input_and_card_acceptance_preview() {
+        let dir = scratch("mismatch-preview");
+        let mut rec = card(&dir, "mismatch-preview", Vec::new());
+        rec.acceptance = vec![
+            "甲项原文".into(),
+            "乙项原文".into(),
+            "丙项原文".into(),
+            "丁项原文".into(),
+            "戊项原文".into(),
+            "己项原文".into(),
+        ];
+        save(&dir, &rec).unwrap();
+        let error = apply_acceptance_results(&dir, &rec.id, vec![result("写错的验收项", 0)])
+            .expect_err("验收项文本不一致应拒绝");
+        assert!(error.contains("核对结果包含未约定验收项：写错的验收项"));
+        assert!(error.contains("该卡验收项原文清单（最多 5 条）："));
+        assert!(error.contains("甲项原文"));
+        assert!(error.contains("戊项原文"));
+        assert!(!error.contains("己项原文"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_acceptance_card_returns_specific_hint() {
+        let dir = scratch("zero-acceptance");
+        let mut rec = card(&dir, "zero-acceptance", Vec::new());
+        rec.acceptance.clear();
+        save(&dir, &rec).unwrap();
+        let error = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 0)])
+            .expect_err("卡上没有验收项应给出补写提示");
+        assert_eq!(
+            error,
+            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task update 补写"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
