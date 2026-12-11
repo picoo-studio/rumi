@@ -25,9 +25,19 @@ use super::*;
 /// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
 enum MergeOutcome {
     NotMerged,
-    Merged,
+    Merged(String),
     /// 原卡已达 1 次合并上限：新建卡，正文标注不并入原卡。
     Split(String),
+}
+
+pub(super) enum StartIndependentOutcome {
+    Created {
+        task_id: String,
+    },
+    Reused {
+        task_id: String,
+        phase: &'static str,
+    },
 }
 
 struct TaskJobView {
@@ -966,19 +976,26 @@ impl Inner {
         text: &str,
         images: &[Image],
         submission_id: &str,
-    ) -> bool {
+    ) -> Option<String> {
         const RECENT_MS: u64 = 60_000;
-        let duplicate = self.jobs.values().any(|job| {
-            job.life == Life::Inflight
-                && shown_runner(job) == runner
-                && job.scope == scope
-                && (scope == Scope::Room || (job.asker == asker && job.to.as_deref() == to))
-                && job.text == text
-                && job.images == images
-                && job.accepted_ms != 0
-                && now_ms().saturating_sub(job.accepted_ms) < RECENT_MS
-        });
-        if duplicate {
+        let duplicate = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Inflight
+                    && shown_runner(job) == runner
+                    && job.scope == scope
+                    && (scope == Scope::Room || (job.asker == asker && job.to.as_deref() == to))
+                    && job.text == text
+                    && job.images == images
+                    && job.accepted_ms != 0
+                    && now_ms().saturating_sub(job.accepted_ms) < RECENT_MS
+            })
+            .max_by_key(|job| job.accepted_ms)
+            .map(|job| {
+                crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or(job.id.clone())
+            });
+        if duplicate.is_some() {
             // A rejected submission is not an alias or continuation of the existing job.
             self.publish(
                 &ServerMsg::Prog {
@@ -1385,7 +1402,7 @@ impl Inner {
         fallback_reason: Option<String>,
         record: bool,
         acceptance: Option<Vec<String>>,
-    ) -> Result<Option<(String, String)>, String> {
+    ) -> Result<StartIndependentOutcome, String> {
         if let Some(checks) = &acceptance {
             if checks.is_empty() {
                 return Err("create 缺 acceptance：本次未建卡".into());
@@ -1488,7 +1505,7 @@ impl Inner {
             }
         }
         flags.submission_id = submission_id;
-        if self.duplicate_submission(
+        if let Some(task_id) = self.duplicate_submission(
             runner,
             scope,
             who,
@@ -1497,20 +1514,27 @@ impl Inner {
             &[],
             &flags.submission_id,
         ) {
-            return Ok(None);
+            return Ok(StartIndependentOutcome::Reused {
+                task_id,
+                phase: "duplicate",
+            });
         }
         if chat {
             // 正文点名了一张正在跑的卡：直接插进那一轮，不另起轮次。
             if let Some(job_id) = self.inflight_card_in(&text) {
                 self.attach_chat_followup(&job_id, who, &text);
-                return Ok(Some((job_id.clone(), job_id)));
+                return Ok(StartIndependentOutcome::Created {
+                    task_id: job_id.clone(),
+                });
             }
             // 同一 session 已有一轮对话在跑：不再让新消息排队等它，先把那一轮快照成
             // 任务卡让位，新消息立刻另起一轮。让位不成立时才回到「插进那一轮」。
             if let Some(job_id) = self.running_chat_job(runner, scope, who, to.as_deref()) {
                 if self.yield_chat_lane(&job_id, who, &text).is_none() {
                     self.attach_chat_followup(&job_id, who, &text);
-                    return Ok(Some((job_id.clone(), job_id)));
+                    return Ok(StartIndependentOutcome::Created {
+                        task_id: job_id.clone(),
+                    });
                 }
             }
         }
@@ -1532,7 +1556,12 @@ impl Inner {
                 &text,
                 &flags.submission_id,
             ) {
-                MergeOutcome::Merged => return Ok(None),
+                MergeOutcome::Merged(task_id) => {
+                    return Ok(StartIndependentOutcome::Reused {
+                        task_id,
+                        phase: "merged",
+                    });
+                }
                 // 合并上限：原卡已经并过一次，这次另建卡并在正文里写明不并入谁。
                 MergeOutcome::Split(original) => {
                     text = format!("{text}\n\n不并入 {original}（原卡已有 1 次合并）");
@@ -1573,7 +1602,7 @@ impl Inner {
                 },
             );
         }
-        Ok(Some((task_id, job_id)))
+        Ok(StartIndependentOutcome::Created { task_id })
     }
 
     fn merge_similar_task(
@@ -1626,7 +1655,7 @@ impl Inner {
             Ok(record) => record,
             Err(message) => {
                 self.send_to(session, &ServerMsg::Err { message });
-                return MergeOutcome::Merged;
+                return MergeOutcome::Merged(record.id.clone());
             }
         };
 
@@ -1658,7 +1687,7 @@ impl Inner {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
                 self.send_to(session, &ServerMsg::Err { message });
-                return MergeOutcome::Merged;
+                return MergeOutcome::Merged(record.id.clone());
             }
             self.remember_job(&id, "queued", "");
         } else {
@@ -1697,7 +1726,7 @@ impl Inner {
                 if let Err(error) = task::save(&self.data, &previous) {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
-                return MergeOutcome::Merged;
+                return MergeOutcome::Merged(record.id.clone());
             }
         }
 
@@ -1739,7 +1768,7 @@ impl Inner {
             self.send_person(peer, &message);
         }
         self.publish_tasks();
-        MergeOutcome::Merged
+        MergeOutcome::Merged(record.id)
     }
 
     pub(super) fn answer_task(

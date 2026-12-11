@@ -2,6 +2,7 @@
 //! 职责分段：路由决策、离线队列、runner 心跳/分片回放。
 
 use super::*;
+use crate::hub::jobs::StartIndependentOutcome;
 
 fn verify_receipt(id: &str, record: &crate::dispatch_log::task::TaskRecord) -> ServerMsg {
     ServerMsg::Sys {
@@ -837,35 +838,39 @@ impl Inner {
                 } else {
                     runner
                 };
-                let (task_id, _) = self
-                    .start_independent(
-                        super::types::HUB_CHAT_HOST,
-                        who,
-                        text,
-                        runner,
-                        to,
-                        false,
-                        priority,
-                        resources,
-                        depends_on,
-                        None,
-                        false,
-                        Some(acceptance),
-                    )?
-                    .ok_or("任务已并入现有任务，未新建任务")?;
-                let mut out = serde_json::json!({
-                    "task_id": task_id,
-                    "phase": "created",
-                    "status": "queued",
-                    "note": "已创建后台任务并开始排队/执行，尚未完成"
-                });
-                // 尺寸门禁只提醒：卡照建，回执里带一行「建议拆：…」。
-                if let Some(warning) =
-                    crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
-                {
-                    out["split_warning"] = serde_json::json!(warning);
+                match self.start_independent(
+                    super::types::HUB_CHAT_HOST,
+                    who,
+                    text,
+                    runner,
+                    to,
+                    false,
+                    priority,
+                    resources,
+                    depends_on,
+                    None,
+                    false,
+                    Some(acceptance),
+                )? {
+                    StartIndependentOutcome::Created { task_id, .. } => {
+                        let mut out = serde_json::json!({
+                            "task_id": task_id,
+                            "phase": "created",
+                            "status": "queued",
+                            "note": "已创建后台任务并开始排队/执行，尚未完成"
+                        });
+                        // 尺寸门禁只提醒：卡照建，回执里带一行「建议拆：…」。
+                        if let Some(warning) =
+                            crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
+                        {
+                            out["split_warning"] = serde_json::json!(warning);
+                        }
+                        Ok(out)
+                    }
+                    StartIndependentOutcome::Reused { task_id, phase } => {
+                        Ok(self.reused_create_receipt(&task_id, phase))
+                    }
                 }
-                Ok(out)
             }
             crate::agent::tools::task::TaskToolRequest::Handoff {
                 task_id,
@@ -1837,15 +1842,9 @@ impl Inner {
                     None,
                 );
                 if ask
-                    && self.duplicate_submission(
-                        &runner,
-                        Scope::Room,
-                        &who,
-                        None,
-                        &text,
-                        &images,
-                        &id,
-                    )
+                    && self
+                        .duplicate_submission(&runner, Scope::Room, &who, None, &text, &images, &id)
+                        .is_some()
                 {
                     return name.to_string();
                 }
@@ -1929,15 +1928,9 @@ impl Inner {
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
                 if ask
-                    && self.duplicate_submission(
-                        &to,
-                        Scope::Dm,
-                        &who,
-                        Some(&to),
-                        &text,
-                        &images,
-                        &id,
-                    )
+                    && self
+                        .duplicate_submission(&to, Scope::Dm, &who, Some(&to), &text, &images, &id)
+                        .is_some()
                 {
                     return name.to_string();
                 }
@@ -2129,7 +2122,33 @@ impl Inner {
         who.to_string()
     }
 
-    /// 静默连接（任务执行中的 rumi_task 工具）建任务；成功回执由 start_independent 发出。
+    fn reused_create_receipt(&self, task_id: &str, phase: &str) -> serde_json::Value {
+        serde_json::json!({
+            "task_id": task_id,
+            "phase": phase,
+            "duplicate_of": task_id,
+            "duplicate_hint": "先 show 该卡判断续跑",
+            "note": format!("未新建任务，已指向现有任务 {task_id}；先 show 该卡判断续跑")
+        })
+    }
+
+    fn send_silent_create_receipt(&mut self, name: &str, payload: serde_json::Value) {
+        self.send_to(
+            name,
+            &ServerMsg::Sys {
+                text: format!(
+                    "{}{}",
+                    crate::agent::tools::task::CREATE_RECEIPT_PREFIX,
+                    payload
+                ),
+                ts: now_ms(),
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
+    }
+
+    /// 静默连接（任务执行中的 rumi_task 工具）建任务；回执统一走 CREATE_RECEIPT_PREFIX。
     #[allow(clippy::too_many_arguments)]
     fn create_task_from_silent(
         &mut self,
@@ -2182,8 +2201,11 @@ impl Inner {
             false,
             Some(acceptance),
         )? {
-            Some(_) => Ok(()),
-            None => Err("任务已并入现有任务，未新建任务".into()),
+            StartIndependentOutcome::Created { .. } => Ok(()),
+            StartIndependentOutcome::Reused { task_id, phase } => {
+                self.send_silent_create_receipt(name, self.reused_create_receipt(&task_id, phase));
+                Ok(())
+            }
         }
     }
 
@@ -3240,6 +3262,34 @@ mod relay_record_tests {
         assert!(crate::dispatch_log::task::load(&inner.data, task_id).is_some());
     }
 
+    #[test]
+    fn tool_create_returns_merged_receipt_with_duplicate_of() {
+        let mut inner = scratch_inner("tool-create-merged-receipt");
+        let first = create(&mut inner, "核对这段任务正文是否会并入", None);
+        let first_id = first["task_id"].as_str().unwrap().to_string();
+        let second = create(&mut inner, "核对这段任务正文是否会并入", None);
+        assert_eq!(second["phase"], "merged");
+        assert_eq!(second["duplicate_of"], first_id);
+        assert_eq!(second["task_id"], second["duplicate_of"]);
+        assert_eq!(second["duplicate_hint"], "先 show 该卡判断续跑");
+    }
+
+    #[test]
+    fn tool_create_returns_duplicate_receipt_with_duplicate_of() {
+        let mut inner = scratch_inner("tool-create-duplicate-receipt");
+        let first = create(&mut inner, "60 秒内重复提交这段正文", None);
+        let first_id = first["task_id"].as_str().unwrap().to_string();
+        let job = inner.jobs.values_mut().next().expect("应有在跑任务");
+        job.life = Life::Inflight;
+        job.accepted_ms = now_ms();
+
+        let second = create(&mut inner, "60 秒内重复提交这段正文", None);
+        assert_eq!(second["phase"], "duplicate");
+        assert_eq!(second["duplicate_of"], first_id);
+        assert_eq!(second["task_id"], second["duplicate_of"]);
+        assert_eq!(second["duplicate_hint"], "先 show 该卡判断续跑");
+    }
+
     /// 用户手打的 `Talk` 仍照旧落库，正文与 tag 与改动前一致。
     #[test]
     fn manual_talk_still_records_line() {
@@ -3261,7 +3311,13 @@ mod relay_record_tests {
                 None,
             )
             .expect("手打消息应成功");
-        assert!(created.is_some(), "手打消息应建卡");
+        assert!(
+            matches!(
+                created,
+                crate::hub::jobs::StartIndependentOutcome::Created { .. }
+            ),
+            "手打消息应建卡"
+        );
         assert_eq!(inner.room.len(), 1, "手打消息仍要落进房间历史");
         match inner.room.front().expect("应有一条记录") {
             Hist::Msg {
