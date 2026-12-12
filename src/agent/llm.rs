@@ -1401,6 +1401,20 @@ fn copilot_tools_enabled(opts: &Opts) -> bool {
     opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind)
 }
 
+fn copilot_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(), String> {
+    use crate::security::perm::{self, Lane, Policy};
+
+    if !copilot_tools_enabled(opts) {
+        return Ok(());
+    }
+    if let Policy::Broken { message } = perm::load(data, Lane::Task) {
+        return Err(format!(
+            "执行器工具权限配置无效：{message}；请在执行设备修正后续跑"
+        ));
+    }
+    Ok(())
+}
+
 fn copilot_mcp_config(opts: &Opts) -> Option<&str> {
     opts.mcp_config
         .as_deref()
@@ -2250,6 +2264,8 @@ impl Engine {
         started: Instant,
         resume: Option<&str>,
     ) -> Result<String, String> {
+        copilot_permissions_preflight(opts, crate::data_dir())
+            .map_err(|error| startup_error(opts, started, error))?;
         if let Some(rec) = &opts.rec {
             let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
             rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
@@ -3538,6 +3554,38 @@ mod tests {
         assert!(copilot_tools_enabled(&opts));
         assert_eq!(copilot_mcp_config(&opts), Some("configured MCP"));
         assert!(turn_params("test", &opts).get("availableTools").is_none());
+    }
+
+    #[test]
+    fn copilot_preflight_reports_missing_task_allow_without_falling_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-copilot-permissions-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let config = dir.join(crate::config::CONFIG_FILE);
+        std::fs::write(dir.join(crate::security::perm::FILE_NAME), r#"["read"]"#).unwrap();
+        std::fs::write(&config, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
+
+        let mut opts = Opts::for_test();
+        opts.kind = "bot";
+        opts.allow_tools = true;
+        let error = copilot_permissions_preflight(&opts, Some(&dir)).unwrap_err();
+        assert!(error.contains(crate::config::CONFIG_FILE), "{error}");
+        assert!(error.contains("task.allow"), "{error}");
+
+        opts.kind = "chat";
+        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_ok());
+        opts.kind = "continue";
+        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_err());
+
+        std::fs::write(
+            config,
+            r#"{"permissions":{"session":{"allow":["read"]},"task":{"allow":["read"]}}}"#,
+        )
+        .unwrap();
+        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// copilot 的 bin 是裸名，启动时按 PATH 解析，不看大小写与空白。

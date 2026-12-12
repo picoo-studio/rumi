@@ -183,6 +183,11 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
     }
     let key = lane.config_key();
     let Some(config) = root.get(key) else {
+        if !root.contains_key("allow") {
+            return Policy::Broken {
+                message: format!("缺少 {key}.allow 或共享 allow 字符串数组"),
+            };
+        }
         return parse_value(value);
     };
     let Some(allow) = config
