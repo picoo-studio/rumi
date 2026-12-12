@@ -813,14 +813,16 @@ impl Inner {
         if list.is_empty() {
             self.followups.remove(job_id);
         }
-        crate::dispatch_log::task::append_log(
-            &self.data,
-            &item.task_id,
-            "followup_injected",
-            None,
-            &item.id,
-            "",
-        );
+        if !item.chat {
+            crate::dispatch_log::task::append_log(
+                &self.data,
+                &item.task_id,
+                "followup_injected",
+                None,
+                &item.id,
+                "",
+            );
+        }
     }
 
     /// 对话线：把新话插进同一 session 正在跑的那一轮，不另开 job。
@@ -865,7 +867,7 @@ impl Inner {
         } else {
             runner
         };
-        let note = format!("这条消息已插入 {shown} 进行中的这一轮");
+        let note = format!("这条消息已排入 {shown} 的当前会话：等下一次推理；若本轮结束则接续");
         if scope == Scope::Room {
             self.note(&note);
         } else {
@@ -879,29 +881,22 @@ impl Inner {
         }
     }
 
-    /// 本轮结束前没来得及插入的追问：在同一任务线上再续跑一轮，不丢。
+    /// 本轮未确认注入的追问，按原会话或任务合并续接。
     pub(super) fn requeue_followups(&mut self, leftovers: Vec<PendingFollowup>) {
         let mut groups: Vec<(String, String, Vec<PendingFollowup>)> = Vec::new();
+        let mut chats: Vec<PendingFollowup> = Vec::new();
         for item in leftovers {
             if item.chat {
-                // 对话线的追问不挂任务线：另起一轮对话，原文带上。
-                let mut flags = AskFlags::task(None);
-                flags.task = false;
-                flags.managed = false;
-                flags.chat = true;
-                flags.submission_id = format!("chat-followup:{}", nid());
-                if self
-                    .assign(
-                        &item.runner,
-                        item.scope,
-                        &item.who,
-                        item.to.clone(),
-                        item.text.clone(),
-                        flags,
-                    )
-                    .is_none()
-                {
-                    crate::log_err(&self.data, &format!("对话追问没能另起一轮：{}", item.text));
+                if let Some(first) = chats.iter_mut().find(|first| {
+                    first.runner == item.runner
+                        && first.scope == item.scope
+                        && first.to == item.to
+                        && first.who == item.who
+                }) {
+                    first.text.push_str("\n\n");
+                    first.text.push_str(&item.text);
+                } else {
+                    chats.push(item);
                 }
                 continue;
             }
@@ -911,6 +906,24 @@ impl Inner {
             {
                 Some((_, _, items)) => items.push(item),
                 None => groups.push((item.task_id.clone(), item.who.clone(), vec![item])),
+            }
+        }
+        for item in chats {
+            let mut flags = AskFlags::task(None);
+            flags.chat = true;
+            flags.submission_id = format!("chat-followup:{}", nid());
+            if let Err(message) = self.assign_checked(
+                &item.runner,
+                item.scope,
+                &item.who,
+                item.to,
+                item.text,
+                flags,
+            ) {
+                crate::log_err(
+                    &self.data,
+                    &format!("会话 {} 未注入的追问续接失败：{message}", item.task_id),
+                );
             }
         }
         for (task_id, who, items) in groups {
@@ -3093,13 +3106,185 @@ mod relay_record_tests {
             local_job_tx,
             local_job_cancels: HashMap::new(),
             followups: HashMap::new(),
-            yield_cards: HashMap::new(),
             data: dir,
             seq: 1,
             machine: Vec::new(),
             last_prune_ms: 0,
             cron_deferred: HashMap::new(),
         }
+    }
+
+    fn room_ask(id: &str, text: &str) -> ClientMsg {
+        ClientMsg::Say {
+            text: text.into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+            id: id.into(),
+        }
+    }
+
+    fn active_chat(inner: &mut Inner) -> String {
+        inner.on_client("smc", room_ask("chat-start", "整理会话里的资料"));
+        let job = inner.jobs.values_mut().next().expect("chat job");
+        job.life = Life::Inflight;
+        job.id.clone()
+    }
+
+    #[tokio::test]
+    async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
+        use crate::agent::{followup, llm, local_model::ChatConfig, rig_loop};
+        use tokio::{sync::oneshot, time::timeout};
+
+        let mut inner = scratch_inner("stacked-rig");
+        let id = active_chat(&mut inner);
+        assert_eq!(job_host(&inner.jobs[&id]), HUB_CHAT_HOST);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = inner.data.join("test.key");
+        std::fs::write(&key, "mock-key").unwrap();
+        let config = ChatConfig {
+            url: format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+            key_file: key.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let (calls_tx, mut calls) = mpsc::channel::<(Value, oneshot::Sender<Value>)>(2);
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let calls_tx = calls_tx.clone();
+                    async move {
+                        let (reply, response) = oneshot::channel();
+                        calls_tx.send((body, reply)).await.unwrap();
+                        axum::Json(response.await.unwrap())
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut opts = llm::Opts::for_test();
+        opts.cwd = inner.data.clone();
+        opts.allow_tools = true;
+        opts.source_job_id = Some(id.clone());
+        opts.prompt = inner.jobs[&id].text.clone();
+        let (ev_tx, mut events) = mpsc::channel(64);
+        let (_cancel_tx, mut cancel) = tokio::sync::watch::channel(false);
+        let run =
+            tokio::spawn(async move { rig_loop::run(&opts, &ev_tx, &mut cancel, &config).await });
+        let response = |message: Value, finish_reason: &str| {
+            json!({
+                "id": "test", "object": "chat.completion", "created": 1, "model": "mock",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}]
+            })
+        };
+        let wait = std::time::Duration::from_secs(10);
+        let (first, reply) = timeout(wait, calls.recv()).await.unwrap().unwrap();
+        let followup = "补充：只看刚才那一份";
+        assert!(!first["messages"].to_string().contains(followup));
+        inner.on_client("smc", room_ask("chat-followup", followup));
+        inner.on_client("smc", room_ask("chat-followup", followup));
+        assert_eq!(inner.jobs.len(), 1);
+        assert_eq!(inner.followups[&id].len(), 1);
+        reply
+            .send(response(
+                json!({
+                    "role": "assistant", "content": null,
+                    "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"list","arguments":"{}"}}]
+                }),
+                "tool_calls",
+            ))
+            .unwrap();
+
+        let (second, reply) = timeout(wait, calls.recv()).await.unwrap().unwrap();
+        assert_eq!(second["messages"].to_string().matches(followup).count(), 1);
+        reply
+            .send(response(
+                json!({"role":"assistant", "content":"完成"}),
+                "stop",
+            ))
+            .unwrap();
+        let answer = timeout(wait, run).await.unwrap().unwrap().unwrap();
+        while let Ok(event) = events.try_recv() {
+            if let llm::Ev::ToolEvent {
+                action,
+                target,
+                result,
+            } = event
+            {
+                if action == followup::INJECTED_ACTION {
+                    inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
+                }
+            }
+        }
+        assert!(!inner.followups.contains_key(&id));
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
+        assert!(inner.jobs.is_empty());
+        assert!(crate::dispatch_log::task::matching(&inner.data, |_| true).is_empty());
+        server.abort();
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn session_stack_falls_back_once_and_does_not_cross_dialogues() {
+        let mut inner = scratch_inner("stacked-session-fallback");
+        let id = active_chat(&mut inner);
+        inner.on_client("smc", room_ask("stack-one", "补充一"));
+        inner.on_client("smc", room_ask("stack-two", "补充二"));
+        inner.on_client("another", room_ask("another-room", "另一人的对话"));
+        inner
+            .clients
+            .insert(RUMI.into(), super::super::outbox::Outbox::new());
+        inner.on_client(
+            "smc",
+            ClientMsg::Dm {
+                to: RUMI.into(),
+                text: "这句只发私信".into(),
+                ask: true,
+                id: "another-dm".into(),
+            },
+        );
+        let picture = Image::from_png(b"\x89PNG\r\n\x1a\n").unwrap();
+        inner.on_client(
+            "smc",
+            ClientMsg::Ask {
+                text: "看图".into(),
+                to: None,
+                runner: Some(RUMI.into()),
+                images: vec![picture.clone()],
+                id: "stack-image".into(),
+            },
+        );
+        assert_eq!(inner.followups[&id].len(), 2);
+        let image_job = inner
+            .jobs
+            .values()
+            .find(|job| !job.images.is_empty())
+            .unwrap();
+        assert_eq!(image_job.images, [picture]);
+        assert_eq!(
+            inner.waiting_reason(image_job).unwrap(),
+            format!("等待同一会话 {id} 收口")
+        );
+        for job in inner.jobs.values() {
+            if job.asker == "another" || job.scope == Scope::Dm {
+                assert!(inner.waiting_reason(job).is_none());
+            }
+        }
+        assert!(inner.jobs.values().any(|job| job.scope == Scope::Dm));
+        crate::agent::followup::drain(&id);
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "首轮结束".into(), None);
+        assert_eq!(inner.jobs.len(), 4);
+        let followup_jobs: Vec<_> = inner
+            .jobs
+            .values()
+            .filter(|job| job.submission_id.starts_with("chat-followup:"))
+            .collect();
+        assert_eq!(followup_jobs.len(), 1);
+        assert_eq!(followup_jobs[0].text, "补充一\n\n补充二");
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     #[test]

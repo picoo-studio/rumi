@@ -1,11 +1,4 @@
-//! 对话 lane 让位：新消息到达时，把正在跑的那一轮快照成一张任务卡。
-//!
-//! 这里只放「怎么把本轮现场写成一张自解释的卡」这一层纯逻辑，不碰调度与网络。
-//! 快照由 hub 侧生成，不调模型写摘要——摘要本身要一次模型调用，仍然堵 lane。
-//!
-//! 交接卡必须能脱离对话历史单独执行：任务线读不到任何聊天历史
-//! （`src/agent/rig_memory.rs` 对 task-/bg- 直接返回空），所以目标、已产出的
-//! 事实（带落点）、下一步与「不要重跑已完成部分」都要落进正文。
+//! 读取和释放旧版本落盘的对话让位交接卡。
 
 /// 交接卡在任务记录里的提交号前缀：后面跟着被让位那一轮的 job id。
 ///
@@ -24,13 +17,6 @@ const NEXT_HEAD: &str = "\n下一步：\n";
 
 /// 事实行上限：卡要能一眼看完，超出的落点让接手者自己去翻日志。
 const MAX_FACTS: usize = 12;
-
-/// 让位快照的输入：被让位那一轮的目标、已产出的事实行、打断它的新消息。
-pub(crate) struct LaneSnapshot<'a> {
-    pub(crate) goal: &'a str,
-    pub(crate) facts: &'a [String],
-    pub(crate) new_message: &'a str,
-}
 
 /// 从工具事件里挑出「带落点」的事实行。
 ///
@@ -155,28 +141,6 @@ fn is_note_name(token: &str) -> bool {
         && rest.chars().any(|ch| !ch.is_ascii_digit())
 }
 
-/// 交接卡正文：目标 / 已完成事实 / 下一步 / 不要重跑，四段齐全才算自解释。
-pub(crate) fn card_body(snapshot: &LaneSnapshot<'_>) -> String {
-    let mut body = String::new();
-    body.push_str("【对话 lane 让位交接】房间来了新消息，这一轮从这里接手继续。\n\n");
-    body.push_str("目标（被让位的那一轮）：\n");
-    body.push_str(&one_paragraph(snapshot.goal));
-    body.push_str(FACTS_HEAD);
-    body.push_str(&facts_block(snapshot.facts));
-    body.push_str(NEXT_HEAD);
-    body.push_str("1. 先按上面的落点核对现状，再接着做没做完的部分。\n");
-    body.push_str(
-        "2. 不要重跑已完成部分：上面的路径、提交号、卡号、AIDE 会话号、笔记名就是已经落盘的东西。\n",
-    );
-    body.push_str(
-        "3. 已发出但结果还没回来的工具调用不算完成：先去工具日志核对它到底落了什么，再决定要不要重做。\n",
-    );
-    body.push_str("4. 结论写在这张卡里；房间原对话已另起一轮，不会自动带回。\n");
-    body.push_str("\n打断它的新消息（对话线已另起一轮处理，不要在这里重复回答）：\n");
-    body.push_str(&one_paragraph(snapshot.new_message));
-    body
-}
-
 /// 已完成事实一段的正文（首尾换行由调用方那对标记负责）。
 fn facts_block(facts: &[String]) -> String {
     let mut block = String::new();
@@ -212,28 +176,6 @@ pub(crate) fn refresh_facts(body: &str, facts: &[String]) -> String {
     out.push_str(&facts_block(facts));
     out.push_str(&body[after + tail..]);
     out
-}
-
-/// 卡标题：目标的第一行，够短能上板面。
-pub(crate) fn card_title(goal: &str) -> String {
-    let head = crate::first_line(goal);
-    let head = if head.trim().is_empty() {
-        goal.trim()
-    } else {
-        head.trim()
-    };
-    if head.is_empty() {
-        return "（空）".into();
-    }
-    crate::clip_head(head, 120)
-}
-
-fn one_paragraph(text: &str) -> String {
-    let text = text.trim();
-    if text.is_empty() {
-        return "（空）".into();
-    }
-    crate::clip_head(text, 2000)
 }
 
 #[cfg(test)]
