@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -7,6 +6,7 @@ use rumi_core::protocol::{ClientMsg, CronAction, ServerMsg, TaskAction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::client::device::rpc_target;
 use crate::dispatch_log::archive_clean;
 use crate::dispatch_log::cron::{self, CardStep, CronDef};
 
@@ -547,71 +547,8 @@ fn update_def(log: &Path, id: &str, patch: Value) -> Result<(CronDef, Value), St
     Ok((def, changed))
 }
 
-struct Connection {
-    host: String,
-    port: u16,
-    token: String,
-}
-
-fn resolve_connection(data: &Path) -> Result<Connection, String> {
-    let hub = crate::client::device::load_preferred_hub(data)?;
-    let mut host = hub.host.and_then(|host| normalize_host(&host));
-    let mut port = hub.port;
-    let mut token = normalize_token(hub.token);
-    if host.is_none() {
-        if let Some((local_host, local_port)) = local_hub_address(data) {
-            host = Some(local_host);
-            port = Some(local_port);
-        }
-    }
-    if token.is_none() {
-        token = local_hub_token(data);
-    }
-    let host = host.ok_or(
-        "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），cron 通道不可用",
-    )?;
-    Ok(Connection {
-        host,
-        port: port.unwrap_or(8787),
-        token: token.unwrap_or_default(),
-    })
-}
-
-fn local_hub_address(data: &Path) -> Option<(String, u16)> {
-    let launch = crate::cli::read_hub_meta(data)?.launch?;
-    let host = normalize_host(&launch.host)?;
-    Some((host, launch.port))
-}
-
-fn normalize_host(host: &str) -> Option<String> {
-    let host = host.trim().to_string();
-    if host.is_empty() {
-        return None;
-    }
-    let parsed = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
-    if parsed.is_some_and(|ip| ip.is_unspecified()) {
-        return Some("127.0.0.1".into());
-    }
-    Some(host)
-}
-
-fn normalize_token(token: Option<String>) -> Option<String> {
-    let token = token?;
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// 本机 hub 口令：先 rumi.key 的 hub_token，再 {data}/hub.token 文件。
-fn local_hub_token(data: &Path) -> Option<String> {
-    crate::config::hub_token(data)
-}
-
 async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, String> {
-    let connection = resolve_connection(data)?;
+    let connection = rpc_target(data, "cron 通道不可用")?;
     let mut client = Client::connect_silent(&connection.host, connection.port, &connection.token)
         .await
         .map_err(|error| format!("连接 Hub 失败：{error}"))?;

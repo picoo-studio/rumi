@@ -1,6 +1,5 @@
 //! 任务工具层：复用 `task_ops` 的读取投影与请求编码，不反向依赖 CLI 分发流程。
 
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -11,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::Tool;
+use crate::client::device::{rpc_target, HubCandidate};
 
 pub struct Task;
 
@@ -18,9 +18,7 @@ const WAIT: Duration = Duration::from_secs(10);
 pub(crate) const CREATE_RECEIPT_PREFIX: &str = "RUMI_TASK_CREATED ";
 
 struct Connection {
-    host: String,
-    port: u16,
-    token: String,
+    hub: HubCandidate,
     owner: Mutex<String>,
 }
 
@@ -353,9 +351,11 @@ pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Res
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
     CONNECTION.get_or_init(|| Connection {
-        host: host.into(),
-        port,
-        token: token.into(),
+        hub: HubCandidate {
+            host: host.into(),
+            port,
+            token: token.into(),
+        },
         owner: Mutex::new(String::new()),
     });
 }
@@ -1307,8 +1307,8 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         "task_id": task_id,
         "kind": kind,
         "reference": reference,
-        "open": crate::task_ops::sanitize_open(
-            args.open
+        "open": crate::links::without_sensitive_query(
+            &args.open
                 .clone()
                 .unwrap_or_else(|| format!("rumi task show {task_id}"))
         ),
@@ -1383,7 +1383,7 @@ fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> 
             let connection = CONNECTION
                 .get()
                 .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
-            request(connection, req)
+            request(connection.hub.clone(), req)
         }
         TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
         TaskRoute::PreferredHub { data, owner } => {
@@ -1406,7 +1406,7 @@ async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Val
             let connection = CONNECTION
                 .get()
                 .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
-            request_async(connection, req).await
+            request_inner(connection.hub.clone(), req).await
         }
         TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
         TaskRoute::PreferredHub { data, owner } => {
@@ -1468,106 +1468,28 @@ fn request_from_hub_dispatch(req: TaskToolRequest) -> Result<Value, String> {
 }
 
 fn request_from_data(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
-    let connection = resolve_connection(data)?;
-    request(&connection, req)
+    request(rpc_target(data, "rumi_task 不可用")?, req)
 }
 
 async fn request_from_data_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
-    let connection = resolve_connection(data)?;
-    request_async(&connection, req).await
-}
-
-fn resolve_connection(data: &Path) -> Result<Connection, String> {
-    let hub = crate::client::device::load_preferred_hub(data)?;
-    let mut host = hub.host.and_then(|host| normalize_host(&host));
-    let mut port = hub.port;
-    let mut token = normalize_token(hub.token);
-    if host.is_none() {
-        if let Some((local_host, local_port)) = local_hub_address(data) {
-            host = Some(local_host);
-            port = Some(local_port);
-        }
-    }
-    if token.is_none() {
-        token = local_hub_token(data);
-    }
-    let host = host.ok_or(
-        "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），rumi_task 不可用",
-    )?;
-    Ok(Connection {
-        host,
-        port: port.unwrap_or(8787),
-        token: token.unwrap_or_default(),
-        owner: Mutex::new(String::new()),
-    })
-}
-
-fn local_hub_address(data: &Path) -> Option<(String, u16)> {
-    let launch = crate::cli::read_hub_meta(data)?.launch?;
-    let host = normalize_host(&launch.host)?;
-    Some((host, launch.port))
-}
-
-fn normalize_host(host: &str) -> Option<String> {
-    let host = host.trim().to_string();
-    if host.is_empty() {
-        return None;
-    }
-    let parsed = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
-    if parsed.is_some_and(|ip| ip.is_unspecified()) {
-        return Some("127.0.0.1".into());
-    }
-    Some(host)
-}
-
-fn normalize_token(token: Option<String>) -> Option<String> {
-    let token = token?;
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-/// 本机 hub 口令：先 rumi.key 的 hub_token，再 {data}/hub.token 文件。
-fn local_hub_token(data: &Path) -> Option<String> {
-    crate::config::hub_token(data)
+    request_inner(rpc_target(data, "rumi_task 不可用")?, req).await
 }
 
 fn hub_dispatch_available() -> bool {
     HUB_DISPATCH.lock().unwrap().is_some()
 }
 
-fn request(connection: &Connection, req: TaskToolRequest) -> Result<Value, String> {
-    let host = connection.host.clone();
-    let port = connection.port;
-    let token = connection.token.clone();
+fn request(hub: HubCandidate, req: TaskToolRequest) -> Result<Value, String> {
     super::run_async_in_new_thread(
         "rumi_task 运行时创建失败",
         "rumi_task 线程异常退出",
-        move || request_inner(host, port, token, req),
+        move || request_inner(hub, req),
     )
 }
 
-async fn request_async(connection: &Connection, req: TaskToolRequest) -> Result<Value, String> {
-    request_inner(
-        connection.host.clone(),
-        connection.port,
-        connection.token.clone(),
-        req,
-    )
-    .await
-}
-
-async fn request_inner(
-    host: String,
-    port: u16,
-    token: String,
-    req: TaskToolRequest,
-) -> Result<Value, String> {
+async fn request_inner(hub: HubCandidate, req: TaskToolRequest) -> Result<Value, String> {
     tokio::time::timeout(WAIT, async {
-        let mut client = Client::connect_silent(&host, port, &token)
+        let mut client = Client::connect_silent(&hub.host, hub.port, &hub.token)
             .await
             .map_err(|error| format!("连接 Hub 失败：{error}"))?;
         match client.recv().await {

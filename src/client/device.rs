@@ -527,6 +527,50 @@ pub(crate) struct HubCandidate {
     pub token: String,
 }
 
+/// One target for RPCs. Do not retry on other hubs: a write may already have landed.
+pub(crate) fn rpc_target(data: &Path, unavailable: &str) -> Result<HubCandidate, String> {
+    let hub = load_preferred_hub(data)?;
+    let mut address = hub
+        .host
+        .as_deref()
+        .and_then(rpc_host)
+        .map(|host| (host, hub.port.unwrap_or(DEFAULT_HUB_PORT)));
+    if address.is_none() {
+        address = crate::cli::read_hub_meta(data)
+            .and_then(|meta| meta.launch)
+            .and_then(|launch| rpc_host(&launch.host).map(|host| (host, launch.port)));
+    }
+    let (host, port) = address.ok_or_else(|| {
+        format!(
+            "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），{unavailable}"
+        )
+    })?;
+    let token = hub
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::config::hub_token(data))
+        .unwrap_or_default();
+    Ok(HubCandidate { host, port, token })
+}
+
+fn rpc_host(host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    if host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
+    {
+        return Some("127.0.0.1".into());
+    }
+    Some(host.to_string())
+}
+
 impl HubCandidate {
     pub(crate) fn label(&self) -> String {
         format!("{}:{}", self.host, self.port)
@@ -1149,6 +1193,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    #[test]
+    fn rpc_prefers_configured_hub_and_never_uses_interactive_fallbacks() {
+        let dir = temp_dir("rpc-preferred");
+        let path = dir.join("prefer-hub.json");
+        std::fs::write(dir.join("hub.token"), "local-token\n").unwrap();
+        std::fs::write(
+            &path,
+            r#"{"host":"hub.example","token":" remote-token ","fallback":[{"host":"other.example"}]}"#,
+        )
+        .unwrap();
+        let hub = rpc_target(&dir, "test").unwrap();
+        assert_eq!(
+            (hub.host.as_str(), hub.port),
+            ("hub.example", DEFAULT_HUB_PORT)
+        );
+        assert_eq!(hub.token, "remote-token");
+
+        std::fs::write(&path, r#"{"fallback":[{"host":"other.example"}]}"#).unwrap();
+        let error = rpc_target(&dir, "test").unwrap_err();
+        assert!(error.starts_with("未配置 Hub 地址"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rpc_falls_back_to_local_listener_and_keychain() {
+        let dir = temp_dir("rpc-local");
+        std::fs::write(
+            dir.join("hub.json"),
+            r#"{"pid":1,"exe":"rumi","build":"test","launch":{"host":"[::]","port":9999,"http_port":0}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("prefer-hub.json"), r#"{"port":7777,"token":" "}"#).unwrap();
+        std::fs::write(dir.join("hub.token"), "legacy-token\n").unwrap();
+        let hub = rpc_target(&dir, "test").unwrap();
+        assert_eq!((hub.host.as_str(), hub.port), ("127.0.0.1", 9999));
+        assert_eq!(hub.token, "legacy-token");
+
+        std::fs::write(dir.join("rumi.key"), r#"{"hub_token":" merged-token "}"#).unwrap();
+        assert_eq!(rpc_target(&dir, "test").unwrap().token, "merged-token");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 写回只换主地址：fallback 数组保留，权限 600。

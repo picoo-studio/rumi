@@ -209,33 +209,15 @@ pub(crate) fn link_task(
     let link = rumi_core::protocol::TaskExternalLink {
         kind: kind.to_string(),
         r#ref: reference.to_string(),
-        open: sanitize_open(open.unwrap_or_else(|| format!("rumi task show {task_id}"))),
+        open: crate::links::without_sensitive_query(
+            &open.unwrap_or_else(|| format!("rumi task show {task_id}")),
+        )
+        .into(),
         label: label.unwrap_or_else(|| format!("{kind}:{reference}")),
     };
     task::add_external_link(data, &task_id, link)
         .map_err(|error| error.to_string())
         .map(|_| task_id)
-}
-
-pub(crate) fn sanitize_open(open: String) -> String {
-    let Some((base, query)) = open.split_once('?') else {
-        return open;
-    };
-    let sensitive = query.split('&').any(|pair| {
-        let key = pair
-            .split_once('=')
-            .map(|(key, _)| key)
-            .unwrap_or(pair)
-            .to_ascii_lowercase();
-        ["token", "secret", "sig", "signature", "auth", "key"]
-            .iter()
-            .any(|needle| key.contains(needle))
-    });
-    if sensitive {
-        base.to_string()
-    } else {
-        open
-    }
 }
 
 pub(crate) const CONTINUE_ACTION: &str = "task_continue";

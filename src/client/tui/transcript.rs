@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
+use crate::dispatch_log::phase_name;
 use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
 use super::dictionary::DictLink;
@@ -310,23 +311,6 @@ fn global_key(ui: &UiState, check: &RefCheck<'_>) -> u64 {
     hasher.finish()
 }
 
-fn phase_tag(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Thinking => "thinking",
-        Phase::Streaming => "streaming",
-        Phase::Replace => "replace",
-        Phase::Note => "note",
-        Phase::Pulse => "pulse",
-        Phase::Done => "done",
-        Phase::Error => "error",
-        Phase::Accepted => "accepted",
-        Phase::Blocked => "blocked",
-        Phase::Handoff => "handoff",
-        Phase::Continue => "continue",
-        Phase::Other => "other",
-    }
-}
-
 fn kind_tag(kind: Kind) -> u8 {
     match kind {
         Kind::Human => 0,
@@ -614,7 +598,7 @@ fn record_key(b: &Bubble, cols: usize, pending: bool) -> u64 {
         pending.hash(h);
         b.text.hash(h);
         b.ts.hash(h);
-        phase_tag(b.phase).hash(h);
+        phase_name(b.phase).hash(h);
     })
 }
 
@@ -637,7 +621,7 @@ fn bubble_key(
         for b in group {
             kind_tag(b.kind).hash(h);
             b.from.hash(h);
-            phase_tag(b.phase).hash(h);
+            phase_name(b.phase).hash(h);
             b.ts.hash(h);
             b.text.hash(h);
             if b.phase == Phase::Error && b.text == STOPPED {
@@ -755,7 +739,7 @@ fn notice_cache_key(index: &TaskIndex<'_>, group: &[&Bubble], cols: usize, open:
             b.text.hash(h);
             b.ts.hash(h);
             b.from.hash(h);
-            phase_tag(b.phase).hash(h);
+            phase_name(b.phase).hash(h);
             notice_card(index, b).hash(h);
         }
     })
