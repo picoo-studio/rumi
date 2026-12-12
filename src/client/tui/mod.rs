@@ -891,6 +891,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     kind: Kind::Sys,
                     from: RUMI.into(),
                     text: format!("{shown} · {path}"),
+                    details: None,
                     status: String::new(),
                     phase: Phase::Done,
                     ts: rumi_core::protocol::now_ms(),

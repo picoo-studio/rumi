@@ -64,6 +64,7 @@ impl BlockRef {
 }
 
 /// 一段渲染结果：行、可点区域（行号相对本段首行）。
+#[derive(Default)]
 struct Block {
     lines: Vec<Line<'static>>,
     ask: Vec<AskMark>,
@@ -445,6 +446,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             builder.push(notice_cache_key(&index, &group, cols, open), || {
                 render_notice(ui, &index, &group, cols, open)
             });
+            push_turn_details(ui, &mut builder, &group, cols);
             prev_record = true;
             i += 1;
             continue;
@@ -482,10 +484,10 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             peer_cap(cols)
         };
         let group = &shown[i..j];
-        if !group
+        let has_body = group
             .iter()
-            .any(|bubble| speech_settled(bubble.phase) && !bubble.text.trim().is_empty())
-        {
+            .any(|bubble| speech_settled(bubble.phase) && !bubble.text.trim().is_empty());
+        if !has_body && group.iter().all(|bubble| bubble.details.is_none()) {
             i = j;
             continue;
         }
@@ -493,9 +495,12 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             builder.blank();
         }
         let linked = (links[i].0, links[j - 1].1);
-        builder.push(bubble_key(&index, group, cols, cap, mine, linked), || {
-            render_bubble(ui, &index, group, cols, mine, linked, &mut check)
-        });
+        if has_body {
+            builder.push(bubble_key(&index, group, cols, cap, mine, linked), || {
+                render_bubble(ui, &index, group, cols, mine, linked, &mut check)
+            });
+        }
+        push_turn_details(ui, &mut builder, group, cols);
         i = j;
     }
     // Sys/Hist::Sys 没有任务标识；待确认记录直接取任务快照，不从通知正文反推状态。
@@ -512,6 +517,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             kind: Kind::Sys,
             from: task.runner.clone(),
             text: confirmation.question.prompt.clone(),
+            details: None,
             status: String::new(),
             phase: Phase::Blocked,
             ts: task.updated_ms,
@@ -541,6 +547,64 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         });
     }
     builder.finish()
+}
+
+pub(super) fn turn_details_key(bubble: &Bubble) -> Option<u64> {
+    let job = bubble.job_id.as_deref()?;
+    bubble.details.as_ref()?;
+    Some(signature(|h| ("turn-details", job).hash(h)))
+}
+
+fn push_turn_details(ui: &UiState, builder: &mut Builder<'_>, group: &[&Bubble], cols: usize) {
+    for bubble in group {
+        let (Some(key), Some(details)) = (turn_details_key(bubble), bubble.details.as_ref()) else {
+            continue;
+        };
+        let open = ui.notice_open.contains(&key);
+        let cache = signature(|h| (key, open, cols, details).hash(h));
+        builder.push(cache, || {
+            let mut lines = Vec::new();
+            let style = Style::default().fg(ui.palette.dim);
+            let pad = UnicodeWidthStr::width(PROMPT);
+            let arrow = if open { "▾" } else { "▸" };
+            let count = details.tool_actions.len();
+            let heading = if count == 0 {
+                "本轮详情".to_string()
+            } else {
+                format!("工具详情（最近 {count} 条）")
+            };
+            notice_row(
+                &mut lines,
+                format!("{arrow} {heading}"),
+                style,
+                pad,
+                cols.saturating_sub(pad),
+            );
+            let heading_rows = lines.len();
+            if open {
+                let pad = pad + 2;
+                let width = cols.saturating_sub(pad);
+                if let Some(stats) = details.stats {
+                    notice_row(&mut lines, stats.suffix(), style, pad, width);
+                }
+                for action in &details.tool_actions {
+                    notice_row(&mut lines, action.clone(), style, pad, width);
+                }
+            }
+            Block {
+                lines,
+                notices: (0..heading_rows)
+                    .map(|line| NoticeMark {
+                        line,
+                        col: 0,
+                        w: cols as u16,
+                        key,
+                    })
+                    .collect(),
+                ..Block::default()
+            }
+        });
+    }
 }
 
 /// 一段系统记录的签名：正文、钟点、阶段、前缀标记、宽度。
@@ -2017,6 +2081,74 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn turn_details_stay_folded_and_separate_in_live_and_replayed_turns() {
+        use rumi_core::protocol::{Hist, TurnDetails, TurnStats};
+
+        let mut ui = ui();
+        let stats = TurnStats {
+            elapsed_ms: 1000,
+            tool_calls: 1,
+        };
+        let replay = Hist::Prog {
+            job_id: "previous".into(),
+            scope: Scope::Room,
+            asker: "mac".into(),
+            runner: RUMI.into(),
+            to: None,
+            phase: Phase::Done,
+            text: format!("笔记已写入。\n{}", stats.suffix()),
+            ts: TS,
+            gateway_diag: None,
+            turn: Some(stats),
+            tool_actions: vec!["管理笔记 write → 完成（2ms）".into()],
+            card_status: None,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        super::super::net_apply::apply_hist(&mut ui, replay.clone());
+        assert!(super::super::net_apply::seen_hist(&ui, &replay));
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "current".into(),
+                scope: Scope::Room,
+                asker: "mac".into(),
+                runner: RUMI.into(),
+                to: None,
+                phase: Phase::Error,
+                text: format!("{STOPPED}：回读失败，未核实。"),
+                ts: TS + 1,
+                gateway_diag: None,
+                details: TurnDetails::new(None, vec!["管理笔记 get → 失败（5ms）".into()]),
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
+        assert_eq!(ui.bubbles[0].text, "笔记已写入。");
+        assert_eq!(ui.bubbles[1].text, format!("{STOPPED}：回读失败，未核实。"));
+        let rendered = |view: &Transcript| {
+            view.blocks
+                .iter()
+                .flat_map(|block| rows(&block.body))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let folded = layout(&ui, 100);
+        let body = rendered(&folded);
+        assert!(body.contains("笔记已写入。") && body.contains("回读失败，未核实。"));
+        assert!(!body.contains("2ms") && !body.contains("5ms") && !body.contains("⏱"));
+        let marks = folded.window(0, folded.total).notices;
+        assert_eq!(marks.len(), 2);
+        ui.notice_open.insert(marks[0].key);
+        let expanded = rendered(&layout(&ui, 100));
+        assert!(expanded.contains("管理笔记 write → 完成（2ms）"));
+        assert!(expanded.contains(&stats.suffix()));
+        assert!(!expanded.contains("5ms"));
+        ui.notice_open.insert(marks[1].key);
+        assert!(rendered(&layout(&ui, 100)).contains("管理笔记 get → 失败（5ms）"));
+    }
+
     /// 定时任务提示带上派发标记与卡号：折成和派发同一形态的一行，带卡名与卡号。
     #[test]
     fn cron_notice_with_tag_folds_into_a_dispatch_line() {
@@ -2180,6 +2312,7 @@ mod tests {
             kind: Kind::Llm,
             from: RUMI.into(),
             text: "跑完了".to_string(),
+            details: None,
             status: String::new(),
             phase: Phase::Done,
             ts: TS + 1,

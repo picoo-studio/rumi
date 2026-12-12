@@ -501,18 +501,21 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                             .unwrap_or_default(),
                     )
                 });
+                let elapsed = run.started.map(|started| started.elapsed());
+                let result = if state == "结束（结果未报告）" {
+                    "未确认"
+                } else {
+                    state
+                };
                 out.push(Ev::ToolEvent {
                     action,
                     target,
-                    result: match state {
-                        "完成" => "过",
-                        "失败" => "失败",
-                        _ => "未确认",
-                    }
-                    .to_string(),
+                    result: elapsed.map_or_else(
+                        || result.to_string(),
+                        |elapsed| format!("{result}（{}ms）", elapsed.as_millis()),
+                    ),
                 });
                 if acc.tools.is_empty() {
-                    let elapsed = run.started.map(|started| started.elapsed());
                     push_status(acc, out, tool_status(&run, elapsed, fallback));
                 }
                 let file_edits = data
@@ -3465,6 +3468,47 @@ mod tests {
     use super::*;
 
     const COPILOT_BIN: &str = "copilot";
+
+    #[test]
+    fn tool_receipt_keeps_elapsed_time_without_upgrading_unknown_results() {
+        let mut acc = Acc::default();
+        let mut events = Vec::new();
+        for (start, success, expected) in [(true, None, "未确认（"), (false, Some(false), "失败")]
+        {
+            let run = tool_run(Some(&json!({"toolName": "bash"})));
+            acc.tools.insert(
+                "call".into(),
+                ToolRun {
+                    started: start.then(Instant::now),
+                    ..run
+                },
+            );
+            let mut data = json!({"toolCallId": "call"});
+            if let Some(success) = success {
+                data["success"] = json!(success);
+            }
+            feed(
+                &mut acc,
+                &json!({"type": "tool.execution_complete", "data": data}).to_string(),
+                &mut events,
+            );
+            let result = events
+                .drain(..)
+                .find_map(|event| match event {
+                    Ev::ToolEvent { result, .. } => Some(result),
+                    _ => None,
+                })
+                .expect("tool receipt");
+            if start {
+                assert!(result
+                    .strip_prefix(expected)
+                    .and_then(|tail| tail.strip_suffix("ms）"))
+                    .is_some_and(|ms| ms.parse::<u64>().is_ok()));
+            } else {
+                assert_eq!(result, expected);
+            }
+        }
+    }
 
     #[test]
     fn conversation_excludes_copilot_tools_and_mcp_at_both_boundaries() {

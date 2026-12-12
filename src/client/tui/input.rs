@@ -881,6 +881,11 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
                     // 追问回执不接展开控件：^o 不把它算进展开清单（定案）。
                     .filter(|bubble| !super::transcript::followup_notice(bubble))
                     .map(|bubble| super::transcript::notice_key(&index, bubble))
+                    .chain(
+                        ui.bubbles
+                            .iter()
+                            .filter_map(super::transcript::turn_details_key),
+                    )
                     .collect()
             };
             ui.notice_open = keys;
@@ -897,6 +902,13 @@ fn notice_key_event(ui: &mut UiState, key: &KeyEvent) -> bool {
         let Some(focus) = ui.notice_focus else {
             return false;
         };
+        if ui
+            .bubbles
+            .iter()
+            .any(|bubble| super::transcript::turn_details_key(bubble) == Some(focus))
+        {
+            return false;
+        }
         let card = {
             let index = super::progress::TaskIndex::new(ui);
             ui.bubbles

@@ -483,6 +483,7 @@ fn say(ui: &mut UiState, text: String) {
         kind: Kind::Sys,
         from: RUMI.into(),
         text,
+        details: None,
         status: String::new(),
         phase: Phase::Done,
         ts: rumi_core::protocol::now_ms(),

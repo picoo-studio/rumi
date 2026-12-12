@@ -36,6 +36,7 @@ pub(super) fn sending(ui: &mut UiState, text: &str, id: &str) {
             kind: Kind::Human,
             from: ui.name.clone(),
             text: text.into(),
+            details: None,
             status: String::new(),
             phase: Phase::Done,
             ts: rumi_core::protocol::now_ms(),

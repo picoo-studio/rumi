@@ -855,6 +855,8 @@ pub enum ServerMsg {
         ts: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_diag: Option<GatewayDiag>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<TurnDetails>,
         /// 同 `Sys`：写入端定的性质。空串＝普通回答，`result`＝任务终态回灌。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         tag: String,
@@ -1606,7 +1608,7 @@ pub const SESSION_CALL_BUDGET: u32 = 2;
 ///
 /// 秒数会把「一次长生成」误判成问题、又放过「十几次调用的查证」，
 /// 所以判据用调用数，耗时只用来报分布。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TurnStats {
     #[serde(default)]
     pub tool_calls: u32,
@@ -1620,7 +1622,7 @@ impl TurnStats {
         self.tool_calls > SESSION_CALL_BUDGET
     }
 
-    /// 终态尾部的一行：`⏱ 33s · 1 calls`；超线再接一个「超线」。
+    /// 本轮摘要：`⏱ 33s · 1 calls`；超线再接「超线」。
     pub fn suffix(&self) -> String {
         let tail = if self.over_line() { " · 超线" } else { "" };
         format!(
@@ -1628,6 +1630,26 @@ impl TurnStats {
             self.elapsed_ms / 1000,
             self.tool_calls
         )
+    }
+
+    pub fn without_legacy_suffix(self, text: &str) -> &str {
+        text.strip_suffix(&format!("\n{}", self.suffix()))
+            .unwrap_or(text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnDetails {
+    pub stats: Option<TurnStats>,
+    pub tool_actions: Vec<String>,
+}
+
+impl TurnDetails {
+    pub fn new(stats: Option<TurnStats>, tool_actions: Vec<String>) -> Option<Self> {
+        (stats.is_some() || !tool_actions.is_empty()).then_some(Self {
+            stats,
+            tool_actions,
+        })
     }
 }
 

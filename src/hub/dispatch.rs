@@ -3594,7 +3594,7 @@ mod relay_record_tests {
                 "写笔记缺少本轮",
             ),
             (
-                vec![("管理定时", "show schedule", "完成")],
+                vec![("管理笔记", "write sample", "未确认（8ms）")],
                 Phase::Error,
                 "写笔记缺少本轮",
             ),
@@ -3615,6 +3615,11 @@ mod relay_record_tests {
             let job = inner.jobs.get_mut(&id).unwrap();
             job.host = HUB_CHAT_HOST.into();
             job.life = Life::Inflight;
+            job.turn = Some(rumi_core::protocol::TurnStats {
+                tool_calls: events.len() as u32,
+                elapsed_ms: 1000,
+            });
+            let receipt_count = events.len();
             for (action, target, result) in events {
                 inner.on_task_event(HUB_CHAT_HOST, &id, action, target, result);
             }
@@ -3622,6 +3627,8 @@ mod relay_record_tests {
             let Some(Hist::Prog {
                 phase: actual,
                 text,
+                turn,
+                tool_actions,
                 ..
             }) = inner.room.back()
             else {
@@ -3629,12 +3636,24 @@ mod relay_record_tests {
             };
             assert_eq!(*actual, phase);
             assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("⏱"), "{text}");
+            assert_eq!(tool_actions.len(), receipt_count);
+            assert!(turn.is_some());
+            if phase == Phase::Done {
+                assert_eq!(
+                    tool_actions,
+                    &[
+                        "管理笔记 write → 完成（2ms）",
+                        "管理笔记 get → 完成（已截断，5ms）"
+                    ]
+                );
+            }
         }
         let hist = inner.data.join("hist.json");
         let turns = crate::agent::rig_memory::load_turns(&hist, "room", "smc", "", "rumi");
-        assert!(turns.iter().any(|turn| turn.text.contains(answer)
-            && turn.text.contains("管理笔记 write")
-            && turn.text.contains("管理笔记 get")));
+        assert!(turns.iter().any(|turn| turn.text == answer));
+        assert!(turns.iter().any(|turn| turn.text.contains("回读缺少本轮")));
+        assert!(turns.iter().all(|turn| !turn.text.contains("本轮工具回执")));
         assert_eq!(
             turns
                 .iter()
@@ -3642,12 +3661,65 @@ mod relay_record_tests {
                 .count(),
             1
         );
-        assert!(inner
-            .transcript(Scope::Room, "smc", "rumi")
-            .iter()
-            .any(|line| {
-                line.text.starts_with("本轮工具回执：") && line.text.contains(answer)
-            }));
+        let lines = inner.transcript(Scope::Room, "smc", "rumi");
+        assert!(lines.iter().any(|line| line.text == answer));
+        assert!(lines.iter().any(|line| line.text.contains("回读缺少本轮")));
+        assert!(lines.iter().all(|line| !line.text.contains("本轮工具回执")));
+        let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
+    #[tokio::test]
+    async fn private_turn_details_follow_the_terminal_frame_only_to_its_participants() {
+        let mut inner = scratch_inner("private-turn-details");
+        let requester = super::super::outbox::Outbox::new();
+        let outsider = super::super::outbox::Outbox::new();
+        inner.clients.insert("smc".into(), requester.clone());
+        inner.clients.insert("other".into(), outsider.clone());
+        crate::dispatch_log::task::record_tool_event(
+            &inner.data,
+            "private-job",
+            "管理笔记",
+            "get private",
+            "完成（3ms）",
+            "rumi",
+        )
+        .unwrap();
+        inner.publish(
+            ServerMsg::Prog {
+                job_id: "private-job".into(),
+                scope: Scope::Dm,
+                asker: "smc".into(),
+                runner: "rumi".into(),
+                to: Some("rumi".into()),
+                phase: Phase::Done,
+                text: "已核对。".into(),
+                ts: 1,
+                gateway_diag: None,
+                details: None,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+            None,
+            Some(false),
+            None,
+            None,
+        );
+        let sent: ServerMsg = {
+            let queue = requester.inner.lock().unwrap();
+            serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
+        };
+        let ServerMsg::Prog {
+            text,
+            details: Some(details),
+            ..
+        } = sent
+        else {
+            panic!("missing terminal details");
+        };
+        assert_eq!(text, "已核对。");
+        assert_eq!(details.tool_actions, ["管理笔记 get → 完成（3ms）"]);
+        assert!(outsider.inner.lock().unwrap().q.is_empty());
+        assert!(inner.room.is_empty());
         let _ = std::fs::remove_dir_all(&inner.data);
     }
 

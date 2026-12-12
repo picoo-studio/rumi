@@ -68,12 +68,18 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
             phase,
             text,
             ts,
+            turn,
+            tool_actions,
             ..
         } => ui.bubbles.iter().any(|b| {
             b.job_id.as_deref() == Some(job_id.as_str())
                 && b.phase == *phase
                 && b.ts == *ts
-                && b.text == *text
+                && b.text == turn.map_or(text.as_str(), |stats| stats.without_legacy_suffix(text))
+                && (turn.is_none() && tool_actions.is_empty()
+                    || b.details.as_ref().is_some_and(|details| {
+                        details.stats == *turn && details.tool_actions == *tool_actions
+                    }))
         }),
     }
 }
@@ -97,6 +103,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     kind: Kind::Sys,
                     from: RUMI.into(),
                     text,
+                    details: None,
                     status: String::new(),
                     phase: Phase::Done,
                     ts,
@@ -237,6 +244,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     kind: Kind::Sys,
                     from: RUMI.into(),
                     text,
+                    details: None,
                     status: String::new(),
                     phase: Phase::Done,
                     ts,
@@ -293,6 +301,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     kind: Kind::Human,
                     from,
                     text,
+                    details: None,
                     status: String::new(),
                     phase: Phase::Done,
                     ts,
@@ -311,6 +320,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
             gateway_diag: _,
+            details,
             tag,
             task_id,
         } => {
@@ -335,7 +345,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ) {
                 return;
             }
-            if phase == Phase::Error && text.starts_with("断线取消") {
+            if details.is_none() && phase == Phase::Error && text.starts_with("断线取消") {
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
                     b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
                 }) {
@@ -349,7 +359,10 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
                 return;
             }
-            if phase == Phase::Error && text.starts_with(rumi_core::protocol::STOPPED) {
+            if details.is_none()
+                && phase == Phase::Error
+                && text.starts_with(rumi_core::protocol::STOPPED)
+            {
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
                     b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
                 }) {
@@ -394,6 +407,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.ts = ts;
                         b.tag = tag;
                         b.task_id = task_id;
+                        b.details = details;
                         settled = true;
                     }
                     Phase::Error => {
@@ -403,6 +417,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.ts = ts;
                         b.tag = tag;
                         b.task_id = task_id;
+                        b.details = details;
                         settled = true;
                     }
                     Phase::Thinking
@@ -425,6 +440,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     peer,
                     kind: Kind::Llm,
                     from: runner,
+                    details,
                     text: if matches!(phase, Phase::Thinking | Phase::Note) {
                         String::new()
                     } else {
@@ -637,23 +653,33 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             gateway_diag,
             tag,
             task_id,
+            turn,
+            tool_actions,
             ..
-        } => apply_server(
-            ui,
-            ServerMsg::Prog {
-                job_id,
-                scope,
-                asker,
-                runner,
-                to,
-                phase,
-                text,
-                ts,
-                gateway_diag,
-                tag,
-                task_id,
-            },
-        ),
+        } => {
+            let text = if let Some(stats) = turn {
+                stats.without_legacy_suffix(&text).to_string()
+            } else {
+                text
+            };
+            apply_server(
+                ui,
+                ServerMsg::Prog {
+                    job_id,
+                    scope,
+                    asker,
+                    runner,
+                    to,
+                    phase,
+                    text,
+                    ts,
+                    gateway_diag,
+                    details: rumi_core::protocol::TurnDetails::new(turn, tool_actions),
+                    tag,
+                    task_id,
+                },
+            );
+        }
     }
 }
 

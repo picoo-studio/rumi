@@ -268,13 +268,6 @@ where
     None
 }
 
-fn with_turn_stats(turn: Option<rumi_core::protocol::TurnStats>, text: &str) -> String {
-    match turn {
-        Some(stats) if !text.trim().is_empty() => format!("{text}\n{}", stats.suffix()),
-        _ => text.to_string(),
-    }
-}
-
 /// 统计只落在交互 lane（会话与前台对话）的记录上；后台 lane 归任务卡管。
 fn interactive_turn(job: &Job) -> Option<rumi_core::protocol::TurnStats> {
     if job.background() {
@@ -724,6 +717,7 @@ impl Inner {
             text: job.status.clone(),
             ts: now_ms(),
             gateway_diag: None,
+            details: None,
             tag: String::new(),
             task_id: String::new(),
         }
@@ -932,6 +926,7 @@ impl Inner {
                     text: display_text,
                     ts,
                     gateway_diag: None,
+                    details: None,
                     tag: String::new(),
                     task_id: String::new(),
                 };
@@ -972,7 +967,7 @@ impl Inner {
         if duplicate {
             // A rejected submission is not an alias or continuation of the existing job.
             self.publish(
-                &ServerMsg::Prog {
+                ServerMsg::Prog {
                     job_id: submission_id.into(),
                     scope,
                     asker: asker.into(),
@@ -982,6 +977,7 @@ impl Inner {
                     text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                     ts: now_ms(),
                     gateway_diag: None,
+                    details: None,
                     tag: String::new(),
                     task_id: String::new(),
                 },
@@ -3307,7 +3303,7 @@ impl Inner {
         let report = self.terminal_report(job, phase, &text);
         let (tag, task_id) = self.result_marker(job);
         self.publish(
-            &ServerMsg::Prog {
+            ServerMsg::Prog {
                 job_id: job.id.clone(),
                 scope: job.scope,
                 asker: job.asker.clone(),
@@ -3317,6 +3313,7 @@ impl Inner {
                 text: report,
                 ts: now_ms(),
                 gateway_diag,
+                details: None,
                 tag,
                 task_id,
             },
@@ -3353,7 +3350,7 @@ impl Inner {
         self.archive(job, "paused", &disconnect_pause_note(job, ts));
         let report = DISCONNECTED.to_string();
         self.publish(
-            &ServerMsg::Prog {
+            ServerMsg::Prog {
                 job_id: job.id.clone(),
                 scope: job.scope,
                 asker: job.asker.clone(),
@@ -3363,6 +3360,7 @@ impl Inner {
                 text: report,
                 ts,
                 gateway_diag: None,
+                details: None,
                 tag: String::new(),
                 task_id: String::new(),
             },
@@ -3404,7 +3402,7 @@ impl Inner {
             self.archive(&job, "paused", &text);
             let ts = now_ms();
             self.publish(
-                &ServerMsg::Prog {
+                ServerMsg::Prog {
                     job_id: job.id.clone(),
                     scope: job.scope,
                     asker: job.asker.clone(),
@@ -3414,6 +3412,7 @@ impl Inner {
                     text,
                     ts,
                     gateway_diag,
+                    details: None,
                     tag: String::new(),
                     task_id: String::new(),
                 },
@@ -3584,9 +3583,8 @@ impl Inner {
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                with_turn_stats(job.turn, &full),
-                // 归档留净文本：统计那一行只给会话看得见，不进 chat 日志。
-                Some(gateway_archive_detail.as_deref().unwrap_or(&full)),
+                full.clone(),
+                gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
             if phase == Phase::Done {
@@ -3889,6 +3887,7 @@ impl Inner {
                 text: text.to_string(),
                 ts: now_ms(),
                 gateway_diag: None,
+                details: None,
                 tag: String::new(),
                 task_id: String::new(),
             },
@@ -3899,7 +3898,7 @@ impl Inner {
     /// `turn`：本轮统计，只在交互 lane 带上，落进 hist.json 供 scripts/session-stats.py 统计。
     pub(super) fn publish(
         &mut self,
-        msg: &ServerMsg,
+        mut msg: ServerMsg,
         watch: Option<&str>,
         lane: Option<bool>,
         turn: Option<rumi_core::protocol::TurnStats>,
@@ -3917,7 +3916,8 @@ impl Inner {
             gateway_diag,
             tag,
             task_id,
-        } = msg
+            details,
+        } = &mut msg
         else {
             return;
         };
@@ -3925,6 +3925,12 @@ impl Inner {
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。
         let hidden = self.report_hidden(job_id, lane);
         if !hidden {
+            let tool_actions = if matches!(phase, Phase::Done | Phase::Error) {
+                crate::dispatch_log::task::tool_history(&self.data, job_id)
+            } else {
+                Vec::new()
+            };
+            *details = rumi_core::protocol::TurnDetails::new(turn, tool_actions.clone());
             let hist = Hist::Prog {
                 job_id: job_id.clone(),
                 scope: *scope,
@@ -3936,11 +3942,7 @@ impl Inner {
                 ts: *ts,
                 gateway_diag: gateway_diag.clone(),
                 turn,
-                tool_actions: if matches!(phase, Phase::Done | Phase::Error) {
-                    crate::dispatch_log::task::tool_history(&self.data, job_id)
-                } else {
-                    Vec::new()
-                },
+                tool_actions,
                 card_status: card_status.map(str::to_string),
                 tag: tag.clone(),
                 task_id: task_id.clone(),
@@ -3951,7 +3953,7 @@ impl Inner {
                 self.push_dm(asker, other, hist);
             }
         }
-        self.relay_prog(msg, watch);
+        self.relay_prog(&msg, watch);
     }
 
     /// 这条回报要不要挡在聊天历史之外。job 还在表里就按来源判；已经落幕的 job 由调用方

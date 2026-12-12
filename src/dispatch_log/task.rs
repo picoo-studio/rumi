@@ -2336,6 +2336,8 @@ fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind> {
                 Some(ToolEventResultKind::Success)
             } else if result.starts_with("失败（") {
                 Some(ToolEventResultKind::Failed)
+            } else if result.starts_with("未确认（") {
+                Some(ToolEventResultKind::Pending)
             } else {
                 None
             }
@@ -2686,9 +2688,9 @@ pub(crate) fn on_job_with_acceptance(
                 rec.events.push(TaskStep {
                     n,
                     title: event_title(&event),
-                    status: match event.result.as_str() {
-                        "过" | "完成" => StepStatus::Done,
-                        "失败" => StepStatus::Failed,
+                    status: match tool_event_result_kind(&event.result) {
+                        Some(ToolEventResultKind::Success) => StepStatus::Done,
+                        Some(ToolEventResultKind::Failed) => StepStatus::Failed,
                         _ => StepStatus::Pending,
                     },
                     agent: ev.runner.to_string(),
@@ -4342,7 +4344,8 @@ mod completion_claim_guard_tests {
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rumi-claim-guard-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rumi-claim-guard-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
@@ -4389,7 +4392,10 @@ mod completion_claim_guard_tests {
         };
         save(&dir, &rec).expect("写卡");
         link(&dir, job_id, task_id);
-        assert_eq!(unsupported_completion(&dir, job_id, "已写入并完成"), Some("写入"));
+        assert_eq!(
+            unsupported_completion(&dir, job_id, "已写入并完成"),
+            Some("写入")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

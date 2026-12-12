@@ -17,6 +17,7 @@ pub(super) struct Bubble {
     pub(super) kind: Kind,
     pub(super) from: String,
     pub(super) text: String,
+    pub(super) details: Option<rumi_core::protocol::TurnDetails>,
     pub(super) status: String,
     pub(super) phase: Phase,
     pub(super) ts: u64,
