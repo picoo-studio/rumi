@@ -251,6 +251,70 @@ impl Inner {
         }
     }
 
+    pub(super) fn expire_verification_repairs(&mut self, now: u64, timeout_ms: u64) {
+        use crate::dispatch_log::task::{self, TaskStatus};
+
+        let waiting = task::matching(&self.data, |record| {
+            !record.deleted
+                && record.verification_repair_attempted
+                && !record.pause_req
+                && matches!(record.status, TaskStatus::Paused | TaskStatus::Queued)
+        });
+        let mut changed = false;
+        for mut record in waiting {
+            let waiting_since =
+                task::verification_return_ms(&self.data, &record).max(record.updated_ms);
+            if now.saturating_sub(waiting_since) < timeout_ms {
+                continue;
+            }
+            let jobs = self
+                .jobs
+                .values()
+                .filter(|job| card_owner(&self.data, job).as_deref() == Some(record.id.as_str()));
+            if jobs.clone().any(|job| job.life == Life::Inflight) {
+                continue;
+            }
+            let queued: Vec<_> = jobs.cloned().collect();
+            for job in &queued {
+                self.jobs.remove(&job.id);
+            }
+            if !queued.is_empty() {
+                if let Err(error) = self.save_queue() {
+                    for job in queued {
+                        self.jobs.insert(job.id.clone(), job);
+                    }
+                    crate::log_err(&self.data, &error);
+                    continue;
+                }
+            }
+            let note = "验收退回后等待执行器补验超时，已停止排队，可重新指派或由 Hub 补验";
+            record.status = TaskStatus::Blocked;
+            record.needs_orchestrator = true;
+            record.result = crate::dispatch_log::task_fold::with_note(&record.result, note);
+            record.updated_ms = now;
+            if let Err(error) = task::save(&self.data, &record) {
+                if !queued.is_empty() {
+                    for job in queued {
+                        self.jobs.insert(job.id.clone(), job);
+                    }
+                    if let Err(error) = self.save_queue() {
+                        crate::log_err(&self.data, &error);
+                    }
+                }
+                crate::log_err(&self.data, &format!("补验超时保存失败：{error}"));
+                continue;
+            }
+            for job in queued {
+                self.archive_card(&job, "blocked", note, false, None);
+            }
+            task::append_log(&self.data, &record.id, "verify_timeout", None, "", note);
+            changed = true;
+        }
+        if changed {
+            self.publish_tasks();
+        }
+    }
+
     fn reroute_offline_repository_job(&mut self, job: &Job, timeout_ms: u64) {
         let Some((_, original_device, agent)) =
             rumi_core::protocol::device_agent_parts(&job.runner)
@@ -3186,8 +3250,8 @@ mod relay_record_tests {
         let _ = std::fs::remove_dir_all(&inner.data);
     }
 
-    #[test]
-    fn task_completion_report_does_not_claim_a_rejected_card_is_done() {
+    #[tokio::test]
+    async fn rejected_card_accepts_hub_readback_in_cli_verify_receipt() {
         let mut inner = scratch_inner("rejected-completion");
         let created = create(&mut inner, "核对常量原文并汇报结论", None);
         let task_id = created["task_id"].as_str().unwrap();
@@ -3202,7 +3266,7 @@ mod relay_record_tests {
             "结论：常量原文一致。".into(),
             None,
         );
-        let record = crate::dispatch_log::task::load(&inner.data, task_id).unwrap();
+        let mut record = crate::dispatch_log::task::load(&inner.data, task_id).unwrap();
         assert_eq!(record.status.as_str(), "paused");
         assert!(matches!(crate::dispatch_log::find(&inner.data, &id),
             crate::dispatch_log::Found::One(row) if row.phase == "paused"));
@@ -3210,30 +3274,84 @@ mod relay_record_tests {
             matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
             if text.contains("本轮未结案") && text.contains("paused") && text.contains("回读常量原文"))
         );
-        crate::dispatch_log::task::record_tool_event(
-            &inner.data,
-            &id,
-            "读取文件",
-            "sample",
-            "完成",
-            "rumi",
-        )
-        .unwrap();
-        let receipt = inner
-            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Verify {
-                task_id: task_id.into(),
-                acceptance_result: vec![rumi_core::protocol::AcceptanceResult {
-                    text: "回读常量原文".into(),
-                    result: "pass".into(),
-                    evidence: "sample 回读到完整常量".into(),
-                    step: 0,
-                }],
-                from: "smc".into(),
-            })
-            .unwrap();
+        record.runner = "copilot".into();
+        crate::dispatch_log::task::save(&inner.data, &record).unwrap();
+        let sample = inner.data.join("sample");
+        std::fs::write(&sample, "const SAMPLE: u8 = 17;\n").unwrap();
+        let readback = std::fs::read_to_string(sample).unwrap();
+        let results = vec![rumi_core::protocol::AcceptanceResult {
+            text: "回读常量原文".into(),
+            result: "pass".into(),
+            evidence: format!("sample:1 回读：{readback}"),
+            step: 0,
+        }];
+        assert!(inner
+            .verify_task("copilot", task_id, results.clone())
+            .unwrap_err()
+            .contains("缺少补验成功"));
+        let outbox = super::super::outbox::Outbox::new();
+        inner.clients.insert("silent".into(), outbox.clone());
+        inner.on_dispatch(
+            "silent",
+            ClientMsg::TaskVerify {
+                id: task_id.into(),
+                acceptance_result: results,
+                from: Some("smc".into()),
+            },
+        );
+        let receipt = outbox.inner.lock().unwrap().q.pop_front().unwrap();
+        let receipt = rumi_core::wire::read_msg::<ServerMsg>(&mut receipt.frame.as_ref()).await;
         let shown = crate::dispatch_log::task::projected(&inner.data, task_id).unwrap();
-        assert_eq!(receipt["status"], shown.status.as_str());
-        assert_eq!(receipt["status"], "done");
+        assert_eq!(shown.status.as_str(), "done");
+        assert!(
+            matches!(receipt, Ok(ServerMsg::Sys { tag, task_id: id, .. })
+            if id == task_id && tag == format!("{}done", rumi_core::protocol::TASK_VERIFY_RECEIPT))
+        );
+        let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
+    #[test]
+    fn returned_paused_and_queued_tasks_stop_waiting_at_deadline() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+
+        let mut inner = scratch_inner("verify-timeout");
+        let paused = create(&mut inner, "暂停补验", None);
+        let paused = paused["task_id"].as_str().unwrap();
+        let queued = create(&mut inner, "排队补验", None);
+        let queued = queued["task_id"].as_str().unwrap();
+        inner.jobs.remove(paused).unwrap();
+        for (id, status) in [(paused, TaskStatus::Paused), (queued, TaskStatus::Queued)] {
+            let mut card = task::load(&inner.data, id).unwrap();
+            card.status = status;
+            card.verification_repair_attempted = true;
+            card.verification_rejected_ms = 100;
+            card.updated_ms = 125;
+            task::save(&inner.data, &card).unwrap();
+        }
+        inner.expire_verification_repairs(174, 50);
+        assert!(inner.jobs.contains_key(queued));
+        assert_eq!(
+            task::load(&inner.data, paused).unwrap().status,
+            TaskStatus::Paused
+        );
+        inner.expire_verification_repairs(175, 50);
+        assert!(!inner.jobs.contains_key(queued));
+        for id in [paused, queued] {
+            let card = task::projected(&inner.data, id).unwrap();
+            assert_eq!(card.status, TaskStatus::Blocked);
+            assert!(card.needs_orchestrator && card.result.contains("可重新指派"));
+        }
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        inner.reassign_task("smc", queued, "copilot").unwrap();
+        assert_eq!(
+            task::load(&inner.data, queued).unwrap().status,
+            TaskStatus::Queued
+        );
+        assert!(inner.jobs.values().any(|job| job.runner == "copilot"
+            && card_owner(&inner.data, job).as_deref() == Some(queued)));
         let _ = std::fs::remove_dir_all(&inner.data);
     }
 

@@ -1144,7 +1144,7 @@ impl Inner {
     }
 
     /// `project_card=false`：只落 job 行与元数据，不动任务卡（卡片去向已由调用方写好）。
-    fn archive_card(
+    pub(super) fn archive_card(
         &self,
         job: &Job,
         phase: &str,
@@ -2413,6 +2413,7 @@ impl Inner {
             let previous = record.runner.clone();
             record.runner = runner.to_string();
             record.pause_req = false;
+            record.needs_orchestrator = false;
             record.empty_continue_streak = 0;
             record.technical_continue_streak = 0;
             record.technical_continue_error.clear();

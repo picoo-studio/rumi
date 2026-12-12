@@ -1687,6 +1687,43 @@ fn literal_delivery_results(rec: &TaskRecord, ev: &JobEvent) -> Option<Vec<Accep
         .collect()
 }
 
+fn fill_delivery_checks(rec: &TaskRecord, results: &mut Vec<AcceptanceResult>) -> Vec<String> {
+    if rec.acceptance_stale || rec.delivery_job.is_empty() {
+        return Vec::new();
+    }
+    let mut checked = Vec::new();
+    for check in &rec.acceptance {
+        let normalized = normalize_check(check);
+        let existing = results
+            .iter_mut()
+            .find(|result| normalize_check(&result.text) == normalized);
+        if existing
+            .as_ref()
+            .is_some_and(|result| result.result != "unverified")
+        {
+            continue;
+        }
+        let Some(evidence) =
+            rumi_core::protocol::delivery_check_evidence(check, &rec.delivery_result)
+        else {
+            continue;
+        };
+        let result = AcceptanceResult {
+            text: check.clone(),
+            result: "pass".into(),
+            evidence: format!("Hub 核对执行回执 {}：{evidence}", rec.delivery_job),
+            step: existing.as_ref().map_or(0, |result| result.step),
+        };
+        if let Some(existing) = existing {
+            *existing = result;
+        } else {
+            results.push(result);
+        }
+        checked.push(check.clone());
+    }
+    checked
+}
+
 pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String> {
     for (index, check) in checks.iter().enumerate() {
         let normalized = normalize_check(check);
@@ -2582,7 +2619,7 @@ pub(crate) fn on_job_with_acceptance(
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
-    let mut auto_verified = false;
+    let mut auto_verified = 0;
     if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
         if !ev.review && ev.kind != "review" {
             if rec.delivery_job != ev.id || !ev.result.is_empty() {
@@ -2597,8 +2634,15 @@ pub(crate) fn on_job_with_acceptance(
                     if results.iter().all(|result| result.result == "pass") {
                         rec.auto_verified_job = ev.id.to_string();
                     }
+                    auto_verified = results.len();
                     rec.acceptance_result = results;
-                    auto_verified = true;
+                } else if !rec.verification_repair_attempted {
+                    let mut results = std::mem::take(&mut rec.acceptance_result);
+                    auto_verified = fill_delivery_checks(&rec, &mut results).len();
+                    if auto_verified > 0 && acceptance_error(&rec.acceptance, &results).is_none() {
+                        rec.auto_verified_job = ev.id.to_string();
+                    }
+                    rec.acceptance_result = results;
                 }
             }
         }
@@ -2697,7 +2741,7 @@ pub(crate) fn on_job_with_acceptance(
         crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
         return None;
     }
-    if auto_verified {
+    if auto_verified > 0 {
         append_log(
             data,
             &rec.id,
@@ -2705,8 +2749,7 @@ pub(crate) fn on_job_with_acceptance(
             None,
             ev.id,
             &format!(
-                "Hub 核对原始回执 {} 项；任务状态 {}",
-                rec.acceptance_result.len(),
+                "Hub 核对原始回执 {auto_verified} 项；任务状态 {}",
                 rec.status.as_str()
             ),
         );
@@ -3234,7 +3277,16 @@ pub fn validate_plan_results(
 pub fn apply_acceptance_results(
     data: &Path,
     task_id: &str,
+    results: Vec<AcceptanceResult>,
+) -> Result<TaskRecord, String> {
+    apply_verified_results(data, task_id, results, None)
+}
+
+pub(crate) fn apply_verified_results(
+    data: &Path,
+    task_id: &str,
     mut results: Vec<rumi_core::protocol::AcceptanceResult>,
+    hub_rechecker: Option<&str>,
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
     let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
@@ -3260,8 +3312,14 @@ pub fn apply_acceptance_results(
     {
         return Err("核对结果关联的步骤不存在".into());
     }
+    let receipt_checks = if !results.is_empty() || rec.verification_repair_attempted {
+        fill_delivery_checks(&rec, &mut results)
+    } else {
+        Vec::new()
+    };
+    let rechecker = hub_rechecker.filter(|_| rec.verification_repair_attempted);
     if rec.verification_repair_attempted {
-        ensure_fresh_verification(data, &rec, &results)?;
+        ensure_fresh_verification(data, &rec, &results, &receipt_checks, rechecker.is_some())?;
     }
     rec.acceptance_result = results;
     rec.acceptance_stale = false;
@@ -3294,9 +3352,10 @@ pub fn apply_acceptance_results(
         None,
         &rec.id,
         &format!(
-            "验收结论 {} 项；任务状态 {}",
+            "验收结论 {} 项；任务状态 {}{}",
             rec.acceptance_result.len(),
-            rec.status.as_str()
+            rec.status.as_str(),
+            rechecker.map_or_else(String::new, |who| format!("；Hub 补验者 {who}"))
         ),
     );
     if let Some(note) = settled {
@@ -3312,6 +3371,8 @@ fn ensure_fresh_verification(
     data: &Path,
     rec: &TaskRecord,
     results: &[AcceptanceResult],
+    receipt_checks: &[String],
+    hub_recheck: bool,
 ) -> Result<(), String> {
     if let Some(error) = acceptance_error(&rec.acceptance, results) {
         return Err(format!("验收退回后须提交完整的通过结论：{error}"));
@@ -3349,19 +3410,15 @@ fn ensure_fresh_verification(
     {
         return Err("验收退回后必须补交新证据，不能重用旧证据或照抄验收项".into());
     }
-    let rejected_ms = if rec.verification_rejected_ms != 0 {
-        rec.verification_rejected_ms
-    } else {
-        read_log(data, &rec.id)
+    if hub_recheck
+        || results
             .iter()
-            .filter(|line| {
-                line["job_id"].as_str() == Some(rec.verification_repair_job.as_str())
-                    && matches!(line["event"].as_str(), Some("verify" | "verify_escalated"))
-            })
-            .filter_map(|line| line["ts"].as_u64())
-            .max()
-            .unwrap_or(rec.created_ms)
-    };
+            .filter(|result| !was_passed(result))
+            .all(|result| receipt_checks.contains(&result.text))
+    {
+        return Ok(());
+    }
+    let rejected_ms = verification_return_ms(data, rec);
     let has_fresh_receipt = rec
         .jobs
         .iter()
@@ -3392,6 +3449,22 @@ fn ensure_fresh_verification(
         return Err("验收退回后缺少补验成功的工具回执".into());
     }
     Ok(())
+}
+
+pub(crate) fn verification_return_ms(data: &Path, rec: &TaskRecord) -> u64 {
+    if rec.verification_rejected_ms != 0 {
+        rec.verification_rejected_ms
+    } else {
+        read_log(data, &rec.id)
+            .iter()
+            .filter(|line| {
+                line["job_id"].as_str() == Some(rec.verification_repair_job.as_str())
+                    && matches!(line["event"].as_str(), Some("verify" | "verify_escalated"))
+            })
+            .filter_map(|line| line["ts"].as_u64())
+            .max()
+            .unwrap_or(rec.created_ms)
+    }
 }
 
 /// 验收一过就结案：口径是「干完就显示已完成」，而不是等人再确认一句。
@@ -4294,6 +4367,99 @@ mod verification_repair_loop_tests {
             assert_eq!(load(&dir, id).unwrap().delivery_result, output, "{tag}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn verify_replays_readme_receipt_from_returned_card() {
+        let dir = scratch("readme-receipt");
+        let id = "1a2697108f6-182";
+        let mut card = base_card(id);
+        let check = "回执含改动后第 3 行原文与 `git diff -- README.md` 输出";
+        let old = "**编排工作台**：Hub 维护权威任务账本，负责派单、验收、记账和判停；实际工作由可插拔执行器完成。Rust 编写，单二进制 + 一个核心库 `rumi-core`。";
+        let new = old.replacen("工作台", "工作台（rumi）", 1);
+        let patch = format!(
+            "diff --git a/README.md b/README.md\nindex 8be852b..64d19c5 100644\n\
+             --- a/README.md\n+++ b/README.md\n@@ -1,6 +1,6 @@\n # Rumi\n \n-{old}\n+{new}\n \n ## 为什么叫 Rumi"
+        );
+        let checks = [
+            "README.md 第 3 行现以 `**编排工作台（rumi）**：` 开头，且该行除插入 `（rumi）` 外其余文字与基线完全一致",
+            "`git diff -- README.md` 仅显示第 3 行这一处改动，无其他行、其他文件增删",
+        ];
+        card.acceptance = checks
+            .into_iter()
+            .chain([check])
+            .map(str::to_string)
+            .collect();
+        let results = vec![
+            AcceptanceResult {
+                evidence: "与基线逐字比对".into(),
+                ..result(checks[0])
+            },
+            AcceptanceResult {
+                evidence: "仅一个 hunk 和一行增删".into(),
+                ..result(checks[1])
+            },
+        ];
+        card.acceptance_result = results.clone();
+        card.status = TaskStatus::Paused;
+        card.delivery_job = id.into();
+        super::mark_verification_return(&mut card, id);
+        super::seed_acceptance_draft(&mut card);
+        for output in [
+            format!("**README.md 第 3 行原文**\n\n```text\n{new}\n```"),
+            format!("**`git diff -- README.md`**\n\n```diff\n{patch}\n```"),
+            format!(
+                "{new}\n```diff\n{}\n```",
+                patch.replace("@@ -1,6 +1,6 @@", "@@ -2,6 +2,6 @@")
+            ),
+        ] {
+            card.delivery_result = output;
+            save(&dir, &card).unwrap();
+            assert!(super::apply_acceptance_results(&dir, id, results.clone())
+                .unwrap_err()
+                .contains("未逐条回报"));
+        }
+        card.delivery_result = format!(
+            "**README.md 第 3 行原文**\n\n```text\n{new}\n```\n\n**`git diff -- README.md`**\n\n```diff\n{patch}\n```"
+        );
+        save(&dir, &card).unwrap();
+        let after = super::apply_acceptance_results(&dir, id, results).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(after.acceptance_result[2].text, check);
+        assert_eq!(after.acceptance_result[2].result, "pass");
+        assert!(after.acceptance_result[2].evidence.contains(&new));
+        assert!(after.verification_return().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_delivery_checks_both_literals_without_covering_unrelated_items() {
+        let dir = scratch("two-literals");
+        let id = "1a25repair-literals";
+        let mut card = base_card(id);
+        card.acceptance = vec!["回执含 `alpha与beta` 和 「gamma」".into(), "甲项".into()];
+        save(&dir, &card).unwrap();
+        let card = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                kind: "managed_task",
+                result: "alpha与beta\ngamma",
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(card.status, TaskStatus::Paused);
+        assert_eq!(card.acceptance_result[0].result, "pass");
+        assert_eq!(
+            card.verification_return().unwrap()["checks"],
+            serde_json::json!(["甲项"])
+        );
+        assert!(
+            rumi_core::protocol::delivery_check_evidence(&card.acceptance[0], "gamma").is_none()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

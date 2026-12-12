@@ -729,8 +729,15 @@ impl Inner {
                 .ok_or("任务不存在或不可见；请指定完整任务 id")?
         };
         self.ensure_verify_allowed(who, &record)?;
-        let record =
-            crate::dispatch_log::task::apply_acceptance_results(&self.data, &record.id, results)?;
+        let hub_rechecker = (self.is_workspace_owner(who)
+            || self.acts_for_owner(who, &record.source.from))
+        .then_some(who);
+        let record = crate::dispatch_log::task::apply_verified_results(
+            &self.data,
+            &record.id,
+            results,
+            hub_rechecker,
+        )?;
         self.publish_tasks();
         Ok(record)
     }
@@ -1086,6 +1093,7 @@ impl Inner {
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
+        self.expire_verification_repairs(now_ms(), self.offline_queue_reroute_ms());
         self.queue_planned_tasks();
         self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
         loop {

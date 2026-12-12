@@ -1006,6 +1006,95 @@ pub fn acceptance_checks(checks: &[String], results: &[AcceptanceResult]) -> Vec
         .collect()
 }
 
+/// Only infer receipt predicates whose evidence can be matched without interpreting prose.
+pub fn delivery_check_evidence(check: &str, delivery: &str) -> Option<String> {
+    let body = check
+        .trim()
+        .trim_end_matches(['。', '.'])
+        .strip_prefix("回执")?;
+    let body = body.strip_prefix('中').unwrap_or(body);
+    let body = body
+        .strip_prefix("包含")
+        .or_else(|| body.strip_prefix('含'))?
+        .trim();
+    if let Some(body) = body.strip_prefix("改动后第 ") {
+        let (line, diff) = body.split_once(" 行原文与 `git diff -- ")?;
+        let path = diff.strip_suffix("` 输出")?;
+        return delivery_diff_line(delivery, path, line.parse().ok()?);
+    }
+    let (left, rest) = delivery_check_literal(body)?;
+    let rest = rest.trim_start().strip_prefix(['与', '和', '及'])?;
+    let (right, rest) = delivery_check_literal(rest.trim_start())?;
+    (rest.trim().is_empty() && delivery.contains(left) && delivery.contains(right))
+        .then(|| format!("回执中实见 {left:?} 与 {right:?}"))
+}
+
+fn delivery_check_literal(text: &str) -> Option<(&str, &str)> {
+    let (value, rest) = if let Some(text) = text.strip_prefix('`') {
+        text.split_once('`')?
+    } else if let Some(text) = text.strip_prefix('「') {
+        text.split_once('」')?
+    } else {
+        let end = text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)))
+            .unwrap_or(text.len());
+        text.split_at(end)
+    };
+    (!value.trim().is_empty()).then_some((value, rest))
+}
+
+fn delivery_diff_line(delivery: &str, path: &str, line: usize) -> Option<String> {
+    let header = format!("diff --git a/{path} b/{path}");
+    let source = format!("--- a/{path}");
+    let target = format!("+++ b/{path}");
+    let (before, patch) = delivery.split_once(&format!("{header}\n"))?;
+    if !before.is_empty() && !before.ends_with('\n') {
+        return None;
+    }
+    let (patch, after) = patch.split_once("\n```").unwrap_or((patch, ""));
+    let mut hunk = "";
+    let mut position = None;
+    let mut source_matches = false;
+    let mut file_matches = false;
+    for row in patch.lines() {
+        if row.starts_with("diff --git ") || row.starts_with("```") {
+            break;
+        }
+        if row.starts_with("--- ") && hunk.is_empty() {
+            source_matches = row == source;
+        } else if row.starts_with("+++ ") && hunk.is_empty() {
+            file_matches = source_matches && row == target;
+        } else if file_matches && row.starts_with("@@ ") {
+            hunk = row;
+            position = row
+                .split_whitespace()
+                .nth(2)
+                .and_then(|range| range.strip_prefix('+'))
+                .and_then(|range| range.split(',').next())
+                .and_then(|start| start.parse::<usize>().ok());
+        } else if let Some(n) = position {
+            if let Some(added) = row.strip_prefix('+').filter(|added| {
+                n == line
+                    && !added.trim().is_empty()
+                    && before
+                        .lines()
+                        .chain(after.lines().skip(1))
+                        .any(|raw| raw == *added)
+            }) {
+                return Some(format!(
+                    "{header}\n{source}\n{target}\n{hunk}\n{row}\n回执另列原文：{added}"
+                ));
+            }
+            if row.starts_with(['+', ' ']) {
+                position = n.checked_add(1);
+            } else if !row.starts_with(['-', '\\']) {
+                position = None;
+            }
+        }
+    }
+    None
+}
+
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
