@@ -3192,8 +3192,18 @@ mod relay_record_tests {
         let def = cron_for_test(&mut inner, "run-only");
         let log = inner.data.join("log");
         for (action, phase, result, expected) in [
-            (CronAction::Run, Phase::Done, "结论：无变化", RunStatus::Ok),
-            (CronAction::Dry, Phase::Error, QUEUE_SKIPPED, RunStatus::Skipped),
+            (
+                CronAction::Run,
+                Phase::Done,
+                "结论：无变化",
+                RunStatus::Checked,
+            ),
+            (
+                CronAction::Dry,
+                Phase::Error,
+                QUEUE_SKIPPED,
+                RunStatus::Skipped,
+            ),
             (CronAction::Run, Phase::Error, STOPPED, RunStatus::Stopped),
             (CronAction::Run, Phase::Done, "已创建任务卡", RunStatus::Failed),
         ] {
@@ -3234,6 +3244,194 @@ mod relay_record_tests {
         assert_eq!(cron::load_runs(&log, &def.id).len(), 4);
         assert!(crate::dispatch_log::task::list(&inner.data).is_empty());
         assert!(!inner.data.join("hist.json").exists());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source() {
+        use crate::dispatch_log::cron::{self, RunStatus, Watch};
+        use rumi_core::protocol::CronAction;
+
+        let mut inner = scratch_inner("cron-watch");
+        let mut def = cron_for_test(&mut inner, "watch");
+        let log = inner.data.join("log");
+        let notes = inner.data.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let source = notes.join("decision.md");
+        std::fs::write(&source, "pending").unwrap();
+        def.watch = Some(Watch {
+            notes: vec!["decision".into()],
+            ..Default::default()
+        });
+        cron::save(&log, &def).unwrap();
+        inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+        let started = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+        let job = inner.jobs.get_mut(&started.job_id).unwrap();
+        job.life = Life::Inflight;
+        job.host = "test-runner".into();
+        let result = json!({"kind":"no_change","reason":"待决未变","evidence":"待决仍为 pending"});
+        inner.finish_inflight(
+            "test-runner",
+            &started.job_id,
+            Phase::Done,
+            result.to_string(),
+            None,
+        );
+        assert_eq!(
+            cron::load(&log, &def.id).unwrap().last().unwrap().status,
+            RunStatus::NoChange
+        );
+        inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+
+        let due = def.created_by.at + 3_600_000;
+        let mut saved = cron::load(&log, &def.id).unwrap();
+        saved.next_run = due;
+        cron::save(&log, &saved).unwrap();
+        std::fs::write(&source, "pending").unwrap();
+        inner.cron_tick(due);
+        let saved = cron::load(&log, &def.id).unwrap();
+        let skipped = saved.last().unwrap();
+        assert_eq!(skipped.status, RunStatus::NoChange);
+        assert!(skipped.job_id.is_empty());
+        assert!(inner.jobs.is_empty());
+
+        std::fs::remove_file(&source).unwrap();
+        inner.cron_tick(saved.next_run);
+        let saved = cron::load(&log, &def.id).unwrap();
+        assert_eq!(saved.last().unwrap().status, RunStatus::Failed);
+        assert!(saved.last().unwrap().reason.contains("decision"));
+        assert!(inner.jobs.is_empty());
+
+        std::fs::write(&source, "approved").unwrap();
+        inner
+            .cron_control("smc", &def.id, CronAction::Resume)
+            .unwrap();
+        let mut saved = cron::load(&log, &def.id).unwrap();
+        saved.next_run = due + 7_200_000;
+        cron::save(&log, &saved).unwrap();
+        inner.cron_tick(saved.next_run);
+        assert_eq!(
+            cron::load(&log, &def.id).unwrap().last().unwrap().status,
+            RunStatus::Started
+        );
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn cron_progress_requires_matching_write_receipt_and_output_change() {
+        use crate::dispatch_log::cron::{self, RunStatus, Watch};
+        use rumi_core::protocol::CronAction;
+
+        let mut inner = scratch_inner("cron-receipt");
+        let mut def = cron_for_test(&mut inner, "progress");
+        let log = inner.data.join("log");
+        let notes = inner.data.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("decision.md"), "input").unwrap();
+        std::fs::write(notes.join("delivery.md"), "old").unwrap();
+        def.watch = Some(Watch {
+            notes: vec!["decision".into()],
+            output_notes: vec!["delivery".into()],
+            ..Default::default()
+        });
+        cron::save(&log, &def).unwrap();
+        for (target, contents, expected) in [
+            ("edit ledger", "different", RunStatus::Failed),
+            ("edit delivery", "different", RunStatus::Failed),
+            ("edit delivery", "verified", RunStatus::Progress),
+        ] {
+            inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+            let started = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+            let job = inner.jobs.get_mut(&started.job_id).unwrap();
+            job.life = Life::Inflight;
+            job.host = "test-runner".into();
+            std::fs::write(notes.join("delivery.md"), contents).unwrap();
+            inner.on_task_event("test-runner", &started.job_id, "管理笔记", target, "完成");
+            let result = json!({
+                "kind":"progress", "reason":"交付已更新", "evidence":"回读交付",
+                "next_step":"负责人验收", "note":"delivery.md"
+            });
+            inner.finish_inflight(
+                "test-runner",
+                &started.job_id,
+                Phase::Done,
+                result.to_string(),
+                None,
+            );
+            assert_eq!(
+                cron::load(&log, &def.id).unwrap().last().unwrap().status,
+                expected
+            );
+        }
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn cron_self_heal_skips_old_signature_and_escalates_new_recurrence_once() {
+        use crate::dispatch_log::cron::{self, RunStatus, SelfHeal};
+        use rumi_core::protocol::CronAction;
+
+        let mut inner = scratch_inner("cron-signature-review");
+        let mut def = cron_for_test(&mut inner, "signature-review");
+        let log = inner.data.join("log");
+        let logs = log.join("t");
+        std::fs::create_dir_all(&logs).unwrap();
+        let failure = |at_ms: i64| {
+            json!({
+                "type":"rig.tool","phase":"end","success":false,"at_ms":at_ms,
+                "tool":"test-tool","sig":"signature-for-test","error":"unavailable"
+            })
+        };
+        std::fs::write(
+            logs.join("123-original"),
+            format!("{}\n", failure(def.created_by.at - 1)),
+        )
+        .unwrap();
+        def.self_heal = Some(SelfHeal {
+            min_count: 1,
+            repeat_count: 2,
+            ..Default::default()
+        });
+        cron::save(&log, &def).unwrap();
+        let finish_review = |inner: &mut Inner, run: &cron::CronRun| {
+            let job = inner.jobs.get_mut(&run.job_id).unwrap();
+            job.life = Life::Inflight;
+            job.host = "test-runner".into();
+            let report = json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录"});
+            inner.finish_inflight(
+                "test-runner",
+                &run.job_id,
+                Phase::Done,
+                report.to_string(),
+                None,
+            );
+        };
+        inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+        let mut saved = cron::load(&log, &def.id).unwrap();
+        assert_eq!(saved.last().unwrap().sigs, ["signature-for-test"]);
+        finish_review(&mut inner, saved.last().unwrap());
+        saved = cron::load(&log, &def.id).unwrap();
+        saved.next_run = def.created_by.at + 3_600_000;
+        cron::save(&log, &saved).unwrap();
+        inner.cron_tick(saved.next_run);
+        saved = cron::load(&log, &def.id).unwrap();
+        assert_eq!(saved.last().unwrap().status, RunStatus::NoChange);
+        assert!(inner.jobs.is_empty());
+
+        let after_review = saved.next_run - 2;
+        std::fs::write(
+            logs.join("456-recurrence"),
+            format!("{}\n{}\n", failure(after_review), failure(after_review + 1)),
+        )
+        .unwrap();
+        inner.cron_tick(saved.next_run);
+        saved = cron::load(&log, &def.id).unwrap();
+        assert_eq!(saved.last().unwrap().sigs, ["signature-for-test@repeat"]);
+        finish_review(&mut inner, saved.last().unwrap());
+        inner.cron_tick(saved.next_run);
+        saved = cron::load(&log, &def.id).unwrap();
+        assert_eq!(saved.last().unwrap().status, RunStatus::NoChange);
+        assert!(inner.jobs.is_empty());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

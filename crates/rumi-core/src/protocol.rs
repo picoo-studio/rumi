@@ -1593,7 +1593,8 @@ pub struct CronItem {
 #[serde(default)]
 pub struct CronRunItem {
     pub run_id: String,
-    /// skipped / started / ok / failed / await_confirm / stopped
+    /// skipped / started / checked / no_change / progress / blocked / failed / stopped;
+    /// legacy history can also contain ok or await_confirm.
     pub status: String,
     /// schedule / catchup / manual / dry
     pub trigger: String,

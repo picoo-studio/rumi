@@ -7,7 +7,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use tokio::sync::mpsc;
 
-use rumi_core::protocol::{ClientMsg, CronAction, CronItem, Scope, Task, RUMI};
+use rumi_core::protocol::{ClientMsg, CronAction, CronItem, CronRunItem, Scope, Task, RUMI};
 
 use super::tasks::{set_page, Page};
 use super::UiState;
@@ -193,6 +193,43 @@ fn list_status(c: &CronItem) -> &'static str {
             Some("started") => "running",
             _ => "scheduled",
         }
+    }
+}
+
+fn run_rows(runs: &[CronRunItem]) -> Vec<(&CronRunItem, usize)> {
+    let mut groups: Vec<(&CronRunItem, usize)> = Vec::new();
+    for run in runs.iter().rev() {
+        if let Some((latest, count)) = groups.last_mut() {
+            if run.status == "no_change"
+                && latest.status == "no_change"
+                && latest.reason == run.reason
+                && run.task_id.is_empty()
+                && latest.task_id.is_empty()
+                && matches!(run.trigger.as_str(), "schedule" | "catchup")
+                && matches!(latest.trigger.as_str(), "schedule" | "catchup")
+            {
+                *count += 1;
+                continue;
+            }
+        }
+        groups.push((run, 1));
+    }
+    groups
+}
+
+fn run_label(status: &str) -> &str {
+    match status {
+        "ok" => "运行成功（历史）",
+        "checked" => "已检查",
+        "no_change" => "无变化",
+        "progress" => "有推进",
+        "blocked" => "受阻",
+        "failed" => "失败",
+        "started" => "运行中",
+        "skipped" => "已跳过",
+        "stopped" => "已停止",
+        "await_confirm" => "待确认",
+        _ => status,
     }
 }
 
@@ -484,16 +521,21 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if !c.runs.is_empty() {
         out.push(Line::from(""));
         out.push(super::detail::section_header("最近运行", &ui.palette));
-        for r in c.runs.iter().rev() {
+        for (r, count) in run_rows(&c.runs) {
             if !r.task_id.is_empty() {
                 run_hits.push((out.len(), r.task_id.clone()));
             }
             out.push(Line::from(Span::styled(
                 format!(
-                    "  {} {} {}{}",
+                    "  {} {} {}{}{}",
                     hhmm(if r.fired_at > 0 { r.fired_at } else { r.due_at }),
                     r.trigger,
-                    r.status,
+                    run_label(&r.status),
+                    if count > 1 {
+                        format!(" ×{count}")
+                    } else {
+                        String::new()
+                    },
                     if r.task_id.is_empty() {
                         String::new()
                     } else {
@@ -502,7 +544,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 ),
                 match r.status.as_str() {
                     "failed" => Style::default().fg(ui.palette.err),
-                    "await_confirm" | "skipped" => Style::default().fg(ui.palette.gold),
+                    "await_confirm" | "skipped" | "blocked" => Style::default().fg(ui.palette.gold),
+                    "progress" => Style::default().fg(ui.palette.online),
                     "started" => Style::default().fg(ui.palette.accent),
                     _ => meta,
                 },

@@ -299,7 +299,7 @@ fn list(log: &Path) -> Result<Value, String> {
 
 fn show(log: &Path, id: &str) -> Result<Value, String> {
     let def = cron::load(log, id).ok_or_else(|| format!("找不到定时任务 {id}"))?;
-    let runs = cron::load_runs(log, id);
+    let runs = cron::read_runs(log, id).map_err(|error| format!("读取调度历史：{error}"))?;
     Ok(json!({"phase":"shown","cron":def,"runs":runs}))
 }
 
@@ -336,7 +336,7 @@ const RUNTIME_KEYS: [&str; 7] = [
 ];
 
 /// 定义里允许 patch 的顶层字段（card 单独处理，见 `normalize_patch`）。
-const SAVE_KEYS: [&str; 12] = [
+const SAVE_KEYS: [&str; 13] = [
     "name",
     "schedule",
     "tz",
@@ -349,6 +349,7 @@ const SAVE_KEYS: [&str; 12] = [
     "enabled",
     "dry_run",
     "self_heal",
+    "watch",
 ];
 
 /// 把顶层别名与嵌套 card 归一到一份 patch：别名塞进 card，卡内子键照收。
@@ -513,7 +514,13 @@ fn update_def(log: &Path, id: &str, patch: Value) -> Result<(CronDef, Value), St
         Some(Value::Object(card)) => inspect_card_patch(card)?,
         _ => json!({}),
     };
-    let mut merged = serde_json::to_value(old).map_err(|error| error.to_string())?;
+    let mut merged = serde_json::to_value(&old).map_err(|error| error.to_string())?;
+    if old.watch.is_none() && patch.get("watch").is_some() {
+        merged["watch"] = json!(cron::Watch::default());
+    }
+    if old.self_heal.is_none() && patch.get("self_heal").is_some() {
+        merged["self_heal"] = json!(cron::SelfHeal::default());
+    }
     let plain_keys: Vec<String> = patch
         .as_object()
         .map(|fields| {
@@ -796,5 +803,22 @@ mod tests {
         assert_eq!(changed["enabled"], json!(false));
         assert_eq!(changed["machine"], json!("mac"));
         assert_eq!(def.card.acceptance, vec!["旧验收".to_string()]);
+    }
+
+    #[test]
+    fn update_can_enable_and_clear_watch_on_existing_cron() {
+        let log = temp_log("watch");
+        probe(&log);
+        let (def, changed) = update_def(
+            &log,
+            "c-probe",
+            json!({"watch":{"task_ids":["task-a"],"recheck_minutes":120}}),
+        )
+        .unwrap();
+        assert_eq!(changed["watch"]["task_ids"], json!(["task-a"]));
+        assert_eq!(def.watch.as_ref().unwrap().recheck_minutes, 120);
+        cron::save(&log, &def).unwrap();
+        let (def, _) = update_def(&log, "c-probe", json!({"watch":null})).unwrap();
+        assert!(def.watch.is_none());
     }
 }

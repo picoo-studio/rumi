@@ -829,13 +829,27 @@ fn dir(data: &Path) -> PathBuf {
     data.join("log/task")
 }
 
-fn safe(id: &str) -> bool {
+pub(crate) fn safe(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !id.starts_with('.')
+}
+
+pub(crate) fn cron_input(data: &Path, id: &str) -> Result<TaskRecord, String> {
+    if !safe(id) {
+        return Err(format!("任务编号不合法：{id}"));
+    }
+    let bytes = std::fs::read(dir(data).join(format!("{id}.json")))
+        .map_err(|error| format!("读取任务 {id}：{error}"))?;
+    let record: TaskRecord =
+        serde_json::from_slice(&bytes).map_err(|error| format!("解析任务 {id}：{error}"))?;
+    if record.id != id {
+        return Err(format!("任务快照编号与 {id} 不一致"));
+    }
+    Ok(record)
 }
 
 fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::File> {
@@ -2491,6 +2505,33 @@ pub(crate) fn check_not_executed(
         return Err("未执行回执缺少本轮成功的前置核对工具记录");
     }
     Ok(())
+}
+
+pub(crate) fn cron_write_receipt(
+    data: &Path,
+    job_id: &str,
+    task_id: Option<&str>,
+    note: Option<&str>,
+) -> bool {
+    read_tool_events(data, job_id).iter().any(|event| {
+        if !event.succeeded() {
+            return false;
+        }
+        match (task_id, note) {
+            (Some(id), None) => {
+                event.action == "管理任务" && event.target.strip_prefix("create ") == Some(id)
+            }
+            (None, Some(note)) => {
+                event.action == "管理笔记"
+                    && matches!(event.operation(), "write" | "edit")
+                    && event.target.split_once(' ').is_some_and(|(_, target)| {
+                        target.trim().strip_suffix(".md").unwrap_or(target.trim())
+                            == note.strip_suffix(".md").unwrap_or(note)
+                    })
+            }
+            _ => false,
+        }
+    })
 }
 
 pub(crate) fn unsupported_completion(

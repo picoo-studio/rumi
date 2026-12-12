@@ -231,6 +231,7 @@ impl AgentHook for ObservabilityHook {
                 let mut entry = json!({
                     "type": "rig.tool",
                     "phase": "end",
+                    "at_ms": rumi_core::protocol::now_ms(),
                     "turn": turn,
                     "tool": name,
                     "arg_bytes": arg_bytes,
@@ -264,7 +265,15 @@ impl AgentHook for ObservabilityHook {
 
                 let result = tool_event_result(failed, truncated, elapsed_ms);
                 let action = tool_action_name(&name);
-                let target = tool_event_target(&name, args);
+                let target = if !failed && name == "rumi_task" && tool_arg_action(args) == "create"
+                {
+                    super::tools::task::created_id(&raw).map_or_else(
+                        || tool_event_target(&name, args),
+                        |id| format!("create {id}"),
+                    )
+                } else {
+                    tool_event_target(&name, args)
+                };
                 self.emit(Ev::ToolEvent {
                     action: action.clone(),
                     target,

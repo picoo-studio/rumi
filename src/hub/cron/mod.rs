@@ -21,6 +21,8 @@ use rumi_core::protocol::CronAction;
 
 use super::*;
 
+mod progress;
+
 pub(super) const TICK_MS: i64 = 30_000;
 
 /// 自愈复盘离线后最多回看几个汇总窗口。
@@ -130,7 +132,9 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
                 trigger,
                 reason: "错过运行时刻，按设置不补跑",
             }
-        } else if busy(def) && def.on_overlap == OnOverlap::Skip {
+        } else if busy(def)
+            && (def.on_overlap == OnOverlap::Skip || def.watch.is_some() || def.self_heal.is_some())
+        {
             Decision::Skip {
                 due,
                 trigger,
@@ -171,7 +175,7 @@ fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
         "来源：定时任务「{}」（{}，{}），运行 {}。\n",
         def.name, def.id, def.schedule.human, run.run_id
     ));
-    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。直接返回明确结论，有验收项就逐项列出结果与证据。\n");
+    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。有验收项就逐项核对；没有业务变化不更新例行账本。\n");
     if dry {
         out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
     }
@@ -211,6 +215,7 @@ fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
             out.push_str(&format!("- {a}\n"));
         }
     }
+    out.push_str(progress::REPORT);
     out
 }
 
@@ -348,7 +353,10 @@ impl Inner {
             let (mut decision, next) = decide(&def, now);
             if let Decision::Skip { due, trigger, .. } = &decision {
                 if self.cron_deferred.get(&def.id) == Some(due)
-                    && !(busy(&def) && def.on_overlap == OnOverlap::Skip)
+                    && !(busy(&def)
+                        && (def.on_overlap == OnOverlap::Skip
+                            || def.watch.is_some()
+                            || def.self_heal.is_some()))
                 {
                     decision = Decision::Fire {
                         due: *due,
@@ -458,6 +466,61 @@ impl Inner {
             self.cron_record(def, run);
             return true;
         }
+        let inspection = (|| {
+            let gated = def.watch.is_some() || def.self_heal.is_some();
+            let history = if gated {
+                cron::read_runs(&self.cron_log(), &def.id)
+                    .map_err(|error| format!("读取调度历史：{error}"))?
+            } else {
+                Vec::new()
+            };
+            let watch_due = if let Some(watch) = &def.watch {
+                run.input_version = progress::input_version(&self.data, def, watch)?;
+                progress::should_review(&history, &run.input_version, now, watch.recheck_minutes)
+            } else {
+                false
+            };
+            let signatures = match &def.self_heal {
+                Some(gate) => self.self_heal_digest(def, gate, &history, now)?,
+                None => None,
+            };
+            let forced = matches!(trigger, Trigger::Manual | Trigger::Dry);
+            let runnable = !gated || forced || watch_due || signatures.is_some();
+            if runnable {
+                if let Some(watch) = &def.watch {
+                    if watch_due || forced {
+                        run.output_versions = progress::output_versions(&self.data, watch)?;
+                    } else {
+                        run.input_version.clear();
+                    }
+                }
+            }
+            Ok::<_, String>((runnable, watch_due, signatures))
+        })();
+        let (watch_due, signatures) = match inspection {
+            Ok((true, watch_due, signatures)) => (watch_due, signatures),
+            Ok((false, _, _)) => {
+                // This was an observation, not an execution or a new baseline.
+                run.status = RunStatus::NoChange;
+                run.reason = if def.watch.is_none() {
+                    "没有新的或达到升级条件的失败签名，本次不派发"
+                } else {
+                    "观察输入无变化且未到复查时间，本次不派发"
+                }
+                .into();
+                run.input_version.clear();
+                run.ended_at = now;
+                self.cron_record(def, run);
+                return true;
+            }
+            Err(error) => {
+                run.status = RunStatus::Failed;
+                run.reason = format!("派发前核对失败：{error}");
+                run.ended_at = now;
+                self.cron_record(def, run);
+                return true;
+            }
+        };
         // 任务线还在跑就不派：cron 只占空当，不跟用户任务抢队列位。
         // 记 Skipped 而不是排队——排队会在本地攒成多条 cron 卡，把任务线挤在后面。
         // defer_when_busy=true 的卡改成延后重试：返回 false 由调用方回滚 last_due 并记 deferred，
@@ -482,24 +545,25 @@ impl Inner {
                 return false;
             }
         }
-        let text = match def.self_heal.clone() {
-            Some(gate) => match self.self_heal_digest(def, &gate, now) {
-                Some((sigs, digest)) => {
-                    run.sigs = sigs;
-                    let mut text = render_run(def, &run, dry);
-                    text.push_str(&digest);
-                    text
-                }
-                None => {
-                    run.status = RunStatus::Skipped;
-                    run.reason = "没有新的失败签名，本次不派发".into();
-                    run.ended_at = now;
-                    self.cron_record(def, run);
-                    return true;
-                }
-            },
-            None => render_run(def, &run, dry),
-        };
+        let mut text = render_run(def, &run, dry);
+        if let Some((sigs, digest)) = signatures {
+            run.sigs = sigs;
+            text.push_str(&digest);
+        } else if def.self_heal.is_some() {
+            text.push_str("\nHub 未发现需处理的失败签名，跳过签名环；不要重新扫描旧签名。\n");
+        }
+        if let Some(watch) = &def.watch {
+            if !watch_due && !matches!(trigger, Trigger::Manual | Trigger::Dry) {
+                text.push_str("\n观察输入未变，跳过普通跟进环。\n");
+            } else {
+                text.push_str(&format!(
+                    "\n普通跟进环已触发。观察任务：{}；观察笔记：{}；允许计为交付的输出笔记：{}。\n",
+                    watch.task_ids.join("、"),
+                    watch.notes.join("、"),
+                    watch.output_notes.join("、")
+                ));
+            }
+        }
         let mut flags = AskFlags::task(None);
         flags.cron = true;
         flags.submission_id = format!(
@@ -529,36 +593,15 @@ impl Inner {
         use crate::agent::job_loop;
         use rumi_core::protocol::{QUEUE_SKIPPED, STOPPED};
 
-        let (status, reason) = if phase == Phase::Error && text == STOPPED {
-            (RunStatus::Stopped, text.to_string())
-        } else if phase == Phase::Error && text.starts_with(QUEUE_SKIPPED) {
-            (RunStatus::Skipped, text.to_string())
-        } else if phase != Phase::Done {
-            (RunStatus::Failed, text.to_string())
-        } else if let Some(reason) = job_loop::guard_reason(text) {
-            (RunStatus::Failed, reason)
-        } else if let Some(claim) = crate::dispatch_log::task::unsupported_completion(
-            &self.data, &job.id, text,
-        ) {
-            (
-                RunStatus::Failed,
-                format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执"),
-            )
-        } else if job_loop::has_explicit_conclusion(text) {
-            (RunStatus::Ok, text.to_string())
-        } else {
-            (RunStatus::Failed, format!("定时运行缺少明确结论：{text}"))
-        };
-        self.finish_cron_run(job, status, &reason);
-    }
-
-    fn finish_cron_run(&mut self, job: &Job, status: RunStatus, result: &str) {
         let Some(id) = crate::dispatch_log::task::cron_of(&job.submission_id) else {
             crate::log_err(&self.data, &format!("定时运行 {} 缺少 Cron 来源", job.id));
             return;
         };
         let Some(mut def) = cron::load(&self.cron_log(), id) else {
-            crate::log_err(&self.data, &format!("定时运行 {} 无法回写：定义 {id} 不可读", job.id));
+            crate::log_err(
+                &self.data,
+                &format!("定时运行 {} 无法回写：定义 {id} 不可读", job.id),
+            );
             return;
         };
         let Some(mut run) = def
@@ -570,8 +613,37 @@ impl Inner {
             crate::log_err(&self.data, &format!("定时运行 {} 找不到待收口记录", job.id));
             return;
         };
+        let structured = text.trim_start().starts_with(['{', '`']);
+        let (status, reason) = if phase == Phase::Error && text == STOPPED {
+            (RunStatus::Stopped, text.to_string())
+        } else if phase == Phase::Error && text.starts_with(QUEUE_SKIPPED) {
+            (RunStatus::Skipped, text.to_string())
+        } else if phase != Phase::Done {
+            (RunStatus::Failed, text.to_string())
+        } else if let Some(reason) = job_loop::guard_reason(text) {
+            (RunStatus::Failed, reason)
+        } else if structured {
+            progress::settle(&self.data, &run, text)
+                .unwrap_or_else(|error| (RunStatus::Failed, error))
+        } else if let Some(claim) = crate::dispatch_log::task::unsupported_completion(
+            &self.data, &job.id, text,
+        ) {
+            (
+                RunStatus::Failed,
+                format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执"),
+            )
+        } else if !run.input_version.is_empty() || !run.sigs.is_empty() {
+            (
+                RunStatus::Failed,
+                "带观察门槛的定时运行缺少结构化结论".into(),
+            )
+        } else if job_loop::has_explicit_conclusion(text) {
+            (RunStatus::Checked, text.to_string())
+        } else {
+            (RunStatus::Failed, format!("定时运行缺少明确结论：{text}"))
+        };
         run.status = status;
-        run.reason = result.trim().to_string();
+        run.reason = reason.trim().to_string();
         run.ended_at = now_ms() as i64;
         self.cron_record(&mut def, run);
         self.cron_save(&def);
@@ -583,30 +655,36 @@ impl Inner {
         &self,
         def: &CronDef,
         gate: &cron::SelfHeal,
+        runs: &[CronRun],
         now: i64,
-    ) -> Option<(Vec<String>, String)> {
+    ) -> Result<Option<(Vec<String>, String)>, String> {
         use crate::dispatch_log::{health, task};
         let window_ms = i64::from(gate.window_hours.max(1)) * 3_600_000;
-        let runs = cron::load_runs(&self.cron_log(), &def.id);
         let counted = |run: &&CronRun| {
-            run.trigger != Trigger::Dry && matches!(run.status, RunStatus::Ok | RunStatus::Started)
+            run.trigger != Trigger::Dry
+                && (run.status.observed() || run.status == RunStatus::Started)
         };
         // 离线错过的时段也要覆盖：从上次成功运行算起，最多回看 SELF_HEAL_MAX_WINDOWS 个窗口。
         let last_ok = runs
             .iter()
-            .filter(|run| run.status == RunStatus::Ok && run.trigger != Trigger::Dry)
+            .filter(|run| {
+                run.status.observed() && !run.sigs.is_empty() && run.trigger != Trigger::Dry
+            })
             .map(|run| run.fired_at)
             .max();
         let mut since = now - window_ms;
         if let Some(at) = last_ok {
             since = since.min(at).max(now - window_ms * SELF_HEAL_MAX_WINDOWS);
         }
-        let reviewed: std::collections::BTreeSet<String> = runs
-            .iter()
-            .filter(counted)
-            .flat_map(|run| run.sigs.iter().cloned())
-            .collect();
-        let repo = std::env::current_dir().ok();
+        let mut reviewed = std::collections::BTreeMap::new();
+        for run in runs.iter().filter(counted) {
+            for key in &run.sigs {
+                reviewed
+                    .entry(key.as_str())
+                    .and_modify(|at: &mut i64| *at = (*at).max(run.ended_at))
+                    .or_insert(run.ended_at);
+            }
+        }
         let data = self.data.clone();
         let own = def.id.clone();
         // 复盘自己的运行和它派出的修复不计，避免自激。
@@ -620,23 +698,57 @@ impl Inner {
                 task::cron_of(&record.source.submission_id) == Some(own.as_str())
             })
         };
-        let fresh: Vec<health::SigStat> = health::scan(&self.data, since.max(0) as u64, skip)
-            .into_iter()
-            .filter(|stat| stat.qualifies(gate.min_count, gate.min_threads))
-            .filter(|stat| !reviewed.contains(&stat.sig))
-            .filter(|stat| {
-                !repo
-                    .as_deref()
-                    .is_some_and(|repo| health::fixed_in_git(repo, &stat.sig))
-            })
-            .take(SELF_HEAL_MAX_SIGS)
-            .collect();
+        let stats = health::scan(&self.data, since.max(0) as u64, skip)?;
+        if stats.is_empty() {
+            return Ok(None);
+        }
+        let fixes = std::env::current_dir()
+            .map(|repo| health::fixes_in_git(&repo))
+            .unwrap_or_default();
+        let mut fresh = Vec::new();
+        let mut keys = Vec::new();
+        let mut triggers = Vec::new();
+        for stat in stats {
+            if !stat.qualifies(gate.min_count, gate.min_threads) {
+                continue;
+            }
+            let sig = &stat.sig;
+            let (key, reason) = if let Some((sha, at)) = fixes.get(sig) {
+                if !stat.event_times.iter().any(|time| time > at) {
+                    continue;
+                }
+                (format!("{sig}@{sha}"), format!("修复提交 {sha} 后再次出现"))
+            } else if let Some(&at) = reviewed.get(sig.as_str()) {
+                let count = stat
+                    .event_times
+                    .iter()
+                    .filter(|&&time| time > at.max(0) as u64)
+                    .count();
+                if at == 0 || gate.repeat_count == 0 || count < gate.repeat_count as usize {
+                    continue;
+                }
+                (format!("{sig}@repeat"), format!("已复盘后新增 {count} 次"))
+            } else {
+                (sig.clone(), "首次达到复盘门槛".into())
+            };
+            if reviewed.contains_key(key.as_str()) {
+                continue;
+            }
+            triggers.push(format!("- {sig}：{reason}\n"));
+            keys.push(key);
+            fresh.push(stat);
+            if fresh.len() == SELF_HEAL_MAX_SIGS {
+                break;
+            }
+        }
         if fresh.is_empty() {
-            return None;
+            return Ok(None);
         }
         let hours = ((now - since).max(0) / 3_600_000).max(1) as u64;
-        let sigs = fresh.iter().map(|stat| stat.sig.clone()).collect();
-        Some((sigs, health::digest(&fresh, hours)))
+        let mut digest = health::digest(&fresh, hours);
+        digest.push_str("\n触发原因：\n");
+        digest.extend(triggers);
+        Ok(Some((keys, digest)))
     }
 
     pub(super) fn send_crons(&self, name: &str) {
@@ -667,6 +779,7 @@ impl Inner {
             return Err(cron_owner_refusal(&def.created_by.from, who));
         }
         let now = now_ms() as i64;
+        let mut no_dispatch = None;
         match action {
             CronAction::Pause => {
                 def.enabled = false;
@@ -697,7 +810,11 @@ impl Inner {
                 if !machine_ok(&self.machine, &def.machine) {
                     return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
                 }
-                if busy(&def) && def.on_overlap == OnOverlap::Skip {
+                if busy(&def)
+                    && (def.on_overlap == OnOverlap::Skip
+                        || def.watch.is_some()
+                        || def.self_heal.is_some())
+                {
                     return Err("上次运行未结束，先处理上一次".into());
                 }
                 let trigger = if action == CronAction::Dry {
@@ -708,6 +825,10 @@ impl Inner {
                 if !self.cron_fire(&mut def, now, trigger, now, action == CronAction::Dry) {
                     return Err("现在没法拉起执行，请稍后重试".into());
                 }
+                no_dispatch = def
+                    .last()
+                    .filter(|run| run.job_id.is_empty() && run.status != RunStatus::Started)
+                    .map(|run| run.reason.clone());
             }
         }
         self.cron_save(&def);
@@ -715,7 +836,10 @@ impl Inner {
         if matches!(action, CronAction::Run | CronAction::Dry) {
             self.schedule();
         }
-        Ok(format!("定时任务 {id} 已{}", verb(action)))
+        Ok(match no_dispatch {
+            Some(reason) => format!("定时任务 {id} 未派发：{reason}"),
+            None => format!("定时任务 {id} 已{}", verb(action)),
+        })
     }
 
     /// 谁能管这条定时任务：创建人本人；工作区主人本人和代主人执行的 rumi 可以管所有人建的。
@@ -734,6 +858,9 @@ impl Inner {
         cron_expr::tz_offset(&def.tz)?;
         if def.name.trim().is_empty() {
             return Err("定时任务缺少名称".into());
+        }
+        if let Some(watch) = &def.watch {
+            progress::validate(watch)?;
         }
         let log = self.cron_log();
         if def.id.trim().is_empty() {

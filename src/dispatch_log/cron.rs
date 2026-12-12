@@ -116,6 +116,8 @@ pub struct SelfHeal {
     pub min_count: u32,
     /// 或者至少出现在这么多个会话里。
     pub min_threads: u32,
+    /// Once per reviewed signature, escalate after this many new occurrences. 0 disables it.
+    pub repeat_count: u32,
 }
 
 pub const SELF_HEAL_WINDOW_HOURS: u32 = 24;
@@ -128,6 +130,7 @@ impl Default for SelfHeal {
             window_hours: SELF_HEAL_WINDOW_HOURS,
             min_count: SELF_HEAL_MIN_COUNT,
             min_threads: SELF_HEAL_MIN_THREADS,
+            repeat_count: 10,
         }
     }
 }
@@ -149,11 +152,35 @@ pub enum RunStatus {
     #[default]
     Started,
     Ok,
+    Checked,
+    NoChange,
+    Progress,
+    Blocked,
     Failed,
     /// 仅用于读取和迁移旧记录，不再产生。
     AwaitConfirm,
     /// 用户手动终止，不计入连续失败。
     Stopped,
+}
+
+impl RunStatus {
+    pub fn observed(self) -> bool {
+        matches!(
+            self,
+            Self::Ok | Self::Checked | Self::NoChange | Self::Progress | Self::Blocked
+        )
+    }
+}
+
+/// Explicit local inputs; outputs are never wake-up signals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Watch {
+    pub task_ids: Vec<String>,
+    pub notes: Vec<String>,
+    pub output_notes: Vec<String>,
+    /// Full inspection interval for sources Hub cannot observe (for example MR/AIDE); 0 disables it.
+    pub recheck_minutes: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +200,10 @@ pub struct CronRun {
     /// 自愈复盘本次交给模型的新失败签名；运行成功后视为已复盘，之后不再重复派发。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sigs: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub input_version: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub output_versions: std::collections::BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +236,8 @@ pub struct CronDef {
     /// 设了就是自愈复盘：到点先按失败签名做代码汇总，只有新签名才派发；错过运行总是补跑一次。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_heal: Option<SelfHeal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<Watch>,
     /// 最近运行摘要，最新在后；无卡运行尚未结束时不淘汰。
     pub runs: Vec<CronRun>,
 }
@@ -231,6 +264,7 @@ impl Default for CronDef {
             fail_streak: 0,
             paused_reason: String::new(),
             self_heal: None,
+            watch: None,
             runs: Vec::new(),
         }
     }
@@ -244,7 +278,7 @@ impl CronDef {
     /// 记一次运行：更新同 run_id 的摘要或追加，只留最近 RECENT_RUNS 条；按终态维护连续失败与自动暂停。
     pub fn record(&mut self, run: CronRun) {
         match run.status {
-            RunStatus::Ok => self.fail_streak = 0,
+            status if status.observed() => self.fail_streak = 0,
             RunStatus::Failed => {
                 self.fail_streak += 1;
                 let n = self.on_fail.pause_after;
@@ -344,20 +378,29 @@ pub fn append_run(log: &Path, run: &CronRun) -> std::io::Result<()> {
 
 /// 全量运行记录；同 run_id 以后写的为准，保持首次出现顺序。
 pub fn load_runs(log: &Path, cron_id: &str) -> Vec<CronRun> {
+    read_runs(log, cron_id).unwrap_or_default()
+}
+
+pub fn read_runs(log: &Path, cron_id: &str) -> std::io::Result<Vec<CronRun>> {
     if !safe_id(cron_id) {
-        return Vec::new();
+        return Err(std::io::Error::other("bad cron id"));
     }
-    let text = std::fs::read_to_string(dir(log).join("runs").join(format!("{cron_id}.jsonl")))
-        .unwrap_or_default();
-    let mut out: Vec<CronRun> = Vec::new();
-    for run in text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<CronRun>(l).ok())
+    let text = match std::fs::read_to_string(dir(log).join("runs").join(format!("{cron_id}.jsonl")))
     {
-        match out.iter_mut().find(|r| r.run_id == run.run_id) {
-            Some(old) => *old = run,
-            None => out.push(run),
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut out = Vec::new();
+    let mut positions = std::collections::HashMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let run: CronRun = serde_json::from_str(line).map_err(std::io::Error::other)?;
+        if let Some(&index) = positions.get(&run.run_id) {
+            out[index] = run;
+        } else {
+            positions.insert(run.run_id.clone(), out.len());
+            out.push(run);
         }
     }
-    out
+    Ok(out)
 }

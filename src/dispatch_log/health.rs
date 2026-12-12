@@ -95,21 +95,13 @@ pub struct SigStat {
     pub arg_keys: Vec<String>,
     pub sample: String,
     pub last_ms: u64,
+    pub event_times: Vec<u64>,
 }
 
 impl SigStat {
     pub fn qualifies(&self, min_count: u32, min_threads: u32) -> bool {
         self.count >= min_count || self.threads.len() as u32 >= min_threads
     }
-}
-
-fn mtime_ms(path: &Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|age| age.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// 线程日志文件名 `<开始毫秒>-<job id>` 里的 job id。
@@ -119,16 +111,29 @@ fn job_of(name: &str) -> &str {
 
 /// 扫描 `log/t` 里窗口内有写入的线程日志，按失败签名汇总。`skip(job)` 为真的线程不计
 /// （例如复盘自己的运行和它派出的修复）。只读，不调模型。
-pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigStat> {
+pub fn scan(
+    data: &Path,
+    since_ms: u64,
+    skip: impl Fn(&str) -> bool,
+) -> Result<Vec<SigStat>, String> {
     let mut stats: BTreeMap<String, SigStat> = BTreeMap::new();
-    let entries = std::fs::read_dir(data.join("log").join("t"))
-        .into_iter()
-        .flatten()
-        .flatten();
+    let entries = match std::fs::read_dir(data.join("log").join("t")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取失败日志目录：{error}")),
+    };
     for entry in entries {
+        let entry = entry.map_err(|error| format!("列出失败日志：{error}"))?;
         let path = entry.path();
-        let modified = mtime_ms(&path);
-        if modified < since_ms || !path.is_file() {
+        let meta = entry
+            .metadata()
+            .map_err(|error| format!("读取日志元信息：{error}"))?;
+        let modified = meta
+            .modified()
+            .map_err(|error| format!("读取日志更新时间：{error}"))?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as u64);
+        if modified < since_ms || !meta.is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -138,9 +143,8 @@ pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigS
         if skip(job) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("读取失败日志 {name}：{error}"))?;
         for line in text.lines() {
             let line = line.trim();
             if !line.starts_with('{') || !line.contains("\"rig.tool\"") || !line.contains("\"sig\"")
@@ -156,6 +160,11 @@ pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigS
             let Some(sig) = value["sig"].as_str().filter(|sig| !sig.is_empty()) else {
                 continue;
             };
+            // Legacy events can contribute to first review, but cannot prove post-review recurrence.
+            let event_ms = value["at_ms"].as_u64().unwrap_or(0);
+            if event_ms != 0 && event_ms < since_ms {
+                continue;
+            }
             let stat = stats.entry(sig.to_string()).or_insert_with(|| SigStat {
                 sig: sig.to_string(),
                 tool: value["tool"].as_str().unwrap_or_default().to_string(),
@@ -164,8 +173,12 @@ pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigS
             });
             stat.count += 1;
             stat.threads.insert(job.to_string());
-            if modified >= stat.last_ms {
-                stat.last_ms = modified;
+            if event_ms != 0 {
+                stat.event_times.push(event_ms);
+            }
+            let at = if event_ms == 0 { modified } else { event_ms };
+            if at >= stat.last_ms {
+                stat.last_ms = at;
                 stat.sample = value["error"].as_str().unwrap_or_default().to_string();
                 stat.arg_keys = value["arg_keys"]
                     .as_array()
@@ -180,26 +193,55 @@ pub fn scan(data: &Path, since_ms: u64, skip: impl Fn(&str) -> bool) -> Vec<SigS
     }
     let mut out: Vec<SigStat> = stats.into_values().collect();
     out.sort_by(|a, b| b.count.cmp(&a.count).then(a.sig.cmp(&b.sig)));
-    out
+    Ok(out)
 }
 
-/// 仓库里（含各 worktree 的本地分支）是否已有标注这个签名的提交。不是 git 仓库或查询失败按未修过。
-pub fn fixed_in_git(repo: &Path, sig: &str) -> bool {
-    let grep = format!("{COMMIT_MARK}{sig}");
-    std::process::Command::new("git")
-        .args(["log", "--all", "-F", "--format=%h", "-1", "--grep"])
-        .arg(&grep)
+/// Only fixes integrated into the running checkout qualify for post-fix recurrence.
+pub fn fixes_in_git(repo: &Path) -> BTreeMap<String, (String, u64)> {
+    let Ok(output) = std::process::Command::new("git")
+        .args([
+            "--no-pager",
+            "log",
+            "HEAD",
+            "-F",
+            "--format=%H%x00%ct%x00%B%x00",
+            "--grep",
+            COMMIT_MARK,
+        ])
         .current_dir(repo)
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| !String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    else {
+        return BTreeMap::new();
+    };
+    if !output.status.success() {
+        return BTreeMap::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text.split('\0');
+    let mut fixes = BTreeMap::new();
+    while let (Some(sha), Some(time), Some(body)) = (fields.next(), fields.next(), fields.next()) {
+        let Ok(time) = time.parse::<u64>() else {
+            continue;
+        };
+        for sig in body
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(COMMIT_MARK))
+        {
+            let sig = sig.trim();
+            if sig.len() == SIG_HEX_LEN && sig.bytes().all(|c| c.is_ascii_hexdigit()) {
+                fixes
+                    .entry(sig.to_string())
+                    .or_insert_with(|| (sha.trim().to_string(), time.saturating_mul(1000)));
+            }
+        }
+    }
+    fixes
 }
 
 /// 派给复盘模型的汇总正文。
 pub fn digest(stats: &[SigStat], window_hours: u64) -> String {
     let mut out = format!(
-        "\n## 新的工具失败签名（近 {window_hours} 小时，代码汇总，已排除已复盘、已建卡、已修复的签名）\n"
+        "\n## 需要复盘的工具失败签名（近 {window_hours} 小时，Hub 筛出新签名或达到升级条件的复发）\n"
     );
     for stat in stats {
         out.push_str(&format!(
@@ -218,7 +260,8 @@ pub fn digest(stats: &[SigStat], window_hours: u64) -> String {
         ));
     }
     out.push_str(
-        "逐个签名归因：工具描述/schema 与实现不一致、参数或身份（from）传错、权限规则、TUI 与 Hub 版本不一致、实现缺陷。\n\
+        "旧签名复发先查已有修复卡，优先更新原卡证据；不要为同一未解决问题重复建卡。\n\
+         逐个签名归因：工具描述/schema 与实现不一致、参数或身份（from）传错、权限规则、TUI 与 Hub 版本不一致、实现缺陷。\n\
          需要改代码或文档的出 action=fix 提案并原样填 sig；属于产品取舍的标 product_decision=true；\n\
          不需要修（偶发、已被别的修复覆盖、只是版本未重装）出 action=review 并写明理由。只读排查，不在本任务里改代码。\n",
     );

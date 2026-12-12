@@ -419,6 +419,16 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let data = v.get("data");
     match kind {
+        "rumi.task_created" => {
+            let id = str_field(data, "taskId");
+            if crate::dispatch_log::task::safe(&id) {
+                out.push(Ev::ToolEvent {
+                    action: "管理任务".into(),
+                    target: format!("create {id}"),
+                    result: "完成".into(),
+                });
+            }
+        }
         "rumi.plan" => match crate::agent::tools::plan::parse(data.unwrap_or(&Value::Null)) {
             Ok(update) => out.push(Ev::Plan(update)),
             Err(error) => crate::log_err_here(&error),
@@ -2875,6 +2885,21 @@ impl Rpc {
                     }
                 };
                 let result = body["result"].clone();
+                if requested["data"]["toolName"] == "rumi_task"
+                    && requested["data"]["arguments"]["action"] == "create"
+                    && result["resultType"] == "success"
+                {
+                    if let Some(id) = result["textResultForLlm"]
+                        .as_str()
+                        .and_then(crate::agent::tools::task::created_id)
+                    {
+                        if let Some(events) = rpc.events.lock().unwrap().get(&sid) {
+                            let _ = events.tx.send(json!({
+                                "type": "rumi.task_created", "data": {"taskId": id},
+                            }));
+                        }
+                    }
+                }
                 match tokio::time::timeout(
                     Duration::from_secs(20),
                     rpc.call("session.tools.handlePendingToolCall", body),

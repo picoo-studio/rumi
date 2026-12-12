@@ -333,6 +333,17 @@ impl Tool for Task {
     }
 }
 
+pub(crate) fn created_id(result: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(result).ok()?;
+    if value["phase"] != "created" {
+        return None;
+    }
+    value["task_id"]
+        .as_str()
+        .filter(|id| crate::dispatch_log::task::safe(id))
+        .map(str::to_string)
+}
+
 pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let data = crate::data_dir()
         .map(Path::to_path_buf)
