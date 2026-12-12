@@ -2392,8 +2392,11 @@ impl Inner {
             })
             .cloned()
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
-            return Err("已完成的任务不能改派".into());
+        if matches!(
+            task.status.as_str(),
+            "done" | "accepted" | "cleared" | "not_executed"
+        ) {
+            return Err("已结束的任务不能改派".into());
         }
         let live = self.task_job(if self.jobs.contains_key(id) {
             id
@@ -3422,10 +3425,22 @@ impl Inner {
     fn emit_terminal_with_archive_detail(
         &mut self,
         job: &Job,
+        phase: Phase,
+        text: String,
+        archive_detail: Option<&str>,
+        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
+    ) -> Phase {
+        self.emit_terminal_as(job, phase, text, archive_detail, gateway_diag, None)
+    }
+
+    fn emit_terminal_as(
+        &mut self,
+        job: &Job,
         mut phase: Phase,
         mut text: String,
         archive_detail: Option<&str>,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
+        card_phase: Option<&str>,
     ) -> Phase {
         if job.cron_only() {
             self.settle_cron_job(job, phase, &text);
@@ -3433,7 +3448,7 @@ impl Inner {
         }
         let record = self.archive_card(
             job,
-            crate::dispatch_log::phase_name(phase),
+            card_phase.unwrap_or_else(|| crate::dispatch_log::phase_name(phase)),
             archive_detail.unwrap_or(&text),
             true,
             None,
@@ -3446,6 +3461,11 @@ impl Inner {
         if let Some(record) = rejected {
             phase = Phase::Error;
             text = unsettled_card_report(record);
+        }
+        if card_phase.is_some()
+            && record.as_ref().map(|record| record.status.as_str()) != card_phase
+        {
+            text = format!("结案状态未确认，请核对任务卡：{text}");
         }
         let watch = job.watch.clone();
         let lane = Some(hidden_report(job));
@@ -3469,7 +3489,9 @@ impl Inner {
             watch.as_deref(),
             lane,
             interactive_turn(job),
-            rejected.map(|record| record.status.as_str()),
+            rejected.map(|record| record.status.as_str()).or_else(|| {
+                card_phase.and_then(|_| record.as_ref().map(|record| record.status.as_str()))
+            }),
         );
         phase
     }
@@ -3598,6 +3620,51 @@ impl Inner {
                 let job = job.clone();
                 self.record_guard(&job, &reason);
                 return;
+            }
+        }
+        if phase == Phase::Done
+            && (job.managed || job.task)
+            && !job.chat
+            && !job.foreground
+            && !job
+                .submission_id
+                .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX)
+        {
+            if let Some(report) = crate::agent::job_loop::not_executed_report(&text) {
+                let card = self.task_record_for_gate(job).filter(|card| {
+                    card.status == crate::dispatch_log::task::TaskStatus::Running
+                        && card.dispatch_id == job.dispatch_id
+                        && !self.jobs.values().any(|other| {
+                            other.id != job.id
+                                && card_owner(&self.data, other).as_deref()
+                                    == Some(card.id.as_str())
+                        })
+                });
+                if let Some(card) = card {
+                    let result = report.and_then(|report| {
+                        crate::dispatch_log::task::check_not_executed(&self.data, &card, job_id)?;
+                        Ok(report)
+                    });
+                    let (status, report) = match result {
+                        Ok(report) => ("not_executed", report),
+                        Err(reason) => ("failed", format!("未执行回执未采纳：{reason}")),
+                    };
+                    let job = self.jobs.remove(job_id).expect("inflight job");
+                    self.followups.remove(job_id);
+                    self.yield_cards.remove(job_id);
+                    self.emit_terminal_as(
+                        &job,
+                        Phase::Error,
+                        report,
+                        None,
+                        gateway_diag,
+                        Some(status),
+                    );
+                    self.promote(&job.runner);
+                    return;
+                }
+                phase = Phase::Error;
+                text = "未执行回执未采纳：不属于当前独占执行批次".into();
             }
         }
         if phase == Phase::Done {

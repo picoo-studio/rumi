@@ -79,7 +79,8 @@ pub fn eligible(rec: &TaskRecord, phases: &HashMap<String, String>) -> Result<()
         TaskStatus::Running | TaskStatus::Queued | TaskStatus::Planned => return Err("进行中"),
         TaskStatus::Paused => return Err("已暂停"),
         TaskStatus::Blocked => return Err("卡住"),
-        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled => {}
+        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::NotExecuted => {
+        }
     }
     if rec.status == TaskStatus::Done && !rec.acceptance.is_empty() {
         let last = rec

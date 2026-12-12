@@ -151,6 +151,7 @@ pub(super) fn run_status(rec: &crate::dispatch_log::task::TaskRecord) -> Option<
         TaskStatus::Done => Some(RunStatus::Ok),
         TaskStatus::Failed => Some(RunStatus::Failed),
         TaskStatus::Cancelled => Some(RunStatus::Stopped),
+        TaskStatus::NotExecuted => Some(RunStatus::Skipped),
         _ => None,
     }
 }

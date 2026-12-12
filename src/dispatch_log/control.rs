@@ -44,6 +44,9 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         if rec.status == TaskStatus::Cancelled {
             return "cancelled".into();
         }
+        if rec.status == TaskStatus::NotExecuted {
+            return "not_executed".into();
+        }
         if rec.awaiting_receipt_review() {
             return "blocked".into();
         }
@@ -336,6 +339,9 @@ pub(crate) fn settle_answered_confirmation(
 
 /// 某状态下能不能做这个动作。`alive` = hub 内存里还有这条任务的 job。
 pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'static str> {
+    if status == "not_executed" && action != TaskAction::Delete {
+        return Err("原操作未执行，任务已结束；前置条件变化后请新建任务");
+    }
     let ended = matches!(status, "done" | "accepted" | "cancelled" | "cleared");
     match action {
         TaskAction::Stop => {
@@ -377,6 +383,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                         | "error"
                         | "cancelled"
                         | "failed"
+                        | "not_executed"
                         | "cleared"
                         | "paused"
                         | "blocked"

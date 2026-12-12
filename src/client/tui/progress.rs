@@ -144,6 +144,7 @@ fn label(ui: &UiState, task: &Task) -> String {
         "done" | "accepted" => "完成".into(),
         "blocked" => "待决".into(),
         "paused" => "暂停".into(),
+        "not_executed" => "未执行".into(),
         "queued" | "planned" => "排队中".into(),
         "error" | "failed" => "异常".into(),
         _ => {

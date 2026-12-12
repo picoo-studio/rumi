@@ -65,7 +65,10 @@ pub(super) fn list_status(task: &Task) -> &str {
 /// 已结束的任务不再占任务列表：完成、停止、失败都已在收尾时落成 `P-` 日记。
 /// 暂停、阻塞都还要接着处理，仍留在活跃列表里。
 pub(super) fn ended(status: &str) -> bool {
-    matches!(status, "done" | "accepted" | "cancelled" | "failed")
+    matches!(
+        status,
+        "done" | "accepted" | "cancelled" | "failed" | "not_executed"
+    )
 }
 
 pub(super) const GROUPS: [&str; 4] = ["待决", "运行中", "待开始", "已结束"];
@@ -175,6 +178,7 @@ fn task_ended(task: &Task) -> bool {
                     | crate::dispatch_log::task::TaskStatus::Failed
                     | crate::dispatch_log::task::TaskStatus::Cancelled
                     | crate::dispatch_log::task::TaskStatus::Paused
+                    | crate::dispatch_log::task::TaskStatus::NotExecuted
             )
         },
     )
@@ -466,6 +470,7 @@ fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
             crate::dispatch_log::task::TaskStatus::Done
                 | crate::dispatch_log::task::TaskStatus::Failed
                 | crate::dispatch_log::task::TaskStatus::Cancelled
+                | crate::dispatch_log::task::TaskStatus::NotExecuted
         )
     )
 }
@@ -1194,7 +1199,9 @@ mod tests {
         task.status = "inflight".into();
         let out = detail(&task, &[], None, "", true);
         assert!(
-            out.iter().any(|row| matches!(row, Detail::Title(text) if text == "前半段 后半段 · inflight")),
+            out.iter().any(
+                |row| matches!(row, Detail::Title(text) if text == "前半段 后半段 · inflight")
+            ),
             "{out:?}"
         );
     }
@@ -1292,7 +1299,7 @@ mod tests {
     /// 这一轮结束、结论写回来了：照旧显示新结论，不留作废说明。
     #[test]
     fn conclusion_after_followup_is_shown_as_before() {
-        for status in ["done", "failed", "cancelled"] {
+        for status in ["done", "failed", "cancelled", "not_executed"] {
             let out = detail(
                 &card_with(status, "这一轮的结论", FOLLOWED_UP),
                 &[],

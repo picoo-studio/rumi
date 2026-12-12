@@ -39,6 +39,7 @@ pub enum TaskStatus {
     Blocked,
     Done,
     Failed,
+    NotExecuted,
     /// 用户停止，不可续跑。
     Cancelled,
 }
@@ -57,6 +58,7 @@ impl TaskStatus {
             Self::Blocked => "blocked",
             Self::Done => "done",
             Self::Failed => "failed",
+            Self::NotExecuted => "not_executed",
             Self::Cancelled => "cancelled",
         }
     }
@@ -74,6 +76,7 @@ impl TaskStatus {
             "cancelled" => Self::Cancelled,
             "planned" => Self::Planned,
             "error" | "failed" => Self::Failed,
+            "not_executed" => Self::NotExecuted,
             _ => return None,
         })
     }
@@ -1402,7 +1405,14 @@ fn project_records(
         };
         if matches!(
             row.phase.as_str(),
-            "done" | "accepted" | "error" | "failed" | "cleared" | "paused" | "cancelled"
+            "done"
+                | "accepted"
+                | "error"
+                | "failed"
+                | "cleared"
+                | "paused"
+                | "cancelled"
+                | "not_executed"
         ) {
             if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
                 record.status = status;
@@ -1906,6 +1916,9 @@ pub(crate) fn validate_dispatch_spec(
 }
 
 pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
+    if rec.status == TaskStatus::NotExecuted {
+        return Some("前置条件不成立，原操作未执行，不计为验收通过");
+    }
     if !rec.pending.is_empty() || super::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
@@ -2150,7 +2163,11 @@ fn update_step_checks(rec: &mut TaskRecord, now: u64) {
 fn is_terminal_task_status(status: TaskStatus) -> bool {
     matches!(
         status,
-        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Paused
+        TaskStatus::Done
+            | TaskStatus::Failed
+            | TaskStatus::Cancelled
+            | TaskStatus::Paused
+            | TaskStatus::NotExecuted
     )
 }
 
@@ -2438,6 +2455,42 @@ pub(crate) fn tool_history(data: &Path, job_id: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+pub(crate) fn check_not_executed(
+    data: &Path,
+    card: &TaskRecord,
+    job_id: &str,
+) -> Result<(), &'static str> {
+    if card.has_current_delivery()
+        || card.artifact_write.is_some()
+        || !card.pending.is_empty()
+        || super::control::pending_confirmation(card).is_some()
+    {
+        return Err("卡上已有交付、写入或待办，不能按未执行结案");
+    }
+    let events = read_tool_events(data, job_id);
+    if events.iter().any(|event| {
+        matches!(
+            (event.action.as_str(), event.operation()),
+            ("写入文件" | "修改文件" | "修改" | "删除文件", _)
+                | ("管理笔记", "write" | "edit" | "rename" | "merge" | "delete")
+        )
+    }) {
+        return Err("本轮记录到写操作，不能按未执行结案");
+    }
+    if !events.iter().any(|event| {
+        event.succeeded()
+            && (event.is_readback()
+                || matches!(
+                    event.action.as_str(),
+                    "检索" | "检索代码" | "查询资料" | "执行" | "执行命令" | "检查/测试"
+                )
+                || (event.action == "管理笔记" && event.operation() == "list"))
+    }) {
+        return Err("未执行回执缺少本轮成功的前置核对工具记录");
+    }
+    Ok(())
 }
 
 pub(crate) fn unsupported_completion(
@@ -2809,6 +2862,11 @@ pub(crate) fn on_job_with_acceptance(
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
+    if ev.phase == "not_executed" {
+        reset_verification_repair(&mut rec);
+        rec.acceptance_result.clear();
+        rec.acceptance_stale = false;
+    }
     let mut auto_verified = 0;
     if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
         if !ev.review && ev.kind != "review" {
@@ -2957,7 +3015,7 @@ pub(crate) fn on_job_with_acceptance(
     if !confirmation_review
         && matches!(
             ev.phase,
-            "done" | "accepted" | "error" | "failed" | "paused" | "cleared"
+            "done" | "accepted" | "error" | "failed" | "paused" | "cleared" | "not_executed"
         )
         && !super::task_fold::settle(data, &id, &previous_result)
     {
@@ -3100,7 +3158,7 @@ pub fn merge_requirement(
     update: RequirementUpdate,
 ) -> Result<TaskRecord, String> {
     let mut rec = load(data, task_id).ok_or("续派任务记录不存在")?;
-    if rec.deleted || rec.status == TaskStatus::Cancelled {
+    if rec.deleted || matches!(rec.status, TaskStatus::Cancelled | TaskStatus::NotExecuted) {
         return Err("不能续派已删除或停止的任务".into());
     }
     if rec.awaiting_receipt_review() {
@@ -3500,6 +3558,9 @@ pub(crate) fn apply_verified_results(
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
     let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
+    if rec.status == TaskStatus::NotExecuted {
+        return Err("原操作未执行，无交付可验收".into());
+    }
     if !rec.dispatch_id.is_empty() {
         let current = rec.receipt_ref().ok_or_else(|| {
             format!(

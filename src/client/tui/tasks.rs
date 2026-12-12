@@ -660,7 +660,14 @@ fn sanitize_detail_title(raw: &str, task: &Task) -> String {
 fn finished(status: &str) -> bool {
     matches!(
         status,
-        "done" | "accepted" | "error" | "cancelled" | "canceled" | "stopped" | "cleared"
+        "done"
+            | "accepted"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "stopped"
+            | "cleared"
+            | "not_executed"
     )
 }
 

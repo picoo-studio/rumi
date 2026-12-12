@@ -1205,6 +1205,7 @@ async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value
             TaskStatus::Done
                 | TaskStatus::Failed
                 | TaskStatus::Cancelled
+                | TaskStatus::NotExecuted
                 | TaskStatus::Paused
                 | TaskStatus::Blocked
         ) {

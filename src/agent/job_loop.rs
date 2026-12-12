@@ -66,6 +66,38 @@ pub(crate) fn guard_reason(text: &str) -> Option<String> {
     Some(reason.to_string())
 }
 
+pub(crate) const NOT_EXECUTED_INSTRUCTION: &str = r#"若任务明确要求先核对前置条件，而实际核对确认条件不成立且未开始修改，只返回一个 JSON 对象（不加代码围栏）：{"kind":"not_executed","reason":"哪条条件未满足","evidence":"实际查询范围、条件和结果"}。这不是交付或验收通过。未确认条件或已经修改时不要使用。"#;
+
+pub(crate) fn not_executed_report(text: &str) -> Option<Result<String, &'static str>> {
+    let text = text.trim();
+    let body = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(text);
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value["kind"] != "not_executed" {
+        return None;
+    }
+    let field = |key| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    Some(match (field("reason"), field("evidence")) {
+        (Some(reason), Some(evidence))
+            if value.as_object().is_some_and(|object| object.len() == 3)
+                && reason.len() <= 2048
+                && evidence.len() <= 8192 =>
+        {
+            Ok(format!("未执行：{reason}\n核对证据：{evidence}"))
+        }
+        _ => Err("未执行回执须包含非空的 reason 和 evidence，且不得附带其他字段"),
+    })
+}
+
 pub(crate) fn verdict(failed: bool, text: &str) -> Verdict {
     if failed {
         Verdict::Blocked {

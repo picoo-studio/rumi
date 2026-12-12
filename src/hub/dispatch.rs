@@ -581,6 +581,9 @@ impl Inner {
         if record.awaiting_receipt_review() {
             return Err(record.receipt_review_notice());
         }
+        if record.status == crate::dispatch_log::task::TaskStatus::NotExecuted {
+            return Err("原操作未执行，任务已结束；前置条件变化后请新建任务".into());
+        }
         let who = who.as_str();
         if text
             .trim_start()
@@ -3703,6 +3706,51 @@ mod relay_record_tests {
         assert_eq!(card.acceptance_result[0].result, "pass");
         assert!(card.verification_return().is_none());
         std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn checked_unmet_precondition_ends_without_delivery_or_verification() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        for (case, event, structured, expected) in [
+            ("checked", Some("执行"), true, TaskStatus::NotExecuted),
+            ("unproven", None, true, TaskStatus::Failed),
+            ("edited", Some("修改"), true, TaskStatus::Failed),
+            ("plain-report", Some("检索"), false, TaskStatus::Blocked),
+        ] {
+            let mut inner = scratch_inner(case);
+            let created = create(&mut inner, "先确认唯一命中，否则不覆盖", None);
+            let id = created["task_id"].as_str().unwrap();
+            let job = inner.jobs.get_mut(id).unwrap();
+            job.host = HUB_CHAT_HOST.into();
+            job.life = Life::Inflight;
+            let job = job.clone();
+            inner.archive(&job, "inflight", "");
+            if let Some(action) = event {
+                task::record_tool_event(&inner.data, id, action, "notes", "完成", "rumi").unwrap();
+            }
+            let report = if structured {
+                json!({"kind":"not_executed","reason":"不满足唯一匹配","evidence":"笔记目录查询命中 0 篇"}).to_string()
+            } else {
+                "未执行：查询命中 0 篇".into()
+            };
+            inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, report, None);
+            let card = task::projected(&inner.data, id).unwrap();
+            assert_eq!(card.status, expected, "{case}: {}", card.result);
+            assert!(inner.jobs.is_empty(), "{case}");
+            assert_eq!(card.delivery_state()["gate_released"], false);
+            if expected == TaskStatus::NotExecuted {
+                assert!(card.receipt_ref().is_none());
+                assert!(card.verification_return().is_none());
+                assert!(card.result.contains("查询命中 0 篇"));
+                assert!(inner
+                    .continue_task("smc", id, "继续")
+                    .unwrap_err()
+                    .contains("已结束"));
+                assert!(matches!(crate::dispatch_log::find(&inner.data, id),
+                    crate::dispatch_log::Found::One(row) if row.phase == "not_executed"));
+            }
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
     }
 
     #[test]

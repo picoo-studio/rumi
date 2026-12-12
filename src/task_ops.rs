@@ -53,6 +53,7 @@ fn progress_view(rec: &task::TaskRecord) -> ProgressView {
             task::TaskStatus::Done => "完成",
             task::TaskStatus::Failed => "失败",
             task::TaskStatus::Cancelled => "已取消",
+            task::TaskStatus::NotExecuted => "未执行",
         }
     }
     .to_string();
