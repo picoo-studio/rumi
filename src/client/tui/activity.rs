@@ -24,20 +24,9 @@ pub(super) fn message_id() -> String {
     format!("{id}-{random:x}")
 }
 
-pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
-    let peer = if room {
-        None
-    } else {
-        match &ui.view {
-            super::View::Room => None,
-            super::View::Dm(peer) => Some(peer.clone()),
-        }
-    };
-    let scope = if peer.is_some() {
-        Scope::Dm
-    } else {
-        Scope::Room
-    };
+pub(super) fn sending(ui: &mut UiState, text: &str, id: &str) {
+    let scope = Scope::Room;
+    let peer = None;
     super::park_above_live(
         ui,
         Bubble {
@@ -274,13 +263,6 @@ fn submission_bubble(ui: &UiState) -> Option<&Bubble> {
 
 fn submission_status(ui: &UiState) -> Option<&str> {
     ui.progress.submission.as_ref().and_then(|submission| {
-        let visible = match &ui.view {
-            super::View::Room => submission.scope == Scope::Room,
-            super::View::Dm(peer) => submission.peer.as_ref() == Some(peer),
-        };
-        if !visible {
-            return None;
-        }
         if let Some(bubble) = submission_bubble(ui) {
             if bubble.status.is_empty() {
                 Some("处理中")
@@ -299,14 +281,14 @@ pub(super) fn latest_dialogue(ui: &UiState) -> Option<&Bubble> {
     ui.bubbles
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.kind == Kind::Human && visible(b, ui))
+        .filter(|(_, b)| b.kind == Kind::Human && visible(b))
         .max_by_key(|(i, b)| (b.ts, *i))
         .map(|(_, b)| b)
         .or_else(|| {
             ui.bubbles
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| b.kind == Kind::Llm && visible(b, ui))
+                .filter(|(_, b)| b.kind == Kind::Llm && visible(b))
                 .max_by_key(|(i, b)| (b.ts, *i))
                 .map(|(_, b)| b)
         })
@@ -345,7 +327,7 @@ pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
         .iter()
         .filter(|bubble| {
             bubble.kind == Kind::Llm
-                && visible(bubble, ui)
+                && visible(bubble)
                 && matches!(
                     bubble.phase,
                     Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note

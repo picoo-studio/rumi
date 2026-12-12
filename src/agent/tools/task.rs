@@ -47,17 +47,13 @@ pub(crate) enum TaskToolRequest {
         from: String,
         /// 建卡即带可观察的验收项。
         acceptance: Vec<String>,
-    },
-    /// 转交给另一个执行者（仅 action=handoff 使用）。
-    Handoff {
-        task_id: String,
-        text: String,
-        from: String,
+        dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
     },
     /// 改派卡住或排队的任务（仅 action=reassign 使用）。
     Reassign {
         task_id: String,
         runner: String,
+        note: Option<String>,
         from: String,
     },
     Answer {
@@ -83,6 +79,7 @@ pub(crate) enum TaskToolRequest {
     Verify {
         task_id: String,
         acceptance_result: Vec<rumi_core::protocol::AcceptanceResult>,
+        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
         from: String,
     },
 }
@@ -94,7 +91,6 @@ enum Action {
     Board,
     Show,
     Wait,
-    Handoff,
     Reassign,
     Update,
     Link,
@@ -116,7 +112,6 @@ impl Action {
             "board" => Ok(Self::Board),
             "show" => Ok(Self::Show),
             "wait" => Ok(Self::Wait),
-            "handoff" => Ok(Self::Handoff),
             "reassign" => Ok(Self::Reassign),
             "update" => Ok(Self::Update),
             "link" => Ok(Self::Link),
@@ -129,7 +124,7 @@ impl Action {
             "start" => Ok(Self::Start),
             "verify" => Ok(Self::Verify),
             other => Err(format!(
-                "未知 action: {other}；可用 action: create/list/board/show/wait/handoff/reassign/\
+                "未知 action: {other}；可用 action: create/list/board/show/wait/reassign/\
                  update/link/answer/pause/stop/delete/resume/start/verify。\
                  本工具没有 continue/send：续跑用 resume 或 start，补充说明用 update"
             )),
@@ -146,12 +141,14 @@ struct TaskArgs {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+    #[serde(default)]
+    receipt: Option<rumi_core::protocol::TaskReceiptRef>,
+    #[serde(default)]
     assignee_bot: Option<String>,
     /// 以下三个旧名不在 schema 里下发，只做兼容解析（老调用方仍能用）。
     #[serde(default)]
     runner: Option<String>,
-    #[serde(default)]
-    handoff_to_bot: Option<String>,
     #[serde(default)]
     reassign_to_bot: Option<String>,
     #[serde(default)]
@@ -209,7 +206,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理持久任务。create 必带可观察的 acceptance；拒绝「已完成」等空话。委派给产物落点、唯一输入基线和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败、不重派。resume 续跑，start 启动；不要对正在执行的本卡 wait/resume/start。verify 复制验收项原文，step 填现有步骤号或省略；退回按 verification_return 补验，权限不足则请有权者写入。运行中先 stop 再 handoff/reassign。from 通常省略。create 回 duplicate_of 时先判断能否续跑。update 只改 acceptance/priority/resources/depends_on，新要求走追问。"
+        "管理持久任务。create 必带可观察的 acceptance；拒绝「已完成」等空话。委派给产物落点、唯一输入基线和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败、不重派。resume 续跑，start 启动；不要对正在执行的本卡 wait/resume/start。verify 复制验收项原文，step 填现有步骤号或省略；退回按 verification_return 补验，权限不足则请有权者写入。运行中先 stop 再 reassign。from 通常省略。create 回 duplicate_of 时先判断能否续跑。update 只改 acceptance/priority/resources/depends_on，新要求走追问。"
     }
 
     fn parameters(&self) -> Value {
@@ -217,10 +214,10 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","wait","handoff","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
+                "action":{"type":"string","enum":["create","list","board","show","wait","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"任务 ID"},
                 "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
-                "assignee_bot":{"type":"string","description":"创建、交接或改派的目标 bot"},
+                "assignee_bot":{"type":"string","description":"创建或改派的目标 bot"},
                 "to":{"type":"string","description":"可选私信目标"},
                 "priority":{"type":"integer","description":"任务优先级"},
                 "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
@@ -261,6 +258,38 @@ impl Tool for Task {
                 },
                 "required":["text","result","evidence"]
             }
+        });
+        schema["properties"]["dispatch"] = json!({
+            "type":"object","additionalProperties":false,
+            "description":"create 必填：唯一输入版本与产物坐标，不含执行手段",
+            "required":["input","output"],
+            "properties":{
+                "input":{"type":"object","additionalProperties":false,
+                    "required":["reference","version"],
+                    "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
+                "output":{"type":"object","additionalProperties":false,
+                    "required":["reference","subject"],
+                    "properties":{
+                        "reference":{"type":"string"},
+                        "subject":{"type":"string","description":"核对的行、条目或字段"},
+                        "store_session":{"type":"object","additionalProperties":false,
+                            "description":"门店场次任务使用；账号只填引用",
+                            "required":["environment","account_ref","organization","store_id","session_id","table_id"],
+                            "properties":{
+                                "environment":{"type":"string"},"account_ref":{"type":"string"},
+                                "organization":{"type":"string"},"store_id":{"type":"string"},
+                                "session_id":{"type":"string"},"table_id":{"type":"string"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        schema["properties"]["receipt"] = json!({
+            "type":"object","additionalProperties":false,
+            "description":"verify 新派单必填；原样复制 show 的 delivery_state.receipt",
+            "required":["dispatch_id","receipt_id"],
+            "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
         });
         schema
     }
@@ -335,6 +364,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
+            let dispatch = require_dispatch(&args)?;
             let duplicate = duplicate_open_task(data, &text);
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
@@ -351,31 +381,12 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                     acceptance,
+                    dispatch: Some(dispatch),
                 },
             )?;
             note_duplicate(&mut out, duplicate);
             note_executor_prefix(&mut out, executor_hint);
             Ok(out)
-        }
-        Action::Handoff => {
-            let to_bot = require_handoff_to_bot(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from.clone())?;
-            let text = handoff_text(&task_id, &to_bot, args.text.as_deref());
-            request_mutating(
-                data,
-                TaskToolRequest::Handoff {
-                    task_id: task_id.clone(),
-                    text,
-                    from,
-                },
-            )?;
-            Ok(json!({
-                "task_id": task_id,
-                "phase": "handoff",
-                "to_bot": to_bot,
-                "note": "已发起 handoff 指令，等待目标 bot 接手"
-            }))
         }
         Action::Reassign => {
             let runner = require_reassign_target(&args)?;
@@ -386,6 +397,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
                 TaskToolRequest::Reassign {
                     task_id: task_id.clone(),
                     runner: runner.clone(),
+                    note: args.text,
                     from,
                 },
             )?;
@@ -449,12 +461,14 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
             // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
             let acceptance_result = require_acceptance_result(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
+            reject_self_verify(data, &task_id, task_ctx, args.receipt.is_some())?;
             let from = resolve_from(data, &task_id, args.from)?;
             request_mutating(
                 data,
                 TaskToolRequest::Verify {
                     task_id,
                     acceptance_result,
+                    receipt: args.receipt,
                     from,
                 },
             )
@@ -479,6 +493,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
+            let dispatch = require_dispatch(&args)?;
             let duplicate = duplicate_open_task(data, &text);
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
@@ -495,33 +510,13 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                     acceptance,
+                    dispatch: Some(dispatch),
                 },
             )
             .await?;
             note_duplicate(&mut out, duplicate);
             note_executor_prefix(&mut out, executor_hint);
             Ok(out)
-        }
-        Action::Handoff => {
-            let to_bot = require_handoff_to_bot(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from.clone())?;
-            let text = handoff_text(&task_id, &to_bot, args.text.as_deref());
-            request_mutating_async(
-                data,
-                TaskToolRequest::Handoff {
-                    task_id: task_id.clone(),
-                    text,
-                    from,
-                },
-            )
-            .await?;
-            Ok(json!({
-                "task_id": task_id,
-                "phase": "handoff",
-                "to_bot": to_bot,
-                "note": "已发起 handoff 指令，等待目标 bot 接手"
-            }))
         }
         Action::Reassign => {
             let runner = require_reassign_target(&args)?;
@@ -532,6 +527,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
                 TaskToolRequest::Reassign {
                     task_id: task_id.clone(),
                     runner: runner.clone(),
+                    note: args.text,
                     from,
                 },
             )
@@ -598,18 +594,45 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
             let acceptance_result = require_acceptance_result(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
+            reject_self_verify(data, &task_id, task_ctx, args.receipt.is_some())?;
             let from = resolve_from(data, &task_id, args.from)?;
             request_mutating_async(
                 data,
                 TaskToolRequest::Verify {
                     task_id,
                     acceptance_result,
+                    receipt: args.receipt,
                     from,
                 },
             )
             .await
         }
     }
+}
+
+fn reject_self_verify(
+    data: &Path,
+    task_id: &str,
+    task_ctx: Option<&str>,
+    has_receipt: bool,
+) -> Result<(), String> {
+    if task_ctx == Some(task_id)
+        && (has_receipt
+            || crate::dispatch_log::task::load(data, task_id)
+                .is_some_and(|record| !record.dispatch_id.is_empty()))
+    {
+        return Err("执行者不能验收当前派单；请提交回执和证据，由独立验收方核对".into());
+    }
+    Ok(())
+}
+
+fn require_dispatch(args: &TaskArgs) -> Result<rumi_core::protocol::TaskDispatchSpec, String> {
+    let spec = args
+        .dispatch
+        .as_ref()
+        .ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
+    crate::dispatch_log::task::validate_dispatch_spec(spec)?;
+    Ok(spec.clone())
 }
 
 fn require_acceptance_result(
@@ -759,22 +782,6 @@ fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
     Ok(raw)
 }
 
-fn require_handoff_to_bot(args: &TaskArgs) -> Result<String, String> {
-    let bot = args
-        .assignee_bot
-        .as_deref()
-        .or(args.handoff_to_bot.as_deref())
-        .or(args.runner.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or("handoff 需要 assignee_bot")?
-        .to_string();
-    if !rumi_core::protocol::valid_runner(&bot) {
-        return Err("assignee_bot 非法（需 1-24 字符，不能含空白或 /）".into());
-    }
-    Ok(bot)
-}
-
 fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
     let bot = args
         .assignee_bot
@@ -791,23 +798,6 @@ fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
         return Err("assignee_bot 非法（需 rumi、已配置的 bot 名称，或在线设备目标）".into());
     }
     Ok(bot)
-}
-
-const HANDOFF_MARK: &str = "请接手任务 ";
-
-fn handoff_text(task_id: &str, to_bot: &str, note: Option<&str>) -> String {
-    let tail = note.map(str::trim).unwrap_or_default();
-    if tail.is_empty() {
-        format!("@{to_bot} {HANDOFF_MARK}{task_id}")
-    } else {
-        format!("@{to_bot} {HANDOFF_MARK}{task_id}：{tail}")
-    }
-}
-
-/// Target named by a `handoff_text` line, so the hub can check it before continuing.
-pub(crate) fn handoff_target(text: &str) -> Option<&str> {
-    let (head, rest) = text.trim_start().strip_prefix('@')?.split_once(' ')?;
-    rest.starts_with(HANDOFF_MARK).then_some(head)
 }
 
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {
@@ -1024,6 +1014,8 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
             "acceptance_result": record.acceptance_result,
             "acceptance_stale": record.acceptance_stale,
             "delivery_state": record.delivery_state(),
+            "delivery_result": record.current_delivery_result(),
+            "dispatch": record.dispatch_spec,
             "verification_return": record.verification_return(),
             "result": record.result,
             "updated_ms": record.updated_ms
@@ -1261,7 +1253,6 @@ impl TaskToolRequest {
         }
         match &mut self {
             TaskToolRequest::Create { from, .. }
-            | TaskToolRequest::Handoff { from, .. }
             | TaskToolRequest::Reassign { from, .. }
             | TaskToolRequest::Answer { from, .. }
             | TaskToolRequest::Update { from, .. }
@@ -1432,6 +1423,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             resources,
             depends_on,
             acceptance,
+            dispatch,
             ..
         } => {
             client
@@ -1443,6 +1435,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     resources,
                     depends_on,
                     acceptance,
+                    dispatch,
                 })
                 .await
                 .map_err(|error| format!("创建任务写出失败：{error}"))?;
@@ -1462,26 +1455,17 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 }
             }
         }
-        TaskToolRequest::Handoff {
-            task_id,
-            text,
-            from,
-        } => {
-            client
-                .send(crate::task_ops::continue_message(&task_id, &from, &text))
-                .await
-                .map_err(|error| format!("转交写出失败：{error}"))?;
-            wait_simple_sys(client, &task_id, "handoff").await
-        }
         TaskToolRequest::Reassign {
             task_id,
             runner,
+            note,
             from,
         } => {
             client
                 .send(ClientMsg::TaskReassign {
                     id: task_id.clone(),
                     runner,
+                    note,
                     from: Some(from),
                 })
                 .await
@@ -1572,12 +1556,14 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
         TaskToolRequest::Verify {
             task_id,
             acceptance_result,
+            receipt,
             from,
         } => {
             client
                 .send(ClientMsg::TaskVerify {
                     id: task_id.clone(),
                     acceptance_result,
+                    receipt,
                     from: Some(from),
                 })
                 .await
@@ -1593,10 +1579,16 @@ async fn wait_verify_receipt(client: &mut Client, requested_id: &str) -> Result<
         match client.recv().await {
             Some(Ok(ServerMsg::Sys {
                 text, tag, task_id, ..
-            })) if text == expected => {
+            })) if text.lines().next() == Some(expected.as_str()) => {
                 if let Some(status) = tag.strip_prefix(rumi_core::protocol::TASK_VERIFY_RECEIPT) {
+                    let gaps = text
+                        .split_once('\n')
+                        .map(|(_, payload)| serde_json::from_str::<Value>(payload))
+                        .transpose()
+                        .map_err(|error| format!("验收退回引用解析失败：{error}"))?;
                     return Ok(json!({
-                        "task_id": task_id, "phase": "verify", "status": status, "note": text
+                        "task_id": task_id, "phase": "verify", "status": status, "note": expected,
+                        "verification_return": gaps
                     }));
                 }
                 // Older hubs acknowledge the write without reporting the card's status.

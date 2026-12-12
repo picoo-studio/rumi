@@ -316,6 +316,8 @@ pub enum ClientMsg {
         resources: Vec<String>,
         depends_on: Vec<String>,
         acceptance: Vec<String>,
+        #[serde(default)]
+        dispatch: Option<TaskDispatchSpec>,
     },
     TaskMerge {
         goal: String,
@@ -347,6 +349,8 @@ pub enum ClientMsg {
     TaskReassign {
         id: String,
         runner: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
         /// 只给静默连接（`rumi task`）用：以谁的身份操作。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
@@ -370,6 +374,8 @@ pub enum ClientMsg {
     TaskVerify {
         id: String,
         acceptance_result: Vec<AcceptanceResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<TaskReceiptRef>,
         #[serde(default)]
         from: Option<String>,
     },
@@ -383,12 +389,8 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         meta_only: bool,
     },
-    PromoteTask {
-        job_id: String,
-        items: Vec<Todo>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        meta: Option<PlanMeta>,
-    },
+    /// Old clients may still send this; the Hub rejects it without creating a card.
+    PromoteTask {},
     TaskEvent {
         job_id: String,
         action: String,
@@ -1006,6 +1008,95 @@ pub fn acceptance_checks(checks: &[String], results: &[AcceptanceResult]) -> Vec
         .collect()
 }
 
+/// Only infer receipt predicates whose evidence can be matched without interpreting prose.
+pub fn delivery_check_evidence(check: &str, delivery: &str) -> Option<String> {
+    let body = check
+        .trim()
+        .trim_end_matches(['。', '.'])
+        .strip_prefix("回执")?;
+    let body = body.strip_prefix('中').unwrap_or(body);
+    let body = body
+        .strip_prefix("包含")
+        .or_else(|| body.strip_prefix('含'))?
+        .trim();
+    if let Some(body) = body.strip_prefix("改动后第 ") {
+        let (line, diff) = body.split_once(" 行原文与 `git diff -- ")?;
+        let path = diff.strip_suffix("` 输出")?;
+        return delivery_diff_line(delivery, path, line.parse().ok()?);
+    }
+    let (left, rest) = delivery_check_literal(body)?;
+    let rest = rest.trim_start().strip_prefix(['与', '和', '及'])?;
+    let (right, rest) = delivery_check_literal(rest.trim_start())?;
+    (rest.trim().is_empty() && delivery.contains(left) && delivery.contains(right))
+        .then(|| format!("回执中实见 {left:?} 与 {right:?}"))
+}
+
+fn delivery_check_literal(text: &str) -> Option<(&str, &str)> {
+    let (value, rest) = if let Some(text) = text.strip_prefix('`') {
+        text.split_once('`')?
+    } else if let Some(text) = text.strip_prefix('「') {
+        text.split_once('」')?
+    } else {
+        let end = text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)))
+            .unwrap_or(text.len());
+        text.split_at(end)
+    };
+    (!value.trim().is_empty()).then_some((value, rest))
+}
+
+fn delivery_diff_line(delivery: &str, path: &str, line: usize) -> Option<String> {
+    let header = format!("diff --git a/{path} b/{path}");
+    let source = format!("--- a/{path}");
+    let target = format!("+++ b/{path}");
+    let (before, patch) = delivery.split_once(&format!("{header}\n"))?;
+    if !before.is_empty() && !before.ends_with('\n') {
+        return None;
+    }
+    let (patch, after) = patch.split_once("\n```").unwrap_or((patch, ""));
+    let mut hunk = "";
+    let mut position = None;
+    let mut source_matches = false;
+    let mut file_matches = false;
+    for row in patch.lines() {
+        if row.starts_with("diff --git ") || row.starts_with("```") {
+            break;
+        }
+        if row.starts_with("--- ") && hunk.is_empty() {
+            source_matches = row == source;
+        } else if row.starts_with("+++ ") && hunk.is_empty() {
+            file_matches = source_matches && row == target;
+        } else if file_matches && row.starts_with("@@ ") {
+            hunk = row;
+            position = row
+                .split_whitespace()
+                .nth(2)
+                .and_then(|range| range.strip_prefix('+'))
+                .and_then(|range| range.split(',').next())
+                .and_then(|start| start.parse::<usize>().ok());
+        } else if let Some(n) = position {
+            if let Some(added) = row.strip_prefix('+').filter(|added| {
+                n == line
+                    && !added.trim().is_empty()
+                    && before
+                        .lines()
+                        .chain(after.lines().skip(1))
+                        .any(|raw| raw == *added)
+            }) {
+                return Some(format!(
+                    "{header}\n{source}\n{target}\n{hunk}\n{row}\n回执另列原文：{added}"
+                ));
+            }
+            if row.starts_with(['+', ' ']) {
+                position = n.checked_add(1);
+            } else if !row.starts_with(['-', '\\']) {
+                position = None;
+            }
+        }
+    }
+    None
+}
+
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
@@ -1075,6 +1166,47 @@ pub struct TaskOption {
     pub label: String,
     pub cost: String,
     pub explanation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDispatchSpec {
+    pub input: TaskInputBaseline,
+    pub output: TaskOutputLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInputBaseline {
+    pub reference: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskOutputLocation {
+    pub reference: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_session: Option<TaskStoreSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStoreSession {
+    pub environment: String,
+    pub account_ref: String,
+    pub organization: String,
+    pub store_id: String,
+    pub session_id: String,
+    pub table_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReceiptRef {
+    pub dispatch_id: String,
+    pub receipt_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,7 +1561,6 @@ pub struct CronItem {
     pub owner: String,
     pub enabled: bool,
     pub dry_run: bool,
-    pub confirm_first: bool,
     /// 下次运行（UTC ms）；0 = 未排期。Tasks「待开始」的预约行由它生成。
     pub next_run: i64,
     pub fail_streak: u32,
@@ -1465,8 +1596,6 @@ pub enum CronAction {
     /// 试跑：只出清单和分析，不动数据。
     Dry,
     Delete,
-    /// 已废弃：首次运行不再需要放行。旧客户端仍可能发送，Hub 返回说明或自动开跑存量待放行记录。
-    Approve,
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.

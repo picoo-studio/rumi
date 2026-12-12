@@ -70,7 +70,7 @@ pub(super) struct Inner {
     room: VecDeque<Hist>,
     dms: HashMap<String, VecDeque<Hist>>,
     contexts: HashMap<String, Context>,
-    reviews: HashMap<String, ReviewEvent>,
+    legacy_review_receipts: LegacyReviewReceipts,
     jobs: HashMap<String, Job>,
     /// Per-login LLM MCP config. Never included in chat, task, or progress records.
     mcp_configs: HashMap<String, String>,
@@ -200,7 +200,7 @@ pub async fn start_hub(
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
     let notify = crate::notify::start(data.clone())?;
-    let (room, dms, contexts, reviews) = load_disk(&data);
+    let (room, dms, contexts, legacy_review_receipts) = load_disk(&data);
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
     let mcp_configs = load_mcp_configs(&data);
@@ -228,7 +228,7 @@ pub async fn start_hub(
         room,
         dms,
         contexts,
-        reviews,
+        legacy_review_receipts,
         jobs,
         mcp_configs,
         scheduling: false,
@@ -399,7 +399,6 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             match h.join(&out, m) {
                                 Ok(joined) => {
                                     seat = Some(joined);
-                                    h.deliver_reviews();
                                 }
                                 Err(message) => {
                                     let _ = deliver(&out, &ServerMsg::Err { message });
@@ -416,7 +415,6 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             action: rumi_core::protocol::DeviceAction::Ping, ..
                         });
                         let next = h.on_client(&who, m);
-                        h.deliver_reviews();
                         seat = Some((next, gen));
                         if probe {
                             let hub = Arc::downgrade(&hub);

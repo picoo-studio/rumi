@@ -109,17 +109,40 @@ fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: 
 }
 
 pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
+    #[derive(Deserialize)]
+    struct SavedJob {
+        #[serde(flatten)]
+        job: Job,
+        #[serde(default)]
+        review_of: String,
+    }
+
     let path = data.join("log/queue.json");
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(error) => return Err(error),
     };
-    let jobs: Vec<Job> = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    let jobs: Vec<SavedJob> = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
     let mut queue = HashMap::new();
-    for job in jobs {
-        if job.life != Life::Queued || interactive(data, &job) || queue.contains_key(&job.id) {
+    let mut ids = HashSet::new();
+    let mut retired = Vec::new();
+    for SavedJob { job, review_of } in jobs {
+        if job.life != Life::Queued || interactive(data, &job) || !ids.insert(job.id.clone()) {
             return Err(std::io::Error::other("待处理队列快照无效"));
+        }
+        if !review_of.is_empty() {
+            retired.push((job, review_of));
+            continue;
+        }
+        if !job.dispatch_id.is_empty()
+            && !crate::dispatch_log::task::owner(data, &job.id)
+                .or_else(|| crate::dispatch_log::task::owner(data, &job.parent))
+                .and_then(|id| crate::dispatch_log::task::load(data, &id))
+                .is_some_and(|record| record.dispatch_id == job.dispatch_id)
+        {
+            crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
+            continue;
         }
         if crate::dispatch_log::task::owner(data, &job.id)
             .and_then(|id| crate::dispatch_log::task::load(data, &id))
@@ -131,7 +154,56 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         }
         queue.insert(job.id.clone(), job);
     }
+    if !retired.is_empty() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        for (job, source) in retired {
+            let reason = "旧自动复审已退役；原执行回执保留，未验收的卡可显式补验";
+            if let Some(id) = task::owner(data, &job.id).or_else(|| task::owner(data, &source)) {
+                if let Some(mut record) = task::load(data, &id) {
+                    if record.jobs.last() == Some(&job.id)
+                        && matches!(record.status, TaskStatus::Queued | TaskStatus::Running)
+                        && !queue
+                            .values()
+                            .any(|queued| task::owner(data, &queued.id).as_ref() == Some(&id))
+                    {
+                        record.status = TaskStatus::Paused;
+                        record.updated_ms = now_ms();
+                        task::save(data, &record)?;
+                    }
+                }
+            }
+            crate::dispatch_log::persist_meta(
+                data,
+                &job.id,
+                &job.asker,
+                &job.runner,
+                "paused",
+                &job.text,
+                reason,
+                now_ms(),
+                &job.parent,
+                "review",
+                if job.scope == Scope::Room {
+                    "room"
+                } else {
+                    "dm"
+                },
+                &job.submission_id,
+            );
+        }
+        write_queue(data, queue.values().collect())?;
+    }
     Ok(queue)
+}
+
+fn write_queue(data: &Path, mut jobs: Vec<&Job>) -> std::io::Result<()> {
+    jobs.sort_by_key(|job| job.seq);
+    let dir = data.join("log");
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(&jobs).map_err(std::io::Error::other)?;
+    let tmp = dir.join("queue.json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, dir.join("queue.json"))
 }
 
 /// 两条交互任务是否抢同一条 lane：只有宿主解析得出且相同才算抢。
@@ -275,6 +347,16 @@ impl Inner {
                 self.review_error(&snapshot.source.from, "续派任务记录无法读取");
                 continue;
             };
+            let before = record.pending.len();
+            record
+                .pending
+                .retain(|pending| pending.review_of.is_empty());
+            if record.pending.len() != before {
+                if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+                    self.review_error(&record.source.from, &format!("旧复审待办清理失败：{error}"));
+                    continue;
+                }
+            }
             let Some(pending) = record.pending.first().cloned() else {
                 continue;
             };
@@ -361,10 +443,8 @@ impl Inner {
             }
             let mut flags = AskFlags::task(pending.watch.clone());
             flags.parent = pending.parent.clone();
-            flags.relay_path = pending.relay_path.clone();
             flags.edit = pending.edit;
             flags.rumi = pending.rumi;
-            flags.review_of = pending.review_of.clone();
             flags.submission_id = pending.submission_id.clone();
             flags.goal = Some(record.goal.clone());
             flags.task = true;
@@ -510,7 +590,6 @@ impl Inner {
                 })
                 && !self.jobs.values().any(|job| {
                     !interactive(&self.data, job)
-                        && job.review_of.is_empty()
                         && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
                 })
         });
@@ -558,21 +637,12 @@ impl Inner {
     }
 
     pub(super) fn save_queue(&self) -> Result<(), String> {
-        let mut jobs: Vec<_> = self
+        let jobs = self
             .jobs
             .values()
             .filter(|job| job.life == Life::Queued && !interactive(&self.data, job))
             .collect();
-        jobs.sort_by_key(|job| job.seq);
-        let write = || -> std::io::Result<()> {
-            let dir = self.data.join("log");
-            std::fs::create_dir_all(&dir)?;
-            let bytes = serde_json::to_vec(&jobs).map_err(std::io::Error::other)?;
-            let tmp = dir.join("queue.json.tmp");
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(tmp, dir.join("queue.json"))
-        };
-        write().map_err(|error| {
+        write_queue(&self.data, jobs).map_err(|error| {
             let message = format!("待处理队列保存失败：{error}");
             crate::log_err(&self.data, &message);
             message
@@ -719,6 +789,7 @@ impl Inner {
         who: &str,
         id: &str,
         results: Vec<rumi_core::protocol::AcceptanceResult>,
+        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     ) -> Result<crate::dispatch_log::task::TaskRecord, String> {
         let record = if let Some(record) = crate::dispatch_log::task::load(&self.data, id) {
             record
@@ -729,8 +800,21 @@ impl Inner {
                 .ok_or("任务不存在或不可见；请指定完整任务 id")?
         };
         self.ensure_verify_allowed(who, &record)?;
-        let record =
-            crate::dispatch_log::task::apply_acceptance_results(&self.data, &record.id, results)?;
+        let hub_rechecker = (self.is_workspace_owner(who)
+            || self.acts_for_owner(who, &record.source.from))
+        .then_some(who);
+        if !record.dispatch_id.is_empty()
+            && (hub_rechecker.is_none() || self.is_task_assignee(who, &record.runner))
+        {
+            return Err("当前派单须由独立验收方写入结论；执行者只提交回执和证据".into());
+        }
+        let record = crate::dispatch_log::task::apply_verified_results(
+            &self.data,
+            &record.id,
+            results,
+            hub_rechecker,
+            receipt.as_ref(),
+        )?;
         self.publish_tasks();
         Ok(record)
     }
@@ -1080,12 +1164,12 @@ impl Inner {
         }
         self.scheduling = true;
         let reconciled = self.reconcile_running_task_liveness(None, now_ms());
-        let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
         // 先放行老 job 已收口的交接卡，再进派发循环：顺序反了就会拿旧正文先跑一步。
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
+        self.expire_verification_repairs(now_ms(), self.offline_queue_reroute_ms());
         self.queue_planned_tasks();
         self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
         loop {
@@ -1130,7 +1214,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || retired || reconciled || released || traced {
+        if changed || settled || reconciled || released || traced {
             self.publish_tasks();
         }
     }

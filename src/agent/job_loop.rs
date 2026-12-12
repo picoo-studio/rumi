@@ -1,4 +1,4 @@
-//! 轻量闭环兼容层：保留必要解析接口，避免在此处做复杂“自动续跑决策”。
+//! 执行结果的轻量展示与状态判断。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,29 +13,10 @@ pub(crate) struct Checkpoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Input<'a> {
-    pub failed: bool,
-    pub text: &'a str,
-    pub review: bool,
-    pub source_status: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Pass,
     Accept,
     Blocked { reason: String },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub(crate) struct ConfirmationFulfillment {
-    pub task_id: String,
-    pub question_id: String,
-    pub version: String,
-    pub choice: Option<String>,
-    pub text: String,
-    pub evidence: String,
 }
 
 pub(crate) fn progress_query_reference(text: &str) -> Option<&str> {
@@ -71,10 +52,6 @@ pub(crate) fn progress_query_reference(text: &str) -> Option<&str> {
     (!reference.is_empty()).then_some(reference)
 }
 
-pub(crate) fn progress_text(text: &str) -> String {
-    public_text(text)
-}
-
 pub(crate) fn guard_reason(text: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(text.trim()).ok()?;
     if value.get("kind")?.as_str()? != "guard" {
@@ -89,62 +66,18 @@ pub(crate) fn guard_reason(text: &str) -> Option<String> {
     Some(reason.to_string())
 }
 
-pub(crate) fn is_task(text: &str) -> bool {
-    let _ = text;
-    false
-}
-
-pub(crate) fn task_id(text: &str) -> Result<String, String> {
-    let _ = text;
-    Ok(String::new())
-}
-
-pub(crate) fn question(text: &str) -> Result<Option<rumi_core::protocol::TaskQuestion>, String> {
-    let _ = text;
-    Ok(None)
-}
-
-pub(crate) fn answers_confirmation(text: &str) -> Result<Option<ConfirmationFulfillment>, String> {
-    let _ = text;
-    Ok(None)
-}
-
-pub(crate) fn acceptance_results(
-    text: &str,
-) -> Result<Option<Vec<rumi_core::protocol::AcceptanceResult>>, String> {
-    let _ = text;
-    Ok(None)
-}
-
-pub(crate) fn review(input: &Input<'_>) -> Verdict {
-    if input.failed {
+pub(crate) fn verdict(failed: bool, text: &str) -> Verdict {
+    if failed {
         Verdict::Blocked {
             reason: "执行任务失败".into(),
         }
-    } else if has_explicit_conclusion(input.text) {
+    } else if has_explicit_conclusion(text) {
         Verdict::Accept
     } else {
         Verdict::Pass
     }
 }
 
-pub(crate) fn task_result_status(text: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(text.trim()).ok()?;
-    if value.get("event")?.as_str()? != "task_result" {
-        return None;
-    }
-    let status = value.get("status")?.as_str()?.trim();
-    if status.is_empty() {
-        None
-    } else {
-        Some(status.to_string())
-    }
-}
-
 pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
-    !public_text(text).trim().is_empty()
-}
-
-pub(crate) fn public_text(text: &str) -> String {
-    text.to_string()
+    !text.trim().is_empty()
 }

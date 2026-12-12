@@ -157,11 +157,7 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
     if !chat_input_active(ui) {
         if tasks::task_focused(ui) {
             match content {
-                Ok(clipboard::Content::Text(text)) => {
-                    if !tasks::merge_paste(ui, &text) {
-                        tasks::answer_paste(ui, &text);
-                    }
-                }
+                Ok(clipboard::Content::Text(text)) => tasks::answer_paste(ui, &text),
                 Ok(clipboard::Content::Image(_)) => ui.toast = "确认回答只接受文本".into(),
                 Err(error) => ui.toast = error,
             }
@@ -214,24 +210,19 @@ pub(super) fn submit_images(
     {
         text.push_str(" 请识别图片内容");
     }
-    let (to, runner) = match agent_route(ui, &text) {
+    let runner = match agent_route(ui, &text) {
         Some(AgentRoute::Bad(e)) => {
             ui.toast = e;
             return false;
         }
-        Some(AgentRoute::Mine) => (None, None),
-        Some(AgentRoute::Peer(peer)) => (None, Some(peer)),
-        Some(AgentRoute::Rumi) => (None, Some(RUMI.into())),
-        None => match &ui.view {
-            View::Room => (None, Some(RUMI.into())),
-            View::Dm(peer) => (Some(peer.clone()), None),
-        },
+        Some(AgentRoute::Mine) => None,
+        Some(AgentRoute::Peer(peer)) => Some(peer),
+        Some(AgentRoute::Rumi) | None => Some(RUMI.into()),
     };
-    let room = to.is_none();
     let id = super::activity::message_id();
     let msg = ClientMsg::Ask {
         text: text.clone(),
-        to,
+        to: None,
         runner,
         images: ui.images.clone(),
         id: id.clone(),
@@ -246,7 +237,7 @@ pub(super) fn submit_images(
     }
     history.push(text.clone());
     *hist_pos = None;
-    super::activity::sending(ui, &text, room, &id);
+    super::activity::sending(ui, &text, &id);
     ui.pending_send.push_back(PendingSend { id, text });
     ui.input.clear();
     ui.images.clear();
@@ -403,13 +394,7 @@ pub(super) fn handle_key(
                     }
                     if !moved
                         && (super::progress::click(ui, mouse.column, mouse.row)
-                            || tasks::click_modified(
-                                ui,
-                                net_tx,
-                                mouse.column,
-                                mouse.row,
-                                mouse.modifiers,
-                            )
+                            || tasks::click(ui, net_tx, mouse.column, mouse.row)
                             || term_links::click(ui, net_tx, mouse.column, mouse.row))
                     {
                         return false;
@@ -442,9 +427,7 @@ pub(super) fn handle_key(
             false
         }
         Event::Paste(text) if !chat_input_active(ui) => {
-            if !tasks::merge_paste(ui, &text) {
-                tasks::answer_paste(ui, &text);
-            }
+            tasks::answer_paste(ui, &text);
             false
         }
         Event::Paste(text) => {
@@ -531,9 +514,6 @@ fn room_key_tracked(
     if ui.tasks.page == tasks::Page::Tasks && tasks::reassign_key(ui, key, net_tx) {
         return false;
     }
-    if ui.tasks.page == tasks::Page::Tasks && tasks::merge_key(ui, key, net_tx) {
-        return false;
-    }
     if term_links::confirmation_key(ui, key, net_tx) {
         return false;
     }
@@ -553,17 +533,6 @@ fn room_key_tracked(
     }
     if ui.tasks.page == tasks::Page::Tasks {
         let note_chat = tasks::notes_chat_mode(ui);
-        if tasks::task_focused(ui)
-            && matches!(key.code, KeyCode::Char('g' | 'G'))
-            && key
-                .modifiers
-                .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL)
-        {
-            if key.kind == KeyEventKind::Press {
-                tasks::begin_merge(ui);
-            }
-            return false;
-        }
         // 底栏「更多操作」要先吃 Alt：否则 Alt+字会被追问行当文本收下。
         if tasks::task_focused(ui) && tasks::alt_hints_key(ui, key) {
             return false;
@@ -622,7 +591,6 @@ fn room_key_tracked(
                 tasks::leave_notes_chat(ui);
                 return false;
             }
-            KeyCode::Esc if tasks::task_focused(ui) && tasks::clear_marks(ui) => return false,
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
             KeyCode::Home | KeyCode::End if !note_chat && tasks::cron_focused(ui) => {
                 cron::key(ui, key.code);

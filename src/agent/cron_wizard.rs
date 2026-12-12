@@ -205,7 +205,6 @@ impl Wizard {
             } else {
                 self.machine.clone()
             },
-            confirm_first: false,
             dry_run: self.dry_run,
             created_by: CreatedBy {
                 kind: "chat".into(),

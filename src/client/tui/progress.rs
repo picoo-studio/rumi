@@ -9,7 +9,7 @@ use ratatui::Frame;
 
 use rumi_core::protocol::{now_ms, Phase, Scope, Task};
 
-use super::{paint, tasks, Bubble, Kind, UiState, View};
+use super::{paint, tasks, Bubble, Kind, UiState};
 
 const PROGRESS_PANEL_ENABLED: bool = false;
 
@@ -28,13 +28,6 @@ impl State {
     pub(super) fn clear_frame_marks(&mut self) {
         self.hits.clear();
         self.pending_hit = None;
-    }
-}
-
-fn visible(task: &Task, ui: &UiState) -> bool {
-    match &ui.view {
-        View::Room => task.scope == Scope::Room,
-        View::Dm(peer) => task.scope == Scope::Dm && task.peer.as_ref() == Some(peer),
     }
 }
 
@@ -123,10 +116,6 @@ fn scope_tag(scope: Scope) -> u8 {
     }
 }
 
-pub(super) fn managed_job(ui: &UiState, id: &str) -> bool {
-    ui.progress.jobs.contains(id) || ui.tasks.records().iter().any(|task| task.job_id == id)
-}
-
 pub(super) fn quiet(ui: &UiState, index: &TaskIndex, bubble: &Bubble) -> bool {
     let job = bubble.job_id.as_deref().unwrap_or("");
     let chat_live = !job.is_empty() && index.chat_live(job);
@@ -170,7 +159,12 @@ fn label(ui: &UiState, task: &Task) -> String {
 }
 
 pub(super) fn enabled(ui: &UiState) -> bool {
-    ui.tasks.page == tasks::Page::Current && ui.tasks.records().iter().any(|task| visible(task, ui))
+    ui.tasks.page == tasks::Page::Current
+        && ui
+            .tasks
+            .records()
+            .iter()
+            .any(|task| task.scope == Scope::Room)
 }
 
 fn status_task(ui: &UiState) -> Option<&Task> {
@@ -179,7 +173,7 @@ fn status_task(ui: &UiState) -> Option<&Task> {
         .records()
         .iter()
         .enumerate()
-        .filter(|(_, task)| visible(task, ui))
+        .filter(|(_, task)| task.scope == Scope::Room)
         .max_by_key(|(index, task)| {
             let bubble = current(ui, task);
             (
@@ -275,7 +269,7 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
                 .tasks
                 .records()
                 .iter()
-                .any(|task| task.id == *id && visible(task, ui))
+                .any(|task| task.id == *id && task.scope == Scope::Room)
     }) else {
         return false;
     };
@@ -300,7 +294,7 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
                     .tasks
                     .records()
                     .iter()
-                    .filter(|task| visible(task, ui))
+                    .filter(|task| task.scope == Scope::Room)
                     .map(|task| task.id.clone())
                     .collect();
                 if !ids.is_empty() {
@@ -337,7 +331,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
         .tasks
         .records()
         .iter()
-        .find(|task| task.id == id && visible(task, ui));
+        .find(|task| task.id == id && task.scope == Scope::Room);
     let mut rows = Vec::new();
     let area = frame.area();
     let height = (area.height / 3).max(1).min(area.height);

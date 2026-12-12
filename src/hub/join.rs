@@ -281,7 +281,7 @@ impl Inner {
         let mut jobs: Vec<_> = self.jobs.values().collect();
         jobs.sort_by_key(|job| job.seq);
         for job in jobs {
-            if job.status.is_empty() || !job.review_of.is_empty() {
+            if job.status.is_empty() {
                 continue;
             }
             let event = Hist::Prog {
@@ -627,12 +627,6 @@ impl Inner {
                 *value = rename_device_target(value, old, new);
             }
         }
-        for event in self.reviews.values_mut() {
-            if event.asker == old {
-                event.asker = new.to_string();
-            }
-            event.runner = rename_device_target(&event.runner, old, new);
-        }
         self.rekey_dms(old, new);
         if let Err(error) = self.save_queue() {
             crate::log_err(&self.data, &format!("改名后的任务队列保存失败：{error}"));
@@ -681,11 +675,6 @@ impl Inner {
     }
 
     pub(super) fn rekey_dms(&mut self, old: &str, new: &str) {
-        for event in self.reviews.values_mut() {
-            if event.asker == old {
-                event.asker = new.to_string();
-            }
-        }
         let context_keys: Vec<_> = self
             .contexts
             .keys()

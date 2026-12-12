@@ -150,6 +150,7 @@ pub enum RunStatus {
     Started,
     Ok,
     Failed,
+    /// 仅用于读取和迁移旧记录，不再产生。
     AwaitConfirm,
     /// 用户手动终止，不计入连续失败。
     Stopped,
@@ -192,7 +193,6 @@ pub struct CronDef {
     pub defer_when_busy: bool,
     pub enabled: bool,
     pub dry_run: bool,
-    pub confirm_first: bool,
     pub created_by: CreatedBy,
     /// 调度器缓存的下次运行（ms）；0 = 未算。
     pub next_run: i64,
@@ -223,7 +223,6 @@ impl Default for CronDef {
             defer_when_busy: false,
             enabled: true,
             dry_run: false,
-            confirm_first: false,
             created_by: CreatedBy::default(),
             next_run: 0,
             last_due: 0,

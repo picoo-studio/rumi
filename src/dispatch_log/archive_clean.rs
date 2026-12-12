@@ -390,7 +390,6 @@ pub fn builtin(from: &str, now: i64) -> CronDef {
             human: "每天 03:00".into(),
         },
         machine: "Studio".into(),
-        confirm_first: false,
         created_by: CreatedBy {
             kind: "builtin".into(),
             from: from.into(),

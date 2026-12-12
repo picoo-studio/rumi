@@ -45,9 +45,6 @@ impl Action {
             "pause" => Ok(Self::Pause),
             "resume" => Ok(Self::Resume),
             "delete" => Ok(Self::Delete),
-            "approve" => Err(
-                "定时任务不再需要首次放行，创建或更新后会按计划直接运行。如需立即跑一次，用 action=run。".into(),
-            ),
             "builtin" => Ok(Self::Builtin),
             "clean_plan" => Ok(Self::CleanPlan),
             "clean_archive" => Ok(Self::CleanArchive),
@@ -371,7 +368,7 @@ const RUNTIME_KEYS: [&str; 7] = [
 ];
 
 /// 定义里允许 patch 的顶层字段（card 单独处理，见 `normalize_patch`）。
-const SAVE_KEYS: [&str; 13] = [
+const SAVE_KEYS: [&str; 12] = [
     "name",
     "schedule",
     "tz",
@@ -383,7 +380,6 @@ const SAVE_KEYS: [&str; 13] = [
     "defer_when_busy",
     "enabled",
     "dry_run",
-    "confirm_first",
     "self_heal",
 ];
 

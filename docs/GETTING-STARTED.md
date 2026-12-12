@@ -136,7 +136,7 @@ rumi runner
 | 执行体可用 | 对话里发一句普通问题 | 有回复，说明 LLM 通道通 |
 | 任务卡能用 | `/task 试一下` 或让它建一张卡 | 卡出现在任务列表 |
 | 权限生效 | 看 `rumi config show` | 不是「内建默认」这一行 |
-| 白名单真拦得住 | 让会话跑一条不在名单里的命令 | 回「已拒绝 shell（会话 lane）… 被拒原文：…」 |
+| 会话不代执行 | 在会话里要求跑命令 | 不会执行；需要执行时建卡派单 |
 
 ### 2.4 从旧配置迁移
 
@@ -217,40 +217,9 @@ rumi config show
 
 只读 + 任务卡 + 笔记，不含 `write`／`edit`／`shell`。要它改代码再加 `write`。
 
-#### `shell` 子键：会话里能跑什么
+#### 执行命令
 
-```json
-"permissions": {
-  "allow": ["read", "shell", "rumi_task"],
-  "shell": {
-    "commands": ["git status", "git log", "git diff", "ls", "pwd", "wc", "du -sh", "head", "tail"],
-    "scripts": ["python3 scripts/mcp-probe.py", "python3 scripts/note-sync-check.py"]
-  }
-}
-```
-
-| 规则 | 细节 | 来源 |
-|---|---|---|
-| 生效条件 | `allow` 里要有 `shell`，**且** `shell` 子键存在，会话里才拿得到 shell | `src/agent/tools/mod.rs:199-212`、`perm.rs:99-106` |
-| `commands` 怎么比 | 按词前缀比：`git status` 认 `git status -s`；`ls` 认 `ls -a` | `perm.rs:294-303` |
-| ⚠️ `git` 必须带子命令 | 只写 `"git"` 会放行 `git push`（条目几个词只比几个词） | `perm.rs:294-303` |
-| `scripts` 怎么比 | **整条命令行逐字相等**，且最后一个词须以 `scripts/` 开头、不许含 `..`、不许 `/` 或 `~` 开头 | `perm.rs:305-321` |
-| 条数上限 | `commands`、`scripts` 各 64 条、单条 128 字符 | `perm.rs:875-899` |
-
-**一律硬拒，写在白名单之前，与名单无关**（`perm.rs:253-291`）：
-
-| 拒什么 | 为什么 |
-|---|---|
-| 反引号 | 里面的内容会先被执行 |
-| `$`（含 `$(`） | 变量展开／命令替换会跑出白名单 |
-| `>` `<` | 重定向会写文件／读工作区外 |
-| `sh`／`bash`／`zsh`／`dash`／`ksh`／`env`／`xargs`／`eval`／`sudo`／`nohup`／`find` | 解释器与包装器，能间接执行任意命令 |
-| 引号／转义不闭合 | 核不了白名单，不猜 |
-| 路径参数出工作区 | 与 read/write 的 `confine` 同界 |
-
-**没配 `shell` 子键时**：会话里根本没有 shell 工具（`tools/mod.rs:209-212`），要跑命令得建卡转任务 lane。任务 lane 一直有 shell，只过旧黑名单三条（拉起 TUI／hub 重启／`pkill`-`kill`），不受本节影响。
-
-**写坏会怎样**：`shell` 不是对象、值是数字数组、超上限 → 整份 `permissions` 判 `Broken`，**全部工具拒绝**（`perm.rs:865-899`）。改这段之前先备份。
+会话不下发 shell，即使配置了旧 `permissions.shell`。需要跑命令时建卡派单；任务 lane 仍按原权限策略和硬拒规则执行。旧 `shell` 子键仍会校验格式，已不用可移除。
 
 ### 3.3 `rumi.key` —— 三个密钥
 
@@ -293,7 +262,7 @@ chmod 600 ~/.rumi/rumi.key
 }
 ```
 
-**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。只写这三个键——这个结构体带 `deny_unknown_fields`，多写一个不认识的键就解析失败。
+**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。
 
 其余键走 `#[serde(default)]`，缺省（`src/agent/local_model.rs:285` 的 `impl Default`）：
 
@@ -307,7 +276,20 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 **这个结构体带 `deny_unknown_fields`**：多写一个不认识的键会直接解析失败并点名字段——别照别人的完整配置乱抄。
 
-> `llm.json` 只放连接参数。rumi 自身参数（日志上限、超时、笔记注入量）在 `rumi.config.json` 的 `runtime` 节（§3.7），`llm.json` 里同名字段仍认（旧文件回落）。
+> `llm.json` 放网关连接与模型参数。rumi 自身参数（日志上限、超时、笔记注入量）在 `rumi.config.json` 的 `runtime` 节（§3.7），`llm.json` 里同名字段仍认（旧文件回落）。
+
+#### 网关模型路由
+
+在 `llm.json` 可选添加 `model_routing`：
+
+```json
+"model_routing": {
+  "session": "group/fastest-first",
+  "background": "copilot/gpt-6.2-sol"
+}
+```
+
+`session` 用于聊天和前台对话，`background` 用于任务、续跑和后台派发。模型名须是同一网关提供的模型或模型组；没配的 lane 沿用顶层 `model`。选模型不加请求，不换执行器，也不在失败后自动换模型。两条 lane 共用网关连接和上下文预算，预算按所选模型中较小的窗口配置。轮次日志的 `model_route` 记录 lane 和发给网关的模型名；磁盘上的 Copilot CLI 配置、AIDE 会话不受影响。
 
 ### 3.5 `prefer_hub` —— 只连一台就不用配
 
@@ -422,7 +404,7 @@ rumi notify status                  # 看最近投递结果
 | 想验 | 怎么验 | 期望 |
 |---|---|---|
 | `permissions` 生效 | `rumi config show` + 运行日志里的 `describe` 一行 | 出现「只放行：…」而不是「全部放行」 |
-| 白名单真拦得住 | 让会话跑一条不在名单里的命令 | 回「已拒绝 shell（会话 lane）：`X` 不在 permissions.shell 白名单里 … 被拒原文：…」 |
+| 会话不代执行 | 在会话里要求跑命令 | 不会执行；需要执行时建卡派单 |
 | `shell` 写坏 | 临时把 `commands` 写成 `[1,2]` | 全部工具被拒，日志出现「shell.commands 里只能写字符串」 |
 | 密钥 | `rumi config show` | `密钥 hub_token：rumi.key` |
 | LLM | 起一次对话 | 起来了就说明连接参数对 |
@@ -433,16 +415,19 @@ rumi notify status                  # 看最近投递结果
 
 ## 四、功能说明
 
-**总览**：Rust 写的单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客户端），同一个二进制按角色起三种形态——`rumi serve` 是 Hub（权威单点），`rumi --edit` 是带执行端的桌面端，`rumi runner` 是无界面执行端；真正干活的是随编辑工作区运行的 rumi 执行体（LLM + rig + 内置工具，别名 `@rumi`）。所有活都以**任务卡**为单位走完一圈：建卡（必须写 `acceptance`）→ `rumi_plan` 写步骤 → 执行体在 worktree 里做 → `verify` 逐条比对 → 结案。编排之外的长期状态落在笔记（`rumi_note`）与定时任务（`rumi_cron`）里。
+**总览**：rumi 是编排工作台，不亲自执行任务。Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）只是可插拔执行器中的两类，谁有能力谁接单。建**任务卡**时必须写 `acceptance`，用 `rumi_plan` 写步骤；派单后统一走「认领→执行→回执→验收→记分」，用 `verify` 逐条核对验收项。编排之外的长期状态落在笔记（`rumi_note`）与定时任务（`rumi_cron`）里。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → AIDE → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
 ### 4.1 一句话架构
 
 ```
-[桌面 TUI/runner] ──TCP──> [Hub (rumi serve)] <──HTTP── [外部调用方]
-        │                         │
-        └── 本地 rumi 执行端
+[外部调用方] ──HTTP 提交──> [Hub (rumi serve)：任务账本、派单、验收、记账、判停]
+                                      ↕ 统一任务握手
+                             [可插拔执行器]
+                              ├── 用户 / Rumi TUI / Rumi runner
+                              ├── Copilot CLI headless / AIDE / Cron
+                              └── Chrome 脚本 / Figma / DWS
 ```
 
 Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客户端）。
@@ -452,20 +437,22 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | 部件 | 管什么 |
 |---|---|
 | **Hub**（`rumi serve`） | 单点权威：路由、任务队列、设备注册、AIDE 会话桥 |
-| **桌面端**（`rumi --edit`） | 带 rumi 执行端，接任务并编辑 |
+| **桌面端**（`rumi --edit`） | 可编辑的 Rumi TUI，可作为执行器接单 |
 | **Runner**（`rumi runner`） | 无界面执行端，同机多端只有一个持执行权 |
-| **rumi 执行体** | 唯一执行者（LLM + rig + 内置工具），随编辑工作区运行，别名 `@rumi` |
-| **外部调用方** | 走 HTTP 提交任务，不自带执行端 |
+| **可插拔执行器** | 九类按能力接单：用户、Rumi TUI、Rumi runner、Copilot CLI headless、AIDE、Cron、Chrome 脚本、Figma、DWS |
+| **外部调用方** | 走 HTTP 提交任务；提交和认领是不同角色，同一方也可作为执行器接单 |
 
 ### 4.3 任务卡：从建卡到结案
 
 | 阶段 | 谁做 | 关键点 |
 |---|---|---|
-| 建卡 | `rumi_task create` | 建卡时必须写 `acceptance`，写不出交付物就该拆卡 |
+| 建卡 | `rumi_task create` | 必填 `dispatch` 和可核对的 `acceptance`；只给输入版本、产物坐标和通过条件，不指定执行手段 |
 | 写步骤 | `rumi_plan` | **步骤只能由 `rumi_plan` 产生**，`create` 只建壳 |
-| 执行 | 执行体 | 一任务一 worktree，落地只在 worktree 内 |
-| 验收 | `rumi_task verify` | `acceptance_result[].text` 必须与卡上 `acceptance` 原文**逐字一致**；`step` 只在 `!= 0` 时校验步骤存在 |
-| 结案 | verify 全 pass | 完结三判据，只认 main 上的事实 |
+| 执行 | 认领任务的执行器 | 按任务卡交付并提交回执；代码任务一任务一 worktree，改动只落在 worktree 内 |
+| 验收 | Hub 或独立验收方 | Hub 可自动核对明确的字面回执；其它检查由独立验收方用 `verify` 并原样带上 `show` 返回的 `delivery_state.receipt`，逐项引用 `acceptance` 原文 |
+| 结案 | Hub | 必须有当前派单的有效回执且逐项通过；改派后旧回执只留档，同一回执重复提交不重复记账 |
+
+例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`。门店场次任务在 `output.store_session` 指定 `environment`、`account_ref`、`organization`、`store_id`、`session_id` 和 `table_id`；账号只填引用。旧卡不补造历史回执，改派时启用新批次门禁。
 
 **最常见的死结**：卡上 `acceptance` 为空 → verify 永远无从比对 → 只能以 paused 收场。补写入口：`rumi_task update` 带 `acceptance`，**只在 `Paused` 状态可补**，上限 5 条。
 
@@ -478,8 +465,8 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 定时任务：到点建卡，走同一套记录与验收 |
 | `rumi_aide` | AIDE 会话与消息桥 |
-| `rumi_reach` | 设备与可达性（跨机看状态、单向发消息） |
-| `rumi_bot` | bot 身份、会话与消息 |
+| `rumi_reach` | 设备与可达性，支持跨机任务按「认领→执行→回执→验收→记分」统一握手 |
+| `rumi_bot` | bot 身份、职责和规则范围 |
 
 工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
 
@@ -487,10 +474,10 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 | lane | 拿到什么 | shell |
 |---|---|---|
-| **会话 lane**（chat／foreground） | read／write／edit／search／list + 白名单里的 `rumi_*` | **默认没有**；配了 `permissions.shell` 才下发，且只放白名单内命令 |
-| **任务 lane** | 全量工具面 | 一直有，只过旧黑名单三条 |
+| **会话 lane**（chat／foreground） | Rig 按权限开放 `rumi_task`；普通聊天还可 `read`／`search`／`list`。Copilot 对话不下发工具 | 无 |
+| **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-会话 lane 的 shell 白名单判序固定：**先黑名单、后白名单**，黑名单永远优先；`Policy::AllowAll` 时白名单也生效。
+会话仍会压缩上下文，不再按时长自动转卡。需要执行时显式建卡；要换执行者用 `rumi_task reassign`，可用 `text` 附交接说明。旧自动复审不再派发，历史回执保留；补验走原卡。Copilot 工具桥使用 v3，不再处理 v2 `tool.call`。旧 `rumi_bot` 会话与消息不再读写，不删除存量文件。
 
 ### 4.6 定时任务
 
@@ -503,10 +490,13 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | 频率 | 按状态切四档，判停必须自停 |
 | 清理 | 先归档再移除，导出到 `log` 并写索引 |
 
+定时任务不需要首次放行。升级后，存量待放行记录在下一次调度时转回正常排程，仍遵循错过或冲突策略；旧 `approve` 入口已退役。
+
 **已知坑**：卡暂停后，run 记录停在 `started`、`ended_at: 0`，`busy()` 恒真 → 表现为「上次运行未结束，本次跳过」交替出现。
 
 ### 4.7 笔记与长期规则
 
+- Ruminations → Notes 按本机日期和最后修改时间筛选普通笔记：「活跃」是今天，「以前」是更早。规则和归档仍独立；`/` 搜索跨全部分类。
 - `rumi_note` 是**笔记与长期规则的唯一入口**，根固定 `{data}/notes/`，不越出笔记目录。
 - 不要写进 `rumi_bot` 的身份短字段或 `bots/{bot}/duty.md`（那是执行器提示词本体，不是笔记）。
 - 四类前缀：`R-`（规则）、`P-`（进行中事项）、`A-`（长期结论）、`Archive-`（下线归档）。
@@ -525,7 +515,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 ### 4.9 设备与跨机
 
 - 只认两类设备：Mac 存 rumi 自身，非 Mac 存业务。
-- 默认松散耦合：跨机只做看状态与单向发消息。
+- 本机和跨机执行器走同一套握手：认领→执行→回执→验收→记分。
 - hub 不是 HTTP，判端口用 `nc -z`，不要 `curl`。
 - 设备表在 `linked-devices.json`，由 `rumi device sync` 从 Tailscale 写入。
 
@@ -578,6 +568,8 @@ rumi config show/migrate
 2. `acceptance_result[].text` 是否与卡上**原文逐字一致** → 差一个字就报「核对结果包含未约定验收项」。
 3. `steps` 是否为空数组而步骤只写进 `goal` 文本 → cron 建卡的历史问题；步骤只能由 `rumi_plan` 产生。
 
+能明确核对的回执包含项（例如 ``回执含 `alpha` 与 `beta` ``）可从自由文本执行回执逐项生成结论；其余验收项仍需提交证据。退回后，工作区主人或代主人核验的 Hub 可先用只读工具核对，再通过 `verify` 提交新证据，不必等原执行器补交工具事件。退回的暂停或排队任务若无执行中的补验，等待超过 `RUMI_OFFLINE_QUEUE_REROUTE_MS`（默认 60000 毫秒）会停止排队并标为阻塞，可改派或继续由 Hub 补验。
+
 ### Q6 cron 不跑，一直「上次运行未结束」
 
 `busy()` 只看最新一条 run 是否 `Started`。卡暂停后 run 停在 `started`，就会交替出现「跳过／再跑」。排查看这条 run 的 `ended_at` 是否为 0。
@@ -613,8 +605,7 @@ rumi config show/migrate
 | `allow 超过 64 条`／`单条规则超过 128 个字符` | 超上限 | 拆成更宽的 `*` 模式 |
 | `缺少 allow 数组` | 对象里没有 `allow` | 要么 `{"allow":[…]}`，要么裸数组 |
 | `shell 必须是对象，形如 {"commands": [...], "scripts": [...]}` | `shell` 写错类型 | 改回对象 |
-| `已拒绝 shell（会话 lane）：没配 permissions.shell 白名单…` | 会话里没配 shell | 加 `shell` 子键，或建卡转任务 lane |
-| `已拒绝 shell（会话 lane）：命令含 $ …` | 命中硬拒 | 去掉 `$`／反引号／重定向，一条单命令 |
+| `当前 Copilot 会话未启用工具` | 当前不在执行路径或工具未启用 | 建卡派给启用工具的执行者 |
 | `不可更新字段 X` | `rumi_cron update` 顶层写了子字段 | 包进 `card`，见 Q4 |
 
 ### Q13 九个最容易踩的

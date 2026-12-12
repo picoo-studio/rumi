@@ -410,7 +410,6 @@ pub struct PendingContinuation {
     pub text: String,
     pub ready_at_ms: u64,
     pub watch: Option<String>,
-    pub relay_path: Vec<String>,
     pub edit: bool,
     pub rumi: bool,
     pub review_of: String,
@@ -458,9 +457,17 @@ pub struct TaskRecord {
     /// 塞种子后旧结论仍保留可核对，但已不覆盖新要求：标 stale，下一次 verify 清掉。
     pub acceptance_stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) dispatch_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) delivery_dispatch_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) artifact_write: Option<ArtifactWrite>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) delivery_job: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) delivery_result: String,
     /// Commit sha reported by executor output (RUMI_COMMIT marker).
     pub commit_sha: String,
     /// Files reported with commit sha.
@@ -517,11 +524,50 @@ pub(crate) struct ArtifactWrite {
 }
 
 impl TaskRecord {
+    pub(crate) fn begin_dispatch(&mut self, dispatch_id: String) {
+        self.dispatch_id = dispatch_id;
+        self.acceptance_result.clear();
+        self.acceptance_stale = false;
+        self.commit_sha.clear();
+        self.commit_files.clear();
+        self.commit_message.clear();
+        self.artifact_write = None;
+        reset_verification_repair(self);
+    }
+
+    fn has_current_delivery(&self) -> bool {
+        !self.delivery_job.is_empty()
+            && !self.delivery_result.trim().is_empty()
+            && self.delivery_dispatch_id == self.dispatch_id
+    }
+
+    pub(crate) fn receipt_ref(&self) -> Option<rumi_core::protocol::TaskReceiptRef> {
+        (!self.dispatch_id.is_empty() && self.has_current_delivery()).then(|| {
+            rumi_core::protocol::TaskReceiptRef {
+                dispatch_id: self.dispatch_id.clone(),
+                receipt_id: self.delivery_job.clone(),
+            }
+        })
+    }
+
+    pub(crate) fn current_delivery_result(&self) -> &str {
+        if self.dispatch_id.is_empty() || self.has_current_delivery() {
+            &self.delivery_result
+        } else {
+            ""
+        }
+    }
+
     pub(crate) fn delivery_state(&self) -> serde_json::Value {
         serde_json::json!({
             "artifact_written": self.artifact_write,
-            "execution_delivered": (!self.delivery_job.is_empty()).then_some(&self.delivery_job),
+            "dispatch_id": (!self.dispatch_id.is_empty()).then_some(&self.dispatch_id),
+            "receipt": self.receipt_ref(),
+            "execution_delivered": (self.has_current_delivery()
+                || self.dispatch_id.is_empty() && !self.delivery_job.is_empty())
+                .then_some(&self.delivery_job),
             "acceptance_passed": !self.acceptance_stale
+                && (self.dispatch_id.is_empty() || self.has_current_delivery())
                 && self.acceptance.iter().any(|check| !normalize_check(check).is_empty())
                 && acceptance_error(&self.acceptance, &self.acceptance_result).is_none(),
             "gate_released": self.status == TaskStatus::Done && completion_error(self).is_none(),
@@ -534,6 +580,7 @@ impl TaskRecord {
                 "id": format!("verify:{}", self.verification_repair_job),
                 "job_id": self.verification_repair_job,
                 "checks": self.verification_rejected_checks,
+                "receipt": self.receipt_ref(),
             })
         })
     }
@@ -1009,28 +1056,6 @@ pub(crate) fn attach_session_origin(rec: &mut TaskRecord) -> Option<String> {
     );
     rec.goal = format!("{}\n\n{}", rec.goal.trim_end(), SESSION_ORIGIN_NOTE);
     Some(session)
-}
-
-/// 按卡号补上下文：读卡、补链接与提示、写回，并记一行日志。返回 `(卡号, session_id)`。
-///
-/// 交接（handoff）只有 job 可拿，先用 `owner` 找到卡号再走这里。
-pub(crate) fn attach_session_origin_by_id(
-    data: &Path,
-    id: &str,
-    job_id: &str,
-) -> Option<(String, String)> {
-    let mut rec = super::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id))?;
-    let session = attach_session_origin(&mut rec)?;
-    save_snapshot(data, rec).ok()?;
-    append_log(
-        data,
-        id,
-        "session_context",
-        None,
-        job_id,
-        &format!("卡面只有结论，挂当前会话 {session}：前因在会话里，只挂链接不搬正文"),
-    );
-    Some((id.to_string(), session))
 }
 
 /// 笔记改名/合并后同步任务卡上的 `kind=note` 链接，免得旧名留在卡上变成死链。
@@ -1596,6 +1621,8 @@ pub struct JobEvent<'a> {
     pub review: bool,
     pub scope: &'a str,
     pub submission_id: &'a str,
+    pub dispatch_id: &'a str,
+    pub create_spec: Option<&'a rumi_core::protocol::TaskDispatchSpec>,
     pub ts: u64,
 }
 
@@ -1635,7 +1662,131 @@ pub(crate) fn normalize_check(text: &str) -> String {
     out
 }
 
+fn literal_delivery_results(rec: &TaskRecord, ev: &JobEvent) -> Option<Vec<AcceptanceResult>> {
+    if rec.kind != TaskKind::Simple
+        || !rec.steps.is_empty()
+        || rec.acceptance.is_empty()
+        || !rec.acceptance_result.is_empty()
+        || rec.acceptance_stale
+        || rec.verification_repair_attempted
+        || ev.result.trim().is_empty()
+    {
+        return None;
+    }
+    rec.acceptance
+        .iter()
+        .map(|check| {
+            literal_delivery_check(
+                check,
+                ev.runner,
+                ev.id,
+                ev.result,
+                !rec.dispatch_id.is_empty(),
+            )
+        })
+        .collect()
+}
+
+fn literal_delivery_check(
+    check: &str,
+    runner: &str,
+    job_id: &str,
+    delivery: &str,
+    strict: bool,
+) -> Option<AcceptanceResult> {
+    let check_body = check.trim();
+    let (needle, correct_runner) =
+        if let Some(needle) = check_body.strip_prefix("执行器回执中包含字符串「") {
+            (needle, true)
+        } else {
+            let (name, needle) = check_body.split_once(" 执行器回执中包含字符串「")?;
+            let target = rumi_core::protocol::device_agent_parts(runner);
+            let actual = target.as_ref().map_or(runner, |(_, _, name)| name);
+            (needle, name.eq_ignore_ascii_case(actual))
+        };
+    let needle = needle.strip_suffix('」')?;
+    if needle.trim().is_empty() || needle.contains(['「', '」']) || !strict && !correct_runner {
+        return None;
+    }
+    let (result, observed) = if !correct_runner {
+        ("fail", "执行者与验收项指定的执行者不一致，不能核对")
+    } else if delivery.contains(needle) {
+        ("pass", "包含")
+    } else {
+        ("fail", "未包含")
+    };
+    Some(AcceptanceResult {
+        text: check.to_string(),
+        result: result.into(),
+        evidence: format!("Hub 核对执行回执 {job_id}（{runner}）：{observed}字符串 {needle:?}。"),
+        step: 0,
+    })
+}
+
+fn reconcile_literal_checks(rec: &TaskRecord, results: &mut Vec<AcceptanceResult>) -> Vec<String> {
+    let mut verified = Vec::new();
+    for check in &rec.acceptance {
+        let Some(mut observed) = literal_delivery_check(
+            check,
+            &rec.runner,
+            &rec.delivery_job,
+            &rec.delivery_result,
+            true,
+        ) else {
+            continue;
+        };
+        if observed.result == "pass" {
+            verified.push(check.clone());
+        }
+        if let Some(result) = results.iter_mut().find(|result| result.text == *check) {
+            observed.step = result.step;
+            *result = observed;
+        } else {
+            results.push(observed);
+        }
+    }
+    verified
+}
+
+fn fill_delivery_checks(rec: &TaskRecord, results: &mut Vec<AcceptanceResult>) -> Vec<String> {
+    if rec.acceptance_stale || !rec.has_current_delivery() {
+        return Vec::new();
+    }
+    let mut checked = Vec::new();
+    for check in &rec.acceptance {
+        let normalized = normalize_check(check);
+        let existing = results
+            .iter_mut()
+            .find(|result| normalize_check(&result.text) == normalized);
+        if existing
+            .as_ref()
+            .is_some_and(|result| result.result != "unverified")
+        {
+            continue;
+        }
+        let Some(evidence) =
+            rumi_core::protocol::delivery_check_evidence(check, &rec.delivery_result)
+        else {
+            continue;
+        };
+        let result = AcceptanceResult {
+            text: check.clone(),
+            result: "pass".into(),
+            evidence: format!("Hub 核对执行回执 {}：{evidence}", rec.delivery_job),
+            step: existing.as_ref().map_or(0, |result| result.step),
+        };
+        if let Some(existing) = existing {
+            *existing = result;
+        } else {
+            results.push(result);
+        }
+        checked.push(check.clone());
+    }
+    checked
+}
+
 pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
     for (index, check) in checks.iter().enumerate() {
         let normalized = normalize_check(check);
         let text = normalized.trim_matches([
@@ -1662,6 +1813,44 @@ pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String
                 check
             ));
         }
+        if !seen.insert(normalized) {
+            return Err(format!("第 {} 条 acceptance「{}」重复", index + 1, check));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dispatch_spec(
+    spec: &rumi_core::protocol::TaskDispatchSpec,
+) -> Result<(), String> {
+    let fields = [
+        ("input.reference", &spec.input.reference),
+        ("input.version", &spec.input.version),
+        ("output.reference", &spec.output.reference),
+        ("output.subject", &spec.output.subject),
+    ];
+    let store_fields = spec.output.store_session.as_ref().map(|target| {
+        [
+            ("output.store_session.environment", &target.environment),
+            ("output.store_session.account_ref", &target.account_ref),
+            ("output.store_session.organization", &target.organization),
+            ("output.store_session.store_id", &target.store_id),
+            ("output.store_session.session_id", &target.session_id),
+            ("output.store_session.table_id", &target.table_id),
+        ]
+    });
+    for (field, value) in fields.into_iter().chain(store_fields.into_iter().flatten()) {
+        if value.chars().any(char::is_control)
+            || matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "-" | "?" | "待定" | "未知" | "同上" | "最新" | "latest" | "tbd" | "n/a"
+            )
+            || (field == "input.version" && value.trim().eq_ignore_ascii_case("head"))
+        {
+            return Err(format!(
+                "create 的 dispatch.{field} 缺少明确坐标或版本：本次未建卡"
+            ));
+        }
     }
     Ok(())
 }
@@ -1669,6 +1858,17 @@ pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String
 pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.pending.is_empty() || super::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
+    }
+    if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
+        return Some("缺少当前派单批次的有效回执，不能标记完成");
+    }
+    if !rec.dispatch_id.is_empty()
+        && rec
+            .acceptance
+            .iter()
+            .all(|check| normalize_check(check).is_empty())
+    {
+        return Some("当前派单没有可核对的验收项，不能标记完成");
     }
     if rec.verification_repair_attempted {
         return Some("验收已退回，必须补验并提交新证据");
@@ -1719,8 +1919,13 @@ fn acceptance_item_error(check: &str, results: &[AcceptanceResult]) -> Option<&'
 }
 
 fn verification_repair_note(rec: &TaskRecord, reason: &str) -> String {
+    let instruction = if rec.dispatch_id.is_empty() {
+        VERIFY_REPAIR_INSTRUCTION
+    } else {
+        "修复指令：逐项回读补证据，提交本轮回执；由独立验收方引用当前回执提交 verify，不要只抄验收原文"
+    };
     format!(
-        "完成被退回暂停：{reason}\n{VERIFY_REPAIR_INSTRUCTION}\n{}",
+        "完成被退回暂停：{reason}\n{instruction}\n{}",
         verification_missing_payload(rec, reason)
     )
 }
@@ -1762,7 +1967,8 @@ fn mark_verification_return(rec: &mut TaskRecord, job_id: &str) {
         .acceptance
         .iter()
         .filter(|check| {
-            rec.acceptance_stale
+            (!rec.dispatch_id.is_empty() && !rec.has_current_delivery())
+                || rec.acceptance_stale
                 || acceptance_item_error(&normalize_check(check), &rec.acceptance_result).is_some()
         })
         .cloned()
@@ -1918,13 +2124,12 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     let Some(mut rec) = load(data, &id) else {
         return;
     };
-    let text = crate::agent::job_loop::progress_text(text);
-    if super::step_summary::progress_text(&text).is_empty() {
+    if super::step_summary::progress_text(text).is_empty() {
         return;
     }
     let now = rumi_core::protocol::now_ms();
-    let step = append_step_note(&mut rec, &text);
-    let event = append_progress_event(&mut rec, job_id, &text, now);
+    let step = append_step_note(&mut rec, text);
+    let event = append_progress_event(&mut rec, job_id, text, now);
     if step.is_none() && event.is_none() {
         return;
     }
@@ -1933,7 +2138,7 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
         crate::log_err(data, &format!("任务进展保存失败 {id}: {error}"));
         return;
     }
-    append_log(data, &id, "progress", step.or(event), job_id, &text);
+    append_log(data, &id, "progress", step.or(event), job_id, text);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2441,6 +2646,8 @@ pub(crate) fn on_job_with_acceptance(
         goal: ev.text.to_string(),
         original_request: ev.text.to_string(),
         acceptance: acceptance.unwrap_or_default(),
+        dispatch_id: ev.dispatch_id.to_string(),
+        dispatch_spec: ev.create_spec.cloned(),
         source: TaskSource {
             kind: source_of(ev),
             from: ev.from.to_string(),
@@ -2450,6 +2657,13 @@ pub(crate) fn on_job_with_acceptance(
         created_ms: ev.ts,
         ..TaskRecord::default()
     });
+    if !rec.dispatch_id.is_empty() && matches!(ev.phase, "done" | "accepted") {
+        if rec.dispatch_id != ev.dispatch_id
+            || (rec.has_current_delivery() && rec.delivery_job == ev.id)
+        {
+            return Some(rec);
+        }
+    }
     bind_aide_session_ids(&mut rec);
     auto_register_external_links(&mut rec, ev);
     if !rec.jobs.iter().any(|j| j == ev.id) {
@@ -2458,7 +2672,9 @@ pub(crate) fn on_job_with_acceptance(
     }
     for job in rec.jobs.clone() {
         for event in read_tool_events(data, &job) {
-            rec.observe_artifact_write(&event);
+            if rec.dispatch_id.is_empty() || job == ev.id && ev.dispatch_id == rec.dispatch_id {
+                rec.observe_artifact_write(&event);
+            }
             let summary = event_summary(&event);
             if !rec.events.iter().any(|step| {
                 step.job_id == event.job_id
@@ -2530,9 +2746,34 @@ pub(crate) fn on_job_with_acceptance(
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
+    let mut auto_verified = 0;
     if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
         if !ev.review && ev.kind != "review" {
-            rec.delivery_job = ev.id.to_string();
+            if !rec.dispatch_id.is_empty() && rec.delivery_job != ev.id {
+                rec.acceptance_result.clear();
+                rec.acceptance_stale = false;
+                rec.delivery_dispatch_id.clear();
+            }
+            if rec.dispatch_id.is_empty() || !ev.result.trim().is_empty() {
+                if rec.delivery_job != ev.id || !ev.result.is_empty() {
+                    rec.delivery_result = ev.result.to_string();
+                }
+                rec.delivery_job = ev.id.to_string();
+                rec.delivery_dispatch_id = ev.dispatch_id.to_string();
+            }
+            if ev.phase == "done"
+                && matches!(ev.kind, "task" | "managed_task")
+                && rec.status == TaskStatus::Running
+            {
+                if let Some(results) = literal_delivery_results(&rec, ev) {
+                    auto_verified = results.len();
+                    rec.acceptance_result = results;
+                } else if !rec.verification_repair_attempted {
+                    let mut results = std::mem::take(&mut rec.acceptance_result);
+                    auto_verified = fill_delivery_checks(&rec, &mut results).len();
+                    rec.acceptance_result = results;
+                }
+            }
         }
         let rows = super::query(
             data,
@@ -2560,6 +2801,7 @@ pub(crate) fn on_job_with_acceptance(
             TaskStatus::Done if completion_error(&rec).is_some() => match completion_error(&rec) {
                 Some(reason)
                     if rec.verification_repair_attempted
+                        || (!rec.dispatch_id.is_empty() && !rec.has_current_delivery())
                         || (rec.acceptance_stale && !rec.acceptance.is_empty())
                         || acceptance_error(&rec.acceptance, &rec.acceptance_result).is_some() =>
                 {
@@ -2628,6 +2870,19 @@ pub(crate) fn on_job_with_acceptance(
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
         return None;
+    }
+    if auto_verified > 0 {
+        append_log(
+            data,
+            &rec.id,
+            "verify",
+            None,
+            ev.id,
+            &format!(
+                "Hub 核对原始回执 {auto_verified} 项；任务状态 {}",
+                rec.status.as_str()
+            ),
+        );
     }
     // 每轮收尾多写一次：把本轮做完的折进 result 的「已做」，steps 只留没做的。
     // 写回失败只记日志——本轮终态已经落好，不因折写失败回退或阻塞。
@@ -3138,24 +3393,58 @@ pub fn validate_plan_results(
     items: Option<&[Todo]>,
     meta: Option<&rumi_core::protocol::PlanMeta>,
 ) -> Result<(), String> {
-    let _ = (data, job_id, items);
+    let _ = items;
     if let Some(meta) = meta {
         if meta.acceptance_result.is_some() {
             return Err("验收结论请用 rumi_task.verify 写入，rumi_plan 只保留待验清单".into());
         }
         validate_observable_checks(&meta.acceptance)?;
+        if !meta.acceptance.is_empty()
+            && owner(data, job_id)
+                .and_then(|id| load(data, &id))
+                .is_some_and(|rec| rec.dispatch_spec.is_some() && rec.acceptance != meta.acceptance)
+        {
+            return Err("派单验收项由建卡方确定；执行者不能用 rumi_plan 改写".into());
+        }
     }
     Ok(())
 }
 
 /// 写入任务的官方验收结论，供完成门禁使用。空列表表示清除已有结论。
+#[cfg(test)]
 pub fn apply_acceptance_results(
     data: &Path,
     task_id: &str,
+    results: Vec<AcceptanceResult>,
+) -> Result<TaskRecord, String> {
+    apply_verified_results(data, task_id, results, None, None)
+}
+
+pub(crate) fn apply_verified_results(
+    data: &Path,
+    task_id: &str,
     mut results: Vec<rumi_core::protocol::AcceptanceResult>,
+    hub_rechecker: Option<&str>,
+    receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
     let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
+    if !rec.dispatch_id.is_empty() {
+        let current = rec.receipt_ref().ok_or_else(|| {
+            format!(
+                "缺少当前派单批次的有效回执，不能验收；待核验原文：{}",
+                rec.acceptance.join("；")
+            )
+        })?;
+        if receipt != Some(&current) {
+            return Err(
+                "验收回执引用缺失或已失效；请用 show 读取 delivery_state.receipt 后补验".into(),
+            );
+        }
+        if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
+            return Err("当前任务仍在排队或执行；请等本轮回执后再验收".into());
+        }
+    }
     let checks: Vec<String> = rec
         .acceptance
         .iter()
@@ -3164,8 +3453,9 @@ pub fn apply_acceptance_results(
     if checks.is_empty() && !results.is_empty() {
         return Err("核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task update 补写".into());
     }
-    for result in &results {
-        if !checks.contains(&normalize_check(&result.text)) {
+    for result in &mut results {
+        let normalized = normalize_check(&result.text);
+        let Some(index) = checks.iter().position(|check| check == &normalized) else {
             let acceptance_preview = rec
                 .acceptance
                 .iter()
@@ -3173,15 +3463,13 @@ pub fn apply_acceptance_results(
                 .map(std::string::String::as_str)
                 .collect::<Vec<_>>()
                 .join("\n");
-            let detail = if acceptance_preview.is_empty() {
-                format!("核对结果包含未约定验收项：{}\n该卡验收 0 项，先用 rumi_task update 补写", result.text)
-            } else {
-                format!(
-                    "核对结果包含未约定验收项：{}\n该卡验收项原文清单（最多 5 条）：\n{}",
-                    result.text, acceptance_preview
-                )
-            };
-            return Err(detail);
+            return Err(format!(
+                "核对结果包含未约定验收项：{}\n该卡验收项原文清单（最多 5 条）：\n{}",
+                result.text, acceptance_preview
+            ));
+        };
+        if !rec.dispatch_id.is_empty() {
+            result.text = rec.acceptance[index].clone();
         }
     }
     if rec.steps.is_empty() {
@@ -3196,17 +3484,44 @@ pub fn apply_acceptance_results(
     {
         return Err("核对结果关联的步骤不存在".into());
     }
+    let mut receipt_checks = if !results.is_empty() || rec.verification_repair_attempted {
+        fill_delivery_checks(&rec, &mut results)
+    } else {
+        Vec::new()
+    };
+    if !rec.dispatch_id.is_empty() {
+        receipt_checks.extend(reconcile_literal_checks(&rec, &mut results));
+        results.sort_by_key(|result| {
+            rec.acceptance
+                .iter()
+                .position(|check| check == &result.text)
+        });
+    }
+    if !rec.dispatch_id.is_empty()
+        && results == rec.acceptance_result
+        && !rec.acceptance_stale
+        && (rec.status == TaskStatus::Done || acceptance_error(&rec.acceptance, &results).is_some())
+    {
+        return Ok(rec);
+    }
+    let rechecker = hub_rechecker.filter(|_| rec.verification_repair_attempted);
     if rec.verification_repair_attempted {
-        ensure_fresh_verification(data, &rec, &results)?;
+        if rec.dispatch_id.is_empty() || acceptance_error(&rec.acceptance, &results).is_none() {
+            ensure_fresh_verification(data, &rec, &results, &receipt_checks, rechecker.is_some())?;
+        }
     }
     rec.acceptance_result = results;
     rec.acceptance_stale = false;
     reset_verification_repair(&mut rec);
     let now = rumi_core::protocol::now_ms();
     update_step_checks(&mut rec, now);
-    let returned = if rec.status == TaskStatus::Done {
+    let returned = if rec.status == TaskStatus::Done
+        || (!rec.dispatch_id.is_empty() && !rec.acceptance.is_empty())
+    {
         completion_error(&rec).map(|reason| {
-            rec.status = TaskStatus::Paused;
+            if !matches!(rec.status, TaskStatus::Running | TaskStatus::Queued) {
+                rec.status = TaskStatus::Paused;
+            }
             let job_id = if rec.delivery_job.is_empty() {
                 rec.id.clone()
             } else {
@@ -3230,9 +3545,10 @@ pub fn apply_acceptance_results(
         None,
         &rec.id,
         &format!(
-            "验收结论 {} 项；任务状态 {}",
+            "验收结论 {} 项；任务状态 {}{}",
             rec.acceptance_result.len(),
-            rec.status.as_str()
+            rec.status.as_str(),
+            rechecker.map_or_else(String::new, |who| format!("；Hub 补验者 {who}"))
         ),
     );
     if let Some(note) = settled {
@@ -3248,6 +3564,8 @@ fn ensure_fresh_verification(
     data: &Path,
     rec: &TaskRecord,
     results: &[AcceptanceResult],
+    receipt_checks: &[String],
+    hub_recheck: bool,
 ) -> Result<(), String> {
     if let Some(error) = acceptance_error(&rec.acceptance, results) {
         return Err(format!("验收退回后须提交完整的通过结论：{error}"));
@@ -3285,19 +3603,15 @@ fn ensure_fresh_verification(
     {
         return Err("验收退回后必须补交新证据，不能重用旧证据或照抄验收项".into());
     }
-    let rejected_ms = if rec.verification_rejected_ms != 0 {
-        rec.verification_rejected_ms
-    } else {
-        read_log(data, &rec.id)
+    if hub_recheck
+        || results
             .iter()
-            .filter(|line| {
-                line["job_id"].as_str() == Some(rec.verification_repair_job.as_str())
-                    && matches!(line["event"].as_str(), Some("verify" | "verify_escalated"))
-            })
-            .filter_map(|line| line["ts"].as_u64())
-            .max()
-            .unwrap_or(rec.created_ms)
-    };
+            .filter(|result| !was_passed(result))
+            .all(|result| receipt_checks.contains(&result.text))
+    {
+        return Ok(());
+    }
+    let rejected_ms = verification_return_ms(data, rec);
     let has_fresh_receipt = rec
         .jobs
         .iter()
@@ -3328,6 +3642,22 @@ fn ensure_fresh_verification(
         return Err("验收退回后缺少补验成功的工具回执".into());
     }
     Ok(())
+}
+
+pub(crate) fn verification_return_ms(data: &Path, rec: &TaskRecord) -> u64 {
+    if rec.verification_rejected_ms != 0 {
+        rec.verification_rejected_ms
+    } else {
+        read_log(data, &rec.id)
+            .iter()
+            .filter(|line| {
+                line["job_id"].as_str() == Some(rec.verification_repair_job.as_str())
+                    && matches!(line["event"].as_str(), Some("verify" | "verify_escalated"))
+            })
+            .filter_map(|line| line["ts"].as_u64())
+            .max()
+            .unwrap_or(rec.created_ms)
+    }
 }
 
 /// 验收一过就结案：口径是「干完就显示已完成」，而不是等人再确认一句。
@@ -4236,6 +4566,131 @@ mod verification_repair_loop_tests {
             evidence: "证据".into(),
             step: 0,
         }
+    }
+
+    #[test]
+    fn delivery_keeps_original_output_without_bypassing_other_checks() {
+        for (tag, runner, output, extra, expected) in [
+            ("mismatch", "copilot", "bye", None, "fail"),
+            ("wrong-runner", "rumi", "hi", None, "unverified"),
+            ("mixed", "copilot", "hi", Some("检查变更范围"), "unverified"),
+        ] {
+            let dir = scratch(tag);
+            let id = "1a26939c8f4-1079";
+            let mut card = base_card(id);
+            card.acceptance = vec!["Copilot 执行器回执中包含字符串「hi」".into()];
+            card.acceptance.extend(extra.map(str::to_string));
+            save(&dir, &card).unwrap();
+            let card = on_job(
+                &dir,
+                &JobEvent {
+                    id,
+                    runner,
+                    phase: "done",
+                    kind: "managed_task",
+                    result: output,
+                    ..JobEvent::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(card.status, TaskStatus::Paused, "{tag}");
+            assert_eq!(card.acceptance_result[0].result, expected, "{tag}");
+            assert_eq!(load(&dir, id).unwrap().delivery_result, output, "{tag}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn verify_replays_readme_receipt_from_returned_card() {
+        let dir = scratch("readme-receipt");
+        let id = "1a2697108f6-182";
+        let mut card = base_card(id);
+        let check = "回执含改动后第 3 行原文与 `git diff -- README.md` 输出";
+        let old = "**编排工作台**：Hub 维护权威任务账本，负责派单、验收、记账和判停；实际工作由可插拔执行器完成。Rust 编写，单二进制 + 一个核心库 `rumi-core`。";
+        let new = old.replacen("工作台", "工作台（rumi）", 1);
+        let patch = format!(
+            "diff --git a/README.md b/README.md\nindex 8be852b..64d19c5 100644\n\
+             --- a/README.md\n+++ b/README.md\n@@ -1,6 +1,6 @@\n # Rumi\n \n-{old}\n+{new}\n \n ## 为什么叫 Rumi"
+        );
+        let checks = [
+            "README.md 第 3 行现以 `**编排工作台（rumi）**：` 开头，且该行除插入 `（rumi）` 外其余文字与基线完全一致",
+            "`git diff -- README.md` 仅显示第 3 行这一处改动，无其他行、其他文件增删",
+        ];
+        card.acceptance = checks
+            .into_iter()
+            .chain([check])
+            .map(str::to_string)
+            .collect();
+        let results = vec![
+            AcceptanceResult {
+                evidence: "与基线逐字比对".into(),
+                ..result(checks[0])
+            },
+            AcceptanceResult {
+                evidence: "仅一个 hunk 和一行增删".into(),
+                ..result(checks[1])
+            },
+        ];
+        card.acceptance_result = results.clone();
+        card.status = TaskStatus::Paused;
+        card.delivery_job = id.into();
+        super::mark_verification_return(&mut card, id);
+        super::seed_acceptance_draft(&mut card);
+        for output in [
+            format!("**README.md 第 3 行原文**\n\n```text\n{new}\n```"),
+            format!("**`git diff -- README.md`**\n\n```diff\n{patch}\n```"),
+            format!(
+                "{new}\n```diff\n{}\n```",
+                patch.replace("@@ -1,6 +1,6 @@", "@@ -2,6 +2,6 @@")
+            ),
+        ] {
+            card.delivery_result = output;
+            save(&dir, &card).unwrap();
+            assert!(super::apply_acceptance_results(&dir, id, results.clone())
+                .unwrap_err()
+                .contains("未逐条回报"));
+        }
+        card.delivery_result = format!(
+            "**README.md 第 3 行原文**\n\n```text\n{new}\n```\n\n**`git diff -- README.md`**\n\n```diff\n{patch}\n```"
+        );
+        save(&dir, &card).unwrap();
+        let after = super::apply_acceptance_results(&dir, id, results).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(after.acceptance_result[2].text, check);
+        assert_eq!(after.acceptance_result[2].result, "pass");
+        assert!(after.acceptance_result[2].evidence.contains(&new));
+        assert!(after.verification_return().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_delivery_checks_both_literals_without_covering_unrelated_items() {
+        let dir = scratch("two-literals");
+        let id = "1a25repair-literals";
+        let mut card = base_card(id);
+        card.acceptance = vec!["回执含 `alpha与beta` 和 「gamma」".into(), "甲项".into()];
+        save(&dir, &card).unwrap();
+        let card = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                kind: "managed_task",
+                result: "alpha与beta\ngamma",
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(card.status, TaskStatus::Paused);
+        assert_eq!(card.acceptance_result[0].result, "pass");
+        assert_eq!(
+            card.verification_return().unwrap()["checks"],
+            serde_json::json!(["甲项"])
+        );
+        assert!(
+            rumi_core::protocol::delivery_check_evidence(&card.acceptance[0], "gamma").is_none()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

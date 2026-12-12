@@ -83,7 +83,8 @@ impl Inner {
         .filter(|row| row.kind == "managed_task")
         .map(|row| row.id)
         .collect();
-        self.reviews.retain(|id, _| managed.contains(id));
+        self.legacy_review_receipts
+            .retain(|id, _| managed.contains(id));
         self.clear_context("");
         self.drop_cleared_jobs(Scope::Room, "", "");
         if let Err(error) = archive_session_checkpoint(&self.data, "room") {

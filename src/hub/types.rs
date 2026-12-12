@@ -14,10 +14,8 @@ pub(super) struct AskFlags {
     pub(super) images: Vec<Image>,
     /// Silent dispatcher that should also receive DM progress.
     pub(super) watch: Option<String>,
-    pub(super) relay_path: Vec<String>,
     pub(super) parent: String,
     pub(super) task: bool,
-    pub(super) review_of: String,
     pub(super) goal: Option<String>,
     pub(super) chat: bool,
     pub(super) managed: bool,
@@ -29,6 +27,7 @@ pub(super) struct AskFlags {
     pub(super) resources: Vec<String>,
     pub(super) depends_on: Vec<String>,
     pub(super) create_acceptance: Option<Vec<String>>,
+    pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
 }
 
 impl AskFlags {
@@ -38,10 +37,8 @@ impl AskFlags {
             rumi: false,
             images: Vec::new(),
             watch,
-            relay_path: Vec::new(),
             parent: String::new(),
             task: false,
-            review_of: String::new(),
             goal: None,
             chat: false,
             managed: false,
@@ -52,6 +49,7 @@ impl AskFlags {
             resources: Vec::new(),
             depends_on: Vec::new(),
             create_acceptance: None,
+            create_spec: None,
         }
     }
 }
@@ -101,14 +99,16 @@ pub(super) struct Job {
     pub(super) rumi: bool,
     /// Silent session to also receive this job's DM progress. Not a peer.
     pub(super) watch: Option<String>,
-    pub(super) relay_path: Vec<String>,
     pub(super) parent: String,
     pub(super) task: bool,
-    pub(super) review_of: String,
     pub(super) chat: bool,
     pub(super) isolated_stop: bool,
     pub(super) managed: bool,
     pub(super) submission_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) dispatch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(default)]
     pub(super) accepted_ms: u64,
     #[serde(default)]
@@ -145,8 +145,6 @@ impl Job {
 pub(super) fn job_kind(job: &Job) -> &'static str {
     if job.managed {
         "managed_task"
-    } else if !job.review_of.is_empty() {
-        "review"
     } else if job.task {
         "task"
     } else {
@@ -155,10 +153,10 @@ pub(super) fn job_kind(job: &Job) -> &'static str {
 }
 
 /// 终态回报要不要挡在聊天历史之外。按来源判，不看调度 lane：机器人自己派给自己的
-/// 活（定时任务、评审）是后台作业，只进任务线与日志；派给执行者的任务与对话
+/// 活（定时任务）是后台作业，只进任务线与日志；派给执行者的任务与对话
 /// 仍是给人看的正式回答，照旧落 hist。
 pub(super) fn hidden_report(job: &Job) -> bool {
-    job.cron || !job.review_of.is_empty()
+    job.cron
 }
 
 /// 这张 job 挂在哪张任务卡上：自己按任务计，或已经登记了归属卡。
@@ -200,17 +198,6 @@ pub(super) fn carded(data: &Path, job: &Job) -> bool {
 /// 后面所有卡都堵在「等待对话任务」上，而后台槽位全是空的。
 pub(super) fn interactive(data: &Path, job: &Job) -> bool {
     (job.chat || job.foreground) && !carded(data, job)
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct ReviewEvent {
-    pub(super) asker: String,
-    pub(super) runner: String,
-    pub(super) goal: String,
-    pub(super) result: String,
-    pub(super) phase: String,
-    #[serde(default)]
-    pub(super) review_id: String,
 }
 
 /// One live socket. The map key is the person's name for the seat that holds it,

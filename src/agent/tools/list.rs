@@ -1,13 +1,12 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rig_core::completion::ToolAnnotations;
-use rig_core::tool::{
-    ContextValue, OutputCut, Scope, Tool, ToolContext, ToolExecutionError, Touches,
-};
+use rig_core::tool::{KeptEnd, OutputCut, Scope, Tool, ToolContext, ToolExecutionError, Touches};
 use rig_tools::workspace::Root;
-use serde::{Deserialize, Serialize};
+use rig_tools::FilesListed;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 const NOISE_DIRS: [&str; 11] = [
@@ -24,10 +23,10 @@ const NOISE_DIRS: [&str; 11] = [
     ".cache",
 ];
 
-pub(crate) const DEFAULT_DEPTH: usize = 1;
-pub(crate) const MAX_DEPTH: usize = 5;
-pub(crate) const DEFAULT_LIMIT: usize = 200;
-pub(crate) const MAX_LIMIT: usize = 500;
+const DEFAULT_DEPTH: usize = 1;
+const MAX_DEPTH: usize = 5;
+const DEFAULT_LIMIT: usize = 200;
+const MAX_LIMIT: usize = 500;
 const TRUNCATED_HINT: &str = "已达上限被截断，请指定更具体的子目录或缩小范围";
 
 #[derive(Clone, Debug, Default)]
@@ -45,37 +44,11 @@ pub(crate) struct ListArgs {
     glob: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FilesListed {
-    root: String,
-    entries: Vec<String>,
-}
-
-impl ContextValue for FilesListed {
-    const KEY: &'static str = "files_listed";
-}
-
-#[derive(Clone, Debug)]
-struct EffectiveArgs {
-    path: String,
-    depth: usize,
+struct Listing {
+    args: ListArgs,
+    root: PathBuf,
     limit: usize,
-    hidden: bool,
-    glob: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ListingOutcome {
-    root: String,
     entries: Vec<String>,
-    visited: usize,
-    truncated: bool,
-}
-
-struct WalkState {
-    entries: Vec<String>,
-    visited: usize,
-    truncated: bool,
 }
 
 impl Tool for BoundedList {
@@ -136,161 +109,105 @@ impl Tool for BoundedList {
         context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        let args = normalize_args(args)?;
-        let root = self.root.place(&args.path)?;
-        let root_for_text = root.clone();
-        let limit = args.limit;
-        let outcome = tokio::task::spawn_blocking(move || collect_listing(&root, &args))
-            .await
-            .map_err(|error| ToolExecutionError::other(error.to_string()))??;
-        let text = render_output(&outcome.entries, limit, outcome.truncated);
-        context.insert_result(FilesListed {
-            root: root_for_text.to_string_lossy().into_owned(),
-            entries: outcome.entries.clone(),
-        })?;
-        if outcome.truncated {
+        let depth = args.depth.unwrap_or(DEFAULT_DEPTH).min(MAX_DEPTH);
+        let limit = args.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+        if depth == 0 {
+            return Err(ToolExecutionError::invalid_args("depth 必须至少为 1"));
+        }
+        if limit == 0 {
+            return Err(ToolExecutionError::invalid_args("limit 必须至少为 1"));
+        }
+        let root = self.root.place(args.path.as_deref().unwrap_or("."))?;
+        let mut listing = Listing {
+            args,
+            root: root.clone(),
+            limit,
+            entries: Vec::new(),
+        };
+        let entries = rig_tools::blocking(move || {
+            listing.collect(depth)?;
+            Ok(listing.entries)
+        })
+        .await?;
+        let text = render_output(&entries, limit);
+        if entries.len() == limit {
             context.insert_result(OutputCut {
-                kept: rig_core::tool::KeptEnd::Start,
-                kept_lines: outcome.entries.len(),
-                total_lines: outcome.entries.len() + 1,
+                kept: KeptEnd::Start,
+                kept_lines: limit,
+                total_lines: limit + 1,
                 spill: None,
             })?;
         }
+        context.insert_result(FilesListed {
+            root: root.to_string_lossy().into_owned(),
+            entries,
+        })?;
         Ok(text)
     }
 }
 
-fn normalize_args(args: ListArgs) -> Result<EffectiveArgs, ToolExecutionError> {
-    let depth = args.depth.unwrap_or(DEFAULT_DEPTH);
-    if depth == 0 {
-        return Err(ToolExecutionError::invalid_args("depth 必须至少为 1"));
-    }
-    let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-    if limit == 0 {
-        return Err(ToolExecutionError::invalid_args("limit 必须至少为 1"));
-    }
-    Ok(EffectiveArgs {
-        path: args.path.unwrap_or_else(|| ".".to_owned()),
-        depth: depth.min(MAX_DEPTH),
-        limit: limit.min(MAX_LIMIT),
-        hidden: args.hidden,
-        glob: args.glob.filter(|it| !it.is_empty()),
-    })
-}
-
-fn collect_listing(
-    root: &Path,
-    args: &EffectiveArgs,
-) -> Result<ListingOutcome, ToolExecutionError> {
-    let root_kind = fs::symlink_metadata(root).map_err(|error| map_io(root, error))?;
-    if !root_kind.is_dir() {
-        return Err(ToolExecutionError::invalid_args(format!(
-            "{} is not a directory",
-            root.display()
-        )));
-    }
-    let target_is_noise = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(is_noise_dir_name);
-    let mut state = WalkState {
-        entries: Vec::new(),
-        visited: 0,
-        truncated: false,
-    };
-    walk_dir(
-        root,
-        Path::new(""),
-        args.depth,
-        args.limit,
-        args.hidden,
-        args.glob.as_deref(),
-        target_is_noise,
-        &mut state,
-    )?;
-    Ok(ListingOutcome {
-        root: root.to_string_lossy().into_owned(),
-        entries: state.entries,
-        visited: state.visited,
-        truncated: state.truncated,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_dir(
-    abs_dir: &Path,
-    rel_dir: &Path,
-    depth_left: usize,
-    limit: usize,
-    hidden: bool,
-    glob: Option<&str>,
-    target_is_noise: bool,
-    state: &mut WalkState,
-) -> Result<(), ToolExecutionError> {
-    if depth_left == 0 || state.truncated {
-        return Ok(());
-    }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(abs_dir).map_err(|error| map_io(abs_dir, error))? {
-        let entry = entry.map_err(|error| map_io(abs_dir, error))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy().into_owned();
-        if name == "." || name == ".." {
-            continue;
+impl Listing {
+    fn collect(&mut self, depth: usize) -> Result<(), ToolExecutionError> {
+        let root = self.root.clone();
+        let kind = fs::symlink_metadata(&root).map_err(|error| map_io(&root, error))?;
+        if !kind.is_dir() {
+            return Err(ToolExecutionError::invalid_args(format!(
+                "{} is not a directory",
+                root.display()
+            )));
         }
-        if !hidden && name.starts_with('.') {
-            continue;
-        }
-        let file_type = entry
-            .file_type()
-            .map_err(|error| map_io(&entry.path(), error))?;
-        entries.push((
-            name,
-            file_type.is_dir(),
-            file_type.is_symlink(),
-            entry.path(),
-        ));
+        let depth = if root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_noise_dir_name)
+        {
+            1
+        } else {
+            depth
+        };
+        self.walk(&root, Path::new(""), depth)
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (name, is_dir, is_symlink, path) in entries {
-        if state.truncated {
-            break;
+    fn walk(
+        &mut self,
+        dir: &Path,
+        relative: &Path,
+        depth: usize,
+    ) -> Result<(), ToolExecutionError> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|error| map_io(dir, error))? {
+            let entry = entry.map_err(|error| map_io(dir, error))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !self.args.hidden && name.starts_with('.') {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .map_err(|error| map_io(&entry.path(), error))?;
+            entries.push((name, kind.is_dir(), entry.path()));
         }
-        state.visited += 1;
-        let rel_path = rel_dir.join(&name);
-        let rel_path_text = rel_path.to_string_lossy().replace('\\', "/");
-        let matched = glob.is_none_or(|pattern| glob_match(pattern, &rel_path_text, &name));
-        if matched {
-            let shown = if is_dir {
-                format!("{rel_path_text}/")
-            } else {
-                rel_path_text
-            };
-            state.entries.push(shown);
-            if state.entries.len() >= limit {
-                state.truncated = true;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, is_dir, path) in entries {
+            if self.entries.len() == self.limit {
                 break;
             }
+            let relative = relative.join(&name);
+            let shown = relative.to_string_lossy().replace('\\', "/");
+            if self
+                .args
+                .glob
+                .as_deref()
+                .is_none_or(|p| p.is_empty() || glob_match(p, &shown, &name))
+            {
+                self.entries
+                    .push(if is_dir { format!("{shown}/") } else { shown });
+            }
+            if self.entries.len() < self.limit && depth > 1 && is_dir && !is_noise_dir_name(&name) {
+                self.walk(&path, &relative, depth - 1)?;
+            }
         }
-        if !is_dir || is_symlink || depth_left <= 1 || target_is_noise {
-            continue;
-        }
-        if is_noise_dir_name(&name) {
-            continue;
-        }
-        walk_dir(
-            &path,
-            &rel_path,
-            depth_left - 1,
-            limit,
-            hidden,
-            glob,
-            target_is_noise,
-            state,
-        )?;
+        Ok(())
     }
-    Ok(())
 }
 
 fn map_io(path: &Path, error: io::Error) -> ToolExecutionError {
@@ -303,7 +220,7 @@ fn map_io(path: &Path, error: io::Error) -> ToolExecutionError {
     }
 }
 
-fn render_output(entries: &[String], limit: usize, truncated: bool) -> String {
+fn render_output(entries: &[String], limit: usize) -> String {
     let mut text = String::new();
     if entries.is_empty() {
         text.push_str("No files.\n");
@@ -313,7 +230,7 @@ fn render_output(entries: &[String], limit: usize, truncated: bool) -> String {
             text.push('\n');
         }
     }
-    if truncated {
+    if entries.len() == limit {
         text.push_str(&format!(
             "{TRUNCATED_HINT}（已返回 {} 条，上限 {} 条）\n",
             entries.len(),
@@ -364,4 +281,70 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_list_preserves_filters_and_publishes_rig_facts() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-rig-list-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        for folder in ["src/deep", "target/build", ".hidden"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            "src/a.rs",
+            "src/deep/b.rs",
+            "target/build/c.rs",
+            ".hidden/d.rs",
+        ] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        let tool = BoundedList {
+            root: Root {
+                base: Some(dir.clone()),
+                confine: true,
+                ..Root::default()
+            },
+        };
+        let mut context = ToolContext::default();
+        let text = tool.call(&mut context, ListArgs::default()).await.unwrap();
+        assert_eq!(text, "src/\ntarget/\n");
+
+        let mut context = ToolContext::default();
+        let args = ListArgs {
+            depth: Some(5),
+            glob: Some("*.rs".into()),
+            ..ListArgs::default()
+        };
+        let text = tool.call(&mut context, args.clone()).await.unwrap();
+        assert_eq!(text, "src/a.rs\nsrc/deep/b.rs\n");
+
+        let mut context = ToolContext::default();
+        let text = tool
+            .call(
+                &mut context,
+                ListArgs {
+                    limit: Some(1),
+                    ..args
+                },
+            )
+            .await
+            .unwrap();
+        assert!(text.starts_with("src/a.rs\n") && text.contains(TRUNCATED_HINT));
+        assert_eq!(
+            context.result::<FilesListed>().unwrap().unwrap().entries,
+            ["src/a.rs"]
+        );
+        assert_eq!(
+            context.result::<OutputCut>().unwrap().unwrap().kept_lines,
+            1
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

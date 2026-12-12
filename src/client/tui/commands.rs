@@ -19,13 +19,6 @@ pub(super) enum StopResult {
     Failed,
 }
 
-fn visible_task(ui: &UiState, task: &rumi_core::protocol::Task) -> bool {
-    match &ui.view {
-        View::Room => task.scope == Scope::Room,
-        View::Dm(peer) => task.scope == Scope::Dm && task.peer.as_ref() == Some(peer),
-    }
-}
-
 fn task_running(task: &rumi_core::protocol::Task) -> bool {
     super::task_view::group(super::task_view::list_status(task))
         == super::task_view::group("running")
@@ -38,7 +31,7 @@ fn selected_stoppable_task(ui: &UiState) -> Option<String> {
         .iter()
         .find(|task| {
             task.id == selected
-                && visible_task(ui, task)
+                && task.scope == Scope::Room
                 && (task_running(task) || task.status == "queued")
         })
         .map(|task| task.id.clone())
@@ -217,11 +210,7 @@ pub(super) fn handle_cmd(
             }
             "clear" => match net_tx {
                 Some(tx) if !ui.name.is_empty() => {
-                    let to = match &ui.view {
-                        View::Room => None,
-                        View::Dm(peer) => Some(peer.clone()),
-                    };
-                    if tx.try_send(ClientMsg::Clear { to }).is_err() {
+                    if tx.try_send(ClientMsg::Clear { to: None }).is_err() {
                         ui.toast = "清空没发出去".into();
                     }
                 }
@@ -271,18 +260,13 @@ pub(super) fn handle_cmd(
                 ui.toast = msg;
                 restore_draft(ui, text);
             }
-            AgentRoute::Mine => send_chat(ui, text, net_tx, None, true),
-            AgentRoute::Peer(to) => send_chat(ui, text, net_tx, Some(&to), true),
-            AgentRoute::Rumi => send_chat(ui, text, net_tx, Some(RUMI), true),
+            AgentRoute::Mine => send_chat(ui, text, net_tx, None),
+            AgentRoute::Peer(to) => send_chat(ui, text, net_tx, Some(&to)),
+            AgentRoute::Rumi => send_chat(ui, text, net_tx, Some(RUMI)),
         }
         return false;
     }
-    // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
-    if matches!(ui.view, View::Room) {
-        send_chat(ui, text, net_tx, Some(RUMI), true);
-        return false;
-    }
-    send_chat(ui, text, net_tx, None, false);
+    send_chat(ui, text, net_tx, Some(RUMI));
     false
 }
 
@@ -328,19 +312,14 @@ fn send_chat(
     text: &str,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     runner: Option<&str>,
-    room: bool,
 ) {
     let wire = note_chat_payload(ui, text);
     let id = super::activity::message_id();
-    let ok = if room {
-        send_ask(net_tx, &wire, runner, &id)
-    } else {
-        send_current(ui, net_tx, &wire, false, &id)
-    };
+    let ok = send_ask(net_tx, &wire, runner, &id);
     if ok {
         tasks::note_chat_sent(ui, net_tx);
     }
-    sent(ui, text, ok, room, id);
+    sent(ui, text, ok, id);
 }
 
 fn note_chat_payload(ui: &UiState, text: &str) -> String {
@@ -365,9 +344,9 @@ fn compose_note_chat_payload(text: &str, note: &str) -> String {
 
 /// 发送失败不静默：提示并把原文放回输入框。
 /// 本地入队成功则记下 pending，等 Msg 回音或 Err/断线再处理。
-fn sent(ui: &mut UiState, text: &str, ok: bool, room: bool, id: String) {
+fn sent(ui: &mut UiState, text: &str, ok: bool, id: String) {
     if ok {
-        super::activity::sending(ui, text, room, &id);
+        super::activity::sending(ui, text, &id);
         ui.pending_send.push_back(PendingSend {
             id,
             text: text.into(),
@@ -413,33 +392,6 @@ pub(super) fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>
 }
 
 /// 普通聊天不看 inflight。任务在后台跑，完成再由 Prog 汇合。
-pub(super) fn send_current(
-    ui: &UiState,
-    net_tx: Option<&mpsc::Sender<ClientMsg>>,
-    text: &str,
-    ask: bool,
-    id: &str,
-) -> bool {
-    let Some(tx) = net_tx else {
-        return false;
-    };
-    let msg = match &ui.view {
-        View::Room => ClientMsg::Say {
-            text: text.into(),
-            ask,
-            runner: None,
-            id: id.into(),
-        },
-        View::Dm(peer) => ClientMsg::Dm {
-            to: peer.clone(),
-            text: text.into(),
-            ask,
-            id: id.into(),
-        },
-    };
-    tx.try_send(msg).is_ok()
-}
-
 pub(super) fn hand_error(
     ui: &mut UiState,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,

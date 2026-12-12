@@ -70,19 +70,10 @@ pub(super) fn clip_chars(s: &str, n: usize) -> String {
 }
 
 pub(super) fn room_line(full: &str, fallback: &str) -> String {
-    let public = crate::agent::job_loop::public_text(full);
-    if public.is_empty() {
+    if full.is_empty() {
         fallback.to_string()
     } else {
-        public
-    }
-}
-
-pub(super) fn terminal_line(job: &Job, full: &str, fallback: &str) -> String {
-    if job.review_of.is_empty() {
-        room_line(full, fallback)
-    } else {
-        crate::agent::job_loop::public_text(full)
+        full.to_string()
     }
 }
 

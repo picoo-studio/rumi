@@ -1,7 +1,7 @@
 //! 本地自定义工具。工作台在这里加工具，不必分叉 LLM CLI。
 //!
 //! `session.create` 带上 [`advertised`]。CLI 回调 `external_tool.requested`
-//! （或旧协议 `tool.call`）时在这里执行，再由 copilot 模块回
+//! 时在这里执行，再由 copilot 模块回
 //! `session.tools.handlePendingToolCall`。
 //!
 //! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
@@ -179,8 +179,7 @@ fn advertised_rig_for_at(
     tools
 }
 
-/// 会话 lane 只做对话：`chat` 主会话与 `foreground` 交互轮都不下发命令。
-/// 任务 lane（`review`／`bot` 等）不在此列，工具面与改动前一致。
+/// 会话可以读本地资料和建卡；业务写入交给任务 lane。
 pub(crate) fn is_session_lane(kind: &str) -> bool {
     matches!(kind, "chat" | "foreground")
 }
@@ -203,10 +202,42 @@ fn advertised_rig_for_session_with_policy(
         Lane::Task
     };
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
-    if kind == "foreground" {
-        tools.retain(|tool| tool.name().as_str() == "rumi_task");
+    if lane == Lane::Session {
+        tools.retain(|tool| match tool.name().as_str() {
+            "rumi_task" => true,
+            "read" | "search" | "list" => kind == "chat",
+            _ => false,
+        });
     }
     tools
+}
+
+#[cfg(test)]
+#[test]
+fn rig_conversation_tools_cannot_write_even_under_allow_all() {
+    let names = |kind| {
+        advertised_rig_for_session_with_policy(
+            &crate::security::perm::Policy::AllowAll,
+            kind,
+            true,
+            Path::new("."),
+            ShellTimeoutSettings::default(),
+            None,
+            None,
+        )
+        .iter()
+        .map(|tool| tool.name().as_str().to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        names("chat"),
+        ["list", "read", "rumi_task", "search"]
+            .map(str::to_string)
+            .into()
+    );
+    assert_eq!(names("foreground"), ["rumi_task".to_string()].into());
+    let task = names("bot");
+    assert!(task.contains("write") && task.contains("shell"));
 }
 
 fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
@@ -637,7 +668,6 @@ async fn invoke_builtin_async_task(name: &str, args: &Value, task_ctx: Option<&s
     }
     let result = match name {
         "rumi_aide" => aide::call_async_task(args, task_ctx).await,
-        "rumi_bot" => bot::call_async_task(args, task_ctx).await,
         "rumi_task" => task::call_async_task(args, task_ctx).await,
         "rumi_cron" => cron::call_async(args).await,
         "rumi_reach" => reach::call_async(args).await,
@@ -720,7 +750,13 @@ mod outside_root_guidance_tests {
 
 /// 协议 v3：`external_tool.requested` → `session.tools.handlePendingToolCall` 的参数。
 /// 会话与请求 id 在执行工具前校验；坏请求必须显式失败，不能留下悬空等待。
-pub fn handle_event(sid: &str, event: &Value) -> Result<Option<Value>, String> {
+pub(crate) const COPILOT_TOOLS_DISABLED: &str = "当前 Copilot 会话未启用工具；需要执行请建卡派单";
+
+pub fn handle_event(
+    sid: &str,
+    event: &Value,
+    tools_enabled: bool,
+) -> Result<Option<Value>, String> {
     if event.get("type").and_then(Value::as_str) != Some("external_tool.requested") {
         return Ok(None);
     }
@@ -739,23 +775,16 @@ pub fn handle_event(sid: &str, event: &Value) -> Result<Option<Value>, String> {
         .filter(|name| !name.is_empty())
         .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
+    let reply = if tools_enabled {
+        invoke_builtin(name, &args, session_task(sid).as_deref())
+    } else {
+        ToolReply::failure(COPILOT_TOOLS_DISABLED)
+    };
     Ok(Some(json!({
         "sessionId": sid,
         "requestId": request_id,
-        "result": invoke_builtin(name, &args, session_task(sid).as_deref()).wire(),
+        "result": reply.wire(),
     })))
-}
-
-/// 协议 v2：`tool.call` 的 JSON-RPC `result`。失败也走 result，不走 JSON-RPC error。
-pub fn tool_call_result(params: &Value) -> Value {
-    let name = params.get("toolName").and_then(Value::as_str).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-    // v2 不保证带 sessionId；best-effort 查任务上下文，查不到就 fail open。
-    let task_ctx = params
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .and_then(session_task);
-    json!({ "result": invoke_builtin(name, &args, task_ctx.as_deref()).wire() })
 }
 
 /// 描述长度预算：描述是发给模型的常驻上下文，加句子前先看这里还有没有余量。

@@ -6,14 +6,17 @@ use reqwest::header::{HeaderName, HeaderValue};
 use rig_core::message::ToolName;
 use rig_core::tool::DynamicTool;
 use rig_rmcp::rmcp::transport::{
-    which_command, ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
+    which_command, ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport,
+    TokioChildProcess,
 };
-use rig_rmcp::rmcp::ServiceExt;
+use rig_rmcp::rmcp::{RoleClient, ServiceExt};
+use rig_rmcp::{McpConnection, McpTool};
 use serde::Deserialize;
 
 use crate::security::perm::PermissionPolicy;
 
-static CACHE: OnceLock<tokio::sync::Mutex<BTreeMap<String, Loaded>>> = OnceLock::new();
+type CatalogCache = tokio::sync::Mutex<HashMap<(String, ServerConfig), Catalog>>;
+static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
 const MIND_READ_TOOL: &str = "get_document";
@@ -21,7 +24,6 @@ const MIND_READ_TOOL: &str = "get_document";
 #[derive(Clone, Default)]
 pub(crate) struct Loaded {
     pub(crate) tools: Vec<DynamicTool>,
-    pub(crate) connections: Vec<rig_rmcp::McpConnection>,
     pub(crate) warnings: Vec<String>,
     pub(crate) mind_read_tool: Option<ToolName>,
 }
@@ -32,7 +34,7 @@ struct McpConfig {
     servers: BTreeMap<String, ServerConfig>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 struct ServerConfig {
     command: Option<String>,
     #[serde(default)]
@@ -99,6 +101,12 @@ struct ServerTimeouts {
     list_tools: Duration,
 }
 
+#[derive(Clone)]
+struct Catalog {
+    connection: McpConnection,
+    tools: Vec<McpTool>,
+}
+
 fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {
     match ms {
         None => Ok(default),
@@ -112,21 +120,7 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
         return Loaded::default();
     };
     let policy = crate::security::perm::load(crate::data_dir());
-    let key = format!("{config}\n{:?}", policy);
-    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(BTreeMap::new()));
-    {
-        let mut guard = cache.lock().await;
-        if let Some(cached) = guard.get(&key) {
-            if cached
-                .connections
-                .iter()
-                .all(|connection| !connection.is_closed())
-            {
-                return cached.clone();
-            }
-            guard.remove(&key);
-        }
-    }
+    let cache = CACHE.get_or_init(CatalogCache::default);
     let mut loaded = Loaded::default();
     let parsed: McpConfig = match serde_json::from_str(config) {
         Ok(value) => value,
@@ -137,95 +131,135 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
             return loaded;
         }
     };
-    if parsed.servers.is_empty() {
-        return loaded;
-    }
     let mut used_names = HashSet::new();
     for (server, cfg) in parsed.servers {
         if cfg.is_disabled() {
             continue;
         }
-        match load_one(&server, &cfg, policy.clone(), &mut used_names).await {
-            Ok(server) => {
-                loaded.tools.extend(server.tools);
-                loaded.connections.extend(server.connections);
-                loaded.warnings.extend(server.warnings);
-                if loaded.mind_read_tool.is_none() {
-                    loaded.mind_read_tool = server.mind_read_tool;
-                }
-            }
+        let key = (server, cfg);
+        match catalog(cache, &key, fetch_catalog).await {
+            Ok(catalog) => loaded.admit(&key.0, &key.1, &policy, &mut used_names, catalog.tools),
             Err(error) => loaded
                 .warnings
-                .push(format!("rig-rmcp 连接 {server} 失败：{error}")),
+                .push(format!("rig-rmcp 连接 {} 失败：{error}", key.0)),
         }
     }
-    cache.lock().await.insert(key, loaded.clone());
     loaded
 }
 
-async fn load_one(
-    server: &str,
-    cfg: &ServerConfig,
-    policy: crate::security::perm::Policy,
-    used_names: &mut HashSet<String>,
-) -> Result<Loaded, String> {
+async fn catalog<'a, F>(
+    cache: &CatalogCache,
+    key: &'a (String, ServerConfig),
+    fetch: impl FnOnce(&'a str, &'a ServerConfig) -> F,
+) -> Result<Catalog, String>
+where
+    F: std::future::Future<Output = Result<Catalog, String>>,
+{
+    {
+        let mut cache = cache.lock().await;
+        if let Some(cached) = cache.get(key) {
+            if !cached.connection.is_closed() {
+                return Ok(cached.clone());
+            }
+            cache.remove(key);
+        }
+    }
+    let fresh = fetch(&key.0, &key.1).await?;
+    let mut cache = cache.lock().await;
+    let current = cache.entry(key.clone()).or_insert_with(|| fresh.clone());
+    if current.connection.is_closed() {
+        *current = fresh;
+    }
+    Ok(current.clone())
+}
+
+async fn fetch_catalog(server: &str, cfg: &ServerConfig) -> Result<Catalog, String> {
     let timeouts = cfg.timeouts()?;
     let connection = connect(server, cfg, &timeouts).await?;
-    let tools = tokio::time::timeout(timeouts.list_tools, connection.tools())
+    let tools = connection
+        .list_tools(timeouts.list_tools)
         .await
-        .map_err(|_| format!("获取工具列表超时（{}ms）", timeouts.list_tools.as_millis()))?
-        .map_err(|error| format!("获取工具列表失败：{error}"))?;
-    let mut loaded = Loaded::default();
-    let serves_mind = cfg.serves_mind();
-    let patterns = cfg.tools.as_deref().unwrap_or_default();
-    let mut matched = vec![false; patterns.len()];
-    for tool in tools {
-        let mcp_name = tool.definition().name.clone();
-        if let Some(hit) = patterns
-            .iter()
-            .position(|pattern| glob_match(pattern.trim(), &mcp_name))
-        {
-            matched[hit] = true;
-        } else if !patterns.is_empty() {
-            continue;
-        }
-        let key = format!("mcp/{server}/{mcp_name}");
-        if !policy.allow("mcp") && !policy.allow(&key) {
-            continue;
-        }
-        let mut tool = tool;
-        if ToolName::new(tool.name().to_string()).is_err() {
-            let name = unique_name(
-                used_names,
-                sanitize_name(server, &mcp_name, false),
-                |candidate| ToolName::new(candidate.to_string()).is_ok(),
-            );
-            if let Ok(valid) = ToolName::new(name.clone()) {
-                tool = tool.with_name(valid);
-            } else {
+        .map_err(|error| {
+            format!(
+                "获取工具列表失败（时限 {}ms）：{error}",
+                timeouts.list_tools.as_millis()
+            )
+        })?
+        .into_iter()
+        .map(|definition| McpTool::new(definition, &connection))
+        .collect();
+    Ok(Catalog { connection, tools })
+}
+
+impl Loaded {
+    fn admit(
+        &mut self,
+        server: &str,
+        cfg: &ServerConfig,
+        policy: &dyn PermissionPolicy,
+        used_names: &mut HashSet<String>,
+        tools: Vec<McpTool>,
+    ) {
+        let serves_mind = cfg.serves_mind();
+        let patterns = cfg.tools.as_deref().unwrap_or_default();
+        let mut matched = vec![false; patterns.len()];
+        let mut mind_read_tool = None;
+        for mut tool in tools {
+            let mcp_name = tool.definition().name.clone();
+            if let Some(hit) = patterns
+                .iter()
+                .position(|pattern| glob_match(pattern.trim(), &mcp_name))
+            {
+                matched[hit] = true;
+            } else if !patterns.is_empty() {
                 continue;
             }
-        }
-        let dynamic = DynamicTool::try_from(tool).map_err(|error| error.to_string())?;
-        let dyn_name = dynamic.name().to_string();
-        if used_names.insert(dyn_name) {
-            if serves_mind && mcp_name == MIND_READ_TOOL {
-                loaded.mind_read_tool = Some(dynamic.name().clone());
+            let key = format!("mcp/{server}/{mcp_name}");
+            if !policy.allow("mcp") && !policy.allow(&key) {
+                continue;
             }
-            loaded.tools.push(dynamic);
+            if ToolName::new(tool.name().to_string()).is_err() {
+                let name = unique_name(
+                    used_names,
+                    sanitize_name(server, &mcp_name, false),
+                    |candidate| ToolName::new(candidate.to_string()).is_ok(),
+                );
+                if let Ok(valid) = ToolName::new(name.clone()) {
+                    tool = tool.with_name(valid);
+                } else {
+                    continue;
+                }
+            }
+            let dynamic = match DynamicTool::try_from(tool) {
+                Ok(tool) => tool,
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "rig-rmcp {server} 工具 {mcp_name} 无法注册：{error}"
+                    ));
+                    continue;
+                }
+            };
+            let dyn_name = dynamic.name().to_string();
+            if used_names.insert(dyn_name) {
+                if serves_mind && mcp_name == MIND_READ_TOOL {
+                    mind_read_tool = Some(dynamic.name().clone());
+                }
+                self.tools.push(dynamic);
+            }
+        }
+        if !patterns.is_empty() {
+            for (pattern, hit) in patterns.iter().zip(matched) {
+                if !hit && !pattern.trim().is_empty() {
+                    self.warnings.push(format!(
+                        "rig-rmcp {server} 的 tools 白名单条目「{pattern}」未命中任何工具"
+                    ));
+                }
+            }
+        }
+        if self.mind_read_tool.is_none() {
+            self.mind_read_tool = mind_read_tool;
         }
     }
-    if !patterns.is_empty() {
-        for (pattern, hit) in patterns.iter().zip(matched) {
-            if !hit && !pattern.trim().is_empty() {
-                loaded.warnings.push(format!(
-                    "rig-rmcp {server} 的 tools 白名单条目「{pattern}」未命中任何工具"
-                ));
-            }
-        }
-    }
-    loaded.connections.push(connection);
-    Ok(loaded)
 }
 
 /// 白名单匹配：精确名，或含 `*` 的通配（`*` 匹配任意串，可出现在任意位置）。
@@ -265,7 +299,7 @@ async fn connect(
     server: &str,
     cfg: &ServerConfig,
     timeouts: &ServerTimeouts,
-) -> Result<rig_rmcp::McpConnection, String> {
+) -> Result<McpConnection, String> {
     if let Some(command) = cfg.stdio_command() {
         return connect_stdio(server, command, &cfg.args, &cfg.env, timeouts).await;
     }
@@ -281,7 +315,7 @@ async fn connect_stdio(
     args: &[String],
     env: &BTreeMap<String, String>,
     timeouts: &ServerTimeouts,
-) -> Result<rig_rmcp::McpConnection, String> {
+) -> Result<McpConnection, String> {
     let cmd = which_command(command).unwrap_or_else(|_| tokio::process::Command::new(command));
     // stderr 默认 inherit 会把子进程日志盖到 TUI 终端上；改接数据目录下的
     // 日志文件保留诊断输出。stdin/stdout 仍是 builder 默认的管道，不动。
@@ -295,14 +329,7 @@ async fn connect_stdio(
     .stderr(stderr)
     .spawn()
     .map_err(|error| format!("启动 stdio MCP 进程失败：{error}"))?;
-    let service = tokio::time::timeout(
-        timeouts.connect,
-        rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),
-    )
-    .await
-    .map_err(|_| format!("stdio MCP 握手超时（{}ms）", timeouts.connect.as_millis()))?
-    .map_err(|error| format!("stdio MCP 握手失败：{error}"))?;
-    Ok(rig_rmcp::McpConnection::new(service))
+    handshake(transport, timeouts.connect, "stdio").await
 }
 
 /// stdio MCP 子进程的 stderr 去处：`{data}/logs/mcp-{server}.log` 追加写。
@@ -345,7 +372,7 @@ async fn connect_streamable_http(
     url: &str,
     headers: &BTreeMap<String, String>,
     timeouts: &ServerTimeouts,
-) -> Result<rig_rmcp::McpConnection, String> {
+) -> Result<McpConnection, String> {
     let mut config =
         rig_rmcp::rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url.to_string());
     if !headers.is_empty() {
@@ -360,19 +387,26 @@ async fn connect_streamable_http(
         config = config.custom_headers(custom_headers);
     }
     let transport = StreamableHttpClientTransport::from_config(config);
+    handshake(transport, timeouts.connect, "streamable HTTP").await
+}
+
+async fn handshake<T, E, A>(
+    transport: T,
+    deadline: Duration,
+    kind: &str,
+) -> Result<McpConnection, String>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let service = tokio::time::timeout(
-        timeouts.connect,
+        deadline,
         rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),
     )
     .await
-    .map_err(|_| {
-        format!(
-            "streamable HTTP MCP 握手超时（{}ms）",
-            timeouts.connect.as_millis()
-        )
-    })?
-    .map_err(|error| format!("streamable HTTP MCP 握手失败：{error}"))?;
-    Ok(rig_rmcp::McpConnection::new(service))
+    .map_err(|_| format!("{kind} MCP 握手超时（{}ms）", deadline.as_millis()))?
+    .map_err(|error| format!("{kind} MCP 握手失败：{error}"))?;
+    Ok(McpConnection::new(service))
 }
 
 fn sanitize_name(server: &str, tool: &str, with_suffix: bool) -> String {
@@ -423,4 +457,89 @@ fn unique_name(used: &HashSet<String>, mut base: String, valid: impl Fn(&str) ->
         }
     }
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_rmcp::rmcp::{
+        model::{
+            ErrorData, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+            ServerConfig as ServerInfo, Tool,
+        },
+        service::{RequestContext, RoleServer},
+        ServerHandler,
+    };
+
+    #[derive(Clone)]
+    struct ToolServer;
+
+    impl ServerHandler for ToolServer {
+        fn get_info(&self) -> ServerInfo {
+            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            Ok(ListToolsResult::with_all_items(
+                ["allowed", "other"]
+                    .map(|name| Tool::new(name, name, std::sync::Arc::default()))
+                    .to_vec(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_catalog_is_retried_and_cached_tools_are_filtered_again() {
+        let cache = CatalogCache::default();
+        let key = ("test".to_owned(), ServerConfig::default());
+        let failed = catalog(&cache, &key, |_, _| async { Err("offline".into()) }).await;
+        assert!(failed.is_err());
+
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(ToolServer.serve(server));
+        let recovered = catalog(&cache, &key, |_, _| async {
+            let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试").await?;
+            let tools = connection
+                .tools()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(Catalog { connection, tools })
+        })
+        .await
+        .unwrap();
+        let _server = server.await.unwrap().unwrap();
+        let cached = catalog(&cache, &key, |_, _| async {
+            panic!("健康连接不应重新发现")
+        })
+        .await
+        .unwrap();
+
+        let mut open = Loaded::default();
+        open.admit(
+            &key.0,
+            &key.1,
+            &crate::security::perm::Policy::AllowAll,
+            &mut HashSet::new(),
+            recovered.tools,
+        );
+        assert_eq!(open.tools.len(), 2);
+
+        let mut restricted = Loaded::default();
+        restricted.admit(
+            &key.0,
+            &key.1,
+            &crate::security::perm::Policy::AllowList {
+                patterns: vec!["mcp/test/allowed".into()],
+                shell: None,
+            },
+            &mut HashSet::new(),
+            cached.tools,
+        );
+        assert_eq!(restricted.tools.len(), 1);
+        assert_eq!(restricted.tools[0].name().as_str(), "allowed");
+    }
 }

@@ -16,7 +16,7 @@ use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 use super::dictionary::DictLink;
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::progress::TaskIndex;
-use super::{visible, Bubble, Kind, UiState, View};
+use super::{visible, Bubble, Kind, UiState};
 
 pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
@@ -398,7 +398,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         .bubbles
         .iter()
         .filter(|b| {
-            visible(b, ui)
+            visible(b)
                 && !super::progress::quiet(ui, &index, b)
                 && super::activity::show_process(ui, b, latest)
         })
@@ -518,7 +518,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
             tag: String::new(),
             task_id: String::new(),
         };
-        if visible(&bubble, ui) {
+        if visible(&bubble) {
             if !builder.is_empty() && !prev_record {
                 builder.blank();
             }
@@ -529,10 +529,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         }
     }
     if builder.is_empty() {
-        let empty = match &ui.view {
-            View::Room => "  还没有话。回车发送，@名字 问对方。",
-            View::Dm(_) => "  还没有私信。",
-        };
+        let empty = "  还没有话。回车发送，@名字 问对方。";
         let style = Style::default().fg(ui.palette.dim);
         builder.push(signature(|h| empty.hash(h)), move || Block {
             lines: vec![Line::from(Span::styled(empty, style))],

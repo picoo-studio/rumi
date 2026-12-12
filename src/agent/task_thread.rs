@@ -139,8 +139,7 @@ fn build(
                 if result.is_empty() {
                     continue;
                 }
-                let body =
-                    crate::clip_head(&crate::agent::job_loop::public_text(result), RESULT_CLIP);
+                let body = crate::clip_head(result, RESULT_CLIP);
                 let body = if event == "phase:done" {
                     body
                 } else {

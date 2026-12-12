@@ -183,7 +183,12 @@ pub(crate) async fn run(
     } else {
         opts.history_key.clone()
     };
-    let rmcp = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
+    let task_tools = opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind);
+    let rmcp = if task_tools {
+        crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await
+    } else {
+        crate::agent::rig_rmcp::Loaded::default()
+    };
     if let Some(first_warning) = rmcp.warnings.first() {
         let summary = if rmcp.warnings.len() == 1 {
             format!("MCP 警告：{first_warning}")
@@ -250,12 +255,7 @@ pub(crate) async fn run(
         opts.task_id.as_deref(),
         opts.source_job_id.as_deref(),
     );
-    let mcp_tools = if opts.allow_tools {
-        rmcp.tools.clone()
-    } else {
-        Vec::new()
-    };
-    let mut tool_face = ToolFace::new(core_tools, mcp_tools);
+    let mut tool_face = ToolFace::new(core_tools, rmcp.tools.clone());
     let mind_hint = tool_face.mind_document_hint(&opts.prompt, rmcp.mind_read_tool.as_ref());
 
     let mut overflowed = false;
@@ -279,13 +279,10 @@ pub(crate) async fn run(
                 tx.clone(),
                 opts.rec.clone(),
                 followups.clone(),
-                opts.kind == "chat",
             ))
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
-                // 任务 lane 的 `rumi_plan` 要落卡；对话/交互 lane 由 mid-compact 转卡，
-                // hub 也不收这两个 lane 的计划（ClientMsg::Plan 只认 `!job.chat`）。
                 !crate::agent::tools::is_session_lane(opts.kind),
             ))
             .build();

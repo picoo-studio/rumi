@@ -3,6 +3,8 @@
 use super::*;
 use std::io::BufRead;
 
+pub(super) type LegacyReviewReceipts = HashMap<String, serde_json::Value>;
+
 impl Inner {
     /// 按来源定会话记录的 tag：已配置的 bot 发的话算 bot 间通知，人留空。
     /// 不能按 agent 席位判：TUI 自己也是 agent 席位连上来的，那样人的话会被当成通知折起来。
@@ -98,7 +100,7 @@ impl Inner {
             room: self.room.clone(),
             dms,
             contexts: self.contexts.clone(),
-            reviews: self.reviews.clone(),
+            legacy_review_receipts: self.legacy_review_receipts.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&disk).map_err(std::io::Error::other)?;
         std::fs::create_dir_all(&self.data)?;
@@ -158,8 +160,9 @@ pub(super) struct Disk {
     pub(super) dms: Vec<DmLog>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) contexts: HashMap<String, Context>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) reviews: HashMap<String, ReviewEvent>,
+    // Preserve old receipts verbatim without replaying them as jobs.
+    #[serde(rename = "reviews", default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) legacy_review_receipts: LegacyReviewReceipts,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,7 +178,7 @@ pub(super) type HistoryState = (
     VecDeque<Hist>,
     HashMap<String, VecDeque<Hist>>,
     HashMap<String, Context>,
-    HashMap<String, ReviewEvent>,
+    LegacyReviewReceipts,
 );
 
 pub(super) fn load_disk(dir: &Path) -> HistoryState {
@@ -229,7 +232,7 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
         trim(log);
         normalize_tags(dir, log.iter_mut());
     }
-    (room, dms, disk.contexts, disk.reviews)
+    (room, dms, disk.contexts, disk.legacy_review_receipts)
 }
 
 /// 修旧数据：`bot` 标记按当前 bot 名册重算（以前按 agent 席位判，人说的话被误标），

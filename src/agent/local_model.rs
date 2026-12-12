@@ -77,6 +77,7 @@ pub(crate) struct GatewayHttpError {
 pub(crate) struct ChatConfig {
     pub url: String,
     pub model: String,
+    pub model_routing: ModelRouting,
     pub key_file: String,
     /// Optional llm.json override; thinking is disabled by default.
     pub enable_thinking: bool,
@@ -125,6 +126,31 @@ pub(crate) struct ChatConfig {
     /// 建卡时由 `dispatch_log::task::card_goal_max_chars` 读同一个值，改完对下一张卡生效。
     #[serde(default = "default_card_goal_max_chars")]
     pub card_goal_max_chars: u64,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ModelRouting {
+    pub session: Option<String>,
+    pub background: Option<String>,
+}
+
+impl ModelRouting {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (lane, model) in [("session", &self.session), ("background", &self.background)] {
+            if model.as_ref().is_some_and(|model| {
+                model.is_empty()
+                    || model
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())
+            }) {
+                return Err(format!(
+                    "llm.json 的 model_routing.{lane} 必须是有效的模型名"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
@@ -284,6 +310,7 @@ impl Default for ChatConfig {
         Self {
             url: "https://llm-gw.maxiot-inc.com/v1/chat/completions".into(),
             model: "sh-Qwen3.8-Flash-Next-FP8".into(),
+            model_routing: ModelRouting::default(),
             key_file: "~/.rumi/llm.key".into(),
             enable_thinking: false,
             enable_rig_loop: false,

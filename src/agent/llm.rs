@@ -51,8 +51,6 @@ pub enum Ev {
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
     Plan(crate::agent::tools::plan::PlanUpdate),
-    /// Promote a long-running planned conversation into a persistent task.
-    PromotePlan(crate::agent::tools::plan::PlanUpdate),
 }
 
 #[derive(Debug, Default)]
@@ -69,7 +67,6 @@ pub struct Acc {
     tools: HashMap<String, ToolRun>,
     saw_tools: bool,
     changes: Vec<String>,
-    checks: Vec<String>,
     report_root: Option<PathBuf>,
 }
 
@@ -80,7 +77,6 @@ struct ToolRun {
     name: Option<String>,
     keyword: Option<String>,
     path: Option<String>,
-    check: Option<&'static str>,
     started: Option<Instant>,
 }
 
@@ -172,8 +168,7 @@ impl TurnClock {
             Some("assistant.message") => data.and_then(|data| data["content"].as_str()),
             _ => None,
         };
-        if content.is_some_and(|text| !crate::agent::job_loop::public_text(text).trim().is_empty())
-        {
+        if content.is_some_and(|text| !text.trim().is_empty()) {
             self.first_text.get_or_insert(now - self.started);
         }
         let id = str_field(data, "toolCallId");
@@ -546,18 +541,6 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                         }
                     }
                 }
-                if let Some(check) = run.check {
-                    let result = match (success, exit) {
-                        (Some(false), _) => "失败",
-                        (_, Some(code)) if code != 0 => "失败",
-                        (_, Some(0)) => "通过",
-                        _ => "未确认",
-                    };
-                    let line = format!("{check}：{result}");
-                    if !acc.checks.contains(&line) && acc.checks.len() < 6 {
-                        acc.checks.push(line);
-                    }
-                }
             }
             if generic_status(&acc.status) {
                 push_status(acc, out, "正在整理结果中");
@@ -635,7 +618,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
-        let text = crate::agent::job_loop::public_text(&text)
+        let text = text
             .lines()
             .map(one_line)
             .filter(|line| !line.is_empty())
@@ -656,11 +639,6 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     let name = raw_name.to_ascii_lowercase();
     let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
     let command = arg_str(data, "command").unwrap_or_default();
-    let check = if matches!(name, "bash" | "shell" | "powershell") {
-        check_command(&command)
-    } else {
-        None
-    };
     let label = match name {
         "sql" if arg_str(data, "query").is_some_and(|s| s.contains("todos")) => "待办同步",
         "sql" => "数据操作",
@@ -678,7 +656,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         {
             "浏览器检查"
         }
-        _ if check.is_some() => "测试",
+        "bash" | "shell" | "powershell" if is_check_command(&command) => "测试",
         _ => match tool_step(data) {
             "正在读文件中" => "读取文件",
             "正在搜索中" => "检索",
@@ -718,7 +696,6 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         name: safe_tool_name(&raw_name),
         keyword,
         path,
-        check,
         started: None,
     }
 }
@@ -828,7 +805,7 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-fn check_command(command: &str) -> Option<&'static str> {
+fn is_check_command(command: &str) -> bool {
     let command = effective_shell_command(command);
     let starts = |prefix: &str| {
         command == prefix
@@ -836,11 +813,10 @@ fn check_command(command: &str) -> Option<&'static str> {
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with("&&"))
     };
-    if ["cargo check", "cargo test"].iter().any(|c| starts(c)) {
-        Some("Cargo 检查")
-    } else if starts("node --check") {
-        Some("Node 语法检查")
-    } else if [
+    [
+        "cargo check",
+        "cargo test",
+        "node --check",
         "npm test",
         "npm run test",
         "npm run typecheck",
@@ -849,11 +825,6 @@ fn check_command(command: &str) -> Option<&'static str> {
     ]
     .iter()
     .any(|c| starts(c))
-    {
-        Some("npm 检查")
-    } else {
-        None
-    }
 }
 
 fn effective_shell_command(command: &str) -> String {
@@ -1101,11 +1072,6 @@ fn report_path(root: Option<&Path>, path: &str) -> Option<String> {
     };
     let relative = relative.to_str()?;
     safe_report_path(relative).then(|| relative.to_string())
-}
-
-fn with_changes(_acc: &Acc, text: String, _review: bool) -> String {
-    // 变更与验证已在正文中展示；不再在终稿尾部重复追加「Changes/验证」汇总。
-    text
 }
 
 fn leave_send(acc: &mut Acc, out: &mut Vec<Ev>) {
@@ -1428,6 +1394,16 @@ fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
 pub(crate) const EXECUTION_TOOLS_REQUIRED: &str =
     "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力";
 
+fn copilot_tools_enabled(opts: &Opts) -> bool {
+    opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind)
+}
+
+fn copilot_mcp_config(opts: &Opts) -> Option<&str> {
+    opts.mcp_config
+        .as_deref()
+        .filter(|_| copilot_tools_enabled(opts))
+}
+
 pub async fn run(
     opts: Opts,
     tx: mpsc::Sender<Ev>,
@@ -1438,12 +1414,16 @@ pub async fn run(
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
-    let engine = engine_for(&opts.bin, opts.kind != "chat", opts.mcp_config.as_deref())
-        .await
-        .map_err(|error| startup_error(&opts, started, error))?;
+    let engine = engine_for(
+        &opts.bin,
+        copilot_tools_enabled(&opts),
+        copilot_mcp_config(&opts),
+    )
+    .await
+    .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
@@ -1460,18 +1440,20 @@ pub(crate) async fn resume(
     // 钉死的执行器（copilot）bin 由执行器名定，续跑也不能换成别的入口。
     apply_pinned_bin(&mut opts, voice);
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
+    let mcp_config = copilot_mcp_config(&opts);
+    let full = copilot_tools_enabled(&opts);
     let engine = if voice.is_empty() {
-        engine_for(&opts.bin, true, opts.mcp_config.as_deref()).await?
+        engine_for(&opts.bin, full, mcp_config).await?
     } else {
         engine_for_key(
-            &voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref()),
+            &copilot_voice_key(voice, &opts),
             &opts.bin,
-            true,
+            full,
             Some(&opts.cwd),
-            opts.mcp_config.as_deref(),
+            mcp_config,
         )
         .await?
     };
@@ -1499,18 +1481,14 @@ pub async fn run_side(
     opts.allow_tools = false;
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
-    let key = side_key(&opts.bin, opts.mcp_config.as_deref());
-    let engine = engine_for_key(&key, &opts.bin, false, None, opts.mcp_config.as_deref())
+    let key = format!("side\0{}", opts.bin.display());
+    let engine = engine_for_key(&key, &opts.bin, false, None, None)
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
-}
-
-fn side_key(bin: &Path, mcp_config: Option<&str>) -> String {
-    format!("side\0{}\0{}", bin.display(), mcp_fingerprint(mcp_config))
 }
 
 /// One llm process per mounted agent. Does not share the chat engine.
@@ -1527,30 +1505,30 @@ pub async fn run_voice(
     apply_pinned_bin(&mut opts, voice);
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
-    let key = voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref());
-    let key = if opts.kind == "chat" {
-        format!(
-            "chat\0{voice}\0{}\0{}\0{}",
-            opts.bin.display(),
-            opts.cwd.display(),
-            mcp_fingerprint(opts.mcp_config.as_deref())
-        )
-    } else {
-        key
-    };
+    let mcp_config = copilot_mcp_config(&opts);
+    let key = copilot_voice_key(voice, &opts);
     let engine = engine_for_key(
         &key,
         &opts.bin,
-        opts.kind != "chat",
+        copilot_tools_enabled(&opts),
         Some(&opts.cwd),
-        opts.mcp_config.as_deref(),
+        mcp_config,
     )
     .await
     .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
+}
+
+fn copilot_voice_key(voice: &str, opts: &Opts) -> String {
+    let key = voice_key(voice, &opts.bin, &opts.cwd, copilot_mcp_config(opts));
+    if copilot_tools_enabled(opts) {
+        key
+    } else {
+        format!("chat\0{key}")
+    }
 }
 
 fn gateway_error(error: ModelError) -> String {
@@ -1590,6 +1568,7 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
     let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
     let mut config = serde_json::from_slice::<ChatConfig>(&bytes)
         .map_err(|error| format!("llm.json 格式不对：{error}"))?;
+    config.model_routing.validate()?;
     // rumi 自身的参数以 rumi.config.json 的 runtime 节为准；那一节没写的保持 llm.json 的值。
     if let Some(runtime) = crate::config::runtime(&data) {
         runtime.apply(&mut config);
@@ -1679,7 +1658,7 @@ async fn run_gateway_turn(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
     cancel: &mut watch::Receiver<bool>,
-    config: &ChatConfig,
+    mut config: ChatConfig,
 ) -> Result<String, String> {
     let started = Instant::now();
     if *cancel.borrow() {
@@ -1705,9 +1684,23 @@ async fn run_gateway_turn(
         let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
         rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
     }
+    let (lane, model) = if crate::agent::tools::is_session_lane(opts.kind) {
+        ("session", config.model_routing.session.take())
+    } else {
+        ("background", config.model_routing.background.take())
+    };
+    if let Some(model) = model {
+        config.model = model;
+    }
+    if let Some(rec) = &opts.rec {
+        rec.section(
+            "model_route",
+            &json!({"lane": lane, "model": config.model}).to_string(),
+        );
+    }
     if config.enable_rig_loop {
         let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
-        let result = crate::agent::rig_loop::run(opts, tx, cancel, config).await;
+        let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
         if let Some(rec) = &opts.rec {
             match &result {
                 Ok(answer) => rec_section_safe(rec, "result", answer),
@@ -1933,9 +1926,14 @@ struct Rpc {
     stdin: tokio::sync::Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
-    events: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+    events: Mutex<HashMap<String, SessionEvents>>,
     dead: AtomicBool,
     cause: Mutex<String>,
+}
+
+struct SessionEvents {
+    tx: mpsc::UnboundedSender<Value>,
+    tools_enabled: bool,
 }
 
 struct Unlisten<'a> {
@@ -2272,7 +2270,7 @@ impl Engine {
         }
         let mut clock = TurnClock::new(started);
         let sid = resume.map(str::to_owned).unwrap_or_else(session_id);
-        let mut events = self.rpc.listen(&sid);
+        let mut events = self.rpc.listen(&sid, copilot_tools_enabled(opts));
         let _unlisten = Unlisten {
             rpc: &self.rpc,
             sid: sid.clone(),
@@ -2409,22 +2407,19 @@ impl Engine {
         let mut result = result
             .and_then(|s| {
                 if opts.kind == "chat" {
-                    let text = crate::agent::job_loop::public_text(&s);
-                    if text.trim().is_empty() {
+                    if s.trim().is_empty() {
                         return Err("闲聊没有返回正文；未执行任何任务".into());
                     }
-                    Ok(text.trim().to_string())
+                    Ok(s.trim().to_string())
                 } else {
-                    Ok(with_changes(&acc, s, opts.kind == "review"))
+                    Ok(s)
                 }
             })
             .map_err(|s| {
-                if s == STOPPED {
+                if s == STOPPED || opts.kind == "compact" {
                     s
-                } else if opts.kind == "compact" {
-                    crate::agent::job_loop::public_text(&s)
                 } else {
-                    with_changes(&acc, technical_error(&s), false)
+                    technical_error(&s)
                 }
             });
         if abort && !self.rpc.dead.load(Ordering::SeqCst) {
@@ -2662,7 +2657,7 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 }
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
-    let mut params = create_params(sid, &opts.cwd, opts.allow_tools);
+    let mut params = create_params(sid, &opts.cwd, copilot_tools_enabled(opts));
     if opts.kind == "chat" {
         params["reasoningEffort"] = json!("low");
     }
@@ -2741,9 +2736,12 @@ fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> V
 }
 
 impl Rpc {
-    fn listen(&self, sid: &str) -> mpsc::UnboundedReceiver<Value> {
+    fn listen(&self, sid: &str, tools_enabled: bool) -> mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.events.lock().unwrap().insert(sid.to_string(), tx);
+        self.events
+            .lock()
+            .unwrap()
+            .insert(sid.to_string(), SessionEvents { tx, tools_enabled });
         rx
     }
 
@@ -2846,34 +2844,14 @@ impl Rpc {
     async fn answer(self: &Arc<Self>, id: Value, method: &str, params: &Value) {
         let msg = match method {
             "permission.request" => {
-                json!({"jsonrpc": "2.0", "id": id, "result": self.permission_decision(params, true)})
+                let result = self.permission_decision(params, params["sessionId"].as_str(), true);
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
             }
-            // 协议 v2。v3 走 external_tool.requested，见 on_event。
             "tool.call" => {
-                let mut params = params.clone();
-                if params.get("sessionId").and_then(Value::as_str).is_none() {
-                    let events = self.events.lock().unwrap();
-                    if events.len() == 1 {
-                        if let Some(sid) = events.keys().next() {
-                            if let Some(obj) = params.as_object_mut() {
-                                obj.insert("sessionId".into(), json!(sid));
-                            }
-                        }
-                    }
-                }
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::agent::tools::tool_call_result(&params)
-                })
-                .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => json!({"result":{"resultType":"failure",
-                        "textResultForLlm":format!("本地工具执行失败：{error}")}}),
-                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": result,
+                    "error": {"code": -32601, "message": "Copilot CLI tool protocol v2 is no longer supported; upgrade to v3"},
                 })
             }
             "hooks.invoke" => {
@@ -2887,9 +2865,7 @@ impl Rpc {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unsupported"}})
             }
         };
-        if self.write(&msg).await.is_ok() && method == "tool.call" {
-            self.publish_plan(params, &msg["result"]["result"]);
-        }
+        let _ = self.write(&msg).await;
     }
 
     fn on_event(self: &Arc<Self>, params: Value) {
@@ -2905,12 +2881,18 @@ impl Rpc {
         let Some(ev) = params.get("event").cloned() else {
             return;
         };
-        if !self.events.lock().unwrap().contains_key(&sid) {
+        let Some(tools_enabled) = self
+            .events
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .map(|events| events.tools_enabled)
+        else {
             return;
-        }
+        };
         if ev.get("type").and_then(|t| t.as_str()) == Some("permission.requested") {
             if let Some(request_id) = ev.get("data").and_then(|d| d.get("requestId")).cloned() {
-                let result = self.permission_decision(&ev, false);
+                let result = self.permission_decision(&ev, Some(&sid), !tools_enabled);
                 let sid = sid.clone();
                 let rpc = Arc::clone(self);
                 tokio::spawn(async move {
@@ -2934,7 +2916,7 @@ impl Rpc {
                 let tool_sid = sid.clone();
                 let tool_request = requested.clone();
                 let handled = tokio::task::spawn_blocking(move || {
-                    crate::agent::tools::handle_event(&tool_sid, &tool_request)
+                    crate::agent::tools::handle_event(&tool_sid, &tool_request, tools_enabled)
                 })
                 .await;
                 let handled = match handled {
@@ -2970,8 +2952,8 @@ impl Rpc {
                 }
             });
         }
-        if let Some(tx) = self.events.lock().unwrap().get(&sid) {
-            let _ = tx.send(ev);
+        if let Some(events) = self.events.lock().unwrap().get(&sid) {
+            let _ = events.tx.send(ev);
         }
     }
 
@@ -2991,8 +2973,8 @@ impl Rpc {
     fn bridge_error(&self, sid: &str, error: &str) {
         let reason = format!("LLM tool bridge 错误（sessionId={sid}）：{error}");
         crate::log_err_here(&reason);
-        if let Some(tx) = self.events.lock().unwrap().get(sid) {
-            let _ = tx.send(json!({"type":"session.error",
+        if let Some(events) = self.events.lock().unwrap().get(sid) {
+            let _ = events.tx.send(json!({"type":"session.error",
                     "data":{"message":technical_error(&reason)}}));
         }
     }
@@ -3003,42 +2985,47 @@ impl Rpc {
         let Some(sid) = params["sessionId"].as_str() else {
             return;
         };
-        if let Some(tx) = self.events.lock().unwrap().get(sid) {
-            let _ = tx.send(json!({"type": "rumi.plan", "data": params["arguments"]}));
+        if let Some(events) = self.events.lock().unwrap().get(sid) {
+            let _ = events
+                .tx
+                .send(json!({"type": "rumi.plan", "data": params["arguments"]}));
         }
     }
 
     /// `surface` 为真时，拒绝会推进当前会话的事件流，让这一轮以中文原因结束。
     /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
-    fn permission_decision(&self, params: &Value, surface: bool) -> Value {
-        let reply =
-            crate::security::perm::reply(&crate::security::perm::load(crate::data_dir()), params);
+    fn permission_decision(&self, params: &Value, sid: Option<&str>, surface: bool) -> Value {
+        use crate::security::perm::{self, Reply};
+        let tools_enabled = sid.is_some_and(|sid| {
+            self.events
+                .lock()
+                .unwrap()
+                .get(sid)
+                .is_some_and(|events| events.tools_enabled)
+        });
+        let reply = if tools_enabled {
+            perm::reply(&perm::load(crate::data_dir()), params)
+        } else {
+            Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED)
+        };
         if surface {
             if let Some(message) = &reply.denial {
-                self.emit_denial(params, message);
+                self.emit_denial(sid, message);
             }
         }
         reply.result
     }
 
-    fn emit_denial(&self, params: &Value, message: &str) {
+    fn emit_denial(&self, sid: Option<&str>, message: &str) {
         let ev = json!({
             "type": "permission.denied",
             "data": {"message": message}
         });
-        let sid = params
-            .get("sessionId")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty());
         let guard = self.events.lock().unwrap();
         if let Some(sid) = sid {
-            if let Some(tx) = guard.get(sid) {
-                let _ = tx.send(ev);
-                return;
+            if let Some(events) = guard.get(sid) {
+                let _ = events.tx.send(ev);
             }
-        }
-        for tx in guard.values() {
-            let _ = tx.send(ev.clone());
         }
     }
 
@@ -3479,6 +3466,36 @@ mod tests {
 
     const COPILOT_BIN: &str = "copilot";
 
+    #[test]
+    fn conversation_excludes_copilot_tools_and_mcp_at_both_boundaries() {
+        let mut opts = Opts::for_test();
+        opts.allow_tools = true;
+        opts.mcp_config = Some("configured MCP".into());
+        for kind in ["chat", "foreground"] {
+            opts.kind = kind;
+            assert_eq!(turn_params("test", &opts)["availableTools"], json!([]));
+            assert_eq!(copilot_mcp_config(&opts), None);
+        }
+        let request = json!({
+            "type": "external_tool.requested",
+            "data": {"requestId": "request", "toolName": "rumi_task", "arguments": {}},
+        });
+        let rejected = crate::agent::tools::handle_event("test", &request, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected["requestId"], "request");
+        assert_eq!(rejected["result"]["resultType"], "failure");
+        assert_eq!(
+            rejected["result"]["textResultForLlm"],
+            crate::agent::tools::COPILOT_TOOLS_DISABLED
+        );
+
+        opts.kind = "bot";
+        assert!(copilot_tools_enabled(&opts));
+        assert_eq!(copilot_mcp_config(&opts), Some("configured MCP"));
+        assert!(turn_params("test", &opts).get("availableTools").is_none());
+    }
+
     /// copilot 的 bin 是裸名，启动时按 PATH 解析，不看大小写与空白。
     #[test]
     fn copilot_bin_is_pinned_to_absolute_path() {
@@ -3504,6 +3521,70 @@ mod tests {
         assert!(gateway_config_for(&bin)
             .expect("钉死的 bin 不该报错")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_model_routing_sends_the_lane_model_and_preserves_the_default() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                axum::Json(json!({"choices": [{"message": {"content": body["model"]}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let key = std::env::temp_dir().join(format!(
+            "rumi-model-routing-{}-{}.key",
+            std::process::id(),
+            rumi_core::protocol::nid()
+        ));
+        std::fs::write(&key, "mock-key").unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let mut results = Vec::new();
+        for (kind, routes) in [
+            ("chat", json!({"session": "fast"})),
+            (
+                "foreground",
+                json!({"session": "fast", "background": "strong"}),
+            ),
+            ("bot", json!({"session": "fast", "background": "strong"})),
+            ("continue", json!({"background": "strong"})),
+            ("bot", json!({"session": "fast"})),
+        ] {
+            let config = serde_json::from_value(json!({
+                "url": url, "model": "default", "key_file": key, "model_routing": routes
+            }))
+            .unwrap();
+            let mut opts = Opts::for_test();
+            opts.kind = kind;
+            results.push(run_gateway_turn(&opts, &tx, &mut cancel, config).await);
+        }
+        std::fs::remove_file(key).unwrap();
+        server.abort();
+        assert_eq!(
+            results.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            ["fast", "fast", "strong", "strong", "default"]
+        );
+    }
+
+    #[test]
+    fn gateway_model_routing_rejects_bad_route_values_and_keys() {
+        let config: ChatConfig =
+            serde_json::from_value(json!({"model_routing": {"background": " "}})).unwrap();
+        assert!(config
+            .model_routing
+            .validate()
+            .unwrap_err()
+            .contains("model_routing.background"));
+        assert!(serde_json::from_value::<ChatConfig>(
+            json!({"model_routing": {"foreground": "fast"}})
+        )
+        .is_err());
     }
 
     /// apply_pinned_bin 会把执行器的钉死路径盖到 opts 上；没钉的保持调用方的 bin。

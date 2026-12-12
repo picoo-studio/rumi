@@ -173,15 +173,19 @@ pub(super) async fn run_plain(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
+    if job.review {
+        finish(&net, &job, Err(LEGACY_REVIEW_RETIRED.into())).await;
+        return;
+    }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
-    if job.chat {
+    if job.chat || job.foreground {
         let mut opts = packed(
             bin,
             cwd,
             job.text.clone(),
-            "chat",
+            if job.foreground { "foreground" } else { "chat" },
             turn_rec_with_relay(&job, relay.clone()),
         );
         attach_session(&mut opts, &job);
@@ -234,6 +238,10 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
+    if job.review {
+        finish(&net, &job, Err(LEGACY_REVIEW_RETIRED.into())).await;
+        return;
+    }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
@@ -476,7 +484,7 @@ pub(super) async fn bot_turn(
             return;
         }
     };
-    if allow_tools && job.rumi && !job.review && crate::repo_policy::is_repository_card(asked) {
+    if allow_tools && job.rumi && crate::repo_policy::is_repository_card(asked) {
         let Some(task_id) = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
         else {
             finish(net, job, Err("缺少任务 id，无法校验独立 worktree".into())).await;
@@ -493,17 +501,12 @@ pub(super) async fn bot_turn(
         if chat {
             prompt
         } else {
-            with_log(
-                pin_prior(prompt, prior, stopped, &run_seen(side && !job.review, log)),
-                job,
-            )
+            with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job)
         },
         if job.foreground {
             "foreground"
         } else if chat {
             "chat"
-        } else if job.review {
-            "review"
         } else {
             "bot"
         },
@@ -516,6 +519,8 @@ pub(super) async fn bot_turn(
         drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await;
     finish_with_diag(net, job, res, gateway_diag).await;
 }
+
+const LEGACY_REVIEW_RETIRED: &str = "旧自动复审已退役；请在原任务卡显式补验";
 
 fn resolve_rumi_tool_access(
     job: &JobReq,
@@ -703,16 +708,6 @@ pub(super) async fn drive(
             if let Ev::Execution(state) = &ev {
                 let text = serde_json::to_string(state).expect("execution state serializes");
                 let _ = net2.send(prog(&meta, Phase::Pulse, text)).await;
-                continue;
-            }
-            if let Ev::PromotePlan(update) = &ev {
-                let _ = net2
-                    .send(ClientMsg::PromoteTask {
-                        job_id: meta.job_id.clone(),
-                        items: update.items.clone(),
-                        meta: update.meta.clone(),
-                    })
-                    .await;
                 continue;
             }
             if let Ev::Plan(update) = &ev {

@@ -1,6 +1,6 @@
 # Rumi
 
-**让 LLM 真正干活的执行工作台**：一台机器跑 Hub 当权威中心，桌面端带着「LLM + rig + 内置工具」的执行体接任务、改代码、验收结案。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
+**编排工作台（rumi）**：Hub 维护权威任务账本，负责派单、验收、记账和判停；实际工作由可插拔执行器完成。Rust 编写，单二进制 + 一个核心库 `rumi-core`。
 
 ## 为什么叫 Rumi
 
@@ -18,17 +18,20 @@
 
 ## 它能给你什么
 
-- **把 LLM 变成会改代码的执行体**：不是聊天框——它读仓库、一任务一 worktree，改完自己跑检查，落地只在 worktree 内。
+- **派单、验收、记账**：rumi 把任务派给能做的执行器，按验收项核对回执并记账；读仓库、改代码、跑检查是执行器的活。
 - **任务卡带验收能结案**：建卡必须写 `acceptance`，步骤由 `rumi_plan` 产生，`verify` 逐条比对原文，全 pass 才算完结。
 - **cron 定时自己跑**：到点只建一张 `source=cron` 的普通卡，走同一套记录、验收与清理。
-- **跨设备派单**：Mac 跑 rumi 自身、非 Mac 跑业务，跨机只做看状态与单向发消息，不用来回切窗口。
+- **跨设备派单**：本机和跨机执行器共用同一套握手：认领→执行→回执→验收→记分。
 
 ## 一张图
 
 ```
-[桌面 TUI/runner] ──TCP──> [Hub (rumi serve)] <──HTTP── [外部调用方]
-        │                         │
-        └── 本地 rumi 执行端
+[外部调用方] ──HTTP 提交──> [Hub (rumi serve)：任务账本、派单、验收、记账、判停]
+                                      ↕ 统一任务握手
+                             [可插拔执行器]
+                              ├── 用户 / Rumi TUI / Rumi runner
+                              ├── Copilot CLI headless / AIDE / Cron
+                              └── Chrome 脚本 / Figma / DWS
 ```
 
 ## 前置依赖
@@ -90,6 +93,8 @@ magpie 是聚合多供应商的 OpenAI 兼容网关：本地起一个端点，ru
 
 `url` 填 magpie 界面里显示的 OpenAI 兼容端点（形如上面那行，端口号以界面为准，本仓库未核实）；`model` 填 magpie 里的模型名；`key_file` 指向存密钥的文件。
 
+可选 `model_routing` 按会话／后台选网关模型；不配就沿用 `model`。见 [网关模型路由](docs/GETTING-STARTED.md#网关模型路由)。
+
 ```bash
 chmod 600 ~/.rumi/llm.key    # 密钥文件同样只给自己读
 ```
@@ -119,12 +124,12 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit  # 3. 连桌面端（可
 | 部件／概念 | 一句话 |
 |---|---|
 | Hub（`rumi serve`） | 单点权威：路由、任务队列、设备注册、AIDE 会话桥 |
-| 桌面端（`rumi --edit`） | 带执行体，接任务并编辑，默认形态 |
+| 桌面端（`rumi --edit`） | 可编辑的 Rumi TUI，可作为执行器接单 |
 | Runner（`rumi runner`） | 无界面执行端，同机多端只一个持执行权 |
-| 执行体 `@rumi` | 唯一执行者（LLM + rig + 内置工具），随编辑工作区运行 |
+| 可插拔执行器 | 按能力接单；Rumi TUI、Rumi runner 与外部执行器都走同一套任务握手 |
 | 任务卡 Task | 一切活的单位：建卡 → 写步骤 → 执行 → verify → 结案 |
 | Ruminations 页 | 任务／笔记／定时三段的页签，名字来由见上一节 |
-| 两条 lane | 会话 lane 默认没有 shell；任务 lane 拿全量工具面 |
+| 两条 lane | 会话负责沟通和编排，不下发文件写入、shell 或 MCP；执行要建卡派给任务 lane |
 | 7 个工具 | `rumi_task`／`rumi_plan`／`rumi_note`／`rumi_cron`／`rumi_aide`／`rumi_reach`／`rumi_bot`，`rumi_*` 前缀避开 rig 内置工具 |
 | `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 

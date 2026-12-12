@@ -311,13 +311,12 @@ impl Inner {
                 def.schedule.human = cron_expr::human(&def.schedule.expr);
                 changed = true;
             }
-            // 存量待放行视为已放行，由这次调度直接开跑；不改磁盘里的历史字段以外的定义。
+            // 迁移存量待放行记录：关闭旧摘要，交回常规调度处理。
             if let Some(wait) = def
                 .last()
                 .filter(|run| run.status == RunStatus::AwaitConfirm)
                 .cloned()
             {
-                def.confirm_first = false;
                 let mut closed = wait.clone();
                 closed.status = RunStatus::Stopped;
                 closed.reason = "已按新规则自动放行".into();
@@ -327,10 +326,6 @@ impl Inner {
                     def.last_due = wait.due_at.saturating_sub(1);
                 }
                 def.next_run = wait.due_at;
-                changed = true;
-            }
-            if def.confirm_first {
-                def.confirm_first = false;
                 changed = true;
             }
             let (mut decision, next) = decide(&def, now);
@@ -638,34 +633,6 @@ impl Inner {
                 self.publish_crons();
                 return Ok(format!("定时任务 {id} 已删除"));
             }
-            CronAction::Approve => {
-                // 兼容旧客户端：若还有待放行记录则自动开跑，否则说明已不再需要放行。
-                def.confirm_first = false;
-                if let Some(mut wait) = def
-                    .last()
-                    .filter(|run| run.status == RunStatus::AwaitConfirm)
-                    .cloned()
-                {
-                    if !machine_ok(&self.machine, &def.machine) {
-                        return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
-                    }
-                    let due = wait.due_at;
-                    wait.status = RunStatus::Stopped;
-                    wait.reason = "已按新规则自动放行".into();
-                    wait.ended_at = now;
-                    self.cron_record(&mut def, wait);
-                    let _ = self.cron_fire(&mut def, due, Trigger::Manual, now, false);
-                    self.cron_save(&def);
-                    self.publish_crons();
-                    return Ok("这条定时任务已按新规则自动放行并开始运行；以后不需要再放行".into());
-                }
-                self.cron_save(&def);
-                self.publish_crons();
-                return Ok(
-                    "定时任务不再需要首次放行，创建或更新后会按计划直接运行。如需立即跑一次，用 run。"
-                        .into(),
-                );
-            }
             CronAction::Run | CronAction::Dry => {
                 if !machine_ok(&self.machine, &def.machine) {
                     return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
@@ -679,7 +646,7 @@ impl Inner {
                     Trigger::Manual
                 };
                 if !self.cron_fire(&mut def, now, trigger, now, action == CronAction::Dry) {
-                    return Err("现在没法拉起执行，稍后会再试，不必放行".into());
+                    return Err("现在没法拉起执行，请稍后重试".into());
                 }
             }
         }
@@ -733,7 +700,6 @@ impl Inner {
             def.created_by.kind = "chat".into();
         }
         def.schedule.human = cron_expr::human(&def.schedule.expr);
-        def.confirm_first = false;
         def.next_run = 0;
         def.next_run = decide(&def, now).1;
         drop(spec);
@@ -766,7 +732,6 @@ pub(super) fn verb(action: CronAction) -> &'static str {
         CronAction::Run => "开始运行",
         CronAction::Dry => "开始试跑",
         CronAction::Delete => "删除",
-        CronAction::Approve => "放行",
     }
 }
 
@@ -798,7 +763,6 @@ pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
         owner: def.created_by.from.clone(),
         enabled: def.enabled,
         dry_run: def.dry_run,
-        confirm_first: false,
         next_run: if def.enabled { def.next_run } else { 0 },
         fail_streak: def.fail_streak,
         paused_reason: def.paused_reason.clone(),

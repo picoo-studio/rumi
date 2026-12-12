@@ -13,8 +13,6 @@ use std::path::Path;
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
 use rumi_core::protocol::TaskAction;
 
-pub const SYSTEM_FULFILL_PREFIX: &str = "system-fulfill:";
-
 /// 未回答且未撤回的确认才算待决；视图、门闩与完成校验共用。
 pub fn pending_confirmation(rec: &TaskRecord) -> Option<&rumi_core::protocol::TaskConfirmation> {
     rec.confirmation
@@ -281,92 +279,6 @@ pub fn answer(
     Ok(true)
 }
 
-/// 系统兑现待决确认：不走聊天回答权限校验，但必须匹配未撤回的问题与版本，并记录兑现证据。
-pub fn fulfill_confirmation(
-    data: &Path,
-    answer: &rumi_core::protocol::TaskAnswer,
-    fulfilling_task_id: &str,
-    evidence: &str,
-) -> Result<bool, rumi_core::protocol::TaskAnswerError> {
-    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
-    if fulfilling_task_id.trim().is_empty() {
-        return Err("兑现来源任务不能为空".into());
-    }
-    let evidence = evidence.trim();
-    if evidence.is_empty() {
-        return Err("兑现证据不能为空".into());
-    }
-    if !answer.submission_id.starts_with(SYSTEM_FULFILL_PREFIX) {
-        return Err("系统兑现 submission_id 前缀非法".into());
-    }
-    let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
-    if rec.deleted || rec.status == TaskStatus::Cancelled {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Processed,
-            message: "该问题已处理，任务已删除或停止".into(),
-        });
-    }
-    let confirmation = open_confirmation(&rec, answer)?;
-    if confirmation.withdrawn {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Processed,
-            message: "该回复已撤回，旧链接已失效".into(),
-        });
-    }
-    if let Some(previous) = &confirmation.answer {
-        return if previous == answer {
-            Ok(false)
-        } else {
-            Err(TaskAnswerError {
-                kind: TaskAnswerRejection::Processed,
-                message: "该问题已处理，本次问题已经提交，不能重复回答".into(),
-            })
-        };
-    }
-    validate_answer_payload(confirmation, answer)?;
-    let rows = super::query(
-        data,
-        &super::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    if let Some(job_id) = reconcile_blocked_pending(&mut rec, &rows) {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Rejected,
-            message: format!("原任务仍在执行或排队，不能回答（job_id={job_id}）"),
-        });
-    }
-    rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
-    task::archive_confirmation(&mut rec);
-    let rows = super::query(
-        data,
-        &super::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    settle_answered_confirmation(&mut rec, &rows)?;
-    rec.updated_ms = rumi_core::protocol::now_ms();
-    task::save(data, &rec).map_err(|error| {
-        let message = format!("系统兑现保存失败：{error}");
-        crate::log_err(data, &message);
-        message
-    })?;
-    task::append_log(
-        data,
-        &rec.id,
-        "confirmation:fulfill",
-        None,
-        fulfilling_task_id,
-        &format!(
-            "submission_id={}; evidence={evidence}",
-            answer.submission_id
-        ),
-    );
-    Ok(true)
-}
-
 /// 解除待决时复用原执行链的进度与验收；旧快照也由调度器通过此入口恢复。
 pub(crate) fn settle_answered_confirmation(
     rec: &mut TaskRecord,
@@ -436,7 +348,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
         TaskAction::Start => {
             if alive {
                 Err(
-                    "任务当前在执行或排队，不能 start；如需改派请先 stop 再 handoff/reassign；如需补充要求请走追问",
+                    "任务当前在执行或排队，不能 start；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
             } else if matches!(
                 status,
@@ -472,7 +384,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                 Err("任务已停止，请用 start 显式重启")
             } else if alive {
                 Err(
-                    "任务当前在执行或排队，不能 resume；如需改派请先 stop 再 handoff/reassign；如需补充要求请走追问",
+                    "任务当前在执行或排队，不能 resume；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
             } else if ended && !matches!(status, "done" | "accepted") {
                 Err("任务已结束")
