@@ -905,7 +905,6 @@ impl Inner {
                 }
             }
             Phase::Thinking | Phase::Note => {
-                let text = crate::agent::job_loop::progress_text(&text);
                 if phase == Phase::Note {
                     crate::dispatch_log::task::on_progress(&self.data, &job_id, &text);
                 }
@@ -3510,7 +3509,7 @@ impl Inner {
             let request = crate::task_ops::ContinueRequest::decode(&job.text);
             match request {
                 Ok(Some(request)) => {
-                    let conclusion = crate::agent::job_loop::public_text(&full);
+                    let conclusion = full.clone();
                     let reported = self.emit_terminal_with_archive_detail(
                         &job,
                         phase,
@@ -3602,7 +3601,7 @@ impl Inner {
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                crate::agent::job_loop::public_text(&full),
+                full,
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
@@ -3610,22 +3609,17 @@ impl Inner {
             return;
         }
         if job.chat {
-            let conclusion = crate::agent::job_loop::public_text(&full);
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                with_turn_stats(job.turn, &conclusion),
+                with_turn_stats(job.turn, &full),
                 // 归档留净文本：统计那一行只给会话看得见，不进 chat 日志。
-                Some(
-                    gateway_archive_detail
-                        .as_deref()
-                        .unwrap_or(conclusion.as_str()),
-                ),
+                Some(gateway_archive_detail.as_deref().unwrap_or(&full)),
                 gateway_diag.clone(),
             );
             if phase == Phase::Done {
                 // 这轮以选项式提问收尾就落一条待答记录：下一句短回复才有指代可查。
-                self.remember_pending_question(&job, &conclusion);
+                self.remember_pending_question(&job, &full);
                 self.retire_superseded_queued_jobs(&job);
             }
             self.promote(&job.runner);

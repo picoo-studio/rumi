@@ -52,10 +52,6 @@ pub(crate) fn progress_query_reference(text: &str) -> Option<&str> {
     (!reference.is_empty()).then_some(reference)
 }
 
-pub(crate) fn progress_text(text: &str) -> String {
-    public_text(text)
-}
-
 pub(crate) fn guard_reason(text: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(text.trim()).ok()?;
     if value.get("kind")?.as_str()? != "guard" {
@@ -83,9 +79,5 @@ pub(crate) fn verdict(failed: bool, text: &str) -> Verdict {
 }
 
 pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
-    !public_text(text).trim().is_empty()
-}
-
-pub(crate) fn public_text(text: &str) -> String {
-    text.to_string()
+    !text.trim().is_empty()
 }

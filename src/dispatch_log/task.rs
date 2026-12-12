@@ -2004,13 +2004,12 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     let Some(mut rec) = load(data, &id) else {
         return;
     };
-    let text = crate::agent::job_loop::progress_text(text);
-    if super::step_summary::progress_text(&text).is_empty() {
+    if super::step_summary::progress_text(text).is_empty() {
         return;
     }
     let now = rumi_core::protocol::now_ms();
-    let step = append_step_note(&mut rec, &text);
-    let event = append_progress_event(&mut rec, job_id, &text, now);
+    let step = append_step_note(&mut rec, text);
+    let event = append_progress_event(&mut rec, job_id, text, now);
     if step.is_none() && event.is_none() {
         return;
     }
@@ -2019,7 +2018,7 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
         crate::log_err(data, &format!("任务进展保存失败 {id}: {error}"));
         return;
     }
-    append_log(data, &id, "progress", step.or(event), job_id, &text);
+    append_log(data, &id, "progress", step.or(event), job_id, text);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

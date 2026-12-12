@@ -69,7 +69,6 @@ pub struct Acc {
     tools: HashMap<String, ToolRun>,
     saw_tools: bool,
     changes: Vec<String>,
-    checks: Vec<String>,
     report_root: Option<PathBuf>,
 }
 
@@ -80,7 +79,6 @@ struct ToolRun {
     name: Option<String>,
     keyword: Option<String>,
     path: Option<String>,
-    check: Option<&'static str>,
     started: Option<Instant>,
 }
 
@@ -172,8 +170,7 @@ impl TurnClock {
             Some("assistant.message") => data.and_then(|data| data["content"].as_str()),
             _ => None,
         };
-        if content.is_some_and(|text| !crate::agent::job_loop::public_text(text).trim().is_empty())
-        {
+        if content.is_some_and(|text| !text.trim().is_empty()) {
             self.first_text.get_or_insert(now - self.started);
         }
         let id = str_field(data, "toolCallId");
@@ -546,18 +543,6 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                         }
                     }
                 }
-                if let Some(check) = run.check {
-                    let result = match (success, exit) {
-                        (Some(false), _) => "失败",
-                        (_, Some(code)) if code != 0 => "失败",
-                        (_, Some(0)) => "通过",
-                        _ => "未确认",
-                    };
-                    let line = format!("{check}：{result}");
-                    if !acc.checks.contains(&line) && acc.checks.len() < 6 {
-                        acc.checks.push(line);
-                    }
-                }
             }
             if generic_status(&acc.status) {
                 push_status(acc, out, "正在整理结果中");
@@ -635,7 +620,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
-        let text = crate::agent::job_loop::public_text(&text)
+        let text = text
             .lines()
             .map(one_line)
             .filter(|line| !line.is_empty())
@@ -656,11 +641,6 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     let name = raw_name.to_ascii_lowercase();
     let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
     let command = arg_str(data, "command").unwrap_or_default();
-    let check = if matches!(name, "bash" | "shell" | "powershell") {
-        check_command(&command)
-    } else {
-        None
-    };
     let label = match name {
         "sql" if arg_str(data, "query").is_some_and(|s| s.contains("todos")) => "待办同步",
         "sql" => "数据操作",
@@ -678,7 +658,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         {
             "浏览器检查"
         }
-        _ if check.is_some() => "测试",
+        "bash" | "shell" | "powershell" if is_check_command(&command) => "测试",
         _ => match tool_step(data) {
             "正在读文件中" => "读取文件",
             "正在搜索中" => "检索",
@@ -718,7 +698,6 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         name: safe_tool_name(&raw_name),
         keyword,
         path,
-        check,
         started: None,
     }
 }
@@ -828,7 +807,7 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-fn check_command(command: &str) -> Option<&'static str> {
+fn is_check_command(command: &str) -> bool {
     let command = effective_shell_command(command);
     let starts = |prefix: &str| {
         command == prefix
@@ -836,11 +815,10 @@ fn check_command(command: &str) -> Option<&'static str> {
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with("&&"))
     };
-    if ["cargo check", "cargo test"].iter().any(|c| starts(c)) {
-        Some("Cargo 检查")
-    } else if starts("node --check") {
-        Some("Node 语法检查")
-    } else if [
+    [
+        "cargo check",
+        "cargo test",
+        "node --check",
         "npm test",
         "npm run test",
         "npm run typecheck",
@@ -849,11 +827,6 @@ fn check_command(command: &str) -> Option<&'static str> {
     ]
     .iter()
     .any(|c| starts(c))
-    {
-        Some("npm 检查")
-    } else {
-        None
-    }
 }
 
 fn effective_shell_command(command: &str) -> String {
@@ -1101,11 +1074,6 @@ fn report_path(root: Option<&Path>, path: &str) -> Option<String> {
     };
     let relative = relative.to_str()?;
     safe_report_path(relative).then(|| relative.to_string())
-}
-
-fn with_changes(_acc: &Acc, text: String, _review: bool) -> String {
-    // 变更与验证已在正文中展示；不再在终稿尾部重复追加「Changes/验证」汇总。
-    text
 }
 
 fn leave_send(acc: &mut Acc, out: &mut Vec<Ev>) {
@@ -2409,22 +2377,19 @@ impl Engine {
         let mut result = result
             .and_then(|s| {
                 if opts.kind == "chat" {
-                    let text = crate::agent::job_loop::public_text(&s);
-                    if text.trim().is_empty() {
+                    if s.trim().is_empty() {
                         return Err("闲聊没有返回正文；未执行任何任务".into());
                     }
-                    Ok(text.trim().to_string())
+                    Ok(s.trim().to_string())
                 } else {
-                    Ok(with_changes(&acc, s, opts.kind == "review"))
+                    Ok(s)
                 }
             })
             .map_err(|s| {
-                if s == STOPPED {
+                if s == STOPPED || opts.kind == "compact" {
                     s
-                } else if opts.kind == "compact" {
-                    crate::agent::job_loop::public_text(&s)
                 } else {
-                    with_changes(&acc, technical_error(&s), false)
+                    technical_error(&s)
                 }
             });
         if abort && !self.rpc.dead.load(Ordering::SeqCst) {
