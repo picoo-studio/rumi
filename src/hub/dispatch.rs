@@ -3036,6 +3036,7 @@ mod tests {
 mod relay_record_tests {
     use super::super::types::HUB_CHAT_HOST;
     use super::*;
+    use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet, VecDeque};
 
     /// 临时数据目录造一个 hub：不碰 `~/.rumi`。`scheduling` 置真，拦住真去拉起执行。
@@ -3061,7 +3062,7 @@ mod relay_record_tests {
             room: VecDeque::new(),
             dms: HashMap::new(),
             contexts: HashMap::new(),
-            reviews: HashMap::new(),
+            legacy_review_receipts: HashMap::new(),
             jobs: HashMap::new(),
             mcp_configs: HashMap::new(),
             scheduling: true,
@@ -3093,6 +3094,83 @@ mod relay_record_tests {
                 acceptance: vec!["回读常量原文".into()],
             })
             .expect("工具建卡应成功")
+    }
+
+    #[tokio::test]
+    async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
+        let mut inner = scratch_inner("legacy-review-receipt");
+        let created = create(&mut inner, "回读样本", None);
+        let id = created["task_id"].as_str().unwrap();
+        let job = inner.jobs.get_mut(id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+        let output = "样本常量为 42。";
+        inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
+        let before = crate::dispatch_log::task::load(&inner.data, id).unwrap();
+        assert_eq!(before.delivery_result, output);
+        assert_eq!(before.status.as_str(), "paused");
+
+        let history_path = inner.data.join("hist.json");
+        let mut snapshot: Value =
+            serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
+        let receipt = json!({
+            "asker": "smc", "runner": "copilot", "goal": "回读样本",
+            "phase": "done", "result": output, "review_id": "",
+        });
+        snapshot["reviews"] = json!({ (id): receipt });
+        std::fs::write(&history_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        (
+            inner.room,
+            inner.dms,
+            inner.contexts,
+            inner.legacy_review_receipts,
+        ) = super::super::load_disk(&inner.data);
+
+        let data = inner.data.clone();
+        let hub = std::sync::Arc::new(tokio::sync::Mutex::new(inner));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let conn = tokio::spawn(super::super::handle(server, hub.clone()));
+        rumi_core::wire::write_msg(
+            &mut client,
+            &ClientMsg::Join {
+                name: "smc".into(),
+                token: String::new(),
+                agent: false,
+                editor: false,
+                silent: false,
+                device: String::new(),
+                client_kind: Default::default(),
+                session: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rumi_core::wire::read_msg::<ServerMsg>(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!matches!(reply, ServerMsg::Err { .. }));
+        {
+            let state = hub.lock().await;
+            assert!(state.jobs.is_empty(), "reconnect replayed an old review");
+            state.try_save().unwrap();
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(history_path).unwrap()).unwrap();
+        assert_eq!(saved["reviews"], snapshot["reviews"]);
+        let after = crate::dispatch_log::task::load(&data, id).unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.delivery_result, output);
+        assert_eq!(after.jobs, [id]);
+        drop(client);
+        conn.await.unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[tokio::test]
@@ -3220,8 +3298,10 @@ mod relay_record_tests {
 
             let card = crate::dispatch_log::task::load(&inner.data, id).unwrap();
             assert_eq!(card.jobs, [id]);
-            assert!(inner.reviews.is_empty());
-            assert!(inner.jobs.is_empty(), "unexpected follow-up job for {output}");
+            assert!(
+                inner.jobs.is_empty(),
+                "unexpected follow-up job for {output}"
+            );
             let expected = match (verified, phase) {
                 (true, _) => {
                     assert_eq!(card.status.as_str(), "done");

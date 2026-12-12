@@ -2466,22 +2466,6 @@ impl Inner {
         );
     }
 
-    pub(super) fn ack_review(&mut self, job: &Job) {
-        if !self
-            .reviews
-            .get(&job.review_of)
-            .is_some_and(|event| event.review_id == job.id)
-        {
-            return;
-        }
-        let event = self.reviews.remove(&job.review_of).unwrap();
-        if let Err(error) = self.try_save() {
-            let asker = event.asker.clone();
-            self.reviews.insert(job.review_of.clone(), event);
-            self.review_error(&asker, &format!("回传确认保存失败：{error}"));
-        }
-    }
-
     fn review_has_pending_gate(&self, source: &str) -> bool {
         crate::dispatch_log::task::owner(&self.data, source)
             .is_some_and(|id| self.task_has_pending_gate(&id))
@@ -2512,124 +2496,11 @@ impl Inner {
                 return false;
             }
         }
-        let mut changed = !removed.is_empty();
+        let changed = !removed.is_empty();
         for job in removed {
             self.archive(&job, "blocked", "原任务待决问题未回答，自动收回评审");
         }
-        let sources: Vec<_> = self
-            .reviews
-            .keys()
-            .filter(|source| self.review_has_pending_gate(source))
-            .cloned()
-            .collect();
-        for source in sources {
-            let event = self.reviews.remove(&source).unwrap();
-            if let Err(error) = self.try_save() {
-                self.reviews.insert(source, event.clone());
-                self.review_error(&event.asker, &format!("待决评审清理失败：{error}"));
-            } else {
-                changed = true;
-            }
-        }
         changed
-    }
-
-    // Drain reviews saved by older Hubs; new results go directly to the requester.
-    pub(super) fn deliver_reviews(&mut self) {
-        self.retire_pending_reviews();
-        if self.reviews.is_empty() || self.runner_host(RUMI).is_none() {
-            return;
-        }
-        let rows = crate::dispatch_log::query(
-            &self.data,
-            &crate::dispatch_log::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        for (source, event) in self.reviews.clone() {
-            if let Some(reason) = crate::agent::job_loop::guard_reason(&event.result) {
-                self.record_guard_notice(&source, &event.runner, &reason);
-                self.reviews.remove(&source);
-                if let Err(error) = self.try_save() {
-                    let asker = event.asker.clone();
-                    self.reviews.insert(source, event);
-                    self.review_error(&asker, &format!("守卫回传事件清理失败：{error}"));
-                }
-                continue;
-            }
-            if self.review_has_pending_gate(&source) {
-                continue;
-            }
-            if let Some(review_id) = self
-                .jobs
-                .values()
-                .find(|job| job.review_of == source)
-                .map(|job| job.id.clone())
-            {
-                if event.review_id != review_id {
-                    self.reviews.get_mut(&source).unwrap().review_id = review_id;
-                    if let Err(error) = self.try_save() {
-                        self.reviews.get_mut(&source).unwrap().review_id = event.review_id.clone();
-                        self.review_error(&event.asker, &format!("回传关联保存失败：{error}"));
-                    }
-                }
-                continue;
-            }
-            if self.jobs.contains_key(&event.review_id) {
-                continue;
-            }
-            if rows.iter().any(|row| {
-                row.id == event.review_id
-                    && (matches!(row.phase.as_str(), "accepted" | "blocked" | "cleared")
-                        || (row.phase == "handoff"
-                            && rows.iter().any(|child| child.parent == row.id))
-                        || row.result == STOPPED)
-            }) {
-                self.reviews.remove(&source);
-                self.save();
-                continue;
-            }
-            if !event.review_id.is_empty() {
-                crate::dispatch_log::persist_meta(
-                    &self.data,
-                    &event.review_id,
-                    "",
-                    "",
-                    "error",
-                    "",
-                    "断线取消",
-                    now_ms(),
-                    "",
-                    "",
-                    "",
-                    "",
-                );
-            }
-            let text = serde_json::json!({
-                "event": "task_result", "source_id": source, "from": event.runner,
-                "asker": event.asker,
-                "runner": event.runner, "goal": event.goal, "status": event.phase,
-                "result": event.result,
-            })
-            .to_string();
-            let mut flags = AskFlags::task(None);
-            flags.parent = source.clone();
-            flags.task = true;
-            flags.managed = crate::dispatch_log::query(
-                &self.data,
-                &crate::dispatch_log::JobQuery {
-                    id: Some(source.clone()),
-                    limit: 1,
-                },
-            )
-            .iter()
-            .any(|row| row.kind == "managed_task");
-            flags.edit = self.editors.contains(&event.asker);
-            flags.review_of = source;
-            flags.goal = Some(event.goal);
-            self.assign(RUMI, Scope::Room, &event.asker, None, text, flags);
-        }
     }
 
     pub(super) fn note(&mut self, text: &str) {
@@ -3071,7 +2942,6 @@ impl Inner {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
-        let review_of = flags.review_of.clone();
         self.jobs.insert(
             job_id.clone(),
             Job {
@@ -3122,20 +2992,6 @@ impl Inner {
                 },
             );
             return Err(message);
-        }
-        if let Some(event) = self.reviews.get_mut(&review_of) {
-            let previous = event.review_id.clone();
-            event.review_id = job_id.clone();
-            if let Err(error) = self.try_save() {
-                self.jobs.remove(&job_id);
-                if let Err(message) = self.save_queue() {
-                    self.review_error(asker, &message);
-                }
-                self.reviews.get_mut(&review_of).unwrap().review_id = previous;
-                let message = format!("回传投递保存失败：{error}");
-                self.review_error(asker, &message);
-                return Err(message);
-            }
         }
         if let Some(acceptance) = flags.create_acceptance {
             let job = &self.jobs[&job_id];
@@ -3570,7 +3426,6 @@ impl Inner {
             };
             let runner = job.runner.clone();
             self.archive(&job, "paused", &text);
-            self.ack_review(&job);
             let ts = now_ms();
             self.publish(
                 &ServerMsg::Prog {
@@ -3629,7 +3484,6 @@ impl Inner {
         let runner = job.runner.clone();
         if stop && !job.chat && !job.submission_id.starts_with("manual-continue:") {
             self.emit_terminal(&job, phase, text);
-            self.ack_review(&job);
             self.promote(&runner);
             return;
         }
@@ -3734,7 +3588,6 @@ impl Inner {
         }
         if !job.review_of.is_empty() && self.review_has_pending_gate(&job.review_of) {
             self.archive(&job, "blocked", "原任务待决问题未回答，忽略迟到评审");
-            self.ack_review(&job);
             self.promote(&job.runner);
             return;
         }
@@ -3786,7 +3639,6 @@ impl Inner {
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
-            self.ack_review(&job);
             self.promote(&job.runner);
             return;
         }
@@ -3816,7 +3668,6 @@ impl Inner {
                 if reported == Phase::Done {
                     self.retire_superseded_queued_jobs(&job);
                 }
-                self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Accept => {
                 let shown = terminal_line(&job, &full, "已验收");
@@ -3834,7 +3685,6 @@ impl Inner {
                     }
                     self.retire_superseded_queued_jobs(&job);
                 }
-                self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Blocked { reason } => {
                 let duplicate = !job.review_of.is_empty()
@@ -3849,7 +3699,6 @@ impl Inner {
                     .any(|row| row.phase == "blocked");
                 if duplicate {
                     self.archive(&job, "blocked", &reason);
-                    self.ack_review(&job);
                     self.promote(&runner);
                     return;
                 }
@@ -3858,7 +3707,6 @@ impl Inner {
                 if let Some(task_id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
                     self.stop_chain_on_pending_gate(&task_id, &job.id);
                 }
-                self.ack_review(&job);
             }
         }
         self.promote(&runner);

@@ -199,17 +199,6 @@ pub(super) fn interactive(data: &Path, job: &Job) -> bool {
     (job.chat || job.foreground) && !carded(data, job)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct ReviewEvent {
-    pub(super) asker: String,
-    pub(super) runner: String,
-    pub(super) goal: String,
-    pub(super) result: String,
-    pub(super) phase: String,
-    #[serde(default)]
-    pub(super) review_id: String,
-}
-
 /// One live socket. The map key is the person's name for the seat that holds it,
 /// or `/{name}/{device}` for another device of that person.
 pub(super) struct Seat {
