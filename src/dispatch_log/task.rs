@@ -410,7 +410,6 @@ pub struct PendingContinuation {
     pub text: String,
     pub ready_at_ms: u64,
     pub watch: Option<String>,
-    pub relay_path: Vec<String>,
     pub edit: bool,
     pub rumi: bool,
     pub review_of: String,
@@ -463,8 +462,6 @@ pub struct TaskRecord {
     pub(crate) delivery_job: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) delivery_result: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) auto_verified_job: String,
     /// Commit sha reported by executor output (RUMI_COMMIT marker).
     pub commit_sha: String,
     /// Files reported with commit sha.
@@ -2631,17 +2628,11 @@ pub(crate) fn on_job_with_acceptance(
                 && rec.status == TaskStatus::Running
             {
                 if let Some(results) = literal_delivery_results(&rec, ev) {
-                    if results.iter().all(|result| result.result == "pass") {
-                        rec.auto_verified_job = ev.id.to_string();
-                    }
                     auto_verified = results.len();
                     rec.acceptance_result = results;
                 } else if !rec.verification_repair_attempted {
                     let mut results = std::mem::take(&mut rec.acceptance_result);
                     auto_verified = fill_delivery_checks(&rec, &mut results).len();
-                    if auto_verified > 0 && acceptance_error(&rec.acceptance, &results).is_none() {
-                        rec.auto_verified_job = ev.id.to_string();
-                    }
                     rec.acceptance_result = results;
                 }
             }
@@ -3274,6 +3265,7 @@ pub fn validate_plan_results(
 }
 
 /// 写入任务的官方验收结论，供完成门禁使用。空列表表示清除已有结论。
+#[cfg(test)]
 pub fn apply_acceptance_results(
     data: &Path,
     task_id: &str,

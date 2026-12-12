@@ -1666,7 +1666,6 @@ impl Inner {
             if let Some(job) = related.iter().rev().find(|job| job.life == Life::Inflight) {
                 flags.parent = job.id.clone();
                 flags.watch = job.watch.clone();
-                flags.relay_path = job.relay_path.clone();
                 flags.edit = job.edit;
                 flags.rumi = job.rumi;
             } else {
@@ -3095,7 +3094,6 @@ impl Inner {
                 edit: flags.edit,
                 rumi: flags.rumi,
                 watch: flags.watch,
-                relay_path: flags.relay_path,
                 parent: flags.parent,
                 task: flags.task,
                 review_of: flags.review_of,
@@ -3816,9 +3814,6 @@ impl Inner {
                     gateway_diag.clone(),
                 );
                 if reported == Phase::Done {
-                    if job.scope == Scope::Room {
-                        self.relay_answer(&job, &full);
-                    }
                     self.retire_superseded_queued_jobs(&job);
                 }
                 self.ack_review(&job);
@@ -3836,9 +3831,6 @@ impl Inner {
                     if job.task {
                         self.archive(&job, "accepted", "");
                         self.tell(&job, Phase::Accepted, &shown);
-                    }
-                    if job.scope == Scope::Room {
-                        self.relay_answer(&job, &full);
                     }
                     self.retire_superseded_queued_jobs(&job);
                 }
@@ -4102,66 +4094,6 @@ impl Inner {
                 task_id: String::new(),
             },
         );
-    }
-
-    fn relay_answer(&mut self, job: &Job, text: &str) {
-        let Some(address) = text.trim_start().strip_prefix('@') else {
-            return;
-        };
-        let mut names = self.agents();
-        names.extend(["rumi".to_string(), "llm".to_string()]);
-        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-        names.dedup();
-        let separator = |c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c);
-        let Some((target, body)) = names.iter().find_map(|name| {
-            let rest = address.strip_prefix(name.as_str())?;
-            if !rest.is_empty() && !rest.starts_with(separator) {
-                return None;
-            }
-            let target = if rumi_core::protocol::is_rumi(name) {
-                RUMI
-            } else {
-                name
-            };
-            Some((target.to_string(), rest.trim_start_matches(separator)))
-        }) else {
-            return;
-        };
-        let sender = shown_runner(job);
-        if body.is_empty() {
-            return;
-        }
-        if target == sender {
-            self.record_guard(job, "同一链路不重复调用 agent");
-            return;
-        }
-        if target == RUMI && !job.rumi && job.task {
-            return;
-        }
-        if job.relay_path.contains(&target) {
-            self.record_guard(job, "同一链路不重复调用 agent");
-            return;
-        }
-        if self.runner_host(&target).is_none() {
-            self.note(&format!(
-                "{sender} → {target} 未派发：{}",
-                crate::agent::backends::offline_reason(&target)
-            ));
-            return;
-        }
-        let mut relay_path = job.relay_path.clone();
-        relay_path.push(sender.clone());
-        let mut flags = AskFlags::task(None);
-        flags.relay_path = relay_path;
-        flags.parent = job.id.clone();
-        flags.task = job.task;
-        flags.managed = job.managed;
-        self.note_tagged(
-            &dispatch_notice(&sender, body),
-            rumi_core::protocol::TAG_DISPATCH,
-            &job.id,
-        );
-        self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags);
     }
 
     /// `lane`：终态的调用方带上 job 离开 jobs 表之前的 lane 判定，别指望这里再查一次表。

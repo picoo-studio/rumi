@@ -361,7 +361,6 @@ impl Inner {
             }
             let mut flags = AskFlags::task(pending.watch.clone());
             flags.parent = pending.parent.clone();
-            flags.relay_path = pending.relay_path.clone();
             flags.edit = pending.edit;
             flags.rumi = pending.rumi;
             flags.review_of = pending.review_of.clone();

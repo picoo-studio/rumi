@@ -14,7 +14,6 @@ pub(super) struct AskFlags {
     pub(super) images: Vec<Image>,
     /// Silent dispatcher that should also receive DM progress.
     pub(super) watch: Option<String>,
-    pub(super) relay_path: Vec<String>,
     pub(super) parent: String,
     pub(super) task: bool,
     pub(super) review_of: String,
@@ -38,7 +37,6 @@ impl AskFlags {
             rumi: false,
             images: Vec::new(),
             watch,
-            relay_path: Vec::new(),
             parent: String::new(),
             task: false,
             review_of: String::new(),
@@ -101,7 +99,6 @@ pub(super) struct Job {
     pub(super) rumi: bool,
     /// Silent session to also receive this job's DM progress. Not a peer.
     pub(super) watch: Option<String>,
-    pub(super) relay_path: Vec<String>,
     pub(super) parent: String,
     pub(super) task: bool,
     pub(super) review_of: String,

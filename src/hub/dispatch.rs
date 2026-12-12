@@ -3166,11 +3166,11 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn copilot_reports_directly_without_automatically_dispatching_review() {
+    fn copilot_reports_directly_without_automatically_dispatching_another_job() {
         let check = "点检实物标签上的序列号";
         for (verified, phase, output) in [
             (true, Phase::Done, "序列号是 SN-42"),
-            (true, Phase::Done, "@rumi 序列号是 SN-43"),
+            (true, Phase::Done, "@codex 序列号是 SN-43"),
             (false, Phase::Done, "序列号待核对"),
             (false, Phase::Error, "扫码器离线"),
         ] {
@@ -3179,6 +3179,12 @@ mod relay_record_tests {
                 .clients
                 .insert("copilot".into(), super::super::outbox::Outbox::new());
             inner.agents.insert("copilot".into());
+            inner
+                .clients
+                .insert("codex".into(), super::super::outbox::Outbox::new());
+            inner.agents.insert("codex".into());
+            assert!(inner.agents().iter().any(|agent| agent == "codex"));
+            assert!(inner.runner_host("codex").is_some());
             let created = inner
                 .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
                     text: format!("读取序列号：{output}"),
@@ -3215,7 +3221,7 @@ mod relay_record_tests {
             let card = crate::dispatch_log::task::load(&inner.data, id).unwrap();
             assert_eq!(card.jobs, [id]);
             assert!(inner.reviews.is_empty());
-            assert!(inner.jobs.values().all(|job| job.review_of.is_empty()));
+            assert!(inner.jobs.is_empty(), "unexpected follow-up job for {output}");
             let expected = match (verified, phase) {
                 (true, _) => {
                     assert_eq!(card.status.as_str(), "done");
