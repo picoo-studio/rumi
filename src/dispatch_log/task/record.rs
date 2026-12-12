@@ -236,7 +236,7 @@ fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
         {
             continue;
         }
-        let open = redact_sensitive_url(url);
+        let open = crate::links::without_sensitive_query(url).to_string();
         let (kind, label, r#ref) = if open.starts_with("ws://") || open.starts_with("wss://") {
             (
                 "aide".to_string(),
@@ -273,27 +273,6 @@ fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
         );
     }
     links
-}
-
-fn redact_sensitive_url(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    let sensitive = query.split('&').any(|pair| {
-        let key = pair
-            .split_once('=')
-            .map(|(key, _)| key)
-            .unwrap_or(pair)
-            .to_ascii_lowercase();
-        ["token", "secret", "sig", "signature", "auth", "key"]
-            .iter()
-            .any(|needle| key.contains(needle))
-    });
-    if sensitive {
-        base.to_string()
-    } else {
-        url.to_string()
-    }
 }
 
 pub(super) fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {

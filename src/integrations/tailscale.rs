@@ -10,6 +10,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use crate::process_util::clip_output;
+
 fn run_status() -> Result<Value, String> {
     let output = Command::new("tailscale")
         .args(["status", "--json"])
@@ -347,7 +349,7 @@ fn ssh_result(target: &str, output: Output) -> Result<Value, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (category, message) = ssh_error_category(&stderr);
     if !output.status.success() || category == "tailscale_check_required" {
-        let stdout = clip_utf8(&output.stdout, 4000);
+        let stdout = clip_output(&output.stdout, 4000);
         let (category, message) =
             if output.status.code() == Some(255) || category == "tailscale_check_required" {
                 (category, message)
@@ -365,8 +367,8 @@ fn ssh_result(target: &str, output: Output) -> Result<Value, String> {
     }
     Ok(json!({
         "target": target,
-        "stdout": clip_utf8(&output.stdout, 12000),
-        "stderr": clip_utf8(&output.stderr, 4000),
+        "stdout": clip_output(&output.stdout, 12000),
+        "stderr": clip_output(&output.stderr, 4000),
         "exit_code": output.status.code()
     }))
 }
@@ -476,15 +478,6 @@ fn node_summary(node: &Value) -> Value {
         "user": node.get("User").and_then(Value::as_str).unwrap_or(""),
         "tailscale_ips": node.get("TailscaleIPs").cloned().unwrap_or_else(|| json!([])),
     })
-}
-
-fn clip_utf8(bytes: &[u8], max_chars: usize) -> String {
-    let text = String::from_utf8_lossy(bytes).trim().to_string();
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let head: String = text.chars().take(max_chars).collect();
-    format!("{head}...(truncated)")
 }
 
 #[cfg(test)]

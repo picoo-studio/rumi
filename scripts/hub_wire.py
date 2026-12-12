@@ -8,6 +8,7 @@ import sys
 import time
 
 RUMI = os.path.expanduser("~/.rumi")
+DIAL_WAIT = 6.0
 
 
 def die(msg, code=1):
@@ -16,6 +17,7 @@ def die(msg, code=1):
 
 
 def local_hub():
+    """Return the local Hub address and its launch metadata."""
     try:
         with open(os.path.join(RUMI, "hub.json")) as f:
             info = json.load(f)
@@ -39,8 +41,10 @@ def read_token(explicit):
 
 
 class Link:
+    """Hub frames: little-endian 4-byte length followed by JSON."""
+
     def __init__(self, host, port):
-        self.sock = socket.create_connection((host, port), timeout=6.0)
+        self.sock = socket.create_connection((host, port), timeout=DIAL_WAIT)
         self.sock.settimeout(1.0)
         self.buf = b""
 

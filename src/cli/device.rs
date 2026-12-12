@@ -4,6 +4,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use crate::process_util::clip_output;
+
 pub(crate) async fn entry(args: &[String]) -> i32 {
     let mut action = "sync";
     let mut subaction = "";
@@ -272,7 +274,7 @@ fn run_status() -> Result<Value, String> {
         .output()
         .map_err(|e| format!("执行 tailscale status 失败: {e}"))?;
     if !output.status.success() {
-        let stderr = clip_utf8(&output.stderr, 2000);
+        let stderr = clip_output(&output.stderr, 2000);
         let code = output
             .status
             .code()
@@ -316,13 +318,4 @@ fn node_label(node: &Value) -> Option<String> {
     };
     let normalized = crate::client::device::normalize_device(candidate);
     (!normalized.is_empty()).then_some(normalized)
-}
-
-fn clip_utf8(bytes: &[u8], max_chars: usize) -> String {
-    let text = String::from_utf8_lossy(bytes).trim().to_string();
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let head: String = text.chars().take(max_chars).collect();
-    format!("{head}...(truncated)")
 }

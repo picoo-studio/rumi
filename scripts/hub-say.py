@@ -28,7 +28,7 @@ hub 只把它记进房间历史并广播（src/hub/dispatch.rs 的 say 分支）
 import json
 import sys
 
-from hub_wire import Link, die, join, local_hub, read_token
+from hub_wire import Link, RUMI, die, join, local_hub, read_token
 
 DRAIN = 2.0
 

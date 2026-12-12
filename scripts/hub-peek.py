@@ -23,7 +23,7 @@ import json
 import sys
 import time
 
-from hub_wire import Link, die, join, local_hub, read_token
+from hub_wire import Link, RUMI, die, join, local_hub, read_token
 
 DRAIN = 3.0
 

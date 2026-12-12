@@ -1583,16 +1583,6 @@ impl Inner {
                     task_id: job_id.clone(),
                 });
             }
-            // 同一 session 已有一轮对话在跑：不再让新消息排队等它，先把那一轮快照成
-            // 任务卡让位，新消息立刻另起一轮。让位不成立时才回到「插进那一轮」。
-            if let Some(job_id) = self.running_chat_job(runner, scope, who, to.as_deref()) {
-                if self.yield_chat_lane(&job_id, who, &text).is_none() {
-                    self.attach_chat_followup(&job_id, who, &text);
-                    return Ok(StartIndependentOutcome::Created {
-                        task_id: job_id.clone(),
-                    });
-                }
-            }
         }
         let merge_runner = if runner.contains('/') {
             runner
@@ -2780,125 +2770,27 @@ impl Inner {
             .map(str::to_string)
     }
 
-    /// 同一 session（房间或同一条私信）里占着对话 lane 的 job。
-    ///
-    /// 对话线与交互线互斥（scheduler 的 `等待对话任务`），两条都算「占着 lane」，
-    /// 所以让位要认出 chat 与 foreground 两种。
-    fn running_chat_job(
+    /// Do not inject a different person's input under the active job's identity.
+    pub(super) fn running_session_job(
         &self,
         runner: &str,
         scope: Scope,
-        who: &str,
+        asker: &str,
         to: Option<&str>,
-    ) -> Option<String> {
-        let peer = to.unwrap_or_default();
+        exclude: Option<&str>,
+    ) -> Option<&Job> {
         self.jobs
             .values()
             .filter(|job| {
-                (job.chat || job.foreground)
-                    && job.scope == scope
-                    && job.life == Life::Inflight
+                job.life == Life::Inflight
+                    && Some(job.id.as_str()) != exclude
                     && job.runner == runner
-                    && match scope {
-                        Scope::Room => job.to.is_none(),
-                        Scope::Dm => {
-                            job.to.as_deref() == to && (job.asker == who || job.asker == peer)
-                        }
-                    }
+                    && job.scope == scope
+                    && job.asker == asker
+                    && job.to.as_deref() == to
+                    && interactive(&self.data, job)
             })
             .min_by_key(|job| job.seq)
-            .map(|job| job.id.clone())
-    }
-
-    /// 对话 lane 让位：把在跑的那一轮快照成任务卡，写入权转给它，老 job 在工具边界收口。
-    ///
-    /// 返回接管写入权的任务卡号；`None` 表示这次不让位（调用方照旧把新消息插进那一轮）。
-    pub(super) fn yield_chat_lane(
-        &mut self,
-        job_id: &str,
-        who: &str,
-        new_text: &str,
-    ) -> Option<String> {
-        // 同一轮只让位一次：第二次新消息照常插追问，不重复建卡。
-        if let Some(card_id) = self.yield_cards.get(job_id) {
-            return Some(card_id.clone());
-        }
-        let old = self.jobs.get(job_id)?.clone();
-        if old.life != Life::Inflight {
-            return None;
-        }
-        let lines = crate::dispatch_log::task::tool_event_lines(&self.data, job_id);
-        let facts = super::lane_yield::landed_facts(&lines);
-        let body = super::lane_yield::card_body(&super::lane_yield::LaneSnapshot {
-            goal: &old.text,
-            facts: &facts,
-            new_message: new_text,
-        });
-        let runner = if old.rumi || rumi_core::protocol::is_rumi(&old.runner) {
-            old.runner.clone()
-        } else {
-            RUMI.to_string()
-        };
-        let mut flags = AskFlags::task(None);
-        flags.task = true;
-        flags.managed = true;
-        flags.chat = false;
-        flags.submission_id = format!("{}{job_id}", super::lane_yield::SUBMISSION_PREFIX);
-        let card_id = self.assign(&runner, old.scope, who, None, body, flags)?;
-        // 交接卡先停一步（planned，不 queued）：老 job 手上的工具调用还在跑，
-        // 这一卡立刻开跑就是两轮并发做同一件事（实测：AIDE 里建出两个会话）。
-        // 释放交给 `release_yielded_cards`，判据只看「老 job 还在不在跑」。
-        if let Some(mut record) = crate::dispatch_log::task::load(&self.data, &card_id) {
-            record.title = super::lane_yield::card_title(&old.text);
-            record.status = crate::dispatch_log::task::TaskStatus::Planned;
-            record.result = "等待被让位的那一轮收口（工具边界停一步），收口后自动开跑".into();
-            record.acceptance =
-                vec!["按交接正文里的落点核对现状，接着做完未完成部分，给出可核对结论".to_string()];
-            if record.steps.is_empty() {
-                record.steps = vec![rumi_core::protocol::TaskStep {
-                    n: 1,
-                    title: "接续被让位的那一轮：先核对事实落点，再继续未完成的部分".into(),
-                    status: rumi_core::protocol::StepStatus::Pending,
-                    ..Default::default()
-                }];
-            }
-            if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
-                crate::log_err(
-                    &self.data,
-                    &format!("让位交接卡写入失败 {card_id}: {error}"),
-                );
-            }
-        }
-        self.yield_cards.insert(job_id.to_string(), card_id.clone());
-        let receipt = format!("上一件事已转任务 {card_id}，结论会回到这里");
-        let yield_id = format!("{}{card_id}", rumi_core::protocol::YIELD_ID_PREFIX);
-        if old.host == HUB_CHAT_HOST {
-            crate::agent::followup::push(job_id, &yield_id, &receipt);
-        } else {
-            self.send_to(
-                &old.host,
-                &ServerMsg::Followup {
-                    job_id: job_id.to_string(),
-                    id: yield_id,
-                    text: receipt.clone(),
-                },
-            );
-        }
-        if old.scope == Scope::Room {
-            self.note_tagged(&receipt, rumi_core::protocol::TAG_DISPATCH, &card_id);
-        } else {
-            self.send_person(
-                who,
-                &ServerMsg::Sys {
-                    text: receipt,
-                    ts: now_ms(),
-                    tag: rumi_core::protocol::TAG_DISPATCH.into(),
-                    task_id: card_id.clone(),
-                },
-            );
-        }
-        self.publish_tasks();
-        Some(card_id)
     }
 
     /// 让位交接卡的释放：被让位的那一轮真的收口了才把卡放出去。
@@ -2995,7 +2887,7 @@ impl Inner {
             .ok()
     }
 
-    fn assign_checked(
+    pub(super) fn assign_checked(
         &mut self,
         runner: &str,
         scope: Scope,
@@ -3044,6 +2936,21 @@ impl Inner {
         } else {
             runner.trim()
         };
+        if flags.chat
+            && !flags.task
+            && !flags.managed
+            && flags.watch.is_none()
+            && flags.parent.is_empty()
+            && flags.images.is_empty()
+        {
+            if let Some(id) = self
+                .running_session_job(runner, scope, asker, to.as_deref(), None)
+                .map(|job| job.id.clone())
+            {
+                self.attach_chat_followup(&id, asker, &text);
+                return Ok(id);
+            }
+        }
         let host = match self.runner_host(runner) {
             Some(host) => host,
             None => {
@@ -3688,7 +3595,6 @@ impl Inner {
                     };
                     let job = self.jobs.remove(job_id).expect("inflight job");
                     self.followups.remove(job_id);
-                    self.yield_cards.remove(job_id);
                     self.emit_terminal_as(
                         &job,
                         Phase::Error,
@@ -3742,8 +3648,6 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
-        // 这一轮已经收口，让位记录不再需要：交接卡自己会活下去。
-        self.yield_cards.remove(&job.id);
         let gateway_archive_detail = gateway_diag
             .as_ref()
             .filter(|_| phase == Phase::Error)
