@@ -220,21 +220,12 @@ pub(super) async fn run_plain(
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
     let rec = turn_rec_with_relay(&job, relay.clone());
-    let prompt = match llm::prompt_for(
-        "",
+    let prompt = llm::prompt_for(
         job.scope,
         &job.asker,
         &prompt_text(&job.text),
         &job.transcript,
-        allow_tools,
-        false,
-    ) {
-        Ok(prompt) => prompt,
-        Err(e) => {
-            finish(&net, &job, Err(e)).await;
-            return;
-        }
-    };
+    );
     let prompt_log = None;
     let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
     attach_session(&mut opts, &job);
@@ -280,7 +271,6 @@ pub(super) async fn run_rumi(
     if run_native_aide_card(&job, &net, cancel.clone()).await {
         return;
     }
-    let agent = String::new();
     let asked = if job.chat {
         job.text.clone()
     } else {
@@ -289,7 +279,6 @@ pub(super) async fn run_rumi(
     let prior = job.prior.clone();
     let rec = turn_rec_with_relay(&job, relay);
     bot_turn(
-        &agent,
         &job,
         &net,
         bin,
@@ -665,7 +654,6 @@ mod aide_tests {
 }
 
 pub(super) async fn bot_turn(
-    agent: &str,
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
     bin: std::path::PathBuf,
@@ -691,16 +679,10 @@ pub(super) async fn bot_turn(
             return;
         }
     };
-    let prompt = match if chat {
-        Ok::<String, String>(asked.to_string())
+    let prompt = if chat {
+        asked.to_string()
     } else {
-        bot_prompt(agent, job, asked)
-    } {
-        Ok(prompt) => prompt,
-        Err(e) => {
-            finish(net, job, Err(e)).await;
-            return;
-        }
+        llm::prompt_for(job.scope, &job.asker, asked, &job.transcript)
     };
     let allow_tools = match resolve_rumi_tool_access(job, chat, seat_can_edit, seat_tools_enabled) {
         Ok(value) => value,
@@ -795,19 +777,6 @@ pub(super) async fn chat_route(
         return Ok(true);
     }
     Ok(false)
-}
-
-pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
-    let _ = agent;
-    llm::prompt_for(
-        agent,
-        job.scope,
-        &job.asker,
-        asked,
-        &job.transcript,
-        (job.edit || job.task) && !job.foreground && !job.chat,
-        false,
-    )
 }
 
 pub(super) fn turn_rec_with_relay(

@@ -2832,7 +2832,7 @@ impl Inner {
         }
         self.yield_cards.insert(job_id.to_string(), card_id.clone());
         let receipt = format!("上一件事已转任务 {card_id}，结论会回到这里");
-        let yield_id = format!("{}{card_id}", super::lane_yield::YIELD_ID_PREFIX);
+        let yield_id = format!("{}{card_id}", rumi_core::protocol::YIELD_ID_PREFIX);
         if old.host == HUB_CHAT_HOST {
             crate::agent::followup::push(job_id, &yield_id, &receipt);
         } else {

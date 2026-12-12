@@ -1955,6 +1955,9 @@ fn is_unknown_kind(kind: &ClientKind) -> bool {
     *kind == ClientKind::Unknown
 }
 
+/// `ServerMsg::Followup` IDs with this prefix transfer the turn's write access to a task.
+pub const YIELD_ID_PREFIX: &str = "yield:";
+
 /// Runner text for `/stop`. Hub treats this as cancel, not a copilot failure.
 pub const STOPPED: &str = "已停止";
 

@@ -12,6 +12,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::gateway_prompt::system_prompt;
+use super::inbox::TurnInboxGuard;
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::ChatConfig;
 use crate::agent::mid_compact::{summarize_or_cancel, Followups, MidCompactHook};
@@ -161,9 +162,8 @@ pub(crate) async fn run(
     };
     // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
     // 计划回执同口径：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
-    let followups = Followups::for_job(opts.source_job_id.clone(), opts.source_job_id.clone());
-    let _inbox = InboxGuard(followups.job_id());
-    let _notice_inbox = PlanNoticeGuard(opts.source_job_id.clone());
+    let followups = Followups::for_job(opts.source_job_id.clone());
+    let _inbox = TurnInboxGuard(opts.source_job_id.as_deref());
     let checkpoint = data.and_then(|dir| {
         if opts.history_key.is_empty() && opts.asker.is_empty() {
             None
@@ -324,28 +324,6 @@ pub(crate) async fn run(
                 }
                 return Err(message);
             }
-        }
-    }
-}
-
-/// 本轮结束时清掉该 job 的追问收件箱；没来得及插入的由 hub 另行续跑。
-struct InboxGuard(Option<String>);
-
-impl Drop for InboxGuard {
-    fn drop(&mut self) {
-        if let Some(job_id) = &self.0 {
-            crate::agent::followup::clear(job_id);
-        }
-    }
-}
-
-/// 本轮结束就丢掉没插入的计划回执：计划属于本轮，旧原因下一轮不再成立。
-struct PlanNoticeGuard(Option<String>);
-
-impl Drop for PlanNoticeGuard {
-    fn drop(&mut self) {
-        if let Some(job_id) = &self.0 {
-            crate::agent::plan_notice::clear(job_id);
         }
     }
 }

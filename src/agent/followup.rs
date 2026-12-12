@@ -8,11 +8,11 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use super::inbox::Inbox;
+use rumi_core::protocol::YIELD_ID_PREFIX;
+
 /// 执行端回报“已插入”的任务事件动作名。
 pub(crate) const INJECTED_ACTION: &str = "followup_injected";
-
-/// 让位信号在追问通道里的 id 前缀；与 hub 侧 `lane_yield::YIELD_ID_PREFIX` 同值。
-pub(crate) const YIELD_ID_PREFIX: &str = "yield:";
 
 /// 收口时回给 rig 循环的原因前缀：rig 循环看到它就把这一轮按「已让位」收尾，
 /// 不再当失败重试。
@@ -24,8 +24,7 @@ pub(crate) struct Followup {
     pub text: String,
 }
 
-static INBOX: LazyLock<Mutex<HashMap<String, Vec<Followup>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static INBOX: Inbox<Followup> = Inbox::new();
 
 /// job → 接管写入权的任务卡。收到让位即写，直到进程退出。
 static YIELDS: LazyLock<Mutex<HashMap<String, String>>> =
@@ -45,12 +44,7 @@ pub(crate) fn push(job_id: &str, id: &str, text: &str) {
     if text.trim().is_empty() {
         return;
     }
-    let mut inbox = INBOX.lock().unwrap();
-    let list = inbox.entry(job_id.to_string()).or_default();
-    if list.iter().any(|item| item.id == id) {
-        return;
-    }
-    list.push(Followup {
+    INBOX.push(job_id, |item| item.id == id, || Followup {
         id: id.to_string(),
         text: text.to_string(),
     });
@@ -58,10 +52,7 @@ pub(crate) fn push(job_id: &str, id: &str, text: &str) {
 
 /// 取走该 job 尚未插入的追问。
 pub(crate) fn drain(job_id: &str) -> Vec<Followup> {
-    if job_id.is_empty() {
-        return Vec::new();
-    }
-    INBOX.lock().unwrap().remove(job_id).unwrap_or_default()
+    INBOX.drain(job_id)
 }
 
 /// hub 让位：本 job 的这一轮在下一次工具调用边界收口，文件写入权转给 `card_id`。
@@ -86,11 +77,8 @@ pub(crate) fn take_yield(job_id: &str) -> Option<String> {
 }
 
 /// 本轮结束：丢弃残留（hub 会把没确认插入的追问另行续跑）。
-pub(crate) fn clear(job_id: &str) {
-    if job_id.is_empty() {
-        return;
-    }
-    INBOX.lock().unwrap().remove(job_id);
+pub(super) fn clear(job_id: &str) {
+    INBOX.clear(job_id);
     YIELDS.lock().unwrap().remove(job_id);
 }
 

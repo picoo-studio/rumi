@@ -23,6 +23,7 @@ use crate::agent::local_model::{
     GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
     GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
+use crate::process_util::{is_executable_file, shell_quote};
 use crate::security::log_redaction::gateway_log;
 use rumi_core::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
@@ -31,7 +32,6 @@ pub(crate) const STARTUP_FAILED: &str = "llm 未就绪，任务未发送：";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ev {
     /// Live indicator. The room shows this on the spinner, not as a chat line.
-    #[allow(dead_code)]
     Status(String),
     Delta(String),
     Replace(String),
@@ -359,15 +359,7 @@ fn server_args_with_mcp(full: bool, mcp_path: Option<&Path>) -> Vec<String> {
     args
 }
 
-pub fn prompt_for(
-    _agent: &str,
-    scope: Scope,
-    asker: &str,
-    text: &str,
-    transcript: &[Line],
-    _allow_tools: bool,
-    _edit: bool,
-) -> Result<String, String> {
+pub fn prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) -> String {
     let mut out = String::new();
     if scope == Scope::Room {
         out.push_str("频道: 房间\n");
@@ -388,7 +380,7 @@ pub fn prompt_for(
     out.push_str(asker);
     out.push_str("）:\n");
     out.push_str(text);
-    Ok(out)
+    out
 }
 
 fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
@@ -1435,119 +1427,115 @@ fn copilot_mcp_config(opts: &Opts) -> Option<&str> {
 pub async fn run(
     opts: Opts,
     tx: mpsc::Sender<Ev>,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
-    if *cancel.borrow() {
-        return Err(STOPPED.into());
-    }
-    let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
-    }
-    let started = Instant::now();
-    let engine = engine_for(
-        &opts.bin,
-        copilot_tools_enabled(&opts),
-        copilot_mcp_config(&opts),
-    )
-    .await
-    .map_err(|error| startup_error(&opts, started, error))?;
-    engine.turn(&opts, &tx, &mut cancel, started).await
+    drive_turn(Entry::Default, opts, tx, cancel).await
 }
 
 pub(crate) async fn resume(
     voice: &str,
     session: &str,
-    mut opts: Opts,
+    opts: Opts,
     tx: mpsc::Sender<Ev>,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
     if session.trim().is_empty() {
         return Err("LLM 原会话 ID 为空；未新建会话".into());
     }
-    // 钉死的执行器（copilot）bin 由执行器名定，续跑也不能换成别的入口。
-    apply_pinned_bin(&mut opts, voice);
-    if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
-    }
-    let started = Instant::now();
-    let mcp_config = copilot_mcp_config(&opts);
-    let full = copilot_tools_enabled(&opts);
-    let engine = if voice.is_empty() {
-        engine_for(&opts.bin, full, mcp_config).await?
-    } else {
-        engine_for_key(
-            &copilot_voice_key(voice, &opts),
-            &opts.bin,
-            full,
-            Some(&opts.cwd),
-            mcp_config,
-        )
-        .await?
-    };
-    engine
-        .turn_session(
-            &opts,
-            &tx,
-            &mut cancel,
-            TurnBudget::default(),
-            started,
-            Some(session),
-        )
-        .await
+    drive_turn(Entry::Resume { voice, session }, opts, tx, cancel).await
 }
 
 /// Independent conversation engine. Never shares the task engine's ask lock or tools.
 pub async fn run_side(
-    mut opts: Opts,
+    opts: Opts,
     tx: mpsc::Sender<Ev>,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
-    if *cancel.borrow() {
-        return Err(STOPPED.into());
-    }
-    opts.allow_tools = false;
-    let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
-    }
-    let started = Instant::now();
-    let key = format!("side\0{}", opts.bin.display());
-    let engine = engine_for_key(&key, &opts.bin, false, None, None)
-        .await
-        .map_err(|error| startup_error(&opts, started, error))?;
-    engine.turn(&opts, &tx, &mut cancel, started).await
+    drive_turn(Entry::Side, opts, tx, cancel).await
 }
 
 /// One llm process per mounted agent. Does not share the chat engine.
 pub async fn run_voice(
     voice: &str,
+    opts: Opts,
+    tx: mpsc::Sender<Ev>,
+    cancel: watch::Receiver<bool>,
+) -> Result<String, String> {
+    drive_turn(Entry::Voice(voice), opts, tx, cancel).await
+}
+
+#[derive(Clone, Copy)]
+enum Entry<'a> {
+    Default,
+    Side,
+    Voice(&'a str),
+    Resume { voice: &'a str, session: &'a str },
+}
+
+impl Entry<'_> {
+    fn engine_route(self, opts: &Opts) -> (String, Option<&Path>) {
+        match self {
+            Self::Side => (format!("side\0{}", opts.bin.display()), None),
+            Self::Default | Self::Resume { voice: "", .. } => (
+                bin_key(
+                    &opts.bin,
+                    copilot_tools_enabled(opts),
+                    copilot_mcp_config(opts),
+                ),
+                None,
+            ),
+            Self::Voice(voice) | Self::Resume { voice, .. } => {
+                (copilot_voice_key(voice, opts), Some(&opts.cwd))
+            }
+        }
+    }
+}
+
+async fn drive_turn(
+    entry: Entry<'_>,
     mut opts: Opts,
     tx: mpsc::Sender<Ev>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
-    if *cancel.borrow() {
+    let session = match entry {
+        Entry::Resume { session, .. } => Some(session),
+        _ => None,
+    };
+    // Resume keeps its original session-request cancellation and raw engine errors.
+    if session.is_none() && *cancel.borrow() {
         return Err(STOPPED.into());
     }
-    // 钉死的执行器（copilot）bin 由执行器名定；调用方传进来的 bin 只给没钉死的执行器用。
-    apply_pinned_bin(&mut opts, voice);
-    let _ = tx.send(Ev::Status("正在接通中".into())).await;
+    match entry {
+        Entry::Voice(voice) | Entry::Resume { voice, .. } => apply_pinned_bin(&mut opts, voice),
+        Entry::Side => opts.allow_tools = false,
+        Entry::Default => {}
+    }
+    if session.is_none() {
+        let _ = tx.send(Ev::Status("正在接通中".into())).await;
+    }
     if let Some(config) = gateway_config_for(&opts.bin)? {
         return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
-    let mcp_config = copilot_mcp_config(&opts);
-    let key = copilot_voice_key(voice, &opts);
+    let (key, cwd) = entry.engine_route(&opts);
     let engine = engine_for_key(
         &key,
         &opts.bin,
         copilot_tools_enabled(&opts),
-        Some(&opts.cwd),
-        mcp_config,
+        cwd,
+        copilot_mcp_config(&opts),
     )
     .await
-    .map_err(|error| startup_error(&opts, started, error))?;
-    engine.turn(&opts, &tx, &mut cancel, started).await
+    .map_err(|error| {
+        if session.is_some() {
+            error
+        } else {
+            startup_error(&opts, started, error)
+        }
+    })?;
+    engine
+        .turn_session(&opts, &tx, &mut cancel, TurnBudget::default(), started, session)
+        .await
 }
 
 fn copilot_voice_key(voice: &str, opts: &Opts) -> String {
@@ -1689,28 +1677,15 @@ async fn run_gateway_turn(
     mut config: ChatConfig,
 ) -> Result<String, String> {
     let started = Instant::now();
-    if *cancel.borrow() {
-        if let Some(rec) = &opts.rec {
-            let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
-            rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
-            rec_section_safe(rec, "error", STOPPED);
-            rec.section(
-                "timing",
-                &json!({
-                    "kind": opts.kind,
-                    "prompt_bytes": opts.prompt.len(),
-                    "response_ms": started.elapsed().as_millis(),
-                    "total_ms": started.elapsed().as_millis(),
-                    "success": false,
-                })
-                .to_string(),
-            );
-        }
-        return Err(STOPPED.into());
-    }
+    let cancelled = *cancel.borrow();
     if let Some(rec) = &opts.rec {
         let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
         rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
+    }
+    if cancelled {
+        let result = Err(STOPPED.into());
+        record_gateway_outcome(opts, &result, started, None, None);
+        return result;
     }
     let (lane, model) = if crate::agent::tools::is_session_lane(opts.kind) {
         ("session", config.model_routing.session.take())
@@ -1726,35 +1701,14 @@ async fn run_gateway_turn(
             &json!({"lane": lane, "model": config.model}).to_string(),
         );
     }
+    let log_cap = crate::agent::archive::TurnLogCap {
+        active_max_bytes: config.turn_log_active_max_bytes,
+        archive_max_bytes: config.turn_log_archive_max_bytes,
+    };
     if config.enable_rig_loop {
         let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
         let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
-        if let Some(rec) = &opts.rec {
-            match &result {
-                Ok(answer) => rec_section_safe(rec, "result", answer),
-                Err(error) => rec_section_safe(rec, "error", error),
-            }
-            rec.section(
-                "timing",
-                &json!({
-                    "kind": opts.kind,
-                    "prompt_bytes": opts.prompt.len(),
-                    "response_ms": started.elapsed().as_millis(),
-                    "total_ms": started.elapsed().as_millis(),
-                    "success": result.is_ok(),
-                    "loop_runtime": "rig",
-                })
-                .to_string(),
-            );
-            let _ = crate::agent::archive::enforce_turn_log_cap(
-                &turn_log_data_dir(rec),
-                Some(rec.turn_path()),
-                crate::agent::archive::TurnLogCap {
-                    active_max_bytes: config.turn_log_active_max_bytes,
-                    archive_max_bytes: config.turn_log_archive_max_bytes,
-                },
-            );
-        }
+        record_gateway_outcome(opts, &result, started, Some("rig"), Some(log_cap));
         return result;
     }
     let request_time = rumi_core::protocol::stamp();
@@ -1821,33 +1775,46 @@ async fn run_gateway_turn(
                 )),
             );
         }
-        match &result {
-            Ok(answer) => rec_section_safe(rec, "result", answer),
-            Err(error) => rec_section_safe(rec, "error", error),
-        }
-        rec.section(
-            "timing",
-            &json!({
-                "kind": opts.kind,
-                "prompt_bytes": opts.prompt.len(),
-                "response_ms": started.elapsed().as_millis(),
-                "total_ms": started.elapsed().as_millis(),
-                "success": result.is_ok(),
-            })
-            .to_string(),
-        );
-        let _ = crate::agent::archive::enforce_turn_log_cap(
-            &turn_log_data_dir(rec),
-            Some(rec.turn_path()),
-            crate::agent::archive::TurnLogCap {
-                active_max_bytes: config.turn_log_active_max_bytes,
-                archive_max_bytes: config.turn_log_archive_max_bytes,
-            },
-        );
     }
+    record_gateway_outcome(opts, &result, started, None, Some(log_cap));
     let answer = result?;
     let _ = tx.send(Ev::Replace(answer.clone())).await;
     Ok(answer)
+}
+
+fn record_gateway_outcome(
+    opts: &Opts,
+    result: &Result<String, String>,
+    started: Instant,
+    loop_runtime: Option<&str>,
+    log_cap: Option<crate::agent::archive::TurnLogCap>,
+) {
+    let Some(rec) = &opts.rec else {
+        return;
+    };
+    match result {
+        Ok(answer) => rec_section_safe(rec, "result", answer),
+        Err(error) => rec_section_safe(rec, "error", error),
+    }
+    let elapsed = started.elapsed().as_millis();
+    let mut timing = json!({
+        "kind": opts.kind,
+        "prompt_bytes": opts.prompt.len(),
+        "response_ms": elapsed,
+        "total_ms": elapsed,
+        "success": result.is_ok(),
+    });
+    if let Some(runtime) = loop_runtime {
+        timing["loop_runtime"] = json!(runtime);
+    }
+    rec.section("timing", &timing.to_string());
+    if let Some(cap) = log_cap {
+        let _ = crate::agent::archive::enforce_turn_log_cap(
+            &turn_log_data_dir(rec),
+            Some(rec.turn_path()),
+            cap,
+        );
+    }
 }
 
 fn voice_key(voice: &str, bin: &Path, cwd: &Path, mcp_config: Option<&str>) -> String {
@@ -2208,17 +2175,6 @@ impl Engine {
         }
     }
 
-    async fn turn(
-        &self,
-        opts: &Opts,
-        tx: &mpsc::Sender<Ev>,
-        cancel: &mut watch::Receiver<bool>,
-        started: Instant,
-    ) -> Result<String, String> {
-        self.turn_timed(opts, tx, cancel, TurnBudget::default(), started)
-            .await
-    }
-
     async fn session_request(
         &self,
         method: &str,
@@ -2252,18 +2208,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    async fn turn_timed(
-        &self,
-        opts: &Opts,
-        tx: &mpsc::Sender<Ev>,
-        cancel: &mut watch::Receiver<bool>,
-        budget: TurnBudget,
-        started: Instant,
-    ) -> Result<String, String> {
-        self.turn_session(opts, tx, cancel, budget, started, None)
-            .await
     }
 
     async fn turn_session(
@@ -3306,10 +3250,6 @@ fn find_in_login_shell(name: &Path) -> Option<PathBuf> {
     is_executable_file(&path).then_some(path)
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 fn common_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -3374,24 +3314,6 @@ fn cached_single_name_bin(name: &Path) -> Option<PathBuf> {
 fn remember_single_name_bin(name: &Path, path: &Path) {
     if let Ok(mut cache) = single_name_bin_cache().lock() {
         cache.insert(name.as_os_str().to_os_string(), path.to_path_buf());
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 
@@ -3559,6 +3481,39 @@ mod tests {
         assert!(gateway_config_for(&bin)
             .expect("钉死的 bin 不该报错")
             .is_none());
+    }
+
+    #[test]
+    fn driver_keeps_side_voice_and_resume_engine_isolation() {
+        let mut opts = Opts::for_test();
+        opts.kind = "task";
+        opts.allow_tools = true;
+        let default = Entry::Default.engine_route(&opts);
+        let side = Entry::Side.engine_route(&opts);
+        let voice = Entry::Voice("example").engine_route(&opts);
+        assert_ne!(side.0, default.0);
+        assert_ne!(side.0, voice.0);
+        assert_eq!(side.1, None);
+        assert_eq!(voice.1, Some(opts.cwd.as_path()));
+        assert_eq!(
+            Entry::Resume {
+                voice: "",
+                session: "default-session"
+            }
+            .engine_route(&opts),
+            default
+        );
+        assert_eq!(
+            Entry::Resume {
+                voice: "example",
+                session: "voice-session"
+            }
+            .engine_route(&opts),
+            voice
+        );
+        let full_voice_key = voice.0;
+        opts.allow_tools = false;
+        assert_ne!(Entry::Voice("example").engine_route(&opts).0, full_voice_key);
     }
 
     #[tokio::test]

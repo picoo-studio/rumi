@@ -5,11 +5,9 @@
 //! 与追问（`agent::followup`）分开：追问是人给的，回执是系统给的；追问要 hub 确认插入，
 //! 回执只要插进上下文就算落地。
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use super::inbox::Inbox;
 
-static INBOX: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static INBOX: Inbox<String> = Inbox::new();
 
 /// 收到 hub 退回的计划回执。空 job 或空原因直接忽略，同一原因只留一条。
 pub(crate) fn push(job_id: &str, reason: &str) {
@@ -18,28 +16,17 @@ pub(crate) fn push(job_id: &str, reason: &str) {
     if job_id.is_empty() || reason.is_empty() {
         return;
     }
-    let mut inbox = INBOX.lock().unwrap();
-    let list = inbox.entry(job_id.to_string()).or_default();
-    if list.iter().any(|item| item == reason) {
-        return;
-    }
-    list.push(reason.to_string());
+    INBOX.push(job_id, |item| item == reason, || reason.to_string());
 }
 
 /// 取走该 job 尚未插入的回执。
 pub(crate) fn drain(job_id: &str) -> Vec<String> {
-    if job_id.is_empty() {
-        return Vec::new();
-    }
-    INBOX.lock().unwrap().remove(job_id).unwrap_or_default()
+    INBOX.drain(job_id)
 }
 
 /// 本轮结束：丢弃残留，回执不跨轮携带（计划已经跟着本轮结束，旧原因不再成立）。
-pub(crate) fn clear(job_id: &str) {
-    if job_id.is_empty() {
-        return;
-    }
-    INBOX.lock().unwrap().remove(job_id);
+pub(super) fn clear(job_id: &str) {
+    INBOX.clear(job_id);
 }
 
 /// 插入上下文时的原文：说明工具已返回成功、失败的是落卡这一步。

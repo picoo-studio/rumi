@@ -14,6 +14,7 @@ mod integrations;
 mod limits;
 mod links;
 mod notify;
+mod process_util;
 mod repo_policy;
 mod security;
 mod task_ops;

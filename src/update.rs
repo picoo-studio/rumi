@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::process_util::is_executable_file;
+
 const RUMI_BIN_NAME: &str = "rumi";
 
 fn short_sha(sha: &str) -> &str {
@@ -416,24 +418,6 @@ fn resolve_install_target(
         return Ok(build);
     }
     Ok(current)
-}
-
-fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn is_native_binary(path: &std::path::Path) -> bool {

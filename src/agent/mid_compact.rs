@@ -610,8 +610,6 @@ pub(crate) struct Followups {
 #[derive(Default)]
 struct FollowupsInner {
     job_id: Option<String>,
-    /// 计划回执按 job 收：聊天委托卡没有任务线，也要能收到「计划没落卡」。
-    notice_job: Option<String>,
     injected: Vec<Injected>,
 }
 
@@ -622,13 +620,11 @@ struct Injected {
 }
 
 impl Followups {
-    /// `job_id` 是本轮接收追问的 job（任务线、对话线都接）；`None` 表示本轮不接收。
-    /// `notice_job` 是计划回执的收件箱：任何被委托的 job 都要收，聊天委托也算。
-    pub(crate) fn for_job(job_id: Option<String>, notice_job: Option<String>) -> Self {
+    /// 追问和计划回执都归同一个 job（任务线、对话线都接）。
+    pub(crate) fn for_job(job_id: Option<String>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(FollowupsInner {
                 job_id: job_id.filter(|id| !id.trim().is_empty()),
-                notice_job: notice_job.filter(|id| !id.trim().is_empty()),
                 injected: Vec::new(),
             })),
         }
@@ -655,17 +651,14 @@ impl Followups {
     /// 取走收件箱里的新追问，记下插入位置。
     fn absorb(&self, history: &[std::sync::Arc<Message>]) -> Vec<crate::agent::followup::Followup> {
         let mut inner = self.inner.lock().unwrap();
-        let Some(job_id) = inner.job_id.clone() else {
+        let Some(job_id) = inner.job_id.as_deref() else {
             return Vec::new();
         };
-        let fresh = crate::agent::followup::drain(&job_id);
+        let fresh = crate::agent::followup::drain(job_id);
         if fresh.is_empty() {
             return fresh;
         }
-        let mut anchor = history.len();
-        while anchor > 0 && has_tool_calls(&history[anchor - 1]) {
-            anchor -= 1;
-        }
+        let anchor = anchor_at(history);
         for item in &fresh {
             inner.injected.push(Injected {
                 anchor,
@@ -679,17 +672,14 @@ impl Followups {
     /// 模型只有在这里才知道计划没落卡。返回的原因用于发 Milestone。
     fn absorb_notices(&self, history: &[std::sync::Arc<Message>]) -> Vec<String> {
         let mut inner = self.inner.lock().unwrap();
-        let Some(job_id) = inner.notice_job.clone() else {
+        let Some(job_id) = inner.job_id.as_deref() else {
             return Vec::new();
         };
-        let fresh = crate::agent::plan_notice::drain(&job_id);
+        let fresh = crate::agent::plan_notice::drain(job_id);
         if fresh.is_empty() {
             return fresh;
         }
-        let mut anchor = history.len();
-        while anchor > 0 && has_tool_calls(&history[anchor - 1]) {
-            anchor -= 1;
-        }
+        let anchor = anchor_at(history);
         for reason in &fresh {
             inner.injected.push(Injected {
                 anchor,
@@ -728,6 +718,14 @@ impl Followups {
             .map(|item| item.message)
             .collect()
     }
+}
+
+fn anchor_at(history: &[Arc<Message>]) -> usize {
+    let mut anchor = history.len();
+    while anchor > 0 && has_tool_calls(&history[anchor - 1]) {
+        anchor -= 1;
+    }
+    anchor
 }
 
 fn splice_messages(

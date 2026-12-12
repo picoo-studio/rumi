@@ -587,7 +587,7 @@ pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
             Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
             Some(Value::Array(items)) if !items.is_empty() => items
                 .iter()
-                .map(|item| item.as_str().map(shell_quote))
+                .map(|item| item.as_str().map(crate::process_util::shell_word))
                 .collect::<Option<Vec<_>>>()
                 .map(|words| words.join(" ")),
             _ => None,
@@ -602,18 +602,6 @@ pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
     map.remove("script");
     map.insert("command".into(), Value::String(command));
     Ok(Value::Object(map))
-}
-
-fn shell_quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || "-_./=:,@%+".contains(ch));
-    if plain {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
 }
 
 fn shell_tool_description(timeout: ShellTimeoutSettings, lane: Lane) -> String {
