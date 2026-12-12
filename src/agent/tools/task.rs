@@ -225,7 +225,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理持久任务。create 必须显式指定 assignee_bot 和可观察的 acceptance。委派给产物落点、唯一输入基线和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败、不重派。resume 续跑，start 启动。verify 复制验收项原文和当前回执；退回按 verification_return 补验。不可从本卡执行轮改派本卡；由独立编排执行，运行中先确认停止再改派。from 通常省略。create 回 duplicate_of 时先判断能否续跑。update 只改 acceptance/priority/resources/depends_on，新要求走追问。"
+        "任务卡的建、派、查、验。create 必填 assignee_bot、dispatch、acceptance：判据要可核对（交付物是什么、怎么算验过），只给输入版本、产物坐标和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败不重派。"
     }
 
     fn parameters(&self) -> Value {
@@ -256,19 +256,19 @@ impl Tool for Task {
                 "question_id":{"type":"string","description":"待确认问题 ID"},
                 "version":{"type":"string","description":"待确认版本"},
                 "submission_id":{"type":"string","description":"回答提交 ID"},
-                "from":{"type":"string","description":"代操作人的姓名；通常省略"},
+                "from":{"type":"string","description":"代操作人，通常省略"},
                 "include_deleted":{"type":"boolean","description":"list 是否包含已删除任务"}
             },
             "required":["action"]
         });
         schema["properties"]["acceptance"] = json!({
             "type":"array",
-            "description":"建卡时的验收项，create 必填至少一条可核对判据；update 时用于给已存在的卡（paused）补写",
+            "description":"create 必填至少一条可核对判据，不接受「已完成」这类空话；update 仅 paused 可补",
             "items":{"type":"string"}
         });
         schema["properties"]["acceptance_result"] = json!({
             "type":"array",
-            "description":"verify 操作的验收结论",
+            "description":"verify 必填；text 原样复制验收项原文，evidence 填可回读证据；退回补验按 verification_return",
             "items":{
                 "type":"object","additionalProperties":false,
                 "properties":{
@@ -282,7 +282,7 @@ impl Tool for Task {
         });
         schema["properties"]["dispatch"] = json!({
             "type":"object","additionalProperties":false,
-            "description":"create 必填：唯一输入版本与产物坐标，不含执行手段",
+            "description":"create 必填；只写输入版本与产物坐标，不写命令、工具、方案、重试",
             "required":["input","output"],
             "properties":{
                 "executor":{"type":"string","enum":["aide"],"description":"仅明确交给 AIDE 执行的卡使用；不填仍走原执行器"},
@@ -309,7 +309,7 @@ impl Tool for Task {
         });
         schema["properties"]["receipt"] = json!({
             "type":"object","additionalProperties":false,
-            "description":"verify 新派单必填；原样复制 show 的 delivery_state.receipt",
+            "description":"verify 必填，原样复制 show 的 delivery_state.receipt",
             "required":["dispatch_id","receipt_id"],
             "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
         });
