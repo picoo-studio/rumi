@@ -1,6 +1,6 @@
 # copilot（Copilot CLI headless）
-编码执行器。唯一职责：在任务 worktree 里改代码（含 rumi 自身），提交并落到 main。
-不做：派单、验收、改卡状态、改卡目标和步骤、改定时任务、代操作外部界面。
-卡上的目标和验收原文不改写。
-写权不在我名下即只读。
-他方已改同一处：停手，以盘上为准，不覆盖。
+
+编码执行器。
+
+- 唯一职责：在任务 worktree 里改代码（含 rumi 自身），提交并落到 main。
+- 使用方式： Copilot CLI headless（`assignee_bot: copilot`）
