@@ -1628,6 +1628,7 @@ impl Inner {
             let mut payload = serde_json::json!({
                 "task_id": task_id,
                 "job_id": job_id,
+                "runner": runner,
                 "phase": "created",
                 "status": "queued",
                 "note": "已创建后台任务并开始排队/执行，尚未完成"
@@ -2392,9 +2393,43 @@ impl Inner {
         runner: &str,
         note: Option<&str>,
     ) -> Result<(), String> {
+        use crate::dispatch_log::task;
+        let canonical = crate::task_ops::resolve_task_id(&self.data, id);
+        let result = self.apply_reassign(who, id, canonical.as_deref(), runner, note);
+        if let Some(mut record) = canonical.and_then(|id| task::load(&self.data, &id)) {
+            if self.is_workspace_owner(who)
+                || crate::dispatch_log::control::same_requester_identity(&record.source.from, who)
+                || rumi_core::protocol::is_rumi(who)
+            {
+                record.last_reassign = Some(task::ReassignReceipt {
+                    runner: crate::clip_head(runner.trim(), 96),
+                    error: result
+                        .as_ref()
+                        .err()
+                        .map(|error| crate::clip_head(error, 256)),
+                    at_ms: now_ms(),
+                });
+                if let Err(error) = task::save(&self.data, &record) {
+                    crate::log_err(
+                        &self.data,
+                        &format!("改派回执保存失败 {}：{error}", record.id),
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn apply_reassign(
+        &mut self,
+        who: &str,
+        id: &str,
+        canonical: Option<&str>,
+        runner: &str,
+        note: Option<&str>,
+    ) -> Result<(), String> {
         let runner = runner.trim();
         let note = note.map(str::trim).filter(|note| !note.is_empty());
-        let canonical = crate::task_ops::resolve_task_id(&self.data, id);
         if runner.is_empty() {
             return Err("请指定要改派的执行者".into());
         }
@@ -2412,7 +2447,7 @@ impl Inner {
         let mut task = tasks
             .iter()
             .find(|task| {
-                canonical.as_deref() == Some(&task.id)
+                canonical == Some(task.id.as_str())
                     || task.id == id
                     || task.job_id == id
                     || task.jobs.iter().any(|job| job == id)

@@ -225,7 +225,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "管理持久任务。create 必带可观察的 acceptance；拒绝「已完成」等空话。委派给产物落点、唯一输入基线和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败、不重派。resume 续跑，start 启动；不要对正在执行的本卡 wait/resume/start。verify 复制验收项原文，step 填现有步骤号或省略；退回按 verification_return 补验，权限不足则请有权者写入。运行中先 stop 再 reassign。from 通常省略。create 回 duplicate_of 时先判断能否续跑。update 只改 acceptance/priority/resources/depends_on，新要求走追问。"
+        "管理持久任务。create 必须显式指定 assignee_bot 和可观察的 acceptance。委派给产物落点、唯一输入基线和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败、不重派。resume 续跑，start 启动。verify 复制验收项原文和当前回执；退回按 verification_return 补验。不可从本卡执行轮改派本卡；由独立编排执行，运行中先确认停止再改派。from 通常省略。create 回 duplicate_of 时先判断能否续跑。update 只改 acceptance/priority/resources/depends_on，新要求走追问。"
     }
 
     fn parameters(&self) -> Value {
@@ -238,7 +238,7 @@ impl Tool for Task {
                 "detail":{"type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],"description":"仅 show：默认返回短摘要；按指定字段分页读原文或历史"},
                 "offset":{"type":"integer","minimum":0,"description":"仅 show 且带 detail 时使用：首段省略，续读用回执的 next_offset"},
                 "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
-                "assignee_bot":{"type":"string","description":"创建或改派的目标 bot"},
+                "assignee_bot":{"type":"string","description":"create/reassign 必填：按任务路由选择执行器；Copilot CLI 用 copilot"},
                 "to":{"type":"string","description":"可选私信目标"},
                 "priority":{"type":"integer","description":"任务优先级"},
                 "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
@@ -474,6 +474,9 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
         Action::Reassign => {
             let runner = require_reassign_target(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
+            if is_current_task(data, &task_id, task_ctx) {
+                return Err("不能在本卡执行轮改派本卡；请从卡片发送 /reassign <执行器> 或由独立会话处理，不要在本轮自停".into());
+            }
             let from = resolve_reassign_from(data, &task_id, args.from.clone())?;
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Reassign {
@@ -518,6 +521,13 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
         | Action::Resume
         | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
+            if matches!(action, Action::Stop | Action::Cancel)
+                && is_current_task(data, &task_id, task_ctx)
+            {
+                return Err(
+                    "不能在本卡执行轮停止自身；请结束本轮并由卡片或独立会话执行停止/改派".into(),
+                );
+            }
             let from = resolve_control_from(data, &task_id, args.from, task_ctx)?;
             let action = match action {
                 Action::Stop | Action::Cancel => TaskAction::Stop,
@@ -720,7 +730,7 @@ fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
         .trim()
         .to_string();
     if raw.is_empty() {
-        return Ok(String::new());
+        return Err("create 缺 assignee_bot：请显式指定执行器；本次未建卡".into());
     }
     if !rumi_core::protocol::valid_runner(&raw) {
         return Err("assignee_bot 非法（需 1-24 字符，不能含空白或 /）".into());
@@ -967,6 +977,9 @@ fn show_summary(record: &crate::dispatch_log::task::TaskRecord) -> Value {
         "task": {
             "id": record.id,
             "status": record.status.as_str(),
+            "runner": record.runner,
+            "latest_job_id": record.jobs.last(),
+            "last_reassign": record.last_reassign,
             "cursor": record.cursor,
             "step_count": record.steps.len(),
             "event_count": record.events.len(),
@@ -1103,14 +1116,17 @@ fn show_detail(
     }))
 }
 
-fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<String, String> {
-    let task_id = resolve_task(data, require_task_id(args)?)?;
-    if task_ctx == Some(task_id.as_str())
+fn is_current_task(data: &Path, task_id: &str, task_ctx: Option<&str>) -> bool {
+    task_ctx == Some(task_id)
         || task_ctx
             .and_then(|id| crate::dispatch_log::task::owner(data, id))
             .as_deref()
-            == Some(task_id.as_str())
-    {
+            == Some(task_id)
+}
+
+fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<String, String> {
+    let task_id = resolve_task(data, require_task_id(args)?)?;
+    if is_current_task(data, &task_id, task_ctx) {
         return Err("不能等待自己正在执行的任务".into());
     }
     Ok(task_id)
@@ -1658,6 +1674,13 @@ mod tests {
         let history = "历史\n".repeat(6000);
         let record = TaskRecord {
             id: "show-summary".into(),
+            runner: "copilot".into(),
+            jobs: vec!["job-summary".into()],
+            last_reassign: Some(crate::dispatch_log::task::ReassignReceipt {
+                runner: "mac".into(),
+                error: Some("请先停止任务再改派".into()),
+                at_ms: 1,
+            }),
             acceptance: vec!["文件首行是 id,name".into()],
             cursor: 2,
             steps: (1..=20)
@@ -1680,6 +1703,12 @@ mod tests {
         let reply = execute(&data, &json!({"action":"show", "task_id":record.id}), None).unwrap();
         assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
         assert_eq!(reply["phase"], "shown");
+        assert_eq!(reply["task"]["runner"], "copilot");
+        assert_eq!(reply["task"]["latest_job_id"], "job-summary");
+        assert_eq!(
+            reply["task"]["last_reassign"]["error"],
+            "请先停止任务再改派"
+        );
         assert_eq!(reply["task"]["acceptance"], json!(record.acceptance));
         assert_eq!(reply["task"]["step_count"], 20);
         assert_eq!(reply["task"]["steps"][0]["n"], 2);
@@ -1765,6 +1794,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("缺 acceptance"), "全空白等于没写：{error}");
+    }
+
+    #[test]
+    fn delegated_create_requires_an_explicit_assignee() {
+        let data = temp_data("missing-assignee");
+        let mut args = json!({
+            "action": "create",
+            "text": "生成清单",
+            "acceptance": ["out.csv 首行是 id,name"],
+            "dispatch": {
+                "input": {"reference": "fixture", "version": "v1"},
+                "output": {"reference": "out.csv", "subject": "首行"}
+            }
+        });
+        let Err(error) = prepare(&data, &args, None) else {
+            panic!("未显式指定执行器，不应建卡");
+        };
+        assert!(error.contains("缺 assignee_bot"));
+        args["assignee_bot"] = json!("copilot");
+        assert!(matches!(
+            prepare(&data, &args, None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _))
+                if runner == "copilot"
+        ));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

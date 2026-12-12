@@ -306,11 +306,12 @@ fn submit(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
         ui.toast = "先选中任务".into();
         return;
     };
-    if no_job
-        || !matches!(
-            status.as_str(),
-            "inflight" | "running" | "tool-wait" | "waiting"
-        )
+    if matches!(crate::task_ops::card_command(&text), Ok(None))
+        && (no_job
+            || !matches!(
+                status.as_str(),
+                "inflight" | "running" | "tool-wait" | "waiting"
+            ))
     {
         buffer_restart(ui, net, task_id, text);
         return;

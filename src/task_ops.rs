@@ -226,6 +226,63 @@ pub(crate) const CONTINUE_FROM: &str = "[rumi continue request]";
 pub(crate) const CONTINUE_SUBMISSION_PREFIX: &str = "manual-continue:";
 pub(crate) const AIDE_SESSION_ACTION: &str = "aide_session";
 
+pub(crate) enum CardCommand<'a> {
+    Reassign {
+        runner: &'a str,
+        note: Option<&'a str>,
+    },
+    Verify,
+}
+
+pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String> {
+    let text = text.trim();
+    if matches!(text, "/verify" | "验收" | "补验" | "复核验收") {
+        return Ok(Some(CardCommand::Verify));
+    }
+    if let Some(args) = text
+        .strip_prefix("/reassign")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let args = args.trim_start();
+        let (runner, note) = args
+            .split_once(char::is_whitespace)
+            .map_or((args, None), |(runner, note)| (runner, Some(note.trim())));
+        if runner.is_empty() {
+            return Err("用法：/reassign <执行器> [交接说明]".into());
+        }
+        return Ok(Some(CardCommand::Reassign { runner, note }));
+    }
+    let text = text.trim_end_matches(['。', '！', '!', ' ']);
+    let text = ["你应该把", "请把", "把"]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(text);
+    let text = ["这个卡", "这张卡"]
+        .iter()
+        .find_map(|prefix| text.strip_prefix(prefix));
+    if let Some(target) = text
+        .and_then(|text| {
+            text.trim_start_matches(['，', ',', ' '])
+                .strip_prefix("交给")
+        })
+        .map(|target| {
+            target
+                .trim()
+                .strip_suffix("来做")
+                .unwrap_or(target.trim())
+                .trim()
+        })
+    {
+        if target.eq_ignore_ascii_case("copilot") || target.eq_ignore_ascii_case("copilot cli") {
+            return Ok(Some(CardCommand::Reassign {
+                runner: "copilot",
+                note: None,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ContinueRequest {
     pub task_id: String,

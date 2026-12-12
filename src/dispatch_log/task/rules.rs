@@ -313,11 +313,7 @@ fn acceptance_item_error(check: &str, results: &[AcceptanceResult]) -> Option<&'
 
 pub(super) fn verification_repair_note(rec: &TaskRecord, reason: &str) -> String {
     if rec.awaiting_receipt_review() {
-        return format!(
-            "{reason}\n{}\n{}",
-            rec.receipt_review_notice(),
-            verification_missing_payload(rec, reason)
-        );
+        return format!("{reason}\n{}", rec.receipt_review_notice());
     }
     let instruction = if rec.dispatch_id.is_empty() {
         VERIFY_REPAIR_INSTRUCTION

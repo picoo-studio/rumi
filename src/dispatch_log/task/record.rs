@@ -382,6 +382,13 @@ pub struct PendingContinuation {
     pub to: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReassignReceipt {
+    pub(crate) runner: String,
+    pub(crate) error: Option<String>,
+    pub(crate) at_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskRecord {
@@ -410,6 +417,8 @@ pub struct TaskRecord {
     pub kind: TaskKind,
     pub scope: String,
     pub runner: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_reassign: Option<ReassignReceipt>,
     pub execution_device: String,
     pub priority: i32,
     pub resources: Vec<String>,
@@ -523,9 +532,8 @@ impl TaskRecord {
 
     pub(crate) fn receipt_review_notice(&self) -> String {
         format!(
-            "任务 {} 已交付，原执行不重跑；请只读核对原卡并由独立验收方调用 rumi_task.verify。引用：{}",
-            self.id,
-            self.verification_return().unwrap_or_default()
+            "任务 {} 已交付，原执行不重跑；在卡片发送 /verify 启动独立复核，或由独立验收方用 rumi_task.show 读取验收项与回执，再逐项提交 rumi_task.verify。",
+            self.id
         )
     }
 

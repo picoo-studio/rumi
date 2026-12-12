@@ -810,15 +810,10 @@ impl Inner {
         let record = crate::task_ops::resolve_task_id(&self.data, id)
             .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        self.ensure_verify_allowed(who, &record)?;
+        self.ensure_independent_verify_allowed(who, &record)?;
         let hub_rechecker = (self.is_workspace_owner(who)
             || self.acts_for_owner(who, &record.source.from))
         .then_some(who);
-        if !record.dispatch_id.is_empty()
-            && (hub_rechecker.is_none() || self.is_task_assignee(who, &record.runner))
-        {
-            return Err("当前派单须由独立验收方写入结论；执行者只提交回执和证据".into());
-        }
         let record = crate::dispatch_log::task::apply_verified_results(
             &self.data,
             &record.id,
@@ -830,16 +825,23 @@ impl Inner {
         Ok(record)
     }
 
-    fn ensure_verify_allowed(
+    pub(super) fn ensure_independent_verify_allowed(
         &self,
         who: &str,
         record: &crate::dispatch_log::task::TaskRecord,
     ) -> Result<(), String> {
-        if self.may_write_acceptance(who, record) {
-            Ok(())
-        } else {
-            Err("权限拒绝：无权写入本卡验收结论。重发 verify 无效；请由有权者写入。".into())
+        if !self.may_write_acceptance(who, record) {
+            return Err(
+                "权限拒绝：无权写入本卡验收结论。重发 verify 无效；请由有权者写入。".into(),
+            );
         }
+        if !record.dispatch_id.is_empty()
+            && (self.is_task_assignee(who, &record.runner)
+                || !(self.is_workspace_owner(who) || self.acts_for_owner(who, &record.source.from)))
+        {
+            return Err("当前派单须由独立验收方写入结论；执行者只提交回执和证据".into());
+        }
+        Ok(())
     }
 
     fn may_write_acceptance(
@@ -896,7 +898,7 @@ impl Inner {
             .is_some_and(|editor| self.same_identity(editor, who))
     }
 
-    fn is_task_assignee(&self, who: &str, runner: &str) -> bool {
+    pub(super) fn is_task_assignee(&self, who: &str, runner: &str) -> bool {
         let runner = runner.trim();
         !runner.is_empty() && self.same_identity(runner, who)
     }

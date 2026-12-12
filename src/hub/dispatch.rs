@@ -578,6 +578,16 @@ impl Inner {
                 record.source.from
             ));
         };
+        match crate::task_ops::card_command(text)? {
+            Some(crate::task_ops::CardCommand::Reassign { runner, note }) => {
+                self.reassign_task(&who, id, runner, note)?;
+                return Ok(format!("任务 {id} 已改派给 {runner}；未启动原执行的续跑轮"));
+            }
+            Some(crate::task_ops::CardCommand::Verify) => {
+                return self.start_receipt_recheck(&who, &record);
+            }
+            None => {}
+        }
         if record.awaiting_receipt_review() {
             return Err(record.receipt_review_notice());
         }
@@ -715,6 +725,44 @@ impl Inner {
         Ok(format!(
             "任务 {id} 已收到追问：在这个任务自己的上下文里续跑，结果回写同卡"
         ))
+    }
+
+    fn start_receipt_recheck(
+        &mut self,
+        who: &str,
+        record: &crate::dispatch_log::task::TaskRecord,
+    ) -> Result<String, String> {
+        let id = &record.id;
+        let receipt = record
+            .receipt_ref()
+            .filter(|_| record.awaiting_receipt_review())
+            .ok_or("本卡没有待独立复核的交付回执")?;
+        self.ensure_independent_verify_allowed(who, record)?;
+        if self.is_task_assignee(RUMI, &record.runner)
+            || rumi_core::protocol::device_agent_parts(&record.runner)
+                .is_some_and(|(_, _, agent)| rumi_core::protocol::is_rumi(&agent))
+        {
+            return Err("Rumi 是原执行器；请由独立验收方只读核对后提交 rumi_task.verify".into());
+        }
+        let submission_id = format!("receipt-recheck:{}", receipt.receipt_id);
+        if self
+            .jobs
+            .values()
+            .any(|job| job.submission_id == submission_id)
+        {
+            return Ok(format!("任务 {id} 的当前回执已有独立复核在处理"));
+        }
+        let mut flags = AskFlags::task(None);
+        flags.chat = true;
+        flags.submission_id = submission_id;
+        let receipt = serde_json::json!(receipt);
+        let prompt = format!(
+            "独立复核任务 {id} 的交付回执 {receipt}。先 rumi_task.show {id}，只读核对原产物；\
+             只对这个回执用 rumi_task.verify 逐项提交验收原文和可回读证据。\
+             查不到可验证证据就报告缺口，不得猜测通过。不要改产物、停止、改派或重跑原任务。"
+        );
+        self.assign_checked(RUMI, Scope::Dm, who, Some(RUMI.into()), prompt, flags)?;
+        Ok(format!("任务 {id} 已请求独立复核；原执行不重跑，复核结果见 Rumi 私聊"))
     }
 
     /// 任务还有在跑或排队的 job：追问写进任务线；在跑的同时投给执行端，下一次模型调用前插入。
@@ -982,17 +1030,12 @@ impl Inner {
                 } else {
                     from
                 };
-                let runner = if runner.trim().is_empty() {
-                    self.resolve_runner_for_resources(None, &resources)
-                        .unwrap_or_else(|_| RUMI.to_string())
-                } else {
-                    runner
-                };
+                let runner = self.resolve_delegated_runner(&runner, &resources)?;
                 match self.start_independent(
                     super::types::HUB_CHAT_HOST,
                     who,
                     text,
-                    runner,
+                    runner.clone(),
                     to,
                     false,
                     priority,
@@ -1005,6 +1048,7 @@ impl Inner {
                     StartIndependentOutcome::Created { task_id, .. } => {
                         let mut out = serde_json::json!({
                             "task_id": task_id,
+                            "runner": runner,
                             "phase": "created",
                             "status": "queued",
                             "note": "已创建后台任务并开始排队/执行，尚未完成"
@@ -2193,11 +2237,24 @@ impl Inner {
     fn reused_create_receipt(&self, task_id: &str, phase: &str) -> serde_json::Value {
         serde_json::json!({
             "task_id": task_id,
+            "runner": crate::dispatch_log::task::load(&self.data, task_id).map(|record| record.runner),
             "phase": phase,
             "duplicate_of": task_id,
             "duplicate_hint": "先 show 该卡判断续跑",
             "note": format!("未新建任务，已指向现有任务 {task_id}；先 show 该卡判断续跑")
         })
+    }
+
+    fn resolve_delegated_runner(
+        &self,
+        runner: &str,
+        resources: &[String],
+    ) -> Result<String, String> {
+        let runner = runner.trim();
+        if runner.is_empty() {
+            return Err("create 缺 assignee_bot：请显式指定执行器；本次未建卡".into());
+        }
+        self.resolve_runner_for_resources(Some(runner), resources)
     }
 
     fn send_silent_create_receipt(&mut self, name: &str, payload: serde_json::Value) {
@@ -2240,19 +2297,7 @@ impl Inner {
             return Err("任务或对话不能为空".into());
         }
         let resources = super::scheduler::normalize_resources(resources)?;
-        let raw = runner.trim().to_string();
-        let (runner, fallback_reason) = if raw.is_empty() {
-            (
-                self.resolve_runner_for_resources(None, &resources)
-                    .unwrap_or_else(|_| RUMI.to_string()),
-                None,
-            )
-        } else {
-            (
-                self.resolve_runner_for_resources(Some(&raw), &resources)?,
-                None,
-            )
-        };
+        let runner = self.resolve_delegated_runner(&runner, &resources)?;
         if let Some(message) = self.identity_runner_rejection(&runner, &text) {
             return Err(message);
         }
@@ -2266,7 +2311,7 @@ impl Inner {
             priority,
             resources,
             depends_on,
-            fallback_reason,
+            None,
             false,
             Some((acceptance, dispatch)),
         )? {
@@ -3901,6 +3946,87 @@ mod relay_record_tests {
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
+    #[test]
+    fn card_reassign_command_never_creates_an_original_runner_continuation() {
+        use crate::dispatch_log::task;
+        let mut inner = scratch_inner("card-reassign-command");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        let created = create(&mut inner, "显式改派样本", None);
+        let id = created["task_id"].as_str().unwrap();
+        inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
+        assert_eq!(
+            inner
+                .continue_task("smc", id, "你应该把这个卡，交给copilot cli来做")
+                .unwrap_err(),
+            "请先停止任务再改派"
+        );
+        assert_eq!(inner.jobs.len(), 1);
+        let blocked = task::load(&inner.data, id).unwrap();
+        assert!(blocked.requirement_updates.is_empty());
+        assert_eq!(
+            blocked.last_reassign.unwrap().error.as_deref(),
+            Some("请先停止任务再改派")
+        );
+
+        inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Error, STOPPED.into(), None);
+        assert!(inner
+            .continue_task("smc", id, "你应该把这个卡，交给copilot cli来做")
+            .unwrap()
+            .contains("未启动原执行的续跑轮"));
+        assert_eq!(inner.jobs.len(), 1);
+        let job = inner.jobs.values().next().unwrap();
+        assert_eq!(job.runner, "copilot");
+        let reassigned = task::load(&inner.data, id).unwrap();
+        assert!(reassigned.requirement_updates.is_empty());
+        assert!(reassigned.last_reassign.unwrap().error.is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn card_verify_starts_one_independent_chat_without_reopening_delivery() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let mut inner = scratch_inner("card-receipt-recheck");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        let id = create(&mut inner, "独立复核样本", None)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        inner
+            .continue_task("smc", &id, "/reassign copilot")
+            .unwrap();
+        let job = inner.jobs.values_mut().next().unwrap();
+        job.host = "copilot".into();
+        job.life = Life::Inflight;
+        let delivered = job.id.clone();
+        inner.finish_inflight("copilot", &delivered, Phase::Done, "执行回执".into(), None);
+        let before = task::load(&inner.data, &id).unwrap();
+        assert_eq!(before.status, TaskStatus::Blocked);
+        assert!(inner.continue_task("guest", &id, "/verify").is_err());
+        for text in ["/verify", "补验"] {
+            assert!(inner
+                .continue_task("smc", &id, text)
+                .unwrap()
+                .contains("独立复核"));
+        }
+        assert_eq!(inner.jobs.len(), 1);
+        let review = inner.jobs.values().next().unwrap();
+        assert_eq!(review.runner, RUMI);
+        assert!(review.chat && !review.edit && !review.task && review.parent.is_empty());
+        assert!(review.text.contains(&delivered));
+        assert!(task::owner(&inner.data, &review.id).is_none());
+        let after = task::load(&inner.data, &id).unwrap();
+        assert_eq!(after.receipt_ref(), before.receipt_ref());
+        assert_eq!(after.jobs, before.jobs);
+        assert_eq!(after.status, TaskStatus::Blocked);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     #[tokio::test]
     async fn retired_auto_promotion_reports_error_without_creating_task() {
         let mut inner = scratch_inner("retired-auto-promotion");
@@ -4640,7 +4766,11 @@ mod relay_record_tests {
             crate::dispatch_log::Found::One(row) if row.phase == "blocked"));
         assert!(
             matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
-            if text.contains("本轮未结案") && text.contains("blocked") && text.contains("回读常量原文"))
+            if text.contains("本轮未结案") && text.contains("blocked") && text.contains("/verify"))
+        );
+        assert_eq!(
+            record.verification_return().unwrap()["checks"],
+            json!(["回读常量原文"])
         );
         record.runner = "copilot".into();
         crate::dispatch_log::task::save(&inner.data, &record).unwrap();
