@@ -1432,6 +1432,8 @@ pub async fn run(
     drive_turn(Entry::Default, opts, tx, cancel).await
 }
 
+pub(crate) const RECEIPT_REVIEW: &str = "receipt-review";
+
 pub(crate) async fn resume(
     voice: &str,
     session: &str,
@@ -1514,7 +1516,13 @@ async fn drive_turn(
         let _ = tx.send(Ev::Status("正在接通中".into())).await;
     }
     if let Some(config) = gateway_config_for(&opts.bin)? {
+        if opts.kind == RECEIPT_REVIEW && !config.enable_rig_loop {
+            return Err("自动复核需要启用 Rig 循环".into());
+        }
         return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
+    }
+    if opts.kind == RECEIPT_REVIEW {
+        return Err("自动复核需要配置 Rig 网关".into());
     }
     let started = Instant::now();
     let (key, cwd) = entry.engine_route(&opts);

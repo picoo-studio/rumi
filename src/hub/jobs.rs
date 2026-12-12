@@ -336,6 +336,7 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
                     gateway_diag: None,
                 })
         }
+
         crate::agent::llm::Ev::Plan(update) => Some(LocalJobEvent::Client(ClientMsg::Plan {
             job_id: job_id.into(),
             items: update.items,
@@ -360,6 +361,32 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
         }),
         _ => None,
     }
+}
+
+fn current_receipt_review(
+    data: &Path,
+    review: &ReceiptReview,
+) -> Option<crate::dispatch_log::task::TaskRecord> {
+    use crate::dispatch_log::task::{self, TaskStatus};
+    task::load(data, &review.task_id).filter(|record| {
+        !record.deleted
+            && record.archived.is_empty()
+            && record.status == TaskStatus::Blocked
+            && record.confirmation.is_none()
+            && record.awaiting_receipt_review()
+            && !record.has_verified_failure()
+            && record.receipt_ref().as_ref() == Some(&review.receipt)
+            && record.acceptance == review.checks
+            && !pending_receipt_checks(record).is_empty()
+    })
+}
+
+fn pending_receipt_checks(record: &crate::dispatch_log::task::TaskRecord) -> Vec<String> {
+    rumi_core::protocol::acceptance_checks(&record.acceptance, &record.acceptance_result)
+        .into_iter()
+        .filter(|result| result.result == "unverified")
+        .map(|result| result.text)
+        .collect()
 }
 
 impl Inner {
@@ -822,12 +849,38 @@ impl Inner {
         let id = job.id.clone();
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
-        let session_key =
-            crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner);
+        let review = job.receipt_review.clone();
+        let session_key = if review.is_some() {
+            format!("bg-receipt-review-{id}")
+        } else {
+            crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner)
+        };
         let data = self.data.clone();
         tokio::spawn(async move {
+            let text = if let Some(review) = &review {
+                let Some(record) = current_receipt_review(&data, review) else {
+                    let _ = event_tx.send(LocalJobEvent::Prog {
+                        job_id: id,
+                        phase: Phase::Error,
+                        text: "回执或验收项已变更，已跳过旧复核".into(),
+                        gateway_diag: None,
+                    });
+                    return;
+                };
+                serde_json::json!({
+                    "output": record.dispatch_spec.as_ref().map(|spec| &spec.output),
+                    "acceptance": pending_receipt_checks(&record),
+                    "receipt_excerpt": crate::clip_head(record.current_delivery_result(), 8_000),
+                })
+                .to_string()
+            } else {
+                text
+            };
             let (ev_tx, mut ev_rx) = mpsc::channel(32);
-            let rec = crate::agent::archive::open_turn(&data, &id, &asker, &text);
+            let rec = review
+                .is_none()
+                .then(|| crate::agent::archive::open_turn(&data, &id, &asker, &text))
+                .flatten();
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (duty, rules_scope) = crate::agent::tools::bot::prompt_for(&data, RUMI);
@@ -837,7 +890,11 @@ impl Inner {
                 prompt: text,
                 images,
                 prompt_log: None,
-                kind: "chat",
+                kind: if review.is_some() {
+                    crate::agent::llm::RECEIPT_REVIEW
+                } else {
+                    "chat"
+                },
                 allow_tools: true,
                 mcp_config,
                 rec,
@@ -929,9 +986,13 @@ impl Inner {
         if job_host(job) != host || job.life != Life::Inflight {
             return;
         }
-        if let Some(reason) =
-            execution_report::guard_reason(&text).filter(|_| !job.cron_only())
-        {
+        if job.receipt_review.is_some() {
+            if matches!(phase, Phase::Done | Phase::Error) {
+                self.finish_inflight(host, &job_id, phase, text, gateway_diag);
+            }
+            return;
+        }
+        if let Some(reason) = execution_report::guard_reason(&text).filter(|_| !job.cron_only()) {
             let job = job.clone();
             self.record_guard(&job, &reason);
             return;
@@ -2943,14 +3004,15 @@ impl Inner {
         }
         // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
         // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
-        if flags.chat && flags.images.is_empty() {
+        if flags.chat && flags.receipt_review.is_none() && flags.images.is_empty() {
             if let Some(card_id) =
                 self.answer_pending_question(runner, scope, asker, to.as_deref(), &text)
             {
                 return Ok(card_id);
             }
         }
-        if flags.create_acceptance.is_none()
+        if flags.receipt_review.is_none()
+            && flags.create_acceptance.is_none()
             && !flags.cron
             && flags.images.is_empty()
             && self.is_progress_query(asker, scope, &text)
@@ -2972,6 +3034,7 @@ impl Inner {
             runner.trim()
         };
         if flags.chat
+            && flags.receipt_review.is_none()
             && !flags.task
             && !flags.managed
             && flags.watch.is_none()
@@ -3047,6 +3110,7 @@ impl Inner {
                 submission_id: flags.submission_id,
                 dispatch_id,
                 create_spec: flags.create_spec,
+                receipt_review: flags.receipt_review,
                 accepted_ms: now_ms(),
                 offline_since_ms: None,
                 heartbeat_ms: 0,
@@ -3092,8 +3156,10 @@ impl Inner {
         } else {
             self.remember_job(&job_id, "queued", "");
         }
-        let runner = shown_runner(self.jobs.get(&job_id).unwrap());
-        self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
+        if self.jobs[&job_id].receipt_review.is_none() {
+            let runner = shown_runner(self.jobs.get(&job_id).unwrap());
+            self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
+        }
         // Cron must persist its run ID before anything can launch.
         if !self.jobs[&job_id].cron_only() {
             self.schedule();
@@ -3157,15 +3223,17 @@ impl Inner {
             }
             self.remember_job(id, "inflight", "");
         }
-        if let ServerMsg::Job { text, .. } = &request {
-            self.update_status(
-                id,
-                format!(
-                    "{} 正在处理（准备处理 {}；等待接通）",
-                    shown_runner(self.jobs.get(id).unwrap()),
-                    crate::agent::llm::one_line(text),
-                ),
-            );
+        if self.jobs[id].receipt_review.is_none() {
+            if let ServerMsg::Job { text, .. } = &request {
+                self.update_status(
+                    id,
+                    format!(
+                        "{} 正在处理（准备处理 {}；等待接通）",
+                        shown_runner(self.jobs.get(id).unwrap()),
+                        crate::agent::llm::one_line(text),
+                    ),
+                );
+            }
         }
         if self.jobs.get(id).is_some_and(|job| job.chat) {
             let ServerMsg::Job {
@@ -3438,8 +3506,22 @@ impl Inner {
                 && record.status != crate::dispatch_log::task::TaskStatus::Done
         });
         if let Some(record) = rejected {
+            let auto_review = record.delivery_job == job.id
+                && record.confirmation.is_none()
+                && !record.has_verified_failure()
+                && !pending_receipt_checks(record).is_empty()
+                && self
+                    .queue_receipt_recheck(&record.source.from, record, true)
+                    .is_ok();
             phase = Phase::Error;
-            text = unsettled_card_report(record);
+            text = if auto_review {
+                format!(
+                    "任务 {} 已收到回执，自动只读复核已排队；不重跑原执行。",
+                    record.id
+                )
+            } else {
+                unsettled_card_report(record)
+            };
         }
         if card_phase.is_some()
             && record.as_ref().map(|record| record.status.as_str()) != card_phase
@@ -3542,11 +3624,11 @@ impl Inner {
             phase = Phase::Error;
             text = STOPPED.into();
         }
-        if job.cron_only() {
+        if job.cron_only() || job.receipt_review.is_some() {
             if phase == Phase::Done && text.is_empty() {
                 text = job.answer.clone();
             }
-            let job = self.jobs.remove(job_id).expect("validated inflight Cron job");
+            let job = self.jobs.remove(job_id).expect("validated inflight job");
             self.followups.remove(job_id);
             self.settle(job, phase, text, gateway_diag);
             return;
@@ -3678,6 +3760,11 @@ impl Inner {
         full: String,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
+        if let Some(review) = &job.receipt_review {
+            self.settle_receipt_review(&job, review, phase, &full);
+            self.promote(&job.runner);
+            return;
+        }
         if job.cron_only() {
             self.settle_cron_job(&job, phase, &full);
             self.promote(&job.runner);
@@ -3865,6 +3952,91 @@ impl Inner {
             }
         }
         self.promote(&runner);
+    }
+
+    fn settle_receipt_review(
+        &mut self,
+        job: &Job,
+        review: &ReceiptReview,
+        phase: Phase,
+        text: &str,
+    ) {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        use rumi_core::protocol::{acceptance_checks, validate_acceptance_results, AcceptanceResult};
+        let Some(mut record) = current_receipt_review(&self.data, review) else {
+            self.archive_card(
+                job,
+                "cleared",
+                "回执或验收项已变更，已跳过旧复核",
+                false,
+                None,
+            );
+            return;
+        };
+        let outcome = (|| -> Result<TaskStatus, String> {
+            if phase != Phase::Done {
+                return Err(crate::clip_head(text, 300));
+            }
+            let readbacks = task::file_readbacks(&self.data, &job.id);
+            if readbacks.is_empty() {
+                return Err("本轮没有成功回读文件".into());
+            }
+            let mut results: Vec<AcceptanceResult> = serde_json::from_str(text.trim())
+                .map_err(|_| "复核未返回有效的逐项 JSON 结论".to_string())?;
+            validate_acceptance_results(&results)?;
+            let pending = pending_receipt_checks(&record);
+            if results.len() != pending.len()
+                || results
+                    .iter()
+                    .any(|item| !pending.contains(&item.text) || item.step != 0)
+                || results.iter().all(|item| item.result == "unverified")
+            {
+                return Err("待验项未逐项覆盖，或没有可确认的结论".into());
+            }
+            if results.iter().any(|item| {
+                item.result != "unverified"
+                    && !readbacks
+                        .iter()
+                        .any(|path| item.evidence.contains(path.as_str()))
+            }) {
+                return Err("验收证据未引用本轮成功回读的文件路径".into());
+            }
+            results.extend(
+                acceptance_checks(&record.acceptance, &record.acceptance_result)
+                    .into_iter()
+                    .filter(|item| item.result == "pass"),
+            );
+            self.verify_task(
+                &job.asker,
+                &review.task_id,
+                results,
+                Some(review.receipt.clone()),
+            )
+            .map(|verified| verified.status)
+        })();
+        let note = match &outcome {
+            Ok(status) => format!("独立只读复核已回写，任务状态：{}", status.as_str()),
+            Err(reason) => {
+                let note = format!("自动只读复核未结案：{reason}；可用 /verify 手动复核。");
+                record.result = crate::dispatch_log::task_fold::with_note(&record.result, &note);
+                record.updated_ms = now_ms();
+                if let Err(error) = task::save(&self.data, &record) {
+                    crate::log_err(&self.data, &format!("复核状态保存失败：{error}"));
+                }
+                note
+            }
+        };
+        let status = if outcome.is_ok() { "done" } else { "failed" };
+        self.archive_card(job, status, &note, false, None);
+        task::append_log(
+            &self.data,
+            &record.id,
+            "receipt_recheck",
+            None,
+            &job.id,
+            &note,
+        );
+        self.publish_tasks();
     }
 
     /// 同任务已有更新的执行项完成时，清理更早入队且仍在排队的旧 job，避免之后被再次拉起造成双答。

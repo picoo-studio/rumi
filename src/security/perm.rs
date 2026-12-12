@@ -56,7 +56,10 @@ pub enum Lane {
 
 impl Lane {
     pub(crate) fn for_turn(kind: &str) -> Self {
-        if matches!(kind, "chat" | "foreground") {
+        if matches!(
+            kind,
+            "chat" | "foreground" | crate::agent::llm::RECEIPT_REVIEW
+        ) {
             Self::Session
         } else {
             Self::Task

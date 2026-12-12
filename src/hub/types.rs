@@ -28,6 +28,7 @@ pub(super) struct AskFlags {
     pub(super) depends_on: Vec<String>,
     pub(super) create_acceptance: Option<Vec<String>>,
     pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
+    pub(super) receipt_review: Option<ReceiptReview>,
 }
 
 impl AskFlags {
@@ -50,11 +51,19 @@ impl AskFlags {
             depends_on: Vec::new(),
             create_acceptance: None,
             create_spec: None,
+            receipt_review: None,
         }
     }
 }
 
 pub(super) const HUB_CHAT_HOST: &str = "__hub_chat__";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ReceiptReview {
+    pub(super) task_id: String,
+    pub(super) receipt: rumi_core::protocol::TaskReceiptRef,
+    pub(super) checks: Vec<String>,
+}
 
 pub(super) enum LocalJobEvent {
     Prog {
@@ -109,6 +118,8 @@ pub(super) struct Job {
     pub(super) dispatch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) receipt_review: Option<ReceiptReview>,
     #[serde(default)]
     pub(super) accepted_ms: u64,
     #[serde(default)]
@@ -202,7 +213,7 @@ pub(super) fn carded(data: &Path, job: &Job) -> bool {
 /// 排队的实体就是那张卡，必须让出对话 lane 去后台槽。否则一张长对话会把
 /// 后面所有卡都堵在「等待对话任务」上，而后台槽位全是空的。
 pub(super) fn interactive(data: &Path, job: &Job) -> bool {
-    (job.chat || job.foreground) && !carded(data, job)
+    (job.chat || job.foreground) && job.receipt_review.is_none() && !carded(data, job)
 }
 
 /// One live socket. The map key is the person's name for the seat that holds it,

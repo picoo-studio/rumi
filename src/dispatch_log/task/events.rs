@@ -245,6 +245,14 @@ pub(crate) fn tool_history(data: &Path, job_id: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn file_readbacks(data: &Path, job_id: &str) -> Vec<String> {
+    read_tool_events(data, job_id)
+        .into_iter()
+        .filter(|event| event.action == "读取文件" && event.succeeded() && !event.target.is_empty())
+        .map(|event| event.target)
+        .collect()
+}
+
 pub(crate) fn check_not_executed(
     data: &Path,
     card: &TaskRecord,

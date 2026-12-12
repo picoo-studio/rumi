@@ -1222,7 +1222,7 @@ impl Inner {
         let waiting: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| job.life == Life::Queued)
+            .filter(|job| job.life == Life::Queued && job.receipt_review.is_none())
             .map(|job| {
                 let reason = self
                     .waiting_reason(job)
