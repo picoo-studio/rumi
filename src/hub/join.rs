@@ -13,6 +13,7 @@ impl Inner {
             device,
             client_kind,
             session,
+            aide_execution,
         } = msg
         else {
             return Err("先登录".into());
@@ -43,6 +44,7 @@ impl Inner {
                     client_kind,
                     agent,
                     editor,
+                    aide_execution,
                 );
             }
         }
@@ -54,9 +56,27 @@ impl Inner {
             if device.is_empty() {
                 return Err("名字已被占用".into());
             }
-            return self.join_extra(tx, &name, &device, &session, client_kind, agent, editor);
+            return self.join_extra(
+                tx,
+                &name,
+                &device,
+                &session,
+                client_kind,
+                agent,
+                editor,
+                aide_execution,
+            );
         }
-        self.join_primary(tx, &name, &device, &session, client_kind, agent, editor)
+        self.join_primary(
+            tx,
+            &name,
+            &device,
+            &session,
+            client_kind,
+            agent,
+            editor,
+            aide_execution,
+        )
     }
 
     pub(super) fn seat_key(&self, person: &str, device: &str, session: &str) -> Option<String> {
@@ -92,6 +112,7 @@ impl Inner {
         kind: ClientKind,
         agent: bool,
         editor: bool,
+        aide_execution: bool,
     ) -> Result<(String, u64), String> {
         let gen = self.next_gen();
         let claimed = self.claim_editor(name, editor);
@@ -105,6 +126,7 @@ impl Inner {
                 person: name.to_string(),
                 device: device.to_string(),
                 kind,
+                aide_execution,
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
@@ -130,6 +152,7 @@ impl Inner {
         kind: ClientKind,
         agent: bool,
         editor: bool,
+        aide_execution: bool,
     ) -> Result<(String, u64), String> {
         let key = if session.is_empty() {
             format!("/{name}/{device}")
@@ -148,6 +171,7 @@ impl Inner {
                 person: name.to_string(),
                 device: device.to_string(),
                 kind,
+                aide_execution,
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
@@ -173,6 +197,7 @@ impl Inner {
         kind: ClientKind,
         agent: bool,
         editor: bool,
+        aide_execution: bool,
     ) -> Result<(String, u64), String> {
         let gen = self.next_gen();
         // The old process will not finish its inflight. Cancel that socket's jobs
@@ -199,6 +224,7 @@ impl Inner {
                 person: name.to_string(),
                 device: device.to_string(),
                 kind,
+                aide_execution,
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),

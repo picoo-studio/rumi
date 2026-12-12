@@ -420,6 +420,8 @@ pub enum ClientMsg {
         /// so a second process with the same display name does not kick the first.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        aide_execution: bool,
     },
     /// Sync the login user's LLM MCP configuration with the hub.
     /// The config is never written to chat or task logs.
@@ -661,6 +663,11 @@ pub fn same_agent(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    AideSessionReceipt {
+        job_id: String,
+        session_id: String,
+        error: Option<String>,
+    },
     DeviceUpdate {
         sha: String,
     },
@@ -1175,6 +1182,14 @@ pub struct TaskOption {
 pub struct TaskDispatchSpec {
     pub input: TaskInputBaseline,
     pub output: TaskOutputLocation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<TaskExecutor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskExecutor {
+    Aide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -962,6 +962,7 @@ impl Inner {
         text: &str,
         images: &[Image],
         submission_id: &str,
+        aide: bool,
     ) -> Option<String> {
         const RECENT_MS: u64 = 60_000;
         let duplicate = self
@@ -976,6 +977,11 @@ impl Inner {
                     && job.images == images
                     && job.accepted_ms != 0
                     && now_ms().saturating_sub(job.accepted_ms) < RECENT_MS
+                    && crate::dispatch_log::task::owner(&self.data, &job.id)
+                        .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+                        .as_ref()
+                        .is_some_and(crate::dispatch_log::task::runs_on_aide)
+                        == aide
             })
             .max_by_key(|job| job.accepted_ms)
             .map(|job| {
@@ -1445,6 +1451,8 @@ impl Inner {
         flags.depends_on = depends_on;
         flags.create_acceptance = acceptance;
         flags.create_spec = dispatch;
+        let aide = flags.create_spec.as_ref().and_then(|spec| spec.executor)
+            == Some(rumi_core::protocol::TaskExecutor::Aide);
         flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
@@ -1501,6 +1509,7 @@ impl Inner {
             &text,
             &[],
             &flags.submission_id,
+            aide,
         ) {
             return Ok(StartIndependentOutcome::Reused {
                 task_id,
@@ -1543,6 +1552,7 @@ impl Inner {
                 to.as_deref(),
                 &text,
                 &flags.submission_id,
+                aide,
             ) {
                 MergeOutcome::Merged(task_id) => {
                     return Ok(StartIndependentOutcome::Reused {
@@ -1602,6 +1612,7 @@ impl Inner {
         to: Option<&str>,
         text: &str,
         submission_id: &str,
+        aide: bool,
     ) -> MergeOutcome {
         use crate::dispatch_log::task::{self, RequirementUpdate, TaskStatus};
 
@@ -1613,6 +1624,7 @@ impl Inner {
                     && record.source.from == asker
                     && record.scope == scope_name
                     && record.runner == runner
+                    && task::runs_on_aide(record) == aide
                     && matches!(
                         record.status,
                         TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
@@ -3146,7 +3158,7 @@ impl Inner {
         });
     }
 
-    fn job_request(&self, id: &str) -> Result<Option<(String, ServerMsg)>, String> {
+    pub(super) fn job_request(&self, id: &str) -> Result<Option<(String, ServerMsg)>, String> {
         let Some(job) = self.jobs.get(id) else {
             return Ok(None);
         };
@@ -3236,14 +3248,39 @@ impl Inner {
             });
         }
         if !chat && !foreground {
-            let state = crate::dispatch_log::task::owner(&self.data, id)
+            let manual = job
+                .submission_id
+                .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX);
+            let record = crate::dispatch_log::task::owner(&self.data, id)
                 .and_then(|task_id| crate::dispatch_log::task::load(&self.data, &task_id))
-                .or_else(|| crate::dispatch_log::task::load(&self.data, id))
-                .map(|rec| crate::dispatch_log::context::task_state(&rec));
-            if let Some(state) = state {
+                .or_else(|| crate::dispatch_log::task::load(&self.data, id));
+            let aide = if manual {
+                crate::task_ops::ContinueRequest::decode(&job.text)?
+                    .is_some_and(|request| request.kind == "aide")
+            } else {
+                record
+                    .as_ref()
+                    .is_some_and(crate::dispatch_log::task::runs_on_aide)
+            };
+            if aide
+                && host != HUB_CHAT_HOST
+                && !self
+                    .seats
+                    .get(&host)
+                    .is_some_and(|seat| seat.aide_execution)
+            {
+                return Err("原执行端不支持 AIDE 任务，请升级后重试；未改派给模型".into());
+            }
+            if manual {
+                transcript.push(Line {
+                    from: crate::task_ops::CONTINUE_FROM.into(),
+                    text: job.text.clone(),
+                });
+            }
+            if let Some(record) = record {
                 transcript.push(Line {
                     from: crate::dispatch_log::context::STATE_FROM.into(),
-                    text: state,
+                    text: crate::dispatch_log::context::task_state(&record),
                 });
             }
         }

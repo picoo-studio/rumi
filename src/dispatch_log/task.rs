@@ -436,6 +436,8 @@ pub struct TaskRecord {
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aide_sessions: Vec<crate::aide::AideSession>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) aide_execution_session: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_links: Vec<rumi_core::protocol::TaskExternalLink>,
     pub source: TaskSource,
@@ -838,6 +840,7 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     {
         // A stale hub snapshot must not undo a CLI correction or completed model filing.
         rec.filing = previous.filing;
+        rec.aide_execution_session = previous.aide_execution_session;
         let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
         for session in incoming {
             if !rec
@@ -863,7 +866,7 @@ pub(crate) fn bind_aide(
     sessions: &[crate::aide::AideSession],
 ) -> std::io::Result<()> {
     let workflow = aide_workflow(data, id)?;
-    let mut records = Vec::new();
+    let mut records = std::collections::BTreeMap::<String, Vec<&crate::aide::AideSession>>::new();
     for session in sessions {
         if session.session_id.trim().is_empty() || session.session_id.chars().any(char::is_control)
         {
@@ -879,28 +882,62 @@ pub(crate) fn bind_aide(
             ));
         }
         let owner = owner.unwrap_or_else(|| id.to_string());
-        for target in [id, owner.as_str()] {
-            if !records
-                .iter()
-                .any(|record: &TaskRecord| record.id == target)
-            {
-                let mut record = super::cache::fresh_record(data, target)
-                    .unwrap_or_else(|| load_disk(data, target))
-                    .ok_or_else(|| {
-                        std::io::Error::other(format!("AIDE 绑定任务不存在：{target}"))
-                    })?;
-                crate::aide::task_session::merge(&mut record.aide_sessions, session.clone());
-                records.push(record);
-            } else if let Some(record) = records.iter_mut().find(|record| record.id == target) {
-                crate::aide::task_session::merge(&mut record.aide_sessions, session.clone());
-            }
+        records.entry(id.into()).or_default().push(session);
+        if owner != id {
+            records.entry(owner).or_default().push(session);
         }
     }
-    for record in records {
-        let _lock = snapshot_lock(data, &record.id)?;
-        save_snapshot(data, record)?;
+    for (target, sessions) in records {
+        let _lock = snapshot_lock(data, &target)?;
+        let mut current = super::cache::fresh_record(data, &target)
+            .unwrap_or_else(|| load_disk(data, &target))
+            .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{target}")))?;
+        for session in sessions {
+            crate::aide::task_session::merge(&mut current.aide_sessions, session.clone());
+        }
+        save_snapshot(data, current)?;
     }
     Ok(())
+}
+
+pub(crate) fn bind_aide_execution(data: &Path, id: &str, session_id: &str) -> std::io::Result<()> {
+    if session_id.is_empty()
+        || session_id.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+        || session_id.contains("://")
+    {
+        return Err(std::io::Error::other("AIDE 执行会话 ID 不合法"));
+    }
+    let _lock = snapshot_lock(data, id)?;
+    let mut record = super::cache::fresh_record(data, id)
+        .unwrap_or_else(|| load_disk(data, id))
+        .ok_or_else(|| std::io::Error::other("任务不存在"))?;
+    if aide_owner(data, session_id)?.is_some_and(|owner| owner != id) {
+        return Err(std::io::Error::other("AIDE 执行会话已属于其他任务"));
+    }
+    record.aide_execution_session = session_id.into();
+    crate::aide::task_session::merge(
+        &mut record.aide_sessions,
+        crate::aide::AideSession {
+            session_id: session_id.into(),
+            conclusion: String::new(),
+            document_paths: Vec::new(),
+        },
+    );
+    maybe_push_external_link(
+        &mut record.external_links,
+        rumi_core::protocol::TaskExternalLink {
+            kind: "aide".into(),
+            r#ref: session_id.into(),
+            open: format!("rumi aide show {session_id} --since 0"),
+            label: "AIDE 会话".into(),
+        },
+    );
+    save_snapshot(data, record)
+}
+
+pub(crate) fn runs_on_aide(record: &TaskRecord) -> bool {
+    record.dispatch_spec.as_ref().and_then(|spec| spec.executor)
+        == Some(rumi_core::protocol::TaskExecutor::Aide)
 }
 
 fn aide_workflow(data: &Path, task: &str) -> std::io::Result<Vec<TaskRecord>> {
@@ -1678,7 +1715,7 @@ fn literal_delivery_results(rec: &TaskRecord, ev: &JobEvent) -> Option<Vec<Accep
         .map(|check| {
             literal_delivery_check(
                 check,
-                ev.runner,
+                if runs_on_aide(rec) { "aide" } else { ev.runner },
                 ev.id,
                 ev.result,
                 !rec.dispatch_id.is_empty(),
@@ -1728,7 +1765,11 @@ fn reconcile_literal_checks(rec: &TaskRecord, results: &mut Vec<AcceptanceResult
     for check in &rec.acceptance {
         let Some(mut observed) = literal_delivery_check(
             check,
-            &rec.runner,
+            if runs_on_aide(rec) {
+                "aide"
+            } else {
+                &rec.runner
+            },
             &rec.delivery_job,
             &rec.delivery_result,
             true,

@@ -123,6 +123,7 @@ impl Client {
             device: join.device,
             client_kind: join.client_kind,
             session: join.session,
+            aide_execution: false,
         })
         .await
     }

@@ -514,7 +514,9 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 ### 4.8 AIDE 桥
 
-- AIDE 的执行和续跑继续由原生 HTTP/WS 通道处理。人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡，需要时用 `rumi_task link`（`kind=aide`）。
+- 建卡时在原有 `dispatch.input` / `dispatch.output` 旁设置 `"executor":"aide"`。该卡由配置了 AIDE 的 runner 执行，不调用本地模型。runner 创建会话后等 Hub 落盘确认才首发；续跑复用登记的执行会话，仅在本机缺少发送记录时重建并改绑。远端执行需要 Hub 和 runner 均升级。
+- `rumi_task link`（`kind=aide`）只登记资料会话、结论和文档坐标，不会把它切成新卡的执行会话，也不会发送消息。结果仍由 Hub 按任务验收规则处理；Rumi 的任务确认用 `rumi_task.answer`。
+- 人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡。任务 runner 不自动上传本地附件、不接受内联图片；请提供 AIDE 工作区资料坐标。AIDE 自己的待确认项不会自动转成 Rumi 任务确认；它和远端停止仍由人工通道处理。
 - `upload` 接收 `local_path`，把 Rumi 当前工作目录内的普通文件上传到已配置的 AIDE 工作区，不发消息。上限 20 MiB，不接受隐藏路径；回执包含 `attachment`、`bytes` 和服务端返回的 `file_id`（若有），把 `attachment` 放入 `send.attachments` 即可。
 - `send` 的 `attachments` 可传 `{"type":"file","path":"docs/report.csv"}`（AIDE 工作区已有文件）或 `{"type":"image","url":"https://example.com/preview.png"}`（AIDE 可访问的图片），可省略 `text`。这不会上传本机文件。
 - `get` / `history` 在事件里返回 `attachments`；最新回复的文件引用另见 `get.last_ai_attachments`，不受正文截断影响。

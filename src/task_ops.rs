@@ -239,6 +239,9 @@ pub(crate) fn sanitize_open(open: String) -> String {
 
 pub(crate) const CONTINUE_ACTION: &str = "task_continue";
 pub(crate) const CONTINUE_PREFIX: &str = "RUMI_TASK_CONTINUE ";
+pub(crate) const CONTINUE_FROM: &str = "[rumi continue request]";
+pub(crate) const CONTINUE_SUBMISSION_PREFIX: &str = "manual-continue:";
+pub(crate) const AIDE_SESSION_ACTION: &str = "aide_session";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ContinueRequest {
@@ -285,6 +288,7 @@ pub(crate) fn continue_request(
     record: &task::TaskRecord,
     text: Option<&str>,
 ) -> Result<ContinueRequest, String> {
+    let aide = task::runs_on_aide(record);
     let link = record
         .external_links
         .iter()
@@ -304,9 +308,14 @@ pub(crate) fn continue_request(
     if text.is_empty() {
         return Err("继续文本不能为空".into());
     }
-    let (kind, session_id, open) = match link {
-        Some(link) => (link.kind, link.r#ref, link.open),
-        None => (THREAD_KIND.to_string(), String::new(), String::new()),
+    let (kind, session_id, open) = match (aide, link) {
+        _ if aide || !record.aide_execution_session.is_empty() => (
+            "aide".into(),
+            record.aide_execution_session.clone(),
+            String::new(),
+        ),
+        (_, Some(link)) => (link.kind, link.r#ref, link.open),
+        (_, None) => (THREAD_KIND.into(), String::new(), String::new()),
     };
     let mut text = text.to_string();
     crate::dispatch_log::control::append_return_reference(&mut text, record);

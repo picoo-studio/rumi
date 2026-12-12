@@ -206,6 +206,7 @@ pub(super) struct Seat {
     pub(super) person: String,
     pub(super) device: String,
     pub(super) kind: ClientKind,
+    pub(super) aide_execution: bool,
     pub(super) sha: String,
     pub(super) update_state: String,
     pub(super) update_error: String,

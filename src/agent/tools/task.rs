@@ -287,6 +287,7 @@ impl Tool for Task {
             "description":"create 必填：唯一输入版本与产物坐标，不含执行手段",
             "required":["input","output"],
             "properties":{
+                "executor":{"type":"string","enum":["aide"],"description":"仅明确交给 AIDE 执行的卡使用；不填仍走原执行器"},
                 "input":{"type":"object","additionalProperties":false,
                     "required":["reference","version"],
                     "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},

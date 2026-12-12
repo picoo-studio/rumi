@@ -220,6 +220,7 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,
         "aide_sessions": rec.aide_sessions,
+        "aide_execution_session": rec.aide_execution_session,
     })
     .to_string()
 }

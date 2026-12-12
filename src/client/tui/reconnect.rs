@@ -167,6 +167,7 @@ pub(super) async fn dial(
             device: crate::client::device::stable_device(data),
             client_kind: ClientKind::Desktop,
             session,
+            aide_execution: true,
         },
     )
     .await?;

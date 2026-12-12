@@ -384,6 +384,7 @@ pub(crate) async fn connection_once(
             device: device.clone(),
             client_kind: ClientKind::Desktop,
             session: SESSION.into(),
+            aide_execution: true,
         },
     )
     .await?;
@@ -471,6 +472,9 @@ pub(crate) async fn connection_once(
                         }
                         Err(error) => break 'connection Err(error.to_string()),
                     };
+                    if super::execution::receive_aide_session_ack(&msg) {
+                        continue 'connection;
+                    }
                     match msg {
                         ServerMsg::DeviceUpdate { .. } => {}
                         ServerMsg::DeviceReply { id, result, error }
@@ -506,7 +510,7 @@ pub(crate) async fn connection_once(
                                 finish(&net, &job, Err("未接受私信任务".into())).await;
                             } else {
                                 let mut dir = cwd.to_path_buf();
-                                if should_isolate_repo_edit_task(&job) {
+                                if !job.runs_on_aide() && should_isolate_repo_edit_task(&job) {
                                     match prepare_repo_task_dir(&job, &dir) {
                                         Ok(task_dir) => dir = task_dir,
                                         Err(error) => {

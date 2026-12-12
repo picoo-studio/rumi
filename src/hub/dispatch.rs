@@ -456,6 +456,52 @@ impl Inner {
             }
             return name.to_string();
         }
+        if action == crate::task_ops::AIDE_SESSION_ACTION {
+            use crate::dispatch_log::task;
+            let manual_aide = job
+                .submission_id
+                .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX)
+                && matches!(
+                    crate::task_ops::ContinueRequest::decode(&job.text),
+                    Ok(Some(request)) if request.kind == "aide"
+                );
+            let outcome = task::owner(&self.data, job_id)
+                .and_then(|id| task::load(&self.data, &id))
+                .filter(|record| {
+                    job.life == Life::Inflight
+                        && !job.chat
+                        && !job.foreground
+                        && !record.deleted
+                        && record.status != task::TaskStatus::Cancelled
+                        && (manual_aide || task::runs_on_aide(record))
+                })
+                .ok_or_else(|| "此执行批次不是 AIDE 任务，不能登记会话".to_string())
+                .and_then(|record| {
+                    task::bind_aide_execution(&self.data, &record.id, target)
+                        .map_err(|error| format!("AIDE 会话登记失败：{error}"))
+                });
+            let error = match outcome {
+                Ok(()) => {
+                    self.publish_tasks();
+                    None
+                }
+                Err(message) => {
+                    crate::log_err(&self.data, &message);
+                    Some(message)
+                }
+            };
+            let ack = ServerMsg::AideSessionReceipt {
+                job_id: job_id.into(),
+                session_id: target.into(),
+                error,
+            };
+            if name == HUB_CHAT_HOST {
+                crate::client::execution::receive_aide_session_ack(&ack);
+            } else {
+                self.send_to(name, &ack);
+            }
+            return name.to_string();
+        }
         if action == "llm_session" {
             if let Some(id) = crate::dispatch_log::task::owner(&self.data, job_id) {
                 if let Err(error) = crate::dispatch_log::task::add_external_link(
@@ -628,7 +674,11 @@ impl Inner {
         flags.priority = record.priority;
         flags.resources = record.resources.clone();
         flags.depends_on = record.depends_on.clone();
-        flags.submission_id = format!("manual-continue:{}", nid());
+        flags.submission_id = format!(
+            "{}{id}",
+            crate::task_ops::CONTINUE_SUBMISSION_PREFIX,
+            id = nid()
+        );
         let scope = if record.scope == "dm" {
             Scope::Dm
         } else {
@@ -1808,7 +1858,16 @@ impl Inner {
                 );
                 if ask
                     && self
-                        .duplicate_submission(&runner, Scope::Room, &who, None, &text, &images, &id)
+                        .duplicate_submission(
+                            &runner,
+                            Scope::Room,
+                            &who,
+                            None,
+                            &text,
+                            &images,
+                            &id,
+                            false,
+                        )
                         .is_some()
                 {
                     return name.to_string();
@@ -1894,7 +1953,16 @@ impl Inner {
                 self.send_person(&to, &msg);
                 if ask
                     && self
-                        .duplicate_submission(&to, Scope::Dm, &who, Some(&to), &text, &images, &id)
+                        .duplicate_submission(
+                            &to,
+                            Scope::Dm,
+                            &who,
+                            Some(&to),
+                            &text,
+                            &images,
+                            &id,
+                            false,
+                        )
                         .is_some()
                 {
                     return name.to_string();
@@ -3077,6 +3145,135 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn aide_binding_is_persisted_only_for_the_active_aide_batch() {
+        use crate::dispatch_log::task;
+
+        let mut inner = scratch_inner("aide-binding");
+        let id = create(&mut inner, "AIDE fixture", None)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.life = Life::Inflight;
+        job.host = HUB_CHAT_HOST.into();
+        let bind = |inner: &mut Inner, session: &str| {
+            inner.on_task_event(
+                HUB_CHAT_HOST,
+                &id,
+                crate::task_ops::AIDE_SESSION_ACTION,
+                session,
+                "",
+            );
+        };
+
+        bind(&mut inner, "ordinary-job");
+        let mut record = task::load(&inner.data, &id).unwrap();
+        assert!(record.aide_execution_session.is_empty());
+        record.dispatch_spec.as_mut().unwrap().executor =
+            Some(rumi_core::protocol::TaskExecutor::Aide);
+        task::save(&inner.data, &record).unwrap();
+        let evidence = crate::aide::AideSession {
+            session_id: "evidence-session".into(),
+            conclusion: "only evidence".into(),
+            document_paths: Vec::new(),
+        };
+        task::bind_aide(&inner.data, &id, std::slice::from_ref(&evidence)).unwrap();
+        let record = task::load(&inner.data, &id).unwrap();
+        let request = crate::task_ops::continue_request(&record, Some("next")).unwrap();
+        assert_eq!(request.kind, "aide");
+        assert!(request.session_id.is_empty());
+
+        bind(&mut inner, "active-session");
+        bind(&mut inner, "replacement-session");
+        task::bind_aide(&inner.data, &id, &[evidence]).unwrap();
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(inner.data.join("log/task").join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["aide_execution_session"], "replacement-session");
+        assert!(saved["external_links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|link| link["ref"] == "replacement-session"));
+        let request =
+            crate::task_ops::continue_request(&task::load(&inner.data, &id).unwrap(), None)
+                .unwrap();
+        assert_eq!(request.session_id, "replacement-session");
+        inner.remember_job(&id, "inflight", "");
+        inner.finish_inflight(
+            HUB_CHAT_HOST,
+            &id,
+            Phase::Done,
+            "AIDE 原始回执".into(),
+            None,
+        );
+        let record = task::load(&inner.data, &id).unwrap();
+        assert_eq!(record.delivery_result, "AIDE 原始回执");
+        assert_ne!(
+            record.status,
+            task::TaskStatus::Done,
+            "AIDE 回执本身不是验收"
+        );
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn aide_create_does_not_merge_with_model_work_or_launch_on_an_old_runner() {
+        let mut inner = scratch_inner("aide-runner-capability");
+        let runner = "copilot";
+        inner
+            .join(
+                &super::super::outbox::Outbox::new(),
+                ClientMsg::Join {
+                    name: runner.into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: false,
+                    silent: false,
+                    device: "test-device".into(),
+                    client_kind: Default::default(),
+                    session: String::new(),
+                    aide_execution: false,
+                },
+            )
+            .unwrap();
+        let create = |inner: &mut Inner, executor| {
+            let mut dispatch = test_dispatch().unwrap();
+            dispatch.executor = executor;
+            inner
+                .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                    text: "回读取证后交付固定回执".into(),
+                    runner: runner.into(),
+                    to: None,
+                    priority: 0,
+                    resources: Vec::new(),
+                    depends_on: Vec::new(),
+                    from: "smc".into(),
+                    acceptance: vec!["回读常量原文".into()],
+                    dispatch: Some(dispatch),
+                })
+                .unwrap()
+        };
+        let model = create(&mut inner, None);
+        let aide = create(&mut inner, Some(rumi_core::protocol::TaskExecutor::Aide));
+        assert_ne!(aide["task_id"], model["task_id"]);
+        let id = aide["task_id"].as_str().unwrap();
+        assert!(inner.job_request(id).unwrap_err().contains("请升级"));
+        inner.seats.get_mut(runner).unwrap().aide_execution = true;
+        let (_, ServerMsg::Job { transcript, .. }) = inner.job_request(id).unwrap().unwrap() else {
+            panic!("新版 runner 应收到 AIDE 执行卡");
+        };
+        let state = transcript
+            .iter()
+            .find(|line| line.from == crate::dispatch_log::context::STATE_FROM)
+            .unwrap();
+        let state: Value = serde_json::from_str(&state.text).unwrap();
+        assert_eq!(state["dispatch"]["executor"], "aide");
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn retired_review_queue_is_not_replayed_or_projected_over_delivery() {
         use crate::dispatch_log::task::{self, TaskStatus};
         let mut inner = scratch_inner("retired-review-queue");
@@ -3243,6 +3440,7 @@ mod relay_record_tests {
                 device: String::new(),
                 client_kind: Default::default(),
                 session: String::new(),
+                aide_execution: false,
             },
         )
         .await

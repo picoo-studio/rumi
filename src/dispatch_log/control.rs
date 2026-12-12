@@ -217,6 +217,12 @@ fn validate_answer_payload(
     if answer.submission_id.trim().is_empty() || answer.submission_id.len() > 128 {
         return Err("提交ID不能为空或过长".into());
     }
+    if answer
+        .submission_id
+        .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX)
+    {
+        return Err("提交ID不能使用系统续跑前缀".into());
+    }
     if answer.text.len() > 16_000
         || (!answer.text.trim().is_empty() && !confirmation.question.allow_input)
         || answer.choice.as_ref().is_some_and(|id| {

@@ -919,8 +919,13 @@ impl Client {
     }
 
     fn read_transport_magic_link(&self, session_id: &str) -> Result<Option<String>, Error> {
-        let content = std::fs::read_to_string(self.transport_path(session_id))
-            .map_err(|_| Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK))?;
+        let content = std::fs::read_to_string(self.transport_path(session_id)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK)
+            } else {
+                Error::Config("cannot read private session transport")
+            }
+        })?;
         if content.trim_start().starts_with('{') {
             let value: Value = serde_json::from_str(&content)
                 .map_err(|_| Error::Config("invalid transport record"))?;

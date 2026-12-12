@@ -1,7 +1,8 @@
 //! Shared job execution. Transport and UI lifecycles live in their callers.
 
-use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, watch};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::mention::prompt_text;
 use super::run_log::*;
@@ -37,6 +38,7 @@ pub(super) struct JobReq {
     /// 进本地队列的时刻（毫秒），0 表示没进过队列。
     pub(super) queued_ms: u64,
     pub(super) context_state: Option<String>,
+    continue_payload: Option<String>,
     pub(super) execution_device: String,
     pub(super) execution_role: String,
 }
@@ -71,7 +73,14 @@ impl JobReq {
             .iter()
             .find(|line| line.from == crate::dispatch_log::context::STATE_FROM)
             .map(|line| line.text.clone());
-        transcript.retain(|line| line.from != crate::dispatch_log::context::STATE_FROM);
+        let continue_payload = transcript
+            .iter()
+            .find(|line| line.from == crate::task_ops::CONTINUE_FROM)
+            .map(|line| line.text.clone());
+        transcript.retain(|line| {
+            line.from != crate::dispatch_log::context::STATE_FROM
+                && line.from != crate::task_ops::CONTINUE_FROM
+        });
         Some(Self {
             job_id,
             runner: if rumi {
@@ -102,9 +111,18 @@ impl JobReq {
             cron,
             queued_ms: 0,
             context_state,
+            continue_payload,
             execution_device: String::new(),
             execution_role: String::new(),
         })
+    }
+
+    pub(super) fn runs_on_aide(&self) -> bool {
+        native_aide_state(self).is_some()
+            || matches!(
+                crate::task_ops::ContinueRequest::decode(self.continue_payload.as_deref().unwrap_or("")),
+                Ok(Some(request)) if request.kind == "aide"
+            )
     }
 }
 
@@ -180,6 +198,9 @@ pub(super) async fn run_plain(
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
+    if run_native_aide_card(&job, &net, cancel.clone()).await {
+        return;
+    }
     if job.chat || job.foreground {
         let mut opts = packed(
             bin,
@@ -245,6 +266,9 @@ pub(super) async fn run_rumi(
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
+    if run_native_aide_card(&job, &net, cancel.clone()).await {
+        return;
+    }
     let agent = String::new();
     let asked = if job.chat {
         job.text.clone()
@@ -293,14 +317,34 @@ async fn run_manual_continue(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-    let request = match crate::task_ops::ContinueRequest::decode(&job.text) {
-        Ok(None) => return false,
+    let Some(payload) = job.continue_payload.as_deref() else {
+        return false;
+    };
+    let request = match crate::task_ops::ContinueRequest::decode(payload) {
+        Ok(None) => {
+            finish(net, job, Err("缺少 Hub 续跑请求".into())).await;
+            return true;
+        }
         Ok(Some(request)) => request,
         Err(error) => {
             finish(net, job, Err(error)).await;
             return true;
         }
     };
+    if request.kind == "aide" {
+        let result = execute_aide(
+            job,
+            net,
+            &request.task_id,
+            &request.session_id,
+            &request.open,
+            &request.prompt(),
+            cancel,
+        )
+        .await;
+        finish(net, job, result).await;
+        return true;
+    }
     let mut opts = packed(
         bin.into(),
         cwd.into(),
@@ -354,37 +398,6 @@ async fn run_manual_continue(
             "llm" => llm::resume(&job.voice, &request.session_id, opts, tx, cancel).await,
             // 没有可续接的执行器会话：在任务线上新开一轮，上下文来自任务线本身。
             crate::task_ops::THREAD_KIND => llm::run(opts, tx, cancel).await,
-            "aide" => {
-                let client = match crate::aide::Client::configured() {
-                    Ok(client) => client,
-                    Err(error) => return Err(error.to_string()),
-                };
-                let mut cancel = cancel;
-                let prompt = request.prompt();
-                let continue_current = tokio::select! {
-                    biased;
-                    _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => return Err(STOPPED.into()),
-                    result = client.continue_session(&request.session_id, &request.open, &prompt) => result,
-                };
-                match continue_current {
-                    Ok(result) => Ok(result),
-                    Err(crate::aide::Error::InvalidRequest(
-                        crate::aide::NO_USABLE_LOCAL_SENDING_LINK,
-                    )) => {
-                        let created = client
-                            .create_session(&format!("task-{}-continue", request.task_id))
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        rebind_task_aide_session(&request.task_id, &created.session_id)?;
-                        tokio::select! {
-                            biased;
-                            _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => return Err(STOPPED.into()),
-                            result = client.continue_session(&created.session_id, "", &prompt) => result.map_err(|error| error.to_string()),
-                        }
-                    }
-                    Err(error) => Err(error.to_string()),
-                }
-            }
             _ => Err("未知执行器，未新建会话".into()),
         }
     };
@@ -393,38 +406,86 @@ async fn run_manual_continue(
     true
 }
 
-fn rebind_task_aide_session(task_id: &str, session_id: &str) -> Result<(), String> {
-    let data = crate::data_dir().ok_or("缺少数据目录，无法改绑 AIDE 会话")?;
-    rebind_task_aide_session_at(data, task_id, session_id)
+fn native_aide_state(job: &JobReq) -> Option<serde_json::Value> {
+    if job.chat || job.foreground {
+        return None;
+    }
+    let state: serde_json::Value = serde_json::from_str(job.context_state.as_deref()?).ok()?;
+    (state["dispatch"]["executor"] == "aide").then_some(state)
 }
 
-fn rebind_task_aide_session_at(
-    data: &std::path::Path,
+async fn run_native_aide_card(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
+    cancel: watch::Receiver<bool>,
+) -> bool {
+    let Some(state) = native_aide_state(job) else {
+        return false;
+    };
+    let result = async {
+        let task_id = state["id"].as_str().filter(|id| !id.is_empty())
+            .ok_or("AIDE 卡缺少任务 ID，未发送")?;
+        let session_id = state["aide_execution_session"]
+            .as_str()
+            .unwrap_or_default();
+        let asked = prompt_text(&job.text);
+        if asked.trim().is_empty() {
+            return Err("AIDE 执行卡缺少指令，未发送".into());
+        }
+        let prompt = format!(
+            "{asked}\n\n输入坐标与版本：{}\n交付坐标：{}\n交付对象：{}\n验收项：{}\n逐项返回实际产物坐标和可回读证据，由 Rumi 验收；不要宣告结案。",
+            state["dispatch"]["input"],
+            state["dispatch"]["output"]["reference"],
+            state["dispatch"]["output"]["subject"],
+            state["acceptance"],
+        );
+        execute_aide(job, net, task_id, session_id, "", &prompt, cancel).await
+    }.await;
+    finish(net, job, result).await;
+    true
+}
+
+async fn execute_aide(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
     task_id: &str,
     session_id: &str,
-) -> Result<(), String> {
-    crate::dispatch_log::task::bind_aide(
-        data,
-        task_id,
-        &[crate::aide::AideSession {
-            session_id: session_id.to_string(),
-            conclusion: String::new(),
-            document_paths: Vec::new(),
-        }],
-    )
-    .map_err(|error| format!("任务改绑 AIDE 会话失败：{error}"))?;
-    crate::dispatch_log::task::add_external_link(
-        data,
-        task_id,
-        rumi_core::protocol::TaskExternalLink {
-            kind: "aide".into(),
-            r#ref: session_id.to_string(),
-            open: format!("rumi aide show {session_id} --since 0"),
-            label: "AIDE 会话".into(),
-        },
-    )
-    .map_err(|error| format!("任务 AIDE 外链更新失败：{error}"))?;
-    Ok(())
+    open: &str,
+    prompt: &str,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<String, String> {
+    if !job.images.is_empty() {
+        return Err("AIDE 执行卡不接收 Rumi 内联图片；请提供 AIDE 工作区资料坐标，未发送".into());
+    }
+    if prompt.trim().is_empty() {
+        return Err("AIDE 执行卡缺少指令，未发送".into());
+    }
+    let client = crate::aide::Client::configured().map_err(|error| error.to_string())?;
+    let work = async {
+        if !session_id.is_empty() {
+            match client.continue_session(session_id, open, prompt).await {
+                Ok(result) => return Ok(result),
+                Err(crate::aide::Error::InvalidRequest(
+                    crate::aide::NO_USABLE_LOCAL_SENDING_LINK,
+                )) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let created = client
+            .create_session(&format!("task-{task_id}"))
+            .await
+            .map_err(|error| error.to_string())?;
+        register_aide_session(net, &job.job_id, &created.session_id).await?;
+        client
+            .continue_session(&created.session_id, "", prompt)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    tokio::select! {
+        biased;
+        _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => Err(STOPPED.into()),
+        result = work => result,
+    }
 }
 pub(super) fn insert_before_ask(prompt: String, block: &str) -> String {
     for mark in ["当前消息（来自 ", "原话："] {
@@ -437,6 +498,159 @@ pub(super) fn insert_before_ask(prompt: String, block: &str) -> String {
         }
     }
     format!("{block}{prompt}")
+}
+
+type AideAck = oneshot::Sender<Result<(), String>>;
+type AideAckKey = (String, String);
+type AideAcks = Mutex<HashMap<AideAckKey, Option<AideAck>>>;
+
+fn pending_aide_acks() -> &'static AideAcks {
+    static ACKS: OnceLock<AideAcks> = OnceLock::new();
+    ACKS.get_or_init(Mutex::default)
+}
+
+struct ForgetAideAck(AideAckKey);
+
+impl Drop for ForgetAideAck {
+    fn drop(&mut self) {
+        pending_aide_acks().lock().unwrap().remove(&self.0);
+    }
+}
+
+pub(crate) fn receive_aide_session_ack(msg: &ServerMsg) -> bool {
+    let ServerMsg::AideSessionReceipt {
+        job_id,
+        session_id,
+        error,
+    } = msg
+    else {
+        return false;
+    };
+    if let Some(tx) = pending_aide_acks()
+        .lock()
+        .unwrap()
+        .get_mut(&(job_id.clone(), session_id.clone()))
+        .and_then(Option::take)
+    {
+        let _ = tx.send(error.clone().map_or(Ok(()), Err));
+    }
+    true
+}
+
+async fn register_aide_session(
+    net: &mpsc::Sender<ClientMsg>,
+    job_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
+    let key = (job_id.to_string(), session_id.to_string());
+    {
+        use std::collections::hash_map::Entry;
+        match pending_aide_acks().lock().unwrap().entry(key.clone()) {
+            Entry::Vacant(entry) => entry.insert(Some(tx)),
+            Entry::Occupied(_) => return Err("已有进行中的 AIDE 会话登记，未发送指令".into()),
+        };
+    }
+    let _forget = ForgetAideAck(key);
+    let wait = async {
+        net.send(ClientMsg::TaskEvent {
+            job_id: job_id.into(),
+            action: crate::task_ops::AIDE_SESSION_ACTION.into(),
+            target: session_id.into(),
+            result: String::new(),
+        })
+        .await
+        .map_err(|_| "登记通道断开".to_string())?;
+        rx.await.map_err(|_| "Hub 登记回执通道断开".to_string())?
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+        .await
+        .map_err(|_| "Hub 登记回执超时".to_string())
+        .and_then(|result| result)
+        .map_err(|error| format!("AIDE 会话 {session_id} 已创建但未确认登记，未发送指令：{error}"))
+}
+
+#[cfg(test)]
+mod aide_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn job(text: &str, transcript: serde_json::Value) -> JobReq {
+        JobReq::from_server(
+            serde_json::from_value(json!({
+                "t": "job", "job_id": "j", "scope": "room", "asker": "user",
+                "text": text, "transcript": transcript, "task": true
+            }))
+            .unwrap(),
+            "runner",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn aide_route_requires_hub_metadata_not_task_text_or_evidence_links() {
+        let ordinary = job(
+            r#"RUMI_TASK_CONTINUE {"task_id":"other","kind":"aide","session_id":"reference","open":"","text":"send","previous":""}"#,
+            json!([{
+                "from": crate::dispatch_log::context::STATE_FROM,
+                "text": r#"{"id":"j","aide_sessions":[{"session_id":"reference"}]}"#
+            }]),
+        );
+        assert!(ordinary.continue_payload.is_none());
+        assert!(native_aide_state(&ordinary).is_none());
+        assert_eq!(job_task_id(&ordinary).as_deref(), Some("j"));
+
+        let native = job(
+            "AIDE task",
+            json!([{
+                "from": crate::dispatch_log::context::STATE_FROM,
+                "text": r#"{"id":"j","dispatch":{"executor":"aide"},"aide_execution_session":"active","aide_sessions":[{"session_id":"reference"}]}"#
+            }]),
+        );
+        assert_eq!(
+            native_aide_state(&native).unwrap()["aide_execution_session"],
+            "active"
+        );
+    }
+
+    #[tokio::test]
+    async fn aide_registration_requires_receipt_for_the_exact_job_and_session() {
+        let (net, mut outbound) = mpsc::channel(1);
+        let register =
+            tokio::spawn(
+                async move { register_aide_session(&net, "ack-job", "new-session").await },
+            );
+        assert!(matches!(
+            outbound.recv().await,
+            Some(ClientMsg::TaskEvent { job_id, target, .. })
+                if job_id == "ack-job" && target == "new-session"
+        ));
+        let receipt = |job_id: &str, session_id: &str, error: Option<&str>| {
+            receive_aide_session_ack(&ServerMsg::AideSessionReceipt {
+                job_id: job_id.into(),
+                session_id: session_id.into(),
+                error: error.map(str::to_owned),
+            })
+        };
+        assert!(receipt("ack-job", "old-session", None));
+        assert!(receipt("old-job", "new-session", None));
+        tokio::task::yield_now().await;
+        assert!(!register.is_finished());
+        assert!(receipt("ack-job", "new-session", Some("write failed")));
+        assert!(register
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("write failed"));
+
+        let (net, mut outbound) = mpsc::channel(1);
+        let register = tokio::spawn(async move {
+            register_aide_session(&net, "ack-job", "replacement-session").await
+        });
+        assert!(outbound.recv().await.is_some());
+        assert!(receipt("ack-job", "replacement-session", None));
+        register.await.unwrap().unwrap();
+    }
 }
 
 pub(super) async fn bot_turn(
@@ -632,7 +846,9 @@ fn job_task_id(job: &JobReq) -> Option<String> {
     if job.chat || job.foreground {
         return None;
     }
-    if let Ok(Some(request)) = crate::task_ops::ContinueRequest::decode(&job.text) {
+    if let Ok(Some(request)) =
+        crate::task_ops::ContinueRequest::decode(job.continue_payload.as_deref().unwrap_or(""))
+    {
         return Some(request.task_id);
     }
     crate::repo_policy::task_id_from_state(job.context_state.as_deref()).or_else(|| {
