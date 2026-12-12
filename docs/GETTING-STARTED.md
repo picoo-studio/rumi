@@ -433,16 +433,19 @@ rumi notify status                  # 看最近投递结果
 
 ## 四、功能说明
 
-**总览**：Rust 写的单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客户端），同一个二进制按角色起三种形态——`rumi serve` 是 Hub（权威单点），`rumi --edit` 是带执行端的桌面端，`rumi runner` 是无界面执行端；真正干活的是随编辑工作区运行的 rumi 执行体（LLM + rig + 内置工具，别名 `@rumi`）。所有活都以**任务卡**为单位走完一圈：建卡（必须写 `acceptance`）→ `rumi_plan` 写步骤 → 执行体在 worktree 里做 → `verify` 逐条比对 → 结案。编排之外的长期状态落在笔记（`rumi_note`）与定时任务（`rumi_cron`）里。
+**总览**：rumi 是编排工作台，不亲自执行任务。Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）只是可插拔执行器中的两类，谁有能力谁接单。建**任务卡**时必须写 `acceptance`，用 `rumi_plan` 写步骤；派单后统一走「认领→执行→回执→验收→记分」，用 `verify` 逐条核对验收项。编排之外的长期状态落在笔记（`rumi_note`）与定时任务（`rumi_cron`）里。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → AIDE → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
 ### 4.1 一句话架构
 
 ```
-[桌面 TUI/runner] ──TCP──> [Hub (rumi serve)] <──HTTP── [外部调用方]
-        │                         │
-        └── 本地 rumi 执行端
+[外部调用方] ──HTTP 提交──> [Hub (rumi serve)：任务账本、派单、验收、记账、判停]
+                                      ↕ 统一任务握手
+                             [可插拔执行器]
+                              ├── 用户 / Rumi TUI / Rumi runner
+                              ├── Copilot CLI headless / AIDE / Cron
+                              └── Chrome 脚本 / Figma / DWS
 ```
 
 Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客户端）。
@@ -452,10 +455,10 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | 部件 | 管什么 |
 |---|---|
 | **Hub**（`rumi serve`） | 单点权威：路由、任务队列、设备注册、AIDE 会话桥 |
-| **桌面端**（`rumi --edit`） | 带 rumi 执行端，接任务并编辑 |
+| **桌面端**（`rumi --edit`） | 可编辑的 Rumi TUI，可作为执行器接单 |
 | **Runner**（`rumi runner`） | 无界面执行端，同机多端只有一个持执行权 |
-| **rumi 执行体** | 唯一执行者（LLM + rig + 内置工具），随编辑工作区运行，别名 `@rumi` |
-| **外部调用方** | 走 HTTP 提交任务，不自带执行端 |
+| **可插拔执行器** | 九类按能力接单：用户、Rumi TUI、Rumi runner、Copilot CLI headless、AIDE、Cron、Chrome 脚本、Figma、DWS |
+| **外部调用方** | 走 HTTP 提交任务；提交和认领是不同角色，同一方也可作为执行器接单 |
 
 ### 4.3 任务卡：从建卡到结案
 
@@ -463,7 +466,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 |---|---|---|
 | 建卡 | `rumi_task create` | 建卡时必须写 `acceptance`，写不出交付物就该拆卡 |
 | 写步骤 | `rumi_plan` | **步骤只能由 `rumi_plan` 产生**，`create` 只建壳 |
-| 执行 | 执行体 | 一任务一 worktree，落地只在 worktree 内 |
+| 执行 | 认领任务的执行器 | 按任务卡交付并提交回执；代码任务一任务一 worktree，改动只落在 worktree 内 |
 | 验收 | `rumi_task verify` | `acceptance_result[].text` 必须与卡上 `acceptance` 原文**逐字一致**；`step` 只在 `!= 0` 时校验步骤存在 |
 | 结案 | verify 全 pass | 完结三判据，只认 main 上的事实 |
 
@@ -478,7 +481,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 定时任务：到点建卡，走同一套记录与验收 |
 | `rumi_aide` | AIDE 会话与消息桥 |
-| `rumi_reach` | 设备与可达性（跨机看状态、单向发消息） |
+| `rumi_reach` | 设备与可达性，支持跨机任务按「认领→执行→回执→验收→记分」统一握手 |
 | `rumi_bot` | bot 身份、会话与消息 |
 
 工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
@@ -525,7 +528,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 ### 4.9 设备与跨机
 
 - 只认两类设备：Mac 存 rumi 自身，非 Mac 存业务。
-- 默认松散耦合：跨机只做看状态与单向发消息。
+- 本机和跨机执行器走同一套握手：认领→执行→回执→验收→记分。
 - hub 不是 HTTP，判端口用 `nc -z`，不要 `curl`。
 - 设备表在 `linked-devices.json`，由 `rumi device sync` 从 Tailscale 写入。
 
