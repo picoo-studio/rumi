@@ -74,7 +74,7 @@ jobs = 4
 ```json
 {
   "permissions": {
-    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_cron", "rumi_plan", "rumi_aide", "rumi_reach", "rumi_bot"]
+    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_plan", "rumi_bot"]
   }
 }
 ```
@@ -426,7 +426,7 @@ rumi notify status                  # 看最近投递结果
 
 ## 四、功能说明
 
-**总览**：rumi 是编排工作台，不亲自执行任务。Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）只是可插拔执行器中的两类，谁有能力谁接单。建**任务卡**时必须写 `acceptance`，用 `rumi_plan` 写步骤；派单后统一走「认领→执行→回执→验收→记分」，用 `verify` 逐条核对验收项。编排之外的长期状态落在笔记（`rumi_note`）与定时任务（`rumi_cron`）里。
+**总览**：rumi 是编排工作台，不亲自执行任务。Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）只是可插拔执行器中的两类，谁有能力谁接单。建**任务卡**时必须写 `acceptance`，用 `rumi_plan` 写步骤；派单后统一走「认领→执行→回执→验收→记分」，用 `verify` 逐条核对验收项。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → AIDE → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
@@ -469,19 +469,16 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 `rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
 
-### 4.4 工具面（7 个）
+### 4.4 工作台工具（4 个）
 
 | 工具 | 管什么 |
 |---|---|
 | `rumi_task` | 任务卡：建卡、分派、状态与验收 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
-| `rumi_cron` | 定时任务：到点建卡，走同一套记录与验收 |
-| `rumi_aide` | AIDE 会话与消息桥 |
-| `rumi_reach` | 设备与可达性，支持跨机任务按「认领→执行→回执→验收→记分」统一握手 |
 | `rumi_bot` | bot 身份、职责和规则范围 |
 
-工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
+会话和任务的工具边界见下表。旧 `rumi_aide`、`rumi_cron`、`rumi_reach` 不再注册；旧白名单可移除这三个名字，存量任务或定时定义中的旧调用说明不会自动改写。
 
 ### 4.5 两条 lane 与权限
 
@@ -497,7 +494,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | 要点 | 事实 |
 |---|---|
 | 到点做什么 | 只建 `source=cron` 的普通卡，走同一套记录与验收 |
-| 改定义 | `rumi_cron update` 深合并；策略字段（`steps`／`acceptance`／`no_go`／`scope_note`／`goal`）写在 `card` 子键下 |
+| 改定义 | 人工用 `rumi channel cron` 提交 JSON，策略字段写在 `card` 下；创建和运行控制也可用 Ruminations `/cron` |
 | 生效范围 | 定义改动**只影响下一次建卡**，不改已派出的卡 |
 | 排队 | 默认跳过，要补跑才开 `defer_when_busy` |
 | 频率 | 按状态切四档，判停必须自停 |
@@ -517,7 +514,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 ### 4.8 AIDE 桥
 
-- 由 `rumi_aide` 工具调用，原生 HTTP/WS 桥接 MaxIOT AIDE 会话。
+- AIDE 的执行和续跑继续由原生 HTTP/WS 通道处理。人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡，需要时用 `rumi_task link`（`kind=aide`）。
 - `upload` 接收 `local_path`，把 Rumi 当前工作目录内的普通文件上传到已配置的 AIDE 工作区，不发消息。上限 20 MiB，不接受隐藏路径；回执包含 `attachment`、`bytes` 和服务端返回的 `file_id`（若有），把 `attachment` 放入 `send.attachments` 即可。
 - `send` 的 `attachments` 可传 `{"type":"file","path":"docs/report.csv"}`（AIDE 工作区已有文件）或 `{"type":"image","url":"https://example.com/preview.png"}`（AIDE 可访问的图片），可省略 `text`。这不会上传本机文件。
 - `get` / `history` 在事件里返回 `attachments`；最新回复的文件引用另见 `get.last_ai_attachments`，不受正文截断影响。
@@ -545,7 +542,7 @@ rumi service status     # 守护状态
 rumi config show/migrate
 ```
 
-**已移除的 CLI 壳**：`rumi task`、`rumi cron`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`。任务、定时任务与 AIDE 操作由工具面承接（`rumi_task`／`rumi_cron`／`rumi_aide`）。
+**人工通道维护**：`rumi channel <aide|cron|reach> [--data DIR]` 从标准输入接收一个 JSON 对象并输出 JSON，例如 `printf '%s\n' '{"action":"list"}' | rumi channel cron`。模型任务不能使用该入口。
 
 ---
 
@@ -565,13 +562,13 @@ rumi config show/migrate
 
 ### Q4 报「不可更新字段 steps」
 
-这**不是**功能缺失，是写法不对。`rumi_cron update` 的顶层白名单只放 `card`，要写成：
+人工更新定时定义时，可在 `patch.card` 中写任务步骤，例如：
 
 ```json
 { "card": { "steps": [ … ] } }
 ```
 
-`merge_update` 会递归进 `card` 对象，`CardTemplate` 的八个字段都能改（`src/agent/tools/cron.rs:344-366`、`src/dispatch_log/cron.rs:90-97`）。`id`／`created_by`／`runs`／`next_run` 等运行期字段受保护，不该放开。
+`id`／`created_by`／`runs`／`next_run` 等运行期字段受保护。
 
 ### Q5 任务卡总是完不成、verify 过不了
 
@@ -619,7 +616,7 @@ rumi config show/migrate
 | `缺少 allow 数组` | 对象里没有 `allow` | 要么 `{"allow":[…]}`，要么裸数组 |
 | `shell 必须是对象，形如 {"commands": [...], "scripts": [...]}` | `shell` 写错类型 | 改回对象 |
 | `当前 Copilot 会话未启用工具` | 当前不在执行路径或工具未启用 | 建卡派给启用工具的执行者 |
-| `不可更新字段 X` | `rumi_cron update` 顶层写了子字段 | 包进 `card`，见 Q4 |
+| `不可更新字段 X` | 定时定义更新写了不支持的字段 | 核对 `patch.card` 与运行期字段，见 Q4 |
 
 ### Q13 九个最容易踩的
 

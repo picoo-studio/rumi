@@ -7,11 +7,8 @@ use rumi_core::protocol::{ClientMsg, CronAction, ServerMsg, TaskAction};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::Tool;
 use crate::dispatch_log::archive_clean;
 use crate::dispatch_log::cron::{self, CardStep, CronDef};
-
-pub struct Cron;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -73,45 +70,9 @@ struct Args {
     patch: Option<Value>,
 }
 
-impl Tool for Cron {
-    fn name(&self) -> &'static str {
-        "rumi_cron"
-    }
-
-    fn description(&self) -> &'static str {
-        "管理定时任务：增删改查、试运行和归档清理；新建或更新后按计划直接运行。工作区主人可管任何人建的，其他用户只能管自己建的。update 的 patch 传 {\"self_heal\":{}} 设为自愈复盘（可给 window_hours／min_count／min_threads，传 null 取消）。任务卡策略字段 steps／acceptance／no_go／scope_note／goal 可写进 card，也可直接写在 patch 顶层。"
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type":"object",
-            "additionalProperties":false,
-            "properties":{
-                "action":{"type":"string","enum":["list","show","create","update","run","dry","pause","resume","delete","builtin","clean_plan","clean_archive","clean_verify","clean_remove"]},
-                "id":{"type":"string","description":"定时任务 ID"},
-                "from":{"type":"string","description":"代操作人的姓名；通常省略"},
-                "date":{"type":"string","description":"归档清理日期，格式 YYYY-MM-DD"},
-                "name":{"type":"string","description":"内置模板名"},
-                "def":{"type":"object","description":"新建定时任务的完整配置"},
-                "patch":{"type":"object","description":"定时任务更新内容；card 内的 steps／acceptance／no_go／scope_note／goal 也可直接写在顶层，数组整体替换"}
-            },
-            "required":["action"]
-        })
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        let args = args.clone();
-        super::run_async_in_new_thread(
-            "rumi_cron 运行时创建失败",
-            "rumi_cron 线程异常退出",
-            move || async move { call_async(&args).await },
-        )
-    }
-}
-
-pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
-    let args: Args = serde_json::from_value(args.clone())
-        .map_err(|error| format!("rumi_cron 参数无效：{error}"))?;
+pub(super) async fn call(args: Value) -> Result<Value, String> {
+    let args: Args =
+        serde_json::from_value(args).map_err(|error| format!("cron 通道参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     let data = crate::data_dir()
         .map(Path::to_path_buf)
@@ -229,13 +190,13 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
         }
         Action::CleanVerify => {
             let date = args.date.ok_or("clean_verify 需要 date")?;
-            let dir = archive_root(&data, &date);
+            let dir = archive_root(&data, &date)?;
             let index = archive_clean::verify(&data, &dir)?;
             Ok(json!({"phase":"clean_verify","date":date,"count":index.len()}))
         }
         Action::CleanRemove => {
             let date = args.date.ok_or("clean_remove 需要 date")?;
-            let dir = archive_root(&data, &date);
+            let dir = archive_root(&data, &date)?;
             let index = archive_clean::verify(&data, &dir)
                 .map_err(|error| format!("校验没过，不移除：{error}"))?;
             for entry in &index {
@@ -309,8 +270,15 @@ fn validate_def(def: &CronDef) -> Result<(), String> {
     Ok(())
 }
 
-fn archive_root(data: &Path, date: &str) -> PathBuf {
-    data.join("log/archive").join(date)
+fn archive_root(data: &Path, date: &str) -> Result<PathBuf, String> {
+    if date.is_empty()
+        || !date
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err("日期不合法".into());
+    }
+    Ok(data.join("log/archive").join(date))
 }
 
 fn list(log: &Path) -> Result<Value, String> {
@@ -593,7 +561,7 @@ fn resolve_connection(data: &Path) -> Result<Connection, String> {
         token = local_hub_token(data);
     }
     let host = host.ok_or(
-        "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），rumi_cron 不可用",
+        "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），cron 通道不可用",
     )?;
     Ok(Connection {
         host,

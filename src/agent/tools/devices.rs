@@ -53,14 +53,6 @@ pub(crate) struct DeviceArgs {
     pub(crate) text: String,
 }
 
-pub(crate) fn list_devices() -> Result<Value, String> {
-    request_with_route(DeviceArgs {
-        action: DeviceAction::List,
-        target: String::new(),
-        text: String::new(),
-    })
-}
-
 pub(crate) async fn list_devices_async() -> Result<Value, String> {
     request_with_route_async(DeviceArgs {
         action: DeviceAction::List,
@@ -68,14 +60,6 @@ pub(crate) async fn list_devices_async() -> Result<Value, String> {
         text: String::new(),
     })
     .await
-}
-
-pub(crate) fn ping_device(target: &str) -> Result<Value, String> {
-    request_with_route(DeviceArgs {
-        action: DeviceAction::Ping,
-        target: target.trim().to_string(),
-        text: String::new(),
-    })
 }
 
 pub(crate) async fn ping_device_async(target: &str) -> Result<Value, String> {
@@ -87,40 +71,12 @@ pub(crate) async fn ping_device_async(target: &str) -> Result<Value, String> {
     .await
 }
 
-pub(crate) fn reach_connection_status(target: &str) -> Result<Value, String> {
-    if target.trim().is_empty() {
-        return Err("连接状态需要从设备列表取得精确 target".into());
-    }
-    let result = ping_device(target)?;
-    Ok(json!({"hub_authenticated":true,"device":result}))
-}
-
 pub(crate) async fn reach_connection_status_async(target: &str) -> Result<Value, String> {
     if target.trim().is_empty() {
         return Err("连接状态需要从设备列表取得精确 target".into());
     }
     let result = ping_device_async(target).await?;
     Ok(json!({"hub_authenticated":true,"device":result}))
-}
-
-fn request_with_route(args: DeviceArgs) -> Result<Value, String> {
-    let route = resolve_device_route(
-        CONNECTION.get().is_some(),
-        hub_dispatch_available(),
-        crate::data_dir(),
-        crate::client::saved_name(),
-        || crate::cli::data_dir(None),
-    );
-    match route {
-        DeviceRoute::InProcess => {
-            let connection = CONNECTION
-                .get()
-                .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
-            request(connection, args)
-        }
-        DeviceRoute::HubLocal { owner } => request_from_hub_dispatch(args, owner),
-        DeviceRoute::PreferredHub { data, owner } => request_from_data(&data, args, owner),
-    }
 }
 
 async fn request_with_route_async(args: DeviceArgs) -> Result<Value, String> {

@@ -139,9 +139,12 @@ impl Config {
     /// Still independent of shared task/MCP configuration.
     pub fn load() -> Result<Self, Error> {
         let home = std::env::var_os("HOME").ok_or(Error::Config("HOME is not set"))?;
-        let dir = PathBuf::from(home).join(".rumi");
-        if let Some(value) = crate::config::section(&dir, "aide", "aide.json") {
-            return Self::from_value(value, &dir);
+        Self::load_from_dir(&PathBuf::from(home).join(".rumi"))
+    }
+
+    pub(crate) fn load_from_dir(dir: &Path) -> Result<Self, Error> {
+        if let Some(value) = crate::config::section(dir, "aide", "aide.json") {
+            return Self::from_value(value, dir);
         }
         Self::from_file(&dir.join("aide.json"))
     }

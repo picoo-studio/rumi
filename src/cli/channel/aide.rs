@@ -1,10 +1,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::Tool;
-use crate::aide::{Client, PromptAttachment};
-
-pub struct Aide;
+use crate::aide::{Client, Config, PromptAttachment};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -58,89 +55,20 @@ pub(crate) enum Action {
     },
 }
 
-impl Tool for Aide {
-    fn name(&self) -> &'static str {
-        "rumi_aide"
-    }
-
-    fn description(&self) -> &'static str {
-        "管理 AIDE 会话。upload 仅传本机工作目录内的文件，不发消息；返回附件供 send.attachments。get/history 返回附件引用。绑定任务后仅允许首次 send，禁用 answer；任务确认用 rumi_task.answer。answer 自动带 question_id；无待确认项或选项不符时勿重试。"
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type":"object",
-            "properties":{
-                "action":{"type":"string","enum":["list","create","upload","get","history","send","answer","stop"]},
-                "page":{"type":"integer","minimum":1},
-                "size":{"type":"integer","minimum":1,"maximum":200},
-                "title":{"type":"string"},
-                "local_path":{"type":"string","minLength":1,"description":"待上传的本机文件路径，须在 Rumi 当前工作目录内（最多 20 MiB）"},
-                "session_id":{"type":"string"},
-                "since":{"type":"integer","minimum":0},
-                "text":{"type":"string"},
-                "attachments":{
-                    "type":"array","minItems":1,
-                    "items":{"oneOf":[
-                        {"type":"object","additionalProperties":false,
-                         "properties":{"type":{"const":"file"},"path":{"type":"string","description":"AIDE 工作区或已上传附件的路径，不是本机文件路径"},"name":{"type":"string"}},
-                         "required":["type","path"]},
-                        {"type":"object","additionalProperties":false,
-                         "properties":{"type":{"const":"image"},"url":{"type":"string","description":"AIDE 可访问的 HTTPS 图片 URL"},"name":{"type":"string"}},
-                         "required":["type","url"]}
-                    ]}
-                }
-            },
-            "required":["action"],
-            "additionalProperties":false,
-            "oneOf":[
-                {"properties":{"action":{"const":"list"},"size":{"maximum":100},"attachments":false,"local_path":false}},
-                {"properties":{"action":{"const":"create"},"attachments":false,"local_path":false},"required":["title"]},
-                {"properties":{"action":{"const":"upload"},"attachments":false},"required":["local_path"]},
-                {"properties":{"action":{"const":"get"},"attachments":false,"local_path":false},"required":["session_id"]},
-                {"properties":{"action":{"const":"history"},"attachments":false,"local_path":false},"required":["session_id"]},
-                {"properties":{"action":{"const":"send"},"local_path":false},"required":["session_id"],
-                 "anyOf":[{"required":["text"]},{"required":["attachments"]}]},
-                {"properties":{"action":{"const":"answer"},"attachments":false,"local_path":false},"required":["session_id","text"]},
-                {"properties":{"action":{"const":"stop"},"attachments":false,"local_path":false},"required":["session_id"]}
-            ]
-        })
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        self.call_task(args, None)
-    }
-
-    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-        let action: Action = serde_json::from_value(args.clone())
-            .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
-        let task_ctx = task_ctx.map(str::to_string);
-        super::run_async_in_new_thread(
-            "AIDE 工具运行时创建失败",
-            "AIDE 工具线程异常退出",
-            move || async move {
-                let client = Client::configured().map_err(|error| error.to_string())?;
-                execute_with_task(&client, action, task_ctx.as_deref(), crate::data_dir())
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-        )
-    }
-}
-
-pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    let action: Action = serde_json::from_value(args.clone())
-        .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
-    let client = Client::configured().map_err(|error| error.to_string())?;
-    execute_with_task(&client, action, task_ctx, crate::data_dir())
+pub(super) async fn call(args: Value, data: &std::path::Path) -> Result<Value, String> {
+    let action: Action =
+        serde_json::from_value(args).map_err(|error| format!("AIDE 通道参数无效：{error}"))?;
+    let client = Config::load_from_dir(data)
+        .and_then(|config| Client::new(config, std::time::Duration::from_secs(30)))
+        .map_err(|error| error.to_string())?;
+    execute(&client, action, Some(data))
         .await
         .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn execute_with_task(
+async fn execute(
     client: &Client,
     action: Action,
-    task_ctx: Option<&str>,
     data: Option<&std::path::Path>,
 ) -> Result<Value, crate::aide::Error> {
     match action {
@@ -156,11 +84,6 @@ pub(crate) async fn execute_with_task(
             });
             if session.magic_link.is_some() {
                 body["has_magic_link"] = json!(true);
-            }
-            if let Some(task_id) = task_ctx.map(str::trim).filter(|id| !id.is_empty()) {
-                if let Some(data) = data {
-                    attach_created_session_to_task(data, task_id, &session.session_id, &mut body);
-                }
             }
             Ok(body)
         }
@@ -203,7 +126,7 @@ pub(crate) async fn execute_with_task(
                         .ok_or_else(|| bound_refusal(&task_id, "send"))?;
                     let sent = client.has_user_message(&session_id).await.map_err(|error| {
                         crate::aide::Error::Rejected(format!(
-                            "无法确认 AIDE 会话里是否已发过指令：{error}；拒绝 rumi_aide.send"
+                            "无法确认 AIDE 会话里是否已发过指令：{error}；拒绝 send"
                         ))
                     });
                     match sent {
@@ -337,40 +260,15 @@ fn bound_task_or_refuse(
     };
     crate::dispatch_log::task::aide_bound_task(data, session_id).map_err(|error| {
         crate::aide::Error::Rejected(format!(
-            "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 rumi_aide.{action}，请在 Ruminations 确认任务关联状态"
+            "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 {action}，请在 Ruminations 确认任务关联状态"
         ))
     })
 }
 
 fn bound_refusal(task_id: &str, action: &str) -> crate::aide::Error {
     crate::aide::Error::Rejected(format!(
-        "AIDE 会话已挂到任务 {task_id}，不能用 rumi_aide.{action}；第一条指令已发出后，任务待确认项用 rumi_task.answer，AIDE 追问请由用户在 Ruminations 回复"
+        "AIDE 会话已挂到任务 {task_id}，不能用 {action}；任务待确认项用 rumi_task.answer，AIDE 追问请由用户在 Ruminations 回复"
     ))
-}
-
-fn attach_created_session_to_task(
-    data: &std::path::Path,
-    task_id: &str,
-    session_id: &str,
-    body: &mut Value,
-) {
-    let bound = crate::dispatch_log::task::bind_aide(
-        data,
-        task_id,
-        &[crate::aide::AideSession {
-            session_id: session_id.to_string(),
-            conclusion: String::new(),
-            document_paths: Vec::new(),
-        }],
-    );
-    match bound {
-        Ok(()) => {
-            body["bound_task_id"] = json!(task_id);
-        }
-        Err(error) => {
-            body["bind_warning"] = json!(format!("自动绑定任务 {task_id} 失败：{error}"));
-        }
-    }
 }
 
 const CREATED_STAGE: &str =

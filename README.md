@@ -59,7 +59,7 @@
 ```json
 {
   "permissions": {
-    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_cron", "rumi_plan", "rumi_aide", "rumi_reach", "rumi_bot"]
+    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_plan", "rumi_bot"]
   }
 }
 ```
@@ -130,7 +130,7 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit  # 3. 连桌面端（可
 | 任务卡 Task | 一切活的单位：建卡 → 写步骤 → 执行 → verify → 结案 |
 | Ruminations 页 | 任务／笔记／定时三段的页签，名字来由见上一节 |
 | 两条 lane | 会话负责沟通和编排，不下发文件写入、shell 或 MCP；执行要建卡派给任务 lane |
-| 7 个工具 | `rumi_task`／`rumi_plan`／`rumi_note`／`rumi_cron`／`rumi_aide`／`rumi_reach`／`rumi_bot`，`rumi_*` 前缀避开 rig 内置工具 |
+| 4 个工作台工具 | `rumi_task`／`rumi_note`／`rumi_plan`／`rumi_bot`；AIDE、定时和设备通道不下发给模型 |
 | `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 
 ## 接下来读哪里
@@ -160,7 +160,7 @@ rumi service status      # 守护状态
 
 分发见 `src/cli/mod.rs:70`、`:76`、`:79`、`:85`、`:120`。
 
-已移除的 CLI 壳：`rumi task`、`rumi cron`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`、`rumi prefs`（`src/cli/mod.rs:94-119`）。任务、定时任务、AIDE、长期偏好分别由 `rumi_task`／`rumi_cron`／`rumi_aide`／`rumi_note` 承接。
+任务与长期偏好走 `rumi_task`／`rumi_note`。AIDE、定时与设备由各自通道运行，人工维护用 Ruminations 或 `rumi channel --help`。
 
 ## 权限模型
 

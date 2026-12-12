@@ -8,14 +8,11 @@
 //! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
-pub(crate) mod aide;
 pub(crate) mod bot;
-pub(crate) mod cron;
 pub(crate) mod devices;
 pub(crate) mod list;
 pub(crate) mod note;
 pub(crate) mod plan;
-pub(crate) mod reach;
 pub(crate) mod tailscale;
 pub(crate) mod task;
 
@@ -112,13 +109,10 @@ impl Registry {
 
 fn core_builtin() -> Registry {
     let mut reg = Registry::new();
-    reg.register(reach::Reach);
     reg.register(bot::Bot);
     reg.register(task::Task);
-    reg.register(cron::Cron);
     reg.register(plan::Plan);
     reg.register(note::Note);
-    reg.register(aide::Aide);
     reg
 }
 
@@ -234,6 +228,37 @@ fn rig_conversation_tools_cannot_write_even_under_allow_all() {
     assert_eq!(names("foreground"), ["rumi_task".to_string()].into());
     let task = names("bot");
     assert!(task.contains("write") && task.contains("shell"));
+}
+
+#[cfg(test)]
+#[test]
+fn channel_tools_are_not_advertised_or_callable_as_builtins() {
+    let policy = crate::security::perm::Policy::AllowAll;
+    let copilot = advertised_for(&policy);
+    let rig = advertised_rig_for_session_with_policy(
+        &policy,
+        "bot",
+        true,
+        Path::new("."),
+        ShellTimeoutSettings::default(),
+        None,
+        None,
+    );
+    let common = ["rumi_task", "rumi_note", "rumi_plan", "rumi_bot"];
+    let copilot = copilot.as_array().unwrap();
+    assert_eq!(copilot.len(), common.len());
+    for name in common {
+        assert!(copilot.iter().any(|tool| tool["name"] == name), "{name}");
+        assert!(rig.iter().any(|tool| tool.name().as_str() == name), "{name}");
+    }
+    let registry = core_builtin();
+    for name in ["rumi_aide", "rumi_cron", "rumi_reach"] {
+        assert!(!rig.iter().any(|tool| tool.name().as_str() == name));
+        assert!(!tool_exists_in_system(name));
+        let reply = invoke(&registry, &policy, name, &json!({}), None);
+        assert_eq!(reply.result_type, "failure");
+        assert_eq!(reply.text, format!("未知工具: {name}"));
+    }
 }
 
 #[cfg(test)]
@@ -718,10 +743,7 @@ async fn invoke_builtin_async(
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
     let result = match name {
-        "rumi_aide" => aide::call_async_task(args, task_ctx).await,
         "rumi_task" => task::call_async_task(args, task_ctx).await,
-        "rumi_cron" => cron::call_async(args).await,
-        "rumi_reach" => reach::call_async(args).await,
         _ => return invoke(&core_builtin(), &policy, name, args, task_ctx),
     };
     match result {
@@ -848,29 +870,23 @@ mod tool_description_budget_tests {
     use super::*;
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
-    const BUDGET: [(&str, usize, usize); 8] = [
+    const BUDGET: [(&str, usize, usize); 5] = [
         ("rumi_task", 989, 1008),
         ("rumi_plan", 160, 176),
         ("rumi_note", 271, 288),
-        ("rumi_aide", 340, 352),
         ("rumi_bot", 256, 272),
-        ("rumi_cron", 428, 444),
-        ("rumi_reach", 130, 144),
         ("list", 164, 176),
     ];
 
-    /// 8 个入口描述的总字节上限。
-    const TOTAL_BUDGET: usize = 2752;
+    /// 5 个入口描述的总字节上限。
+    const TOTAL_BUDGET: usize = 1867;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()),
             ("rumi_plan", plan::Plan.description().len()),
             ("rumi_note", note::Note.description().len()),
-            ("rumi_aide", aide::Aide.description().len()),
             ("rumi_bot", bot::Bot.description().len()),
-            ("rumi_cron", cron::Cron.description().len()),
-            ("rumi_reach", reach::Reach.description().len()),
             ("list", list::BoundedList::default().description().len()),
         ]
     }
@@ -897,7 +913,7 @@ mod tool_description_budget_tests {
         let total: usize = measured().iter().map(|(_, b)| *b).sum();
         assert!(
             total <= TOTAL_BUDGET,
-            "8 个描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET"
+            "5 个描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET"
         );
     }
 }

@@ -296,7 +296,7 @@ fn legacy_aide_mcp_denial(request: &Value) -> Option<String> {
             .find_map(legacy_aide_mcp_tool)
     })?;
     Some(format!(
-        "已拒绝 MCP 工具 {legacy}：AIDE 会话操作统一使用 rumi_aide（list/create/get/history/send/answer/stop）"
+        "已拒绝 MCP 工具 {legacy}：AIDE 会话由专用通道处理，请勿从模型侧直接操作"
     ))
 }
 
@@ -330,6 +330,11 @@ fn shell_denial(command: &str, depth: usize) -> Option<String> {
 }
 
 fn command_denial(tokens: &[String]) -> Option<String> {
+    if tokens.first().is_some_and(|token| command_name(token) == "rumi")
+        && first_rumi_subcommand(tokens).is_some_and(|index| tokens[index] == "channel")
+    {
+        return Some("已拒绝 shell：rumi channel 仅供人工通道维护".into());
+    }
     if launches_rumi_tui(tokens) {
         return Some("已拒绝 shell：任务执行者不得拉起 TUI（rumi 交互界面）".into());
     }
@@ -962,6 +967,17 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn operator_channel_cannot_be_called_from_task_cli_or_model_shell() {
+        let args = ["channel".to_string(), "cron".to_string()];
+        assert!(task_cli_denial(&args).unwrap().contains("仅供人工"));
+        let request = json!({"toolName":"shell", "arguments":{"command":"rumi channel aide"}});
+        assert!(reply(&Policy::AllowAll, &request)
+            .denial
+            .unwrap()
+            .contains("仅供人工"));
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-perm-{tag}-{}", std::process::id()));
