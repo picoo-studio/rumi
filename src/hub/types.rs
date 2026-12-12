@@ -19,7 +19,7 @@ pub(super) struct AskFlags {
     pub(super) goal: Option<String>,
     pub(super) chat: bool,
     pub(super) managed: bool,
-    /// 定时任务派发的卡：占专用槽位，不与用户任务抢。
+    /// 定时运行：占专用槽位，不与用户任务抢。
     pub(super) cron: bool,
     pub(super) submission_id: String,
     pub(super) foreground: bool,
@@ -115,7 +115,7 @@ pub(super) struct Job {
     pub(super) offline_since_ms: Option<u64>,
     #[serde(default)]
     pub(super) heartbeat_ms: u64,
-    /// 定时任务派发的卡：占专用槽位，不与用户任务抢。
+    /// 定时运行：占专用槽位，不与用户任务抢。
     #[serde(default)]
     pub(super) cron: bool,
     #[serde(default)]
@@ -134,6 +134,11 @@ pub(super) struct Job {
 }
 
 impl Job {
+    pub(super) fn cron_only(&self) -> bool {
+        // Legacy Cron jobs were managed task cards and still settle through that path.
+        self.cron && !self.managed
+    }
+
     /// 后台 lane：定时、任务执行、agent 派发。独立会话，输出不进聊天历史。
     /// 交互 lane（chat / foreground）只接用户消息触发的那一轮。
     pub(super) fn background(&self) -> bool {

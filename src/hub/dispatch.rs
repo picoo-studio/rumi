@@ -179,6 +179,7 @@ impl Inner {
             .values()
             .map(|job| {
                 let offline = job.life == Life::Queued
+                    && !job.cron_only()
                     && !interactive(&self.data, job)
                     && !job.held
                     && rumi_core::protocol::is_device_agent_target(&shown_runner(job))
@@ -504,6 +505,9 @@ impl Inner {
             return name.to_string();
         }
         if action == "llm_session" {
+            if job.cron_only() {
+                return name.to_string();
+            }
             if let Some(id) = crate::dispatch_log::task::owner(&self.data, job_id) {
                 if let Err(error) = crate::dispatch_log::task::add_external_link(
                     &self.data,
@@ -521,6 +525,7 @@ impl Inner {
             self.publish_tasks();
             return name.to_string();
         }
+        let cron_only = job.cron_only();
         if let Err(error) = crate::dispatch_log::task::record_tool_event(
             &self.data,
             job_id,
@@ -531,7 +536,9 @@ impl Inner {
         ) {
             crate::log_err(&self.data, &error);
         }
-        self.publish_tasks();
+        if !cron_only {
+            self.publish_tasks();
+        }
         name.to_string()
     }
 
@@ -1607,6 +1614,12 @@ impl Inner {
                 meta,
                 meta_only,
             } => {
+                if self.jobs.get(&job_id).is_some_and(|job| {
+                    job.cron_only() && job_host(job) == name && job.life == Life::Inflight
+                }) {
+                    self.reject_plan_with_receipt(name, &job_id, "本轮只记 Cron 结果，不写任务卡计划");
+                    return name.to_string();
+                }
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job_host(job) == name && job.life == Life::Inflight && !job.chat
                 }) {
@@ -3130,10 +3143,115 @@ mod relay_record_tests {
         assert_eq!(runs[0].status, RunStatus::Stopped);
         assert_eq!(runs[1].due_at, due);
         assert_eq!(runs[1].status, RunStatus::Started);
-        assert!(inner.jobs.contains_key(&runs[1].task_id));
+        assert!(runs[1].task_id.is_empty());
+        assert!(inner.jobs.contains_key(&runs[1].job_id));
+        assert!(crate::dispatch_log::task::list(&inner.data).is_empty());
         assert_eq!(inner.jobs.len(), 1);
         let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert!(saved.get("confirm_first").is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    fn cron_for_test(inner: &mut Inner, tag: &str) -> crate::dispatch_log::cron::CronDef {
+        use crate::dispatch_log::cron::{CronDef, CreatedBy, OnFail, Schedule};
+
+        inner.machine.push("test-machine".into());
+        let mut def = CronDef {
+            id: tag.into(),
+            name: tag.into(),
+            machine: "test-machine".into(),
+            schedule: Schedule {
+                expr: "@every 1h".into(),
+                ..Default::default()
+            },
+            created_by: CreatedBy {
+                from: "smc".into(),
+                at: now_ms() as i64,
+                ..Default::default()
+            },
+            on_fail: OnFail {
+                pause_after: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        def.card.acceptance = vec!["包含巡检结果".into()];
+        crate::dispatch_log::cron::save(&inner.data.join("log"), &def).unwrap();
+        def
+    }
+
+    #[test]
+    fn cron_only_runs_write_results_in_cron_without_task_cards() {
+        use crate::dispatch_log::cron::{self, RunStatus};
+        use rumi_core::protocol::{CronAction, QUEUE_SKIPPED};
+
+        let mut inner = scratch_inner("cron-run-only");
+        let def = cron_for_test(&mut inner, "run-only");
+        let log = inner.data.join("log");
+        for (action, phase, result, expected) in [
+            (CronAction::Run, Phase::Done, "结论：无变化", RunStatus::Ok),
+            (CronAction::Dry, Phase::Error, QUEUE_SKIPPED, RunStatus::Skipped),
+            (CronAction::Run, Phase::Error, STOPPED, RunStatus::Stopped),
+            (CronAction::Run, Phase::Done, "已创建任务卡", RunStatus::Failed),
+        ] {
+            inner.cron_control("smc", &def.id, action).unwrap();
+            let started = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+            assert_eq!(started.status, RunStatus::Started);
+            assert!(started.task_id.is_empty());
+            assert!(inner.task_pool("smc").turns.is_empty());
+            assert!(super::super::scheduler::load_queue(&inner.data)
+                .unwrap()
+                .contains_key(&started.job_id));
+            let job = inner.jobs.get_mut(&started.job_id).unwrap();
+            assert!(job.cron_only());
+            assert!(job.text.contains("包含巡检结果"));
+            job.life = Life::Inflight;
+            job.host = "test-runner".into();
+            inner.on_job_prog(
+                "test-runner",
+                started.job_id.clone(),
+                Phase::Note,
+                "正在巡检".into(),
+                None,
+            );
+            inner.finish_inflight("test-runner", &started.job_id, phase, result.into(), None);
+            let saved = cron::load(&log, &def.id).unwrap();
+            let recorded = saved.last().unwrap();
+            assert_eq!(recorded.status, expected);
+            assert!(recorded.ended_at > 0);
+            assert!(recorded.task_id.is_empty());
+            if expected == RunStatus::Failed {
+                assert!(recorded.reason.contains("缺少本轮对应的成功工具回执"));
+                assert!(!saved.enabled);
+            } else {
+                assert_eq!(recorded.reason, result);
+                assert!(saved.enabled);
+            }
+        }
+        assert_eq!(cron::load_runs(&log, &def.id).len(), 4);
+        assert!(crate::dispatch_log::task::list(&inner.data).is_empty());
+        assert!(!inner.data.join("hist.json").exists());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn cron_only_interrupted_run_is_not_replayed_after_restart() {
+        use crate::dispatch_log::cron::{self, RunStatus};
+        use rumi_core::protocol::CronAction;
+
+        let mut inner = scratch_inner("cron-run-interrupted");
+        let def = cron_for_test(&mut inner, "interrupted");
+        let log = inner.data.join("log");
+        inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+        let started = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+        inner.jobs.get_mut(&started.job_id).unwrap().life = Life::Inflight;
+        inner.save_queue().unwrap();
+        inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+        inner.cron_tick(now_ms() as i64);
+        let saved = cron::load(&log, &def.id).unwrap();
+        assert_eq!(saved.last().unwrap().status, RunStatus::Failed);
+        assert!(saved.last().unwrap().reason.contains("不会自动重跑"));
+        assert!(inner.jobs.is_empty());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

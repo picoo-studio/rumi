@@ -1,7 +1,7 @@
 //! hub 内的定时任务调度。
 //!
-//! 每 30 秒读一遍 `log/cron/*.json`：到点就按任务卡模板建一个普通任务（source=cron），
-//! 走现有派发、任务卡和验收链路。错过多个周期只补最近一次；触发前先原子写 `last_due`，
+//! 每 30 秒读一遍 `log/cron/*.json`：到点走现有执行队列，运行和结果只记在 Cron。
+//! 错过多个周期只补最近一次；触发前先原子写 `last_due`，
 //! 同一应运行时刻跨重启也只触发一次。上次运行未结束本次跳过并记录。
 //! 新建或更新后按计划直接运行，不再先放行。执行者是 rumi 或已配置 bot 时由本进程拉起，
 //! 不要求其以在线设备连着；一时派不出去不记 skipped，等能跑时再补。
@@ -85,8 +85,9 @@ pub(super) enum Decision {
 
 /// 上次运行还没结束。
 pub(super) fn busy(def: &CronDef) -> bool {
-    def.last()
-        .is_some_and(|run| run.status == RunStatus::Started)
+    def.runs.iter().any(|run| {
+        !run.job_id.is_empty() && run.status == RunStatus::Started
+    }) || def.last().is_some_and(|run| run.status == RunStatus::Started)
 }
 
 /// 纯规则：现在该不该跑、下次什么时候。不碰磁盘。
@@ -154,12 +155,7 @@ pub(super) fn run_status(rec: &crate::dispatch_log::task::TaskRecord) -> Option<
     }
 }
 
-/// 按任务卡模板写派发文本。首行是标题（任务列表用它）。
-pub(super) fn render_card(def: &CronDef, run: &CronRun, dry: bool) -> String {
-    render_card_text(def, run, dry)
-}
-
-fn render_card_text(def: &CronDef, run: &CronRun, dry: bool) -> String {
+fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
     let card = &def.card;
     let title = if card.title.trim().is_empty() {
         def.name.as_str()
@@ -174,6 +170,7 @@ fn render_card_text(def: &CronDef, run: &CronRun, dry: bool) -> String {
         "来源：定时任务「{}」（{}，{}），运行 {}。\n",
         def.name, def.id, def.schedule.human, run.run_id
     ));
+    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。直接返回明确结论，有验收项就逐项列出结果与证据。\n");
     if dry {
         out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
     }
@@ -270,25 +267,44 @@ impl Inner {
         }
     }
 
-    /// 把还在跑的运行记录按任务状态回写成终态。返回是否有变化。
+    /// 兼容旧任务卡；无卡运行重启后若执行已丢失，不重放未知副作用。
     fn cron_refresh(&mut self, def: &mut CronDef, now: i64) -> bool {
         let pending: Vec<CronRun> = def
             .runs
             .iter()
-            .filter(|run| run.status == RunStatus::Started && !run.task_id.is_empty())
+            .filter(|run| run.status == RunStatus::Started)
             .cloned()
             .collect();
         let mut changed = false;
+        let mut ledger = None;
         for mut run in pending {
-            let Some(rec) = crate::dispatch_log::task::load(&self.data, &run.task_id) else {
-                continue;
-            };
-            let Some(status) = run_status(&rec) else {
-                continue;
-            };
-            run.status = status;
+            if !run.job_id.is_empty() {
+                if self.jobs.contains_key(&run.job_id) {
+                    continue;
+                }
+                let entries = ledger.get_or_insert_with(|| cron::load_runs(&self.cron_log(), &def.id));
+                if let Some(receipt) = entries.iter().find(|entry| {
+                    entry.run_id == run.run_id
+                        && entry.job_id == run.job_id
+                        && entry.status != RunStatus::Started
+                }) {
+                    def.record(receipt.clone());
+                    changed = true;
+                    continue;
+                }
+                run.status = RunStatus::Failed;
+                run.reason = "执行已中断，未收到结果；不会自动重跑本次运行".into();
+            } else {
+                let Some(rec) = crate::dispatch_log::task::load(&self.data, &run.task_id) else {
+                    continue;
+                };
+                let Some(status) = run_status(&rec) else {
+                    continue;
+                };
+                run.status = status;
+                run.reason = rec.result.trim().to_string();
+            }
             run.ended_at = now;
-            run.reason = rec.result.trim().to_string();
             self.cron_record(def, run);
             changed = true;
         }
@@ -330,7 +346,9 @@ impl Inner {
             }
             let (mut decision, next) = decide(&def, now);
             if let Decision::Skip { due, trigger, .. } = &decision {
-                if self.cron_deferred.get(&def.id) == Some(due) {
+                if self.cron_deferred.get(&def.id) == Some(due)
+                    && !(busy(&def) && def.on_overlap == OnOverlap::Skip)
+                {
                     decision = Decision::Fire {
                         due: *due,
                         trigger: *trigger,
@@ -410,10 +428,10 @@ impl Inner {
         }
     }
 
-    /// 建 source=cron 的普通任务。
+    /// 排入 Cron 专用执行槽，不创建任务卡。
     /// 执行者是 rumi 或已配置 bot 时由本进程拉起，不要求其以在线设备连着。
     /// 一时派不出去返回 false：调用方不记 skipped、不占这次应运行时刻，稍后补跑。
-    pub(super) fn cron_fire(
+    fn cron_fire(
         &mut self,
         def: &mut CronDef,
         due: i64,
@@ -467,7 +485,7 @@ impl Inner {
             Some(gate) => match self.self_heal_digest(def, &gate, now) {
                 Some((sigs, digest)) => {
                     run.sigs = sigs;
-                    let mut text = render_card_text(def, &run, dry);
+                    let mut text = render_run(def, &run, dry);
                     text.push_str(&digest);
                     text
                 }
@@ -479,11 +497,9 @@ impl Inner {
                     return true;
                 }
             },
-            None => render_card(def, &run, dry),
+            None => render_run(def, &run, dry),
         };
         let mut flags = AskFlags::task(None);
-        flags.task = true;
-        flags.managed = true;
         flags.cron = true;
         flags.submission_id = format!(
             "{}{}:{}",
@@ -492,41 +508,73 @@ impl Inner {
             run.run_id
         );
         flags.edit = self.edit_granted(&owner, &runner);
-        match self.assign(&runner, Scope::Room, &owner, None, text, flags) {
-            Some(job_id) => {
-                run.task_id = job_id;
-                // 定义里的验收项同样前移进任务记录：cron 卡收尾要走同一道 verify 门禁。
-                if !def.card.acceptance.is_empty() {
-                    if let Err(error) = crate::dispatch_log::task::write_acceptance(
-                        &self.data,
-                        &run.task_id,
-                        &def.card.acceptance,
-                    ) {
-                        crate::log_err(
-                            &self.data,
-                            &format!("定时任务「{}」验收项未写入：{error}", def.name),
-                        );
-                    }
-                }
-                // 后台 lane：只广播系统消息，主会话 hist.json 零新增。
-                // 带派发标记与卡号：客户端把它收成和派发同一形态的一行通知。
-                self.note_live_card(
-                    &format!(
-                        "⏰ 定时任务「{}」开始运行{}",
-                        def.name,
-                        if dry { "（试跑）" } else { "" }
-                    ),
-                    rumi_core::protocol::TAG_DISPATCH,
-                    &run.task_id,
-                );
-            }
-            None => {
-                // 不记 skipped，留给调用方下次再试或进程起来后补跑。
-                return false;
-            }
+        let Some(job_id) = self.assign(&runner, Scope::Room, &owner, None, text, flags) else {
+            return false;
+        };
+        run.job_id = job_id.clone();
+        let mut next = def.clone();
+        next.record(run.clone());
+        if let Err(error) = cron::save(&self.cron_log(), &next) {
+            crate::log_err(&self.data, &format!("定时任务 {} 无法保存运行：{error}", def.id));
+            self.jobs.remove(&job_id);
+            let _ = self.save_queue();
+            return false;
         }
         self.cron_record(def, run);
         true
+    }
+
+    pub(super) fn settle_cron_job(&mut self, job: &Job, phase: Phase, text: &str) {
+        use crate::agent::job_loop;
+        use rumi_core::protocol::{QUEUE_SKIPPED, STOPPED};
+
+        let (status, reason) = if phase == Phase::Error && text == STOPPED {
+            (RunStatus::Stopped, text.to_string())
+        } else if phase == Phase::Error && text.starts_with(QUEUE_SKIPPED) {
+            (RunStatus::Skipped, text.to_string())
+        } else if phase != Phase::Done {
+            (RunStatus::Failed, text.to_string())
+        } else if let Some(reason) = job_loop::guard_reason(text) {
+            (RunStatus::Failed, reason)
+        } else if let Some(claim) = crate::dispatch_log::task::unsupported_completion(
+            &self.data, &job.id, text,
+        ) {
+            (
+                RunStatus::Failed,
+                format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执"),
+            )
+        } else if job_loop::has_explicit_conclusion(text) {
+            (RunStatus::Ok, text.to_string())
+        } else {
+            (RunStatus::Failed, format!("定时运行缺少明确结论：{text}"))
+        };
+        self.finish_cron_run(job, status, &reason);
+    }
+
+    fn finish_cron_run(&mut self, job: &Job, status: RunStatus, result: &str) {
+        let Some(id) = crate::dispatch_log::task::cron_of(&job.submission_id) else {
+            crate::log_err(&self.data, &format!("定时运行 {} 缺少 Cron 来源", job.id));
+            return;
+        };
+        let Some(mut def) = cron::load(&self.cron_log(), id) else {
+            crate::log_err(&self.data, &format!("定时运行 {} 无法回写：定义 {id} 不可读", job.id));
+            return;
+        };
+        let Some(mut run) = def
+            .runs
+            .iter()
+            .find(|run| run.job_id == job.id && run.status == RunStatus::Started)
+            .cloned()
+        else {
+            crate::log_err(&self.data, &format!("定时运行 {} 找不到待收口记录", job.id));
+            return;
+        };
+        run.status = status;
+        run.reason = result.trim().to_string();
+        run.ended_at = now_ms() as i64;
+        self.cron_record(&mut def, run);
+        self.cron_save(&def);
+        self.publish_crons();
     }
 
     /// 自愈复盘：代码汇总窗口内的失败签名，去掉已复盘、已建卡、已修复的，只剩新签名才派发。
@@ -561,7 +609,11 @@ impl Inner {
         let data = self.data.clone();
         let own = def.id.clone();
         // 复盘自己的运行和它派出的修复不计，避免自激。
+        let own_jobs: HashSet<_> = runs.iter().map(|run| run.job_id.as_str()).collect();
         let skip = |job: &str| {
+            if own_jobs.contains(job) {
+                return true;
+            }
             let id = task::owner(&data, job).unwrap_or_else(|| job.to_string());
             task::load(&data, &id).is_some_and(|record| {
                 task::cron_of(&record.source.submission_id) == Some(own.as_str())
@@ -628,6 +680,13 @@ impl Inner {
                 def.next_run = decide(&def, now).1;
             }
             CronAction::Delete => {
+                if def
+                    .runs
+                    .iter()
+                    .any(|run| !run.job_id.is_empty() && run.status == RunStatus::Started)
+                {
+                    return Err("定时任务正在运行，等本轮收口后再删除".into());
+                }
                 std::fs::remove_file(cron::dir(&log).join(format!("{}.json", def.id)))
                     .map_err(|error| format!("删除失败：{error}"))?;
                 self.publish_crons();
@@ -652,6 +711,9 @@ impl Inner {
         }
         self.cron_save(&def);
         self.publish_crons();
+        if matches!(action, CronAction::Run | CronAction::Dry) {
+            self.schedule();
+        }
         Ok(format!("定时任务 {id} 已{}", verb(action)))
     }
 

@@ -33,7 +33,7 @@ pub(super) struct JobReq {
     pub(super) chat: bool,
     pub(super) task: bool,
     pub(super) foreground: bool,
-    /// 定时任务派发的卡：排队到线要跳过。
+    /// 定时运行：排队到线要跳过。
     pub(super) cron: bool,
     /// 进本地队列的时刻（毫秒），0 表示没进过队列。
     pub(super) queued_ms: u64,
@@ -263,6 +263,17 @@ pub(super) async fn run_rumi(
         finish(&net, &job, Err(LEGACY_REVIEW_RETIRED.into())).await;
         return;
     }
+    let cwd = if job.cron && job.edit && job.context_state.is_none() && seat_can_edit {
+        match crate::repo_policy::prepare_task_worktree(&cwd, &job.job_id) {
+            Ok(dir) => dir,
+            Err(error) => {
+                finish(&net, &job, Err(error)).await;
+                return;
+            }
+        }
+    } else {
+        cwd
+    };
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }

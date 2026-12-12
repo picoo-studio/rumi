@@ -62,15 +62,16 @@ impl Inner {
 
     pub(super) fn task_pool(&self, person: &str) -> TaskPool {
         let visible = |job: &Job| {
-            job.scope == Scope::Room
-                || job.asker == person
-                || shown_runner(job) == person
-                || job.to.as_deref() == Some(person)
+            !job.cron_only()
+                && (job.scope == Scope::Room
+                    || job.asker == person
+                    || shown_runner(job) == person
+                    || job.to.as_deref() == Some(person))
         };
         let mut active: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| job.life == Life::Inflight)
+            .filter(|job| job.life == Life::Inflight && !job.cron_only())
             .collect();
         active.sort_by_key(|job| job.seq);
         // 视图照配置画；配置坏了记日志后按缺省画，真正的门禁在 node_background_limit。
@@ -206,7 +207,9 @@ impl Inner {
             queued: self
                 .jobs
                 .values()
-                .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
+                .filter(|job| {
+                    job.life == Life::Queued && !job.foreground && !job.chat && !job.cron_only()
+                })
                 .count(),
             turns: {
                 let mut turns: Vec<_> = self.jobs.values().collect();
@@ -238,7 +241,9 @@ impl Inner {
         if let Some(job) = self.jobs.get_mut(job_id) {
             if job.execution != state {
                 job.execution = state;
-                self.publish_tasks();
+                if !job.cron_only() {
+                    self.publish_tasks();
+                }
             }
         }
     }

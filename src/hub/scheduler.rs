@@ -135,6 +135,20 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             retired.push((job, review_of));
             continue;
         }
+        if job.cron_only() {
+            let has_run = crate::dispatch_log::task::cron_of(&job.submission_id)
+                .and_then(|id| crate::dispatch_log::cron::load(&data.join("log"), id))
+                .is_some_and(|def| {
+                    def.runs.iter().any(|run| {
+                        run.job_id == job.id
+                            && run.status == crate::dispatch_log::cron::RunStatus::Started
+                    })
+                });
+            if !has_run {
+                crate::log_err(data, &format!("跳过没有运行记录的定时执行：{}", job.id));
+                continue;
+            }
+        }
         if !job.dispatch_id.is_empty()
             && !crate::dispatch_log::task::owner(data, &job.id)
                 .or_else(|| crate::dispatch_log::task::owner(data, &job.parent))
@@ -665,7 +679,9 @@ impl Inner {
         let pending = self
             .jobs
             .values()
-            .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat && !job.held)
+            .filter(|job| {
+                job.life == Life::Queued && !job.foreground && !job.chat && !job.held && !job.cron_only()
+            })
             .map(|job| (job.id.as_str(), job.priority, job.seq));
         rank_queue(pending)
     }

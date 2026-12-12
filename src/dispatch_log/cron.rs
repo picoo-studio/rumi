@@ -83,7 +83,7 @@ pub struct CardStep {
     pub dry: bool,
 }
 
-/// 到点生成普通任务用的任务卡模板。
+/// 定时运行的执行说明；保留兼容旧定义的 `card` 字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CardTemplate {
@@ -165,6 +165,8 @@ pub struct CronRun {
     pub fired_at: i64,
     pub trigger: Trigger,
     pub task_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub job_id: String,
     pub status: RunStatus,
     pub reason: String,
     pub ended_at: i64,
@@ -203,7 +205,7 @@ pub struct CronDef {
     /// 设了就是自愈复盘：到点先按失败签名做代码汇总，只有新签名才派发；错过运行总是补跑一次。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_heal: Option<SelfHeal>,
-    /// 最近 RECENT_RUNS 条摘要，最新在后。
+    /// 最近运行摘要，最新在后；无卡运行尚未结束时不淘汰。
     pub runs: Vec<CronRun>,
 }
 
@@ -258,8 +260,15 @@ impl CronDef {
         } else {
             self.runs.push(run);
         }
-        let extra = self.runs.len().saturating_sub(RECENT_RUNS);
-        self.runs.drain(..extra);
+        let mut extra = self.runs.len().saturating_sub(RECENT_RUNS);
+        self.runs.retain(|run| {
+            if extra > 0 && (run.job_id.is_empty() || run.status != RunStatus::Started) {
+                extra -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 

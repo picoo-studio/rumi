@@ -692,7 +692,8 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
 
 impl Inner {
     fn is_progress_job(&self, job: &Job) -> bool {
-        job.images.is_empty()
+        !job.cron_only()
+            && job.images.is_empty()
             && (self.is_progress_query(&job.asker, job.scope, &job.text)
                 || self.is_progress_query(&job.asker, job.scope, &job.goal))
             && !self
@@ -745,6 +746,9 @@ impl Inner {
             return;
         };
         job.status = text;
+        if job.cron_only() {
+            return;
+        }
         let msg = Self::status_event(job);
         let watch = job.watch.clone();
         self.relay_prog(&msg, watch.as_deref());
@@ -886,7 +890,9 @@ impl Inner {
         if job_host(job) != host || job.life != Life::Inflight {
             return;
         }
-        if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
+        if let Some(reason) =
+            crate::agent::job_loop::guard_reason(&text).filter(|_| !job.cron_only())
+        {
             let job = job.clone();
             self.record_guard(&job, &reason);
             return;
@@ -908,6 +914,12 @@ impl Inner {
                 }
             }
             Phase::Thinking | Phase::Note => {
+                if job.cron_only() {
+                    if let Some(job) = self.jobs.get_mut(&job_id) {
+                        job.status = text;
+                    }
+                    return;
+                }
                 if phase == Phase::Note {
                     crate::dispatch_log::task::on_progress(&self.data, &job_id, &text);
                 }
@@ -1125,7 +1137,7 @@ impl Inner {
     }
 
     pub(super) fn touch_job_progress(&self, job: &Job, ts: u64) {
-        if self.is_progress_job(job) {
+        if job.cron_only() || self.is_progress_job(job) {
             return;
         }
         let kind = job_kind(job);
@@ -1163,6 +1175,9 @@ impl Inner {
         project_card: bool,
         acceptance: Option<Vec<String>>,
     ) -> Option<crate::dispatch_log::task::TaskRecord> {
+        if job.cron_only() {
+            return None;
+        }
         let ts = now_ms();
         let kind = job_kind(job);
         let scope = if job.scope == Scope::Room {
@@ -2680,19 +2695,12 @@ impl Inner {
     /// 只广播、不写历史：后台 lane 的提示以系统消息即时可见，但不进 hist.json，
     /// 不污染聊天上下文，也不给对方聊天会话增加任何一行。
     pub(super) fn note_live(&mut self, text: &str) {
-        self.note_live_card(text, "", "");
-    }
-
-    /// 同 `note_live`，只是把标记与卡号一并广播出去：客户端据此把这行收成一条通知，
-    /// 并按卡号带出卡名与跳转。仍然只广播、不写 hist.json（后台 lane 的既有语义）。
-    pub(super) fn note_live_card(&mut self, text: &str, tag: &str, task_id: &str) {
-        let ts = now_ms();
         self.fanout(
             &ServerMsg::Sys {
                 text: text.to_string(),
-                ts,
-                tag: tag.to_string(),
-                task_id: task_id.to_string(),
+                ts: now_ms(),
+                tag: String::new(),
+                task_id: String::new(),
             },
             None,
         );
@@ -2976,6 +2984,7 @@ impl Inner {
             }
         }
         if flags.create_acceptance.is_none()
+            && !flags.cron
             && flags.images.is_empty()
             && self.is_progress_query(asker, scope, &text)
         {
@@ -3103,7 +3112,10 @@ impl Inner {
         }
         let runner = shown_runner(self.jobs.get(&job_id).unwrap());
         self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
-        self.schedule();
+        // Cron must persist its run ID before anything can launch.
+        if !self.jobs[&job_id].cron_only() {
+            self.schedule();
+        }
         Ok(job_id)
     }
 
@@ -3265,7 +3277,8 @@ impl Inner {
         let edit = job.edit;
         let rumi = job.rumi;
         let chat = job.chat;
-        let task = job.managed || job.submission_id.starts_with("manual-continue:");
+        let task =
+            job.managed || job.cron_only() || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
         let progress_query = self.is_progress_job(job);
         // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。后台 lane 的 job
@@ -3414,6 +3427,10 @@ impl Inner {
         archive_detail: Option<&str>,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) -> Phase {
+        if job.cron_only() {
+            self.settle_cron_job(job, phase, &text);
+            return phase;
+        }
         let record = self.archive_card(
             job,
             crate::dispatch_log::phase_name(phase),
@@ -3524,6 +3541,15 @@ impl Inner {
             phase = Phase::Error;
             text = STOPPED.into();
         }
+        if job.cron_only() {
+            if phase == Phase::Done && text.is_empty() {
+                text = job.answer.clone();
+            }
+            let job = self.jobs.remove(job_id).expect("validated inflight Cron job");
+            self.followups.remove(job_id);
+            self.settle(job, phase, text, gateway_diag);
+            return;
+        }
         // cron 卡在客户端本地队列等太久被跳过：落 paused，不记 error——定时任务下一轮
         // 自己会再来，计一次失败只会污染台账。文本前缀由客户端专属发送，模型不会产出。
         if phase == Phase::Error && text.starts_with(rumi_core::protocol::QUEUE_SKIPPED) {
@@ -3607,6 +3633,11 @@ impl Inner {
         full: String,
         gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
+        if job.cron_only() {
+            self.settle_cron_job(&job, phase, &full);
+            self.promote(&job.runner);
+            return;
+        }
         // 这一轮已经收口，让位记录不再需要：交接卡自己会活下去。
         self.yield_cards.remove(&job.id);
         let gateway_archive_detail = gateway_diag
@@ -3673,6 +3704,7 @@ impl Inner {
                                 },
                             );
                         }
+
                     } else {
                         let message = "原任务记录丢失，继续结论未能回写".to_string();
                         crate::log_err(&self.data, &message);
