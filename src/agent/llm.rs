@@ -1097,7 +1097,7 @@ fn on_permission(acc: &mut Acc, out: &mut Vec<Ev>, event: &Value) {
     on_permission_with(
         acc,
         out,
-        &crate::security::perm::load(crate::data_dir()),
+        &crate::security::perm::load(crate::data_dir(), crate::security::perm::Lane::Task),
         event,
     );
 }
@@ -3004,7 +3004,7 @@ impl Rpc {
                 .is_some_and(|events| events.tools_enabled)
         });
         let reply = if tools_enabled {
-            perm::reply(&perm::load(crate::data_dir()), params)
+            perm::reply(&perm::load(crate::data_dir(), perm::Lane::Task), params)
         } else {
             Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED)
         };

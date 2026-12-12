@@ -164,7 +164,7 @@ rumi service status      # 守护状态
 
 ## 权限模型
 
-自定义工具由 `rumi.config.json` 的 `permissions` 节做白名单控制（`src/config.rs:31-38`）；没有这一节才回落去读单独的 `permissions.json`（`src/security/perm.rs:141-145`）。未配置 = 全允许。工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
+工具白名单由 `rumi.config.json` 的 `permissions` 节控制：`session.allow`、`task.allow` 可各自覆盖共享 `allow`；没有这一节才读旧 `permissions.json`。两处都不配时，没有配置层白名单，工具仍受 lane 和硬拒规则限制。工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
 
 ## 数据目录
 

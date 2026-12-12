@@ -13,7 +13,7 @@ use rig_rmcp::rmcp::{RoleClient, ServiceExt};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::Deserialize;
 
-use crate::security::perm::PermissionPolicy;
+use crate::security::perm::{Lane, PermissionPolicy};
 
 type CatalogCache = tokio::sync::Mutex<HashMap<(String, ServerConfig), Catalog>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
@@ -119,7 +119,7 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
     let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
         return Loaded::default();
     };
-    let policy = crate::security::perm::load(crate::data_dir());
+    let policy = crate::security::perm::load(crate::data_dir(), Lane::Task);
     let cache = CACHE.get_or_init(CatalogCache::default);
     let mut loaded = Loaded::default();
     let parsed: McpConfig = match serde_json::from_str(config) {

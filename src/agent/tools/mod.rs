@@ -122,8 +122,8 @@ fn core_builtin() -> Registry {
     reg
 }
 
-fn current_policy() -> crate::security::perm::Policy {
-    crate::security::perm::load(crate::data_dir())
+fn current_policy(lane: Lane) -> crate::security::perm::Policy {
+    crate::security::perm::load(crate::data_dir(), lane)
 }
 
 const CODING_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "search", "list", "shell"];
@@ -146,7 +146,7 @@ pub(crate) fn advertised_rig_for_session(
     job_id: Option<&str>,
 ) -> Vec<DynamicTool> {
     advertised_rig_for_session_with_policy(
-        &current_policy(),
+        &current_policy(Lane::for_turn(kind)),
         kind,
         allow_tools,
         cwd,
@@ -158,7 +158,7 @@ pub(crate) fn advertised_rig_for_session(
 
 /// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
 pub fn advertised() -> Value {
-    advertised_for(&current_policy())
+    advertised_for(&current_policy(Lane::Task))
 }
 
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
@@ -174,14 +174,14 @@ fn advertised_rig_for_at(
     job_id: Option<&str>,
     lane: Lane,
 ) -> Vec<DynamicTool> {
-    let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id);
+    let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id, lane);
     tools.extend(coding_tools_for(policy, cwd, shell_timeout, job_id, lane));
     tools
 }
 
 /// 会话可以读本地资料和建卡；业务写入交给任务 lane。
 pub(crate) fn is_session_lane(kind: &str) -> bool {
-    matches!(kind, "chat" | "foreground")
+    Lane::for_turn(kind) == Lane::Session
 }
 
 fn advertised_rig_for_session_with_policy(
@@ -196,11 +196,7 @@ fn advertised_rig_for_session_with_policy(
     if !allow_tools {
         return Vec::new();
     }
-    let lane = if is_session_lane(kind) {
-        Lane::Session
-    } else {
-        Lane::Task
-    };
+    let lane = Lane::for_turn(kind);
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
     if lane == Lane::Session {
         tools.retain(|tool| match tool.name().as_str() {
@@ -240,6 +236,47 @@ fn rig_conversation_tools_cannot_write_even_under_allow_all() {
     assert!(task.contains("write") && task.contains("shell"));
 }
 
+#[cfg(test)]
+#[test]
+fn rig_tool_lists_use_the_configured_lane_whitelist() {
+    let dir = std::env::temp_dir().join(format!(
+        "rumi-tool-lanes-{}-{}",
+        std::process::id(),
+        rumi_core::protocol::nid()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::config::CONFIG_FILE),
+        r#"{"permissions":{
+            "session":{"allow":["read","rumi_task","write"]},
+            "task":{"allow":["search","shell"]}
+        }}"#,
+    )
+    .unwrap();
+    let names = |kind| {
+        let policy = crate::security::perm::load(Some(&dir), Lane::for_turn(kind));
+        let mut names: Vec<_> = advertised_rig_for_session_with_policy(
+            &policy,
+            kind,
+            true,
+            Path::new("."),
+            ShellTimeoutSettings::default(),
+            None,
+            None,
+        )
+        .iter()
+        .map(|tool| tool.name().as_str().to_string())
+        .collect();
+        names.sort();
+        names
+    };
+    let results = (names("chat"), names("foreground"), names("continue"));
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(results.0, ["read", "rumi_task"]);
+    assert_eq!(results.1, ["rumi_task"]);
+    assert_eq!(results.2, ["search", "shell"]);
+}
+
 fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
     tools
         .iter()
@@ -258,6 +295,7 @@ fn rig_tools_for(
     tools: &[Box<dyn Tool>],
     policy: &dyn PermissionPolicy,
     task_id: Option<&str>,
+    lane: Lane,
 ) -> Vec<DynamicTool> {
     tools
         .iter()
@@ -277,7 +315,7 @@ fn rig_tools_for(
                     let task_id = task_id.clone();
                     Box::pin(async move {
                         let reply =
-                            invoke_builtin_async_task(&name, &arguments, task_id.as_deref()).await;
+                            invoke_builtin_async(&name, &arguments, task_id.as_deref(), lane).await;
                         if reply.result_type == "failure" {
                             Err(ToolExecutionError::other(reply.text))
                         } else {
@@ -419,7 +457,8 @@ fn push_coding_tool<T>(
                     );
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
-                        crate::security::perm::reply_in(&current_policy(), &request, lane).denial
+                        crate::security::perm::reply_in(&current_policy(lane), &request, lane)
+                            .denial
                     {
                         return Err(ToolExecutionError::refused(denial));
                     }
@@ -657,11 +696,23 @@ pub fn invoke(
 }
 
 fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>) -> ToolReply {
-    invoke(&core_builtin(), &current_policy(), name, args, task_ctx)
+    invoke(
+        &core_builtin(),
+        &current_policy(Lane::Task),
+        name,
+        args,
+        task_ctx,
+    )
 }
 
-async fn invoke_builtin_async_task(name: &str, args: &Value, task_ctx: Option<&str>) -> ToolReply {
-    if !current_policy().allow(name) {
+async fn invoke_builtin_async(
+    name: &str,
+    args: &Value,
+    task_ctx: Option<&str>,
+    lane: Lane,
+) -> ToolReply {
+    let policy = current_policy(lane);
+    if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
     let result = match name {
@@ -669,7 +720,7 @@ async fn invoke_builtin_async_task(name: &str, args: &Value, task_ctx: Option<&s
         "rumi_task" => task::call_async_task(args, task_ctx).await,
         "rumi_cron" => cron::call_async(args).await,
         "rumi_reach" => reach::call_async(args).await,
-        _ => return invoke_builtin(name, args, task_ctx),
+        _ => return invoke(&core_builtin(), &policy, name, args, task_ctx),
     };
     match result {
         Ok(value) => ToolReply::success(text_of(value)),

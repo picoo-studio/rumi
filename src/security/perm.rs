@@ -3,7 +3,7 @@
 //!
 //! 白名单优先读 `{data}/rumi.config.json` 的 `permissions` 节，没有这一节才读
 //! `{data}/permissions.json`。两处都没有时与以前一样全部放行；配置在，就只放行
-//! `allow` 里的名字或 `*` 模式；配置坏了则全部拒绝，避免写错配置变成全放行。
+//! 对应 lane 的 `allow`，未覆盖时沿用共享 `allow`。坏掉的策略拒绝该 lane 的工具。
 
 use std::path::Path;
 
@@ -51,6 +51,23 @@ pub struct ShellAllow {
 pub enum Lane {
     Task,
     Session,
+}
+
+impl Lane {
+    pub(crate) fn for_turn(kind: &str) -> Self {
+        if matches!(kind, "chat" | "foreground") {
+            Self::Session
+        } else {
+            Self::Task
+        }
+    }
+
+    fn config_key(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Session => "session",
+        }
+    }
 }
 
 /// 某次工具调用是否放行。自定义工具可以只问名字；copilot 批准路径用 [`reply`]。
@@ -126,29 +143,59 @@ pub fn describe(policy: &Policy) -> String {
 
 /// 读 `{data}/permissions.json`。目录还没定、或文件不存在：全部放行。
 /// 合并文件里的 `permissions` 节优先，`load` 里先试它。
-pub fn load(dir: Option<&Path>) -> Policy {
+pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
     let Some(dir) = dir else {
         return default_policy();
     };
     // 合并文件里的 permissions 节优先；没有这一节才读单独的 permissions.json。
     if let Some(value) = crate::config::section(dir, "permissions", FILE_NAME) {
-        return section_policy(&value);
+        return section_policy(&value, lane);
     }
     load_file(&dir.join(FILE_NAME))
 }
 
 /// 合并文件里的 `permissions` 节：形状与 `permissions.json` 一样，坏了的待遇也一样 ——
 /// 全部拒绝，避免写错配置变成全放行。报错带上节名，指明是哪一份写错了。
-fn section_policy(value: &Value) -> Policy {
-    match parse_value(value) {
+fn section_policy(value: &Value, lane: Lane) -> Policy {
+    match resolve_lane_policy(value, lane) {
         Policy::Broken { message } => Policy::Broken {
             message: format!(
-                "{} 的 permissions 节：{message}",
-                crate::config::CONFIG_FILE
+                "{} 的 permissions 节（{}）：{message}",
+                crate::config::CONFIG_FILE,
+                lane.config_key(),
             ),
         },
         policy => policy,
     }
+}
+
+fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
+    let Some(root) = value.as_object() else {
+        return parse_value(value);
+    };
+    if let Some(key) = root
+        .keys()
+        .find(|key| !matches!(key.as_str(), "allow" | "shell" | "session" | "task"))
+    {
+        return Policy::Broken {
+            message: format!("未知字段 {key}"),
+        };
+    }
+    let key = lane.config_key();
+    let Some(config) = root.get(key) else {
+        return parse_value(value);
+    };
+    let Some(allow) = config
+        .as_object()
+        .filter(|lane| lane.len() == 1)
+        .and_then(|lane| lane.get("allow"))
+        .and_then(Value::as_array)
+    else {
+        return Policy::Broken {
+            message: format!("{key} 必须是仅含 allow 字符串数组的对象"),
+        };
+    };
+    parse_allow(allow, root.get("shell"))
 }
 
 pub fn load_file(path: &Path) -> Policy {
@@ -663,6 +710,10 @@ fn parse_value(value: &Value) -> Policy {
             message: "需要 {\"allow\": [...]} 或字符串数组".into(),
         };
     };
+    parse_allow(allow, value.get("shell"))
+}
+
+fn parse_allow(allow: &[Value], shell: Option<&Value>) -> Policy {
     let mut patterns = Vec::new();
     for item in allow {
         let Some(s) = item.as_str() else {
@@ -691,15 +742,14 @@ fn parse_value(value: &Value) -> Policy {
             message: "allow 超过 64 条".into(),
         };
     }
-    let mut shell = None;
-    if let Some(obj) = value.as_object() {
-        if let Some(raw) = obj.get("shell").filter(|value| !value.is_null()) {
-            match parse_shell_allow(raw) {
-                Ok(parsed) => shell = Some(parsed),
-                Err(message) => return Policy::Broken { message },
-            }
-        }
-    }
+    let shell = match shell
+        .filter(|value| !value.is_null())
+        .map(parse_shell_allow)
+    {
+        Some(Ok(parsed)) => Some(parsed),
+        Some(Err(message)) => return Policy::Broken { message },
+        None => None,
+    };
     Policy::AllowList { patterns, shell }
 }
 
@@ -925,7 +975,7 @@ mod tests {
             r#"{"permissions":{"allow":["read","shell"]}}"#,
         )
         .expect("写配置");
-        match load(Some(&dir)) {
+        match load(Some(&dir), Lane::Task) {
             Policy::AllowList { patterns, shell } => {
                 assert_eq!(patterns.len(), 2);
                 assert!(shell.is_none());
@@ -933,18 +983,54 @@ mod tests {
             _ => panic!("期望读合并文件的 permissions 节"),
         }
         let empty = temp_dir("empty");
-        assert!(matches!(load(Some(&empty)), Policy::AllowAll));
+        assert!(matches!(
+            load(Some(&empty), Lane::Session),
+            Policy::AllowAll
+        ));
         std::fs::write(
             dir.join("rumi.config.json"),
             r#"{"permissions":{"allow":"不是数组"}}"#,
         )
         .expect("写坏配置");
-        match load(Some(&dir)) {
+        match load(Some(&dir), Lane::Task) {
             Policy::Broken { message } => assert!(message.contains("permissions 节"), "{message}"),
             _ => panic!("坏掉的 permissions 节应全部拒绝"),
         }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn lane_permissions_override_shared_rules_without_granting_missing_lanes() {
+        let dir = temp_dir("lanes");
+        let path = dir.join(crate::config::CONFIG_FILE);
+        std::fs::write(dir.join(FILE_NAME), r#"["shell"]"#).unwrap();
+        let read = |lane| load(Some(&dir), lane);
+        for lane in [Lane::Session, Lane::Task] {
+            assert!(read(lane).allow("shell"));
+        }
+
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"allow":["write"],"session":{"allow":[]}}}"#,
+        )
+        .unwrap();
+        assert!(!read(Lane::Session).allow("write"));
+        assert!(!read(Lane::Session).allow("shell"));
+        assert!(read(Lane::Task).allow("write"));
+        assert!(!read(Lane::Task).allow("shell"));
+
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"session":{"allow":["read"]},"task":{"allow":"*"}}}"#,
+        )
+        .unwrap();
+        assert!(read(Lane::Session).allow("read"));
+        assert!(matches!(read(Lane::Task), Policy::Broken { message } if message.contains("task")));
+
+        std::fs::write(&path, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
+        assert!(matches!(read(Lane::Task), Policy::Broken { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `permissions.shell` 的示例：commands 比命令名与子命令，scripts 比完整命令行。
@@ -1119,7 +1205,7 @@ mod tests {
             r#"{"permissions":{"allow":["read"],"shell":{"commands":"git status"}}}"#,
         )
         .expect("写配置");
-        let policy = load(Some(&dir));
+        let policy = load(Some(&dir), Lane::Task);
         match &policy {
             Policy::Broken { message } => {
                 assert!(message.contains("permissions 节"), "{message}");

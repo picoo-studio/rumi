@@ -19,7 +19,7 @@ use crate::agent::rig_memory::{
     plan_context, summary_prompts, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
-use crate::security::perm::PermissionPolicy;
+use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
 // rig API 强制要求传入 usize；不设轮次上限，使用 usize::MAX。本层已无总耗时/连续失败刹车，
@@ -382,7 +382,9 @@ pub(crate) async fn run(
                     pending_feedback = Some(feedback);
                     continue;
                 }
-                if let Some(feedback) = handle_unknown_tool_call(&error, &rmcp) {
+                if let Some(feedback) =
+                    handle_unknown_tool_call(&error, &rmcp, Lane::for_turn(opts.kind))
+                {
                     // 只把「这个工具不可用」回灌给模型，不设次数上限：换不换路是模型的事。
                     pending_feedback = Some(feedback);
                     continue;
@@ -529,11 +531,12 @@ fn deferred_tools_block(names: &[String]) -> String {
 fn handle_unknown_tool_call(
     error: &PromptError,
     rmcp: &crate::agent::rig_rmcp::Loaded,
+    lane: Lane,
 ) -> Option<String> {
     let PromptError::UnknownToolCall { tool_name, .. } = error else {
         return None;
     };
-    let policy = crate::security::perm::load(crate::data_dir());
+    let policy = crate::security::perm::load(crate::data_dir(), lane);
     let exists_in_rmcp = rmcp
         .tools
         .iter()

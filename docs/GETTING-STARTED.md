@@ -195,7 +195,18 @@ rumi config show
 "permissions": { "allow": ["read", "write"] }
 ```
 
-也可以直接写裸数组 `["read", "write"]`（`perm.rs:801-803`）。上限：**64 条**、单条 **128 字符**、单条最多 **8 个 `*`**（`perm.rs:29-32`）；超了判 `Broken`。
+也可以直接写裸数组 `["read", "write"]`。要分开配置，在合并配置里写：
+
+```json
+"permissions": {
+  "session": { "allow": ["rumi_task", "read"] },
+  "task": { "allow": ["rumi_task", "read", "write", "shell"] }
+}
+```
+
+`session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
+
+会话名单只能从原有工具中收紧，不能启用写文件、shell 或 MCP；前台仍至多提供 `rumi_task`。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### 名字匹配规则
 
@@ -548,7 +559,7 @@ rumi config show/migrate
 
 ### Q3 配了 `shell` 但会话里还是没 shell
 
-查两处，缺一不可：①`allow` 数组里有 `shell`；②`shell` 子键存在（`src/agent/tools/mod.rs:199-212`）。
+会话不会下发 shell；需要执行命令时建任务，并在任务的有效名单里允许 `shell`。
 
 ### Q4 报「不可更新字段 steps」
 
