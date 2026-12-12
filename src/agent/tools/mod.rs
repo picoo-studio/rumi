@@ -192,8 +192,10 @@ fn advertised_rig_for_session_with_policy(
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
     if lane == Lane::Session {
         tools.retain(|tool| match tool.name().as_str() {
-            "rumi_task" => true,
-            "read" | "search" | "list" => kind == "chat",
+            "rumi_task" => kind != crate::agent::llm::RECEIPT_REVIEW,
+            "read" | "search" | "list" => {
+                matches!(kind, "chat" | crate::agent::llm::RECEIPT_REVIEW)
+            }
             _ => false,
         });
     }
@@ -224,6 +226,10 @@ fn rig_conversation_tools_cannot_write_even_under_allow_all() {
             .into()
     );
     assert_eq!(names("foreground"), ["rumi_task".to_string()].into());
+    assert_eq!(
+        names(crate::agent::llm::RECEIPT_REVIEW),
+        ["list", "read", "search"].map(str::to_string).into()
+    );
     let task = names("bot");
     assert!(task.contains("write") && task.contains("shell"));
 }

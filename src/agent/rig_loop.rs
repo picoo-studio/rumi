@@ -252,7 +252,7 @@ pub(crate) async fn run(
             tools_blob.chars().count(),
         );
 
-        let foreground = opts.kind == "foreground";
+        let foreground = matches!(opts.kind, "foreground" | super::llm::RECEIPT_REVIEW);
         let mut run = agent.prompt(opts.prompt.as_str()).max_turns(if foreground {
             FOREGROUND_MAX_TURNS
         } else {

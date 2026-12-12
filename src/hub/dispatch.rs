@@ -732,6 +732,15 @@ impl Inner {
         who: &str,
         record: &crate::dispatch_log::task::TaskRecord,
     ) -> Result<String, String> {
+        self.queue_receipt_recheck(who, record, false)
+    }
+
+    pub(super) fn queue_receipt_recheck(
+        &mut self,
+        who: &str,
+        record: &crate::dispatch_log::task::TaskRecord,
+        automatic: bool,
+    ) -> Result<String, String> {
         let id = &record.id;
         let receipt = record
             .receipt_ref()
@@ -755,14 +764,27 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.chat = true;
         flags.submission_id = submission_id;
+        if automatic {
+            flags.receipt_review = Some(ReceiptReview {
+                task_id: id.clone(),
+                receipt: receipt.clone(),
+                checks: record.acceptance.clone(),
+            });
+        }
         let receipt = serde_json::json!(receipt);
-        let prompt = format!(
-            "独立复核任务 {id} 的交付回执 {receipt}。先 rumi_task.show {id}，只读核对原产物；\
+        let prompt = if automatic {
+            format!("自动只读复核任务 {id} 的回执 {receipt}")
+        } else {
+            format!(
+                "独立复核任务 {id} 的交付回执 {receipt}。先 rumi_task.show {id}，只读核对原产物；\
              只对这个回执用 rumi_task.verify 逐项提交验收原文和可回读证据。\
              查不到可验证证据就报告缺口，不得猜测通过。不要改产物、停止、改派或重跑原任务。"
-        );
+            )
+        };
         self.assign_checked(RUMI, Scope::Dm, who, Some(RUMI.into()), prompt, flags)?;
-        Ok(format!("任务 {id} 已请求独立复核；原执行不重跑，复核结果见 Rumi 私聊"))
+        Ok(format!(
+            "任务 {id} 已请求独立复核；原执行不重跑，复核结果见 Rumi 私聊"
+        ))
     }
 
     /// 任务还有在跑或排队的 job：追问写进任务线；在跑的同时投给执行端，下一次模型调用前插入。
@@ -3986,7 +4008,7 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn card_verify_starts_one_independent_chat_without_reopening_delivery() {
+    fn receipt_review_runs_once_without_reopening_delivery() {
         use crate::dispatch_log::task::{self, TaskStatus};
         let mut inner = scratch_inner("card-receipt-recheck");
         inner
@@ -4007,6 +4029,7 @@ mod relay_record_tests {
         inner.finish_inflight("copilot", &delivered, Phase::Done, "执行回执".into(), None);
         let before = task::load(&inner.data, &id).unwrap();
         assert_eq!(before.status, TaskStatus::Blocked);
+        assert_eq!(inner.jobs.len(), 1, "review is queued without user action");
         assert!(inner.continue_task("guest", &id, "/verify").is_err());
         for text in ["/verify", "补验"] {
             assert!(inner
@@ -4018,13 +4041,75 @@ mod relay_record_tests {
         let review = inner.jobs.values().next().unwrap();
         assert_eq!(review.runner, RUMI);
         assert!(review.chat && !review.edit && !review.task && review.parent.is_empty());
+        assert!(review.receipt_review.is_some());
         assert!(review.text.contains(&delivered));
         assert!(task::owner(&inner.data, &review.id).is_none());
         let after = task::load(&inner.data, &id).unwrap();
         assert_eq!(after.receipt_ref(), before.receipt_ref());
         assert_eq!(after.jobs, before.jobs);
         assert_eq!(after.status, TaskStatus::Blocked);
+        let review_id = review.id.clone();
+        let review = inner.jobs.get_mut(&review_id).unwrap();
+        review.host = HUB_CHAT_HOST.into();
+        review.life = Life::Inflight;
+        inner.on_task_event(HUB_CHAT_HOST, &review_id, "读取文件", "fixture/output", "完成");
+        inner.on_job_prog(
+            HUB_CHAT_HOST,
+            review_id,
+            Phase::Done,
+            json!([{"text":"回读常量原文","result":"pass","evidence":"fixture/output:1 回读得到预期常量"}]).to_string(),
+            None,
+        );
+        let settled = task::load(&inner.data, &id).unwrap();
+        assert_eq!(settled.status, TaskStatus::Done);
+        assert_eq!(settled.jobs, before.jobs);
+        assert_eq!(settled.receipt_ref(), before.receipt_ref());
+        assert!(inner.jobs.is_empty());
         std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn receipt_review_cannot_pass_without_readback_or_on_changed_checks() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        for stale in [false, true] {
+            let mut inner = scratch_inner(if stale { "review-stale" } else { "review-no-read" });
+            inner
+                .clients
+                .insert("copilot".into(), super::super::outbox::Outbox::new());
+            inner.agents.insert("copilot".into());
+            let id = create(&mut inner, "只读复核保护样本", None)["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            inner.continue_task("smc", &id, "/reassign copilot").unwrap();
+            let job = inner.jobs.values_mut().next().unwrap();
+            job.host = "copilot".into();
+            job.life = Life::Inflight;
+            let delivered = job.id.clone();
+            inner.finish_inflight("copilot", &delivered, Phase::Done, "执行回执".into(), None);
+            let review = inner.jobs.values_mut().next().unwrap();
+            review.host = HUB_CHAT_HOST.into();
+            review.life = Life::Inflight;
+            let review_id = review.id.clone();
+            if stale {
+                let mut record = task::load(&inner.data, &id).unwrap();
+                record.acceptance.push("新增验收项".into());
+                task::save(&inner.data, &record).unwrap();
+                inner.on_task_event(HUB_CHAT_HOST, &review_id, "读取文件", "fixture/output", "完成");
+            }
+            inner.finish_inflight(
+                HUB_CHAT_HOST,
+                &review_id,
+                Phase::Done,
+                json!([{"text":"回读常量原文","result":"pass","evidence":"fixture/output:1"}]).to_string(),
+                None,
+            );
+            let record = task::load(&inner.data, &id).unwrap();
+            assert_eq!(record.status, TaskStatus::Blocked);
+            assert!(record.acceptance_result.iter().all(|item| item.result == "unverified"));
+            assert!(inner.jobs.is_empty());
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -4493,7 +4578,7 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn copilot_reports_directly_without_automatically_dispatching_another_job() {
+    fn copilot_receipts_never_dispatch_another_execution_job() {
         let check = "点检实物标签上的序列号";
         for (verified, phase, output) in [
             (true, Phase::Done, "序列号是 SN-42"),
@@ -4552,18 +4637,18 @@ mod relay_record_tests {
 
             let card = crate::dispatch_log::task::load(&inner.data, id).unwrap();
             assert_eq!(card.jobs, [id]);
-            assert!(
-                inner.jobs.is_empty(),
-                "unexpected follow-up job for {output}"
-            );
+            assert_eq!(inner.jobs.len(), usize::from(phase == Phase::Done));
+            assert!(inner.jobs.values().all(|job| {
+                job.receipt_review.is_some() && job.runner == RUMI && !job.task && !job.edit
+            }));
             let expected = match (verified, phase) {
                 (true, _) => {
                     assert_eq!(card.status.as_str(), "done");
-                    "本轮未结案"
+                    "自动只读复核"
                 }
                 (false, Phase::Done) => {
                     assert_eq!(card.status.as_str(), "blocked");
-                    "本轮未结案"
+                    "自动只读复核"
                 }
                 (false, _) => {
                     assert_ne!(card.status.as_str(), "done");
