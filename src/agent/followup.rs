@@ -87,9 +87,7 @@ pub(crate) fn write_denial(card_id: &str) -> String {
     format!("写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
 }
 
-/// 追问进模型上下文的字数上限：沿用任务文本进 prompt 的既有口径
-/// （`job_loop::resume_task` 的 6_000 字 `clip_head`，带省略号），
-/// 避免一条超长追问把整轮上下文顶爆；原文本体在收件箱与续跑里不截断。
+/// 只限制注入模型上下文的追问；收件箱与续跑仍保留原文。
 pub(crate) const TEXT_MAX_CHARS: usize = 6_000;
 
 /// 插入模型上下文时的原文包装：标明是执行途中收到的追问。

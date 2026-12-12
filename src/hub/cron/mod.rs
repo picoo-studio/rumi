@@ -586,7 +586,7 @@ impl Inner {
     }
 
     pub(super) fn settle_cron_job(&mut self, job: &Job, phase: Phase, text: &str) {
-        use crate::agent::job_loop;
+        use super::execution_report;
         use rumi_core::protocol::{QUEUE_SKIPPED, STOPPED};
 
         let Some(id) = crate::dispatch_log::task::cron_of(&job.submission_id) else {
@@ -616,7 +616,7 @@ impl Inner {
             (RunStatus::Skipped, text.to_string())
         } else if phase != Phase::Done {
             (RunStatus::Failed, text.to_string())
-        } else if let Some(reason) = job_loop::guard_reason(text) {
+        } else if let Some(reason) = execution_report::guard_reason(text) {
             (RunStatus::Failed, reason)
         } else if structured {
             progress::settle(&self.data, &run, text)
@@ -633,7 +633,7 @@ impl Inner {
                 RunStatus::Failed,
                 "带观察门槛的定时运行缺少结构化结论".into(),
             )
-        } else if job_loop::has_explicit_conclusion(text) {
+        } else if !text.trim().is_empty() {
             (RunStatus::Checked, text.to_string())
         } else {
             (RunStatus::Failed, format!("定时运行缺少明确结论：{text}"))

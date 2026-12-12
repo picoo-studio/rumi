@@ -2,7 +2,7 @@
 //! Job：对话独占一槽；后台共享三槽，按优先级非抢占调度，冲突工作持久排队。
 //! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
 //! 完成回推：Done / Error 经 Outbox 进房间或私信。Thinking 只是转圈上的实时状态。
-//! 终态之后看闭环（`job_loop`）：验收、再开一棒、交给别的 agent，或卡住等人。还是这一份 `log/jobs`。
+//! 执行结果由 Hub 收口；验收、续派或阻塞仍记录在 `log/jobs`。
 //! Note / Pulse 不进房间，也不进历史。Streaming / Replace 不扇出。终稿前不画正文。
 //! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
 //! 坏帧丢掉，不断线。未知阶段也一样。
@@ -458,6 +458,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
 
 mod clear;
 mod cron;
+mod execution_report;
 mod devices;
 mod dispatch;
 mod editors;

@@ -2,6 +2,28 @@
 
 use super::*;
 
+#[test]
+fn task_checkpoint_round_trips_legacy_card_shape() {
+    let legacy = serde_json::json!({
+        "id": "legacy",
+        "checkpoint": {
+            "acceptance": "旧验收",
+            "verified": ["已核对"],
+            "pending": ["待核对"],
+            "evidence": ["receipt"]
+        }
+    });
+    let card: TaskRecord = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(card).unwrap()["checkpoint"],
+        legacy["checkpoint"]
+    );
+    for data in [serde_json::json!({}), serde_json::json!({"checkpoint": null})] {
+        let card: TaskRecord = serde_json::from_value(data).unwrap();
+        assert_eq!(card.checkpoint, TaskCheckpoint::default());
+    }
+}
+
 #[cfg(test)]
 mod card_goal_max_chars_tests {
     use super::{card_goal_max_chars, split_suggestion, DEFAULT_CARD_GOAL_MAX_CHARS};

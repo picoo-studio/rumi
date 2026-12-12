@@ -22,6 +22,12 @@ const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未
 const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
 
+enum FinishDisposition {
+    Empty,
+    Answer,
+    Blocked { reason: String },
+}
+
 /// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
 enum MergeOutcome {
     AwaitingVerification(String),
@@ -690,6 +696,39 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     }
 }
 
+fn progress_query_reference(text: &str) -> Option<&str> {
+    let text = text
+        .trim()
+        .trim_end_matches(['?', '？', '。', '!', '！'])
+        .trim();
+    if text.chars().count() > 120 || text.contains(['\n', '\r', '，', ',', '；', ';']) {
+        return None;
+    }
+    let reference = [
+        "现在怎么样了",
+        "怎么样了",
+        "怎么样",
+        "进度如何了",
+        "进度如何",
+        "进度怎样",
+        "到哪一步了",
+        "完成了吗",
+        "做完了吗",
+        "什么进度",
+        "的进度",
+    ]
+    .into_iter()
+    .find_map(|suffix| text.strip_suffix(suffix))?
+    .trim()
+    .trim_end_matches('的')
+    .trim();
+    let reference = reference.strip_prefix("任务 ").unwrap_or(reference).trim();
+    let reference = reference
+        .trim_matches(['`', '"', '「', '」', '“', '”'])
+        .trim();
+    (!reference.is_empty()).then_some(reference)
+}
+
 impl Inner {
     fn is_progress_job(&self, job: &Job) -> bool {
         !job.cron_only()
@@ -702,7 +741,7 @@ impl Inner {
     }
 
     fn is_progress_query(&self, asker: &str, scope: Scope, text: &str) -> bool {
-        let Some(reference) = crate::agent::job_loop::progress_query_reference(text) else {
+        let Some(reference) = progress_query_reference(text) else {
             return false;
         };
         self.jobs.values().any(|job| {
@@ -891,7 +930,7 @@ impl Inner {
             return;
         }
         if let Some(reason) =
-            crate::agent::job_loop::guard_reason(&text).filter(|_| !job.cron_only())
+            execution_report::guard_reason(&text).filter(|_| !job.cron_only())
         {
             let job = job.clone();
             self.record_guard(&job, &reason);
@@ -3614,7 +3653,7 @@ impl Inner {
             text = job.answer.clone();
         }
         if !job.submission_id.starts_with("manual-continue:") {
-            if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
+            if let Some(reason) = execution_report::guard_reason(&text) {
                 let job = job.clone();
                 self.record_guard(&job, &reason);
                 return;
@@ -3628,7 +3667,7 @@ impl Inner {
                 .submission_id
                 .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX)
         {
-            if let Some(report) = crate::agent::job_loop::not_executed_report(&text) {
+            if let Some(report) = execution_report::not_executed_report(&text) {
                 let card = self.task_record_for_gate(job).filter(|card| {
                     card.status == crate::dispatch_log::task::TaskStatus::Running
                         && card.dispatch_id == job.dispatch_id
@@ -3790,7 +3829,7 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
-        if let Some(reason) = crate::agent::job_loop::guard_reason(&full) {
+        if let Some(reason) = execution_report::guard_reason(&full) {
             self.record_guard(&job, &reason);
             return;
         }
@@ -3835,21 +3874,20 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
-        let verdict = crate::agent::job_loop::verdict(phase == Phase::Error, &full);
-        let runner = job.runner.clone();
-        job.task |= matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. });
-        let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
-        // 执行出错时把真实错误写进原因，别让任务卡停在一句笼统的「执行任务失败」上。
-        let verdict = match verdict {
-            crate::agent::job_loop::Verdict::Blocked { reason } if phase == Phase::Error => {
-                crate::agent::job_loop::Verdict::Blocked {
-                    reason: failure_reason(&full, &reason),
-                }
+        let verdict = if phase == Phase::Error {
+            FinishDisposition::Blocked {
+                reason: failure_reason(&full, "执行任务失败"),
             }
-            other => other,
+        } else if full.trim().is_empty() {
+            FinishDisposition::Empty
+        } else {
+            FinishDisposition::Answer
         };
+        let runner = job.runner.clone();
+        job.task |= matches!(verdict, FinishDisposition::Blocked { .. });
+        let verdict = self.enforce_completion_gate(&job, phase, verdict);
         match verdict {
-            crate::agent::job_loop::Verdict::Pass => {
+            FinishDisposition::Empty => {
                 let shown = room_line(&full, "已完成");
                 let reported = self.emit_terminal_with_archive_detail(
                     &job,
@@ -3862,7 +3900,7 @@ impl Inner {
                     self.retire_superseded_queued_jobs(&job);
                 }
             }
-            crate::agent::job_loop::Verdict::Accept => {
+            FinishDisposition::Answer => {
                 let shown = room_line(&full, "已验收");
                 let reported = self.emit_terminal_with_archive_detail(
                     &job,
@@ -3879,7 +3917,7 @@ impl Inner {
                     self.retire_superseded_queued_jobs(&job);
                 }
             }
-            crate::agent::job_loop::Verdict::Blocked { reason } => {
+            FinishDisposition::Blocked { reason } => {
                 self.emit_terminal(&job, phase, room_line(&full, &reason));
                 self.mark_blocked(&job, &reason);
                 if let Some(task_id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
@@ -3927,13 +3965,12 @@ impl Inner {
         &self,
         job: &Job,
         phase: Phase,
-        full: &str,
-        verdict: crate::agent::job_loop::Verdict,
-    ) -> crate::agent::job_loop::Verdict {
+        verdict: FinishDisposition,
+    ) -> FinishDisposition {
         if phase != Phase::Done
             || !matches!(
                 verdict,
-                crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
+                FinishDisposition::Empty | FinishDisposition::Answer
             )
             || !(job.task || job.managed || !job.parent.is_empty())
         {
@@ -3952,16 +3989,16 @@ impl Inner {
                     || crate::dispatch_log::task_fold::has_done_section(&rec.result)
             });
             if !planned {
-                return crate::agent::job_loop::Verdict::Blocked {
+                return FinishDisposition::Blocked {
                     reason: "代码实施类任务缺少 rumi_plan 步骤".into(),
                 };
             }
             return verdict;
         }
-        if crate::agent::job_loop::has_explicit_conclusion(full) {
+        if matches!(verdict, FinishDisposition::Answer) {
             verdict
         } else {
-            crate::agent::job_loop::Verdict::Blocked {
+            FinishDisposition::Blocked {
                 reason: "分析类任务缺少明确结论".into(),
             }
         }

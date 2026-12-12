@@ -419,7 +419,7 @@ pub struct TaskRecord {
     pub pending: Vec<PendingContinuation>,
     pub confirmation: Option<rumi_core::protocol::TaskConfirmation>,
     #[serde(default, deserialize_with = "checkpoint_or_default")]
-    pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
+    pub(crate) checkpoint: TaskCheckpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aide_sessions: Vec<crate::aide::AideSession>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -617,9 +617,16 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-fn checkpoint_or_default<'de, D>(
-    deserializer: D,
-) -> Result<crate::agent::job_loop::Checkpoint, D::Error>
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct TaskCheckpoint {
+    pub acceptance: String,
+    pub verified: Vec<String>,
+    pub pending: Vec<String>,
+    pub evidence: Vec<String>,
+}
+
+fn checkpoint_or_default<'de, D>(deserializer: D) -> Result<TaskCheckpoint, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

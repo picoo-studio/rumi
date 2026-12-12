@@ -6,7 +6,6 @@ pub(crate) mod cron_wizard;
 pub(crate) mod followup;
 mod gateway_prompt;
 mod inbox;
-pub(crate) mod job_loop;
 pub(crate) mod llm;
 pub(crate) mod local_model;
 pub(crate) mod mid_compact;
