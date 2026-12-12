@@ -64,7 +64,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "管理 AIDE 会话和消息。upload 上传当前工作目录内的本机文件，返回可交给 send.attachments 的 attachment，不发消息。send 可带 AIDE 工作区已有文件或 HTTPS 图片；get/history 返回附件引用。绑定任务的会话只允许首次 send，之后 send／answer 会被拒；任务卡待确认项走 rumi_task.answer。answer 自动带 question_id，不在待确认状态或与选项不符时报错，别重试。"
+        "管理 AIDE 会话。upload 仅传本机工作目录内的文件，不发消息；返回附件供 send.attachments。get/history 返回附件引用。绑定任务后仅允许首次 send，禁用 answer；任务确认用 rumi_task.answer。answer 自动带 question_id；无待确认项或选项不符时勿重试。"
     }
 
     fn parameters(&self) -> Value {
