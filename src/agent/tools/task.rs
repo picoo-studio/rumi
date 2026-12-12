@@ -47,6 +47,7 @@ pub(crate) enum TaskToolRequest {
         from: String,
         /// 建卡即带可观察的验收项。
         acceptance: Vec<String>,
+        dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
     },
     /// 改派卡住或排队的任务（仅 action=reassign 使用）。
     Reassign {
@@ -78,6 +79,7 @@ pub(crate) enum TaskToolRequest {
     Verify {
         task_id: String,
         acceptance_result: Vec<rumi_core::protocol::AcceptanceResult>,
+        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
         from: String,
     },
 }
@@ -138,6 +140,10 @@ struct TaskArgs {
     task_id: Option<String>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
+    #[serde(default)]
+    receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     #[serde(default)]
     assignee_bot: Option<String>,
     /// 以下三个旧名不在 schema 里下发，只做兼容解析（老调用方仍能用）。
@@ -253,6 +259,38 @@ impl Tool for Task {
                 "required":["text","result","evidence"]
             }
         });
+        schema["properties"]["dispatch"] = json!({
+            "type":"object","additionalProperties":false,
+            "description":"create 必填：唯一输入版本与产物坐标，不含执行手段",
+            "required":["input","output"],
+            "properties":{
+                "input":{"type":"object","additionalProperties":false,
+                    "required":["reference","version"],
+                    "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
+                "output":{"type":"object","additionalProperties":false,
+                    "required":["reference","subject"],
+                    "properties":{
+                        "reference":{"type":"string"},
+                        "subject":{"type":"string","description":"核对的行、条目或字段"},
+                        "store_session":{"type":"object","additionalProperties":false,
+                            "description":"门店场次任务使用；账号只填引用",
+                            "required":["environment","account_ref","organization","store_id","session_id","table_id"],
+                            "properties":{
+                                "environment":{"type":"string"},"account_ref":{"type":"string"},
+                                "organization":{"type":"string"},"store_id":{"type":"string"},
+                                "session_id":{"type":"string"},"table_id":{"type":"string"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        schema["properties"]["receipt"] = json!({
+            "type":"object","additionalProperties":false,
+            "description":"verify 新派单必填；原样复制 show 的 delivery_state.receipt",
+            "required":["dispatch_id","receipt_id"],
+            "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
+        });
         schema
     }
 
@@ -326,6 +364,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
+            let dispatch = require_dispatch(&args)?;
             let duplicate = duplicate_open_task(data, &text);
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
@@ -342,6 +381,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                     acceptance,
+                    dispatch: Some(dispatch),
                 },
             )?;
             note_duplicate(&mut out, duplicate);
@@ -421,12 +461,14 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
             // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
             let acceptance_result = require_acceptance_result(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
+            reject_self_verify(data, &task_id, task_ctx, args.receipt.is_some())?;
             let from = resolve_from(data, &task_id, args.from)?;
             request_mutating(
                 data,
                 TaskToolRequest::Verify {
                     task_id,
                     acceptance_result,
+                    receipt: args.receipt,
                     from,
                 },
             )
@@ -451,6 +493,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
+            let dispatch = require_dispatch(&args)?;
             let duplicate = duplicate_open_task(data, &text);
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
@@ -467,6 +510,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
                     acceptance,
+                    dispatch: Some(dispatch),
                 },
             )
             .await?;
@@ -550,18 +594,45 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
             let acceptance_result = require_acceptance_result(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
+            reject_self_verify(data, &task_id, task_ctx, args.receipt.is_some())?;
             let from = resolve_from(data, &task_id, args.from)?;
             request_mutating_async(
                 data,
                 TaskToolRequest::Verify {
                     task_id,
                     acceptance_result,
+                    receipt: args.receipt,
                     from,
                 },
             )
             .await
         }
     }
+}
+
+fn reject_self_verify(
+    data: &Path,
+    task_id: &str,
+    task_ctx: Option<&str>,
+    has_receipt: bool,
+) -> Result<(), String> {
+    if task_ctx == Some(task_id)
+        && (has_receipt
+            || crate::dispatch_log::task::load(data, task_id)
+                .is_some_and(|record| !record.dispatch_id.is_empty()))
+    {
+        return Err("执行者不能验收当前派单；请提交回执和证据，由独立验收方核对".into());
+    }
+    Ok(())
+}
+
+fn require_dispatch(args: &TaskArgs) -> Result<rumi_core::protocol::TaskDispatchSpec, String> {
+    let spec = args
+        .dispatch
+        .as_ref()
+        .ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
+    crate::dispatch_log::task::validate_dispatch_spec(spec)?;
+    Ok(spec.clone())
 }
 
 fn require_acceptance_result(
@@ -943,7 +1014,8 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
             "acceptance_result": record.acceptance_result,
             "acceptance_stale": record.acceptance_stale,
             "delivery_state": record.delivery_state(),
-            "delivery_result": record.delivery_result,
+            "delivery_result": record.current_delivery_result(),
+            "dispatch": record.dispatch_spec,
             "verification_return": record.verification_return(),
             "result": record.result,
             "updated_ms": record.updated_ms
@@ -1351,6 +1423,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             resources,
             depends_on,
             acceptance,
+            dispatch,
             ..
         } => {
             client
@@ -1362,6 +1435,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                     resources,
                     depends_on,
                     acceptance,
+                    dispatch,
                 })
                 .await
                 .map_err(|error| format!("创建任务写出失败：{error}"))?;
@@ -1482,12 +1556,14 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
         TaskToolRequest::Verify {
             task_id,
             acceptance_result,
+            receipt,
             from,
         } => {
             client
                 .send(ClientMsg::TaskVerify {
                     id: task_id.clone(),
                     acceptance_result,
+                    receipt,
                     from: Some(from),
                 })
                 .await
@@ -1503,10 +1579,16 @@ async fn wait_verify_receipt(client: &mut Client, requested_id: &str) -> Result<
         match client.recv().await {
             Some(Ok(ServerMsg::Sys {
                 text, tag, task_id, ..
-            })) if text == expected => {
+            })) if text.lines().next() == Some(expected.as_str()) => {
                 if let Some(status) = tag.strip_prefix(rumi_core::protocol::TASK_VERIFY_RECEIPT) {
+                    let gaps = text
+                        .split_once('\n')
+                        .map(|(_, payload)| serde_json::from_str::<Value>(payload))
+                        .transpose()
+                        .map_err(|error| format!("验收退回引用解析失败：{error}"))?;
                     return Ok(json!({
-                        "task_id": task_id, "phase": "verify", "status": status, "note": text
+                        "task_id": task_id, "phase": "verify", "status": status, "note": expected,
+                        "verification_return": gaps
                     }));
                 }
                 // Older hubs acknowledge the write without reporting the card's status.

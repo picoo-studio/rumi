@@ -316,6 +316,8 @@ pub enum ClientMsg {
         resources: Vec<String>,
         depends_on: Vec<String>,
         acceptance: Vec<String>,
+        #[serde(default)]
+        dispatch: Option<TaskDispatchSpec>,
     },
     TaskMerge {
         goal: String,
@@ -372,6 +374,8 @@ pub enum ClientMsg {
     TaskVerify {
         id: String,
         acceptance_result: Vec<AcceptanceResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<TaskReceiptRef>,
         #[serde(default)]
         from: Option<String>,
     },
@@ -1162,6 +1166,47 @@ pub struct TaskOption {
     pub label: String,
     pub cost: String,
     pub explanation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDispatchSpec {
+    pub input: TaskInputBaseline,
+    pub output: TaskOutputLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInputBaseline {
+    pub reference: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskOutputLocation {
+    pub reference: String,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_session: Option<TaskStoreSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStoreSession {
+    pub environment: String,
+    pub account_ref: String,
+    pub organization: String,
+    pub store_id: String,
+    pub session_id: String,
+    pub table_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReceiptRef {
+    pub dispatch_id: String,
+    pub receipt_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

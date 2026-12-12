@@ -433,11 +433,13 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 | 阶段 | 谁做 | 关键点 |
 |---|---|---|
-| 建卡 | `rumi_task create` | 建卡时必须写 `acceptance`，写不出交付物就该拆卡 |
+| 建卡 | `rumi_task create` | 必填 `dispatch` 和可核对的 `acceptance`；只给输入版本、产物坐标和通过条件，不指定执行手段 |
 | 写步骤 | `rumi_plan` | **步骤只能由 `rumi_plan` 产生**，`create` 只建壳 |
 | 执行 | 认领任务的执行器 | 按任务卡交付并提交回执；代码任务一任务一 worktree，改动只落在 worktree 内 |
-| 验收 | `rumi_task verify` | `acceptance_result[].text` 必须与卡上 `acceptance` 原文**逐字一致**；`step` 只在 `!= 0` 时校验步骤存在 |
-| 结案 | verify 全 pass | 完结三判据，只认 main 上的事实 |
+| 验收 | Hub 或独立验收方 | Hub 可自动核对明确的字面回执；其它检查由独立验收方用 `verify` 并原样带上 `show` 返回的 `delivery_state.receipt`，逐项引用 `acceptance` 原文 |
+| 结案 | Hub | 必须有当前派单的有效回执且逐项通过；改派后旧回执只留档，同一回执重复提交不重复记账 |
+
+例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`。门店场次任务在 `output.store_session` 指定 `environment`、`account_ref`、`organization`、`store_id`、`session_id` 和 `table_id`；账号只填引用。旧卡不补造历史回执，改派时启用新批次门禁。
 
 **最常见的死结**：卡上 `acceptance` 为空 → verify 永远无从比对 → 只能以 paused 收场。补写入口：`rumi_task update` 带 `acceptance`，**只在 `Paused` 状态可补**，上限 5 条。
 

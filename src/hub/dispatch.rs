@@ -4,8 +4,12 @@
 use super::*;
 
 fn verify_receipt(id: &str, record: &crate::dispatch_log::task::TaskRecord) -> ServerMsg {
+    let mut text = format!("任务 {id} 验收结论已写入");
+    if let Some(gaps) = record.verification_return() {
+        text.push_str(&format!("\n{gaps}"));
+    }
     ServerMsg::Sys {
-        text: format!("任务 {id} 验收结论已写入"),
+        text,
         ts: now_ms(),
         tag: format!(
             "{}{}",
@@ -887,6 +891,7 @@ impl Inner {
                 depends_on,
                 from,
                 acceptance,
+                dispatch,
             } => {
                 let from = from.trim();
                 if !from.is_empty() && !valid_source(from) {
@@ -916,7 +921,7 @@ impl Inner {
                         depends_on,
                         None,
                         false,
-                        Some(acceptance),
+                        Some((acceptance, dispatch)),
                     )?
                     .ok_or("任务已并入现有任务，未新建任务")?;
                 let mut out = serde_json::json!({
@@ -998,13 +1003,15 @@ impl Inner {
             crate::agent::tools::task::TaskToolRequest::Verify {
                 task_id,
                 acceptance_result,
+                receipt,
                 from,
             } => {
-                let record = self.verify_task(&from, &task_id, acceptance_result)?;
+                let record = self.verify_task(&from, &task_id, acceptance_result, receipt)?;
                 Ok(serde_json::json!({
                     "task_id": record.id,
                     "phase": "verify",
                     "status": record.status.as_str(),
+                    "verification_return": record.verification_return(),
                     "note": "任务验收结论已写入"
                 }))
             }
@@ -1488,8 +1495,9 @@ impl Inner {
             ClientMsg::TaskVerify {
                 id,
                 acceptance_result,
+                receipt,
                 ..
-            } => match self.verify_task(&who, &id, acceptance_result) {
+            } => match self.verify_task(&who, &id, acceptance_result, receipt) {
                 Ok(record) => self.send_to(name, &verify_receipt(&id, &record)),
                 Err(message) => self.send_to(name, &ServerMsg::Err { message }),
             },
@@ -2097,6 +2105,7 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         acceptance: Vec<String>,
+        dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
         name: &str,
     ) -> Result<(), String> {
         let who = self
@@ -2137,7 +2146,7 @@ impl Inner {
             depends_on,
             fallback_reason,
             false,
-            Some(acceptance),
+            Some((acceptance, dispatch)),
         )? {
             Some(_) => Ok(()),
             None => Err("任务已并入现有任务，未新建任务".into()),
@@ -2209,13 +2218,14 @@ impl Inner {
             ClientMsg::TaskVerify {
                 id,
                 acceptance_result,
+                receipt,
                 from,
             } => {
                 let who = from.unwrap_or_default().trim().to_string();
                 let reply = if who.is_empty() {
                     Err("缺少 --from".into())
                 } else {
-                    self.verify_task(&who, &id, acceptance_result)
+                    self.verify_task(&who, &id, acceptance_result, receipt)
                 };
                 let msg = match reply {
                     Ok(record) => verify_receipt(&id, &record),
@@ -2358,9 +2368,10 @@ impl Inner {
                 resources,
                 depends_on,
                 acceptance,
+                dispatch,
             } => {
                 let reply = self.create_task_from_silent(
-                    text, runner, to, priority, resources, depends_on, acceptance, name,
+                    text, runner, to, priority, resources, depends_on, acceptance, dispatch, name,
                 );
                 if let Err(message) = reply {
                     self.send_to(name, &ServerMsg::Err { message });
@@ -2979,6 +2990,16 @@ mod relay_record_tests {
         }
     }
 
+    fn test_dispatch() -> Option<rumi_core::protocol::TaskDispatchSpec> {
+        Some(
+            serde_json::from_value(json!({
+                "input": {"reference": "fixture/snapshot", "version": "v1"},
+                "output": {"reference": "fixture/output", "subject": "第 1 行"}
+            }))
+            .unwrap(),
+        )
+    }
+
     fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Value {
         inner
             .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
@@ -2990,6 +3011,7 @@ mod relay_record_tests {
                 depends_on: Vec::new(),
                 from: "smc".into(),
                 acceptance: vec!["回读常量原文".into()],
+                dispatch: test_dispatch(),
             })
             .expect("工具建卡应成功")
     }
@@ -3195,7 +3217,7 @@ mod relay_record_tests {
         let outbox = super::super::outbox::Outbox::new();
         inner.clients.insert("silent".into(), outbox.clone());
         inner.silent.insert("silent".into());
-        let create = |acceptance| {
+        let create = |acceptance, dispatch| {
             let msg = ClientMsg::TaskCreate {
                 text: "生成清单".into(),
                 runner: "rumi".into(),
@@ -3204,20 +3226,48 @@ mod relay_record_tests {
                 resources: vec![],
                 depends_on: vec![],
                 acceptance,
+                dispatch,
             };
             serde_json::from_slice(&serde_json::to_vec(&msg).unwrap()).unwrap()
         };
-        inner.on_dispatch("silent", create(vec!["已完成".into()]));
+        inner.on_dispatch("silent", create(vec!["已完成".into()], test_dispatch()));
         let bad = outbox.inner.lock().unwrap().q.pop_front().unwrap();
         let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut bad.frame.as_ref()).await;
         assert!(matches!(reply, Ok(ServerMsg::Err { message })
             if message.contains("不是可观察判据")));
         assert!(inner.jobs.is_empty());
         let acceptance = vec!["out.csv 首行为 id,name".into()];
-        inner.on_dispatch("silent", create(acceptance.clone()));
+        for (spec, field) in [
+            (None, "缺 dispatch"),
+            (
+                {
+                    let mut spec = test_dispatch().unwrap();
+                    spec.input.version = "latest".into();
+                    Some(spec)
+                },
+                "input.version",
+            ),
+            (
+                {
+                    let mut spec = test_dispatch().unwrap();
+                    spec.output.subject = "待定".into();
+                    Some(spec)
+                },
+                "output.subject",
+            ),
+        ] {
+            inner.on_dispatch("silent", create(acceptance.clone(), spec));
+            let bad = outbox.inner.lock().unwrap().q.pop_front().unwrap();
+            let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut bad.frame.as_ref()).await;
+            assert!(matches!(reply, Ok(ServerMsg::Err { message }) if message.contains(field)));
+            assert!(inner.jobs.is_empty());
+            assert!(crate::dispatch_log::task::matching(&inner.data, |_| true).is_empty());
+        }
+        inner.on_dispatch("silent", create(acceptance.clone(), test_dispatch()));
         let job = inner.jobs.values().next().unwrap();
         let card = crate::dispatch_log::task::load(&inner.data, &job.id).unwrap();
         assert_eq!(card.acceptance, acceptance);
+        assert_eq!(card.dispatch_spec, test_dispatch());
         let _ = std::fs::remove_dir_all(&inner.data);
     }
 
@@ -3239,6 +3289,7 @@ mod relay_record_tests {
                 depends_on: vec![],
                 from: "smc".into(),
                 acceptance: vec![acceptance.into()],
+                dispatch: test_dispatch(),
             })
             .unwrap();
         let id = created["task_id"].as_str().unwrap();
@@ -3256,6 +3307,129 @@ mod relay_record_tests {
         assert_eq!(card.acceptance_result[0].text, acceptance);
         assert_eq!(card.acceptance_result[0].result, "pass");
         assert!(card.verification_return().is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        use rumi_core::protocol::AcceptanceResult;
+
+        let mut inner = scratch_inner("dispatch-receipt-epoch");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        let created = create(&mut inner, "逐条核对原文", None);
+        let id = created["task_id"].as_str().unwrap();
+        let check = "回读常量原文";
+        let pass = vec![AcceptanceResult {
+            text: check.into(),
+            result: "pass".into(),
+            evidence: "独立核对新版本第 1 行".into(),
+            step: 0,
+        }];
+        assert!(inner
+            .verify_task("smc", id, pass.clone(), None)
+            .unwrap_err()
+            .contains(check));
+        let job = inner.jobs.get_mut(id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+        inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, "旧版本回执".into(), None);
+        let original = task::load(&inner.data, id).unwrap().receipt_ref().unwrap();
+        inner.reassign_task("smc", id, "copilot", None).unwrap();
+        let queued = task::load(&inner.data, id).unwrap();
+        assert!(queued.receipt_ref().is_none());
+        assert!(queued.current_delivery_result().is_empty());
+        assert_ne!(queued.dispatch_id, original.dispatch_id);
+        assert!(inner
+            .verify_task("smc", id, pass.clone(), Some(original.clone()))
+            .is_err());
+
+        let job = inner.jobs.values_mut().next().unwrap();
+        let new_job = job.id.clone();
+        job.host = "copilot".into();
+        job.life = Life::Inflight;
+        inner.finish_inflight("copilot", &new_job, Phase::Done, "新版本回执".into(), None);
+        let pending = task::load(&inner.data, id).unwrap();
+        assert_eq!(pending.status, TaskStatus::Paused);
+        let current = pending.receipt_ref().unwrap();
+        assert_eq!(current.receipt_id, new_job);
+        assert!(inner
+            .verify_task("smc", id, pass.clone(), Some(original))
+            .unwrap_err()
+            .contains("失效"));
+        let failed = vec![AcceptanceResult {
+            result: "fail".into(),
+            evidence: "第 1 行不匹配".into(),
+            ..pass[0].clone()
+        }];
+        let returned = inner
+            .verify_task("smc", id, failed, Some(current.clone()))
+            .unwrap();
+        assert_eq!(returned.status, TaskStatus::Paused);
+        assert_eq!(
+            returned.verification_return().unwrap()["checks"],
+            json!([check])
+        );
+        let done = inner
+            .verify_task("smc", id, pass.clone(), Some(current.clone()))
+            .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        let entries = task::read_log(&inner.data, id).len();
+        inner.finish_inflight("copilot", &new_job, Phase::Done, "重复回执".into(), None);
+        let replay = inner.verify_task("smc", id, pass, Some(current)).unwrap();
+        assert_eq!(replay.updated_ms, done.updated_ms);
+        assert_eq!(replay.current_delivery_result(), "新版本回执");
+        assert_eq!(task::read_log(&inner.data, id).len(), entries);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn verification_cannot_override_a_failed_literal_receipt_check() {
+        use crate::dispatch_log::task::{self, TaskStatus};
+        let mut inner = scratch_inner("verify-literal-receipt");
+        let check = "执行器回执中包含字符串「hi」";
+        let created = inner
+            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                text: "回执包含问候词".into(),
+                runner: "rumi".into(),
+                to: None,
+                priority: 0,
+                resources: vec![],
+                depends_on: vec![],
+                from: "smc".into(),
+                acceptance: vec![check.into()],
+                dispatch: test_dispatch(),
+            })
+            .unwrap();
+        let id = created["task_id"].as_str().unwrap();
+        let job = inner.jobs.get_mut(id).unwrap();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+        inner.remember_job(id, "inflight", "");
+        inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, "bye".into(), None);
+        let receipt = task::load(&inner.data, id).unwrap().receipt_ref().unwrap();
+        let after = inner
+            .verify_task(
+                "smc",
+                id,
+                vec![rumi_core::protocol::AcceptanceResult {
+                    text: check.into(),
+                    result: "pass".into(),
+                    evidence: "口头称符合".into(),
+                    step: 0,
+                }],
+                Some(receipt),
+            )
+            .unwrap();
+        assert_eq!(after.status, TaskStatus::Paused);
+        assert_eq!(after.acceptance_result[0].result, "fail");
+        assert_eq!(
+            after.verification_return().unwrap()["checks"],
+            json!([check])
+        );
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
@@ -3289,6 +3463,7 @@ mod relay_record_tests {
                     depends_on: vec![],
                     from: "smc".into(),
                     acceptance: vec![check.into()],
+                    dispatch: test_dispatch(),
                 })
                 .unwrap();
             let id = created["task_id"].as_str().unwrap();
@@ -3296,7 +3471,11 @@ mod relay_record_tests {
             job.host = "copilot".into();
             job.life = Life::Inflight;
             inner.remember_job(id, "inflight", "");
+            inner.finish_inflight("copilot", id, phase, output.into(), None);
             if verified {
+                let receipt = crate::dispatch_log::task::load(&inner.data, id)
+                    .unwrap()
+                    .receipt_ref();
                 inner
                     .verify_task(
                         "smc",
@@ -3307,10 +3486,10 @@ mod relay_record_tests {
                             evidence: "人工点检实物标签".into(),
                             step: 0,
                         }],
+                        receipt,
                     )
                     .unwrap();
             }
-            inner.finish_inflight("copilot", id, phase, output.into(), None);
 
             let card = crate::dispatch_log::task::load(&inner.data, id).unwrap();
             assert_eq!(card.jobs, [id]);
@@ -3321,7 +3500,7 @@ mod relay_record_tests {
             let expected = match (verified, phase) {
                 (true, _) => {
                     assert_eq!(card.status.as_str(), "done");
-                    output
+                    "本轮未结案"
                 }
                 (false, Phase::Done) => {
                     assert_eq!(card.status.as_str(), "paused");
@@ -3336,7 +3515,7 @@ mod relay_record_tests {
                 assert_eq!(card.delivery_job, id);
                 assert_eq!(card.delivery_result, output);
             }
-            let reported_phase = if verified { Phase::Done } else { Phase::Error };
+            let reported_phase = Phase::Error;
             assert!(
                 inner.room.iter().any(|entry| matches!(entry,
                     Hist::Prog { job_id, runner, phase, text, .. }
@@ -3470,9 +3649,9 @@ mod relay_record_tests {
             step: 0,
         }];
         assert!(inner
-            .verify_task("copilot", task_id, results.clone())
+            .verify_task("copilot", task_id, results.clone(), record.receipt_ref())
             .unwrap_err()
-            .contains("缺少补验成功"));
+            .contains("独立验收方"));
         let outbox = super::super::outbox::Outbox::new();
         inner.clients.insert("silent".into(), outbox.clone());
         inner.on_dispatch(
@@ -3480,6 +3659,7 @@ mod relay_record_tests {
             ClientMsg::TaskVerify {
                 id: task_id.into(),
                 acceptance_result: results,
+                receipt: record.receipt_ref(),
                 from: Some("smc".into()),
             },
         );

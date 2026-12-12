@@ -135,6 +135,15 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             retired.push((job, review_of));
             continue;
         }
+        if !job.dispatch_id.is_empty()
+            && !crate::dispatch_log::task::owner(data, &job.id)
+                .or_else(|| crate::dispatch_log::task::owner(data, &job.parent))
+                .and_then(|id| crate::dispatch_log::task::load(data, &id))
+                .is_some_and(|record| record.dispatch_id == job.dispatch_id)
+        {
+            crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
+            continue;
+        }
         if crate::dispatch_log::task::owner(data, &job.id)
             .and_then(|id| crate::dispatch_log::task::load(data, &id))
             .is_some_and(|record| {
@@ -780,6 +789,7 @@ impl Inner {
         who: &str,
         id: &str,
         results: Vec<rumi_core::protocol::AcceptanceResult>,
+        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     ) -> Result<crate::dispatch_log::task::TaskRecord, String> {
         let record = if let Some(record) = crate::dispatch_log::task::load(&self.data, id) {
             record
@@ -793,11 +803,17 @@ impl Inner {
         let hub_rechecker = (self.is_workspace_owner(who)
             || self.acts_for_owner(who, &record.source.from))
         .then_some(who);
+        if !record.dispatch_id.is_empty()
+            && (hub_rechecker.is_none() || self.is_task_assignee(who, &record.runner))
+        {
+            return Err("当前派单须由独立验收方写入结论；执行者只提交回执和证据".into());
+        }
         let record = crate::dispatch_log::task::apply_verified_results(
             &self.data,
             &record.id,
             results,
             hub_rechecker,
+            receipt.as_ref(),
         )?;
         self.publish_tasks();
         Ok(record)

@@ -27,6 +27,7 @@ pub(super) struct AskFlags {
     pub(super) resources: Vec<String>,
     pub(super) depends_on: Vec<String>,
     pub(super) create_acceptance: Option<Vec<String>>,
+    pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
 }
 
 impl AskFlags {
@@ -48,6 +49,7 @@ impl AskFlags {
             resources: Vec::new(),
             depends_on: Vec::new(),
             create_acceptance: None,
+            create_spec: None,
         }
     }
 }
@@ -103,6 +105,10 @@ pub(super) struct Job {
     pub(super) isolated_stop: bool,
     pub(super) managed: bool,
     pub(super) submission_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) dispatch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(default)]
     pub(super) accepted_ms: u64,
     #[serde(default)]

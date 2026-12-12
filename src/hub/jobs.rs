@@ -1172,6 +1172,8 @@ impl Inner {
                             kind,
                             scope,
                             submission_id: &job.submission_id,
+                            dispatch_id: &job.dispatch_id,
+                            create_spec: job.create_spec.as_ref(),
                             review: false,
                             ts,
                         },
@@ -1368,14 +1370,19 @@ impl Inner {
         depends_on: Vec<String>,
         fallback_reason: Option<String>,
         record: bool,
-        acceptance: Option<Vec<String>>,
+        create: Option<(Vec<String>, Option<rumi_core::protocol::TaskDispatchSpec>)>,
     ) -> Result<Option<(String, String)>, String> {
-        if let Some(checks) = &acceptance {
+        let (acceptance, dispatch) = if let Some((checks, dispatch)) = create {
             if checks.is_empty() {
                 return Err("create 缺 acceptance：本次未建卡".into());
             }
-            crate::dispatch_log::task::validate_observable_checks(checks)?;
-        }
+            crate::dispatch_log::task::validate_observable_checks(&checks)?;
+            let dispatch = dispatch.ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
+            crate::dispatch_log::task::validate_dispatch_spec(&dispatch)?;
+            (Some(checks), Some(dispatch))
+        } else {
+            (None, None)
+        };
         let text = text.trim().to_string();
         let runner = runner.trim();
         let resources = match super::scheduler::normalize_resources(resources) {
@@ -1424,6 +1431,7 @@ impl Inner {
         flags.resources = resources;
         flags.depends_on = depends_on;
         flags.create_acceptance = acceptance;
+        flags.create_spec = dispatch;
         flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
@@ -2330,6 +2338,9 @@ impl Inner {
         {
             return Err("只有工作区主人、任务发起人或 rumi 可以改派".into());
         }
+        if rec.is_none() {
+            return Err("旧任务缺少账本记录，无法安全改派；请按现行要求重新建卡".into());
+        }
 
         let queued: Vec<_> = self
             .jobs
@@ -2356,6 +2367,7 @@ impl Inner {
         if let Some(record) = rec.as_mut() {
             let previous = record.runner.clone();
             record.runner = runner.to_string();
+            record.begin_dispatch(nid());
             record.pause_req = false;
             record.needs_orchestrator = false;
             record.empty_continue_streak = 0;
@@ -2900,6 +2912,16 @@ impl Inner {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
+        let dispatch_id = if flags.create_spec.is_some() {
+            job_id.clone()
+        } else if flags.task || flags.managed {
+            crate::dispatch_log::task::owner(&self.data, &flags.parent)
+                .or_else(|| (!flags.parent.is_empty()).then(|| flags.parent.clone()))
+                .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+                .map_or_else(String::new, |record| record.dispatch_id)
+        } else {
+            String::new()
+        };
         self.jobs.insert(
             job_id.clone(),
             Job {
@@ -2929,6 +2951,8 @@ impl Inner {
                 managed: flags.managed,
                 cron: flags.cron,
                 submission_id: flags.submission_id,
+                dispatch_id,
+                create_spec: flags.create_spec,
                 accepted_ms: now_ms(),
                 offline_since_ms: None,
                 heartbeat_ms: 0,
