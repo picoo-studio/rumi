@@ -17,6 +17,13 @@ const MAX_DESCRIPTION_CHARS: usize = 200;
 /// 内嵌兜底人格：仓库里的 `bots/rumi/duty.md` 编译进来。盘上文件缺失时用它，
 /// 保证 rumi 不会因为少一个文件就无人格启动。
 pub(crate) const EMBEDDED_RUMI_DUTY: &str = include_str!("../../../bots/rumi/duty.md");
+const REPOSITORY_DUTIES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/bot_duties.rs"));
+
+fn repository_duty(bot: &str) -> Option<&'static str> {
+    REPOSITORY_DUTIES
+        .iter()
+        .find_map(|&(name, duty)| (name == bot).then_some(duty))
+}
 
 fn identity_error(label: &str, value: &str, max: usize) -> Option<String> {
     let chars = value.trim().chars().count();
@@ -345,8 +352,7 @@ pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
 
 /// 执行器的开场材料：`(duty 正文, rules scope)`。
 ///
-/// bot 没登记、也没落盘 duty 时两字段都为空——派单照常，不因为没有 bot 就失败。
-/// rumi 例外：盘上没有 duty 文件时退回内嵌人格，保证本机永远有人格可用。
+/// 本地 duty 优先；没有本地文件时，仓库执行器使用构建时内嵌的职责。
 pub(crate) fn prompt_for(data: &Path, bot: &str) -> (String, String) {
     let bot = bot.trim();
     if bot.is_empty() {
@@ -359,7 +365,7 @@ pub(crate) fn prompt_for(data: &Path, bot: &str) -> (String, String) {
     if rumi_core::protocol::is_rumi(bot) {
         return (EMBEDDED_RUMI_DUTY.to_string(), scope);
     }
-    (String::new(), scope)
+    (repository_duty(bot).unwrap_or_default().to_string(), scope)
 }
 
 /// 派单侧的解析：rumi → rumi 自己的 bot；有 voice（设备端点 agent 名）就用它；
@@ -562,10 +568,31 @@ pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
         .collect()
 }
 
-/// True when this name is a configured bot that has been archived (deleted).
+pub(crate) fn list_executor_names(data: &Path) -> Vec<String> {
+    let mut names = list_active_names(data);
+    names.extend(
+        REPOSITORY_DUTIES
+            .iter()
+            .map(|&(name, _)| name)
+            .filter(|name| rumi_core::protocol::valid_name(name))
+            .map(str::to_owned),
+    );
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+pub(crate) fn is_defined_executor(data: &Path, name: &str) -> bool {
+    rumi_core::protocol::valid_name(name)
+        && (repository_duty(name).is_some()
+            || list_active_names(data).iter().any(|bot| bot == name))
+}
+
+/// A registry archive only removes names without a repository definition.
 pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
     let name = name.trim();
     !name.is_empty()
+        && repository_duty(name).is_none()
         && load_json::<BotRecord>(&bots_path(data))
             .unwrap_or_default()
             .into_iter()

@@ -152,6 +152,11 @@ impl Inner {
     }
 
     fn device_endpoint(&self, target: &str) -> Result<Endpoint, String> {
+        self.matching_device_endpoint(target)?
+            .ok_or_else(|| format!("{target} 不在线或没有此 agent"))
+    }
+
+    fn matching_device_endpoint(&self, target: &str) -> Result<Option<Endpoint>, String> {
         let selected =
             rumi_core::protocol::device_agent_parts(target).filter(|(owner, _, _)| owner == "*");
         let mut endpoints = self.device_endpoints().into_iter().filter(|e| {
@@ -167,21 +172,20 @@ impl Inner {
                     )
                 })
         });
-        let endpoint = endpoints
-            .next()
-            .ok_or_else(|| format!("{target} 不在线或没有此 agent"))?;
+        let endpoint = endpoints.next();
         if endpoints.next().is_some() {
             return Err(format!("{target} 对应多个连接，不能确定执行设备"));
         }
         Ok(endpoint)
     }
 
-    pub(super) fn qualified_host(&self, target: &str) -> Result<String, String> {
-        self.device_endpoint(target).map(|e| e.host)
+    /// An absent seat can reconnect; only ambiguity blocks assignment.
+    pub(super) fn validate_device_target(&self, target: &str) -> Result<(), String> {
+        self.matching_device_endpoint(target).map(|_| ())
     }
 
-    pub(super) fn qualified_rumi(&self, target: &str) -> bool {
-        self.device_endpoint(target).is_ok_and(|e| e.agent == RUMI)
+    pub(super) fn qualified_host(&self, target: &str) -> Result<String, String> {
+        self.device_endpoint(target).map(|e| e.host)
     }
 
     fn probe_host(&self, target: &str) -> Result<String, String> {

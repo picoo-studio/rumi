@@ -765,7 +765,7 @@ fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
     if !(rumi_core::protocol::valid_runner(&bot)
         || rumi_core::protocol::is_device_agent_target(&bot))
     {
-        return Err("assignee_bot 非法（需 rumi、已配置的 bot 名称，或在线设备目标）".into());
+        return Err("assignee_bot 非法（需执行器名称或 owner/device/agent 格式的设备目标）".into());
     }
     Ok(bot)
 }

@@ -3,39 +3,29 @@
 use super::*;
 
 impl Inner {
-    pub(super) fn is_configured_bot(&self, runner: &str) -> bool {
-        rumi_core::protocol::valid_name(runner)
-            && crate::agent::tools::bot::list_active_names(&self.data)
-                .iter()
-                .any(|bot| bot == runner)
+    pub(super) fn is_defined_bot(&self, runner: &str) -> bool {
+        crate::agent::tools::bot::is_defined_executor(&self.data, runner)
     }
 
-    /// Assignable names: rumi (or an alias), a configured bot, or something online
-    /// now (a device target, a peer agent, or a connected peer). `None` means it may
-    /// be assigned; otherwise the reason it cannot. Empty means "let the hub pick".
+    /// Defined bots can run locally; known device targets can wait for their seat.
+    /// Empty means "let the hub pick".
     pub(super) fn assignee_rejection(&self, runner: &str) -> Option<String> {
         let name = runner.trim();
-        if name.is_empty()
-            || rumi_core::protocol::is_rumi(name)
-            || self.is_configured_bot(name)
-            || self.runner_host(name).is_some()
-        {
+        if name.is_empty() || rumi_core::protocol::is_rumi(name) {
             return None;
         }
         if name.contains('/') {
-            return Some(format!(
-                "无法指派给 {name}：该设备目标不在线或不存在。只能指派给 rumi、已配置的 bot 或在线设备"
-            ));
+            return self.resolve_qualified_runner(name).err();
         }
-        let mut bots = crate::agent::tools::bot::list_active_names(&self.data);
-        bots.sort();
-        let bots = if bots.is_empty() {
-            "暂无".to_string()
-        } else {
-            bots.join("、")
-        };
+        if rumi_core::protocol::valid_name(name)
+            && (self.is_defined_bot(name) || self.runner_host_unselected(name).is_some())
+        {
+            return None;
+        }
+        let bots = crate::agent::tools::bot::list_executor_names(&self.data);
         Some(format!(
-            "无法指派给 {name}：它不是 rumi，不是已配置的 bot，也不是在线设备。只能指派给 rumi、已配置的 bot（{bots}）或在线设备"
+            "无法指派给 {name}：未知执行器。可指派给 rumi、已定义的 bot（{}）或已知设备目标",
+            bots.join("、")
         ))
     }
 
@@ -43,7 +33,7 @@ impl Inner {
     /// wait for it to come back and must be reassigned.
     pub(super) fn assignee_missing(&self, runner: &str) -> bool {
         let name = runner.trim();
-        if name.is_empty() || rumi_core::protocol::is_rumi(name) || self.is_configured_bot(name) {
+        if name.is_empty() || rumi_core::protocol::is_rumi(name) || self.is_defined_bot(name) {
             return false;
         }
         crate::agent::tools::bot::is_archived_name(&self.data, name)
@@ -234,8 +224,7 @@ impl Inner {
         if let Some(host) = self.runner_host_unselected(runner) {
             return Some(self.execution_host(host, rumi_core::protocol::is_rumi(runner)));
         }
-        // rumi / 已配置 bot：没有在线执行席位时由本 Hub 进程自己跑，不要求它们以设备身份连着。
-        if rumi_core::protocol::is_rumi(runner) || self.is_configured_bot(runner) {
+        if rumi_core::protocol::is_rumi(runner) || self.is_defined_bot(runner) {
             return Some(HUB_CHAT_HOST.into());
         }
         None
@@ -258,15 +247,16 @@ impl Inner {
                 self.idle_runner_host(hosts, true)
             });
         }
-        if self.is_configured_bot(runner) {
-            return self.runner_host_unselected(RUMI);
-        }
         if let Some(key) = self.agent_socket(runner) {
             return Some(key);
         }
-        self.clients
-            .contains_key(runner)
-            .then(|| runner.to_string())
+        if self.clients.contains_key(runner) {
+            return Some(runner.to_string());
+        }
+        if self.is_defined_bot(runner) {
+            return self.runner_host_unselected(RUMI);
+        }
+        None
     }
 
     pub(super) fn presence(&self) -> ServerMsg {

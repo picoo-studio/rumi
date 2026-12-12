@@ -1026,7 +1026,7 @@ impl Inner {
         let runner = &shown_runner(job);
         let host = self.runner_host_for_job(job);
         if host.is_none() {
-            if self.is_configured_bot(runner) {
+            if self.is_defined_bot(runner) {
                 return Some("等待执行席位（bot 已可用）".into());
             }
             if self.runner_host(runner).is_some() && self.execution_job_host(job).is_none() {

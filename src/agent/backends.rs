@@ -35,37 +35,15 @@ pub fn accepts(state: &str) -> bool {
 }
 
 /// Default Assign runner: lowest available load, then name for stable ties.
-/// Explicit live names bypass load checks and retain scheduler queueing.
 pub fn choose_runner(
-    explicit: Option<&str>,
     names: &[String],
-    reachable: impl Fn(&str) -> bool,
     load: impl Fn(&str) -> Option<usize>,
 ) -> Result<String, String> {
-    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        if reachable(name) {
-            return Ok(name.to_string());
-        }
-        return Err(offline_reason(name));
-    }
-    let mut live: Vec<&str> = names
+    names
         .iter()
         .map(String::as_str)
-        .filter(|n| reachable(n))
-        .collect();
-    live.sort_unstable();
-    live.dedup();
-    match live.as_slice() {
-        [] => Err("没有在线 runner".into()),
-        _ => live
-            .iter()
-            .filter_map(|name| load(name).map(|load| (load, *name)))
-            .min()
-            .map(|(_, name)| name.to_string())
-            .ok_or_else(|| "没有可用 runner：槽位已满或资源冲突".into()),
-    }
-}
-
-pub fn offline_reason(name: &str) -> String {
-    format!("{name} 不在线")
+        .filter_map(|name| load(name).map(|load| (load, name)))
+        .min()
+        .map(|(_, name)| name.to_string())
+        .ok_or_else(|| "没有可用执行席位：无可用宿主、槽位已满或资源冲突".into())
 }

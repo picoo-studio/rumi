@@ -1,4 +1,4 @@
-use std::{path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 fn git(args: &[&str]) -> String {
     let output = Command::new("git")
@@ -19,6 +19,7 @@ fn git(args: &[&str]) -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    embed_bot_duties();
     for path in ["HEAD", "packed-refs", "logs/HEAD"] {
         watch_git_path(path);
     }
@@ -33,6 +34,26 @@ fn main() {
         "Git HEAD must be a commit ID"
     );
     println!("cargo:rustc-env=RUMI_BUILD_COMMIT={}", &commit[..7]);
+}
+
+fn embed_bot_duties() {
+    println!("cargo:rerun-if-changed=bots");
+    let mut entries = Vec::new();
+    for entry in fs::read_dir("bots").expect("read repository bot definitions") {
+        let entry = entry.expect("read bot directory entry");
+        let duty = entry.path().join("duty.md");
+        if !entry.file_type().expect("read bot entry type").is_dir() || !duty.is_file() {
+            continue;
+        }
+        let name = entry.file_name().into_string().expect("UTF-8 bot name");
+        let path = format!("/bots/{name}/duty.md");
+        entries.push(format!(
+            "({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {path:?})))"
+        ));
+    }
+    entries.sort_unstable();
+    let out = Path::new(&std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join("bot_duties.rs");
+    fs::write(out, format!("&[{}]", entries.join(",\n"))).expect("write embedded bot definitions");
 }
 
 fn watch_git_path(name: &str) {

@@ -1535,12 +1535,6 @@ impl Inner {
             Some("任务或对话不能为空".to_string())
         } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
             Some("私信只能交给当前对方".to_string())
-        } else if runner.contains('/')
-            && self.runner_host(runner).is_none()
-            && self.resolve_runner(Some(runner)).is_err()
-        {
-            self.assignee_rejection(runner)
-                .or_else(|| Some("执行者不在线".to_string()))
         } else if !runner.contains('/') && !rumi_core::protocol::valid_runner(runner) {
             Some("执行者名称不合法".to_string())
         } else {
@@ -2494,9 +2488,8 @@ impl Inner {
         if runner.is_empty() {
             return Err("请指定要改派的执行者".into());
         }
-        if let Some(why) = self.assignee_rejection(runner) {
-            return Err(why);
-        }
+        let resolved = self.resolve_runner(Some(runner))?;
+        let runner = resolved.as_str();
         let rows = crate::dispatch_log::query(
             &self.data,
             &crate::dispatch_log::JobQuery {
@@ -3024,8 +3017,8 @@ impl Inner {
             flags.parent.clear();
             flags.goal = None;
         }
-        let runner = if runner.contains('/') {
-            flags.rumi = self.qualified_rumi(runner) || rumi_core::protocol::is_rumi(runner);
+        let runner = if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner) {
+            flags.rumi = rumi_core::protocol::is_rumi(&agent);
             runner.trim()
         } else if flags.rumi || rumi_core::protocol::is_rumi(runner) {
             flags.rumi = true;
@@ -3052,13 +3045,7 @@ impl Inner {
         let host = match self.runner_host(runner) {
             Some(host) => host,
             None => {
-                let rejection = if runner.contains('/') {
-                    // Only wildcard device targets can resolve without a live seat.
-                    self.resolve_runner(Some(runner)).err()
-                } else {
-                    self.assignee_rejection(runner)
-                };
-                if let Some(why) = rejection {
+                if let Some(why) = self.assignee_rejection(runner) {
                     let message = format!("{why}；任务未入队");
                     self.review_error(asker, &message);
                     return Err(message);
@@ -3422,7 +3409,7 @@ impl Inner {
             String::new()
         };
         // 执行器提示词挂在 bot 上：duty 正文（`bots/{bot}/duty.md`）与 rules 归属都按
-        // 派单目标执行器取。bot 没登记就让两个字段空着，派单照常，不因此失败。
+        // 派单目标执行器取。未登记的仓库执行器仍有内嵌职责。
         let (duty, rules_scope) = if aide {
             crate::agent::tools::bot::prompt_for(&self.data, "aide")
         } else {

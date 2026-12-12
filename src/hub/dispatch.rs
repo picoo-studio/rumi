@@ -2951,86 +2951,68 @@ impl Inner {
         explicit: Option<&str>,
         resources: &[String],
     ) -> Result<String, String> {
-        if let Some((owner, device, agent)) =
-            explicit.and_then(rumi_core::protocol::device_agent_parts)
-        {
-            if owner == "*" {
-                return self.resolve_device_runner(&device, &agent);
+        if let Some(name) = explicit.map(str::trim).filter(|name| !name.is_empty()) {
+            if name.contains('/') {
+                return self.resolve_qualified_runner(name);
             }
-        }
-        if let Some(target) = explicit
-            .map(str::trim)
-            .filter(|target| target.contains('/'))
-        {
-            self.qualified_host(target)?;
-            return Ok(target.into());
-        }
-        let explicit = explicit.map(|name| {
-            let name = name.trim();
-            if rumi_core::protocol::is_rumi(name) {
+            if let Some(why) = self.assignee_rejection(name) {
+                return Err(why);
+            }
+            return Ok(if rumi_core::protocol::is_rumi(name) {
                 RUMI
             } else {
                 name
             }
-        });
-        if let Some(name) = explicit.filter(|name| !name.is_empty() && !name.contains('/')) {
-            if let Some(why) = self.assignee_rejection(name) {
-                return Err(why);
-            }
-            // rumi 与已配置的 bot 即使暂时离线也照常排队；其余名字须在线。
-            if rumi_core::protocol::is_rumi(name) || self.is_configured_bot(name) {
-                return Ok(name.to_string());
-            }
+            .to_string());
         }
-        let mut names = self.dispatch_agents();
-        names.extend(self.device_backends().into_iter().map(|row| row.name));
-        if explicit.is_none() {
-            names.retain(|name| !name.contains('/'));
-        }
+        let names = self.agents();
         let background: Vec<_> = self
             .jobs
             .values()
             .filter(|job| job.life == Life::Inflight && !interactive(&self.data, job))
             .collect();
-        crate::agent::backends::choose_runner(
-            explicit,
-            &names,
-            |name| self.runner_host(name).is_some(),
-            |name| {
-                let host = self.runner_host(name)?;
-                if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
-                    || background
-                        .iter()
-                        .any(|job| resources.iter().any(|key| job.resources.contains(key)))
-                {
-                    return None;
-                }
-                Some(
-                    self.jobs
-                        .values()
-                        .filter(|job| job.life == Life::Inflight && job_host(job) == host)
-                        .count(),
-                )
-            },
-        )
+        crate::agent::backends::choose_runner(&names, |name| {
+            let host = self.runner_host(name)?;
+            if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
+                || background
+                    .iter()
+                    .any(|job| resources.iter().any(|key| job.resources.contains(key)))
+            {
+                return None;
+            }
+            Some(
+                self.jobs
+                    .values()
+                    .filter(|job| job.life == Life::Inflight && job_host(job) == host)
+                    .count(),
+            )
+        })
     }
 
-    fn resolve_device_runner(&self, requested: &str, agent: &str) -> Result<String, String> {
-        let mut online: Vec<_> = self
+    pub(super) fn resolve_qualified_runner(&self, target: &str) -> Result<String, String> {
+        let (owner, requested, agent) = rumi_core::protocol::device_agent_parts(target)
+            .ok_or_else(|| format!("无效的设备目标 {target}：需 owner/device/agent"))?;
+        let mut known: Vec<_> = self
             .device_list()
             .into_iter()
             .map(|row| row.device)
             .collect();
-        online.retain(|name| !name.is_empty());
-        online.sort();
-        online.dedup();
-        let mut known = online.clone();
         known.extend(crate::client::device::load_linked_devices(&self.data).devices);
         known.extend(self.jobs.values().filter_map(|job| {
             rumi_core::protocol::device_agent_parts(&job.runner).map(|(_, device, _)| device)
         }));
+        known.retain(|name| !name.is_empty());
         known.sort();
         known.dedup();
+        let unknown_device =
+            |name: &str| format!("未知设备 {name}；已知设备：{}", known.join(", "));
+        if owner != "*" {
+            if !known.contains(&requested) {
+                return Err(unknown_device(&requested));
+            }
+            self.validate_device_target(target)?;
+            return Ok(target.to_string());
+        }
         let requested = requested.trim().trim_end_matches('.');
         let mut matches: Vec<_> = known
             .iter()
@@ -3049,12 +3031,7 @@ impl Inner {
         }
         let device = match matches.as_slice() {
             [device] => *device,
-            [] => {
-                return Err(format!(
-                    "未知设备 {requested}；在线设备：{}",
-                    online.join(", ")
-                ))
-            }
+            [] => return Err(unknown_device(requested)),
             _ => {
                 return Err(format!(
                     "设备名 {requested} 不唯一：{}",
@@ -3062,19 +3039,13 @@ impl Inner {
                 ))
             }
         };
-        let agent = if rumi_core::protocol::is_rumi(agent) {
+        let agent = if rumi_core::protocol::is_rumi(&agent) {
             RUMI
         } else {
-            agent
+            &agent
         };
         let target = rumi_core::protocol::device_agent_target("*", device, agent);
-        // Reject ambiguous live seats, but retain an offline target in the queue.
-        if self.device_backends().iter().any(|row| {
-            rumi_core::protocol::device_agent_parts(&row.name)
-                .is_some_and(|(_, name, runner)| name == *device && runner == agent)
-        }) {
-            self.qualified_host(&target)?;
-        }
+        self.validate_device_target(&target)?;
         Ok(target)
     }
 
@@ -3735,6 +3706,89 @@ mod relay_record_tests {
                 dispatch: test_dispatch(),
             })
             .expect("工具建卡应成功")
+    }
+
+    #[test]
+    fn repository_executors_create_and_reassign_without_registry_or_seats() {
+        use crate::{agent::tools::bot, dispatch_log::task};
+
+        let mut inner = scratch_inner("repository-executors");
+        assert!(bot::list_active_names(&inner.data).is_empty());
+        for name in [
+            "aide",
+            "chrome-script",
+            "copilot",
+            "cron",
+            "dws",
+            "rumi-runner",
+        ] {
+            assert_eq!(inner.resolve_runner(Some(name)).unwrap(), name);
+            assert_eq!(inner.runner_host(name).as_deref(), Some(HUB_CHAT_HOST));
+        }
+        let result = inner
+            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                text: "检查样本记录".into(),
+                runner: "dws".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                from: "smc".into(),
+                acceptance: vec!["回读常量原文".into()],
+                dispatch: test_dispatch(),
+            })
+            .unwrap();
+        let id = result["task_id"].as_str().unwrap();
+        assert_eq!(task::load(&inner.data, id).unwrap().runner, "dws");
+        assert_eq!(job_host(&inner.jobs[id]), HUB_CHAT_HOST);
+        let (host, request) = inner.job_request(id).unwrap().unwrap();
+        assert_eq!(host, HUB_CHAT_HOST);
+        assert!(matches!(
+            request,
+            ServerMsg::Job { voice, duty, .. }
+                if voice == "dws" && duty == include_str!("../../bots/dws/duty.md")
+        ));
+        inner.reassign_task("smc", id, "copilot", None).unwrap();
+        assert_eq!(task::load(&inner.data, id).unwrap().runner, "copilot");
+        assert_eq!(job_host(inner.jobs.values().next().unwrap()), HUB_CHAT_HOST);
+
+        let error = inner.resolve_runner(Some("not-an-executor")).unwrap_err();
+        assert!(error.contains("未知执行器") && error.contains("dws"));
+
+        let registry = inner.data.join("log/bot");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(
+            registry.join("bots.json"),
+            r#"[{"bot":"custom"},{"bot":"retired","archived":true},{"bot":"dws","archived":true}]"#,
+        )
+        .unwrap();
+        assert_eq!(inner.resolve_runner(Some("custom")).unwrap(), "custom");
+        assert_eq!(inner.runner_host("custom").as_deref(), Some(HUB_CHAT_HOST));
+        assert!(inner.resolve_runner(Some("retired")).is_err());
+        assert!(!inner.assignee_missing("dws"));
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn dispatch_recognizes_linked_devices_without_seats() {
+        let mut inner = scratch_inner("linked-device-without-seat");
+        crate::client::device::save_linked_devices(&inner.data, vec!["host.example".into()])
+            .unwrap();
+        assert_eq!(
+            inner.resolve_runner(Some("*/host/rumi")).unwrap(),
+            "*/host.example/rumi"
+        );
+        let target = "smc/host.example/rumi";
+        let result = create(&mut inner, "检查固定设备上的样本", None);
+        let id = result["task_id"].as_str().unwrap();
+        inner.reassign_task("smc", id, target, None).unwrap();
+        let job = inner.jobs.values().next().unwrap();
+        assert_eq!(job.runner, target);
+        assert!(job.life == Life::Queued);
+        assert!(inner.job_request(&job.id).unwrap().is_none());
+        let error = inner.resolve_runner(Some("*/missing/rumi")).unwrap_err();
+        assert_eq!(error, "未知设备 missing；已知设备：host.example");
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     #[test]
