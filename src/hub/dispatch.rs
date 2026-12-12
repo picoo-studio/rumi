@@ -262,6 +262,7 @@ impl Inner {
         let waiting = task::matching(&self.data, |record| {
             !record.deleted
                 && record.verification_repair_attempted
+                && !record.awaiting_receipt_review()
                 && !record.pause_req
                 && matches!(record.status, TaskStatus::Paused | TaskStatus::Queued)
         });
@@ -555,6 +556,8 @@ impl Inner {
         id: &str,
         text: &str,
     ) -> Result<String, String> {
+        let task_id = crate::task_ops::resolve_task_id(&self.data, id).ok_or("任务不存在")?;
+        let id = task_id.as_str();
         let record = crate::dispatch_log::task::load(&self.data, id).ok_or("任务不存在")?;
         let who = if crate::dispatch_log::control::same_requester_identity(&record.source.from, who)
         {
@@ -568,6 +571,9 @@ impl Inner {
                 record.source.from
             ));
         };
+        if record.awaiting_receipt_review() {
+            return Err(record.receipt_review_notice());
+        }
         let who = who.as_str();
         if text
             .trim_start()
@@ -3416,7 +3422,7 @@ mod relay_record_tests {
         inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
         let before = crate::dispatch_log::task::load(&inner.data, id).unwrap();
         assert_eq!(before.delivery_result, output);
-        assert_eq!(before.status.as_str(), "paused");
+        assert_eq!(before.status.as_str(), "blocked");
 
         let history_path = inner.data.join("hist.json");
         let mut snapshot: Value =
@@ -3582,6 +3588,43 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn cancelled_card_can_start_from_snapshot_when_history_is_missing() {
+        use crate::dispatch_log::task::{self, TaskRecord, TaskSource, TaskStatus};
+        use rumi_core::protocol::TaskAction;
+        let mut inner = scratch_inner("restart-card-snapshot");
+        let id = "cancelled-card";
+        task::save(
+            &inner.data,
+            &TaskRecord {
+                id: id.into(),
+                goal: "定位唯一文件，才允许修改".into(),
+                runner: "rumi".into(),
+                scope: "room".into(),
+                source: TaskSource {
+                    from: "smc".into(),
+                    ..Default::default()
+                },
+                status: TaskStatus::Cancelled,
+                jobs: vec!["missing-job".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        inner
+            .control_task("smc", id, TaskAction::Start, None)
+            .unwrap();
+        assert_eq!(inner.jobs.len(), 1);
+        let job = inner.jobs.values().next().unwrap();
+        assert_eq!(job.parent, id);
+        assert_eq!(task::owner(&inner.data, &job.id).as_deref(), Some(id));
+        assert!(job.text.contains("定位唯一文件，才允许修改"));
+        assert!(inner
+            .control_task("smc", id, TaskAction::Start, None)
+            .is_err());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
         use crate::dispatch_log::task::{self, TaskStatus};
         use rumi_core::protocol::AcceptanceResult;
@@ -3609,11 +3652,49 @@ mod relay_record_tests {
         job.life = Life::Inflight;
         inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, "旧版本回执".into(), None);
         let original = task::load(&inner.data, id).unwrap().receipt_ref().unwrap();
-        inner.reassign_task("smc", id, "copilot", None).unwrap();
+        let stale_index = [crate::dispatch_log::JobRecord {
+            id: id.into(),
+            phase: "inflight".into(),
+            ..match crate::dispatch_log::find(&inner.data, id) {
+                crate::dispatch_log::Found::One(row) => row,
+                _ => panic!("missing completed job"),
+            }
+        }];
+        assert_eq!(
+            task::view(&inner.data, &stale_index, "smc")[0].status,
+            "blocked"
+        );
+        assert!(inner
+            .reassign_task("smc", id, "copilot", None)
+            .unwrap_err()
+            .contains("原执行不重跑"));
+        assert!(inner
+            .control_task("smc", id, rumi_core::protocol::TaskAction::Start, None)
+            .unwrap_err()
+            .contains("原执行不重跑"));
+        assert!(inner
+            .continue_task("smc", id, "继续")
+            .unwrap_err()
+            .contains("原执行不重跑"));
+        let failed_original = vec![AcceptanceResult {
+            result: "fail".into(),
+            evidence: "独立回读：旧版本实际不匹配".into(),
+            ..pass[0].clone()
+        }];
+        inner
+            .verify_task("smc", id, failed_original, Some(original.clone()))
+            .unwrap();
+        inner
+            .reassign_task("smc", id, "copilot", Some("只修复第 1 行的不匹配"))
+            .unwrap();
         let queued = task::load(&inner.data, id).unwrap();
         assert!(queued.receipt_ref().is_none());
         assert!(queued.current_delivery_result().is_empty());
         assert_ne!(queued.dispatch_id, original.dispatch_id);
+        assert_eq!(
+            crate::task_ops::resolve_task_id(&inner.data, &queued.dispatch_id).as_deref(),
+            Some(id)
+        );
         assert!(inner
             .verify_task("smc", id, pass.clone(), Some(original.clone()))
             .is_err());
@@ -3624,7 +3705,7 @@ mod relay_record_tests {
         job.life = Life::Inflight;
         inner.finish_inflight("copilot", &new_job, Phase::Done, "新版本回执".into(), None);
         let pending = task::load(&inner.data, id).unwrap();
-        assert_eq!(pending.status, TaskStatus::Paused);
+        assert_eq!(pending.status, TaskStatus::Blocked);
         let current = pending.receipt_ref().unwrap();
         assert_eq!(current.receipt_id, new_job);
         assert!(inner
@@ -3639,7 +3720,7 @@ mod relay_record_tests {
         let returned = inner
             .verify_task("smc", id, failed, Some(current.clone()))
             .unwrap();
-        assert_eq!(returned.status, TaskStatus::Paused);
+        assert_eq!(returned.status, TaskStatus::Blocked);
         assert_eq!(
             returned.verification_return().unwrap()["checks"],
             json!([check])
@@ -3695,7 +3776,7 @@ mod relay_record_tests {
                 Some(receipt),
             )
             .unwrap();
-        assert_eq!(after.status, TaskStatus::Paused);
+        assert_eq!(after.status, TaskStatus::Blocked);
         assert_eq!(after.acceptance_result[0].result, "fail");
         assert_eq!(
             after.verification_return().unwrap()["checks"],
@@ -3774,7 +3855,7 @@ mod relay_record_tests {
                     "本轮未结案"
                 }
                 (false, Phase::Done) => {
-                    assert_eq!(card.status.as_str(), "paused");
+                    assert_eq!(card.status.as_str(), "blocked");
                     "本轮未结案"
                 }
                 (false, _) => {
@@ -3973,12 +4054,12 @@ mod relay_record_tests {
             None,
         );
         let mut record = crate::dispatch_log::task::load(&inner.data, task_id).unwrap();
-        assert_eq!(record.status.as_str(), "paused");
+        assert_eq!(record.status.as_str(), "blocked");
         assert!(matches!(crate::dispatch_log::find(&inner.data, &id),
-            crate::dispatch_log::Found::One(row) if row.phase == "paused"));
+            crate::dispatch_log::Found::One(row) if row.phase == "blocked"));
         assert!(
             matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
-            if text.contains("本轮未结案") && text.contains("paused") && text.contains("回读常量原文"))
+            if text.contains("本轮未结案") && text.contains("blocked") && text.contains("回读常量原文"))
         );
         record.runner = "copilot".into();
         crate::dispatch_log::task::save(&inner.data, &record).unwrap();

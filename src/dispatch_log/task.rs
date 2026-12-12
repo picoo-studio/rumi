@@ -552,6 +552,24 @@ impl TaskRecord {
         })
     }
 
+    pub(crate) fn awaiting_receipt_review(&self) -> bool {
+        self.verification_repair_attempted && self.receipt_ref().is_some()
+    }
+
+    pub(crate) fn receipt_review_notice(&self) -> String {
+        format!(
+            "任务 {} 已交付，原执行不重跑；请只读核对原卡并由独立验收方调用 rumi_task.verify。引用：{}",
+            self.id,
+            self.verification_return().unwrap_or_default()
+        )
+    }
+
+    pub(crate) fn has_verified_failure(&self) -> bool {
+        self.acceptance_result
+            .iter()
+            .any(|result| result.result == "fail" && !result.evidence.trim().is_empty())
+    }
+
     pub(crate) fn current_delivery_result(&self) -> &str {
         if self.dispatch_id.is_empty() || self.has_current_delivery() {
             &self.delivery_result
@@ -1388,6 +1406,10 @@ fn project_records(
         let Some(task) = projected.get(&record.id) else {
             continue;
         };
+        if task.status == "blocked" && record.awaiting_receipt_review() {
+            record.status = TaskStatus::Blocked;
+            continue;
+        }
         let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
             continue;
         };
@@ -1960,6 +1982,13 @@ fn acceptance_item_error(check: &str, results: &[AcceptanceResult]) -> Option<&'
 }
 
 fn verification_repair_note(rec: &TaskRecord, reason: &str) -> String {
+    if rec.awaiting_receipt_review() {
+        return format!(
+            "{reason}\n{}\n{}",
+            rec.receipt_review_notice(),
+            verification_missing_payload(rec, reason)
+        );
+    }
     let instruction = if rec.dispatch_id.is_empty() {
         VERIFY_REPAIR_INSTRUCTION
     } else {
@@ -2620,6 +2649,10 @@ pub(crate) fn on_job_with_acceptance(
                 .flatten()
         })
         .or_else(|| {
+            (!ev.parent.is_empty() && load(data, ev.parent).is_some())
+                .then(|| ev.parent.to_string())
+        })
+        .or_else(|| {
             if ev.parent.is_empty() {
                 return None;
             }
@@ -2853,7 +2886,12 @@ pub(crate) fn on_job_with_acceptance(
                     } else {
                         mark_verification_return(&mut rec, ev.id);
                         seed_acceptance_draft(&mut rec);
-                        if rec.verification_repair_failures < VERIFY_ESCALATE_THRESHOLD {
+                        if rec.awaiting_receipt_review() {
+                            let note = verification_repair_note(&rec, reason);
+                            rec.result = super::task_fold::with_note(&rec.result, &note);
+                            append_log(data, &rec.id, "verify", None, ev.id, &note);
+                            TaskStatus::Blocked
+                        } else if rec.verification_repair_failures < VERIFY_ESCALATE_THRESHOLD {
                             rec.needs_orchestrator = false;
                             let note = verification_repair_note(&rec, reason);
                             rec.result = super::task_fold::with_note(&rec.result, &note);
@@ -3077,6 +3115,9 @@ pub fn merge_requirement(
     let mut rec = load(data, task_id).ok_or("续派任务记录不存在")?;
     if rec.deleted || rec.status == TaskStatus::Cancelled {
         return Err("不能续派已删除或停止的任务".into());
+    }
+    if rec.awaiting_receipt_review() {
+        return Err(rec.receipt_review_notice());
     }
     if update.text.trim().is_empty() {
         return Err("续派新增要求不能为空".into());
@@ -3571,6 +3612,11 @@ pub(crate) fn apply_verified_results(
                 rec.delivery_job.clone()
             };
             mark_verification_return(&mut rec, &job_id);
+            if rec.awaiting_receipt_review()
+                && !matches!(rec.status, TaskStatus::Running | TaskStatus::Queued)
+            {
+                rec.status = TaskStatus::Blocked;
+            }
             let note = verification_repair_note(&rec, reason);
             rec.result = super::task_fold::with_note(&rec.result, &note);
             (job_id, note)
@@ -4033,6 +4079,30 @@ fn view_in_repo(
     // A persisted task is its own control boundary, even if its first job
     // references an older conversation or another task.
     let mut rows = rows.to_vec();
+    let indexed: HashSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+    for rec in recs.values().filter(|rec| {
+        !rec.deleted
+            && !rec.source.from.is_empty()
+            && !rec.goal.is_empty()
+            && matches!(rec.scope.as_str(), "room" | "dm")
+            && !indexed.contains(&rec.id)
+    }) {
+        rows.push(super::JobRecord {
+            id: rec.id.clone(),
+            from: rec.source.from.clone(),
+            runner: rec.runner.clone(),
+            phase: rec.status.as_str().into(),
+            task: rec.goal.clone(),
+            result: rec.result.clone(),
+            snippet: String::new(),
+            submission_id: rec.source.submission_id.clone(),
+            parent: String::new(),
+            kind: "managed_task".into(),
+            scope: rec.scope.clone(),
+            created_ms: rec.created_ms,
+            updated_ms: rec.updated_ms,
+        });
+    }
     for row in &mut rows {
         if let Some(rec) = recs.get(&row.id) {
             row.parent.clear();
@@ -4128,6 +4198,7 @@ fn view_in_repo(
             );
             if super::control::pending_confirmation(rec).is_some()
                 || rec.result.contains(WRITEBACK_ERROR_NOTE_PREFIX)
+                || rec.awaiting_receipt_review()
             {
                 task.runner = rec.runner.clone();
                 task.result = crate::clip_ends(&rec.result, 2000);

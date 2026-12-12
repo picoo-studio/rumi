@@ -345,6 +345,12 @@ pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
     if let Some(task_id) = task::owner(data, id) {
         return Some(task_id);
     }
+    if !id.is_empty() {
+        let matches = task::matching(data, |record| !record.deleted && record.dispatch_id == id);
+        if let [record] = matches.as_slice() {
+            return Some(record.id.clone());
+        }
+    }
     match crate::dispatch_log::find(data, id) {
         crate::dispatch_log::Found::One(row) => task::owner(data, &row.id),
         _ => None,

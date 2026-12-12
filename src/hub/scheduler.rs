@@ -330,7 +330,7 @@ impl Inner {
 
     fn activate_pending(&mut self) {
         let snapshots = crate::dispatch_log::task::matching(&self.data, |record| {
-            !record.deleted && !record.pending.is_empty()
+            !record.deleted && !record.awaiting_receipt_review() && !record.pending.is_empty()
         });
         if !snapshots.iter().any(|record| !record.pending.is_empty()) {
             return;
@@ -791,14 +791,9 @@ impl Inner {
         results: Vec<rumi_core::protocol::AcceptanceResult>,
         receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     ) -> Result<crate::dispatch_log::task::TaskRecord, String> {
-        let record = if let Some(record) = crate::dispatch_log::task::load(&self.data, id) {
-            record
-        } else {
-            let task_id = crate::dispatch_log::task::owner(&self.data, id)
-                .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-            crate::dispatch_log::task::load(&self.data, &task_id)
-                .ok_or("任务不存在或不可见；请指定完整任务 id")?
-        };
+        let record = crate::task_ops::resolve_task_id(&self.data, id)
+            .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
         self.ensure_verify_allowed(who, &record)?;
         let hub_rechecker = (self.is_workspace_owner(who)
             || self.acts_for_owner(who, &record.source.from))
@@ -957,6 +952,9 @@ impl Inner {
     pub(super) fn waiting_reason(&self, job: &Job) -> Option<String> {
         if job.held {
             return Some("已暂停，等待显式继续".into());
+        }
+        if card_record(&self.data, job).is_some_and(|record| record.awaiting_receipt_review()) {
+            return Some("已交付，等待独立验收；原执行不重跑".into());
         }
         // 让位交接卡：老 job 还在跑就不开跑。它手上那个工具调用会跑完，
         // 这时候并行干同一件事会建出两份产物（实测：AIDE 里两个会话）。

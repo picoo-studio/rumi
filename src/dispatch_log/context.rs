@@ -247,7 +247,7 @@ pub fn assemble(base: &str, state: &str) -> String {
         "verification_return": state["verification_return"],
     });
     let instruction = if state["delivery_state"]["dispatch_id"].is_string() {
-        "提交逐项证据，不能替当前派单写 verify；由独立验收方复核并结案。退回时先回读证据。"
+        "涉及改写或删除，先在允许的范围内留存稳定的变更前基线。逐项证据写入回执或引用可回读的持久产物，不要只给临时文件路径。由独立验收方复核结案；退回只读补验，不重做原操作。"
     } else {
         "其余验收项用 rumi_task verify 提交逐项结果，退回补验时先回读证据。"
     };

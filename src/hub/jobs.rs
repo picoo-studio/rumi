@@ -24,6 +24,7 @@ use super::*;
 
 /// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
 enum MergeOutcome {
+    AwaitingVerification(String),
     NotMerged,
     Merged(String),
     /// 原卡已达 1 次合并上限：新建卡，正文标注不并入原卡。
@@ -69,6 +70,13 @@ impl TaskPublication {
         );
         let mut tasks = crate::dispatch_log::task::view(&self.data, &rows, &self.person);
         for task in &mut tasks {
+            if task.status == "blocked"
+                && crate::dispatch_log::task::load(&self.data, &task.id)
+                    .is_some_and(|record| record.awaiting_receipt_review())
+            {
+                task.queue_order = 0;
+                continue;
+            }
             if let Some(id) = self.active.get(&task.id) {
                 task.job_id = id.clone();
                 task.runner = self.jobs[id].runner.clone();
@@ -1552,7 +1560,9 @@ impl Inner {
                 &text,
                 &flags.submission_id,
                 aide,
+                flags.create_spec.as_ref(),
             ) {
+                MergeOutcome::AwaitingVerification(message) => return Err(message),
                 MergeOutcome::Merged(task_id) => {
                     return Ok(StartIndependentOutcome::Reused {
                         task_id,
@@ -1612,10 +1622,25 @@ impl Inner {
         text: &str,
         submission_id: &str,
         aide: bool,
+        dispatch: Option<&rumi_core::protocol::TaskDispatchSpec>,
     ) -> MergeOutcome {
         use crate::dispatch_log::task::{self, RequirementUpdate, TaskStatus};
 
         let scope_name = if scope == Scope::Room { "room" } else { "dm" };
+        if let Some(record) = task::matching(&self.data, |record| {
+            !record.deleted
+                && record.source.from == asker
+                && record.scope == scope_name
+                && record.runner == runner
+                && record.original_request.trim() == text.trim()
+                && record.dispatch_spec.as_ref() == dispatch
+                && record.awaiting_receipt_review()
+        })
+        .into_iter()
+        .next()
+        {
+            return MergeOutcome::AwaitingVerification(record.receipt_review_notice());
+        }
         let mut candidates: Vec<_> = task::list(&self.data)
             .into_iter()
             .filter(|record| {
@@ -2059,6 +2084,7 @@ impl Inner {
         text: Option<&str>,
     ) -> Result<String, String> {
         use rumi_core::protocol::TaskAction;
+        let canonical = crate::task_ops::resolve_task_id(&self.data, id);
         let rows = crate::dispatch_log::query(
             &self.data,
             &crate::dispatch_log::JobQuery {
@@ -2071,7 +2097,10 @@ impl Inner {
         let mut task = tasks
             .iter()
             .find(|task| {
-                task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id)
+                canonical.as_deref() == Some(&task.id)
+                    || task.id == id
+                    || task.job_id == id
+                    || task.jobs.iter().any(|job| job == id)
             })
             .cloned()
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
@@ -2106,6 +2135,14 @@ impl Inner {
         };
         crate::dispatch_log::control::check(action, status, alive)?;
         let rec = crate::dispatch_log::task::load(&self.data, &task.id);
+        if matches!(action, TaskAction::Start | TaskAction::Resume) {
+            if let Some(record) = rec
+                .as_ref()
+                .filter(|record| record.awaiting_receipt_review())
+            {
+                return Err(record.receipt_review_notice());
+            }
+        }
         match action {
             TaskAction::Delete => {
                 // 链上记 cleared（task_list / view / pending_tasks 都认），记录标 deleted；落盘后重启也不回来。
@@ -2236,19 +2273,28 @@ impl Inner {
                         .map(|record| record.status.as_str().to_string())
                         .unwrap_or_default());
                 }
-                let origin =
-                    crate::dispatch_log::root(&rows, &task.job_id).ok_or("任务链不完整")?;
+                let origin = crate::dispatch_log::root(&rows, &task.job_id);
+                let snapshot = rec.as_ref().filter(|record| {
+                    !record.goal.trim().is_empty() && !record.source.from.trim().is_empty()
+                });
+                let (goal, original_asker) = snapshot
+                    .map(|record| (record.goal.as_str(), record.source.from.as_str()))
+                    .or_else(|| origin.map(|row| (row.task.as_str(), row.from.as_str())))
+                    .ok_or("任务链不完整，且缺少可恢复的任务快照")?;
                 let reroute = rows
                     .iter()
                     .find(|row| row.id == task.job_id)
-                    .is_some_and(|row| !row.from.is_empty() && row.from != origin.from);
+                    .is_some_and(|row| {
+                        origin.is_some_and(|origin| !row.from.is_empty() && row.from != origin.from)
+                    });
                 let mut flags = AskFlags::task(None);
                 flags.task = true;
                 flags.managed = true;
-                flags.parent = task.job_id.clone();
-                let goal = rec
-                    .as_ref()
-                    .map_or(origin.task.as_str(), |record| record.goal.as_str());
+                flags.parent = if origin.is_none() {
+                    task.id.clone()
+                } else {
+                    task.job_id.clone()
+                };
                 flags.goal = Some(goal.to_string());
                 if let Some(record) = &rec {
                     flags.priority = record.priority;
@@ -2257,10 +2303,10 @@ impl Inner {
                 }
                 // 代主人续跑：以原提出人的身份入队，不改掉任务的提出人。
                 let asker =
-                    if !crate::dispatch_log::control::same_requester_identity(&origin.from, who)
-                        && self.acts_for_owner(who, &origin.from)
+                    if !crate::dispatch_log::control::same_requester_identity(original_asker, who)
+                        && self.acts_for_owner(who, original_asker)
                     {
-                        origin.from.clone()
+                        original_asker.to_string()
                     } else {
                         who.to_string()
                     };
@@ -2306,6 +2352,7 @@ impl Inner {
     ) -> Result<(), String> {
         let runner = runner.trim();
         let note = note.map(str::trim).filter(|note| !note.is_empty());
+        let canonical = crate::task_ops::resolve_task_id(&self.data, id);
         if runner.is_empty() {
             return Err("请指定要改派的执行者".into());
         }
@@ -2323,7 +2370,10 @@ impl Inner {
         let mut task = tasks
             .iter()
             .find(|task| {
-                task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id)
+                canonical.as_deref() == Some(&task.id)
+                    || task.id == id
+                    || task.job_id == id
+                    || task.jobs.iter().any(|job| job == id)
             })
             .cloned()
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
@@ -2375,6 +2425,14 @@ impl Inner {
         }
         if rec.is_none() {
             return Err("旧任务缺少账本记录，无法安全改派；请按现行要求重新建卡".into());
+        }
+        if let Some(record) = rec
+            .as_ref()
+            .filter(|record| record.awaiting_receipt_review())
+        {
+            if !record.has_verified_failure() || note.is_none() {
+                return Err(record.receipt_review_notice());
+            }
         }
 
         let queued: Vec<_> = self
@@ -2898,6 +2956,16 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Result<String, String> {
+        if (flags.task || flags.managed) && !flags.parent.is_empty() {
+            use crate::dispatch_log::task;
+            let owner =
+                task::owner(&self.data, &flags.parent).unwrap_or_else(|| flags.parent.clone());
+            if let Some(record) =
+                task::load(&self.data, &owner).filter(|record| record.awaiting_receipt_review())
+            {
+                return Err(record.receipt_review_notice());
+            }
+        }
         // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
         // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
         if flags.chat && flags.images.is_empty() {
@@ -4066,6 +4134,9 @@ impl Inner {
 
 fn unsettled_card_report(record: &crate::dispatch_log::task::TaskRecord) -> String {
     let status = record.status.as_str();
+    if record.awaiting_receipt_review() {
+        return format!("本轮未结案（{status}）：{}", record.receipt_review_notice());
+    }
     let reason = crate::dispatch_log::task::completion_error(record).unwrap_or("任务尚未结案");
     let reference = record.verification_return().map_or_else(
         || format!("completion:{}", record.id),

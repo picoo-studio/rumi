@@ -44,6 +44,9 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         if rec.status == TaskStatus::Cancelled {
             return "cancelled".into();
         }
+        if rec.awaiting_receipt_review() {
+            return "blocked".into();
+        }
         if rec.needs_orchestrator {
             return "blocked".into();
         }
