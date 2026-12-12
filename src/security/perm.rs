@@ -7,9 +7,10 @@
 
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const FILE_NAME: &str = "permissions.json";
+const TOOL_ROOTS_SECTION: &str = "tool_roots";
 pub(crate) const TASK_ENV: &str = "RUMI_TASK_EXECUTION";
 
 pub(crate) fn in_task_process() -> bool {
@@ -152,6 +153,59 @@ pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
         return section_policy(&value, lane);
     }
     load_file(&dir.join(FILE_NAME))
+}
+
+/// 读路径工具（read/search/list）的额外根目录配置。
+///
+/// 优先读合并配置里的 `tool_roots` 节；没有再看 `permissions.json` 顶层同名键。
+/// 这个配置与 lane allow 判定解耦：写坏只忽略这项，不影响权限策略本身。
+pub fn coding_tool_extra_roots(dir: Option<&Path>) -> Vec<String> {
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    if let Some(value) = crate::config::section(dir, TOOL_ROOTS_SECTION, FILE_NAME) {
+        return parse_tool_roots_section(&value);
+    }
+    let Ok(text) = std::fs::read_to_string(dir.join(FILE_NAME)) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(value) = doc.as_object().and_then(|map| map.get(TOOL_ROOTS_SECTION)) else {
+        return Vec::new();
+    };
+    parse_tool_roots_value(value).unwrap_or_default()
+}
+
+fn parse_tool_roots_section(value: &Value) -> Vec<String> {
+    match parse_tool_roots_value(value) {
+        Ok(roots) => roots,
+        Err(detail) => {
+            crate::config::warn_section_error(
+                TOOL_ROOTS_SECTION,
+                &format!("{detail}；该节不生效，回落默认根目录"),
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn parse_tool_roots_value(value: &Value) -> Result<Vec<String>, String> {
+    let Some(values) = value.as_array() else {
+        return Err("需为字符串数组".into());
+    };
+    let mut roots = Vec::new();
+    for item in values {
+        let Some(path) = item.as_str() else {
+            return Err("数组里只能写字符串路径".into());
+        };
+        let path = path.trim();
+        if !path.is_empty() {
+            roots.push(path.to_string());
+        }
+    }
+    Ok(roots)
 }
 
 /// 合并文件里的 `permissions` 节：形状与 `permissions.json` 一样，坏了的待遇也一样 ——
@@ -330,7 +384,9 @@ fn shell_denial(command: &str, depth: usize) -> Option<String> {
 }
 
 fn command_denial(tokens: &[String]) -> Option<String> {
-    if tokens.first().is_some_and(|token| command_name(token) == "rumi")
+    if tokens
+        .first()
+        .is_some_and(|token| command_name(token) == "rumi")
         && first_rumi_subcommand(tokens).is_some_and(|index| tokens[index] == "channel")
     {
         return Some("已拒绝 shell：rumi channel 仅供人工通道维护".into());
@@ -359,7 +415,7 @@ fn command_denial(tokens: &[String]) -> Option<String> {
                 ) {
                     Ok(processes) => processes,
                     Err(error) => {
-                        return Some(format!("已拒绝 shell：无法核对本地 Hub 进程：{error}"))
+                        return Some(format!("已拒绝 shell：无法核对本地 Hub 进程：{error}"));
                     }
                 };
                 if processes
@@ -706,13 +762,13 @@ fn parse_value(value: &Value) -> Policy {
                 None => {
                     return Policy::Broken {
                         message: "allow 必须是字符串数组".into(),
-                    }
+                    };
                 }
             },
             None => {
                 return Policy::Broken {
                     message: "缺少 allow 数组".into(),
-                }
+                };
             }
         }
     } else {
@@ -973,10 +1029,12 @@ mod tests {
         let args = ["channel".to_string(), "cron".to_string()];
         assert!(task_cli_denial(&args).unwrap().contains("仅供人工"));
         let request = json!({"toolName":"shell", "arguments":{"command":"rumi channel aide"}});
-        assert!(reply(&Policy::AllowAll, &request)
-            .denial
-            .unwrap()
-            .contains("仅供人工"));
+        assert!(
+            reply(&Policy::AllowAll, &request)
+                .denial
+                .unwrap()
+                .contains("仅供人工")
+        );
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1051,6 +1109,34 @@ mod tests {
 
         std::fs::write(&path, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
         assert!(matches!(read(Lane::Task), Policy::Broken { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn coding_tool_roots_reads_config_section_or_permissions_file() {
+        let dir = temp_dir("tool-roots");
+        std::fs::write(
+            dir.join(FILE_NAME),
+            r#"{"allow":["read"],"tool_roots":["~/Desktop","../shared"]}"#,
+        )
+        .unwrap();
+        let from_file = coding_tool_extra_roots(Some(&dir));
+        assert_eq!(from_file, vec!["~/Desktop", "../shared"]);
+
+        std::fs::write(
+            dir.join(crate::config::CONFIG_FILE),
+            r#"{"tool_roots":["/tmp/override"]}"#,
+        )
+        .unwrap();
+        let from_section = coding_tool_extra_roots(Some(&dir));
+        assert_eq!(from_section, vec!["/tmp/override"]);
+
+        std::fs::write(
+            dir.join(crate::config::CONFIG_FILE),
+            r#"{"tool_roots":{"bad":"shape"}}"#,
+        )
+        .unwrap();
+        assert!(coding_tool_extra_roots(Some(&dir)).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

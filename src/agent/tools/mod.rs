@@ -14,7 +14,7 @@ pub(crate) mod note;
 pub(crate) mod plan;
 pub(crate) mod task;
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::{collections::HashMap, future::Future, thread};
 
@@ -22,7 +22,7 @@ use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::security::perm::{Lane, PermissionPolicy};
@@ -247,7 +247,10 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     assert_eq!(copilot.len(), common.len());
     for name in common {
         assert!(copilot.iter().any(|tool| tool["name"] == name), "{name}");
-        assert!(rig.iter().any(|tool| tool.name().as_str() == name), "{name}");
+        assert!(
+            rig.iter().any(|tool| tool.name().as_str() == name),
+            "{name}"
+        );
     }
     let registry = core_builtin();
     for name in ["rumi_aide", "rumi_cron", "rumi_reach"] {
@@ -359,18 +362,18 @@ fn coding_tools_for(
     lane: Lane,
 ) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
-    let root = coding_root();
+    let roots = coding_roots();
+    let root = roots.primary.clone();
     let seen = rig_tools::Seen::default();
-    push_coding_tool(
+    let read_seen = seen.clone();
+    push_multi_root_coding_tool(
         &mut tools,
-        rig_tools::Read {
-            root: root.clone(),
-            seen: seen.clone(),
+        move |root| rig_tools::Read {
+            root,
+            seen: read_seen.clone(),
         },
+        &roots,
         policy,
-        shell_timeout,
-        job_id,
-        lane,
     );
     push_coding_tool(
         &mut tools,
@@ -394,21 +397,17 @@ fn coding_tools_for(
         job_id,
         lane,
     );
-    push_coding_tool(
+    push_multi_root_coding_tool(
         &mut tools,
-        rig_tools::Search { root: root.clone() },
+        |root| rig_tools::Search { root },
+        &roots,
         policy,
-        shell_timeout,
-        job_id,
-        lane,
     );
-    push_coding_tool(
+    push_multi_root_coding_tool(
         &mut tools,
-        list::BoundedList { root },
+        |root| list::BoundedList { root },
+        &roots,
         policy,
-        shell_timeout,
-        job_id,
-        lane,
     );
     let mut shell = rig_tools::Shell::default();
     if let Some(cwd) = cwd {
@@ -418,13 +417,187 @@ fn coding_tools_for(
     tools
 }
 
-fn coding_root() -> rig_tools::workspace::Root {
-    let mut root = rig_tools::workspace::Root::default();
-    if let Ok(cwd) = std::env::current_dir() {
-        root.base = Some(cwd);
-        root.confine = true;
+#[derive(Clone, Debug)]
+struct CodingRoots {
+    primary: rig_tools::workspace::Root,
+    readable_roots: Vec<PathBuf>,
+}
+
+fn coding_roots() -> CodingRoots {
+    coding_roots_from(std::env::current_dir().ok(), crate::data_dir())
+}
+
+fn coding_roots_from(cwd: Option<PathBuf>, data_dir: Option<&Path>) -> CodingRoots {
+    let mut primary = rig_tools::workspace::Root::default();
+    let mut readable_roots = Vec::new();
+    let Some(cwd) = cwd.map(|path| normalize_path(path.as_path())) else {
+        return CodingRoots {
+            primary,
+            readable_roots,
+        };
+    };
+    primary.base = Some(cwd.clone());
+    primary.confine = true;
+    readable_roots.push(cwd.clone());
+    for raw in crate::security::perm::coding_tool_extra_roots(data_dir) {
+        if let Some(root) = resolve_coding_root(&raw, &cwd) {
+            if !readable_roots.iter().any(|known| *known == root) {
+                readable_roots.push(root);
+            }
+        }
     }
+    CodingRoots {
+        primary,
+        readable_roots,
+    }
+}
+
+fn resolve_coding_root(raw: &str, cwd: &Path) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = if raw == "~" || raw.starts_with("~/") {
+        let home = std::env::var("HOME").ok()?;
+        let suffix = raw.strip_prefix('~').unwrap_or_default();
+        PathBuf::from(home).join(suffix.trim_start_matches('/'))
+    } else {
+        PathBuf::from(raw)
+    };
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    };
+    Some(normalize_path(&absolute))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new(std::path::MAIN_SEPARATOR_STR)),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.as_os_str() != std::path::MAIN_SEPARATOR_STR {
+                    let _ = normalized.pop();
+                }
+            }
+            Component::Normal(segment) => normalized.push(segment),
+        }
+    }
+    normalized
+}
+
+fn tool_root_from_base(base: &Path) -> rig_tools::workspace::Root {
+    let mut root = rig_tools::workspace::Root::default();
+    root.base = Some(base.to_path_buf());
+    root.confine = true;
     root
+}
+
+fn push_multi_root_coding_tool<T, F>(
+    dst: &mut Vec<DynamicTool>,
+    make_tool: F,
+    roots: &CodingRoots,
+    policy: &dyn PermissionPolicy,
+) where
+    T: RigTool + Send + Sync + 'static,
+    F: Fn(rig_tools::workspace::Root) -> T + Send + Sync + 'static,
+{
+    if !cli_name_ok(T::NAME) || !policy.allow(T::NAME) {
+        return;
+    }
+    let Ok(name) = ToolName::new(T::NAME) else {
+        return;
+    };
+    let scope = roots.readable_roots.clone();
+    let adapters: Vec<Arc<ToolAdapter<T>>> = if scope.is_empty() {
+        vec![Arc::new(ToolAdapter::new(make_tool(roots.primary.clone())))]
+    } else {
+        scope
+            .iter()
+            .map(|root| Arc::new(ToolAdapter::new(make_tool(tool_root_from_base(root)))))
+            .collect()
+    };
+    let base = adapters[0].tool();
+    let description = scoped_tool_description_for_roots(&base.description(), &scope);
+    let parameters = base.parameters();
+    let annotations = base.annotations();
+    let tool =
+        DynamicTool::new_with_context(name, description, parameters, move |context, args| {
+            let adapters = adapters.clone();
+            let scope = scope.clone();
+            Box::pin(async move {
+                let mut args = args;
+                let result = match select_root_for_path_arg(&mut args, &scope) {
+                    Ok(index) => adapters[index].run_with(context, args).await,
+                    Err(error) => Err(error),
+                };
+                with_outside_root_guidance(result)
+            })
+        })
+        .with_annotations(annotations);
+    dst.push(tool);
+}
+
+fn select_root_for_path_arg(
+    args: &mut Value,
+    roots: &[PathBuf],
+) -> Result<usize, ToolExecutionError> {
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let Value::Object(map) = args else {
+        return Ok(0);
+    };
+    let Some(path) = map.get("path").and_then(Value::as_str) else {
+        return Ok(0);
+    };
+    let Some(path) = absolute_from_tool_path(path) else {
+        return Ok(0);
+    };
+    for (index, root) in roots.iter().enumerate() {
+        if path == *root || path.starts_with(root) {
+            let relative = path.strip_prefix(root).unwrap_or(Path::new(""));
+            let relative = if relative.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                relative.to_string_lossy().replace('\\', "/")
+            };
+            map.insert("path".into(), Value::String(relative));
+            return Ok(index);
+        }
+    }
+    Err(ToolExecutionError::invalid_args(format!(
+        "{} is outside {}, the only directory this tool works in",
+        path.display(),
+        allowed_roots_label(roots)
+    )))
+}
+
+fn absolute_from_tool_path(path: &str) -> Option<PathBuf> {
+    let path = path.trim();
+    if path == "~" || path.starts_with("~/") {
+        let home = std::env::var("HOME").ok()?;
+        let suffix = path.strip_prefix('~').unwrap_or_default();
+        return Some(normalize_path(
+            PathBuf::from(home)
+                .join(suffix.trim_start_matches('/'))
+                .as_path(),
+        ));
+    }
+    let path = PathBuf::from(path);
+    path.is_absolute().then(|| normalize_path(path.as_path()))
+}
+
+fn allowed_roots_label(roots: &[PathBuf]) -> String {
+    roots
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 fn push_coding_tool<T>(
@@ -565,13 +738,29 @@ fn append_tool_error_hint(error: ToolExecutionError, hint: &str) -> ToolExecutio
     mapped
 }
 
-/// 路径类工具只能在进程工作目录内操作；把目录写进描述，避免模型拿目录外的路径（如其他 worktree）试错。
+/// 路径类工具只能在配置允许的根目录内操作；把目录写进描述，减少目录外试错。
 fn scoped_tool_description(base: &str) -> String {
-    let root = std::env::current_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_else(|_| "当前工作目录".into());
+    scoped_tool_description_for_roots(
+        base,
+        &std::env::current_dir()
+            .ok()
+            .map(|path| vec![path])
+            .unwrap_or_default(),
+    )
+}
+
+fn scoped_tool_description_for_roots(base: &str, roots: &[PathBuf]) -> String {
+    let root = if roots.is_empty() {
+        "当前工作目录".into()
+    } else {
+        roots
+            .iter()
+            .map(|dir| dir.display().to_string())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
     format!(
-        "{base}；仅访问 {root} 内路径；~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内；目录外用 shell；此限制不是安全边界。"
+        "{base}；仅访问这些根目录内路径：{root}；~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内；目录外用 shell；此限制不是安全边界。"
     )
 }
 
@@ -769,6 +958,7 @@ fn text_of(value: Value) -> String {
 #[cfg(test)]
 mod outside_root_guidance_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn appends_note_hint_for_notes_path() {
@@ -804,6 +994,77 @@ mod outside_root_guidance_tests {
         let desc = scoped_tool_description("test");
         assert!(desc.contains("~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内"));
         assert!(desc.contains("目录外用 shell"));
+    }
+
+    #[test]
+    fn no_extra_root_keeps_only_cwd_scope() {
+        let cwd = std::env::temp_dir().join(format!(
+            "rumi-coding-root-cwd-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        fs::create_dir_all(&cwd).unwrap();
+        let conf = std::env::temp_dir().join(format!(
+            "rumi-coding-root-conf-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        fs::create_dir_all(&conf).unwrap();
+        let roots = coding_roots_from(Some(cwd.clone()), Some(conf.as_path()));
+        assert_eq!(roots.readable_roots, vec![normalize_path(&cwd)]);
+        fs::remove_dir_all(cwd).unwrap();
+        fs::remove_dir_all(conf).unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_extra_root_can_be_read() {
+        let cwd = std::env::temp_dir().join(format!(
+            "rumi-coding-root-main-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        let conf = std::env::temp_dir().join(format!(
+            "rumi-coding-root-data-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        let extra = std::env::temp_dir().join(format!(
+            "rumi-coding-root-extra-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::now_ms()
+        ));
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&conf).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(
+            conf.join(crate::config::CONFIG_FILE),
+            format!(r#"{{"tool_roots":["{}"]}}"#, extra.display()),
+        )
+        .unwrap();
+        let file = extra.join("a.txt");
+        fs::write(&file, "ok").unwrap();
+
+        let roots = coding_roots_from(Some(cwd.clone()), Some(conf.as_path()));
+        let seen = rig_tools::Seen::default();
+        let adapters: Vec<Arc<ToolAdapter<rig_tools::Read>>> = roots
+            .readable_roots
+            .iter()
+            .map(|base| {
+                Arc::new(ToolAdapter::new(rig_tools::Read {
+                    root: tool_root_from_base(base),
+                    seen: seen.clone(),
+                }))
+            })
+            .collect();
+        let mut args = json!({"path": file.display().to_string()});
+        let index = select_root_for_path_arg(&mut args, &roots.readable_roots).unwrap();
+        let mut context = rig_core::tool::ToolContext::default();
+        let result = adapters[index].run_with(&mut context, args).await;
+        assert!(result.is_ok());
+
+        fs::remove_dir_all(extra).unwrap();
+        fs::remove_dir_all(conf).unwrap();
+        fs::remove_dir_all(cwd).unwrap();
     }
 }
 
