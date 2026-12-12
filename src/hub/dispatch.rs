@@ -3166,6 +3166,88 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn copilot_reports_directly_without_automatically_dispatching_review() {
+        let check = "点检实物标签上的序列号";
+        for (verified, phase, output) in [
+            (true, Phase::Done, "序列号是 SN-42"),
+            (true, Phase::Done, "@rumi 序列号是 SN-43"),
+            (false, Phase::Done, "序列号待核对"),
+            (false, Phase::Error, "扫码器离线"),
+        ] {
+            let mut inner = scratch_inner("copilot-direct-report");
+            inner
+                .clients
+                .insert("copilot".into(), super::super::outbox::Outbox::new());
+            inner.agents.insert("copilot".into());
+            let created = inner
+                .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                    text: format!("读取序列号：{output}"),
+                    runner: "copilot".into(),
+                    to: None,
+                    priority: 0,
+                    resources: vec![],
+                    depends_on: vec![],
+                    from: "smc".into(),
+                    acceptance: vec![check.into()],
+                })
+                .unwrap();
+            let id = created["task_id"].as_str().unwrap();
+            let job = inner.jobs.get_mut(id).unwrap();
+            job.host = "copilot".into();
+            job.life = Life::Inflight;
+            inner.remember_job(id, "inflight", "");
+            if verified {
+                inner
+                    .verify_task(
+                        "smc",
+                        id,
+                        vec![rumi_core::protocol::AcceptanceResult {
+                            text: check.into(),
+                            result: "pass".into(),
+                            evidence: "人工点检实物标签".into(),
+                            step: 0,
+                        }],
+                    )
+                    .unwrap();
+            }
+            inner.finish_inflight("copilot", id, phase, output.into(), None);
+
+            let card = crate::dispatch_log::task::load(&inner.data, id).unwrap();
+            assert_eq!(card.jobs, [id]);
+            assert!(inner.reviews.is_empty());
+            assert!(inner.jobs.values().all(|job| job.review_of.is_empty()));
+            let expected = match (verified, phase) {
+                (true, _) => {
+                    assert_eq!(card.status.as_str(), "done");
+                    output
+                }
+                (false, Phase::Done) => {
+                    assert_eq!(card.status.as_str(), "paused");
+                    "本轮未结案"
+                }
+                (false, _) => {
+                    assert_ne!(card.status.as_str(), "done");
+                    output
+                }
+            };
+            if phase == Phase::Done {
+                assert_eq!(card.delivery_job, id);
+                assert_eq!(card.delivery_result, output);
+            }
+            let reported_phase = if verified { Phase::Done } else { Phase::Error };
+            assert!(
+                inner.room.iter().any(|entry| matches!(entry,
+                    Hist::Prog { job_id, runner, phase, text, .. }
+                        if job_id == id && runner == "copilot" && text.contains(expected)
+                            && *phase == reported_phase
+                )),
+                "missing report for {id}: {expected}"
+            );
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
+    }
+
+    #[test]
     fn completion_claim_uses_current_receipts_and_preserves_them_in_history() {
         let mut inner = scratch_inner("completion-receipt");
         let answer = "已写入笔记，回读命中。";

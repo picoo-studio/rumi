@@ -1847,44 +1847,6 @@ impl Inner {
         Ok(())
     }
 
-    fn fulfill_confirmation_from_result(&mut self, job: &Job, full: &str) -> Result<bool, String> {
-        use crate::dispatch_log::control::SYSTEM_FULFILL_PREFIX;
-        let Some(link) = crate::agent::job_loop::answers_confirmation(full)? else {
-            return Ok(false);
-        };
-        // 兑现方自身须先过验收：标记里的 acceptance_result 套到兑现任务记录上校验并落盘。
-        let results = crate::agent::job_loop::acceptance_results(full)?;
-        if let Some(mut completed) = self.task_record_for_gate(job) {
-            if let Some(results) = &results {
-                completed.acceptance_result = results.clone();
-            }
-            if let Some(error) = crate::dispatch_log::task::completion_error(&completed) {
-                return Err(format!("兑现任务未通过验收，不能兑现原确认：{error}"));
-            }
-        }
-        if let Some(results) = results {
-            let task_id = crate::dispatch_log::task::owner(&self.data, &job.id)
-                .unwrap_or_else(|| job.id.clone());
-            crate::dispatch_log::task::apply_acceptance_results(&self.data, &task_id, results)
-                .map_err(|error| format!("兑现任务的验收回报保存失败：{error}"))?;
-        }
-        let answer = rumi_core::protocol::TaskAnswer {
-            task_id: link.task_id,
-            question_id: link.question_id,
-            version: link.version,
-            submission_id: format!("{SYSTEM_FULFILL_PREFIX}{}", job.id),
-            choice: link.choice,
-            text: link.text,
-        };
-        crate::dispatch_log::control::fulfill_confirmation(
-            &self.data,
-            &answer,
-            &job.id,
-            &link.evidence,
-        )
-        .map_err(|error| error.message)
-    }
-
     pub(super) fn withdraw_task_answer(
         &mut self,
         who: &str,
@@ -2495,121 +2457,6 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<(), String> {
-        if job.scope != Scope::Room {
-            return Err("私信不能关联房间任务".into());
-        }
-        let rows = crate::dispatch_log::query(
-            &self.data,
-            &crate::dispatch_log::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let owner = crate::dispatch_log::root(&rows, &job.id).ok_or("当前任务链无法读取")?;
-        let target = rows
-            .iter()
-            .find(|row| row.id == id)
-            .ok_or("关联任务不存在")?;
-        let origin = crate::dispatch_log::root(&rows, id).ok_or("关联任务链无效")?;
-        if !job.foreground
-            && owner.id != origin.id
-            && matches!(owner.kind.as_str(), "task" | "managed_task" | "review")
-        {
-            return Err("续派 task_id 不属于当前任务链".into());
-        }
-        if target.scope != "room"
-            || origin.from != owner.from
-            || !matches!(target.kind.as_str(), "task" | "review" | "managed_task")
-            || matches!(target.phase.as_str(), "cleared")
-            || matches!(target.result.as_str(), STOPPED | "断线取消")
-        {
-            return Err("不能关联其他提出人、私信或已清空/停止的任务".into());
-        }
-        let mut cursor = target;
-        loop {
-            if cursor.phase == "cleared" {
-                return Err("不能关联已清空的任务链".into());
-            }
-            if cursor.id == job.id {
-                return Err("任务关联不能形成环".into());
-            }
-            if cursor.parent.is_empty() {
-                break;
-            }
-            cursor = rows
-                .iter()
-                .find(|row| row.id == cursor.parent)
-                .ok_or("关联任务链无效")?;
-        }
-        job.parent = id.to_string();
-        job.task = true;
-        job.managed |= origin.kind == "managed_task" || target.kind == "managed_task";
-        if owner.id != origin.id {
-            job.goal = format!(
-                "{}\n\n本次请求（不替代原验收标准）：\n{}",
-                origin.task, job.goal,
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn queue_review(&mut self, job: &Job, phase: Phase, result: &str) {
-        if self.review_has_pending_gate(&job.id) {
-            self.retire_pending_reviews();
-            return;
-        }
-        if let Some(reason) = crate::agent::job_loop::guard_reason(result) {
-            self.record_guard(job, &reason);
-            return;
-        }
-        if job.scope != Scope::Room || job.rumi || !job.task || self.reviews.contains_key(&job.id) {
-            return;
-        }
-        if phase == Phase::Done
-            && self.task_record_for_gate(job).is_some_and(|record| {
-                record.status == crate::dispatch_log::task::TaskStatus::Done
-                    && record.auto_verified_job == job.id
-            })
-        {
-            return;
-        }
-        let review_id = self
-            .jobs
-            .values()
-            .find(|review| review.review_of == job.id)
-            .map(|review| review.id.clone())
-            .unwrap_or_default();
-        let rows = crate::dispatch_log::query(
-            &self.data,
-            &crate::dispatch_log::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let Some(origin) = crate::dispatch_log::root(&rows, &job.id) else {
-            self.review_error(&job.asker, "找不到原任务，结果未自动回传");
-            return;
-        };
-        let asker = origin.from.clone();
-        self.reviews.insert(
-            job.id.clone(),
-            ReviewEvent {
-                asker: asker.clone(),
-                runner: shown_runner(job),
-                goal: job.goal.clone(),
-                result: result.to_string(),
-                phase: crate::dispatch_log::phase_name(phase).into(),
-                review_id,
-            },
-        );
-        if let Err(error) = self.try_save() {
-            self.review_error(&asker, &format!("回传事件保存失败：{error}"));
-            return;
-        }
-        self.deliver_reviews();
-    }
-
     pub(super) fn review_error(&mut self, asker: &str, message: &str) {
         crate::log_err(&self.data, message);
         self.send_person(
@@ -2688,6 +2535,7 @@ impl Inner {
         changed
     }
 
+    // Drain reviews saved by older Hubs; new results go directly to the requester.
     pub(super) fn deliver_reviews(&mut self) {
         self.retire_pending_reviews();
         if self.reviews.is_empty() || self.runner_host(RUMI).is_none() {
@@ -3936,58 +3784,17 @@ impl Inner {
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                full.clone(),
+                full,
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
-            self.queue_review(&job, phase, &full);
             self.ack_review(&job);
             self.promote(&job.runner);
             return;
         }
-        // A conversation answer must not become a terminal update of a live task.
-        if !job.foreground {
-            if let Ok(id) = crate::agent::job_loop::task_id(&full) {
-                if !id.is_empty() && id != job.id && id != job.parent {
-                    let rows = crate::dispatch_log::query(
-                        &self.data,
-                        &crate::dispatch_log::JobQuery {
-                            id: None,
-                            limit: usize::MAX,
-                        },
-                    );
-                    if !crate::dispatch_log::root(&rows, &job.id).is_some_and(|root| root.id == id)
-                    {
-                        if let Err(error) = self.link_task(&mut job, &id) {
-                            let message =
-                                format!("{} 已忽略任务关联 {id}：{error}", shown_runner(&job));
-                            if job.scope == Scope::Room {
-                                self.note(&message);
-                            } else {
-                                self.send_person(&job.asker, &ServerMsg::Err { message });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let source_status = if job.review_of.is_empty() {
-            None
-        } else {
-            crate::agent::job_loop::task_result_status(&job.text)
-        };
-        let verdict = crate::agent::job_loop::review(&crate::agent::job_loop::Input {
-            failed: phase == Phase::Error,
-            text: &full,
-            review: !job.review_of.is_empty(),
-            source_status: source_status.as_deref(),
-        });
+        let verdict = crate::agent::job_loop::verdict(phase == Phase::Error, &full);
         let runner = job.runner.clone();
-        job.task |= crate::agent::job_loop::is_task(&full)
-            || matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. });
-        if job.foreground && crate::agent::job_loop::task_id(&full).is_ok_and(|id| !id.is_empty()) {
-            job.task = false;
-        }
+        job.task |= matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. });
         let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
         // 执行出错时把真实错误写进原因，别让任务卡停在一句笼统的「执行任务失败」上。
         let verdict = match verdict {
@@ -3998,46 +3805,6 @@ impl Inner {
             }
             other => other,
         };
-        // 取不到待决问题时保留原原因：blocked 不等于「在等你拍板」。
-        let (verdict, question) =
-            if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
-                && job.review_of.is_empty()
-            {
-                match crate::agent::job_loop::question(&full) {
-                    Ok(Some(question)) => (verdict, Some(question)),
-                    Ok(None) => (verdict, None),
-                    Err(error) => match verdict {
-                        crate::agent::job_loop::Verdict::Blocked { reason } => (
-                            crate::agent::job_loop::Verdict::Blocked {
-                                reason: format!("{reason}（待决问题格式无效：{error}）"),
-                            },
-                            None,
-                        ),
-                        other => (other, None),
-                    },
-                }
-            } else {
-                (verdict, None)
-            };
-        if phase == Phase::Done
-            && matches!(
-                verdict,
-                crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
-            )
-            && job.review_of.is_empty()
-        {
-            match self.fulfill_confirmation_from_result(&job, &full) {
-                Ok(true) => self.publish_tasks(),
-                Ok(false) => {}
-                Err(message) => {
-                    crate::log_err(
-                        &self.data,
-                        &format!("任务 {} 系统兑现 confirmation 失败：{message}", job.id),
-                    );
-                    self.send_person(&job.asker, &ServerMsg::Err { message });
-                }
-            }
-        }
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
                 let shown = terminal_line(&job, &full, "已完成");
@@ -4048,16 +3815,13 @@ impl Inner {
                     gateway_archive_detail.as_deref(),
                     gateway_diag.clone(),
                 );
-                let relayed = reported == Phase::Done
-                    && job.scope == Scope::Room
-                    && self.relay_answer(&job, &full);
-                if reported == phase && !relayed {
-                    self.queue_review(&job, phase, &full);
-                }
-                self.ack_review(&job);
                 if reported == Phase::Done {
+                    if job.scope == Scope::Room {
+                        self.relay_answer(&job, &full);
+                    }
                     self.retire_superseded_queued_jobs(&job);
                 }
+                self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Accept => {
                 let shown = terminal_line(&job, &full, "已验收");
@@ -4068,20 +3832,17 @@ impl Inner {
                     gateway_archive_detail.as_deref(),
                     gateway_diag.clone(),
                 );
-                if job.task && reported == Phase::Done {
-                    self.archive(&job, "accepted", "");
-                    self.tell(&job, Phase::Accepted, &shown);
-                }
-                let relayed = reported == Phase::Done
-                    && job.scope == Scope::Room
-                    && self.relay_answer(&job, &full);
-                if reported == phase && !relayed {
-                    self.queue_review(&job, phase, &full);
-                }
-                self.ack_review(&job);
                 if reported == Phase::Done {
+                    if job.task {
+                        self.archive(&job, "accepted", "");
+                        self.tell(&job, Phase::Accepted, &shown);
+                    }
+                    if job.scope == Scope::Room {
+                        self.relay_answer(&job, &full);
+                    }
                     self.retire_superseded_queued_jobs(&job);
                 }
+                self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Blocked { reason } => {
                 let duplicate = !job.review_of.is_empty()
@@ -4100,57 +3861,10 @@ impl Inner {
                     self.promote(&runner);
                     return;
                 }
-                let linked = match self.followup_source(&job, &full) {
-                    Ok(linked) => linked,
-                    Err(message) => {
-                        self.review_error(&job.asker, &message);
-                        self.ack_review(&job);
-                        self.promote(&runner);
-                        return;
-                    }
-                };
-                let job = &linked;
-                let shown = room_line(
-                    &full,
-                    question
-                        .as_ref()
-                        .map_or(reason.as_str(), |q| q.prompt.as_str()),
-                );
-                self.emit_terminal(job, phase, shown);
-                if let Some(mut question) = question {
-                    let saved = (|| -> Result<(), String> {
-                        let task_id = crate::dispatch_log::task::owner(&self.data, &job.id)
-                            .ok_or("待决问题找不到原任务")?;
-                        let mut record = crate::dispatch_log::task::load(&self.data, &task_id)
-                            .ok_or("待决问题的原任务无法读取")?;
-                        question.id = job.id.clone();
-                        question.version = job.id.clone();
-                        crate::dispatch_log::task::archive_confirmation(&mut record);
-                        record.confirmation = Some(rumi_core::protocol::TaskConfirmation {
-                            question,
-                            answer: None,
-                            step: 0,
-                            withdrawn: false,
-                        });
-                        record.status = crate::dispatch_log::task::TaskStatus::Blocked;
-                        crate::dispatch_log::task::bind_confirmation(&mut record);
-                        crate::dispatch_log::task::save(&self.data, &record)
-                            .map_err(|error| format!("待决问题保存失败：{error}"))
-                    })();
-                    if let Err(message) = saved {
-                        self.review_error(&job.asker, &message);
-
-                        self.promote(&runner);
-                        return;
-                    }
-                }
-                self.mark_blocked(job, &reason);
+                self.emit_terminal(&job, phase, room_line(&full, &reason));
+                self.mark_blocked(&job, &reason);
                 if let Some(task_id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
                     self.stop_chain_on_pending_gate(&task_id, &job.id);
-                }
-                // 评审自身卡住不再二次 queue_review，避免 review→blocked→review 闭环。
-                if job.review_of.is_empty() {
-                    self.queue_review(&job, Phase::Blocked, &full);
                 }
                 self.ack_review(&job);
             }
@@ -4203,10 +3917,7 @@ impl Inner {
                 verdict,
                 crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
             )
-            || !(job.task
-                || job.managed
-                || !job.parent.is_empty()
-                || crate::agent::job_loop::is_task(full))
+            || !(job.task || job.managed || !job.parent.is_empty())
         {
             return verdict;
         }
@@ -4249,27 +3960,6 @@ impl Inner {
             }
         }
         crate::dispatch_log::task::load(&self.data, &job.id)
-    }
-
-    fn followup_source(&self, job: &Job, full: &str) -> Result<Job, String> {
-        let mut linked = job.clone();
-        if job.foreground {
-            let id = crate::agent::job_loop::task_id(full)?;
-            if !id.is_empty() {
-                if id == job.id {
-                    linked.task = true;
-                } else {
-                    self.link_task(&mut linked, &id)?;
-                }
-                if let Some(owner) = crate::dispatch_log::task::owner(&self.data, &id) {
-                    if let Some(record) = crate::dispatch_log::task::load(&self.data, &owner) {
-                        linked.priority = record.priority;
-                        linked.resources = record.resources;
-                    }
-                }
-            }
-        }
-        Ok(linked)
     }
 
     /// 门禁打回只在卡上真有待确认问题时才停同链：没有待决只是这一条卡住，不该连坐。
@@ -4414,9 +4104,9 @@ impl Inner {
         );
     }
 
-    pub(super) fn relay_answer(&mut self, job: &Job, text: &str) -> bool {
+    fn relay_answer(&mut self, job: &Job, text: &str) {
         let Some(address) = text.trim_start().strip_prefix('@') else {
-            return false;
+            return;
         };
         let mut names = self.agents();
         names.extend(["rumi".to_string(), "llm".to_string()]);
@@ -4435,30 +4125,29 @@ impl Inner {
             };
             Some((target.to_string(), rest.trim_start_matches(separator)))
         }) else {
-            return false;
+            return;
         };
         let sender = shown_runner(job);
         if body.is_empty() {
-            return false;
+            return;
         }
         if target == sender {
             self.record_guard(job, "同一链路不重复调用 agent");
-            return true;
+            return;
         }
         if target == RUMI && !job.rumi && job.task {
-            self.queue_review(job, Phase::Done, text);
-            return true;
+            return;
         }
         if job.relay_path.contains(&target) {
             self.record_guard(job, "同一链路不重复调用 agent");
-            return true;
+            return;
         }
         if self.runner_host(&target).is_none() {
             self.note(&format!(
                 "{sender} → {target} 未派发：{}",
                 crate::agent::backends::offline_reason(&target)
             ));
-            return false;
+            return;
         }
         let mut relay_path = job.relay_path.clone();
         relay_path.push(sender.clone());
@@ -4472,8 +4161,7 @@ impl Inner {
             rumi_core::protocol::TAG_DISPATCH,
             &job.id,
         );
-        self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags)
-            .is_some()
+        self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags);
     }
 
     /// `lane`：终态的调用方带上 job 离开 jobs 表之前的 lane 判定，别指望这里再查一次表。
