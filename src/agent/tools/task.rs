@@ -14,6 +14,25 @@ use crate::client::device::{rpc_target, HubCandidate};
 
 pub struct Task;
 
+pub(crate) const FIND: &str = "rumi_task_find";
+pub(crate) const CONTROL: &str = "rumi_task_control";
+pub(crate) const STORE: &str = "rumi_task_store";
+
+pub(crate) fn is_task_tool(name: &str) -> bool {
+    matches!(name, "rumi_task" | FIND | CONTROL | STORE)
+}
+
+pub(crate) fn is_create_tool(name: &str) -> bool {
+    matches!(name, "rumi_task" | STORE)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TaskSurface {
+    Find,
+    Control,
+    Store,
+}
+
 const WAIT: Duration = Duration::from_secs(10);
 pub(crate) const CREATE_RECEIPT_PREFIX: &str = "RUMI_TASK_CREATED ";
 
@@ -225,110 +244,294 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "任务卡的建、派、查、验。create 必填 assignee_bot、dispatch、acceptance：判据要可核对（交付物是什么、怎么算验过），只给输入版本、产物坐标和通过条件，不指定手段。wait 只观察，超时为 unknown，不判失败不重派。"
+        "建卡、查卡、等回执、验收。wait 超时不判失败、不重派。"
     }
 
     fn parameters(&self) -> Value {
-        let mut schema = json!({
-            "type":"object",
-            "additionalProperties":false,
-            "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","wait","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
-                "task_id":{"type":"string","description":"任务 ID"},
-                "detail":{"type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],"description":"仅 show：默认返回短摘要；按指定字段分页读原文或历史"},
-                "offset":{"type":"integer","minimum":0,"description":"仅 show 且带 detail 时使用：首段省略，续读用回执的 next_offset"},
-                "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
-                "assignee_bot":{"type":"string","description":"create/reassign 必填：按任务路由选择执行器；Copilot CLI 用 copilot"},
-                "to":{"type":"string","description":"可选私信目标"},
-                "priority":{"type":"integer","description":"任务优先级"},
-                "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
-                "depends_on":{"type":"array","items":{"type":"string"},"description":"前置任务"},
-                "limit":{"type":"integer","minimum":1,"description":"列表数量上限"},
-                "done_limit":{"type":"integer","minimum":1,"description":"看板已完成数量上限"},
-                "kind":{"type":"string","description":"关联类型，如 aide、note 或 pr"},
-                "reference":{"type":"string","description":"关联对象名称或 ID"},
-                "open":{"type":"string","description":"关联打开地址"},
-                "label":{"type":"string","description":"关联标签"},
-                "session_id":{"type":"string","description":"AIDE 会话 ID"},
-                "conclusion":{"type":"string","description":"AIDE 会话关联结论"},
-                "document_paths":{"type":"array","items":{"type":"string"},"description":"关联文档路径"},
-                "choice":{"type":"string","description":"待确认问题的选项"},
-                "question_id":{"type":"string","description":"待确认问题 ID"},
-                "version":{"type":"string","description":"待确认版本"},
-                "submission_id":{"type":"string","description":"回答提交 ID"},
-                "from":{"type":"string","description":"代操作人，通常省略"},
-                "include_deleted":{"type":"boolean","description":"list 是否包含已删除任务"}
-            },
-            "required":["action"]
-        });
-        schema["properties"]["acceptance"] = json!({
-            "type":"array",
-            "description":"create 必填至少一条可核对判据，不接受「已完成」这类空话；update 仅 paused 可补",
-            "items":{"type":"string"}
-        });
-        schema["properties"]["acceptance_result"] = json!({
-            "type":"array",
-            "description":"verify 必填；text 原样复制验收项原文，evidence 填可回读证据；退回补验按 verification_return",
-            "items":{
-                "type":"object","additionalProperties":false,
-                "properties":{
-                    "text":{"type":"string","description":"验收项原文"},
-                    "result":{"type":"string","enum":["pass","fail","unverified"]},
-                    "evidence":{"type":"string","description":"验收证据"},
-                    "step":{"type":"integer","minimum":0,"description":"对应步骤号；卡片还没有步骤时省略或填 0，按任务级验收落结论"}
-                },
-                "required":["text","result","evidence"]
+        let fields = task_fields();
+        action_schema([
+            create_schema(&fields, false),
+            action_branch(&fields, &["show"], &["task_id"], &["detail", "offset"]),
+            action_branch(&fields, &["wait"], &["task_id"], &[]),
+            action_branch(
+                &fields,
+                &["verify"],
+                &["task_id", "acceptance_result", "receipt"],
+                &["from"],
+            ),
+        ])
+    }
+
+    fn call(&self, args: &Value) -> Result<Value, String> {
+        self.call_task(args, None)
+    }
+
+    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+        // Only narrow the advertised schema; older sessions still send every action here.
+        execute(&tool_data_dir(), args, task_ctx)
+    }
+}
+
+impl TaskSurface {
+    fn branches(self) -> &'static [ActionFields] {
+        match self {
+            Self::Find => &[
+                (&["list"], &[], &["limit", "status", "include_deleted"]),
+                (&["board"], &[], &["done_limit"]),
+            ],
+            Self::Control => &[
+                (
+                    &["reassign"],
+                    &["task_id", "assignee_bot"],
+                    &["text", "from"],
+                ),
+                (
+                    &["update"],
+                    &["task_id"],
+                    &["priority", "resources", "depends_on", "acceptance", "from"],
+                ),
+                (
+                    &["link"],
+                    &["task_id", "kind"],
+                    &[
+                        "reference",
+                        "open",
+                        "label",
+                        "session_id",
+                        "conclusion",
+                        "document_paths",
+                    ],
+                ),
+                (
+                    &["answer"],
+                    &["task_id"],
+                    &[
+                        "choice",
+                        "text",
+                        "question_id",
+                        "version",
+                        "submission_id",
+                        "from",
+                    ],
+                ),
+                (&["stop"], &["task_id"], &["text", "from"]),
+                (
+                    &["pause", "delete", "resume", "start"],
+                    &["task_id"],
+                    &["from"],
+                ),
+            ],
+            Self::Store => &[CREATE_FIELDS],
+        }
+    }
+
+    fn check_args(self, args: &Value) -> Result<(), String> {
+        let Some(args) = args.as_object() else {
+            return Err(format!("{} 参数必须是 JSON 对象", self.name()));
+        };
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let &(_, required, optional) = self
+            .branches()
+            .iter()
+            .find(|(actions, _, _)| actions.contains(&action))
+            .ok_or_else(|| format!("{} 不支持 action：请按工具参数选择动作", self.name()))?;
+        for key in args.keys() {
+            if key != "action"
+                && !required.contains(&key.as_str())
+                && !optional.contains(&key.as_str())
+            {
+                return Err(format!("{} 当前动作不接受参数 {key}", self.name()));
             }
-        });
-        schema["properties"]["dispatch"] = json!({
+        }
+        if matches!(self, Self::Store)
+            && !args
+                .get("dispatch")
+                .is_some_and(|dispatch| dispatch["output"]["store_session"].is_object())
+        {
+            return Err("门店卡需要 dispatch.output.store_session".into());
+        }
+        Ok(())
+    }
+}
+
+impl Tool for TaskSurface {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Find => FIND,
+            Self::Control => CONTROL,
+            Self::Store => STORE,
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Find => "没有卡号时列任务（list）或看分组看板（board）。",
+            Self::Control => "管理已有任务：改派、补写、关联、回应确认及运行控制。",
+            Self::Store => "建门店场次任务卡；查询和验收仍用 rumi_task。",
+        }
+    }
+
+    fn parameters(&self) -> Value {
+        let fields = task_fields();
+        if matches!(self, Self::Store) {
+            return create_schema(&fields, true);
+        }
+        action_schema(
+            self.branches()
+                .iter()
+                .map(|&(actions, required, optional)| {
+                    action_branch(&fields, actions, required, optional)
+                }),
+        )
+    }
+
+    fn call(&self, args: &Value) -> Result<Value, String> {
+        self.call_task(args, None)
+    }
+
+    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+        self.check_args(args)?;
+        execute(&tool_data_dir(), args, task_ctx)
+    }
+}
+
+fn action_schema(branches: impl IntoIterator<Item = Value>) -> Value {
+    json!({"type": "object", "oneOf": branches.into_iter().collect::<Vec<_>>()})
+}
+
+fn action_branch(fields: &Value, actions: &[&str], required: &[&str], optional: &[&str]) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert("action".into(), json!({"type":"string","enum":actions}));
+    for &field in required.iter().chain(optional) {
+        properties.insert(
+            field.into(),
+            fields
+                .get(field)
+                .unwrap_or_else(|| panic!("缺少任务参数 {field}"))
+                .clone(),
+        );
+    }
+    let required: Vec<_> = std::iter::once("action")
+        .chain(required.iter().copied())
+        .collect();
+    json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
+}
+
+type ActionFields = (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+const CREATE_FIELDS: ActionFields = (
+    &["create"],
+    &["text", "assignee_bot", "dispatch", "acceptance"],
+    &["priority", "resources", "depends_on", "to", "from"],
+);
+
+fn create_schema(fields: &Value, store: bool) -> Value {
+    let (actions, required, optional) = CREATE_FIELDS;
+    let mut schema = action_branch(fields, actions, required, optional);
+    let output = &mut schema["properties"]["dispatch"]["properties"]["output"];
+    if store {
+        output["required"] = json!(["reference", "subject", "store_session"]);
+    } else if let Some(properties) = output["properties"].as_object_mut() {
+        properties.remove("store_session");
+    }
+    schema
+}
+
+fn task_fields() -> Value {
+    let mut fields = json!({
+            "task_id":{"type":"string","description":"任务 ID"},
+            "detail":{"type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],"description":"仅 show：默认返回短摘要；按指定字段分页读原文或历史"},
+            "offset":{"type":"integer","minimum":0,"description":"仅 show 且带 detail 时使用：首段省略，续读用回执的 next_offset"},
+            "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
+            "assignee_bot":{"type":"string","description":"create/reassign 必填：按任务路由选择执行器；Copilot CLI 用 copilot"},
+            "to":{"type":"string","description":"可选私信目标"},
+            "priority":{"type":"integer","description":"任务优先级"},
+            "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
+            "depends_on":{"type":"array","items":{"type":"string"},"description":"前置任务"},
+            "limit":{"type":"integer","minimum":1,"description":"列表数量上限"},
+            "done_limit":{"type":"integer","minimum":1,"description":"看板已完成数量上限"},
+            "kind":{"type":"string","description":"关联类型，如 aide、note 或 pr"},
+            "reference":{"type":"string","description":"关联对象名称或 ID"},
+            "open":{"type":"string","description":"关联打开地址"},
+            "label":{"type":"string","description":"关联标签"},
+            "session_id":{"type":"string","description":"AIDE 会话 ID"},
+            "conclusion":{"type":"string","description":"AIDE 会话关联结论"},
+            "document_paths":{"type":"array","items":{"type":"string"},"description":"关联文档路径"},
+            "choice":{"type":"string","description":"待确认问题的选项"},
+            "question_id":{"type":"string","description":"待确认问题 ID"},
+            "version":{"type":"string","description":"待确认版本"},
+            "submission_id":{"type":"string","description":"回答提交 ID"},
+            "from":{"type":"string","description":"代操作人，通常省略"},
+            "include_deleted":{"type":"boolean","description":"list 是否包含已删除任务"},
+            "status":{"type":"string","description":"list 按任务状态筛选；缺省只列活跃任务"}
+    });
+    fields["acceptance"] = json!({
+        "type":"array",
+        "description":"create 必填至少一条可核对判据，不接受「已完成」这类空话；update 仅 paused 可补",
+        "minItems":1,
+        "items":{"type":"string"}
+    });
+    fields["acceptance_result"] = json!({
+        "type":"array",
+        "description":"verify 必填；text 原样复制验收项原文，evidence 填可回读证据；退回补验按 verification_return",
+        "items":{
             "type":"object","additionalProperties":false,
-            "description":"create 必填；只写输入版本与产物坐标，不写命令、工具、方案、重试",
-            "required":["input","output"],
             "properties":{
-                "executor":{"type":"string","enum":["aide"],"description":"仅明确交给 AIDE 执行的卡使用；不填仍走原执行器"},
-                "input":{"type":"object","additionalProperties":false,
-                    "required":["reference","version"],
-                    "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
-                "output":{"type":"object","additionalProperties":false,
-                    "required":["reference","subject"],
-                    "properties":{
-                        "reference":{"type":"string"},
-                        "subject":{"type":"string","description":"核对的行、条目或字段"},
-                        "store_session":{"type":"object","additionalProperties":false,
-                            "description":"门店场次任务使用；账号只填引用",
-                            "required":["environment","account_ref","organization","store_id","session_id","table_id"],
-                            "properties":{
-                                "environment":{"type":"string"},"account_ref":{"type":"string"},
-                                "organization":{"type":"string"},"store_id":{"type":"string"},
-                                "session_id":{"type":"string"},"table_id":{"type":"string"}
-                            }
+                "text":{"type":"string","description":"验收项原文"},
+                "result":{"type":"string","enum":["pass","fail","unverified"]},
+                "evidence":{"type":"string","description":"验收证据"},
+                "step":{"type":"integer","minimum":0,"description":"对应步骤号；卡片还没有步骤时省略或填 0，按任务级验收落结论"}
+            },
+            "required":["text","result","evidence"]
+        }
+    });
+    fields["dispatch"] = json!({
+        "type":"object","additionalProperties":false,
+        "description":"create 必填；只写输入版本与产物坐标，不写命令、工具、方案、重试",
+        "required":["input","output"],
+        "properties":{
+            "executor":{"type":"string","enum":["aide"],"description":"仅明确交给 AIDE 执行的卡使用；不填仍走原执行器"},
+            "input":{"type":"object","additionalProperties":false,
+                "required":["reference","version"],
+                "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
+            "output":{"type":"object","additionalProperties":false,
+                "required":["reference","subject"],
+                "properties":{
+                    "reference":{"type":"string"},
+                    "subject":{"type":"string","description":"核对的行、条目或字段"},
+                    "store_session":{"type":"object","additionalProperties":false,
+                        "description":"门店场次任务使用；账号只填引用",
+                        "required":["environment","account_ref","organization","store_id","session_id","table_id"],
+                        "properties":{
+                            "environment":{"type":"string"},"account_ref":{"type":"string"},
+                            "organization":{"type":"string"},"store_id":{"type":"string"},
+                            "session_id":{"type":"string"},"table_id":{"type":"string"}
                         }
                     }
                 }
             }
-        });
-        schema["properties"]["receipt"] = json!({
-            "type":"object","additionalProperties":false,
-            "description":"verify 必填，原样复制 show 的 delivery_state.receipt",
-            "required":["dispatch_id","receipt_id"],
-            "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
-        });
-        schema
-    }
+        }
+    });
+    fields["receipt"] = json!({
+        "type":"object","additionalProperties":false,
+        "description":"verify 必填，原样复制 show 的 delivery_state.receipt",
+        "required":["dispatch_id","receipt_id"],
+        "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
+    });
+    fields
+}
 
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        let data = crate::data_dir()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::cli::data_dir(None));
-        execute(&data, args, None)
-    }
-
-    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-        let data = crate::data_dir()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::cli::data_dir(None));
-        execute(&data, args, task_ctx)
-    }
+fn tool_data_dir() -> PathBuf {
+    crate::data_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::cli::data_dir(None))
 }
 
 pub(crate) fn created_id(result: &str) -> Option<String> {
@@ -342,11 +545,15 @@ pub(crate) fn created_id(result: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    let data = crate::data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None));
-    execute_async(&data, args, task_ctx).await
+pub(super) async fn call_async_task(
+    surface: Option<TaskSurface>,
+    args: &Value,
+    task_ctx: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(surface) = surface {
+        surface.check_args(args)?;
+    }
+    execute_async(&tool_data_dir(), args, task_ctx).await
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
@@ -638,7 +845,7 @@ fn note_duplicate(out: &mut Value, duplicate: Option<String>) {
     map.insert(
         "duplicate_hint".into(),
         json!(format!(
-            "同名未完结任务 {id} 仍在进行；先确认它是否需要 resume，避免重复建卡"
+            "同名未完结任务 {id} 仍在进行；确认是否用 rumi_task_control resume 续跑，避免重复建卡"
         )),
     );
 }
@@ -1645,6 +1852,53 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_model_aliases_guard_their_scope_and_preserve_legacy_requests() {
+        let data = temp_data("model-surface");
+        let list = json!({"action": "list", "status": "all"});
+        TaskSurface::Find.check_args(&list).unwrap();
+        assert!(execute(&data, &list, None).is_ok());
+        assert!(TaskSurface::Find
+            .check_args(&json!({"action": "stop"}))
+            .is_err());
+        assert!(TaskSurface::Control
+            .check_args(&json!({"action": "resume", "task_id": "x", "choice": "yes"}))
+            .unwrap_err()
+            .contains("choice"));
+
+        let mut create = json!({
+            "action": "create",
+            "text": "整理文件",
+            "assignee_bot": "copilot",
+            "acceptance": ["reports/orders.csv 首行是 id,name"],
+            "dispatch": {
+                "input": {"reference": "fixtures/orders.csv", "version": "v2"},
+                "output": {"reference": "reports/orders.csv", "subject": "首行"}
+            }
+        });
+        assert!(TaskSurface::Store
+            .check_args(&create)
+            .unwrap_err()
+            .contains("store_session"));
+        create["dispatch"]["output"]["store_session"] = json!({
+            "environment": "test", "account_ref": "account-ref", "organization": "org",
+            "store_id": "store", "session_id": "session", "table_id": "table"
+        });
+        TaskSurface::Store.check_args(&create).unwrap();
+        let Ok(PreparedTask::Mutate(
+            TaskToolRequest::Create {
+                dispatch: Some(dispatch),
+                ..
+            },
+            _,
+        )) = prepare(&data, &create, None)
+        else {
+            panic!("门店建卡没有转为原有建卡请求");
+        };
+        assert_eq!(dispatch.output.store_session.unwrap().session_id, "session");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn executor_hint_uses_title_and_omits_known_prefixes() {

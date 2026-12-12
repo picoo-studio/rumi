@@ -687,7 +687,9 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     };
     ToolRun {
         label,
-        receipt: matches!(name, "rumi_task" | "rumi_note" | "rumi_cron").then(|| {
+        receipt: (crate::agent::tools::task::is_task_tool(name)
+            || matches!(name, "rumi_note" | "rumi_cron"))
+        .then(|| {
             let args = serde_json::json!({
                 "action": arg_str(data, "action"),
                 "task_id": arg_str(data, "task_id"),
@@ -2837,7 +2839,9 @@ impl Rpc {
                     }
                 };
                 let result = body["result"].clone();
-                if requested["data"]["toolName"] == "rumi_task"
+                if requested["data"]["toolName"]
+                    .as_str()
+                    .is_some_and(crate::agent::tools::task::is_create_tool)
                     && requested["data"]["arguments"]["action"] == "create"
                     && result["resultType"] == "success"
                 {

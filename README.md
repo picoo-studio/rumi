@@ -49,7 +49,7 @@
 | 任务卡 Task | 一切活的单位：建卡 → 写步骤 → 执行 → verify → 结案 |
 | Ruminations 页 | 任务／笔记／定时三段的页签，名字来由见上一节 |
 | 两条 lane | 会话负责沟通和编排，不下发文件写入、shell 或 MCP；执行要建卡派给任务 lane |
-| 4 个工作台工具 | `rumi_task`／`rumi_note`／`rumi_plan`／`rumi_bot`；AIDE、定时和设备通道不下发给模型 |
+| 工作台工具 | `rumi_task`（另有找卡、控制、门店入口）／`rumi_note`／`rumi_plan`／`rumi_bot`；AIDE、定时和设备通道不下发给模型 |
 | `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 
 ## 接下来读哪里

@@ -920,7 +920,9 @@ pub(crate) fn apply_verified_results(
         .map(|check| normalize_check(check))
         .collect();
     if checks.is_empty() && !results.is_empty() {
-        return Err("核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task update 补写".into());
+        return Err(
+            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task_control update 补写".into(),
+        );
     }
     for result in &mut results {
         let normalized = normalize_check(&result.text);

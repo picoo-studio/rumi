@@ -950,6 +950,7 @@ fn expand(name: &str) -> Vec<String> {
         "read" | "view" | "read_file" | "cat" | "open" => &["read", "view"],
         "url" | "web_fetch" | "fetch" => &["url"],
         "mcp" => &["mcp"],
+        "rumi_task_find" | "rumi_task_control" | "rumi_task_store" => &["rumi_task"],
         "custom-tool" | "custom_tool" => &["custom-tool"],
         "hook" => &["hook"],
         _ => &[],

@@ -104,7 +104,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "管理执行器身份：duty 写职责正文，rules_scope 定 R- 笔记归属。派单和交接走 rumi_task。"
+        "管理执行器身份：duty 写职责正文，rules_scope 定 R- 笔记归属。改派用 rumi_task_control。"
     }
 
     fn parameters(&self) -> Value {

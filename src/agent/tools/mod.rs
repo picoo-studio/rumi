@@ -109,6 +109,9 @@ fn core_builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(bot::Bot);
     reg.register(task::Task);
+    reg.register(task::TaskSurface::Find);
+    reg.register(task::TaskSurface::Control);
+    reg.register(task::TaskSurface::Store);
     reg.register(plan::Plan);
     reg.register(note::Note);
     reg
@@ -192,7 +195,7 @@ fn advertised_rig_for_session_with_policy(
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
     if lane == Lane::Session {
         tools.retain(|tool| match tool.name().as_str() {
-            "rumi_task" => kind != crate::agent::llm::RECEIPT_REVIEW,
+            name if task::is_task_tool(name) => kind != crate::agent::llm::RECEIPT_REVIEW,
             "read" | "search" | "list" => {
                 matches!(kind, "chat" | crate::agent::llm::RECEIPT_REVIEW)
             }
@@ -221,11 +224,24 @@ fn rig_conversation_tools_cannot_write_even_under_allow_all() {
     };
     assert_eq!(
         names("chat"),
-        ["list", "read", "rumi_task", "search"]
+        [
+            "list",
+            "read",
+            "rumi_task",
+            task::FIND,
+            task::CONTROL,
+            task::STORE,
+            "search"
+        ]
+        .map(str::to_string)
+        .into()
+    );
+    assert_eq!(
+        names("foreground"),
+        ["rumi_task", task::FIND, task::CONTROL, task::STORE]
             .map(str::to_string)
             .into()
     );
-    assert_eq!(names("foreground"), ["rumi_task".to_string()].into());
     assert_eq!(
         names(crate::agent::llm::RECEIPT_REVIEW),
         ["list", "read", "search"].map(str::to_string).into()
@@ -248,7 +264,15 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
         None,
     );
-    let common = ["rumi_task", "rumi_note", "rumi_plan", "rumi_bot"];
+    let common = [
+        "rumi_task",
+        task::FIND,
+        task::CONTROL,
+        task::STORE,
+        "rumi_note",
+        "rumi_plan",
+        "rumi_bot",
+    ];
     let copilot = copilot.as_array().unwrap();
     assert_eq!(copilot.len(), common.len());
     for name in common {
@@ -266,6 +290,55 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         assert_eq!(reply.result_type, "failure");
         assert_eq!(reply.text, format!("未知工具: {name}"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn task_schemas_and_legacy_permissions_reach_both_bridges() {
+    let policy = crate::security::perm::Policy::AllowList {
+        patterns: vec!["rumi_task".to_owned()],
+        shell: None,
+    };
+    let copilot = advertised_for(&policy);
+    let copilot = copilot.as_array().unwrap();
+    let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);
+    assert_eq!(copilot.len(), 4);
+    assert_eq!(rig.len(), copilot.len());
+    for tool in copilot {
+        let name = tool["name"].as_str().unwrap();
+        let definition = rig
+            .iter()
+            .find(|candidate| candidate.name().as_str() == name)
+            .unwrap()
+            .definition();
+        assert_eq!(definition.parameters, tool["parameters"], "{name}");
+        assert!(
+            crate::security::perm::reply(&policy, &json!({"toolName": name}))
+                .denial
+                .is_none()
+        );
+    }
+
+    let schema = &copilot
+        .iter()
+        .find(|tool| tool["name"] == "rumi_task")
+        .unwrap()["parameters"];
+    let branches = schema["oneOf"].as_array().unwrap();
+    let actions: Vec<_> = branches
+        .iter()
+        .map(|branch| branch["properties"]["action"]["enum"][0].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["create", "show", "wait", "verify"]);
+    assert!(
+        branches[0]["properties"]["dispatch"]["properties"]["output"]["properties"]
+            .get("store_session")
+            .is_none()
+    );
+    assert!(branches[2]["properties"].get("receipt").is_none());
+    assert!(branches[3]["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("receipt")));
 }
 
 #[cfg(test)]
@@ -304,8 +377,14 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     };
     let results = (names("chat"), names("foreground"), names("continue"));
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(results.0, ["read", "rumi_task"]);
-    assert_eq!(results.1, ["rumi_task"]);
+    assert_eq!(
+        results.0,
+        ["read", "rumi_task", task::CONTROL, task::FIND, task::STORE]
+    );
+    assert_eq!(
+        results.1,
+        ["rumi_task", task::CONTROL, task::FIND, task::STORE]
+    );
     assert_eq!(results.2, ["search", "shell"]);
 }
 
@@ -923,10 +1002,14 @@ async fn invoke_builtin_async(
     if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
-    let result = match name {
-        "rumi_task" => task::call_async_task(args, task_ctx).await,
+    let surface = match name {
+        "rumi_task" => None,
+        task::FIND => Some(task::TaskSurface::Find),
+        task::CONTROL => Some(task::TaskSurface::Control),
+        task::STORE => Some(task::TaskSurface::Store),
         _ => return invoke(&core_builtin(), &policy, name, args, task_ctx),
     };
+    let result = task::call_async_task(surface, args, task_ctx).await;
     match result {
         Ok(value) => ToolReply::success(text_of(value)),
         Err(error) => ToolReply::failure(error),
@@ -1123,20 +1206,28 @@ mod tool_description_budget_tests {
     use super::*;
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
-    const BUDGET: [(&str, usize, usize); 5] = [
-        ("rumi_task", 282, 282),
+    const BUDGET: [(&str, usize, usize); 8] = [
+        ("rumi_task", 77, 88),
+        (task::FIND, 66, 80),
+        (task::CONTROL, 78, 90),
+        (task::STORE, 61, 76),
         ("rumi_plan", 160, 176),
         ("rumi_note", 271, 288),
         ("rumi_bot", 256, 272),
         ("list", 164, 176),
     ];
 
-    /// 5 个入口描述的总字节上限。
     const TOTAL_BUDGET: usize = 1160;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()),
+            (task::FIND, task::TaskSurface::Find.description().len()),
+            (
+                task::CONTROL,
+                task::TaskSurface::Control.description().len(),
+            ),
+            (task::STORE, task::TaskSurface::Store.description().len()),
             ("rumi_plan", plan::Plan.description().len()),
             ("rumi_note", note::Note.description().len()),
             ("rumi_bot", bot::Bot.description().len()),
@@ -1166,7 +1257,7 @@ mod tool_description_budget_tests {
         let total: usize = measured().iter().map(|(_, b)| *b).sum();
         assert!(
             total <= TOTAL_BUDGET,
-            "5 个描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET"
+            "描述合计 {total} 字节超过上限 {TOTAL_BUDGET}；要加句子先改 TOTAL_BUDGET"
         );
     }
 }

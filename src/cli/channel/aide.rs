@@ -267,7 +267,7 @@ fn bound_task_or_refuse(
 
 fn bound_refusal(task_id: &str, action: &str) -> crate::aide::Error {
     crate::aide::Error::Rejected(format!(
-        "AIDE 会话已挂到任务 {task_id}，不能用 {action}；任务待确认项用 rumi_task.answer，AIDE 追问请由用户在 Ruminations 回复"
+        "AIDE 会话已挂到任务 {task_id}，不能用 {action}；任务待确认项用 rumi_task_control answer，AIDE 追问请由用户在 Ruminations 回复"
     ))
 }
 

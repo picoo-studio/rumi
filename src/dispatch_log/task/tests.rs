@@ -342,7 +342,7 @@ mod verify_without_steps_tests {
             .expect_err("卡上没有验收项应给出补写提示");
         assert_eq!(
             error,
-            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task update 补写"
+            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task_control update 补写"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

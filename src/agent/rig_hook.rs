@@ -264,7 +264,9 @@ impl AgentHook for ObservabilityHook {
 
                 let result = tool_event_result(failed, truncated, elapsed_ms);
                 let action = tool_action_name(&name);
-                let target = if !failed && name == "rumi_task" && tool_arg_action(args) == "create"
+                let target = if !failed
+                    && super::tools::task::is_create_tool(&name)
+                    && tool_arg_action(args) == "create"
                 {
                     super::tools::task::created_id(&raw).map_or_else(
                         || tool_event_target(&name, args),
@@ -652,7 +654,7 @@ pub(crate) fn tool_action_name(name: &str) -> String {
         "rumi_devices" => "查询设备".into(),
         "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
-        "rumi_task" => "管理任务".into(),
+        name if super::tools::task::is_task_tool(name) => "管理任务".into(),
         "rumi_plan" => "更新计划".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
@@ -679,7 +681,7 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "rumi_devices" => "查询设备".into(),
         "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
-        "rumi_task" => "管理任务".into(),
+        name if super::tools::task::is_task_tool(name) => "管理任务".into(),
         "rumi_plan" => "更新计划".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
@@ -859,7 +861,9 @@ pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
         "rumi_aide" => {
             join_action_target(field(&["action"]), field(&["session_id", "title", "query"]))
         }
-        "rumi_task" => join_action_target(field(&["action"]), field(&["task_id", "id"])),
+        name if super::tools::task::is_task_tool(name) => {
+            join_action_target(field(&["action"]), field(&["task_id", "id"]))
+        }
         "rumi_note" => join_action_target(
             field(&["action"]),
             field(&["name", "new_name", "target", "path"]),
