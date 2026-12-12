@@ -48,8 +48,7 @@ enum PendingKind {
 pub(crate) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
-    /// 任务 lane：`rumi_plan` 成功就发 `Ev::Plan` 让 hub 写卡。对话 lane 不走这里——
-    /// 对话的计划由 mid-compact 在补全边界按阈值转卡/刷新，hub 也不收对话会话的计划。
+    /// 只有任务 lane 的 `rumi_plan` 会发 `Ev::Plan` 让 hub 写卡。
     plan_to_hub: bool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
@@ -367,8 +366,7 @@ fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
 
 /// 这一条工具结果要不要作为计划发给 hub。
 ///
-/// 只有任务 lane 的 `rumi_plan` 成功才有值：对话 lane 的计划由 mid-compact 在补全边界
-/// 按阈值转卡/刷新。参数解析不出来按模型写错处理，不回执、不改工具结果。
+/// 参数解析不出来按模型写错处理，不回执、不改工具结果。
 fn plan_update_for(
     name: &str,
     args: &str,

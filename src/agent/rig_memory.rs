@@ -17,13 +17,14 @@ use rig_memory::{
     SUMMARIZATION_SYSTEM_PROMPT,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::agent::archive::Rec;
 use crate::agent::local_model::{
-    ChatConfig, DEFAULT_COMPACT_AT_TOKENS, DEFAULT_CONTEXT_WINDOW_TOKENS,
-    DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
+    chat_completion, ChatConfig, ModelError, DEFAULT_COMPACT_AT_TOKENS,
+    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
 };
-use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI};
+use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI, STOPPED};
 
 const CHECKPOINT_VERSION: u32 = 1;
 
@@ -109,7 +110,7 @@ pub(crate) struct Checkpoint {
 
 pub(crate) struct PreparedContext {
     pub history: Vec<Message>,
-    pub pending: Option<PendingCompact>,
+    pending: Option<PendingCompact>,
     pub history_messages: usize,
     pub checkpoint_hit: bool,
     pub compacted: bool,
@@ -119,15 +120,21 @@ pub(crate) struct PreparedContext {
     pub elapsed_ms: u64,
 }
 
-pub(crate) struct PendingCompact {
+impl PreparedContext {
+    pub(super) fn needs_compaction(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+struct PendingCompact {
     conversation: Conversation,
-    pub(crate) preparation: CompactionPreparation,
+    preparation: CompactionPreparation,
     after_turns: Vec<HistoryTurn>,
     after_offset: usize,
     history_key: String,
 }
 
-pub(crate) struct SummaryPrompts {
+struct SummaryPrompts {
     pub history: (String, String),
     pub turn_prefix: Option<(String, String)>,
 }
@@ -602,9 +609,7 @@ fn messages_of(conversation: &Conversation) -> Vec<Message> {
         .collect()
 }
 
-pub(crate) fn summary_prompts(
-    preparation: &CompactionPreparation,
-) -> Result<SummaryPrompts, String> {
+fn summary_prompts(preparation: &CompactionPreparation) -> Result<SummaryPrompts, String> {
     let spec = summary_spec()?;
     let history_req = summary_request(
         &preparation.to_summarize,
@@ -643,7 +648,58 @@ fn request_parts(request: &rig_core::completion::CompletionRequest) -> (String, 
     (SUMMARIZATION_SYSTEM_PROMPT.to_string(), user)
 }
 
-pub(crate) fn apply_compact(
+pub(super) async fn compact_with_gateway(
+    config: &ChatConfig,
+    cancel: &mut watch::Receiver<bool>,
+    prepared: &mut PreparedContext,
+    checkpoint_dir: Option<&Path>,
+) -> Result<(), String> {
+    let Some(pending) = prepared.pending.as_ref() else {
+        return Ok(());
+    };
+    let prompts = summary_prompts(&pending.preparation)?;
+    let history =
+        summarize_or_cancel(config, cancel, &prompts.history.0, &prompts.history.1).await?;
+    let prefix = match &prompts.turn_prefix {
+        Some((system, user)) => Some(summarize_or_cancel(config, cancel, system, user).await?),
+        None => None,
+    };
+    if !apply_compact(prepared, history, prefix, checkpoint_dir) {
+        return Err("摘要为空或应用失败".into());
+    }
+    Ok(())
+}
+
+async fn summarize_or_cancel(
+    config: &ChatConfig,
+    cancel: &mut watch::Receiver<bool>,
+    system: &str,
+    user: &str,
+) -> Result<String, String> {
+    let messages = serde_json::json!([
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]);
+    let result = tokio::select! {
+        _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+            return Err(STOPPED.into());
+        }
+        result = chat_completion(config, messages) => result,
+    };
+    let text = result.map_err(|error| match error {
+        ModelError::InvalidConfiguration(text) => text,
+        ModelError::GatewayTimedOut { phase, .. } => format!("网关超时：{phase}"),
+        ModelError::HttpStatus(status) => format!("网关 HTTP {status}"),
+        ModelError::InvalidResponse => "网关响应无效".into(),
+        ModelError::ResponseTooLarge => "网关响应过大".into(),
+    })?;
+    if text.trim().is_empty() {
+        return Err("摘要为空".into());
+    }
+    Ok(text)
+}
+
+fn apply_compact(
     prepared: &mut PreparedContext,
     summary: String,
     prefix: Option<String>,
@@ -653,8 +709,6 @@ pub(crate) fn apply_compact(
         return false;
     };
     if summary.trim().is_empty() {
-        prepared.pending = Some(pending);
-        prepared.pending = None;
         return false;
     }
     let merged = match prefix {
@@ -703,48 +757,6 @@ pub(crate) fn apply_compact(
         }
     }
     true
-}
-
-pub(crate) fn estimate_tokens_of_messages(messages: &[Message]) -> u64 {
-    estimate_tokens_of_history(messages)
-}
-
-pub(crate) fn plan_message_compact(
-    settings: MemorySettings,
-    history: &[Message],
-) -> Option<(Conversation, CompactionPreparation)> {
-    let mut conversation = Conversation::new();
-    conversation.extend(history.iter().cloned());
-    let preparation = prepare_compaction(&conversation, settings.keep_recent_tokens, false)?;
-    Some((conversation, preparation))
-}
-
-pub(crate) fn apply_message_compact(
-    conversation: &mut Conversation,
-    preparation: &CompactionPreparation,
-    summary: String,
-    prefix: Option<String>,
-) -> Option<Vec<Message>> {
-    if summary.trim().is_empty() {
-        return None;
-    }
-    let merged = match prefix {
-        Some(_prefix) if preparation.turn_prefix.is_empty() => summary,
-        Some(prefix) if prefix.trim().is_empty() => return None,
-        Some(prefix) => merge_split_turn(&summary, &prefix),
-        None if !preparation.turn_prefix.is_empty() => return None,
-        None => summary,
-    };
-    if merged.trim().is_empty() {
-        return None;
-    }
-    let state = SummaryState {
-        summary: merged,
-        read_files: preparation.files.read_files.clone(),
-        modified_files: preparation.files.modified_files.clone(),
-    };
-    apply_summary(conversation, &preparation.replaces, &state)?;
-    Some(messages_of(conversation))
 }
 
 fn estimate_tokens_of_history(history: &[Message]) -> u64 {

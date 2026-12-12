@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
@@ -13,12 +14,12 @@ use tokio::sync::{mpsc, watch};
 
 use super::gateway_prompt::system_prompt;
 use super::inbox::TurnInboxGuard;
+use super::rig_inbox::{InboxHook, RigInbox};
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::ChatConfig;
-use crate::agent::mid_compact::{summarize_or_cancel, Followups, MidCompactHook};
 use crate::agent::rig_memory::{
-    apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
-    plan_context, summary_prompts, MemorySettings,
+    checkpoint_dir, compact_with_gateway, is_context_overflow, load_checkpoint, load_turns,
+    log_memory, plan_context, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::security::perm::{Lane, PermissionPolicy};
@@ -162,7 +163,7 @@ pub(crate) async fn run(
     };
     // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
     // 计划回执同口径：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
-    let followups = Followups::for_job(opts.source_job_id.clone());
+    let inbox = Arc::new(RigInbox::for_job(opts.source_job_id.clone()));
     let _inbox = TurnInboxGuard(opts.source_job_id.as_deref());
     let checkpoint = data.and_then(|dir| {
         if opts.history_key.is_empty() && opts.asker.is_empty() {
@@ -205,14 +206,7 @@ pub(crate) async fn run(
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools.clone())
-            .add_hook(MidCompactHook::new(
-                config.clone(),
-                settings,
-                cancel.clone(),
-                tx.clone(),
-                opts.rec.clone(),
-                followups.clone(),
-            ))
+            .add_hook(InboxHook::new(Arc::clone(&inbox), tx.clone()))
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
@@ -233,21 +227,20 @@ pub(crate) async fn run(
             checkpoint.clone(),
             overflowed,
         );
-        // 整轮重来时，已插入的追问并入新一轮起始历史，不丢、不重复。
-        prepared.history.extend(followups.take_messages());
+        if prepared.needs_compaction() {
+            let _ = tx.send(Ev::Milestone("正在压缩会话上下文".into())).await;
+            match compact_with_gateway(config, cancel, &mut prepared, ckpt_dir.as_deref()).await {
+                Ok(()) => {}
+                Err(error) if error == STOPPED => return Err(error),
+                Err(error) => crate::log_err_here(&format!("会话上下文压缩失败：{error}")),
+            }
+        }
+        // 压缩会替换起始历史；重试输入在其后追加，保留原文。
+        prepared.history.extend(inbox.take_messages());
         if let Some(feedback) = pending_feedback.take() {
             prepared
                 .history
                 .push(rig_core::message::Message::user(feedback));
-        }
-        if prepared.pending.is_some() {
-            let _ = tx.send(Ev::Milestone("正在压缩会话上下文".into())).await;
-            match compact_with_gateway(config, cancel, &mut prepared, ckpt_dir.as_deref()).await {
-                Ok(()) => {}
-                Err(_) => {
-                    // Keep the already-planned fallback history; do not fail the turn.
-                }
-            }
         }
         prepared.elapsed_ms = started.elapsed().as_millis() as u64;
         log_memory(
@@ -466,28 +459,6 @@ fn handle_unknown_tool_call(
     Some(format!(
         "工具 `{tool_name}` 在当前会话不可用，请不要调用它；改用已可用工具或直接给出无需该工具的回答。"
     ))
-}
-
-async fn compact_with_gateway(
-    config: &ChatConfig,
-    cancel: &mut watch::Receiver<bool>,
-    prepared: &mut crate::agent::rig_memory::PreparedContext,
-    checkpoint_dir: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let Some(pending) = prepared.pending.as_ref() else {
-        return Ok(());
-    };
-    let prompts = summary_prompts(&pending.preparation)?;
-    let history =
-        summarize_or_cancel(config, cancel, &prompts.history.0, &prompts.history.1).await?;
-    let prefix = match &prompts.turn_prefix {
-        Some((system, user)) => Some(summarize_or_cancel(config, cancel, system, user).await?),
-        None => None,
-    };
-    if !apply_compact(prepared, history, prefix, checkpoint_dir) {
-        return Err("摘要为空或应用失败".into());
-    }
-    Ok(())
 }
 
 fn load_key(key_file: &str) -> Result<String, String> {
