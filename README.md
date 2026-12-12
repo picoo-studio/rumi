@@ -88,3 +88,4 @@ cargo test --lib agent  # agent 模块测试
 ## 版本
 
 桌面顶部显示 `Rumi v<包版本>.<7位提交ID>`，构建时从 Git HEAD 写入。`rumi --version` 输出包版本。
+<!-- executor-selftest -->
