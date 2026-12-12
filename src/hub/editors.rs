@@ -3,6 +3,10 @@
 use super::*;
 
 impl Inner {
+    pub(super) fn edit_granted(&self, requester: &str, runner: &str) -> bool {
+        rumi_core::protocol::is_rumi(runner) && self.editors.contains(requester)
+    }
+
     pub(super) fn grant(&mut self, who: &str, name: &str, on: bool) -> String {
         if self.editor.as_deref() != Some(who) {
             self.send_to(

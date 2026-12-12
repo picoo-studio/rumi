@@ -23,6 +23,7 @@ use crate::agent::local_model::{
     GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
     GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
+use crate::security::log_redaction::gateway_log;
 use rumi_core::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
 pub(crate) const STARTUP_FAILED: &str = "llm 未就绪，任务未发送：";
@@ -1747,7 +1748,7 @@ async fn run_gateway_turn(
         return result;
     }
     let request_time = rumi_core::protocol::stamp();
-    let system = crate::agent::rig_loop::system_prompt(&config, &opts);
+    let system = super::gateway_prompt::system_prompt(&config, opts);
     let messages = json!([
         {"role":"system","content":system},
         {"role":"user","content":opts.prompt}
@@ -1762,7 +1763,7 @@ async fn run_gateway_turn(
             }
         }
         Err(GatewayHttpError { error, mut http }) => {
-            let reason = redact_sensitive_log_text(
+            let reason = gateway_log(
                 &http
                     .failure_body
                     .as_ref()
@@ -1800,7 +1801,7 @@ async fn run_gateway_turn(
             };
             rec.section(
                 "http",
-                &redact_sensitive_log_text(&gateway_http_section(
+                &gateway_log(&gateway_http_section(
                     &request_time,
                     http,
                     failure,
@@ -2517,87 +2518,7 @@ fn store_gateway_diag(opts: &Opts, http: &HttpRecord, reason: &str) {
 }
 
 fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
-    rec.section(name, &redact_sensitive_log_text(body));
-}
-
-fn redact_sensitive_log_text(text: &str) -> String {
-    text.lines()
-        .map(redact_sensitive_log_line)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn redact_sensitive_log_line(line: &str) -> String {
-    let mut text = line.to_string();
-    let lower = line.trim_start().to_ascii_lowercase();
-    let header_prefixes = [
-        "authorization:",
-        "proxy-authorization:",
-        "cookie:",
-        "set-cookie:",
-        "x-api-key:",
-        "api-key:",
-        "x-rumi-token:",
-    ];
-    if header_prefixes
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        let name = line.split(':').next().unwrap_or("header");
-        return format!("{name}: [REDACTED]");
-    }
-    text = redact_kv(&text, "api_key=");
-    text = redact_kv(&text, "apikey=");
-    text = redact_kv(&text, "token=");
-    text = redact_kv(&text, "password=");
-    text = redact_kv(&text, "secret=");
-    text = redact_prefix(&text, "Bearer ");
-    text = redact_prefix(&text, "bearer ");
-    text = redact_prefix(&text, "sk-");
-    text = redact_prefix(&text, "ghp_");
-    text = redact_prefix(&text, "github_pat_");
-    text = redact_prefix(&text, "xoxb-");
-    text = redact_prefix(&text, "xoxp-");
-    text
-}
-
-fn redact_kv(input: &str, key: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(index) = rest.find(key) {
-        let (head, tail) = rest.split_at(index);
-        out.push_str(head);
-        out.push_str(key);
-        out.push_str("[REDACTED]");
-        let value = &tail[key.len()..];
-        let cut = value
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, '&' | ',' | '"' | '\'' | ')' | ']'))
-            .unwrap_or(value.len());
-        rest = &value[cut..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn redact_prefix(input: &str, marker: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(index) = rest.find(marker) {
-        let (head, tail) = rest.split_at(index);
-        out.push_str(head);
-        out.push_str(marker);
-        out.push_str("[REDACTED]");
-        let value = &tail[marker.len()..];
-        let cut = value
-            .find(|ch: char| {
-                ch.is_whitespace()
-                    || matches!(ch, '&' | ',' | '"' | '\'' | ')' | ']' | ':' | ';' | '/')
-            })
-            .unwrap_or(value.len());
-        rest = &value[cut..];
-    }
-    out.push_str(rest);
-    out
+    rec.section(name, &gateway_log(body));
 }
 
 fn send_params(sid: &str, opts: &Opts) -> Value {

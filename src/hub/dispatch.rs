@@ -2103,7 +2103,7 @@ impl Inner {
         flags.parent = source.id.clone();
         flags.goal = Some(origin.task.clone());
         flags.images = images;
-        flags.edit = rumi_core::protocol::is_rumi(&source.runner) && self.editors.contains(who);
+        flags.edit = self.edit_granted(who, &source.runner);
         flags.rumi = rumi_core::protocol::is_rumi(&source.runner);
         flags.submission_id = origin.submission_id.clone();
         if let Some(record) = crate::dispatch_log::task::load(&self.data, &origin.id) {
@@ -2576,7 +2576,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
             flags.rumi = rumi_core::protocol::is_rumi(&peer);
-            flags.edit = flags.rumi && self.editors.contains(&from);
+            flags.edit = self.edit_granted(&from, &peer);
             flags.priority = priority;
             flags.resources = resources.clone();
             flags.depends_on = depends_on.clone();
@@ -2612,7 +2612,7 @@ impl Inner {
         flags.task = true;
         flags.managed = true;
         flags.rumi = rumi_core::protocol::is_rumi(&runner);
-        flags.edit = flags.rumi && self.editors.contains(&from);
+        flags.edit = self.edit_granted(&from, &runner);
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
@@ -3078,6 +3078,19 @@ mod relay_record_tests {
             last_prune_ms: 0,
             cron_deferred: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn workspace_edit_grant_applies_only_to_rumi_and_can_be_revoked() {
+        let mut inner = scratch_inner("edit-grant");
+        inner.grant("guest", "guest", true);
+        assert!(!inner.edit_granted("guest", RUMI));
+        inner.grant("smc", "guest", true);
+        assert!(inner.edit_granted("guest", RUMI));
+        assert!(!inner.edit_granted("guest", "copilot"));
+        inner.grant("smc", "guest", false);
+        assert!(!inner.edit_granted("guest", RUMI));
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     #[test]

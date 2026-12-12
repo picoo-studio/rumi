@@ -554,7 +554,7 @@ impl Inner {
             flags.priority = record.priority;
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();
-            flags.edit = rumi_core::protocol::is_rumi(&runner) && self.editors.contains(&asker);
+            flags.edit = self.edit_granted(&asker, &runner);
             let text =
                 crate::dispatch_log::control::resume_prompt(&record.id, &record.goal, "", None);
             if self

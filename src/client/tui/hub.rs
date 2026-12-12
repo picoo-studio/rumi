@@ -4,7 +4,7 @@
 //! 切换失败留在原 hub 并说清原因，不静默降级到链上的下一跳。
 
 use super::*;
-use crate::agent::tools::tailscale::PeerNode;
+use crate::integrations::tailscale::{self, PeerNode};
 use crate::client::device::{HubCandidate, DEFAULT_HUB_PORT};
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -256,7 +256,7 @@ pub(super) fn start_peek(peek: &Arc<Mutex<HubPeek>>, chain: &[HubCandidate]) {
         .name("hub-peek".into())
         .spawn(move || {
             let _done = RunFlag(Arc::clone(&cache));
-            let nodes = crate::agent::tools::tailscale::peer_nodes();
+            let nodes = tailscale::peer_nodes();
             let discovered = nodes.as_deref().unwrap_or_default();
             let mut reach = HashMap::new();
             for (host, port) in peek_targets(&chain, discovered) {

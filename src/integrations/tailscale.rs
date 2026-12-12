@@ -1,3 +1,5 @@
+//! Tailscale CLI adapter for device discovery and connectivity.
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{

@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
+use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
 /// 回给模型的单条工具输出上限（字符）。1M 口径：单张 30 万字节级 PNG 的 base64 就有
@@ -912,131 +913,6 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
-    out
-}
-
-/// 轮次日志只保留脱敏后的短文本：去掉 URL、认证头和常见密钥形态。
-pub(crate) fn sanitize_log_text(text: &str) -> String {
-    text.lines()
-        .map(sanitize_log_line)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn sanitize_log_line(line: &str) -> String {
-    let trimmed = line.trim_start().to_ascii_lowercase();
-    const HEADER_PREFIXES: &[&str] = &[
-        "authorization:",
-        "proxy-authorization:",
-        "cookie:",
-        "set-cookie:",
-        "x-api-key:",
-        "api-key:",
-        "x-rumi-token:",
-        "x-auth-secret:",
-        "token:",
-    ];
-    if HEADER_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
-        let name = line.split(':').next().unwrap_or("header");
-        return format!("{name}: [REDACTED]");
-    }
-    let mut text = redact_urls(line);
-    text = redact_kv(&text, "api_key=");
-    text = redact_kv(&text, "apikey=");
-    text = redact_kv(&text, "token=");
-    text = redact_kv(&text, "password=");
-    text = redact_kv(&text, "secret=");
-    text = redact_kv(&text, "magic_link=");
-    text = redact_prefix(&text, "Bearer ");
-    text = redact_prefix(&text, "bearer ");
-    text = redact_prefix(&text, "sk-");
-    text = redact_prefix(&text, "ghp_");
-    text = redact_prefix(&text, "github_pat_");
-    text = redact_prefix(&text, "xoxb-");
-    text = redact_prefix(&text, "xoxp-");
-    text
-}
-
-fn redact_urls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(len) = url_prefix_len(&text[i..]) {
-            out.push_str("[url]");
-            i += len;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn url_prefix_len(rest: &str) -> Option<usize> {
-    const SCHEMES: &[&str] = &["https://", "http://", "wss://", "ws://"];
-    let lower = rest.to_ascii_lowercase();
-    let scheme = SCHEMES.iter().find(|scheme| lower.starts_with(*scheme))?;
-    let mut end = scheme.len();
-    for (offset, ch) in rest[scheme.len()..].char_indices() {
-        if ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '>') {
-            end = scheme.len() + offset;
-            break;
-        }
-        end = scheme.len() + offset + ch.len_utf8();
-    }
-    Some(end)
-}
-
-fn redact_kv(text: &str, key: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let key_lower = key.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    let mut search = 0;
-    while let Some(pos) = lower[search..].find(&key_lower) {
-        let start = search + pos;
-        out.push_str(&text[last..start + key.len()]);
-        out.push_str("[REDACTED]");
-        let value_start = start + key.len();
-        let mut end = text.len();
-        for (offset, ch) in text[value_start..].char_indices() {
-            if ch.is_ascii_whitespace() || matches!(ch, '&' | '"' | '\'' | ',' | ';') {
-                end = value_start + offset;
-                break;
-            }
-        }
-        last = end;
-        search = end;
-    }
-    out.push_str(&text[last..]);
-    out
-}
-
-fn redact_prefix(text: &str, prefix: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    let mut search = 0;
-    while let Some(pos) = text[search..].find(prefix) {
-        let start = search + pos;
-        out.push_str(&text[last..start + prefix.len()]);
-        out.push_str("[REDACTED]");
-        let value_start = start + prefix.len();
-        let mut end = text.len();
-        for (offset, ch) in text[value_start..].char_indices() {
-            if ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | ',' | ';') {
-                end = value_start + offset;
-                break;
-            }
-        }
-        last = end;
-        search = end;
-    }
-    out.push_str(&text[last..]);
     out
 }
 

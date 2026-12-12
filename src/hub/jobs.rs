@@ -559,8 +559,7 @@ impl Inner {
                 flags.priority = rec.priority;
                 flags.resources = rec.resources.clone();
                 flags.depends_on = rec.depends_on.clone();
-                flags.edit =
-                    rumi_core::protocol::is_rumi(&runner) && self.editors.contains(who.as_str());
+                flags.edit = self.edit_granted(&who, &runner);
                 let scope = if rec.scope == "dm" {
                     Scope::Dm
                 } else {
@@ -1453,7 +1452,7 @@ impl Inner {
         flags.create_spec = dispatch;
         let aide = flags.create_spec.as_ref().and_then(|spec| spec.executor)
             == Some(rumi_core::protocol::TaskExecutor::Aide);
-        flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
+        flags.edit = !chat && self.edit_granted(who, runner);
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
         let submission_id = nid();
@@ -1860,7 +1859,7 @@ impl Inner {
                 parent: parent.clone(),
                 runner: runner.clone(),
                 text,
-                edit: rumi_core::protocol::is_rumi(&runner) && self.editors.contains(who),
+                edit: self.edit_granted(who, &runner),
                 rumi: rumi_core::protocol::is_rumi(&runner),
                 submission_id: answer.submission_id.clone(),
                 to: (record.scope == "dm").then(|| record.runner.clone()),
@@ -2266,8 +2265,7 @@ impl Inner {
                         who.to_string()
                     };
                 let who = asker.as_str();
-                flags.edit =
-                    rumi_core::protocol::is_rumi(&task.runner) && self.editors.contains(who);
+                flags.edit = self.edit_granted(who, &task.runner);
                 let text = crate::dispatch_log::control::resume_prompt(
                     &task.id,
                     goal,
@@ -2474,7 +2472,7 @@ impl Inner {
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();
         }
-        flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who);
+        flags.edit = self.edit_granted(who, runner);
         let last = if task
             .result
             .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)

@@ -491,7 +491,7 @@ impl Inner {
             def.id,
             run.run_id
         );
-        flags.edit = rumi_core::protocol::is_rumi(&runner) && self.editors.contains(&owner);
+        flags.edit = self.edit_granted(&owner, &runner);
         match self.assign(&runner, Scope::Room, &owner, None, text, flags) {
             Some(job_id) => {
                 run.task_id = job_id;

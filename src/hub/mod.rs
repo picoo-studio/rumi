@@ -103,7 +103,7 @@ pub struct Hub {
 
 impl Hub {
     pub async fn shutdown(mut self) {
-        crate::agent::tools::devices::clear_hub_dispatch();
+        crate::device_rpc::clear_hub_dispatch();
         crate::agent::tools::task::clear_hub_dispatch();
         crate::agent::tools::note::clear_hub_dispatch();
         let _ = self.shutdown.send(true);
@@ -321,7 +321,7 @@ pub async fn start_hub(
         .map_err(std::io::Error::other)?;
     {
         let local = Arc::clone(&inner);
-        crate::agent::tools::devices::install_hub_dispatch(Arc::new(
+        crate::device_rpc::install_hub_dispatch(Arc::new(
             move |action, target, text, from| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 loop {

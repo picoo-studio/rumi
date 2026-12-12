@@ -58,6 +58,19 @@ fn auto_spawn_hub_enabled(data: &Path) -> bool {
     }
 }
 
+fn removed_command(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "fix" => "rumi fix 已移除；请改用 rumi_task 工具",
+        "task" => "rumi task 已移除；请改用 rumi_task 工具",
+        "jobs" | "log" => "rumi jobs/log 已移除；请改用 rumi_task 工具",
+        "aide" => "rumi aide 已移除；请在 Ruminations 操作或人工使用 rumi channel aide",
+        "cron" => "rumi cron 已移除；请在 Ruminations /cron 操作或人工使用 rumi channel cron",
+        "prefs" => "rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则",
+        "agent" => "rumi agent 已移除：执行器提示词挂在 bot 上，用 rumi_bot create/update 写 duty 与 rules_scope",
+        _ => return None,
+    })
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if crate::security::perm::in_task_process() {
@@ -94,39 +107,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
     }
-    if raw.first().map(String::as_str) == Some("fix") {
-        return Err("rumi fix 已移除；请改用 rumi_task 工具".into());
+    if let Some(message) = raw.first().and_then(|command| removed_command(command)) {
+        return Err(message.into());
     }
-    if raw.first().map(String::as_str) == Some("aide") {
-        return Err("rumi aide 已移除；请在 Ruminations 操作或人工使用 rumi channel aide".into());
-    }
-    if raw.first().map(String::as_str) == Some("cron") {
-        return Err("rumi cron 已移除；请在 Ruminations /cron 操作或人工使用 rumi channel cron".into());
-    }
-    if raw.first().map(String::as_str) == Some("channel") {
-        return channel::entry(&raw[1..]).await.map_err(Into::into);
-    }
-    if raw.first().map(String::as_str) == Some("task") {
-        return Err("rumi task 已移除；请改用 rumi_task 工具".into());
-    }
-    if raw.first().map(String::as_str) == Some("device") {
-        let code = crate::cli::device::entry(&raw[1..]);
-        std::process::exit(code);
-    }
-    if raw.first().map(String::as_str) == Some("service") {
-        let code = crate::cli::service::entry(&raw[1..]);
-        std::process::exit(code);
-    }
-    if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
-        return Err("rumi jobs/log 已移除；请改用 rumi_task 工具".into());
-    }
-    if raw.first().map(String::as_str) == Some("prefs") {
-        return Err("rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则".into());
-    }
-    if raw.first().map(String::as_str) == Some("agent") {
-        return Err(
-            "rumi agent 已移除：执行器提示词挂在 bot 上，用 rumi_bot create/update 写 duty 与 rules_scope".into(),
-        );
+    match raw.first().map(String::as_str) {
+        Some("channel") => return channel::entry(&raw[1..]).await.map_err(Into::into),
+        Some("device") => std::process::exit(crate::cli::device::entry(&raw[1..]).await),
+        Some("service") => std::process::exit(crate::cli::service::entry(&raw[1..])),
+        _ => {}
     }
     let args = parse_args()?;
     if args.help {

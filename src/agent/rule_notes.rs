@@ -670,7 +670,7 @@ mod tests {
             rule_notes_preamble_max_chars: 12,
             ..ChatConfig::default()
         };
-        let prompt = crate::agent::rig_loop::compose_prompt(&dir, &config, "职责", "rumi");
+        let prompt = crate::agent::gateway_prompt::compose_prompt(&dir, &config, "职责", "rumi");
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(prompt.contains(&format!("### R-Z\n{body}")));

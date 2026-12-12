@@ -4,6 +4,7 @@ pub(crate) mod archive;
 pub(crate) mod backends;
 pub(crate) mod cron_wizard;
 pub(crate) mod followup;
+mod gateway_prompt;
 pub(crate) mod job_loop;
 pub(crate) mod llm;
 pub(crate) mod local_model;

@@ -4,7 +4,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-pub(crate) fn entry(args: &[String]) -> i32 {
+pub(crate) async fn entry(args: &[String]) -> i32 {
     let mut action = "sync";
     let mut subaction = "";
     let mut data: Option<String> = None;
@@ -127,7 +127,7 @@ pub(crate) fn entry(args: &[String]) -> i32 {
                 return 1;
             }
             let dir = crate::cli::data_dir(data.as_deref());
-            let result = crate::agent::tools::devices::device_status(&dir, &device);
+            let result = crate::device_rpc::device_status(&dir, &device).await;
             match result {
                 Ok(result) => {
                     println!("{result}");

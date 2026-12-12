@@ -9,11 +9,9 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod bot;
-pub(crate) mod devices;
 pub(crate) mod list;
 pub(crate) mod note;
 pub(crate) mod plan;
-pub(crate) mod tailscale;
 pub(crate) mod task;
 
 use std::path::Path;

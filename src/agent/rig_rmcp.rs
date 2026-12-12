@@ -73,7 +73,7 @@ impl ServerConfig {
                 .url
                 .as_deref()
                 .and_then(|url| reqwest::Url::parse(url).ok())
-                .is_some_and(|url| crate::links::is_mind(&url))
+                .is_some_and(|url| crate::integrations::mind::matches_endpoint(&url))
     }
 
     fn is_disabled(&self) -> bool {

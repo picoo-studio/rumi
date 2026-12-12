@@ -18,18 +18,18 @@ pub(super) async fn call(args: Value) -> Result<Value, String> {
         .filter(|value| !value.is_empty());
     match target {
         Some(target) => reach_target(target).await,
-        None => crate::agent::tools::devices::list_devices_async().await,
+        None => crate::device_rpc::list_devices().await,
     }
 }
 
 async fn reach_target(target: &str) -> Result<Value, String> {
-    match crate::agent::tools::devices::reach_connection_status_async(target).await {
+    match crate::device_rpc::reach_connection_status(target).await {
         Ok(result) => Ok(json!({"route":"hub","result":result})),
-        Err(error) if crate::agent::tools::devices::is_hub_unconfigured_error(&error) => Err(error),
+        Err(error) if crate::device_rpc::is_hub_unconfigured_error(&error) => Err(error),
         Err(hub_error) => Ok(json!({
             "route":"ssh_fallback",
             "hub_error":hub_error,
-            "result":crate::agent::tools::tailscale::reach_probe(target)?
+            "result":crate::integrations::tailscale::reach_probe(target)?
         })),
     }
 }

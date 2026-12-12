@@ -11,6 +11,7 @@ use rig_core::tool::DynamicTool;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
+use super::gateway_prompt::system_prompt;
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::ChatConfig;
 use crate::agent::mid_compact::{summarize_or_cancel, Followups, MidCompactHook};
@@ -33,74 +34,6 @@ const RIG_MAX_TURNS: usize = usize::MAX;
 const FOREGROUND_MAX_TURNS: usize = 12;
 const FOREGROUND_MAX_SECS: u64 = 180;
 const FOREGROUND_BUDGET_HINT: &str = "交互线到了单轮预算上限，已收口（对话线互斥，继续拖会卡住后面的对话）。这件事建议转成任务跑：rumi_task create，或在输入框直接说「转成任务」。";
-
-/// 人格句：rig 循环与 gateway 回退两条路径共用一份，避免两处硬编码各自漂移。
-/// 写成宏是因为 `concat!` 只吃字面量，无法引用 const。
-macro_rules! preamble_line {
-    () => {
-        "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"
-    };
-}
-
-pub(crate) const PREAMBLE_LINE: &str = preamble_line!();
-
-/// 职责正文：job 带来的优先；其次盘上 `bots/rumi/duty.md`（改盘下一轮即生效）；
-/// 最后退回编译期内嵌，保证没人格文件也能启动。
-pub(crate) fn duty_body(opts: &Opts) -> String {
-    duty_body_in(crate::data_dir().as_deref(), opts)
-}
-
-/// 职责正文的取值顺序：job 带过来的 → 盘上 `bots/{bot}/duty.md` → 内嵌兜底。
-pub(crate) fn duty_body_in(data: Option<&std::path::Path>, opts: &Opts) -> String {
-    let duty = opts.duty.trim();
-    if !duty.is_empty() {
-        return duty.to_string();
-    }
-    let from_disk =
-        data.and_then(|dir| crate::agent::tools::bot::read_duty(dir, rumi_core::protocol::RUMI));
-    match from_disk {
-        Some(text) => text.trim().to_string(),
-        None => crate::agent::tools::bot::EMBEDDED_RUMI_DUTY
-            .trim()
-            .to_string(),
-    }
-}
-
-/// 开场提示：人格句 → 职责正文 → 规则块。rig 循环与 gateway 回退共用一份，
-/// 避免两条路径各自漂移。
-pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
-    compose_prompt(
-        &crate::agent::tools::note::notes_dir(),
-        config,
-        &duty_body(opts),
-        opts.rules_scope.trim(),
-    )
-}
-
-/// 拼装本身：职责正文 → 规则块；`rules_scope` 非空时按执行器收窄规则块，
-/// 空时沿用全局 `rule_notes_scope`（现状）。
-pub(crate) fn compose_prompt(
-    notes: &std::path::Path,
-    config: &ChatConfig,
-    duty: &str,
-    rules_scope: &str,
-) -> String {
-    let mut text = format!("{}\n{}", PREAMBLE_LINE, duty);
-    let mut render = config.rule_notes_opts();
-    let scope = rules_scope.trim().to_ascii_lowercase();
-    if !scope.is_empty() {
-        render.scope = scope;
-    }
-    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let block = crate::agent::rule_notes::preamble_block_with(notes, cap, &render);
-    if !block.is_empty() {
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&block);
-    }
-    text
-}
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     json!({
@@ -471,7 +404,7 @@ impl ToolFace {
     fn mind_document_hint(&mut self, prompt: &str, reader: Option<&ToolName>) -> Option<String> {
         let reader = reader.filter(|name| self.mcp.iter().any(|tool| tool.name() == *name))?;
         let ids: BTreeSet<String> = crate::links::urls(prompt)
-            .filter_map(|url| crate::links::mind_document_id(&url).map(str::to_owned))
+            .filter_map(|url| crate::integrations::mind::document_id(&url).map(str::to_owned))
             .collect();
         if ids.is_empty() {
             return None;
@@ -631,6 +564,7 @@ fn trim_trailing_slash(mut url: Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::gateway_prompt::{compose_prompt, duty_body_in, PREAMBLE_LINE};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

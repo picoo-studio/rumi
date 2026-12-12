@@ -68,7 +68,7 @@ pub(crate) fn connect(
     if local_port == 0 || remote_port == 0 {
         return Err("隧道端口须为 1-65535".into());
     }
-    let destination = crate::agent::tools::tailscale::resolve_destination(target)?;
+    let destination = crate::integrations::tailscale::resolve_destination(target)?;
     let dir = data.join("hub-tunnel");
     std::fs::DirBuilder::new()
         .mode(0o700)
