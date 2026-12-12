@@ -3064,6 +3064,44 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn copilot_text_delivery_passes_in_the_first_job() {
+        let mut inner = scratch_inner("copilot-text-delivery");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        let acceptance = "Copilot 执行器回执中包含字符串「hi」";
+        let created = inner
+            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                text: "只回复 hi".into(),
+                runner: "copilot".into(),
+                to: None,
+                priority: 0,
+                resources: vec![],
+                depends_on: vec![],
+                from: "smc".into(),
+                acceptance: vec![acceptance.into()],
+            })
+            .unwrap();
+        let id = created["task_id"].as_str().unwrap();
+        let job = inner.jobs.get_mut(id).unwrap();
+        job.host = "copilot".into();
+        job.life = Life::Inflight;
+        inner.remember_job(id, "inflight", "");
+        inner.finish_inflight("copilot", id, Phase::Done, "hi".into(), None);
+
+        let card = crate::dispatch_log::task::load(&inner.data, id).unwrap();
+        assert_eq!(card.status, crate::dispatch_log::task::TaskStatus::Done);
+        assert_eq!(card.jobs, [id]);
+        assert_eq!(card.delivery_job, id);
+        assert_eq!(card.delivery_result, "hi");
+        assert_eq!(card.acceptance_result[0].text, acceptance);
+        assert_eq!(card.acceptance_result[0].result, "pass");
+        assert!(card.verification_return().is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn completion_claim_uses_current_receipts_and_preserves_them_in_history() {
         let mut inner = scratch_inner("completion-receipt");
         let answer = "已写入笔记，回读命中。";

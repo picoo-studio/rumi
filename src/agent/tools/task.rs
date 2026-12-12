@@ -1024,6 +1024,7 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
             "acceptance_result": record.acceptance_result,
             "acceptance_stale": record.acceptance_stale,
             "delivery_state": record.delivery_state(),
+            "delivery_result": record.delivery_result,
             "verification_return": record.verification_return(),
             "result": record.result,
             "updated_ms": record.updated_ms

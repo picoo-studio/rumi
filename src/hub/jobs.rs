@@ -2565,6 +2565,14 @@ impl Inner {
         if job.scope != Scope::Room || job.rumi || !job.task || self.reviews.contains_key(&job.id) {
             return;
         }
+        if phase == Phase::Done
+            && self.task_record_for_gate(job).is_some_and(|record| {
+                record.status == crate::dispatch_log::task::TaskStatus::Done
+                    && record.auto_verified_job == job.id
+            })
+        {
+            return;
+        }
         let review_id = self
             .jobs
             .values()

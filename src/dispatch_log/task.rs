@@ -461,6 +461,10 @@ pub struct TaskRecord {
     pub(crate) artifact_write: Option<ArtifactWrite>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) delivery_job: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) delivery_result: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) auto_verified_job: String,
     /// Commit sha reported by executor output (RUMI_COMMIT marker).
     pub commit_sha: String,
     /// Files reported with commit sha.
@@ -1635,6 +1639,54 @@ pub(crate) fn normalize_check(text: &str) -> String {
     out
 }
 
+fn literal_delivery_results(rec: &TaskRecord, ev: &JobEvent) -> Option<Vec<AcceptanceResult>> {
+    if rec.kind != TaskKind::Simple
+        || !rec.steps.is_empty()
+        || rec.acceptance.is_empty()
+        || !rec.acceptance_result.is_empty()
+        || rec.acceptance_stale
+        || rec.verification_repair_attempted
+        || ev.result.trim().is_empty()
+    {
+        return None;
+    }
+    let runner = rumi_core::protocol::device_agent_parts(ev.runner);
+    let runner = runner.as_ref().map_or(ev.runner, |(_, _, name)| name);
+    rec.acceptance
+        .iter()
+        .map(|check| {
+            let check_body = check.trim();
+            let needle = if let Some(needle) = check_body.strip_prefix("执行器回执中包含字符串「")
+            {
+                needle
+            } else {
+                let (name, needle) = check_body.split_once(" 执行器回执中包含字符串「")?;
+                if runner.is_empty() || !name.eq_ignore_ascii_case(runner) {
+                    return None;
+                }
+                needle
+            };
+            let needle = needle.strip_suffix('」')?;
+            if needle.trim().is_empty() || needle.contains(['「', '」']) {
+                return None;
+            }
+            let matched = ev.result.contains(needle);
+            Some(AcceptanceResult {
+                text: check.clone(),
+                result: if matched { "pass" } else { "fail" }.into(),
+                evidence: format!(
+                    "Hub 核对执行回执 {}（{}）：{}字符串 {:?}。",
+                    ev.id,
+                    ev.runner,
+                    if matched { "包含" } else { "未包含" },
+                    needle
+                ),
+                step: 0,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String> {
     for (index, check) in checks.iter().enumerate() {
         let normalized = normalize_check(check);
@@ -2530,9 +2582,25 @@ pub(crate) fn on_job_with_acceptance(
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
+    let mut auto_verified = false;
     if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
         if !ev.review && ev.kind != "review" {
+            if rec.delivery_job != ev.id || !ev.result.is_empty() {
+                rec.delivery_result = ev.result.to_string();
+            }
             rec.delivery_job = ev.id.to_string();
+            if ev.phase == "done"
+                && matches!(ev.kind, "task" | "managed_task")
+                && rec.status == TaskStatus::Running
+            {
+                if let Some(results) = literal_delivery_results(&rec, ev) {
+                    if results.iter().all(|result| result.result == "pass") {
+                        rec.auto_verified_job = ev.id.to_string();
+                    }
+                    rec.acceptance_result = results;
+                    auto_verified = true;
+                }
+            }
         }
         let rows = super::query(
             data,
@@ -2628,6 +2696,20 @@ pub(crate) fn on_job_with_acceptance(
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
         return None;
+    }
+    if auto_verified {
+        append_log(
+            data,
+            &rec.id,
+            "verify",
+            None,
+            ev.id,
+            &format!(
+                "Hub 核对原始回执 {} 项；任务状态 {}",
+                rec.acceptance_result.len(),
+                rec.status.as_str()
+            ),
+        );
     }
     // 每轮收尾多写一次：把本轮做完的折进 result 的「已做」，steps 只留没做的。
     // 写回失败只记日志——本轮终态已经落好，不因折写失败回退或阻塞。
@@ -4179,6 +4261,38 @@ mod verification_repair_loop_tests {
             result: "pass".into(),
             evidence: "证据".into(),
             step: 0,
+        }
+    }
+
+    #[test]
+    fn delivery_keeps_original_output_without_bypassing_other_checks() {
+        for (tag, runner, output, extra, expected) in [
+            ("mismatch", "copilot", "bye", None, "fail"),
+            ("wrong-runner", "rumi", "hi", None, "unverified"),
+            ("mixed", "copilot", "hi", Some("检查变更范围"), "unverified"),
+        ] {
+            let dir = scratch(tag);
+            let id = "1a26939c8f4-1079";
+            let mut card = base_card(id);
+            card.acceptance = vec!["Copilot 执行器回执中包含字符串「hi」".into()];
+            card.acceptance.extend(extra.map(str::to_string));
+            save(&dir, &card).unwrap();
+            let card = on_job(
+                &dir,
+                &JobEvent {
+                    id,
+                    runner,
+                    phase: "done",
+                    kind: "managed_task",
+                    result: output,
+                    ..JobEvent::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(card.status, TaskStatus::Paused, "{tag}");
+            assert_eq!(card.acceptance_result[0].result, expected, "{tag}");
+            assert_eq!(load(&dir, id).unwrap().delivery_result, output, "{tag}");
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
