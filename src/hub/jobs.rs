@@ -3981,8 +3981,7 @@ impl Inner {
             if readbacks.is_empty() {
                 return Err("本轮没有成功回读文件".into());
             }
-            let mut results: Vec<AcceptanceResult> = serde_json::from_str(text.trim())
-                .map_err(|_| "复核未返回有效的逐项 JSON 结论".to_string())?;
+            let mut results: Vec<AcceptanceResult> = parse_receipt_review_results(text)?;
             validate_acceptance_results(&results)?;
             let pending = pending_receipt_checks(&record);
             if results.len() != pending.len()
@@ -4377,6 +4376,105 @@ impl Inner {
     }
 }
 
+fn parse_receipt_review_results(
+    text: &str,
+) -> Result<Vec<rumi_core::protocol::AcceptanceResult>, String> {
+    let text = text.trim();
+    if let Ok(results) = serde_json::from_str::<Vec<rumi_core::protocol::AcceptanceResult>>(text) {
+        return Ok(results);
+    }
+
+    let mut candidates: Vec<&str> = Vec::new();
+    collect_receipt_review_json_candidates(text, &mut candidates);
+    for candidate in candidates {
+        if let Ok(results) =
+            serde_json::from_str::<Vec<rumi_core::protocol::AcceptanceResult>>(candidate.trim())
+        {
+            return Ok(results);
+        }
+    }
+    Err(format!(
+        "复核未返回有效的逐项 JSON 结论；复核输出前300字符：{}",
+        crate::clip_head(text, 300)
+    ))
+}
+
+fn collect_receipt_review_json_candidates<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let body = &rest[(open + 3)..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        let block = strip_json_fence_lang(&body[..close]);
+        if !block.trim().is_empty() {
+            out.push(block);
+        }
+        rest = &body[(close + 3)..];
+    }
+
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find('[') {
+        let start = from + rel;
+        let Some(end) = matching_json_array_end(text, start) else {
+            break;
+        };
+        out.push(&text[start..=end]);
+        from = end.saturating_add(1);
+        if from >= text.len() {
+            break;
+        }
+    }
+}
+
+fn strip_json_fence_lang(block: &str) -> &str {
+    let block = block.trim_start_matches('\r').trim_start_matches('\n');
+    let Some(line_end) = block.find('\n') else {
+        return block;
+    };
+    let (first, rest) = block.split_at(line_end);
+    if first.trim().eq_ignore_ascii_case("json") {
+        rest.trim_start_matches('\r').trim_start_matches('\n')
+    } else {
+        block
+    }
+}
+
+fn matching_json_array_end(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn unsettled_card_report(record: &crate::dispatch_log::task::TaskRecord) -> String {
     let status = record.status.as_str();
     if record.awaiting_receipt_review() {
@@ -4391,6 +4489,45 @@ fn unsettled_card_report(record: &crate::dispatch_log::task::TaskRecord) -> Stri
         "本轮未结案：{}（{status}）｜{reason}｜引用：{reference}",
         record.id
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_receipt_review_results_accepts_plain_json_array() {
+        let text = r#"[{"text":"a","result":"pass","evidence":"/tmp/a"}]"#;
+        let parsed = parse_receipt_review_results(text).expect("plain json should parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "a");
+        assert_eq!(parsed[0].result, "pass");
+    }
+
+    #[test]
+    fn parse_receipt_review_results_accepts_fenced_json_array() {
+        let text = "说明\n```json\n[{\"text\":\"a\",\"result\":\"fail\",\"evidence\":\"/tmp/a\"}]\n```\n结束";
+        let parsed = parse_receipt_review_results(text).expect("fenced json should parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].result, "fail");
+    }
+
+    #[test]
+    fn parse_receipt_review_results_accepts_json_with_prefix_and_suffix() {
+        let text =
+            "先说明：以下是复核结果\n[{\"text\":\"a\",\"result\":\"unverified\",\"evidence\":\"未回读\"}]\n以上。";
+        let parsed = parse_receipt_review_results(text).expect("prefixed json should parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].result, "unverified");
+    }
+
+    #[test]
+    fn parse_receipt_review_results_error_includes_output_excerpt() {
+        let text = "不是 JSON";
+        let err = parse_receipt_review_results(text).expect_err("invalid text should fail");
+        assert!(err.contains("复核未返回有效的逐项 JSON 结论"));
+        assert!(err.contains("复核输出前300字符：不是 JSON"));
+    }
 }
 
 /// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。
