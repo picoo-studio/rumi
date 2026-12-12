@@ -24,6 +24,22 @@ fn task_checkpoint_round_trips_legacy_card_shape() {
     }
 }
 
+#[test]
+fn saved_task_with_retired_dispatch_field_still_deserializes() {
+    let record: TaskRecord = serde_json::from_value(serde_json::json!({
+        "id": "legacy",
+        "dispatch_spec": {
+            "input": {"reference": "source", "version": "v1"},
+            "output": {"reference": "report", "subject": "rows", "store_session": {}}
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(record).unwrap()["dispatch_spec"]["output"],
+        serde_json::json!({"reference": "report", "subject": "rows"})
+    );
+}
+
 #[cfg(test)]
 mod card_goal_max_chars_tests {
     use super::{card_goal_max_chars, split_suggestion, DEFAULT_CARD_GOAL_MAX_CHARS};
@@ -342,7 +358,7 @@ mod verify_without_steps_tests {
             .expect_err("卡上没有验收项应给出补写提示");
         assert_eq!(
             error,
-            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task_control update 补写"
+            "核对结果包含未约定验收项：该卡验收 0 项，请先为原卡补写验收项"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

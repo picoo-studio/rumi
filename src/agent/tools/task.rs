@@ -14,23 +14,8 @@ use crate::client::device::{rpc_target, HubCandidate};
 
 pub struct Task;
 
-pub(crate) const FIND: &str = "rumi_task_find";
-pub(crate) const CONTROL: &str = "rumi_task_control";
-pub(crate) const STORE: &str = "rumi_task_store";
-
 pub(crate) fn is_task_tool(name: &str) -> bool {
-    matches!(name, "rumi_task" | FIND | CONTROL | STORE)
-}
-
-pub(crate) fn is_create_tool(name: &str) -> bool {
-    matches!(name, "rumi_task" | STORE)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum TaskSurface {
-    Find,
-    Control,
-    Store,
+    name == "rumi_task"
 }
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -141,9 +126,7 @@ impl Action {
             "start" => Ok(Self::Start),
             "verify" => Ok(Self::Verify),
             other => Err(format!(
-                "未知 action: {other}；可用 action: create/list/board/show/wait/reassign/\
-                 update/link/answer/pause/stop/delete/resume/start/verify。\
-                 本工具没有 continue/send：续跑用 resume 或 start，补充说明用 update"
+                "未知 action: {other}；请使用 create/show/wait/verify"
             )),
         }
     }
@@ -250,7 +233,12 @@ impl Tool for Task {
     fn parameters(&self) -> Value {
         let fields = task_fields();
         action_schema([
-            create_schema(&fields, false),
+            action_branch(
+                &fields,
+                &["create"],
+                &["text", "assignee_bot", "dispatch", "acceptance"],
+                &["priority", "resources", "depends_on", "to", "from"],
+            ),
             action_branch(&fields, &["show"], &["task_id"], &["detail", "offset"]),
             action_branch(&fields, &["wait"], &["task_id"], &[]),
             action_branch(
@@ -268,132 +256,6 @@ impl Tool for Task {
 
     fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
         // Only narrow the advertised schema; older sessions still send every action here.
-        execute(&tool_data_dir(), args, task_ctx)
-    }
-}
-
-impl TaskSurface {
-    fn branches(self) -> &'static [ActionFields] {
-        match self {
-            Self::Find => &[
-                (&["list"], &[], &["limit", "status", "include_deleted"]),
-                (&["board"], &[], &["done_limit"]),
-            ],
-            Self::Control => &[
-                (
-                    &["reassign"],
-                    &["task_id", "assignee_bot"],
-                    &["text", "from"],
-                ),
-                (
-                    &["update"],
-                    &["task_id"],
-                    &["priority", "resources", "depends_on", "acceptance", "from"],
-                ),
-                (
-                    &["link"],
-                    &["task_id", "kind"],
-                    &[
-                        "reference",
-                        "open",
-                        "label",
-                        "session_id",
-                        "conclusion",
-                        "document_paths",
-                    ],
-                ),
-                (
-                    &["answer"],
-                    &["task_id"],
-                    &[
-                        "choice",
-                        "text",
-                        "question_id",
-                        "version",
-                        "submission_id",
-                        "from",
-                    ],
-                ),
-                (&["stop"], &["task_id"], &["text", "from"]),
-                (
-                    &["pause", "delete", "resume", "start"],
-                    &["task_id"],
-                    &["from"],
-                ),
-            ],
-            Self::Store => &[CREATE_FIELDS],
-        }
-    }
-
-    fn check_args(self, args: &Value) -> Result<(), String> {
-        let Some(args) = args.as_object() else {
-            return Err(format!("{} 参数必须是 JSON 对象", self.name()));
-        };
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let &(_, required, optional) = self
-            .branches()
-            .iter()
-            .find(|(actions, _, _)| actions.contains(&action))
-            .ok_or_else(|| format!("{} 不支持 action：请按工具参数选择动作", self.name()))?;
-        for key in args.keys() {
-            if key != "action"
-                && !required.contains(&key.as_str())
-                && !optional.contains(&key.as_str())
-            {
-                return Err(format!("{} 当前动作不接受参数 {key}", self.name()));
-            }
-        }
-        if matches!(self, Self::Store)
-            && !args
-                .get("dispatch")
-                .is_some_and(|dispatch| dispatch["output"]["store_session"].is_object())
-        {
-            return Err("门店卡需要 dispatch.output.store_session".into());
-        }
-        Ok(())
-    }
-}
-
-impl Tool for TaskSurface {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Find => FIND,
-            Self::Control => CONTROL,
-            Self::Store => STORE,
-        }
-    }
-
-    fn description(&self) -> &'static str {
-        match self {
-            Self::Find => "没有卡号时列任务（list）或看分组看板（board）。",
-            Self::Control => "管理已有任务：改派、补写、关联、回应确认及运行控制。",
-            Self::Store => "建门店场次任务卡；查询和验收仍用 rumi_task。",
-        }
-    }
-
-    fn parameters(&self) -> Value {
-        let fields = task_fields();
-        if matches!(self, Self::Store) {
-            return create_schema(&fields, true);
-        }
-        action_schema(
-            self.branches()
-                .iter()
-                .map(|&(actions, required, optional)| {
-                    action_branch(&fields, actions, required, optional)
-                }),
-        )
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        self.call_task(args, None)
-    }
-
-    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-        self.check_args(args)?;
         execute(&tool_data_dir(), args, task_ctx)
     }
 }
@@ -420,61 +282,22 @@ fn action_branch(fields: &Value, actions: &[&str], required: &[&str], optional: 
     json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
 }
 
-type ActionFields = (
-    &'static [&'static str],
-    &'static [&'static str],
-    &'static [&'static str],
-);
-
-const CREATE_FIELDS: ActionFields = (
-    &["create"],
-    &["text", "assignee_bot", "dispatch", "acceptance"],
-    &["priority", "resources", "depends_on", "to", "from"],
-);
-
-fn create_schema(fields: &Value, store: bool) -> Value {
-    let (actions, required, optional) = CREATE_FIELDS;
-    let mut schema = action_branch(fields, actions, required, optional);
-    let output = &mut schema["properties"]["dispatch"]["properties"]["output"];
-    if store {
-        output["required"] = json!(["reference", "subject", "store_session"]);
-    } else if let Some(properties) = output["properties"].as_object_mut() {
-        properties.remove("store_session");
-    }
-    schema
-}
-
 fn task_fields() -> Value {
     let mut fields = json!({
             "task_id":{"type":"string","description":"任务 ID"},
             "detail":{"type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],"description":"仅 show：默认返回短摘要；按指定字段分页读原文或历史"},
             "offset":{"type":"integer","minimum":0,"description":"仅 show 且带 detail 时使用：首段省略，续读用回执的 next_offset"},
-            "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
-            "assignee_bot":{"type":"string","description":"create/reassign 必填：按任务路由选择执行器；Copilot CLI 用 copilot"},
+            "text":{"type":"string","description":"任务正文"},
+            "assignee_bot":{"type":"string","description":"按任务路由选择执行器；Copilot CLI 用 copilot"},
             "to":{"type":"string","description":"可选私信目标"},
             "priority":{"type":"integer","description":"任务优先级"},
             "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
             "depends_on":{"type":"array","items":{"type":"string"},"description":"前置任务"},
-            "limit":{"type":"integer","minimum":1,"description":"列表数量上限"},
-            "done_limit":{"type":"integer","minimum":1,"description":"看板已完成数量上限"},
-            "kind":{"type":"string","description":"关联类型，如 aide、note 或 pr"},
-            "reference":{"type":"string","description":"关联对象名称或 ID"},
-            "open":{"type":"string","description":"关联打开地址"},
-            "label":{"type":"string","description":"关联标签"},
-            "session_id":{"type":"string","description":"AIDE 会话 ID"},
-            "conclusion":{"type":"string","description":"AIDE 会话关联结论"},
-            "document_paths":{"type":"array","items":{"type":"string"},"description":"关联文档路径"},
-            "choice":{"type":"string","description":"待确认问题的选项"},
-            "question_id":{"type":"string","description":"待确认问题 ID"},
-            "version":{"type":"string","description":"待确认版本"},
-            "submission_id":{"type":"string","description":"回答提交 ID"},
-            "from":{"type":"string","description":"代操作人，通常省略"},
-            "include_deleted":{"type":"boolean","description":"list 是否包含已删除任务"},
-            "status":{"type":"string","description":"list 按任务状态筛选；缺省只列活跃任务"}
+            "from":{"type":"string","description":"代操作人，通常省略"}
     });
     fields["acceptance"] = json!({
         "type":"array",
-        "description":"create 必填至少一条可核对判据，不接受「已完成」这类空话；update 仅 paused 可补",
+        "description":"至少一条可核对判据，不接受「已完成」这类空话",
         "minItems":1,
         "items":{"type":"string"}
     });
@@ -505,16 +328,7 @@ fn task_fields() -> Value {
                 "required":["reference","subject"],
                 "properties":{
                     "reference":{"type":"string"},
-                    "subject":{"type":"string","description":"核对的行、条目或字段"},
-                    "store_session":{"type":"object","additionalProperties":false,
-                        "description":"门店场次任务使用；账号只填引用",
-                        "required":["environment","account_ref","organization","store_id","session_id","table_id"],
-                        "properties":{
-                            "environment":{"type":"string"},"account_ref":{"type":"string"},
-                            "organization":{"type":"string"},"store_id":{"type":"string"},
-                            "session_id":{"type":"string"},"table_id":{"type":"string"}
-                        }
-                    }
+                    "subject":{"type":"string","description":"核对的行、条目或字段"}
                 }
             }
         }
@@ -545,14 +359,7 @@ pub(crate) fn created_id(result: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(super) async fn call_async_task(
-    surface: Option<TaskSurface>,
-    args: &Value,
-    task_ctx: Option<&str>,
-) -> Result<Value, String> {
-    if let Some(surface) = surface {
-        surface.check_args(args)?;
-    }
+pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     execute_async(&tool_data_dir(), args, task_ctx).await
 }
 
@@ -845,7 +652,7 @@ fn note_duplicate(out: &mut Value, duplicate: Option<String>) {
     map.insert(
         "duplicate_hint".into(),
         json!(format!(
-            "同名未完结任务 {id} 仍在进行；确认是否用 rumi_task_control resume 续跑，避免重复建卡"
+            "同名未完结任务 {id} 仍在进行；请回到原卡确认是否续跑，避免重复建卡"
         )),
     );
 }
@@ -1854,19 +1661,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_model_aliases_guard_their_scope_and_preserve_legacy_requests() {
-        let data = temp_data("model-surface");
-        let list = json!({"action": "list", "status": "all"});
-        TaskSurface::Find.check_args(&list).unwrap();
-        assert!(execute(&data, &list, None).is_ok());
-        assert!(TaskSurface::Find
-            .check_args(&json!({"action": "stop"}))
-            .is_err());
-        assert!(TaskSurface::Control
-            .check_args(&json!({"action": "resume", "task_id": "x", "choice": "yes"}))
-            .unwrap_err()
-            .contains("choice"));
+    fn task_legacy_list_requests_still_work() {
+        let data = temp_data("legacy-list");
+        assert!(execute(&data, &json!({"action": "list", "status": "all"}), None).is_ok());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
+    #[test]
+    fn task_create_rejects_retired_dispatch_field() {
+        let data = temp_data("generic-create");
         let mut create = json!({
             "action": "create",
             "text": "整理文件",
@@ -1877,26 +1680,20 @@ mod tests {
                 "output": {"reference": "reports/orders.csv", "subject": "首行"}
             }
         });
-        assert!(TaskSurface::Store
-            .check_args(&create)
+        assert!(matches!(
+            prepare(&data, &create, None),
+            Ok(PreparedTask::Mutate(
+                TaskToolRequest::Create {
+                    dispatch: Some(_),
+                    ..
+                },
+                _,
+            ))
+        ));
+        create["dispatch"]["output"]["store_session"] = json!({});
+        assert!(execute(&data, &create, None)
             .unwrap_err()
-            .contains("store_session"));
-        create["dispatch"]["output"]["store_session"] = json!({
-            "environment": "test", "account_ref": "account-ref", "organization": "org",
-            "store_id": "store", "session_id": "session", "table_id": "table"
-        });
-        TaskSurface::Store.check_args(&create).unwrap();
-        let Ok(PreparedTask::Mutate(
-            TaskToolRequest::Create {
-                dispatch: Some(dispatch),
-                ..
-            },
-            _,
-        )) = prepare(&data, &create, None)
-        else {
-            panic!("门店建卡没有转为原有建卡请求");
-        };
-        assert_eq!(dispatch.output.store_session.unwrap().session_id, "session");
+            .contains("unknown field `store_session`"));
         std::fs::remove_dir_all(&data).unwrap();
     }
 

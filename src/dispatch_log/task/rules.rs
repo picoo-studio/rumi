@@ -216,17 +216,7 @@ pub(crate) fn validate_dispatch_spec(
         ("output.reference", &spec.output.reference),
         ("output.subject", &spec.output.subject),
     ];
-    let store_fields = spec.output.store_session.as_ref().map(|target| {
-        [
-            ("output.store_session.environment", &target.environment),
-            ("output.store_session.account_ref", &target.account_ref),
-            ("output.store_session.organization", &target.organization),
-            ("output.store_session.store_id", &target.store_id),
-            ("output.store_session.session_id", &target.session_id),
-            ("output.store_session.table_id", &target.table_id),
-        ]
-    });
-    for (field, value) in fields.into_iter().chain(store_fields.into_iter().flatten()) {
+    for (field, value) in fields {
         if value.chars().any(char::is_control)
             || matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -920,9 +910,7 @@ pub(crate) fn apply_verified_results(
         .map(|check| normalize_check(check))
         .collect();
     if checks.is_empty() && !results.is_empty() {
-        return Err(
-            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task_control update 补写".into(),
-        );
+        return Err("核对结果包含未约定验收项：该卡验收 0 项，请先为原卡补写验收项".into());
     }
     for result in &mut results {
         let normalized = normalize_check(&result.text);

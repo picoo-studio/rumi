@@ -10,6 +10,20 @@ pub(super) const VERIFY_REPAIR_INSTRUCTION: &str =
     "修复指令：退回后先用工具补验，再按卡上 acceptance 提交 verify；未通过的验收项必须提供新证据，不能只重抄验收原文";
 pub(super) const VERIFY_ESCALATE_THRESHOLD: u32 = 2;
 
+// Ignore retired data in saved records without accepting it on new requests.
+fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<rumi_core::protocol::TaskDispatchSpec>, D::Error> {
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    if let Some(output) = value
+        .get_mut("output")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        output.remove("store_session");
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -432,7 +446,11 @@ pub struct TaskRecord {
     pub acceptance_result: Vec<AcceptanceResult>,
     /// 塞种子后旧结论仍保留可核对，但已不覆盖新要求：标 stale，下一次 verify 清掉。
     pub acceptance_stale: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_saved_dispatch",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) dispatch_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) dispatch_id: String,

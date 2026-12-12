@@ -1284,19 +1284,6 @@ pub struct TaskInputBaseline {
 pub struct TaskOutputLocation {
     pub reference: String,
     pub subject: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub store_session: Option<TaskStoreSession>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskStoreSession {
-    pub environment: String,
-    pub account_ref: String,
-    pub organization: String,
-    pub store_id: String,
-    pub session_id: String,
-    pub table_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

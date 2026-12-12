@@ -468,13 +468,13 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和调度字段。`log/task` 保存任务现状，`log/jobs` 保存执行批次，`hist.json` 保存会话历史；批次查询优先取完整的执行终态，缺行、不完整或有更新的旧历史才参与恢复。旧文件无需迁移。
 
-例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`。门店场次用 `rumi_task_store create`，在 `output.store_session` 指定 `environment`、`account_ref`、`organization`、`store_id`、`session_id` 和 `table_id`；账号只填引用。旧卡不补造历史回执，改派时启用新批次门禁。
+例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`。旧卡不补造历史回执，改派时启用新批次门禁。
 
-**最常见的死结**：卡上 `acceptance` 为空 → verify 永远无从比对 → 只能以 paused 收场。补写入口：`rumi_task_control update` 带 `acceptance`，**只在 `Paused` 状态可补**，上限 5 条。
+**最常见的死结**：卡上 `acceptance` 为空 → verify 无从比对。请先为原卡补写验收项，**只在 `Paused` 状态可补**，上限 5 条。
 
 `rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
 
-没卡号先用 `rumi_task_find list` 或 `board` 找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须显式指定 `assignee_bot`（Copilot CLI 用 `copilot`），回执会给出选中的执行器。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
+没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须显式指定 `assignee_bot`（Copilot CLI 用 `copilot`），回执会给出选中的执行器。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
 
 新收到非 Rumi 执行器的有效回执且验收缺证据时，Hub 自动排一次独立只读复核，不重跑原任务。自动复核需要启用 Rig 循环，遵循会话工具权限，只能读文件、搜索或列目录；核对结果须引用本轮成功回读的文件，且仍对应当前回执和验收项。不能确认时保留阻塞并在卡上记明原因，不自动重试。可在卡片追问栏发送 `/verify` 手动复核；若 Rumi 本身是执行器，须由其他独立验收方复核。执行前留存可回读的基线，证据要随回执或持久产物交付，不要只引用临时文件。
 
@@ -487,9 +487,6 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 | 工具 | 管什么 |
 |---|---|
 | `rumi_task` | 主链路：`create`、`show`、`wait`、`verify`；每个动作只声明自身参数 |
-| `rumi_task_find` | 无卡号时用 `list` 或 `board` 找卡 |
-| `rumi_task_control` | 改派、补写、关联、回答确认、暂停、停止、删除、恢复或开始 |
-| `rumi_task_store` | 门店场次建卡；查卡、等待、验收仍用 `rumi_task` |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_bot` | bot 身份、职责和规则范围 |
@@ -503,9 +500,9 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 | **会话 lane**（chat／foreground） | Rig 按权限开放任务工具；普通聊天还可 `read`／`search`／`list`。Copilot 对话不下发工具 | 无 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-原先通过 `rumi_task` 调用的找卡、控制和门店建卡请求仍可执行，但不再出现在主工具的 schema 中；新调用方使用对应入口，无需迁移历史卡或回执。
+任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话通过 `rumi_task` 提交的找卡与控制请求仍兼容；历史卡和回执无需迁移。
 
-会话仍会压缩上下文，不再按时长自动转卡。需要执行时显式建卡；要换执行者用 `rumi_task_control reassign`，可用 `text` 附交接说明。旧自动复审不再派发，历史回执保留；补验走原卡。Copilot 工具桥使用 v3，不再处理 v2 `tool.call`。旧 `rumi_bot` 会话与消息不再读写，不删除存量文件。
+会话仍会压缩上下文，不再按时长自动转卡。需要执行时显式建卡；要换执行者就在原卡发 `/reassign`。旧自动复审不再派发，历史回执保留；补验走原卡。Copilot 工具桥使用 v3，不再处理 v2 `tool.call`。旧 `rumi_bot` 会话与消息不再读写，不删除存量文件。
 
 同一发起人、同一房间或私信、同一执行者的文本追问，优先插入当前 Rig 会话的下一次推理，不另起并行轮次。当前轮结束前未确认注入的追问合并续接一次；带图消息保留原图，等同一会话空闲后再执行。
 
@@ -542,7 +539,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 ### 4.8 AIDE 桥
 
 - 建卡时在原有 `dispatch.input` / `dispatch.output` 旁设置 `"executor":"aide"`。该卡由配置了 AIDE 的 runner 执行，不调用本地模型。runner 创建会话后等 Hub 落盘确认才首发；续跑复用登记的执行会话，仅在本机缺少发送记录时重建并改绑。远端执行需要 Hub 和 runner 均升级。
-- `rumi_task_control link`（`kind=aide`）只登记资料会话、结论和文档坐标，不会把它切成新卡的执行会话，也不会发送消息。结果仍由 Hub 按任务验收规则处理；Rumi 的任务确认用 `rumi_task_control answer`。
+- 关联资料会话只登记会话、结论和文档坐标，不会把它切成新卡的执行会话，也不会发送消息。结果仍由 Hub 按任务验收规则处理；Rumi 的任务确认在原卡回答。
 - 人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡。任务 runner 不自动上传本地附件、不接受内联图片；请提供 AIDE 工作区资料坐标。AIDE 自己的待确认项不会自动转成 Rumi 任务确认；它和远端停止仍由人工通道处理。
 - `upload` 接收 `local_path`，把 Rumi 当前工作目录内的普通文件上传到已配置的 AIDE 工作区，不发消息。上限 20 MiB，不接受隐藏路径；回执包含 `attachment`、`bytes` 和服务端返回的 `file_id`（若有），把 `attachment` 放入 `send.attachments` 即可。
 - `send` 的 `attachments` 可传 `{"type":"file","path":"docs/report.csv"}`（AIDE 工作区已有文件）或 `{"type":"image","url":"https://example.com/preview.png"}`（AIDE 可访问的图片），可省略 `text`。这不会上传本机文件。
@@ -606,7 +603,7 @@ rumi config show/migrate
 
 按顺序查：
 
-1. 卡上 `acceptance` 是否为空 → 空则 verify 无从比对，先补（`rumi_task_control update` 带 `acceptance`，仅 `Paused` 可补）。
+1. 卡上 `acceptance` 是否为空 → 空则 verify 无从比对，先为原卡补写（仅 `Paused` 可补）。
 2. `acceptance_result[].text` 是否与卡上**原文逐字一致** → 差一个字就报「核对结果包含未约定验收项」。
 3. `steps` 是否为空数组而步骤只写进 `goal` 文本 → cron 建卡的历史问题；步骤只能由 `rumi_plan` 产生。
 

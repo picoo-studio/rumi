@@ -2842,7 +2842,7 @@ impl Rpc {
                 let result = body["result"].clone();
                 if requested["data"]["toolName"]
                     .as_str()
-                    .is_some_and(crate::agent::tools::task::is_create_tool)
+                    .is_some_and(crate::agent::tools::task::is_task_tool)
                     && requested["data"]["arguments"]["action"] == "create"
                     && result["resultType"] == "success"
                 {
