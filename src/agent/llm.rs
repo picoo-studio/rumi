@@ -292,7 +292,7 @@ pub struct Opts {
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub task_id: Option<String>,
-    /// 执行器 bot 的职责正文；空时按 `bots/rumi/duty.md` 现读，再退回内嵌。
+    /// Hub 按执行器选择的职责正文。
     pub duty: String,
     /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`（现状）。
     pub rules_scope: String,
@@ -2486,7 +2486,8 @@ fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
 }
 
 fn send_params(sid: &str, opts: &Opts) -> Value {
-    let mut params = json!({"sessionId": sid, "prompt": opts.prompt});
+    let prompt = super::tools::bot::attach_duty(&opts.duty, &opts.prompt);
+    let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
             opts.images
@@ -3493,6 +3494,20 @@ mod tests {
         assert!(gateway_config_for(&bin)
             .expect("钉死的 bin 不该报错")
             .is_none());
+    }
+
+    #[test]
+    fn cli_send_params_include_the_selected_executor_duty() {
+        let mut opts = Opts::for_test();
+        opts.prompt = "继续核对交付".into();
+        assert_eq!(send_params("existing", &opts)["prompt"], "继续核对交付");
+        opts.duty = "只核对指定产物".into();
+        let payload = send_params("existing", &opts);
+        assert_eq!(payload["sessionId"], "existing");
+        assert_eq!(
+            payload["prompt"],
+            "执行器职责：\n只核对指定产物\n\n继续核对交付"
+        );
     }
 
     #[test]

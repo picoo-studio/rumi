@@ -3376,7 +3376,7 @@ impl Inner {
                 .to_string(),
             });
         }
-        if !chat && !foreground {
+        let aide = if !chat && !foreground {
             let manual = job
                 .submission_id
                 .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX);
@@ -3412,7 +3412,10 @@ impl Inner {
                     text: crate::dispatch_log::context::task_state(&record),
                 });
             }
-        }
+            aide
+        } else {
+            false
+        };
         let prior = if rumi && !task && !chat && !progress_query {
             self.peer_progress(id, &runner)
         } else {
@@ -3420,8 +3423,11 @@ impl Inner {
         };
         // 执行器提示词挂在 bot 上：duty 正文（`bots/{bot}/duty.md`）与 rules 归属都按
         // 派单目标执行器取。bot 没登记就让两个字段空着，派单照常，不因此失败。
-        let (duty, rules_scope) =
-            crate::agent::tools::bot::executor_prompt(&self.data, rumi, &voice, &runner);
+        let (duty, rules_scope) = if aide {
+            crate::agent::tools::bot::prompt_for(&self.data, "aide")
+        } else {
+            crate::agent::tools::bot::executor_prompt(&self.data, rumi, &voice, &runner)
+        };
         Ok(Some((
             host,
             ServerMsg::Job {

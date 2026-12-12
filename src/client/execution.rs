@@ -26,7 +26,7 @@ pub(super) struct JobReq {
     pub(super) reissue: bool,
     pub(super) voice: String,
     pub(super) prior: String,
-    /// 执行器 bot 的职责正文；空时按盘上 `bots/rumi/duty.md` 现读。
+    /// Hub 按执行器选择的职责正文。
     pub(super) duty: String,
     /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`。
     pub(super) rules_scope: String,
@@ -354,6 +354,8 @@ async fn run_manual_continue(
     );
     attach_session(&mut opts, &job);
     opts.mcp_config = job.mcp_config.clone();
+    opts.duty.clone_from(&job.duty);
+    opts.rules_scope.clone_from(&job.rules_scope);
     opts.task_id = Some(request.task_id.clone());
     opts.source_job_id = (!job.job_id.is_empty()).then(|| job.job_id.clone());
     // 钉死走 CLI 的执行器（copilot）：续跑也只用那个绝对路径。
@@ -460,10 +462,11 @@ async fn execute_aide(
     if prompt.trim().is_empty() {
         return Err("AIDE 执行卡缺少指令，未发送".into());
     }
+    let prompt = crate::agent::tools::bot::attach_duty(&job.duty, prompt);
     let client = crate::aide::Client::configured().map_err(|error| error.to_string())?;
     let work = async {
         if !session_id.is_empty() {
-            match client.continue_session(session_id, open, prompt).await {
+            match client.continue_session(session_id, open, &prompt).await {
                 Ok(result) => return Ok(result),
                 Err(crate::aide::Error::InvalidRequest(
                     crate::aide::NO_USABLE_LOCAL_SENDING_LINK,
@@ -477,7 +480,7 @@ async fn execute_aide(
             .map_err(|error| error.to_string())?;
         register_aide_session(net, &job.job_id, &created.session_id).await?;
         client
-            .continue_session(&created.session_id, "", prompt)
+            .continue_session(&created.session_id, "", &prompt)
             .await
             .map_err(|error| error.to_string())
     };

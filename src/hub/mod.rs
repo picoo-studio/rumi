@@ -195,10 +195,10 @@ pub async fn start_hub(
     token: String,
     data: PathBuf,
 ) -> std::io::Result<Hub> {
-    crate::agent::tools::bot::sync_rumi_duty(&data);
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
     let (room, dms, contexts, legacy_review_receipts) = load_disk(&data)?;
+    crate::agent::tools::bot::sync_duties(&data);
     let notify = crate::notify::start(data.clone())?;
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
