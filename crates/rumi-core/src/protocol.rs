@@ -1561,7 +1561,6 @@ pub struct CronItem {
     pub owner: String,
     pub enabled: bool,
     pub dry_run: bool,
-    pub confirm_first: bool,
     /// 下次运行（UTC ms）；0 = 未排期。Tasks「待开始」的预约行由它生成。
     pub next_run: i64,
     pub fail_streak: u32,
@@ -1597,8 +1596,6 @@ pub enum CronAction {
     /// 试跑：只出清单和分析，不动数据。
     Dry,
     Delete,
-    /// 已废弃：首次运行不再需要放行。旧客户端仍可能发送，Hub 返回说明或自动开跑存量待放行记录。
-    Approve,
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.

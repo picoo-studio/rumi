@@ -124,7 +124,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         devices: Vec::new(),
         agents: Vec::new(),
         backends: Vec::new(),
-        view: View::Room,
         bubbles: Vec::new(),
         task_pool: None,
         input: String::new(),
@@ -140,7 +139,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         queued: 0,
         queued_items: Vec::new(),
         spin: 0,
-        unread: HashSet::new(),
         login,
         host_name,
         linked_device_count: crate::client::device::linked_device_count(&opts.data),
@@ -291,7 +289,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let thinking = ui
             .bubbles
             .iter()
-            .any(|b| visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+            .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         // 两个到点就重绘的 deadline 取最近的一个：term_links 的待确认回复、
         // 空闲 Ctrl-C 的待确认退出。
         let confirmation_wait = [

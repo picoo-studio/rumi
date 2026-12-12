@@ -6,16 +6,7 @@ pub(super) fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
     let other = dm_other(&ui.name, a, b);
     ui.bubbles
         .retain(|bubble| !bubble_in_clear(bubble, scope, other.as_deref()));
-    if let Some(peer) = other.as_deref() {
-        ui.unread.remove(peer);
-    }
-    let viewing = match scope {
-        Scope::Room => matches!(ui.view, View::Room),
-        Scope::Dm => other
-            .as_deref()
-            .is_some_and(|peer| matches!(&ui.view, View::Dm(p) if p == peer)),
-    };
-    if viewing {
+    if scope == Scope::Room {
         ui.follow = true;
         ui.scroll = 0;
         ui.toast = "已清空".into();
@@ -287,7 +278,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 return;
             }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
-            note_unread(ui, scope, peer.as_deref());
             // 人说的话不按正文前缀归类；旧记录里来源不是人名的，才算 bot 间通知。
             let tag = if tag.is_empty() && !rumi_core::protocol::valid_name(&from) {
                 rumi_core::protocol::TAG_BOT.to_string()
@@ -372,14 +362,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     }
                 }
                 return;
-            }
-            if !super::progress::managed_job(ui, &job_id)
-                || !matches!(
-                    phase,
-                    Phase::Thinking | Phase::Note | Phase::Streaming | Phase::Replace
-                )
-            {
-                note_unread(ui, scope, peer.as_deref());
             }
             if let Some(i) = ui
                 .bubbles
@@ -686,23 +668,6 @@ pub(super) fn dm_peer(me: &str, scope: Scope, from: &str, to: Option<&str>) -> O
     })
 }
 
-pub(super) fn note_unread(ui: &mut UiState, scope: Scope, peer: Option<&str>) {
-    if scope != Scope::Dm {
-        return;
-    }
-    let Some(peer) = peer else { return };
-    if peer.is_empty() {
-        return;
-    }
-    let viewing = matches!(&ui.view, View::Dm(p) if p == peer);
-    if !viewing {
-        ui.unread.insert(peer.to_string());
-    }
-}
-
-pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
-    match &ui.view {
-        View::Room => b.scope == Scope::Room,
-        View::Dm(peer) => b.scope == Scope::Dm && b.peer.as_deref() == Some(peer.as_str()),
-    }
+pub(super) fn visible(b: &Bubble) -> bool {
+    b.scope == Scope::Room
 }

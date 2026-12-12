@@ -460,7 +460,6 @@ pub(super) fn clear_cache(ui: &mut UiState) {
     ui.devices.clear();
     ui.agents.clear();
     ui.backends.clear();
-    ui.unread.clear();
     ui.pending_send.clear();
     ui.task_pool = None;
     ui.conn_error = None;

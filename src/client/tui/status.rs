@@ -9,16 +9,9 @@ use rumi_core::protocol::{Scope, TaskAction};
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
 
-pub(super) fn visible_in_view(ui: &UiState, scope: Scope, peer: Option<&str>) -> bool {
-    match &ui.view {
-        super::View::Room => scope == Scope::Room,
-        super::View::Dm(name) => scope == Scope::Dm && peer == Some(name.as_str()),
-    }
-}
-
 pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &rumi_core::protocol::Task> {
     ui.tasks.records().iter().filter(|task| {
-        visible_in_view(ui, task.scope, task.peer.as_deref())
+        task.scope == Scope::Room
             && (task.status == "blocked"
                 || (task.status != "cancelled"
                     && task
@@ -127,12 +120,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     });
     // 放弃重连后底栏要一直挂着原因；只靠 toast 过几秒就没人知道为什么空了。
     let offline = (link.is_none() && ui.conn_error.is_some()).then_some("未连上 hub");
-    let dm = match &ui.view {
-        super::View::Dm(peer) if link.is_none() && !ui.name.is_empty() => {
-            Some(format!("私信 · {peer}"))
-        }
-        _ => None,
-    };
     let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
     for q in &queued {
@@ -143,9 +130,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     }
     if let Some(l) = offline {
         labels.push(l);
-    }
-    if let Some(d) = dm.as_deref() {
-        labels.push(d);
     }
     let mut actions = Vec::new();
     if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && link.is_none() {

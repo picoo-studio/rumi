@@ -19,7 +19,7 @@ use rumi_core::protocol::{
     ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, Todo, RUMI,
 };
 
-use super::{paint, Kind, UiState, View};
+use super::{paint, Kind, UiState};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -32,8 +32,6 @@ pub(super) struct State {
     pending_filter: super::task_view::Filter,
     pending_bar: Rect,
     selected: Option<String>,
-    marked: Vec<String>,
-    merge: Option<MergeForm>,
     reassign: Option<ReassignForm>,
     delete_confirm: Option<String>,
     offset: usize,
@@ -81,7 +79,7 @@ fn external_link_style(palette: &crate::client::theme::Palette, base: Style) -> 
 }
 
 pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
-    if ui.tasks.page != Page::Tasks || ui.tasks.merge.is_some() || ui.tasks.reassign.is_some() {
+    if ui.tasks.page != Page::Tasks || ui.tasks.reassign.is_some() {
         return Vec::new();
     }
     ui.tasks
@@ -116,13 +114,6 @@ fn mark_external_spans(
         }
         x = x.saturating_add(width);
     }
-}
-
-struct MergeForm {
-    ids: Vec<String>,
-    choice: usize,
-    text: String,
-    cursor: usize,
 }
 
 struct ReassignForm {
@@ -225,9 +216,6 @@ pub(super) enum Action {
     AnswerOpen,
     /// 详情页底部追问行：点一下回到输入态。
     FollowupInput,
-    MergeGoal(usize),
-    MergeSubmit,
-    MergeCancel,
     ReassignPick(usize),
     ReassignSubmit,
     ReassignCancel,
@@ -402,8 +390,6 @@ impl State {
             );
         }
         self.records = records;
-        self.marked
-            .retain(|id| self.records.iter().any(|task| &task.id == id));
         self.records.sort_by(Self::task_order);
         if self
             .selected
@@ -638,13 +624,6 @@ impl State {
     }
 }
 
-fn visible(view: &View, scope: Scope, peer: Option<&str>) -> bool {
-    match view {
-        View::Room => scope == Scope::Room,
-        View::Dm(name) => scope == Scope::Dm && peer == Some(name.as_str()),
-    }
-}
-
 fn sanitize_detail_title(raw: &str, task: &Task) -> String {
     let mut parts = raw.split(" · ");
     let Some(first) = parts.next() else {
@@ -840,8 +819,6 @@ fn render_addition_lines(
 
 pub(super) fn set_page(ui: &mut UiState, page: Page) {
     if ui.tasks.page != page {
-        ui.tasks.marked.clear();
-        ui.tasks.merge = None;
         ui.tasks.reassign = None;
     }
     ui.tasks.page = page;
@@ -1006,13 +983,11 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .tasks
             .shown()
             .into_iter()
-            .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+            .filter(|task| task.scope == Scope::Room)
             .collect();
         draw_tasks(frame, ui, areas[2], &records);
         if ui.tasks.reassign.is_some() {
             draw_reassign(frame, ui, areas[2]);
-        } else if ui.tasks.merge.is_some() {
-            draw_merge(frame, ui, areas[2]);
         } else if ui.tasks.answer_focus.is_some() {
             draw_answer_modal(frame, ui, areas[2]);
         }
@@ -1283,286 +1258,6 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
     set_page(ui, Page::Current);
 }
 
-pub(super) fn begin_merge(ui: &mut UiState) {
-    // 并卡已下线：把新要求塞进存量任务，走详情页底部那行追问（goal 追加），不再造一张合并卡。
-    ui.toast = "并卡已下线：到任务详情底部那行追问里直接说".into();
-}
-
-#[allow(dead_code)]
-pub(super) fn begin_merge_offline(ui: &mut UiState) {
-    if !ui.input.is_empty() || !ui.images.is_empty() {
-        ui.toast = "current 有草稿，先发送或清空".into();
-        return;
-    }
-    let ids: Vec<_> =
-        ui.tasks
-            .marked
-            .iter()
-            .filter(|id| {
-                ui.tasks.records.iter().any(|task| {
-                    &task.id == *id && visible(&ui.view, task.scope, task.peer.as_deref())
-                })
-            })
-            .cloned()
-            .collect();
-    if ids.len() < 2 {
-        ui.toast = "按住 Cmd 点击至少两个任务，再按 Cmd+G 合并（Ctrl 也可）".into();
-        return;
-    }
-    ui.tasks.answer_focus = None;
-    ui.tasks.delete_confirm = None;
-    ui.tasks.merge = Some(MergeForm {
-        ids,
-        choice: 0,
-        text: String::new(),
-        cursor: 0,
-    });
-    ui.toast = "选择主题目标，Enter 提交合并请求；Esc 取消".into();
-}
-
-fn merge_goal(task: &Task) -> &str {
-    if task.goal.trim().is_empty() {
-        &task.title
-    } else {
-        &task.goal
-    }
-}
-
-fn submit_merge(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
-    let result = (|| {
-        let form = ui.tasks.merge.as_ref().ok_or("没有待合并任务")?;
-        if ui.name.is_empty() {
-            return Err("先起名，再合并任务".to_string());
-        }
-        let sources: Vec<_> = form
-            .ids
-            .iter()
-            .map(|id| {
-                ui.tasks
-                    .records
-                    .iter()
-                    .find(|task| {
-                        &task.id == id && visible(&ui.view, task.scope, task.peer.as_deref())
-                    })
-                    .ok_or_else(|| format!("来源任务 {id} 已失效；Esc 返回重新选择"))
-            })
-            .collect::<Result<_, _>>()?;
-        let goal = sources
-            .get(form.choice)
-            .map_or(form.text.as_str(), |task| merge_goal(task))
-            .trim();
-        if goal.is_empty() {
-            return Err("请先选择或填写主题目标".into());
-        }
-        let (runner, to) = match &ui.view {
-            View::Room => (RUMI.to_string(), None),
-            View::Dm(peer) => (peer.clone(), Some(peer.clone())),
-        };
-        let msg = ClientMsg::TaskMerge {
-            goal: goal.to_string(),
-            sources: form.ids.clone(),
-            runner,
-            to,
-        };
-        rumi_core::wire::frame_of(&msg).map_err(|error| format!("合并请求无法发送：{error}"))?;
-        net.ok_or("没有发出去，请检查连接")?
-            .try_send(msg)
-            .map_err(|_| "没有发出去，请检查连接".to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            ui.tasks.merge = None;
-            ui.tasks.marked.clear();
-            set_page(ui, Page::Current);
-            ui.toast = "合并请求已发送，等待系统确认".into();
-        }
-        Err(error) => ui.toast = error,
-    }
-}
-
-pub(super) fn merge_paste(ui: &mut UiState, text: &str) -> bool {
-    let Some(form) = &mut ui.tasks.merge else {
-        return false;
-    };
-    form.choice = form.ids.len();
-    let at = super::input::byte_at(&form.text, form.cursor);
-    let text = text.replace(['\r', '\n'], " ");
-    form.text.insert_str(at, &text);
-    form.cursor += text.chars().count();
-    true
-}
-
-pub(super) fn clear_marks(ui: &mut UiState) -> bool {
-    if ui.tasks.marked.is_empty() {
-        return false;
-    }
-    ui.tasks.marked.clear();
-    ui.toast = "已清空多选".into();
-    true
-}
-
-pub(super) fn merge_key(
-    ui: &mut UiState,
-    key: KeyEvent,
-    net: Option<&mpsc::Sender<ClientMsg>>,
-) -> bool {
-    let Some(form) = &mut ui.tasks.merge else {
-        return false;
-    };
-    if key.kind != KeyEventKind::Press {
-        return true;
-    }
-    match key.code {
-        KeyCode::Esc => ui.tasks.merge = None,
-        KeyCode::Enter => submit_merge(ui, net),
-        KeyCode::Up | KeyCode::BackTab => {
-            form.choice = form.choice.checked_sub(1).unwrap_or(form.ids.len());
-        }
-        KeyCode::Down | KeyCode::Tab => {
-            form.choice = (form.choice + 1) % (form.ids.len() + 1);
-        }
-        KeyCode::Char(ch)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT) =>
-        {
-            merge_paste(ui, &ch.to_string());
-        }
-        code if form.choice == form.ids.len() => {
-            let mut chars: Vec<_> = form.text.chars().collect();
-            match code {
-                KeyCode::Backspace if form.cursor > 0 => {
-                    form.cursor -= 1;
-                    chars.remove(form.cursor);
-                }
-                KeyCode::Delete if form.cursor < chars.len() => {
-                    chars.remove(form.cursor);
-                }
-                KeyCode::Left => form.cursor = form.cursor.saturating_sub(1),
-                KeyCode::Right => form.cursor = (form.cursor + 1).min(chars.len()),
-                KeyCode::Home => form.cursor = 0,
-                KeyCode::End => form.cursor = chars.len(),
-                _ => {}
-            }
-            form.text = chars.into_iter().collect();
-        }
-        _ => {}
-    }
-    true
-}
-
-fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    let Some(form) = &ui.tasks.merge else {
-        return;
-    };
-    ui.tasks.hits.clear();
-    ui.transcript_size = (0, 0);
-    ui.selectable_lines.clear();
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title("合并任务 · 选择主题目标");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let parts = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-    frame.render_widget(
-        Paragraph::new(format!("已选 {} 项", form.ids.len())),
-        parts[0],
-    );
-    let start = form
-        .choice
-        .min(form.ids.len().saturating_sub(1))
-        .saturating_sub(parts[1].height.saturating_sub(1) as usize);
-    let mut lines = Vec::new();
-    for (index, id) in form
-        .ids
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(parts[1].height as usize)
-    {
-        let title = ui
-            .tasks
-            .records
-            .iter()
-            .find(|task| &task.id == id)
-            .map_or("来源任务已失效", |task| merge_goal(task));
-        lines.push(Line::styled(
-            format!(
-                "{} #{} {}",
-                if form.choice == index { "›" } else { " " },
-                index + 1,
-                first_line(title)
-            ),
-            row_style(&ui.palette, form.choice == index, ""),
-        ));
-        ui.tasks.hits.push((
-            Rect::new(
-                parts[1].x,
-                parts[1].y + lines.len() as u16 - 1,
-                parts[1].width,
-                1,
-            ),
-            Action::MergeGoal(index),
-        ));
-    }
-
-    frame.render_widget(Paragraph::new(lines), parts[1]);
-    let custom = form.choice == form.ids.len();
-    let prefix = if custom {
-        "› 新目标："
-    } else {
-        "  新目标："
-    };
-    let line = format!("{prefix}{}", form.text);
-    let cursor = unicode_width::UnicodeWidthStr::width(prefix)
-        + unicode_width::UnicodeWidthStr::width(
-            &form.text[..super::input::byte_at(&form.text, form.cursor)],
-        );
-    let scroll = if custom {
-        cursor.saturating_sub(parts[2].width.saturating_sub(1) as usize)
-    } else {
-        0
-    };
-    frame.render_widget(
-        Paragraph::new(line).scroll((0, scroll.min(u16::MAX as usize) as u16)),
-        parts[2],
-    );
-    if custom && !parts[2].is_empty() {
-        frame.set_cursor_position((parts[2].x + (cursor - scroll) as u16, parts[2].y));
-    }
-    ui.tasks
-        .hits
-        .push((parts[2], Action::MergeGoal(form.ids.len())));
-    frame.render_widget(Paragraph::new("[提交合并]  [取消]"), parts[3]);
-    let submit_width = 8.min(parts[3].width);
-    ui.tasks.hits.push((
-        Rect {
-            width: submit_width,
-            ..parts[3]
-        },
-        Action::MergeSubmit,
-    ));
-    if parts[3].width > submit_width {
-        ui.tasks.hits.push((
-            Rect::new(
-                parts[3].x + submit_width,
-                parts[3].y,
-                parts[3].width - submit_width,
-                parts[3].height,
-            ),
-            Action::MergeCancel,
-        ));
-    }
-}
-
 fn task_data_dir() -> PathBuf {
     crate::data_dir()
         .map(PathBuf::from)
@@ -1636,7 +1331,6 @@ pub(super) fn begin_reassign(ui: &mut UiState) {
         ui.toast = "没有可指派的执行者".into();
         return;
     }
-    ui.tasks.merge = None;
     ui.tasks.reassign = Some(ReassignForm {
         task_id,
         candidates,
@@ -1916,7 +1610,6 @@ pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
 
 pub(super) fn detail_chat_input_active(ui: &UiState) -> bool {
     notes_chat_mode(ui)
-        && ui.tasks.merge.is_none()
         && ui.tasks.reassign.is_none()
         && ui.tasks.answer_focus.is_none()
         && !super::task_followup::focused(ui)
@@ -1959,7 +1652,6 @@ pub(super) fn select_note(ui: &mut UiState, name: &str) {
     ui.tasks.notes.selected = Some(stored);
     ui.tasks.detail_scroll = 0;
     ui.tasks.answer_focus = None;
-    ui.tasks.marked.clear();
     ui.tasks.delete_confirm = None;
 }
 
@@ -1972,7 +1664,6 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
     ui.tasks.cron.selected = Some(id.to_string());
     ui.tasks.cron.detail_scroll = 0;
     ui.tasks.answer_focus = None;
-    ui.tasks.marked.clear();
 }
 
 /// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器，
@@ -2102,7 +1793,6 @@ fn follow_note_or_task(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
         .map(|task| task.id.clone());
     if let Some(id) = hit {
         remember_note_link(ui, net, &id);
-        ui.tasks.marked.clear();
         select_task_row(ui, id);
         return;
     }
@@ -2625,14 +2315,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             };
             let selected =
                 ui.tasks.focus == ListFocus::Tasks && Some(&task.id) == ui.tasks.selected.as_ref();
-            let marked = ui.tasks.marked.contains(&task.id);
-            let mark = if marked {
-                "✓ "
-            } else if selected {
-                "› "
-            } else {
-                "  "
-            };
+            let mark = if selected { "› " } else { "  " };
             let glyph = super::task_view::list_glyph(super::task_view::list_status(task));
             let width = list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
             let mut suffix = Vec::new();
@@ -2657,8 +2340,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             } else {
                 format!("{} · {}", first_line(&task.title), suffix.join(" · "))
             };
-            let style = row_style(&ui.palette, selected || marked, &task.status);
-            let glyph_style = glyph_style(&ui.palette, &task.status, selected || marked);
+            let style = row_style(&ui.palette, selected, &task.status);
+            let glyph_style = glyph_style(&ui.palette, &task.status, selected);
             let mut lead = vec![
                 Span::styled(mark, style),
                 Span::styled(format!("{glyph} "), glyph_style),
@@ -4082,7 +3765,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
-        .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+        .filter(|task| task.scope == Scope::Room)
         .filter(|task| ui.tasks.matches_pending(task))
         .collect();
     let next = records
@@ -4444,7 +4127,7 @@ fn set_pending_filter(
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
-        .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+        .filter(|task| task.scope == Scope::Room)
         .collect();
     if !records
         .iter()
@@ -4474,12 +4157,11 @@ fn set_pending_filter(
     );
 }
 
-pub(super) fn click_modified(
+pub(super) fn click(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
     x: u16,
     y: u16,
-    modifiers: KeyModifiers,
 ) -> bool {
     if ui.tasks.reassign.is_some() {
         let action = ui
@@ -4525,25 +4207,6 @@ pub(super) fn click_modified(
         }
         return true;
     }
-    if ui.tasks.merge.is_some() {
-        let action = ui
-            .tasks
-            .hits
-            .iter()
-            .find(|(rect, _)| rect.contains((x, y).into()))
-            .map(|(_, action)| action.clone());
-        match action {
-            Some(Action::MergeGoal(index)) => {
-                if let Some(form) = &mut ui.tasks.merge {
-                    form.choice = index;
-                }
-            }
-            Some(Action::MergeSubmit) => submit_merge(ui, net),
-            Some(Action::MergeCancel) => ui.tasks.merge = None,
-            _ => {}
-        }
-        return true;
-    }
     for (index, rect) in ui.tasks.tabs.iter().enumerate() {
         if rect.contains((x, y).into()) {
             set_page(
@@ -4566,41 +4229,8 @@ pub(super) fn click_modified(
         Some(Action::PendingFilter(index)) => set_pending_filter(ui, net, index),
         Some(Action::NoteFilter(filter)) => set_note_filter(ui, filter),
         Some(Action::NoteGroup(group)) => set_note_group(ui, group),
-        Some(Action::Select(id)) => {
-            if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
-                if super::cron::is_booking(&id) {
-                    ui.toast = "预约行只读，不能合并".into();
-                    return true;
-                }
-                if ui.tasks.marked.is_empty() {
-                    if let Some(selected) = ui
-                        .tasks
-                        .selected_task()
-                        .filter(|task| task.id != id && !super::cron::is_booking(&task.id))
-                        .map(|task| task.id.clone())
-                    {
-                        ui.tasks.marked.push(selected);
-                    }
-                }
-                if ui.tasks.marked.contains(&id) {
-                    ui.tasks.marked.retain(|marked| marked != &id);
-                } else {
-                    ui.tasks.marked.push(id.clone());
-                }
-                ui.toast = format!(
-                    "已选 {} 项；追问在任务详情底部那行输入，Esc 清空",
-                    ui.tasks.marked.len()
-                );
-            } else {
-                ui.tasks.marked.clear();
-            }
-            select_task_row(ui, id);
-        }
+        Some(Action::Select(id) | Action::JumpTask(id)) => select_task_row(ui, id),
         Some(Action::JumpNote(name)) => select_note(ui, &name),
-        Some(Action::JumpTask(id)) => {
-            ui.tasks.marked.clear();
-            select_task_row(ui, id);
-        }
         Some(Action::JumpCron(id)) => select_cron(ui, &id),
         Some(Action::DictLink(link)) => follow_dict_link(ui, net, &link),
         Some(Action::NoteAnswer(target)) => {
@@ -4632,7 +4262,6 @@ pub(super) fn click_modified(
                 ui.toast = error;
             }
         }
-        Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
         Some(Action::AnswerOpen) => focus_answer(ui, 0),
         // 点底部追问行：回到输入态，已经打的字不动。
         Some(Action::FollowupInput) => {
@@ -4667,15 +4296,6 @@ pub(super) fn wheel(
         reassign_key(ui, KeyEvent::new(code, KeyModifiers::NONE), None);
         return true;
     }
-    if ui.tasks.merge.is_some() {
-        let code = match kind {
-            MouseEventKind::ScrollUp => KeyCode::Up,
-            MouseEventKind::ScrollDown => KeyCode::Down,
-            _ => return true,
-        };
-        merge_key(ui, KeyEvent::new(code, KeyModifiers::NONE), None);
-        return true;
-    }
     if !ui.tasks.page_area.contains((x, y).into()) {
         return true;
     }
@@ -4683,7 +4303,7 @@ pub(super) fn wheel(
         let shown = ui.tasks.shown();
         let records: Vec<_> = shown
             .iter()
-            .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+            .filter(|task| task.scope == Scope::Room)
             .collect();
         let filters = ui.tasks.pending_filters(&records);
         let selected = filters
@@ -4732,7 +4352,7 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
-        .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+        .filter(|task| task.scope == Scope::Room)
         .collect();
     let task_ids: Vec<String> = {
         let rows = ui.tasks.list_rows(&records);

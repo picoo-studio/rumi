@@ -2,13 +2,6 @@
 
 use super::*;
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum View {
-    Room,
-    #[allow(dead_code)] // 私聊入口已移除，保留视图供兼容逻辑和测试使用。
-    Dm(String),
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Human,
@@ -77,7 +70,6 @@ pub(super) struct UiState {
     pub(super) devices: Vec<Device>,
     pub(super) agents: Vec<String>,
     pub(super) backends: Vec<Backend>,
-    pub(super) view: View,
     pub(super) bubbles: Vec<Bubble>,
     pub(super) task_pool: Option<rumi_core::protocol::TaskPool>,
     pub(super) input: String,
@@ -98,7 +90,6 @@ pub(super) struct UiState {
     /// 交互 lane 正在排队的条目（逐条列出，不再只给计数）。
     pub(super) queued_items: Vec<String>,
     pub(super) spin: usize,
-    pub(super) unread: HashSet<String>,
     pub(super) login: String,
     pub(super) host_name: String,
     /// 本机执行位配置快照：开机读一次，之后只查内存；配置坏了 background 返回 0。
@@ -164,7 +155,6 @@ pub(super) fn bare(name: &str) -> UiState {
         devices: Default::default(),
         agents: Default::default(),
         backends: Default::default(),
-        view: View::Room,
         bubbles: Default::default(),
         task_pool: Default::default(),
         input: Default::default(),
@@ -180,7 +170,6 @@ pub(super) fn bare(name: &str) -> UiState {
         queued: Default::default(),
         queued_items: Default::default(),
         spin: Default::default(),
-        unread: Default::default(),
         login: Default::default(),
         host_name: Default::default(),
         limits: Default::default(),

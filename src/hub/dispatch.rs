@@ -2990,6 +2990,44 @@ mod relay_record_tests {
         }
     }
 
+    #[test]
+    fn cron_migrates_pending_first_run_into_normal_schedule_once() {
+        use crate::dispatch_log::cron::{self, RunStatus};
+
+        let mut inner = scratch_inner("cron-first-run-migration");
+        inner.machine.push("test-machine".into());
+        let now = now_ms() as i64;
+        let due = now - 500;
+        let id = "legacy-cron";
+        let log = inner.data.join("log");
+        let dir = cron::dir(&log);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.json"));
+        let legacy = json!({
+            "id": id, "name": "旧定时", "enabled": true, "confirm_first": true,
+            "schedule": {"expr": "@every 1h"}, "tz": "UTC", "runner": "rumi", "machine": "test-machine",
+            "created_by": {"from": "smc", "at": due - 3_600_000},
+            "last_due": due, "next_run": due + 3_600_000,
+            "runs": [{"run_id": "waiting", "cron_id": id, "status": "await_confirm", "due_at": due}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        inner.cron_tick(now);
+        inner.cron_tick(now + 1_000);
+
+        let runs = cron::load_runs(&log, id);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].run_id, "waiting");
+        assert_eq!(runs[0].status, RunStatus::Stopped);
+        assert_eq!(runs[1].due_at, due);
+        assert_eq!(runs[1].status, RunStatus::Started);
+        assert!(inner.jobs.contains_key(&runs[1].task_id));
+        assert_eq!(inner.jobs.len(), 1);
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(saved.get("confirm_first").is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     fn test_dispatch() -> Option<rumi_core::protocol::TaskDispatchSpec> {
         Some(
             serde_json::from_value(json!({

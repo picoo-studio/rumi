@@ -393,7 +393,7 @@ pub(super) fn sync(ui: &mut UiState) {
                 confirmation.question.clone(),
                 confirmation.answer.is_some() || task.status != "blocked",
                 task.updated_ms,
-                super::status::visible_in_view(ui, task.scope, task.peer.as_deref()),
+                task.scope == rumi_core::protocol::Scope::Room,
             ))
         })
         .collect();

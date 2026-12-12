@@ -672,10 +672,6 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         send(ui, net, action, rest);
         return;
     }
-    if verb == "approve" {
-        ui.toast = "定时任务不再需要首次放行，创建或更新后会按计划直接运行。如需立即跑一次，用 /cron run <名称或id>。".into();
-        return;
-    }
     let text = if verb == "new" {
         ui.tasks.cron.wizard = Some(Wizard::new());
         rest

@@ -2250,7 +2250,7 @@ checksum = "e3a3275294cb3fd4a6560b102b4820d9bf4398a9ab8331fbf1771a1688819012"
 dependencies = [
  "futures",
  "rig-core",
- "rmcp 3.11.0",
+ "rmcp",
  "serde_json",
  "thiserror",
  "tokio",
@@ -2303,24 +2303,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rmcp"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14db48ee17a9ba61810ab1a9c1beb7d06d8136ae39ac25a1137f10d357af01af"
-dependencies = [
- "async-trait",
- "chrono",
- "futures",
- "pin-project-lite",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -2391,8 +2373,7 @@ dependencies = [
  "rig-rmcp",
  "rig-tools",
  "ring",
- "rmcp 2.2.0",
- "rmcp 3.11.0",
+ "rmcp",
  "rumi-core",
  "rustls",
  "semver",
