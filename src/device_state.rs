@@ -1,14 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rumi_core::protocol::{BinaryState, DeploymentState, ProcessState, RepositoryState};
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
+use rumi_core::protocol::{now_ms, BinaryState, DeploymentState, ProcessState, RepositoryState};
 
 fn capture(cwd: &Path, bin: &str, args: &[&str]) -> Result<String, String> {
     let output = Command::new(bin)

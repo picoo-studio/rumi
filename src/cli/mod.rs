@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
-use rumi_core::protocol::valid_name;
+use rumi_core::protocol::{now_ms, valid_name};
 
 pub(crate) mod config;
 mod channel;
@@ -1133,10 +1133,7 @@ fn job_is_running(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
 }
 
 pub(crate) fn active_running_jobs(data: &Path) -> usize {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = now_ms();
     crate::dispatch_log::query(
         data,
         &crate::dispatch_log::JobQuery {

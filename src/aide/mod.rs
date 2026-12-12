@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use ring::{digest, hmac, rand::SecureRandom};
+use rumi_core::protocol::now_ms;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1196,7 +1197,7 @@ fn build_prompt_payload(
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
-        "timestamp": now_timestamp_ms(),
+        "timestamp": now_ms(),
         "work_dir": "",
         "prompt_id": prompt_id,
         "lang": "zh-CN",
@@ -1210,7 +1211,7 @@ fn build_answer_payload(session_id: &str, answers: &[Value], prompt_id: &str) ->
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
-        "timestamp": now_timestamp_ms(),
+        "timestamp": now_ms(),
         "work_dir": "",
         "prompt_id": prompt_id,
         "lang": "zh-CN",
@@ -1366,7 +1367,7 @@ fn build_interrupt_payload(session_id: &str, prompt_id: &str) -> Value {
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
-        "timestamp": now_timestamp_ms(),
+        "timestamp": now_ms(),
         "work_dir": "",
         "prompt_id": prompt_id,
         "lang": "zh-CN",
@@ -1392,13 +1393,6 @@ fn random_uuid_v4() -> Result<String, Error> {
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]
     ))
-}
-
-fn now_timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 async fn websocket_send_text(

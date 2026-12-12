@@ -2,9 +2,10 @@ use std::io::Read;
 use std::path::Path;
 
 use reqwest::multipart::{Form, Part};
+use rumi_core::protocol::now_ms;
 use serde::{Deserialize, Serialize};
 
-use super::{now_timestamp_ms, random_uuid_v4, transport_error, Client, Error, PromptAttachment};
+use super::{random_uuid_v4, transport_error, Client, Error, PromptAttachment};
 
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 const ATTACHMENTS_DIR: &str = "cloud_data/attachments/";
@@ -49,7 +50,7 @@ impl Client {
                 }
             })
             .collect();
-        let now = now_timestamp_ms();
+        let now = now_ms();
         let destination = format!("{ATTACHMENTS_DIR}{now}_{}_{remote_name}", random_uuid_v4()?);
         let file = Part::bytes(data)
             .file_name(filename.clone())
