@@ -366,14 +366,9 @@ pub(crate) fn save_checkpoint(dir: &Path, checkpoint: &Checkpoint) -> Result<(),
     if checkpoint.summary.trim().is_empty() {
         return Err("空摘要不会覆盖检查点".into());
     }
-    std::fs::create_dir_all(dir).map_err(|error| format!("检查点目录创建失败：{error}"))?;
     let path = checkpoint_path(dir, &checkpoint.history_key);
-    let tmp = path.with_extension("json.tmp");
-    let body = serde_json::to_vec_pretty(checkpoint)
-        .map_err(|error| format!("检查点序列化失败：{error}"))?;
-    std::fs::write(&tmp, body).map_err(|error| format!("检查点写入失败：{error}"))?;
-    std::fs::rename(&tmp, &path).map_err(|error| format!("检查点落盘失败：{error}"))?;
-    Ok(())
+    rig_tools::fs::write_json(&path, checkpoint)
+        .map_err(|error| format!("检查点落盘失败 {}：{error}", path.display()))
 }
 
 pub(crate) fn estimate_request(
@@ -706,8 +701,9 @@ pub(crate) fn apply_compact(
                 summary: merged,
                 updated_at_ms: now_ms(),
             };
-            if save_checkpoint(dir, &checkpoint).is_ok() {
-                prepared.checkpoint_updated = true;
+            match save_checkpoint(dir, &checkpoint) {
+                Ok(()) => prepared.checkpoint_updated = true,
+                Err(error) => eprintln!("{error}"),
             }
         }
     }
@@ -823,4 +819,32 @@ pub(crate) fn log_memory(
         "overflow_retry": overflow_retry,
     });
     rec.event(&body.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_can_be_replaced_and_read_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-rig-checkpoint-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut checkpoint = Checkpoint {
+            version: 1,
+            history_key: "test".into(),
+            covered_id: "first".into(),
+            covered_ts: 1,
+            summary: "first summary".into(),
+            updated_at_ms: 2,
+        };
+        save_checkpoint(&dir, &checkpoint).unwrap();
+        checkpoint.covered_id = "second".into();
+        checkpoint.summary = "replacement".into();
+        save_checkpoint(&dir, &checkpoint).unwrap();
+        assert_eq!(load_checkpoint(&dir, "test"), Some(checkpoint));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
