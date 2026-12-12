@@ -3222,7 +3222,7 @@ mod relay_record_tests {
             inner.dms,
             inner.contexts,
             inner.legacy_review_receipts,
-        ) = super::super::load_disk(&inner.data);
+        ) = super::super::load_disk(&inner.data).unwrap();
 
         let data = inner.data.clone();
         let hub = std::sync::Arc::new(tokio::sync::Mutex::new(inner));

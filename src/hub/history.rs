@@ -181,34 +181,57 @@ pub(super) type HistoryState = (
     LegacyReviewReceipts,
 );
 
-pub(super) fn load_disk(dir: &Path) -> HistoryState {
+pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
+    use crate::backups::{Batch, Kind};
+    use std::io::{Error, ErrorKind};
+
     let path = dir.join("hist.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (
-            VecDeque::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        );
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HistoryState::default()),
+        Err(error) => {
+            return Err(Error::new(
+                error.kind(),
+                format!("无法读取 hist.json：{error}"),
+            ));
+        }
     };
-    if text.trim().is_empty() {
-        return (
-            VecDeque::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        );
+    if std::str::from_utf8(&bytes).is_ok_and(|text| text.trim().is_empty()) {
+        return Ok(HistoryState::default());
     }
-    let disk: Disk = match serde_json::from_str(&text) {
+    let disk: Disk = match serde_json::from_slice(&bytes) {
         Ok(disk) => disk,
-        Err(_) => {
-            let _ = std::fs::rename(&path, dir.join("hist.json.bak"));
-            return (
-                VecDeque::new(),
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
+        Err(parse_error) => {
+            let batch = Batch::new(dir, Kind::CorruptHistory)
+                .and_then(|batch| {
+                    batch.save("hist.json", &bytes)?;
+                    Ok(batch)
+                })
+                .map_err(|error| {
+                    Error::new(
+                        error.kind(),
+                        format!("hist.json 损坏且备份失败，已保留原文件：{error}"),
+                    )
+                })?;
+            std::fs::remove_file(&path).map_err(|error| {
+                Error::new(
+                    error.kind(),
+                    format!(
+                        "无法移开损坏的 hist.json：{error}；备份：{}",
+                        batch.path().display()
+                    ),
+                )
+            })?;
+            crate::log_err(
+                dir,
+                &format!(
+                    "hist.json 无法解析（第 {} 行第 {} 列），原件已备份到 {}",
+                    parse_error.line(),
+                    parse_error.column(),
+                    batch.path().display()
+                ),
             );
+            return Ok(HistoryState::default());
         }
     };
     let mut room = disk.room;
@@ -232,7 +255,7 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
         trim(log);
         normalize_tags(dir, log.iter_mut());
     }
-    (room, dms, disk.contexts, disk.legacy_review_receipts)
+    Ok((room, dms, disk.contexts, disk.legacy_review_receipts))
 }
 
 /// 修旧数据：`bot` 标记按当前 bot 名册重算（以前按 agent 席位判，人说的话被误标），
@@ -329,4 +352,41 @@ fn drop_peer_on_delivery_fail(msg: &ServerMsg) -> bool {
         msg,
         ServerMsg::Presence { .. } | ServerMsg::DevicePing { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_history_is_saved_per_incident_without_overwriting_previous_copy() {
+        let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
+        std::fs::create_dir(&dir).unwrap();
+        let history = dir.join("hist.json");
+        for bytes in [b"{bad".as_slice(), b"\xff".as_slice()] {
+            std::fs::write(&history, bytes).unwrap();
+            assert!(load_disk(&dir).unwrap().0.is_empty());
+            assert!(!history.exists());
+        }
+        let mut copies: Vec<_> = std::fs::read_dir(dir.join("backups/history-corrupt"))
+            .unwrap()
+            .map(|entry| std::fs::read(entry.unwrap().path().join("hist.json")).unwrap())
+            .collect();
+        copies.sort();
+        assert_eq!(copies, [b"{bad".to_vec(), b"\xff".to_vec()]);
+        assert!(!dir.join("hist.json.bak").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_history_stays_in_place_when_backup_fails() {
+        let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
+        std::fs::create_dir(&dir).unwrap();
+        let history = dir.join("hist.json");
+        std::fs::write(&history, b"{bad").unwrap();
+        std::fs::write(dir.join("backups"), b"occupied").unwrap();
+        assert!(matches!(load_disk(&dir), Err(error) if error.to_string().contains("备份失败")));
+        assert_eq!(std::fs::read(history).unwrap(), b"{bad");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

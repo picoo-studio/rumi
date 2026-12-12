@@ -199,8 +199,8 @@ pub async fn start_hub(
     crate::agent::tools::bot::sync_rumi_duty(&data);
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
+    let (room, dms, contexts, legacy_review_receipts) = load_disk(&data)?;
     let notify = crate::notify::start(data.clone())?;
-    let (room, dms, contexts, legacy_review_receipts) = load_disk(&data);
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
     let mcp_configs = load_mcp_configs(&data);

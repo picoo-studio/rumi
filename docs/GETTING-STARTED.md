@@ -146,7 +146,7 @@ rumi runner
 rumi config migrate
 ```
 
-它把四个旧 JSON 并进 `rumi.config.json`，`llm.json` 里 rumi 自身参数并进 `runtime` 节，三个旧密钥文件的值复制进 `rumi.key`。**旧文件改名 `.bak` 保留，不删**；退回就把 `.bak` 改回原名（`src/cli/config.rs:36-46`）。两个新文件已存在时拒绝覆盖，确认重写加 `--force`。
+它把四个旧 JSON 并进 `rumi.config.json`，`llm.json` 里 rumi 自身参数并进 `runtime` 节，三个旧密钥文件的值复制进 `rumi.key`。修改前把原始字节按原名保存到 `backups/config-migrate/<批次>/`，包括 `--force` 覆盖的既有合并文件。合并文件已存在时默认拒绝覆盖。回退时参见[恢复副本](MAINTENANCE.md#恢复副本)。
 
 ---
 

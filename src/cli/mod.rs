@@ -756,7 +756,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
   rumi config show      五个配置节与三个密钥各自由哪份文件在生效
-  rumi config migrate   旧配置文件并进 rumi.config.json 与 rumi.key（旧文件留 .bak）
+  rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）

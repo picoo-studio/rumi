@@ -1,5 +1,6 @@
 mod agent;
 pub(crate) mod aide;
+mod backups;
 mod cli;
 mod client;
 mod config;

@@ -24,9 +24,18 @@
 | `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
 | `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`copilot.token`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
-| `runtime/*.json`、`aide-transports/`、`backup/`、`notes.bak.*` | 心跳／AIDE 传输／备份 | 有 TTL 清理（`prune.rs:8-12`、`:87`、`:101-160`） | 可删 |
+| `runtime/*.json`、`aide-transports/` | 心跳／AIDE 传输 | 按进程存活或 TTL 清理 | 交给清理器 |
+| `backups/` | 配置迁移与损坏历史的恢复副本 | 按来源与批次写入，当前不自动删除 | 核对恢复需求后手动清理 |
+| `backup/`、`notes.bak.*` 等旧副本 | 历史备份或人工快照 | 不归当前备份写入或清理机制管理 | 先确认来源，不按文件名批量清理 |
 
-**一句话**：只有 `log/t`、`log/t-archive`、`log/chat`、`log/jobs`、`log/task`、`error.log` 有自动轮转或清理；`log/out`、`log/plan`、`log/index`、`log/cron`、`log/archive` 属无上限增长，要靠人看；其余可删但多是留档。
+**维护边界**：诊断文件按各自的轮转规则处理；任务、队列、聊天回放等持久数据不能按日志目录整体清理。恢复副本与人工快照按各自来源核对后再处理。
+
+### 恢复副本
+
+新副本统一写入 `backups/<来源>/<批次>/`，保留原文件名；Unix 上目录为 `0700`、文件为 `0600`。暂不自动过期。已有 `.bak`、人工快照、`Archive-*` 笔记和 `log/archive/` 不迁移，也不纳入此机制。
+
+- `config-migrate/`：从命令回执定位批次。停用相关进程后，将原文件按名复制回数据目录并保留私有权限；只移开本次新建、迁移前不存在的合并文件，否则新配置仍优先生效。不要用旧批次覆盖之后的有效修改。
+- `history-corrupt/`：从错误日志定位批次。副本可能不是合法 JSON，只用于取证或离线修复；不要直接覆盖可用的 `hist.json`。备份失败时 Hub 拒绝启动并保留原文件。
 
 ## 二、本机实测体积
 

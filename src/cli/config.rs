@@ -4,14 +4,14 @@
 //! `llm.json` 里 rumi 自身的参数搬进同一文件的 `runtime` 节（连接参数留在原地），
 //! `llm.key`／`hub.token`／`llm.token` 的值复制进 `rumi.key`。
 //!
-//! 旧文件一律留着：四个 JSON 配置改名 `.bak`，`llm.json` 先备份再摘走已搬走的字段；
+//! 修改前在 `backups/config-migrate/` 按批备份原始文件，保留原文件名；
 //! `llm.key`／`hub.token`／`llm.token` 原地不动（外部消费者与 `--token-file` 仍在读）。
-//! 想退回就把 `.bak` 改回原名。
 
-use std::path::{Path, PathBuf};
+use std::{io::Write, path::Path};
 
 use serde_json::{Map, Value};
 
+use crate::backups::{Batch, Kind};
 use crate::cli::data_dir;
 use crate::config::{config_path, describe_sources, key_path, RUNTIME_FIELDS, SECTIONS};
 
@@ -25,7 +25,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       把 permissions.json／prefer-hub.json／notify.json／aide.json 并进 rumi.config.json，
       llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
       llm.key／hub.token／llm.token 复制进 rumi.key（0600）。
-      四个 JSON 配置改名 .bak 保留不删；llm.json 先备份再摘字段；密钥旧文件原地不动。
+      修改前在 backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
       两个新文件已存在时拒绝覆盖，确认要重写再加 --force。";
 
 /// 迁移时整份搬走的四个文件（runtime 节由 llm.json 单独处理）。
@@ -121,12 +121,12 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let mut config = Map::new();
     let mut renamed: Vec<(&str, &str)> = Vec::new();
+    let mut originals = Vec::new();
     for (section, legacy) in moved_files() {
         let path = data.join(legacy);
-        if !path.exists() {
+        let Some(bytes) = read_optional(&path)? else {
             continue;
-        }
-        let bytes = std::fs::read(&path).map_err(|error| format!("读不了 {legacy}：{error}"))?;
+        };
         let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
             format!(
                 "{legacy} 不是合法 JSON（第 {} 行第 {} 列），先修好再迁移",
@@ -136,12 +136,13 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
         })?;
         config.insert(section.to_string(), value);
         renamed.push((section, legacy));
+        originals.push((legacy, bytes));
     }
     // llm.json：只摘 rumi 自身的字段，LLM 连接参数留在原地。
     let llm_path = data.join("llm.json");
     let mut runtime = Map::new();
     let mut stripped: Option<Value> = None;
-    if let Ok(bytes) = std::fs::read(&llm_path) {
+    if let Some(bytes) = read_optional(&llm_path)? {
         let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
             format!(
                 "llm.json 不是合法 JSON（第 {} 行第 {} 列），先修好再迁移",
@@ -149,14 +150,17 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
                 error.column()
             )
         })?;
-        if let Some(map) = value.as_object() {
+        if let Value::Object(mut map) = value {
             for field in RUNTIME_FIELDS {
-                if let Some(item) = map.get(field) {
-                    runtime.insert(field.to_string(), item.clone());
+                if let Some(item) = map.remove(field) {
+                    runtime.insert(field.to_string(), item);
                 }
             }
+            if !runtime.is_empty() {
+                originals.push(("llm.json", bytes));
+                stripped = Some(Value::Object(map));
+            }
         }
-        stripped = Some(value);
     }
     if !runtime.is_empty() {
         notes.push(format!(
@@ -175,52 +179,80 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
     if config.is_empty() && keys.is_empty() {
         return Err(format!("{} 里没有可迁移的旧配置", data.display()));
     }
-    if !config.is_empty() {
-        write_private(&target_config, &pretty(&Value::Object(config)), false)?;
-        notes.push(format!("已写 {}", target_config.display()));
-    }
-    if !keys.is_empty() {
-        write_private(&target_key, &pretty(&Value::Object(keys)), true)?;
-        notes.push(format!(
-            "已写 {}（0600，{} 项密钥）",
-            target_key.display(),
-            KEY_SOURCES
-                .iter()
-                .filter(|(field, _)| crate::config::secret(data, field).is_some())
-                .count()
-                .max(1)
-        ));
-        notes.push(
-            "llm.key／hub.token／llm.token 原地保留（外部消费者与 --token-file 仍在读）".into(),
-        );
-    }
-    if let Some(mut value) = stripped {
-        let mut removed = 0;
-        if let Some(map) = value.as_object_mut() {
-            for field in RUNTIME_FIELDS {
-                if map.remove(field).is_some() {
-                    removed += 1;
+    if force {
+        for (will_write, path, name) in [
+            (
+                !config.is_empty(),
+                &target_config,
+                crate::config::CONFIG_FILE,
+            ),
+            (!keys.is_empty(), &target_key, crate::config::KEY_FILE),
+        ] {
+            if will_write {
+                if let Some(bytes) = read_optional(path)? {
+                    originals.push((name, bytes));
                 }
             }
         }
-        if removed > 0 {
-            let backup_path = backup(&llm_path)?;
-            write_private(&llm_path, &pretty(&value), false)?;
-            notes.push(format!(
-                "llm.json 摘走 {removed} 项，备份 {}",
-                backup_path.display()
-            ));
+    }
+    let batch = if originals.is_empty() {
+        None
+    } else {
+        let batch = Batch::new(data, Kind::ConfigMigration)
+            .map_err(|error| format!("创建配置迁移备份失败，未修改原配置：{error}"))?;
+        for (name, bytes) in originals {
+            batch.save(name, &bytes).map_err(|error| {
+                format!(
+                    "备份 {name} 到 {} 失败，未修改原配置：{error}",
+                    batch.path().display()
+                )
+            })?;
         }
+        Some(batch)
+    };
+    let result = (|| -> Result<(), String> {
+        if !config.is_empty() {
+            write_private(&target_config, &pretty(&Value::Object(config)), false)?;
+            notes.push(format!("已写 {}", target_config.display()));
+        }
+        if !keys.is_empty() {
+            let count = keys.len();
+            write_private(&target_key, &pretty(&Value::Object(keys)), true)?;
+            notes.push(format!(
+                "已写 {}（0600，{count} 项密钥）",
+                target_key.display(),
+            ));
+            notes.push(
+                "llm.key／hub.token／llm.token 原地保留（外部消费者与 --token-file 仍在读）".into(),
+            );
+        }
+        if let Some(value) = stripped {
+            write_private(&llm_path, &pretty(&value), false)?;
+            notes.push("已从 llm.json 摘去迁入 runtime 的字段".into());
+        }
+        for (section, legacy) in renamed {
+            std::fs::remove_file(data.join(legacy))
+                .map_err(|error| format!("移除已备份的旧配置 {legacy} 失败：{error}"))?;
+            notes.push(format!("{section} 节来自 {legacy}，原文件已备份"));
+        }
+        Ok(())
+    })();
+    if let Some(batch) = batch {
+        result.map_err(|error| format!("{error}；原文件备份：{}", batch.path().display()))?;
+        notes.push(format!("本批原文件备份：{}", batch.path().display()));
+        notes.push("退回办法：将备份按原文件名复制回数据目录；若要回退本次新建的合并文件，先移开它们，否则仍会优先生效。".into());
+    } else {
+        result?;
     }
-    for (section, legacy) in renamed {
-        let backup_path = backup(&data.join(legacy))?;
-        notes.push(format!(
-            "{section} 节来自 {legacy}，已改名 {}",
-            backup_path.display()
-        ));
-    }
-    notes.push("退回办法：把对应 .bak 改回原名即可。".into());
     Ok(notes)
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("读不了 {}：{error}", path.display())),
+    }
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -235,46 +267,45 @@ fn pretty(value: &Value) -> String {
     text
 }
 
-/// 备份成 `名字.bak`；已有同名备份就带时间戳，绝不覆盖上一份。
-fn backup(path: &Path) -> Result<PathBuf, String> {
-    let base = format!("{}.bak", path.display());
-    let mut target = PathBuf::from(&base);
-    if target.exists() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis())
-            .unwrap_or(0);
-        target = PathBuf::from(format!("{base}-{stamp}"));
-    }
-    std::fs::rename(path, &target)
-        .map_err(|error| format!("备份 {} 失败：{error}", path.display()))?;
-    Ok(target)
-}
-
 /// 写文件：先写临时文件再改名，`private` 时收成 0600。
 fn write_private(path: &Path, text: &str, private: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("创建目录 {} 失败：{error}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|error| format!("写 {} 失败：{error}", tmp.display()))?;
+    let tmp = path.with_extension(format!(
+        "{}-{}.tmp",
+        rumi_core::protocol::nid(),
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
     if private {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("设置 {} 权限失败：{error}", tmp.display()))?;
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|error| format!("落地 {} 失败：{error}", path.display()))?;
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| format!("创建 {} 失败：{error}", tmp.display()))?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let mut message = format!("写入 {} 失败：{error}", path.display());
+        if let Err(cleanup) = std::fs::remove_file(&tmp) {
+            message.push_str(&format!("；清理 {} 失败：{cleanup}", tmp.display()));
+        }
+        return Err(message);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-migrate-{tag}-{}", std::process::id()));
@@ -283,21 +314,21 @@ mod tests {
         dir
     }
 
-    /// 四个文件搬进新文件、旧文件改名 .bak；llm.json 的连接参数留在原地。
+    fn backup_dir(data: &Path) -> PathBuf {
+        let mut batches = std::fs::read_dir(data.join("backups/config-migrate")).unwrap();
+        let batch = batches.next().unwrap().unwrap().path();
+        assert!(batches.next().is_none());
+        batch
+    }
+
     #[test]
     fn migrate_moves_config_and_keeps_llm_connection() {
         let dir = temp_dir("full");
-        std::fs::write(
-            dir.join("permissions.json"),
-            r#"{"allow":["read","shell"]}"#,
-        )
-        .expect("写 permissions");
+        let permissions_original = r#"{"allow":["read","shell"]}"#;
+        std::fs::write(dir.join("permissions.json"), permissions_original).expect("写 permissions");
         std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).expect("写 notify");
-        std::fs::write(
-            dir.join("llm.json"),
-            r#"{"url":"http://gw","model":"m","card_goal_max_chars":6000,"turn_log_active_max_bytes":10}"#,
-        )
-        .expect("写 llm.json");
+        let llm_original = r#"{"url":"http://gw","model":"m","card_goal_max_chars":6000,"turn_log_active_max_bytes":10}"#;
+        std::fs::write(dir.join("llm.json"), llm_original).expect("写 llm.json");
         std::fs::write(dir.join("llm.key"), "sk-test\n").expect("写口令");
         std::fs::write(dir.join("hub.token"), "hub-token\n").expect("写 hub 口令");
 
@@ -310,14 +341,22 @@ mod tests {
         assert_eq!(config["runtime"]["card_goal_max_chars"], 6000);
         assert!(config["permissions"]["allow"].is_array());
         assert!(config["notify"]["hooks"].is_array());
-        assert!(dir.join("permissions.json.bak").exists());
+        let batch = backup_dir(&dir);
+        assert_eq!(
+            std::fs::read_to_string(batch.join("permissions.json")).unwrap(),
+            permissions_original
+        );
+        assert!(!dir.join("permissions.json.bak").exists());
         assert!(!dir.join("permissions.json").exists());
 
         let llm: Value = serde_json::from_slice(&std::fs::read(dir.join("llm.json")).expect("读"))
             .expect("llm.json 是 JSON");
         assert_eq!(llm["url"], "http://gw");
         assert!(llm.get("card_goal_max_chars").is_none());
-        assert!(dir.join("llm.json.bak").exists());
+        assert_eq!(
+            std::fs::read_to_string(batch.join("llm.json")).unwrap(),
+            llm_original
+        );
 
         let keys: Value = serde_json::from_slice(&std::fs::read(key_path(&dir)).expect("读密钥"))
             .expect("密钥是 JSON");
@@ -336,5 +375,49 @@ mod tests {
         let error = migrate(&dir, false).expect_err("应拒绝");
         assert!(error.contains("--force"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_migration_backs_up_replaced_targets_privately() {
+        let dir = temp_dir("force");
+        std::fs::write(config_path(&dir), r#"{"old":true}"#).unwrap();
+        std::fs::write(key_path(&dir), r#"{"llm":"old"}"#).unwrap();
+        std::fs::write(dir.join("permissions.json"), r#"{"allow":["read"]}"#).unwrap();
+        std::fs::write(dir.join("llm.key"), "new").unwrap();
+        migrate(&dir, true).unwrap();
+        let batch = backup_dir(&dir);
+        assert_eq!(
+            std::fs::read_to_string(batch.join(crate::config::CONFIG_FILE)).unwrap(),
+            r#"{"old":true}"#
+        );
+        let backup_key = batch.join(crate::config::KEY_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&backup_key).unwrap(),
+            r#"{"llm":"old"}"#
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (path, mode) in [
+                (&batch, 0o700),
+                (&backup_key, 0o600),
+                (&key_path(&dir), 0o600),
+            ] {
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_keeps_originals_when_backup_is_unavailable() {
+        let dir = temp_dir("blocked");
+        let old = dir.join("permissions.json");
+        std::fs::write(&old, r#"{"allow":[]}"#).unwrap();
+        std::fs::write(dir.join("backups"), "occupied").unwrap();
+        assert!(migrate(&dir, false).unwrap_err().contains("备份失败"));
+        assert_eq!(std::fs::read_to_string(old).unwrap(), r#"{"allow":[]}"#);
+        assert!(!config_path(&dir).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

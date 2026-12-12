@@ -436,22 +436,6 @@ fn cleanup_lane_checkpoints(data: &Path, now_ms: u64) -> usize {
 }
 
 fn cleanup_legacy_files(data: &Path) -> usize {
-    let mut removed = 0usize;
     let restart = data.join("hub.restart.log");
-    if restart.exists() && std::fs::remove_file(restart).is_ok() {
-        removed += 1;
-    }
-    let Ok(entries) = std::fs::read_dir(data) else {
-        return removed;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.starts_with("llm.json.bak-") && std::fs::remove_file(path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
+    usize::from(restart.exists() && std::fs::remove_file(restart).is_ok())
 }
