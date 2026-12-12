@@ -347,6 +347,8 @@ pub enum ClientMsg {
     TaskReassign {
         id: String,
         runner: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
         /// 只给静默连接（`rumi task`）用：以谁的身份操作。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
@@ -383,12 +385,8 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         meta_only: bool,
     },
-    PromoteTask {
-        job_id: String,
-        items: Vec<Todo>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        meta: Option<PlanMeta>,
-    },
+    /// Old clients may still send this; the Hub rejects it without creating a card.
+    PromoteTask {},
     TaskEvent {
         job_id: String,
         action: String,

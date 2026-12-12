@@ -16,7 +16,6 @@ pub(super) struct AskFlags {
     pub(super) watch: Option<String>,
     pub(super) parent: String,
     pub(super) task: bool,
-    pub(super) review_of: String,
     pub(super) goal: Option<String>,
     pub(super) chat: bool,
     pub(super) managed: bool,
@@ -39,7 +38,6 @@ impl AskFlags {
             watch,
             parent: String::new(),
             task: false,
-            review_of: String::new(),
             goal: None,
             chat: false,
             managed: false,
@@ -101,7 +99,6 @@ pub(super) struct Job {
     pub(super) watch: Option<String>,
     pub(super) parent: String,
     pub(super) task: bool,
-    pub(super) review_of: String,
     pub(super) chat: bool,
     pub(super) isolated_stop: bool,
     pub(super) managed: bool,
@@ -142,8 +139,6 @@ impl Job {
 pub(super) fn job_kind(job: &Job) -> &'static str {
     if job.managed {
         "managed_task"
-    } else if !job.review_of.is_empty() {
-        "review"
     } else if job.task {
         "task"
     } else {
@@ -152,10 +147,10 @@ pub(super) fn job_kind(job: &Job) -> &'static str {
 }
 
 /// 终态回报要不要挡在聊天历史之外。按来源判，不看调度 lane：机器人自己派给自己的
-/// 活（定时任务、评审）是后台作业，只进任务线与日志；派给执行者的任务与对话
+/// 活（定时任务）是后台作业，只进任务线与日志；派给执行者的任务与对话
 /// 仍是给人看的正式回答，照旧落 hist。
 pub(super) fn hidden_report(job: &Job) -> bool {
-    job.cron || !job.review_of.is_empty()
+    job.cron
 }
 
 /// 这张 job 挂在哪张任务卡上：自己按任务计，或已经登记了归属卡。

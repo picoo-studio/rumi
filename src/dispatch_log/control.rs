@@ -348,7 +348,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
         TaskAction::Start => {
             if alive {
                 Err(
-                    "任务当前在执行或排队，不能 start；如需改派请先 stop 再 handoff/reassign；如需补充要求请走追问",
+                    "任务当前在执行或排队，不能 start；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
             } else if matches!(
                 status,
@@ -384,7 +384,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                 Err("任务已停止，请用 start 显式重启")
             } else if alive {
                 Err(
-                    "任务当前在执行或排队，不能 resume；如需改派请先 stop 再 handoff/reassign；如需补充要求请走追问",
+                    "任务当前在执行或排队，不能 resume；如需改派请用 reassign（正在执行时先停止）；如需补充要求请走追问",
                 )
             } else if ended && !matches!(status, "done" | "accepted") {
                 Err("任务已结束")

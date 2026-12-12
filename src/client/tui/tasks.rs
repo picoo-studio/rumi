@@ -1684,6 +1684,7 @@ fn submit_reassign(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     let msg = ClientMsg::TaskReassign {
         id,
         runner: runner.clone(),
+        note: None,
         from: None,
     };
     ui.toast = if net.is_some_and(|net| net.try_send(msg).is_ok()) {

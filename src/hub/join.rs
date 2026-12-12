@@ -281,7 +281,7 @@ impl Inner {
         let mut jobs: Vec<_> = self.jobs.values().collect();
         jobs.sort_by_key(|job| job.seq);
         for job in jobs {
-            if job.status.is_empty() || !job.review_of.is_empty() {
+            if job.status.is_empty() {
                 continue;
             }
             let event = Hist::Prog {

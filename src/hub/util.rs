@@ -77,14 +77,6 @@ pub(super) fn room_line(full: &str, fallback: &str) -> String {
     }
 }
 
-pub(super) fn terminal_line(job: &Job, full: &str, fallback: &str) -> String {
-    if job.review_of.is_empty() {
-        room_line(full, fallback)
-    } else {
-        full.to_string()
-    }
-}
-
 pub(super) fn shown_runner(job: &Job) -> String {
     if job.rumi && !rumi_core::protocol::is_device_agent_target(&job.runner) {
         RUMI.to_string()

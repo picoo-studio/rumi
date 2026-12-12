@@ -1012,28 +1012,6 @@ pub(crate) fn attach_session_origin(rec: &mut TaskRecord) -> Option<String> {
     Some(session)
 }
 
-/// 按卡号补上下文：读卡、补链接与提示、写回，并记一行日志。返回 `(卡号, session_id)`。
-///
-/// 交接（handoff）只有 job 可拿，先用 `owner` 找到卡号再走这里。
-pub(crate) fn attach_session_origin_by_id(
-    data: &Path,
-    id: &str,
-    job_id: &str,
-) -> Option<(String, String)> {
-    let mut rec = super::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id))?;
-    let session = attach_session_origin(&mut rec)?;
-    save_snapshot(data, rec).ok()?;
-    append_log(
-        data,
-        id,
-        "session_context",
-        None,
-        job_id,
-        &format!("卡面只有结论，挂当前会话 {session}：前因在会话里，只挂链接不搬正文"),
-    );
-    Some((id.to_string(), session))
-}
-
 /// 笔记改名/合并后同步任务卡上的 `kind=note` 链接，免得旧名留在卡上变成死链。
 ///
 /// 只换指向旧名的项：`ref` 保留原来的 `.md` 写法，`label` 里出现的旧名一并替换。

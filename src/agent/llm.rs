@@ -51,8 +51,6 @@ pub enum Ev {
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
     Plan(crate::agent::tools::plan::PlanUpdate),
-    /// Promote a long-running planned conversation into a persistent task.
-    PromotePlan(crate::agent::tools::plan::PlanUpdate),
 }
 
 #[derive(Debug, Default)]
@@ -1396,6 +1394,16 @@ fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
 pub(crate) const EXECUTION_TOOLS_REQUIRED: &str =
     "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力";
 
+fn copilot_tools_enabled(opts: &Opts) -> bool {
+    opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind)
+}
+
+fn copilot_mcp_config(opts: &Opts) -> Option<&str> {
+    opts.mcp_config
+        .as_deref()
+        .filter(|_| copilot_tools_enabled(opts))
+}
+
 pub async fn run(
     opts: Opts,
     tx: mpsc::Sender<Ev>,
@@ -1409,9 +1417,13 @@ pub async fn run(
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
-    let engine = engine_for(&opts.bin, opts.kind != "chat", opts.mcp_config.as_deref())
-        .await
-        .map_err(|error| startup_error(&opts, started, error))?;
+    let engine = engine_for(
+        &opts.bin,
+        copilot_tools_enabled(&opts),
+        copilot_mcp_config(&opts),
+    )
+    .await
+    .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
@@ -1431,15 +1443,17 @@ pub(crate) async fn resume(
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
+    let mcp_config = copilot_mcp_config(&opts);
+    let full = copilot_tools_enabled(&opts);
     let engine = if voice.is_empty() {
-        engine_for(&opts.bin, true, opts.mcp_config.as_deref()).await?
+        engine_for(&opts.bin, full, mcp_config).await?
     } else {
         engine_for_key(
-            &voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref()),
+            &copilot_voice_key(voice, &opts),
             &opts.bin,
-            true,
+            full,
             Some(&opts.cwd),
-            opts.mcp_config.as_deref(),
+            mcp_config,
         )
         .await?
     };
@@ -1470,15 +1484,11 @@ pub async fn run_side(
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
-    let key = side_key(&opts.bin, opts.mcp_config.as_deref());
-    let engine = engine_for_key(&key, &opts.bin, false, None, opts.mcp_config.as_deref())
+    let key = format!("side\0{}", opts.bin.display());
+    let engine = engine_for_key(&key, &opts.bin, false, None, None)
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
-}
-
-fn side_key(bin: &Path, mcp_config: Option<&str>) -> String {
-    format!("side\0{}\0{}", bin.display(), mcp_fingerprint(mcp_config))
 }
 
 /// One llm process per mounted agent. Does not share the chat engine.
@@ -1498,27 +1508,27 @@ pub async fn run_voice(
         return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
-    let key = voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref());
-    let key = if opts.kind == "chat" {
-        format!(
-            "chat\0{voice}\0{}\0{}\0{}",
-            opts.bin.display(),
-            opts.cwd.display(),
-            mcp_fingerprint(opts.mcp_config.as_deref())
-        )
-    } else {
-        key
-    };
+    let mcp_config = copilot_mcp_config(&opts);
+    let key = copilot_voice_key(voice, &opts);
     let engine = engine_for_key(
         &key,
         &opts.bin,
-        opts.kind != "chat",
+        copilot_tools_enabled(&opts),
         Some(&opts.cwd),
-        opts.mcp_config.as_deref(),
+        mcp_config,
     )
     .await
     .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
+}
+
+fn copilot_voice_key(voice: &str, opts: &Opts) -> String {
+    let key = voice_key(voice, &opts.bin, &opts.cwd, copilot_mcp_config(opts));
+    if copilot_tools_enabled(opts) {
+        key
+    } else {
+        format!("chat\0{key}")
+    }
 }
 
 fn gateway_error(error: ModelError) -> String {
@@ -1901,9 +1911,14 @@ struct Rpc {
     stdin: tokio::sync::Mutex<ChildStdin>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
-    events: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+    events: Mutex<HashMap<String, SessionEvents>>,
     dead: AtomicBool,
     cause: Mutex<String>,
+}
+
+struct SessionEvents {
+    tx: mpsc::UnboundedSender<Value>,
+    tools_enabled: bool,
 }
 
 struct Unlisten<'a> {
@@ -2240,7 +2255,7 @@ impl Engine {
         }
         let mut clock = TurnClock::new(started);
         let sid = resume.map(str::to_owned).unwrap_or_else(session_id);
-        let mut events = self.rpc.listen(&sid);
+        let mut events = self.rpc.listen(&sid, copilot_tools_enabled(opts));
         let _unlisten = Unlisten {
             rpc: &self.rpc,
             sid: sid.clone(),
@@ -2627,7 +2642,7 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 }
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
-    let mut params = create_params(sid, &opts.cwd, opts.allow_tools);
+    let mut params = create_params(sid, &opts.cwd, copilot_tools_enabled(opts));
     if opts.kind == "chat" {
         params["reasoningEffort"] = json!("low");
     }
@@ -2706,9 +2721,12 @@ fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> V
 }
 
 impl Rpc {
-    fn listen(&self, sid: &str) -> mpsc::UnboundedReceiver<Value> {
+    fn listen(&self, sid: &str, tools_enabled: bool) -> mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.events.lock().unwrap().insert(sid.to_string(), tx);
+        self.events
+            .lock()
+            .unwrap()
+            .insert(sid.to_string(), SessionEvents { tx, tools_enabled });
         rx
     }
 
@@ -2811,34 +2829,14 @@ impl Rpc {
     async fn answer(self: &Arc<Self>, id: Value, method: &str, params: &Value) {
         let msg = match method {
             "permission.request" => {
-                json!({"jsonrpc": "2.0", "id": id, "result": self.permission_decision(params, true)})
+                let result = self.permission_decision(params, params["sessionId"].as_str(), true);
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
             }
-            // 协议 v2。v3 走 external_tool.requested，见 on_event。
             "tool.call" => {
-                let mut params = params.clone();
-                if params.get("sessionId").and_then(Value::as_str).is_none() {
-                    let events = self.events.lock().unwrap();
-                    if events.len() == 1 {
-                        if let Some(sid) = events.keys().next() {
-                            if let Some(obj) = params.as_object_mut() {
-                                obj.insert("sessionId".into(), json!(sid));
-                            }
-                        }
-                    }
-                }
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::agent::tools::tool_call_result(&params)
-                })
-                .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => json!({"result":{"resultType":"failure",
-                        "textResultForLlm":format!("本地工具执行失败：{error}")}}),
-                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": result,
+                    "error": {"code": -32601, "message": "Copilot CLI tool protocol v2 is no longer supported; upgrade to v3"},
                 })
             }
             "hooks.invoke" => {
@@ -2852,9 +2850,7 @@ impl Rpc {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unsupported"}})
             }
         };
-        if self.write(&msg).await.is_ok() && method == "tool.call" {
-            self.publish_plan(params, &msg["result"]["result"]);
-        }
+        let _ = self.write(&msg).await;
     }
 
     fn on_event(self: &Arc<Self>, params: Value) {
@@ -2870,12 +2866,18 @@ impl Rpc {
         let Some(ev) = params.get("event").cloned() else {
             return;
         };
-        if !self.events.lock().unwrap().contains_key(&sid) {
+        let Some(tools_enabled) = self
+            .events
+            .lock()
+            .unwrap()
+            .get(&sid)
+            .map(|events| events.tools_enabled)
+        else {
             return;
-        }
+        };
         if ev.get("type").and_then(|t| t.as_str()) == Some("permission.requested") {
             if let Some(request_id) = ev.get("data").and_then(|d| d.get("requestId")).cloned() {
-                let result = self.permission_decision(&ev, false);
+                let result = self.permission_decision(&ev, Some(&sid), !tools_enabled);
                 let sid = sid.clone();
                 let rpc = Arc::clone(self);
                 tokio::spawn(async move {
@@ -2899,7 +2901,7 @@ impl Rpc {
                 let tool_sid = sid.clone();
                 let tool_request = requested.clone();
                 let handled = tokio::task::spawn_blocking(move || {
-                    crate::agent::tools::handle_event(&tool_sid, &tool_request)
+                    crate::agent::tools::handle_event(&tool_sid, &tool_request, tools_enabled)
                 })
                 .await;
                 let handled = match handled {
@@ -2935,8 +2937,8 @@ impl Rpc {
                 }
             });
         }
-        if let Some(tx) = self.events.lock().unwrap().get(&sid) {
-            let _ = tx.send(ev);
+        if let Some(events) = self.events.lock().unwrap().get(&sid) {
+            let _ = events.tx.send(ev);
         }
     }
 
@@ -2956,8 +2958,8 @@ impl Rpc {
     fn bridge_error(&self, sid: &str, error: &str) {
         let reason = format!("LLM tool bridge 错误（sessionId={sid}）：{error}");
         crate::log_err_here(&reason);
-        if let Some(tx) = self.events.lock().unwrap().get(sid) {
-            let _ = tx.send(json!({"type":"session.error",
+        if let Some(events) = self.events.lock().unwrap().get(sid) {
+            let _ = events.tx.send(json!({"type":"session.error",
                     "data":{"message":technical_error(&reason)}}));
         }
     }
@@ -2968,42 +2970,47 @@ impl Rpc {
         let Some(sid) = params["sessionId"].as_str() else {
             return;
         };
-        if let Some(tx) = self.events.lock().unwrap().get(sid) {
-            let _ = tx.send(json!({"type": "rumi.plan", "data": params["arguments"]}));
+        if let Some(events) = self.events.lock().unwrap().get(sid) {
+            let _ = events
+                .tx
+                .send(json!({"type": "rumi.plan", "data": params["arguments"]}));
         }
     }
 
     /// `surface` 为真时，拒绝会推进当前会话的事件流，让这一轮以中文原因结束。
     /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
-    fn permission_decision(&self, params: &Value, surface: bool) -> Value {
-        let reply =
-            crate::security::perm::reply(&crate::security::perm::load(crate::data_dir()), params);
+    fn permission_decision(&self, params: &Value, sid: Option<&str>, surface: bool) -> Value {
+        use crate::security::perm::{self, Reply};
+        let tools_enabled = sid.is_some_and(|sid| {
+            self.events
+                .lock()
+                .unwrap()
+                .get(sid)
+                .is_some_and(|events| events.tools_enabled)
+        });
+        let reply = if tools_enabled {
+            perm::reply(&perm::load(crate::data_dir()), params)
+        } else {
+            Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED)
+        };
         if surface {
             if let Some(message) = &reply.denial {
-                self.emit_denial(params, message);
+                self.emit_denial(sid, message);
             }
         }
         reply.result
     }
 
-    fn emit_denial(&self, params: &Value, message: &str) {
+    fn emit_denial(&self, sid: Option<&str>, message: &str) {
         let ev = json!({
             "type": "permission.denied",
             "data": {"message": message}
         });
-        let sid = params
-            .get("sessionId")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty());
         let guard = self.events.lock().unwrap();
         if let Some(sid) = sid {
-            if let Some(tx) = guard.get(sid) {
-                let _ = tx.send(ev);
-                return;
+            if let Some(events) = guard.get(sid) {
+                let _ = events.tx.send(ev);
             }
-        }
-        for tx in guard.values() {
-            let _ = tx.send(ev.clone());
         }
     }
 
@@ -3443,6 +3450,36 @@ mod tests {
     use super::*;
 
     const COPILOT_BIN: &str = "copilot";
+
+    #[test]
+    fn conversation_excludes_copilot_tools_and_mcp_at_both_boundaries() {
+        let mut opts = Opts::for_test();
+        opts.allow_tools = true;
+        opts.mcp_config = Some("configured MCP".into());
+        for kind in ["chat", "foreground"] {
+            opts.kind = kind;
+            assert_eq!(turn_params("test", &opts)["availableTools"], json!([]));
+            assert_eq!(copilot_mcp_config(&opts), None);
+        }
+        let request = json!({
+            "type": "external_tool.requested",
+            "data": {"requestId": "request", "toolName": "rumi_task", "arguments": {}},
+        });
+        let rejected = crate::agent::tools::handle_event("test", &request, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected["requestId"], "request");
+        assert_eq!(rejected["result"]["resultType"], "failure");
+        assert_eq!(
+            rejected["result"]["textResultForLlm"],
+            crate::agent::tools::COPILOT_TOOLS_DISABLED
+        );
+
+        opts.kind = "bot";
+        assert!(copilot_tools_enabled(&opts));
+        assert_eq!(copilot_mcp_config(&opts), Some("configured MCP"));
+        assert!(turn_params("test", &opts).get("availableTools").is_none());
+    }
 
     /// copilot 的 bin 是裸名，启动时按 PATH 解析，不看大小写与空白。
     #[test]

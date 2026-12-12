@@ -127,7 +127,7 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit  # 3. 连桌面端（可
 | 可插拔执行器 | 按能力接单；Rumi TUI、Rumi runner 与外部执行器都走同一套任务握手 |
 | 任务卡 Task | 一切活的单位：建卡 → 写步骤 → 执行 → verify → 结案 |
 | Ruminations 页 | 任务／笔记／定时三段的页签，名字来由见上一节 |
-| 两条 lane | 会话 lane 默认没有 shell；任务 lane 拿全量工具面 |
+| 两条 lane | 会话负责沟通和编排，不下发文件写入、shell 或 MCP；执行要建卡派给任务 lane |
 | 7 个工具 | `rumi_task`／`rumi_plan`／`rumi_note`／`rumi_cron`／`rumi_aide`／`rumi_reach`／`rumi_bot`，`rumi_*` 前缀避开 rig 内置工具 |
 | `rumi-core` | 线协议 + TCP 客户端，被 `rumi` 二进制复用 |
 

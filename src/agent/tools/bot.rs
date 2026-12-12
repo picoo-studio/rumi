@@ -46,20 +46,6 @@ struct Args {
     #[serde(default)]
     include_archived: bool,
     #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    context: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-    #[serde(default)]
-    from_bot: Option<String>,
-    #[serde(default)]
-    to_bot: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
     limit: Option<usize>,
 }
 
@@ -70,11 +56,6 @@ enum Action {
     Get,
     Update,
     Archive,
-    StartSession,
-    StopSession,
-    ListSessions,
-    Send,
-    ListMessages,
 }
 
 impl Action {
@@ -85,11 +66,6 @@ impl Action {
             "get" => Ok(Self::Get),
             "update" => Ok(Self::Update),
             "archive" => Ok(Self::Archive),
-            "start_session" => Ok(Self::StartSession),
-            "stop_session" => Ok(Self::StopSession),
-            "list_sessions" => Ok(Self::ListSessions),
-            "send" => Ok(Self::Send),
-            "list_messages" => Ok(Self::ListMessages),
             other => Err(format!("未知 action: {other}")),
         }
     }
@@ -122,67 +98,13 @@ impl Default for BotRecord {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct BotSession {
-    id: String,
-    bot: String,
-    title: String,
-    context: String,
-    task_id: String,
-    started_ms: u64,
-    stopped_ms: Option<u64>,
-    status: String,
-}
-
-impl Default for BotSession {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            bot: String::new(),
-            title: String::new(),
-            context: String::new(),
-            task_id: String::new(),
-            started_ms: 0,
-            stopped_ms: None,
-            status: "running".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-struct BotMessage {
-    id: String,
-    from_bot: String,
-    to_bot: String,
-    text: String,
-    task_id: String,
-    session_id: String,
-    ts_ms: u64,
-}
-
-impl Default for BotMessage {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            from_bot: String::new(),
-            to_bot: String::new(),
-            text: String::new(),
-            task_id: String::new(),
-            session_id: String::new(),
-            ts_ms: 0,
-        }
-    }
-}
-
 impl Tool for Bot {
     fn name(&self) -> &'static str {
         "rumi_bot"
     }
 
     fn description(&self) -> &'static str {
-        "管理 bot 身份、会话和消息。bot 就是执行器身份：duty 写职责正文、rules_scope 定 R- 笔记归属，派 job 时按这两个字段拼开场。start_session 只开普通会话；任务会话里拒绝 send，任务交流走 rumi_task。"
+        "管理执行器身份：duty 写职责正文，rules_scope 定 R- 笔记归属。派单和交接走 rumi_task。"
     }
 
     fn parameters(&self) -> Value {
@@ -190,20 +112,13 @@ impl Tool for Bot {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","get","update","archive","start_session","stop_session","list_sessions","send","list_messages"]},
+                "action":{"type":"string","enum":["create","list","get","update","archive"]},
                 "bot":{"type":"string","description":"bot 名"},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
                 "rules_scope":{"type":"string","description":"执行器归属：只把同 scope 的 R- 笔记注入开场；空＝全量"},
                 "duty":{"type":"string","description":"职责正文全文，落盘 bots/{bot}/duty.md"},
                 "include_archived":{"type":"boolean","description":"是否包含已归档 bot"},
-                "session_id":{"type":"string","description":"会话 ID"},
-                "title":{"type":"string","description":"会话标题"},
-                "context":{"type":"string","description":"会话摘要"},
-                "task_id":{"type":"string","description":"任务 ID"},
-                "from_bot":{"type":"string","description":"发送方 bot"},
-                "to_bot":{"type":"string","description":"接收方 bot"},
-                "text":{"type":"string","description":"消息正文"},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"description":"返回数量上限"}
             },
             "required":["action"]
@@ -214,58 +129,21 @@ impl Tool for Bot {
         let data = crate::data_dir()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| crate::cli::data_dir(None));
-        execute(&data, args, None)
-    }
-
-    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-        let data = crate::data_dir()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::cli::data_dir(None));
-        execute(&data, args, task_ctx)
+        execute(&data, args)
     }
 }
 
-pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    let data = crate::data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None));
-    execute(&data, args, task_ctx)
-}
-
-fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+fn execute(data: &Path, args: &Value) -> Result<Value, String> {
     let args: Args = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_bot 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
-    match action {
-        Action::StartSession | Action::Send => {
-            if args.task_id.is_some() {
-                return Err(format!(
-                    "start_session/send 不再接受 task_id；任务相关工作走 rumi_task（create 或 handoff）"
-                ));
-            }
-            if action == Action::Send && task_ctx.is_some() {
-                return Err(
-                    "任务会话里不能用 rumi_bot.send；转交任务用 rumi_task.handoff，rumi_bot.send 只接非任务通知"
-                        .into(),
-                );
-            }
-        }
-        _ => {}
-    }
     let mut bots: Vec<BotRecord> = load_json(&bots_path(data))?;
-    let mut sessions: Vec<BotSession> = load_json(&sessions_path(data))?;
-    let mut messages: Vec<BotMessage> = load_json(&messages_path(data))?;
     match action {
         Action::Create => create_bot(data, &mut bots, &args),
         Action::List => list_bots(&bots, args.include_archived, args.limit),
         Action::Get => get_bot(data, &bots, &args),
         Action::Update => update_bot(data, &mut bots, &args),
         Action::Archive => archive_bot(data, &mut bots, &args),
-        Action::StartSession => start_session(data, &bots, &mut sessions, &args),
-        Action::StopSession => stop_session(data, &mut sessions, &args),
-        Action::ListSessions => list_sessions(&sessions, &args),
-        Action::Send => send_between_bots(data, &bots, &mut messages, &args),
-        Action::ListMessages => list_messages(&messages, &args),
     }
 }
 
@@ -534,152 +412,6 @@ fn archive_bot(data: &Path, bots: &mut [BotRecord], args: &Args) -> Result<Value
     Ok(json!({"ok":true,"bot":archived}))
 }
 
-fn start_session(
-    data: &Path,
-    bots: &[BotRecord],
-    sessions: &mut Vec<BotSession>,
-    args: &Args,
-) -> Result<Value, String> {
-    let bot = required_bot(args.bot.clone(), "start_session")?;
-    let entry = bots
-        .iter()
-        .find(|entry| entry.bot == bot)
-        .ok_or_else(|| format!("bot 不存在：{bot}"))?;
-    if entry.archived {
-        return Err(format!("bot 已归档，不可启动会话：{bot}"));
-    }
-    let id = format!("bot-{}", rumi_core::protocol::nid());
-    // task_id 不再由 start_session 设置；任务追问由用户在 Ruminations 发出。
-    let session = BotSession {
-        id: id.clone(),
-        bot: bot.clone(),
-        title: args.title.clone().unwrap_or_default().trim().to_string(),
-        context: args.context.clone().unwrap_or_default().trim().to_string(),
-        task_id: String::new(),
-        started_ms: rumi_core::protocol::now_ms(),
-        stopped_ms: None,
-        status: "running".into(),
-    };
-    sessions.push(session.clone());
-    save_json(&sessions_path(data), sessions)?;
-    Ok(json!({"ok":true,"session":session}))
-}
-
-fn stop_session(data: &Path, sessions: &mut [BotSession], args: &Args) -> Result<Value, String> {
-    let session_id = args
-        .session_id
-        .clone()
-        .ok_or("stop_session 需要 session_id")?
-        .trim()
-        .to_string();
-    if session_id.is_empty() {
-        return Err("stop_session 需要 session_id".into());
-    }
-    let session = sessions
-        .iter_mut()
-        .find(|entry| entry.id == session_id)
-        .ok_or_else(|| format!("session 不存在：{session_id}"))?;
-    if session.status == "stopped" {
-        return Ok(json!({"ok":true,"session":session}));
-    }
-    session.status = "stopped".into();
-    session.stopped_ms = Some(rumi_core::protocol::now_ms());
-    let stopped = session.clone();
-    save_json(&sessions_path(data), sessions)?;
-    Ok(json!({"ok":true,"session":stopped}))
-}
-
-fn list_sessions(sessions: &[BotSession], args: &Args) -> Result<Value, String> {
-    let mut rows: Vec<BotSession> = sessions
-        .iter()
-        .filter(|entry| match args.bot.as_deref() {
-            Some(bot) if !bot.trim().is_empty() => entry.bot == bot.trim(),
-            _ => true,
-        })
-        .cloned()
-        .collect();
-    rows.sort_by_key(|entry| std::cmp::Reverse(entry.started_ms));
-    let limit = args.limit.unwrap_or(200);
-    let rows = rows.into_iter().take(limit).collect::<Vec<_>>();
-    Ok(json!({"count":rows.len(),"items":rows}))
-}
-
-fn send_between_bots(
-    data: &Path,
-    bots: &[BotRecord],
-    messages: &mut Vec<BotMessage>,
-    args: &Args,
-) -> Result<Value, String> {
-    let from_bot = required_bot(args.from_bot.clone(), "send.from_bot")?;
-    let to_bot = required_bot(args.to_bot.clone(), "send.to_bot")?;
-    ensure_bot_active(bots, &from_bot)?;
-    ensure_bot_active(bots, &to_bot)?;
-    let text = args
-        .text
-        .clone()
-        .ok_or("send 需要 text")?
-        .trim()
-        .to_string();
-    if text.is_empty() {
-        return Err("send 需要 text".into());
-    }
-    let msg = BotMessage {
-        id: format!("msg-{}", rumi_core::protocol::nid()),
-        from_bot,
-        to_bot,
-        text,
-        // task_id 不再写入：任务相关消息不存在 bot 通道，遗留字段恒空。
-        task_id: String::new(),
-        session_id: String::new(),
-        ts_ms: rumi_core::protocol::now_ms(),
-    };
-    messages.push(msg.clone());
-    save_json(&messages_path(data), messages)?;
-    Ok(json!({"ok":true,"message":msg}))
-}
-
-fn list_messages(messages: &[BotMessage], args: &Args) -> Result<Value, String> {
-    if let Some(to_bot) = args.to_bot.as_deref() {
-        let trimmed = to_bot.trim();
-        if !trimmed.is_empty() && !rumi_core::protocol::valid_name(trimmed) {
-            return Err("to_bot 不是有效 bot 名".into());
-        }
-    }
-    if let Some(from_bot) = args.from_bot.as_deref() {
-        let trimmed = from_bot.trim();
-        if !trimmed.is_empty() && !rumi_core::protocol::valid_name(trimmed) {
-            return Err("from_bot 不是有效 bot 名".into());
-        }
-    }
-    let to_filter = args.to_bot.as_deref().map(str::trim).unwrap_or_default();
-    let from_filter = args.from_bot.as_deref().map(str::trim).unwrap_or_default();
-    let task_filter = args.task_id.as_deref().map(str::trim).unwrap_or_default();
-    let mut rows: Vec<BotMessage> = messages
-        .iter()
-        .filter(|entry| to_filter.is_empty() || entry.to_bot == to_filter)
-        .filter(|entry| from_filter.is_empty() || entry.from_bot == from_filter)
-        .filter(|entry| task_filter.is_empty() || entry.task_id == task_filter)
-        .cloned()
-        .collect();
-    rows.sort_by_key(|entry| std::cmp::Reverse(entry.ts_ms));
-    let rows = rows
-        .into_iter()
-        .take(args.limit.unwrap_or(200))
-        .collect::<Vec<_>>();
-    Ok(json!({"count":rows.len(),"items":rows}))
-}
-
-fn ensure_bot_active(bots: &[BotRecord], bot: &str) -> Result<(), String> {
-    let entry = bots
-        .iter()
-        .find(|entry| entry.bot == bot)
-        .ok_or_else(|| format!("bot 不存在：{bot}"))?;
-    if entry.archived {
-        return Err(format!("bot 已归档：{bot}"));
-    }
-    Ok(())
-}
-
 fn required_bot(raw: Option<String>, field: &str) -> Result<String, String> {
     let bot = raw.unwrap_or_default().trim().to_string();
     if bot.is_empty() {
@@ -750,14 +482,6 @@ fn bots_path(data: &Path) -> PathBuf {
     bot_root(data).join("bots.json")
 }
 
-fn sessions_path(data: &Path) -> PathBuf {
-    bot_root(data).join("sessions.json")
-}
-
-fn messages_path(data: &Path) -> PathBuf {
-    bot_root(data).join("messages.json")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,6 +497,35 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn retired_bot_actions_reject_without_touching_legacy_files() {
+        let data = temp_dir("retired-actions");
+        let root = bot_root(&data);
+        std::fs::create_dir_all(&root).unwrap();
+        let old_files = ["sessions.json", "messages.json"];
+        for file in old_files {
+            std::fs::write(root.join(file), "legacy content").unwrap();
+        }
+        for action in [
+            "start_session",
+            "stop_session",
+            "list_sessions",
+            "send",
+            "list_messages",
+        ] {
+            assert!(execute(&data, &json!({"action":action,"bot":"copilot"}))
+                .unwrap_err()
+                .contains(action));
+        }
+        for file in old_files {
+            assert_eq!(
+                std::fs::read_to_string(root.join(file)).unwrap(),
+                "legacy content"
+            );
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     /// duty 正文按原文落盘 `bots/{bot}/duty.md`，get 回读逐字一致，过 5KB 不截断。
     #[test]
     fn duty_and_rules_scope_round_trip_verbatim() {
@@ -785,10 +538,9 @@ mod tests {
         execute(
             &data,
             &json!({"action":"create","bot":"copilot","rules_scope":"Copilot","duty":duty}),
-            None,
         )
         .expect("建 bot");
-        let got = execute(&data, &json!({"action":"get","bot":"copilot"}), None).expect("读 bot");
+        let got = execute(&data, &json!({"action":"get","bot":"copilot"})).expect("读 bot");
         assert_eq!(got["bot"]["rules_scope"], "copilot", "scope 落小写");
         assert_eq!(got["bot"]["duty"], duty, "duty 回读要逐字一致");
         assert_eq!(
@@ -800,10 +552,9 @@ mod tests {
         execute(
             &data,
             &json!({"action":"update","bot":"copilot","rules_scope":"runner","duty":changed}),
-            None,
         )
         .expect("改 bot");
-        let got = execute(&data, &json!({"action":"get","bot":"copilot"}), None).expect("读 bot");
+        let got = execute(&data, &json!({"action":"get","bot":"copilot"})).expect("读 bot");
         assert_eq!(got["bot"]["duty"], changed);
         assert_eq!(got["bot"]["rules_scope"], "runner");
         let _ = std::fs::remove_dir_all(&data);
@@ -816,13 +567,11 @@ mod tests {
         execute(
             &data,
             &json!({"action":"create","bot":"copilot","duty":"代码职责","rules_scope":"copilot"}),
-            None,
         )
         .expect("建 copilot");
         execute(
             &data,
             &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
-            None,
         )
         .expect("建 aide");
         assert_eq!(
@@ -864,13 +613,11 @@ mod tests {
         execute(
             &data,
             &json!({"action":"create","bot":"copilot","duty":"代码职责","rules_scope":"copilot"}),
-            None,
         )
         .expect("建 copilot");
         execute(
             &data,
             &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
-            None,
         )
         .expect("建 aide");
         let copilot = executor_prompt(&data, false, "copilot", "mac");

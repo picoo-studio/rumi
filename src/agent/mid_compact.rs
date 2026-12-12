@@ -30,8 +30,7 @@ use crate::agent::rig_memory::{
     apply_message_compact, estimate_tokens_of_messages, plan_message_compact, summary_prompts,
     MemorySettings,
 };
-use crate::agent::tools::plan::PlanUpdate;
-use rumi_core::protocol::{Todo, STOPPED};
+use rumi_core::protocol::STOPPED;
 
 /// 单个会话最多做几次摘要压缩。软触发线低于工具面固定开销时，压完仍然越线，
 /// 没上限就会每个边界压一次；到顶就照常跑，只留一行日志。
@@ -44,7 +43,6 @@ pub(crate) struct MidCompactHook {
     cancel: watch::Receiver<bool>,
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
-    promotable: bool,
     state: Mutex<MidCompactState>,
 }
 
@@ -63,9 +61,6 @@ struct MidCompactState {
     /// 本会话已发起的摘要压缩次数。
     compact_count: usize,
     view: Option<CompactedView>,
-    started: Instant,
-    plan: Option<PlanUpdate>,
-    gate: PromoteGate,
 }
 
 struct CompactedView {
@@ -97,7 +92,6 @@ impl MidCompactHook {
         tx: mpsc::Sender<Ev>,
         rec: Option<Arc<Rec>>,
         followups: Followups,
-        promotable: bool,
     ) -> Self {
         Self {
             followups,
@@ -106,7 +100,6 @@ impl MidCompactHook {
             cancel,
             tx,
             rec,
-            promotable,
             state: Mutex::new(MidCompactState {
                 overhead_tokens: None,
                 sent_estimate: None,
@@ -116,9 +109,6 @@ impl MidCompactHook {
                 failed_source_len: None,
                 compact_count: 0,
                 view: None,
-                started: Instant::now(),
-                plan: None,
-                gate: PromoteGate::new(),
             }),
         }
     }
@@ -145,7 +135,6 @@ impl AgentHook for MidCompactHook {
                 crate::agent::followup::YIELD_STOP_PREFIX
             ));
         }
-        let long_task = self.long_task_plan();
         let fresh = self.followups.absorb(event.history);
         for item in &fresh {
             let _ = self
@@ -186,7 +175,7 @@ impl AgentHook for MidCompactHook {
                     .iter()
                     .map(|message| (**message).clone())
                     .collect();
-                if self.followups.is_empty() && long_task.is_none() {
+                if self.followups.is_empty() {
                     self.state.lock().unwrap().note_sent(&base, prompt_tokens);
                     return CompletionCallAction::Continue;
                 }
@@ -220,10 +209,7 @@ impl AgentHook for MidCompactHook {
         let Some(history) = action else {
             return CompletionCallAction::Continue;
         };
-        let mut history = self.followups.splice(history, view);
-        if let Some(update) = long_task {
-            history.push(Message::user(long_task_message(&update)));
-        }
+        let history = self.followups.splice(history, view);
         self.state
             .lock()
             .unwrap()
@@ -232,7 +218,6 @@ impl AgentHook for MidCompactHook {
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        self.capture_plan(&event);
         if !matches!(event.kind, EffectKind::Completion { .. }) {
             return OutcomeAction::Proceed;
         }
@@ -246,56 +231,6 @@ impl AgentHook for MidCompactHook {
 }
 
 impl MidCompactHook {
-    /// 运行超过阈值的会话把当前计划转成持久任务；之后每个补全边界继续注入，
-    /// 直到本轮 settle。计划变了才再推一次，避免同一条计划反复刷屏。
-    fn long_task_plan(&self) -> Option<PlanUpdate> {
-        let step = {
-            let mut state = self.state.lock().unwrap();
-            let elapsed = state.started.elapsed();
-            let plan = state.plan.clone();
-            promote_step(self.promotable, elapsed, plan.as_ref(), &mut state.gate)
-        };
-        let (plan, decision) = step?;
-        let sent = match decision {
-            PromoteDecision::Keep => true,
-            PromoteDecision::Promote => self.tx.try_send(Ev::PromotePlan(plan.clone())).is_ok(),
-            PromoteDecision::Refresh => self.tx.try_send(Ev::Plan(plan.clone())).is_ok(),
-        };
-        if !sent {
-            self.state.lock().unwrap().gate.undo();
-        }
-        Some(plan)
-    }
-
-    /// 计划只在 `rumi_plan` 调用成功时更新。这里自己存一份，不依赖别处的落盘时机：
-    /// 补全边界可能早于 hub 处理计划事件。
-    fn capture_plan(&self, event: &OutcomeEvent<'_>) {
-        let EffectKind::ToolCall { name, args } = &event.kind else {
-            return;
-        };
-        if name != "rumi_plan" || event.outcome.is_err() {
-            return;
-        }
-        if event.tool_result().is_some_and(|result| result.is_error()) {
-            return;
-        }
-        let Ok(args) = serde_json::from_str::<serde_json::Value>(args) else {
-            return;
-        };
-        let Ok(update) = crate::agent::tools::plan::parse(&args) else {
-            return;
-        };
-        let mut state = self.state.lock().unwrap();
-        if update.meta_only {
-            let mut base = state.plan.clone().unwrap_or_default();
-            base.meta = update.meta;
-            base.meta_only = false;
-            state.plan = Some(base);
-        } else {
-            state.plan = Some(update);
-        }
-    }
-
     /// 压缩原历史（不含追问）。成功返回压缩后的视图；失败时有旧视图就沿用，
     /// 否则原样继续；取消则停止。
     async fn compact(
@@ -424,80 +359,6 @@ impl MidCompactHook {
         });
         rec.event(&body.to_string());
     }
-}
-
-/// 会话持续超过这个时长就转成持久任务。
-const LONG_TASK_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// 是否该把计划推到 hub：第一次是转换，之后计划变了才是刷新。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromoteDecision {
-    Keep,
-    Promote,
-    Refresh,
-}
-
-struct PromoteGate {
-    threshold: std::time::Duration,
-    promoted: bool,
-    sent: Option<Vec<Todo>>,
-}
-
-impl PromoteGate {
-    fn new() -> Self {
-        Self {
-            threshold: LONG_TASK_THRESHOLD,
-            promoted: false,
-            sent: None,
-        }
-    }
-
-    fn decide(&mut self, items: &[Todo]) -> PromoteDecision {
-        if !self.promoted {
-            self.promoted = true;
-            self.sent = Some(items.to_vec());
-            return PromoteDecision::Promote;
-        }
-        if self.sent.as_deref() == Some(items) {
-            return PromoteDecision::Keep;
-        }
-        self.sent = Some(items.to_vec());
-        PromoteDecision::Refresh
-    }
-
-    /// 事件没能送进通道：回到未转换状态，下个边界重试。
-    fn undo(&mut self) {
-        self.promoted = false;
-        self.sent = None;
-    }
-}
-
-/// 判定这一步要不要转换/注入；`None` 表示本轮还没有可固定的计划或还没到阈值。
-fn promote_step(
-    promotable: bool,
-    elapsed: std::time::Duration,
-    plan: Option<&PlanUpdate>,
-    gate: &mut PromoteGate,
-) -> Option<(PlanUpdate, PromoteDecision)> {
-    if !promotable {
-        return None;
-    }
-    let plan = plan?;
-    if plan.items.is_empty() || elapsed < gate.threshold {
-        return None;
-    }
-    Some((plan.clone(), gate.decide(&plan.items)))
-}
-
-fn long_task_message(update: &PlanUpdate) -> String {
-    let mut body = serde_json::json!({ "items": update.items });
-    if let Some(meta) = &update.meta {
-        body["meta"] = serde_json::to_value(meta).unwrap_or_default();
-    }
-    format!(
-        "系统续跑信息：本会话已连续运行超过 3 分钟，已转为持久任务，进度在任务页显示。继续执行当前工作，并以此计划为准：\n{}",
-        serde_json::to_string(&body).unwrap_or_default()
-    )
 }
 
 impl MidCompactState {

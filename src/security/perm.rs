@@ -597,7 +597,7 @@ impl Reply {
         }
     }
 
-    fn deny(message: &str) -> Self {
+    pub(crate) fn deny(message: &str) -> Self {
         Self {
             result: json!({"kind": "reject", "feedback": message}),
             denial: Some(message.to_string()),

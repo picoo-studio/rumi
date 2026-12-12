@@ -132,7 +132,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::prot
     use rumi_core::protocol::{Scope, Task};
     let mut tasks: HashMap<&str, Task> = HashMap::new();
     for row in rows {
-        if !matches!(row.kind.as_str(), "task" | "review" | "managed_task") {
+        if !matches!(row.kind.as_str(), "task" | "managed_task") {
             continue;
         }
         let Some(origin) = root(rows, &row.id) else {

@@ -136,7 +136,7 @@ rumi runner
 | 执行体可用 | 对话里发一句普通问题 | 有回复，说明 LLM 通道通 |
 | 任务卡能用 | `/task 试一下` 或让它建一张卡 | 卡出现在任务列表 |
 | 权限生效 | 看 `rumi config show` | 不是「内建默认」这一行 |
-| 白名单真拦得住 | 让会话跑一条不在名单里的命令 | 回「已拒绝 shell（会话 lane）… 被拒原文：…」 |
+| 会话不代执行 | 在会话里要求跑命令 | 不会执行；需要执行时建卡派单 |
 
 ### 2.4 从旧配置迁移
 
@@ -217,40 +217,9 @@ rumi config show
 
 只读 + 任务卡 + 笔记，不含 `write`／`edit`／`shell`。要它改代码再加 `write`。
 
-#### `shell` 子键：会话里能跑什么
+#### 执行命令
 
-```json
-"permissions": {
-  "allow": ["read", "shell", "rumi_task"],
-  "shell": {
-    "commands": ["git status", "git log", "git diff", "ls", "pwd", "wc", "du -sh", "head", "tail"],
-    "scripts": ["python3 scripts/mcp-probe.py", "python3 scripts/note-sync-check.py"]
-  }
-}
-```
-
-| 规则 | 细节 | 来源 |
-|---|---|---|
-| 生效条件 | `allow` 里要有 `shell`，**且** `shell` 子键存在，会话里才拿得到 shell | `src/agent/tools/mod.rs:199-212`、`perm.rs:99-106` |
-| `commands` 怎么比 | 按词前缀比：`git status` 认 `git status -s`；`ls` 认 `ls -a` | `perm.rs:294-303` |
-| ⚠️ `git` 必须带子命令 | 只写 `"git"` 会放行 `git push`（条目几个词只比几个词） | `perm.rs:294-303` |
-| `scripts` 怎么比 | **整条命令行逐字相等**，且最后一个词须以 `scripts/` 开头、不许含 `..`、不许 `/` 或 `~` 开头 | `perm.rs:305-321` |
-| 条数上限 | `commands`、`scripts` 各 64 条、单条 128 字符 | `perm.rs:875-899` |
-
-**一律硬拒，写在白名单之前，与名单无关**（`perm.rs:253-291`）：
-
-| 拒什么 | 为什么 |
-|---|---|
-| 反引号 | 里面的内容会先被执行 |
-| `$`（含 `$(`） | 变量展开／命令替换会跑出白名单 |
-| `>` `<` | 重定向会写文件／读工作区外 |
-| `sh`／`bash`／`zsh`／`dash`／`ksh`／`env`／`xargs`／`eval`／`sudo`／`nohup`／`find` | 解释器与包装器，能间接执行任意命令 |
-| 引号／转义不闭合 | 核不了白名单，不猜 |
-| 路径参数出工作区 | 与 read/write 的 `confine` 同界 |
-
-**没配 `shell` 子键时**：会话里根本没有 shell 工具（`tools/mod.rs:209-212`），要跑命令得建卡转任务 lane。任务 lane 一直有 shell，只过旧黑名单三条（拉起 TUI／hub 重启／`pkill`-`kill`），不受本节影响。
-
-**写坏会怎样**：`shell` 不是对象、值是数字数组、超上限 → 整份 `permissions` 判 `Broken`，**全部工具拒绝**（`perm.rs:865-899`）。改这段之前先备份。
+会话不下发 shell，即使配置了旧 `permissions.shell`。需要跑命令时建卡派单；任务 lane 仍按原权限策略和硬拒规则执行。旧 `shell` 子键仍会校验格式，已不用可移除。
 
 ### 3.3 `rumi.key` —— 三个密钥
 
@@ -422,7 +391,7 @@ rumi notify status                  # 看最近投递结果
 | 想验 | 怎么验 | 期望 |
 |---|---|---|
 | `permissions` 生效 | `rumi config show` + 运行日志里的 `describe` 一行 | 出现「只放行：…」而不是「全部放行」 |
-| 白名单真拦得住 | 让会话跑一条不在名单里的命令 | 回「已拒绝 shell（会话 lane）：`X` 不在 permissions.shell 白名单里 … 被拒原文：…」 |
+| 会话不代执行 | 在会话里要求跑命令 | 不会执行；需要执行时建卡派单 |
 | `shell` 写坏 | 临时把 `commands` 写成 `[1,2]` | 全部工具被拒，日志出现「shell.commands 里只能写字符串」 |
 | 密钥 | `rumi config show` | `密钥 hub_token：rumi.key` |
 | LLM | 起一次对话 | 起来了就说明连接参数对 |
@@ -482,7 +451,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | `rumi_cron` | 定时任务：到点建卡，走同一套记录与验收 |
 | `rumi_aide` | AIDE 会话与消息桥 |
 | `rumi_reach` | 设备与可达性，支持跨机任务按「认领→执行→回执→验收→记分」统一握手 |
-| `rumi_bot` | bot 身份、会话与消息 |
+| `rumi_bot` | bot 身份、职责和规则范围 |
 
 工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
 
@@ -490,10 +459,10 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 | lane | 拿到什么 | shell |
 |---|---|---|
-| **会话 lane**（chat／foreground） | read／write／edit／search／list + 白名单里的 `rumi_*` | **默认没有**；配了 `permissions.shell` 才下发，且只放白名单内命令 |
-| **任务 lane** | 全量工具面 | 一直有，只过旧黑名单三条 |
+| **会话 lane**（chat／foreground） | Rig 按权限开放 `rumi_task`；普通聊天还可 `read`／`search`／`list`。Copilot 对话不下发工具 | 无 |
+| **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-会话 lane 的 shell 白名单判序固定：**先黑名单、后白名单**，黑名单永远优先；`Policy::AllowAll` 时白名单也生效。
+会话仍会压缩上下文，不再按时长自动转卡。需要执行时显式建卡；要换执行者用 `rumi_task reassign`，可用 `text` 附交接说明。旧自动复审不再派发，历史回执保留；补验走原卡。Copilot 工具桥使用 v3，不再处理 v2 `tool.call`。旧 `rumi_bot` 会话与消息不再读写，不删除存量文件。
 
 ### 4.6 定时任务
 
@@ -618,8 +587,7 @@ rumi config show/migrate
 | `allow 超过 64 条`／`单条规则超过 128 个字符` | 超上限 | 拆成更宽的 `*` 模式 |
 | `缺少 allow 数组` | 对象里没有 `allow` | 要么 `{"allow":[…]}`，要么裸数组 |
 | `shell 必须是对象，形如 {"commands": [...], "scripts": [...]}` | `shell` 写错类型 | 改回对象 |
-| `已拒绝 shell（会话 lane）：没配 permissions.shell 白名单…` | 会话里没配 shell | 加 `shell` 子键，或建卡转任务 lane |
-| `已拒绝 shell（会话 lane）：命令含 $ …` | 命中硬拒 | 去掉 `$`／反引号／重定向，一条单命令 |
+| `当前 Copilot 会话未启用工具` | 当前不在执行路径或工具未启用 | 建卡派给启用工具的执行者 |
 | `不可更新字段 X` | `rumi_cron update` 顶层写了子字段 | 包进 `card`，见 Q4 |
 
 ### Q13 九个最容易踩的
