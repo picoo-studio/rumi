@@ -463,6 +463,8 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | 验收 | Hub 或独立验收方 | Hub 可自动核对明确的字面回执；其它检查由独立验收方用 `verify` 并原样带上 `show` 返回的 `delivery_state.receipt`，逐项引用 `acceptance` 原文 |
 | 结案 | Hub | 必须有当前派单的有效回执且逐项通过；改派后旧回执只留档，同一回执重复提交不重复记账 |
 
+Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和调度字段。`log/task` 保存任务现状，`log/jobs` 保存执行批次，`hist.json` 保存会话历史；批次查询优先取完整的执行终态，缺行、不完整或有更新的旧历史才参与恢复。旧文件无需迁移。
+
 例如 `dispatch: {"input":{"reference":"fixtures/orders.csv","version":"v2"},"output":{"reference":"reports/orders.csv","subject":"首行字段"}}`。门店场次任务在 `output.store_session` 指定 `environment`、`account_ref`、`organization`、`store_id`、`session_id` 和 `table_id`；账号只填引用。旧卡不补造历史回执，改派时启用新批次门禁。
 
 **最常见的死结**：卡上 `acceptance` 为空 → verify 永远无从比对 → 只能以 paused 收场。补写入口：`rumi_task update` 带 `acceptance`，**只在 `Paused` 状态可补**，上限 5 条。

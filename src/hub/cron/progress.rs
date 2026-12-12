@@ -5,9 +5,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::tools::note;
-use crate::dispatch_log::archive_clean::sha256_hex;
 use crate::dispatch_log::cron::{CronDef, CronRun, RunStatus, Trigger, Watch};
 use crate::dispatch_log::{control, task};
+use crate::sha256_hex;
 
 pub(super) const REPORT: &str = r#"
 只用一个 JSON 对象返回结论：{"kind":"checked|no_change|progress|blocked","reason":"结论（有变化就写清变了什么）","evidence":"核对依据（不是复述目标）","next_step":"下一步及负责人"}。

@@ -7,6 +7,7 @@ mod config;
 mod device_rpc;
 mod device_state;
 mod dispatch_log;
+mod health;
 mod hub;
 mod hub_tunnel;
 mod integrations;
@@ -76,6 +77,11 @@ pub(crate) fn first_line(s: &str) -> &str {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default()
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(data))
 }
 
 pub(crate) fn clip_head(s: &str, max: usize) -> String {

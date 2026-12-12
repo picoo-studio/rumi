@@ -1196,7 +1196,7 @@ impl Inner {
                 })
             });
         let requires_card = acceptance.is_some();
-        let mut record =
+        let record =
             (project_card && (requires_card || !self.is_progress_job(job)) && !isolated_stop)
                 .then(|| {
                     crate::dispatch_log::task::on_job_with_acceptance(
@@ -1219,31 +1219,29 @@ impl Inner {
                             ts,
                         },
                         acceptance,
+                        |record| {
+                            if phase == "queued"
+                                && self.jobs.values().any(|other| {
+                                    other.id != job.id
+                                        && other.life == Life::Inflight
+                                        && !other.foreground
+                                        && crate::dispatch_log::task::owner(&self.data, &other.id)
+                                            .as_deref()
+                                            == Some(&record.id)
+                                })
+                            {
+                                record.status = crate::dispatch_log::task::TaskStatus::Running;
+                            }
+                            record.priority = job.priority;
+                            record.resources.clone_from(&job.resources);
+                            record.depends_on.clone_from(&job.depends_on);
+                            record.queue_seq = job.seq;
+                        },
                     )
                 })
                 .flatten();
         if requires_card && record.is_none() {
             return None;
-        }
-        if let Some(record) = &mut record {
-            if phase == "queued"
-                && self.jobs.values().any(|other| {
-                    other.id != job.id
-                        && other.life == Life::Inflight
-                        && !other.foreground
-                        && crate::dispatch_log::task::owner(&self.data, &other.id).as_deref()
-                            == Some(&record.id)
-                })
-            {
-                record.status = crate::dispatch_log::task::TaskStatus::Running;
-            }
-            record.priority = job.priority;
-            record.resources = job.resources.clone();
-            record.depends_on = job.depends_on.clone();
-            record.queue_seq = job.seq;
-            if let Err(error) = crate::dispatch_log::task::save(&self.data, record) {
-                crate::log_err(&self.data, &format!("任务调度信息保存失败：{error}"));
-            }
         }
         let rejected = record.as_ref().filter(|record| {
             matches!(phase, "done" | "accepted")

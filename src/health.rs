@@ -74,7 +74,7 @@ pub fn failure_sig(tool: &str, action: &str, error: &str) -> String {
         action.trim(),
         normalize_error(error)
     );
-    let hex = super::archive_clean::sha256_hex(key.as_bytes());
+    let hex = crate::sha256_hex(key.as_bytes());
     hex.chars().take(SIG_HEX_LEN).collect()
 }
 

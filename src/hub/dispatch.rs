@@ -3952,6 +3952,35 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn archive_keeps_folded_steps_and_queue_metadata_in_the_same_snapshot() {
+        use crate::dispatch_log::task::{self, StepStatus, TaskStep, TaskStatus};
+
+        let mut inner = scratch_inner("single-task-snapshot");
+        let created = create(&mut inner, "检查范围并等待下一步", None);
+        let id = created["task_id"].as_str().unwrap();
+        let mut record = task::load(&inner.data, id).unwrap();
+        record.steps.push(TaskStep {
+            n: 1,
+            title: "核对完成的范围".into(),
+            status: StepStatus::Done,
+            ..Default::default()
+        });
+        task::save(&inner.data, &record).unwrap();
+        let mut job = inner.jobs[id].clone();
+        job.priority = 42;
+        let returned = inner
+            .archive_card(&job, "paused", "等待用户确认", true, None)
+            .unwrap();
+        let saved = task::load(&inner.data, id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Paused);
+        assert_eq!(saved.priority, 42);
+        assert!(saved.steps.is_empty());
+        assert!(saved.result.contains("核对完成的范围"));
+        assert_eq!(saved.result, returned.result);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn cancelled_card_can_start_from_snapshot_when_history_is_missing() {
         use crate::dispatch_log::task::{self, TaskRecord, TaskSource, TaskStatus};
         use rumi_core::protocol::TaskAction;

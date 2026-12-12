@@ -2,8 +2,8 @@
 //!
 //! `hist.json` 只留最近一段房间和私信。终态 Prog 没有任务原文，还在排队的 Job 也不在里面。
 //! hub 另追加 `log/jobs`，一行一条快照。不改 `log/chat`，不重写 `hist.json`。
-//! 查询把两边合并：同一 id 按时间叠在一起，同一时间以 `log/jobs` 为准。
-//! 没有索引的旧 hist 仍能列出。
+//! `log/jobs` 的完整终态覆盖较早的会话镜像；缺失、不完整或更新的旧历史仍可参与恢复。
+//! `log/task` 是任务快照，不是第三套执行历史；需要时只补 job 链的根。
 //!
 //! 边界：这里只负责「派发日志落盘/查询/任务记录模型」；
 //! hub 侧实时调度与执行在 `src/hub/jobs.rs`。
@@ -15,7 +15,6 @@ pub mod control;
 pub mod cron;
 pub mod cron_expr;
 pub mod filing;
-pub mod health;
 mod persist;
 mod plan;
 mod query;

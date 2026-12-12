@@ -355,14 +355,26 @@ fn refresh_jobs(data: &Path, state: &mut State, next: Option<Stamp>) {
 }
 
 fn refresh_history(data: &Path, state: &mut State) {
-    for events in state.events.values_mut() {
+    let mut affected = HashSet::new();
+    for (id, events) in &mut state.events {
+        let before = events.len();
         events.retain(|event| event.rank != 0);
+        if events.len() != before {
+            affected.insert(id.clone());
+        }
     }
-    state.events.retain(|_, events| !events.is_empty());
     for event in super::query::hist_events(data) {
+        affected.insert(event.id.clone());
         super::query::push_ev(&mut state.events, event);
     }
-    state.rebuild_rows();
+    for id in affected {
+        if state.events[&id].is_empty() {
+            state.events.remove(&id);
+            state.rows.remove(&id);
+        } else {
+            state.fold(&id);
+        }
+    }
 }
 
 fn rebuild_jobs_full(data: &Path, state: &mut State, version: Option<Stamp>) {

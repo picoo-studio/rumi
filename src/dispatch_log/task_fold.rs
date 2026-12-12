@@ -3,7 +3,7 @@
 //! 现状：`rec.result` 每轮被本轮终态正文整体覆盖，卡片只剩最后一轮；`steps` 里做完的项
 //! 也没人再读。读卡的人只能翻事件流才知道做到哪，卡本身不自解释。
 //!
-//! 这里在每轮收尾多写一次：
+//! 每轮收尾在提交任务快照前折写：
 //!
 //! - `result` 用三段：`本轮：`（这一轮的结论）、`已做：`（累积清单，每条带落点）、
 //!   `还差：`（还没做的）。三段任一为空就不写。
@@ -11,12 +11,11 @@
 //! - `steps` 里 done/skipped 的项移进清单，不再留在步骤里。
 //! - 只对长卡生效（有计划步骤、有验收清单、或已经按三段式写过）；简单问答卡不动。
 //!
-//! 折写本身是纯内存动作；落盘由 [`settle`] 做，失败只记日志，不回退本轮终态。
+//! 折写本身是纯内存动作，不单独落盘。
 
 use std::collections::HashSet;
-use std::path::Path;
 
-use super::task::{load, normalize_check, save, StepStatus, TaskRecord, TaskStep};
+use super::task::{normalize_check, StepStatus, TaskRecord, TaskStep};
 
 /// 卡片正文的三段小标题。读卡顺序：本轮结论 → 已做核对 → 还差什么。
 pub const ROUND_HEADING: &str = "本轮：";
@@ -169,25 +168,6 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
         added,
         steps_moved: moved.len(),
     }
-}
-
-/// 每轮收尾多写一次：重新读盘后折写，再存回。
-///
-/// 返回是否写回成功。失败只由调用方记日志——本轮终态已经落好了，不因折写失败回退。
-pub fn settle(data: &Path, id: &str, previous: &str) -> bool {
-    let Some(mut rec) = load(data, id) else {
-        return false;
-    };
-    if !applies(&rec, previous) {
-        return true;
-    }
-    let before = rec.result.clone();
-    let report = fold(&mut rec, previous);
-    // 事实没新增、步骤没移出时也要比正文：本轮正文可能刚被覆盖成纯原文，得折回去。
-    if rec.result == before && report.steps_moved == 0 {
-        return true;
-    }
-    save(data, &rec).is_ok()
 }
 
 /// 用说明覆盖 `result` 时保留清单：失联、暂停之后卡片仍能看出做到哪、还差什么。

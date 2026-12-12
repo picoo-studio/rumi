@@ -1,0 +1,474 @@
+//! Tool evidence and completion-claim checks.
+
+use super::*;
+use crate::dispatch_log as ledger;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ToolEvent {
+    pub(super) job_id: String,
+    pub(super) action: String,
+    pub(super) target: String,
+    pub(super) result: String,
+    pub(super) ts: u64,
+}
+
+fn event_dir(data: &Path) -> PathBuf {
+    dir(data).join("event")
+}
+
+pub(super) fn next_event_ts() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = rumi_core::protocol::now_ms();
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => last = actual,
+        }
+    }
+}
+
+pub fn record_tool_event(
+    data: &Path,
+    job_id: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    runner: &str,
+) -> Result<(), String> {
+    let action = action.trim();
+    let target = target.trim();
+    let result = result.trim();
+    if !safe(job_id)
+        || !tool_event_action_valid(action)
+        || target.chars().count() > 96
+        || target.chars().any(char::is_control)
+        || tool_event_result_kind(result).is_none()
+    {
+        return Err("任务工具事件字段不合法".into());
+    }
+    let event = ToolEvent {
+        job_id: job_id.to_string(),
+        action: action.to_string(),
+        target: target.to_string(),
+        result: result.to_string(),
+        ts: next_event_ts(),
+    };
+    let path = event_dir(data).join(format!("{job_id}.jsonl"));
+    let write = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        serde_json::to_writer(&mut file, &event).map_err(std::io::Error::other)?;
+        file.write_all(b"\n")
+    })();
+    if let Err(error) = write {
+        return Err(format!("任务工具事件保存失败 {job_id}: {error}"));
+    }
+    let Some(id) = owner(data, job_id) else {
+        return Ok(());
+    };
+    let Some(mut rec) = load(data, &id) else {
+        return Err(format!("任务工具事件关联记录不存在 {id}"));
+    };
+    rec.observe_artifact_write(&event);
+    let summary = event_summary(&event);
+    if rec.events.iter().any(|step| {
+        step.job_id == job_id
+            && step.title == event_title(&event)
+            && step.summary == summary
+            && step.started_ms == event.ts
+    }) {
+        return Ok(());
+    }
+    settle_running_events(&mut rec.events, event.ts);
+    let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
+    let success = matches!(
+        tool_event_result_kind(&event.result),
+        Some(ToolEventResultKind::Success)
+    );
+    let failed = matches!(
+        tool_event_result_kind(&event.result),
+        Some(ToolEventResultKind::Failed)
+    );
+    rec.events.push(TaskStep {
+        n,
+        title: event_title(&event),
+        status: if success {
+            StepStatus::Done
+        } else if failed {
+            StepStatus::Failed
+        } else {
+            StepStatus::Pending
+        },
+        agent: runner.to_string(),
+        started_ms: event.ts,
+        ended_ms: event.ts,
+        summary: summary.clone(),
+        job_id: job_id.to_string(),
+        ..TaskStep::default()
+    });
+    let note = format!("{} · {summary}", event_title(&event));
+    let step = append_step_note(&mut rec, &note);
+    rec.updated_ms = event.ts;
+    save(data, &rec).map_err(|error| format!("任务事件写入任务记录失败 {id}: {error}"))?;
+    append_log(data, &id, "tool_event", step, job_id, &note);
+    Ok(())
+}
+
+pub(super) fn event_title(event: &ToolEvent) -> String {
+    if event.target.is_empty() {
+        event.action.clone()
+    } else {
+        format!("{} {}", event.action, event.target)
+    }
+}
+
+pub(super) fn event_summary(event: &ToolEvent) -> String {
+    event.result.clone()
+}
+
+fn tool_event_action_valid(action: &str) -> bool {
+    if action.is_empty() || action.chars().count() > 48 || action.chars().any(char::is_control) {
+        return false;
+    }
+    if matches!(
+        action,
+        "待办同步"
+            | "数据操作"
+            | "子代理派发"
+            | "子代理状态核对"
+            | "子代理协调"
+            | "网络取证"
+            | "界面检查"
+            | "浏览器检查"
+            | "测试"
+            | "检查/测试"
+            | "读取文件"
+            | "检索"
+            | "修改"
+            | "修改文件"
+            | "执行"
+            | "执行命令"
+            | "查询资料"
+            | "调用"
+            | "工具执行"
+    ) {
+        return true;
+    }
+    action.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || ch.is_ascii_punctuation()
+            || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+            || ch == ' '
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolEventResultKind {
+    Success,
+    Failed,
+    Pending,
+}
+
+pub(super) fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind> {
+    match result {
+        "过" | "过，已截断" | "完成" => Some(ToolEventResultKind::Success),
+        "失败" => Some(ToolEventResultKind::Failed),
+        "未确认" => Some(ToolEventResultKind::Pending),
+        _ => {
+            let has_ms = result
+                .strip_suffix("）")
+                .and_then(|text| text.rsplit_once('（'))
+                .and_then(|(_, suffix)| suffix.strip_suffix("ms"))
+                .is_some_and(|ms| {
+                    ms.strip_prefix("已截断，")
+                        .unwrap_or(ms)
+                        .parse::<u64>()
+                        .is_ok()
+                });
+            if !has_ms {
+                return None;
+            }
+            if result.starts_with("完成（") {
+                Some(ToolEventResultKind::Success)
+            } else if result.starts_with("失败（") {
+                Some(ToolEventResultKind::Failed)
+            } else if result.starts_with("未确认（") {
+                Some(ToolEventResultKind::Pending)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl ToolEvent {
+    pub(super) fn succeeded(&self) -> bool {
+        tool_event_result_kind(&self.result) == Some(ToolEventResultKind::Success)
+    }
+
+    fn operation(&self) -> &str {
+        self.target.split_whitespace().next().unwrap_or_default()
+    }
+
+    pub(super) fn is_readback(&self) -> bool {
+        matches!(
+            (self.action.as_str(), self.operation()),
+            ("管理笔记", "get") | ("管理任务" | "管理定时", "show")
+        ) || self.action == "读取文件"
+    }
+}
+
+pub(crate) fn tool_history(data: &Path, job_id: &str) -> Vec<String> {
+    const MAX_ACTIONS: usize = 12;
+    let events = read_tool_events(data, job_id);
+    events[events.len().saturating_sub(MAX_ACTIONS)..]
+        .iter()
+        .map(|event| {
+            let operation = event.operation();
+            if matches!(event.action.as_str(), "管理任务" | "管理笔记" | "管理定时")
+                && matches!(
+                    operation,
+                    "create" | "write" | "edit" | "update" | "verify" | "get" | "show" | "list"
+                )
+            {
+                format!("{} {operation} → {}", event.action, event.result)
+            } else {
+                format!("{} → {}", event.action, event.result)
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn check_not_executed(
+    data: &Path,
+    card: &TaskRecord,
+    job_id: &str,
+) -> Result<(), &'static str> {
+    if card.has_current_delivery()
+        || card.artifact_write.is_some()
+        || !card.pending.is_empty()
+        || ledger::control::pending_confirmation(card).is_some()
+    {
+        return Err("卡上已有交付、写入或待办，不能按未执行结案");
+    }
+    let events = read_tool_events(data, job_id);
+    if events.iter().any(|event| {
+        matches!(
+            (event.action.as_str(), event.operation()),
+            ("写入文件" | "修改文件" | "修改" | "删除文件", _)
+                | ("管理笔记", "write" | "edit" | "rename" | "merge" | "delete")
+        )
+    }) {
+        return Err("本轮记录到写操作，不能按未执行结案");
+    }
+    if !events.iter().any(|event| {
+        event.succeeded()
+            && (event.is_readback()
+                || matches!(
+                    event.action.as_str(),
+                    "检索" | "检索代码" | "查询资料" | "执行" | "执行命令" | "检查/测试"
+                )
+                || (event.action == "管理笔记" && event.operation() == "list"))
+    }) {
+        return Err("未执行回执缺少本轮成功的前置核对工具记录");
+    }
+    Ok(())
+}
+
+pub(crate) fn cron_write_receipt(
+    data: &Path,
+    job_id: &str,
+    task_id: Option<&str>,
+    note: Option<&str>,
+) -> bool {
+    read_tool_events(data, job_id).iter().any(|event| {
+        if !event.succeeded() {
+            return false;
+        }
+        match (task_id, note) {
+            (Some(id), None) => {
+                event.action == "管理任务" && event.target.strip_prefix("create ") == Some(id)
+            }
+            (None, Some(note)) => {
+                event.action == "管理笔记"
+                    && matches!(event.operation(), "write" | "edit")
+                    && event.target.split_once(' ').is_some_and(|(_, target)| {
+                        target.trim().strip_suffix(".md").unwrap_or(target.trim())
+                            == note.strip_suffix(".md").unwrap_or(note)
+                    })
+            }
+            _ => false,
+        }
+    })
+}
+
+pub(crate) fn unsupported_completion(
+    data: &Path,
+    job_id: &str,
+    text: &str,
+) -> Option<&'static str> {
+    let mut claims = Vec::new();
+    let mut fenced = false;
+    let text = text
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fenced = !fenced;
+                return false;
+            }
+            !fenced && !line.starts_with('>')
+        })
+        .map(without_quoted_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for clause in text.split(['\n', '。', '；', '，', ';', ',']) {
+        let clause = clause.replace('*', "").replace("已经", "已");
+        let has = |phrases: &[&str]| phrases.iter().any(|phrase| clause.contains(phrase));
+        let created = has(&[
+            "已创建",
+            "已建立",
+            "已新建",
+            "已建 ",
+            "创建成功",
+            "新建成功",
+        ]);
+        let wrote = has(&["已写", "已落盘", "已更新", "写入成功", "保存成功"]);
+        if has(&["已建卡", "建卡成功", "任务卡已建"]) || created && has(&["任务卡", "卡片"])
+        {
+            claims.push(("建卡", "管理任务", &["create"][..]));
+        }
+        if (created || wrote || has(&["笔记已保存"])) && has(&["笔记"]) {
+            claims.push(("写笔记", "管理笔记", &["write", "edit"][..]));
+        }
+        if (created || wrote || has(&["定时已建", "定时已配", "已设好", "已设置"]))
+            && has(&["定时", "cron", "Cron"])
+        {
+            claims.push(("设置定时", "管理定时", &["create", "update", "builtin"][..]));
+        }
+        let bare_write = clause
+            .trim_start_matches([' ', '-', '•'])
+            .strip_prefix("已写")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '：', ':']));
+        if (has(&[
+            "已写入",
+            "已写好",
+            "已写完",
+            "已写文件",
+            "已落盘",
+            "写入成功",
+        ]) || bare_write)
+            && !has(&["笔记", "定时", "cron", "Cron"])
+        {
+            claims.push(("写入", "写入文件", &[][..]));
+        }
+        if has(&["回读命中", "已回读", "回读成功"]) {
+            claims.push(("回读", "", &[][..]));
+        }
+    }
+    if claims.is_empty() {
+        return None;
+    }
+    if owner(data, job_id)
+        .and_then(|task_id| load(data, &task_id))
+        .is_some_and(|rec| !rec.acceptance_result.is_empty() && completion_error(&rec).is_none())
+    {
+        return None;
+    }
+    let events = read_tool_events(data, job_id);
+    claims.into_iter().find_map(|(claim, action, operations)| {
+        (!events.iter().any(|event| {
+            event.succeeded()
+                && match claim {
+                    "回读" => event.is_readback(),
+                    "写入" => {
+                        matches!(event.action.as_str(), "写入文件" | "修改文件" | "修改")
+                            || (event.action == "管理笔记"
+                                && matches!(event.operation(), "write" | "edit"))
+                    }
+                    _ => event.action == action && operations.contains(&event.operation()),
+                }
+        }))
+        .then_some(claim)
+    })
+}
+
+fn without_quoted_text(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((start, opener)) = rest
+        .char_indices()
+        .find(|&(_, ch)| matches!(ch, '「' | '『' | '“' | '"'))
+    {
+        let closer = match opener {
+            '「' => '」',
+            '『' => '』',
+            '“' => '”',
+            other => other,
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + opener.len_utf8()..];
+        if let Some(end) = rest.find(closer) {
+            out.push(' ');
+            rest = &rest[end + closer.len_utf8()..];
+        } else {
+            out.push(opener);
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 让位快照用：按发生顺序取该 job 的工具事件「动作 + 结果」行。
+///
+/// 交接卡要自带落点（路径、提交号、卡号），这些只在工具事件里有；
+/// 不调模型写摘要，避免摘要本身再占一次对话 lane。
+pub fn tool_event_lines(data: &Path, job_id: &str) -> Vec<String> {
+    read_tool_events(data, job_id)
+        .into_iter()
+        .map(|event| {
+            let title = event_title(&event);
+            let result = event.result.trim();
+            if result.is_empty() {
+                title
+            } else {
+                format!("{title} → {result}")
+            }
+        })
+        .collect()
+}
+
+pub(super) fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
+    if !safe(job_id) {
+        return Vec::new();
+    }
+    let path = event_dir(data).join(format!("{job_id}.jsonl"));
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            crate::log_err(data, &format!("任务工具事件读取失败 {job_id}: {error}"));
+            return Vec::new();
+        }
+    };
+    contents
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| match serde_json::from_str(line) {
+            Ok(event) => Some(event),
+            Err(error) => {
+                crate::log_err(
+                    data,
+                    &format!("任务工具事件格式错误 {job_id}:{}: {error}", index + 1),
+                );
+                None
+            }
+        })
+        .collect()
+}

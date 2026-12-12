@@ -252,7 +252,7 @@ impl AgentHook for ObservabilityHook {
                     ));
                     entry["arg_keys"] = json!(tool_arg_keys(args));
                     let action = tool_arg_action(args);
-                    entry["sig"] = json!(crate::dispatch_log::health::failure_sig(
+                    entry["sig"] = json!(crate::health::failure_sig(
                         &name,
                         &action,
                         entry["error"].as_str().unwrap_or_default(),

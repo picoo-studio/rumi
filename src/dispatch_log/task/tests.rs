@@ -1,0 +1,753 @@
+//! Task regression tests.
+
+use super::*;
+
+#[cfg(test)]
+mod card_goal_max_chars_tests {
+    use super::{card_goal_max_chars, split_suggestion, DEFAULT_CARD_GOAL_MAX_CHARS};
+    use std::path::PathBuf;
+
+    /// 临时目录造 `llm.json`，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-card-goal-max-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    #[test]
+    fn goal_max_chars_reads_config_and_falls_back() {
+        assert_eq!(DEFAULT_CARD_GOAL_MAX_CHARS, 4000);
+        let dir = scratch("cards");
+
+        // 缺字段 → 默认 4000；5000 字超线。
+        std::fs::write(dir.join("llm.json"), r#"{"url":"http://gw"}"#).expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 4000);
+        let goal = "字".repeat(5000);
+        assert!(split_suggestion("标题", &goal, 1, 1, 4000).is_some());
+        assert!(split_suggestion("标题", &goal, 1, 1, 6000).is_none());
+
+        // 设 6000 → 5000 字不超线。
+        std::fs::write(dir.join("llm.json"), r#"{"card_goal_max_chars":6000}"#)
+            .expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 6000);
+
+        // 设 0 → 关闭该条检查，不能反成「任何字数都超」。
+        std::fs::write(dir.join("llm.json"), r#"{"card_goal_max_chars":0}"#).expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 0);
+        let long = "字".repeat(9000);
+        assert!(split_suggestion("标题", &long, 1, 1, 0).is_none());
+
+        // 格式错、文件缺失 → 回落默认。
+        std::fs::write(dir.join("llm.json"), b"{ not json").expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 4000);
+        std::fs::remove_file(dir.join("llm.json")).expect("删 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 4000);
+
+        // 换到 rumi.config.json 的 runtime 节：新文件优先，缺这一节再回落 llm.json。
+        std::fs::write(
+            dir.join("rumi.config.json"),
+            r#"{"runtime":{"card_goal_max_chars":7000}}"#,
+        )
+        .expect("写 rumi.config.json");
+        std::fs::write(dir.join("llm.json"), r#"{"card_goal_max_chars":2000}"#)
+            .expect("写 llm.json");
+        assert_eq!(card_goal_max_chars(&dir), 7000);
+        std::fs::write(dir.join("rumi.config.json"), r#"{"notify":{"hooks":[]}}"#)
+            .expect("写 rumi.config.json");
+        assert_eq!(card_goal_max_chars(&dir), 2000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod requirement_merge_tests {
+    use super::{load, merge_requirement, save, RequirementUpdate, TaskRecord, TaskStatus};
+    use std::path::PathBuf;
+
+    /// 临时数据目录：只放这一张卡，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-req-merge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn card(dir: &PathBuf, status: TaskStatus) -> TaskRecord {
+        let rec = TaskRecord {
+            id: "1a24afafa07-e".into(),
+            title: "待开始卡追问".into(),
+            goal: "原来的目标：只改这一行".into(),
+            original_request: "原来的目标：只改这一行".into(),
+            status,
+            ..Default::default()
+        };
+        save(dir, &rec).expect("写卡");
+        rec
+    }
+
+    /// 没运行体的卡追问：要求以 `新增要求（来源 …）` 落进卡正文，原有目标与验收原文不动。
+    #[test]
+    fn requirement_lands_in_card_body() {
+        let dir = scratch("body");
+        let before = card(&dir, TaskStatus::Paused);
+        let after = merge_requirement(
+            &dir,
+            &before.id,
+            RequirementUpdate {
+                source: "mac".into(),
+                text: "再补一句：先看 README".into(),
+                acceptance: String::new(),
+            },
+        )
+        .expect("并进卡");
+        assert!(
+            after.goal.contains("新增要求（来源 mac）："),
+            "正文缺标记：{}",
+            after.goal
+        );
+        assert!(after.goal.contains("再补一句：先看 README"));
+        assert!(after.goal.starts_with(&before.goal), "原有目标被改写了");
+        assert_eq!(after.acceptance, before.acceptance);
+        let disk = load(&dir, &before.id).expect("读回");
+        assert_eq!(disk.goal, after.goal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一句话重复提交只落一次：连发追问不该把正文撑大两遍。
+    #[test]
+    fn requirement_merge_is_idempotent() {
+        let dir = scratch("twice");
+        let before = card(&dir, TaskStatus::Paused);
+        let update = RequirementUpdate {
+            source: "mac".into(),
+            text: "同一条".into(),
+            acceptance: String::new(),
+        };
+        let once = merge_requirement(&dir, &before.id, update.clone()).expect("第一次");
+        let twice = merge_requirement(&dir, &before.id, update).expect("第二次");
+        assert_eq!(once.goal, twice.goal);
+        assert_eq!(twice.goal.matches("新增要求（来源 mac）").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod completion_claim_guard_tests {
+    use super::{link, save, unsupported_completion, AcceptanceResult, TaskRecord, TaskStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-claim-guard-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    #[test]
+    fn verified_task_skips_completion_claim_guard() {
+        let dir = scratch("verified");
+        let task_id = "1a-claim-verified";
+        let job_id = "job-claim-verified";
+        let mut rec = TaskRecord {
+            id: task_id.into(),
+            status: TaskStatus::Running,
+            acceptance: vec!["甲项".into()],
+            acceptance_result: vec![AcceptanceResult {
+                text: "甲项".into(),
+                result: "pass".into(),
+                evidence: "已有证据".into(),
+                step: 0,
+            }],
+            ..Default::default()
+        };
+        rec.updated_ms = 1;
+        save(&dir, &rec).expect("写卡");
+        link(&dir, job_id, task_id);
+        assert_eq!(
+            unsupported_completion(&dir, job_id, "已写入并完成"),
+            None,
+            "已通过验收的卡不应再被声明回执门禁覆盖"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_task_still_requires_tool_receipt() {
+        let dir = scratch("unverified");
+        let task_id = "1a-claim-unverified";
+        let job_id = "job-claim-unverified";
+        let rec = TaskRecord {
+            id: task_id.into(),
+            status: TaskStatus::Running,
+            acceptance: vec!["甲项".into()],
+            ..Default::default()
+        };
+        save(&dir, &rec).expect("写卡");
+        link(&dir, job_id, task_id);
+        assert_eq!(
+            unsupported_completion(&dir, job_id, "已写入并完成"),
+            Some("写入")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod verify_without_steps_tests {
+    use super::{apply_acceptance_results, save, TaskRecord, TaskStatus};
+    use rumi_core::protocol::{AcceptanceResult, StepStatus, TaskStep};
+    use std::path::{Path, PathBuf};
+
+    /// 临时数据目录：只放这一张卡，不碰 `~/.rumi`。
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-nosteps-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn card(dir: &Path, tag: &str, steps: Vec<TaskStep>) -> TaskRecord {
+        let rec = TaskRecord {
+            id: format!("1a25nosteps-{tag}"),
+            title: "追问后的卡".into(),
+            goal: "把这件事做完".into(),
+            status: TaskStatus::Paused,
+            acceptance: vec!["甲项".into(), "乙项".into()],
+            steps,
+            ..Default::default()
+        };
+        save(dir, &rec).expect("写卡");
+        rec
+    }
+
+    fn result(text: &str, step: u32) -> AcceptanceResult {
+        AcceptanceResult {
+            text: text.into(),
+            result: "pass".into(),
+            evidence: format!("{text}的证据"),
+            step,
+        }
+    }
+
+    /// 没有步骤的卡：模型给的步骤号落不下来，按任务级验收收下，结论能写、卡能收口。
+    #[test]
+    fn no_steps_card_accepts_results_and_settles() {
+        let dir = scratch("empty");
+        let rec = card(&dir, "empty", Vec::new());
+        let after =
+            apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 3), result("乙项", 0)])
+                .expect("无步骤的卡该受理 verify");
+        assert_eq!(after.acceptance_result.len(), 2);
+        assert!(after.acceptance_result.iter().all(|item| item.step == 0));
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(
+            crate::dispatch_log::control::effective("failed", "旧执行失败", Some(&after)),
+            "done"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passing_acceptance_does_not_release_gate_while_execution_is_running() {
+        let dir = scratch("running-verified");
+        let mut rec = card(&dir, "running", Vec::new());
+        rec.status = TaskStatus::Running;
+        save(&dir, &rec).unwrap();
+        let verified =
+            apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 0), result("乙项", 0)])
+                .unwrap();
+        let state = verified.delivery_state();
+        assert_eq!(state["acceptance_passed"], true);
+        assert_eq!(state["gate_released"], false);
+        assert!(state["execution_delivered"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有步骤的卡口径不变：指到不存在的步骤仍被拒，不许拿任务级结论糊过去。
+    #[test]
+    fn stepped_card_still_rejects_unknown_step() {
+        let dir = scratch("stepped");
+        let step = TaskStep {
+            n: 1,
+            title: "第一步".into(),
+            status: StepStatus::Done,
+            ..TaskStep::default()
+        };
+        let rec = card(&dir, "stepped", vec![step]);
+        let error = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 5)])
+            .expect_err("步骤号不存在该拒");
+        assert_eq!(error, "核对结果关联的步骤不存在");
+        let after = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 1)])
+            .expect("指到已有步骤该受理");
+        assert_eq!(after.acceptance_result.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mismatch_acceptance_reports_input_and_card_acceptance_preview() {
+        let dir = scratch("mismatch-preview");
+        let mut rec = card(&dir, "mismatch-preview", Vec::new());
+        rec.acceptance = vec![
+            "甲项原文".into(),
+            "乙项原文".into(),
+            "丙项原文".into(),
+            "丁项原文".into(),
+            "戊项原文".into(),
+            "己项原文".into(),
+        ];
+        save(&dir, &rec).unwrap();
+        let error = apply_acceptance_results(&dir, &rec.id, vec![result("写错的验收项", 0)])
+            .expect_err("验收项文本不一致应拒绝");
+        assert!(error.contains("核对结果包含未约定验收项：写错的验收项"));
+        assert!(error.contains("该卡验收项原文清单（最多 5 条）："));
+        assert!(error.contains("甲项原文"));
+        assert!(error.contains("戊项原文"));
+        assert!(!error.contains("己项原文"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_acceptance_card_returns_specific_hint() {
+        let dir = scratch("zero-acceptance");
+        let mut rec = card(&dir, "zero-acceptance", Vec::new());
+        rec.acceptance.clear();
+        save(&dir, &rec).unwrap();
+        let error = apply_acceptance_results(&dir, &rec.id, vec![result("甲项", 0)])
+            .expect_err("卡上没有验收项应给出补写提示");
+        assert_eq!(
+            error,
+            "核对结果包含未约定验收项：该卡验收 0 项，先用 rumi_task update 补写"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod verification_repair_loop_tests {
+    use super::{load, on_job, save, AcceptanceResult, JobEvent, TaskRecord, TaskStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-verify-repair-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn base_card(id: &str) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            title: "验收回环".into(),
+            goal: "跑完并回报验收".into(),
+            status: TaskStatus::Running,
+            acceptance: vec!["甲项".into()],
+            ..Default::default()
+        }
+    }
+
+    fn result(text: &str) -> AcceptanceResult {
+        AcceptanceResult {
+            text: text.into(),
+            result: "pass".into(),
+            evidence: "证据".into(),
+            step: 0,
+        }
+    }
+
+    #[test]
+    fn delivery_keeps_original_output_without_bypassing_other_checks() {
+        for (tag, runner, output, extra, expected) in [
+            ("mismatch", "copilot", "bye", None, "fail"),
+            ("wrong-runner", "rumi", "hi", None, "unverified"),
+            ("mixed", "copilot", "hi", Some("检查变更范围"), "unverified"),
+        ] {
+            let dir = scratch(tag);
+            let id = "1a26939c8f4-1079";
+            let mut card = base_card(id);
+            card.acceptance = vec!["Copilot 执行器回执中包含字符串「hi」".into()];
+            card.acceptance.extend(extra.map(str::to_string));
+            save(&dir, &card).unwrap();
+            let card = on_job(
+                &dir,
+                &JobEvent {
+                    id,
+                    runner,
+                    phase: "done",
+                    kind: "managed_task",
+                    result: output,
+                    ..JobEvent::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(card.status, TaskStatus::Paused, "{tag}");
+            assert_eq!(card.acceptance_result[0].result, expected, "{tag}");
+            assert_eq!(load(&dir, id).unwrap().delivery_result, output, "{tag}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn verify_replays_readme_receipt_from_returned_card() {
+        let dir = scratch("readme-receipt");
+        let id = "1a2697108f6-182";
+        let mut card = base_card(id);
+        let check = "回执含改动后第 3 行原文与 `git diff -- README.md` 输出";
+        let old = "**编排工作台**：Hub 维护权威任务账本，负责派单、验收、记账和判停；实际工作由可插拔执行器完成。Rust 编写，单二进制 + 一个核心库 `rumi-core`。";
+        let new = old.replacen("工作台", "工作台（rumi）", 1);
+        let patch = format!(
+            "diff --git a/README.md b/README.md\nindex 8be852b..64d19c5 100644\n\
+             --- a/README.md\n+++ b/README.md\n@@ -1,6 +1,6 @@\n # Rumi\n \n-{old}\n+{new}\n \n ## 为什么叫 Rumi"
+        );
+        let checks = [
+            "README.md 第 3 行现以 `**编排工作台（rumi）**：` 开头，且该行除插入 `（rumi）` 外其余文字与基线完全一致",
+            "`git diff -- README.md` 仅显示第 3 行这一处改动，无其他行、其他文件增删",
+        ];
+        card.acceptance = checks
+            .into_iter()
+            .chain([check])
+            .map(str::to_string)
+            .collect();
+        let results = vec![
+            AcceptanceResult {
+                evidence: "与基线逐字比对".into(),
+                ..result(checks[0])
+            },
+            AcceptanceResult {
+                evidence: "仅一个 hunk 和一行增删".into(),
+                ..result(checks[1])
+            },
+        ];
+        card.acceptance_result = results.clone();
+        card.status = TaskStatus::Paused;
+        card.delivery_job = id.into();
+        super::mark_verification_return(&mut card, id);
+        super::seed_acceptance_draft(&mut card);
+        for output in [
+            format!("**README.md 第 3 行原文**\n\n```text\n{new}\n```"),
+            format!("**`git diff -- README.md`**\n\n```diff\n{patch}\n```"),
+            format!(
+                "{new}\n```diff\n{}\n```",
+                patch.replace("@@ -1,6 +1,6 @@", "@@ -2,6 +2,6 @@")
+            ),
+        ] {
+            card.delivery_result = output;
+            save(&dir, &card).unwrap();
+            assert!(super::apply_acceptance_results(&dir, id, results.clone())
+                .unwrap_err()
+                .contains("未逐条回报"));
+        }
+        card.delivery_result = format!(
+            "**README.md 第 3 行原文**\n\n```text\n{new}\n```\n\n**`git diff -- README.md`**\n\n```diff\n{patch}\n```"
+        );
+        save(&dir, &card).unwrap();
+        let after = super::apply_acceptance_results(&dir, id, results).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(after.acceptance_result[2].text, check);
+        assert_eq!(after.acceptance_result[2].result, "pass");
+        assert!(after.acceptance_result[2].evidence.contains(&new));
+        assert!(after.verification_return().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_delivery_checks_both_literals_without_covering_unrelated_items() {
+        let dir = scratch("two-literals");
+        let id = "1a25repair-literals";
+        let mut card = base_card(id);
+        card.acceptance = vec!["回执含 `alpha与beta` 和 「gamma」".into(), "甲项".into()];
+        save(&dir, &card).unwrap();
+        let card = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                kind: "managed_task",
+                result: "alpha与beta\ngamma",
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(card.status, TaskStatus::Paused);
+        assert_eq!(card.acceptance_result[0].result, "pass");
+        assert_eq!(
+            card.verification_return().unwrap()["checks"],
+            serde_json::json!(["甲项"])
+        );
+        assert!(
+            rumi_core::protocol::delivery_check_evidence(&card.acceptance[0], "gamma").is_none()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_verification_requires_fresh_evidence_and_fresh_tool_receipt() {
+        let dir = scratch("fresh-evidence");
+        let id = "1a25repair-fresh";
+        let mut card = base_card(id);
+        card.acceptance.push("乙项".into());
+        let old = AcceptanceResult {
+            result: "fail".into(),
+            ..result("甲项")
+        };
+        card.acceptance_result = vec![old, result("乙项")];
+        save(&dir, &card).unwrap();
+        super::record_tool_event(&dir, id, "写入文件", "sample", "失败", "rumi").unwrap();
+        super::record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
+        assert!(load(&dir, id).unwrap().delivery_state()["artifact_written"].is_null());
+        let rejected = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                kind: "managed_task",
+                result: "本轮完成",
+                ts: 1,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected.status, TaskStatus::Paused);
+        let persisted = load(&dir, id).unwrap();
+        assert_eq!(
+            persisted.verification_return().unwrap()["checks"],
+            serde_json::json!(["甲项"])
+        );
+        assert_eq!(persisted.delivery_state()["execution_delivered"], id);
+        assert_eq!(persisted.delivery_state()["acceptance_passed"], false);
+        assert_eq!(persisted.delivery_state()["gate_released"], false);
+        let prompt = crate::dispatch_log::control::resume_prompt(
+            id,
+            "原目标",
+            "补了新证据再交",
+            Some(&persisted),
+        );
+        assert!(prompt.contains("甲项") && !prompt.contains("乙项"));
+        let fresh = AcceptanceResult {
+            evidence: "sample 第二次核对通过".into(),
+            ..result("甲项")
+        };
+        assert!(
+            super::apply_acceptance_results(&dir, id, vec![fresh.clone(), result("乙项")])
+                .unwrap_err()
+                .contains("缺少补验成功")
+        );
+        super::record_tool_event(&dir, id, "写入文件", "sample", "完成", "rumi").unwrap();
+        super::record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
+        for evidence in ["证据", "甲项。"] {
+            let claimed = AcceptanceResult {
+                evidence: evidence.into(),
+                ..result("甲项")
+            };
+            assert!(
+                super::apply_acceptance_results(&dir, id, vec![claimed, result("乙项")])
+                    .unwrap_err()
+                    .contains("必须补交新证据")
+            );
+        }
+        let verified =
+            super::apply_acceptance_results(&dir, id, vec![fresh, result("乙项")]).unwrap();
+        assert_eq!(verified.status, TaskStatus::Done);
+        let state = verified.delivery_state();
+        assert_eq!(state["artifact_written"]["target"], "sample");
+        assert_eq!(state["acceptance_passed"], true);
+        assert_eq!(state["gate_released"], true);
+        let reopen = crate::dispatch_log::control::resume_prompt(id, "原目标", "", Some(&verified));
+        assert!(
+            reopen.contains("重开核对引用") && reopen.contains("甲项") && reopen.contains("乙项")
+        );
+        let request = crate::task_ops::continue_request(&verified, Some("补了新证据再交")).unwrap();
+        assert!(request.text.contains("重开核对引用") && request.text.contains("甲项"));
+        let failed = AcceptanceResult {
+            result: "fail".into(),
+            ..result("乙项")
+        };
+        let returned =
+            super::apply_acceptance_results(&dir, id, vec![result("甲项"), failed]).unwrap();
+        assert_eq!(returned.status, TaskStatus::Paused);
+        assert_eq!(
+            returned.verification_return().unwrap()["checks"],
+            serde_json::json!(["乙项"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_verify_downgrade_once_per_job() {
+        let dir = scratch("dup");
+        let id = "1a25repair-dup";
+        save(&dir, &base_card(id)).expect("写卡");
+        let done = JobEvent {
+            id,
+            phase: "done",
+            result: "本轮完成",
+            kind: "managed_task",
+            ts: 1,
+            ..JobEvent::default()
+        };
+        let accepted = JobEvent {
+            id,
+            phase: "accepted",
+            result: "本轮完成",
+            kind: "managed_task",
+            ts: 2,
+            ..JobEvent::default()
+        };
+        on_job(&dir, &done).expect("done 应落卡");
+        on_job(&dir, &accepted).expect("accepted 应更新卡");
+        let rec = load(&dir, id).expect("读卡");
+        assert_eq!(rec.status, TaskStatus::Paused);
+        assert!(rec.verification_repair_attempted);
+        assert_eq!(rec.verification_repair_failures, 1);
+        assert_eq!(rec.verification_repair_job, id);
+        assert_eq!(rec.acceptance_result.len(), 1, "首轮失败应补齐验收草稿");
+        assert_eq!(rec.acceptance_result[0].result, "unverified");
+        let log = std::fs::read_to_string(dir.join("log/task").join(format!("{id}.log")))
+            .expect("读日志");
+        assert_eq!(log.matches("完成被退回暂停").count(), 1);
+        assert!(log.contains("验收缺口(JSON)："));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_keeps_results_in_repair_round() {
+        let dir = scratch("escalate");
+        let id = "1a25repair-up";
+        let mut rec = base_card(id);
+        rec.acceptance_result = vec![result("甲项")];
+        rec.verification_repair_attempted = true;
+        rec.status = TaskStatus::Paused;
+        save(&dir, &rec).expect("写卡");
+
+        crate::dispatch_log::control::record(
+            &dir,
+            id,
+            rumi_core::protocol::TaskAction::Start,
+            "smc",
+            id,
+            None,
+        )
+        .expect("start");
+        let after_start = load(&dir, id).expect("读 start 后卡");
+        assert_eq!(
+            after_start.acceptance_result.len(),
+            1,
+            "修复轮内不清已有 verify"
+        );
+        assert!(after_start.verification_repair_attempted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_missing_verify_escalates_to_orchestrator() {
+        let dir = scratch("escalate-2");
+        let id = "1a25repair-up2";
+        let mut rec = base_card(id);
+        rec.verification_repair_attempted = true;
+        rec.verification_repair_failures = 1;
+        rec.status = TaskStatus::Running;
+        save(&dir, &rec).expect("写卡");
+
+        super::link(&dir, "job2", id);
+        let done = JobEvent {
+            id: "job2",
+            parent: id,
+            phase: "done",
+            result: "再次完成",
+            kind: "managed_task",
+            ts: 3,
+            ..JobEvent::default()
+        };
+        on_job(&dir, &done).expect("二次 done");
+        let upgraded = load(&dir, id).expect("读升级后卡");
+        assert_eq!(upgraded.status, TaskStatus::Blocked);
+        assert!(upgraded.needs_orchestrator);
+        assert_eq!(upgraded.verification_repair_failures, 2);
+        assert!(
+            upgraded.result.contains("needs_orchestrator=true"),
+            "卡上要可见熔断标记"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_missing_verify_stays_paused_without_orchestrator() {
+        let dir = scratch("pause-first");
+        let id = "1a25repair-first";
+        save(&dir, &base_card(id)).expect("写卡");
+        on_job(
+            &dir,
+            &JobEvent {
+                id,
+                phase: "done",
+                result: "本轮完成",
+                kind: "managed_task",
+                ts: 1,
+                ..JobEvent::default()
+            },
+        )
+        .expect("首轮 done");
+        let rec = load(&dir, id).expect("读卡");
+        assert_eq!(rec.status, TaskStatus::Paused);
+        assert!(!rec.needs_orchestrator);
+        assert_eq!(rec.verification_repair_failures, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plan_lands_steps_tests {
+    use super::{on_plan_update, save, TaskKind, TaskRecord, TaskStatus};
+    use rumi_core::protocol::{Todo, TodoStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-plan-steps-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 任务的 `ClientMsg::Plan` 一进来，卡上就该有步骤：这条映射以前只有对话转卡那条线在走，
+    /// 任务 lane 自己发的计划没人接，卡就一直是 `simple` + `steps=[]`。
+    #[test]
+    fn plan_update_fills_card_steps() {
+        let dir = scratch("fills");
+        let rec = TaskRecord {
+            id: "1a25plan-1".into(),
+            title: "追问后的卡".into(),
+            goal: "把这件事做完".into(),
+            status: TaskStatus::Running,
+            ..Default::default()
+        };
+        save(&dir, &rec).expect("写卡");
+        super::link(&dir, "1a25plan-1", &rec.id);
+        let items = vec![
+            Todo {
+                id: "s1".into(),
+                title: "第一步".into(),
+                status: TodoStatus::InProgress,
+                ..Default::default()
+            },
+            Todo {
+                id: "s2".into(),
+                title: "第二步".into(),
+                status: TodoStatus::Pending,
+                ..Default::default()
+            },
+        ];
+        let after =
+            on_plan_update(&dir, "1a25plan-1", "smc", Some(&items), None).expect("计划该写进卡");
+        assert_eq!(after.steps.len(), 2);
+        assert_eq!(after.steps[0].n, 1);
+        assert_eq!(after.steps[0].status, super::StepStatus::Running);
+        assert_eq!(after.cursor, 1);
+        assert_eq!(after.kind, TaskKind::Planned);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

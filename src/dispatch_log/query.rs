@@ -80,28 +80,6 @@ pub(crate) fn is_live_phase(phase: &str) -> bool {
 /// 最近的在前。目录不存在就返回空，不创建。
 pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     let mut rows = load_all(data);
-    // A merged plan is committed in one task snapshot, before any execution exists.
-    for record in super::task::snapshots(data) {
-        if record.merged_from.is_empty() || rows.iter().any(|row| row.id == record.id) {
-            continue;
-        }
-        rows.push(JobRecord {
-            submission_id: record.source.submission_id,
-            id: record.id,
-            from: record.source.from,
-            runner: record.runner,
-            phase: "planned".into(),
-            snippet: record.title,
-            task: record.goal,
-            result: String::new(),
-            created_ms: record.created_ms,
-            updated_ms: record.created_ms,
-            parent: String::new(),
-            kind: "managed_task".into(),
-            scope: record.scope,
-        });
-    }
-    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(id) = q.id.as_deref() {
         rows.retain(|row| row.id == id);
         return rows;
@@ -113,13 +91,20 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
 }
 
 pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord> {
-    let mut row = rows.iter().find(|row| row.id == id)?;
+    find_root(id, |id| rows.iter().find(|row| row.id == id))
+}
+
+fn find_root<'a>(
+    id: &str,
+    lookup: impl Fn(&str) -> Option<&'a JobRecord>,
+) -> Option<&'a JobRecord> {
+    let mut row = lookup(id)?;
     let mut seen = HashSet::new();
     while !row.parent.is_empty() {
         if !seen.insert(row.id.as_str()) {
             return None;
         }
-        let parent = rows.iter().find(|parent| parent.id == row.parent)?;
+        let parent = lookup(&row.parent)?;
         if parent.scope != row.scope {
             return None;
         }
@@ -128,20 +113,34 @@ pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord>
     Some(row)
 }
 
-pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::protocol::Task> {
+pub(crate) fn task_list(
+    rows: &[JobRecord],
+    person: Option<&str>,
+) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};
+    let mut index = HashMap::with_capacity(rows.len());
+    for row in rows {
+        index.entry(row.id.as_str()).or_insert(row);
+    }
+    let lookup = |id: &str| index.get(id).copied();
+    let mut jobs: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut tasks: HashMap<&str, Task> = HashMap::new();
     for row in rows {
+        let Some(origin) = find_root(&row.id, lookup) else {
+            continue;
+        };
+        jobs.entry(&origin.id).or_default().push(&row.id);
         if !matches!(row.kind.as_str(), "task" | "managed_task") {
             continue;
         }
-        let Some(origin) = root(rows, &row.id) else {
-            continue;
-        };
         let (scope, peer) = match origin.scope.as_str() {
             "room" => (Scope::Room, None),
-            "dm" if origin.from == person => (Scope::Dm, Some(origin.runner.clone())),
-            "dm" if origin.runner == person => (Scope::Dm, Some(origin.from.clone())),
+            "dm" if person.is_none_or(|person| origin.from == person) => {
+                (Scope::Dm, Some(origin.runner.clone()))
+            }
+            "dm" if person == Some(origin.runner.as_str()) => {
+                (Scope::Dm, Some(origin.from.clone()))
+            }
             _ => continue,
         };
         if tasks.get(origin.id.as_str()).is_some_and(|task| {
@@ -149,12 +148,10 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::prot
                 return task.updated_ms > row.updated_ms;
             }
             let ancestors = |id: &str, ancestor: &str| {
-                std::iter::successors(rows.iter().find(|row| row.id == id), |row| {
-                    rows.iter().find(|parent| parent.id == row.parent)
-                })
-                .take(rows.len())
-                .skip(1)
-                .any(|parent| parent.id == ancestor)
+                std::iter::successors(lookup(id), |row| lookup(&row.parent))
+                    .take(rows.len())
+                    .skip(1)
+                    .any(|parent| parent.id == ancestor)
             };
             if ancestors(&row.id, &task.job_id) {
                 false
@@ -207,12 +204,13 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::prot
         .into_values()
         .filter(|task| task.status != "cleared")
         .collect();
-    for row in rows {
-        if let Some(origin) = root(rows, &row.id) {
-            if let Some(task) = tasks.iter_mut().find(|task| task.id == origin.id) {
-                task.jobs.push(row.id.clone());
-            }
-        }
+    for task in &mut tasks {
+        task.jobs = jobs
+            .remove(task.id.as_str())
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
     }
     tasks.sort_by(|a, b| {
         b.updated_ms
@@ -381,14 +379,11 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     let mut parent = String::new();
     let mut kind = String::new();
     let mut scope = String::new();
-    let mut created_ms = evs[0].ts;
+    let created_ms = evs[0].ts;
     let mut updated_ms = evs[0].ts;
-    for ev in evs {
+    for ev in effective_events(evs) {
         if !ev.submission_id.is_empty() {
             submission_id = ev.submission_id.clone();
-        }
-        if ev.ts < created_ms {
-            created_ms = ev.ts;
         }
         if ev.ts >= updated_ms {
             updated_ms = ev.ts;
@@ -449,6 +444,21 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         kind,
         scope,
     }
+}
+
+fn effective_events(evs: &[Ev]) -> impl Iterator<Item = &Ev> {
+    let checkpoint = evs.iter().rev().find(|ev| ev.rank != 0).filter(|ev| {
+        matches!(
+            ev.phase.as_str(),
+            "done" | "error" | "failed" | "cancelled" | "not_executed" | "cleared"
+        ) && !ev.from.is_empty()
+            && !ev.runner.is_empty()
+            && !ev.task.is_empty()
+            && !ev.result.is_empty()
+            && matches!(ev.scope.as_str(), "room" | "dm")
+    });
+    evs.iter()
+        .filter(move |ev| ev.rank != 0 || checkpoint.is_none_or(|row| ev.ts > row.ts))
 }
 
 fn snippet_of(task: &str, result: &str) -> String {
@@ -560,6 +570,58 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         }
         .into(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(ts: u64, rank: u8, phase: &str, result: &str) -> Ev {
+        Ev {
+            submission_id: String::new(),
+            ts,
+            rank,
+            id: "job".into(),
+            from: "owner".into(),
+            runner: "rumi".into(),
+            phase: phase.into(),
+            task: if rank == 0 {
+                String::new()
+            } else {
+                "request".into()
+            },
+            result: result.into(),
+            parent: String::new(),
+            kind: String::new(),
+            scope: "room".into(),
+        }
+    }
+
+    #[test]
+    fn authoritative_job_row_keeps_legacy_fallback_for_partial_or_newer_history() {
+        let hist = event(1, 0, "done", "history response");
+        let partial = event(2, 1, "done", "");
+        assert_eq!(fold("job", &[hist.clone()]).result, "history response");
+        assert_eq!(
+            fold("job", &[hist.clone(), partial]).result,
+            "history response"
+        );
+
+        let indexed = event(2, 1, "done", "indexed receipt");
+        let rows = [hist, indexed.clone()];
+        assert_eq!(effective_events(&rows).count(), 1);
+        let archived = fold("job", &rows);
+        assert_eq!(archived.result, "indexed receipt");
+        assert_eq!(archived.created_ms, 1);
+        assert_eq!(
+            fold(
+                "job",
+                &[indexed, event(3, 0, "error", "recovered terminal")]
+            )
+            .result,
+            "recovered terminal"
+        );
+    }
 }
 
 fn local_time(secs: i64) -> Option<Tm> {
