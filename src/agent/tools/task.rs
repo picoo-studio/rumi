@@ -139,6 +139,10 @@ struct TaskArgs {
     #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
+    detail: Option<ShowDetail>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
     text: Option<String>,
     #[serde(default)]
     dispatch: Option<rumi_core::protocol::TaskDispatchSpec>,
@@ -200,6 +204,23 @@ struct TaskArgs {
     include_deleted: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ShowDetail {
+    Title,
+    Goal,
+    Steps,
+    Events,
+    Links,
+    Acceptance,
+    AcceptanceResult,
+    DeliveryState,
+    DeliveryResult,
+    Dispatch,
+    VerificationReturn,
+    Result,
+}
+
 impl Tool for Task {
     fn name(&self) -> &'static str {
         "rumi_task"
@@ -216,6 +237,8 @@ impl Tool for Task {
             "properties":{
                 "action":{"type":"string","enum":["create","list","board","show","wait","reassign","update","link","answer","pause","stop","delete","resume","start","verify"]},
                 "task_id":{"type":"string","description":"任务 ID"},
+                "detail":{"type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],"description":"仅 show：默认返回短摘要；按指定字段分页读原文或历史"},
+                "offset":{"type":"integer","minimum":0,"description":"仅 show 且带 detail 时使用：首段省略，续读用回执的 next_offset"},
                 "text":{"type":"string","description":"任务正文、交接说明或停止理由"},
                 "assignee_bot":{"type":"string","description":"创建或改派的目标 bot"},
                 "to":{"type":"string","description":"可选私信目标"},
@@ -351,7 +374,7 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
             args.include_deleted.unwrap_or(false),
         ),
         Action::Board => board_tasks(data, args.done_limit),
-        Action::Show => show_task(data, require_task_id(&args)?),
+        Action::Show => show_task(data, &args),
         Action::Wait => {
             let id = wait_target(data, &args, task_ctx)?;
             let data = data.to_path_buf();
@@ -488,7 +511,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             args.include_deleted.unwrap_or(false),
         ),
         Action::Board => board_tasks(data, args.done_limit),
-        Action::Show => show_task(data, require_task_id(&args)?),
+        Action::Show => show_task(data, &args),
         Action::Wait => wait_task(data, &wait_target(data, &args, task_ctx)?, WAIT).await,
         Action::Create => {
             let text = require_create_text(&args)?;
@@ -991,35 +1014,169 @@ fn list_headline(record: &crate::dispatch_log::task::TaskRecord) -> String {
     crate::clip_head(crate::first_line(&record.result), 120)
 }
 
-fn show_task(data: &Path, id: &str) -> Result<Value, String> {
+const SHOW_MAX_BYTES: usize = 8 * 1024;
+const SHOW_FIELD_BYTES: usize = 1536;
+// Each source byte can expand to at most six bytes when encoded in a JSON string.
+const SHOW_DETAIL_PAGE_BYTES: usize = 1024;
+
+fn show_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
+    let id = require_task_id(args)?;
+    if args.offset.is_some() && args.detail.is_none() {
+        return Err("show 的 offset 需要同时指定 detail".into());
+    }
     let task_id = resolve_task(data, id)?;
     let Some(record) = crate::dispatch_log::task::projected(data, &task_id) else {
         return Err(format!("找不到任务: {id}"));
     };
-    Ok(json!({
+    if let Some(detail) = args.detail {
+        return show_detail(&record, detail, args.offset.unwrap_or(0));
+    }
+    Ok(show_summary(&record))
+}
+
+fn show_summary(record: &crate::dispatch_log::task::TaskRecord) -> Value {
+    let mut reply = json!({
         "phase":"shown",
-        "task_id": task_id,
+        "task_id": record.id,
         "status": record.status.as_str(),
+        "truncated_fields": [],
+        "detail_hint": "长字段或历史事件用 show + detail 按字段读；续读传 next_offset。",
         "task": {
             "id": record.id,
-            "title": record.title,
-            "goal": record.goal,
             "status": record.status.as_str(),
             "cursor": record.cursor,
-            // 背景索引：只给 links，不给 events（events 只在 TUI 里看）。
-            "links": crate::task_ops::links_note_first(&record),
-            "steps": record.steps,
-            // 验收项要能读：门禁靠它，投影漏了会让「无验收项」与「有验收项」在读数上分不开。
-            "acceptance": record.acceptance,
-            "acceptance_result": record.acceptance_result,
+            "step_count": record.steps.len(),
+            "event_count": record.events.len(),
             "acceptance_stale": record.acceptance_stale,
-            "delivery_state": record.delivery_state(),
-            "delivery_result": record.current_delivery_result(),
-            "dispatch": record.dispatch_spec,
-            "verification_return": record.verification_return(),
-            "result": record.result,
             "updated_ms": record.updated_ms
         }
+    });
+    let mut truncated = Vec::new();
+    // Reserve space for the truncation metadata; prefer exact acceptance and gate fields.
+    let mut remaining = (SHOW_MAX_BYTES - 256usize).saturating_sub(reply.to_string().len());
+    for detail in [
+        ShowDetail::Acceptance,
+        ShowDetail::DeliveryState,
+        ShowDetail::Dispatch,
+        ShowDetail::VerificationReturn,
+        ShowDetail::Title,
+        ShowDetail::Goal,
+        ShowDetail::Steps,
+        ShowDetail::Result,
+        ShowDetail::DeliveryResult,
+        ShowDetail::AcceptanceResult,
+        ShowDetail::Links,
+    ] {
+        let (key, value) = detail.field(record);
+        let overhead = key.len() + 4;
+        let available = remaining.saturating_sub(overhead);
+        let budget = match detail {
+            ShowDetail::Acceptance
+            | ShowDetail::DeliveryState
+            | ShowDetail::Dispatch
+            | ShowDetail::VerificationReturn => available,
+            _ => available.min(SHOW_FIELD_BYTES),
+        };
+        let full_len = value.to_string().len();
+        if full_len <= budget {
+            reply["task"][key] = value;
+            remaining -= full_len + overhead;
+            continue;
+        }
+        truncated.push(key);
+        let preview = match value {
+            Value::String(text) => Some(json!(crate::clip_ends(&text, budget / 6))),
+            Value::Array(_) if matches!(detail, ShowDetail::Steps) => {
+                Some(step_preview(record, budget))
+            }
+            _ => None,
+        };
+        if let Some(preview) = preview {
+            let len = preview.to_string().len();
+            if len <= budget {
+                reply["task"][key] = preview;
+                remaining -= len + overhead;
+            }
+        }
+    }
+    reply["truncated_fields"] = json!(truncated);
+    reply
+}
+
+fn step_preview(record: &crate::dispatch_log::task::TaskRecord, budget: usize) -> Value {
+    use rumi_core::protocol::StepStatus;
+
+    let steps = &record.steps;
+    let start = steps
+        .iter()
+        .position(|step| step.n == record.cursor)
+        .or_else(|| {
+            steps
+                .iter()
+                .position(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+        })
+        .unwrap_or(steps.len().saturating_sub(1));
+    let mut items = Vec::new();
+    let mut remaining = budget.saturating_sub(2);
+    for step in steps.iter().skip(start).take(3) {
+        let row = json!({
+            "n": step.n,
+            "status": step.status,
+            "title": crate::clip_head(&step.title, 120),
+        });
+        let size = row.to_string().len() + usize::from(!items.is_empty());
+        if size > remaining {
+            break;
+        }
+        items.push(row);
+        remaining -= size;
+    }
+    Value::Array(items)
+}
+
+impl ShowDetail {
+    fn field(self, record: &crate::dispatch_log::task::TaskRecord) -> (&'static str, Value) {
+        match self {
+            Self::Title => ("title", json!(record.title)),
+            Self::Goal => ("goal", json!(record.goal)),
+            Self::Steps => ("steps", json!(record.steps)),
+            Self::Events => ("events", json!(record.events)),
+            Self::Links => ("links", json!(crate::task_ops::links_note_first(record))),
+            Self::Acceptance => ("acceptance", json!(record.acceptance)),
+            Self::AcceptanceResult => ("acceptance_result", json!(record.acceptance_result)),
+            Self::DeliveryState => ("delivery_state", record.delivery_state()),
+            Self::DeliveryResult => ("delivery_result", json!(record.current_delivery_result())),
+            Self::Dispatch => ("dispatch", json!(record.dispatch_spec)),
+            Self::VerificationReturn => {
+                ("verification_return", json!(record.verification_return()))
+            }
+            Self::Result => ("result", json!(record.result)),
+        }
+    }
+}
+
+fn show_detail(
+    record: &crate::dispatch_log::task::TaskRecord,
+    detail: ShowDetail,
+    offset: usize,
+) -> Result<Value, String> {
+    let (field, value) = detail.field(record);
+    let (format, text) = match value {
+        Value::String(text) => ("text", text),
+        other => ("json", other.to_string()),
+    };
+    if !text.is_char_boundary(offset) {
+        return Err("show 的 offset 无效，请使用上次回执的 next_offset".into());
+    }
+    let end = text.floor_char_boundary(offset.saturating_add(SHOW_DETAIL_PAGE_BYTES));
+    Ok(json!({
+        "phase": "detail",
+        "task_id": record.id,
+        "field": field,
+        "format": format,
+        "offset": offset,
+        "next_offset": (end < text.len()).then_some(end),
+        "content": &text[offset..end],
     }))
 }
 
@@ -1644,6 +1801,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    #[test]
+    fn show_keeps_current_state_without_returning_long_history() {
+        use crate::dispatch_log::task::{save, TaskRecord};
+        use rumi_core::protocol::TaskStep;
+
+        let data = temp_data("show-summary");
+        let history = "历史\n".repeat(6000);
+        let record = TaskRecord {
+            id: "show-summary".into(),
+            acceptance: vec!["文件首行是 id,name".into()],
+            cursor: 2,
+            steps: (1..=20)
+                .map(|n| TaskStep {
+                    n,
+                    title: format!("步骤 {n}"),
+                    summary: history.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            events: vec![TaskStep {
+                summary: history.clone(),
+                ..Default::default()
+            }],
+            result: history,
+            ..Default::default()
+        };
+        assert!(record.result.len() > 37_000);
+        save(&data, &record).unwrap();
+        let reply = execute(&data, &json!({"action":"show", "task_id":record.id}), None).unwrap();
+        assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
+        assert_eq!(reply["phase"], "shown");
+        assert_eq!(reply["task"]["acceptance"], json!(record.acceptance));
+        assert_eq!(reply["task"]["step_count"], 20);
+        assert_eq!(reply["task"]["steps"][0]["n"], 2);
+        assert_eq!(reply["task"]["event_count"], 1);
+        assert!(reply["task"].get("events").is_none());
+        assert!(reply["truncated_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("result")));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn show_detail_pages_round_trip_utf8_and_json() {
+        use crate::dispatch_log::task::{save, TaskRecord};
+        use rumi_core::protocol::TaskStep;
+
+        let data = temp_data("show-detail");
+        let record = TaskRecord {
+            id: "show-detail".into(),
+            result: format!("起{}", "终\"\\\n\u{0000}".repeat(800)),
+            events: vec![TaskStep {
+                summary: "回报".repeat(600),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        for (field, format, expected) in [
+            ("result", "text", record.result.clone()),
+            ("events", "json", json!(record.events).to_string()),
+        ] {
+            let mut offset = 0;
+            let mut combined = String::new();
+            loop {
+                let args = json!({
+                    "action":"show", "task_id":record.id, "detail":field, "offset":offset,
+                });
+                let reply = execute_async(&data, &args, None).await.unwrap();
+                assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
+                assert_eq!(reply["format"], format);
+                combined.push_str(reply["content"].as_str().unwrap());
+                match reply["next_offset"].as_u64() {
+                    Some(next) => {
+                        assert!(next > offset);
+                        offset = next;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(combined, expected);
+        }
+        let error = execute(
+            &data,
+            &json!({"action":"show", "task_id":record.id, "detail":"result", "offset":1}),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("next_offset"));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     /// 缺 acceptance 就在建卡之前被拒：不落半张卡，回执说清缺什么。

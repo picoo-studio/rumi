@@ -47,7 +47,7 @@ fn recent_events(rec: &TaskRecord, limit: usize) -> Vec<&TaskStep> {
 fn events_hint(rec: &TaskRecord, included: usize) -> Option<String> {
     (included < rec.events.len()).then(|| {
         format!(
-            "其余事件未注入，可用 rumi_task(action=\"show\", task_id=\"{}\") 按需查看。",
+            "其余事件未注入，可用 rumi_task(action=\"show\", task_id=\"{}\", detail=\"events\") 按需查看。",
             rec.id
         )
     })

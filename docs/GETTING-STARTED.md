@@ -467,6 +467,8 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 
 **最常见的死结**：卡上 `acceptance` 为空 → verify 永远无从比对 → 只能以 paused 收场。补写入口：`rumi_task update` 带 `acceptance`，**只在 `Paused` 状态可补**，上限 5 条。
 
+`rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
+
 ### 4.4 工具面（7 个）
 
 | 工具 | 管什么 |
