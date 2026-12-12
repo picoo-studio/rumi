@@ -562,14 +562,21 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
     });
 }
 
-fn format_at(ts: u64, full: bool) -> String {
-    let secs = (ts / 1000) as i64;
+fn local_time(secs: i64) -> Option<Tm> {
     let mut tm = Tm::zero();
     // localtime_r writes `tm` and does not keep the pointer.
     let ptr = unsafe { localtime_r(&secs, &mut tm) };
-    if ptr.is_null() {
+    (!ptr.is_null()).then_some(tm)
+}
+
+pub(crate) fn local_day(secs: i64) -> Option<(i32, i32)> {
+    local_time(secs).map(|tm| (tm.tm_year, tm.tm_yday))
+}
+
+fn format_at(ts: u64, full: bool) -> String {
+    let Some(tm) = local_time((ts / 1000) as i64) else {
         return ts.to_string();
-    }
+    };
     if full {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",

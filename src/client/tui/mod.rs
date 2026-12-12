@@ -271,6 +271,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             .map(|job| crate::agent::llm::one_line(&job.text))
             .collect();
         ui.queued = queue.len();
+        if ui.tasks.page == tasks::Page::Tasks
+            && ui
+                .tasks
+                .notes
+                .update_day((rumi_core::protocol::now_ms() / 1000) as i64)
+        {
+            dirty = true;
+        }
         if dirty && frame_due(drawn_at) {
             term.draw(&mut ui)?;
             dirty = false;

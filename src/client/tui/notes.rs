@@ -9,6 +9,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
+use crate::dispatch_log::local_day;
+
 use super::dictionary::{DictLink, LinkKind};
 use super::paint;
 use super::tasks::Action;
@@ -23,12 +25,12 @@ pub(super) struct Entry {
     pub priority: i64,
 }
 
-/// 笔记分类筛选项。默认 `Active` 列 P-/A-/无前缀的活跃笔记，按修改时间倒序混排；
-/// 「规则」单列 R- 规则笔记，归档属于休眠区，只有主动切过去才展示。
+/// 普通笔记按本地修改日期分为今天和以前；规则和归档仍按文件名前缀分类。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Filter {
     #[default]
     Active,
+    Previous,
     Resources,
     Archive,
 }
@@ -37,13 +39,10 @@ impl Filter {
     pub(super) fn label(self) -> &'static str {
         match self {
             Filter::Active => "活跃",
+            Filter::Previous => "以前",
             Filter::Resources => "规则",
             Filter::Archive => "归档",
         }
-    }
-
-    fn matches(self, name: &str) -> bool {
-        note_group(name) == self
     }
 }
 
@@ -52,6 +51,7 @@ pub(super) struct State {
     pub entries: Vec<Entry>,
     pub selected: Option<String>,
     pub filter: Filter,
+    day: Option<(i32, i32)>,
     /// 二级筛选：当前分类下按文件名的域词再收一层，`None` 表示「全部」（默认，不影响任何展示）。
     pub group: Option<String>,
     pub query: String,
@@ -76,6 +76,17 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn update_day(&mut self, now_secs: i64) -> bool {
+        let day = local_day(now_secs);
+        if self.day == day {
+            return false;
+        }
+        self.day = day;
+        self.prune_group();
+        self.reconcile_selected();
+        true
+    }
+
     pub(super) fn set_remote(&mut self, remote: bool) {
         if self.remote != remote {
             self.remote = remote;
@@ -140,7 +151,7 @@ impl State {
                 let body = bodies.get(stem(&entry.name)).map(|(_, body)| body.as_str());
                 return search_matches(query, &entry.name, body);
             }
-            filter.matches(&entry.name)
+            note_group(entry, self.day) == Some(filter)
                 && group.is_none_or(|group| group_matches(group, &entry.name))
         })
     }
@@ -237,7 +248,7 @@ impl State {
         for entry in self
             .entries
             .iter()
-            .filter(|entry| self.filter.matches(&entry.name))
+            .filter(|entry| note_group(entry, self.day) == Some(self.filter))
         {
             let Some(key) = group_key(stem(&entry.name)) else {
                 continue;
@@ -297,14 +308,14 @@ impl State {
         self.visible().count()
     }
 
-    /// 可切换的分类标签：始终保留默认「活跃」，其余分类仅在有笔记时显示，避免空类占位。
+    /// 日期分类常驻；规则和归档有对应笔记才显示。
     pub(super) fn tabs(&self) -> Vec<Filter> {
-        let mut tabs = vec![Filter::Active];
+        let mut tabs = vec![Filter::Active, Filter::Previous];
         for candidate in [Filter::Resources, Filter::Archive] {
             if self
                 .entries
                 .iter()
-                .any(|entry| note_group(&entry.name) == candidate)
+                .any(|entry| note_group(entry, self.day) == Some(candidate))
             {
                 tabs.push(candidate);
             }
@@ -349,9 +360,21 @@ impl State {
             self.searching = false;
             changed = true;
         }
-        if !self.filter.matches(name) {
-            self.filter = note_group(name);
-            changed = true;
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| same_note(&entry.name, name))
+        {
+            if let Some(filter) = note_group(entry, self.day) {
+                if self.filter != filter {
+                    self.filter = filter;
+                    changed = true;
+                }
+            } else if !self.searching_scope() {
+                // 远端时钟快于本机时，未来笔记仍可从链接打开。
+                self.query = stem(name).to_string();
+                changed = true;
+            }
         }
         if self
             .group
@@ -444,13 +467,15 @@ fn group_matches(group: &str, name: &str) -> bool {
     group_key(stem(name)).is_some_and(|key| key.eq_ignore_ascii_case(group))
 }
 
-/// 文件名前缀归到筛选项：R- 是规则笔记，Archive- 是归档；
-/// P-/A-/无前缀/不认识的字母头都算活跃。
-fn note_group(name: &str) -> Filter {
-    match prefix_badge(stem(name)) {
-        Some(badge) if badge.eq_ignore_ascii_case("R") => Filter::Resources,
-        Some(badge) if badge.eq_ignore_ascii_case("Archive") => Filter::Archive,
-        _ => Filter::Active,
+fn note_group(entry: &Entry, today: Option<(i32, i32)>) -> Option<Filter> {
+    match prefix_badge(stem(&entry.name)) {
+        Some(badge) if badge.eq_ignore_ascii_case("R") => Some(Filter::Resources),
+        Some(badge) if badge.eq_ignore_ascii_case("Archive") => Some(Filter::Archive),
+        _ => match local_day(entry.mtime)?.cmp(&today?) {
+            std::cmp::Ordering::Less => Some(Filter::Previous),
+            std::cmp::Ordering::Equal => Some(Filter::Active),
+            std::cmp::Ordering::Greater => None,
+        },
     }
 }
 
@@ -521,6 +546,7 @@ fn scan_due(state: &State) -> bool {
 }
 
 pub(super) fn refresh(state: &mut State) {
+    state.update_day((rumi_core::protocol::now_ms() / 1000) as i64);
     if !scan_due(state) {
         return;
     }
@@ -732,7 +758,7 @@ fn cached_content<'a>(state: &'a State, entry: &Entry) -> Option<&'a Result<Stri
         .map(|(_, _, result)| result)
 }
 
-/// 笔记分类标签行：默认「在办」，Archive 需主动切过去。
+/// 笔记分类标签行：默认「活跃」，更早的普通笔记在「以前」。
 /// 交给 tasks::draw_filter_row 画，和 Tasks 筛选行同一标题、同一列宽、同一翻页行为。
 fn draw_filters(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
@@ -905,6 +931,8 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         ui.tasks.notes.list = body;
         let empty_text = if !ui.tasks.notes.query.trim().is_empty() {
             "无匹配笔记（Esc 清除）"
+        } else if ui.tasks.notes.filter == Filter::Active {
+            "今天暂无笔记"
         } else {
             "暂无笔记"
         };
@@ -960,7 +988,9 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         let mark_w = unicode_width::UnicodeWidthStr::width(mark);
         // 搜索跨全分类，徽标位置换成明确的分类标签，一眼看出这条来自哪一类。
         let badge_text = if searching {
-            format!("{} ", note_group(&entry.name).label())
+            note_group(entry, ui.tasks.notes.day)
+                .map(|filter| format!("{} ", filter.label()))
+                .unwrap_or_default()
         } else {
             badge.map(|b| format!("{b} ")).unwrap_or_default()
         };
@@ -1386,10 +1416,64 @@ mod tests {
     /// 直接摆字段、不走 refresh/set_query：那两个会读真实笔记目录，单测不碰盘。
     fn state(entries: Vec<Entry>) -> State {
         let mut st = State::default();
+        st.day = local_day(10);
         st.total = entries.len();
         st.entries = entries;
         sort_entries(&mut st.entries);
+        st.reconcile_selected();
         st
+    }
+
+    #[test]
+    fn ordinary_notes_move_to_previous_at_local_midnight() {
+        let day = local_day(86_400);
+        let (mut before, mut after) = (0, 86_400);
+        while after - before > 1 {
+            let mid = (before + after) / 2;
+            if local_day(mid) == day {
+                after = mid;
+            } else {
+                before = mid;
+            }
+        }
+        let mut st = state(vec![
+            entry("P-午夜前.md", before),
+            entry("A-午夜后.md", after),
+            entry("R-规则.md", before),
+            entry("Archive-归档.md", after),
+        ]);
+        st.update_day(before);
+        assert_eq!(names(&st), ["P-午夜前.md"]);
+        assert_eq!(st.selected.as_deref(), Some("P-午夜前.md"));
+
+        assert!(st.update_day(after));
+        assert_eq!(names(&st), ["A-午夜后.md"]);
+        assert_eq!(st.selected.as_deref(), Some("A-午夜后.md"));
+        assert_eq!(
+            st.tabs(),
+            [
+                Filter::Active,
+                Filter::Previous,
+                Filter::Resources,
+                Filter::Archive
+            ]
+        );
+        st.set_filter(Filter::Previous);
+        assert_eq!(names(&st), ["P-午夜前.md"]);
+        st.set_filter(Filter::Resources);
+        assert_eq!(names(&st), ["R-规则.md"]);
+        st.set_filter(Filter::Archive);
+        assert_eq!(names(&st), ["Archive-归档.md"]);
+    }
+
+    #[test]
+    fn linked_older_note_opens_previous_filter() {
+        let mut st = state(vec![entry("P-旧记录.md", 10), entry("P-今日.md", 172_810)]);
+        st.update_day(172_810);
+        assert_eq!(names(&st), ["P-今日.md"]);
+        st.reveal("P-旧记录");
+        assert_eq!(st.filter, Filter::Previous);
+        assert_eq!(names(&st), ["P-旧记录.md"]);
     }
 
     fn body(st: &mut State, name: &str, text: &str) {
@@ -1474,22 +1558,21 @@ mod tests {
     fn search_ignores_category_tab() {
         let mut st = state(vec![
             entry("P-项目甲.md", 10),
+            entry("A-更早.md", 10 - 172_800),
             entry("R-规则乙.md", 11),
             entry("Archive-旧丙.md", 12),
         ]);
         body(&mut st, "R-规则乙.md", "正文提到 hello");
         body(&mut st, "Archive-旧丙.md", "正文提到 hello");
+        body(&mut st, "A-更早.md", "正文提到 hello");
         st.filter = Filter::Active;
         assert!(!names(&st).iter().any(|name| name.starts_with("R-")));
         st.query = "hello".into();
         let found = names(&st);
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().any(|name| name.starts_with("A-")));
         assert!(found.iter().any(|name| name.starts_with("R-")));
         assert!(found.iter().any(|name| name.starts_with("Archive-")));
-        // 结果行用这些标签标注归属，保证与匹配口径一致。
-        assert_eq!(note_group("R-规则乙.md").label(), "规则");
-        assert_eq!(note_group("Archive-旧丙.md").label(), "归档");
-        assert_eq!(note_group("P-项目甲.md").label(), "活跃");
     }
 
     /// 多词是「任一命中」：加词只变宽，不会把已看到的条目挤掉。
