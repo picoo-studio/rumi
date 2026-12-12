@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const IMAGE_SIZE_ERROR: &str = "图片总大小不能超过 10 MiB";
 pub const RUMI: &str = "rumi";
 
 pub fn is_rumi(name: &str) -> bool {
@@ -41,12 +42,7 @@ pub struct Image {
 
 impl Image {
     pub fn from_png(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err("图片总大小不能超过 10 MiB".into());
-        }
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err("图片不是 PNG 格式".into());
-        }
+        validate_png(bytes, MAX_IMAGE_BYTES)?;
         Ok(Self {
             data: STANDARD.encode(bytes),
             mime_type: "image/png".into(),
@@ -55,26 +51,64 @@ impl Image {
 }
 
 pub fn validate_images(images: &[Image]) -> Result<(), String> {
-    let mut total = 0usize;
+    let mut remaining = MAX_IMAGE_BYTES;
     for image in images {
         if image.mime_type != "image/png" {
             return Err("只支持 PNG 图片".into());
         }
-        if image.data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
-            return Err("图片总大小不能超过 10 MiB".into());
+        if image.data.len() > remaining.div_ceil(3) * 4 {
+            return Err(IMAGE_SIZE_ERROR.into());
         }
         let bytes = STANDARD
             .decode(&image.data)
             .map_err(|_| "图片 Base64 数据无效")?;
-        total += bytes.len();
-        if total > MAX_IMAGE_BYTES {
-            return Err("图片总大小不能超过 10 MiB".into());
-        }
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err("图片不是 PNG 格式".into());
-        }
+        validate_png(&bytes, remaining)?;
+        remaining -= bytes.len();
     }
     Ok(())
+}
+
+fn validate_png(bytes: &[u8], remaining: usize) -> Result<(), String> {
+    if bytes.len() > remaining {
+        return Err(IMAGE_SIZE_ERROR.into());
+    }
+    if valid_png_chunks(bytes) {
+        Ok(())
+    } else {
+        Err("图片不是有效的 PNG 格式".into())
+    }
+}
+
+fn valid_png_chunks(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return false;
+    };
+    if !rest.starts_with(b"\0\0\0\x0dIHDR") {
+        return false;
+    }
+    // Check the container without inflating untrusted pixel or metadata payloads.
+    let mut saw_data = false;
+    while let Some((length, body)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_be_bytes(*length) as usize;
+        if body.len() < 8 || len > body.len() - 8 {
+            return false;
+        }
+        let (chunk, tail) = body.split_at(4 + len);
+        let Some((crc, next)) = tail.split_first_chunk::<4>() else {
+            return false;
+        };
+        if crc32fast::hash(chunk) != u32::from_be_bytes(*crc) {
+            return false;
+        }
+        match &chunk[..4] {
+            b"IDAT" => saw_data = true,
+            b"IEND" => return saw_data && len == 0 && next.is_empty(),
+            b"IHDR" if rest.len() != bytes.len() - 8 => return false,
+            _ => {}
+        }
+        rest = next;
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,13 +200,18 @@ pub struct DeploymentState {
     pub errors: Vec<String>,
 }
 
+/// Compare a full Git SHA with another full or abbreviated SHA.
+pub fn sha_prefix_matches(a: &str, b: &str) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 impl DeploymentState {
     pub fn needs_restart(&self, process: &ProcessState) -> Option<bool> {
         let target = self.release.sha.as_deref().filter(|sha| !sha.is_empty())?;
         if process.sha.is_empty() || process.sha == "unknown" {
             return None;
         }
-        let same = process.sha.starts_with(target) || target.starts_with(&process.sha);
+        let same = sha_prefix_matches(&process.sha, target);
         Some(
             !same
                 || self.release.mtime_ms.is_some_and(|mtime| {
@@ -194,7 +233,7 @@ impl DeploymentState {
             _ => {}
         }
         if let (Some(head), Some(binary)) = (&self.repository.head, &self.release.sha) {
-            if !head.starts_with(binary) && !binary.starts_with(head) {
+            if !sha_prefix_matches(head, binary) {
                 parts.push("待构建".into());
             }
         }
@@ -642,8 +681,7 @@ pub fn device_agent_parts(target: &str) -> Option<(String, String, String)> {
 /// 地址里的 owner 段是登录名，`*` 只是通配，都不参与比较——按 owner 比会把
 /// 「同一台设备换个登录名就换个人」写进判据；两边都带设备时仍要求设备段相同。
 ///
-/// 只用于显示侧的「是不是我」。授权要更严：看 `dispatch_log::control::same_requester_identity`，
-/// 那里两边都必须是地址、owner 要相等，别把这里的放宽带过去。
+/// 只用于显示和历史归属，不用于授权或执行者路由。
 pub fn same_agent(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
@@ -657,6 +695,48 @@ pub fn same_agent(a: &str, b: &str) -> bool {
         (Some((_, _, a_agent)), None) => a_agent == b,
         (None, Some((_, _, b_agent))) => a == b_agent,
         (None, None) => false,
+    }
+}
+
+/// Hub 控制权限：保持历史 Rumi 别名规则，不把 owner 通配符当作授权。
+pub fn same_requester_identity(expected: &str, actual: &str) -> bool {
+    let expected = expected.trim();
+    let actual = actual.trim();
+    !expected.is_empty()
+        && !actual.is_empty()
+        && (expected == actual
+            || (is_rumi(expected) && is_rumi(actual))
+            || same_runner_address(expected, actual, str::eq_ignore_ascii_case, false))
+}
+
+/// 客户端等待执行回执：只允许目标地址的 owner 使用通配符。
+pub fn matches_runner_target(expected: &str, actual: &str) -> bool {
+    expected == actual
+        || same_runner_address(
+            expected,
+            actual,
+            |owner, other| owner == "*" || owner == other,
+            true,
+        )
+}
+
+fn same_runner_address(
+    expected: &str,
+    actual: &str,
+    owner_matches: fn(&str, &str) -> bool,
+    allow_unqualified_aliases: bool,
+) -> bool {
+    fn host(device: &str) -> &str {
+        device.split_once('.').map_or(device, |(short, _)| short)
+    }
+    match (device_agent_parts(expected), device_agent_parts(actual)) {
+        (Some((owner, device, agent)), Some((other_owner, other_device, other_agent))) => {
+            owner_matches(&owner, &other_owner)
+                && host(&device).eq_ignore_ascii_case(host(&other_device))
+                && (agent == other_agent || (is_rumi(&agent) && is_rumi(&other_agent)))
+        }
+        (None, None) => allow_unqualified_aliases && is_rumi(expected) && is_rumi(actual),
+        _ => false,
     }
 }
 
@@ -2039,6 +2119,47 @@ mod libc_tm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_validation_checks_chunks_at_both_entry_points() {
+        let png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
+            .unwrap();
+        validate_images(&[Image::from_png(&png).unwrap()]).unwrap();
+
+        let mut corrupt = png.clone();
+        corrupt[29] ^= 1;
+        for invalid in [&png[..8], &png[..png.len() - 1], corrupt.as_slice()] {
+            assert!(Image::from_png(invalid).is_err());
+            assert!(validate_images(&[Image {
+                data: STANDARD.encode(invalid),
+                mime_type: "image/png".into(),
+            }])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn identity_policies_do_not_inherit_each_others_exceptions() {
+        assert!(same_agent("sam", "alice/mac/sam"));
+        assert!(!same_requester_identity("sam", "alice/mac/sam"));
+        assert!(!matches_runner_target("sam", "alice/mac/sam"));
+
+        assert!(matches_runner_target("*/MAC.local/sam", "alice/mac/sam"));
+        assert!(!matches_runner_target("alice/mac/sam", "*/MAC.local/sam"));
+        assert!(!same_requester_identity("*/MAC.local/sam", "alice/mac/sam"));
+        assert!(same_requester_identity(
+            " ALICE/MAC.local/sam ",
+            "alice/mac/sam"
+        ));
+        assert!(!matches_runner_target(
+            "ALICE/MAC.local/sam",
+            "alice/mac/sam"
+        ));
+        assert!(same_requester_identity("rumi", "alice/mac/llm"));
+        assert!(!matches_runner_target("rumi", "alice/mac/llm"));
+        assert!(matches_runner_target("rumi", "llm"));
+    }
 
     const CARD: &str = "1a24b34746a-1cb";
 

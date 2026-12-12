@@ -34,90 +34,9 @@
                               └── Chrome 脚本 / Figma / DWS
 ```
 
-## 前置依赖
-
-| 依赖 | 必需性 | 说明 |
-|---|---|---|
-| Rust stable（edition 2021；`hyper-util` 要 rustc ≥1.85） | 必需 | 编 `rumi` 与 `rumi-core`。仓库不钉版本，跟随本机 stable（`Cargo.toml:8`、`:40`） |
-| git | 必需 | **且必须在 git 工作区里编译**：`build.rs` 编译期读 `HEAD`，把前 7 位写进版本号；解压 tar 包后编译会直接 assert 失败（`build.rs:7`、`:31-35`） |
-| LLM 通道：`~/.rumi/llm.json`（推荐，见下节）**或** `PATH` 里的 `llm` 二进制 | 必需，二选一 | 有 `llm.json` 就走 OpenAI 兼容网关，没有才去拉外部 `llm`（或 `RUMI_LLM_BIN`）；两者都没有 agent 起不来（`src/agent/llm.rs:1529-1541`、`:1390`、`:3082-3086`） |
-| macOS：`scutil`、`launchd` | 装开机守护才需要 | `scutil` 取电脑名，`launchd` 装守护；Linux 走 `systemd`（`src/hub/cron/mod.rs:37`、`src/cli/service.rs:487`） |
-| python3 | 只在跑 `scripts/` 下的开发脚本时需要 | 跑 rumi 本身不需要（`scripts/land-check.py:1`） |
-| Tailscale CLI | 可选 | 跨机设备同步与可达性探测；不跨机可不装（`src/cli/mod.rs:795`） |
-| 钉钉 DWS（`dingtalk-workspace-cli`） | 可选 | 发钉钉消息（`dws chat +dm`）、读钉钉工作区数据；不碰钉钉可不装。装（macOS/Linux，实测 v1.0.71 落 `~/.local/bin/dws`）：`curl -fsSL https://raw.githubusercontent.com/DingTalk-Real-AI/dingtalk-workspace-cli/main/scripts/install.sh \| sh`；装完 `dws auth login` 认证，需浏览器或扫码 |
-
-两条命令能出结果就算前置通过：`cargo --version`、`git rev-parse HEAD`。
-
 ## 5 分钟跑起来
 
-只求能跑，其余节留空也能用。数据目录默认 `~/.rumi/`，可用 `--data` 或 `RUMI_DATA` 换。
-
-### 1. 写两个文件
-
-`~/.rumi/rumi.config.json`：
-
-```json
-{
-  "permissions": {
-    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_plan", "rumi_bot"]
-  }
-}
-```
-
-`~/.rumi/rumi.key`：
-
-```json
-{ "hub_token": "换成你自己的口令" }
-```
-
-```bash
-chmod 600 ~/.rumi/rumi.key   # 口令文件只给自己读
-```
-
-### 2. 选一个 LLM 网关（推荐 magpie）
-
-magpie 是聚合多供应商的 OpenAI 兼容网关：本地起一个端点，rumi 就能把它当 `llm.json` 用。它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。
-
-- **安装**：从团队分发页装 magpie。下载地址、默认端口、密钥获取方式本仓库**未核实**，一律以 magpie 界面显示为准。
-- **模型名**：填你在 magpie 里选中的那个模型名，写法与在该网关里日常用的一致。
-
-`~/.rumi/llm.json` 最小样例（只这三个键，别多写）：
-
-```json
-{
-  "url": "http://127.0.0.1:<端口>/v1/chat/completions",
-  "model": "copilot/gpt-6.2-sol",
-  "key_file": "~/.rumi/llm.key"
-}
-```
-
-`url` 填 magpie 界面里显示的 OpenAI 兼容端点（形如上面那行，端口号以界面为准，本仓库未核实）；`model` 填 magpie 里的模型名；`key_file` 指向存密钥的文件。
-
-可选 `model_routing` 按会话／后台选网关模型；不配就沿用 `model`。见 [网关模型路由](docs/GETTING-STARTED.md#网关模型路由)。
-
-```bash
-chmod 600 ~/.rumi/llm.key    # 密钥文件同样只给自己读
-```
-
-三条硬事实：
-
-- 这个结构体带 `deny_unknown_fields`，多写一个不认识的键直接解析失败并点名字段（`src/agent/local_model.rs:285` 的 `impl Default`、`:76`）。
-- `rumi.key` 的 `llm` 键可省，缺省时回落 `llm.json` 的 `key_file` 指的文件（`src/config.rs:269-274`）。
-- 有 `llm.json` 就走网关，没有才去拉外部 `llm` 二进制（`src/agent/llm.rs:1529-1541`）。
-
-不想用网关也行：让 `PATH` 里有 `llm`，或设 `RUMI_LLM_BIN` 指到它（`src/agent/llm.rs:3082-3086`）。
-
-### 3. 起服务
-
-```bash
-cargo build --release                                    # 1. 编译
-./target/release/rumi serve --port 8787 --token secret   # 2. 起 Hub
-rumi --host 127.0.0.1 --port 8787 --token secret --edit  # 3. 连桌面端（可编辑）
-```
-
-**顶部看到 `Rumi v<版本>.<7 位提交ID>` 就算通。**
-
-> 起不来先看 `docs/GETTING-STARTED.md` 的 FAQ Q9。
+先检查[环境依赖](docs/GETTING-STARTED.md#11-依赖)，再按[快速开始](docs/GETTING-STARTED.md#二快速开始)配置并启动 Hub 和桌面端。需要接模型时，见 [LLM 配置](docs/GETTING-STARTED.md#34-llm二选一否则-agent-起不来)。
 
 ## 部件与概念速查
 
@@ -144,23 +63,7 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit  # 3. 连桌面端（可
 
 ## 主要 CLI 子命令
 
-```sh
-rumi serve               # 启动 Hub
-rumi --edit              # 连接桌面端（可编辑）
-rumi runner              # 无界面执行端
-rumi send                # 向 agent 派发任务
-rumi config show/migrate # 看哪个文件在生效 / 旧配置并进新文件
-rumi worktree land/prune # 任务 worktree rebase 后推远端 / 只读盘点
-rumi update              # 拉 origin/main、编译并原子安装
-rumi open URI            # 把终端词条链接交回来源窗口
-rumi notify test/status  # 测试/查看 webhook
-rumi device list/sync    # 设备列表与同步
-rumi service status      # 守护状态
-```
-
-分发见 `src/cli/mod.rs:70`、`:76`、`:79`、`:85`、`:120`。
-
-任务与长期偏好走 `rumi_task`／`rumi_note`。AIDE、定时与设备由各自通道运行，人工维护用 Ruminations 或 `rumi channel --help`。
+见[命令速查](docs/GETTING-STARTED.md#410-cli-子命令)。
 
 ## 权限模型
 

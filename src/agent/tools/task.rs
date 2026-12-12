@@ -375,20 +375,9 @@ pub(crate) fn clear_hub_dispatch() {
 }
 
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    let args: TaskArgs = serde_json::from_value(args.clone())
-        .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
-    let action = Action::parse(&args.action)?;
-    match action {
-        Action::List => list_tasks(
-            data,
-            args.limit,
-            args.status.as_deref(),
-            args.include_deleted.unwrap_or(false),
-        ),
-        Action::Board => board_tasks(data, args.done_limit),
-        Action::Show => show_task(data, &args),
-        Action::Wait => {
-            let id = wait_target(data, &args, task_ctx)?;
+    match prepare(data, args, task_ctx)? {
+        PreparedTask::Ready(value) => Ok(value),
+        PreparedTask::Wait(id) => {
             let data = data.to_path_buf();
             super::run_async_in_new_thread(
                 "wait 运行时创建失败",
@@ -396,122 +385,54 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
                 move || async move { wait_task(&data, &id, WAIT).await },
             )
         }
-        Action::Create => {
-            let text = require_create_text(&args)?;
-            let acceptance = require_create_acceptance(&args)?;
-            let dispatch = require_dispatch(&args)?;
-            let duplicate = duplicate_open_task(data, &text);
-            let executor_hint = executor_prefix_hint(&text);
-            let from = args.from.clone().unwrap_or_default();
-            let mut out = request_mutating(
-                data,
-                TaskToolRequest::Create {
-                    text,
-                    runner: resolve_assignee_bot(&args)?,
-                    to: args.to.filter(|to| !to.trim().is_empty()),
-                    priority: args
-                        .priority
-                        .unwrap_or(crate::dispatch_log::task::AUTO_PRIORITY),
-                    resources: args.resources.unwrap_or_default(),
-                    depends_on: args.depends_on.unwrap_or_default(),
-                    from,
-                    acceptance,
-                    dispatch: Some(dispatch),
-                },
-            )?;
-            note_duplicate(&mut out, duplicate);
-            note_executor_prefix(&mut out, executor_hint);
-            Ok(out)
-        }
-        Action::Reassign => {
-            let runner = require_reassign_target(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_reassign_from(data, &task_id, args.from.clone())?;
-            request_mutating(
-                data,
-                TaskToolRequest::Reassign {
-                    task_id: task_id.clone(),
-                    runner: runner.clone(),
-                    note: args.text,
-                    from,
-                },
-            )?;
-            Ok(json!({
-                "task_id": task_id,
-                "phase": "reassign",
-                "runner": runner,
-                "note": "已改派，任务回到排队并在原任务线程里接着跑"
-            }))
-        }
-        Action::Update => {
-            require_non_empty_update(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_from(data, &task_id, args.from)?;
-            request_mutating(
-                data,
-                TaskToolRequest::Update {
-                    task_id,
-                    priority: args.priority,
-                    resources: args.resources,
-                    depends_on: args.depends_on,
-                    acceptance: args.acceptance.clone(),
-                    from,
-                },
-            )
-        }
-        Action::Link => link_task(data, &args),
-        Action::Answer => {
-            let answer = build_answer(data, &args)?;
-            let from = resolve_from(data, &answer.task_id, args.from)?;
-            ensure_answer_owner(data, &answer.task_id, &from)?;
-            request_mutating(data, TaskToolRequest::Answer { answer, from })
-        }
-        Action::Stop
-        | Action::Pause
-        | Action::Cancel
-        | Action::Delete
-        | Action::Resume
-        | Action::Start => {
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            let from = resolve_control_from(data, &task_id, args.from, task_ctx)?;
-            let action = match action {
-                Action::Stop | Action::Cancel => TaskAction::Stop,
-                Action::Pause => TaskAction::Pause,
-                Action::Delete => TaskAction::Delete,
-                Action::Resume => TaskAction::Resume,
-                Action::Start => TaskAction::Start,
-                _ => unreachable!(),
-            };
-            request_mutating(
-                data,
-                TaskToolRequest::Control {
-                    task_id,
-                    action,
-                    text: args.text.clone(),
-                    from,
-                },
-            )
-        }
-        Action::Verify => {
-            // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
-            let acceptance_result = require_acceptance_result(&args)?;
-            let task_id = resolve_task(data, require_task_id(&args)?)?;
-            reject_self_verify(data, &task_id, task_ctx, args.receipt.is_some())?;
-            let from = resolve_from(data, &task_id, args.from)?;
-            request_mutating(
-                data,
-                TaskToolRequest::Verify {
-                    task_id,
-                    acceptance_result,
-                    receipt: args.receipt,
-                    from,
-                },
-            )
+        PreparedTask::Mutate(req, reply) => {
+            request_mutating(data, req).map(|value| reply.finish(value))
         }
     }
 }
 
 async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+    match prepare(data, args, task_ctx)? {
+        PreparedTask::Ready(value) => Ok(value),
+        PreparedTask::Wait(id) => wait_task(data, &id, WAIT).await,
+        PreparedTask::Mutate(req, reply) => request_mutating_async(data, req)
+            .await
+            .map(|value| reply.finish(value)),
+    }
+}
+
+enum PreparedTask {
+    Ready(Value),
+    Wait(String),
+    Mutate(TaskToolRequest, TaskReply),
+}
+
+enum TaskReply {
+    Forward,
+    Create(Option<String>, Option<String>),
+    Reassign { task_id: String, runner: String },
+}
+
+impl TaskReply {
+    fn finish(self, mut value: Value) -> Value {
+        match self {
+            Self::Forward => value,
+            Self::Create(duplicate, executor_hint) => {
+                note_duplicate(&mut value, duplicate);
+                note_executor_prefix(&mut value, executor_hint);
+                value
+            }
+            Self::Reassign { task_id, runner } => json!({
+                "task_id": task_id,
+                "phase": "reassign",
+                "runner": runner,
+                "note": "已改派，任务回到排队并在原任务线程里接着跑"
+            }),
+        }
+    }
+}
+
+fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<PreparedTask, String> {
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
@@ -521,10 +442,11 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             args.limit,
             args.status.as_deref(),
             args.include_deleted.unwrap_or(false),
-        ),
-        Action::Board => board_tasks(data, args.done_limit),
-        Action::Show => show_task(data, &args),
-        Action::Wait => wait_task(data, &wait_target(data, &args, task_ctx)?, WAIT).await,
+        )
+        .map(PreparedTask::Ready),
+        Action::Board => board_tasks(data, args.done_limit).map(PreparedTask::Ready),
+        Action::Show => show_task(data, &args).map(PreparedTask::Ready),
+        Action::Wait => wait_target(data, &args, task_ctx).map(PreparedTask::Wait),
         Action::Create => {
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
@@ -532,8 +454,7 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             let duplicate = duplicate_open_task(data, &text);
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
-            let mut out = request_mutating_async(
-                data,
+            Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
                     text,
                     runner: resolve_assignee_bot(&args)?,
@@ -547,39 +468,28 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
                     acceptance,
                     dispatch: Some(dispatch),
                 },
-            )
-            .await?;
-            note_duplicate(&mut out, duplicate);
-            note_executor_prefix(&mut out, executor_hint);
-            Ok(out)
+                TaskReply::Create(duplicate, executor_hint),
+            ))
         }
         Action::Reassign => {
             let runner = require_reassign_target(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_reassign_from(data, &task_id, args.from.clone())?;
-            request_mutating_async(
-                data,
+            Ok(PreparedTask::Mutate(
                 TaskToolRequest::Reassign {
                     task_id: task_id.clone(),
                     runner: runner.clone(),
                     note: args.text,
                     from,
                 },
-            )
-            .await?;
-            Ok(json!({
-                "task_id": task_id,
-                "phase": "reassign",
-                "runner": runner,
-                "note": "已改派，任务回到排队并在原任务线程里接着跑"
-            }))
+                TaskReply::Reassign { task_id, runner },
+            ))
         }
         Action::Update => {
             require_non_empty_update(&args)?;
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
-            request_mutating_async(
-                data,
+            Ok(PreparedTask::Mutate(
                 TaskToolRequest::Update {
                     task_id,
                     priority: args.priority,
@@ -588,15 +498,18 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
                     acceptance: args.acceptance.clone(),
                     from,
                 },
-            )
-            .await
+                TaskReply::Forward,
+            ))
         }
-        Action::Link => link_task(data, &args),
+        Action::Link => link_task(data, &args).map(PreparedTask::Ready),
         Action::Answer => {
             let answer = build_answer(data, &args)?;
             let from = resolve_from(data, &answer.task_id, args.from)?;
             ensure_answer_owner(data, &answer.task_id, &from)?;
-            request_mutating_async(data, TaskToolRequest::Answer { answer, from }).await
+            Ok(PreparedTask::Mutate(
+                TaskToolRequest::Answer { answer, from },
+                TaskReply::Forward,
+            ))
         }
         Action::Stop
         | Action::Pause
@@ -614,16 +527,15 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
                 Action::Start => TaskAction::Start,
                 _ => unreachable!(),
             };
-            request_mutating_async(
-                data,
+            Ok(PreparedTask::Mutate(
                 TaskToolRequest::Control {
                     task_id,
                     action,
                     text: args.text.clone(),
                     from,
                 },
-            )
-            .await
+                TaskReply::Forward,
+            ))
         }
         Action::Verify => {
             // 先校验参数再查任务：缺 acceptance_result 该报参数错，不报"找不到任务"。
@@ -631,16 +543,15 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             reject_self_verify(data, &task_id, task_ctx, args.receipt.is_some())?;
             let from = resolve_from(data, &task_id, args.from)?;
-            request_mutating_async(
-                data,
+            Ok(PreparedTask::Mutate(
                 TaskToolRequest::Verify {
                     task_id,
                     acceptance_result,
                     receipt: args.receipt,
                     from,
                 },
-            )
-            .await
+                TaskReply::Forward,
+            ))
         }
     }
 }

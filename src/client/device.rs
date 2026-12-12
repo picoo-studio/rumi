@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rumi_core::protocol::ClientKind;
+use rumi_core::protocol::{sha_prefix_matches, ClientKind};
 use serde::{Deserialize, Serialize};
 
 const MAX_CHARS: usize = 32;
@@ -181,9 +181,7 @@ fn short_sha(sha: &str) -> String {
 pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> bool {
     let runtime = runtime_sha.trim();
     let target = target_sha.trim();
-    !runtime.is_empty()
-        && !target.is_empty()
-        && (runtime.starts_with(target) || target.starts_with(runtime))
+    !runtime.is_empty() && !target.is_empty() && sha_prefix_matches(runtime, target)
 }
 
 fn source_head_sha(cwd: &Path) -> Result<String, String> {

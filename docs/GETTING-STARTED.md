@@ -19,6 +19,7 @@
 | macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron/mod.rs:37`、`src/client/tui/agents.rs:6` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
 | Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs:795`、`:896`；`src/agent/tools/tailscale.rs:47` |
+| 钉钉 DWS | 可选，读工作区数据和发钉钉消息 | [安装 DWS](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli)，再运行 `dws auth login` |
 
 **Rust 版本**：仓库**没有** `rust-toolchain`／`rust-toolchain.toml`，不钉版本，跟随本机 stable。一条需留意：`hyper-util` 要 rustc ≥1.85，已被 `Cargo.lock` 钉在 0.1.20（`Cargo.toml:40` 注释）。
 
@@ -453,6 +454,8 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | **可插拔执行器** | 九类按能力接单：用户、Rumi TUI、Rumi runner、Copilot CLI headless、AIDE、Cron、Chrome 脚本、Figma、DWS |
 | **外部调用方** | 走 HTTP 提交任务；提交和认领是不同角色，同一方也可作为执行器接单 |
 
+存储、调度和线协议并非同一张表：`CronDef` 保存调度策略，`CronItem` 是展示投影；Hub 的 `Job` 保存队列状态，`ServerMsg::Job` 只下发执行所需字段；`TaskRecord` 是任务账本，`Task` 是面向客户端的视图。改字段时先弄清谁需要它，不必每层都加。
+
 ### 4.3 任务卡：从建卡到结案
 
 | 阶段 | 谁做 | 关键点 |
@@ -551,6 +554,9 @@ rumi serve              # 启动 Hub
 rumi --edit             # 连接桌面端（可编辑）
 rumi runner             # 无界面执行端
 rumi send               # 向 agent 派发任务
+rumi worktree land/prune # 任务 worktree 落地 / 只读盘点
+rumi update             # 拉取、编译并安装更新
+rumi open URI           # 把终端词条链接交回来源窗口
 rumi notify test/status # 测试/查看 webhook
 rumi device list/sync   # 设备列表与同步
 rumi service status     # 守护状态

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use rumi_core::client::Client;
 
 use rumi_core::protocol::{
-    received_prefix, valid_name, valid_runner, valid_source, Phase, Scope, ServerMsg,
-    DEFAULT_SOURCE,
+    matches_runner_target, received_prefix, valid_name, valid_runner, valid_source, Phase, Scope,
+    ServerMsg, DEFAULT_SOURCE,
 };
 
 const LOGIN_WAIT: Duration = Duration::from_secs(10);
@@ -273,7 +273,7 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
         } => {
             if !watch.acked
                 || asker != &watch.from
-                || !same_runner(&watch.runner, runner)
+                || !matches_runner_target(&watch.runner, runner)
                 || !same_column(watch, *scope, to)
             {
                 return Step::Quiet;
@@ -294,32 +294,6 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
             }
         }
         _ => Step::Quiet,
-    }
-}
-
-fn same_runner(expected: &str, actual: &str) -> bool {
-    if expected == actual {
-        return true;
-    }
-    match (
-        rumi_core::protocol::device_agent_parts(expected),
-        rumi_core::protocol::device_agent_parts(actual),
-    ) {
-        (Some((owner, device, agent)), Some((other_owner, other_device, other_agent))) => {
-            (owner == "*" || owner == other_owner)
-                && device
-                    .split('.')
-                    .next()
-                    .unwrap_or(&device)
-                    .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
-                && (agent == other_agent
-                    || rumi_core::protocol::is_rumi(&agent)
-                        && rumi_core::protocol::is_rumi(&other_agent))
-        }
-        (None, None) => {
-            rumi_core::protocol::is_rumi(expected) && rumi_core::protocol::is_rumi(actual)
-        }
-        _ => false,
     }
 }
 

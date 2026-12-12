@@ -9,6 +9,7 @@ description = "rumi wire format, message types, and a chat-only TCP client"
 doctest = false
 
 [dependencies]
+crc32fast = "1"
 base64 = "0.22"
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
