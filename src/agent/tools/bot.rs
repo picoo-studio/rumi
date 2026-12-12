@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -213,6 +214,23 @@ fn write_duty(data: &Path, bot: &str, text: &str) -> Result<(), String> {
         return Err(format!("bot 名不能当目录用：{bot}"));
     }
     let path = duty_path(data, bot);
+    for entry in [
+        data.join("bots").as_path(),
+        path.parent().expect("duty has a bot directory"),
+        path.as_path(),
+    ] {
+        match std::fs::symlink_metadata(entry) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(format!(
+                    "职责由软链管理，请修改来源，不通过 rumi_bot 写入（{}）",
+                    entry.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("无法检查 {}：{error}", entry.display())),
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("创建目录 {} 失败：{error}", parent.display()))?;
@@ -220,13 +238,109 @@ fn write_duty(data: &Path, bot: &str, text: &str) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|error| format!("写入 {} 失败：{error}", path.display()))
 }
 
-/// 落一份 rumi 的 duty 到盘上（只在文件缺失时写）：新机器开箱就有一份可编辑的人格，
-/// 已有文件一律不动，本地改动下一轮即生效。
-pub(crate) fn sync_rumi_duty(data: &Path) {
-    if read_duty(data, rumi_core::protocol::RUMI).is_some() {
-        return;
+pub(crate) fn sync_duties(data: &Path) {
+    #[cfg(unix)]
+    if let Some(source) = repository_bot_root() {
+        if let Err(error) = link_repository_duties(data, &source) {
+            crate::log_err(data, &format!("同步主仓 Bot 职责失败：{error}"));
+        }
     }
-    let _ = write_duty(data, rumi_core::protocol::RUMI, EMBEDDED_RUMI_DUTY);
+    if read_duty(data, rumi_core::protocol::RUMI).is_none() {
+        if let Err(error) = write_duty(data, rumi_core::protocol::RUMI, EMBEDDED_RUMI_DUTY) {
+            crate::log_err(data, &format!("初始化 Rumi 职责失败：{error}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn repository_bot_root() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    crate::client::device::primary_repo(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .ok()
+        .into_iter()
+        .chain(
+            cwd.as_deref()
+                .map(crate::client::device::resolved_update_repo),
+        )
+        .find(|repo| {
+            repo.join("bots/rumi/duty.md").is_file()
+                && std::fs::read_to_string(repo.join("Cargo.toml"))
+                    .is_ok_and(|manifest| manifest.lines().any(|line| line == "name = \"rumi\""))
+        })
+        .map(|repo| repo.join("bots"))
+}
+
+#[cfg(unix)]
+fn link_repository_duties(data: &Path, source: &Path) -> std::io::Result<()> {
+    use std::fs;
+    let source = fs::canonicalize(source)?;
+    let target = data.join("bots");
+    if fs::canonicalize(&target).ok().as_ref() == Some(&source) {
+        return Ok(());
+    }
+    ensure_local_directory(&target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_dir() || !name.to_str().is_some_and(safe_bot_dir) {
+            continue;
+        }
+        let from = entry.path().join("duty.md");
+        match fs::symlink_metadata(&from) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        let dir = target.join(name);
+        let result =
+            ensure_local_directory(&dir).and_then(|()| link_duty_file(&from, &dir.join("duty.md")));
+        if let Err(error) = result {
+            crate::log_err(data, &format!("同步 {} 失败：{error}", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_local_directory(path: &Path) -> std::io::Result<()> {
+    use std::{fs, io};
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other("已存在非普通目录，未覆盖")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn link_duty_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::{fs, io, os::unix::fs::symlink};
+    match fs::symlink_metadata(to) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return symlink(from, to),
+        Err(error) => return Err(error),
+        Ok(meta) if meta.is_symlink() && fs::canonicalize(to)? == from => return Ok(()),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(io::Error::other("已有其他类型或指向其他位置，未覆盖")),
+    }
+    let id = rumi_core::protocol::nid();
+    let staged = to.with_file_name(format!(".duty.md.link-{id}"));
+    symlink(from, &staged)?;
+    let result = fs::hard_link(to, to.with_file_name(format!("duty.md.local-{id}.bak")))
+        .and_then(|()| fs::rename(&staged, to));
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
+    let duty = duty.trim();
+    if duty.is_empty() {
+        Cow::Borrowed(prompt)
+    } else {
+        Cow::Owned(format!("执行器职责：\n{duty}\n\n{prompt}"))
+    }
 }
 
 /// 执行器的开场材料：`(duty 正文, rules scope)`。
@@ -256,12 +370,13 @@ pub(crate) fn executor_prompt(
     voice: &str,
     runner: &str,
 ) -> (String, String) {
+    let qualified = rumi_core::protocol::device_agent_parts(runner).map(|(_, _, agent)| agent);
     let executor = if rumi {
         rumi_core::protocol::RUMI
     } else if !voice.trim().is_empty() {
         voice.trim()
     } else {
-        runner.trim()
+        qualified.as_deref().unwrap_or(runner).trim()
     };
     prompt_for(data, executor)
 }
@@ -624,6 +739,11 @@ mod tests {
         let aide = executor_prompt(&data, false, "aide", "mac");
         assert_eq!(copilot, ("代码职责".to_string(), "copilot".to_string()));
         assert_eq!(aide, ("资产职责".to_string(), "aide".to_string()));
+        assert_eq!(
+            executor_prompt(&data, false, "", "*/test-device/copilot"),
+            copilot,
+            "qualified runners still have a bot even without an execution voice"
+        );
         assert_ne!(copilot, aide, "两个执行器的开场材料必须不同");
         // 只有 runner、没有 voice 且 runner 不是 bot：两字段留空，派单照常。
         assert_eq!(
@@ -647,5 +767,45 @@ mod tests {
             "# rumi\n盘上人格\n"
         );
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_duty_links_preserve_local_files_and_follow_source_edits() {
+        use std::fs;
+        let fixture = temp_dir("link-repository-duties");
+        let data = fixture.join("data");
+        let source = fixture.join("repo/bots");
+        for bot in ["copilot", "aide"] {
+            let dir = source.join(bot);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("duty.md"), format!("仓库 {bot}")).unwrap();
+        }
+        write_duty(&data, "copilot", "旧本地职责").unwrap();
+        write_duty(&data, "custom", "自定义职责").unwrap();
+        link_repository_duties(&data, &source).unwrap();
+        link_repository_duties(&data, &source).unwrap();
+        let copilot = duty_path(&data, "copilot");
+        let source = fs::canonicalize(&source).unwrap();
+        assert_eq!(
+            fs::read_link(&copilot).unwrap(),
+            source.join("copilot/duty.md")
+        );
+        assert_eq!(read_duty(&data, "aide").as_deref(), Some("仓库 aide"));
+        assert_eq!(read_duty(&data, "custom").as_deref(), Some("自定义职责"));
+        let backups: Vec<_> = fs::read_dir(copilot.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "bak"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "旧本地职责");
+        assert!(write_duty(&data, "copilot", "不要覆盖仓库").is_err());
+        fs::write(source.join("copilot/duty.md"), "更新了主仓职责").unwrap();
+        assert_eq!(
+            read_duty(&data, "copilot").as_deref(),
+            Some("更新了主仓职责")
+        );
+        fs::remove_dir_all(&fixture).unwrap();
     }
 }

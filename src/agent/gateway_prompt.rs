@@ -11,6 +11,12 @@ pub(super) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     if !duty.is_empty() {
         return duty.to_string();
     }
+    let runner = opts.runner.trim();
+    let qualified = rumi_core::protocol::device_agent_parts(runner).map(|(_, _, agent)| agent);
+    let executor = qualified.as_deref().unwrap_or(runner);
+    if !executor.is_empty() && executor != "rumi-tui" && !rumi_core::protocol::is_rumi(executor) {
+        return String::new();
+    }
     data.and_then(|dir| bot::read_duty(dir, rumi_core::protocol::RUMI))
         .as_deref()
         .unwrap_or(bot::EMBEDDED_RUMI_DUTY)

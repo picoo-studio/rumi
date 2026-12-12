@@ -482,6 +482,8 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 ### 4.4 工作台工具
 
+macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/duty.md` 软链到主仓库中的对应文件。已有普通文件保留为同目录的 `duty.md.local-*.bak`；不覆盖自定义 Bot 和指向其他位置的软链。后续改主仓库职责即可，不用重启 Hub；`rumi_bot` 不会通过软链写主仓库。派单和续跑按实际执行器下发职责，包括 Copilot CLI 和原生 AIDE（即使 AIDE 任务经另一个 Bot 的席位接收）。
+
 | 工具 | 管什么 |
 |---|---|
 | `rumi_task` | 主链路：`create`、`show`、`wait`、`verify`；每个动作只声明自身参数 |

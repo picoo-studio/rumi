@@ -614,6 +614,9 @@ mod tests {
         assert_eq!(duty_body_in(Some(&data), &opts), "# rumi\n盘上人格");
         opts.duty = "job 带来的 duty".into();
         assert_eq!(duty_body_in(Some(&data), &opts), "job 带来的 duty");
+        opts.duty.clear();
+        opts.runner = "*/test-device/copilot".into();
+        assert!(duty_body_in(Some(&data), &opts).is_empty());
         let _ = std::fs::remove_dir_all(&data);
     }
 

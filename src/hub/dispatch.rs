@@ -3815,6 +3815,11 @@ mod relay_record_tests {
     fn aide_create_does_not_merge_with_model_work_or_launch_on_an_old_runner() {
         let mut inner = scratch_inner("aide-runner-capability");
         let runner = "copilot";
+        for (bot, duty) in [("aide", "AIDE 独立职责"), ("copilot", "Copilot 独立职责")] {
+            let path = crate::agent::tools::bot::duty_path(&inner.data, bot);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, duty).unwrap();
+        }
         inner
             .join(
                 &super::super::outbox::Outbox::new(),
@@ -3854,9 +3859,21 @@ mod relay_record_tests {
         let id = aide["task_id"].as_str().unwrap();
         assert!(inner.job_request(id).unwrap_err().contains("请升级"));
         inner.seats.get_mut(runner).unwrap().aide_execution = true;
-        let (_, ServerMsg::Job { transcript, .. }) = inner.job_request(id).unwrap().unwrap() else {
+        let (
+            _,
+            ServerMsg::Job {
+                transcript, duty, ..
+            },
+        ) = inner.job_request(id).unwrap().unwrap()
+        else {
             panic!("新版 runner 应收到 AIDE 执行卡");
         };
+        assert_eq!(duty, "AIDE 独立职责");
+        let model_id = model["task_id"].as_str().unwrap();
+        let (_, ServerMsg::Job { duty, .. }) = inner.job_request(model_id).unwrap().unwrap() else {
+            panic!("普通任务应收到 Copilot 执行卡");
+        };
+        assert_eq!(duty, "Copilot 独立职责");
         let state = transcript
             .iter()
             .find(|line| line.from == crate::dispatch_log::context::STATE_FROM)
