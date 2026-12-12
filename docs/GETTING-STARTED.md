@@ -262,7 +262,7 @@ chmod 600 ~/.rumi/rumi.key
 }
 ```
 
-**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。只写这三个键——这个结构体带 `deny_unknown_fields`，多写一个不认识的键就解析失败。
+**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。
 
 其余键走 `#[serde(default)]`，缺省（`src/agent/local_model.rs:285` 的 `impl Default`）：
 
@@ -276,7 +276,20 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 **这个结构体带 `deny_unknown_fields`**：多写一个不认识的键会直接解析失败并点名字段——别照别人的完整配置乱抄。
 
-> `llm.json` 只放连接参数。rumi 自身参数（日志上限、超时、笔记注入量）在 `rumi.config.json` 的 `runtime` 节（§3.7），`llm.json` 里同名字段仍认（旧文件回落）。
+> `llm.json` 放网关连接与模型参数。rumi 自身参数（日志上限、超时、笔记注入量）在 `rumi.config.json` 的 `runtime` 节（§3.7），`llm.json` 里同名字段仍认（旧文件回落）。
+
+#### 网关模型路由
+
+在 `llm.json` 可选添加 `model_routing`：
+
+```json
+"model_routing": {
+  "session": "group/fastest-first",
+  "background": "copilot/gpt-6.2-sol"
+}
+```
+
+`session` 用于聊天和前台对话，`background` 用于任务、续跑和后台派发。模型名须是同一网关提供的模型或模型组；没配的 lane 沿用顶层 `model`。选模型不加请求，不换执行器，也不在失败后自动换模型。两条 lane 共用网关连接和上下文预算，预算按所选模型中较小的窗口配置。轮次日志的 `model_route` 记录 lane 和发给网关的模型名；磁盘上的 Copilot CLI 配置、AIDE 会话不受影响。
 
 ### 3.5 `prefer_hub` —— 只连一台就不用配
 

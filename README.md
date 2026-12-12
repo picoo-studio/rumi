@@ -93,6 +93,8 @@ magpie 是聚合多供应商的 OpenAI 兼容网关：本地起一个端点，ru
 
 `url` 填 magpie 界面里显示的 OpenAI 兼容端点（形如上面那行，端口号以界面为准，本仓库未核实）；`model` 填 magpie 里的模型名；`key_file` 指向存密钥的文件。
 
+可选 `model_routing` 按会话／后台选网关模型；不配就沿用 `model`。见 [网关模型路由](docs/GETTING-STARTED.md#网关模型路由)。
+
 ```bash
 chmod 600 ~/.rumi/llm.key    # 密钥文件同样只给自己读
 ```

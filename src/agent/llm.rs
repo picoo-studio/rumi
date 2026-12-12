@@ -1414,7 +1414,7 @@ pub async fn run(
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
     let engine = engine_for(
@@ -1440,7 +1440,7 @@ pub(crate) async fn resume(
     // 钉死的执行器（copilot）bin 由执行器名定，续跑也不能换成别的入口。
     apply_pinned_bin(&mut opts, voice);
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
     let mcp_config = copilot_mcp_config(&opts);
@@ -1481,7 +1481,7 @@ pub async fn run_side(
     opts.allow_tools = false;
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
     let key = format!("side\0{}", opts.bin.display());
@@ -1505,7 +1505,7 @@ pub async fn run_voice(
     apply_pinned_bin(&mut opts, voice);
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     if let Some(config) = gateway_config_for(&opts.bin)? {
-        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
     }
     let started = Instant::now();
     let mcp_config = copilot_mcp_config(&opts);
@@ -1568,6 +1568,7 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
     let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
     let mut config = serde_json::from_slice::<ChatConfig>(&bytes)
         .map_err(|error| format!("llm.json 格式不对：{error}"))?;
+    config.model_routing.validate()?;
     // rumi 自身的参数以 rumi.config.json 的 runtime 节为准；那一节没写的保持 llm.json 的值。
     if let Some(runtime) = crate::config::runtime(&data) {
         runtime.apply(&mut config);
@@ -1657,7 +1658,7 @@ async fn run_gateway_turn(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
     cancel: &mut watch::Receiver<bool>,
-    config: &ChatConfig,
+    mut config: ChatConfig,
 ) -> Result<String, String> {
     let started = Instant::now();
     if *cancel.borrow() {
@@ -1683,9 +1684,23 @@ async fn run_gateway_turn(
         let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
         rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
     }
+    let (lane, model) = if crate::agent::tools::is_session_lane(opts.kind) {
+        ("session", config.model_routing.session.take())
+    } else {
+        ("background", config.model_routing.background.take())
+    };
+    if let Some(model) = model {
+        config.model = model;
+    }
+    if let Some(rec) = &opts.rec {
+        rec.section(
+            "model_route",
+            &json!({"lane": lane, "model": config.model}).to_string(),
+        );
+    }
     if config.enable_rig_loop {
         let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
-        let result = crate::agent::rig_loop::run(opts, tx, cancel, config).await;
+        let result = crate::agent::rig_loop::run(opts, tx, cancel, &config).await;
         if let Some(rec) = &opts.rec {
             match &result {
                 Ok(answer) => rec_section_safe(rec, "result", answer),
@@ -3506,6 +3521,70 @@ mod tests {
         assert!(gateway_config_for(&bin)
             .expect("钉死的 bin 不该报错")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_model_routing_sends_the_lane_model_and_preserves_the_default() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                axum::Json(json!({"choices": [{"message": {"content": body["model"]}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let key = std::env::temp_dir().join(format!(
+            "rumi-model-routing-{}-{}.key",
+            std::process::id(),
+            rumi_core::protocol::nid()
+        ));
+        std::fs::write(&key, "mock-key").unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let mut results = Vec::new();
+        for (kind, routes) in [
+            ("chat", json!({"session": "fast"})),
+            (
+                "foreground",
+                json!({"session": "fast", "background": "strong"}),
+            ),
+            ("bot", json!({"session": "fast", "background": "strong"})),
+            ("continue", json!({"background": "strong"})),
+            ("bot", json!({"session": "fast"})),
+        ] {
+            let config = serde_json::from_value(json!({
+                "url": url, "model": "default", "key_file": key, "model_routing": routes
+            }))
+            .unwrap();
+            let mut opts = Opts::for_test();
+            opts.kind = kind;
+            results.push(run_gateway_turn(&opts, &tx, &mut cancel, config).await);
+        }
+        std::fs::remove_file(key).unwrap();
+        server.abort();
+        assert_eq!(
+            results.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            ["fast", "fast", "strong", "strong", "default"]
+        );
+    }
+
+    #[test]
+    fn gateway_model_routing_rejects_bad_route_values_and_keys() {
+        let config: ChatConfig =
+            serde_json::from_value(json!({"model_routing": {"background": " "}})).unwrap();
+        assert!(config
+            .model_routing
+            .validate()
+            .unwrap_err()
+            .contains("model_routing.background"));
+        assert!(serde_json::from_value::<ChatConfig>(
+            json!({"model_routing": {"foreground": "fast"}})
+        )
+        .is_err());
     }
 
     /// apply_pinned_bin 会把执行器的钉死路径盖到 opts 上；没钉的保持调用方的 bin。
