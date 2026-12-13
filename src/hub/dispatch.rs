@@ -1795,7 +1795,7 @@ impl Inner {
                 runner,
                 id,
             } => {
-                let legacy_replay = rumi_core::protocol::replayed_text(&text);
+                let legacy_replay = super::session_route::replayable_text(&text);
                 let text = legacy_replay.unwrap_or(&text).to_string();
                 if text.trim().is_empty() {
                     return name.to_string();
@@ -1921,13 +1921,7 @@ impl Inner {
             }
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
-                let text = rumi_core::protocol::replayed_text(&text)
-                    .filter(|body| {
-                        !matches!(
-                            super::session_route::direct(body),
-                            Some(super::session_route::Direct::AideReply(_))
-                        )
-                    })
+                let text = super::session_route::replayable_text(&text)
                     .unwrap_or(&text)
                     .to_string();
                 if to.is_empty() || text.trim().is_empty() {
@@ -3478,7 +3472,7 @@ mod relay_record_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn aide_reply_sends_only_owner_dm_text_to_unbound_session_without_a_card() {
+    async fn aide_reply_sends_only_authorized_text_without_a_card() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
@@ -3509,8 +3503,13 @@ mod relay_record_tests {
 
         let reply = "  先预览。\n通过后再确认。  ";
         let command = format!("回复 AIDE SES_100001 {reply}");
+        let draft_reply = "先预览。\n通过后我再确认。";
         let server = tokio::spawn(async move {
-            for (index, success) in [true, false].into_iter().enumerate() {
+            for (session, text, success) in [
+                ("SES_100001", reply, true),
+                ("SES_100003", "拒收样本", false),
+                ("SES_100004", draft_reply, true),
+            ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let frame = ws.next().await.unwrap().unwrap();
@@ -3518,11 +3517,11 @@ mod relay_record_tests {
                 assert_eq!(request["payload"]["type"], "chat:prompt");
                 assert_eq!(
                     request["payload"]["payload"]["session_id"],
-                    if index == 0 { "SES_100001" } else { "SES_100003" }
+                    session
                 );
                 assert_eq!(
                     request["payload"]["payload"]["message_content"],
-                    json!([{"type":"text","displayText":if index == 0 { reply } else { "拒收样本" }}])
+                    json!([{"type":"text","displayText":text}])
                 );
                 ws.send(Message::Text(
                     json!({"kind":"response","id":request["id"],"payload":{"success":success}})
@@ -3534,7 +3533,7 @@ mod relay_record_tests {
                 if success {
                     ws.send(Message::Text(
                         json!({"kind":"event","payload":{"type":"chat:state","payload":{
-                            "session_id":"SES_100001","state":"STREAMING"
+                            "session_id":session,"state":"STREAMING"
                         }}})
                         .to_string()
                         .into(),
@@ -3600,8 +3599,46 @@ mod relay_record_tests {
             assert!(result.1.contains(expected), "{}", result.1);
             assert!(crate::ledger::task::owner(&inner.data, &id).is_none());
         }
+        inner.on_client("smc", room_ask("aide-draft", "你觉得应该怎么回复？"));
+        let draft_job_id = inner.jobs.keys().next().unwrap().clone();
+        let draft_job = inner.jobs.remove(&draft_job_id).unwrap();
+        inner.emit_terminal(
+            &draft_job,
+            Phase::Done,
+            format!("AIDE 回复草稿 SES_100004：\n{draft_reply}"),
+        );
+        let confirm = "嗯，你回复一下吧";
+        inner.on_client("smc", room_ask("send-aide-draft", confirm));
+        let send_job_id = inner.jobs.keys().next().unwrap().clone();
+        assert_eq!(inner.jobs[&send_job_id].text, confirm);
+        inner.launch(&send_job_id);
+        let result =
+            direct_terminal_with_timeout(&mut inner, &mut rx, std::time::Duration::from_secs(8))
+                .await;
+        assert_eq!(result.0, Phase::Done, "{}", result.1);
+        assert!(result.1.contains("SES_100004 已受理原文"));
         server.await.unwrap();
         assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
+
+        inner.on_client("smc", room_ask("repeat-aide-confirmation", confirm));
+        assert!(inner
+            .jobs
+            .values()
+            .all(|job| job.confirmed_aide_reply.is_none()));
+
+        let question = "你选哪个？\nA. 开始无关任务\nB. 稍后处理";
+        inner.remember_pending_question(&draft_job, question);
+        let drafted_question = format!("AIDE 回复草稿 SES_100004：\n{question}");
+        inner.remember_pending_question(&draft_job, &drafted_question);
+        let pending = super::super::pending_question::load(&inner.data);
+        assert_eq!(pending.len(), 1);
+        inner.emit_terminal(&draft_job, Phase::Done, drafted_question);
+        inner.on_client("smc", room_ask("ack-aide-draft", "可以"));
+        assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
+        assert!(inner
+            .jobs
+            .values()
+            .all(|job| job.confirmed_aide_reply.is_none()));
 
         let quote = "↩ smc：回复 AIDE SES_100001 不要重发";
         inner
@@ -3616,7 +3653,11 @@ mod relay_record_tests {
                 id: rumi_core::protocol::nid(),
             },
         );
-        let quoted_job = inner.jobs.values().next().unwrap();
+        let quoted_job = inner
+            .jobs
+            .values()
+            .find(|job| job.scope == Scope::Dm)
+            .unwrap();
         assert_eq!(quoted_job.text, quote);
         assert!(super::super::session_route::direct(&quoted_job.text).is_none());
         std::fs::remove_dir_all(&inner.data).unwrap();

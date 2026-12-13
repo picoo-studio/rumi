@@ -315,9 +315,23 @@ fn direct_session_operation(job: &Job) -> Option<super::session_route::Direct<'_
         && job.images.is_empty()
         && job.receipt_review.is_none()
     {
-        return super::session_route::direct(&job.text);
+        return session_operation(&job.text, job.confirmed_aide_reply.as_deref());
     }
     None
+}
+
+fn session_operation<'a>(
+    text: &'a str,
+    confirmed_aide_reply: Option<&'a str>,
+) -> Option<super::session_route::Direct<'a>> {
+    use super::session_route::{self, Direct};
+    match confirmed_aide_reply {
+        Some(args) => Some(Direct::AideReply {
+            args,
+            confirmed: true,
+        }),
+        None => session_route::direct(text),
+    }
 }
 
 pub(super) fn is_direct_session_read(job: &Job) -> bool {
@@ -979,6 +993,7 @@ impl Inner {
             })
         };
         let request_text = job.text.clone();
+        let confirmed_aide_reply = job.confirmed_aide_reply.clone();
         let session_key = if review.is_some() {
             format!("bg-receipt-review-{id}")
         } else {
@@ -986,14 +1001,16 @@ impl Inner {
         };
         let data = self.data.clone();
         tokio::spawn(async move {
-            if let Some(route) = super::session_route::direct(&request_text).filter(|_| direct) {
+            if let Some(route) =
+                session_operation(&request_text, confirmed_aide_reply.as_deref()).filter(|_| direct)
+            {
                 use crate::agent::llm::Ev;
                 let started = std::time::Instant::now();
                 let rec = crate::agent::archive::open_turn(&data, &id, &asker, &request_text);
                 let operation = route.operation();
                 let workspace = crate::agent::llm::cwd();
                 let (route_kind, action, failure) = match route {
-                    super::session_route::Direct::AideReply(_) => {
+                    super::session_route::Direct::AideReply { .. } => {
                         ("direct_write", "回复 AIDE", "AIDE 回复未确认")
                     }
                     super::session_route::Direct::Replace(_) => {
@@ -1007,7 +1024,7 @@ impl Inner {
                 let (phase, text) = tokio::select! {
                     biased;
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                        let message = if matches!(route, super::session_route::Direct::AideReply(_)) {
+                        let message = if matches!(route, super::session_route::Direct::AideReply { .. }) {
                             "已停止等待 AIDE 回执；请先查原会话，勿直接重发"
                         } else {
                             STOPPED
@@ -3318,7 +3335,7 @@ impl Inner {
         }
         // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
         // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
-        let direct_session = rumi_core::protocol::device_agent_parts(runner).is_none()
+        let plain_chat = rumi_core::protocol::device_agent_parts(runner).is_none()
             && (flags.rumi || rumi_core::protocol::is_rumi(runner))
             && flags.chat
             && !flags.task
@@ -3327,9 +3344,33 @@ impl Inner {
             && flags.watch.is_none()
             && flags.parent.is_empty()
             && flags.images.is_empty()
-            && flags.receipt_review.is_none()
-            && super::session_route::direct(&text).is_some();
+            && flags.receipt_review.is_none();
+        let aide_draft = if plain_chat && self.is_workspace_owner(asker) {
+            let history = match scope {
+                Scope::Room => Some(&self.room),
+                Scope::Dm => to
+                    .as_deref()
+                    .and_then(|peer| self.dms.get(&pair(asker, peer))),
+            };
+            history.and_then(|history| {
+                super::session_route::previous_aide_draft(
+                    history,
+                    asker,
+                    &flags.submission_id,
+                    &text,
+                    now_ms(),
+                )
+            })
+        } else {
+            None
+        };
+        let confirmed_aide_reply = aide_draft
+            .filter(|_| super::session_route::is_aide_confirmation(&text))
+            .map(|(session, reply)| format!("{session} {reply}"));
+        let direct_session =
+            plain_chat && session_operation(&text, confirmed_aide_reply.as_deref()).is_some();
         if !direct_session
+            && aide_draft.is_none()
             && flags.chat
             && flags.receipt_review.is_none()
             && flags.images.is_empty()
@@ -3418,6 +3459,7 @@ impl Inner {
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
+                confirmed_aide_reply,
                 sent_text: String::new(),
                 images: flags.images,
                 answer: String::new(),

@@ -25,7 +25,7 @@ struct PlannedCard<'a> {
 impl Inner {
     /// rumi 在对话里提出选项式问题：落一条待答记录，用户下一句才有指代可查。
     pub(super) fn remember_pending_question(&mut self, job: &Job, answer: &str) {
-        if !job.chat {
+        if !job.chat || super::session_route::aide_draft(answer).is_some() {
             return;
         }
         let Some((prompt, options)) = pq::parse_question(answer) else {

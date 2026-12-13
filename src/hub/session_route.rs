@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::{Component, Path},
     sync::Arc,
     time::Duration,
@@ -7,7 +7,7 @@ use std::{
 
 use rig_core::tool::content_hash;
 use rig_tools::workspace::{Local, Workspace};
-use rumi_core::protocol::Scope;
+use rumi_core::protocol::{Hist, Phase, Scope, RUMI};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -24,7 +24,7 @@ pub(super) enum Direct<'a> {
     AideSessions,
     CopilotTasks,
     Replace(&'a str),
-    AideReply(&'a str),
+    AideReply { args: &'a str, confirmed: bool },
     Script(&'a str),
 }
 
@@ -36,7 +36,10 @@ pub(super) struct Grants {
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     if let Some(args) = text.trim_start().strip_prefix(AIDE_REPLY_COMMAND) {
-        return Some(Direct::AideReply(args));
+        return Some(Direct::AideReply {
+            args,
+            confirmed: false,
+        });
     }
     let text = text.trim();
     if let Some(args) = text.strip_prefix("替换文件 ") {
@@ -98,6 +101,102 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
         .then_some(Direct::Task(id))
 }
 
+pub(super) fn is_aide_confirmation(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['。', '！', '!']).trim_end();
+    let text = text
+        .strip_prefix("嗯，")
+        .or_else(|| text.strip_prefix("嗯,"))
+        .unwrap_or(text)
+        .trim_start();
+    matches!(
+        text,
+        "发吧"
+            | "你发吧"
+            | "确认发送"
+            | "发一下吧"
+            | "帮我发一下"
+            | "你回复一下吧"
+            | "回复一下吧"
+            | "帮我回复一下"
+    )
+}
+
+pub(super) fn replayable_text(text: &str) -> Option<&str> {
+    rumi_core::protocol::replayed_text(text).filter(|body| {
+        !body.trim_start().starts_with(AIDE_REPLY_COMMAND) && !is_aide_confirmation(body)
+    })
+}
+
+pub(super) fn previous_aide_draft<'a>(
+    history: &'a VecDeque<Hist>,
+    asker: &str,
+    submission_id: &str,
+    text: &str,
+    now: u64,
+) -> Option<(&'a str, &'a str)> {
+    if submission_id.is_empty() {
+        return None;
+    }
+    let mut recent = history.iter().rev().filter(|entry| {
+        matches!(
+            entry,
+            Hist::Msg { .. }
+                | Hist::Prog {
+                    phase: Phase::Done | Phase::Error,
+                    ..
+                }
+        )
+    });
+    let Hist::Msg {
+        id,
+        from,
+        text: shown,
+        ..
+    } = recent.next()?
+    else {
+        return None;
+    };
+    if id != submission_id || from != asker || shown != text {
+        return None;
+    }
+    let Hist::Prog {
+        asker: recipient,
+        runner,
+        phase: Phase::Done,
+        text: draft,
+        ts,
+        tag,
+        task_id,
+        ..
+    } = recent.next()?
+    else {
+        return None;
+    };
+    const MAX_DRAFT_AGE_MS: u64 = 5 * 60_000;
+    if recipient != asker
+        || runner != RUMI
+        || !tag.is_empty()
+        || !task_id.is_empty()
+        || *ts > now
+        || now - ts > MAX_DRAFT_AGE_MS
+    {
+        return None;
+    }
+    aide_draft(draft)
+}
+
+pub(super) fn aide_draft(draft: &str) -> Option<(&str, &str)> {
+    let (header, reply) = draft.strip_prefix("AIDE 回复草稿 ")?.split_once('\n')?;
+    let session_id = header.strip_suffix('：')?;
+    if !crate::integrations::aide::is_session_id(session_id)
+        || reply.trim().is_empty()
+        || reply.chars().count() > 2_000
+    {
+        return None;
+    }
+    Some((session_id, reply))
+}
+
 pub(super) fn progress_query_reference(text: &str) -> Option<&str> {
     let text = text
         .trim()
@@ -138,13 +237,13 @@ impl Direct<'_> {
             Self::AideSessions => "list",
             Self::CopilotTasks => "copilot_sessions",
             Self::Replace(_) => "edit",
-            Self::AideReply(_) => "aide_reply",
+            Self::AideReply { .. } => "aide_reply",
             Self::Script(_) => "script",
         }
     }
 
     pub(super) fn is_write(&self) -> bool {
-        matches!(self, Self::Replace(_) | Self::AideReply(_))
+        matches!(self, Self::Replace(_) | Self::AideReply { .. })
     }
 
     pub(super) async fn run(
@@ -195,9 +294,11 @@ impl Direct<'_> {
                 }
                 replace_file(workspace, data, args)
             }
-            Self::AideReply(args) => {
-                if scope != Scope::Dm || !grants.workspace_owner {
-                    return Err("AIDE 原会话回复只接受工作区主人的私信".into());
+            Self::AideReply { args, confirmed } => {
+                if !grants.workspace_owner || (scope != Scope::Dm && !confirmed) {
+                    return Err(
+                        "AIDE 原会话回复只接受工作区主人的私信，或在房间确认刚展示的草稿".into(),
+                    );
                 }
                 reply_to_aide(data, args).await
             }
@@ -522,6 +623,53 @@ async fn classify(config: &local_model::ChatConfig, text: &str) -> &'static str 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aide_reply_only_matches_the_immediately_previous_draft_for_the_same_user() {
+        let draft = Hist::Prog {
+            job_id: "draft".into(),
+            scope: Scope::Room,
+            asker: "owner".into(),
+            runner: RUMI.into(),
+            to: None,
+            phase: Phase::Done,
+            text: "AIDE 回复草稿 SES_123456：\n原文。\n第二行。".into(),
+            ts: 1_000,
+            gateway_diag: None,
+            turn: None,
+            tool_actions: Vec::new(),
+            card_status: None,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let message = |id: &str, from: &str, text: &str| Hist::Msg {
+            id: id.into(),
+            scope: Scope::Room,
+            from: from.into(),
+            to: None,
+            text: text.into(),
+            ts: 1_001,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let confirmation = "嗯，你回复一下吧";
+        let current = message("current", "owner", confirmation);
+        let mut history = VecDeque::from([draft.clone(), current.clone()]);
+        assert_eq!(
+            previous_aide_draft(&history, "owner", "current", confirmation, 1_001),
+            Some(("SES_123456", "原文。\n第二行。"))
+        );
+        assert!(previous_aide_draft(&history, "owner", "current", confirmation, 301_001).is_none());
+        assert!(previous_aide_draft(&history, "owner", "previous", confirmation, 1_001).is_none());
+        history.insert(1, message("interleaved", "other", "先别发"));
+        assert!(previous_aide_draft(&history, "owner", "current", confirmation, 1_001).is_none());
+        for text in ["嗯", "可以", "发吧？", "先别发吧", "发吧，然后部署"] {
+            assert!(!is_aide_confirmation(text));
+        }
+        let history = VecDeque::from([draft, message("current", "other", confirmation)]);
+        assert!(previous_aide_draft(&history, "other", "current", confirmation, 1_001).is_none());
+        assert!(replayable_text("↩ owner：发吧").is_none());
+    }
 
     #[test]
     fn only_exact_standalone_reads_bypass_the_model() {
