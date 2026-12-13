@@ -1,5 +1,8 @@
-use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use rumi_core::protocol::{now_ms, BinaryState, DeploymentState, ProcessState, RepositoryState};
 
@@ -143,13 +146,49 @@ impl Drop for Registration {
     }
 }
 
-pub(crate) fn processes(data: &Path) -> Result<Vec<ProcessState>, String> {
+fn read_registration(path: &Path, pid: u32) -> Result<Option<ProcessState>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取进程状态失败：{error}")),
+    };
+    let process: ProcessState = match serde_json::from_slice(&bytes) {
+        Ok(process) => process,
+        Err(error) => {
+            crate::log_err_here(&format!(
+                "忽略坏进程状态 {}：{error}",
+                crate::short_path(path)
+            ));
+            return Ok(None);
+        }
+    };
+    if process.pid != pid {
+        crate::log_err_here(&format!(
+            "忽略进程状态 {}：pid 不匹配（文件名 {}，内容 {}）",
+            crate::short_path(path),
+            pid,
+            process.pid
+        ));
+        return Ok(None);
+    }
+    Ok(Some(process))
+}
+
+pub(crate) fn is_registered_hub(data: &Path) -> Result<bool, String> {
+    let pid = std::process::id();
+    let record = read_registration(&data.join("runtime").join(format!("{pid}.json")), pid)?;
+    Ok(record.is_some_and(|record| {
+        record.role == "hub" && process_start(pid).is_ok_and(|start| start == record.started_at)
+    }))
+}
+
+pub(crate) fn registrations(data: &Path) -> Result<HashMap<u32, ProcessState>, String> {
     let entries = match std::fs::read_dir(data.join("runtime")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(error) => return Err(format!("读取进程状态目录失败：{error}")),
     };
-    let mut processes = Vec::new();
+    let mut processes = HashMap::new();
     for entry in entries {
         let path = entry.map_err(|error| error.to_string())?.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -162,36 +201,10 @@ pub(crate) fn processes(data: &Path) -> Result<Vec<ProcessState>, String> {
         else {
             continue;
         };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("读取进程状态失败：{error}")),
-        };
-        let process: ProcessState = match serde_json::from_slice(&bytes) {
-            Ok(process) => process,
-            Err(error) => {
-                crate::log_err_here(&format!(
-                    "忽略坏进程状态 {}：{error}",
-                    crate::short_path(&path)
-                ));
-                continue;
-            }
-        };
-        if process.pid != pid_from_name {
-            crate::log_err_here(&format!(
-                "忽略进程状态 {}：pid 不匹配（文件名 {}，内容 {}）",
-                crate::short_path(&path),
-                pid_from_name,
-                process.pid
-            ));
-            continue;
-        }
-        // PID alone is not an identity: a stale record must not describe a replacement process.
-        if process_start(process.pid).is_ok_and(|start| start == process.started_at) {
-            processes.push(process);
+        if let Some(process) = read_registration(&path, pid_from_name)? {
+            processes.insert(pid_from_name, process);
         }
     }
-    processes.sort_by_key(|process| (process.role.clone(), process.pid));
     Ok(processes)
 }
 
@@ -227,17 +240,22 @@ pub(crate) fn collect_at(data: &Path, repo: &Path) -> DeploymentState {
     let release = read_value(&mut errors, release_path(repo))
         .map(|path| binary_state(&path, &mut errors))
         .unwrap_or_default();
-    let registered = read_value(&mut errors, processes(data)).unwrap_or_default();
+    let registered = read_value(&mut errors, registrations(data));
     let processes = read_value(
         &mut errors,
-        crate::client::device::collect_runtime_processes(data),
+        registered
+            .as_ref()
+            .map(|rows| crate::client::device::scan_runtime_processes(data, rows))
+            .transpose(),
     )
+    .flatten()
     .unwrap_or_default()
     .into_iter()
     .map(|process| {
         registered
-            .iter()
-            .find(|row| row.pid == process.pid && row.started_at == process.started_at)
+            .as_ref()
+            .and_then(|rows| rows.get(&process.pid))
+            .filter(|row| row.started_at == process.started_at)
             .cloned()
             .unwrap_or(ProcessState {
                 role: process.role,
@@ -337,7 +355,7 @@ mod tests {
         let runtime = data.join("runtime");
         std::fs::create_dir_all(&runtime).expect("创建 runtime");
         std::fs::write(runtime.join("figma-export.json"), "[[1,2],[3,4]]").expect("写坏文件");
-        let rows = processes(&data).expect("读取进程状态");
+        let rows = registrations(&data).expect("读取进程状态");
         assert!(rows.is_empty(), "非 pid 文件应被忽略");
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -361,9 +379,20 @@ mod tests {
         let bytes = serde_json::to_vec(&process).expect("序列化进程");
         std::fs::write(runtime.join(format!("{pid}.json")), bytes).expect("写进程状态");
 
-        let rows = processes(&data).expect("读取进程状态");
+        let rows = registrations(&data).expect("读取进程状态");
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0], process);
+        assert_eq!(rows[&pid], process);
+        let active = crate::client::device::scan_runtime_processes(&data, &rows).unwrap();
+        assert!(active
+            .iter()
+            .any(|row| row.pid == pid && row.build_commit == process.sha));
+
+        let mut stale = rows;
+        stale.get_mut(&pid).unwrap().started_at = "old process".into();
+        let active = crate::client::device::scan_runtime_processes(&data, &stale).unwrap();
+        assert!(!active
+            .iter()
+            .any(|row| row.pid == pid && row.build_commit == process.sha));
         let _ = std::fs::remove_dir_all(&data);
     }
 }

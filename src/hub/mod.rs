@@ -259,10 +259,8 @@ pub async fn start_hub(
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     spawn_session_keepalive(&inner);
-    if crate::device_state::processes(&inner.lock().await.data)
+    if crate::device_state::is_registered_hub(&inner.lock().await.data)
         .map_err(std::io::Error::other)?
-        .iter()
-        .any(|process| process.pid == std::process::id() && process.role == "hub")
     {
         let data = inner.lock().await.data.clone();
         let cwd = std::env::current_dir()?;
@@ -461,9 +459,9 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
 
 mod clear;
 mod cron;
-mod execution_report;
 mod devices;
 mod dispatch;
+mod execution_report;
 mod editors;
 mod history;
 mod jobs;

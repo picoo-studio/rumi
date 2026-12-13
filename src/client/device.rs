@@ -219,7 +219,14 @@ pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
 pub(crate) fn collect_runtime_processes(
     default_data: &Path,
 ) -> Result<Vec<RuntimeProcessInfo>, String> {
-    let registered = crate::device_state::processes(default_data)?;
+    let registered = crate::device_state::registrations(default_data)?;
+    scan_runtime_processes(default_data, &registered)
+}
+
+pub(crate) fn scan_runtime_processes(
+    default_data: &Path,
+    registered: &std::collections::HashMap<u32, rumi_core::protocol::ProcessState>,
+) -> Result<Vec<RuntimeProcessInfo>, String> {
     let output = Command::new("ps")
         .args(["-axo", "pid=,lstart=,command="])
         .env("LC_ALL", "C")
@@ -247,9 +254,10 @@ pub(crate) fn collect_runtime_processes(
             continue;
         }
         let started_at = started_tokens.join(" ");
+        // PID reuse must not attach an old Rumi registration to a new process.
         let record = registered
-            .iter()
-            .find(|process| process.pid == pid && process.started_at == started_at);
+            .get(&pid)
+            .filter(|process| process.started_at == started_at);
         let is_rumi = command_text
             .split_whitespace()
             .next()
