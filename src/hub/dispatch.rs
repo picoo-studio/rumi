@@ -3717,11 +3717,14 @@ mod relay_record_tests {
             (reads[0].life, reads[1].life),
             (Life::Inflight, Life::Queued) | (Life::Queued, Life::Inflight)
         ));
+        inner.jobs.get_mut(card_id).unwrap().held = false;
+        assert!(inner.eligible(&inner.jobs[card_id]));
         for _ in 0..2 {
             let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
             assert_eq!(phase, Phase::Done);
             assert!(text.contains("只读样本"), "{text}");
         }
+        assert!(inner.jobs[card_id].life == Life::Queued);
         assert!(inner.save_queue().is_err());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }

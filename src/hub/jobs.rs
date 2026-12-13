@@ -322,8 +322,14 @@ pub(super) fn is_direct_session_read(job: &Job) -> bool {
     direct_session_operation(job).is_some_and(|operation| !operation.is_write())
 }
 
-fn is_transient_direct_read(data: &Path, job: &Job) -> bool {
+pub(super) fn is_transient_direct_read(data: &Path, job: &Job) -> bool {
     is_direct_session_read(job) && interactive(data, job)
+}
+
+pub(super) enum LaunchResult {
+    Handled,
+    Blocked,
+    QueueWriteFailed,
 }
 
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
@@ -3383,19 +3389,19 @@ impl Inner {
         Ok(job_id)
     }
 
-    pub(super) fn launch(&mut self, id: &str) {
+    pub(super) fn launch(&mut self, id: &str) -> LaunchResult {
         let Some(job) = self.jobs.get(id) else {
-            return;
+            return LaunchResult::Handled;
         };
         let queued = job.life == Life::Queued;
         if queued && !self.eligible(job) {
-            return;
+            return LaunchResult::Blocked;
         }
         let persist_dequeue = queued && !is_transient_direct_read(&self.data, job);
         let asker = job.asker.clone();
         let (host, request) = match self.job_request(id) {
             Ok(Some(request)) => request,
-            Ok(None) => return,
+            Ok(None) => return LaunchResult::Blocked,
             Err(message) => {
                 crate::log_err(&self.data, &message);
                 self.send_person(
@@ -3412,7 +3418,7 @@ impl Inner {
                         None,
                     );
                 }
-                return;
+                return LaunchResult::Handled;
             }
         };
         let job = self.jobs.get_mut(id).unwrap();
@@ -3436,7 +3442,7 @@ impl Inner {
                 job.life = Life::Queued;
                 job.execution_device.clear();
                 self.send_person(&asker, &ServerMsg::Err { message });
-                return;
+                return LaunchResult::QueueWriteFailed;
             }
         }
         if queued {
@@ -3455,7 +3461,7 @@ impl Inner {
         }
         let Some(request) = request else {
             self.launch_local_chat(id, self.jobs[id].text.clone(), None, Vec::new());
-            return;
+            return LaunchResult::Handled;
         };
         if self.jobs.get(id).is_some_and(|job| job.chat) {
             let ServerMsg::Job {
@@ -3465,16 +3471,17 @@ impl Inner {
                 ..
             } = request
             else {
-                return;
+                return LaunchResult::Handled;
             };
             self.launch_local_chat(id, text, mcp_config, images);
-            return;
+            return LaunchResult::Handled;
         }
         if host == HUB_CHAT_HOST {
             self.launch_local_job(id, request);
-            return;
+            return LaunchResult::Handled;
         }
         self.send_to(&host, &request);
+        LaunchResult::Handled
     }
 
     fn launch_local_job(&mut self, id: &str, request: ServerMsg) {

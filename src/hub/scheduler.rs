@@ -1255,6 +1255,8 @@ impl Inner {
     /// Re-evaluate every candidate, rather than blocking independent work behind
     /// a higher-priority job that currently conflicts.
     pub(super) fn schedule(&mut self) {
+        use super::jobs::{is_transient_direct_read, LaunchResult};
+
         if self.scheduling {
             return;
         }
@@ -1268,11 +1270,16 @@ impl Inner {
         self.expire_verification_repairs(now_ms(), self.offline_queue_reroute_ms());
         self.queue_planned_tasks();
         self.reroute_queued_jobs(now_ms(), self.offline_queue_reroute_ms());
+        let mut queue_write_failed = false;
         loop {
             let next = self
                 .jobs
                 .values()
-                .filter(|job| job.life == Life::Queued && self.eligible(job))
+                .filter(|job| {
+                    job.life == Life::Queued
+                        && (!queue_write_failed || is_transient_direct_read(&self.data, job))
+                        && self.eligible(job)
+                })
                 .max_by(|a, b| {
                     a.priority
                         .cmp(&b.priority)
@@ -1281,13 +1288,10 @@ impl Inner {
                 })
                 .map(|job| job.id.clone());
             let Some(id) = next else { break };
-            self.launch(&id);
-            if self
-                .jobs
-                .get(&id)
-                .is_some_and(|job| job.life == Life::Queued)
-            {
-                break;
+            match self.launch(&id) {
+                LaunchResult::Handled => {}
+                LaunchResult::Blocked => break,
+                LaunchResult::QueueWriteFailed => queue_write_failed = true,
             }
         }
         let waiting: Vec<_> = self
