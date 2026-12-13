@@ -396,9 +396,10 @@ pub(crate) fn on_job_with_acceptance(
                 if let Some(results) = literal_delivery_results(&rec, ev) {
                     auto_verified = results.len();
                     rec.acceptance_result = results;
-                } else if !rec.verification_repair_attempted {
+                }
+                if !rec.verification_repair_attempted {
                     let mut results = std::mem::take(&mut rec.acceptance_result);
-                    auto_verified = fill_delivery_checks(&rec, &mut results).len();
+                    auto_verified += fill_delivery_checks(&rec, &mut results).len();
                     rec.acceptance_result = results;
                 }
             }

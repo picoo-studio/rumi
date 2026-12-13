@@ -4960,6 +4960,78 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn planned_card_without_steps_uses_current_receipt_instead_of_a_plan_gate() {
+        use crate::ledger::task::{self, TaskKind, TaskStatus};
+
+        let literal = "Copilot 执行器回执中包含字符串「alpha」";
+        let paired = "回执含 `alpha` 和 `beta`";
+        for (case, output, checks, expected) in [
+            (
+                "pass",
+                "alpha beta",
+                vec![literal, paired],
+                vec!["pass", "pass"],
+            ),
+            (
+                "mixed",
+                "alpha beta",
+                vec![literal, "cargo test 通过", paired],
+                vec!["pass", "unverified", "pass"],
+            ),
+            ("fail", "beta", vec![literal], vec!["fail"]),
+            ("empty", " ", vec![literal], vec![]),
+        ] {
+            let mut inner = scratch_inner(case);
+            inner
+                .clients
+                .insert("copilot".into(), super::super::outbox::Outbox::new());
+            inner.agents.insert("copilot".into());
+            let created = inner
+                .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+                    text: "回报本次执行结果".into(),
+                    runner: "copilot".into(),
+                    to: None,
+                    priority: 0,
+                    resources: vec![],
+                    depends_on: vec![],
+                    from: "smc".into(),
+                    acceptance: checks.into_iter().map(str::to_string).collect(),
+                    dispatch: test_dispatch(),
+                })
+                .unwrap();
+            let id = created["task_id"].as_str().unwrap();
+            let job = inner.jobs.get_mut(id).unwrap();
+            job.host = "copilot".into();
+            job.life = Life::Inflight;
+            inner.remember_job(id, "inflight", "");
+            let mut card = task::load(&inner.data, id).unwrap();
+            card.kind = TaskKind::Planned;
+            assert!(card.steps.is_empty());
+            task::save(&inner.data, &card).unwrap();
+
+            inner.finish_inflight("copilot", id, Phase::Done, output.into(), None);
+            let card = task::load(&inner.data, id).unwrap();
+            assert_eq!(card.status == TaskStatus::Done, case == "pass", "{case}");
+            assert_eq!(
+                card.acceptance_result
+                    .iter()
+                    .map(|result| result.result.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{case}"
+            );
+            if case == "empty" {
+                assert!(card.receipt_ref().is_none());
+                assert!(card.result.contains("执行未返回交付回执"));
+            } else {
+                assert_eq!(card.delivery_result, output);
+            }
+            assert!(inner.jobs.is_empty(), "{case}");
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
+    }
+
+    #[test]
     fn checked_unmet_precondition_ends_without_delivery_or_verification() {
         use crate::ledger::task::{self, TaskStatus};
         for (case, event, structured, expected) in [

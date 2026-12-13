@@ -454,7 +454,7 @@ rumi notify status                  # 看最近投递结果
 
 ## 四、功能说明
 
-**总览**：rumi 是编排工作台，不亲自执行任务。Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）只是可插拔执行器中的两类，谁有能力谁接单。建**任务卡**时必须写 `acceptance`，用 `rumi_plan` 写步骤；派单后统一走「认领→执行→回执→验收→记分」，用 `verify` 逐条核对验收项。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
+**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。建任务卡时必须写 `acceptance`；只有需要跟踪步骤时才用 `rumi_plan`。结案看当前交付回执与逐项证据，不要求补写计划。Hub 能直接核对的回执项当场记账，未核实的项再用 `verify`。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → AIDE → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 

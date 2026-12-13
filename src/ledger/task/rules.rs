@@ -43,28 +43,30 @@ pub(super) fn literal_delivery_results(
     rec: &TaskRecord,
     ev: &JobEvent,
 ) -> Option<Vec<AcceptanceResult>> {
-    if rec.kind != TaskKind::Simple
-        || !rec.steps.is_empty()
-        || rec.acceptance.is_empty()
+    let strict = !rec.dispatch_id.is_empty();
+    if rec.acceptance.is_empty()
         || !rec.acceptance_result.is_empty()
         || rec.acceptance_stale
         || rec.verification_repair_attempted
         || ev.result.trim().is_empty()
+        || if strict {
+            !rec.has_current_delivery()
+        } else {
+            rec.kind != TaskKind::Simple || !rec.steps.is_empty()
+        }
     {
         return None;
     }
-    rec.acceptance
+    let runner = if runs_on_aide(rec) { "aide" } else { ev.runner };
+    let checks = rec
+        .acceptance
         .iter()
-        .map(|check| {
-            literal_delivery_check(
-                check,
-                if runs_on_aide(rec) { "aide" } else { ev.runner },
-                ev.id,
-                ev.result,
-                !rec.dispatch_id.is_empty(),
-            )
-        })
-        .collect()
+        .map(|check| literal_delivery_check(check, runner, ev.id, ev.result, strict));
+    if strict {
+        Some(checks.flatten().collect())
+    } else {
+        checks.collect()
+    }
 }
 
 fn literal_delivery_check(

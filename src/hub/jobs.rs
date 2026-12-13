@@ -4078,13 +4078,18 @@ impl Inner {
                 reason: failure_reason(&full, "执行任务失败"),
             }
         } else if full.trim().is_empty() {
-            FinishDisposition::Empty
+            if job.task || job.managed || !job.parent.is_empty() {
+                FinishDisposition::Blocked {
+                    reason: "执行未返回交付回执".into(),
+                }
+            } else {
+                FinishDisposition::Empty
+            }
         } else {
             FinishDisposition::Answer
         };
         let runner = job.runner.clone();
-        job.task |= matches!(verdict, FinishDisposition::Blocked { .. });
-        let verdict = self.enforce_completion_gate(&job, phase, verdict);
+        job.task |= phase == Phase::Error;
         match verdict {
             FinishDisposition::Empty => {
                 let shown = room_line(&full, "已完成");
@@ -4117,7 +4122,7 @@ impl Inner {
                 }
             }
             FinishDisposition::Blocked { reason } => {
-                self.emit_terminal(&job, phase, room_line(&full, &reason));
+                self.emit_terminal(&job, Phase::Error, room_line(full.trim(), &reason));
                 self.mark_blocked(&job, &reason);
                 if let Some(task_id) = crate::ledger::task::owner(&self.data, &job.id) {
                     self.stop_chain_on_pending_gate(&task_id, &job.id);
@@ -4219,49 +4224,6 @@ impl Inner {
         }
         if let Err(error) = self.save_queue() {
             crate::log_err(&self.data, &format!("清理旧排队任务失败：{error}"));
-        }
-    }
-
-    fn enforce_completion_gate(
-        &self,
-        job: &Job,
-        phase: Phase,
-        verdict: FinishDisposition,
-    ) -> FinishDisposition {
-        if phase != Phase::Done
-            || !matches!(
-                verdict,
-                FinishDisposition::Empty | FinishDisposition::Answer
-            )
-            || !(job.task || job.managed || !job.parent.is_empty())
-        {
-            return verdict;
-        }
-        // 只信显式的 TaskKind::Planned：正文里出现路径或「改动」字样不算编码任务。
-        // 文本猜测曾把只读核查卡按实施类打回（1a2357397bd-161、1a2355a9f6a-13）。
-        let record = self.task_record_for_gate(job);
-        let implementation = record
-            .as_ref()
-            .is_some_and(|rec| rec.kind == crate::ledger::task::TaskKind::Planned);
-        if implementation {
-            // 折写过的卡把做完的步骤移进了 result，此时 steps 为空不等于没计划。
-            let planned = record.as_ref().is_some_and(|rec| {
-                !rec.steps.is_empty()
-                    || crate::ledger::task_fold::has_done_section(&rec.result)
-            });
-            if !planned {
-                return FinishDisposition::Blocked {
-                    reason: "代码实施类任务缺少 rumi_plan 步骤".into(),
-                };
-            }
-            return verdict;
-        }
-        if matches!(verdict, FinishDisposition::Answer) {
-            verdict
-        } else {
-            FinishDisposition::Blocked {
-                reason: "分析类任务缺少明确结论".into(),
-            }
         }
     }
 
