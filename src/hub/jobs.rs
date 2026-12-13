@@ -317,6 +317,10 @@ fn direct_session_operation(job: &Job) -> Option<super::session_route::Direct<'_
     None
 }
 
+pub(super) fn is_direct_session_read(job: &Job) -> bool {
+    direct_session_operation(job).is_some_and(|operation| !operation.is_write())
+}
+
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
     match ev {
         crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
@@ -2972,7 +2976,7 @@ impl Inner {
             .map(str::to_string)
     }
 
-    /// Do not inject a different person's input under the active job's identity.
+    /// Match the session identity before choosing an in-flight turn.
     pub(super) fn running_session_job(
         &self,
         runner: &str,
@@ -2980,6 +2984,7 @@ impl Inner {
         asker: &str,
         to: Option<&str>,
         exclude: Option<&str>,
+        matches: impl Fn(&Job) -> bool,
     ) -> Option<&Job> {
         self.jobs
             .values()
@@ -2991,6 +2996,7 @@ impl Inner {
                     && job.asker == asker
                     && job.to.as_deref() == to
                     && interactive(&self.data, job)
+                    && matches(job)
             })
             .min_by_key(|job| job.seq)
     }
@@ -3165,8 +3171,9 @@ impl Inner {
             && flags.images.is_empty()
         {
             if let Some(id) = self
-                .running_session_job(runner, scope, asker, to.as_deref(), None)
-                .filter(|job| direct_session_operation(job).is_none())
+                .running_session_job(runner, scope, asker, to.as_deref(), None, |job| {
+                    direct_session_operation(job).is_none()
+                })
                 .map(|job| job.id.clone())
             {
                 self.attach_chat_followup(&id, asker, &text);

@@ -3358,6 +3358,96 @@ mod relay_record_tests {
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
+    #[tokio::test]
+    async fn direct_reads_do_not_wait_for_a_model_turn_in_the_same_session() {
+        use crate::ledger::task::{self, TaskRecord};
+
+        let mut inner = scratch_inner("direct-read-no-model-wait");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        let model_id = active_chat(&mut inner);
+        let task_id = rumi_core::protocol::nid();
+        task::save(
+            &inner.data,
+            &TaskRecord {
+                id: task_id.clone(),
+                scope: "room".into(),
+                title: "立即可查".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let direct = |inner: &mut Inner, text| {
+            inner
+                .assign_checked(
+                    RUMI,
+                    Scope::Room,
+                    "smc",
+                    inner.jobs[&model_id].to.clone(),
+                    text,
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .unwrap()
+        };
+        let read_id = direct(&mut inner, format!("查卡 {task_id}"));
+        let limits = inner.data.join(crate::limits::CONFIG_FILE);
+        std::fs::write(&limits, r#"{"session":1}"#).unwrap();
+        assert!(inner
+            .waiting_reason(&inner.jobs[&read_id])
+            .unwrap()
+            .contains("对话槽位 1/1"));
+        std::fs::remove_file(limits).unwrap();
+        assert_eq!(inner.waiting_reason(&inner.jobs[&read_id]), None);
+        inner.launch(&read_id);
+        let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
+        assert_eq!(phase, Phase::Done);
+        assert!(text.contains("立即可查"), "{text}");
+        assert!(inner.jobs[&model_id].life == Life::Inflight);
+        let write_id = direct(&mut inner, "替换文件 `test` 中的 `old` 改成 `new`".into());
+        assert!(inner
+            .waiting_reason(&inner.jobs[&write_id])
+            .unwrap()
+            .contains("等待同一会话"));
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn older_direct_read_does_not_block_or_capture_chat_followups() {
+        let mut inner = scratch_inner("direct-read-not-chat-host");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        inner.on_client(
+            "smc",
+            room_ask(
+                "read-start",
+                &format!("查卡 {}", rumi_core::protocol::nid()),
+            ),
+        );
+        let read_id = inner.jobs.keys().next().unwrap().clone();
+        inner.launch(&read_id);
+        assert!(inner.jobs[&read_id].life == Life::Inflight);
+
+        inner.on_client("smc", room_ask("model-start", "整理会话里的资料"));
+        let model_id = inner
+            .jobs
+            .keys()
+            .find(|id| **id != read_id)
+            .unwrap()
+            .clone();
+        assert_eq!(inner.waiting_reason(&inner.jobs[&model_id]), None);
+        inner.jobs.get_mut(&model_id).unwrap().life = Life::Inflight;
+        inner.on_client("smc", room_ask("model-followup", "也把背景补上"));
+
+        assert_eq!(inner.jobs.len(), 2);
+        assert!(inner.followups.contains_key(&model_id));
+        assert!(!inner.followups.contains_key(&read_id));
+        direct_terminal(&mut inner, &mut rx).await;
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     #[test]
     fn copilot_lookup_only_includes_inflight_cards_visible_to_the_asker() {
         use crate::ledger::task;
