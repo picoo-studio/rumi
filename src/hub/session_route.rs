@@ -36,6 +36,7 @@ pub(super) fn direct(text: &str) -> Option<Read<'_>> {
     let id = ["查看任务卡", "查看任务", "查任务", "查卡", "任务 "]
         .iter()
         .find_map(|prefix| text.strip_prefix(prefix))
+        .or_else(|| text.strip_suffix(" 看看这个"))
         .unwrap_or(text)
         .trim()
         .trim_matches('`');
@@ -207,12 +208,17 @@ mod tests {
         let id = "1a26d7e8840-1b";
         assert_eq!(direct(id), Some(Read::Task(id)));
         assert_eq!(direct(&format!("查卡 `{id}`？")), Some(Read::Task(id)));
+        assert_eq!(direct(&format!("{id} 看看这个")), Some(Read::Task(id)));
         assert_eq!(direct("看看 AIDE 会话。"), Some(Read::AideSessions));
         for text in [
             "不要查 AIDE 会话",
             "看 AIDE 会话，然后清理",
             "看看 AIDE 会话\n清理任务",
             "AIDE 会话有问题，发给 copilot",
+            "aide会话记录帮我看看",
+            "1a26d7e8840-1b 看看这个，然后继续",
+            "1a26d7e8840-1b 看看这个\n顺便恢复",
+            "1a26d7e8840-1b 1a26d7e8840-1c 看看这个",
             "查卡 todo-123",
             "不用查卡 1a26d7e8840-1b",
         ] {

@@ -3232,7 +3232,7 @@ mod relay_record_tests {
                     scope,
                     asker,
                     (scope == Scope::Dm).then(|| RUMI.into()),
-                    format!("查卡 {task_id}"),
+                    format!("{task_id} 看看这个"),
                     AskFlags {
                         chat: true,
                         ..AskFlags::task(None)
