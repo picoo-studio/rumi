@@ -1,5 +1,7 @@
 //! Tool evidence and completion-claim checks.
 
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
 use super::*;
 use crate::dispatch_log as ledger;
 
@@ -320,26 +322,52 @@ pub(crate) fn cron_write_receipt(
     })
 }
 
+fn completion_claim_prose(text: &str) -> String {
+    let mut prose = String::with_capacity(text.len());
+    let mut fenced = false;
+    let mut snapshot_report = false;
+    let mut historical_section = false;
+    let text = without_example_cells(text);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with('>') || line.is_empty() {
+            continue;
+        }
+        let line = without_quoted_text(line);
+        let heading = claim_heading(&line);
+        if let Some(heading) = heading {
+            historical_section =
+                snapshot_report && heading.contains("会话") && heading.contains("进展");
+        }
+        // 只把明确来自快照的进展条目当转述，不豁免整段回复。
+        let historical_bullet =
+            historical_section && (line.starts_with("- ") || line.starts_with("* "));
+        if !historical_bullet && heading.is_none() {
+            historical_section = false;
+        }
+        snapshot_report |= line.contains("会话快照") && line.contains("不是实时");
+        for sentence in line
+            .split_inclusive(['。', '；', ';'])
+            .filter(|sentence| !historical_statement(sentence, historical_bullet))
+        {
+            prose.push_str(sentence);
+            prose.push('\n');
+        }
+    }
+    prose
+}
+
 pub(crate) fn unsupported_completion(
     data: &Path,
     job_id: &str,
     text: &str,
 ) -> Option<&'static str> {
     let mut claims = Vec::new();
-    let mut fenced = false;
-    let text = text
-        .lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            if line.starts_with("```") || line.starts_with("~~~") {
-                fenced = !fenced;
-                return false;
-            }
-            !fenced && !line.starts_with('>')
-        })
-        .map(without_quoted_text)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = completion_claim_prose(text);
     for clause in text.split(['\n', '。', '；', '，', ';', ',']) {
         let clause = clause.replace('*', "").replace("已经", "已");
         let has = |phrases: &[&str]| phrases.iter().any(|phrase| clause.contains(phrase));
@@ -409,6 +437,77 @@ pub(crate) fn unsupported_completion(
         }))
         .then_some(claim)
     })
+}
+
+fn claim_heading(line: &str) -> Option<&str> {
+    if let Some((marks, title)) = line.split_once(' ') {
+        if !marks.is_empty() && marks.bytes().all(|byte| byte == b'#') {
+            return Some(title);
+        }
+    }
+    let (title, suffix) = line.strip_prefix("**")?.split_once("**")?;
+    let suffix = suffix.trim_end_matches(['：', ':']).trim();
+    (suffix.is_empty() || (suffix.starts_with('（') && suffix.ends_with('）'))).then_some(title)
+}
+
+fn historical_statement(sentence: &str, historical_bullet: bool) -> bool {
+    let sourced = sentence.split_once(['：', ':']).is_some_and(|(prefix, _)| {
+        matches!(
+            prefix.trim_start_matches(['-', '*', ' ']).trim(),
+            "快照显示" | "历史记录显示" | "据快照" | "据历史记录"
+        )
+    });
+    (historical_bullet || sourced)
+        && !["本轮", "这轮", "本次", "刚刚", "我已", "我们已"]
+            .iter()
+            .any(|marker| sentence.contains(marker))
+}
+
+fn without_example_cells(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('|') {
+        return text.into();
+    }
+    let mut output = String::new();
+    let mut cursor = 0;
+    let mut header = false;
+    let mut column = 0;
+    let mut examples = Vec::new();
+    let mut title = String::new();
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::TableHead) => {
+                header = true;
+                column = 0;
+                examples.clear();
+            }
+            Event::End(TagEnd::TableHead) => header = false,
+            Event::Start(Tag::TableRow) => column = 0,
+            Event::Start(Tag::TableCell) if header => title.clear(),
+            Event::Text(value) | Event::Code(value) if header => title.push_str(&value),
+            Event::Start(Tag::TableCell) if examples.contains(&column) => {
+                output.push_str(&text[cursor..range.start]);
+                output.push(' ');
+                cursor = range.end;
+            }
+            Event::End(TagEnd::TableCell) => {
+                if header
+                    && matches!(
+                        title.trim(),
+                        "示例" | "举例" | "关键词示例" | "声明关键词（举例）" | "声明关键词(举例)"
+                    )
+                {
+                    examples.push(column);
+                }
+                column += 1;
+            }
+            _ => {}
+        }
+    }
+    if cursor == 0 {
+        return text.into();
+    }
+    output.push_str(&text[cursor..]);
+    output.into()
 }
 
 fn without_quoted_text(line: &str) -> String {

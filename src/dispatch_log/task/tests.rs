@@ -186,6 +186,53 @@ mod completion_claim_guard_tests {
     }
 
     #[test]
+    fn snapshot_progress_does_not_claim_a_write_in_this_turn() {
+        let dir = scratch("snapshot");
+        let snapshot =
+            "查了本地的会话快照（`tmp/aide_recent_sessions.md`），注意这是快照，不是实时状态：\n\
+                        \n**最新活跃会话的进展**（结算页任务书，最后 AI 回复 12-12 11:38）：\n\
+                        - **关键点：源码已落盘但还没提交**——这是待办，卡在 AIDE 侧的提交动作。";
+        let check = |text: &str| unsupported_completion(&dir, "job-snapshot", text);
+        assert_eq!(check(snapshot), None);
+        assert_eq!(check("快照显示：源码已落盘但还没提交。"), None);
+        assert_eq!(
+            check("**最新活跃会话的进展**：\n- 报告已落盘。"),
+            Some("写入")
+        );
+        assert_eq!(check("快照显示：旧报告已写入。已建卡"), Some("建卡"));
+        assert_eq!(
+            check(&format!("{snapshot}\n- 本轮已写入结算报告。")),
+            Some("写入")
+        );
+        assert_eq!(
+            check(&format!("{snapshot}\n\n**本轮结果**：\n- 报告已落盘。")),
+            Some("写入")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn table_examples_are_not_claims_but_result_cells_still_are() {
+        let dir = scratch("claim-examples");
+        let examples = "| 声明关键词（举例） | 要求的成功工具回执 |\n\
+                        |---|---|\n\
+                        | 已建卡 / 建卡成功 | 管理任务 create |\n\
+                        | **已写入 / 写入成功 / 已落盘** | **写入文件 / 修改文件（或写笔记）** |";
+        let check = |text: &str| unsupported_completion(&dir, "job-claim-examples", text);
+        assert_eq!(check(examples), None);
+        assert_eq!(check(&format!("{examples}\n\n已建卡。")), Some("建卡"));
+        assert_eq!(
+            check("示例 | 本轮结果\n---|---\n已建卡 | 报告已落盘"),
+            Some("写入")
+        );
+        assert_eq!(
+            check("| 操作 | 结果 |\n|---|---|\n| 任务卡 | 已建卡 |"),
+            Some("建卡")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn verified_task_skips_completion_claim_guard() {
         let dir = scratch("verified");
         let task_id = "1a-claim-verified";
