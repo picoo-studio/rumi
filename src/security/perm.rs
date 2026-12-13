@@ -917,6 +917,18 @@ fn request_objects(value: &Value) -> Vec<&Value> {
     out
 }
 
+pub(crate) fn is_custom_tool_request(request: &Value, name: &str) -> bool {
+    request_objects(request).into_iter().any(|value| {
+        let Some(map) = value.as_object() else {
+            return false;
+        };
+        field(map, "toolName") == Some(name)
+            && field(map, "serverName").is_none()
+            && field(map, "mcpToolName").is_none()
+            && field(map, "kind") == Some("custom-tool")
+    })
+}
+
 fn collect_objects<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) {
     if depth > 3 {
         return;

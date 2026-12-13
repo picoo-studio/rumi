@@ -206,7 +206,7 @@ struct TaskArgs {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ShowDetail {
+pub(super) enum ShowDetail {
     Title,
     Goal,
     Steps,
@@ -219,6 +219,13 @@ enum ShowDetail {
     Dispatch,
     VerificationReturn,
     Result,
+}
+
+pub(super) fn show_detail_schema() -> Value {
+    json!({
+        "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],
+        "description":"仅 show；省略返回摘要"
+    })
 }
 
 impl Tool for Task {
@@ -254,10 +261,7 @@ impl Tool for Task {
                     }
                 },
                 "acceptance":{"type":"array","minItems":1,"items":{"type":"string"},"description":"可核对的通过条件"},
-                "detail":{
-                    "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],
-                    "description":"仅 show；省略返回摘要"
-                },
+                "detail":show_detail_schema(),
                 "offset":{"type":"integer","minimum":0,"description":"show 续页用 next_offset"},
                 "receipt":{
                     "type":"object","additionalProperties":false,"required":["dispatch_id","receipt_id"],
@@ -923,10 +927,19 @@ fn show_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
     let Some(record) = crate::dispatch_log::task::projected(data, &task_id) else {
         return Err(format!("找不到任务: {id}"));
     };
-    if let Some(detail) = args.detail {
-        return show_detail(&record, detail, args.offset.unwrap_or(0));
+    show_record(&record, args.detail, args.offset)
+}
+
+pub(super) fn show_record(
+    record: &crate::dispatch_log::task::TaskRecord,
+    detail: Option<ShowDetail>,
+    offset: Option<usize>,
+) -> Result<Value, String> {
+    match (detail, offset) {
+        (Some(detail), offset) => show_detail(record, detail, offset.unwrap_or(0)),
+        (None, None) => Ok(show_summary(record)),
+        (None, Some(_)) => Err("show 的 offset 需要同时指定 detail".into()),
     }
-    Ok(show_summary(&record))
 }
 
 fn show_summary(record: &crate::dispatch_log::task::TaskRecord) -> Value {

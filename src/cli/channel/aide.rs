@@ -102,17 +102,7 @@ async fn execute(
             session_id,
             page,
             size,
-        } => {
-            let history = client
-                .get_chat_message_history(&session_id, page, size)
-                .await?;
-            let mut body =
-                crate::aide::condense_history(&history.messages, crate::aide::HISTORY_MAX_CHARS);
-            body["total"] = json!(history.total);
-            body["page"] = json!(page);
-            body["size"] = json!(size);
-            Ok(body)
-        }
+        } => client.condensed_history(&session_id, page, size).await,
         Action::Send {
             session_id,
             magic_link,

@@ -200,7 +200,7 @@ rumi config show
 
 ```json
 "permissions": {
-  "session": { "allow": ["rumi_task", "read"] },
+  "session": { "allow": ["rumi_task", "rumi_executor_read", "read"] },
   "task": { "allow": ["rumi_task", "read", "write", "shell"] }
 }
 ```
@@ -497,8 +497,12 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 
 | lane | 拿到什么 | shell |
 |---|---|---|
-| **会话 lane**（chat／foreground） | Rig 按权限开放任务工具；普通聊天还可 `read`／`search`／`list`。Copilot 对话不下发工具 | 无 |
+| **会话 lane**（chat／foreground） | Rig 和 Copilot 均可按权限用 `rumi_executor_read`。Rig 另有任务工具；普通 Rig 聊天还可 `read`／`search`／`list` | 无 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
+
+`rumi_executor_read` 不建卡：`show` 查各执行器的任务状态、历史和产物；`list` 查任务当前登记的 AIDE 执行会话，`get` / `history` 按会话 ID 查状态和历史。房间只能查房间卡；私信只能查本人发起的私信卡。AIDE 远端读取需要会话运行设备配置 AIDE，不枚举整个工作区，也不接受手填挂载链接作为授权。若使用白名单，在 `permissions.session.allow` 加上 `rumi_executor_read`。执行器内部轮询、人工通道和写操作不变。
+
+本地模型的纯 HTTP 模式不调用工具；使用此能力需启用 Rig 循环。
 
 任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
 

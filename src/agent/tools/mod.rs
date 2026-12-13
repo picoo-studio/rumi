@@ -9,6 +9,7 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod bot;
+pub(crate) mod executor_read;
 pub(crate) mod list;
 pub(crate) mod note;
 pub(crate) mod plan;
@@ -121,7 +122,7 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
 const CODING_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "search", "list", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
-    if CODING_TOOL_NAMES.contains(&name) {
+    if CODING_TOOL_NAMES.contains(&name) || name == executor_read::NAME {
         return true;
     }
     let reg = core_builtin();
@@ -130,22 +131,66 @@ pub(crate) fn tool_exists_in_system(name: &str) -> bool {
 
 /// `job_id` 用来认「这一轮被让位后只读」：写入权已转任务卡，写文件类工具一律拒绝。
 pub(crate) fn advertised_rig_for_session(
-    kind: &str,
-    allow_tools: bool,
-    cwd: &Path,
+    opts: &crate::agent::llm::Opts,
     shell_timeout: ShellTimeoutSettings,
-    task_id: Option<&str>,
-    job_id: Option<&str>,
 ) -> Vec<DynamicTool> {
-    advertised_rig_for_session_with_policy(
-        &current_policy(Lane::for_turn(kind)),
-        kind,
-        allow_tools,
-        cwd,
+    let policy = current_policy(Lane::for_turn(opts.kind));
+    advertised_rig_with_policy(opts, shell_timeout, &policy)
+}
+
+fn advertised_rig_with_policy(
+    opts: &crate::agent::llm::Opts,
+    shell_timeout: ShellTimeoutSettings,
+    policy: &dyn PermissionPolicy,
+) -> Vec<DynamicTool> {
+    let mut tools = advertised_rig_for_session_with_policy(
+        policy,
+        opts.kind,
+        opts.allow_tools,
+        &opts.cwd,
         shell_timeout,
-        task_id,
-        job_id,
-    )
+        opts.task_id.as_deref(),
+        opts.source_job_id.as_deref(),
+    );
+    if let Some(access) =
+        executor_read::Access::for_turn(opts).filter(|_| policy.allow(executor_read::NAME))
+    {
+        tools.push(executor_read::rig(access));
+    }
+    tools
+}
+
+#[cfg(test)]
+#[test]
+fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
+    use crate::security::perm::Policy;
+    let mut opts = crate::agent::llm::Opts::for_test();
+    opts.asker = "alice".into();
+    opts.history_key = "room".into();
+    opts.allow_tools = true;
+    let advertised = |opts: &crate::agent::llm::Opts, policy: &Policy| {
+        advertised_rig_with_policy(opts, ShellTimeoutSettings::default(), policy)
+            .iter()
+            .any(|tool| tool.name().as_str() == executor_read::NAME)
+    };
+    let deny = Policy::AllowList {
+        patterns: vec!["rumi_task".into()],
+        shell: None,
+    };
+    for kind in ["chat", "foreground"] {
+        opts.kind = kind;
+        assert!(advertised(&opts, &Policy::AllowAll));
+        assert!(!advertised(&opts, &deny));
+    }
+    for kind in ["bot", "continue", crate::agent::llm::RECEIPT_REVIEW] {
+        opts.kind = kind;
+        assert!(!advertised(&opts, &Policy::AllowAll));
+    }
+    assert!(!advertised_for(&Policy::AllowAll)
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == executor_read::NAME));
 }
 
 /// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
@@ -1124,10 +1169,11 @@ mod outside_root_guidance_tests {
 /// 会话与请求 id 在执行工具前校验；坏请求必须显式失败，不能留下悬空等待。
 pub(crate) const COPILOT_TOOLS_DISABLED: &str = "当前 Copilot 会话未启用工具；需要执行请建卡派单";
 
-pub fn handle_event(
+pub async fn handle_event(
     sid: &str,
     event: &Value,
     tools_enabled: bool,
+    read_access: Option<&executor_read::Access>,
 ) -> Result<Option<Value>, String> {
     if event.get("type").and_then(Value::as_str) != Some("external_tool.requested") {
         return Ok(None);
@@ -1148,7 +1194,16 @@ pub fn handle_event(
         .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
     let reply = if tools_enabled {
-        invoke_builtin(name, &args, session_task(sid).as_deref())
+        let name = name.to_owned();
+        let task = session_task(sid);
+        tokio::task::spawn_blocking(move || invoke_builtin(&name, &args, task.as_deref()))
+            .await
+            .map_err(|error| format!("本地工具执行失败：{error}"))?
+    } else if let Some(access) = read_access.filter(|_| name == executor_read::NAME) {
+        match executor_read::call(access, &args).await {
+            Ok(value) => ToolReply::success(text_of(value)),
+            Err(error) => ToolReply::failure(error),
+        }
     } else {
         ToolReply::failure(COPILOT_TOOLS_DISABLED)
     };

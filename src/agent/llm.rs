@@ -23,6 +23,7 @@ use crate::agent::local_model::{
     GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
     GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
+use crate::agent::tools::executor_read;
 use crate::process_util::{is_executable_file, shell_quote};
 use crate::security::log_redaction::gateway_log;
 use rumi_core::protocol::{validate_images, Image, Line, Scope, STOPPED};
@@ -1939,6 +1940,7 @@ struct Rpc {
 struct SessionEvents {
     tx: mpsc::UnboundedSender<Value>,
     tools_enabled: bool,
+    read_access: Option<executor_read::Access>,
 }
 
 struct Unlisten<'a> {
@@ -2254,7 +2256,7 @@ impl Engine {
         }
         let mut clock = TurnClock::new(started);
         let sid = resume.map(str::to_owned).unwrap_or_else(session_id);
-        let mut events = self.rpc.listen(&sid, copilot_tools_enabled(opts));
+        let mut events = self.rpc.listen(&sid, opts);
         let _unlisten = Unlisten {
             rpc: &self.rpc,
             sid: sid.clone(),
@@ -2563,10 +2565,24 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
     let mut params = create_params(sid, &opts.cwd, copilot_tools_enabled(opts));
+    let policy =
+        crate::security::perm::load(crate::data_dir(), crate::security::perm::Lane::Session);
+    add_executor_read(&mut params, opts, &policy);
     if opts.kind == "chat" {
         params["reasoningEffort"] = json!("low");
     }
     params
+}
+
+fn add_executor_read(
+    params: &mut Value,
+    opts: &Opts,
+    policy: &dyn crate::security::perm::PermissionPolicy,
+) {
+    if executor_read::Access::for_turn(opts).is_some() && policy.allow(executor_read::NAME) {
+        params["availableTools"] = json!([format!("custom:{}", executor_read::NAME)]);
+        params["tools"] = json!([executor_read::definition()]);
+    }
 }
 
 fn worker_params(
@@ -2641,12 +2657,16 @@ fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> V
 }
 
 impl Rpc {
-    fn listen(&self, sid: &str, tools_enabled: bool) -> mpsc::UnboundedReceiver<Value> {
+    fn listen(&self, sid: &str, opts: &Opts) -> mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.events
-            .lock()
-            .unwrap()
-            .insert(sid.to_string(), SessionEvents { tx, tools_enabled });
+        self.events.lock().unwrap().insert(
+            sid.to_string(),
+            SessionEvents {
+                tx,
+                tools_enabled: copilot_tools_enabled(opts),
+                read_access: executor_read::Access::for_turn(opts),
+            },
+        );
         rx
     }
 
@@ -2786,12 +2806,12 @@ impl Rpc {
         let Some(ev) = params.get("event").cloned() else {
             return;
         };
-        let Some(tools_enabled) = self
+        let Some((tools_enabled, read_access)) = self
             .events
             .lock()
             .unwrap()
             .get(&sid)
-            .map(|events| events.tools_enabled)
+            .map(|events| (events.tools_enabled, events.read_access.clone()))
         else {
             return;
         };
@@ -2818,19 +2838,13 @@ impl Rpc {
             let rpc = Arc::clone(self);
             let sid = sid.clone();
             tokio::spawn(async move {
-                let tool_sid = sid.clone();
-                let tool_request = requested.clone();
-                let handled = tokio::task::spawn_blocking(move || {
-                    crate::agent::tools::handle_event(&tool_sid, &tool_request, tools_enabled)
-                })
+                let handled = crate::agent::tools::handle_event(
+                    &sid,
+                    &requested,
+                    tools_enabled,
+                    read_access.as_ref(),
+                )
                 .await;
-                let handled = match handled {
-                    Ok(handled) => handled,
-                    Err(error) => {
-                        rpc.bridge_error(&sid, &format!("本地工具执行失败：{error}"));
-                        return;
-                    }
-                };
                 let body = match handled {
                     Ok(Some(body)) => body,
                     Ok(None) => return,
@@ -2918,15 +2932,24 @@ impl Rpc {
     /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
     fn permission_decision(&self, params: &Value, sid: Option<&str>, surface: bool) -> Value {
         use crate::security::perm::{self, Reply};
-        let tools_enabled = sid.is_some_and(|sid| {
-            self.events
-                .lock()
-                .unwrap()
-                .get(sid)
-                .is_some_and(|events| events.tools_enabled)
-        });
+        let (tools_enabled, executor_read_enabled) = sid
+            .and_then(|sid| {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .get(sid)
+                    .map(|events| (events.tools_enabled, events.read_access.is_some()))
+            })
+            .unwrap_or_default();
         let reply = if tools_enabled {
             perm::reply(&perm::load(crate::data_dir(), perm::Lane::Task), params)
+        } else if executor_read_enabled && perm::is_custom_tool_request(params, executor_read::NAME)
+        {
+            perm::reply_in(
+                &perm::load(crate::data_dir(), perm::Lane::Session),
+                params,
+                perm::Lane::Session,
+            )
         } else {
             Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED)
         };
@@ -3407,8 +3430,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn conversation_excludes_copilot_tools_and_mcp_at_both_boundaries() {
+    #[tokio::test]
+    async fn conversation_excludes_copilot_execution_tools_and_mcp_at_both_boundaries() {
         let mut opts = Opts::for_test();
         opts.allow_tools = true;
         opts.mcp_config = Some("configured MCP".into());
@@ -3421,7 +3444,32 @@ mod tests {
             "type": "external_tool.requested",
             "data": {"requestId": "request", "toolName": "rumi_task", "arguments": {}},
         });
-        let rejected = crate::agent::tools::handle_event("test", &request, false)
+        opts.asker = "alice".into();
+        opts.history_key = "room".into();
+        let access = executor_read::Access::for_turn(&opts).unwrap();
+        let mut params = create_params("test", &opts.cwd, false);
+        let denied = crate::security::perm::Policy::AllowList {
+            patterns: vec!["rumi_task".into()],
+            shell: None,
+        };
+        add_executor_read(&mut params, &opts, &denied);
+        assert_eq!(params["availableTools"], json!([]));
+        add_executor_read(&mut params, &opts, &crate::security::perm::Policy::AllowAll);
+        assert_eq!(
+            params["availableTools"],
+            json!(["custom:rumi_executor_read"])
+        );
+        assert_eq!(params["tools"], json!([executor_read::definition()]));
+        for (kind, allowed) in [("custom-tool", true), ("mcp", false), ("shell", false)] {
+            let request =
+                json!({"data":{"permissionRequest":{"kind":kind,"toolName":executor_read::NAME}}});
+            assert_eq!(
+                crate::security::perm::is_custom_tool_request(&request, executor_read::NAME),
+                allowed
+            );
+        }
+        let rejected = crate::agent::tools::handle_event("test", &request, false, Some(&access))
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(rejected["requestId"], "request");

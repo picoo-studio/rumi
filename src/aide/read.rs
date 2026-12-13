@@ -15,19 +15,39 @@ const LAST_AI_MESSAGE_MAX_CHARS: usize = 2000;
 /// history 单行正文上限（字符）：够看清内容，又不会一行顶满上下文。
 pub(crate) const HISTORY_LINE_MAX_CHARS: usize = 200;
 /// history 一次回传的 JSON 字符预算；与 get 的 events 预算分开，避免整页历史顶满上下文。
-pub(crate) const HISTORY_MAX_CHARS: usize = 16 * 1024;
+const HISTORY_MAX_CHARS: usize = 16 * 1024;
 
 impl Client {
-    /// Read-only equivalent of get_aide_session. Cursor is event time, never history seq.
-    pub async fn get_aide_session(&self, session_id: &str, since: u64) -> Result<Value, Error> {
+    pub(crate) async fn workspace_session(&self, session_id: &str) -> Result<Session, Error> {
         let sessions = self
             .list_workspace_sessions(1, 100, Some(&[session_id.to_owned()]))
             .await?;
-        let session = sessions
+        sessions
             .sessions
             .into_iter()
             .find(|session| session.session_id == session_id)
-            .ok_or(Error::Response)?;
+            .ok_or(Error::Response)
+    }
+
+    pub(crate) async fn condensed_history(
+        &self,
+        session_id: &str,
+        page: u32,
+        size: u32,
+    ) -> Result<Value, Error> {
+        let history = self
+            .get_chat_message_history(session_id, page, size)
+            .await?;
+        let mut body = condense_history(&history.messages, HISTORY_MAX_CHARS);
+        body["total"] = json!(history.total);
+        body["page"] = json!(page);
+        body["size"] = json!(size);
+        Ok(body)
+    }
+
+    /// Cursor is event time, never history seq.
+    pub async fn get_aide_session(&self, session_id: &str, since: u64) -> Result<Value, Error> {
+        let session = self.workspace_session(session_id).await?;
         let mut messages = Vec::new();
         let mut caught_up = false;
         // History is newest-page first. Bound a read even when the server keeps growing.
@@ -74,7 +94,7 @@ impl Client {
 
 /// 把一页 history 压成结构化行 `{ts,type,text 前 N 字}`，再按字符预算取尾段。
 /// 认不出的行整体降级成普通文本，不报错：history 原本不因格式失败。
-pub(crate) fn condense_history(messages: &[Value], max_chars: usize) -> Value {
+fn condense_history(messages: &[Value], max_chars: usize) -> Value {
     let mut rows = Vec::new();
     for message in messages {
         let mut events = Vec::new();

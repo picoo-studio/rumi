@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 mod read;
-pub(crate) use read::{collect, condense_history, HISTORY_MAX_CHARS};
+pub(crate) use read::collect;
 pub(crate) mod task_session;
 pub use task_session::AideSession;
 mod upload;

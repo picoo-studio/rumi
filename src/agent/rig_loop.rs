@@ -181,14 +181,7 @@ pub(crate) async fn run(
     let mut pending_feedback: Option<String> = None;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
-    let core_tools = crate::agent::tools::advertised_rig_for_session(
-        opts.kind,
-        opts.allow_tools,
-        &opts.cwd,
-        shell_timeout,
-        opts.task_id.as_deref(),
-        opts.source_job_id.as_deref(),
-    );
+    let core_tools = crate::agent::tools::advertised_rig_for_session(opts, shell_timeout);
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools.clone());
     let mind_hint = tool_face.mind_document_hint(&opts.prompt, rmcp.mind_read_tool.as_ref());
 
