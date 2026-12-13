@@ -59,16 +59,7 @@ impl TuiJobsCache {
     }
 
     fn load(data: PathBuf) -> Self {
-        let jobs = data.join("log/jobs");
-        let hist = data.join("hist.json");
-        let mut state = State::default();
-        let jobs_version = stamp(&jobs);
-        state.files.insert(jobs, jobs_version);
-        state.files.insert(hist.clone(), stamp(&hist));
-        for event in super::run::hist_events(&data) {
-            super::run::push_ev(&mut state.events, event);
-        }
-        rebuild_jobs_full(&data, &mut state, jobs_version);
+        let state = State::load_archive(&data);
         tui_stores()
             .lock()
             .unwrap()
@@ -90,6 +81,20 @@ pub(super) fn with<T>(data: &Path, f: impl FnOnce(&mut State) -> T) -> Option<T>
 }
 
 impl State {
+    fn load_archive(data: &Path) -> Self {
+        let mut state = Self::default();
+        let jobs = data.join("log/jobs");
+        let hist = data.join("hist.json");
+        let jobs_version = stamp(&jobs);
+        state.files.insert(jobs, jobs_version);
+        state.files.insert(hist.clone(), stamp(&hist));
+        for event in super::run::hist_events(data) {
+            super::run::push_ev(&mut state.events, event);
+        }
+        rebuild_jobs_full(data, &mut state, jobs_version);
+        state
+    }
+
     pub(super) fn row_or_snapshot(&self, id: &str) -> Option<JobRecord> {
         self.rows.get(id).cloned().or_else(|| {
             let record = self.records.get(id).filter(|record| !record.deleted)?;
@@ -124,17 +129,11 @@ pub(crate) fn enable(data: &Path) {
     if registry.contains_key(data) {
         return;
     }
-    let mut state = State {
-        events: super::run::archive_events(data),
-        ..State::default()
-    };
-    state.rebuild_rows();
-    let jobs_path = data.join("log/jobs");
-    state.jobs = load_job_cursor(&jobs_path);
+    let mut state = State::load_archive(data);
     for record in super::task::all_disk(data) {
         state.record(record);
     }
-    for path in files(data) {
+    for path in task_files(data) {
         state.files.insert(path.clone(), stamp(&path));
         if path.parent() == Some(data.join("log/task/job").as_path()) {
             if let (Some(id), Ok(owner)) = (path.file_name(), std::fs::read_to_string(&path)) {
@@ -175,8 +174,8 @@ pub(crate) fn enable(data: &Path) {
     }
 }
 
-fn files(data: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![data.join("log/jobs"), data.join("hist.json")];
+fn task_files(data: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     for dir in ["log/task", "log/task/job", "log/plan"] {
         if let Ok(entries) = std::fs::read_dir(data.join(dir)) {
             paths.extend(
@@ -194,9 +193,9 @@ fn files(data: &Path) -> Vec<PathBuf> {
 
 fn refresh(data: &Path, cache: &Cache) {
     let mut state = cache.lock().unwrap();
-    let paths = files(data);
-    let current: HashMap<_, _> = paths
+    let current: HashMap<_, _> = task_files(data)
         .into_iter()
+        .chain([data.join("log/jobs"), data.join("hist.json")])
         .map(|path| {
             let version = stamp(&path);
             (path, version)
@@ -444,20 +443,6 @@ fn stream_jobs(
     })
 }
 
-fn load_job_cursor(path: &Path) -> JobCursor {
-    let Ok(bytes) = std::fs::read(path) else {
-        return JobCursor::default();
-    };
-    let mut carry = Vec::new();
-    let mut lines = parse_chunk(&mut carry, &bytes);
-    parse_carry_line(&mut lines, &mut carry);
-    JobCursor {
-        offset: bytes.len() as u64,
-        carry,
-        tail: tail(&bytes),
-    }
-}
-
 fn parse_chunk(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<crate::agent::archive::JobLine> {
     if chunk.is_empty() && carry.is_empty() {
         return Vec::new();
@@ -545,11 +530,6 @@ fn read_tail(path: &Path, end: u64) -> Vec<u8> {
     bytes
 }
 
-fn tail(bytes: &[u8]) -> Vec<u8> {
-    let keep = bytes.len().saturating_sub(JOB_TAIL_BYTES);
-    bytes[keep..].to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +609,30 @@ mod tests {
         assert_eq!(state.jobs.offset, offset + DONE.len() as u64);
         assert_eq!(state.rows["first"].phase, "done");
         assert_eq!(state.rows["first"].result, "OK");
+    }
+
+    #[test]
+    fn jobs_loaded_at_start_keep_an_incomplete_line_for_the_next_append() {
+        let split = DONE.find("owner").unwrap();
+        let fixture = Fixture::new("startup-partial", &format!("{INITIAL}{}", &DONE[..split]));
+        {
+            let state = fixture.cache.lock().unwrap();
+            assert_eq!(state.rows["first"].phase, "queued");
+            assert_eq!(state.jobs.carry, DONE[..split].as_bytes());
+        }
+        OpenOptions::new()
+            .append(true)
+            .open(&fixture.jobs)
+            .unwrap()
+            .write_all(&DONE.as_bytes()[split..])
+            .unwrap();
+
+        fixture.refresh();
+
+        let state = fixture.cache.lock().unwrap();
+        assert_eq!(state.rows["first"].phase, "done");
+        assert_eq!(state.events["first"].len(), 2);
+        assert!(state.jobs.carry.is_empty());
     }
 
     #[test]

@@ -81,8 +81,12 @@ pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     summary.rotated_logs += rotate_file(data, "error.log");
     summary.rotated_logs += rotate_file(data, "reload.log");
     summary.chat_truncated += truncate_chat(data)?;
-    summary.jobs_pruned_lines += prune_jobs(data)?;
-    summary.task_cleaned += cleanup_task_artifacts(data);
+    // Retention depends on persisted card IDs, not the projected task status.
+    // Share the same card selection across both cleanup passes.
+    let retained = crate::ledger::task::matching(data, |rec| !rec.deleted && !rec.archive_moved());
+    let task_ids = retained.iter().map(|rec| rec.id.as_str()).collect();
+    summary.jobs_pruned_lines += prune_jobs(data, &retained)?;
+    summary.task_cleaned += cleanup_task_artifacts(data, &task_ids);
     summary.aide_transports +=
         cleanup_dir_older_than(data, "aide-transports", now_ms, AIDE_TRANSPORT_TTL_MS);
     summary.lane_checkpoints += cleanup_lane_checkpoints(data, now_ms);
@@ -109,6 +113,13 @@ fn cleanup_runtime(data: &Path) -> usize {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
+        let Some(pid_from_name) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<u32>().ok())
+        else {
+            continue;
+        };
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -118,7 +129,8 @@ fn cleanup_runtime(data: &Path) -> usize {
         let pid = value
             .get("pid")
             .and_then(serde_json::Value::as_u64)
-            .map(|pid| pid as u32);
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid == pid_from_name);
         let started_at = value
             .get("started_at")
             .and_then(serde_json::Value::as_str)
@@ -264,15 +276,11 @@ fn truncate_chat(data: &Path) -> Result<usize, String> {
     Ok(1)
 }
 
-fn active_job_ids(data: &Path) -> HashSet<String> {
+fn active_job_ids(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> HashSet<String> {
     let mut ids = HashSet::new();
-    for rec in crate::ledger::task::list(data) {
-        // 自动收口的卡文件还在原处、按 id 还要能读，不能当成没人读的归档卡清掉。
-        if rec.deleted || rec.archive_moved() {
-            continue;
-        }
+    for rec in retained {
         ids.insert(rec.id.clone());
-        ids.extend(rec.jobs.into_iter());
+        ids.extend(rec.jobs.iter().cloned());
     }
     let queue_path = data.join("log/queue.json");
     if let Ok(text) = std::fs::read_to_string(queue_path) {
@@ -293,12 +301,12 @@ fn job_line_id(line: &str) -> Option<&str> {
     parts.next()
 }
 
-fn prune_jobs(data: &Path) -> Result<usize, String> {
+fn prune_jobs(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> Result<usize, String> {
     let path = data.join("log/jobs");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(0);
     };
-    let keep_ids = active_job_ids(data);
+    let keep_ids = active_job_ids(data, retained);
     if keep_ids.is_empty() {
         return Ok(0);
     }
@@ -326,19 +334,11 @@ fn prune_jobs(data: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
-fn cleanup_task_artifacts(data: &Path) -> usize {
+fn cleanup_task_artifacts(data: &Path, active: &HashSet<&str>) -> usize {
     let dir = data.join("log/task");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
-    let mut active = HashSet::new();
-    for rec in crate::ledger::task::list(data) {
-        // 自动收口的卡文件还在原处、按 id 还要能读，不能当成没人读的归档卡清掉。
-        if rec.deleted || rec.archive_moved() {
-            continue;
-        }
-        active.insert(rec.id);
-    }
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -438,4 +438,79 @@ fn cleanup_lane_checkpoints(data: &Path, now_ms: u64) -> usize {
 fn cleanup_legacy_files(data: &Path) -> usize {
     let restart = data.join("hub.restart.log");
     usize::from(restart.exists() && std::fs::remove_file(restart).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::task::{self, TaskRecord, AUTO_ARCHIVED};
+    use std::fs;
+
+    #[test]
+    fn pruning_keeps_jobs_and_artifacts_for_cards_still_on_disk_and_queued_jobs() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        let task_dir = data.join("log/task");
+        for (id, archived, deleted) in [
+            ("live", "", false),
+            ("closed", AUTO_ARCHIVED, false),
+            ("moved", "archive/old", false),
+            ("deleted", "", true),
+        ] {
+            task::save(
+                &data,
+                &TaskRecord {
+                    id: id.into(),
+                    archived: archived.into(),
+                    deleted,
+                    jobs: vec![format!("{id}-job")],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            fs::write(task_dir.join(format!("{id}.log")), "artifact").unwrap();
+        }
+        let jobs = data.join("log/jobs");
+        fs::write(
+            &jobs,
+            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n3\tmoved-job\tdrop\n4\tdeleted-job\tdrop\n5\tqueued-job\tkeep\n",
+        )
+        .unwrap();
+        fs::write(data.join("log/queue.json"), r#"[{"id":"queued-job"}]"#).unwrap();
+
+        let summary = run(&data, rumi_core::protocol::now_ms()).unwrap();
+
+        assert_eq!(summary.jobs_pruned_lines, 2);
+        assert_eq!(
+            fs::read_to_string(jobs).unwrap(),
+            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n5\tqueued-job\tkeep\n"
+        );
+        for (id, kept) in [
+            ("live", true),
+            ("closed", true),
+            ("moved", false),
+            ("deleted", false),
+        ] {
+            assert_eq!(task_dir.join(format!("{id}.log")).exists(), kept, "{id}");
+        }
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_pruning_only_probes_process_registration_files() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        let runtime = data.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let pid = i32::MAX;
+        let content = format!(r#"{{"pid":{pid}}}"#);
+        let dead = runtime.join(format!("{pid}.json"));
+        let unrelated = runtime.join("loop-checkpoint.json");
+        let mismatched = runtime.join("123.json");
+        for file in [&dead, &unrelated, &mismatched] {
+            fs::write(file, &content).unwrap();
+        }
+        assert_eq!(cleanup_runtime(&data), 1);
+        assert!(!dead.exists() && unrelated.exists() && mismatched.exists());
+        fs::remove_dir_all(&data).unwrap();
+    }
 }

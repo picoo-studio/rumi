@@ -204,7 +204,6 @@ pub async fn start_hub(
     let notify = crate::notify::start(data.clone())?;
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
-    scheduler::retire_offline_confirmations(&data, &jobs)?;
     let mcp_configs = load_mcp_configs(&data);
     let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
     let seq = jobs
@@ -251,6 +250,7 @@ pub async fn start_hub(
     {
         let mut state = inner.lock().await;
         crate::ledger::enable_cache(&state.data);
+        scheduler::retire_offline_confirmations(&state.data, &state.jobs)?;
         state.settle_answered_confirmations();
         crate::ledger::task::reconcile(&state.data)?;
         state.reconcile_running_task_liveness(None, now_ms());
