@@ -267,6 +267,67 @@ pub fn view_with_deleted(
     tasks
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_card_projection_keeps_its_latest_job_without_building_other_cards() {
+        let data = std::env::temp_dir().join(format!("rumi-card-projection-{}", std::process::id()));
+        ledger::enable_cache(&data);
+        for id in ["card-a", "card-b"] {
+            save(
+                &data,
+                &TaskRecord {
+                    id: id.into(),
+                    goal: format!("Goal for {id}"),
+                    status: TaskStatus::Running,
+                    scope: "room".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            ledger::persist_meta(
+                &data, id, "owner", "runner", "inflight", "Goal", "", 1, "", "task", "room", "",
+            );
+        }
+        ledger::persist_meta(
+            &data,
+            "follow-up",
+            "owner",
+            "runner",
+            "error",
+            "Follow-up",
+            "Failed",
+            2,
+            "card-a",
+            "task",
+            "room",
+            "",
+        );
+        let rows = ledger::query(
+            &data,
+            &ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let board = view(&data, &rows, "owner");
+        assert_eq!(board.len(), 2);
+
+        let record = load(&data, "card-a").unwrap();
+        let selected = std::collections::HashMap::from([(record.id.as_str(), &record)]);
+        let views = view_in_repo(&data, &rows, None, None, Some(&selected));
+        let [card] = views.as_slice() else {
+            panic!("expected only card-a, built {} views", views.len());
+        };
+        assert_eq!(card.job_id, "follow-up");
+        assert_eq!(card.status, board.iter().find(|row| row.id == card.id).unwrap().status);
+        assert_eq!(projected(&data, "card-a").unwrap().status, TaskStatus::Failed);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+}
+
 /// 「最近删除」：被软删的任务，按最后改动时间新的在前。
 ///
 /// 与 [`view`] 分开取数：已删任务的 job 行可能一起没了，按记录直接投影，
@@ -433,7 +494,9 @@ fn view_in_repo(
             }
         }
     }
-    let mut tasks = ledger::task_list(&rows, person);
+    // Keep the full lineage and merge index, but only build views that the caller uses.
+    let includes = |id: &str| projected_records.is_none_or(|records| records.contains_key(id));
+    let mut tasks = ledger::task_list(&rows, person, includes);
     let deleted: HashSet<String> = recs
         .values()
         .filter(|rec| rec.deleted)
@@ -498,15 +561,17 @@ fn view_in_repo(
             task.external_links = rec.external_links.clone();
             task.confirmation = rec.confirmation.clone();
             task.execution_device = rec.execution_device.clone();
-            task.context_bytes = Some(
-                if cleared.contains(task.job_id.as_str()) && !recs[&task.id].pending.is_empty() {
-                    ledger::context::measured_bytes(rec)
-                } else {
-                    ledger::cache::with(data, |state| state.bytes.get(&rec.id).copied())
-                        .flatten()
-                        .unwrap_or_else(|| ledger::context::measured_bytes(rec))
-                },
-            );
+            if projected_records.is_none() {
+                task.context_bytes = Some(
+                    if cleared.contains(task.job_id.as_str()) && !recs[&task.id].pending.is_empty() {
+                        ledger::context::measured_bytes(rec)
+                    } else {
+                        ledger::cache::with(data, |state| state.bytes.get(&rec.id).copied())
+                            .flatten()
+                            .unwrap_or_else(|| ledger::context::measured_bytes(rec))
+                    },
+                );
+            }
             if ledger::control::pending_confirmation(rec).is_some()
                 || rec.result.contains(WRITEBACK_ERROR_NOTE_PREFIX)
                 || rec.awaiting_receipt_review()
@@ -537,7 +602,8 @@ fn view_in_repo(
     }
     let known: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
     for row in &rows {
-        if !row.kind.is_empty()
+        if !includes(&row.id)
+            || !row.kind.is_empty()
             || !row.parent.is_empty()
             || !matches!(row.phase.as_str(), "queued" | "inflight")
             || known.contains(&row.id)

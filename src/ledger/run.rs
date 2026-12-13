@@ -180,6 +180,7 @@ fn find_root<'a>(
 pub(crate) fn task_list(
     rows: &[JobRecord],
     person: Option<&str>,
+    includes: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};
     let mut index = HashMap::with_capacity(rows.len());
@@ -193,6 +194,9 @@ pub(crate) fn task_list(
         let Some(origin) = find_root(&row.id, lookup) else {
             continue;
         };
+        if !includes(&origin.id) {
+            continue;
+        }
         jobs.entry(&origin.id).or_default().push(&row.id);
         if !matches!(row.kind.as_str(), "task" | "managed_task") {
             continue;
