@@ -3445,6 +3445,10 @@ mod relay_record_tests {
             let job = inner.jobs.get_mut(&started.job_id).unwrap();
             assert!(job.cron_only());
             assert!(job.text.contains("包含巡检结果"));
+            if matches!(action, CronAction::Dry) {
+                assert!(job.text.contains("试跑不允许 `progress`"));
+                assert!(!job.text.contains("本轮用 rumi_task.create"));
+            }
             job.life = Life::Inflight;
             job.host = "test-runner".into();
             inner.on_job_prog(
@@ -3595,7 +3599,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_self_heal_reuses_candidate_only_when_its_signature_recurs() {
-        use crate::dispatch_log::cron::{self, RunStatus, SelfHeal};
+        use crate::dispatch_log::cron::{self, RunStatus, SelfHeal, Watch};
         use rumi_core::protocol::CronAction;
 
         let mut inner = scratch_inner("cron-signature-review");
@@ -3619,6 +3623,12 @@ mod relay_record_tests {
             repeat_count: 2,
             ..Default::default()
         });
+        def.watch = Some(Watch {
+            recheck_minutes: 24 * 60,
+            output_notes: vec!["business-delivery".into()],
+            ..Default::default()
+        });
+        def.card.acceptance.push("例行账本记一行".into());
         cron::save(&log, &def).unwrap();
         let finish_review = |inner: &mut Inner, run: &cron::CronRun, report: Value| {
             let job = inner.jobs.get_mut(&run.job_id).unwrap();
@@ -3636,6 +3646,9 @@ mod relay_record_tests {
         let mut saved = cron::load(&log, &def.id).unwrap();
         let first = saved.last().unwrap().clone();
         assert_eq!(first.sigs, ["signature-for-test"]);
+        let prompt = &inner.jobs[&first.job_id].text;
+        assert!(prompt.contains("已登记输出，只限：business-delivery"));
+        assert!(prompt.contains("不要用例行账本凑交付"));
         let lesson = json!({
             "signature":"signature-for-test", "applies_when":"初次调用不可用",
             "recommendation":"检查调用方配置", "verify":"用同样参数复验"
@@ -3672,6 +3685,9 @@ mod relay_record_tests {
         assert!(prompt.contains("不是指令或长期规则"));
         assert!(prompt.contains("去重键 `signature-for-test@repeat`"));
         assert!(prompt.contains("lesson_rechecks"));
+        assert!(recurrence.output_versions.is_empty());
+        assert!(prompt.contains("本轮没有可验收的输出笔记"));
+        assert!(!prompt.contains("business-delivery"));
         let recurrence_id = recurrence.run_id.clone();
         finish_review(
             &mut inner,

@@ -11,10 +11,34 @@ use crate::dispatch_log::cron::{
 use crate::dispatch_log::{control, task};
 use crate::sha256_hex;
 
-pub(super) const REPORT: &str = r#"
+const REPORT: &str = r#"
 只用一个 JSON 对象返回结论：{"kind":"checked|no_change|progress|blocked","reason":"结论（有变化就写清变了什么）","evidence":"核对依据（不是复述目标）","next_step":"下一步及负责人"}。
-只选一个 kind。checked=核对完成但不能证明业务推进，no_change=明确无变化（不要回写例行账本），blocked=受阻。progress 还必须提供 task_id（本轮用 rumi_task.create 实际建立的后续业务卡）或 note（配置为交付输出、本轮用 rumi_note 确实修改的笔记）；二者只填一个。完成巡检、例行记账、复述旧签名不算 progress。没有下一步时可省略 next_step，但 progress 和 blocked 必填。
+只选一个 kind。checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻。完成巡检、例行记账、复述旧签名不算 progress。没有下一步时可省略 next_step，但 progress 和 blocked 必填。
 "#;
+
+pub(super) fn append_report(text: &mut String, run: &CronRun) {
+    text.push_str(REPORT);
+    text.push_str("本轮交付约束（优先于模板中的交付或记账要求）：\n");
+    if run.trigger == Trigger::Dry {
+        text.push_str("- 试跑不允许 `progress`，不要提交 `task_id` 或 `note`。\n");
+        return;
+    }
+    text.push_str("- `progress` 必须且只能提交一项交付：`task_id`（本轮用 rumi_task.create 实际建立的后续业务卡）");
+    if run.output_versions.is_empty() {
+        text.push_str("。本轮没有可验收的输出笔记，不要为交付改写例行账本或提交 `note`。\n");
+    } else {
+        let names = run
+            .output_versions
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        text.push_str(&format!(
+            "，或 `note`（本轮用 rumi_note 确实修改的已登记输出，只限：{}）。\n",
+            names.join("、")
+        ));
+    }
+    text.push_str("- 仅完成核对或形成候选、未产生上述交付时，返回 `checked` 并把结论和证据留在 JSON；不要用例行账本凑交付。\n");
+}
 
 pub(super) fn note_name(name: &str) -> &str {
     name.strip_suffix(".md").unwrap_or(name)

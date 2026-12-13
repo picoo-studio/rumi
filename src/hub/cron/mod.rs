@@ -211,7 +211,6 @@ fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
             out.push_str(&format!("- {a}\n"));
         }
     }
-    out.push_str(progress::REPORT);
     out
 }
 
@@ -561,13 +560,13 @@ impl Inner {
                 text.push_str("\n观察输入未变，跳过普通跟进环。\n");
             } else {
                 text.push_str(&format!(
-                    "\n普通跟进环已触发。观察任务：{}；观察笔记：{}；允许计为交付的输出笔记：{}。\n",
+                    "\n普通跟进环已触发。观察任务：{}；观察笔记：{}。\n",
                     watch.task_ids.join("、"),
-                    watch.notes.join("、"),
-                    watch.output_notes.join("、")
+                    watch.notes.join("、")
                 ));
             }
         }
+        progress::append_report(&mut text, &run);
         let mut flags = AskFlags::task(None);
         flags.cron = true;
         flags.submission_id = format!(

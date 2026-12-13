@@ -538,6 +538,8 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 
 本轮对照了召回候选时，可在 `lesson_rechecks` 记录 `signature`、`verdict`（`supported` / `contradicted` / `inconclusive`）和本轮 `evidence`。Hub 按实际召回绑定 `source_run`，不接受模型指定来源。后续召回同一候选时附上最近的复验结论；它仍是复盘记录，不代表 Hub 独立验证或批准为规则。
 
+派发时会列出**本轮**已登记的输出笔记。只有签名门槛触发、普通跟进未触发时，不接收笔记作为交付，即使定义里配置了 `watch.output_notes`。仅核对或形成候选时，用 `checked` 留下结论和证据，不把例行账本报为 `progress`；试跑不能报 `progress`。
+
 看板分「已检查／无变化／有推进／受阻」；连续相同的无变化合并展示。「有推进」需要本轮新任务创建回执与卡片，或 `watch.output_notes` 列出的业务输出实际变更并有本轮写入回执。结构化结论同时写清证据和下一步。普通文本结论不能证明推进，任务卡仍按自己的验收机制走。
 
 ### 4.7 笔记与长期规则
