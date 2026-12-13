@@ -288,6 +288,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         if ui.tasks.page == tasks::Page::Tasks || ui.rumination.open {
             let fetch_content = tasks::notes_detail_visible(&ui);
             notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
+            rumination::request_notes(&mut ui.rumination, ui.tasks.notes.remote, &tx);
         }
         let thinking = ui.rumination.animating()
             || ui
@@ -928,6 +929,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 notes::apply_loaded(&mut ui.tasks.notes, loaded);
                 rumination::refresh(&mut ui);
             }
+            Note::RuminationNotes(id, result) => ui.rumination.apply_notes(&id, result),
             Note::Update(result) => {
                 update_running = false;
                 apply_update_result(&mut ui, result);

@@ -60,6 +60,7 @@ pub(super) enum Note {
     VoiceIdle(String, u64),
     Update(Result<String, String>),
     Notes(super::notes::Loaded),
+    RuminationNotes(String, Result<[Option<String>; 2], String>),
 }
 
 pub(super) struct UiState {

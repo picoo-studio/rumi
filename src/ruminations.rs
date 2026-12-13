@@ -4,7 +4,7 @@ use rumi_core::protocol::{RuminationKind, RuminationLink, RuminationTerm};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub(crate) const GOAL_MAX: usize = 320;
+pub(crate) const TEMPLATE_MAX: usize = 2_000;
 pub(crate) const LABEL_MAX: usize = 48;
 pub(crate) const ACTIVE_CLOUD: &str = "当前活跃";
 pub(crate) const REFLECTION: &str = "反思";
@@ -17,6 +17,8 @@ pub(crate) struct Cloud {
     pub(crate) links: Vec<SavedLink>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) removed_labels: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) prompt_template: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,16 @@ fn empty_cloud(name: &str) -> Cloud {
         name: name.into(),
         ..Cloud::default()
     }
+}
+
+pub(crate) fn save_template(data: &Path, cloud: &str, template: &str) -> Result<Cloud, String> {
+    let template = template.trim();
+    template_parts(template, |_, _| {})?;
+    update(data, cloud, |current| {
+        let mut current = current.unwrap_or_else(|| empty_cloud(cloud));
+        current.prompt_template = template.into();
+        Ok(current)
+    })
 }
 
 pub(crate) fn add_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud, String> {
@@ -203,38 +215,65 @@ pub(crate) fn validate_pair(pair: &[RuminationTerm; 2]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn prompt(
-    data: &Path,
-    goal: &str,
-    mut pair: [RuminationTerm; 2],
-) -> Result<String, String> {
-    let goal = if goal.trim().is_empty() {
-        None
-    } else {
-        Some(one_line(goal, GOAL_MAX, "目标")?)
-    };
-    validate_pair(&pair)?;
-    for term in &mut pair {
+fn template_parts(
+    template: &str,
+    mut part: impl FnMut(&str, Option<(usize, bool)>),
+) -> Result<(), String> {
+    if template.chars().count() > TEMPLATE_MAX
+        || template.chars().any(|ch| ch != '\n' && ch.is_control())
+    {
+        return Err(format!("提示词最多 {TEMPLATE_MAX} 字，不能包含控制字符"));
+    }
+    let mut rest = template;
+    while let Some((text, tail)) = rest.split_once("{{") {
+        part(text, None);
+        let (key, tail) = tail.split_once("}}").ok_or("提示词变量缺少 }}")?;
+        let slot = match key.trim() {
+            "词A" => (0, false),
+            "词B" => (1, false),
+            "描述A" => (0, true),
+            "描述B" => (1, true),
+            key => return Err(format!("未知提示词变量：{key}")),
+        };
+        part("", Some(slot));
+        rest = tail;
+    }
+    part(rest, None);
+    Ok(())
+}
+
+pub(crate) fn prepare_pair(pair: &mut [RuminationTerm; 2]) -> Result<(), String> {
+    validate_pair(pair)?;
+    for term in pair {
         term.label = one_line(&term.label, LABEL_MAX, "词")?;
         term.source = one_line(&term.source, 180, "来源")?;
-        if term.kind == RuminationKind::Note {
-            let (_, content) =
-                crate::agent::tools::note::read_note(&data.join("notes"), &term.source)?;
-            let (_, body) = crate::agent::rule_notes::split_frontmatter(&content);
-            term.excerpt = excerpt(body);
-            continue;
-        }
         term.excerpt = excerpt(&term.excerpt);
     }
-    let mode = if pair
-        .iter()
-        .any(|term| term.kind == RuminationKind::Reflection)
-    {
-        "reflection"
-    } else {
-        "association"
-    };
-    Ok(json!({ "mode":mode, "goal": goal, "terms": pair }).to_string())
+    Ok(())
+}
+
+pub(crate) fn render_instruction(
+    template: &str,
+    pair: &[RuminationTerm; 2],
+) -> Result<String, String> {
+    let mut instruction = String::new();
+    template_parts(template.trim(), |text, slot| {
+        instruction.push_str(match slot {
+            Some((i, true)) => &pair[i].excerpt,
+            Some((i, false)) => &pair[i].label,
+            None => text,
+        });
+    })?;
+    if instruction.trim().is_empty() {
+        return Err("提示词为空，不能运行".into());
+    }
+    Ok(instruction)
+}
+
+pub(crate) fn prompt(template: &str, mut pair: [RuminationTerm; 2]) -> Result<String, String> {
+    prepare_pair(&mut pair)?;
+    let instruction = render_instruction(template, &pair)?;
+    Ok(json!({ "instruction": instruction, "terms": pair }).to_string())
 }
 
 fn parse_link(raw: &str) -> Result<RuminationLink, String> {
@@ -363,39 +402,53 @@ mod tests {
     }
 
     #[test]
-    fn collision_uses_granted_goal_and_supplied_material_only() {
-        let pair = [term("A", "note-a"), term("B", "note-b")];
-        let data = Path::new(".");
-        let payload: serde_json::Value =
-            serde_json::from_str(&prompt(data, "当前目标", pair.clone()).unwrap()).unwrap();
-        assert_eq!(payload["goal"], "当前目标");
+    fn collision_uses_only_custom_instruction_and_selected_snapshot() {
+        let mut pair = [term("A", "note-a"), term("B", "note-b")];
+        pair[0].excerpt = "{{词B}}".into();
+        let payload: serde_json::Value = serde_json::from_str(
+            &prompt("比较 {{词A}} 和 {{词B}}\n材料：{{描述A}}", pair.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["instruction"], "比较 A 和 B\n材料：{{词B}}");
         assert_eq!(payload["terms"][1]["source"], "note-b");
-        let targetless: serde_json::Value =
-            serde_json::from_str(&prompt(data, "", pair).unwrap()).unwrap();
-        assert!(targetless["goal"].is_null());
-        assert_eq!(targetless["mode"], "association");
-        assert!(prompt(data, "目标", [term("A", "one"), term("a", "two")]).is_err());
+        assert_eq!(payload.as_object().unwrap().len(), 2);
+        for invalid in ["  ", "{{目标}}", "{{词A"] {
+            assert!(prompt(invalid, pair.clone()).is_err(), "{invalid}");
+        }
+        assert!(prompt("比较", [term("A", "one"), term("a", "two")]).is_err());
         assert!(parse_link("```json\n{\"label\":\"联结\",\"insight\":\"具体想法\"}\n```").is_ok());
         assert!(parse_link("{\"label\":\"联结\",\"insight\":\" \"}").is_err());
     }
 
     #[test]
-    fn reflection_reads_only_the_selected_note_and_requires_an_object() {
-        let data = std::env::temp_dir().join(format!("reflection-{}", rumi_core::protocol::nid()));
-        let notes = data.join("notes");
-        crate::agent::tools::note::create_note_once(&notes, "对象", "本轮选中的正文").unwrap();
-        crate::agent::tools::note::create_note_once(&notes, "别的笔记", "不应发送").unwrap();
+    fn reflection_requires_an_object_but_does_not_override_the_instruction() {
         let mut reflect = term(REFLECTION, "常驻词");
         reflect.kind = RuminationKind::Reflection;
-        assert!(prompt(&data, "", [reflect.clone(), term("关键词", "材料")]).is_err());
-        assert!(remove_term(&data, ACTIVE_CLOUD, REFLECTION).is_err());
+        assert!(prompt("比较", [reflect.clone(), term("关键词", "材料")]).is_err());
         let mut target = term("笔记 · 对象", "对象");
         target.kind = RuminationKind::Note;
-        let payload = prompt(&data, "", [reflect, target]).unwrap();
-        assert!(!payload.contains("不应发送"));
+        target.excerpt = "本轮可预览的摘要".into();
+        let payload = prompt("给 {{词B}} 换个名字", [reflect, target]).unwrap();
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["mode"], "reflection");
-        assert_eq!(value["terms"][1]["excerpt"], "本轮选中的正文");
+        assert_eq!(value["instruction"], "给 笔记 · 对象 换个名字");
+        assert_eq!(value["terms"][1]["excerpt"], "本轮可预览的摘要");
+    }
+
+    #[test]
+    fn cloud_default_template_is_optional_persistent_and_clearable() {
+        let data = std::env::temp_dir().join(format!(
+            "rumination-template-{}",
+            rumi_core::protocol::nid()
+        ));
+        add_term(&data, "甲", "材料").unwrap();
+        save_template(&data, "甲", "比较 {{词A}} 和 {{词B}}").unwrap();
+        assert!(save_template(&data, "甲", "{{无效}}").is_err());
+        let cloud = open(&data, "甲").unwrap();
+        assert_eq!(cloud.prompt_template, "比较 {{词A}} 和 {{词B}}");
+        assert_eq!(cloud.terms.len(), 1);
+        assert!(open(&data, "乙").unwrap().prompt_template.is_empty());
+        save_template(&data, "甲", "").unwrap();
+        assert!(open(&data, "甲").unwrap().prompt_template.is_empty());
         fs::remove_dir_all(&data).unwrap();
     }
 }

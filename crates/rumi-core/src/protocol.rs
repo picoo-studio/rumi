@@ -360,7 +360,8 @@ pub enum ClientMsg {
     Tasks,
     Ruminate {
         id: String,
-        goal: String,
+        #[serde(default)]
+        prompt_template: String,
         pair: Box<[RuminationTerm; 2]>,
     },
     /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
