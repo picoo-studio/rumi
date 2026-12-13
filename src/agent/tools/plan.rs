@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 
 use rumi_core::protocol::{PlanMeta, Todo, TodoStatus};
 
+use crate::prompts::tools::plan as prompt;
+
 pub struct Plan;
 
 /// 一次 `rumi_plan` 调用：步骤（可省）+ 任务内容（可省）。
@@ -123,20 +125,20 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "维护当前会话的目标、范围、步骤、进度和验收项。步骤在这里定；升任务时单向映射成卡上 steps/cursor，卡上不改 steps。"
+        prompt::DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "description": "目标，一句话"},
-                "scope": {"type": "string", "description": "修改范围"},
-                "no_go": {"type": "array", "items": {"type": "string"}, "description": "禁区"},
-                "acceptance": {"type": "array", "items": {"type": "string"}, "description": "待验清单，不含通过或失败结论"},
+                "goal": {"type": "string", "description": prompt::GOAL},
+                "scope": {"type": "string", "description": prompt::SCOPE},
+                "no_go": {"type": "array", "items": {"type": "string"}, "description": prompt::NO_GO},
+                "acceptance": {"type": "array", "items": {"type": "string"}, "description": prompt::ACCEPTANCE},
                 "items": {
                     "type": "array", "maxItems": 32,
-                    "description": "当前步骤",
+                    "description": prompt::ITEMS,
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {
@@ -145,8 +147,8 @@ impl super::Tool for Plan {
                             "title": {"type": "string"},
                             "status": {"type": "string", "enum": ["pending", "running", "done", "failed", "skipped", "in_progress", "completed"]},
                             "agent": {"type": "string"},
-                            "summary": {"type": "string", "description": "这一步的结果，一两句"},
-                            "redo": {"type": "boolean", "description": "确实要重做已完成的这一步"}
+                            "summary": {"type": "string", "description": prompt::SUMMARY},
+                            "redo": {"type": "boolean", "description": prompt::REDO}
                         },
                         "required": ["id", "title", "status"]
                     }

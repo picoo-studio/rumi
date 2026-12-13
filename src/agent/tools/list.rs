@@ -9,6 +9,8 @@ use rig_tools::FilesListed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::prompts::tools::workspace as prompt;
+
 const NOISE_DIRS: [&str; 11] = [
     ".git",
     "target",
@@ -58,7 +60,7 @@ impl Tool for BoundedList {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        format!("列出工作区文件和目录，目录以 `/` 结尾；默认深度 {DEFAULT_DEPTH}，最多 {MAX_DEPTH}；默认最多 {DEFAULT_LIMIT} 项，到上限即停，跳过 .git、target 等噪声目录。")
+        prompt::list(DEFAULT_DEPTH, MAX_DEPTH, DEFAULT_LIMIT)
     }
 
     fn parameters(&self) -> Value {
@@ -67,26 +69,26 @@ impl Tool for BoundedList {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "目录；相对于工作区根目录"
+                    "description": prompt::LIST_PATH
                 },
                 "depth": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": format!("递归深度，默认 {DEFAULT_DEPTH}")
+                    "description": prompt::list_depth(DEFAULT_DEPTH)
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": format!("返回数量上限，默认 {DEFAULT_LIMIT}")
+                    "description": prompt::list_limit(DEFAULT_LIMIT)
                 },
                 "hidden": {
                     "type": "boolean",
                     "default": false,
-                    "description": "包含隐藏文件"
+                    "description": prompt::LIST_HIDDEN
                 },
                 "glob": {
                     "type": "string",
-                    "description": "文件名通配符"
+                    "description": prompt::LIST_GLOB
                 }
             },
             "additionalProperties": false

@@ -6,12 +6,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ledger::task::{self, TaskRecord, TaskStatus};
+use crate::prompts::tools::executor_read as prompt;
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
 pub(crate) use tasks::{CopilotList, ExecutorTask, TaskLookup};
 
 pub(crate) const NAME: &str = "rumi_executor";
-const DESCRIPTION: &str = "只读查证：board 查当前会话可见的任务账本，包含待开始、待确认、阻塞等，不局限于在途执行；tasks 按执行器查在途任务；show 查卡的状态、历史或产物；AIDE 的 list/get/history 查执行会话。不建卡、不触发执行。";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
 #[derive(Clone)]
@@ -125,21 +125,21 @@ fn default_list_size() -> u32 {
 pub(crate) fn definition() -> Value {
     json!({
         "name": NAME,
-        "description": DESCRIPTION,
+        "description": prompt::DESCRIPTION,
         "parameters": {
             "type": "object",
             "required": ["action"],
             "additionalProperties": false,
             "properties": {
                 "action": {"type":"string", "enum":["board", "show", "tasks", "list", "get", "history"]},
-                "query": {"type":"string", "description":"仅 board；按卡号、标题或目标中的字面片段查候选，勿传整句问话"},
-                "statuses": {"type":"array", "items":{"enum":["planned","queued","running","paused","blocked","done","failed","not_executed","cancelled"]}, "description":"仅 board；按账本状态筛选。未指定 query/statuses 时不列已完成和已取消的卡"},
-                "needs_confirmation": {"type":"boolean", "description":"仅 board；按是否有未答且未撤回的确认项筛选"},
-                "channel": {"type":"string", "description":"tasks 按执行器名或 owner/device/agent 筛选，省略列所有执行器。list 默认 aide（查会话），传其他执行器则查在途任务。get/history 仅限 aide"},
-                "task_id": {"type":"string", "description":"show 必填；其余动作可按任务卡限定查询"},
+                "query": {"type":"string", "description":prompt::QUERY},
+                "statuses": {"type":"array", "items":{"enum":["planned","queued","running","paused","blocked","done","failed","not_executed","cancelled"]}, "description":prompt::STATUSES},
+                "needs_confirmation": {"type":"boolean", "description":prompt::NEEDS_CONFIRMATION},
+                "channel": {"type":"string", "description":prompt::CHANNEL},
+                "task_id": {"type":"string", "description":prompt::TASK_ID},
                 "detail": super::task::show_detail_schema(),
                 "offset": {"type":"integer", "minimum":0},
-                "session_id": {"type":"string", "description":"AIDE get/history 必填；先用 list 查登记的 ID"},
+                "session_id": {"type":"string", "description":prompt::SESSION_ID},
                 "since": {"type":"integer", "minimum":0},
                 "page": {"type":"integer", "minimum":1},
                 "size": {"type":"integer", "minimum":1, "maximum":100}
@@ -410,7 +410,7 @@ pub(super) fn rig(access: Access) -> rig_core::tool::DynamicTool {
 
     DynamicTool::new_with_context(
         rig_core::message::ToolName::new(NAME).expect("valid executor read tool name"),
-        DESCRIPTION,
+        prompt::DESCRIPTION,
         definition()["parameters"].clone(),
         move |_, args| {
             let access = access.clone();

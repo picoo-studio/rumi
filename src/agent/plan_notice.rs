@@ -28,11 +28,3 @@ pub(crate) fn drain(job_id: &str) -> Vec<String> {
 pub(super) fn clear(job_id: &str) {
     INBOX.clear(job_id);
 }
-
-/// 插入上下文时的原文：说明工具已返回成功、失败的是落卡这一步。
-pub(crate) fn message_text(reason: &str) -> String {
-    format!(
-        "【计划没写进任务卡】{}\n（rumi_plan 那次调用返回了成功，但计划没有落到任务卡上；请按原因修正后重发。）",
-        reason.trim()
-    )
-}

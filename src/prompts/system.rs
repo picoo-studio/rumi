@@ -31,7 +31,7 @@ pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     }
     data.and_then(|dir| bot::read_duty(dir, rumi_core::protocol::RUMI))
         .as_deref()
-        .unwrap_or(bot::EMBEDDED_RUMI_DUTY)
+        .unwrap_or(super::duty::EMBEDDED_RUMI_DUTY)
         .trim()
         .to_string()
 }

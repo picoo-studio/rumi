@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::Tool;
 use crate::client::device::{rpc_target, HubCandidate};
+use crate::prompts::tools::task as prompt;
 
 pub struct Task;
 
@@ -228,7 +229,7 @@ pub(super) enum ShowDetail {
 pub(super) fn show_detail_schema() -> Value {
     json!({
         "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],
-        "description":"仅 show；省略返回摘要"
+        "description":prompt::DETAIL
     })
 }
 
@@ -238,7 +239,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "建卡、查卡、等结果、验收。wait 超时不判失败、不重派。"
+        prompt::DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
@@ -247,35 +248,35 @@ impl Tool for Task {
             "properties":{
                 "action":{
                     "type":"string","enum":["create","show","wait","verify"],
-                    "description":"create: text/assignee_bot/dispatch/acceptance; others: task_id"
+                    "description":prompt::ACTION
                 },
                 "task_id":{"type":"string"},
-                "handoff":{"type":"boolean","description":"只回卡号时 true"},
-                "await_result":{"type":"boolean","description":"create 后等一次；不与 handoff 同用"},
+                "handoff":{"type":"boolean","description":prompt::HANDOFF},
+                "await_result":{"type":"boolean","description":prompt::AWAIT_RESULT},
                 "text":{"type":"string"},
-                "assignee_bot":{"type":"string","description":"Copilot: copilot；新 AIDE: aide + dispatch.executor=aide；旧会话不建卡"},
-                "depends_on":{"type":"array","items":{"type":"string"},"description":"前置卡号"},
+                "assignee_bot":{"type":"string","description":prompt::ASSIGNEE_BOT},
+                "depends_on":{"type":"array","items":{"type":"string"},"description":prompt::DEPENDS_ON},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
-                    "description":"本机产物用 worktree:相对路径",
+                    "description":prompt::DISPATCH,
                     "properties":{
-                        "executor":{"type":"string","enum":["aide"],"description":"仅明确交 AIDE 时填"},
+                        "executor":{"type":"string","enum":["aide"],"description":prompt::EXECUTOR},
                         "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
                             "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
                         "output":{"type":"object","additionalProperties":false,"required":["reference","subject"],
                             "properties":{"reference":{"type":"string"},"subject":{"type":"string"}}}
                     }
                 },
-                "acceptance":{"type":"array","minItems":1,"items":{"type":"string"},"description":"可核对的通过条件"},
+                "acceptance":{"type":"array","minItems":1,"items":{"type":"string"},"description":prompt::ACCEPTANCE},
                 "detail":show_detail_schema(),
-                "offset":{"type":"integer","minimum":0,"description":"show 续页用 next_offset"},
+                "offset":{"type":"integer","minimum":0,"description":prompt::OFFSET},
                 "receipt":{
                     "type":"object","additionalProperties":false,"required":["dispatch_id","receipt_id"],
-                    "description":"原样复制 show 的 delivery_state.receipt",
+                    "description":prompt::RECEIPT,
                     "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
                 },
                 "acceptance_result":{
-                    "type":"array","description":"原样复制验收项 text，evidence 填可回读证据；补验按 verification_return",
+                    "type":"array","description":prompt::ACCEPTANCE_RESULT,
                     "items":{
                         "type":"object","additionalProperties":false,"required":["text","result","evidence"],
                         "properties":{
@@ -652,7 +653,7 @@ fn executor_prefix_hint(text: &str) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    let missing = || format!("建议标题加执行器前缀：[Rumi runner] {title}");
+    let missing = || prompt::missing_executor_prefix(&title);
     let Some(rest) = title.strip_prefix('[') else {
         return Some(missing());
     };
@@ -669,10 +670,7 @@ fn executor_prefix_hint(text: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "未知执行器 {name}，可选：{}",
-        EXECUTOR_PREFIXES.join("／")
-    ))
+    Some(prompt::unknown_executor_prefix(name, &EXECUTOR_PREFIXES))
 }
 
 fn note_executor_prefix(out: &mut Value, hint: Option<String>) {

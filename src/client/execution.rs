@@ -26,7 +26,6 @@ pub(super) struct JobReq {
     pub(super) review: bool,
     pub(super) reissue: bool,
     pub(super) voice: String,
-    pub(super) prior: String,
     /// Hub 按执行器选择的职责正文。
     pub(super) duty: String,
     /// 执行器 bot 的规则范围；空时用运行配置或当前执行器名。
@@ -67,7 +66,7 @@ impl JobReq {
             rumi,
             review,
             voice,
-            prior,
+            prior: _,
             duty,
             rules_scope,
             chat,
@@ -111,7 +110,6 @@ impl JobReq {
             review,
             reissue: false,
             voice,
-            prior,
             duty,
             rules_scope,
             chat,
@@ -235,14 +233,10 @@ pub(super) async fn run_plain(
         &prompt_text(&job.text),
         &job.transcript,
     );
-    let prompt_log = None;
-    let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
+    let mut opts = packed(bin, cwd, prompt, "plain", rec);
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
     opts.mcp_config = job.mcp_config.clone();
-    if let Some(logged) = prompt_log {
-        opts.prompt_log = Some(with_log(logged, &job));
-    }
     let (res, gateway_diag) = drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
     finish_with_diag(&net, &job, res, gateway_diag).await;
 }
@@ -285,7 +279,6 @@ pub(super) async fn run_rumi(
     } else {
         prompt_text(&job.text)
     };
-    let prior = job.prior.clone();
     let rec = turn_rec_with_relay(&job, relay);
     bot_turn(
         &job,
@@ -297,25 +290,10 @@ pub(super) async fn run_rumi(
         seat_can_edit,
         seat_tools_enabled,
         &asked,
-        &prior,
-        false,
         &log,
         rec,
     )
     .await;
-}
-
-pub(super) fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
-    let block = prior_progress(prior, stopped, log);
-    if block.is_empty() {
-        return prompt;
-    }
-    insert_before_ask(prompt, &block)
-}
-
-fn prior_progress(prior: &str, stopped: bool, log: &str) -> String {
-    let _ = (prior, stopped, log);
-    String::new()
 }
 
 async fn run_manual_continue(
@@ -508,18 +486,6 @@ async fn execute_aide(
         _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => Err(STOPPED.into()),
         result = work => result,
     }
-}
-pub(super) fn insert_before_ask(prompt: String, block: &str) -> String {
-    for mark in ["当前消息（来自 ", "原话："] {
-        if let Some(i) = prompt.rfind(mark) {
-            let mut out = String::with_capacity(prompt.len() + block.len());
-            out.push_str(&prompt[..i]);
-            out.push_str(block);
-            out.push_str(&prompt[i..]);
-            return out;
-        }
-    }
-    format!("{block}{prompt}")
 }
 
 type AideAck = oneshot::Sender<Result<(), String>>;
@@ -754,8 +720,6 @@ pub(super) async fn bot_turn(
     seat_can_edit: bool,
     seat_tools_enabled: bool,
     asked: &str,
-    prior: &str,
-    stopped: bool,
     log: &Arc<Mutex<RunLog>>,
     rec: Option<Arc<crate::agent::archive::Rec>>,
 ) {
@@ -796,11 +760,7 @@ pub(super) async fn bot_turn(
     let mut opts = packed(
         bin,
         cwd,
-        if chat {
-            prompt
-        } else {
-            with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job)
-        },
+        prompt,
         if job.foreground {
             "foreground"
         } else if chat {
@@ -877,19 +837,6 @@ pub(super) fn turn_rec_with_relay(
     crate::data_dir().and_then(|dir| {
         crate::agent::archive::open_turn_with_relay(dir, &job.job_id, &job.asker, &job.text, relay)
     })
-}
-
-pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
-    if !crate::agent::archive::wants(&prompt_text(&job.text)) {
-        return prompt;
-    }
-    let note =
-        crate::agent::archive::prompt_note(crate::data_dir(), &prompt_text(&job.text), &job.job_id);
-    if note.is_empty() {
-        prompt
-    } else {
-        insert_before_ask(prompt, &note)
-    }
 }
 
 fn attach_session(opts: &mut Opts, job: &JobReq) {

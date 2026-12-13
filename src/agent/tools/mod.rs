@@ -26,6 +26,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
 use crate::agent::shell_timeout::ShellTimeoutSettings;
+use crate::prompts::tools::workspace as workspace_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
 
 /// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
@@ -757,9 +758,9 @@ fn with_outside_root_guidance(
             return error;
         };
         let hint = if is_rumi_notes_path(path) {
-            "~/.rumi/notes 下路径请改用 rumi_note get/write。"
+            workspace_prompt::NOTES_PATH_HINT
         } else {
-            "其余目录外路径请改用 shell。"
+            workspace_prompt::OUTSIDE_ROOT_HINT
         };
         append_tool_error_hint(error, hint)
     })
@@ -826,25 +827,14 @@ fn scoped_tool_description(base: &str) -> String {
 }
 
 fn scoped_tool_description_for_roots(base: &str, roots: &[PathBuf]) -> String {
-    let root = if roots.is_empty() {
-        "当前工作目录".into()
-    } else {
-        roots
-            .iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>()
-            .join("、")
-    };
-    format!(
-        "{base}；仅访问这些根目录内路径：{root}；~/.rumi/notes 下笔记用 rumi_note get/write，不在这几个工具范围内；目录外用 shell；此限制不是安全边界。"
-    )
+    workspace_prompt::scoped_description(base, roots)
 }
 
 /// shell 只认字符串 `command`。模型常见的写法（cmd/script、argv 数组）在这里归一，
 /// 仍没有可用命令时给出能照着改的报错。
 pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
     let Value::Object(mut map) = args else {
-        return Err("shell 参数必须是 JSON 对象，例如 {\"command\":\"git status\"}".into());
+        return Err(workspace_prompt::SHELL_OBJECT_REQUIRED.into());
     };
     let command = ["command", "cmd", "script"]
         .iter()
@@ -858,10 +848,7 @@ pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
             _ => None,
         });
     let Some(command) = command else {
-        return Err(
-            "shell 需要非空字符串参数 command（整条命令行，按 sh -c 执行），例如 {\"command\":\"git status\"}；可选 cwd、timeout_secs"
-                .into(),
-        );
+        return Err(workspace_prompt::SHELL_COMMAND_REQUIRED.into());
     };
     map.remove("cmd");
     map.remove("script");
@@ -870,14 +857,11 @@ pub(crate) fn normalize_shell_args(args: Value) -> Result<Value, String> {
 }
 
 fn shell_tool_description(timeout: ShellTimeoutSettings, lane: Lane) -> String {
-    let base = format!(
-        "在工作区执行 shell 命令：整行命令作为字符串 command 传入（sh -c 执行），可给 cwd 与 timeout_secs；默认超时 {} 秒，最大 {} 秒。",
-        timeout.default_secs, timeout.max_secs
-    );
-    match lane {
-        Lane::Task => base,
-        Lane::Session => format!("{base}会话 lane 同样受权限 allow 名单与黑名单约束。"),
-    }
+    workspace_prompt::shell(
+        timeout.default_secs,
+        timeout.max_secs,
+        matches!(lane, Lane::Session),
+    )
 }
 
 pub(crate) fn apply_shell_timeout(args: Value, default_secs: u64, max_secs: u64) -> Value {

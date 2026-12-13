@@ -121,7 +121,7 @@ impl InboxHook {
             anchor,
             notices
                 .iter()
-                .map(|reason| Message::user(plan_notice::message_text(reason))),
+                .map(|reason| Message::user(crate::prompts::task::plan_rejection(reason))),
         );
         for reason in notices {
             let _ = self
@@ -205,7 +205,7 @@ mod tests {
         let patched = patch.history.unwrap();
         let inputs = vec![
             Message::user(followup::message_text("more details")),
-            Message::user(plan_notice::message_text("plan rejected")),
+            Message::user(crate::prompts::task::plan_rejection("plan rejected")),
         ];
         assert_eq!(patched.len(), 5);
         assert_eq!([&*patched[1], &*patched[2]], [&inputs[0], &inputs[1]]);

@@ -5,7 +5,6 @@
 //! 不归档流式 *_delta；prompt 事件只留哈希、字节数和头尾，全文留在 prompt 节。
 //! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
 //!
-//! 注入提示的只有 [`prompt_note`]：自动是上一轮一行摘要；用户点了日志才附摘录。
 //! 分节和截断在 src/agent/prompt.rs。整份 log/chat 不进提示。
 
 use std::collections::HashMap;
@@ -273,17 +272,6 @@ pub fn keep(dir: &Path, item: &Hist) {
         _ => return,
     };
     append_chat(dir, ts, scope, from, text);
-}
-
-/// 上一轮进提示的那一段。自动只有一行摘要；点名要日志才附摘录。
-/// 没有数据目录、或没有上一轮且没点名时，返回空串。
-pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
-    let _ = (dir, ask, skip);
-    String::new()
-}
-
-pub(crate) fn wants(ask: &str) -> bool {
-    ask.contains("日志") || ask.contains("留档")
 }
 
 fn turn_name(ts: u64, id: &str) -> String {

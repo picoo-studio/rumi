@@ -838,7 +838,7 @@ mod tests {
         let mut opts = crate::agent::llm::Opts::for_test();
         assert_eq!(
             duty_body_in(Some(&data), &opts),
-            crate::agent::tools::bot::EMBEDDED_RUMI_DUTY.trim(),
+            crate::prompts::duty::EMBEDDED_RUMI_DUTY.trim(),
             "盘上没有 duty 时走内嵌兜底"
         );
         std::fs::create_dir_all(data.join("bots/rumi")).expect("建 duty 目录");

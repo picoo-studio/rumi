@@ -37,16 +37,17 @@ fn main() {
 }
 
 fn embed_bot_duties() {
-    println!("cargo:rerun-if-changed=bots");
+    const DUTIES: &str = "src/prompts/duties";
+    println!("cargo:rerun-if-changed={DUTIES}");
     let mut entries = Vec::new();
-    for entry in fs::read_dir("bots").expect("read repository bot definitions") {
+    for entry in fs::read_dir(DUTIES).expect("read repository bot definitions") {
         let entry = entry.expect("read bot directory entry");
         let duty = entry.path().join("duty.md");
         if !entry.file_type().expect("read bot entry type").is_dir() || !duty.is_file() {
             continue;
         }
         let name = entry.file_name().into_string().expect("UTF-8 bot name");
-        let path = format!("/bots/{name}/duty.md");
+        let path = format!("/{DUTIES}/{name}/duty.md");
         entries.push(format!(
             "({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {path:?})))"
         ));

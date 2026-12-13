@@ -4876,7 +4876,7 @@ mod relay_record_tests {
         assert!(matches!(
             request,
             Some(ServerMsg::Job { voice, duty, .. })
-                if voice == "dws" && duty == include_str!("../../bots/dws/duty.md")
+                if voice == "dws" && Some(duty.as_str()) == crate::prompts::duty::repository_duty("dws")
         ));
         inner.reassign_task("smc", id, "copilot", None).unwrap();
         assert_eq!(task::load(&inner.data, id).unwrap().runner, "copilot");

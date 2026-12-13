@@ -104,6 +104,7 @@ fn metadata_rule(rec: &TaskRecord, closed_at: u64) -> Option<Filing> {
         file.starts_with("src/hub/")
             || file.starts_with("crates/rumi-core/")
             || file.starts_with("bots/")
+            || file.starts_with("src/prompts/duties/")
     }) {
         return Some(project("rumi", closed_at));
     }

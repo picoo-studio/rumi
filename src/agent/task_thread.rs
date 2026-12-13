@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::agent::rig_memory::HistoryTurn;
+use crate::prompts::task_history as prompt;
 use rumi_core::protocol::RUMI;
 
 const KEY_PREFIX: &str = "task-";
@@ -79,7 +80,7 @@ fn build(
         tools: Vec::new(),
         last_ts: record.created_ms,
     };
-    out.push(user, record.created_ms, card(record));
+    out.push(user, record.created_ms, prompt::card(record));
 
     let covered: HashSet<&str> = logs
         .iter()
@@ -116,11 +117,11 @@ fn build(
                     .iter()
                     .any(|(at, text)| *at > index && *text == note);
                 if !later_requeued {
-                    out.push(user, ts, format!("追问：{note}"));
+                    out.push(user, ts, prompt::followup(note));
                 }
             }
             "confirmation:answer" if !note.is_empty() => {
-                out.push(user, ts, format!("确认回答：{note}"));
+                out.push(user, ts, prompt::confirmation_answer(note));
             }
             "continue_result" if !note.is_empty() => {
                 out.push(RUMI, ts, note.to_string());
@@ -143,7 +144,7 @@ fn build(
                 let body = if event == "phase:done" {
                     body
                 } else {
-                    format!("（这一轮未完成：{}）\n{body}", &event["phase:".len()..])
+                    prompt::incomplete(&event["phase:".len()..], &body)
                 };
                 out.push(RUMI, ts, body);
             }
@@ -163,31 +164,10 @@ fn build(
         out.push(
             RUMI,
             out.last_ts,
-            format!("当前结论：\n{}", crate::clip_head(result, RESULT_CLIP)),
+            prompt::conclusion(&crate::clip_head(result, RESULT_CLIP)),
         );
     }
     out.turns
-}
-
-/// 任务卡：线的第一条，交代这条线在办什么。
-fn card(record: &crate::ledger::task::TaskRecord) -> String {
-    let mut out = format!("任务卡 {}", record.id);
-    if !record.title.trim().is_empty() {
-        out.push_str(&format!("\n标题：{}", record.title.trim()));
-    }
-    if !record.goal.trim().is_empty() {
-        out.push_str(&format!("\n目标：{}", record.goal.trim()));
-    }
-    let original = record.original_request.trim();
-    if !original.is_empty() && original != record.goal.trim() {
-        out.push_str(&format!("\n原始需求：{original}"));
-    }
-    for update in &record.requirement_updates {
-        if !update.text.trim().is_empty() {
-            out.push_str(&format!("\n需求更新：{}", update.text.trim()));
-        }
-    }
-    out
 }
 
 struct Thread<'a> {
@@ -220,15 +200,11 @@ impl Thread<'_> {
         }
         let tools = std::mem::take(&mut self.tools);
         let skipped = tools.len().saturating_sub(TOOL_BATCH);
-        let mut body = String::from("执行记录：");
-        if skipped > 0 {
-            body.push_str(&format!("\n（前 {skipped} 条省略）"));
-        }
-        for tool in tools.iter().skip(skipped) {
-            body.push_str("\n- ");
-            body.push_str(tool);
-        }
-        self.raw_push(RUMI, self.last_ts, body);
+        self.raw_push(
+            RUMI,
+            self.last_ts,
+            prompt::tool_batch(skipped, &tools[skipped..]),
+        );
     }
 }
 

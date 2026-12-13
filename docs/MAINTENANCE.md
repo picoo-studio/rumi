@@ -56,7 +56,7 @@
 | `notes-migration/` | 32,768 | 3 |
 | `archive/`、`runtime/` | 各 8,192 | 1、2 |
 | `hub-tunnel/`、`secrets/` | 各 4,096 | 各 1 |
-| `bots/`、`spool/` | 0 | 0（`bots/rumi/duty.md` 是 rumi 的仓库权威人格源） |
+| `bots/`、`spool/` | 0 | 0（仓库默认职责在 `src/prompts/duties/`） |
 
 `log/` 合计 **382,423,040 B（约 365 MiB）**：
 

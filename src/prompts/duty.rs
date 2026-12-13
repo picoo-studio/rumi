@@ -1,5 +1,17 @@
 use std::borrow::Cow;
 
+#[cfg(unix)]
+pub(crate) const REPOSITORY_DUTY_DIR: &str = "src/prompts/duties";
+pub(crate) const EMBEDDED_RUMI_DUTY: &str = include_str!("duties/rumi/duty.md");
+pub(crate) const REPOSITORY_DUTIES: &[(&str, &str)] =
+    include!(concat!(env!("OUT_DIR"), "/bot_duties.rs"));
+
+pub(crate) fn repository_duty(bot: &str) -> Option<&'static str> {
+    REPOSITORY_DUTIES
+        .iter()
+        .find_map(|(name, duty)| (*name == bot).then_some(*duty))
+}
+
 pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
     let duty = duty.trim();
     if duty.is_empty() {
@@ -23,7 +35,7 @@ pub(crate) fn prompt_for(
         return (duty, scope);
     }
     if rumi_core::protocol::is_rumi(bot) {
-        return (crate::agent::tools::bot::EMBEDDED_RUMI_DUTY.to_string(), scope);
+        return (EMBEDDED_RUMI_DUTY.to_string(), scope);
     }
     (repository_duty.unwrap_or_default().to_string(), scope)
 }

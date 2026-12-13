@@ -2126,10 +2126,7 @@ impl Inner {
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();
             flags.submission_id = submission_id.to_string();
-            let followup = format!(
-                "同一任务新增要求：\n{text}\n\n完整任务目标：\n{}",
-                merged.goal
-            );
+            let followup = crate::prompts::task::merged_followup(&text, &merged.goal);
             if self
                 .assign(
                     runner,
@@ -2236,10 +2233,11 @@ impl Inner {
             &confirmation.question.prompt,
         ));
         if let Some(option) = option {
-            text.push_str(&format!("选择：{} — {}\n", option.id, option.label));
-            if !option.cost.is_empty() {
-                text.push_str(&format!("已确认代价：{}\n", option.cost));
-            }
+            text.push_str(&crate::prompts::task::confirmation_answer_option(
+                &option.id,
+                &option.label,
+                &option.cost,
+            ));
         }
         if !answer.text.trim().is_empty() {
             text.push_str(&crate::prompts::task::confirmation_answer_input(&answer.text));

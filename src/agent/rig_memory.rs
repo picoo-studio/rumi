@@ -14,12 +14,12 @@ use rig_core::message::{ToolResultContent, UserContent};
 use rig_memory::{
     apply_summary, merge_split_turn, prepare_compaction, serialize_conversation, summary_author,
     summary_request, turn_prefix_request, CompactionPreparation, CompactionSettings, SummaryState,
-    SUMMARIZATION_SYSTEM_PROMPT,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::agent::archive::Rec;
+use crate::prompts::memory::SUMMARIZATION_SYSTEM_PROMPT;
 use crate::agent::local_model::{
     chat_completion, ChatConfig, ModelError, DEFAULT_COMPACT_AT_TOKENS,
     DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,

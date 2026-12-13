@@ -28,24 +28,6 @@ impl RunLog {
     pub(super) fn set_draft(&mut self, text: &str) {
         self.draft = draft_clip(text);
     }
-
-    pub(super) fn snapshot(&self) -> String {
-        let mut s = String::new();
-        for line in &self.lines {
-            if !s.is_empty() {
-                s.push('\n');
-            }
-            s.push_str(line);
-        }
-        if !self.draft.is_empty() {
-            if !s.is_empty() {
-                s.push('\n');
-            }
-            s.push_str("草稿：");
-            s.push_str(&self.draft);
-        }
-        s
-    }
 }
 
 pub(super) fn worth_log(line: &str) -> bool {
@@ -83,13 +65,6 @@ pub(super) fn draft_clip(text: &str) -> String {
     let mut out = String::from("…");
     out.extend(raw.chars().skip(count - 71));
     out
-}
-
-pub(super) fn run_seen(side: bool, log: &Mutex<RunLog>) -> String {
-    if !side {
-        return String::new();
-    }
-    log.lock().unwrap().snapshot()
 }
 
 pub(super) fn write_log(side: bool, log: &Arc<Mutex<RunLog>>) -> Option<Arc<Mutex<RunLog>>> {

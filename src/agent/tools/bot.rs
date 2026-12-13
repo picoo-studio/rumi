@@ -5,6 +5,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::Tool;
+use crate::prompts::duty::{repository_duty, EMBEDDED_RUMI_DUTY, REPOSITORY_DUTIES};
+use crate::prompts::tools::bot as prompt;
 
 pub struct Bot;
 
@@ -13,17 +15,6 @@ pub struct Bot;
 /// 本体的全文，体量按提示词算，不受身份短文本上限约束。
 const MAX_DISPLAY_NAME_CHARS: usize = 40;
 const MAX_DESCRIPTION_CHARS: usize = 200;
-
-/// 内嵌兜底人格：仓库里的 `bots/rumi/duty.md` 编译进来。盘上文件缺失时用它，
-/// 保证 rumi 不会因为少一个文件就无人格启动。
-pub(crate) const EMBEDDED_RUMI_DUTY: &str = include_str!("../../../bots/rumi/duty.md");
-const REPOSITORY_DUTIES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/bot_duties.rs"));
-
-fn repository_duty(bot: &str) -> Option<&'static str> {
-    REPOSITORY_DUTIES
-        .iter()
-        .find_map(|&(name, duty)| (name == bot).then_some(duty))
-}
 
 fn identity_error(label: &str, value: &str, max: usize) -> Option<String> {
     let chars = value.trim().chars().count();
@@ -112,7 +103,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "管理执行器身份：duty 写职责正文，rules_scope 定 R- 笔记归属。"
+        prompt::DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
@@ -121,13 +112,13 @@ impl Tool for Bot {
             "additionalProperties":false,
             "properties":{
                 "action":{"type":"string","enum":["create","list","get","update","archive"]},
-                "bot":{"type":"string","description":"bot 名"},
+                "bot":{"type":"string","description":prompt::NAME},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
-                "rules_scope":{"type":"string","description":"执行器规则范围：注入同 scope 及全局 R- 笔记；空时使用运行配置或执行器名"},
-                "duty":{"type":"string","description":"职责正文全文，落盘 bots/{bot}/duty.md"},
-                "include_archived":{"type":"boolean","description":"是否包含已归档 bot"},
-                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"返回数量上限"}
+                "rules_scope":{"type":"string","description":prompt::RULES_SCOPE},
+                "duty":{"type":"string","description":prompt::DUTY},
+                "include_archived":{"type":"boolean","description":prompt::INCLUDE_ARCHIVED},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":prompt::LIMIT}
             },
             "required":["action"]
         })
@@ -247,8 +238,8 @@ fn write_duty(data: &Path, bot: &str, text: &str) -> Result<(), String> {
 
 pub(crate) fn sync_duties(data: &Path) {
     #[cfg(unix)]
-    if let Some(source) = repository_bot_root() {
-        if let Err(error) = link_repository_duties(data, &source) {
+    if let Some(repo) = repository_root_for_duties() {
+        if let Err(error) = link_repository_duties(data, &repo) {
             crate::log_err(data, &format!("同步主仓 Bot 职责失败：{error}"));
         }
     }
@@ -260,7 +251,7 @@ pub(crate) fn sync_duties(data: &Path) {
 }
 
 #[cfg(unix)]
-fn repository_bot_root() -> Option<PathBuf> {
+fn repository_root_for_duties() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok();
     crate::client::device::primary_repo(Path::new(env!("CARGO_MANIFEST_DIR")))
         .ok()
@@ -270,17 +261,20 @@ fn repository_bot_root() -> Option<PathBuf> {
                 .map(crate::client::device::resolved_update_repo),
         )
         .find(|repo| {
-            repo.join("bots/rumi/duty.md").is_file()
+            repo.join(crate::prompts::duty::REPOSITORY_DUTY_DIR)
+                .join("rumi/duty.md")
+                .is_file()
                 && std::fs::read_to_string(repo.join("Cargo.toml"))
                     .is_ok_and(|manifest| manifest.lines().any(|line| line == "name = \"rumi\""))
         })
-        .map(|repo| repo.join("bots"))
 }
 
 #[cfg(unix)]
-fn link_repository_duties(data: &Path, source: &Path) -> std::io::Result<()> {
+fn link_repository_duties(data: &Path, repo: &Path) -> std::io::Result<()> {
     use std::fs;
-    let source = fs::canonicalize(source)?;
+    let repo = fs::canonicalize(repo)?;
+    let source = fs::canonicalize(repo.join(crate::prompts::duty::REPOSITORY_DUTY_DIR))?;
+    let legacy = repo.join("bots");
     let target = data.join("bots");
     if fs::canonicalize(&target).ok().as_ref() == Some(&source) {
         return Ok(());
@@ -299,9 +293,10 @@ fn link_repository_duties(data: &Path, source: &Path) -> std::io::Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         }
-        let dir = target.join(name);
-        let result =
-            ensure_local_directory(&dir).and_then(|()| link_duty_file(&from, &dir.join("duty.md")));
+        let dir = target.join(&name);
+        let result = ensure_local_directory(&dir).and_then(|()| {
+            link_duty_file(&from, &dir.join("duty.md"), &legacy.join(name).join("duty.md"))
+        });
         if let Err(error) = result {
             crate::log_err(data, &format!("同步 {} 失败：{error}", dir.display()));
         }
@@ -321,20 +316,33 @@ fn ensure_local_directory(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn link_duty_file(from: &Path, to: &Path) -> std::io::Result<()> {
+fn link_duty_file(from: &Path, to: &Path, legacy: &Path) -> std::io::Result<()> {
     use std::{fs, io, os::unix::fs::symlink};
-    match fs::symlink_metadata(to) {
+    let backup = match fs::symlink_metadata(to) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return symlink(from, to),
         Err(error) => return Err(error),
-        Ok(meta) if meta.is_symlink() && fs::canonicalize(to)? == from => return Ok(()),
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_symlink() => {
+            let target = fs::read_link(to)?;
+            if target == from || fs::canonicalize(to).is_ok_and(|path| path == from) {
+                return Ok(());
+            }
+            if target != legacy {
+                return Err(io::Error::other("已有指向其他位置的软链，未覆盖"));
+            }
+            false
+        }
+        Ok(meta) if meta.is_file() => true,
         Ok(_) => return Err(io::Error::other("已有其他类型或指向其他位置，未覆盖")),
-    }
+    };
     let id = rumi_core::protocol::nid();
     let staged = to.with_file_name(format!(".duty.md.link-{id}"));
     symlink(from, &staged)?;
-    let result = fs::hard_link(to, to.with_file_name(format!("duty.md.local-{id}.bak")))
-        .and_then(|()| fs::rename(&staged, to));
+    let result = if backup {
+        fs::hard_link(to, to.with_file_name(format!("duty.md.local-{id}.bak")))
+    } else {
+        Ok(())
+    }
+    .and_then(|()| fs::rename(&staged, to));
     if result.is_err() {
         let _ = fs::remove_file(staged);
     }
@@ -781,20 +789,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn repository_duty_links_preserve_local_files_and_follow_source_edits() {
+    fn repository_duty_links_migrate_only_legacy_defaults() {
         use std::fs;
+        use std::os::unix::fs::symlink;
         let fixture = temp_dir("link-repository-duties");
         let data = fixture.join("data");
-        let source = fixture.join("repo/bots");
-        for bot in ["copilot", "aide"] {
+        let repo = fixture.join("repo");
+        let source = repo.join(crate::prompts::duty::REPOSITORY_DUTY_DIR);
+        for bot in ["copilot", "aide", "dws"] {
             let dir = source.join(bot);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("duty.md"), format!("仓库 {bot}")).unwrap();
         }
         write_duty(&data, "copilot", "旧本地职责").unwrap();
         write_duty(&data, "custom", "自定义职责").unwrap();
-        link_repository_duties(&data, &source).unwrap();
-        link_repository_duties(&data, &source).unwrap();
+        let legacy = duty_path(&data, "aide");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        symlink(
+            fs::canonicalize(&repo).unwrap().join("bots/aide/duty.md"),
+            &legacy,
+        )
+        .unwrap();
+        let external = fixture.join("external/bots/dws/duty.md");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, "外部职责").unwrap();
+        let dws = duty_path(&data, "dws");
+        fs::create_dir_all(dws.parent().unwrap()).unwrap();
+        symlink(&external, &dws).unwrap();
+        assert!(!legacy.exists());
+        link_repository_duties(&data, &repo).unwrap();
+        link_repository_duties(&data, &repo).unwrap();
         let copilot = duty_path(&data, "copilot");
         let source = fs::canonicalize(&source).unwrap();
         assert_eq!(
@@ -802,6 +826,8 @@ mod tests {
             source.join("copilot/duty.md")
         );
         assert_eq!(read_duty(&data, "aide").as_deref(), Some("仓库 aide"));
+        assert_eq!(fs::read_link(&dws).unwrap(), external);
+        assert_eq!(read_duty(&data, "dws").as_deref(), Some("外部职责"));
         assert_eq!(read_duty(&data, "custom").as_deref(), Some("自定义职责"));
         let backups: Vec<_> = fs::read_dir(copilot.parent().unwrap())
             .unwrap()

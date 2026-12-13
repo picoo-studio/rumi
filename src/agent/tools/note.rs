@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::agent::rule_notes;
+use crate::prompts::tools::note as prompt;
 
 pub struct Note;
 
@@ -1300,7 +1301,7 @@ impl super::Tool for Note {
     }
 
     fn description(&self) -> &'static str {
-        "管理持久笔记和长期规则；一篇到 5KB 就按概念拆篇（禁开「名-续」），写入过 5KB 回执里告警，32KB 硬拒。名字只从 `R-`/`P-`/`A-`/`Archive-` 起头；`P-`/`A-`/`Archive-` 正文写「管什么／现在到哪／下一步」三行。"
+        prompt::DESCRIPTION
     }
 
     fn parameters(&self) -> Value {
@@ -1310,40 +1311,40 @@ impl super::Tool for Note {
                 "action": {
                     "type": "string",
                     "enum": ["write", "edit", "rename", "merge", "delete", "list", "get"],
-                    "description": "操作类型"
+                    "description": prompt::ACTION
                 },
                 "name": {
                     "type": "string",
-                    "description": "笔记名"
+                    "description": prompt::NAME
                 },
                 "new_name": {
                     "type": "string",
-                    "description": "重命名后的笔记名"
+                    "description": prompt::NEW_NAME
                 },
                 "sources": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "合并的源笔记"
+                    "description": prompt::SOURCES
                 },
                 "target": {
                     "type": "string",
-                    "description": "合并后的笔记名"
+                    "description": prompt::TARGET
                 },
                 "content": {
                     "type": "string",
-                    "description": "笔记全文"
+                    "description": prompt::CONTENT
                 },
                 "old_text": {
                     "type": "string",
-                    "description": "要替换的原文"
+                    "description": prompt::OLD_TEXT
                 },
                 "expected_sha256": {
                     "type": "string",
-                    "description": "edit 必填：先 get，原样传入该次回执的 sha256"
+                    "description": prompt::EXPECTED_SHA256
                 },
                 "new_text": {
                     "type": "string",
-                    "description": "替换后的文本"
+                    "description": prompt::NEW_TEXT
                 }
             },
             "required": ["action"]
