@@ -248,7 +248,7 @@ impl Tool for Task {
                     "description":"create: text/assignee_bot/dispatch/acceptance; show/wait: task_id; verify: task_id/receipt/acceptance_result"
                 },
                 "task_id":{"type":"string"},
-                "handoff":{"type":"boolean","description":"异步 create 成功即结束会话轮"},
+                "handoff":{"type":"boolean","description":"true=只回卡号并立即结束；要等结果必须 false"},
                 "text":{"type":"string"},
                 "assignee_bot":{"type":"string","description":"Copilot CLI: copilot"},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":"前置卡号"},
