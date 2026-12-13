@@ -231,7 +231,7 @@ rumi config show
 
 #### 执行命令
 
-Rig 会话能否用 shell 由 `session.allow` 决定；命令仍受硬拒规则限制。旧 `permissions.shell` 子键只校验格式，不授予 shell 权限。
+Rig 会话能否用 shell 由 `permissions.session.allow` 决定；命令仍受硬拒规则限制。升级前请删除 `rumi.config.json` 的 `permissions.shell`（或旧 `permissions.json` 的顶层 `shell`），否则该权限配置会被拒绝。仅在确实需要时，才在对应 `allow` 数组里加入 `"shell"`。
 
 ### 3.3 `rumi.key` —— 三个密钥
 

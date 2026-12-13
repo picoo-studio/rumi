@@ -71,6 +71,38 @@ fn removed_command(command: &str) -> Option<&'static str> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryCommand {
+    Update,
+    ReloadHub,
+    Worktree,
+    Config,
+    Notify,
+    Open,
+    Send,
+    Channel,
+    Device,
+    Service,
+    Removed(&'static str),
+}
+
+pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
+    use EntryCommand::*;
+    Some(match name {
+        "update" => Update,
+        "__reload-hub" => ReloadHub,
+        "worktree" => Worktree,
+        "config" => Config,
+        "notify" => Notify,
+        "open" => Open,
+        "send" => Send,
+        "channel" => Channel,
+        "device" => Device,
+        "service" => Service,
+        _ => Removed(removed_command(name)?),
+    })
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if crate::security::perm::in_task_process() {
@@ -83,38 +115,22 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", version_text());
         return Ok(());
     }
-    if raw.first().map(String::as_str) == Some("update") {
-        return update_entry(&raw[1..]).map_err(Into::into);
-    }
-    if raw.first().map(String::as_str) == Some("__reload-hub") {
-        return crate::update::worker(&raw[1..]).await.map_err(Into::into);
-    }
-    if raw.first().map(String::as_str) == Some("worktree") {
-        return crate::repo_policy::worktree_entry(&raw[1..]);
-    }
-    if raw.first().map(String::as_str) == Some("config") {
-        std::process::exit(crate::cli::config::entry(&raw[1..]));
-    }
-    if raw.first().map(String::as_str) == Some("notify") {
-        return crate::notify::entry(&raw[1..]).await;
-    }
-    if raw.first().map(String::as_str) == Some("open") {
-        return crate::client::term_uri::entry(&raw[1..])
-            .await
-            .map_err(Into::into);
-    }
-    if raw.first().map(String::as_str) == Some("send") {
-        let code = crate::client::send::entry(&raw[1..]).await;
-        std::process::exit(code);
-    }
-    if let Some(message) = raw.first().and_then(|command| removed_command(command)) {
-        return Err(message.into());
-    }
-    match raw.first().map(String::as_str) {
-        Some("channel") => return channel::entry(&raw[1..]).await.map_err(Into::into),
-        Some("device") => std::process::exit(crate::cli::device::entry(&raw[1..]).await),
-        Some("service") => std::process::exit(crate::cli::service::entry(&raw[1..])),
-        _ => {}
+    use EntryCommand::*;
+    if let Some(command) = raw.first().and_then(|name| entry_command(name)) {
+        let args = &raw[1..];
+        return match command {
+            Update => update_entry(args).map_err(Into::into),
+            ReloadHub => crate::update::worker(args).await.map_err(Into::into),
+            Worktree => crate::repo_policy::worktree_entry(args),
+            Config => std::process::exit(crate::cli::config::entry(args)),
+            Notify => crate::notify::entry(args).await,
+            Open => crate::client::term_uri::entry(args).await.map_err(Into::into),
+            Send => std::process::exit(crate::client::send::entry(args).await),
+            Channel => channel::entry(args).await.map_err(Into::into),
+            Device => std::process::exit(crate::cli::device::entry(args).await),
+            Service => std::process::exit(crate::cli::service::entry(args)),
+            Removed(message) => Err(message.into()),
+        };
     }
     let args = parse_args()?;
     if args.help {

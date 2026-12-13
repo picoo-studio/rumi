@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn session_lane_still_denies_legacy_aide_write_tools() {
         let request = json!({"toolName":"send_aide_message"});
-        let denied = perm::reply_in(&Policy::AllowAll, &request, Lane::Session);
+        let denied = perm::reply(&Policy::AllowAll, &request);
         assert!(denied
             .denial
             .as_deref()
@@ -355,7 +355,6 @@ mod tests {
         }
         let denied = Policy::AllowList {
             patterns: vec!["rumi_task".into()],
-            shell: None,
         };
         assert_eq!(
             execute(&fixture.0, &denied, &alice, &list).await.unwrap_err(),

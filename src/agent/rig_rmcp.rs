@@ -535,7 +535,6 @@ mod tests {
             &key.1,
             &crate::security::perm::Policy::AllowList {
                 patterns: vec!["mcp/test/allowed".into()],
-                shell: None,
             },
             &mut HashSet::new(),
             cached.tools,

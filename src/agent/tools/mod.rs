@@ -167,11 +167,9 @@ fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
     };
     let deny = Policy::AllowList {
         patterns: vec!["rumi_task".into()],
-        shell: None,
     };
     let allow = Policy::AllowList {
         patterns: vec!["rumi_task".into(), "rumi_executor".into()],
-        shell: None,
     };
     for kind in ["chat", "foreground"] {
         opts.kind = kind;
@@ -250,7 +248,6 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
     };
     let configured = crate::security::perm::Policy::AllowList {
         patterns: ["rumi_note", "edit"].map(str::to_owned).into(),
-        shell: None,
     };
     for kind in ["chat", "foreground"] {
         assert_eq!(
@@ -312,7 +309,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
 fn task_actions_are_the_only_definitions_on_both_bridges() {
     let policy = crate::security::perm::Policy::AllowList {
         patterns: vec!["rumi_task".to_owned()],
-        shell: None,
     };
     let copilot = advertised_for(&policy);
     let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);
@@ -733,7 +729,7 @@ fn push_coding_tool<T>(
                     );
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
-                        crate::security::perm::reply_in(&current_policy(lane), &request, lane)
+                        crate::security::perm::reply(&current_policy(lane), &request)
                             .denial
                     {
                         return Err(ToolExecutionError::refused(denial));

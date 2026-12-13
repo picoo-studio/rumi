@@ -3009,7 +3009,7 @@ impl Rpc {
                 let policy = perm::load(crate::data_dir(), perm::Lane::Session);
                 match perm::custom_tool_name(params) {
                     Some(name) if policy.allow(name) => {
-                        perm::reply_in(&policy, params, perm::Lane::Session)
+                        perm::reply(&policy, params)
                     }
                     Some(name) => Reply::deny(&format!("工具未获授权: {name}")),
                     None => Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED),
@@ -3532,11 +3532,9 @@ mod tests {
         let access = executor_read::Access::for_turn(&opts).unwrap();
         let denied = crate::security::perm::Policy::AllowList {
             patterns: vec![],
-            shell: None,
         };
         let allowed = crate::security::perm::Policy::AllowList {
             patterns: vec!["rumi_note".into(), "rumi_executor".into()],
-            shell: None,
         };
         for kind in ["chat", "foreground"] {
             opts.kind = kind;

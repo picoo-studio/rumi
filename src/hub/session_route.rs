@@ -171,7 +171,7 @@ impl Direct<'_> {
                 }
                 let policy = perm::load(Some(data), Lane::Session);
                 if let Some(reason) =
-                    perm::reply_in(&policy, &json!({"toolName": "edit"}), Lane::Session).denial
+                    perm::reply(&policy, &json!({"toolName": "edit"})).denial
                 {
                     return Err(reason);
                 }

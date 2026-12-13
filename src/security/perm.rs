@@ -2,8 +2,8 @@
 //! `permission.requested`），这里决定放行还是拒绝。
 //!
 //! 白名单优先读 `{data}/rumi.config.json` 的 `permissions` 节，没有这一节才读
-//! `{data}/permissions.json`。两处都没有时与以前一样全部放行；配置在，就只放行
-//! 对应 lane 的 `allow`，未覆盖时沿用共享 `allow`。坏掉的策略拒绝该 lane 的工具。
+//! `{data}/permissions.json`。没有配置时会话使用安全默认名单，任务不加名单限制。
+//! 有配置时使用对应 lane 的 `allow`，未覆盖时沿用共享 `allow`。无效配置拒绝授权。
 
 use std::path::Path;
 
@@ -38,14 +38,6 @@ const LEGACY_AIDE_MCP_TOOLS: [&str; 8] = [
     "watch_aide_session",
     "unwatch_aide_session",
 ];
-
-/// `permissions` 节里的 `shell` 子键：会话 lane 能在 shell 里跑什么。
-/// `commands` 比「命令名＋子命令」前缀，`scripts` 比完整命令行（限仓内 `scripts/` 下的文件）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShellAllow {
-    pub commands: Vec<String>,
-    pub scripts: Vec<String>,
-}
 
 /// 判据随 lane 分档：任务 lane 与会话 lane 都先过黑名单（与本轮之前一字不差）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +77,6 @@ pub enum Policy {
     AllowAll,
     AllowList {
         patterns: Vec<String>,
-        /// `permissions.shell` 子键。缺省不影响 lane 判定；只作为配置项保留。
-        shell: Option<ShellAllow>,
     },
     /// 文件在，但读不了或不是约定的形状。拒绝全部。
     Broken {
@@ -144,7 +134,6 @@ fn default_for_lane(lane: Lane) -> Policy {
             patterns: ["read", "search", "list", "rumi_task", "rumi_executor"]
                 .map(str::to_owned)
                 .into(),
-            shell: None,
         },
     }
 }
@@ -153,24 +142,13 @@ fn default_for_lane(lane: Lane) -> Policy {
 pub fn describe(policy: &Policy) -> String {
     match policy {
         Policy::AllowAll => {
-            "未配置工具白名单（permissions 节或 permissions.json），工具调用全部放行（与以前相同）"
-                .into()
+            "不限制工具名称；硬拒规则仍生效".into()
         }
         Policy::AllowList { patterns, .. } if patterns.is_empty() => {
             "permissions.json 允许名单是空的，工具调用全部拒绝".into()
         }
-        Policy::AllowList { patterns, shell } => {
-            let mut line = format!("permissions.json 只放行：{}", patterns.join("、"));
-            if let Some(shell) = shell {
-                line.push_str(&format!(
-                    "；会话 lane 的 shell 白名单：commands {} 条（{}）、scripts {} 条（{}）",
-                    shell.commands.len(),
-                    joined_or_none(&shell.commands),
-                    shell.scripts.len(),
-                    joined_or_none(&shell.scripts)
-                ));
-            }
-            line
+        Policy::AllowList { patterns } => {
+            format!("工具允许名单：{}", patterns.join("、"))
         }
         Policy::Broken { message } => {
             format!("permissions.json 无效，工具调用全部拒绝：{message}")
@@ -259,12 +237,15 @@ fn section_policy(value: &Value, lane: Lane) -> Policy {
 }
 
 fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
+    if let Some(policy) = obsolete_shell_policy(value) {
+        return policy;
+    }
     let Some(root) = value.as_object() else {
         return parse_value(value);
     };
     if let Some(key) = root
         .keys()
-        .find(|key| !matches!(key.as_str(), "allow" | "shell" | "session" | "task"))
+        .find(|key| !matches!(key.as_str(), "allow" | "session" | "task"))
     {
         return Policy::Broken {
             message: format!("未知字段 {key}"),
@@ -289,7 +270,7 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
             message: format!("{key} 必须是仅含 allow 字符串数组的对象"),
         };
     };
-    parse_allow(allow, root.get("shell"))
+    parse_allow(allow)
 }
 
 fn load_file(path: &Path, lane: Lane) -> Policy {
@@ -322,17 +303,11 @@ pub struct Reply {
 }
 
 /// 看一次权限请求（RPC params，或 `permission.requested` 事件）该不该放行。
-/// 任务 lane 口径：只过黑名单，与本轮之前一字不差。
+/// 硬拒优先，再检查调用方按 lane 载入的工具名单。
 pub fn reply(policy: &Policy, request: &Value) -> Reply {
-    reply_in(policy, request, Lane::Task)
-}
-
-/// 带 lane 作用域的判定。判序固定：先黑名单，再工具名 allow 名单——黑名单永远优先。
-pub fn reply_in(policy: &Policy, request: &Value, lane: Lane) -> Reply {
     if let Some(message) = hard_denial(request) {
         return Reply::deny(&message);
     }
-    let _ = lane;
     match policy {
         Policy::AllowAll => Reply::allow(),
         Policy::Broken { message } => {
@@ -419,12 +394,23 @@ fn shell_denial(command: &str, depth: usize) -> Option<String> {
 }
 
 fn command_denial(tokens: &[String]) -> Option<String> {
-    if tokens
-        .first()
-        .is_some_and(|token| command_name(token) == "rumi")
-        && first_rumi_subcommand(tokens).is_some_and(|index| tokens[index] == "channel")
-    {
-        return Some("已拒绝 shell：rumi channel 仅供人工通道维护".into());
+    use crate::cli::{entry_command, EntryCommand};
+
+    if tokens.first().is_some_and(|token| command_name(token) == "rumi") {
+        if let Some(index) = first_rumi_subcommand(tokens) {
+            match entry_command(&tokens[index]) {
+                Some(EntryCommand::Channel) => {
+                    return Some("已拒绝 shell：rumi channel 仅供人工通道维护".into());
+                }
+                Some(EntryCommand::Config) if !rumi_help_flag(tokens) => {
+                    return Some("已拒绝 shell：rumi config 仅供人工配置维护".into());
+                }
+                Some(EntryCommand::Notify) if !rumi_help_flag(tokens) => {
+                    return Some("已拒绝 shell：rumi notify 仅供人工通知维护".into());
+                }
+                _ => {}
+            }
+        }
     }
     if launches_rumi_tui(tokens) {
         return Some("已拒绝 shell：任务执行者不得拉起 TUI（rumi 交互界面）".into());
@@ -559,30 +545,15 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
     {
         return false;
     }
-    let subcommand = first_rumi_subcommand(tokens).map(|index| tokens[index].as_str());
-    !matches!(
-        subcommand,
-        Some(
-            "serve"
-                | "runner"
-                | "update"
-                | "worktree"
-                | "open"
-                | "send"
-                | "aide"
-                | "cron"
-                | "task"
-                | "device"
-                | "service"
-                | "jobs"
-                | "log"
-                | "agent"
-                | "help"
-        )
-    )
+    first_rumi_subcommand(tokens).is_none_or(|index| {
+        let name = tokens[index].as_str();
+        !matches!(name, "serve" | "runner") && crate::cli::entry_command(name).is_none()
+    })
 }
 
 fn touches_local_hub_restart(tokens: &[String]) -> bool {
+    use crate::cli::{entry_command, EntryCommand};
+
     if tokens.is_empty() {
         return false;
     }
@@ -600,6 +571,10 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
     if command_name(&tokens[0]) != "rumi" {
         return false;
     }
+    let index = first_rumi_subcommand(tokens);
+    if index.is_some_and(|index| entry_command(&tokens[index]) == Some(EntryCommand::ReloadHub)) {
+        return true;
+    }
     if rumi_help_flag(tokens) {
         return false;
     }
@@ -609,13 +584,13 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
     {
         return true;
     }
-    let Some(index) = first_rumi_subcommand(tokens) else {
+    let Some(index) = index else {
         return false;
     };
-    match tokens[index].as_str() {
-        "serve" | "update" => true,
-        "service" => tokens.get(index + 1).map(String::as_str) != Some("status"),
-        _ => false,
+    match entry_command(&tokens[index]) {
+        Some(EntryCommand::Update) => true,
+        Some(EntryCommand::Service) => tokens.get(index + 1).map(String::as_str) != Some("status"),
+        _ => tokens[index] == "serve",
     }
 }
 
@@ -788,6 +763,9 @@ fn parse_config(text: &str) -> Policy {
 
 /// 解析一份配置值：`{\"allow\": [...]}` 或裸数组。来源不同，判法只有这一套。
 fn parse_value(value: &Value) -> Policy {
+    if let Some(policy) = obsolete_shell_policy(value) {
+        return policy;
+    }
     let allow = if let Some(arr) = value.as_array() {
         arr
     } else if let Some(obj) = value.as_object() {
@@ -811,10 +789,16 @@ fn parse_value(value: &Value) -> Policy {
             message: "需要 {\"allow\": [...]} 或字符串数组".into(),
         };
     };
-    parse_allow(allow, value.get("shell"))
+    parse_allow(allow)
 }
 
-fn parse_allow(allow: &[Value], shell: Option<&Value>) -> Policy {
+fn obsolete_shell_policy(value: &Value) -> Option<Policy> {
+    value.get("shell").map(|_| Policy::Broken {
+        message: "旧 shell 配置已移除，请删除该字段，按需在 allow 数组中显式加入 shell".into(),
+    })
+}
+
+fn parse_allow(allow: &[Value]) -> Policy {
     let mut patterns = Vec::new();
     for item in allow {
         let Some(s) = item.as_str() else {
@@ -843,61 +827,7 @@ fn parse_allow(allow: &[Value], shell: Option<&Value>) -> Policy {
             message: "allow 超过 64 条".into(),
         };
     }
-    let shell = match shell
-        .filter(|value| !value.is_null())
-        .map(parse_shell_allow)
-    {
-        Some(Ok(parsed)) => Some(parsed),
-        Some(Err(message)) => return Policy::Broken { message },
-        None => None,
-    };
-    Policy::AllowList { patterns, shell }
-}
-
-/// `permissions.shell`：形状写坏就整份判无效（工具全部拒绝），不退回全放行。
-fn parse_shell_allow(value: &Value) -> Result<ShellAllow, String> {
-    let Some(map) = value.as_object() else {
-        return Err("shell 必须是对象，形如 {\"commands\": [...], \"scripts\": [...]}".into());
-    };
-    Ok(ShellAllow {
-        commands: shell_list(map, "commands")?,
-        scripts: shell_list(map, "scripts")?,
-    })
-}
-
-fn shell_list(map: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
-    let Some(value) = map.get(key) else {
-        return Ok(Vec::new());
-    };
-    let Some(items) = value.as_array() else {
-        return Err(format!("shell.{key} 必须是字符串数组"));
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let Some(text) = item.as_str() else {
-            return Err(format!("shell.{key} 里只能写字符串"));
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        if text.chars().count() > MAX_RULE_CHARS {
-            return Err(format!("shell.{key} 的单条命令超过 128 个字符"));
-        }
-        out.push(text.to_string());
-    }
-    if out.len() > MAX_RULES {
-        return Err(format!("shell.{key} 超过 64 条"));
-    }
-    Ok(out)
-}
-
-fn joined_or_none(items: &[String]) -> String {
-    if items.is_empty() {
-        "无".into()
-    } else {
-        items.join("、")
-    }
+    Policy::AllowList { patterns }
 }
 
 struct Seen {
@@ -1092,7 +1022,7 @@ mod tests {
         dir
     }
 
-    /// 合并文件的 permissions 节生效；缺这一节也缺 permissions.json 时仍是全放行；
+    /// 合并文件的 permissions 节优先；两处都未配置时使用各 lane 的默认值。
     /// 这一节写坏了照样全部拒绝，报错指到节名。
     #[test]
     fn permissions_section_governs_policy() {
@@ -1103,9 +1033,8 @@ mod tests {
         )
         .expect("写配置");
         match load(Some(&dir), Lane::Task) {
-            Policy::AllowList { patterns, shell } => {
+            Policy::AllowList { patterns } => {
                 assert_eq!(patterns.len(), 2);
-                assert!(shell.is_none());
             }
             _ => panic!("期望读合并文件的 permissions 节"),
         }
@@ -1201,15 +1130,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// `permissions.shell` 的示例：commands 比命令名与子命令，scripts 比完整命令行。
     fn session_policy() -> Policy {
-        parse_value(&json!({
-            "allow": ["read", "shell"],
-            "shell": {
-                "commands": ["git status", "git log", "ls", "head", "wc"],
-                "scripts": ["python3 scripts/mcp-probe.py"]
-            }
-        }))
+        parse_value(&json!({"allow": ["read", "shell"]}))
     }
 
     fn shell_request(command: &str) -> Value {
@@ -1217,7 +1139,24 @@ mod tests {
     }
 
     fn session_denial(policy: &Policy, command: &str) -> Option<String> {
-        reply_in(policy, &shell_request(command), Lane::Session).denial
+        reply(policy, &shell_request(command)).denial
+    }
+
+    #[test]
+    fn cli_dispatch_and_permission_checks_share_command_classification() {
+        for command in ["rumi prefs", "rumi worktree --help", "rumi service status"] {
+            assert!(reply(&Policy::AllowAll, &shell_request(command)).denial.is_none(), "{command}");
+        }
+        for (command, reason) in [
+            ("rumi --data /tmp", "不得拉起 TUI"),
+            ("rumi channel aide", "仅供人工通道维护"),
+            ("rumi config migrate", "仅供人工配置维护"),
+            ("rumi notify test", "仅供人工通知维护"),
+            ("rumi __reload-hub", "禁止本地 hub 重启"),
+        ] {
+            let denial = reply(&Policy::AllowAll, &shell_request(command)).denial.unwrap();
+            assert!(denial.contains(reason), "{command}: {denial}");
+        }
     }
 
     /// 会话 lane 有 shell 权限时，命令不再按 permissions.shell 的 commands/scripts 白名单逐条校验。
@@ -1349,52 +1288,35 @@ mod tests {
         assert!(all.allow("shell"));
     }
 
-    /// `shell` 子键形状写坏＝整份 permissions 判无效，工具全部拒绝，不退回全放行。
     #[test]
-    fn broken_shell_subkey_rejects_everything() {
-        let long = format!("git {}", "a".repeat(200));
-        let many: Vec<String> = (0..65).map(|index| format!("cmd{index}")).collect();
-        let cases = [
-            json!({"allow": ["shell"], "shell": ["git status"]}),
-            json!({"allow": ["shell"], "shell": {"commands": "git status"}}),
-            json!({"allow": ["shell"], "shell": {"scripts": [1, 2]}}),
-            json!({"allow": ["shell"], "shell": {"commands": [long]}}),
-            json!({"allow": ["shell"], "shell": {"commands": many}}),
-        ];
-        for raw in cases {
-            match parse_value(&raw) {
-                Policy::Broken { message } => assert!(message.contains("shell"), "{message}"),
-                other => panic!("写坏的 shell 子键应判无效：{other:?}"),
-            }
-        }
-        let dir = temp_dir("shellbroken");
+    fn obsolete_shell_config_fails_closed_with_migration_guidance() {
+        let dir = temp_dir("obsolete-shell");
         std::fs::write(
-            dir.join("rumi.config.json"),
-            r#"{"permissions":{"allow":["read"],"shell":{"commands":"git status"}}}"#,
+            dir.join(FILE_NAME),
+            r#"{"allow":["shell"],"shell":{"commands":["git status"]}}"#,
         )
-        .expect("写配置");
-        let policy = load(Some(&dir), Lane::Task);
-        match &policy {
-            Policy::Broken { message } => {
-                assert!(message.contains("permissions 节"), "{message}");
-                assert!(message.contains("shell"), "{message}");
+        .unwrap();
+        let check = || {
+            for lane in [Lane::Session, Lane::Task] {
+                let policy = load(Some(&dir), lane);
+                assert!(!policy.allow("shell"));
+                assert!(describe(&policy).contains("旧 shell 配置已移除"));
             }
-            other => panic!("写坏的 shell 应整份判无效：{other:?}"),
-        }
-        let denial = reply(&policy, &shell_request("git status"))
-            .denial
-            .expect("坏配置应全部拒绝");
-        assert!(denial.contains("permissions"), "{denial}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `describe()` 要能看出白名单内容，配置生效与否一眼可辨。
-    #[test]
-    fn describe_reports_shell_whitelist() {
-        let line = describe(&session_policy());
-        assert!(line.contains("git status"), "{line}");
-        assert!(line.contains("python3 scripts/mcp-probe.py"), "{line}");
-        assert!(line.contains("commands 5 条"), "{line}");
-        assert!(line.contains("scripts 1 条"), "{line}");
+        };
+        check();
+        std::fs::write(
+            dir.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"session":{"allow":["shell"]},"task":{"allow":["shell"]},"shell":{}}}"#,
+        )
+        .unwrap();
+        check();
+        std::fs::write(
+            dir.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"session":{"allow":["shell"]},"task":{"allow":[]}}}"#,
+        )
+        .unwrap();
+        assert!(load(Some(&dir), Lane::Session).allow("shell"));
+        assert!(!load(Some(&dir), Lane::Task).allow("shell"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
