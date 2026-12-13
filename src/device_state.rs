@@ -52,6 +52,11 @@ pub(crate) fn release_path(repo: &Path) -> Result<PathBuf, String> {
         .join(format!("rumi{}", std::env::consts::EXE_SUFFIX)))
 }
 
+pub(crate) fn release_version(path: &Path) -> Result<String, String> {
+    let exe = path.to_str().ok_or("release 路径不是 UTF-8")?;
+    capture(path.parent().unwrap_or(Path::new(".")), exe, &["--version"])
+}
+
 fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
     let mtime_ms = read_value(
         errors,
@@ -64,18 +69,7 @@ fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
                     .map_err(|error| error.to_string())
             }),
     );
-    let version = if mtime_ms.is_some() {
-        read_value(
-            errors,
-            path.to_str()
-                .ok_or("release 路径不是 UTF-8".into())
-                .and_then(|exe| {
-                    capture(path.parent().unwrap_or(Path::new(".")), exe, &["--version"])
-                }),
-        )
-    } else {
-        None
-    };
+    let version = mtime_ms.and_then(|_| read_value(errors, release_version(path)));
     let sha = version.as_deref().and_then(|version| {
         read_value(
             errors,

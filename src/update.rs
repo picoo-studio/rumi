@@ -195,43 +195,50 @@ fn build_and_install(
     options: UpdateOptions,
 ) -> Result<String, String> {
     crate::client::device::build_fetched_main(repo, sha)?;
-    let deployment = crate::device_state::collect_at(data, repo);
-    if !deployment.errors.is_empty() {
-        return Err(format!(
-            "更新状态采集不完整：{}",
-            deployment.errors.join("；")
-        ));
-    }
-    let head = deployment
-        .repository
-        .head
-        .as_deref()
-        .ok_or("缺少源码 HEAD")?;
-    if head != sha {
-        return Err("构建期间源码 HEAD 已变化，未安装或重启".into());
-    }
-    let release_sha = deployment
-        .release
-        .sha
-        .as_deref()
-        .ok_or("缺少 release sha")?;
-    if !crate::client::device::runtime_matches_target(release_sha, head) {
-        return Err("release 与源码 HEAD 不一致，未重启任何进程".into());
-    }
-    let binary = Path::new(&deployment.release.path);
+    let (binary, deployment) = if options.restart {
+        let deployment = crate::device_state::collect_at(data, repo);
+        if !deployment.errors.is_empty() {
+            return Err(format!(
+                "更新状态采集不完整：{}",
+                deployment.errors.join("；")
+            ));
+        }
+        validate_install_commit(
+            sha,
+            deployment
+                .repository
+                .head
+                .as_deref()
+                .ok_or("缺少源码 HEAD")?,
+            deployment
+                .release
+                .sha
+                .as_deref()
+                .ok_or("缺少 release sha")?,
+        )?;
+        (PathBuf::from(&deployment.release.path), Some(deployment))
+    } else {
+        let binary = crate::device_state::release_path(repo)?;
+        let version = crate::device_state::release_version(&binary)?;
+        let release_sha =
+            crate::client::device::extract_build_commit(&version).ok_or("release 版本缺少 sha")?;
+        let head = crate::client::device::source_head_sha(repo)?;
+        validate_install_commit(sha, &head, &release_sha)?;
+        (binary, None)
+    };
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
     let target = resolve_install_target(
         &current,
         std::env::var_os("PATH").as_deref(),
         std::ffi::OsStr::new(RUMI_BIN_NAME),
-        binary,
+        &binary,
     )?;
-    install_binary(binary, &target)?;
+    install_binary(&binary, &target)?;
     let mut message = format!("已安装新版本（{}），重启后生效", short_sha(sha));
-    if options.restart {
+    if let Some(deployment) = deployment {
         let processes = crate::client::device::collect_runtime_processes(data)?;
-        let restarted = crate::cli::restart_outdated_runners(&processes, binary, &deployment)?;
-        let hub = restart_outdated_hub(data, binary)?;
+        let restarted = crate::cli::restart_outdated_runners(&processes, &binary, &deployment)?;
+        let hub = restart_outdated_hub(data, &binary)?;
         message = format!(
             "已安装新版本（{}），runner 重启 {} 个，hub={hub}",
             short_sha(sha),
@@ -239,6 +246,28 @@ fn build_and_install(
         );
     }
     Ok(message)
+}
+
+fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Result<(), String> {
+    if head != expected {
+        return Err("构建期间源码 HEAD 已变化，未安装或重启".into());
+    }
+    if !crate::client::device::runtime_matches_target(release_sha, head) {
+        return Err("release 与源码 HEAD 不一致，未安装或重启".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn installation_requires_both_source_and_binary_to_match_the_fetched_commit() {
+        let fetched = "1234567890abcdef1234567890abcdef12345678";
+        let moved = "1234567890abcdef1234567890abcdef12345679";
+        assert!(super::validate_install_commit(fetched, fetched, "1234567").is_ok());
+        assert!(super::validate_install_commit(fetched, moved, "1234567").is_err());
+        assert!(super::validate_install_commit(fetched, fetched, "fedcba0").is_err());
+    }
 }
 
 pub(crate) fn reload(

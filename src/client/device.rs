@@ -184,7 +184,7 @@ pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> boo
     !runtime.is_empty() && !target.is_empty() && sha_prefix_matches(runtime, target)
 }
 
-fn source_head_sha(cwd: &Path) -> Result<String, String> {
+pub(crate) fn source_head_sha(cwd: &Path) -> Result<String, String> {
     let output = run_capture(cwd, "git", &["rev-parse", "--verify", "HEAD"])?;
     if !output.status.success() {
         return Err(format!("读取源码提交失败：{}", output.status));
