@@ -5,7 +5,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::tools::note;
-use crate::dispatch_log::cron::{CronDef, CronRun, LessonCandidate, RunStatus, Trigger, Watch};
+use crate::dispatch_log::cron::{
+    CronDef, CronRun, LessonCandidate, LessonRecheck, LessonVerdict, RunStatus, Trigger, Watch,
+};
 use crate::dispatch_log::{control, task};
 use crate::sha256_hex;
 
@@ -127,6 +129,14 @@ enum Kind {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RecheckReport {
+    signature: String,
+    verdict: LessonVerdict,
+    evidence: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Report {
     kind: Kind,
     reason: String,
@@ -136,12 +146,19 @@ struct Report {
     note: Option<String>,
     #[serde(default)]
     lessons: Vec<LessonCandidate>,
+    #[serde(default)]
+    lesson_rechecks: Vec<RecheckReport>,
 }
 
 pub(super) struct Settlement {
     pub(super) status: RunStatus,
     pub(super) reason: String,
     pub(super) lessons: Vec<LessonCandidate>,
+    pub(super) lesson_rechecks: Vec<LessonRecheck>,
+}
+
+fn short_line(field: &str) -> bool {
+    !field.trim().is_empty() && field.len() <= 400 && !field.chars().any(char::is_control)
 }
 
 fn validate_lessons(run: &CronRun, report: &Report) -> Result<(), String> {
@@ -163,12 +180,45 @@ fn validate_lessons(run: &CronRun, report: &Report) -> Result<(), String> {
             return Err("候选经验必须引用本轮完整去重键，且不能重复".into());
         }
         for field in [&lesson.applies_when, &lesson.recommendation, &lesson.verify] {
-            if field.trim().is_empty() || field.len() > 400 || field.chars().any(char::is_control) {
+            if !short_line(field) {
                 return Err("候选经验的适用条件、建议、复验方法必须各为一行，1–400 字节".into());
             }
         }
     }
     Ok(())
+}
+
+fn build_rechecks(run: &CronRun, report: &Report) -> Result<Vec<LessonRecheck>, String> {
+    if report.lesson_rechecks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if run.trigger == Trigger::Dry || !matches!(report.kind, Kind::Checked | Kind::Progress) {
+        return Err("只有正式完成的自愈核对可以提交经验复验".into());
+    }
+    let mut seen = BTreeSet::new();
+    report
+        .lesson_rechecks
+        .iter()
+        .map(|recheck| {
+            let source_run = run
+                .lesson_sources
+                .get(&recheck.signature)
+                .filter(|_| run.sigs.contains(&recheck.signature))
+                .ok_or("经验复验必须引用本轮有召回候选的完整去重键")?;
+            if !seen.insert(&recheck.signature) {
+                return Err("同一签名的经验复验不能重复".into());
+            }
+            if !short_line(&recheck.evidence) {
+                return Err("经验复验依据必须为一行，1–400 字节".into());
+            }
+            Ok(LessonRecheck {
+                signature: recheck.signature.clone(),
+                source_run: source_run.clone(),
+                verdict: recheck.verdict,
+                evidence: recheck.evidence.trim().to_string(),
+            })
+        })
+        .collect()
 }
 
 pub(super) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlement, String> {
@@ -193,6 +243,7 @@ pub(super) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
         return Err("定时结论缺少有效的结论、证据或下一步".into());
     }
     validate_lessons(run, &report)?;
+    let lesson_rechecks = build_rechecks(run, &report)?;
     let mut receipt = String::new();
     let status = match (report.kind, report.task_id, report.note) {
         (Kind::Checked, None, None) => RunStatus::Checked,
@@ -235,12 +286,41 @@ pub(super) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
         status,
         reason,
         lessons: report.lessons,
+        lesson_rechecks,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_rejects_unrecalled_keys_and_model_selected_sources() {
+        let run = CronRun {
+            sigs: vec!["sig@repeat".into(), "other".into()],
+            lesson_sources: BTreeMap::from([("sig@repeat".into(), "source-run".into())]),
+            ..Default::default()
+        };
+        let candidate =
+            json!({"signature":"sig@repeat","verdict":"inconclusive","evidence":"缺少对照"});
+        let mut unrecalled = candidate.clone();
+        unrecalled["signature"] = json!("other");
+        let mut replaced_source = candidate.clone();
+        replaced_source["source_run"] = json!("invented");
+        for (rechecks, expected) in [
+            (json!([unrecalled]), "有召回候选"),
+            (json!([candidate, candidate]), "不能重复"),
+            (json!([replaced_source]), "unknown field"),
+        ] {
+            let body = json!({
+                "kind":"checked","reason":"结论","evidence":"依据","lesson_rechecks":rechecks
+            });
+            let error = settle(Path::new("."), &run, &body.to_string())
+                .err()
+                .unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 
     #[test]
     fn candidate_requires_a_completed_non_dry_review_and_its_exact_key() {

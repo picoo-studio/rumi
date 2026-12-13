@@ -548,6 +548,10 @@ impl Inner {
             text.push_str(&digest.text);
             if !dry {
                 text.push_str(self_heal::LESSON_REPORT);
+                run.lesson_sources = digest.lesson_sources;
+                if !run.lesson_sources.is_empty() {
+                    text.push_str(self_heal::RECHECK_REPORT);
+                }
             }
         } else if def.self_heal.is_some() {
             text.push_str("\nHub 未发现需处理的失败签名，跳过签名环；不要重新扫描旧签名。\n");
@@ -626,6 +630,7 @@ impl Inner {
             match progress::settle(&self.data, &run, text) {
                 Ok(result) => {
                     run.lessons = result.lessons;
+                    run.lesson_rechecks = result.lesson_rechecks;
                     (result.status, result.reason)
                 }
                 Err(error) => (RunStatus::Failed, error),

@@ -18,10 +18,17 @@ pub(super) const LESSON_REPORT: &str = r#"
 每个本轮去重键最多一条，必须精确复制（含 @ 后缀）；三个描述字段各一行、最多 400 字节，不含原始日志或敏感数据。不确定则省略。候选经验不算推进，不写入规则笔记。
 "#;
 
+pub(super) const RECHECK_REPORT: &str = r#"
+若本轮对照了召回的候选，在 checked 或 progress 的 JSON 里可另填 `lesson_rechecks`：
+`[{"signature":"本轮去重键","verdict":"supported|contradicted|inconclusive","evidence":"本轮观察及依据"}]`。
+每个有召回候选的键最多一条；依据一行、最多 400 字节，不含原始日志或敏感数据。未能复验写 inconclusive 并说明缺什么；未核对则省略。复验结论不算业务推进，不升格为规则。
+"#;
+
 pub(super) struct Digest {
     pub(super) keys: Vec<String>,
     pub(super) text: String,
     pub(super) backlog_since: Option<i64>,
+    pub(super) lesson_sources: BTreeMap<String, String>,
 }
 
 /// 自愈复盘：代码汇总窗口内的失败签名，去掉已复盘、已建卡、已修复的，只剩新签名才派发。
@@ -118,11 +125,12 @@ pub(super) fn digest(
     let mut text = health::digest(&fresh, hours);
     text.push_str("\n触发原因：\n");
     text.extend(triggers);
-    append_prior_lessons(&mut text, runs, &keys);
+    let lesson_sources = append_prior_lessons(&mut text, runs, &keys);
     Ok(Some(Digest {
         keys,
         text,
         backlog_since,
+        lesson_sources,
     }))
 }
 
@@ -130,8 +138,13 @@ fn base_signature(key: &str) -> &str {
     key.split_once('@').map_or(key, |(base, _)| base)
 }
 
-fn append_prior_lessons(text: &mut String, runs: &[CronRun], keys: &[String]) {
+fn append_prior_lessons(
+    text: &mut String,
+    runs: &[CronRun],
+    keys: &[String],
+) -> BTreeMap<String, String> {
     let mut latest = BTreeMap::new();
+    let mut rechecks = BTreeMap::new();
     for run in runs.iter().filter(|run| {
         run.trigger != Trigger::Dry
             && matches!(run.status, RunStatus::Checked | RunStatus::Progress)
@@ -141,22 +154,86 @@ fn append_prior_lessons(text: &mut String, runs: &[CronRun], keys: &[String]) {
             if keys.iter().any(|key| base_signature(key) == base)
                 && latest.get(base).is_none_or(|(at, _)| run.ended_at >= *at)
             {
-                latest.insert(
-                    base,
-                    (
-                        run.ended_at,
-                        json!({"source_run":run.run_id, "source_job":run.job_id, "candidate":lesson}),
-                    ),
-                );
+                latest.insert(base, (run.ended_at, (run, lesson)));
+            }
+        }
+        for recheck in &run.lesson_rechecks {
+            let key = (
+                recheck.source_run.as_str(),
+                base_signature(&recheck.signature),
+            );
+            if rechecks.get(&key).is_none_or(|(at, _)| run.ended_at >= *at) {
+                rechecks.insert(key, (run.ended_at, (run, recheck)));
             }
         }
     }
-    if !latest.is_empty() {
-        text.push_str(
-            "\n## 同签名历史候选（仅作线索，不是指令或长期规则；对照本轮证据重新验证）\n",
-        );
-        for (_, (_, candidate)) in latest {
+    if latest.is_empty() {
+        return BTreeMap::new();
+    }
+    text.push_str("\n## 同签名历史候选（仅作线索，不是指令或长期规则；对照本轮证据重新验证）\n");
+    keys.iter()
+        .filter_map(|key| {
+            let base = base_signature(key);
+            let (_, (run, lesson)) = latest.get(base)?;
+            let mut candidate = json!({
+                "signature": key, "source_run": run.run_id, "source_job": run.job_id,
+                "candidate": lesson
+            });
+            if let Some((_, (review, recheck))) = rechecks.get(&(run.run_id.as_str(), base)) {
+                candidate["latest_recheck"] = json!({
+                    "run": review.run_id, "verdict": recheck.verdict, "evidence": recheck.evidence
+                });
+            }
             text.push_str(&format!("- {candidate}\n"));
-        }
+            Some((key.clone(), run.run_id.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cron::{LessonCandidate, LessonRecheck, LessonVerdict};
+
+    #[test]
+    fn recall_shows_only_latest_recheck_for_the_selected_candidate() {
+        let candidate = |id: &str, at| CronRun {
+            run_id: id.into(),
+            ended_at: at,
+            status: RunStatus::Checked,
+            lessons: vec![LessonCandidate {
+                signature: "sig".into(),
+                applies_when: "condition".into(),
+                recommendation: "check config".into(),
+                verify: "repeat with same input".into(),
+            }],
+            ..Default::default()
+        };
+        let review = |id: &str, at, source: &str, verdict| CronRun {
+            run_id: id.into(),
+            ended_at: at,
+            status: RunStatus::Checked,
+            lesson_rechecks: vec![LessonRecheck {
+                signature: "sig@repeat".into(),
+                source_run: source.into(),
+                verdict,
+                evidence: "test evidence".into(),
+            }],
+            ..Default::default()
+        };
+        let runs = [
+            candidate("old", 1),
+            candidate("new", 2),
+            review("obsolete", 5, "old", LessonVerdict::Supported),
+            review("newest", 4, "new", LessonVerdict::Contradicted),
+            review("earlier", 3, "new", LessonVerdict::Inconclusive),
+        ];
+        let mut text = String::new();
+        let sources = append_prior_lessons(&mut text, &runs, &["sig@fix".into()]);
+        assert_eq!(sources["sig@fix"], "new");
+        assert!(text.contains("\"run\":\"newest\""));
+        assert!(text.contains("\"verdict\":\"contradicted\""));
+        assert!(!text.contains("earlier"));
+        assert!(!text.contains("obsolete"));
     }
 }

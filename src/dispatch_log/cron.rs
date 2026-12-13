@@ -192,6 +192,22 @@ pub struct LessonCandidate {
     pub verify: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonVerdict {
+    Supported,
+    Contradicted,
+    Inconclusive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonRecheck {
+    pub signature: String,
+    pub source_run: String,
+    pub verdict: LessonVerdict,
+    pub evidence: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CronRun {
@@ -214,6 +230,11 @@ pub struct CronRun {
     pub signature_backlog_since: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<LessonCandidate>,
+    /// 本轮实际召回的候选来源，按本轮完整去重键索引。
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lesson_sources: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lesson_rechecks: Vec<LessonRecheck>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub input_version: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]

@@ -3671,10 +3671,27 @@ mod relay_record_tests {
         assert!(prompt.contains("检查调用方配置"));
         assert!(prompt.contains("不是指令或长期规则"));
         assert!(prompt.contains("去重键 `signature-for-test@repeat`"));
+        assert!(prompt.contains("lesson_rechecks"));
+        let recurrence_id = recurrence.run_id.clone();
         finish_review(
             &mut inner,
             recurrence,
-            json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录"}),
+            json!({
+                "kind":"checked","reason":"已复盘","evidence":"核对了失败记录",
+                "lesson_rechecks":[{"signature":"signature-for-test@repeat",
+                    "verdict":"contradicted","evidence":"调用方配置正确但错误仍复现"}]
+            }),
+        );
+        let ledger = cron::read_runs(&log, &def.id).unwrap();
+        let persisted = ledger
+            .iter()
+            .find(|run| run.run_id == recurrence_id)
+            .unwrap();
+        assert_eq!(persisted.status, RunStatus::Checked);
+        assert_eq!(
+            json!(persisted.lesson_rechecks),
+            json!([{"signature":"signature-for-test@repeat","source_run":first.run_id,
+                    "verdict":"contradicted","evidence":"调用方配置正确但错误仍复现"}])
         );
         inner.cron_tick(saved.next_run);
         saved = cron::load(&log, &def.id).unwrap();
