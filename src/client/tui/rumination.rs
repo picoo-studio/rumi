@@ -13,7 +13,9 @@ use ratatui::{
     widgets::{canvas, Block, BorderType, Clear, Paragraph, Wrap},
     Frame,
 };
-use rumi_core::protocol::{ClientMsg, RuminationKind, RuminationLink, RuminationTerm};
+use rumi_core::protocol::{
+    ClientMsg, ReflectionFinding, RuminationKind, RuminationLink, RuminationTerm,
+};
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -25,6 +27,7 @@ use crate::ruminations::{self, Cloud, ACTIVE_CLOUD, LABEL_MAX, REFLECTION};
 pub(super) struct State {
     pub(super) open: bool,
     cloud: Cloud,
+    findings: Vec<ReflectionFinding>,
     seed: Vec<RuminationTerm>,
     topics: String,
     terms: Vec<RuminationTerm>,
@@ -129,6 +132,12 @@ impl State {
                 .is_some_and(|term| term.kind != RuminationKind::Reflection)
     }
 
+    fn finding_source(&self) -> Option<&str> {
+        let term = self.terms.get(self.focused)?;
+        (self.adding.is_none() && self.draft.is_none() && term.kind == RuminationKind::Finding)
+            .then_some(term.source.as_str())
+    }
+
     fn select(&mut self) {
         if self.pending() || self.terms.is_empty() {
             return;
@@ -178,6 +187,16 @@ impl State {
     }
 
     pub(super) fn disconnected(&mut self) {
+        self.findings.clear();
+        if self
+            .seed
+            .iter()
+            .any(|term| term.kind == RuminationKind::Finding)
+        {
+            self.seed
+                .retain(|term| term.kind != RuminationKind::Finding);
+            self.rebuild();
+        }
         if self.pending() {
             self.draft = None;
             self.status = "Hub 已断开，重连后按 Enter 重试".into();
@@ -223,7 +242,33 @@ fn open(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
         if net.try_send(ClientMsg::Tasks).is_err() {
             ui.rumination.status = "任务列表刷新请求未发出".into();
         }
+        if net.try_send(ClientMsg::ReflectionFindings).is_err() {
+            ui.rumination.status = "反思线索请求未发出".into();
+        }
     }
+}
+
+pub(super) fn receive_findings(ui: &mut UiState, result: Result<Vec<ReflectionFinding>, String>) {
+    match result {
+        Ok(findings) => {
+            ui.rumination.findings = findings;
+            refresh(ui);
+        }
+        Err(error) => ui.rumination.status = format!("读取反思线索失败：{error}"),
+    }
+}
+
+pub(super) fn open_finding_source(ui: &mut UiState) -> bool {
+    let Some(id) = ui.rumination.finding_source().map(str::to_owned) else {
+        return false;
+    };
+    if !ui.tasks.records().iter().any(|task| task.id == id) {
+        ui.rumination.status = format!("任务 {id} 未在当前列表中");
+        return true;
+    }
+    ui.rumination.open = false;
+    super::tasks::open_task(ui, &id);
+    true
 }
 
 pub(super) fn refresh(ui: &mut UiState) {
@@ -244,6 +289,24 @@ pub(super) fn refresh(ui: &mut UiState) {
 
 fn rebuild_activity(ui: &mut UiState) {
     let mut seed = super::rumination_material::collect(ui, rumi_core::protocol::now_ms());
+    seed.splice(
+        0..0,
+        ui.rumination.findings.iter().map(|finding| {
+            let revisit = finding
+                .revisits_task
+                .as_ref()
+                .map_or_else(String::new, |id| format!("\n回看：{id}"));
+            RuminationTerm {
+                label: format!("发现 · {}", finding.label),
+                source: finding.task_id.clone(),
+                excerpt: format!(
+                    "反问：{}\n观察：{}\n原文：{}\n建议：{}{revisit}",
+                    finding.question, finding.observation, finding.evidence, finding.next_step
+                ),
+                kind: RuminationKind::Finding,
+            }
+        }),
+    );
     seed.insert(
         0,
         RuminationTerm {
@@ -960,7 +1023,7 @@ fn draw_details(frame: &mut Frame, state: &mut State, area: Rect, palette: Palet
         ));
         if !term.excerpt.is_empty() {
             lines.push(Line::default());
-            lines.push(Line::raw(term.excerpt.clone()));
+            lines.extend(term.excerpt.lines().map(|line| Line::raw(line.to_owned())));
         }
     } else {
         lines.push(Line::raw("从一个词开始"));
@@ -1025,6 +1088,8 @@ fn draw_dock(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette)
         "↑↓ 滚动预览 · 退格换词"
     } else if state.terms.is_empty() {
         "添加两个词，碰撞出一条新联结"
+    } else if state.finding_source().is_some() {
+        "o 打开来源任务 · 回车选词 · Del 移除"
     } else {
         "方向键／点击选词 · Del 移除"
     };
@@ -1114,6 +1179,58 @@ mod tests {
                 .into(),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn finding_in_cloud_keeps_the_quote_and_opens_its_completed_source_task() {
+        use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
+        let data =
+            std::env::temp_dir().join(format!("reflection-cloud-{}", rumi_core::protocol::nid()));
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "card".into(),
+                scope: "room".into(),
+                goal: "读卡".into(),
+                source: TaskSource {
+                    from: "tester".into(),
+                    ..TaskSource::default()
+                },
+                status: TaskStatus::Done,
+                ..TaskRecord::default()
+            },
+        )
+        .unwrap();
+        let mut ui = super::super::state::bare("tester");
+        ui.tasks.sync(task::view(&data, &[], "tester"));
+        ui.rumination.open = true;
+        super::super::net_apply::apply_server(
+            &mut ui,
+            rumi_core::protocol::ServerMsg::ReflectionFindings {
+                result: Ok(vec![ReflectionFinding {
+                    task_id: "card".into(),
+                    question: "是否绕路？".into(),
+                    label: "直读".into(),
+                    observation: "没有经过队列".into(),
+                    evidence: "读取了快照".into(),
+                    next_step: "保留直读路径".into(),
+                    revisits_task: None,
+                }]),
+            },
+        );
+        let state = &mut ui.rumination;
+        state.focused = state
+            .terms
+            .iter()
+            .position(|term| term.kind == RuminationKind::Finding)
+            .unwrap();
+        assert!(state.terms[state.focused]
+            .excerpt
+            .contains("原文：读取了快照"));
+        assert!(open_finding_source(&mut ui));
+        assert!(!ui.rumination.open);
+        assert_eq!(ui.tasks.selected_task().unwrap().id, "card");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

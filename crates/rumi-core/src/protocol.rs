@@ -304,6 +304,7 @@ pub enum RuminationKind {
     Task,
     Executor,
     Reflection,
+    Finding,
 }
 
 impl RuminationKind {
@@ -323,6 +324,18 @@ impl RuminationKind {
 pub struct RuminationLink {
     pub label: String,
     pub insight: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflectionFinding {
+    pub task_id: String,
+    pub question: String,
+    pub label: String,
+    pub observation: String,
+    pub evidence: String,
+    pub next_step: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisits_task: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +376,7 @@ pub enum ClientMsg {
         goal: String,
         pair: Box<[RuminationTerm; 2]>,
     },
+    ReflectionFindings,
     /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
     Note {
         id: String,
@@ -858,6 +872,9 @@ pub enum ServerMsg {
     RuminationResult {
         id: String,
         result: Result<RuminationLink, String>,
+    },
+    ReflectionFindings {
+        result: Result<Vec<ReflectionFinding>, String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
     DeletedTasks {

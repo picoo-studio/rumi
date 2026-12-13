@@ -449,9 +449,20 @@ fn note_stem(name: &str) -> &str {
 }
 
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
-    let previous = ledger::cache::fresh_record(data, &rec.id)
-        .unwrap_or_else(|| load_disk(data, &rec.id))
-        .and_then(|r| r.filing);
+    let previous =
+        ledger::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id));
+    let just_completed = rec.status == TaskStatus::Done
+        && previous
+            .as_ref()
+            .is_none_or(|old| old.status != TaskStatus::Done);
+    // Keep the last stamp across reopens so two completions cannot share a revision.
+    let completed_ms = previous.as_ref().map_or(0, |old| old.completed_ms);
+    rec.completed_ms = if just_completed {
+        rumi_core::protocol::now_ms().max(completed_ms.saturating_add(1))
+    } else {
+        completed_ms
+    };
+    let previous = previous.and_then(|r| r.filing);
     ledger::filing::prepare(data, &mut rec);
     if rec.filing != previous {
         if let Some(filing) = &rec.filing {
@@ -471,7 +482,10 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
     crate::notify::saved(data, &rec);
-    ledger::cache::saved(data, rec.clone());
+    ledger::cache::saved(data, rec);
+    if just_completed {
+        crate::hooks::task_completed(data);
+    }
     Ok(())
 }
 
@@ -483,6 +497,14 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
         return record;
     }
     load_disk(data, id)
+}
+
+pub(crate) fn load_current(data: &Path, id: &str) -> Option<TaskRecord> {
+    if safe(id) {
+        ledger::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id))
+    } else {
+        None
+    }
 }
 
 pub(in crate::ledger) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {

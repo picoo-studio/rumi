@@ -62,14 +62,9 @@ pub(crate) fn projected_if(
     resolve_alias: impl FnOnce() -> Option<String>,
     include: impl FnOnce(&TaskRecord) -> bool,
 ) -> Option<TaskRecord> {
-    let load_snapshot = |id: &str| {
-        safe(id)
-            .then(|| ledger::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id)))
-            .flatten()
-    };
-    let record = load_snapshot(id).or_else(|| {
+    let record = load_current(data, id).or_else(|| {
         let alias = resolve_alias()?;
-        load_snapshot(&alias)
+        load_current(data, &alias)
     })?;
     if !include(&record) {
         return None;

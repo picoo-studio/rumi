@@ -311,6 +311,13 @@ pub(super) fn handle_key(
                 return false;
             }
             if ui.rumination.open {
+                if key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Char('o')
+                    && key.modifiers.is_empty()
+                    && super::rumination::open_finding_source(ui)
+                {
+                    return false;
+                }
                 super::rumination::key(&mut ui.rumination, key, net_tx);
                 return false;
             }

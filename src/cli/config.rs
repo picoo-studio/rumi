@@ -21,6 +21,9 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
   rumi config show [--data DIR]
       打印五个节（permissions／prefer_hub／notify／aide／runtime）与三个密钥
       （llm／hub_token／github）各自由哪份文件在生效。
+  rumi config reflection set '反问' [--project 名称] [--data DIR]
+  rumi config reflection show|off [--data DIR]
+      授予、查看或暂停任务结案后的常驻反思。默认关闭，仅处理房间任务。
   rumi config migrate [--data DIR] [--force]
       把 permissions.json／prefer-hub.json／notify.json／aide.json 并进 rumi.config.json，
       llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
@@ -44,6 +47,18 @@ const KEY_SOURCES: [(&str, &str); 3] = [
 ];
 
 pub(crate) fn entry(args: &[String]) -> i32 {
+    if let Some(args) = args.strip_prefix(&["reflection".into()]) {
+        return match reflection(args) {
+            Ok(message) => {
+                println!("{message}");
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        };
+    }
     let mut action: Option<String> = None;
     let mut data_flag: Option<String> = None;
     let mut force = false;
@@ -104,6 +119,35 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+fn reflection(args: &[String]) -> Result<String, String> {
+    let mut args = args.iter().map(String::as_str);
+    let action = args.next().unwrap_or("show");
+    let mut data = None;
+    let mut project = None;
+    let mut question = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--data" if data.is_none() => data = Some(args.next().ok_or("--data 缺少目录")?),
+            "--project" if project.is_none() && action == "set" => {
+                project = Some(args.next().ok_or("--project 缺少名称")?);
+            }
+            text if action == "set" && question.is_none() && !text.starts_with('-') => {
+                question = Some(text);
+            }
+            _ => return Err(format!("无效的 reflection 参数：{arg}")),
+        }
+    }
+    let data = data_dir(data);
+    match action {
+        "set" => crate::reflector::set(&data, question.ok_or("缺少反问")?, project)?,
+        "off" => crate::reflector::off(&data)?,
+        "show" => {}
+        "-h" | "--help" | "help" => return Ok(USAGE.into()),
+        _ => return Err(format!("未知 reflection 子命令：{action}")),
+    }
+    crate::reflector::status(&data)
 }
 
 fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {

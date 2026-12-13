@@ -1436,6 +1436,19 @@ impl Inner {
             ClientMsg::Ruminate { id, goal, pair } => {
                 self.ruminate(name, id, goal, *pair);
             }
+            ClientMsg::ReflectionFindings => {
+                if let Some(out) = self.clients.get(name).cloned() {
+                    let data = self.data.clone();
+                    tokio::task::spawn_blocking(move || {
+                        deliver(
+                            &out,
+                            &ServerMsg::ReflectionFindings {
+                                result: crate::reflector::findings(&data),
+                            },
+                        );
+                    });
+                }
+            }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);

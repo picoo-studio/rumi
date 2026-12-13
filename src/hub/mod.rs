@@ -99,6 +99,7 @@ pub struct Hub {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     _notify: crate::notify::Service,
+    _reflector: crate::reflector::Service,
 }
 
 impl Hub {
@@ -254,6 +255,7 @@ pub async fn start_hub(
         state.reconcile_running_task_liveness(None, now_ms());
         state.run_data_prune(now_ms() as i64);
     }
+    let reflector = crate::reflector::Service::start(inner.lock().await.data.clone());
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     spawn_session_keepalive(&inner);
@@ -372,6 +374,7 @@ pub async fn start_hub(
         shutdown,
         task,
         _notify: notify,
+        _reflector: reflector,
     })
 }
 

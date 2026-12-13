@@ -3851,10 +3851,15 @@ fn open_task_link(ui: &mut UiState, link: &rumi_core::protocol::TaskExternalLink
 /// 跳到 Ruminations 的任务段并选中任务（定时详情 Enter）。
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
-    ui.tasks.pending_filter = super::task_view::Filter::Active;
+    let task = ui.tasks.records.iter().find(|task| task.id == id);
+    ui.tasks.pending_filter = if task.is_some_and(|task| super::task_view::ended(&task.status)) {
+        super::task_view::Filter::Ended
+    } else {
+        super::task_view::Filter::Active
+    };
     ui.tasks.focus = ListFocus::Tasks;
     ui.tasks.selected = Some(id.to_string());
-    if !ui.tasks.records.iter().any(|task| task.id == id) {
+    if task.is_none() {
         ui.toast = "任务记录已清理".into();
     }
 }
