@@ -60,3 +60,4 @@ panic = "abort"
 
 [profile.release.package.rumi]
 codegen-units = 4
+incremental = true
