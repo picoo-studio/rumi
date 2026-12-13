@@ -353,6 +353,94 @@ fn completion_claim_prose(text: &str) -> String {
     prose
 }
 
+pub(crate) fn chat_task_receipt(data: &Path, job_id: &str, text: &str) -> Option<String> {
+    let prose = completion_claim_prose(text);
+    let clauses: Vec<_> = prose
+        .split(['\n', '。', '；', '，', ';', ','])
+        .filter_map(chat_task_claim)
+        .collect();
+    if clauses.is_empty() {
+        return None;
+    }
+
+    let mut cards: Vec<_> = read_tool_events(data, job_id)
+        .iter()
+        .filter(|event| event.succeeded() && event.action == "管理任务")
+        .filter_map(|event| load(data, event.target.strip_prefix("create ")?))
+        .collect();
+    cards.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    cards.dedup_by(|a, b| a.id == b.id);
+
+    let mut card_ids = clauses.iter().flat_map(|(clause, _)| {
+        clause
+            .split(|ch: char| !(ch.is_ascii_hexdigit() || ch == '-'))
+            .filter(|word| {
+                word.split_once('-').is_some_and(|(time, seq)| {
+                    time.len() >= 10 && !seq.is_empty() && !seq.contains('-')
+                })
+            })
+    });
+    let unmatched = card_ids.any(|id| !cards.iter().any(|card| card.id == id));
+    if cards.is_empty() || unmatched {
+        return Some("任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。".into());
+    }
+    if clauses.iter().any(|(_, dispatched)| *dispatched) {
+        let states = cards
+            .iter()
+            .map(|card| format!("{}（{}）", card.id, card.status.as_str()))
+            .collect::<Vec<_>>()
+            .join("、");
+        return Some(format!(
+            "任务回执：本轮建卡 {states}；是否已执行以卡片状态为准。"
+        ));
+    }
+    None
+}
+
+fn chat_task_claim(clause: &str) -> Option<(String, bool)> {
+    let clause = clause.replace('*', "").replace("已经", "已");
+    if clause.contains(['?', '？']) {
+        return None;
+    }
+    let statement = clause.trim_start_matches([' ', '-', '•']);
+    let statement = ["本轮", "这轮", "本次", "刚刚"]
+        .into_iter()
+        .find_map(|prefix| statement.strip_prefix(prefix))
+        .unwrap_or(statement)
+        .trim_start();
+    let statement = ["我们", "我"]
+        .into_iter()
+        .find_map(|prefix| {
+            statement
+                .strip_prefix(prefix)
+                .map(str::trim_start)
+                .filter(|tail| tail.starts_with('已'))
+        })
+        .unwrap_or(statement);
+    let dispatched = ["已派", "任务已派", "卡已派", "派单成功"]
+        .iter()
+        .any(|prefix| statement.starts_with(prefix));
+    let created = [
+        "已建卡",
+        "已建好卡",
+        "已为你建卡",
+        "建卡成功",
+        "卡已建",
+        "任务卡已建",
+        "已创建任务卡",
+        "已创建卡片",
+        "已新建任务卡",
+    ]
+    .iter()
+    .any(|prefix| {
+        statement
+            .strip_prefix(prefix)
+            .is_some_and(|tail| !tail.trim_start().starts_with('的'))
+    });
+    let combined = created && statement.contains("已派");
+    (created || dispatched).then_some((clause, dispatched || combined))
+}
+
 pub(crate) fn unsupported_completion(
     data: &Path,
     job_id: &str,

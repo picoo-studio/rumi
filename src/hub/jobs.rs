@@ -3891,10 +3891,17 @@ impl Inner {
             return;
         }
         if job.chat {
+            let report = if phase == Phase::Done {
+                crate::dispatch_log::task::chat_task_receipt(&self.data, &job.id, &full)
+                    .map(|receipt| format!("{receipt}\n\n{full}"))
+                    .unwrap_or_else(|| full.clone())
+            } else {
+                full.clone()
+            };
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                full.clone(),
+                report,
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );

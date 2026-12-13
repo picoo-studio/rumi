@@ -1074,7 +1074,7 @@ impl Inner {
                             "runner": runner,
                             "phase": "created",
                             "status": "queued",
-                            "note": "已创建后台任务并开始排队/执行，尚未完成"
+                            "note": "建卡成功；不代表执行器已接单。请引用 task_id，当前状态用 show 核对。"
                         });
                         // 尺寸门禁只提醒：卡照建，回执里带一行「建议拆：…」。
                         if let Some(warning) =
@@ -4926,6 +4926,70 @@ mod relay_record_tests {
         assert!(turns.iter().all(|turn| !turn.text.contains("本轮工具回执")));
         assert!(lines.iter().all(|line| !line.text.contains("本轮工具回执")));
         let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
+    #[test]
+    fn chat_task_claim_keeps_text_but_publishes_the_current_receipt() {
+        let mut inner = scratch_inner("chat-task-claim");
+        let created = create(&mut inner, "核对常量原文并汇报结论", None);
+        let card_id = created["task_id"].as_str().unwrap();
+        let wrong_id = rumi_core::protocol::nid();
+        let dispatch = format!("本轮我已建卡 `{card_id}`，已派给 copilot。");
+        let mismatch = format!("已建卡 `{wrong_id}`。");
+        let confirmed = format!("已建卡 `{card_id}`。");
+        let create_target = format!("create {card_id}");
+        let check = "任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。";
+        let queued = format!("任务回执：本轮建卡 {card_id}（queued）；是否已执行以卡片状态为准。");
+        for (answer, event, expected) in [
+            ("卡已建已派。", None, Some(check)),
+            (
+                &confirmed,
+                Some((create_target.as_str(), "失败")),
+                Some(check),
+            ),
+            (&confirmed, Some(("create", "完成")), Some(check)),
+            (&mismatch, Some((&create_target, "完成")), Some(check)),
+            (
+                &dispatch,
+                Some((&create_target, "完成")),
+                Some(queued.as_str()),
+            ),
+            (&confirmed, Some((&create_target, "完成")), None),
+            ("不是「已建卡」，而是还没建卡。", None, None),
+            ("`已建卡` 是关键词。", None, None),
+            ("已建卡了吗？", None, None),
+        ] {
+            let id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "smc",
+                    None,
+                    "帮我看看任务".into(),
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .unwrap();
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.host = HUB_CHAT_HOST.into();
+            job.life = Life::Inflight;
+            if let Some((target, result)) = event {
+                inner.on_task_event(HUB_CHAT_HOST, &id, "管理任务", target, result);
+            }
+            inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer.into(), None);
+            let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
+                panic!("missing chat result");
+            };
+            assert_eq!(*phase, Phase::Done);
+            let report =
+                expected.map_or_else(|| answer.into(), |note| format!("{note}\n\n{answer}"));
+            assert_eq!(*text, report);
+            let lines = inner.transcript(Scope::Room, "smc", RUMI);
+            assert!(lines.iter().any(|line| line.text == report));
+        }
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     #[tokio::test]
