@@ -175,6 +175,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         actions.extend([("/name", "起名"), ("tab", "本机名")]);
     } else if link.is_none() {
         actions.extend([("tab", "切页"), ("/", "命令")]);
+        actions.push(if ui.rumination.can_resume() {
+            ("F6", "思考云")
+        } else {
+            ("/ruminate", "思考云")
+        });
     }
     shortcuts(ui, cols, &labels, &actions)
 }
@@ -255,6 +260,9 @@ mod tests {
         ui.notice_open.insert(1);
         ui.notice_focus = Some(1);
 
-        assert_eq!(hint(&ui, 80).to_string(), " tab 切页 · / 命令");
+        assert_eq!(
+            hint(&ui, 80).to_string(),
+            " tab 切页 · / 命令 · /ruminate 思考云"
+        );
     }
 }

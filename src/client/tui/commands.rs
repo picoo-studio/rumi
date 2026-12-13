@@ -2,6 +2,81 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Command {
+    Name,
+    Hub,
+    Ruminate,
+    Tasks,
+    Cron,
+    LegacyDraft,
+    Reconnect,
+    Stop,
+    Clear,
+    Restart,
+    Reload,
+    Update,
+    Help,
+    Quit,
+}
+
+type CommandEntry = (Command, &'static [&'static str], &'static str, bool);
+
+pub(super) const COMMANDS: &[CommandEntry] = &[
+    (Command::Name, &["name", "名称"], "起名或改名", true),
+    (Command::Hub, &["hub"], "列候选或切 hub", true),
+    (
+        Command::Ruminate,
+        &["ruminate"],
+        "思考云：云名 | 目标 创建；云名 打开",
+        true,
+    ),
+    (Command::Tasks, &["tasks"], "切换任务／笔记／定时页", false),
+    (Command::Cron, &["cron"], "查看或管理定时；new 新建", true),
+    (
+        Command::Stop,
+        &["stop"],
+        "停止当前运行，或指定任务／会话 ID",
+        true,
+    ),
+    (Command::Clear, &["clear"], "清空当前会话", false),
+    (
+        Command::Reconnect,
+        &["reconnect"],
+        "重新连接当前 Hub",
+        false,
+    ),
+    (Command::Restart, &["restart"], "只重启当前 TUI", false),
+    (
+        Command::Reload,
+        &["reload"],
+        "空闲后重载旧版本本机 Hub 和当前 TUI，不编译",
+        false,
+    ),
+    (
+        Command::Update,
+        &["update"],
+        "拉取主线并原子安装新版本（默认不重启）",
+        false,
+    ),
+    (
+        Command::LegacyDraft,
+        &["task", "chat"],
+        "兼容旧写法：将参数还原为普通对话草稿",
+        true,
+    ),
+    (Command::Help, &["help"], "打开命令窗口", false),
+    (Command::Quit, &["quit", "q"], "退出客户端", false),
+];
+
+impl Command {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        COMMANDS
+            .iter()
+            .find_map(|(command, names, _, _)| names.contains(&name).then_some(*command))
+    }
+}
+
 pub(super) enum StopSource {
     Esc,
     CtrlC,
@@ -169,19 +244,27 @@ pub(super) fn handle_cmd(
         let mut parts = rest.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
-        match cmd {
-            "ruminate" => super::rumination::command(ui, arg),
-            "tasks" => {
+        let Some(command) = Command::parse(cmd) else {
+            if ui.name.is_empty() && !ui.busy && arg.is_empty() && valid_name(cmd) {
+                ui.want_join = Some(cmd.to_string());
+            } else {
+                ui.toast = format!("未知命令 /{cmd}");
+            }
+            return false;
+        };
+        match command {
+            Command::Ruminate => super::rumination::command(ui, arg),
+            Command::Tasks => {
                 tasks::toggle(ui);
                 if !request_task_pages(net_tx) {
                     ui.toast = "页面已切换，但任务/定时数据请求没发出去".into();
                 }
             }
-            "cron" => {
+            Command::Cron => {
                 let _ = request_task_pages(net_tx);
                 cron::command(ui, net_tx, arg);
             }
-            "task" | "chat" => {
+            Command::LegacyDraft => {
                 if arg.is_empty() {
                     ui.toast = "聊天里直接说需求即可；脚本/排查请用 `rumi task`".into();
                 } else {
@@ -190,14 +273,14 @@ pub(super) fn handle_cmd(
                     ui.toast = "已去掉斜杠命令；正文已回填为普通草稿".into();
                 }
             }
-            "quit" | "q" => return true,
-            "update" => ui.want_update = true,
-            "restart" => {
+            Command::Quit => return true,
+            Command::Update => ui.want_update = true,
+            Command::Restart => {
                 ui.want_restart = true;
                 return true;
             }
-            "reload" => ui.want_reload = true,
-            "stop" => {
+            Command::Reload => ui.want_reload = true,
+            Command::Stop => {
                 let mut ids = arg.split_whitespace();
                 let first = ids.next();
                 if ids.next().is_some() {
@@ -209,7 +292,7 @@ pub(super) fn handle_cmd(
                     ui.toast = "当前没有可中断的运行".into();
                 }
             }
-            "clear" => match net_tx {
+            Command::Clear => match net_tx {
                 Some(tx) if !ui.name.is_empty() => {
                     if tx.try_send(ClientMsg::Clear { to: None }).is_err() {
                         ui.toast = "清空没发出去".into();
@@ -223,23 +306,12 @@ pub(super) fn handle_cmd(
                     };
                 }
             },
-            "reconnect" => ui.want_reconnect = true,
-            "hub" => super::hub::command(ui, arg),
-            "name" | "名称" => set_name(ui, net_tx, arg),
-            "help" => {
-                ui.toast = if ui.name.is_empty() {
-                    "/name 起名，Tab 补本机名".into()
-                } else {
-                    "/ruminate 云名 | 目标 打开思考云 · F6 返回云 · /hub 切 hub · /reload 重载 · /stop 停下 · /clear 清空"
-                        .into()
-                };
-            }
-            _ => {
-                if ui.name.is_empty() && !ui.busy && arg.is_empty() && valid_name(cmd) {
-                    ui.want_join = Some(cmd.to_string());
-                } else {
-                    ui.toast = format!("未知命令 /{cmd}");
-                }
+            Command::Reconnect => ui.want_reconnect = true,
+            Command::Hub => super::hub::command(ui, arg),
+            Command::Name => set_name(ui, net_tx, arg),
+            Command::Help => {
+                ui.input = "/".into();
+                ui.cursor = 1;
             }
         }
         return false;

@@ -44,6 +44,10 @@ enum DraftState {
 }
 
 impl State {
+    pub(super) fn can_resume(&self) -> bool {
+        !self.cloud.name.is_empty()
+    }
+
     pub(super) fn animating(&self) -> bool {
         self.open && self.pending()
     }
@@ -146,7 +150,7 @@ impl State {
 
 pub(super) fn command(ui: &mut UiState, arg: &str) {
     if arg.is_empty() {
-        if !ui.rumination.cloud.name.is_empty() {
+        if ui.rumination.can_resume() {
             ui.rumination.open = true;
         } else {
             ui.toast = "用法：/ruminate 云名 | 目标（创建或改目标）；/ruminate 云名（打开）".into();

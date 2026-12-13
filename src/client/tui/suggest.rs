@@ -21,8 +21,10 @@ pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         .saturating_sub(show - 1)
         .min(found.len().saturating_sub(show));
     let at = found.iter().all(|h| h.show.starts_with('@'));
-    let hash = matches!(slot(&ui.input, ui.cursor), Some(Slot::Hash { .. }));
-    let query = match slot(&ui.input, ui.cursor) {
+    let active_slot = slot(&ui.input, ui.cursor);
+    let hash = matches!(active_slot, Some(Slot::Hash { .. }));
+    let command = matches!(active_slot, Some(Slot::Cmd { .. }));
+    let query = match active_slot {
         Some(Slot::At { typed, .. }) if at => typed,
         _ => String::new(),
     };
@@ -32,7 +34,7 @@ pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         .max()
         .unwrap_or(0);
     let hash_room = room.min(SUGGEST_MAX_WIDTH);
-    found
+    let mut lines: Vec<_> = found
         .iter()
         .enumerate()
         .skip(start)
@@ -64,7 +66,19 @@ pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
                 vec![Line::from(spans)]
             }
         })
-        .collect()
+        .collect();
+    if command && found.len() > show {
+        let page = format!(
+            "命令 {}/{} · ↑↓ 浏览",
+            ui.comp_i.min(found.len() - 1) + 1,
+            found.len()
+        );
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(fit(&page, room), Style::default().fg(ui.palette.dim)),
+        ]));
+    }
+    lines
 }
 
 fn hash_hit_lines(

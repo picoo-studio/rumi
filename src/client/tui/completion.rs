@@ -1,5 +1,6 @@
 //! completion responsibility extracted from the event loop.
 
+use super::commands::{Command, COMMANDS};
 use super::*;
 
 pub(super) fn complete_input(ui: &mut UiState) {
@@ -43,22 +44,6 @@ pub(super) enum Slot {
         end: usize,
     },
 }
-
-pub(super) const CMDS: &[(&str, &str, bool)] = &[
-    ("name", "起名或改名", true),
-    ("hub", "列候选或切 hub", true),
-    ("stop", "停掉当前任务", false),
-    ("clear", "清空当前会话", false),
-    ("restart", "只重启当前 TUI", false),
-    (
-        "reload",
-        "空闲后重载旧版本本机 hub 和当前 TUI，不编译",
-        false,
-    ),
-    ("update", "拉取主线并原子安装新版本（默认不重启）", false),
-    ("help", "查看命令提示", false),
-    ("quit", "退出客户端", false),
-];
 
 pub(super) fn hits(ui: &UiState) -> Vec<Hit> {
     let Some(slot) = slot(&ui.input, ui.cursor) else {
@@ -147,8 +132,15 @@ pub(super) fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> V
             hits.push(hit);
         }
     }
-    let mut cmds: Vec<_> = CMDS
+    let mut cmds: Vec<_> = COMMANDS
         .iter()
+        .flat_map(|(_, names, hint, takes)| {
+            let count = if typed.is_empty() { 1 } else { names.len() };
+            names
+                .iter()
+                .take(count)
+                .map(move |name| (*name, *hint, *takes))
+        })
         .filter(|(c, _, _)| c.starts_with(typed))
         .collect();
     if ui.name.is_empty() {
@@ -156,8 +148,8 @@ pub(super) fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> V
     }
     hits.extend(cmds.into_iter().map(|(c, hint, takes)| Hit {
         show: format!("/{c}"),
-        hint: (*hint).to_string(),
-        replace: if *takes {
+        hint: hint.to_string(),
+        replace: if takes {
             format!("/{c} ")
         } else {
             format!("/{c}")
@@ -275,9 +267,7 @@ pub(super) fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
         return false;
     }
     match slot {
-        Slot::Cmd { typed, .. } => {
-            CMDS.iter().any(|(c, _, _)| *c == typed) || found[0].show == format!("/{typed}")
-        }
+        Slot::Cmd { typed, .. } => found[0].show == format!("/{typed}"),
         Slot::At { typed, .. } => {
             rumi_core::protocol::is_rumi(typed) || found[0].show.trim_start_matches('@') == typed
         }
@@ -447,7 +437,7 @@ pub(super) fn name_cmd_before(chars: &[char], word_start: usize) -> bool {
 }
 
 pub(super) fn is_name_cmd(word: &str) -> bool {
-    matches!(word, "/name" | "/名称")
+    word.strip_prefix('/').and_then(Command::parse) == Some(Command::Name)
 }
 
 #[cfg(test)]
@@ -487,6 +477,44 @@ mod tests {
 
     fn shows(hits: &[Hit]) -> Vec<String> {
         hits.iter().map(|hit| hit.show.clone()).collect()
+    }
+
+    #[test]
+    fn rumination_is_listed_and_completes_ready_for_arguments() {
+        let mut ui = super::state::bare("tester");
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let list = hits(&ui);
+        let command = list.iter().find(|hit| hit.show == "/ruminate").unwrap();
+        assert!(command.hint.contains("云名 | 目标"));
+
+        ui.input = "/rum".into();
+        ui.cursor = 4;
+        complete_input(&mut ui);
+        assert_eq!(ui.input, "/ruminate ");
+    }
+
+    #[test]
+    fn help_opens_the_same_menu_with_previously_omitted_commands() {
+        let mut ui = super::state::bare("tester");
+        assert!(!super::commands::handle_cmd(
+            &mut ui, "/help", None, &mut None
+        ));
+        let list = shows(&hits(&ui));
+        for command in ["/tasks", "/cron", "/reconnect", "/task"] {
+            assert!(list.iter().any(|entry| entry == command), "{command}");
+        }
+        ui.comp_i = list.iter().position(|entry| entry == "/reconnect").unwrap();
+        let visible = super::suggest::lines(&ui, 80);
+        assert!(visible
+            .iter()
+            .any(|line| line.to_string().contains("/reconnect")));
+        assert!(visible.last().unwrap().to_string().contains("↑↓ 浏览"));
+        assert!(!list.iter().any(|entry| entry == "/chat"));
+        ui.input = "/cha".into();
+        ui.cursor = 4;
+        complete_input(&mut ui);
+        assert_eq!(ui.input, "/chat ");
     }
 
     /// `#P-` 收窄到 P- 篇，hint 是 summary 第一分句，插入仍是 `#篇名 `。
