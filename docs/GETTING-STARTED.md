@@ -515,7 +515,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 
 | 工具 | 管什么 |
 |---|---|
-| `rumi_task` | 主链路：`create`、`show`、`wait`、`verify`；共用精简参数表，按动作填对应字段 |
+| `rumi_task` | `create` 建卡、`show` 查详情、`wait` 等回执并返回结果摘要、`verify` 验收 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_bot` | bot 身份、职责和规则范围 |

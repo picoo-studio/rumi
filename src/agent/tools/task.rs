@@ -67,7 +67,7 @@ pub(crate) enum TaskToolRequest {
         priority: Option<i32>,
         resources: Option<Vec<String>>,
         depends_on: Option<Vec<String>>,
-        /// 给已存在的卡补写验收项（仅 paused 卡可用）。
+        /// 给已暂停或未交付的计划/排队卡补写验收项。
         acceptance: Option<Vec<String>>,
         from: String,
     },
@@ -234,7 +234,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "建卡、查卡、等回执、验收。wait 超时不判失败、不重派。"
+        "建卡、查卡、等结果、验收。wait 超时不判失败、不重派。"
     }
 
     fn parameters(&self) -> Value {
@@ -1122,10 +1122,7 @@ async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value
                 | TaskStatus::Paused
                 | TaskStatus::Blocked
         ) {
-            return Ok(json!({
-                "phase": "observed", "task_id": task_id, "status": record.status.as_str(),
-                "delivery_state": record.delivery_state(), "verification_return": record.verification_return()
-            }));
+            return Ok(observed_task(&record));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1137,6 +1134,34 @@ async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value
         }
         sleep_until(deadline.min(now + Duration::from_millis(250))).await;
     }
+}
+
+fn observed_task(record: &crate::ledger::task::TaskRecord) -> Value {
+    const PREVIEW_CHARS: usize = 512;
+    let mut reply = json!({
+        "phase": "observed", "task_id": record.id, "status": record.status.as_str(),
+        "delivery_state": record.delivery_state(), "verification_return": record.verification_return(),
+    });
+    let delivery = record.current_delivery_result();
+    let mut truncated_fields = Vec::new();
+    for (field, text) in [
+        ("result", record.result.as_str()),
+        ("delivery_result", delivery),
+    ] {
+        if text.is_empty() || (field == "delivery_result" && text == record.result) {
+            continue;
+        }
+        let preview = crate::clip_ends(text, PREVIEW_CHARS);
+        if preview != text {
+            truncated_fields.push(field);
+        }
+        reply[field] = json!(preview);
+    }
+    if !truncated_fields.is_empty() {
+        reply["truncated_fields"] = json!(truncated_fields);
+        reply["detail_hint"] = json!("长字段用 show + detail 按字段读取。");
+    }
+    reply
 }
 
 fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> {
@@ -1889,8 +1914,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(receipt["status"], "done");
+        assert_eq!(receipt["result"], "已回报");
         assert_eq!(receipt["delivery_state"]["execution_delivered"], id);
         assert_eq!(receipt["delivery_state"]["acceptance_passed"], false);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_returns_a_bounded_current_delivery_alongside_the_blocker() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("wait-delivery-preview");
+        let mut record = TaskRecord {
+            id: "wait-card".into(),
+            status: TaskStatus::Blocked,
+            result: "已交付，等待独立验收".into(),
+            dispatch_id: "current".into(),
+            delivery_dispatch_id: "current".into(),
+            delivery_job: "runner-job".into(),
+            delivery_result: format!("report.csv\n{}\n完成", "交付内容".repeat(512)),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let reply = wait_task(&data, &record.id, Duration::ZERO).await.unwrap();
+        assert_eq!(reply["status"], "blocked");
+        assert_eq!(reply["result"], record.result);
+        let delivery = reply["delivery_result"].as_str().unwrap();
+        assert!(delivery.starts_with("report.csv"));
+        assert!(delivery.ends_with("完成"));
+        assert!(delivery.len() < record.delivery_result.len());
+        assert_eq!(reply["truncated_fields"], json!(["delivery_result"]));
+        assert_eq!(reply["delivery_state"]["execution_delivered"], "runner-job");
+
+        record.dispatch_id = "new-dispatch".into();
+        save(&data, &record).unwrap();
+        let reply = wait_task(&data, &record.id, Duration::ZERO).await.unwrap();
+        assert!(reply.get("delivery_result").is_none());
+        assert!(reply["delivery_state"]["execution_delivered"].is_null());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
