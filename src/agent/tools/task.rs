@@ -139,6 +139,8 @@ struct TaskArgs {
     #[serde(default)]
     handoff: bool,
     #[serde(default)]
+    await_result: bool,
+    #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
     detail: Option<ShowDetail>,
@@ -245,16 +247,17 @@ impl Tool for Task {
             "properties":{
                 "action":{
                     "type":"string","enum":["create","show","wait","verify"],
-                    "description":"create: text/assignee_bot/dispatch/acceptance; show/wait: task_id; verify: task_id/receipt/acceptance_result"
+                    "description":"create: text/assignee_bot/dispatch/acceptance; others: task_id"
                 },
                 "task_id":{"type":"string"},
-                "handoff":{"type":"boolean","description":"true=只回卡号并立即结束；要等结果必须 false"},
+                "handoff":{"type":"boolean","description":"只回卡号时 true"},
+                "await_result":{"type":"boolean","description":"create 后等一次；不与 handoff 同用"},
                 "text":{"type":"string"},
                 "assignee_bot":{"type":"string","description":"Copilot CLI: copilot"},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":"前置卡号"},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
-                    "description":"输入版本及交付坐标；本机任务 worktree 用 worktree:相对路径",
+                    "description":"本机产物用 worktree:相对路径",
                     "properties":{
                         "executor":{"type":"string","enum":["aide"],"description":"仅明确交 AIDE 时填"},
                         "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
@@ -305,18 +308,21 @@ fn tool_data_dir() -> PathBuf {
 
 pub(crate) fn created_id(result: &str) -> Option<String> {
     let value: Value = serde_json::from_str(result).ok()?;
+    created_task_id(&value).map(str::to_string)
+}
+
+fn created_task_id(value: &Value) -> Option<&str> {
     if value["phase"] != "created" {
         return None;
     }
     value["task_id"]
         .as_str()
         .filter(|id| crate::ledger::task::safe(id))
-        .map(str::to_string)
 }
 
 pub(crate) fn handoff_id(args: &str, result: &str) -> Option<String> {
     let args: TaskArgs = serde_json::from_str(args).ok()?;
-    if args.handoff && Action::parse(&args.action).ok()? == Action::Create {
+    if args.handoff && !args.await_result && Action::parse(&args.action).ok()? == Action::Create {
         created_id(result)
     } else {
         None
@@ -355,16 +361,14 @@ pub(crate) fn clear_hub_dispatch() {
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     match prepare(data, args, task_ctx)? {
         PreparedTask::Ready(value) => Ok(value),
-        PreparedTask::Wait(id) => {
-            let data = data.to_path_buf();
-            super::run_async_in_new_thread(
-                "wait 运行时创建失败",
-                "wait 线程异常退出",
-                move || async move { wait_task(&data, &id, WAIT).await },
-            )
-        }
+        PreparedTask::Wait(id) => wait_task_sync(data, &id),
         PreparedTask::Mutate(req, reply) => {
-            request_mutating(data, req).map(|value| reply.finish(value))
+            let mut value = request_mutating(data, req)?;
+            if let Some(id) = reply.awaited_task_id(&value).map(str::to_owned) {
+                let observation = wait_task_sync(data, &id);
+                attach_observation(&mut value, &id, observation);
+            }
+            Ok(reply.finish(value))
         }
     }
 }
@@ -373,9 +377,14 @@ async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Res
     match prepare(data, args, task_ctx)? {
         PreparedTask::Ready(value) => Ok(value),
         PreparedTask::Wait(id) => wait_task(data, &id, WAIT).await,
-        PreparedTask::Mutate(req, reply) => request_mutating_async(data, req)
-            .await
-            .map(|value| reply.finish(value)),
+        PreparedTask::Mutate(req, reply) => {
+            let mut value = request_mutating_async(data, req).await?;
+            if let Some(id) = reply.awaited_task_id(&value).map(str::to_owned) {
+                let observation = wait_task(data, &id, WAIT).await;
+                attach_observation(&mut value, &id, observation);
+            }
+            Ok(reply.finish(value))
+        }
     }
 }
 
@@ -387,15 +396,35 @@ enum PreparedTask {
 
 enum TaskReply {
     Forward,
-    Create(Option<String>, Option<String>),
-    Reassign { task_id: String, runner: String },
+    Create {
+        duplicate: Option<String>,
+        executor_hint: Option<String>,
+        await_result: bool,
+    },
+    Reassign {
+        task_id: String,
+        runner: String,
+    },
 }
 
 impl TaskReply {
+    fn awaited_task_id<'a>(&self, value: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::Create {
+                await_result: true, ..
+            } => created_task_id(value),
+            _ => None,
+        }
+    }
+
     fn finish(self, mut value: Value) -> Value {
         match self {
             Self::Forward => value,
-            Self::Create(duplicate, executor_hint) => {
+            Self::Create {
+                duplicate,
+                executor_hint,
+                ..
+            } => {
                 note_duplicate(&mut value, duplicate);
                 note_executor_prefix(&mut value, executor_hint);
                 value
@@ -414,6 +443,9 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
+    if args.await_result && (action != Action::Create || args.handoff) {
+        return Err("await_result 只能用于 create，不能和 handoff 同用".into());
+    }
     match action {
         Action::List => list_tasks(
             data,
@@ -446,7 +478,11 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     acceptance,
                     dispatch: Some(dispatch),
                 },
-                TaskReply::Create(duplicate, executor_hint),
+                TaskReply::Create {
+                    duplicate,
+                    executor_hint,
+                    await_result: args.await_result,
+                },
             ))
         }
         Action::Reassign => {
@@ -1117,6 +1153,22 @@ fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<S
         return Err("不能等待自己正在执行的任务".into());
     }
     Ok(task_id)
+}
+
+fn wait_task_sync(data: &Path, id: &str) -> Result<Value, String> {
+    let data = data.to_path_buf();
+    let id = id.to_owned();
+    super::run_async_in_new_thread(
+        "wait 运行时创建失败",
+        "wait 线程异常退出",
+        move || async move { wait_task(&data, &id, WAIT).await },
+    )
+}
+
+fn attach_observation(value: &mut Value, id: &str, observation: Result<Value, String>) {
+    value["observation"] = observation
+        .unwrap_or_else(|error| json!({"phase": "wait_error", "task_id": id, "error": error}));
+    value["note"] = json!("已建卡；后续状态和回执见 observation，不代表验收通过。");
 }
 
 async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value, String> {
@@ -1945,6 +1997,67 @@ mod tests {
         assert_eq!(receipt["result"], "已回报");
         assert_eq!(receipt["delivery_state"]["execution_delivered"], id);
         assert_eq!(receipt["delivery_state"]["acceptance_passed"], false);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn create_cannot_request_both_wait_and_handoff() {
+        let data = temp_data("create-await-conflict");
+        for args in [
+            json!({"action": "create", "await_result": true, "handoff": true}),
+            json!({"action": "show", "await_result": true}),
+        ] {
+            let Err(error) = prepare(&data, &args, None) else {
+                panic!("invalid await_result reached dispatch");
+            };
+            assert!(error.contains("await_result"));
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_observation_preserves_creation_evidence_on_timeout_or_wait_error() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("create-await-receipt");
+        let id = "await-card";
+        let created = json!({"phase": "created", "task_id": id, "status": "queued"});
+        let reply = TaskReply::Create {
+            duplicate: None,
+            executor_hint: None,
+            await_result: true,
+        };
+        assert_eq!(reply.awaited_task_id(&created), Some(id));
+        assert!(reply
+            .awaited_task_id(&json!({"phase": "reused", "task_id": id}))
+            .is_none());
+
+        let mut missing = created.clone();
+        attach_observation(&mut missing, id, wait_task(&data, id, Duration::ZERO).await);
+        assert_eq!(missing["observation"]["phase"], "wait_error");
+        assert_eq!(created_id(&missing.to_string()).as_deref(), Some(id));
+
+        save(
+            &data,
+            &TaskRecord {
+                id: id.into(),
+                status: TaskStatus::Running,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut timed_out = created;
+        attach_observation(
+            &mut timed_out,
+            id,
+            wait_task(&data, id, Duration::ZERO).await,
+        );
+        assert_eq!(timed_out["observation"]["phase"], "wait_timeout");
+        assert_eq!(created_id(&timed_out.to_string()).as_deref(), Some(id));
+        assert_eq!(
+            crate::ledger::task::load(&data, id).unwrap().status,
+            TaskStatus::Running
+        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 
