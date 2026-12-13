@@ -49,6 +49,48 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
+    fn submit_confirmed_aide_reply(
+        &mut self,
+        name: &str,
+        who: &str,
+        scope: Scope,
+        submission_id: String,
+    ) {
+        let command = if self.is_workspace_owner(who) {
+            let history = if scope == Scope::Room {
+                Some(&self.room)
+            } else {
+                self.dms.get(&pair(who, RUMI))
+            };
+            history
+                .and_then(|history| {
+                    super::session_route::confirmed_aide_command(
+                        history.iter(),
+                        who,
+                        &submission_id,
+                        now_ms(),
+                    )
+                })
+                .ok_or("当前对话没有刚展示给你的有效 AIDE 草稿，未发送")
+        } else {
+            Err("只有工作区主人可以确认发送 AIDE 草稿")
+        };
+        match command {
+            Ok(command) => {
+                let mut flags = AskFlags::task(None);
+                flags.chat = true;
+                flags.submission_id = submission_id;
+                self.assign(RUMI, Scope::Dm, who, Some(RUMI.into()), command, flags);
+            }
+            Err(message) => self.send_to(
+                name,
+                &ServerMsg::Err {
+                    message: message.into(),
+                },
+            ),
+        }
+    }
+
     pub(super) fn offline_queue_reroute_ms(&self) -> u64 {
         std::env::var(OFFLINE_QUEUE_REROUTE_ENV)
             .ok()
@@ -1735,7 +1777,10 @@ impl Inner {
                                 return name.to_string();
                             }
                         }
-                    } else if images.is_empty() && super::session_route::direct(&text).is_some() {
+                    } else if images.is_empty()
+                        && (super::session_route::direct(&text).is_some()
+                            || super::session_route::confirms_aide_draft(&text))
+                    {
                         (RUMI.into(), None)
                     } else {
                         match self.resolve_unqualified_room_runner(name, &text, &[], false) {
@@ -1804,6 +1849,14 @@ impl Inner {
                     None,
                 );
                 if ask
+                    && runner == RUMI
+                    && images.is_empty()
+                    && super::session_route::confirms_aide_draft(&text)
+                {
+                    self.submit_confirmed_aide_reply(name, &who, Scope::Room, id);
+                    return name.to_string();
+                }
+                if ask
                     && self
                         .duplicate_submission(
                             &runner,
@@ -1863,9 +1916,15 @@ impl Inner {
                     );
                     return name.to_string();
                 }
+                let confirm_aide = ask
+                    && to == RUMI
+                    && images.is_empty()
+                    && super::session_route::confirms_aide_draft(&text);
                 let local_aide = ask
                     && to == RUMI
-                    && super::session_route::direct(&text).is_some_and(|route| route.private_chat());
+                    && (confirm_aide
+                        || super::session_route::direct(&text)
+                            .is_some_and(|route| route.private_chat()));
                 if !local_aide && !self.live(&to) {
                     self.send_to(
                         name,
@@ -1906,6 +1965,10 @@ impl Inner {
                 };
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
+                if confirm_aide {
+                    self.submit_confirmed_aide_reply(name, &who, Scope::Dm, id);
+                    return name.to_string();
+                }
                 if ask
                     && self
                         .duplicate_submission(
@@ -3384,6 +3447,7 @@ mod relay_record_tests {
             for (session, text, success) in [
                 ("SES_100001", reply, true),
                 ("SES_100003", "拒收样本", false),
+                ("SES_100004", draft_reply, true),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3499,22 +3563,32 @@ mod relay_record_tests {
                 )));
             }
         }
-        inner.on_client("smc", room_ask("aide-draft", "你觉得应该怎么回复？"));
+        inner.on_client("smc", room_ask("aide-draft", "帮我回复 AIDE SES_100004"));
         let draft_job_id = inner.jobs.keys().next().unwrap().clone();
         let draft_job = inner.jobs.remove(&draft_job_id).unwrap();
         inner.emit_terminal(
             &draft_job,
             Phase::Done,
-            format!("AIDE 回复草稿 SES_100004：\n{draft_reply}"),
+            format!("AIDE 回复草稿 SES_100004（回复「确认发送 AIDE」即可代发）：\n{draft_reply}"),
         );
-        let confirm = "嗯，你回复一下吧";
+        assert!(inner.jobs.is_empty(), "showing a draft must not send it");
+        let confirm = "确认发送 AIDE";
         inner.on_client("smc", room_ask("send-aide-draft", confirm));
         let send_job_id = inner.jobs.keys().next().unwrap().clone();
-        assert_eq!(inner.jobs[&send_job_id].text, confirm);
-        assert!(matches!(
-            inner.job_request(&send_job_id).unwrap(),
-            Some((_, Some(_)))
-        ));
+        let send_job = &inner.jobs[&send_job_id];
+        assert_eq!(send_job.scope, Scope::Dm);
+        assert_eq!(
+            send_job.text,
+            format!("!rumi aide-reply SES_100004 {draft_reply}")
+        );
+        inner.on_client("smc", room_ask("repeat-aide-confirmation", confirm));
+        assert_eq!(inner.jobs.len(), 1);
+        inner.launch(&send_job_id);
+        let (phase, text) =
+            direct_terminal_with_timeout(&mut inner, &mut rx, std::time::Duration::from_secs(8))
+                .await;
+        assert_eq!(phase, Phase::Done, "{text}");
+        assert!(text.contains("SES_100004 已受理原文"));
         server.await.unwrap();
         assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
 

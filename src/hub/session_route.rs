@@ -5,7 +5,7 @@ use std::{
 
 use rig_core::tool::content_hash;
 use rig_tools::workspace::{Local, Workspace};
-use rumi_core::protocol::Scope;
+use rumi_core::protocol::{Hist, Phase, Scope, RUMI};
 use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
@@ -63,7 +63,65 @@ fn parse_aide(args: &str) -> Direct<'_> {
 }
 
 pub(super) fn replayable_text(text: &str) -> Option<&str> {
-    rumi_core::protocol::replayed_text(text).filter(|body| direct(body).is_none())
+    rumi_core::protocol::replayed_text(text)
+        .filter(|body| direct(body).is_none() && !confirms_aide_draft(body))
+}
+
+pub(super) fn confirms_aide_draft(text: &str) -> bool {
+    text.trim() == "确认发送 AIDE"
+}
+
+pub(super) fn confirmed_aide_command<'a>(
+    history: impl DoubleEndedIterator<Item = &'a Hist>,
+    asker: &str,
+    submission_id: &str,
+    now: u64,
+) -> Option<String> {
+    let mut recent = history.rev().filter(|entry| {
+        matches!(
+            entry,
+            Hist::Msg { .. }
+                | Hist::Prog {
+                    phase: Phase::Done | Phase::Error,
+                    ..
+                }
+        )
+    });
+    match recent.next()? {
+        Hist::Msg { id, from, text, .. }
+            if id == submission_id && from == asker && confirms_aide_draft(text) => {}
+        _ => return None,
+    }
+    let Hist::Prog {
+        asker: recipient,
+        runner,
+        phase: Phase::Done,
+        text,
+        ts,
+        tag,
+        task_id,
+        ..
+    } = recent.next()?
+    else {
+        return None;
+    };
+    if recipient != asker
+        || runner != RUMI
+        || !tag.is_empty()
+        || !task_id.is_empty()
+        || now.checked_sub(*ts)? > 5 * 60_000
+    {
+        return None;
+    }
+    let (header, reply) = text.strip_prefix("AIDE 回复草稿 ")?.split_once('\n')?;
+    let id = header.strip_suffix("（回复「确认发送 AIDE」即可代发）：")?;
+    if !crate::integrations::aide::is_session_id(id)
+        || reply.trim().is_empty()
+        || reply.chars().count() > 2_000
+    {
+        return None;
+    }
+    Some(format!("!rumi aide-reply {id} {reply}"))
 }
 
 impl Direct<'_> {
@@ -739,8 +797,48 @@ mod tests {
     #[test]
     fn quoted_commands_cannot_be_replayed_as_commands() {
         assert!(replayable_text("↩ owner：!rumi aide-reply SES_123456 原文").is_none());
+        assert!(replayable_text("↩ owner：确认发送 AIDE").is_none());
         assert!(replayable_text("↩ owner：!rumi replace `file` `before` `after`").is_none());
         assert_eq!(replayable_text("↩ owner：发吧"), Some("发吧"));
+    }
+
+    #[test]
+    fn aide_confirmation_requires_the_same_users_recent_draft() {
+        let draft = Hist::Prog {
+            job_id: "draft".into(),
+            scope: Scope::Dm,
+            asker: "owner".into(),
+            runner: RUMI.into(),
+            to: Some(RUMI.into()),
+            phase: Phase::Done,
+            text: "AIDE 回复草稿 SES_123456（回复「确认发送 AIDE」即可代发）：\n第一行。\n第二行。"
+                .into(),
+            ts: 1_000,
+            gateway_diag: None,
+            turn: None,
+            tool_actions: Vec::new(),
+            card_status: None,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let confirm = |who: &str| Hist::Msg {
+            id: "confirmation".into(),
+            scope: Scope::Dm,
+            from: who.into(),
+            to: Some(RUMI.into()),
+            text: "确认发送 AIDE".into(),
+            ts: 1_001,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let history = [draft.clone(), confirm("owner")];
+        assert_eq!(
+            confirmed_aide_command(history.iter(), "owner", "confirmation", 1_001).as_deref(),
+            Some("!rumi aide-reply SES_123456 第一行。\n第二行。")
+        );
+        assert!(confirmed_aide_command(history.iter(), "owner", "confirmation", 301_001).is_none());
+        let history = [draft, confirm("other")];
+        assert!(confirmed_aide_command(history.iter(), "other", "confirmation", 1_001).is_none());
     }
 
     #[test]
