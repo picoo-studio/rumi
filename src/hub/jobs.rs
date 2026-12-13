@@ -3317,17 +3317,20 @@ impl Inner {
             self.remember_job(id, "inflight", "");
         }
         if self.jobs[id].receipt_review.is_none() {
-            if let ServerMsg::Job { text, .. } = &request {
-                self.update_status(
-                    id,
-                    format!(
-                        "{} 正在处理（准备处理 {}；等待接通）",
-                        shown_runner(self.jobs.get(id).unwrap()),
-                        crate::agent::llm::one_line(text),
-                    ),
-                );
-            }
+            let runner = shown_runner(&self.jobs[id]);
+            let status = match &request {
+                Some(ServerMsg::Job { text, .. }) => format!(
+                    "{runner} 正在处理（准备处理 {}；等待接通）",
+                    crate::agent::llm::one_line(text)
+                ),
+                _ => format!("{runner} 正在处理（Hub 直达）"),
+            };
+            self.update_status(id, status);
         }
+        let Some(request) = request else {
+            self.launch_local_chat(id, self.jobs[id].text.clone(), None, Vec::new());
+            return;
+        };
         if self.jobs.get(id).is_some_and(|job| job.chat) {
             let ServerMsg::Job {
                 text,
@@ -3379,13 +3382,20 @@ impl Inner {
         });
     }
 
-    pub(super) fn job_request(&self, id: &str) -> Result<Option<(String, ServerMsg)>, String> {
+    /// Direct session actions need a host but no executor message.
+    pub(super) fn job_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, Option<ServerMsg>)>, String> {
         let Some(job) = self.jobs.get(id) else {
             return Ok(None);
         };
         let Some(host) = self.runner_host_for_job(job) else {
             return Ok(None);
         };
+        if direct_session_operation(job).is_some() {
+            return Ok(Some((host, None)));
+        }
         let runner = job.runner.clone();
         let voice = if let Some(voice) = self.qualified_voice(&runner) {
             voice
@@ -3523,7 +3533,7 @@ impl Inner {
         };
         Ok(Some((
             host,
-            ServerMsg::Job {
+            Some(ServerMsg::Job {
                 job_id: id.to_string(),
                 scope,
                 asker,
@@ -3543,7 +3553,7 @@ impl Inner {
                 task,
                 foreground,
                 cron: job.cron,
-            },
+            }),
         )))
     }
 

@@ -3402,6 +3402,10 @@ mod relay_record_tests {
                 .unwrap()
         };
         let read_id = direct(&mut inner, format!("查卡 {task_id}"));
+        assert!(matches!(
+            inner.job_request(&read_id).unwrap(),
+            Some((host, None)) if host == HUB_CHAT_HOST
+        ));
         let limits = inner.data.join(crate::limits::CONFIG_FILE);
         std::fs::write(&limits, r#"{"session":1}"#).unwrap();
         assert!(inner
@@ -4237,7 +4241,7 @@ mod relay_record_tests {
         assert_eq!(host, HUB_CHAT_HOST);
         assert!(matches!(
             request,
-            ServerMsg::Job { voice, duty, .. }
+            Some(ServerMsg::Job { voice, duty, .. })
                 if voice == "dws" && duty == include_str!("../../bots/dws/duty.md")
         ));
         inner.reassign_task("smc", id, "copilot", None).unwrap();
@@ -4407,16 +4411,17 @@ mod relay_record_tests {
         inner.seats.get_mut(runner).unwrap().aide_execution = true;
         let (
             _,
-            ServerMsg::Job {
+            Some(ServerMsg::Job {
                 transcript, duty, ..
-            },
+            }),
         ) = inner.job_request(id).unwrap().unwrap()
         else {
             panic!("新版 runner 应收到 AIDE 执行卡");
         };
         assert_eq!(duty, "AIDE 独立职责");
         let model_id = model["task_id"].as_str().unwrap();
-        let (_, ServerMsg::Job { duty, .. }) = inner.job_request(model_id).unwrap().unwrap() else {
+        let (_, Some(ServerMsg::Job { duty, .. })) = inner.job_request(model_id).unwrap().unwrap()
+        else {
             panic!("普通任务应收到 Copilot 执行卡");
         };
         assert_eq!(duty, "Copilot 独立职责");
@@ -5058,7 +5063,8 @@ mod relay_record_tests {
         let card = task::load(&inner.data, id).unwrap();
         assert_eq!(card.status, TaskStatus::Queued);
         assert_eq!(card.acceptance, [acceptance]);
-        let (_, ServerMsg::Job { transcript, .. }) = inner.job_request(id).unwrap().unwrap() else {
+        let (_, Some(ServerMsg::Job { transcript, .. })) = inner.job_request(id).unwrap().unwrap()
+        else {
             panic!("执行器应收到更新后的任务卡");
         };
         let state = transcript
