@@ -41,7 +41,9 @@ HOME = os.path.expanduser("~")
 RUMI = os.path.join(HOME, ".rumi")
 LOG_DIR = os.path.join(RUMI, "log")
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-TOOLS = os.path.join(REPO, "third_party", "max-qa-agent", "tools")
+TOOLS = os.path.abspath(os.path.expanduser(
+    os.environ.get("MAXQA_TOOLS_DIR") or os.path.join(RUMI, "integrations", "maxqa", "tools")
+))
 TRACE_WORKDIR = os.path.join(RUMI, "app-trace")
 CODE_WORKDIR = os.path.join(RUMI, "biz-code")
 DEFAULT_SECTIONS = ["mac", "永杰"]
@@ -241,9 +243,13 @@ def enabled_map(sections=None):
 
 # ---------- stdio 探针 ----------
 
+def executable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def probe(command, args, timeout=12.0):
     """拉起来跑 initialize + tools/list，返回 (工具名列表, schema 字节, 错误)。"""
-    if not os.path.exists(command):
+    if not os.path.isfile(command):
         return None, 0, f"找不到可执行文件 {command}"
     if not os.access(command, os.X_OK):
         return None, 0, f"没有可执行位 {command}"
@@ -364,7 +370,7 @@ def cmd_status(args):
             "enabled": enabled,
             "default": comp["default"],
             "placed": placed,
-            "exe_ok": os.path.exists(comp["command"]) and os.access(comp["command"], os.X_OK),
+            "exe_ok": executable(comp["command"]),
             "tools_declared": len(comp["tools"]),
             "workdir": comp["workdir"],
             "why": comp["why"],
@@ -377,11 +383,12 @@ def cmd_status(args):
         rows.append(row)
 
     if as_json:
-        print(json.dumps({"hub": hub, "config_mtime": cfg_mtime, "stale": stale,
+        print(json.dumps({"hub": hub, "config_mtime": cfg_mtime, "stale": stale, "tools_dir": TOOLS,
                           "components": rows}, ensure_ascii=False, indent=2))
         return 0
 
     print(f"仓库 {REPO}")
+    print(f"MaxQA 工具目录 {TOOLS}")
     print(f"hub  pid={hub['pid']} 起于 {hub['started'] or '未知'} 端口 {hub['port']}")
     if stale:
         print(f"{C_WARN}配置比 hub 新：改动要重启 hub 才生效（scripts/maxqa.py restart --defer）{C_END}")
@@ -420,6 +427,10 @@ def parse_names(args):
 
 def cmd_enable(args):
     names = parse_names(args)
+    missing = [COMPONENTS[name]["command"] for name in names
+               if not executable(COMPONENTS[name]["command"])]
+    if missing:
+        die("缺少可执行 MCP，请安装 MaxQA 或设置 MAXQA_TOOLS_DIR：\n" + "\n".join(missing), 2)
     changed, backup = apply_toggle(names, True)
     print(f"已打开 {len(names)} 项，改 {changed} 处" + (f"，备份 {backup}" if backup else "（无变化）"))
     print("生效要重启 hub：scripts/maxqa.py restart --defer")

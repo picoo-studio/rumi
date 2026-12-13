@@ -274,7 +274,17 @@ chmod 600 ~/.rumi/rumi.key
 }
 ```
 
-**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`（同源用法见 `third_party/max-qa-agent/docs/TRAINING.md:321-327`）。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。
+**推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `copilot/gpt-6.2-sol`、`group/fastest-first`。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。
+
+**可选 MaxQA MCP**：Rumi 不随仓库分发 MaxQA。把可信安装的 `tools` 目录放在 `~/.rumi/integrations/maxqa/tools`，或设 `MAXQA_TOOLS_DIR` 指向它（目录内如 `app-trace-mcp/app-trace-mcp`）。已有克隆若要从旧版恢复，可执行：
+
+```bash
+mkdir -p "$HOME/.rumi/integrations/maxqa"
+git archive 5216808:third_party/max-qa-agent tools | tar -xf - -C "$HOME/.rumi/integrations/maxqa"
+```
+
+按平台选用对应二进制。
+用 `scripts/maxqa.py status` 核对路径；已有配置仍引用旧仓内路径的，重新 `scripts/maxqa.py enable <组件名>` 更新配置，再按需重启 Hub。未使用 MaxQA 的环境不需要迁移。
 
 其余键走 `#[serde(default)]`，缺省（`src/agent/local_model.rs:285` 的 `impl Default`）：
 
