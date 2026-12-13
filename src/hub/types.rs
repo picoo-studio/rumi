@@ -68,6 +68,8 @@ pub(super) struct ReceiptReview {
     pub(super) checks: Vec<String>,
     #[serde(skip)]
     pub(super) evidence: Vec<crate::agent::llm::ReviewReceipt>,
+    #[serde(skip)]
+    pub(super) checked: Vec<rumi_core::protocol::AcceptanceResult>,
 }
 
 pub(super) enum LocalJobEvent {
@@ -100,6 +102,10 @@ pub(super) enum LocalJobEvent {
     ReviewReceipt {
         job_id: String,
         receipt: crate::agent::llm::ReviewReceipt,
+    },
+    ReviewChecks {
+        job_id: String,
+        checks: Vec<rumi_core::protocol::AcceptanceResult>,
     },
     /// 本进程执行任务时回传的客户端消息，按 HUB_CHAT_HOST 入站处理。
     Client(ClientMsg),

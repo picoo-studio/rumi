@@ -477,22 +477,107 @@ fn readable_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<Stri
         .current_acceptance_checks()
         .into_iter()
         .filter(|result| {
-            result.result == "unverified" && !requires_execution_evidence(&result.text)
+            result.result == "unverified" && independent_evidence_gap(&result.text).is_none()
         })
         .map(|result| result.text)
         .collect()
 }
 
+fn git_zero_match_checks(record: &crate::ledger::task::TaskRecord) -> Vec<(String, String)> {
+    if !record
+        .dispatch_spec
+        .as_ref()
+        .is_some_and(|spec| spec.output.reference == "worktree:.")
+    {
+        return Vec::new();
+    }
+    readable_receipt_checks(record)
+        .into_iter()
+        .filter_map(|check| {
+            if !["全仓搜索", "全仓库搜索", "全库搜索", "整个仓库搜索"]
+                .iter()
+                .any(|prefix| check.trim_start().starts_with(prefix))
+            {
+                return None;
+            }
+            let literal = zero_match_literal(&check)?;
+            let literal = literal.to_owned();
+            Some((check, literal))
+        })
+        .collect()
+}
+
+async fn run_git_zero_match_checks(
+    output: &Path,
+    checks: Vec<(String, String)>,
+) -> Vec<rumi_core::protocol::AcceptanceResult> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut results = Vec::with_capacity(checks.len());
+    for (text, literal) in checks {
+        let mut git = tokio::process::Command::new("git");
+        git.current_dir(output).kill_on_drop(true).args([
+            "--no-pager",
+            "grep",
+            "--quiet",
+            "--fixed-strings",
+            "--no-textconv",
+            "--untracked",
+            "--no-exclude-standard",
+            "-e",
+            &literal,
+            "--",
+            ".",
+        ]);
+        let (result, evidence) = match tokio::time::timeout_at(deadline, git.output()).await {
+            Ok(Ok(run)) if run.status.success() => (
+                "fail",
+                format!("Hub 在本卡 worktree（含隐藏和忽略文件）找到 {literal:?}。"),
+            ),
+            Ok(Ok(run)) if run.status.code() == Some(1) && run.stderr.is_empty() => (
+                "pass",
+                format!("Hub 在本卡 worktree（含隐藏和忽略文件）检索 {literal:?}，零命中。"),
+            ),
+            Ok(Ok(run)) => (
+                "unverified",
+                format!("Git 全仓检索异常退出（{}）；不能判作零命中。", run.status),
+            ),
+            Ok(Err(error)) => ("unverified", format!("无法执行 Git 全仓检索：{error}。")),
+            Err(_) => ("unverified", "Git 全仓检索超时；不能判作零命中。".into()),
+        };
+        results.push(rumi_core::protocol::AcceptanceResult {
+            text,
+            result: result.into(),
+            evidence,
+            step: 0,
+        });
+    }
+    results
+}
+
 fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
+    local_review_output_from(&crate::agent::llm::cwd(), data, record)
+}
+
+fn local_review_output_from(
+    cwd: &Path,
+    data: &Path,
+    record: &crate::ledger::task::TaskRecord,
+) -> Option<PathBuf> {
     let reference = &record.dispatch_spec.as_ref()?.output.reference;
     if reference.trim().is_empty() {
         return None;
     }
-    let cwd = crate::agent::llm::cwd();
+    let path = Path::new(reference);
+    let addressed = rumi_core::protocol::device_agent_parts(&record.runner);
+    let runner = addressed
+        .as_ref()
+        .map_or(record.runner.as_str(), |(_, _, name)| name);
     let output = if let Some(relative) = reference.strip_prefix("worktree:") {
-        crate::repo_policy::registered_worktree_output(&cwd, data, &record.id, Path::new(relative))?
+        crate::repo_policy::registered_worktree_output(cwd, data, &record.id, Path::new(relative))?
+    } else if path.is_relative() && runner.eq_ignore_ascii_case("copilot") {
+        crate::repo_policy::registered_worktree_output(cwd, data, &record.id, path)?
     } else {
-        cwd.join(reference).canonicalize().ok()?
+        cwd.join(path).canonicalize().ok()?
     };
     let meta = output.metadata().ok()?;
     (meta.is_file() || meta.is_dir()).then_some(output)
@@ -996,6 +1081,8 @@ impl Inner {
                 return;
             }
             let text = if let Some(review) = &review {
+                use crate::security::perm::{self, Lane, PermissionPolicy};
+
                 let Some(record) = current_receipt_review(&data, review) else {
                     let _ = event_tx.send(LocalJobEvent::Prog {
                         job_id: id,
@@ -1014,9 +1101,47 @@ impl Inner {
                     });
                     return;
                 };
+                let mut checks = readable_receipt_checks(&record);
+                if perm::load(Some(&data), Lane::Session).allow("search") {
+                    let git_checks = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                            let _ = event_tx.send(LocalJobEvent::Prog {
+                                job_id: id,
+                                phase: Phase::Error,
+                                text: rumi_core::protocol::STOPPED.into(),
+                                gateway_diag: None,
+                            });
+                            return;
+                        },
+                        checked = run_git_zero_match_checks(&output, git_zero_match_checks(&record)) => checked,
+                    };
+                    if !git_checks.is_empty() {
+                        checks
+                            .retain(|check| !git_checks.iter().any(|result| &result.text == check));
+                        if event_tx
+                            .send(LocalJobEvent::ReviewChecks {
+                                job_id: id.clone(),
+                                checks: git_checks,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                if checks.is_empty() {
+                    let _ = event_tx.send(LocalJobEvent::Prog {
+                        job_id: id,
+                        phase: Phase::Done,
+                        text: "[]".into(),
+                        gateway_diag: None,
+                    });
+                    return;
+                }
                 serde_json::json!({
                     "output": output,
-                    "acceptance": readable_receipt_checks(&record),
+                    "acceptance": checks,
                     "receipt_excerpt": crate::clip_head(record.current_delivery_result(), 8_000),
                 })
                 .to_string()
@@ -1143,6 +1268,16 @@ impl Inner {
                     .and_then(|job| job.receipt_review.as_mut())
                 {
                     review.evidence.push(receipt);
+                }
+            }
+            LocalJobEvent::ReviewChecks { job_id, checks } => {
+                if let Some(review) = self
+                    .jobs
+                    .get_mut(&job_id)
+                    .filter(|job| job_host(job) == HUB_CHAT_HOST && job.life == Life::Inflight)
+                    .and_then(|job| job.receipt_review.as_mut())
+                {
+                    review.checked = checks;
                 }
             }
             LocalJobEvent::Client(msg) => {
@@ -3813,6 +3948,9 @@ impl Inner {
                             "任务 {} 本轮未结案（{}）：已收到回执，原执行不重跑；自动只读复核未派发：{reason}",
                             record.id, record.status.as_str(),
                         );
+                        if let Some(receipt) = record.receipt_ref() {
+                            self.note_receipt_review(&record.id, &receipt, &text);
+                        }
                     }
                 }
             }
@@ -3858,7 +3996,14 @@ impl Inner {
         use crate::security::perm::{self, Lane, PermissionPolicy};
 
         if readable_receipt_checks(record).is_empty() {
-            return Err("没有可自动只读复核的验收项；剩余验收项需要独立运行回执或纠正证据，请由验收方补证。".into());
+            return Err("没有可自动只读复核的验收项；剩余验收项需要独立运行回执、变更基线或纠正证据，请由验收方补证。".into());
+        }
+        if record
+            .dispatch_spec
+            .as_ref()
+            .is_some_and(|spec| spec.output.reference.starts_with("inline:"))
+        {
+            return Err("内联交付没有本地文件；请独立核对当前回执或绑定会话后补验。".into());
         }
         if local_review_output(&self.data, record).is_none() {
             return Err("Hub 找不到本地交付物，请核对交付位置。".into());
@@ -3867,12 +4012,27 @@ impl Inner {
         if !policy.allow("read") && !policy.allow("search") {
             return Err("会话权限未放行 read 或 search。".into());
         }
+        if policy.allow("search") && !git_zero_match_checks(record).is_empty() {
+            return Ok(());
+        }
         if !crate::agent::llm::gateway_config_from(&self.data)?
             .is_some_and(|config| config.enable_rig_loop)
         {
             return Err("未配置或启用 Rig 只读复核。".into());
         }
         Ok(())
+    }
+
+    fn note_receipt_review(
+        &self,
+        id: &str,
+        receipt: &rumi_core::protocol::TaskReceiptRef,
+        note: &str,
+    ) {
+        if let Err(error) = crate::ledger::task::note_receipt_review(&self.data, id, receipt, note)
+        {
+            crate::log_err(&self.data, &format!("任务 {id} 复核状态保存失败：{error}"));
+        }
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。
@@ -4280,7 +4440,7 @@ impl Inner {
         text: &str,
     ) {
         use crate::ledger::task::{self, TaskStatus};
-        let Some(mut record) = current_receipt_review(&self.data, review) else {
+        let Some(record) = current_receipt_review(&self.data, review) else {
             self.archive_card(
                 job,
                 "cleared",
@@ -4290,13 +4450,32 @@ impl Inner {
             );
             return;
         };
+        let reported = if phase == Phase::Done {
+            parse_receipt_review_results(text)
+        } else {
+            Err(crate::clip_head(text, 300))
+        };
         let outcome = (|| -> Result<task::TaskRecord, String> {
-            if phase != Phase::Done {
-                return Err(crate::clip_head(text, 300));
+            if review.checked.is_empty() {
+                if let Err(reason) = &reported {
+                    return Err(reason.clone());
+                }
             }
-            let reported = parse_receipt_review_results(text)?;
             let output = local_review_output(&self.data, &record);
-            let results = review_results(&record, &reported, &review.evidence, output.as_deref());
+            let mut results = review_results(
+                &record,
+                reported.as_deref().unwrap_or(&[]),
+                &review.evidence,
+                output.as_deref(),
+            );
+            if output.is_some() {
+                for result in &mut results {
+                    if let Some(checked) = review.checked.iter().find(|row| row.text == result.text)
+                    {
+                        *result = checked.clone();
+                    }
+                }
+            }
             self.apply_task_verification(
                 &job.asker,
                 &review.task_id,
@@ -4309,19 +4488,20 @@ impl Inner {
             Ok(verified) if verified.status == TaskStatus::Done => {
                 "独立只读复核通过，任务已结案。".into()
             }
-            Ok(verified) => format!(
-                "独立只读复核已回写，任务仍为 {}：\n{}",
-                verified.status.as_str(),
-                verified.verification_gap_summary(),
-            ),
+            Ok(verified) => {
+                let message = if let Err(reason) = &reported {
+                    format!("已保留可独立核实的结果；其余复核未完成：{reason}")
+                } else {
+                    "独立只读复核已回写".into()
+                };
+                let note = format!("{message}，任务仍为 {}。", verified.status.as_str());
+                self.note_receipt_review(&verified.id, &review.receipt, &note);
+                format!("{note}\n{}", verified.verification_gap_summary())
+            }
             Err(reason) => {
                 let note =
                     format!("独立只读复核未完成：{reason}；可重试 /verify，或由独立验收方补证。");
-                record.result = crate::ledger::task_fold::with_note(&record.result, &note);
-                record.updated_ms = now_ms();
-                if let Err(error) = task::save(&self.data, &record) {
-                    crate::log_err(&self.data, &format!("复核状态保存失败：{error}"));
-                }
+                self.note_receipt_review(&record.id, &review.receipt, &note);
                 note
             }
         };
@@ -4655,11 +4835,14 @@ fn review_results(
         .into_iter()
         .filter(|check| check.result == "unverified")
         .map(|mut check| {
-            let mut matching = reported.iter().filter(|item| item.check.text == check.text);
+            let normalized = crate::ledger::task::normalize_check(&check.text);
+            let mut matching = reported.iter().filter(|item| {
+                crate::ledger::task::normalize_check(&item.check.text) == normalized
+            });
             let item = matching.next().filter(|_| matching.next().is_none());
             let result = (|| {
-                if requires_execution_evidence(&check.text) {
-                    return Err("需要同一份交付的独立构建或测试回执；由验收方补验".into());
+                if let Some(reason) = independent_evidence_gap(&check.text) {
+                    return Err(reason.into());
                 }
                 let item = item.ok_or("没有唯一的逐项复核结果；请重新复核此项")?;
                 let result = &item.check;
@@ -4693,12 +4876,12 @@ fn review_results(
                 {
                     return Err("全仓验收需要覆盖交付根目录的 search 回执".into());
                 }
-                if ["0 处", "0处", "零匹配", "零处"]
-                    .iter()
-                    .any(|hint| check.text.contains(hint))
-                {
+                if zero_match_check(&check.text) {
                     let literal = zero_match_literal(&check.text);
-                    if literal.is_none() || receipt.search_pattern.as_deref() != literal {
+                    if receipt.tool != ReviewTool::Search
+                        || literal.is_none()
+                        || receipt.search_pattern.as_deref() != literal
+                    {
                         return Err("零匹配验收缺少与验收项指定词一致的 search 回执".into());
                     }
                     if result.result == "pass"
@@ -4736,19 +4919,58 @@ fn review_results(
         .collect()
 }
 
+fn zero_match_check(check: &str) -> bool {
+    ["0 处", "0处", "零匹配", "零处", "零命中", "0 命中", "0命中"]
+        .iter()
+        .any(|hint| check.contains(hint))
+}
+
 fn zero_match_literal(check: &str) -> Option<&str> {
     let target = ["搜索", "检索"]
         .iter()
         .find_map(|verb| check.split_once(verb))?
         .1
         .trim_start();
-    let literal = if let Some(quoted) = target.strip_prefix('`') {
-        quoted.split_once('`')?.0
+    let (literal, rest) = if let Some(quoted) = target.strip_prefix('`') {
+        quoted.split_once('`')?
     } else {
-        target.split_whitespace().next()?
+        let boundary =
+            target.find(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '（' | '，' | ','))?;
+        target.split_at(boundary)
     };
-    (!literal.is_empty() && literal.chars().all(|c| c.is_alphanumeric() || c == '_'))
-        .then_some(literal)
+    if literal.is_empty()
+        || !literal
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '，' | ','));
+    let rest = ["（含隐藏文件）", "(含隐藏文件)"]
+        .iter()
+        .find_map(|hint| rest.strip_prefix(hint))
+        .unwrap_or(rest);
+    let tail: String = rest
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '。' | '.'))
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let predicate = tail.strip_prefix("结果为").unwrap_or(&tail);
+    matches!(predicate, "零命中" | "0命中" | "零匹配" | "0处" | "零处").then_some(literal)
+}
+
+fn independent_evidence_gap(check: &str) -> Option<&'static str> {
+    if requires_execution_evidence(check) {
+        return Some("需要同一份交付的独立构建或测试回执；由验收方补验");
+    }
+    if check.contains("未提交")
+        && ["保持", "保留", "不动", "未动", "不改变", "未改"]
+            .iter()
+            .any(|word| check.contains(word))
+    {
+        return Some("需要对照变更前基线和 Git 差异，当前只读内容不能证明其他未提交改动未变");
+    }
+    None
 }
 
 fn requires_execution_evidence(check: &str) -> bool {
@@ -4901,6 +5123,93 @@ fn unsettled_card_report(record: &crate::ledger::task::TaskRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn whole_worktree_zero_hit_checks_include_hidden_ignored_files_and_fail_closed() {
+        let root = std::env::temp_dir().join(format!("rumi-zero-check-{}", nid()));
+        std::fs::create_dir(&root).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(root);
+        let repo = fixture.0.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let run = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ]);
+        let data = fixture.0.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let worktree =
+            crate::repo_policy::prepare_local_task_worktree(&repo, "copilot-card", &data).unwrap();
+        std::fs::write(worktree.join(".gitignore"), ".hidden-probe\n").unwrap();
+        std::fs::write(worktree.join(".hidden-probe"), "retired_api\n").unwrap();
+        std::fs::write(repo.join("report.md"), "absent_api\n").unwrap();
+        std::fs::write(worktree.join("report.md"), "task output\n").unwrap();
+        let check = |name| format!("全仓库搜索 {name}（含隐藏文件）零命中");
+        let mut record = crate::ledger::task::TaskRecord {
+            id: "copilot-card".into(),
+            runner: "copilot".into(),
+            acceptance: vec![
+                check("retired_api"),
+                check("absent_api"),
+                "cargo test 通过".into(),
+                "全仓搜索 first_api 和 second_api 均零命中".into(),
+            ],
+            dispatch_spec: Some(
+                serde_json::from_value(serde_json::json!({
+                    "input":{"reference":"worktree:.","version":"fixture"},
+                    "output":{"reference":"worktree:.","subject":"fixture"}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let resolved = local_review_output_from(&repo, &data, &record).unwrap();
+        assert_eq!(resolved, worktree);
+        let candidates = git_zero_match_checks(&record);
+        let results = run_git_zero_match_checks(&resolved, candidates.clone()).await;
+        assert_eq!(
+            results
+                .iter()
+                .map(|row| row.result.as_str())
+                .collect::<Vec<_>>(),
+            ["fail", "pass"]
+        );
+        let missing = run_git_zero_match_checks(&repo.join("missing"), candidates).await;
+        assert!(missing.iter().all(|row| row.result == "unverified"));
+        record.dispatch_spec.as_mut().unwrap().output.reference = "report.md".into();
+        assert_eq!(
+            local_review_output_from(&repo, &data, &record),
+            Some(worktree.join("report.md"))
+        );
+        record.id = "different-card".into();
+        assert_eq!(local_review_output_from(&repo, &data, &record), None);
+    }
 
     #[test]
     fn parse_receipt_review_results_accepts_plain_json_array() {

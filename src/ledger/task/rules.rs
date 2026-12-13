@@ -77,15 +77,17 @@ fn literal_delivery_check(
     strict: bool,
 ) -> Option<AcceptanceResult> {
     let check_body = check.trim();
-    let (needle, correct_runner) =
-        if let Some(needle) = check_body.strip_prefix("执行器回执中包含字符串「") {
-            (needle, true)
-        } else {
-            let (name, needle) = check_body.split_once(" 执行器回执中包含字符串「")?;
-            let target = rumi_core::protocol::device_agent_parts(runner);
-            let actual = target.as_ref().map_or(runner, |(_, _, name)| name);
-            (needle, name.eq_ignore_ascii_case(actual))
-        };
+    let (needle, correct_runner) = if let Some(needle) = check_body
+        .strip_prefix("执行器回执中包含字符串「")
+        .or_else(|| check_body.strip_prefix("执行器返回实际回执，且回执中包含字符串「"))
+    {
+        (needle, true)
+    } else {
+        let (name, needle) = check_body.split_once(" 执行器回执中包含字符串「")?;
+        let target = rumi_core::protocol::device_agent_parts(runner);
+        let actual = target.as_ref().map_or(runner, |(_, _, name)| name);
+        (needle, name.eq_ignore_ascii_case(actual))
+    };
     let needle = needle.strip_suffix('」')?;
     if needle.trim().is_empty() || needle.contains(['「', '」']) || !strict && !correct_runner {
         return None;

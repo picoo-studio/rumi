@@ -55,7 +55,9 @@ impl Client {
             .sessions
             .into_iter()
             .find(|session| session.session_id == session_id)
-            .ok_or(Error::Response)
+            .ok_or_else(|| {
+                Error::Rejected("当前 AIDE 工作区未找到此会话；请核对会话号及工作区".into())
+            })
     }
 
     pub(crate) async fn condensed_history(

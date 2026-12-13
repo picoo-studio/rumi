@@ -850,10 +850,13 @@ mod tests {
                     let data = match method.as_str() {
                         "listWorkspaceSessions" => {
                             if body["request"].get("sessionIds").is_some() {
-                                assert_eq!(body["request"]["sessionIds"], json!(["direct"]));
-                                json!({"total":1,"sessions":[
-                                    {"sessionId":"direct","status":"IDLE"}
-                                ]})
+                                match body["request"]["sessionIds"][0].as_str() {
+                                    Some("direct") => json!({"total":1,"sessions":[
+                                        {"sessionId":"direct","status":"IDLE"}
+                                    ]}),
+                                    Some("missing") => json!({"total":0,"sessions":[]}),
+                                    _ => panic!("unexpected session lookup"),
+                                }
                             } else {
                                 assert_eq!(body["request"]["page"], 2);
                                 assert_eq!(body["request"]["size"], 1);
@@ -888,6 +891,11 @@ mod tests {
             .unwrap();
         assert_eq!(state["effective_state"], "IDLE");
         assert_eq!(state["last_ai_message"], "direct result");
+        let missing = json!({"action":"get","session_id":"missing"});
+        let error = execute(&fixture.0, &Policy::AllowAll, &room, &missing)
+            .await
+            .unwrap_err();
+        assert!(error.contains("当前 AIDE 工作区未找到此会话"), "{error}");
 
         let history = json!({"action":"history","session_id":"direct","page":1,"size":20});
         let history = execute(&fixture.0, &Policy::AllowAll, &room, &history)

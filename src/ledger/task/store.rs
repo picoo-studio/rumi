@@ -76,6 +76,33 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     save_snapshot(data, rec)
 }
 
+pub(crate) fn note_receipt_review(
+    data: &Path,
+    task: &str,
+    receipt: &rumi_core::protocol::TaskReceiptRef,
+    note: &str,
+) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, task)?;
+    let Some(mut record) =
+        ledger::cache::fresh_record(data, task).unwrap_or_else(|| load_disk(data, task))
+    else {
+        return Ok(());
+    };
+    if record.status != TaskStatus::Blocked
+        || record.deleted
+        || !record.archived.is_empty()
+        || record.confirmation.is_some()
+        || !record.awaiting_receipt_review()
+        || record.receipt_ref().as_ref() != Some(receipt)
+    {
+        return Ok(());
+    }
+    let details = format!("{note}\n{}", record.verification_gap_summary());
+    record.result = ledger::task_fold::with_note(&record.result, &details);
+    record.updated_ms = rumi_core::protocol::now_ms();
+    save_snapshot(data, record)
+}
+
 pub(crate) fn bind_aide(
     data: &Path,
     id: &str,

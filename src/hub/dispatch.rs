@@ -716,10 +716,11 @@ impl Inner {
             receipt,
             checks: record.acceptance.clone(),
             evidence: Vec::new(),
+            checked: Vec::new(),
         });
         self.assign_checked(RUMI, Scope::Dm, who, Some(RUMI.into()), prompt, flags)?;
         Ok(format!(
-            "任务 {id} 已请求独立复核；原执行不重跑，复核结果见 Rumi 私聊"
+            "任务 {id} 已请求独立复核；原执行不重跑，复核结果会写回任务卡"
         ))
     }
 
@@ -5668,6 +5669,82 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn copilot_receipt_keeps_independent_checks_when_the_reviewer_is_unavailable() {
+        use crate::ledger::task::{self, TaskStatus};
+        use rumi_core::protocol::AcceptanceResult;
+
+        let mut inner = scratch_inner("copilot-partial-review");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        let id = create(&mut inner, "复核 Copilot 交付", None)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let output = inner.data.join("output");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(inner.data.join("llm.json"), r#"{"enable_rig_loop":true}"#).unwrap();
+        let zero = "全仓库搜索 old_api（含隐藏文件）零命中";
+        let tests = "cargo test 全部通过";
+        let baseline = "工作区其他未提交改动保持原样";
+        let mut task = task::load(&inner.data, &id).unwrap();
+        task.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
+        task.acceptance = [zero, "核对两个文件的内容", tests, baseline]
+            .map(str::to_owned)
+            .to_vec();
+        task::save(&inner.data, &task).unwrap();
+        inner
+            .continue_task("smc", &id, "/reassign copilot")
+            .unwrap();
+        let job = inner.jobs.values_mut().next().unwrap();
+        job.host = "copilot".into();
+        job.life = Life::Inflight;
+        let delivery = job.id.clone();
+        inner.finish_inflight(
+            "copilot",
+            &delivery,
+            Phase::Done,
+            "Copilot 原回执".into(),
+            None,
+        );
+        let delivered = task::load(&inner.data, &id).unwrap();
+        let review = inner.jobs.values_mut().next().unwrap();
+        review.host = HUB_CHAT_HOST.into();
+        review.life = Life::Inflight;
+        let review_id = review.id.clone();
+        inner.on_local_job_event(LocalJobEvent::ReviewChecks {
+            job_id: review_id.clone(),
+            checks: vec![AcceptanceResult {
+                text: zero.into(),
+                result: "pass".into(),
+                evidence: "独立 Git 检索无命中".into(),
+                step: 0,
+            }],
+        });
+        inner.finish_inflight(
+            HUB_CHAT_HOST,
+            &review_id,
+            Phase::Error,
+            "复核网关不可用".into(),
+            None,
+        );
+        let card = task::load(&inner.data, &id).unwrap();
+        assert_eq!(card.status, TaskStatus::Blocked);
+        assert_eq!(card.receipt_ref(), delivered.receipt_ref());
+        assert_eq!(card.jobs, delivered.jobs);
+        assert_eq!(card.delivery_result, delivered.delivery_result);
+        let checks = card.current_acceptance_checks();
+        assert_eq!(checks[0].result, "pass");
+        assert_eq!(checks[1].result, "unverified");
+        assert!(checks[2].evidence.contains("独立构建或测试回执"));
+        assert!(checks[3].evidence.contains("变更前基线"));
+        assert!(card.result.contains("复核网关不可用"));
+        assert!(inner.jobs.is_empty());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
         use crate::ledger::task::{self, TaskStatus};
 
@@ -5724,6 +5801,7 @@ mod relay_record_tests {
             assert_eq!(card.delivery_job, delivered);
             assert_eq!(card.delivery_result, "原执行回执");
             assert_eq!(card.status, TaskStatus::Blocked);
+            assert!(card.result.contains(expected), "{case}: {}", card.result);
             assert!(inner.jobs.is_empty(), "{case}");
             assert!(
                 inner.room.iter().any(|entry| matches!(entry,

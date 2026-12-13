@@ -477,6 +477,36 @@ mod verification_repair_loop_tests {
     }
 
     #[test]
+    fn literal_inline_probe_checks_the_current_receipt_not_just_a_completion_claim() {
+        let dir = scratch("literal-inline-probe");
+        for (id, output, expected) in [
+            ("1a26939c8f4-1080", "FIXTURE-OK", "pass"),
+            ("1a26939c8f4-1081", "已完成", "fail"),
+        ] {
+            let mut card = base_card(id);
+            card.begin_dispatch(id.into());
+            card.acceptance = vec!["执行器返回实际回执，且回执中包含字符串「FIXTURE-OK」".into()];
+            save(&dir, &card).unwrap();
+            let finished = on_job(
+                &dir,
+                &JobEvent {
+                    id,
+                    dispatch_id: id,
+                    runner: "aide",
+                    phase: "done",
+                    kind: "managed_task",
+                    result: output,
+                    ..JobEvent::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(finished.acceptance_result[0].result, expected);
+            assert_eq!(finished.status == TaskStatus::Done, expected == "pass");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn verify_replays_readme_receipt_from_returned_card() {
         let dir = scratch("readme-receipt");
         let id = "1a2697108f6-182";

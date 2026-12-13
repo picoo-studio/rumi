@@ -482,10 +482,10 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                     .and_then(|s| s.get("exitCode"))
                     .and_then(Value::as_i64);
                 let state = match (success, exit) {
+                    (Some(false), _) => "失败",
                     (_, Some(code)) if code != 0 => "失败",
                     (_, Some(0)) => "完成",
                     (Some(true), _) => "完成",
-                    (Some(false), _) => "失败",
                     (None, _) => "结束（结果未报告）",
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
@@ -3528,8 +3528,13 @@ mod tests {
     fn tool_receipt_keeps_elapsed_time_without_upgrading_unknown_results() {
         let mut acc = Acc::default();
         let mut events = Vec::new();
-        for (start, success, expected) in [(true, None, "未确认（"), (false, Some(false), "失败")]
-        {
+        for (start, success, exit, expected) in [
+            (true, None, None, "未确认（"),
+            (false, Some(false), None, "失败"),
+            (false, Some(false), Some(0), "失败"),
+            (false, Some(true), Some(2), "失败"),
+            (false, None, Some(0), "完成"),
+        ] {
             let run = tool_run(Some(&json!({"toolName": "bash"})));
             acc.tools.insert(
                 "call".into(),
@@ -3541,6 +3546,9 @@ mod tests {
             let mut data = json!({"toolCallId": "call"});
             if let Some(success) = success {
                 data["success"] = json!(success);
+            }
+            if let Some(exit) = exit {
+                data["shellExecution"] = json!({"exitCode": exit});
             }
             feed(
                 &mut acc,

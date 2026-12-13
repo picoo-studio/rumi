@@ -307,10 +307,11 @@ pub(crate) fn registered_worktree_output(
     relative: &Path,
 ) -> Option<PathBuf> {
     use std::path::Component;
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
+    if relative != Path::new(".")
+        && (relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_))))
     {
         return None;
     }
@@ -371,6 +372,10 @@ mod output_tests {
         let locate = |data: &Path, card: &str, path: &str| {
             registered_worktree_output(&repo, data, card, Path::new(path))
         };
+        assert_eq!(locate(&data, "card-1", "."), Some(tree.clone()));
+        assert_eq!(locate(&data, "card-2", "."), None);
+        assert_eq!(locate(&repo, "card-1", "."), None);
+        assert_eq!(locate(&data, "card-1", ""), None);
         assert_eq!(locate(&data, "card-1", "output.txt"), None);
         let output = tree.join("output.txt");
         std::fs::write(&output, "current worktree delivery").unwrap();
