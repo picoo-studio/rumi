@@ -75,6 +75,7 @@ pub(super) struct Inner {
     /// Per-login LLM MCP config. Never included in chat, task, or progress records.
     mcp_configs: HashMap<String, String>,
     scheduling: bool,
+    task_publication_pending: std::cell::Cell<bool>,
     task_subscribers: HashSet<String>,
     cron_subscribers: HashSet<String>,
     turn_chunk_seq: HashMap<String, u64>,
@@ -233,6 +234,7 @@ pub async fn start_hub(
         jobs,
         mcp_configs,
         scheduling: false,
+        task_publication_pending: std::cell::Cell::new(false),
         task_subscribers: HashSet::new(),
         cron_subscribers: HashSet::new(),
         turn_chunk_seq: HashMap::new(),

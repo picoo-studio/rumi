@@ -1,4 +1,4 @@
-use super::{load, TaskStatus};
+use super::{inspect, TaskStatus};
 use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -15,26 +15,31 @@ impl DependencyWait {
     }
 }
 
+pub(crate) fn dependency_status(data: &Path, id: &str) -> Option<(TaskStatus, bool)> {
+    inspect(data, id, |record| (record.status, record.deleted))
+}
+
 pub(crate) fn dependency_wait(data: &Path, depends_on: &[String]) -> Option<DependencyWait> {
     let mut pending = None;
     for id in depends_on {
-        let Some(record) = load(data, id) else {
+        let Some((status, deleted)) = dependency_status(data, id) else {
             continue;
         };
-        if record.deleted || record.status == TaskStatus::Done {
+        if deleted || status == TaskStatus::Done {
             continue;
         }
-        let status = record.status.as_str();
         if matches!(
-            record.status,
+            status,
             TaskStatus::NotExecuted | TaskStatus::Failed | TaskStatus::Cancelled
         ) {
             return Some(DependencyWait::Blocked(format!(
-                "依赖 {id} 未成功结束（{status}）；请处理前卡，或明确更新本卡依赖"
+                "依赖 {id} 未成功结束（{}）；请处理前卡，或明确更新本卡依赖",
+                status.as_str()
             )));
         }
-        pending
-            .get_or_insert_with(|| DependencyWait::Pending(format!("等待依赖 {id}（{status}）")));
+        pending.get_or_insert_with(|| {
+            DependencyWait::Pending(format!("等待依赖 {id}（{}）", status.as_str()))
+        });
     }
     pending
 }

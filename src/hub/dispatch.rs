@@ -3119,6 +3119,7 @@ mod relay_record_tests {
             jobs: HashMap::new(),
             mcp_configs: HashMap::new(),
             scheduling: true,
+            task_publication_pending: std::cell::Cell::new(false),
             task_subscribers: HashSet::new(),
             cron_subscribers: HashSet::new(),
             turn_chunk_seq: HashMap::new(),
@@ -4944,6 +4945,121 @@ mod relay_record_tests {
         }
     }
 
+    #[tokio::test]
+    async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
+        use crate::{agent::tools::task::TaskToolRequest, ledger::task};
+
+        let mut inner = scratch_inner("fanout-dispatch");
+        let runner = super::super::outbox::Outbox::new();
+        let board = super::super::outbox::Outbox::new();
+        inner.clients.insert("copilot".into(), runner.clone());
+        inner.clients.insert("smc".into(), board.clone());
+        inner.agents.insert("copilot".into());
+        let create = |inner: &mut Inner, label: &str, priority, resources, depends_on| {
+            let receipt = inner
+                .task_tool_local(TaskToolRequest::Create {
+                    text: format!("生成并返回测试标记 {label}"),
+                    runner: "copilot".into(),
+                    to: None,
+                    priority,
+                    resources,
+                    depends_on,
+                    from: "smc".into(),
+                    acceptance: vec![format!("执行器回执中包含字符串「{label}」")],
+                    dispatch: test_dispatch(),
+                })
+                .unwrap();
+            assert_eq!(receipt["phase"], "created");
+            receipt["task_id"].as_str().unwrap().to_owned()
+        };
+        let left = create(
+            &mut inner,
+            "left-marker",
+            20,
+            vec!["fixture".into()],
+            vec![],
+        );
+        let right = create(&mut inner, "right-marker", 10, vec![], vec![]);
+        let exclusive = create(
+            &mut inner,
+            "exclusive-marker",
+            15,
+            vec!["fixture".into()],
+            vec![],
+        );
+        let join = create(
+            &mut inner,
+            "join-marker",
+            30,
+            vec![],
+            vec![left.clone(), right.clone()],
+        );
+        let tail = create(&mut inner, "tail-marker", 40, vec![], vec![join.clone()]);
+        let failed = create(&mut inner, "failed-marker", 0, vec![], vec![]);
+        let blocked = create(
+            &mut inner,
+            "blocked-marker",
+            50,
+            vec![],
+            vec![failed.clone()],
+        );
+        inner.jobs.remove(&failed).unwrap();
+        let mut record = task::load(&inner.data, &failed).unwrap();
+        record.status = task::TaskStatus::Cancelled;
+        task::save(&inner.data, &record).unwrap();
+
+        let dispatched = || {
+            runner
+                .inner
+                .lock()
+                .unwrap()
+                .q
+                .drain(..)
+                .filter_map(
+                    |item| match serde_json::from_slice(&item.frame[4..]).unwrap() {
+                        ServerMsg::Job { job_id, .. } => Some(job_id),
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>()
+        };
+        inner.task_subscribers.insert("smc".into());
+        inner.scheduling = false;
+        inner.schedule();
+        assert_eq!(dispatched(), [left.clone(), right.clone()]);
+
+        let tasks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = board.next_frame().await.unwrap();
+                if let ServerMsg::Tasks { tasks, .. } = serde_json::from_slice(&frame[4..]).unwrap()
+                {
+                    break tasks;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for id in [&left, &right] {
+            assert!(tasks.iter().any(|t| &t.id == id && t.status == "inflight"));
+        }
+        assert!(tasks
+            .iter()
+            .any(|t| t.id == blocked && t.status == "blocked" && t.queue_order == 0));
+
+        inner.finish_inflight("copilot", &left, Phase::Done, "left-marker".into(), None);
+        assert_eq!(
+            task::load(&inner.data, &left).unwrap().status,
+            task::TaskStatus::Done
+        );
+        assert_eq!(dispatched(), [exclusive]);
+        inner.finish_inflight("copilot", &right, Phase::Done, "right-marker".into(), None);
+        assert_eq!(dispatched(), [join.clone()]);
+        inner.finish_inflight("copilot", &join, Phase::Done, "join-marker".into(), None);
+        assert_eq!(dispatched(), [tail]);
+        assert!(inner.jobs[&blocked].life == Life::Queued);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     #[test]
     fn manual_verification_dispatches_downstream_without_another_event() {
         use crate::{agent::tools::task::TaskToolRequest, ledger::task};
@@ -6605,6 +6721,95 @@ mod relay_record_tests {
         assert!(inner.jobs.values().all(|job| job.life == Life::Queued));
         eprintln!(
             "25 structured creates + scheduling, 1000 historical cards: {:?}",
+            start.elapsed()
+        );
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn measure_fanout_dispatch_with_subscriber() {
+        use crate::{agent::tools::task::TaskToolRequest, ledger::task};
+        use std::time::Instant;
+
+        let mut inner = scratch_inner("fanout-dispatch-bench");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        std::fs::write(
+            inner.data.join(crate::limits::CONFIG_FILE),
+            r#"{"default":16}"#,
+        )
+        .unwrap();
+        for (id, status) in [
+            ("parent-done", task::TaskStatus::Done),
+            ("parent-wait", task::TaskStatus::Paused),
+            ("parent-fail", task::TaskStatus::Failed),
+        ] {
+            task::save(
+                &inner.data,
+                &task::TaskRecord {
+                    id: id.into(),
+                    dispatch_id: id.into(),
+                    scope: "room".into(),
+                    runner: "rumi".into(),
+                    source: task::TaskSource {
+                        from: "smc".into(),
+                        ..Default::default()
+                    },
+                    goal: "历史任务正文。".repeat(512),
+                    delivery_result: "实际工具回执。".repeat(4096),
+                    status,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        crate::ledger::enable_cache(&inner.data);
+        for i in 0..180 {
+            let deps = match i {
+                0..16 => vec!["parent-done".into()],
+                16..98 => vec!["parent-done".into(), "parent-wait".into()],
+                _ => vec![
+                    "parent-done".into(),
+                    "parent-wait".into(),
+                    "parent-fail".into(),
+                ],
+            };
+            inner
+                .task_tool_local(TaskToolRequest::Create {
+                    text: format!("处理组合任务 {i}"),
+                    runner: "copilot".into(),
+                    to: None,
+                    priority: i,
+                    resources: vec![],
+                    depends_on: deps,
+                    from: "smc".into(),
+                    acceptance: vec!["核对输入标记".into()],
+                    dispatch: test_dispatch(),
+                })
+                .unwrap();
+        }
+        inner.task_subscribers.insert("copilot".into());
+        inner.scheduling = false;
+        let start = Instant::now();
+        inner.schedule();
+        let first = start.elapsed();
+        assert_eq!(
+            inner
+                .jobs
+                .values()
+                .filter(|job| job.life == Life::Inflight)
+                .count(),
+            16
+        );
+        let start = Instant::now();
+        for _ in 0..8 {
+            inner.schedule();
+        }
+        eprintln!(
+            "180-job fan-out: dispatch 16 = {first:?}; 8 warm passes = {:?}",
             start.elapsed()
         );
         std::fs::remove_dir_all(&inner.data).unwrap();

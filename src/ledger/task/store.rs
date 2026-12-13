@@ -476,13 +476,17 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
 }
 
 pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
+    inspect(data, id, TaskRecord::clone)
+}
+
+pub(super) fn inspect<T>(data: &Path, id: &str, project: impl Fn(&TaskRecord) -> T) -> Option<T> {
     if !safe(id) {
         return None;
     }
-    if let Some(record) = ledger::cache::with(data, |state| state.records.get(id).cloned()) {
+    if let Some(record) = ledger::cache::with(data, |state| state.records.get(id).map(&project)) {
         return record;
     }
-    load_disk(data, id)
+    load_disk(data, id).as_ref().map(project)
 }
 
 pub(crate) fn load_current(data: &Path, id: &str) -> Option<TaskRecord> {

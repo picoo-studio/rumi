@@ -17,8 +17,8 @@ pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String>
     let mut sources = std::collections::HashSet::new();
     let mut pending = vec![id.to_string()];
     while let Some(id) = pending.pop() {
-        if let Some(record) = load(data, &id) {
-            for source in record.merged_from {
+        if let Some(merged_from) = super::inspect(data, &id, |record| record.merged_from.clone()) {
+            for source in merged_from {
                 if sources.insert(source.clone()) {
                     pending.push(source);
                 }

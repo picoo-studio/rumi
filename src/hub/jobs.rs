@@ -1702,6 +1702,10 @@ impl Inner {
         if self.task_subscribers.is_empty() {
             return;
         }
+        if self.scheduling {
+            self.task_publication_pending.set(true);
+            return;
+        }
         let positions = self.queue_positions();
         for name in &self.task_subscribers {
             if let Some(snapshot) = self.task_publication(name, &positions) {

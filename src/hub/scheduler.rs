@@ -24,11 +24,13 @@ pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>,
 /// 用户口径：「已不存在的情况应该也可以启动」。这类依赖改不动也管不着，
 /// 拦着只会把卡钉死在「等待依赖」上。
 fn stale_dependencies(data: &Path, depends_on: &[String]) -> Vec<(String, &'static str)> {
+    use crate::ledger::task::dependency_status;
+
     depends_on
         .iter()
-        .filter_map(|id| match crate::ledger::task::load(data, id) {
+        .filter_map(|id| match dependency_status(data, id) {
             None => Some((id.clone(), "记录缺失")),
-            Some(record) if record.deleted => Some((id.clone(), "已删除")),
+            Some((_, true)) => Some((id.clone(), "已删除")),
             _ => None,
         })
         .collect()
@@ -1062,7 +1064,9 @@ impl Inner {
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
-        self.waiting_reason(job).is_none()
+        !job.held
+            && blocking_dependency(&self.data, &job.depends_on).is_none()
+            && self.waiting_reason_with_dependency(job, || None).is_none()
     }
 
     pub(super) fn blocked_dependency(&self, job: &Job) -> Option<String> {
@@ -1073,6 +1077,16 @@ impl Inner {
     }
 
     pub(super) fn waiting_reason(&self, job: &Job) -> Option<String> {
+        self.waiting_reason_with_dependency(job, || {
+            blocking_dependency(&self.data, &job.depends_on)
+        })
+    }
+
+    fn waiting_reason_with_dependency(
+        &self,
+        job: &Job,
+        dependency: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
         if job.held {
             return Some("已暂停，等待显式继续".into());
         }
@@ -1115,7 +1129,7 @@ impl Inner {
         {
             return Some("确认回答已撤回，等待重新确认".into());
         }
-        if let Some(reason) = blocking_dependency(&self.data, &job.depends_on) {
+        if let Some(reason) = dependency() {
             return Some(reason);
         }
         if !interactive(&self.data, job)
@@ -1329,13 +1343,18 @@ impl Inner {
             .values()
             .filter(|job| job.life == Life::Queued && job.receipt_review.is_none())
             .map(|job| {
-                if !job.held {
-                    if let Some(reason) = self.blocked_dependency(job) {
+                use crate::ledger::task::{dependency_wait, DependencyWait};
+                let dependency = match (!job.held)
+                    .then(|| dependency_wait(&self.data, &job.depends_on))
+                    .flatten()
+                {
+                    Some(DependencyWait::Blocked(reason)) => {
                         return (job.id.clone(), format!("已阻塞：{reason}"));
                     }
-                }
+                    pending => pending,
+                };
                 let reason = self
-                    .waiting_reason(job)
+                    .waiting_reason_with_dependency(job, || dependency.map(DependencyWait::reason))
                     .unwrap_or_else(|| "等待调度派发".into());
                 (
                     job.id.clone(),
@@ -1349,7 +1368,13 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || reconciled || released || traced {
+        if self.task_publication_pending.replace(false)
+            || changed
+            || settled
+            || reconciled
+            || released
+            || traced
+        {
             self.publish_tasks();
         }
     }
