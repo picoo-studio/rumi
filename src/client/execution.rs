@@ -45,6 +45,14 @@ pub(super) struct JobReq {
 }
 
 impl JobReq {
+    pub(super) fn uses_local_copilot_task_worktree(&self) -> bool {
+        self.task
+            && !self.chat
+            && !self.foreground
+            && !self.cron
+            && self.voice.trim().eq_ignore_ascii_case("copilot")
+    }
+
     pub(super) fn from_server(msg: ServerMsg, name: &str) -> Option<Self> {
         let ServerMsg::Job {
             job_id,
@@ -639,13 +647,13 @@ mod tests {
             json!([{"from": crate::ledger::context::STATE_FROM, "text": r#"{"id":"card-1","acceptance":[]}"#}]),
         );
         job.voice = "copilot".into();
-        let mut opts = packed(
-            "copilot".into(),
-            repo.clone(),
-            job.text.clone(),
-            "plain",
-            None,
-        );
+        job.rumi = true;
+        job.edit = true;
+        let mut other_executor = job.clone();
+        other_executor.voice.clear();
+        assert!(super::super::runner::initial_job_dir(&other_executor, &repo).is_err());
+        let cwd = super::super::runner::initial_job_dir(&job, &repo).unwrap();
+        let mut opts = packed("copilot".into(), cwd, job.text.clone(), "plain", None);
         prepare_execution_context(&mut opts, &job, Some(&data))
             .await
             .unwrap();
@@ -1105,13 +1113,7 @@ async fn prepare_execution_context(
 ) -> Result<(), String> {
     llm::apply_pinned_bin(opts, &job.voice);
     prepare_task_context(opts, job);
-    if !job.task
-        || job.chat
-        || job.foreground
-        || job.cron
-        || !opts.allow_tools
-        || !job.voice.trim().eq_ignore_ascii_case("copilot")
-    {
+    if !opts.allow_tools || !job.uses_local_copilot_task_worktree() {
         return Ok(());
     }
     let task_id = crate::repo_policy::task_id_from_state(job.context_state.as_deref())

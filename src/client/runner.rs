@@ -193,21 +193,19 @@ impl Drop for Running {
     }
 }
 
-fn task_id_from_context_state(job: &JobReq) -> Option<String> {
-    crate::repo_policy::task_id_from_state(job.context_state.as_deref())
-}
-
-fn should_isolate_repo_edit_task(job: &JobReq) -> bool {
-    // 有任务 id 的 edit job 一律进任务 worktree；只有缺 id 才降级放行。
-    // 不再看卡面文案（is_repository_card 是恒 false 的死桩），也不豁免对话任务：
-    // 之前的 !job.chat 让整轮对话直改主仓。
-    job.rumi && job.edit && !job.review && task_id_from_context_state(job).is_some()
-}
-
-fn prepare_repo_task_dir(job: &JobReq, base_dir: &Path) -> Result<PathBuf, String> {
-    let task_id = task_id_from_context_state(job)
-        .ok_or("主仓目录守卫拒绝执行：缺少任务 id，无法生成独立 worktree".to_string())?;
-    crate::repo_policy::prepare_task_worktree(base_dir, &task_id)
+pub(super) fn initial_job_dir(job: &JobReq, base_dir: &Path) -> Result<PathBuf, String> {
+    if job.rumi
+        && job.edit
+        && !job.review
+        && !job.runs_on_aide()
+        && !job.uses_local_copilot_task_worktree()
+    {
+        if let Some(task_id) = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
+        {
+            return crate::repo_policy::prepare_task_worktree(base_dir, &task_id);
+        }
+    }
+    Ok(base_dir.to_owned())
 }
 
 impl Running {
@@ -509,16 +507,13 @@ pub(crate) async fn connection_once(
                             if job.scope == Scope::Dm && !opts.accept_dm {
                                 finish(&net, &job, Err("未接受私信任务".into())).await;
                             } else {
-                                let mut dir = cwd.to_path_buf();
-                                if !job.runs_on_aide() && should_isolate_repo_edit_task(&job) {
-                                    match prepare_repo_task_dir(&job, &dir) {
-                                        Ok(task_dir) => dir = task_dir,
-                                        Err(error) => {
-                                            finish(&net, &job, Err(error)).await;
-                                            continue 'connection;
-                                        }
+                                let dir = match initial_job_dir(&job, cwd) {
+                                    Ok(dir) => dir,
+                                    Err(error) => {
+                                        finish(&net, &job, Err(error)).await;
+                                        continue 'connection;
                                     }
-                                }
+                                };
                                 running.start(
                                     job,
                                     net.clone(),
