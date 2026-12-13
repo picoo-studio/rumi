@@ -1134,9 +1134,9 @@ fn job_is_running(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
 
 pub(crate) fn active_running_jobs(data: &Path) -> usize {
     let now_ms = now_ms();
-    crate::dispatch_log::query(
+    crate::ledger::query(
         data,
-        &crate::dispatch_log::JobQuery {
+        &crate::ledger::JobQuery {
             id: None,
             limit: usize::MAX,
         },

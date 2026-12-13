@@ -1,7 +1,7 @@
 //! Task snapshots, indexes and sidecar persistence.
 
 use super::*;
-use crate::dispatch_log as ledger;
+use crate::ledger;
 
 pub(super) fn dir(data: &Path) -> PathBuf {
     data.join("log/task")
@@ -478,7 +478,7 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     load_disk(data, id)
 }
 
-pub(in crate::dispatch_log) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
+pub(in crate::ledger) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
     let bytes = std::fs::read(dir(data).join(format!("{id}.json"))).ok()?;
     match serde_json::from_slice::<TaskRecord>(&bytes) {
         Ok(mut rec) => {
@@ -492,7 +492,7 @@ pub(in crate::dispatch_log) fn load_disk(data: &Path, id: &str) -> Option<TaskRe
     }
 }
 
-pub(in crate::dispatch_log) fn snapshots(data: &Path) -> Vec<TaskRecord> {
+pub(in crate::ledger) fn snapshots(data: &Path) -> Vec<TaskRecord> {
     matching(data, |record| !record.deleted)
 }
 
@@ -513,7 +513,7 @@ pub(super) fn all(data: &Path) -> Vec<TaskRecord> {
     matching(data, |_| true)
 }
 
-pub(in crate::dispatch_log) fn all_disk(data: &Path) -> Vec<TaskRecord> {
+pub(in crate::ledger) fn all_disk(data: &Path) -> Vec<TaskRecord> {
     let Ok(entries) = std::fs::read_dir(dir(data)) else {
         return Vec::new();
     };

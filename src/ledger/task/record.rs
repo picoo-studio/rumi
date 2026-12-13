@@ -1,7 +1,7 @@
 //! Persisted task model and invariants.
 
 use super::*;
-use crate::dispatch_log as ledger;
+use crate::ledger;
 
 /// Shown when a task's assignee is an archived / deleted bot and work cannot start.
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";

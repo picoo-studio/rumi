@@ -373,12 +373,12 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
                     "{}. {}{}",
                     step.n,
                     step.title,
-                    crate::dispatch_log::step_summary::outcome(step.status)
+                    crate::ledger::step_summary::outcome(step.status)
                 ),
                 ui.palette.dim,
                 true,
             ));
-            let summary = crate::dispatch_log::step_summary::with_progress(
+            let summary = crate::ledger::step_summary::with_progress(
                 &step.summary,
                 current(ui, task)
                     .filter(|_| step.status == rumi_core::protocol::StepStatus::Running)
@@ -389,7 +389,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
                 if matches!(line.trim(), "过" | "失败") {
                     continue;
                 }
-                let action = crate::dispatch_log::step_summary::is_action(line);
+                let action = crate::ledger::step_summary::is_action(line);
                 contents.push((
                     line.to_string(),
                     if action {
@@ -407,7 +407,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
         for (text, color, single_line) in contents {
             for line in text.lines() {
                 let line = if single_line {
-                    crate::dispatch_log::step_summary::elide(line, area.width as usize)
+                    crate::ledger::step_summary::elide(line, area.width as usize)
                 } else {
                     line.to_string()
                 };

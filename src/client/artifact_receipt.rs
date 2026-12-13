@@ -44,7 +44,7 @@ impl ArtifactReceipt {
     }
 
     pub(super) fn observe(&mut self, action: &str, target: &str, result: &str) {
-        if !crate::dispatch_log::task::tool_event_succeeded(result) {
+        if !crate::ledger::task::tool_event_succeeded(result) {
             return;
         }
         self.shell_succeeded |= matches!(action, "执行" | "执行命令");
@@ -169,7 +169,7 @@ fn fingerprint(_: &File, _: &str) -> io::Result<Option<Fingerprint>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::dispatch_log::task::{record_tool_event, unsupported_completion};
+    use crate::ledger::task::{record_tool_event, unsupported_completion};
     use serde_json::json;
     use std::path::PathBuf;
 

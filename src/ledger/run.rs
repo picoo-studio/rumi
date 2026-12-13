@@ -1,3 +1,5 @@
+//! 执行批次记录的写入、恢复与查询。
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -75,6 +77,68 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 
 pub(crate) fn is_live_phase(phase: &str) -> bool {
     matches!(phase, "queued" | "inflight" | "running" | "scheduled")
+}
+
+fn stored_text(text: &str) -> String {
+    let mut chars = text
+        .chars()
+        .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control());
+    let mut stored: String = chars.by_ref().take(archive::JOB_TEXT_CHARS).collect();
+    if chars.next().is_some() {
+        stored.push('…');
+    }
+    stored
+}
+
+/// 多记上游、迭代、类型和频道。新增元数据为空时保留旧行格式。
+pub fn persist_meta(
+    data: &Path,
+    id: &str,
+    from: &str,
+    runner: &str,
+    phase: &str,
+    task: &str,
+    result: &str,
+    ts: u64,
+    parent: &str,
+    kind: &str,
+    scope: &str,
+    submission_id: &str,
+) {
+    let write = || {
+        archive::append_job_submission(
+            data,
+            ts,
+            id,
+            from,
+            runner,
+            phase,
+            task,
+            result,
+            parent,
+            kind,
+            scope,
+            submission_id,
+        )
+    };
+    super::cache::persisted(
+        data,
+        Ev {
+            submission_id: submission_id.into(),
+            ts,
+            rank: 1,
+            id: id.into(),
+            from: from.into(),
+            runner: runner.into(),
+            phase: phase.into(),
+            task: stored_text(task),
+            result: stored_text(result),
+            parent: parent.into(),
+            kind: kind.into(),
+            scope: scope.into(),
+        },
+        write,
+    );
 }
 
 /// 最近的在前。目录不存在就返回空，不创建。

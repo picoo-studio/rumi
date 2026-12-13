@@ -576,7 +576,7 @@ pub(super) fn normalize_step_progress_text(text: &str) -> String {
     if text.trim().trim_start_matches("当前：").trim().is_empty() {
         String::new()
     } else {
-        crate::dispatch_log::step_summary::progress_text(text)
+        crate::ledger::step_summary::progress_text(text)
     }
 }
 

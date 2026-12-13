@@ -330,7 +330,7 @@ mod verify_without_steps_tests {
         assert!(after.acceptance_result.iter().all(|item| item.step == 0));
         assert_eq!(after.status, TaskStatus::Done);
         assert_eq!(
-            crate::dispatch_log::control::effective("failed", "旧执行失败", Some(&after)),
+            crate::ledger::control::effective("failed", "旧执行失败", Some(&after)),
             "done"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -605,7 +605,7 @@ mod verification_repair_loop_tests {
         assert_eq!(persisted.delivery_state()["execution_delivered"], id);
         assert_eq!(persisted.delivery_state()["acceptance_passed"], false);
         assert_eq!(persisted.delivery_state()["gate_released"], false);
-        let prompt = crate::dispatch_log::control::resume_prompt(
+        let prompt = crate::ledger::control::resume_prompt(
             id,
             "原目标",
             "补了新证据再交",
@@ -641,7 +641,7 @@ mod verification_repair_loop_tests {
         assert_eq!(state["artifact_written"]["target"], "sample");
         assert_eq!(state["acceptance_passed"], true);
         assert_eq!(state["gate_released"], true);
-        let reopen = crate::dispatch_log::control::resume_prompt(id, "原目标", "", Some(&verified));
+        let reopen = crate::ledger::control::resume_prompt(id, "原目标", "", Some(&verified));
         assert!(
             reopen.contains("重开核对引用") && reopen.contains("甲项") && reopen.contains("乙项")
         );
@@ -708,7 +708,7 @@ mod verification_repair_loop_tests {
         rec.status = TaskStatus::Paused;
         save(&dir, &rec).expect("写卡");
 
-        crate::dispatch_log::control::record(
+        crate::ledger::control::record(
             &dir,
             id,
             rumi_core::protocol::TaskAction::Start,

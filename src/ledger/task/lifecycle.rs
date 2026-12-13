@@ -1,7 +1,7 @@
 //! Apply execution and plan events to a task.
 
 use super::*;
-use crate::dispatch_log as ledger;
+use crate::ledger;
 
 pub(super) fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
     let n = confirmation_step(rec);

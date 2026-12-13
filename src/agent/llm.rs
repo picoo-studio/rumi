@@ -439,7 +439,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     match kind {
         "rumi.task_created" => {
             let id = str_field(data, "taskId");
-            if crate::dispatch_log::task::safe(&id) {
+            if crate::ledger::task::safe(&id) {
                 out.push(Ev::ToolEvent {
                     action: "管理任务".into(),
                     target: format!("create {id}"),

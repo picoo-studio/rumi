@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::dispatch_log::task::{self, TaskRecord};
+use crate::ledger::task::{self, TaskRecord};
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
 pub(crate) const NAME: &str = "rumi_executor";

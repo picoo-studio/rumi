@@ -43,13 +43,13 @@ pub(crate) fn load_turns(
     asker: &str,
     current_job: Option<&str>,
 ) -> Vec<HistoryTurn> {
-    let Some(record) = crate::dispatch_log::task::load(data, task_id) else {
+    let Some(record) = crate::ledger::task::load(data, task_id) else {
         return Vec::new();
     };
-    let logs = crate::dispatch_log::task::read_log(data, task_id);
-    let results: HashMap<String, String> = crate::dispatch_log::query(
+    let logs = crate::ledger::task::read_log(data, task_id);
+    let results: HashMap<String, String> = crate::ledger::query(
         data,
-        &crate::dispatch_log::JobQuery {
+        &crate::ledger::JobQuery {
             id: None,
             limit: usize::MAX,
         },
@@ -62,7 +62,7 @@ pub(crate) fn load_turns(
 }
 
 fn build(
-    record: &crate::dispatch_log::task::TaskRecord,
+    record: &crate::ledger::task::TaskRecord,
     logs: &[serde_json::Value],
     results: &HashMap<String, String>,
     asker: &str,
@@ -170,7 +170,7 @@ fn build(
 }
 
 /// 任务卡：线的第一条，交代这条线在办什么。
-fn card(record: &crate::dispatch_log::task::TaskRecord) -> String {
+fn card(record: &crate::ledger::task::TaskRecord) -> String {
     let mut out = format!("任务卡 {}", record.id);
     if !record.title.trim().is_empty() {
         out.push_str(&format!("\n标题：{}", record.title.trim()));

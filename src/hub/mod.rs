@@ -245,9 +245,9 @@ pub async fn start_hub(
     }));
     {
         let mut state = inner.lock().await;
-        crate::dispatch_log::enable_cache(&state.data);
+        crate::ledger::enable_cache(&state.data);
         state.settle_answered_confirmations();
-        crate::dispatch_log::task::reconcile(&state.data)?;
+        crate::ledger::task::reconcile(&state.data)?;
         state.reconcile_running_task_liveness(None, now_ms());
         state.run_data_prune(now_ms() as i64);
     }

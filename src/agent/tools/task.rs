@@ -307,7 +307,7 @@ pub(crate) fn created_id(result: &str) -> Option<String> {
     }
     value["task_id"]
         .as_str()
-        .filter(|id| crate::dispatch_log::task::safe(id))
+        .filter(|id| crate::ledger::task::safe(id))
         .map(str::to_string)
 }
 
@@ -427,7 +427,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     to: args.to.filter(|to| !to.trim().is_empty()),
                     priority: args
                         .priority
-                        .unwrap_or(crate::dispatch_log::task::AUTO_PRIORITY),
+                        .unwrap_or(crate::ledger::task::AUTO_PRIORITY),
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
@@ -540,7 +540,7 @@ fn reject_self_verify(
 ) -> Result<(), String> {
     if task_ctx == Some(task_id)
         && (has_receipt
-            || crate::dispatch_log::task::load(data, task_id)
+            || crate::ledger::task::load(data, task_id)
                 .is_some_and(|record| !record.dispatch_id.is_empty()))
     {
         return Err("执行者不能验收当前派单；请提交回执和证据，由独立验收方核对".into());
@@ -553,7 +553,7 @@ fn require_dispatch(args: &TaskArgs) -> Result<rumi_core::protocol::TaskDispatch
         .dispatch
         .as_ref()
         .ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
-    crate::dispatch_log::task::validate_dispatch_spec(spec)?;
+    crate::ledger::task::validate_dispatch_spec(spec)?;
     Ok(spec.clone())
 }
 
@@ -581,7 +581,7 @@ fn duplicate_open_task(data: &Path, text: &str) -> Option<String> {
     if title.is_empty() {
         return None;
     }
-    crate::dispatch_log::task::list(data)
+    crate::ledger::task::list(data)
         .into_iter()
         .find(|rec| {
             !rec.deleted
@@ -589,8 +589,8 @@ fn duplicate_open_task(data: &Path, text: &str) -> Option<String> {
                 && rec.title == title
                 && !matches!(
                     rec.status,
-                    crate::dispatch_log::task::TaskStatus::Done
-                        | crate::dispatch_log::task::TaskStatus::Cancelled
+                    crate::ledger::task::TaskStatus::Done
+                        | crate::ledger::task::TaskStatus::Cancelled
                 )
         })
         .map(|rec| rec.id)
@@ -683,7 +683,7 @@ fn require_create_acceptance(args: &TaskArgs) -> Result<Vec<String>, String> {
                 .into(),
         );
     }
-    crate::dispatch_log::task::validate_observable_checks(&items)?;
+    crate::ledger::task::validate_observable_checks(&items)?;
     Ok(items)
 }
 
@@ -732,7 +732,7 @@ fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<Stri
         .filter(|from| !from.is_empty())
         // 记录里的 source.from 可能是空串（旧卡与软删卡）：空串不算取到，不能拿去撞校验。
         .or_else(|| {
-            crate::dispatch_log::task::load(data, task_id)
+            crate::ledger::task::load(data, task_id)
                 .map(|record| record.source.from.trim().to_string())
                 .filter(|source| !source.is_empty())
         })
@@ -773,7 +773,7 @@ fn resolve_control_from(
     if let Some(runner) = task_ctx
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .and_then(|id| crate::dispatch_log::task::load(data, id))
+        .and_then(|id| crate::ledger::task::load(data, id))
         .map(|record| record.runner)
         .map(|runner| {
             if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner.trim()) {
@@ -800,7 +800,7 @@ fn resolve_reassign_from(
     if !rumi_core::protocol::is_rumi(&from) {
         return Ok(from);
     }
-    if let Some(source) = crate::dispatch_log::task::load(data, task_id)
+    if let Some(source) = crate::ledger::task::load(data, task_id)
         .map(|record| record.source.from)
         .filter(|source| {
             !source.trim().is_empty()
@@ -842,13 +842,13 @@ fn list_tasks(
         .filter(|want| !want.is_empty())
         .map(str::to_ascii_lowercase);
     // task::list / list_open 都先滤掉 deleted，要软删卡得直接从记录取。
-    let with_deleted = || crate::dispatch_log::task::matching(data, |_| true);
-    let mut records: Vec<crate::dispatch_log::task::TaskRecord> = match &want {
+    let with_deleted = || crate::ledger::task::matching(data, |_| true);
+    let mut records: Vec<crate::ledger::task::TaskRecord> = match &want {
         Some(want) => {
             let base = if include_deleted {
                 with_deleted()
             } else {
-                crate::dispatch_log::task::list(data)
+                crate::ledger::task::list(data)
             };
             base.into_iter()
                 .filter(|record| {
@@ -864,10 +864,10 @@ fn list_tasks(
             .into_iter()
             .filter(|record| {
                 !record.archive_moved()
-                    && (record.deleted || !crate::dispatch_log::task::is_closed(record.status))
+                    && (record.deleted || !crate::ledger::task::is_closed(record.status))
             })
             .collect(),
-        None => crate::dispatch_log::task::list_open(data),
+        None => crate::ledger::task::list_open(data),
     };
     records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(limit) = limit {
@@ -902,7 +902,7 @@ fn list_tasks(
 }
 
 /// 列表用的轻量一行摘要：当前步骤标题，退化为结果首行。
-fn list_headline(record: &crate::dispatch_log::task::TaskRecord) -> String {
+fn list_headline(record: &crate::ledger::task::TaskRecord) -> String {
     if let Some(step) = record
         .steps
         .iter()
@@ -924,14 +924,14 @@ fn show_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         return Err("show 的 offset 需要同时指定 detail".into());
     }
     let task_id = resolve_task(data, id)?;
-    let Some(record) = crate::dispatch_log::task::projected(data, &task_id) else {
+    let Some(record) = crate::ledger::task::projected(data, &task_id) else {
         return Err(format!("找不到任务: {id}"));
     };
     show_record(&record, args.detail, args.offset)
 }
 
 pub(super) fn show_record(
-    record: &crate::dispatch_log::task::TaskRecord,
+    record: &crate::ledger::task::TaskRecord,
     detail: Option<ShowDetail>,
     offset: Option<usize>,
 ) -> Result<Value, String> {
@@ -942,7 +942,7 @@ pub(super) fn show_record(
     }
 }
 
-fn show_summary(record: &crate::dispatch_log::task::TaskRecord) -> Value {
+fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
     let mut reply = json!({
         "phase":"shown",
         "task_id": record.id,
@@ -1014,7 +1014,7 @@ fn show_summary(record: &crate::dispatch_log::task::TaskRecord) -> Value {
     reply
 }
 
-fn step_preview(record: &crate::dispatch_log::task::TaskRecord, budget: usize) -> Value {
+fn step_preview(record: &crate::ledger::task::TaskRecord, budget: usize) -> Value {
     use rumi_core::protocol::StepStatus;
 
     let steps = &record.steps;
@@ -1046,7 +1046,7 @@ fn step_preview(record: &crate::dispatch_log::task::TaskRecord, budget: usize) -
 }
 
 impl ShowDetail {
-    fn field(self, record: &crate::dispatch_log::task::TaskRecord) -> (&'static str, Value) {
+    fn field(self, record: &crate::ledger::task::TaskRecord) -> (&'static str, Value) {
         match self {
             Self::Title => ("title", json!(record.title)),
             Self::Goal => ("goal", json!(record.goal)),
@@ -1067,7 +1067,7 @@ impl ShowDetail {
 }
 
 fn show_detail(
-    record: &crate::dispatch_log::task::TaskRecord,
+    record: &crate::ledger::task::TaskRecord,
     detail: ShowDetail,
     offset: usize,
 ) -> Result<Value, String> {
@@ -1094,7 +1094,7 @@ fn show_detail(
 fn is_current_task(data: &Path, task_id: &str, task_ctx: Option<&str>) -> bool {
     task_ctx == Some(task_id)
         || task_ctx
-            .and_then(|id| crate::dispatch_log::task::owner(data, id))
+            .and_then(|id| crate::ledger::task::owner(data, id))
             .as_deref()
             == Some(task_id)
 }
@@ -1108,7 +1108,7 @@ fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<S
 }
 
 async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value, String> {
-    use crate::dispatch_log::task::{projected, TaskStatus};
+    use crate::ledger::task::{projected, TaskStatus};
     use tokio::time::{sleep_until, Instant};
     let deadline = Instant::now() + budget;
     loop {
@@ -1181,7 +1181,7 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
             conclusion: args.conclusion.clone().unwrap_or_default(),
             document_paths: args.document_paths.clone().unwrap_or_default(),
         };
-        crate::dispatch_log::task::bind_aide(data, id, &[session])
+        crate::ledger::task::bind_aide(data, id, &[session])
             .map_err(|error| error.to_string())?;
         return Ok(json!({
             "phase":"linked",
@@ -1220,7 +1220,7 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
 
 fn build_answer(data: &Path, args: &TaskArgs) -> Result<rumi_core::protocol::TaskAnswer, String> {
     let task_id = resolve_task(data, require_task_id(args)?)?;
-    let record = crate::dispatch_log::task::load(data, &task_id);
+    let record = crate::ledger::task::load(data, &task_id);
     let confirmation = record
         .as_ref()
         .and_then(|record| record.confirmation.as_ref());
@@ -1261,11 +1261,11 @@ fn build_answer(data: &Path, args: &TaskArgs) -> Result<rumi_core::protocol::Tas
 }
 
 fn ensure_answer_owner(data: &Path, task_id: &str, from: &str) -> Result<(), String> {
-    let owner = crate::dispatch_log::task::load(data, task_id)
+    let owner = crate::ledger::task::load(data, task_id)
         .map(|record| record.source.from)
         .unwrap_or_default();
     if !owner.trim().is_empty()
-        && !crate::dispatch_log::control::same_requester_identity(&owner, from)
+        && !crate::ledger::control::same_requester_identity(&owner, from)
     {
         return Err("只能由原任务提出人回答".into());
     }
@@ -1679,7 +1679,7 @@ mod tests {
 
     #[test]
     fn show_keeps_current_state_without_returning_long_history() {
-        use crate::dispatch_log::task::{save, TaskRecord};
+        use crate::ledger::task::{save, TaskRecord};
         use rumi_core::protocol::TaskStep;
 
         let data = temp_data("show-summary");
@@ -1688,7 +1688,7 @@ mod tests {
             id: "show-summary".into(),
             runner: "copilot".into(),
             jobs: vec!["job-summary".into()],
-            last_reassign: Some(crate::dispatch_log::task::ReassignReceipt {
+            last_reassign: Some(crate::ledger::task::ReassignReceipt {
                 runner: "mac".into(),
                 error: Some("请先停止任务再改派".into()),
                 at_ms: 1,
@@ -1735,7 +1735,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_detail_pages_round_trip_utf8_and_json() {
-        use crate::dispatch_log::task::{save, TaskRecord};
+        use crate::ledger::task::{save, TaskRecord};
         use rumi_core::protocol::TaskStep;
 
         let data = temp_data("show-detail");
@@ -1791,7 +1791,7 @@ mod tests {
             execute(&data, &json!({"action":"create","text":"只跑个命令"}), None).unwrap_err();
         assert!(error.contains("缺 acceptance"), "回执要点名缺什么：{error}");
         assert!(
-            crate::dispatch_log::task::list(&data).is_empty(),
+            crate::ledger::task::list(&data).is_empty(),
             "被拒不该留下半张卡"
         );
     }
@@ -1849,13 +1849,13 @@ mod tests {
             .unwrap_err();
             assert!(error.contains("第 2 条 acceptance"), "{error}");
         }
-        assert!(crate::dispatch_log::task::list(&data).is_empty());
+        assert!(crate::ledger::task::list(&data).is_empty());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[tokio::test]
     async fn wait_timeout_does_not_mutate_card_and_late_delivery_is_observable() {
-        use crate::dispatch_log::task::{load, on_job, save, JobEvent, TaskRecord, TaskStatus};
+        use crate::ledger::task::{load, on_job, save, JobEvent, TaskRecord, TaskStatus};
         let data = temp_data("wait-timeout");
         let id = "1a25watch-1";
         let card = TaskRecord {
@@ -1946,16 +1946,16 @@ mod tests {
     }
 
     fn write_task(data: &Path, id: &str, from: &str, runner: &str) {
-        let rec = crate::dispatch_log::task::TaskRecord {
+        let rec = crate::ledger::task::TaskRecord {
             id: id.into(),
-            source: crate::dispatch_log::task::TaskSource {
+            source: crate::ledger::task::TaskSource {
                 from: from.into(),
                 ..Default::default()
             },
             runner: runner.into(),
             ..Default::default()
         };
-        crate::dispatch_log::task::save(data, &rec).expect("写任务记录");
+        crate::ledger::task::save(data, &rec).expect("写任务记录");
     }
 
     #[test]

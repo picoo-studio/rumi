@@ -74,7 +74,7 @@ def count_words(text: str) -> int:
 
 def default_goal_max() -> int:
     """目标字数提醒线的默认值不在这里写第二份：直接取 Rust 侧的 DEFAULT_CARD_GOAL_MAX_CHARS。"""
-    src = REPO_ROOT / "src" / "dispatch_log" / "task.rs"
+    src = REPO_ROOT / "src" / "ledger" / "task" / "rules.rs"
     try:
         text = src.read_text(errors="replace")
     except OSError:

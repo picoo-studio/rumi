@@ -72,14 +72,14 @@ impl JobReq {
         };
         let context_state = transcript
             .iter()
-            .find(|line| line.from == crate::dispatch_log::context::STATE_FROM)
+            .find(|line| line.from == crate::ledger::context::STATE_FROM)
             .map(|line| line.text.clone());
         let continue_payload = transcript
             .iter()
             .find(|line| line.from == crate::task_ops::CONTINUE_FROM)
             .map(|line| line.text.clone());
         transcript.retain(|line| {
-            line.from != crate::dispatch_log::context::STATE_FROM
+            line.from != crate::ledger::context::STATE_FROM
                 && line.from != crate::task_ops::CONTINUE_FROM
         });
         Some(Self {
@@ -602,7 +602,7 @@ mod aide_tests {
         let ordinary = job(
             r#"RUMI_TASK_CONTINUE {"task_id":"other","kind":"aide","session_id":"reference","open":"","text":"send","previous":""}"#,
             json!([{
-                "from": crate::dispatch_log::context::STATE_FROM,
+                "from": crate::ledger::context::STATE_FROM,
                 "text": r#"{"id":"j","aide_sessions":[{"session_id":"reference"}]}"#
             }]),
         );
@@ -613,7 +613,7 @@ mod aide_tests {
         let native = job(
             "AIDE task",
             json!([{
-                "from": crate::dispatch_log::context::STATE_FROM,
+                "from": crate::ledger::context::STATE_FROM,
                 "text": r#"{"id":"j","dispatch":{"executor":"aide"},"aide_execution_session":"active","aide_sessions":[{"session_id":"reference"}]}"#
             }]),
         );
@@ -842,7 +842,7 @@ fn job_task_id(job: &JobReq) -> Option<String> {
         return Some(request.task_id);
     }
     crate::repo_policy::task_id_from_state(job.context_state.as_deref()).or_else(|| {
-        crate::data_dir().and_then(|data| crate::dispatch_log::task::owner(data, &job.job_id))
+        crate::data_dir().and_then(|data| crate::ledger::task::owner(data, &job.job_id))
     })
 }
 
@@ -1035,9 +1035,9 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
         opts.task_id = crate::repo_policy::task_id_from_state(Some(state));
     }
     let base = std::mem::take(&mut opts.prompt);
-    opts.prompt = crate::dispatch_log::context::assemble(&base, state);
+    opts.prompt = crate::ledger::context::assemble(&base, state);
     if let Some(logged) = opts.prompt_log.take() {
-        opts.prompt_log = Some(crate::dispatch_log::context::assemble(&logged, state));
+        opts.prompt_log = Some(crate::ledger::context::assemble(&logged, state));
     }
 }
 

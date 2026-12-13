@@ -9,7 +9,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
-use crate::dispatch_log::local_day;
+use crate::ledger::local_day;
 
 use super::dictionary::{DictLink, LinkKind};
 use super::paint;
@@ -506,7 +506,7 @@ fn sort_entries(entries: &mut [Entry]) {
 }
 
 pub(super) fn format_local(secs: i64) -> String {
-    let ts = crate::dispatch_log::format_ts(secs.max(0) as u64 * 1000);
+    let ts = crate::ledger::format_ts(secs.max(0) as u64 * 1000);
     if ts.len() >= 16 {
         ts[..16].to_string()
     } else {

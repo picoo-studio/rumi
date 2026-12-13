@@ -248,7 +248,7 @@ fn bound_task_or_refuse(
     let Some(data) = data else {
         return Ok(None);
     };
-    crate::dispatch_log::task::aide_bound_task(data, session_id).map_err(|error| {
+    crate::ledger::task::aide_bound_task(data, session_id).map_err(|error| {
         crate::aide::Error::Rejected(format!(
             "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 {action}，请在 Ruminations 确认任务关联状态"
         ))

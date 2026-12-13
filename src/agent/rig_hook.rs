@@ -32,7 +32,7 @@ const TOOL_RESULT_NOTICE_CHARS: usize = 200;
 const TOOL_RESULT_FIELD_FLOOR_CHARS: usize = 80;
 /// 写进轮次日志的失败原因上限（字符）。正文已经过脱敏。
 const LOG_REASON_MAX_CHARS: usize = 240;
-/// 工具事件目标摘要上限（低于 dispatch_log 的 96 字符校验上限）。
+/// 工具事件目标摘要上限（低于 ledger 的 96 字符校验上限）。
 const TOOL_TARGET_MAX_CHARS: usize = 80;
 
 struct Pending {
@@ -206,7 +206,7 @@ impl AgentHook for ObservabilityHook {
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
                 // `rumi_plan` 的成功只回到模型手里时，hub 永远收不到计划：卡上的 steps 是
-                // hub 侧 `ClientMsg::Plan` 的单向映射（`dispatch_log::task::on_plan_update`），
+                // hub 侧 `ClientMsg::Plan` 的单向映射（`ledger::task::on_plan_update`），
                 // 所以任务 lane 在这里补一次事件。参数与工具本身同口径；解析失败按模型写错
                 // 处理，不回执、不改工具结果。
                 if self.plan_to_hub {

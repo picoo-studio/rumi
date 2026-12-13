@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
-use crate::dispatch_log::phase_name;
+use crate::ledger::phase_name;
 use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
 use super::dictionary::DictLink;

@@ -412,14 +412,14 @@ fn reuse_from_for_aide_session(
     from: &str,
     from_explicit: bool,
 ) -> String {
-    use crate::dispatch_log::task::TaskStatus;
+    use crate::ledger::task::TaskStatus;
     if from_explicit || from != DEFAULT_SOURCE {
         return from.to_string();
     }
     let Some((session_id, _)) = aide_session_link(text) else {
         return from.to_string();
     };
-    let mut records: Vec<_> = crate::dispatch_log::task::list(data)
+    let mut records: Vec<_> = crate::ledger::task::list(data)
         .into_iter()
         .filter(|record| {
             !record.deleted

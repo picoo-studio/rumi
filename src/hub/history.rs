@@ -273,11 +273,11 @@ fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
             tag.clear();
         }
         if tag == rumi_core::protocol::TAG_ASSIGN {
-            let card = crate::dispatch_log::task::load(dir, task_id);
+            let card = crate::ledger::task::load(dir, task_id);
             match card {
                 Some(_) => {}
                 // 卡号写成了 job 号：能找回真卡就更正，找不回就不挂标记。
-                None => match crate::dispatch_log::task::owner(dir, task_id) {
+                None => match crate::ledger::task::owner(dir, task_id) {
                     Some(real) => *task_id = real,
                     None => {
                         tag.clear();

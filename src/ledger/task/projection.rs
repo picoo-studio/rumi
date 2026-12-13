@@ -1,7 +1,7 @@
 //! Read models for the task board and legacy dispatches.
 
 use super::*;
-use crate::dispatch_log as ledger;
+use crate::ledger;
 
 /// 展示用步骤：没有计划步骤时回落到工具事件窗口。折写过的卡不回落——
 /// 已完成项折进 result 之后，步骤区突然冒出一堆工具事件行反而看不清还差什么。

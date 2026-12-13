@@ -927,7 +927,7 @@ fn sync_task_links(old: &str, new: &str) -> usize {
     let Some(data) = crate::data_dir() else {
         return 0;
     };
-    crate::dispatch_log::task::rewrite_note_links(data, old, new)
+    crate::ledger::task::rewrite_note_links(data, old, new)
 }
 
 fn missing_expected_sha256_error(notes: &Path, name: &str) -> String {

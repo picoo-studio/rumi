@@ -1,7 +1,7 @@
 //! Hub jobs responsibility.
 //! Continue 仅更新任务状态并续派，不向房间发布终态正文或续跑提示。
 //! 边界：这里只负责 hub 侧实时派发/调度；派发留档、查询与任务模型在
-//! `src/dispatch_log/mod.rs`。
+//! `src/ledger/mod.rs`。
 //! 职责分段：排队/抢占、runner 生命周期、任务发布投影。
 
 const DISCONNECTED: &str = "断线取消";
@@ -67,17 +67,17 @@ struct TaskPublication {
 
 impl TaskPublication {
     fn message(&self) -> ServerMsg {
-        let rows = crate::dispatch_log::query(
+        let rows = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
-        let mut tasks = crate::dispatch_log::task::view(&self.data, &rows, &self.person);
+        let mut tasks = crate::ledger::task::view(&self.data, &rows, &self.person);
         for task in &mut tasks {
             if task.status == "blocked"
-                && crate::dispatch_log::task::load(&self.data, &task.id)
+                && crate::ledger::task::load(&self.data, &task.id)
                     .is_some_and(|record| record.awaiting_receipt_review())
             {
                 task.queue_order = 0;
@@ -106,8 +106,8 @@ impl TaskPublication {
             } else {
                 task.queue_order = 0;
             }
-            task.todos = crate::dispatch_log::load_plan(&self.data, &task.job_id);
-            crate::dispatch_log::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
+            task.todos = crate::ledger::load_plan(&self.data, &task.job_id);
+            crate::ledger::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
             apply_missing_assignee(&self.data, task);
         }
         ServerMsg::Tasks {
@@ -132,7 +132,7 @@ fn apply_missing_assignee(data: &std::path::Path, task: &mut rumi_core::protocol
     if !crate::agent::tools::bot::is_archived_name(data, &task.runner) {
         return;
     }
-    let marker = crate::dispatch_log::task::MISSING_ASSIGNEE;
+    let marker = crate::ledger::task::MISSING_ASSIGNEE;
     if task.result.contains(marker) {
         return;
     }
@@ -224,7 +224,7 @@ fn disconnect_pause_note(job: &Job, ts: u64) -> String {
     };
     format!(
         "{}（断线设备：{}；时间戳：{}）",
-        crate::dispatch_log::task::DISCONNECT_NOTE,
+        crate::ledger::task::DISCONNECT_NOTE,
         device,
         ts
     )
@@ -387,8 +387,8 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
 fn current_receipt_review(
     data: &Path,
     review: &ReceiptReview,
-) -> Option<crate::dispatch_log::task::TaskRecord> {
-    use crate::dispatch_log::task::{self, TaskStatus};
+) -> Option<crate::ledger::task::TaskRecord> {
+    use crate::ledger::task::{self, TaskStatus};
     task::load(data, &review.task_id).filter(|record| {
         !record.deleted
             && record.archived.is_empty()
@@ -402,7 +402,7 @@ fn current_receipt_review(
     })
 }
 
-fn pending_receipt_checks(record: &crate::dispatch_log::task::TaskRecord) -> Vec<String> {
+fn pending_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<String> {
     rumi_core::protocol::acceptance_checks(&record.acceptance, &record.acceptance_result)
         .into_iter()
         .filter(|result| result.result == "unverified")
@@ -451,9 +451,9 @@ impl Inner {
     }
 
     fn latest_row_ts(&self, job_id: &str) -> Option<u64> {
-        crate::dispatch_log::query(
+        crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: Some(job_id.to_string()),
                 limit: 1,
             },
@@ -522,14 +522,14 @@ impl Inner {
                     changed = true;
                     continue;
                 }
-                None => crate::dispatch_log::task::EXECUTION_LOST_NOTE,
+                None => crate::ledger::task::EXECUTION_LOST_NOTE,
             };
             self.archive(&job, "paused", note);
             changed = true;
         }
 
-        let records = crate::dispatch_log::task::matching(&self.data, |record| {
-            !record.deleted && record.status == crate::dispatch_log::task::TaskStatus::Running
+        let records = crate::ledger::task::matching(&self.data, |record| {
+            !record.deleted && record.status == crate::ledger::task::TaskStatus::Running
         });
         for record in records {
             if requeued_tasks.iter().any(|id| id == &record.id) {
@@ -543,10 +543,10 @@ impl Inner {
             if !record.pending.is_empty() || self.task_inflight_alive(&record.id, device) {
                 continue;
             }
-            if crate::dispatch_log::task::mark_paused_with_reason(
+            if crate::ledger::task::mark_paused_with_reason(
                 &self.data,
                 &record.id,
-                crate::dispatch_log::task::EXECUTION_LOST_NOTE,
+                crate::ledger::task::EXECUTION_LOST_NOTE,
             ) {
                 queue_changed |= self.hold_task_queue(&record.id);
                 changed = true;
@@ -570,8 +570,8 @@ impl Inner {
         task_id: &str,
         requeued_tasks: &mut Vec<String>,
     ) -> (bool, String) {
-        use crate::dispatch_log::task::{self, TaskStatus, EXECUTION_LOST_NOTE};
-        use crate::dispatch_log::task_fold;
+        use crate::ledger::task::{self, TaskStatus, EXECUTION_LOST_NOTE};
+        use crate::ledger::task_fold;
         let Some(mut rec) = task::load(&self.data, task_id) else {
             return (false, EXECUTION_LOST_NOTE.to_string());
         };
@@ -628,7 +628,7 @@ impl Inner {
                     Scope::Room
                 };
                 let peer = (scope == Scope::Dm).then(|| runner.clone());
-                let text = crate::dispatch_log::control::resume_prompt(
+                let text = crate::ledger::control::resume_prompt(
                     &rec.id,
                     &rec.goal,
                     &rec.result,
@@ -658,8 +658,8 @@ impl Inner {
 }
 
 /// 卡上是否已有可核对的结论：验收结论、步骤全完成，或结果正文不是失联/断线说明。
-fn card_concluded(rec: &crate::dispatch_log::task::TaskRecord) -> bool {
-    use crate::dispatch_log::task::{
+fn card_concluded(rec: &crate::ledger::task::TaskRecord) -> bool {
+    use crate::ledger::task::{
         StepStatus, DISCONNECT_NOTE, EXECUTION_LOST_NOTE, ORPHAN_NOTE,
     };
     if !rec.acceptance_result.is_empty() {
@@ -682,9 +682,9 @@ fn card_concluded(rec: &crate::dispatch_log::task::TaskRecord) -> bool {
 
 /// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
 pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
-    let rows = crate::dispatch_log::query(
+    let rows = crate::ledger::query(
         data,
-        &crate::dispatch_log::JobQuery {
+        &crate::ledger::JobQuery {
             id: None,
             limit: usize::MAX,
         },
@@ -692,15 +692,15 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     if rows.is_empty() {
         return;
     }
-    let records = crate::dispatch_log::task::matching(data, |record| {
-        !record.deleted && record.status == crate::dispatch_log::task::TaskStatus::Paused
+    let records = crate::ledger::task::matching(data, |record| {
+        !record.deleted && record.status == crate::ledger::task::TaskStatus::Paused
     });
     if records.is_empty() {
         return;
     }
     let mut views: HashMap<String, Vec<rumi_core::protocol::Task>> = HashMap::new();
     for record in records {
-        if record.status != crate::dispatch_log::task::TaskStatus::Paused {
+        if record.status != crate::ledger::task::TaskStatus::Paused {
             continue;
         }
         let person = record.source.from.trim();
@@ -709,7 +709,7 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
         }
         let tasks = views
             .entry(person.to_string())
-            .or_insert_with(|| crate::dispatch_log::task::view(data, &rows, person));
+            .or_insert_with(|| crate::ledger::task::view(data, &rows, person));
         let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
             continue;
         };
@@ -723,11 +723,11 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
             continue;
         }
         let result = if record.result.trim().is_empty() {
-            crate::dispatch_log::task::ORPHAN_NOTE.to_string()
+            crate::ledger::task::ORPHAN_NOTE.to_string()
         } else {
             record.result.clone()
         };
-        crate::dispatch_log::persist_meta(
+        crate::ledger::persist_meta(
             data,
             &row.id,
             &row.from,
@@ -797,7 +797,7 @@ impl Inner {
                 && job.scope == scope
                 && (scope == Scope::Room || job.asker == asker)
                 && [job.id.as_str(), job.goal.as_str()].contains(&reference)
-        }) || crate::dispatch_log::task::list(&self.data)
+        }) || crate::ledger::task::list(&self.data)
             .iter()
             .any(|record| {
                 record.scope == if scope == Scope::Room { "room" } else { "dm" }
@@ -1108,7 +1108,7 @@ impl Inner {
                     return;
                 }
                 if phase == Phase::Note {
-                    crate::dispatch_log::task::on_progress(&self.data, &job_id, &text);
+                    crate::ledger::task::on_progress(&self.data, &job_id, &text);
                 }
                 let display_text = if phase == Phase::Note {
                     text.lines()
@@ -1183,15 +1183,15 @@ impl Inner {
                     && job.images == images
                     && job.accepted_ms != 0
                     && now_ms().saturating_sub(job.accepted_ms) < RECENT_MS
-                    && crate::dispatch_log::task::owner(&self.data, &job.id)
-                        .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+                    && crate::ledger::task::owner(&self.data, &job.id)
+                        .and_then(|id| crate::ledger::task::load(&self.data, &id))
                         .as_ref()
-                        .is_some_and(crate::dispatch_log::task::runs_on_aide)
+                        .is_some_and(crate::ledger::task::runs_on_aide)
                         == aide
             })
             .max_by_key(|job| job.accepted_ms)
             .map(|job| {
-                crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or(job.id.clone())
+                crate::ledger::task::owner(&self.data, &job.id).unwrap_or(job.id.clone())
             });
         if duplicate.is_some() {
             // A rejected submission is not an alias or continuation of the existing job.
@@ -1261,7 +1261,7 @@ impl Inner {
             .get(job_id)
             .map(|job| format!("{}；{reason}", shown_runner(job)))
             .unwrap_or_else(|| reason.to_string());
-        crate::dispatch_log::task::on_progress(&self.data, job_id, reason);
+        crate::ledger::task::on_progress(&self.data, job_id, reason);
         self.update_status(job_id, status);
     }
 
@@ -1333,7 +1333,7 @@ impl Inner {
         } else {
             "dm"
         };
-        crate::dispatch_log::persist_meta(
+        crate::ledger::persist_meta(
             &self.data,
             &job.id,
             &job.asker,
@@ -1361,7 +1361,7 @@ impl Inner {
         result: &str,
         project_card: bool,
         acceptance: Option<Vec<String>>,
-    ) -> Option<crate::dispatch_log::task::TaskRecord> {
+    ) -> Option<crate::ledger::task::TaskRecord> {
         if job.cron_only() {
             return None;
         }
@@ -1375,10 +1375,10 @@ impl Inner {
         let runner = shown_runner(job);
         let isolated_stop = job.isolated_stop
             && result == STOPPED
-            && crate::dispatch_log::task::owner(&self.data, &job.id).is_some_and(|owner| {
+            && crate::ledger::task::owner(&self.data, &job.id).is_some_and(|owner| {
                 self.jobs.values().any(|other| {
                     other.id != job.id
-                        && crate::dispatch_log::task::owner(&self.data, &other.id).as_ref()
+                        && crate::ledger::task::owner(&self.data, &other.id).as_ref()
                             == Some(&owner)
                 })
             });
@@ -1386,9 +1386,9 @@ impl Inner {
         let record =
             (project_card && (requires_card || !self.is_progress_job(job)) && !isolated_stop)
                 .then(|| {
-                    crate::dispatch_log::task::on_job_with_acceptance(
+                    crate::ledger::task::on_job_with_acceptance(
                         &self.data,
-                        &crate::dispatch_log::task::JobEvent {
+                        &crate::ledger::task::JobEvent {
                             id: &job.id,
                             parent: &job.parent,
                             from: &job.asker,
@@ -1412,12 +1412,12 @@ impl Inner {
                                     other.id != job.id
                                         && other.life == Life::Inflight
                                         && !other.foreground
-                                        && crate::dispatch_log::task::owner(&self.data, &other.id)
+                                        && crate::ledger::task::owner(&self.data, &other.id)
                                             .as_deref()
                                             == Some(&record.id)
                                 })
                             {
-                                record.status = crate::dispatch_log::task::TaskStatus::Running;
+                                record.status = crate::ledger::task::TaskStatus::Running;
                             }
                             record.priority = job.priority;
                             record.resources.clone_from(&job.resources);
@@ -1432,11 +1432,11 @@ impl Inner {
         }
         let rejected = record.as_ref().filter(|record| {
             matches!(phase, "done" | "accepted")
-                && record.status != crate::dispatch_log::task::TaskStatus::Done
+                && record.status != crate::ledger::task::TaskStatus::Done
         });
         let failure = rejected.map(unsettled_card_report);
         let phase = rejected.map_or(phase, |record| record.status.as_str());
-        crate::dispatch_log::persist_meta(
+        crate::ledger::persist_meta(
             &self.data,
             &job.id,
             &job.asker,
@@ -1459,7 +1459,7 @@ impl Inner {
     pub(super) fn send_deleted_tasks(&mut self, name: &str) {
         let person = self.person_of(name);
         let tasks =
-            crate::dispatch_log::task::view_deleted(&self.data, &person, DELETED_TASKS_LIMIT);
+            crate::ledger::task::view_deleted(&self.data, &person, DELETED_TASKS_LIMIT);
         self.send_to(name, &ServerMsg::DeletedTasks { tasks });
     }
 
@@ -1486,7 +1486,7 @@ impl Inner {
             .iter()
             .map(|(id, job)| {
                 if job.life == Life::Inflight && !job.foreground && !job.chat {
-                    if let Some(owner) = crate::dispatch_log::task::owner(&self.data, id) {
+                    if let Some(owner) = crate::ledger::task::owner(&self.data, id) {
                         active.insert(owner, id.clone());
                     }
                 }
@@ -1568,7 +1568,7 @@ impl Inner {
             return pinned_runner(job);
         }
         if let Some(job) = self.jobs.values().find(|job| {
-            crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
+            crate::ledger::task::owner(&self.data, &job.id).as_deref()
                 == Some(task.id.as_str())
         }) {
             return pinned_runner(job);
@@ -1602,9 +1602,9 @@ impl Inner {
             if checks.is_empty() {
                 return Err("create 缺 acceptance：本次未建卡".into());
             }
-            crate::dispatch_log::task::validate_observable_checks(&checks)?;
+            crate::ledger::task::validate_observable_checks(&checks)?;
             let dispatch = dispatch.ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
-            crate::dispatch_log::task::validate_dispatch_spec(&dispatch)?;
+            crate::ledger::task::validate_dispatch_spec(&dispatch)?;
             (Some(checks), Some(dispatch))
         } else {
             (None, None)
@@ -1765,7 +1765,7 @@ impl Inner {
             self.note_fallback_reason(&job_id, reason);
         }
         let task_id =
-            crate::dispatch_log::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
+            crate::ledger::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
         if self.silent.contains(name) {
             let mut payload = serde_json::json!({
                 "task_id": task_id,
@@ -1776,7 +1776,7 @@ impl Inner {
                 "note": "已创建后台任务并开始排队/执行，尚未完成"
             });
             if let Some(warning) =
-                crate::dispatch_log::task::create_split_warning(&self.data, &task_id)
+                crate::ledger::task::create_split_warning(&self.data, &task_id)
             {
                 payload["split_warning"] = serde_json::json!(warning);
             }
@@ -1809,7 +1809,7 @@ impl Inner {
         aide: bool,
         dispatch: Option<&rumi_core::protocol::TaskDispatchSpec>,
     ) -> MergeOutcome {
-        use crate::dispatch_log::task::{self, RequirementUpdate, TaskStatus};
+        use crate::ledger::task::{self, RequirementUpdate, TaskStatus};
 
         let scope_name = if scope == Scope::Room { "room" } else { "dm" };
         if let Some(record) = task::matching(&self.data, |record| {
@@ -1983,7 +1983,7 @@ impl Inner {
         who: &str,
         answer: &rumi_core::protocol::TaskAnswer,
     ) -> Result<(), rumi_core::protocol::TaskAnswerError> {
-        use crate::dispatch_log::{control, task};
+        use crate::ledger::{control, task};
         let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
         if record
             .confirmation
@@ -2010,9 +2010,9 @@ impl Inner {
         }) {
             return Err("原任务仍在执行或排队，不能回答".into());
         }
-        let rows = crate::dispatch_log::query(
+        let rows = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
@@ -2086,7 +2086,7 @@ impl Inner {
         who: &str,
         answer: &rumi_core::protocol::TaskAnswer,
     ) -> Result<(), String> {
-        use crate::dispatch_log::task;
+        use crate::ledger::task;
         let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
         if record.source.from != who {
             return Err("只能由原任务提出人撤回".into());
@@ -2106,9 +2106,9 @@ impl Inner {
         if confirmation.withdrawn {
             return Ok(());
         }
-        let rows = crate::dispatch_log::query(
+        let rows = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
@@ -2177,9 +2177,9 @@ impl Inner {
     }
 
     pub(super) fn cancel_job(&mut self, who: &str, id: &str) -> Result<(), String> {
-        let row = crate::dispatch_log::query(
+        let row = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: Some(id.into()),
                 limit: 1,
             },
@@ -2187,7 +2187,7 @@ impl Inner {
         .into_iter()
         .next()
         .ok_or("job 不存在；请指定完整 job id")?;
-        if !crate::dispatch_log::control::same_requester_identity(&row.from, who) {
+        if !crate::ledger::control::same_requester_identity(&row.from, who) {
             return Err("只能由 job 发起人取消".into());
         }
         if row.result == STOPPED {
@@ -2198,11 +2198,11 @@ impl Inner {
         {
             return Err("job 已结束，不能取消".into());
         }
-        let owner = crate::dispatch_log::task::owner(&self.data, id);
+        let owner = crate::ledger::task::owner(&self.data, id);
         let only_job = owner.as_ref().is_some_and(|owner| {
             !self.jobs.values().any(|job| {
                 job.id != id
-                    && crate::dispatch_log::task::owner(&self.data, &job.id).as_ref() == Some(owner)
+                    && crate::ledger::task::owner(&self.data, &job.id).as_ref() == Some(owner)
             })
         });
         let queued = self
@@ -2218,7 +2218,7 @@ impl Inner {
             }
         }
         if only_job {
-            if let Err(error) = crate::dispatch_log::control::record(
+            if let Err(error) = crate::ledger::control::record(
                 &self.data,
                 owner.as_deref().unwrap(),
                 rumi_core::protocol::TaskAction::Stop,
@@ -2241,7 +2241,7 @@ impl Inner {
             job.isolated_stop = true;
             self.emit_terminal(&job, Phase::Error, STOPPED.into());
         } else {
-            crate::dispatch_log::persist_meta(
+            crate::ledger::persist_meta(
                 &self.data,
                 id,
                 &row.from,
@@ -2270,15 +2270,15 @@ impl Inner {
     ) -> Result<String, String> {
         use rumi_core::protocol::TaskAction;
         let canonical = crate::task_ops::resolve_task_id(&self.data, id);
-        let rows = crate::dispatch_log::query(
+        let rows = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
         // 带软删卡：删过的卡也要能 stop/pause 收口，不能只报「任务不存在或不可见」。
-        let tasks = crate::dispatch_log::task::view_with_deleted(&self.data, &rows, who);
+        let tasks = crate::ledger::task::view_with_deleted(&self.data, &rows, who);
         let mut task = tasks
             .iter()
             .find(|task| {
@@ -2312,14 +2312,14 @@ impl Inner {
         }
         // 与 tasks 页一致：hub 里已没有的排队/执行任务按 paused 算（可删除）。
         let mut shown = task.clone();
-        crate::dispatch_log::task::pause_orphan(&mut shown, alive);
+        crate::ledger::task::pause_orphan(&mut shown, alive);
         let status = if action == TaskAction::Delete {
             &shown.status
         } else {
             &task.status
         };
-        crate::dispatch_log::control::check(action, status, alive)?;
-        let rec = crate::dispatch_log::task::load(&self.data, &task.id);
+        crate::ledger::control::check(action, status, alive)?;
+        let rec = crate::ledger::task::load(&self.data, &task.id);
         if matches!(action, TaskAction::Start | TaskAction::Resume) {
             if let Some(record) = rec
                 .as_ref()
@@ -2337,14 +2337,14 @@ impl Inner {
                     ids.push(task.id.clone());
                 }
                 for job_id in &ids {
-                    crate::dispatch_log::persist_meta(
+                    crate::ledger::persist_meta(
                         &self.data, job_id, "", "", "cleared", "", "", ts, "", "", "", "",
                     );
                 }
                 if rec.is_none() {
-                    crate::dispatch_log::task::save(
+                    crate::ledger::task::save(
                         &self.data,
-                        &crate::dispatch_log::task::TaskRecord {
+                        &crate::ledger::task::TaskRecord {
                             id: task.id.clone(),
                             title: task.title.clone(),
                             runner: task.runner.clone(),
@@ -2354,7 +2354,7 @@ impl Inner {
                     )
                     .map_err(|error| format!("删除记录保存失败：{error}"))?;
                 }
-                crate::dispatch_log::control::record(
+                crate::ledger::control::record(
                     &self.data,
                     &task.id,
                     action,
@@ -2371,7 +2371,7 @@ impl Inner {
                     .filter(|job| {
                         job.life == Life::Queued
                             && (job.id == task.job_id
-                                || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
+                                || crate::ledger::task::owner(&self.data, &job.id).as_deref()
                                     == Some(&task.id))
                     })
                     .cloned()
@@ -2384,7 +2384,7 @@ impl Inner {
                     }
                 }
                 let persist = self.save_queue().and_then(|()| {
-                    crate::dispatch_log::control::record(
+                    crate::ledger::control::record(
                         &self.data,
                         &task.id,
                         action,
@@ -2427,7 +2427,7 @@ impl Inner {
                         .values()
                         .filter(|job| {
                             job.held
-                                && crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
+                                && crate::ledger::task::owner(&self.data, &job.id).as_deref()
                                     == Some(&task.id)
                         })
                         .map(|job| job.id.clone())
@@ -2436,7 +2436,7 @@ impl Inner {
                         self.jobs.get_mut(id).unwrap().held = false;
                     }
                     let persist = self.save_queue().and_then(|()| {
-                        crate::dispatch_log::control::record(
+                        crate::ledger::control::record(
                             &self.data,
                             &task.id,
                             action,
@@ -2454,11 +2454,11 @@ impl Inner {
                     }
                     self.schedule();
                     self.publish_tasks();
-                    return Ok(crate::dispatch_log::task::load(&self.data, &task.id)
+                    return Ok(crate::ledger::task::load(&self.data, &task.id)
                         .map(|record| record.status.as_str().to_string())
                         .unwrap_or_default());
                 }
-                let origin = crate::dispatch_log::root(&rows, &task.job_id);
+                let origin = crate::ledger::root(&rows, &task.job_id);
                 let snapshot = rec.as_ref().filter(|record| {
                     !record.goal.trim().is_empty() && !record.source.from.trim().is_empty()
                 });
@@ -2488,7 +2488,7 @@ impl Inner {
                 }
                 // 代主人续跑：以原提出人的身份入队，不改掉任务的提出人。
                 let asker =
-                    if !crate::dispatch_log::control::same_requester_identity(original_asker, who)
+                    if !crate::ledger::control::same_requester_identity(original_asker, who)
                         && self.acts_for_owner(who, original_asker)
                     {
                         original_asker.to_string()
@@ -2497,7 +2497,7 @@ impl Inner {
                     };
                 let who = asker.as_str();
                 flags.edit = self.edit_granted(who, &task.runner);
-                let text = crate::dispatch_log::control::resume_prompt(
+                let text = crate::ledger::control::resume_prompt(
                     &task.id,
                     goal,
                     &task.result,
@@ -2520,10 +2520,10 @@ impl Inner {
                 {
                     return Err("执行者不在线，任务未恢复".into());
                 }
-                crate::dispatch_log::control::record(&self.data, &id, action, who, &job_id, None)?;
+                crate::ledger::control::record(&self.data, &id, action, who, &job_id, None)?;
             }
         }
-        Ok(crate::dispatch_log::task::load(&self.data, &task.id)
+        Ok(crate::ledger::task::load(&self.data, &task.id)
             .map(|record| record.status.as_str().to_string())
             .unwrap_or_default())
     }
@@ -2535,12 +2535,12 @@ impl Inner {
         runner: &str,
         note: Option<&str>,
     ) -> Result<(), String> {
-        use crate::dispatch_log::task;
+        use crate::ledger::task;
         let canonical = crate::task_ops::resolve_task_id(&self.data, id);
         let result = self.apply_reassign(who, id, canonical.as_deref(), runner, note);
         if let Some(mut record) = canonical.and_then(|id| task::load(&self.data, &id)) {
             if self.is_workspace_owner(who)
-                || crate::dispatch_log::control::same_requester_identity(&record.source.from, who)
+                || crate::ledger::control::same_requester_identity(&record.source.from, who)
                 || rumi_core::protocol::is_rumi(who)
             {
                 record.last_reassign = Some(task::ReassignReceipt {
@@ -2577,14 +2577,14 @@ impl Inner {
         }
         let resolved = self.resolve_runner(Some(runner))?;
         let runner = resolved.as_str();
-        let rows = crate::dispatch_log::query(
+        let rows = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
-        let tasks = crate::dispatch_log::task::view(&self.data, &rows, who);
+        let tasks = crate::ledger::task::view(&self.data, &rows, who);
         let mut task = tasks
             .iter()
             .find(|task| {
@@ -2629,7 +2629,7 @@ impl Inner {
         if !held && matches!(task.status.as_str(), "inflight" | "running" | "tool-wait") {
             return Err("请先停止任务再改派".into());
         }
-        let rec = crate::dispatch_log::task::load(&self.data, &task.id);
+        let rec = crate::ledger::task::load(&self.data, &task.id);
         let current = rec
             .as_ref()
             .map(|record| record.runner.as_str())
@@ -2639,7 +2639,7 @@ impl Inner {
             return Err("已经是这个执行者".into());
         }
         if !self.is_workspace_owner(who)
-            && !crate::dispatch_log::control::same_requester_identity(&task.from, who)
+            && !crate::ledger::control::same_requester_identity(&task.from, who)
             && !rumi_core::protocol::is_rumi(who)
         {
             return Err("只有工作区主人、任务发起人或 rumi 可以改派".into());
@@ -2662,7 +2662,7 @@ impl Inner {
             .filter(|job| {
                 job.life == Life::Queued
                     && (job.id == task.job_id
-                        || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
+                        || crate::ledger::task::owner(&self.data, &job.id).as_deref()
                             == Some(task.id.as_str()))
             })
             .cloned()
@@ -2687,23 +2687,23 @@ impl Inner {
             record.empty_continue_streak = 0;
             record.technical_continue_streak = 0;
             record.technical_continue_error.clear();
-            if record.status != crate::dispatch_log::task::TaskStatus::Running {
-                record.status = crate::dispatch_log::task::TaskStatus::Queued;
+            if record.status != crate::ledger::task::TaskStatus::Running {
+                record.status = crate::ledger::task::TaskStatus::Queued;
             }
             // 卡面只有一句结论的，改派后接手方看不到前因：挂当前会话链接并补一句提示，
-            // 不搬对话原文。判定与写入都在 dispatch_log::task，这里只负责触发与留档。
-            let session = crate::dispatch_log::task::attach_session_origin(record);
+            // 不搬对话原文。判定与写入都在 ledger::task，这里只负责触发与留档。
+            let session = crate::ledger::task::attach_session_origin(record);
             if let Some(note) = note {
                 record
                     .requirement_updates
-                    .push(crate::dispatch_log::task::RequirementUpdate {
+                    .push(crate::ledger::task::RequirementUpdate {
                         source: who.to_string(),
                         text: format!("改派说明：{note}"),
                         acceptance: String::new(),
                     });
             }
             record.updated_ms = now_ms();
-            if let Err(error) = crate::dispatch_log::task::save(&self.data, record) {
+            if let Err(error) = crate::ledger::task::save(&self.data, record) {
                 for job in queued {
                     self.jobs.insert(job.id.clone(), job);
                 }
@@ -2711,7 +2711,7 @@ impl Inner {
                 return Err(format!("任务记录保存失败：{error}"));
             }
             if let Some(session) = session {
-                crate::dispatch_log::task::append_log(
+                crate::ledger::task::append_log(
                     &self.data,
                     &task.id,
                     "session_context",
@@ -2720,7 +2720,7 @@ impl Inner {
                     &format!("改派前按卡上会话 {session} 补上下文：前因在会话里，只挂链接不搬正文"),
                 );
             }
-            crate::dispatch_log::task::append_log(
+            crate::ledger::task::append_log(
                 &self.data,
                 &task.id,
                 "control:reassign",
@@ -2730,7 +2730,7 @@ impl Inner {
             );
         }
 
-        let origin = crate::dispatch_log::root(&rows, &task.job_id);
+        let origin = crate::ledger::root(&rows, &task.job_id);
         let mut flags = AskFlags::task(None);
         flags.task = true;
         flags.managed = true;
@@ -2754,7 +2754,7 @@ impl Inner {
         flags.edit = self.edit_granted(who, runner);
         let last = if task
             .result
-            .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+            .contains(crate::ledger::task::MISSING_ASSIGNEE)
             || task.result.contains("执行者不在")
             || task.result.contains("等待执行者")
             || task.result.starts_with("排队：")
@@ -2764,7 +2764,7 @@ impl Inner {
             task.result.as_str()
         };
         let mut text =
-            crate::dispatch_log::control::resume_prompt(&task.id, goal, last, rec.as_ref());
+            crate::ledger::control::resume_prompt(&task.id, goal, last, rec.as_ref());
         if let Some(note) = note {
             text.push_str(&format!("\n\n改派说明：{note}"));
         }
@@ -2820,7 +2820,7 @@ impl Inner {
         if job.submission_id.is_empty() {
             return;
         }
-        let Some(card_id) = crate::dispatch_log::task::owner(&self.data, job_id) else {
+        let Some(card_id) = crate::ledger::task::owner(&self.data, job_id) else {
             return;
         };
         let (scope, id, from, peer) = (
@@ -2917,9 +2917,9 @@ impl Inner {
     }
 
     fn record_guard_notice(&mut self, source: &str, runner: &str, reason: &str) {
-        let id = crate::dispatch_log::task::owner(&self.data, source)
+        let id = crate::ledger::task::owner(&self.data, source)
             .unwrap_or_else(|| source.to_string());
-        if crate::dispatch_log::task::read_log(&self.data, &id)
+        if crate::ledger::task::read_log(&self.data, &id)
             .iter()
             .any(|line| {
                 line["event"] == "guard" && line["job_id"] == source && line["note"] == reason
@@ -2927,7 +2927,7 @@ impl Inner {
         {
             return;
         }
-        crate::dispatch_log::task::append_log(&self.data, &id, "guard", None, source, reason);
+        crate::ledger::task::append_log(&self.data, &id, "guard", None, source, reason);
         self.note(&format!("{runner}：{reason}"));
     }
 
@@ -2980,7 +2980,7 @@ impl Inner {
     ///
     /// 返回这一轮是否放出过卡（调用方据此广播任务视图）。
     pub(super) fn release_yielded_cards(&mut self) -> bool {
-        use crate::dispatch_log::task::{self, TaskStatus};
+        use crate::ledger::task::{self, TaskStatus};
         let ready: Vec<String> = self
             .jobs
             .values()
@@ -3073,7 +3073,7 @@ impl Inner {
         mut flags: AskFlags,
     ) -> Result<String, String> {
         if (flags.task || flags.managed) && !flags.parent.is_empty() {
-            use crate::dispatch_log::task;
+            use crate::ledger::task;
             let owner =
                 task::owner(&self.data, &flags.parent).unwrap_or_else(|| flags.parent.clone());
             if let Some(record) =
@@ -3159,9 +3159,9 @@ impl Inner {
         let dispatch_id = if flags.create_spec.is_some() {
             job_id.clone()
         } else if flags.task || flags.managed {
-            crate::dispatch_log::task::owner(&self.data, &flags.parent)
+            crate::ledger::task::owner(&self.data, &flags.parent)
                 .or_else(|| (!flags.parent.is_empty()).then(|| flags.parent.clone()))
-                .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+                .and_then(|id| crate::ledger::task::load(&self.data, &id))
                 .map_or_else(String::new, |record| record.dispatch_id)
         } else {
             String::new()
@@ -3422,21 +3422,21 @@ impl Inner {
         // （定时、任务执行、agent 派发）一律不带：它的上下文由派发文本自带。
         let background = !chat && !foreground;
         let task_owned =
-            background && (task || crate::dispatch_log::task::owner(&self.data, id).is_some());
+            background && (task || crate::ledger::task::owner(&self.data, id).is_some());
         let mut transcript = if background || task_owned {
             Vec::new()
         } else {
             self.transcript(scope, &asker, &runner)
         };
         if scope == Scope::Room && !chat {
-            let rows = crate::dispatch_log::query(
+            let rows = crate::ledger::query(
                 &self.data,
-                &crate::dispatch_log::JobQuery {
+                &crate::ledger::JobQuery {
                     id: None,
                     limit: usize::MAX,
                 },
             );
-            let owner = crate::dispatch_log::root(&rows, id)
+            let owner = crate::ledger::root(&rows, id)
                 .map(|row| row.from.as_str())
                 .unwrap_or(&asker);
             let agents: Vec<_> = self
@@ -3467,16 +3467,16 @@ impl Inner {
             let manual = job
                 .submission_id
                 .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX);
-            let record = crate::dispatch_log::task::owner(&self.data, id)
-                .and_then(|task_id| crate::dispatch_log::task::load(&self.data, &task_id))
-                .or_else(|| crate::dispatch_log::task::load(&self.data, id));
+            let record = crate::ledger::task::owner(&self.data, id)
+                .and_then(|task_id| crate::ledger::task::load(&self.data, &task_id))
+                .or_else(|| crate::ledger::task::load(&self.data, id));
             let aide = if manual {
                 crate::task_ops::ContinueRequest::decode(&job.text)?
                     .is_some_and(|request| request.kind == "aide")
             } else {
                 record
                     .as_ref()
-                    .is_some_and(crate::dispatch_log::task::runs_on_aide)
+                    .is_some_and(crate::ledger::task::runs_on_aide)
             };
             if aide
                 && host != HUB_CHAT_HOST
@@ -3495,8 +3495,8 @@ impl Inner {
             }
             if let Some(record) = record {
                 transcript.push(Line {
-                    from: crate::dispatch_log::context::STATE_FROM.into(),
-                    text: crate::dispatch_log::context::task_state(&record),
+                    from: crate::ledger::context::STATE_FROM.into(),
+                    text: crate::ledger::context::task_state(&record),
                 });
             }
             aide
@@ -3588,7 +3588,7 @@ impl Inner {
         }
         let record = self.archive_card(
             job,
-            card_phase.unwrap_or_else(|| crate::dispatch_log::phase_name(phase)),
+            card_phase.unwrap_or_else(|| crate::ledger::phase_name(phase)),
             archive_detail.unwrap_or(&text),
             true,
             None,
@@ -3596,7 +3596,7 @@ impl Inner {
         let rejected = record.as_ref().filter(|record| {
             phase == Phase::Done
                 && !job.chat
-                && record.status != crate::dispatch_log::task::TaskStatus::Done
+                && record.status != crate::ledger::task::TaskStatus::Done
         });
         if let Some(record) = rejected {
             let auto_review = record.delivery_job == job.id
@@ -3658,7 +3658,7 @@ impl Inner {
         if !(job.task || job.managed) {
             return (String::new(), String::new());
         }
-        let card = crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or_default();
+        let card = crate::ledger::task::owner(&self.data, &job.id).unwrap_or_default();
         (rumi_core::protocol::TAG_RESULT.to_string(), card)
     }
 
@@ -3786,7 +3786,7 @@ impl Inner {
         {
             if let Some(report) = execution_report::not_executed_report(&text) {
                 let card = self.task_record_for_gate(job).filter(|card| {
-                    card.status == crate::dispatch_log::task::TaskStatus::Running
+                    card.status == crate::ledger::task::TaskStatus::Running
                         && card.dispatch_id == job.dispatch_id
                         && !self.jobs.values().any(|other| {
                             other.id != job.id
@@ -3796,7 +3796,7 @@ impl Inner {
                 });
                 if let Some(card) = card {
                     let result = report.and_then(|report| {
-                        crate::dispatch_log::task::check_not_executed(&self.data, &card, job_id)?;
+                        crate::ledger::task::check_not_executed(&self.data, &card, job_id)?;
                         Ok(report)
                     });
                     let (status, report) = match result {
@@ -3822,10 +3822,10 @@ impl Inner {
         }
         if phase == Phase::Done && !job.chat && (job.managed || job.task) {
             if let Some(claim) =
-                crate::dispatch_log::task::unsupported_completion(&self.data, job_id, &text)
+                crate::ledger::task::unsupported_completion(&self.data, job_id, &text)
             {
                 if let Some(task_id) = card_owner(&self.data, job) {
-                    crate::dispatch_log::task::append_log(
+                    crate::ledger::task::append_log(
                         &self.data,
                         &task_id,
                         "unverified_executor_report",
@@ -3890,7 +3890,7 @@ impl Inner {
                         gateway_diag.clone(),
                     );
                     if let Some(mut record) =
-                        crate::dispatch_log::task::load(&self.data, &request.task_id)
+                        crate::ledger::task::load(&self.data, &request.task_id)
                     {
                         let conclusion = if reported == phase {
                             conclusion
@@ -3901,7 +3901,7 @@ impl Inner {
                             "你说了什么：\n{}\n→ 得到什么结论：\n{conclusion}",
                             request.text
                         );
-                        crate::dispatch_log::task::append_log(
+                        crate::ledger::task::append_log(
                             &self.data,
                             &record.id,
                             "continue_result",
@@ -3913,22 +3913,22 @@ impl Inner {
                             .events
                             .last()
                             .map_or(1, |event| event.n.saturating_add(1));
-                        record.events.push(crate::dispatch_log::task::TaskStep {
+                        record.events.push(crate::ledger::task::TaskStep {
                             n,
                             title: "手动继续：输入 → 结论".into(),
                             summary: note,
                             job_id: job.id.clone(),
                             agent: job.runner.clone(),
                             status: if reported == Phase::Done {
-                                crate::dispatch_log::task::StepStatus::Done
+                                crate::ledger::task::StepStatus::Done
                             } else {
-                                crate::dispatch_log::task::StepStatus::Failed
+                                crate::ledger::task::StepStatus::Failed
                             },
                             started_ms: job.accepted_ms,
                             ended_ms: now_ms(),
                             ..Default::default()
                         });
-                        if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
+                        if let Err(error) = crate::ledger::task::save(&self.data, &record) {
                             crate::log_err(&self.data, &format!("继续结论保存失败：{error}"));
                             self.send_person(
                                 &job.asker,
@@ -3979,7 +3979,7 @@ impl Inner {
         if job.chat {
             let direct_read = direct_session_read(&job).is_some();
             let report = if phase == Phase::Done && !direct_read {
-                crate::dispatch_log::task::chat_task_receipt(&self.data, &job.id, &full)
+                crate::ledger::task::chat_task_receipt(&self.data, &job.id, &full)
                     .map(|receipt| format!("{receipt}\n\n{full}"))
                     .unwrap_or_else(|| full.clone())
             } else {
@@ -4057,7 +4057,7 @@ impl Inner {
             FinishDisposition::Blocked { reason } => {
                 self.emit_terminal(&job, phase, room_line(&full, &reason));
                 self.mark_blocked(&job, &reason);
-                if let Some(task_id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
+                if let Some(task_id) = crate::ledger::task::owner(&self.data, &job.id) {
                     self.stop_chain_on_pending_gate(&task_id, &job.id);
                 }
             }
@@ -4072,7 +4072,7 @@ impl Inner {
         phase: Phase,
         text: &str,
     ) {
-        use crate::dispatch_log::task::{self, TaskStatus};
+        use crate::ledger::task::{self, TaskStatus};
         let Some(mut record) = current_receipt_review(&self.data, review) else {
             self.archive_card(
                 job,
@@ -4111,7 +4111,7 @@ impl Inner {
             ),
             Err(reason) => {
                 let note = format!("自动只读复核未结案：{reason}；可用 /verify 手动复核。");
-                record.result = crate::dispatch_log::task_fold::with_note(&record.result, &note);
+                record.result = crate::ledger::task_fold::with_note(&record.result, &note);
                 record.updated_ms = now_ms();
                 if let Err(error) = task::save(&self.data, &record) {
                     crate::log_err(&self.data, &format!("复核状态保存失败：{error}"));
@@ -4134,7 +4134,7 @@ impl Inner {
 
     /// 同任务已有更新的执行项完成时，清理更早入队且仍在排队的旧 job，避免之后被再次拉起造成双答。
     fn retire_superseded_queued_jobs(&mut self, completed: &Job) {
-        let owner = crate::dispatch_log::task::owner(&self.data, &completed.id);
+        let owner = crate::ledger::task::owner(&self.data, &completed.id);
         let stale_ids: Vec<String> = self
             .jobs
             .values()
@@ -4146,7 +4146,7 @@ impl Inner {
                         && (other.id == completed.parent || other.parent == completed.parent))
                         || owner.as_deref().is_some_and(|root| {
                             other.id == root
-                                || crate::dispatch_log::task::owner(&self.data, &other.id)
+                                || crate::ledger::task::owner(&self.data, &other.id)
                                     .as_deref()
                                     == Some(root)
                         }))
@@ -4185,12 +4185,12 @@ impl Inner {
         let record = self.task_record_for_gate(job);
         let implementation = record
             .as_ref()
-            .is_some_and(|rec| rec.kind == crate::dispatch_log::task::TaskKind::Planned);
+            .is_some_and(|rec| rec.kind == crate::ledger::task::TaskKind::Planned);
         if implementation {
             // 折写过的卡把做完的步骤移进了 result，此时 steps 为空不等于没计划。
             let planned = record.as_ref().is_some_and(|rec| {
                 !rec.steps.is_empty()
-                    || crate::dispatch_log::task_fold::has_done_section(&rec.result)
+                    || crate::ledger::task_fold::has_done_section(&rec.result)
             });
             if !planned {
                 return FinishDisposition::Blocked {
@@ -4208,30 +4208,30 @@ impl Inner {
         }
     }
 
-    fn task_record_for_gate(&self, job: &Job) -> Option<crate::dispatch_log::task::TaskRecord> {
+    fn task_record_for_gate(&self, job: &Job) -> Option<crate::ledger::task::TaskRecord> {
         for owner in [job.id.as_str(), job.parent.as_str()]
             .into_iter()
             .filter(|id| !id.is_empty())
-            .filter_map(|id| crate::dispatch_log::task::owner(&self.data, id))
+            .filter_map(|id| crate::ledger::task::owner(&self.data, id))
         {
-            if let Some(record) = crate::dispatch_log::task::load(&self.data, &owner) {
+            if let Some(record) = crate::ledger::task::load(&self.data, &owner) {
                 return Some(record);
             }
         }
-        crate::dispatch_log::task::load(&self.data, &job.id)
+        crate::ledger::task::load(&self.data, &job.id)
     }
 
     /// 门禁打回只在卡上真有待确认问题时才停同链：没有待决只是这一条卡住，不该连坐。
     /// 早先是无条件取消，一次误判就把同链在途任务一起停掉了。
     fn stop_chain_on_pending_gate(&mut self, task_id: &str, requester_job: &str) {
-        let confirmed = crate::dispatch_log::task::load(&self.data, task_id)
+        let confirmed = crate::ledger::task::load(&self.data, task_id)
             .is_some_and(|record| record.confirmation.is_some());
         if !confirmed {
             return;
         }
         let cancelled = self.cancel_task_chain_for_followup(task_id, requester_job);
         if cancelled > 0 {
-            crate::dispatch_log::task::append_log(
+            crate::ledger::task::append_log(
                 &self.data,
                 task_id,
                 "pending_gate",
@@ -4249,7 +4249,7 @@ impl Inner {
             if job.id == requester_job
                 || job.foreground
                 || job.chat
-                || crate::dispatch_log::task::owner(&self.data, id).as_deref() != Some(task_id)
+                || crate::ledger::task::owner(&self.data, id).as_deref() != Some(task_id)
             {
                 continue;
             }
@@ -4284,8 +4284,8 @@ impl Inner {
     }
 
     fn pending_task_question(&self, task_id: &str) -> Option<rumi_core::protocol::TaskQuestion> {
-        let record = crate::dispatch_log::task::load(&self.data, task_id)?;
-        crate::dispatch_log::control::pending_confirmation(&record).map(|c| c.question.clone())
+        let record = crate::ledger::task::load(&self.data, task_id)?;
+        crate::ledger::control::pending_confirmation(&record).map(|c| c.question.clone())
     }
 
     fn pending_gate_notice(
@@ -4296,7 +4296,7 @@ impl Inner {
     ) {
         let reason = format!("{} 待确认", question.prompt);
         let key = format!("{}：{reason}", question.version);
-        let seen = crate::dispatch_log::task::read_log(&self.data, task_id)
+        let seen = crate::ledger::task::read_log(&self.data, task_id)
             .iter()
             .any(|line| {
                 line["event"] == "confirmation_notice"
@@ -4304,7 +4304,7 @@ impl Inner {
                     && line["note"] == key
             });
         if !seen {
-            crate::dispatch_log::task::append_log(
+            crate::ledger::task::append_log(
                 &self.data,
                 task_id,
                 "confirmation_notice",
@@ -4318,15 +4318,15 @@ impl Inner {
     }
 
     pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
-        let pending = crate::dispatch_log::task::owner(&self.data, &job.id).and_then(|id| {
+        let pending = crate::ledger::task::owner(&self.data, &job.id).and_then(|id| {
             self.pending_task_question(&id)
                 .map(|question| (id, question))
         });
         // 卡上已经折写过「已做」段时不吞掉交付摘要：原因前置，原摘要原样留在后面。
-        let summary = crate::dispatch_log::task::owner(&self.data, &job.id)
-            .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+        let summary = crate::ledger::task::owner(&self.data, &job.id)
+            .and_then(|id| crate::ledger::task::load(&self.data, &id))
             .map(|record| record.result)
-            .filter(|result| crate::dispatch_log::task_fold::has_done_section(result));
+            .filter(|result| crate::ledger::task_fold::has_done_section(result));
         let result = match summary {
             Some(summary) => format!("{reason}\n\n{}", summary.trim()),
             None => reason.to_string(),
@@ -4396,7 +4396,7 @@ impl Inner {
         let hidden = self.report_hidden(job_id, lane);
         if !hidden {
             let tool_actions = if matches!(phase, Phase::Done | Phase::Error) {
-                crate::dispatch_log::task::tool_history(&self.data, job_id)
+                crate::ledger::task::tool_history(&self.data, job_id)
             } else {
                 Vec::new()
             };
@@ -4427,7 +4427,7 @@ impl Inner {
     }
 
     /// 这条回报要不要挡在聊天历史之外。job 还在表里就按来源判；已经落幕的 job 由调用方
-    /// 带上离开表前的判定（`lane`，见 `hidden_report`）；两者都缺席时按 `dispatch_log`
+    /// 带上离开表前的判定（`lane`，见 `hidden_report`）；两者都缺席时按 `ledger`
     /// 归属兜底——卡上那几类一律算后台，免得「已停止」这类回报漏进房间。
     fn report_hidden(&self, job_id: &str, lane: Option<bool>) -> bool {
         if let Some(hidden) = lane {
@@ -4437,13 +4437,13 @@ impl Inner {
             return hidden_report(job);
         }
         matches!(
-            crate::dispatch_log::find(&self.data, job_id),
-            crate::dispatch_log::Found::One(row)
+            crate::ledger::find(&self.data, job_id),
+            crate::ledger::Found::One(row)
                 if row.kind == "review"
                     || (row.kind == "managed_task"
                         && row
                             .submission_id
-                            .starts_with(crate::dispatch_log::task::CRON_SUBMISSION))
+                            .starts_with(crate::ledger::task::CRON_SUBMISSION))
         )
     }
 
@@ -4459,7 +4459,7 @@ impl Inner {
         }
         let head = if head.is_empty() { STOPPED } else { head };
         let card =
-            crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone());
+            crate::ledger::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone());
         let reason = crate::agent::llm::one_line(job.status.trim());
         let reason = if reason.is_empty() {
             "执行者没给失败原因".to_string()
@@ -4479,7 +4479,7 @@ struct ReviewResult {
 }
 
 fn review_results(
-    record: &crate::dispatch_log::task::TaskRecord,
+    record: &crate::ledger::task::TaskRecord,
     reported: &[ReviewResult],
     receipts: &[crate::agent::llm::ReviewReceipt],
     output: Option<&Path>,
@@ -4720,12 +4720,12 @@ fn matching_json_array_end(text: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn unsettled_card_report(record: &crate::dispatch_log::task::TaskRecord) -> String {
+fn unsettled_card_report(record: &crate::ledger::task::TaskRecord) -> String {
     let status = record.status.as_str();
     if record.awaiting_receipt_review() {
         return format!("本轮未结案（{status}）：{}", record.receipt_review_notice());
     }
-    let reason = crate::dispatch_log::task::completion_error(record).unwrap_or("任务尚未结案");
+    let reason = crate::ledger::task::completion_error(record).unwrap_or("任务尚未结案");
     let reference = record.verification_return().map_or_else(
         || format!("completion:{}", record.id),
         |reference| reference.to_string(),

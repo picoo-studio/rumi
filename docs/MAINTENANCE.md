@@ -11,13 +11,13 @@
 | `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | **无上限增长**，一个超长输出一个 `.txt` | 可删（日志里仍留头尾摘要） |
 | `log/chat` | `archive.rs:607-632`（一行一条） | 追加；**有自动轮转**：超 `CHAT_MAX_BYTES = 10 MiB` 截断只留尾部（`src/hub/prune.rs:10`、`:242-266`） | 需保留（房间回放数据源，`src/hub/history.rs:266`） |
 | `log/jobs` | `archive.rs:296-390`（TSV 一行一次状态变化） | 追加；**有自动轮转**：每日 `prune_jobs` 只留活跃任务行（`prune.rs:296-326`） | 需保留（派发留档） |
-| `log/task/` | `src/dispatch_log/task.rs:3-5` | 一张卡一组文件；**有自动轮转**：每日清非活跃卡的 `.log`／`.event` 等，`<id>.json` 快照保留（`prune.rs:329-395`） | 需保留（任务卡本体） |
-| `log/cron/` | `src/dispatch_log/cron.rs:275-290` | **无上限增长**（＝定时任务数） | 需保留 |
-| `log/plan/` | `src/dispatch_log/plan.rs:5-19` | **无上限增长**，一 job 一文件 | 可删，但丢步骤进度 |
+| `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；**有自动轮转**：每日清非活跃卡的 `.log`／`.event` 等，`<id>.json` 快照保留（`prune.rs:329-395`） | 需保留（任务卡本体） |
+| `log/cron/` | `src/cron.rs` | **无上限增长**（＝定时任务数） | 需保留 |
+| `log/plan/` | `src/ledger/plan.rs` | **无上限增长**，一 job 一文件 | 可删，但丢步骤进度 |
 | `log/queue.json` | `src/hub/scheduler.rs:471-489`（tmp+rename） | 有界 | 需保留（队列快照） |
 | `log/index` | `archive.rs:622` | **无上限增长**，一行一轮 | 可删，但丢轮次→文件映射 |
 | `log/index.lock` | `archive.rs:198-204`（0 字节） | 不增长 | 需保留（锁文件） |
-| `log/archive/<date>/` | `src/dispatch_log/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | **无上限增长**，无 TTL | 可删（已校验副本） |
+| `log/archive/<date>/` | `src/ledger/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | **无上限增长**，无 TTL | 可删（已校验副本） |
 | `error.log` | `src/lib.rs:37-52` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`（`prune.rs:11`、`:221-240`） | 可删 |
 | `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
 | `log/bot/` | `src/agent/tools/bot.rs:574-588` | 按 bot 与消息数增长，无轮转 | 需保留（用了 bot 才存在） |

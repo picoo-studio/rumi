@@ -1,6 +1,6 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
-use crate::dispatch_log::step_summary::outcome;
+use crate::ledger::step_summary::outcome;
 use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
@@ -102,7 +102,7 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
 }
 
 pub(super) fn priority_meta(priority: i32) -> String {
-    let tier = crate::dispatch_log::task::tier_from_priority(priority);
+    let tier = crate::ledger::task::tier_from_priority(priority);
     format!("优先级 {}（{}）", tier.code(), tier.note())
 }
 
@@ -170,15 +170,15 @@ pub(super) fn external_link_label(link: &rumi_core::protocol::TaskExternalLink) 
 }
 
 fn task_ended(task: &Task) -> bool {
-    crate::dispatch_log::task::TaskStatus::from_phase(&task.status, &task.result).is_some_and(
+    crate::ledger::task::TaskStatus::from_phase(&task.status, &task.result).is_some_and(
         |status| {
             matches!(
                 status,
-                crate::dispatch_log::task::TaskStatus::Done
-                    | crate::dispatch_log::task::TaskStatus::Failed
-                    | crate::dispatch_log::task::TaskStatus::Cancelled
-                    | crate::dispatch_log::task::TaskStatus::Paused
-                    | crate::dispatch_log::task::TaskStatus::NotExecuted
+                crate::ledger::task::TaskStatus::Done
+                    | crate::ledger::task::TaskStatus::Failed
+                    | crate::ledger::task::TaskStatus::Cancelled
+                    | crate::ledger::task::TaskStatus::Paused
+                    | crate::ledger::task::TaskStatus::NotExecuted
             )
         },
     )
@@ -465,12 +465,12 @@ fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
         return false;
     }
     !matches!(
-        crate::dispatch_log::task::TaskStatus::from_phase(&task.status, &task.result),
+        crate::ledger::task::TaskStatus::from_phase(&task.status, &task.result),
         Some(
-            crate::dispatch_log::task::TaskStatus::Done
-                | crate::dispatch_log::task::TaskStatus::Failed
-                | crate::dispatch_log::task::TaskStatus::Cancelled
-                | crate::dispatch_log::task::TaskStatus::NotExecuted
+            crate::ledger::task::TaskStatus::Done
+                | crate::ledger::task::TaskStatus::Failed
+                | crate::ledger::task::TaskStatus::Cancelled
+                | crate::ledger::task::TaskStatus::NotExecuted
         )
     )
 }
@@ -612,7 +612,7 @@ pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
     for step in events {
         out.push(Detail::Blank);
         let stamp = if step.started_ms > 0 {
-            crate::dispatch_log::format_ts(step.started_ms)
+            crate::ledger::format_ts(step.started_ms)
         } else {
             String::new()
         };
@@ -620,14 +620,14 @@ pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
         let head = if stamp.is_empty() {
             format!(
                 "{} {:>2}. {}",
-                crate::dispatch_log::control::mark(step.status),
+                crate::ledger::control::mark(step.status),
                 step.n,
                 title
             )
         } else {
             format!(
                 "{} {:>2}. {} · {stamp}",
-                crate::dispatch_log::control::mark(step.status),
+                crate::ledger::control::mark(step.status),
                 step.n,
                 title
             )
@@ -699,7 +699,7 @@ pub(super) fn detail(
     };
     out.push(Detail::Title(display_title));
     // 优先级与上下文并入顶部字段：紧跟标题、压在目标段之前，选卡时先看到判据。
-    let context_label = crate::dispatch_log::context::label(task.context_bytes);
+    let context_label = crate::ledger::context::label(task.context_bytes);
     let context_label = context_label.trim();
     let mut top_meta = priority_meta(task.priority);
     if !context_label.is_empty() {
@@ -872,7 +872,7 @@ pub(super) fn detail(
             } else {
                 s.status
             };
-            let summary = crate::dispatch_log::step_summary::with_progress(
+            let summary = crate::ledger::step_summary::with_progress(
                 &s.summary,
                 if active { live.take() } else { None },
                 display_status,
@@ -908,7 +908,7 @@ pub(super) fn detail(
                 display_status,
                 format!(
                     "{} {:>2}. {}{agent}{}{}",
-                    crate::dispatch_log::control::mark(display_status),
+                    crate::ledger::control::mark(display_status),
                     s.n,
                     title,
                     outcome,
@@ -917,7 +917,7 @@ pub(super) fn detail(
             ));
             for line in body_lines {
                 out.push(
-                    if active && !crate::dispatch_log::step_summary::is_action(line) {
+                    if active && !crate::ledger::step_summary::is_action(line) {
                         progress(line)
                     } else {
                         Detail::Meta(format!("  {line}"))
@@ -946,7 +946,7 @@ pub(super) fn detail(
             } else {
                 StepStatus::Done
             };
-            let live = crate::dispatch_log::step_summary::normalize(live, status);
+            let live = crate::ledger::step_summary::normalize(live, status);
             let mut live_lines = live
                 .lines()
                 .filter(|line| visible_step_line(line))
@@ -958,7 +958,7 @@ pub(super) fn detail(
                         StepStatus::Running,
                         format!(
                             "{} {:>2}. {first}",
-                            crate::dispatch_log::control::mark(StepStatus::Running),
+                            crate::ledger::control::mark(StepStatus::Running),
                             next_n
                         ),
                     ));

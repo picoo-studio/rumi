@@ -46,7 +46,7 @@ impl AskFlags {
             cron: false,
             submission_id: String::new(),
             foreground: false,
-            priority: crate::dispatch_log::task::AUTO_PRIORITY,
+            priority: crate::ledger::task::AUTO_PRIORITY,
             resources: Vec::new(),
             depends_on: Vec::new(),
             create_acceptance: None,
@@ -183,17 +183,17 @@ pub(super) fn hidden_report(job: &Job) -> bool {
 
 /// 这张 job 挂在哪张任务卡上：自己按任务计，或已经登记了归属卡。
 pub(super) fn card_owner(data: &Path, job: &Job) -> Option<String> {
-    crate::dispatch_log::task::owner(data, &job.id)
+    crate::ledger::task::owner(data, &job.id)
         .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
 }
 
 /// 这条 job 落到的卡（自己同名的那张，或已经收进名单的那张）。
-pub(super) fn card_record(data: &Path, job: &Job) -> Option<crate::dispatch_log::task::TaskRecord> {
-    if let Some(record) = crate::dispatch_log::task::load(data, &job.id) {
+pub(super) fn card_record(data: &Path, job: &Job) -> Option<crate::ledger::task::TaskRecord> {
+    if let Some(record) = crate::ledger::task::load(data, &job.id) {
         return Some(record);
     }
     let card = card_owner(data, job)?;
-    crate::dispatch_log::task::load(data, &card)
+    crate::ledger::task::load(data, &card)
 }
 
 /// 有没有卡。

@@ -1,7 +1,7 @@
 //! Requirements, plan mapping and acceptance policy.
 
 use super::*;
-use crate::dispatch_log as ledger;
+use crate::ledger;
 
 /// 验收项比对口径：忽略普通与全角空白、全角半角差异、尾部标点。
 ///

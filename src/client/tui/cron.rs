@@ -66,7 +66,7 @@ impl State {
 }
 
 fn hhmm(ms: i64) -> String {
-    let ts = crate::dispatch_log::format_ts(ms.max(0) as u64);
+    let ts = crate::ledger::format_ts(ms.max(0) as u64);
     ts
 }
 

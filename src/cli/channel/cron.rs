@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::client::device::rpc_target;
-use crate::dispatch_log::archive_clean;
-use crate::dispatch_log::cron::{self, CardStep, CronDef};
+use crate::cron::{self, CardStep, CronDef};
+use crate::ledger::archive_clean;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -420,7 +420,7 @@ fn inspect_card_patch(card: &serde_json::Map<String, Value>) -> Result<Value, St
     if let Some(value) = card.get("acceptance") {
         let items: Vec<String> = serde_json::from_value(value.clone())
             .map_err(|e| format!("acceptance 格式不对（应是字符串数组）：{e}"))?;
-        let limit = crate::dispatch_log::task::CARD_ACCEPTANCE_MAX;
+        let limit = crate::ledger::task::CARD_ACCEPTANCE_MAX;
         if items.len() > limit {
             return Err(format!(
                 "acceptance {} 条超过上限 {limit} 条；请合并后再写",
@@ -573,7 +573,7 @@ async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch_log::cron::CardTemplate;
+    use crate::cron::CardTemplate;
 
     fn temp_log(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-cron-{tag}-{}", std::process::id()));

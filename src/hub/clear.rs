@@ -72,9 +72,9 @@ impl Inner {
             return name.to_string();
         }
         self.room.clear();
-        let managed: HashSet<_> = crate::dispatch_log::query(
+        let managed: HashSet<_> = crate::ledger::query(
             &self.data,
-            &crate::dispatch_log::JobQuery {
+            &crate::ledger::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
@@ -108,9 +108,9 @@ impl Inner {
 
     pub(super) fn drop_cleared_jobs(&mut self, scope: Scope, a: &str, b: &str) {
         if scope == Scope::Room {
-            for pending in crate::dispatch_log::pending_tasks(&self.data, None) {
+            for pending in crate::ledger::pending_tasks(&self.data, None) {
                 if pending.kind != "managed_task" {
-                    crate::dispatch_log::persist_meta(
+                    crate::ledger::persist_meta(
                         &self.data,
                         &pending.id,
                         "",

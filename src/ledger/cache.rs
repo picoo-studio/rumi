@@ -1,6 +1,6 @@
 //! Cached dispatch reads for Hub and TUI. Other CLI readers read directly from disk.
 
-use super::{query::Ev, task::TaskRecord, JobRecord};
+use super::{run::Ev, task::TaskRecord, JobRecord};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -65,8 +65,8 @@ impl TuiJobsCache {
         let jobs_version = stamp(&jobs);
         state.files.insert(jobs, jobs_version);
         state.files.insert(hist.clone(), stamp(&hist));
-        for event in super::query::hist_events(&data) {
-            super::query::push_ev(&mut state.events, event);
+        for event in super::run::hist_events(&data) {
+            super::run::push_ev(&mut state.events, event);
         }
         rebuild_jobs_full(&data, &mut state, jobs_version);
         tui_stores()
@@ -99,7 +99,7 @@ impl State {
     fn fold(&mut self, id: &str) {
         let events = self.events.get_mut(id).unwrap();
         events.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
-        self.rows.insert(id.into(), super::query::fold(id, events));
+        self.rows.insert(id.into(), super::run::fold(id, events));
     }
 
     fn rebuild_rows(&mut self) {
@@ -116,7 +116,7 @@ pub(crate) fn enable(data: &Path) {
         return;
     }
     let mut state = State {
-        events: super::query::archive_events(data),
+        events: super::run::archive_events(data),
         ..State::default()
     };
     state.rebuild_rows();
@@ -339,9 +339,9 @@ fn refresh_jobs(data: &Path, state: &mut State, next: Option<Stamp>) {
             parse_carry_line(&mut lines, &mut state.jobs.carry);
             let mut changed_ids = HashSet::new();
             for line in lines {
-                let ev = super::query::line_ev(line);
+                let ev = super::run::line_ev(line);
                 changed_ids.insert(ev.id.clone());
-                super::query::push_ev(&mut state.events, ev);
+                super::run::push_ev(&mut state.events, ev);
             }
             for id in changed_ids {
                 state.fold(&id);
@@ -363,9 +363,9 @@ fn refresh_history(data: &Path, state: &mut State) {
             affected.insert(id.clone());
         }
     }
-    for event in super::query::hist_events(data) {
+    for event in super::run::hist_events(data) {
         affected.insert(event.id.clone());
-        super::query::push_ev(&mut state.events, event);
+        super::run::push_ev(&mut state.events, event);
     }
     for id in affected {
         if state.events[&id].is_empty() {
@@ -417,7 +417,7 @@ fn stream_jobs(
         let complete = carry.last() == Some(&b'\n');
         let raw = carry.strip_suffix(b"\n").unwrap_or(&carry);
         if let Some(line) = parse_line(raw) {
-            super::query::push_ev(events, super::query::line_ev(line));
+            super::run::push_ev(events, super::run::line_ev(line));
             carry.clear();
         } else if complete {
             carry.clear();
@@ -544,7 +544,7 @@ fn tail(bytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dispatch_log::{query, JobQuery};
+    use crate::ledger::{query, JobQuery};
     use std::fs::{self, FileTimes, OpenOptions};
     use std::io::Write;
     use std::time::Duration;
@@ -576,11 +576,11 @@ mod tests {
             refresh(&self.data, &self.cache);
             let mut cached = rows(&self.data).unwrap();
             cached.sort_by(|a, b| a.id.cmp(&b.id));
-            let mut disk: Vec<_> = super::super::query::archive_events(&self.data)
+            let mut disk: Vec<_> = super::super::run::archive_events(&self.data)
                 .into_iter()
                 .map(|(id, mut events)| {
                     events.sort_by_key(|ev| (ev.ts, ev.rank));
-                    super::super::query::fold(&id, &events)
+                    super::super::run::fold(&id, &events)
                 })
                 .collect();
             disk.sort_by(|a, b| a.id.cmp(&b.id));

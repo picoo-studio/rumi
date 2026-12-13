@@ -14,9 +14,9 @@
 
 use std::sync::Weak;
 
-use crate::dispatch_log::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
-use crate::dispatch_log::cron_expr;
-use crate::dispatch_log::task::TaskStatus;
+use crate::cron::expr as cron_expr;
+use crate::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
+use crate::ledger::task::TaskStatus;
 use rumi_core::protocol::CronAction;
 
 use super::*;
@@ -143,7 +143,7 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
 }
 
 /// 任务终态 → 运行状态；未结束返回 None。手动终止（cancelled / 已删）记 Stopped，不计失败。
-pub(super) fn run_status(rec: &crate::dispatch_log::task::TaskRecord) -> Option<RunStatus> {
+pub(super) fn run_status(rec: &crate::ledger::task::TaskRecord) -> Option<RunStatus> {
     if rec.deleted {
         return Some(RunStatus::Stopped);
     }
@@ -296,7 +296,7 @@ impl Inner {
                 run.status = RunStatus::Failed;
                 run.reason = "执行已中断，未收到结果；不会自动重跑本次运行".into();
             } else {
-                let Some(rec) = crate::dispatch_log::task::load(&self.data, &run.task_id) else {
+                let Some(rec) = crate::ledger::task::load(&self.data, &run.task_id) else {
                     continue;
                 };
                 let Some(status) = run_status(&rec) else {
@@ -571,7 +571,7 @@ impl Inner {
         flags.cron = true;
         flags.submission_id = format!(
             "{}{}:{}",
-            crate::dispatch_log::task::CRON_SUBMISSION,
+            crate::ledger::task::CRON_SUBMISSION,
             def.id,
             run.run_id
         );
@@ -596,7 +596,7 @@ impl Inner {
         use super::execution_report;
         use rumi_core::protocol::{QUEUE_SKIPPED, STOPPED};
 
-        let Some(id) = crate::dispatch_log::task::cron_of(&job.submission_id) else {
+        let Some(id) = crate::ledger::task::cron_of(&job.submission_id) else {
             crate::log_err(&self.data, &format!("定时运行 {} 缺少 Cron 来源", job.id));
             return;
         };
@@ -634,7 +634,7 @@ impl Inner {
                 }
                 Err(error) => (RunStatus::Failed, error),
             }
-        } else if let Some(claim) = crate::dispatch_log::task::unsupported_completion(
+        } else if let Some(claim) = crate::ledger::task::unsupported_completion(
             &self.data, &job.id, text,
         ) {
             (
@@ -804,7 +804,7 @@ impl Inner {
         cron::save(&log, &def).map_err(|e| format!("保存失败：{e}"))?;
         self.publish_crons();
         let next = if def.next_run > 0 {
-            crate::dispatch_log::format_ts(def.next_run as u64)
+            crate::ledger::format_ts(def.next_run as u64)
         } else {
             "未排期".into()
         };

@@ -1276,12 +1276,12 @@ fn assignee_is_missing(task: &Task) -> bool {
         return false;
     }
     task.result
-        .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+        .contains(crate::ledger::task::MISSING_ASSIGNEE)
         || crate::agent::tools::bot::is_archived_name(&task_data_dir(), &task.runner)
 }
 
 fn missing_assignee_label(task: &Task) -> Option<String> {
-    assignee_is_missing(task).then(|| crate::dispatch_log::task::MISSING_ASSIGNEE.to_string())
+    assignee_is_missing(task).then(|| crate::ledger::task::MISSING_ASSIGNEE.to_string())
 }
 
 fn reassign_candidates(ui: &UiState) -> Vec<String> {
@@ -2495,7 +2495,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if ui.tasks.detail_alt_pin.as_ref() != Some(&task.id) {
         ui.tasks.detail_alt_pin = None;
     }
-    let updated = crate::dispatch_log::format_ts(task.updated_ms);
+    let updated = crate::ledger::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id)
         .or_else(|| {
             (task.status == "queued"
@@ -2506,7 +2506,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .or_else(|| {
             missing_assignee_label(task).or_else(|| {
                 task.result
-                    .contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+                    .contains(crate::ledger::task::MISSING_ASSIGNEE)
                     .then(|| task.result.clone())
             })
         });
@@ -2548,7 +2548,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ));
     }
     if live.as_deref().map_or(true, |text| {
-        !text.contains(crate::dispatch_log::task::MISSING_ASSIGNEE)
+        !text.contains(crate::ledger::task::MISSING_ASSIGNEE)
     }) {
         if let Some(missing) = missing_assignee_label(task) {
             top_fields.push(super::task_view::Detail::Meta(missing));
@@ -2758,7 +2758,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         super::task_view::Detail::Progress(_) => active = index,
                         super::task_view::Detail::Meta(text)
                             if text.starts_with("  ")
-                                && crate::dispatch_log::step_summary::is_action(text) =>
+                                && crate::ledger::step_summary::is_action(text) =>
                         {
                             active = index;
                         }
@@ -2963,9 +2963,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 );
             if matches!(line, Detail::Step(..))
                 || (in_steps
-                    && matches!(line, Detail::Meta(t) if crate::dispatch_log::step_summary::is_action(t)))
+                    && matches!(line, Detail::Meta(t) if crate::ledger::step_summary::is_action(t)))
             {
-                text = crate::dispatch_log::step_summary::elide(&text, width);
+                text = crate::ledger::step_summary::elide(&text, width);
             }
             let start = all_lines.len();
             let indent = match line {
@@ -3343,7 +3343,7 @@ fn answer_key(ui: &UiState) -> Option<(String, String)> {
 fn focus_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
     if ui.tasks.selected_task().is_some_and(|task| {
-        !crate::dispatch_log::control::same_requester_identity(&task.from, &ui.name)
+        !crate::ledger::control::same_requester_identity(&task.from, &ui.name)
     }) {
         ui.toast = "只能由原任务提出人回答".into();
         return;
@@ -3355,7 +3355,7 @@ fn focus_answer(ui: &mut UiState, index: usize) {
 fn choose_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
     if ui.tasks.selected_task().is_some_and(|task| {
-        !crate::dispatch_log::control::same_requester_identity(&task.from, &ui.name)
+        !crate::ledger::control::same_requester_identity(&task.from, &ui.name)
     }) {
         return;
     }
@@ -3411,7 +3411,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     let Some(task) = ui.tasks.selected_task() else {
         return;
     };
-    if !crate::dispatch_log::control::same_requester_identity(&task.from, &ui.name) {
+    if !crate::ledger::control::same_requester_identity(&task.from, &ui.name) {
         ui.toast = "只能由原任务提出人回答".into();
         return;
     }
@@ -3693,7 +3693,7 @@ fn send_control(
                 })
                 .is_ok() =>
         {
-            format!("已发送{}请求", crate::dispatch_log::control::verb(action))
+            format!("已发送{}请求", crate::ledger::control::verb(action))
         }
         _ => "任务操作没发出去，请检查连接".into(),
     };
@@ -3751,7 +3751,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         return;
     }
     ui.tasks.delete_confirm = None;
-    if let Err(reason) = crate::dispatch_log::control::check(TaskAction::Delete, &status, false) {
+    if let Err(reason) = crate::ledger::control::check(TaskAction::Delete, &status, false) {
         ui.toast = reason.into();
         return;
     }
@@ -3907,13 +3907,13 @@ fn toggle_events_at(ui: &mut UiState, data: &std::path::Path, id: &str) {
 /// 卡片只留最近一段窗口，更早的整条事件在侧车文件里，读的时候拼回去——
 /// 看到的事件流和压缩前完全一致。
 fn task_events(data: &std::path::Path, id: &str) -> Vec<TaskStep> {
-    let Some(record) = crate::dispatch_log::task::projected(data, id) else {
+    let Some(record) = crate::ledger::task::projected(data, id) else {
         return Vec::new();
     };
     if record.events_archived == 0 {
         return record.events;
     }
-    let mut all = crate::dispatch_log::task::archived_events(data, id);
+    let mut all = crate::ledger::task::archived_events(data, id);
     all.extend(record.events);
     all
 }

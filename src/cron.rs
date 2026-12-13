@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod expr;
+
 /// 定义里只留最近这么多条运行摘要，全量在 jsonl。
 pub const RECENT_RUNS: usize = 20;
 

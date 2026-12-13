@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::dispatch_log::task::{self, StepStatus};
+use crate::ledger::task::{self, StepStatus};
 use rumi_core::protocol::ClientMsg;
 
 fn execution_label(rec: &task::TaskRecord) -> String {
@@ -81,7 +81,7 @@ fn progress_view(rec: &task::TaskRecord) -> ProgressView {
         None => String::new(),
     };
     let conclusion = if !rec.result.trim().is_empty() {
-        crate::agent::llm::one_line(crate::dispatch_log::task_fold::conclusion(&rec.result).trim())
+        crate::agent::llm::one_line(crate::ledger::task_fold::conclusion(&rec.result).trim())
     } else {
         steps
             .iter()
@@ -358,7 +358,7 @@ pub(crate) fn continue_request(
         (_, None) => (THREAD_KIND.into(), String::new(), String::new()),
     };
     let mut text = text.to_string();
-    crate::dispatch_log::control::append_return_reference(&mut text, record);
+    crate::ledger::control::append_return_reference(&mut text, record);
     Ok(ContinueRequest {
         task_id: record.id.clone(),
         kind,
@@ -391,8 +391,8 @@ pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
             return Some(record.id.clone());
         }
     }
-    match crate::dispatch_log::find(data, id) {
-        crate::dispatch_log::Found::One(row) => task::owner(data, &row.id),
+    match crate::ledger::find(data, id) {
+        crate::ledger::Found::One(row) => task::owner(data, &row.id),
         _ => None,
     }
 }
