@@ -6303,6 +6303,62 @@ mod relay_record_tests {
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
+    #[test]
+    fn chat_handoff_combines_verified_cards_with_the_notification_hint() {
+        use crate::ledger::task::session_handoff_reply;
+
+        let mut inner = scratch_inner("chat-handoff-receipt");
+        let first = create(&mut inner, "核对订单总数", None);
+        let last = create(&mut inner, "生成库存报表", None);
+        let first = first["task_id"].as_str().unwrap();
+        let last = last["task_id"].as_str().unwrap();
+        let mut cards = [first, last];
+        cards.sort_unstable();
+        let [a, b] = cards;
+        let states = format!("{a}（queued）、{b}（queued）");
+        let handoff = session_handoff_reply(last);
+        let extra_prose = format!("已派单：{last}。先看库存报表。后续看任务通知。");
+        let unverified = session_handoff_reply(&format!("{last}、{}", rumi_core::protocol::nid()));
+        for (answer, expected) in [
+            (handoff, format!("任务回执：本轮建卡 {states}。后续看任务通知。")),
+            (
+                extra_prose.clone(),
+                format!("任务回执：本轮建卡 {states}；是否已执行以卡片状态为准。\n\n{extra_prose}"),
+            ),
+            (
+                unverified.clone(),
+                format!("任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。\n\n{unverified}"),
+            ),
+        ] {
+            let id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "smc",
+                    None,
+                    "派单后告诉我卡号".into(),
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .unwrap();
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.host = HUB_CHAT_HOST.into();
+            job.life = Life::Inflight;
+            for card in cards {
+                inner.on_task_event(HUB_CHAT_HOST, &id, "管理任务", &format!("create {card}"), "完成");
+            }
+            inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
+            let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
+                panic!("missing chat result");
+            };
+            assert_eq!(*phase, Phase::Done);
+            assert_eq!(*text, expected);
+        }
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     #[tokio::test]
     async fn task_completion_rejects_claim_without_current_receipt() {
         let mut inner = scratch_inner("task-completion-claim");

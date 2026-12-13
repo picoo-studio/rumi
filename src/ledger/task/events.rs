@@ -353,7 +353,14 @@ fn completion_claim_prose(text: &str) -> String {
     prose
 }
 
-pub(crate) fn chat_task_receipt(data: &Path, job_id: &str, text: &str) -> Option<String> {
+const HANDOFF_PREFIX: &str = "已派单：";
+const HANDOFF_SUFFIX: &str = "。后续看任务通知。";
+
+pub(crate) fn session_handoff_reply(ids: &str) -> String {
+    format!("{HANDOFF_PREFIX}{ids}{HANDOFF_SUFFIX}")
+}
+
+pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
     let prose = completion_claim_prose(text);
     let clauses: Vec<_> = prose
         .split(['\n', '。', '；', '，', ';', ','])
@@ -380,9 +387,17 @@ pub(crate) fn chat_task_receipt(data: &Path, job_id: &str, text: &str) -> Option
                 })
             })
     });
-    let unmatched = card_ids.any(|id| !cards.iter().any(|card| card.id == id));
+    let handoff_ids = text
+        .strip_prefix(HANDOFF_PREFIX)
+        .and_then(|rest| rest.strip_suffix(HANDOFF_SUFFIX))
+        .filter(|ids| ids.split('、').all(safe));
+    let has_card = |id: &str| cards.iter().any(|card| card.id == id);
+    let unmatched = card_ids.any(|id| !has_card(id))
+        || handoff_ids.is_some_and(|ids| ids.split('、').any(|id| !has_card(id)));
     if cards.is_empty() || unmatched {
-        return Some("任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。".into());
+        return Some(format!(
+            "任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。\n\n{text}"
+        ));
     }
     if clauses.iter().any(|(_, dispatched)| *dispatched) {
         let states = cards
@@ -390,8 +405,11 @@ pub(crate) fn chat_task_receipt(data: &Path, job_id: &str, text: &str) -> Option
             .map(|card| format!("{}（{}）", card.id, card.status.as_str()))
             .collect::<Vec<_>>()
             .join("、");
+        if handoff_ids.is_some() {
+            return Some(format!("任务回执：本轮建卡 {states}。后续看任务通知。"));
+        }
         return Some(format!(
-            "任务回执：本轮建卡 {states}；是否已执行以卡片状态为准。"
+            "任务回执：本轮建卡 {states}；是否已执行以卡片状态为准。\n\n{text}"
         ));
     }
     None

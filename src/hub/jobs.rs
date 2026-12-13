@@ -4254,8 +4254,7 @@ impl Inner {
         }
         if job.chat {
             let report = if phase == Phase::Done {
-                crate::ledger::task::chat_task_receipt(&self.data, &job.id, &full)
-                    .map(|receipt| format!("{receipt}\n\n{full}"))
+                crate::ledger::task::chat_task_report(&self.data, &job.id, &full)
                     .unwrap_or_else(|| full.clone())
             } else {
                 full.clone()

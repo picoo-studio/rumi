@@ -343,7 +343,7 @@ pub(crate) async fn run(
                         .then(|| ids.join("、"))
                 });
                 if let Some(ids) = handoff {
-                    let receipt = format!("已派单：{ids}。后续看任务通知。");
+                    let receipt = crate::ledger::task::session_handoff_reply(&ids);
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
