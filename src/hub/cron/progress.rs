@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::tools::note;
-use crate::dispatch_log::cron::{CronDef, CronRun, RunStatus, Trigger, Watch};
+use crate::dispatch_log::cron::{CronDef, CronRun, LessonCandidate, RunStatus, Trigger, Watch};
 use crate::dispatch_log::{control, task};
 use crate::sha256_hex;
 
@@ -134,13 +134,44 @@ struct Report {
     next_step: Option<String>,
     task_id: Option<String>,
     note: Option<String>,
+    #[serde(default)]
+    lessons: Vec<LessonCandidate>,
 }
 
-pub(super) fn settle(
-    data: &Path,
-    run: &CronRun,
-    text: &str,
-) -> Result<(RunStatus, String), String> {
+pub(super) struct Settlement {
+    pub(super) status: RunStatus,
+    pub(super) reason: String,
+    pub(super) lessons: Vec<LessonCandidate>,
+}
+
+fn validate_lessons(run: &CronRun, report: &Report) -> Result<(), String> {
+    if report.lessons.is_empty() {
+        return Ok(());
+    }
+    if run.trigger == Trigger::Dry || run.sigs.is_empty() {
+        return Err("仅正式自愈签名复盘可以提交候选经验".into());
+    }
+    if !matches!(report.kind, Kind::Checked | Kind::Progress) {
+        return Err("只有完成核对或有交付回执的自愈复盘可以提交候选经验".into());
+    }
+    if report.lessons.len() > run.sigs.len() {
+        return Err("每个本轮签名最多提交一条候选经验".into());
+    }
+    let mut seen = BTreeSet::new();
+    for lesson in &report.lessons {
+        if !run.sigs.contains(&lesson.signature) || !seen.insert(&lesson.signature) {
+            return Err("候选经验必须引用本轮完整去重键，且不能重复".into());
+        }
+        for field in [&lesson.applies_when, &lesson.recommendation, &lesson.verify] {
+            if field.trim().is_empty() || field.len() > 400 || field.chars().any(char::is_control) {
+                return Err("候选经验的适用条件、建议、复验方法必须各为一行，1–400 字节".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlement, String> {
     let text = text.trim();
     if text.len() > 16_000 {
         return Err("定时结论超过 16000 字节".into());
@@ -161,6 +192,7 @@ pub(super) fn settle(
     {
         return Err("定时结论缺少有效的结论、证据或下一步".into());
     }
+    validate_lessons(run, &report)?;
     let mut receipt = String::new();
     let status = match (report.kind, report.task_id, report.note) {
         (Kind::Checked, None, None) => RunStatus::Checked,
@@ -199,5 +231,67 @@ pub(super) fn settle(
         reason.push_str(&format!("\n下一步：{next}"));
     }
     reason.push_str(&receipt);
-    Ok((status, reason))
+    Ok(Settlement {
+        status,
+        reason,
+        lessons: report.lessons,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_requires_a_completed_non_dry_review_and_its_exact_key() {
+        let run = CronRun {
+            sigs: vec!["sig@repeat".into(), "other".into()],
+            ..Default::default()
+        };
+        let candidate = json!({
+            "signature":"sig@repeat","applies_when":"识别到同一错误",
+            "recommendation":"核对配置","verify":"重跑相同输入"
+        });
+        let report = |kind, lessons| {
+            json!({"kind":kind,"reason":"结论","evidence":"依据","lessons":lessons}).to_string()
+        };
+        let mut wrong_key = candidate.clone();
+        wrong_key["signature"] = json!("sig");
+        let mut missing_check = candidate.clone();
+        missing_check["verify"] = json!(" ");
+        for (run, body, expected) in [
+            (
+                CronRun {
+                    trigger: Trigger::Dry,
+                    ..run.clone()
+                },
+                report("checked", json!([candidate])),
+                "仅正式自愈",
+            ),
+            (
+                CronRun::default(),
+                report("checked", json!([candidate])),
+                "仅正式自愈",
+            ),
+            (
+                run.clone(),
+                report("no_change", json!([candidate])),
+                "只有完成核对",
+            ),
+            (
+                run.clone(),
+                report("checked", json!([wrong_key])),
+                "完整去重键",
+            ),
+            (
+                run.clone(),
+                report("checked", json!([candidate, candidate])),
+                "不能重复",
+            ),
+            (run, report("checked", json!([missing_check])), "复验方法"),
+        ] {
+            let error = settle(Path::new("."), &run, &body).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 }

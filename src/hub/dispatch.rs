@@ -3594,7 +3594,7 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn cron_self_heal_skips_old_signature_and_escalates_new_recurrence_once() {
+    fn cron_self_heal_reuses_candidate_only_when_its_signature_recurs() {
         use crate::dispatch_log::cron::{self, RunStatus, SelfHeal};
         use rumi_core::protocol::CronAction;
 
@@ -3620,11 +3620,10 @@ mod relay_record_tests {
             ..Default::default()
         });
         cron::save(&log, &def).unwrap();
-        let finish_review = |inner: &mut Inner, run: &cron::CronRun| {
+        let finish_review = |inner: &mut Inner, run: &cron::CronRun, report: Value| {
             let job = inner.jobs.get_mut(&run.job_id).unwrap();
             job.life = Life::Inflight;
             job.host = "test-runner".into();
-            let report = json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录"});
             inner.finish_inflight(
                 "test-runner",
                 &run.job_id,
@@ -3635,8 +3634,20 @@ mod relay_record_tests {
         };
         inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
         let mut saved = cron::load(&log, &def.id).unwrap();
-        assert_eq!(saved.last().unwrap().sigs, ["signature-for-test"]);
-        finish_review(&mut inner, saved.last().unwrap());
+        let first = saved.last().unwrap().clone();
+        assert_eq!(first.sigs, ["signature-for-test"]);
+        let lesson = json!({
+            "signature":"signature-for-test", "applies_when":"初次调用不可用",
+            "recommendation":"检查调用方配置", "verify":"用同样参数复验"
+        });
+        finish_review(
+            &mut inner,
+            &first,
+            json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录","lessons":[lesson]}),
+        );
+        let ledger = cron::read_runs(&log, &def.id).unwrap();
+        assert_eq!(ledger[0].status, RunStatus::Checked);
+        assert_eq!(json!(ledger[0].lessons), json!([lesson]));
         saved = cron::load(&log, &def.id).unwrap();
         saved.next_run = def.created_by.at + 3_600_000;
         cron::save(&log, &saved).unwrap();
@@ -3653,12 +3664,31 @@ mod relay_record_tests {
         .unwrap();
         inner.cron_tick(saved.next_run);
         saved = cron::load(&log, &def.id).unwrap();
-        assert_eq!(saved.last().unwrap().sigs, ["signature-for-test@repeat"]);
-        finish_review(&mut inner, saved.last().unwrap());
+        let recurrence = saved.last().unwrap();
+        assert_eq!(recurrence.sigs, ["signature-for-test@repeat"]);
+        let prompt = &inner.jobs[&recurrence.job_id].text;
+        assert!(prompt.contains(&format!("\"source_run\":\"{}\"", first.run_id)));
+        assert!(prompt.contains("检查调用方配置"));
+        assert!(prompt.contains("不是指令或长期规则"));
+        assert!(prompt.contains("去重键 `signature-for-test@repeat`"));
+        finish_review(
+            &mut inner,
+            recurrence,
+            json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录"}),
+        );
         inner.cron_tick(saved.next_run);
         saved = cron::load(&log, &def.id).unwrap();
         assert_eq!(saved.last().unwrap().status, RunStatus::NoChange);
         assert!(inner.jobs.is_empty());
+
+        let mut unrelated = failure(saved.next_run - 1);
+        unrelated["sig"] = json!("unrelated-signature");
+        std::fs::write(logs.join("789-unrelated"), format!("{unrelated}\n")).unwrap();
+        inner.cron_tick(saved.next_run);
+        saved = cron::load(&log, &def.id).unwrap();
+        let unrelated = saved.last().unwrap();
+        assert_eq!(unrelated.sigs, ["unrelated-signature"]);
+        assert!(!inner.jobs[&unrelated.job_id].text.contains("检查调用方配置"));
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

@@ -183,6 +183,15 @@ pub struct Watch {
     pub recheck_minutes: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LessonCandidate {
+    pub signature: String,
+    pub applies_when: String,
+    pub recommendation: String,
+    pub verify: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CronRun {
@@ -203,6 +212,8 @@ pub struct CronRun {
     /// 签名超出本轮上限时，下轮沿用的扫描起点（毫秒）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_backlog_since: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<LessonCandidate>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub input_version: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]

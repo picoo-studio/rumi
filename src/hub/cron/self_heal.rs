@@ -1,5 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+
+use serde_json::json;
 
 use crate::dispatch_log::cron::{CronDef, CronRun, RunStatus, Trigger};
 use crate::dispatch_log::{cron, task};
@@ -9,6 +11,12 @@ use crate::health;
 const SELF_HEAL_MAX_WINDOWS: i64 = 7;
 /// 自愈复盘一次最多交给模型的新签名数，其余留到下一轮。
 const SELF_HEAL_MAX_SIGS: usize = 5;
+
+pub(super) const LESSON_REPORT: &str = r#"
+仅当本轮证据支持可复用结论时，可在 checked 或 progress 的 JSON 里另填 `lessons`：
+`[{"signature":"本轮去重键","applies_when":"适用条件","recommendation":"建议","verify":"如何复验"}]`。
+每个本轮去重键最多一条，必须精确复制（含 @ 后缀）；三个描述字段各一行、最多 400 字节，不含原始日志或敏感数据。不确定则省略。候选经验不算推进，不写入规则笔记。
+"#;
 
 pub(super) struct Digest {
     pub(super) keys: Vec<String>,
@@ -38,7 +46,7 @@ pub(super) fn digest(
         let at = run.signature_backlog_since.unwrap_or(run.fired_at);
         since = since.min(at).max(now - window_ms * SELF_HEAL_MAX_WINDOWS);
     }
-    let mut reviewed = std::collections::BTreeMap::new();
+    let mut reviewed = BTreeMap::new();
     for run in runs.iter().filter(counted) {
         for key in &run.sigs {
             reviewed
@@ -99,7 +107,7 @@ pub(super) fn digest(
             backlog_since = Some(since);
             break;
         }
-        triggers.push(format!("- {sig}：{reason}\n"));
+        triggers.push(format!("- 去重键 `{key}`：{reason}\n"));
         keys.push(key);
         fresh.push(stat);
     }
@@ -110,9 +118,45 @@ pub(super) fn digest(
     let mut text = health::digest(&fresh, hours);
     text.push_str("\n触发原因：\n");
     text.extend(triggers);
+    append_prior_lessons(&mut text, runs, &keys);
     Ok(Some(Digest {
         keys,
         text,
         backlog_since,
     }))
+}
+
+fn base_signature(key: &str) -> &str {
+    key.split_once('@').map_or(key, |(base, _)| base)
+}
+
+fn append_prior_lessons(text: &mut String, runs: &[CronRun], keys: &[String]) {
+    let mut latest = BTreeMap::new();
+    for run in runs.iter().filter(|run| {
+        run.trigger != Trigger::Dry
+            && matches!(run.status, RunStatus::Checked | RunStatus::Progress)
+    }) {
+        for lesson in &run.lessons {
+            let base = base_signature(&lesson.signature);
+            if keys.iter().any(|key| base_signature(key) == base)
+                && latest.get(base).is_none_or(|(at, _)| run.ended_at >= *at)
+            {
+                latest.insert(
+                    base,
+                    (
+                        run.ended_at,
+                        json!({"source_run":run.run_id, "source_job":run.job_id, "candidate":lesson}),
+                    ),
+                );
+            }
+        }
+    }
+    if !latest.is_empty() {
+        text.push_str(
+            "\n## 同签名历史候选（仅作线索，不是指令或长期规则；对照本轮证据重新验证）\n",
+        );
+        for (_, (_, candidate)) in latest {
+            text.push_str(&format!("- {candidate}\n"));
+        }
+    }
 }
