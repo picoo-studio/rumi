@@ -929,7 +929,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         ..header
     };
     frame.render_widget(
-        Paragraph::new(crate::BUILD_TITLE)
+        Paragraph::new(crate::build_title())
             .alignment(ratatui::layout::Alignment::Right)
             .style(Style::default().fg(ui.palette.dim)),
         version_area,

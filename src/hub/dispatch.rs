@@ -2924,7 +2924,7 @@ fn is_continue_hint(text: &str) -> bool {
 
 /// 客户端上报的构建版本和本 Hub 不一致时的提示；版本未知时不提示。
 fn build_mismatch_warning(client: &str) -> Option<String> {
-    let hub = env!("RUMI_BUILD_COMMIT").trim();
+    let hub = crate::build_commit().trim();
     let client = client.trim();
     if client.is_empty() || client == "unknown" || hub.is_empty() {
         return None;

@@ -215,7 +215,7 @@ fn version_text() -> String {
     format!(
         "rumi {}.{}",
         env!("CARGO_PKG_VERSION"),
-        env!("RUMI_BUILD_COMMIT")
+        crate::build_commit()
     )
 }
 

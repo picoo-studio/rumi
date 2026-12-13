@@ -1668,7 +1668,7 @@ fn gateway_http_section(
         "request_id": request_id,
         "device": device,
         "role": role,
-        "version": crate::BUILD_TITLE,
+        "version": crate::build_title(),
         "job_id": job_id.filter(|id| !id.is_empty()).unwrap_or("无"),
         "source_ip": http.source_ip.clone().unwrap_or_default(),
         "remote_addr": http.remote_addr.clone().unwrap_or_default(),

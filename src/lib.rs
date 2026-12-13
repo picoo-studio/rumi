@@ -26,12 +26,21 @@ use std::sync::OnceLock;
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) const BUILD_TITLE: &str = concat!(
-    "Rumi v",
-    env!("CARGO_PKG_VERSION"),
-    ".",
+// Keep the changing version stamp out of callers' incremental codegen units.
+#[inline(never)]
+pub(crate) fn build_commit() -> &'static str {
     env!("RUMI_BUILD_COMMIT")
-);
+}
+
+#[inline(never)]
+pub(crate) fn build_title() -> &'static str {
+    concat!(
+        "Rumi v",
+        env!("CARGO_PKG_VERSION"),
+        ".",
+        env!("RUMI_BUILD_COMMIT")
+    )
+}
 
 pub(crate) fn set_data(dir: PathBuf) {
     let _ = DATA.set(dir);

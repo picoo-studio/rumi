@@ -119,8 +119,6 @@ pub(crate) struct RuntimeProcessInfo {
     pub command: String,
 }
 
-const BUILD_COMMIT: &str = env!("RUMI_BUILD_COMMIT");
-
 fn git_root_from_executable(executable: &Path) -> Option<PathBuf> {
     let mut directory = executable.parent()?;
     loop {
@@ -153,7 +151,7 @@ fn local_update_snapshot_at(cwd: &Path) -> UpdateSnapshot {
         ..UpdateSnapshot::default()
     };
     let _ = cwd;
-    snapshot.sha = short_sha(BUILD_COMMIT);
+    snapshot.sha = short_sha(crate::build_commit());
     if snapshot.sha.is_empty() {
         snapshot.update_state = "unknown".into();
         snapshot.update_error = "无法读取运行版本".into();

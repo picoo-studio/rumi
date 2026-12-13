@@ -112,9 +112,9 @@ impl Registration {
             version: format!(
                 "rumi {}.{}",
                 env!("CARGO_PKG_VERSION"),
-                env!("RUMI_BUILD_COMMIT")
+                crate::build_commit()
             ),
-            sha: env!("RUMI_BUILD_COMMIT").into(),
+            sha: crate::build_commit().into(),
             started_at: process_start(pid)?,
             started_at_ms: now_ms(),
         };
