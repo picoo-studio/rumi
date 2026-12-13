@@ -352,7 +352,7 @@ pub(super) fn handle_key(
             )
         }
         Event::Mouse(mouse) if ui.rumination.open => {
-            super::rumination::mouse(&mut ui.rumination, mouse);
+            super::rumination::mouse(&mut ui.rumination, mouse, net_tx);
             false
         }
         Event::Mouse(_) if term_links::confirmation_pending(ui) => false,

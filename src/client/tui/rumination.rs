@@ -2,12 +2,15 @@ use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
-    layout::Rect,
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     symbols::Marker,
-    widgets::{canvas, Block, Clear, Paragraph, Wrap},
+    text::{Line, Span},
+    widgets::{canvas, Block, BorderType, Clear, Paragraph, Wrap},
     Frame,
 };
 use rumi_core::protocol::{ClientMsg, RuminationLink, RuminationTerm};
@@ -15,6 +18,7 @@ use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::UiState;
+use crate::client::theme::Palette;
 use crate::ruminations::{self, Cloud, LABEL_MAX};
 
 #[derive(Default)]
@@ -26,6 +30,7 @@ pub(super) struct State {
     focused: usize,
     slots: [Option<usize>; 2],
     hits: Vec<(usize, Rect)>,
+    actions: Vec<(Action, Rect)>,
     draft: Option<Draft>,
     adding: Option<String>,
     status: String,
@@ -41,6 +46,14 @@ struct Draft {
 enum DraftState {
     Pending(Instant),
     Ready(RuminationLink),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Primary,
+    Add,
+    Undo,
+    Close,
 }
 
 impl State {
@@ -79,6 +92,13 @@ impl State {
             self.draft.as_ref().map(|draft| &draft.state),
             Some(DraftState::Pending(_))
         )
+    }
+
+    fn preview(&self) -> Option<&RuminationLink> {
+        match &self.draft.as_ref()?.state {
+            DraftState::Ready(link) => Some(link),
+            DraftState::Pending(_) => None,
+        }
     }
 
     fn select(&mut self) {
@@ -120,7 +140,7 @@ impl State {
                     n += 1;
                 }
                 draft.state = DraftState::Ready(link);
-                self.status = "预览仅自己可见；s 保存到本机笔记".into();
+                self.status.clear();
             }
             Err(error) => {
                 self.draft = None;
@@ -249,75 +269,125 @@ pub(super) fn key(state: &mut State, key: KeyEvent, net: Option<&mpsc::Sender<Cl
         return;
     }
     match key.code {
-        KeyCode::Esc => state.open = false,
-        KeyCode::Char(' ') => state.select(),
-        KeyCode::Char('+') if !state.pending() => state.adding = Some(String::new()),
+        KeyCode::Esc => action(state, Action::Close, net),
+        KeyCode::Char(' ') if state.draft.is_none() => state.select(),
+        KeyCode::Char('+') => action(state, Action::Add, net),
+        KeyCode::Backspace => action(state, Action::Undo, net),
+        KeyCode::Up | KeyCode::Char('k') if state.preview().is_some() => {
+            state.scroll = state.scroll.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') if state.preview().is_some() => {
+            state.scroll = state.scroll.saturating_add(1);
+        }
         KeyCode::Left | KeyCode::Char('h') => navigate(state, -1, 0),
         KeyCode::Right | KeyCode::Char('l') => navigate(state, 1, 0),
         KeyCode::Up | KeyCode::Char('k') => navigate(state, 0, -1),
         KeyCode::Down | KeyCode::Char('j') => navigate(state, 0, 1),
         KeyCode::Tab => move_focus(state, 1),
         KeyCode::BackTab => move_focus(state, -1),
-        KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(3),
-        KeyCode::PageDown => state.scroll = (state.scroll + 3).min(2_000),
-        KeyCode::Enter if state.draft.is_none() => {
-            let [Some(a), Some(b)] = state.slots else {
-                state.status = "先选 A、B 两个词".into();
-                return;
-            };
-            let Some(net) = net else {
-                state.status = "尚未连上 Hub".into();
-                return;
-            };
-            let pair = [state.terms[a].clone(), state.terms[b].clone()];
-            let id = format!("{}-{}", std::process::id(), rumi_core::protocol::nid());
-            if net
-                .try_send(ClientMsg::Ruminate {
-                    id: id.clone(),
-                    goal: state.cloud.goal.clone(),
-                    pair: Box::new(pair.clone()),
-                })
-                .is_err()
-            {
-                state.status = "碰撞请求未发出".into();
-                return;
-            }
-            state.draft = Some(Draft {
-                id,
-                pair,
-                state: DraftState::Pending(Instant::now()),
-            });
-            state.scroll = 0;
-            state.status = "碰撞中… 可以 Esc 返回，稍后 /ruminate 查看".into();
-        }
-        KeyCode::Char('s') => {
-            let Some(Draft {
-                id,
-                pair,
-                state: DraftState::Ready(link),
-            }) = &state.draft
-            else {
-                return;
-            };
-            let label = link.label.clone();
-            let saved = crate::data_dir()
-                .ok_or_else(|| "找不到本机数据目录".into())
-                .and_then(|data| ruminations::save(data, &state.cloud, id, pair, link));
-            match saved {
-                Ok(cloud) => {
-                    state.cloud = cloud;
-                    state.draft = None;
-                    state.slots = [None, None];
-                    state.rebuild();
-                    if let Some(i) = state.terms.iter().position(|term| term.label == label) {
-                        state.focused = i;
-                    }
-                    state.status = format!("「{label}」已写入本机笔记并回流");
-                }
-                Err(error) => state.status = error,
-            }
-        }
+        KeyCode::PageUp => state.scroll = state.scroll.saturating_sub(5),
+        KeyCode::PageDown => state.scroll = state.scroll.saturating_add(5),
+        KeyCode::Enter if key.kind == KeyEventKind::Press => action(state, Action::Primary, net),
+        KeyCode::Char('s') => save(state, crate::data_dir()),
         _ => {}
+    }
+}
+
+fn action(state: &mut State, act: Action, net: Option<&mpsc::Sender<ClientMsg>>) {
+    if act == Action::Close {
+        if state.adding.take().is_none() {
+            state.open = false;
+        }
+        return;
+    }
+    if state.pending() || state.adding.is_some() {
+        return;
+    }
+    match act {
+        Action::Close => unreachable!(),
+        Action::Add if state.preview().is_none() => state.adding = Some(String::new()),
+        Action::Add => {}
+        Action::Undo => {
+            state.draft = None;
+            if state.slots[1].take().is_none() {
+                state.slots[0] = None;
+            }
+            state.status.clear();
+        }
+        Action::Primary if state.preview().is_some() => save(state, crate::data_dir()),
+        Action::Primary if state.terms.is_empty() => state.adding = Some(String::new()),
+        Action::Primary if state.terms.len() == 1 && state.slots[0].is_some() => {
+            state.adding = Some(String::new());
+        }
+        Action::Primary => {
+            if state.slots == [Some(state.focused), None] {
+                state.status = "请选择另一个词；退格可撤回 A".into();
+                return;
+            }
+            if state.slots[1].is_none() {
+                state.select();
+            }
+            if let [Some(a), Some(b)] = state.slots {
+                collide(state, a, b, net);
+            } else if state.slots[0].is_some() {
+                move_focus(state, 1);
+            }
+        }
+    }
+}
+
+fn collide(state: &mut State, a: usize, b: usize, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(net) = net else {
+        state.status = "尚未连上 Hub".into();
+        return;
+    };
+    let pair = [state.terms[a].clone(), state.terms[b].clone()];
+    let id = format!("{}-{}", std::process::id(), rumi_core::protocol::nid());
+    if net
+        .try_send(ClientMsg::Ruminate {
+            id: id.clone(),
+            goal: state.cloud.goal.clone(),
+            pair: Box::new(pair.clone()),
+        })
+        .is_err()
+    {
+        state.status = "碰撞请求未发出".into();
+        return;
+    }
+    state.draft = Some(Draft {
+        id,
+        pair,
+        state: DraftState::Pending(Instant::now()),
+    });
+    state.scroll = 0;
+    state.status.clear();
+}
+
+fn save(state: &mut State, data: Option<&std::path::Path>) {
+    let Some(Draft {
+        id,
+        pair,
+        state: DraftState::Ready(link),
+    }) = &state.draft
+    else {
+        return;
+    };
+    let label = link.label.clone();
+    let saved = data
+        .ok_or_else(|| "找不到本机数据目录".into())
+        .and_then(|data| ruminations::save(data, &state.cloud, id, pair, link));
+    match saved {
+        Ok(cloud) => {
+            state.cloud = cloud;
+            state.draft = None;
+            state.slots = [None, None];
+            state.rebuild();
+            if let Some(i) = state.terms.iter().position(|term| term.label == label) {
+                state.focused = i;
+            }
+            state.status = format!("「{label}」已写入笔记并回流");
+        }
+        Err(error) => state.status = error,
     }
 }
 
@@ -357,14 +427,37 @@ fn center(rect: Rect) -> (i32, i32) {
     (i32::from(rect.x + rect.width / 2), i32::from(rect.y))
 }
 
-pub(super) fn mouse(state: &mut State, mouse: MouseEvent) {
-    if state.adding.is_none() && mouse.kind == MouseEventKind::Up(MouseButton::Left) {
-        if let Some((id, _)) = state.hits.iter().find(|(_, rect)| {
-            rect.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-        }) {
-            state.focused = *id;
-            state.select();
+pub(super) fn mouse(state: &mut State, mouse: MouseEvent, net: Option<&mpsc::Sender<ClientMsg>>) {
+    match mouse.kind {
+        MouseEventKind::Up(MouseButton::Left) => {
+            let point = ratatui::layout::Position::new(mouse.column, mouse.row);
+            if let Some((act, _)) = state.actions.iter().find(|(_, rect)| rect.contains(point)) {
+                if *act == Action::Primary && state.adding.is_some() {
+                    key(
+                        state,
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        net,
+                    );
+                } else {
+                    action(state, *act, net);
+                }
+            } else if state.draft.is_none() && state.adding.is_none() {
+                if let Some((id, _)) = state.hits.iter().find(|(_, rect)| rect.contains(point)) {
+                    state.focused = *id;
+                    if state.slots[1].is_some() {
+                        state.slots[1] = None;
+                    }
+                    action(state, Action::Primary, net);
+                }
+            }
         }
+        MouseEventKind::ScrollUp if state.preview().is_some() => {
+            state.scroll = state.scroll.saturating_sub(3)
+        }
+        MouseEventKind::ScrollDown if state.preview().is_some() => {
+            state.scroll = state.scroll.saturating_add(3)
+        }
+        _ => {}
     }
 }
 
@@ -392,10 +485,17 @@ fn labels(state: &State, area: Rect) -> Vec<(usize, Rect, String)> {
     if area.is_empty() {
         return Vec::new();
     }
-    let cols = (area.width / 19).max(1);
-    let spacing = if area.height >= 8 { 2 } else { 1 };
+    let cols = (area.width / 20).max(1);
+    let spacing = if area.height >= 12 {
+        4
+    } else if area.height >= 6 {
+        3
+    } else {
+        1
+    };
     let page_size = usize::from(cols) * usize::from(area.height / spacing);
     let start = state.focused / page_size * page_size;
+    let visible = state.terms.len().saturating_sub(start).min(page_size);
     let cell = area.width / cols;
     state
         .terms
@@ -406,218 +506,496 @@ fn labels(state: &State, area: Rect) -> Vec<(usize, Rect, String)> {
         .map(|(i, term)| {
             let mut hash = DefaultHasher::new();
             term.label.hash(&mut hash);
-            let slot = (i - start) as u16;
-            let label = clips(&term.label, cell.saturating_sub(3).max(1));
+            let slot = ((2 * (i - start) + 1) * page_size / (2 * visible)) as u16;
+            let row = slot / cols;
+            let col = (slot % cols + row % cols) % cols;
+            let label = clips(&term.label, cell.saturating_sub(5).max(1));
             let width = label.width().max(1) as u16;
             let spare = cell.saturating_sub(width);
-            let offset = (hash.finish() % u64::from(spare.max(1))) as u16;
-            let x = area.x + (slot % cols) * cell + offset;
-            let y = area.y + (slot / cols) * spacing;
+            let scatter = hash.finish();
+            let gutter = spare.min(2);
+            let offset = gutter + (scatter % u64::from(spare - gutter + 1)) as u16;
+            let x = area.x + col * cell + offset;
+            let y = area.y + row * spacing + ((scatter >> 32) % u64::from(spacing)) as u16;
             (i, Rect::new(x, y, width, 1), label)
         })
         .collect()
 }
 
-pub(super) fn draw(frame: &mut Frame, state: &mut State) {
+pub(super) fn draw(frame: &mut Frame, state: &mut State, palette: Palette) {
     state.hits.clear();
+    state.actions.clear();
     if !state.open {
         return;
     }
     let screen = frame.area();
-    let area = if screen.width >= 76 && screen.height >= 20 {
-        Rect::new(
-            screen.x + 3,
-            screen.y + 2,
-            screen.width - 6,
-            screen.height - 4,
-        )
-    } else {
-        screen
-    };
+    let width = screen
+        .width
+        .saturating_sub(if screen.width >= 76 { 6 } else { 0 })
+        .min(140);
+    let height = screen
+        .height
+        .saturating_sub(if screen.height >= 20 { 4 } else { 0 })
+        .min(44);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
     frame.render_widget(Clear, area);
-    let block = Block::bordered().title(format!(" 思考云 · {} ", state.cloud.name));
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.rule))
+        .title(Line::from(vec![
+            Span::styled(
+                " ◈ 思考云 ",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" / {} ", state.cloud.name),
+                Style::default().fg(palette.body),
+            ),
+        ]));
     let inside = block.inner(area);
     frame.render_widget(block, area);
     if inside.height < 6 || inside.width < 5 {
         frame.render_widget(Paragraph::new("放大窗口 · Esc 返回"), inside);
         return;
     }
-    let header = Rect::new(inside.x, inside.y, inside.width, 2);
-    frame.render_widget(
-        Paragraph::new(format!("目标：{}", state.cloud.goal))
-            .style(Style::default().fg(Color::Cyan))
-            .wrap(Wrap { trim: true }),
-        header,
-    );
-    let ready = state.draft.as_ref().and_then(|draft| match &draft.state {
-        DraftState::Ready(link) => Some(link),
-        DraftState::Pending(_) => None,
-    });
-    let foot_height = if ready.is_some() {
-        (inside.height / 2).max(3)
+    let inner = if inside.width >= 44 {
+        Rect::new(inside.x + 2, inside.y, inside.width - 4, inside.height)
     } else {
-        3
+        inside
     };
-    let cloud = Rect::new(
-        inside.x,
-        inside.y + 2,
-        inside.width,
-        inside.height - 2 - foot_height,
+    let goal_height = if inner.height >= 12 { 2 } else { 1 };
+    let goal = Rect::new(inner.x, inner.y, inner.width, goal_height);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("目标  ", Style::default().fg(palette.accent)),
+            Span::styled(&state.cloud.goal, Style::default().fg(palette.summary)),
+        ]))
+        .wrap(Wrap { trim: false }),
+        goal,
     );
-    let labels = labels(state, cloud);
-    state.hits = labels.iter().map(|(i, rect, _)| (*i, *rect)).collect();
-    if !cloud.is_empty() {
-        let point = |id| {
-            state.hits.iter().find(|(i, _)| *i == id).map(|(_, rect)| {
-                let (x, _) = center(*rect);
-                (
-                    f64::from(x - i32::from(cloud.x)) + 0.5,
-                    f64::from(cloud.bottom() - rect.y) - 0.65,
-                )
-            })
-        };
-        let segment = |a, b, color| {
-            let (x1, y1) = point(a)?;
-            let (x2, y2) = point(b)?;
-            Some(canvas::Line {
-                x1,
-                y1,
-                x2,
-                y2,
-                color,
-            })
-        };
-        frame.render_widget(
-            canvas::Canvas::default()
-                .marker(Marker::Braille)
-                .x_bounds([0., f64::from(cloud.width)])
-                .y_bounds([0., f64::from(cloud.height)])
-                .paint(|ctx| {
-                    for (id, _, _) in &labels {
-                        let Some((x, y)) = point(*id) else { continue };
+
+    let dock_height = if inner.height >= 9 { 4 } else { 3 };
+    let stage = Rect::new(
+        inner.x,
+        goal.bottom(),
+        inner.width,
+        inner.height - goal_height - dock_height,
+    );
+    let dock = Rect::new(inner.x, stage.bottom(), inner.width, dock_height);
+    if stage.width >= 78 {
+        let side = (stage.width / 3).clamp(28, 42);
+        let map = Rect::new(stage.x, stage.y, stage.width - side - 1, stage.height);
+        draw_map(frame, state, map, palette);
+        let right = Rect::new(map.right() + 1, stage.y, side, stage.height);
+        draw_details(frame, state, right, palette);
+    } else if state.preview().is_some() || state.adding.is_some() {
+        draw_details(frame, state, stage, palette);
+    } else {
+        draw_map(frame, state, stage, palette);
+    }
+    draw_dock(frame, state, dock, palette);
+}
+
+fn draw_map(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette) {
+    let bounds = if area.height >= 9 && area.width >= 30 {
+        draw_line(
+            frame,
+            Rect::new(area.x, area.y, area.width, 1),
+            format!(
+                "星图    {:02} 词  /  {:02} 联结",
+                state.terms.len(),
+                state.cloud.links.len()
+            ),
+            palette.dim,
+        );
+        Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+    } else {
+        area
+    };
+    let labels = labels(state, bounds);
+    state.hits = labels
+        .iter()
+        .map(|(id, rect, _)| {
+            let left = rect.x.saturating_sub(1).max(bounds.x);
+            (*id, Rect::new(left, rect.y, rect.right() - left, 1))
+        })
+        .collect();
+    let width = f64::from(bounds.width * 2 - 1);
+    let height = f64::from(bounds.height * 4 - 1);
+    let point = |rect: Rect| {
+        (
+            f64::from((rect.x - bounds.x) * 2).max(2.) - 2.,
+            height - f64::from((rect.y - bounds.y) * 4 + 1),
+        )
+    };
+    let find = |id: usize| {
+        labels
+            .iter()
+            .find(|(idx, _, _)| *idx == id)
+            .map(|(_, rect, _)| point(*rect))
+    };
+    let slot_point = |slot: usize| {
+        let id = state.slots[slot]?;
+        Some(find(id).unwrap_or_else(|| (if slot == 0 { 1. } else { width - 1. }, 1.)))
+    };
+    let mut hot = HashSet::new();
+    let label_points: std::collections::HashMap<_, _> = labels
+        .iter()
+        .map(|(id, rect, _)| (state.terms[*id].label.as_str(), point(*rect)))
+        .collect();
+    let mut edges = Vec::new();
+    for saved in &state.cloud.links {
+        hot.insert(saved.term.label.as_str());
+        for input in &saved.inputs {
+            hot.insert(input.as_str());
+            if let (Some(a), Some(b)) = (
+                label_points.get(saved.term.label.as_str()),
+                label_points.get(input.as_str()),
+            ) {
+                edges.push((*a, *b));
+            }
+        }
+    }
+    frame.render_widget(
+        canvas::Canvas::default()
+            .marker(Marker::Braille)
+            .x_bounds([0., width])
+            .y_bounds([0., height])
+            .paint(|ctx| {
+                let stars: Vec<_> = (0..(bounds.width as usize * bounds.height as usize / 5)
+                    .min(260))
+                    .map(|i| {
+                        (
+                            f64::from((i as u32 * 73 + 29) % 509) / 509. * width,
+                            f64::from((i as u32 * 137 + 41) % 503) / 503. * height,
+                        )
+                    })
+                    .collect();
+                ctx.draw(&canvas::Points {
+                    coords: &stars,
+                    color: palette.dim,
+                });
+                if bounds.width >= 22 && bounds.height >= 6 {
+                    for (radius, offset) in [(0.34, 0.32), (0.46, 0.55)] {
+                        let orbit: Vec<_> = (0..110)
+                            .step_by(2)
+                            .map(|i| {
+                                let t = f64::from(i) / 110. * std::f64::consts::TAU;
+                                (
+                                    width * (0.5 + radius * t.cos()),
+                                    height * (offset + 0.17 * t.sin() + 0.105 * t.cos()),
+                                )
+                            })
+                            .collect();
                         ctx.draw(&canvas::Points {
-                            coords: &[(x - 0.5, y - 0.7), (x + 1.5, y - 0.4)],
-                            color: Color::DarkGray,
+                            coords: &orbit,
+                            color: palette.dim,
                         });
                     }
-                    for saved in &state.cloud.links {
-                        let locate =
-                            |label: &str| state.terms.iter().position(|term| term.label == label);
-                        if let Some(id) = locate(&saved.term.label) {
-                            for label in &saved.inputs {
-                                if let Some(line) = locate(label)
-                                    .and_then(|other| segment(id, other, Color::DarkGray))
-                                {
-                                    ctx.draw(&line);
-                                }
-                            }
-                        }
+                }
+                ctx.layer();
+                for (a, b) in &edges {
+                    thread(ctx, *a, *b, palette.rule);
+                }
+                if let (Some(a), Some(b)) = (slot_point(0), slot_point(1)) {
+                    thread(ctx, a, b, palette.peer);
+                    if let Some(DraftState::Pending(since)) =
+                        state.draft.as_ref().map(|draft| &draft.state)
+                    {
+                        let t = (since.elapsed().as_millis() % 1050) as f64 / 1050.;
+                        let (x, y) = arc(a, b, t);
+                        ctx.draw(&canvas::Points {
+                            coords: &[(x, y), (x + 1., y), (x, y + 1.)],
+                            color: palette.self_corner,
+                        });
                     }
-                    if let [Some(a), Some(b)] = state.slots {
-                        if let Some(line) = segment(a, b, Color::Cyan) {
-                            ctx.draw(&line);
-                            if let Some(DraftState::Pending(since)) =
-                                state.draft.as_ref().map(|draft| &draft.state)
-                            {
-                                let t = (since.elapsed().as_millis() % 1200) as f64 / 1200.;
-                                let x = line.x1 + (line.x2 - line.x1) * t;
-                                let y = line.y1 + (line.y2 - line.y1) * t;
-                                ctx.draw(&canvas::Points {
-                                    coords: &[(x, y), (x, y + 0.26)],
-                                    color: Color::White,
-                                });
-                            }
-                        }
-                    }
-                }),
-            cloud,
-        );
-    }
-    for (i, rect, label) in labels {
-        let mut style = if state.slots.contains(&Some(i)) {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if state
-            .cloud
-            .links
-            .iter()
-            .any(|link| link.term.label == state.terms[i].label)
-        {
-            Style::default().fg(Color::Magenta)
+                }
+                ctx.layer();
+                for (id, rect, _) in &labels {
+                    let (x, y) = point(*rect);
+                    let color = if state.slots[0] == Some(*id) {
+                        palette.accent
+                    } else if state.slots[1] == Some(*id) {
+                        palette.peer
+                    } else if state.focused == *id {
+                        palette.self_corner
+                    } else if hot.contains(state.terms[*id].label.as_str()) {
+                        palette.gold
+                    } else {
+                        palette.summary
+                    };
+                    let core = [(x, y), (x + 1., y)];
+                    let flare = [
+                        (x - 1., y),
+                        (x, y - 1.),
+                        (x + 1., y),
+                        (x, y),
+                        (x, y + 1.),
+                        (x, y + 2.),
+                    ];
+                    ctx.draw(&canvas::Points {
+                        coords: if state.focused == *id || state.slots.contains(&Some(*id)) {
+                            &flare
+                        } else {
+                            &core
+                        },
+                        color,
+                    });
+                }
+            }),
+        bounds,
+    );
+    for (id, rect, label) in labels {
+        let mut style = Style::default().fg(if state.slots[0] == Some(id) {
+            palette.accent
+        } else if state.slots[1] == Some(id) {
+            palette.peer
+        } else if hot.contains(state.terms[id].label.as_str()) {
+            palette.gold
         } else {
-            Style::default().fg(Color::Gray)
-        };
-        if state.focused == i {
-            style = style.add_modifier(Modifier::REVERSED);
+            palette.body
+        });
+        if state.slots.contains(&Some(id)) {
+            style = style.add_modifier(Modifier::BOLD);
         }
-        frame.render_widget(Clear, rect);
+        if state.focused == id {
+            style = style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
         frame.render_widget(Paragraph::new(label).style(style), rect);
     }
-    let footer = Rect::new(inside.x, cloud.bottom(), inside.width, foot_height);
-    let slot = |i: usize| {
-        state.slots[i]
-            .map(|idx| state.terms[idx].label.as_str())
-            .unwrap_or("—")
-    };
-    let location = if state.terms.is_empty() {
-        0
-    } else {
-        state.focused + 1
-    };
-    frame.render_widget(
-        Paragraph::new(format!(
-            "A {}  ×  B {}  [{location}/{}]",
-            slot(0),
-            slot(1),
-            state.terms.len()
-        )),
-        Rect::new(footer.x, footer.y, footer.width, 1),
-    );
-    let detail = state
-        .adding
-        .as_ref()
-        .map(|input| format!("新词：{input}"))
-        .or_else(|| (!state.status.is_empty()).then(|| state.status.clone()))
-        .or_else(|| {
-            state
-                .terms
-                .get(state.focused)
-                .map(|term| format!("{} · {}", term.source, term.excerpt))
-        })
-        .unwrap_or_else(|| "词池为空；按 + 加词".into());
-    frame.render_widget(
-        Paragraph::new(detail),
-        Rect::new(footer.x, footer.y + 1, footer.width, 1),
-    );
-    let guide = if state.adding.is_some() {
-        "Enter 加入 · Esc 取消"
-    } else if ready.is_some() {
-        "s 保存 · PgUp/PgDn 滚动预览 · 空格重新选词 · Esc 返回"
-    } else {
-        "↑↓←→/Tab 移动 · 空格/点击选词 · + 加词 · Enter 碰撞 · s 保存 · Esc 返回"
-    };
-    frame.render_widget(
-        Paragraph::new(guide),
-        Rect::new(footer.x, footer.bottom() - 1, footer.width, 1),
-    );
-    if let Some(link) = ready {
-        let preview = Rect::new(footer.x, footer.y + 2, footer.width, footer.height - 3);
+    if state.terms.is_empty() && bounds.height >= 3 {
         frame.render_widget(
-            Paragraph::new(format!(
-                "{} · 模型联想，未核实\n{}",
-                link.label, link.insight
-            ))
+            Paragraph::new("这片星图还没有词")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(palette.summary)),
+            Rect::new(bounds.x, bounds.y + bounds.height / 2, bounds.width, 1),
+        );
+    }
+}
+
+fn arc(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
+    let lift = ((b.0 - a.0).abs() * 0.18).clamp(3., 12.);
+    let bend = if (a.1 + b.1) / 2. > lift { -lift } else { lift };
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t + bend * 4. * t * (1. - t),
+    )
+}
+
+fn thread(ctx: &mut canvas::Context<'_>, a: (f64, f64), b: (f64, f64), color: Color) {
+    let mut prev = a;
+    for i in 1..=16 {
+        let next = arc(a, b, f64::from(i) / 16.);
+        ctx.draw(&canvas::Line {
+            x1: prev.0,
+            y1: prev.1,
+            x2: next.0,
+            y2: next.1,
+            color,
+        });
+        prev = next;
+    }
+}
+
+fn draw_details(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.dim))
+        .title(if state.preview().is_some() {
+            " 新联结 "
+        } else {
+            " 观测台 "
+        });
+    let body = if area.height >= 5 {
+        block.inner(area)
+    } else {
+        area
+    };
+    if body != area {
+        frame.render_widget(block, area);
+    }
+    if body.is_empty() {
+        return;
+    }
+    if let Some(input) = &state.adding {
+        draw_line(frame, body, format!("新词   {input}▏"), palette.body);
+        return;
+    }
+    let mut lines = Vec::new();
+    if let Some(link) = state.preview() {
+        lines.push(Line::styled(
+            link.label.clone(),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled(
+            "私密预览 · 模型联想，未核实",
+            Style::default().fg(palette.dim),
+        ));
+        lines.push(Line::default());
+        for line in link.insight.lines() {
+            lines.extend(
+                super::paint::wrap_spans(vec![Span::raw(line.to_owned())], usize::from(body.width))
+                    .into_iter()
+                    .map(Line::from),
+            );
+        }
+        state.scroll = state
+            .scroll
+            .min(lines.len().saturating_sub(usize::from(body.height)) as u16);
+    } else if let Some(term) = state.terms.get(state.focused) {
+        lines.push(Line::styled(
+            term.label.clone(),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled(
+            term.source.clone(),
+            Style::default().fg(palette.dim),
+        ));
+        if !term.excerpt.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::raw(term.excerpt.clone()));
+        }
+    } else {
+        lines.push(Line::raw("从一个词开始"));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().fg(palette.body))
             .wrap(Wrap { trim: false })
             .scroll((state.scroll, 0)),
-            preview,
+        body,
+    );
+}
+
+fn draw_line(frame: &mut Frame, area: Rect, text: String, color: Color) {
+    frame.render_widget(Paragraph::new(text).style(Style::default().fg(color)), area);
+}
+
+fn draw_dock(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette) {
+    let mut y = area.y;
+    if area.height == 4 {
+        draw_line(
+            frame,
+            Rect::new(area.x, y, area.width, 1),
+            "─".repeat(usize::from(area.width)),
+            palette.dim,
         );
+        y += 1;
+    }
+    let half = area.width / 2;
+    for (i, (x, w, color)) in [
+        (area.x, half, palette.accent),
+        (area.x + half, area.width - half, palette.peer),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = state.slots[i]
+            .map(|idx| state.terms[idx].label.as_str())
+            .unwrap_or("—");
+        let tag = if i == 0 { "A" } else { "B" };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!(" {tag} "),
+                    Style::default()
+                        .fg(color)
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                ),
+                Span::styled(format!("  {label}"), Style::default().fg(palette.body)),
+            ])),
+            Rect::new(x, y, w, 1),
+        );
+    }
+    y += 1;
+    let status = if !state.status.is_empty() {
+        state.status.as_str()
+    } else if state.adding.is_some() {
+        "输入词条 · Esc 取消"
+    } else if state.pending() {
+        "正在碰撞，退出抽屉也会继续"
+    } else if state.preview().is_some() {
+        "↑↓ 滚动预览 · 退格换词"
+    } else if state.terms.is_empty() {
+        "添加两个词，碰撞出一条新联结"
+    } else {
+        "方向键浏览，或直接点击星点"
+    };
+    draw_line(
+        frame,
+        Rect::new(area.x, y, area.width, 1),
+        status.into(),
+        palette.summary,
+    );
+    y += 1;
+    let primary = if state.adding.is_some() {
+        "加入"
+    } else if state.preview().is_some() {
+        "保存笔记"
+    } else if state.pending() {
+        "碰撞中…"
+    } else if state.terms.is_empty() {
+        "添加第一个词"
+    } else if state.terms.len() == 1 && state.slots[0].is_some() {
+        "添加第二个词"
+    } else if state.slots[1].is_some() {
+        "碰撞"
+    } else if state.slots[0].is_some() {
+        "选 B 并碰撞"
+    } else {
+        "选作 A"
+    };
+    let primary_text = format!(" Enter  {primary} ");
+    let mut x = area.x;
+    for (act, label) in [
+        (Action::Primary, primary_text.as_str()),
+        (Action::Add, " + 加词 "),
+        (Action::Undo, " ↶ 撤回 "),
+        (Action::Close, " Esc 返回 "),
+    ] {
+        if (act == Action::Add && (state.adding.is_some() || state.draft.is_some()))
+            || (act == Action::Undo
+                && (state.adding.is_some() || state.pending() || state.slots[0].is_none()))
+        {
+            continue;
+        }
+        let width = label.width() as u16;
+        if x + width > area.right() {
+            break;
+        }
+        let rect = Rect::new(x, y, width, 1);
+        let style = if act == Action::Primary && !state.pending() {
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default().fg(palette.dim)
+        };
+        frame.render_widget(Paragraph::new(label).style(style), rect);
+        state.actions.push((act, rect));
+        x += width + 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::theme::{ColorLevel, ThemeKind};
+
+    fn palette() -> Palette {
+        Palette::resolve(ThemeKind::Color, ColorLevel::TrueColor)
+    }
 
     fn fixture() -> State {
         State {
@@ -642,10 +1020,14 @@ mod tests {
         state.focused = 1;
         state.select();
         let mut terminal = Terminal::new(TestBackend::new(62, 16)).unwrap();
-        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette()))
+            .unwrap();
         assert!(state.hits.iter().any(|(i, _)| *i == state.focused));
         terminal.backend_mut().resize(10, 10);
-        terminal.draw(|frame| draw(frame, &mut state)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette()))
+            .unwrap();
         assert!(state.hits.iter().any(|(i, _)| *i == state.focused));
         for width in [62, 10, 4] {
             let area = Rect::new(0, 0, width, 8);
@@ -665,6 +1047,85 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_and_mouse_pick_two_words_then_send_exactly_one_collision() {
+        use ratatui::{backend::TestBackend, Terminal};
+        for click in [false, true] {
+            let mut state = fixture();
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut terminal = Terminal::new(TestBackend::new(108, 27)).unwrap();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            for idx in [0, 1] {
+                terminal
+                    .draw(|frame| draw(frame, &mut state, palette()))
+                    .unwrap();
+                if click {
+                    let (_, rect) = state.hits.iter().find(|(id, _)| *id == idx).unwrap();
+                    let event = MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        column: rect.x,
+                        row: rect.y,
+                        modifiers: KeyModifiers::NONE,
+                    };
+                    mouse(&mut state, event, Some(&tx));
+                } else {
+                    key(&mut state, enter, Some(&tx));
+                }
+                if idx == 0 {
+                    assert!(rx.try_recv().is_err());
+                }
+            }
+            assert!(matches!(rx.try_recv(), Ok(ClientMsg::Ruminate { pair, .. })
+                        if pair[0].label == state.terms[0].label && pair[1].label == state.terms[1].label));
+            key(&mut state, enter, Some(&tx));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn starfield_has_braille_outside_label_rectangles_and_preview_fits_narrow_terminal() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut state = fixture();
+        state.slots = [Some(0), Some(1)];
+        let mut terminal = Terminal::new(TestBackend::new(108, 27)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette()))
+            .unwrap();
+        let canvas_cells = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .filter(|cell| {
+                cell.symbol()
+                    .chars()
+                    .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            })
+            .count();
+        assert!(canvas_cells > 100, "only {canvas_cells} Braille cells");
+
+        terminal.backend_mut().resize(44, 13);
+        state.draft = Some(Draft {
+            id: "done".into(),
+            pair: [state.terms[0].clone(), state.terms[1].clone()],
+            state: DraftState::Ready(RuminationLink {
+                label: "试验联结".into(),
+                insight: "结果正文".into(),
+            }),
+        });
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("结 果 正 文"));
+        assert!(state.actions.iter().any(|(act, _)| *act == Action::Primary));
+    }
+    #[test]
     fn only_a_matching_pending_result_becomes_a_preview() {
         let mut state = fixture();
         state.draft = Some(Draft {
@@ -682,6 +1143,10 @@ mod tests {
             }),
         );
         state.reply("current", Err("duplicate".into()));
-        assert!(matches!(state.draft.unwrap().state, DraftState::Ready(_)));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        key(&mut state, repeat, None);
+        assert_eq!(state.preview().unwrap().label, "联结");
+        assert!(state.status.is_empty());
     }
 }
