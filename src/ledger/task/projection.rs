@@ -274,7 +274,6 @@ mod tests {
     #[test]
     fn single_card_projection_keeps_its_latest_job_without_building_other_cards() {
         let data = std::env::temp_dir().join(format!("rumi-card-projection-{}", std::process::id()));
-        ledger::enable_cache(&data);
         for id in ["card-a", "card-b"] {
             save(
                 &data,

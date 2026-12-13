@@ -428,7 +428,7 @@ pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
         return None;
     }
     let fields = split_escaped(raw);
-    if fields.len() != 7 && fields.len() < 9 {
+    if fields.len() < 7 {
         return None;
     }
     let ts = fields[0].parse().ok()?;
@@ -436,8 +436,15 @@ pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
     if id.is_empty() {
         return None;
     }
+    // Eleven columns can mean a compact row with a submission ID, or an older
+    // row without one. Only the old writer put a numeric iteration in column nine.
+    let kind_col = match fields.len() {
+        10 => 8,
+        11 if fields[8].parse::<u32>().is_err() => 8,
+        _ => 9,
+    };
     Some(JobLine {
-        submission_id: fields.get(11).cloned().unwrap_or_default(),
+        submission_id: fields.get(kind_col + 2).cloned().unwrap_or_default(),
         ts,
         id,
         from: fields[2].clone(),
@@ -446,8 +453,8 @@ pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
         task: fields[5].clone(),
         result: fields[6].clone(),
         parent: fields.get(7).cloned().unwrap_or_default(),
-        kind: fields.get(9).cloned().unwrap_or_default(),
-        scope: fields.get(10).cloned().unwrap_or_default(),
+        kind: fields.get(kind_col).cloned().unwrap_or_default(),
+        scope: fields.get(kind_col + 1).cloned().unwrap_or_default(),
     })
 }
 
@@ -826,6 +833,52 @@ mod tests {
 
     fn file_count(dir: &Path) -> usize {
         std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn execution_log_round_trips_compact_rows() {
+        let dir = temp_dir("job-columns");
+        for (id, kind, scope, submission) in [
+            ("parent-only", "", "", ""),
+            ("task", "task", "room", ""),
+            ("dm", "", "dm", "submit-1"),
+        ] {
+            append_job_submission(
+                &dir, 42, id, "owner", "runner", "done", "Do it", "OK", "previous", kind, scope,
+                submission,
+            );
+        }
+        let rows = read_job_lines(&dir);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (
+                    row.id.as_str(),
+                    row.parent.as_str(),
+                    row.kind.as_str(),
+                    row.scope.as_str(),
+                    row.submission_id.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("parent-only", "previous", "", "", ""),
+                ("task", "previous", "task", "room", ""),
+                ("dm", "previous", "", "dm", "submit-1"),
+            ],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn execution_log_still_reads_legacy_iteration_rows() {
+        for (tail, submission) in [("", ""), ("\tlegacy-id", "legacy-id")] {
+            let line =
+                format!("42\tjob\towner\trunner\tdone\tDo it\tOK\tprevious\t0\ttask\tdm{tail}");
+            let row = parse_job_line(&line).unwrap();
+            assert_eq!(row.parent, "previous");
+            assert_eq!(row.kind, "task");
+            assert_eq!(row.scope, "dm");
+            assert_eq!(row.submission_id, submission);
+        }
     }
 
     /// 落盘位置 `{data}/log/t/<file>` 往上三级就是限额端要用的 data 目录。
