@@ -44,6 +44,7 @@ mod clipboard;
 mod composer;
 mod detail;
 mod dictionary;
+mod focus;
 mod frame;
 mod markdown;
 mod notes;
@@ -180,6 +181,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         term_links: term_links::State::default(),
         progress: progress::State::default(),
         rumination: rumination::State::default(),
+        focus: focus::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
@@ -346,6 +348,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             _ = version_check.tick() => {
                 dirty |= ui.rumination.tick();
+                dirty |= ui.focus.tick();
                 if !version_notified && crate::update::path_binary()
                     .is_some_and(|binary| crate::update::newer_binary(&binary, started))
                 {
@@ -906,6 +909,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
                 ui.rumination.disconnected();
+                ui.focus.disconnected();
                 if !ui.want_restart {
                     let up_for = up_at.take().map(|t| t.elapsed());
                     if reset_fail_streak(up_for) {

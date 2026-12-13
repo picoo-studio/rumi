@@ -338,6 +338,13 @@ pub struct ReflectionFinding {
     pub revisits_task: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusReflection {
+    pub question: String,
+    pub finding: Option<ReflectionFinding>,
+    pub cached: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -377,6 +384,10 @@ pub enum ClientMsg {
         pair: Box<[RuminationTerm; 2]>,
     },
     ReflectionFindings,
+    ReflectFocus {
+        id: String,
+        task_id: String,
+    },
     /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
     Note {
         id: String,
@@ -875,6 +886,10 @@ pub enum ServerMsg {
     },
     ReflectionFindings {
         result: Result<Vec<ReflectionFinding>, String>,
+    },
+    FocusReflection {
+        id: String,
+        result: Result<FocusReflection, String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
     DeletedTasks {

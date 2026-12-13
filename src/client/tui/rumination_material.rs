@@ -24,11 +24,18 @@ pub(super) fn collect(ui: &UiState, now: u64) -> Vec<RuminationTerm> {
         .collect();
     recent_tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_ms));
     recent_tasks.truncate(6);
-    if tasks::task_focused(ui) {
-        if let Some(task) = ui.tasks.selected_task() {
-            recent_tasks.retain(|other| other.id != task.id);
-            recent_tasks.insert(0, task);
-        }
+    let preferred_task = ui
+        .focus
+        .task_id()
+        .and_then(|id| ui.tasks.records().iter().find(|task| task.id == id))
+        .or_else(|| {
+            tasks::task_focused(ui)
+                .then(|| ui.tasks.selected_task())
+                .flatten()
+        });
+    if let Some(task) = preferred_task {
+        recent_tasks.retain(|other| other.id != task.id);
+        recent_tasks.insert(0, task);
     }
 
     let selected_note = tasks::note_focused(ui)
@@ -58,8 +65,8 @@ pub(super) fn collect(ui: &UiState, now: u64) -> Vec<RuminationTerm> {
     if selected_note.is_some() {
         objects.extend(notes.next().filter(valid_note));
     }
-    if tasks::task_focused(ui) && ui.tasks.selected_task().is_some() {
-        objects.push(task_object(recent_tasks[0]));
+    if let Some(task) = preferred_task {
+        objects.push(task_object(task));
     }
     let mut conversation: Vec<_> = ui
         .bubbles
@@ -100,9 +107,7 @@ pub(super) fn collect(ui: &UiState, now: u64) -> Vec<RuminationTerm> {
     objects.extend(
         recent_tasks
             .iter()
-            .skip(usize::from(
-                tasks::task_focused(ui) && ui.tasks.selected_task().is_some(),
-            ))
+            .skip(usize::from(preferred_task.is_some()))
             .map(|t| task_object(t)),
     );
     objects.extend(notes.filter(valid_note));

@@ -81,6 +81,7 @@ pub(super) struct Inner {
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
     ruminations: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
+    reflector: Arc<crate::reflector::Runner>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
     /// 已让位的对话 job → 接管写入权的任务卡。同一轮只让位一次。
@@ -207,6 +208,7 @@ pub async fn start_hub(
     scheduler::retire_offline_confirmations(&data, &jobs)?;
     let mcp_configs = load_mcp_configs(&data);
     let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
+    let reflector = Arc::new(crate::reflector::Runner::new(data.clone()));
     let seq = jobs
         .values()
         .map(|job| job.seq)
@@ -240,6 +242,7 @@ pub async fn start_hub(
         local_job_tx,
         local_job_cancels: HashMap::new(),
         ruminations: HashMap::new(),
+        reflector: reflector.clone(),
         followups: HashMap::new(),
         data,
         seq,
@@ -255,7 +258,7 @@ pub async fn start_hub(
         state.reconcile_running_task_liveness(None, now_ms());
         state.run_data_prune(now_ms() as i64);
     }
-    let reflector = crate::reflector::Service::start(inner.lock().await.data.clone());
+    let reflector = reflector.start();
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     spawn_session_keepalive(&inner);

@@ -471,6 +471,7 @@ pub(super) fn clear_cache(ui: &mut UiState) {
     ui.transcript_cache = Default::default();
     // 任务页／cron 页／笔记页的列表、选中项与详情缓存都是新 hub 的。
     ui.tasks = Default::default();
+    ui.focus = Default::default();
     ui.scroll = 0;
     ui.follow = true;
 }
