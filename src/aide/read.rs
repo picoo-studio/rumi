@@ -18,6 +18,35 @@ pub(crate) const HISTORY_LINE_MAX_CHARS: usize = 200;
 const HISTORY_MAX_CHARS: usize = 16 * 1024;
 
 impl Client {
+    pub async fn readonly_list_sessions(&self, page: u32, size: u32) -> Result<Value, Error> {
+        let sessions = self.list_workspace_sessions(page, size, None).await?;
+        let mut body = serde_json::to_value(sessions).map_err(|_| Error::Response)?;
+        for session in body["sessions"].as_array_mut().into_iter().flatten() {
+            if let Some(object) = session.as_object_mut() {
+                if let Some(session_id) = object.remove("sessionId") {
+                    object.insert("session_id".into(), session_id);
+                }
+            }
+        }
+        body["page"] = json!(page);
+        body["size"] = json!(size);
+        Ok(body)
+    }
+
+    pub async fn readonly_get_session(&self, session_id: &str, since: u64) -> Result<Value, Error> {
+        self.get_aide_session(session_id, since).await
+    }
+
+    pub async fn readonly_history(
+        &self,
+        session_id: &str,
+        page: u32,
+        size: u32,
+    ) -> Result<Value, Error> {
+        self.workspace_session(session_id).await?;
+        self.condensed_history(session_id, page, size).await
+    }
+
     pub(crate) async fn workspace_session(&self, session_id: &str) -> Result<Session, Error> {
         let sessions = self
             .list_workspace_sessions(1, 100, Some(&[session_id.to_owned()]))

@@ -7,7 +7,7 @@ use crate::dispatch_log::task::{self, TaskRecord};
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
 pub(crate) const NAME: &str = "rumi_executor_read";
-const DESCRIPTION: &str = "只读查看执行器任务：show 查状态、历史或产物；list/get/history 查任务登记的 AIDE 执行会话。不建卡、不触发执行。";
+const DESCRIPTION: &str = "只读查看执行器任务：show 查状态、历史或产物；list/get/history 查任务登记会话，或不带 task_id 直接只读 AIDE 会话。不建卡、不触发执行。";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
 #[derive(Clone)]
@@ -52,16 +52,20 @@ enum Action {
         offset: Option<usize>,
     },
     List {
-        task_id: String,
+        task_id: Option<String>,
+        #[serde(default = "first_page")]
+        page: u32,
+        #[serde(default = "default_list_size")]
+        size: u32,
     },
     Get {
-        task_id: String,
+        task_id: Option<String>,
         session_id: String,
         #[serde(default)]
         since: u64,
     },
     History {
-        task_id: String,
+        task_id: Option<String>,
         session_id: String,
         #[serde(default = "first_page")]
         page: u32,
@@ -78,23 +82,27 @@ fn default_history_size() -> u32 {
     20
 }
 
+fn default_list_size() -> u32 {
+    20
+}
+
 pub(crate) fn definition() -> Value {
     json!({
         "name": NAME,
         "description": DESCRIPTION,
         "parameters": {
             "type": "object",
-            "required": ["action", "task_id"],
+            "required": ["action"],
             "additionalProperties": false,
             "properties": {
                 "action": {"type":"string", "enum":["show", "list", "get", "history"]},
-                "task_id": {"type":"string"},
+                "task_id": {"type":"string", "description":"show 必填；list/get/history 可省略（省略时直接读取 AIDE 只读接口）"},
                 "detail": super::task::show_detail_schema(),
                 "offset": {"type":"integer", "minimum":0},
                 "session_id": {"type":"string", "description":"AIDE get/history 必填；先用 list 查登记的 ID"},
                 "since": {"type":"integer", "minimum":0},
                 "page": {"type":"integer", "minimum":1},
-                "size": {"type":"integer", "minimum":1, "maximum":200}
+                "size": {"type":"integer", "minimum":1, "maximum":100}
             }
         }
     })
@@ -116,61 +124,94 @@ async fn execute(
     }
     let action: Action = serde_json::from_value(args.clone())
         .map_err(|error| format!("{NAME} 参数无效：{error}"))?;
-    let task_id = match &action {
-        Action::Show { task_id, .. }
-        | Action::List { task_id, .. }
-        | Action::Get { task_id, .. }
-        | Action::History { task_id, .. } => task_id,
+    match action {
+        Action::Show {
+            task_id,
+            detail,
+            offset,
+        } => {
+            let record = resolve_task_record(data, access, Some(task_id.as_str()))?
+                .ok_or("task_id 不能为空")?;
+            super::task::show_record(&record, detail, offset)
+        }
+        Action::List {
+            task_id,
+            page,
+            size,
+        } => match resolve_task_record(data, access, task_id.as_deref())? {
+            Some(record) => {
+                let sessions: Vec<_> = (!record.aide_execution_session.is_empty())
+                    .then(|| json!({"session_id":record.aide_execution_session}))
+                    .into_iter()
+                    .collect();
+                Ok(json!({"task_id": record.id, "sessions": sessions, "total": sessions.len()}))
+            }
+            None => aide_client(data)?
+                .readonly_list_sessions(page, size)
+                .await
+                .map_err(|error| error.to_string()),
+        },
+        Action::Get {
+            task_id,
+            session_id, since, ..
+        } => {
+            if let Some(record) = resolve_task_record(data, access, task_id.as_deref())? {
+                ensure_registered_session(&record, &session_id)?;
+            }
+            aide_client(data)?
+                .readonly_get_session(&session_id, since)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Action::History {
+            task_id,
+            session_id,
+            page,
+            size,
+            ..
+        } => {
+            if let Some(record) = resolve_task_record(data, access, task_id.as_deref())? {
+                ensure_registered_session(&record, &session_id)?;
+            }
+            aide_client(data)?
+                .readonly_history(&session_id, page, size)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn resolve_task_record(
+    data: &Path,
+    access: &Access,
+    task_id: Option<&str>,
+) -> Result<Option<TaskRecord>, String> {
+    let Some(task_id) = task_id else {
+        return Ok(None);
     };
     let task_id = task_id.trim();
     if task_id.is_empty() {
         return Err("task_id 不能为空".into());
     }
     let id = crate::task_ops::resolve_task_id(data, task_id).ok_or(DENIED)?;
-    let record = task::projected(data, &id)
+    task::projected(data, &id)
         .filter(|record| access.can_read(record))
-        .ok_or(DENIED)?;
-    let aide_client = |session_id: &str| -> Result<crate::aide::Client, String> {
-        // Ordinary task links can be supplied by a model; only the runner binding grants access.
-        if session_id.is_empty() || record.aide_execution_session != session_id {
-            return Err("AIDE 会话不是此任务登记的执行会话".into());
-        }
-        let config = crate::aide::Config::load_from_dir(data).map_err(|error| error.to_string())?;
-        crate::aide::Client::new(config, std::time::Duration::from_secs(30))
-            .map_err(|error| error.to_string())
-    };
-    match action {
-        Action::Show { detail, offset, .. } => super::task::show_record(&record, detail, offset),
-        Action::List { .. } => {
-            let sessions: Vec<_> = (!record.aide_execution_session.is_empty())
-                .then(|| json!({"session_id":record.aide_execution_session}))
-                .into_iter()
-                .collect();
-            Ok(json!({"task_id": record.id, "sessions": sessions, "total": sessions.len()}))
-        }
-        Action::Get {
-            session_id, since, ..
-        } => aide_client(&session_id)?
-            .get_aide_session(&session_id, since)
-            .await
-            .map_err(|error| error.to_string()),
-        Action::History {
-            session_id,
-            page,
-            size,
-            ..
-        } => {
-            let client = aide_client(&session_id)?;
-            client
-                .workspace_session(&session_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            client
-                .condensed_history(&session_id, page, size)
-                .await
-                .map_err(|error| error.to_string())
-        }
+        .ok_or_else(|| DENIED.to_string())
+        .map(Some)
+}
+
+fn ensure_registered_session(record: &TaskRecord, session_id: &str) -> Result<(), String> {
+    // Ordinary task links can be supplied by a model; only the runner binding grants access.
+    if session_id.is_empty() || record.aide_execution_session != session_id {
+        return Err("AIDE 会话不是此任务登记的执行会话".into());
     }
+    Ok(())
+}
+
+fn aide_client(data: &Path) -> Result<crate::aide::Client, String> {
+    let config = crate::aide::Config::load_from_dir(data).map_err(|error| error.to_string())?;
+    crate::aide::Client::new(config, std::time::Duration::from_secs(30))
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn rig(access: Access) -> rig_core::tool::DynamicTool {
@@ -216,6 +257,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn write_aide_config(path: &Path, url: &str) {
+        std::fs::write(
+            path.join(crate::config::CONFIG_FILE),
+            json!({
+                "aide":{"url":url,"workspace":"workspace","tenant":"tenant","portfolio":"portfolio","key_file":"credentials.json"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("credentials.json"),
+            r#"{"token":"test","app_key":"test"}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn session_lane_still_denies_legacy_aide_write_tools() {
+        let request = json!({"toolName":"send_aide_message"});
+        let denied = perm::reply_in(&Policy::AllowAll, &request, Lane::Session);
+        assert!(denied
+            .denial
+            .as_deref()
+            .unwrap_or_default()
+            .contains("已拒绝 MCP 工具 send_aide_message"));
     }
 
     #[tokio::test]
@@ -264,9 +332,7 @@ mod tests {
             shell: None,
         };
         assert_eq!(
-            execute(&fixture.0, &denied, &alice, &list)
-                .await
-                .unwrap_err(),
+            execute(&fixture.0, &denied, &alice, &list).await.unwrap_err(),
             format!("工具未获授权: {NAME}")
         );
         let listed = execute(&fixture.0, &Policy::AllowAll, &alice, &list)
@@ -320,14 +386,7 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        std::fs::write(fixture.0.join(crate::config::CONFIG_FILE), json!({
-            "aide":{"url":url,"workspace":"workspace","tenant":"tenant","portfolio":"portfolio","key_file":"credentials.json"}
-        }).to_string()).unwrap();
-        std::fs::write(
-            fixture.0.join("credentials.json"),
-            r#"{"token":"test","app_key":"test"}"#,
-        )
-        .unwrap();
+        write_aide_config(&fixture.0, &url);
         let app = Router::new().route(
             "/v3/max/orca/public/session/:method",
             post(
@@ -364,6 +423,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history["messages"][0]["text"], "AIDE result");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reads_aide_sessions_without_task_context() {
+        let fixture = Fixture::new();
+        let room = Access {
+            asker: "alice".into(),
+            room: true,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        write_aide_config(&fixture.0, &url);
+        let app = Router::new().route(
+            "/v3/max/orca/public/session/:method",
+            post(
+                |RoutePath(method): RoutePath<String>, Json(body): Json<Value>| async move {
+                    let data = match method.as_str() {
+                        "listWorkspaceSessions" => {
+                            if body["request"].get("sessionIds").is_some() {
+                                assert_eq!(body["request"]["sessionIds"], json!(["direct"]));
+                                json!({"total":1,"sessions":[
+                                    {"sessionId":"direct","status":"IDLE"}
+                                ]})
+                            } else {
+                                assert_eq!(body["request"]["page"], 2);
+                                assert_eq!(body["request"]["size"], 1);
+                                json!({"total":1,"sessions":[
+                                    {"sessionId":"direct","status":"IDLE"}
+                                ]})
+                            }
+                        }
+                        "getChatMessageHistory" => {
+                            assert_eq!(body["request"]["sessionId"], "direct");
+                            json!({"total":1,"messages":[
+                                {"type":"ai_message","timestamp":2,"message":"direct result"}
+                            ]})
+                        }
+                        _ => panic!("unexpected operation: {method}"),
+                    };
+                    Json(json!({"success": true, "data": data}))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let list = json!({"action":"list","page":2,"size":1});
+        let listed = execute(&fixture.0, &Policy::AllowAll, &room, &list)
+            .await
+            .unwrap();
+        assert_eq!(listed["sessions"][0]["session_id"], "direct");
+
+        let get = json!({"action":"get","session_id":"direct","since":0});
+        let state = execute(&fixture.0, &Policy::AllowAll, &room, &get)
+            .await
+            .unwrap();
+        assert_eq!(state["effective_state"], "IDLE");
+        assert_eq!(state["last_ai_message"], "direct result");
+
+        let history = json!({"action":"history","session_id":"direct","page":1,"size":20});
+        let history = execute(&fixture.0, &Policy::AllowAll, &room, &history)
+            .await
+            .unwrap();
+        assert_eq!(history["messages"][0]["text"], "direct result");
         server.abort();
     }
 }
