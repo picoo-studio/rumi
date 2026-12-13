@@ -125,6 +125,15 @@ pub(crate) fn ensure_session_read_allowed(data: &Path) -> Result<(), String> {
     ensure_allowed(&perm::load(Some(data), Lane::Session))
 }
 
+pub(crate) fn read_session_task(
+    data: &Path,
+    access: &Access,
+    task_id: &str,
+) -> Result<TaskRecord, String> {
+    ensure_session_read_allowed(data)?;
+    resolve_task_record(data, access, task_id)
+}
+
 fn ensure_allowed(policy: &Policy) -> Result<(), String> {
     if !policy.allow(NAME) {
         return Err(format!("工具未获授权: {NAME}"));
@@ -141,21 +150,21 @@ async fn execute(
     ensure_allowed(policy)?;
     let action: Action = serde_json::from_value(args.clone())
         .map_err(|error| format!("{NAME} 参数无效：{error}"))?;
+    let resolve = |id| resolve_task_record(data, access, id);
     match action {
         Action::Show {
             task_id,
             detail,
             offset,
         } => {
-            let record = resolve_task_record(data, access, Some(task_id.as_str()))?
-                .ok_or("task_id 不能为空")?;
+            let record = resolve(&task_id)?;
             super::task::show_record(&record, detail, offset)
         }
         Action::List {
             task_id,
             page,
             size,
-        } => match resolve_task_record(data, access, task_id.as_deref())? {
+        } => match task_id.as_deref().map(resolve).transpose()? {
             Some(record) => {
                 let sessions: Vec<_> = (!record.aide_execution_session.is_empty())
                     .then(|| json!({"session_id":record.aide_execution_session}))
@@ -172,8 +181,8 @@ async fn execute(
             task_id,
             session_id, since, ..
         } => {
-            if let Some(record) = resolve_task_record(data, access, task_id.as_deref())? {
-                ensure_registered_session(&record, &session_id)?;
+            if let Some(id) = task_id.as_deref() {
+                ensure_registered_session(&resolve(id)?, &session_id)?;
             }
             aide_client(data)?
                 .readonly_get_session(&session_id, since)
@@ -187,8 +196,8 @@ async fn execute(
             size,
             ..
         } => {
-            if let Some(record) = resolve_task_record(data, access, task_id.as_deref())? {
-                ensure_registered_session(&record, &session_id)?;
+            if let Some(id) = task_id.as_deref() {
+                ensure_registered_session(&resolve(id)?, &session_id)?;
             }
             aide_client(data)?
                 .readonly_history(&session_id, page, size)
@@ -201,11 +210,8 @@ async fn execute(
 fn resolve_task_record(
     data: &Path,
     access: &Access,
-    task_id: Option<&str>,
-) -> Result<Option<TaskRecord>, String> {
-    let Some(task_id) = task_id else {
-        return Ok(None);
-    };
+    task_id: &str,
+) -> Result<TaskRecord, String> {
     let task_id = task_id.trim();
     if task_id.is_empty() {
         return Err("task_id 不能为空".into());
@@ -213,7 +219,6 @@ fn resolve_task_record(
     let id = crate::task_ops::resolve_task_id(data, task_id).ok_or(DENIED)?;
     task::projected_if(data, &id, |record| access.can_read(record))
         .ok_or_else(|| DENIED.to_string())
-        .map(Some)
 }
 
 fn ensure_registered_session(record: &TaskRecord, session_id: &str) -> Result<(), String> {

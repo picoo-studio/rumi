@@ -3345,7 +3345,9 @@ mod relay_record_tests {
             &TaskRecord {
                 id: task_id.clone(),
                 title: "只给发起人看".into(),
-                result: "已核对当前配置，等人工确认".into(),
+                goal: "g".repeat(1300),
+                acceptance: vec!["a".repeat(6000)],
+                result: format!("已核对当前配置，等人工确认\n{}", "其他记录".repeat(512)),
                 scope: "dm".into(),
                 source: TaskSource {
                     from: "smc".into(),
@@ -3415,6 +3417,28 @@ mod relay_record_tests {
             assert!(task::owner(&inner.data, &id).is_none());
             assert!(task::load(&inner.data, &id).is_none());
         }
+        std::fs::write(
+            inner.data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"session":{"allow":["rumi_task"]}}}"#,
+        )
+        .unwrap();
+        let id = inner
+            .assign_checked(
+                RUMI,
+                Scope::Dm,
+                "smc",
+                Some(RUMI.into()),
+                progress,
+                AskFlags {
+                    chat: true,
+                    ..AskFlags::task(None)
+                },
+            )
+            .unwrap();
+        inner.launch(&id);
+        let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
+        assert_eq!(phase, Phase::Error);
+        assert!(text.contains("工具未获授权: rumi_executor"), "{text}");
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

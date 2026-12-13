@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read;
 use crate::agent::{archive::Rec, llm, local_model};
+use crate::ledger::task::TaskRecord;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Direct<'a> {
@@ -151,8 +152,7 @@ impl Direct<'_> {
             || executor_read::Access::for_session(scope, asker).ok_or("会话身份不可用，未读取");
         match self {
             Self::Task(id) => {
-                let args = json!({"action": "show", "task_id": id});
-                render_task(&executor_read::call_from(data, &access()?, &args).await?)
+                Ok(render_task(&executor_read::read_session_task(data, &access()?, id)?))
             }
             Self::AideSessions => {
                 let args = json!({"action": "list"});
@@ -313,25 +313,20 @@ fn plain(value: &str, limit: usize) -> String {
     crate::clip_head(&crate::agent::llm::one_line(value), limit)
 }
 
-fn render_task(value: &Value) -> Result<String, String> {
-    let id = field(value, "task_id")?;
-    let status = field(value, "status")?;
-    let title = plain(value["task"]["title"].as_str().unwrap_or(""), 100);
-    let runner = plain(value["task"]["runner"].as_str().unwrap_or(""), 48);
-    let mut text = format!("任务 {id} · {status}");
+fn render_task(record: &TaskRecord) -> String {
+    let title = plain(&record.title, 100);
+    let runner = plain(&record.runner, 48);
+    let mut text = format!("任务 {} · {}", record.id, record.status.as_str());
     if !runner.is_empty() {
         text.push_str(&format!(" · {runner}"));
     }
     if !title.is_empty() {
         text.push_str(&format!("\n{title}"));
     }
-    if let Some(result) = value["task"]["result"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-    {
-        text.push_str(&format!("\n账本记录：{}", plain(result, 240)));
+    if !record.result.trim().is_empty() {
+        text.push_str(&format!("\n账本记录：{}", plain(&record.result, 240)));
     }
-    Ok(text)
+    text
 }
 
 fn render_aide(value: &Value) -> Result<String, String> {
