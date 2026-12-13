@@ -3296,16 +3296,19 @@ mod relay_record_tests {
                 ev_tx.send(Ev::SessionSummary(text.into())).await.unwrap();
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
-            let forward = forward_local_chat("chat", ev_rx, &tx, Some(deadline));
+            let forward = forward_local_chat("chat", ev_rx, &tx, Some(deadline), |progress| {
+                assert_eq!(progress.as_deref(), summary);
+                async { Some("模型生成的阶段回复".into()) }
+            });
             let observe = async {
                 loop {
                     if let LocalJobEvent::SessionUpdate {
                         job_id,
-                        summary: sent,
+                        text,
                     } = rx.recv().await.unwrap()
                     {
                         assert_eq!(job_id, "chat");
-                        assert_eq!(sent.as_deref(), summary);
+                        assert_eq!(text, "模型生成的阶段回复");
                         break;
                     }
                 }
@@ -3326,7 +3329,42 @@ mod relay_record_tests {
         let (ev_tx, ev_rx) = mpsc::channel(1);
         let (tx, mut rx) = mpsc::unbounded_channel();
         drop(ev_tx);
-        forward_local_chat("finished", ev_rx, &tx, Some(tokio::time::Instant::now())).await;
+        forward_local_chat(
+            "finished",
+            ev_rx,
+            &tx,
+            Some(tokio::time::Instant::now()),
+            |_| async { panic!("a finished turn must not start another inference") },
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn delayed_session_inference_does_not_hold_up_the_final_reply() {
+        use super::super::jobs::forward_local_chat;
+
+        let (ev_tx, ev_rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let forward = forward_local_chat(
+            "chat",
+            ev_rx,
+            &tx,
+            Some(tokio::time::Instant::now()),
+            |_| async {
+                started_tx.send(()).unwrap();
+                std::future::pending().await
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(forward, async move {
+                started_rx.await.unwrap();
+                drop(ev_tx);
+            });
+        })
+        .await
+        .unwrap();
         assert!(rx.try_recv().is_err());
     }
 
@@ -3344,7 +3382,7 @@ mod relay_record_tests {
         inner.clients.insert("other".into(), outsider.clone());
         let update = || LocalJobEvent::SessionUpdate {
             job_id: id.clone(),
-            summary: None,
+            text: "已找到两份资料，正在核对出处。".into(),
         };
         inner.on_local_job_event(update());
         let to_requester: ServerMsg = {
@@ -3352,7 +3390,7 @@ mod relay_record_tests {
             serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
         };
         assert!(
-            matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "还在处理。")
+            matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "阶段进展：已找到两份资料，正在核对出处。")
         );
         assert!(outsider.inner.lock().unwrap().q.is_empty());
         let log = &inner.dms[&pair("smc", RUMI)];

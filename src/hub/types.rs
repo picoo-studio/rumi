@@ -75,7 +75,7 @@ pub(super) enum LocalJobEvent {
     },
     SessionUpdate {
         job_id: String,
-        summary: Option<String>,
+        text: String,
     },
     Prog {
         job_id: String,
