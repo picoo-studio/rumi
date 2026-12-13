@@ -340,21 +340,19 @@ pub(crate) async fn run(
                 return Ok(answer);
             }
             Err(error) => {
-                let handoff = handoff_batch.as_ref().and_then(|batch| {
-                    let batch = batch.lock().unwrap();
-                    (!batch.ids.is_empty()
-                        && error.to_string().contains(super::rig_hook::HANDOFF_STOP))
-                    .then(|| batch.ids.join("、"))
-                });
-                if let Some(ids) = handoff {
-                    let receipt = crate::ledger::task::session_handoff_reply(&ids);
-                    let _ = tx.send(Ev::Replace(receipt.clone())).await;
-                    return Ok(receipt);
-                }
-                // 让位收口不是失败：hub 已经把这一轮快照成任务卡，这里只回一行回执，
-                // 让对话 lane 立刻空出来给新消息。
-                if let Some(card_id) = yielded_card(&error.to_string()) {
-                    let receipt = format!("上一件事已转任务 {card_id}，结论会回到这里");
+                let receipt = match local_session_stop(&error) {
+                    Some(SessionStop::Handoff) => handoff_batch.as_ref().and_then(|batch| {
+                        let batch = batch.lock().unwrap();
+                        (!batch.ids.is_empty()).then(|| {
+                            crate::ledger::task::session_handoff_reply(&batch.ids.join("、"))
+                        })
+                    }),
+                    Some(SessionStop::Yield(card_id)) => {
+                        Some(format!("上一件事已转任务 {card_id}，结论会回到这里"))
+                    }
+                    None => None,
+                };
+                if let Some(receipt) = receipt {
                     let _ = tx.send(Ev::Replace(receipt.clone())).await;
                     return Ok(receipt);
                 }
@@ -381,13 +379,23 @@ pub(crate) async fn run(
     }
 }
 
-/// 从 rig 的停止原因里取出让位卡号：`Stop(前缀+卡号)` 是本层自己发起的收口。
-fn yielded_card(reason: &str) -> Option<&str> {
-    let tail = reason
-        .split(crate::agent::followup::YIELD_STOP_PREFIX)
-        .nth(1)?;
-    let card_id = tail.split_whitespace().next().unwrap_or("").trim();
-    (!card_id.is_empty()).then_some(card_id)
+#[derive(Debug, PartialEq, Eq)]
+enum SessionStop<'a> {
+    Handoff,
+    Yield(&'a str),
+}
+
+fn local_session_stop(error: &PromptError) -> Option<SessionStop<'_>> {
+    let PromptError::Cancelled { reason, .. } = error else {
+        return None;
+    };
+    if reason == super::rig_hook::HANDOFF_STOP {
+        return Some(SessionStop::Handoff);
+    }
+    reason
+        .strip_prefix(crate::agent::followup::YIELD_STOP_PREFIX)
+        .filter(|id| crate::ledger::task::safe(id))
+        .map(SessionStop::Yield)
 }
 
 /// 估算用的工具编码：按这一轮真正下发的 schema 序列化，含 MCP 工具。
@@ -683,12 +691,7 @@ mod tests {
             let Err(error) = result else {
                 panic!("handoff did not stop Rig");
             };
-            assert!(
-                error
-                    .to_string()
-                    .contains(super::super::rig_hook::HANDOFF_STOP),
-                "{error}"
-            );
+            assert_eq!(local_session_stop(&error), Some(SessionStop::Handoff));
             let expected = if second_create {
                 vec!["card-1", "card-2"]
             } else {
@@ -708,6 +711,27 @@ mod tests {
             )),
             "a successful handoff must carry the Hub's matching create evidence"
         );
+    }
+
+    #[test]
+    fn session_stop_ignores_embedded_markers_and_invalid_card_ids() {
+        let cancelled = |reason: &str| PromptError::Cancelled {
+            chat_history: Vec::new(),
+            reason: reason.into(),
+        };
+        let prefix = crate::agent::followup::YIELD_STOP_PREFIX;
+        assert_eq!(
+            local_session_stop(&cancelled(&format!("{prefix}card-1"))),
+            Some(SessionStop::Yield("card-1"))
+        );
+        for reason in [
+            format!("unexpected {}", super::super::rig_hook::HANDOFF_STOP),
+            format!("unexpected {prefix}card-1"),
+            format!("{prefix}card-1 extra"),
+            format!("{prefix}../card-1"),
+        ] {
+            assert_eq!(local_session_stop(&cancelled(&reason)), None, "{reason}");
+        }
     }
 
     #[test]
