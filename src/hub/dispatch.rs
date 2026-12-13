@@ -5745,6 +5745,33 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn aide_worktree_without_a_local_checkout_points_to_the_bound_session() {
+        use crate::ledger::task;
+
+        let mut inner = scratch_inner("aide-missing-local-worktree");
+        let id = create(&mut inner, "复核 AIDE 交付", None)["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut record = task::load(&inner.data, &id).unwrap();
+        record.acceptance = vec!["核对两个文件的内容".into()];
+        let spec = record.dispatch_spec.as_mut().unwrap();
+        spec.executor = Some(rumi_core::protocol::TaskExecutor::Aide);
+        spec.output.reference = "worktree:.".into();
+
+        let unbound = inner.check_receipt_review(&record).unwrap_err();
+        assert!(unbound.contains("未绑定 AIDE 执行会话"));
+        assert!(!unbound.contains("/aide history"));
+
+        record.aide_execution_session = "SES_123456".into();
+        let bound = inner.check_receipt_review(&record).unwrap_err();
+        assert!(bound.contains("卡片的「AIDE 会话」外链"));
+        assert!(bound.contains("/aide history"));
+        assert!(!bound.contains(&record.aide_execution_session));
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
         use crate::ledger::task::{self, TaskStatus};
 

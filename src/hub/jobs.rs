@@ -558,6 +558,22 @@ fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) ->
     local_review_output_from(&crate::agent::llm::cwd(), data, record)
 }
 
+fn missing_review_output(record: &crate::ledger::task::TaskRecord) -> &'static str {
+    if crate::ledger::task::runs_on_aide(record)
+        && record
+            .dispatch_spec
+            .as_ref()
+            .is_some_and(|spec| spec.output.reference.starts_with("worktree:"))
+    {
+        return if record.aide_execution_session.is_empty() {
+            "Hub 未找到本卡登记的 worktree，且卡片未绑定 AIDE 执行会话。请补交独立验收方可回读的产物坐标。"
+        } else {
+            "Hub 未找到本卡登记的 worktree。请打开卡片的「AIDE 会话」外链，或在当前会话用 /aide history <会话号> 查询回执，再补交独立验收方可回读的产物坐标；不必重跑。"
+        };
+    }
+    "Hub 找不到本地交付物，请核对交付位置。"
+}
+
 fn local_review_output_from(
     cwd: &Path,
     data: &Path,
@@ -1096,7 +1112,7 @@ impl Inner {
                     let _ = event_tx.send(LocalJobEvent::Prog {
                         job_id: id,
                         phase: Phase::Error,
-                        text: "Hub 已无法定位本地交付物，请核对交付位置".into(),
+                        text: missing_review_output(&record).into(),
                         gateway_diag: None,
                     });
                     return;
@@ -4006,7 +4022,7 @@ impl Inner {
             return Err("内联交付没有本地文件；请独立核对当前回执或绑定会话后补验。".into());
         }
         if local_review_output(&self.data, record).is_none() {
-            return Err("Hub 找不到本地交付物，请核对交付位置。".into());
+            return Err(missing_review_output(record).into());
         }
         let policy = perm::load(Some(&self.data), Lane::Session);
         if !policy.allow("read") && !policy.allow("search") {
