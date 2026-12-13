@@ -46,26 +46,23 @@ fn blocking_dependency(data: &Path, depends_on: &[String]) -> Option<String> {
     })
 }
 
-/// 改调度信息要不要拒。
-///
-/// 资源照旧：只要这条 job 已派发（Inflight）就拒，不看跑到哪一步。
-/// 只改依赖时收窄到「确实在跑工具轮次」：依赖只决定开跑前的放行，已派发的 job
-/// 不会再读它；等依赖、等槽位的 job 本来就是 `Life::Queued`，以前能改，现在照旧能改。
-/// 事后补写验收项：只在 paused 卡上开放。
-///
-/// 与 `write_acceptance` 分工：那条给建卡/派发/cron 用，不判状态也不判内容；
-/// 这条是改已存在的卡，写窄到 paused，且当场把空串、重复项、超限都拒掉，
-/// 免得脏验收项进到完成门禁里。
+/// 未交付的计划/排队卡可直接更新验收项；已暂停的卡保留原来的补写入口。
 fn apply_acceptance_update(
     record: &mut crate::ledger::task::TaskRecord,
     acceptance: Vec<String>,
 ) -> Result<bool, String> {
     use crate::ledger::task::TaskStatus;
-    if record.status != TaskStatus::Paused {
-        return Err(format!(
-            "当前状态为 {}，不能改验收项；请先暂停该任务再补写",
-            record.status.as_str()
-        ));
+    match record.status {
+        TaskStatus::Paused => {}
+        TaskStatus::Planned | TaskStatus::Queued if record.deleted => {
+            return Err("任务已删除，不能改验收项".into());
+        }
+        TaskStatus::Planned | TaskStatus::Queued if record.has_current_delivery() => {
+            return Err("任务已有本轮交付；请先暂停再补写验收项".into());
+        }
+        TaskStatus::Planned | TaskStatus::Queued => {}
+        TaskStatus::Running => return Err("任务正在执行，不能改验收项；请先暂停".into()),
+        status => return Err(format!("当前状态为 {}，不能改验收项", status.as_str())),
     }
     let mut items: Vec<String> = Vec::new();
     for item in acceptance {
@@ -93,7 +90,6 @@ fn apply_acceptance_update(
     }
     crate::ledger::task::validate_observable_checks(&items)?;
     record.acceptance = items;
-    // 旧结论不清空：清空会把已结案的卡打回重跑，按既有惯例只标 stale。
     let stale = !record.acceptance_result.is_empty();
     if stale {
         record.acceptance_stale = true;
@@ -101,6 +97,7 @@ fn apply_acceptance_update(
     Ok(stale)
 }
 
+/// 只改依赖时，已派发的 job 不会再读它，但工具执行中的 job 仍保持原门禁。
 fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: bool) -> bool {
     if resources {
         return life == Life::Inflight;
@@ -750,8 +747,8 @@ impl Inner {
         depends_on: Option<Vec<String>>,
         acceptance: Option<Vec<String>>,
     ) -> Result<(), String> {
-        if priority.is_none() && resources.is_none() && depends_on.is_none() && acceptance.is_none()
-        {
+        let schedule_updated = priority.is_some() || resources.is_some() || depends_on.is_some();
+        if !schedule_updated && acceptance.is_none() {
             return Err("缺少优先级、资源、依赖或验收更新".into());
         }
         let rows = crate::ledger::query(
@@ -772,11 +769,24 @@ impl Inner {
         if !record.source.from.trim().is_empty() && record.source.from != who {
             return Err("只能更新自己提出的任务".into());
         }
-        let live = self.task_job(if self.jobs.contains_key(id) {
-            id
+        let live = if schedule_updated {
+            self.task_job(if self.jobs.contains_key(id) {
+                id
+            } else {
+                &task.id
+            })?
         } else {
-            &task.id
-        })?;
+            None
+        };
+        if acceptance.is_some()
+            && self.jobs.values().any(|job| {
+                job.life == Life::Inflight
+                    && !interactive(&self.data, job)
+                    && card_owner(&self.data, job).as_deref() == Some(&task.id)
+            })
+        {
+            return Err("任务正在执行，不能改验收项；请先暂停".into());
+        }
         let old_job = live.as_ref().and_then(|id| self.jobs.get(id)).cloned();
         if old_job.as_ref().is_some_and(|job| {
             blocks_task_update(
@@ -800,13 +810,14 @@ impl Inner {
         if let Some(dependencies) = depends_on {
             record.depends_on = self.validate_dependencies(who, &task.id, dependencies)?;
         }
-        let (acceptance_updated, acceptance_stale) = match acceptance {
-            Some(acceptance) => (true, apply_acceptance_update(&mut record, acceptance)?),
-            None => (false, false),
+        let acceptance_stale = match acceptance {
+            Some(acceptance) => Some(apply_acceptance_update(&mut record, acceptance)?),
+            None => None,
         };
         let originals: Vec<_> = self
             .jobs
             .values()
+            .filter(|_| schedule_updated)
             .filter(|job| {
                 if id == task.id {
                     job.id == task.id
@@ -824,23 +835,27 @@ impl Inner {
             job.resources = record.resources.clone();
             job.depends_on = record.depends_on.clone();
         }
-        if let Err(error) = self.save_queue() {
-            for job in originals {
-                self.jobs.insert(job.id.clone(), job);
+        if schedule_updated {
+            if let Err(error) = self.save_queue() {
+                for job in originals {
+                    self.jobs.insert(job.id.clone(), job);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
         if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-            for job in originals {
-                self.jobs.insert(job.id.clone(), job);
+            if schedule_updated {
+                for job in originals {
+                    self.jobs.insert(job.id.clone(), job);
+                }
+                self.save_queue()?;
             }
-            self.save_queue()?;
-            return Err(format!("任务调度信息保存失败：{error}"));
+            return Err(format!("任务更新保存失败：{error}"));
         }
-        let action = match (acceptance_updated, acceptance_stale) {
-            (true, true) => "schedule:update+acceptance:stale",
-            (true, false) => "schedule:update+acceptance",
-            (false, _) => "schedule:update",
+        let action = match acceptance_stale {
+            Some(true) => "schedule:update+acceptance:stale",
+            Some(false) => "schedule:update+acceptance",
+            None => "schedule:update",
         };
         crate::ledger::task::append_log(
             &self.data,
@@ -1418,32 +1433,40 @@ mod tests {
     }
 
     #[test]
-    fn paused_card_takes_acceptance_update() {
-        let mut rec = acceptance_record(TaskStatus::Paused);
-        let stale = apply_acceptance_update(&mut rec, vec![" 收尾贴证据 ".into(), "跑单测".into()])
-            .expect("paused 卡可补验收");
-        assert_eq!(
-            rec.acceptance,
-            vec!["收尾贴证据".to_string(), "跑单测".to_string()]
-        );
-        assert!(!stale, "没有旧结论就不用标 stale");
-        assert!(!rec.acceptance_stale);
+    fn planned_queued_and_paused_cards_take_acceptance_update() {
+        for status in [TaskStatus::Planned, TaskStatus::Queued, TaskStatus::Paused] {
+            let mut rec = acceptance_record(status);
+            let stale =
+                apply_acceptance_update(&mut rec, vec![" 收尾贴证据 ".into(), "跑单测".into()])
+                    .expect("可直接补写验收");
+            assert_eq!(rec.acceptance, ["收尾贴证据", "跑单测"]);
+            assert_eq!(rec.status, status);
+            assert!(!stale, "没有旧结论就不用标 stale");
+            assert!(!rec.acceptance_stale);
+        }
     }
 
     #[test]
-    fn running_card_rejects_acceptance_update() {
-        for status in [
-            TaskStatus::Running,
-            TaskStatus::Queued,
-            TaskStatus::Done,
-            TaskStatus::Cancelled,
-        ] {
+    fn running_or_closed_card_rejects_acceptance_update() {
+        for status in [TaskStatus::Running, TaskStatus::Done, TaskStatus::Cancelled] {
             let mut rec = acceptance_record(status);
             let error = apply_acceptance_update(&mut rec, vec!["一条".into()])
-                .expect_err("非 paused 状态该拒");
-            assert!(error.contains("请先暂停"), "{status:?}: {error}");
+                .expect_err("执行中或已结案该拒");
+            assert!(error.contains("不能改验收项"), "{status:?}: {error}");
             assert!(rec.acceptance.is_empty(), "被拒不该写进去");
         }
+    }
+
+    #[test]
+    fn queued_card_with_current_delivery_still_requires_pausing() {
+        let mut rec = acceptance_record(TaskStatus::Queued);
+        rec.dispatch_id = "current".into();
+        rec.delivery_dispatch_id = rec.dispatch_id.clone();
+        rec.delivery_job = rec.id.clone();
+        rec.delivery_result = "已交付".into();
+        let error = apply_acceptance_update(&mut rec, vec!["新一条".into()]).unwrap_err();
+        assert!(error.contains("已有本轮交付"), "{error}");
+        assert!(rec.acceptance.is_empty());
     }
 
     #[test]

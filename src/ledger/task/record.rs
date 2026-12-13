@@ -530,7 +530,7 @@ impl TaskRecord {
         reset_verification_repair(self);
     }
 
-    pub(super) fn has_current_delivery(&self) -> bool {
+    pub(crate) fn has_current_delivery(&self) -> bool {
         !self.delivery_job.is_empty()
             && !self.delivery_result.trim().is_empty()
             && self.delivery_dispatch_id == self.dispatch_id

@@ -499,7 +499,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 脚本生成文件时，运行器只为 `dispatch.output.reference` 指定的工作目录相对路径补记写入：本轮命令成功，且该普通文件（不超过 16 MiB、不经过符号链接）从无到有或内容指纹确实改变。命令成功本身不算写入，写入回执也不等于验收通过。
 
-**最常见的死结**：卡上 `acceptance` 为空 → verify 无从比对。请先为原卡补写验收项，**只在 `Paused` 状态可补**，上限 5 条。
+**最常见的死结**：卡上 `acceptance` 为空 → verify 无从比对。由发起人补写原卡验收项，上限 5 条。未交付的计划或排队卡可以直接改，已暂停的卡也可补写；立即生效，不用重启 Hub。执行中的卡不能改验收标准。
 
 `rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
 
@@ -644,7 +644,7 @@ rumi config show/migrate
 
 按顺序查：
 
-1. 卡上 `acceptance` 是否为空 → 空则 verify 无从比对，先为原卡补写（仅 `Paused` 可补）。
+1. 卡上 `acceptance` 是否为空 → 空则 verify 无从比对，先为原卡补写（未交付的计划或排队卡、已暂停的卡可补）。
 2. `acceptance_result[].text` 是否与卡上**原文逐字一致** → 差一个字就报「核对结果包含未约定验收项」。
 3. `steps` 是否为空数组而步骤只写进 `goal` 文本 → cron 建卡的历史问题；步骤只能由 `rumi_plan` 产生。
 

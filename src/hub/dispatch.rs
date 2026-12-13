@@ -1052,7 +1052,7 @@ impl Inner {
                 let acceptance_given = acceptance.is_some();
                 self.update_task(&from, &task_id, priority, resources, depends_on, acceptance)?;
                 let note = if acceptance_given {
-                    "任务调度信息与验收项已更新（需重启 hub 后会话侧才生效）"
+                    "任务已更新，验收项立即生效"
                 } else {
                     "任务调度信息已更新"
                 };
@@ -2320,7 +2320,7 @@ impl Inner {
                 let msg = match reply {
                     Ok(()) => ServerMsg::Sys {
                         text: if acceptance_given {
-                            format!("任务 {id} 调度信息与验收项已更新（需重启 hub 后会话侧才生效）")
+                            format!("任务 {id} 已更新，验收项立即生效")
                         } else {
                             format!("任务 {id} 调度信息已更新")
                         },
@@ -5020,7 +5020,10 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn copilot_text_delivery_passes_in_the_first_job() {
+    fn queued_acceptance_update_applies_to_the_first_job_and_its_delivery() {
+        use crate::agent::tools::task::TaskToolRequest;
+        use crate::ledger::task::{self, TaskStatus};
+
         let mut inner = scratch_inner("copilot-text-delivery");
         inner
             .clients
@@ -5028,7 +5031,7 @@ mod relay_record_tests {
         inner.agents.insert("copilot".into());
         let acceptance = "Copilot 执行器回执中包含字符串「hi」";
         let created = inner
-            .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
+            .task_tool_local(TaskToolRequest::Create {
                 text: "只回复 hi".into(),
                 runner: "copilot".into(),
                 to: None,
@@ -5036,19 +5039,45 @@ mod relay_record_tests {
                 resources: vec![],
                 depends_on: vec![],
                 from: "smc".into(),
-                acceptance: vec![acceptance.into()],
+                acceptance: vec!["Copilot 执行器回执中包含字符串「bye」".into()],
                 dispatch: test_dispatch(),
             })
             .unwrap();
         let id = created["task_id"].as_str().unwrap();
+        let update = |from: &str| TaskToolRequest::Update {
+            task_id: id.into(),
+            priority: None,
+            resources: None,
+            depends_on: None,
+            acceptance: Some(vec![acceptance.into()]),
+            from: from.into(),
+        };
+        assert!(inner.task_tool_local(update("copilot")).is_err());
+        let reply = inner.task_tool_local(update("smc")).unwrap();
+        assert!(reply["note"].as_str().unwrap().contains("立即生效"));
+        let card = task::load(&inner.data, id).unwrap();
+        assert_eq!(card.status, TaskStatus::Queued);
+        assert_eq!(card.acceptance, [acceptance]);
+        let (_, ServerMsg::Job { transcript, .. }) = inner.job_request(id).unwrap().unwrap() else {
+            panic!("执行器应收到更新后的任务卡");
+        };
+        let state = transcript
+            .iter()
+            .find(|line| line.from == crate::ledger::context::STATE_FROM)
+            .unwrap();
+        let state: Value = serde_json::from_str(&state.text).unwrap();
+        assert_eq!(state["acceptance"], json!([acceptance]));
+
         let job = inner.jobs.get_mut(id).unwrap();
         job.host = "copilot".into();
         job.life = Life::Inflight;
+        let error = inner.task_tool_local(update("smc")).unwrap_err();
+        assert!(error.contains("正在执行"), "{error}");
         inner.remember_job(id, "inflight", "");
         inner.finish_inflight("copilot", id, Phase::Done, "hi".into(), None);
 
-        let card = crate::ledger::task::load(&inner.data, id).unwrap();
-        assert_eq!(card.status, crate::ledger::task::TaskStatus::Done);
+        let card = task::load(&inner.data, id).unwrap();
+        assert_eq!(card.status, TaskStatus::Done);
         assert_eq!(card.jobs, [id]);
         assert_eq!(card.delivery_job, id);
         assert_eq!(card.delivery_result, "hi");
