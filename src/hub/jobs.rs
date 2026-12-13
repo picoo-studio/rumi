@@ -3720,7 +3720,7 @@ impl Inner {
                 text = "未执行回执未采纳：不属于当前独占执行批次".into();
             }
         }
-        if phase == Phase::Done {
+        if phase == Phase::Done && (job.managed || job.task) && !job.chat {
             if let Some(claim) =
                 crate::dispatch_log::task::unsupported_completion(&self.data, job_id, &text)
             {
