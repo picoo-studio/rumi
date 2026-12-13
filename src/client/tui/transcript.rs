@@ -489,9 +489,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
     }
     // Sys/Hist::Sys 没有任务标识；待确认记录直接取任务快照，不从通知正文反推状态。
     for task in ui.tasks.records() {
-        let Some(confirmation) = task.confirmation.as_ref().filter(|confirmation| {
-            task.status == "blocked" && confirmation.answer.is_none() && !confirmation.withdrawn
-        }) else {
+        let Some(confirmation) = super::task_view::pending_confirmation(task) else {
             continue;
         };
         let bubble = Bubble {

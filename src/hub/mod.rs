@@ -202,6 +202,7 @@ pub async fn start_hub(
     let notify = crate::notify::start(data.clone())?;
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
+    scheduler::retire_offline_confirmations(&data, &jobs)?;
     let mcp_configs = load_mcp_configs(&data);
     let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
     let seq = jobs

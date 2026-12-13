@@ -142,7 +142,7 @@ fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
 fn label(ui: &UiState, task: &Task) -> String {
     match task.status.as_str() {
         "done" | "accepted" => "完成".into(),
-        "blocked" => "待决".into(),
+        "blocked" => "阻塞".into(),
         "paused" => "暂停".into(),
         "not_executed" => "未执行".into(),
         "queued" | "planned" => "排队中".into(),

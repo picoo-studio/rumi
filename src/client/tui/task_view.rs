@@ -53,9 +53,17 @@ pub(super) fn list_glyph(status: &str) -> char {
     }
 }
 
-/// WIP 只影响列表归类；真实执行状态仍用于进度和控制动作。
+pub(super) fn pending_confirmation(task: &Task) -> Option<&rumi_core::protocol::TaskConfirmation> {
+    task.confirmation.as_ref().filter(|confirmation| {
+        task.status == "blocked" && confirmation.answer.is_none() && !confirmation.withdrawn
+    })
+}
+
+/// 只影响列表归类；真实执行状态仍用于进度和控制动作。
 pub(super) fn list_status(task: &Task) -> &str {
-    if task.title.starts_with("[WIP]") && task.status == "queued" {
+    if task.status == "blocked" && pending_confirmation(task).is_none() {
+        "paused"
+    } else if task.title.starts_with("[WIP]") && task.status == "queued" {
         "planned"
     } else {
         &task.status
@@ -821,10 +829,7 @@ pub(super) fn detail(
         )));
     }
     if matches!(task.status.as_str(), "blocked" | "failed" | "error") {
-        let pending = task
-            .confirmation
-            .as_ref()
-            .filter(|c| c.answer.is_none() && !c.withdrawn);
+        let pending = pending_confirmation(task);
         let notice = if let Some(confirmation) = pending {
             format!("待决：{}", confirmation.question.prompt.trim())
         } else {
@@ -1052,6 +1057,22 @@ mod tests {
             }],
         }))
         .expect("task")
+    }
+
+    #[test]
+    fn only_a_live_confirmation_places_a_blocked_card_in_the_decision_group() {
+        let mut task = card("目标");
+        task.status = "blocked".into();
+        assert_ne!(group(list_status(&task)), group("blocked"));
+        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
+            step: 0,
+            question: Default::default(),
+            answer: None,
+            withdrawn: false,
+        });
+        assert_eq!(group(list_status(&task)), group("blocked"));
+        task.confirmation.as_mut().unwrap().withdrawn = true;
+        assert_ne!(group(list_status(&task)), group("blocked"));
     }
 
     #[test]

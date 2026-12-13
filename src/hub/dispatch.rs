@@ -23,8 +23,6 @@ fn verify_receipt(id: &str, record: &crate::ledger::task::TaskRecord) -> ServerM
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
-const OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT: u64 = 3 * 60 * 60 * 1000;
-const OFFLINE_QUEUE_WAIT_REMIND_ENV: &str = "RUMI_OFFLINE_QUEUE_WAIT_REMIND_MS";
 const OFFLINE_QUEUE_REROUTE_MS_DEFAULT: u64 = 60_000;
 const OFFLINE_QUEUE_REROUTE_ENV: &str = "RUMI_OFFLINE_QUEUE_REROUTE_MS";
 
@@ -42,14 +40,6 @@ impl Inner {
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(OFFLINE_QUEUE_REROUTE_MS_DEFAULT)
-    }
-
-    fn offline_queue_wait_remind_ms(&self) -> u64 {
-        std::env::var(OFFLINE_QUEUE_WAIT_REMIND_ENV)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT)
     }
 
     fn format_wait_window(ms: u64) -> String {
@@ -101,42 +91,10 @@ impl Inner {
         self.identity_runner_rejection(runner, text)
     }
 
-    fn block_queued_job_with_confirmation(
-        &mut self,
-        job_id: &str,
-        reason: &str,
-        title: &str,
-        options: Vec<rumi_core::protocol::TaskOption>,
-    ) {
+    fn block_queued_job_with_confirmation(&mut self, job_id: &str, reason: &str) {
         let Some(job) = self.jobs.get(job_id).cloned() else {
             return;
         };
-        if title == "离线排队超时" && crate::ledger::task::owner(&self.data, job_id).is_none()
-        {
-            if let Some(record) = crate::ledger::task::on_job(
-                &self.data,
-                &crate::ledger::task::JobEvent {
-                    id: job_id,
-                    from: &job.asker,
-                    runner: &shown_runner(&job),
-                    phase: "queued",
-                    text: &job.text,
-                    kind: "task",
-                    scope: if job.scope == Scope::Room {
-                        "room"
-                    } else {
-                        "dm"
-                    },
-                    ts: now_ms(),
-                    ..Default::default()
-                },
-            ) {
-                if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    crate::log_err(&self.data, &format!("离线任务记录保存失败：{error}"));
-                    return;
-                }
-            }
-        }
         if let Some(task_id) = crate::ledger::task::owner(&self.data, job_id) {
             if let Some(mut record) = crate::ledger::task::load(&self.data, &task_id) {
                 crate::ledger::task::archive_confirmation(&mut record);
@@ -146,11 +104,8 @@ impl Inner {
                     question: rumi_core::protocol::TaskQuestion {
                         id: job_id.to_string(),
                         version: format!("{task_id}:{}", now_ms()),
-                        title: title.to_string(),
-                        prompt: String::new(),
-                        default_option: options.first().map(|option| option.id.clone()),
-                        options,
-                        allow_input: title != "离线排队超时",
+                        title: "派发前预检未通过".into(),
+                        allow_input: true,
                         ..Default::default()
                     },
                     answer: None,
@@ -173,7 +128,7 @@ impl Inner {
         self.publish_tasks();
     }
 
-    pub(super) fn apply_offline_queue_timeout(&mut self, now: u64, reroute_ms: u64) {
+    pub(super) fn reroute_queued_jobs(&mut self, now: u64, reroute_ms: u64) {
         let clocks: Vec<_> = self
             .jobs
             .values()
@@ -182,8 +137,10 @@ impl Inner {
                     && !job.cron_only()
                     && !interactive(&self.data, job)
                     && !job.held
+                    && job.rumi
                     && rumi_core::protocol::is_device_agent_target(&shown_runner(job))
-                    && self.runner_host(&shown_runner(job)).is_none();
+                    && self.runner_host(&shown_runner(job)).is_none()
+                    && self.offline_queue_pin_reason(job).is_none();
                 (
                     job.id.clone(),
                     offline.then_some(job.offline_since_ms.unwrap_or(now)),
@@ -204,56 +161,20 @@ impl Inner {
                 return;
             }
         }
-        let stale: Vec<_> = self
+        let due: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| job.offline_since_ms.is_some())
+            .filter(|job| {
+                job.offline_since_ms
+                    .is_some_and(|since| now.saturating_sub(since) >= reroute_ms)
+            })
             .map(|job| job.id.clone())
             .collect();
-        if stale.is_empty() {
-            return;
-        }
-        for id in stale {
+        for id in due {
             let Some(job) = self.jobs.get(&id).cloned() else {
                 continue;
             };
-            if self.offline_queue_pin_reason(&job).is_none() {
-                if now.saturating_sub(job.offline_since_ms.unwrap()) >= reroute_ms {
-                    self.reroute_offline_repository_job(&job, reroute_ms);
-                }
-                continue;
-            }
-            if now.saturating_sub(job.offline_since_ms.unwrap())
-                < self.offline_queue_wait_remind_ms()
-            {
-                continue;
-            }
-            let window = Self::format_wait_window(self.offline_queue_wait_remind_ms());
-            let runner = shown_runner(&job);
-            let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(&runner) else {
-                continue;
-            };
-            let reason =
-                format!("等待设备 {device} 已超过 {window}；请选择继续等或取消（不自动改派）");
-            self.block_queued_job_with_confirmation(
-                &id,
-                &reason,
-                "离线排队超时",
-                vec![
-                    rumi_core::protocol::TaskOption {
-                        id: "continue_wait".into(),
-                        label: "继续等待".into(),
-                        cost: "保持原设备排队，不改派".into(),
-                        explanation: None,
-                    },
-                    rumi_core::protocol::TaskOption {
-                        id: "cancel".into(),
-                        label: "取消任务".into(),
-                        cost: "终止当前任务链，不再自动续跑".into(),
-                        explanation: None,
-                    },
-                ],
-            );
+            self.reroute_offline_repository_job(&job, reroute_ms);
         }
     }
 
@@ -328,10 +249,6 @@ impl Inner {
         else {
             return;
         };
-        // 只有 rumi 任务改派：rumi 随工作空间在每台设备上可用，路径由各设备自行解析。
-        if !job.rumi {
-            return;
-        }
         let mut candidates: Vec<_> = self
             .device_backends()
             .into_iter()
@@ -2730,12 +2647,7 @@ impl Inner {
             self.note_fallback_reason(&job_id, reason);
         }
         if let (Some(job_id), Some(issue)) = (assigned, preflight_issue) {
-            self.block_queued_job_with_confirmation(
-                &job_id,
-                &issue,
-                "派发前预检未通过",
-                Vec::new(),
-            );
+            self.block_queued_job_with_confirmation(&job_id, &issue);
         }
         session.to_string()
     }
@@ -3160,6 +3072,124 @@ mod relay_record_tests {
             runner: Some(RUMI.into()),
             id: id.into(),
         }
+    }
+
+    #[test]
+    fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
+        use crate::ledger::task::{self, TaskStatus};
+
+        let mut inner = scratch_inner("pinned-executor-queue");
+        crate::client::device::save_linked_devices(&inner.data, vec!["mac".into()]).unwrap();
+        let runner = rumi_core::protocol::device_agent_target("copilot", "mac", "copilot");
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        let id = inner
+            .assign_checked(
+                &runner,
+                Scope::Room,
+                "smc",
+                None,
+                "检查本地预览".into(),
+                flags,
+            )
+            .unwrap();
+        // Simulate a job already waiting for more than the old timeout.
+        inner.jobs.get_mut(&id).unwrap().offline_since_ms = Some(1);
+        inner.reroute_queued_jobs(24 * 60 * 60 * 1000, 60_000);
+        inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+        let job = &inner.jobs[&id];
+        assert_eq!(job.runner, runner);
+        assert_eq!(
+            inner.waiting_reason(job).as_deref(),
+            Some("等待执行席位，将自动派发")
+        );
+        let card = task::load(&inner.data, &id).unwrap();
+        assert_eq!(card.status, TaskStatus::Queued);
+        assert!(card.confirmation.is_none());
+
+        inner
+            .clients
+            .insert("copilot".into(), super::super::Outbox::new());
+        inner.seats.insert(
+            "copilot".into(),
+            super::super::types::Seat {
+                person: "copilot".into(),
+                device: "mac".into(),
+                kind: rumi_core::protocol::ClientKind::Desktop,
+                aide_execution: false,
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
+                deployment: None,
+                agent: true,
+                editor: false,
+                gen: 1,
+                session: String::new(),
+            },
+        );
+        inner.scheduling = false;
+        inner.schedule();
+        assert!(inner.jobs[&id].life == Life::Inflight);
+    }
+
+    #[test]
+    fn retires_only_legacy_queue_confirmations_without_inventing_a_job() {
+        use crate::ledger::task::{self, TaskRecord, TaskStatus};
+        use rumi_core::protocol::{TaskConfirmation, TaskOption, TaskQuestion};
+
+        let mut inner = scratch_inner("retire-offline-confirmations");
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        let queued = inner
+            .assign_checked(RUMI, Scope::Room, "smc", None, "执行任务".into(), flags)
+            .unwrap();
+        for (id, legacy, expected) in [
+            (queued.as_str(), true, TaskStatus::Queued),
+            ("missing", true, TaskStatus::Paused),
+            ("permission", false, TaskStatus::Blocked),
+        ] {
+            let mut record = task::load(&inner.data, id).unwrap_or_else(|| TaskRecord {
+                id: id.into(),
+                ..Default::default()
+            });
+            record.status = TaskStatus::Blocked;
+            record.result = "阻塞原因\n\n已保留的进度".into();
+            record.confirmation = Some(TaskConfirmation {
+                answer: None,
+                withdrawn: false,
+                step: 0,
+                question: TaskQuestion {
+                    id: id.into(),
+                    title: if legacy {
+                        "离线排队超时"
+                    } else {
+                        "请授权"
+                    }
+                    .into(),
+                    allow_input: !legacy,
+                    options: ["continue_wait", "cancel"]
+                        .map(|id| TaskOption {
+                            id: id.into(),
+                            ..Default::default()
+                        })
+                        .to_vec(),
+                    ..Default::default()
+                },
+            });
+            task::save(&inner.data, &record).unwrap();
+            super::super::scheduler::retire_offline_confirmations(&inner.data, &inner.jobs)
+                .unwrap();
+            let updated = task::load(&inner.data, id).unwrap();
+            assert_eq!(updated.status, expected);
+            assert!(updated.result.ends_with("已保留的进度"));
+            if legacy {
+                assert!(updated.confirmation.is_none());
+            } else {
+                assert_eq!(updated, record);
+            }
+        }
+        assert_eq!(inner.jobs.len(), 1);
+        assert!(inner.jobs.contains_key(&queued));
     }
 
     fn active_chat(inner: &mut Inner) -> String {

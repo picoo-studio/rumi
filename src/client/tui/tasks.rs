@@ -2329,6 +2329,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if background_lane(task) {
                 suffix.push("后台".to_string());
             }
+            if task.status == "blocked" && super::task_view::pending_confirmation(task).is_none() {
+                suffix.push("阻塞".to_string());
+            }
             // 排队序号放在标题之后，正文起点才能与 Cron / Notes 同列。
             if task.queue_order > 0 {
                 suffix.push(format!("#{}", task.queue_order));

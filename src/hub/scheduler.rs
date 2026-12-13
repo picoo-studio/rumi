@@ -220,6 +220,61 @@ fn write_queue(data: &Path, mut jobs: Vec<&Job>) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join("queue.json"))
 }
 
+pub(super) fn legacy_queue_confirmation(
+    confirmation: &rumi_core::protocol::TaskConfirmation,
+) -> bool {
+    let question = &confirmation.question;
+    question.title == "离线排队超时"
+        && !question.allow_input
+        && question
+            .options
+            .iter()
+            .map(|option| option.id.as_str())
+            .eq(["continue_wait", "cancel"])
+}
+
+pub(super) fn retire_offline_confirmations(
+    data: &Path,
+    queue: &HashMap<String, Job>,
+) -> std::io::Result<()> {
+    use crate::ledger::{control, task};
+    use task::TaskStatus;
+
+    for mut record in task::matching(data, |record| {
+        !record.deleted
+            && record.archived.is_empty()
+            && record.status == TaskStatus::Blocked
+            && control::pending_confirmation(record).is_some_and(legacy_queue_confirmation)
+    }) {
+        let job_id = &record.confirmation.as_ref().unwrap().question.id;
+        let queued = queue
+            .get(job_id)
+            .is_some_and(|job| card_owner(data, job).as_deref() == Some(&record.id) && !job.held);
+        if !queued
+            && queue
+                .values()
+                .any(|job| card_owner(data, job).as_deref() == Some(&record.id))
+        {
+            crate::log_err(data, &format!("旧排队确认与现存队列不一致：{}", record.id));
+            continue;
+        }
+        let (status, reason) = if queued {
+            (TaskStatus::Queued, "原作业仍在队列中，将自动派发")
+        } else {
+            // The archive row lacks flags from the original durable job. Don't reconstruct it.
+            (TaskStatus::Paused, "原排队记录缺失，需检查后重新派发")
+        };
+        let summary = record.result.split_once("\n\n").map(|(_, summary)| summary);
+        record.result =
+            summary.map_or_else(|| reason.into(), |summary| format!("{reason}\n\n{summary}"));
+        record.status = status;
+        record.confirmation = None;
+        record.updated_ms = now_ms();
+        task::save(data, &record)?;
+    }
+    Ok(())
+}
+
 /// 两条交互任务是否抢同一条 lane：只有宿主解析得出且相同才算抢。
 ///
 /// 宿主管不出来的一律不挡路——那是正在收尾或要判死的席位，拿它挡人只会白等。
@@ -440,7 +495,7 @@ impl Inner {
                 continue;
             }
             let waiting_again = record.confirmation.as_ref().is_some_and(|confirmation| {
-                confirmation.question.title == "离线排队超时"
+                legacy_queue_confirmation(confirmation)
                     && confirmation.answer.as_ref().is_some_and(|answer| {
                         answer.submission_id == pending.submission_id
                             && answer.choice.as_deref() == Some("continue_wait")
@@ -1035,19 +1090,7 @@ impl Inner {
             if self.assignee_missing(runner) {
                 return Some(crate::ledger::task::MISSING_ASSIGNEE.to_string());
             }
-            if let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(runner) {
-                let reason = self
-                    .offline_queue_pin_reason(job)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "仓库卡：连续离线满 {}ms 后尝试改派在线同仓设备；无合格设备则继续等待",
-                            self.offline_queue_reroute_ms()
-                        )
-                    });
-                return Some(format!("等待设备 {device}（执行者 {runner}；{reason}）"));
-            }
-            return Some(format!("等待执行者 {runner} 接通（需在线且有执行定义）"));
+            return Some("等待执行席位，将自动派发".into());
         }
         // 交互 lane 只看有没有卡：有卡就排卡，没卡才算一场对话。
         let foreground = interactive(&self.data, job);
@@ -1196,7 +1239,7 @@ impl Inner {
         self.activate_pending();
         self.expire_verification_repairs(now_ms(), self.offline_queue_reroute_ms());
         self.queue_planned_tasks();
-        self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
+        self.reroute_queued_jobs(now_ms(), self.offline_queue_reroute_ms());
         loop {
             let next = self
                 .jobs

@@ -1984,25 +1984,11 @@ impl Inner {
         answer: &rumi_core::protocol::TaskAnswer,
     ) -> Result<(), rumi_core::protocol::TaskAnswerError> {
         use crate::ledger::{control, task};
-        let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
-        if record
-            .confirmation
-            .as_ref()
-            .is_some_and(|confirmation| confirmation.question.title == "离线排队超时")
-            && answer.choice.as_deref() == Some("cancel")
-        {
-            let parent = record.confirmation.as_ref().unwrap().question.id.clone();
-            self.cancel_job(who, &parent)
-                .map_err(rumi_core::protocol::TaskAnswerError::from)?;
-            record = task::load(&self.data, &record.id).ok_or("任务不存在")?;
-            record.confirmation.as_mut().unwrap().answer = Some(answer.clone());
-            task::archive_confirmation(&mut record);
-            task::save(&self.data, &record)
-                .map_err(|error| rumi_core::protocol::TaskAnswerError::from(error.to_string()))?;
-            self.publish_tasks();
-            return Ok(());
-        }
+        let record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
         let confirmation = record.confirmation.as_ref().unwrap();
+        if super::scheduler::legacy_queue_confirmation(confirmation) {
+            return Err("旧排队确认已停用；可在任务卡上查看状态或取消".into());
+        }
         if self.jobs.values().any(|job| {
             !job.foreground
                 && !job.chat
@@ -2048,11 +2034,10 @@ impl Inner {
             "原验收标准不变：{}\n仅按本次明确回答的范围续接；回答已接收不代表任务完成。",
             record.acceptance.join("；"),
         ));
-        let reroute = confirmation.question.title != "离线排队超时"
-            && rows
-                .iter()
-                .find(|row| row.id == record.id)
-                .is_some_and(|root| source.from != root.from);
+        let reroute = rows
+            .iter()
+            .find(|row| row.id == record.id)
+            .is_some_and(|root| source.from != root.from);
         let runner = if reroute {
             text.push_str(
                 "\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；不要从头重跑。",

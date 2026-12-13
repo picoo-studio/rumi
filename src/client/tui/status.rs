@@ -11,13 +11,7 @@ use super::{hits, online_label, UiState};
 
 pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &rumi_core::protocol::Task> {
     ui.tasks.records().iter().filter(|task| {
-        task.scope == Scope::Room
-            && (task.status == "blocked"
-                || (task.status != "cancelled"
-                    && task
-                        .confirmation
-                        .as_ref()
-                        .is_some_and(|confirmation| confirmation.answer.is_none())))
+        task.scope == Scope::Room && super::task_view::pending_confirmation(task).is_some()
     })
 }
 
@@ -31,12 +25,7 @@ fn selected_toggle_label(ui: &UiState) -> &'static str {
     let Some(task) = ui.tasks.records().iter().find(|task| task.id == selected) else {
         return "不可用";
     };
-    if task.status != "cancelled"
-        && task
-            .confirmation
-            .as_ref()
-            .is_some_and(|confirmation| confirmation.answer.is_none())
-    {
+    if super::task_view::pending_confirmation(task).is_some() {
         return "先答待决策";
     }
     match super::task_view::toggle_action(&task.status) {
