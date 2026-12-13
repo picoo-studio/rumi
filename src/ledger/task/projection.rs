@@ -69,6 +69,10 @@ pub(crate) fn projected_if(
     if !include(&record) {
         return None;
     }
+    // Dispatch-bound cards only accept state changes at ledger write time.
+    if !record.dispatch_id.is_empty() {
+        return Some(record);
+    }
     project_records(data, vec![record], None).pop()
 }
 
@@ -81,7 +85,7 @@ fn project_records(
     mut records: Vec<TaskRecord>,
     repo: Option<&Path>,
 ) -> Vec<TaskRecord> {
-    if records.is_empty() {
+    if records.iter().all(|record| !record.dispatch_id.is_empty()) {
         return records;
     }
     let rows = ledger::query(
@@ -91,11 +95,15 @@ fn project_records(
             limit: usize::MAX,
         },
     );
-    for record in &mut records {
+    for record in records
+        .iter_mut()
+        .filter(|record| record.dispatch_id.is_empty())
+    {
         project_accepted(data, record, &rows, repo);
     }
     let projected_records: std::collections::HashMap<_, _> = records
         .iter()
+        .filter(|record| record.dispatch_id.is_empty())
         .map(|record| (record.id.as_str(), record))
         .collect();
     let projected: std::collections::HashMap<_, _> =
@@ -105,7 +113,10 @@ fn project_records(
             .collect();
     let by_id: std::collections::HashMap<_, _> =
         rows.iter().map(|row| (row.id.as_str(), row)).collect();
-    for record in &mut records {
+    for record in records
+        .iter_mut()
+        .filter(|record| record.dispatch_id.is_empty())
+    {
         let Some(task) = projected.get(&record.id) else {
             continue;
         };
@@ -154,11 +165,6 @@ fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) fn consume_started_continuations(record: &mut TaskRecord, rows: &[ledger::JobRecord]) {
-    let _ = rows;
-    record.pending.clear();
-}
-
 fn project_accepted(
     data: &Path,
     record: &mut TaskRecord,
@@ -177,7 +183,7 @@ fn project_accepted(
         return;
     };
     let mut completed = record.clone();
-    consume_started_continuations(&mut completed, rows);
+    completed.pending.clear();
     if completion_error(&completed).is_some()
         || !(7..=64).contains(&completed.commit_sha.len())
         || !completed
@@ -282,6 +288,65 @@ pub fn view_with_deleted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_snapshot_survives_stale_job_rows_and_startup_reconciliation() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-card-dispatch-{}", rumi_core::protocol::nid()));
+        let record = TaskRecord {
+            id: "card".into(),
+            goal: "Current dispatch".into(),
+            scope: "room".into(),
+            source: TaskSource {
+                from: "owner".into(),
+                ..Default::default()
+            },
+            jobs: vec!["card".into(), "current".into()],
+            dispatch_id: "current-dispatch".into(),
+            status: TaskStatus::Queued,
+            result: "Current snapshot".into(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        ledger::persist_meta(
+            &data,
+            "card",
+            "owner",
+            "runner",
+            "done",
+            "Old goal",
+            "Old receipt",
+            1,
+            "",
+            "task",
+            "room",
+            "",
+        );
+        ledger::persist_meta(
+            &data, "old-job", "owner", "runner", "cleared", "Old job", "", 2, "card", "task",
+            "room", "",
+        );
+        reconcile_in_repo(&data, &data).unwrap();
+        let rows = ledger::query(
+            &data,
+            &ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let shown = view(&data, &rows, "owner").pop().unwrap();
+        assert_eq!(
+            (
+                shown.status.as_str(),
+                shown.job_id.as_str(),
+                shown.result.as_str()
+            ),
+            ("queued", "current", "Current snapshot")
+        );
+        assert_eq!(load(&data, "card").unwrap().status, TaskStatus::Queued);
+        assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Queued);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn single_card_projection_keeps_its_latest_job_without_building_other_cards() {
@@ -465,6 +530,11 @@ fn view_in_repo(
         .filter(|row| row.phase == "cleared")
         .map(|row| row.id.as_str())
         .collect();
+    let reviews: HashSet<_> = rows
+        .iter()
+        .filter(|row| row.kind == "review")
+        .map(|row| row.id.as_str())
+        .collect();
     // A persisted task is its own control boundary, even if its first job
     // references an older conversation or another task.
     let mut rows = rows.to_vec();
@@ -505,10 +575,9 @@ fn view_in_repo(
         }
         // cleared 只隐藏无任务记录的旧对话；有记录的任务仍可查看和续跑。
         if row.phase == "cleared" {
-            if let Some(rec) = recs
-                .values()
-                .find(|rec| rec.id == row.id || rec.jobs.contains(&row.id))
-            {
+            if let Some(rec) = recs.values().find(|rec| {
+                rec.dispatch_id.is_empty() && (rec.id == row.id || rec.jobs.contains(&row.id))
+            }) {
                 let mut rec = rec.clone();
                 rec.pending.clear();
                 row.phase = ledger::control::effective("cleared", &row.result, Some(&rec));
@@ -527,7 +596,14 @@ fn view_in_repo(
         .values()
         .flat_map(|rec| rec.merged_from.iter().cloned())
         .collect();
-    tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
+    tasks.retain(|task| {
+        !deleted.contains(&task.id)
+            && !merged.contains(&task.id)
+            && (task.status != "cleared"
+                || recs
+                    .get(&task.id)
+                    .is_some_and(|rec| !rec.dispatch_id.is_empty()))
+    });
     for task in &mut tasks {
         if task.status == "accepted" {
             task.status = "done".into();
@@ -536,10 +612,16 @@ fn view_in_repo(
             let projected =
                 projected_records.and_then(|records| records.get(task.id.as_str()).copied());
             let mut current = std::borrow::Cow::Borrowed(projected.unwrap_or(rec));
-            if projected_records.is_none() && rec.status == TaskStatus::Paused && !rec.pause_req {
+            let legacy = rec.dispatch_id.is_empty();
+            if legacy
+                && projected_records.is_none()
+                && rec.status == TaskStatus::Paused
+                && !rec.pause_req
+            {
                 project_accepted(data, current.to_mut(), &rows, repo);
             }
-            if cleared.contains(task.job_id.as_str()) && !current.pending.is_empty() {
+            let cleared_legacy = legacy && cleared.contains(task.job_id.as_str());
+            if cleared_legacy && !current.pending.is_empty() {
                 current.to_mut().pending.clear();
             }
             let rec = current.as_ref();
@@ -583,15 +665,14 @@ fn view_in_repo(
             task.confirmation = rec.confirmation.clone();
             task.execution_device = rec.execution_device.clone();
             if projected_records.is_none() {
-                task.context_bytes = Some(
-                    if cleared.contains(task.job_id.as_str()) && !recs[&task.id].pending.is_empty() {
+                task.context_bytes =
+                    Some(if cleared_legacy && !recs[&task.id].pending.is_empty() {
                         ledger::context::measured_bytes(rec)
                     } else {
                         ledger::cache::with(data, |state| state.bytes.get(&rec.id).copied())
                             .flatten()
                             .unwrap_or_else(|| ledger::context::measured_bytes(rec))
-                    },
-                );
+                    });
             }
             if ledger::control::pending_confirmation(rec).is_some()
                 || rec.result.contains(WRITEBACK_ERROR_NOTE_PREFIX)
@@ -604,8 +685,23 @@ fn view_in_repo(
             task.created_ms = rec.created_ms;
             task.resources = rec.resources.clone();
             task.depends_on = rec.depends_on.clone();
-            task.status = ledger::control::effective(&task.status, &task.result, Some(rec));
-            if task.status == "paused"
+            if !legacy {
+                task.status = rec.status.as_str().into();
+                task.runner.clone_from(&rec.runner);
+                task.result = crate::clip_ends(&rec.result, 2000);
+                if let Some(job) = rec
+                    .jobs
+                    .iter()
+                    .rev()
+                    .find(|job| !reviews.contains(job.as_str()))
+                {
+                    task.job_id.clone_from(job);
+                }
+            } else {
+                task.status = ledger::control::effective(&task.status, &task.result, Some(rec));
+            }
+            if legacy
+                && task.status == "paused"
                 && (rec.status == TaskStatus::Paused || task.result.is_empty())
             {
                 task.result = crate::clip_ends(&rec.result, 2000);

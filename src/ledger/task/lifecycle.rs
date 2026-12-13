@@ -404,14 +404,7 @@ pub(crate) fn on_job_with_acceptance(
                 }
             }
         }
-        let rows = ledger::query(
-            data,
-            &ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        consume_started_continuations(&mut rec, &rows);
+        rec.pending.clear();
     }
     if let Some(status) =
         TaskStatus::from_phase(ev.phase, ev.result).filter(|_| !confirmation_review)

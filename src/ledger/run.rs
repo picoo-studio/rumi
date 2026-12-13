@@ -269,10 +269,7 @@ pub(crate) fn task_list(
             },
         );
     }
-    let mut tasks: Vec<_> = tasks
-        .into_values()
-        .filter(|task| task.status != "cleared")
-        .collect();
+    let mut tasks: Vec<_> = tasks.into_values().collect();
     for task in &mut tasks {
         task.jobs = jobs
             .remove(task.id.as_str())
