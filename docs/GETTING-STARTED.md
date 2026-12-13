@@ -137,7 +137,7 @@ rumi runner
 | 执行体可用 | 对话里发一句普通问题 | 有回复，说明 LLM 通道通 |
 | 任务卡能用 | `/task 试一下` 或让它建一张卡 | 卡出现在任务列表 |
 | 权限生效 | 看 `rumi config show` | 不是「内建默认」这一行 |
-| 会话不代执行 | 在会话里要求跑命令 | 不会执行；需要执行时建卡派单 |
+| 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；按需授权或派单 |
 
 ### 2.4 从旧配置迁移
 
@@ -207,7 +207,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-会话名单不能启用写文件、shell 或 MCP；前台只提供任务工具。白名单里的 `rumi_task` 同时放行任务子工具。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`list`、`rumi_task`、`rumi_executor`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；Copilot 会话仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### 名字匹配规则
 
@@ -231,7 +231,7 @@ rumi config show
 
 #### 执行命令
 
-会话不下发 shell，即使配置了旧 `permissions.shell`。需要跑命令时建卡派单；任务 lane 仍按原权限策略和硬拒规则执行。旧 `shell` 子键仍会校验格式，已不用可移除。
+Rig 会话能否用 shell 由 `session.allow` 决定；命令仍受硬拒规则限制。旧 `permissions.shell` 子键只校验格式，不授予 shell 权限。
 
 ### 3.3 `rumi.key` —— 三个密钥
 
@@ -443,7 +443,7 @@ rumi notify status                  # 看最近投递结果
 | 想验 | 怎么验 | 期望 |
 |---|---|---|
 | `permissions` 生效 | `rumi config show` + 运行日志里的 `describe` 一行 | 出现「只放行：…」而不是「全部放行」 |
-| 会话不代执行 | 在会话里要求跑命令 | 不会执行；需要执行时建卡派单 |
+| 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；按需授权或派单 |
 | `shell` 写坏 | 临时把 `commands` 写成 `[1,2]` | 全部工具被拒，日志出现「shell.commands 里只能写字符串」 |
 | 密钥 | `rumi config show` | `密钥 hub_token：rumi.key` |
 | LLM | 起一次对话 | 起来了就说明连接参数对 |
@@ -526,7 +526,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 
 | lane | 拿到什么 | shell |
 |---|---|---|
-| **会话 lane**（chat／foreground） | Rig 和 Copilot 均可按权限用 `rumi_executor`。Rig 另有任务工具；普通 Rig 聊天还可 `read`／`search`／`list` | 无 |
+| **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
 `rumi_executor` 不建卡：`show` 查各执行器的任务状态、历史和产物；`list` / `get` / `history` 查任务登记的 AIDE 会话，也可省略 `task_id` 直接只读 AIDE 会话。房间只能查房间卡；私信只能查本人发起的私信卡。AIDE 远端读取需要会话运行设备配置 AIDE，不枚举整个工作区，也不接受手填挂载链接作为授权。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。执行器内部轮询、人工通道和写操作不变。

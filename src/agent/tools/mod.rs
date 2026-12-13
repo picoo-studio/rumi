@@ -133,14 +133,6 @@ pub(crate) fn tool_exists_in_system(name: &str) -> bool {
 pub(crate) fn advertised_rig_for_session(
     opts: &crate::agent::llm::Opts,
     shell_timeout: ShellTimeoutSettings,
-) -> Vec<DynamicTool> {
-    let policy = current_policy(Lane::for_turn(opts.kind));
-    advertised_rig_with_policy(opts, shell_timeout, &policy)
-}
-
-fn advertised_rig_with_policy(
-    opts: &crate::agent::llm::Opts,
-    shell_timeout: ShellTimeoutSettings,
     policy: &dyn PermissionPolicy,
 ) -> Vec<DynamicTool> {
     let mut tools = advertised_rig_for_session_with_policy(
@@ -169,7 +161,7 @@ fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
     opts.history_key = "room".into();
     opts.allow_tools = true;
     let advertised = |opts: &crate::agent::llm::Opts, policy: &Policy| {
-        advertised_rig_with_policy(opts, ShellTimeoutSettings::default(), policy)
+        advertised_rig_for_session(opts, ShellTimeoutSettings::default(), policy)
             .iter()
             .any(|tool| tool.name().as_str() == executor_read::NAME)
     };
@@ -192,20 +184,13 @@ fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
         assert!(!advertised(&opts, &Policy::AllowAll));
     }
     assert!(!advertised_for(&Policy::AllowAll)
-        .as_array()
-        .unwrap()
         .iter()
         .any(|tool| tool["name"] == executor_read::NAME));
 }
 
-/// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
-pub fn advertised() -> Value {
-    advertised_for(&current_policy(Lane::Task))
-}
-
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
-pub fn advertised_for(policy: &dyn PermissionPolicy) -> Value {
-    Value::Array(core_builtin().definitions(policy))
+pub fn advertised_for(policy: &dyn PermissionPolicy) -> Vec<Value> {
+    core_builtin().definitions(policy)
 }
 
 fn advertised_rig_for_at(
@@ -221,7 +206,7 @@ fn advertised_rig_for_at(
     tools
 }
 
-/// 会话可以读本地资料和建卡；业务写入交给任务 lane。
+/// 会话和任务使用各自的权限配置。
 pub(crate) fn is_session_lane(kind: &str) -> bool {
     Lane::for_turn(kind) == Lane::Session
 }
@@ -240,24 +225,18 @@ fn advertised_rig_for_session_with_policy(
     }
     let lane = Lane::for_turn(kind);
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
-    if lane == Lane::Session {
-        tools.retain(|tool| match tool.name().as_str() {
-            name if task::is_task_tool(name) => kind != crate::agent::llm::RECEIPT_REVIEW,
-            "read" | "search" | "list" => {
-                matches!(kind, "chat" | crate::agent::llm::RECEIPT_REVIEW)
-            }
-            _ => false,
-        });
+    if kind == crate::agent::llm::RECEIPT_REVIEW {
+        tools.retain(|tool| matches!(tool.name().as_str(), "read" | "search" | "list"));
     }
     tools
 }
 
 #[cfg(test)]
 #[test]
-fn rig_conversation_tools_cannot_write_even_under_allow_all() {
-    let names = |kind| {
+fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
+    let names = |kind, policy: &crate::security::perm::Policy| {
         advertised_rig_for_session_with_policy(
-            &crate::security::perm::Policy::AllowAll,
+            policy,
             kind,
             true,
             Path::new("."),
@@ -269,21 +248,22 @@ fn rig_conversation_tools_cannot_write_even_under_allow_all() {
         .map(|tool| tool.name().as_str().to_string())
         .collect::<std::collections::BTreeSet<_>>()
     };
+    let configured = crate::security::perm::Policy::AllowList {
+        patterns: ["rumi_note", "edit"].map(str::to_owned).into(),
+        shell: None,
+    };
+    for kind in ["chat", "foreground"] {
+        assert_eq!(
+            names(kind, &configured),
+            ["edit", "rumi_note", "write"].map(str::to_owned).into()
+        );
+    }
+    let all = crate::security::perm::Policy::AllowAll;
     assert_eq!(
-        names("chat"),
-        ["list", "read", "rumi_task", "search"]
-            .map(str::to_string)
-            .into()
-    );
-    assert_eq!(
-        names("foreground"),
-        ["rumi_task"].map(str::to_string).into()
-    );
-    assert_eq!(
-        names(crate::agent::llm::RECEIPT_REVIEW),
+        names(crate::agent::llm::RECEIPT_REVIEW, &all),
         ["list", "read", "search"].map(str::to_string).into()
     );
-    let task = names("bot");
+    let task = names("bot", &all);
     assert!(task.contains("write") && task.contains("shell"));
 }
 
@@ -302,7 +282,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
     );
     let common = ["rumi_task", "rumi_note", "rumi_plan", "rumi_bot"];
-    let copilot = copilot.as_array().unwrap();
     assert_eq!(copilot.len(), common.len());
     for name in common {
         assert!(copilot.iter().any(|tool| tool["name"] == name), "{name}");
@@ -336,7 +315,6 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
         shell: None,
     };
     let copilot = advertised_for(&policy);
-    let copilot = copilot.as_array().unwrap();
     let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);
     assert_eq!(copilot.len(), 1);
     assert_eq!(rig.len(), 1);
@@ -376,7 +354,7 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     std::fs::write(
         dir.join(crate::config::CONFIG_FILE),
         r#"{"permissions":{
-            "session":{"allow":["read","rumi_task","write"]},
+            "session":{"allow":["read","rumi_task","rumi_note","write"]},
             "task":{"allow":["search","shell"]}
         }}"#,
     )
@@ -400,8 +378,8 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     };
     let results = (names("chat"), names("foreground"), names("continue"));
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(results.0, ["read", "rumi_task"]);
-    assert_eq!(results.1, ["rumi_task"]);
+    assert_eq!(results.0, ["edit", "read", "rumi_note", "rumi_task", "write"]);
+    assert_eq!(results.1, results.0);
     assert_eq!(results.2, ["search", "shell"]);
 }
 
@@ -999,10 +977,10 @@ pub fn invoke(
     }
 }
 
-fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>) -> ToolReply {
+fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>, lane: Lane) -> ToolReply {
     invoke(
         &core_builtin(),
-        &current_policy(Lane::Task),
+        &current_policy(lane),
         name,
         args,
         task_ctx,
@@ -1016,11 +994,11 @@ async fn invoke_builtin_async(
     lane: Lane,
 ) -> ToolReply {
     let policy = current_policy(lane);
-    if !policy.allow(name) {
-        return ToolReply::failure(format!("工具未获授权: {name}"));
-    }
     if !task::is_task_tool(name) {
         return invoke(&core_builtin(), &policy, name, args, task_ctx);
+    }
+    if !policy.allow(name) {
+        return ToolReply::failure(format!("工具未获授权: {name}"));
     }
     let result = task::call_async_task(args, task_ctx).await;
     match result {
@@ -1172,12 +1150,12 @@ mod outside_root_guidance_tests {
 
 /// 协议 v3：`external_tool.requested` → `session.tools.handlePendingToolCall` 的参数。
 /// 会话与请求 id 在执行工具前校验；坏请求必须显式失败，不能留下悬空等待。
-pub(crate) const COPILOT_TOOLS_DISABLED: &str = "当前 Copilot 会话未启用工具；需要执行请建卡派单";
+pub(crate) const COPILOT_TOOLS_DISABLED: &str = "当前 Copilot 会话未启用该工具";
 
 pub async fn handle_event(
     sid: &str,
     event: &Value,
-    tools_enabled: bool,
+    lane: Option<Lane>,
     read_access: Option<&executor_read::Access>,
 ) -> Result<Option<Value>, String> {
     if event.get("type").and_then(Value::as_str) != Some("external_tool.requested") {
@@ -1198,17 +1176,17 @@ pub async fn handle_event(
         .filter(|name| !name.is_empty())
         .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-    let reply = if tools_enabled {
-        let name = name.to_owned();
-        let task = session_task(sid);
-        tokio::task::spawn_blocking(move || invoke_builtin(&name, &args, task.as_deref()))
-            .await
-            .map_err(|error| format!("本地工具执行失败：{error}"))?
-    } else if let Some(access) = read_access.filter(|_| name == executor_read::NAME) {
+    let reply = if let Some(access) = read_access.filter(|_| name == executor_read::NAME) {
         match executor_read::call(access, &args).await {
             Ok(value) => ToolReply::success(text_of(value)),
             Err(error) => ToolReply::failure(error),
         }
+    } else if let Some(lane) = lane {
+        let name = name.to_owned();
+        let task = session_task(sid);
+        tokio::task::spawn_blocking(move || invoke_builtin(&name, &args, task.as_deref(), lane))
+            .await
+            .map_err(|error| format!("本地工具执行失败：{error}"))?
     } else {
         ToolReply::failure(COPILOT_TOOLS_DISABLED)
     };

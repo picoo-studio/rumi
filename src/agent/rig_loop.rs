@@ -118,9 +118,12 @@ pub(crate) async fn run(
     } else {
         opts.history_key.clone()
     };
-    let task_tools = opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind);
-    let rmcp = if task_tools {
-        crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await
+    let policy = crate::security::perm::load(
+        crate::data_dir(),
+        crate::security::perm::Lane::for_turn(opts.kind),
+    );
+    let rmcp = if opts.allow_tools && opts.kind != super::llm::RECEIPT_REVIEW {
+        crate::agent::rig_rmcp::load(opts.mcp_config.as_deref(), &policy).await
     } else {
         crate::agent::rig_rmcp::Loaded::default()
     };
@@ -181,7 +184,7 @@ pub(crate) async fn run(
     let mut pending_feedback: Option<String> = None;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
-    let core_tools = crate::agent::tools::advertised_rig_for_session(opts, shell_timeout);
+    let core_tools = crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools.clone());
     let mind_hint = tool_face.mind_document_hint(&opts.prompt, rmcp.mind_read_tool.as_ref());
 

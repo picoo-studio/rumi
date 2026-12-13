@@ -106,6 +106,27 @@ impl PermissionPolicy for Policy {
     }
 }
 
+impl Policy {
+    pub(crate) fn may_allow_mcp_server(&self, server: &str) -> bool {
+        if self.allow("mcp") {
+            return true;
+        }
+        let Self::AllowList { patterns, .. } = self else {
+            return false;
+        };
+        let namespace = normalize(&format!("mcp/{server}/"));
+        patterns.iter().any(|pattern| {
+            let pattern = normalize(pattern);
+            match pattern.split_once('*') {
+                Some((literal, _)) => {
+                    literal.starts_with(&namespace) || namespace.starts_with(literal)
+                }
+                None => pattern.starts_with(&namespace),
+            }
+        })
+    }
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Policy::AllowAll
@@ -114,6 +135,18 @@ impl Default for Policy {
 
 pub fn default_policy() -> Policy {
     Policy::AllowAll
+}
+
+fn default_for_lane(lane: Lane) -> Policy {
+    match lane {
+        Lane::Task => default_policy(),
+        Lane::Session => Policy::AllowList {
+            patterns: ["read", "search", "list", "rumi_task", "rumi_executor"]
+                .map(str::to_owned)
+                .into(),
+            shell: None,
+        },
+    }
 }
 
 /// 给人或日志看的当前策略，一行中文。
@@ -145,17 +178,16 @@ pub fn describe(policy: &Policy) -> String {
     }
 }
 
-/// 读 `{data}/permissions.json`。目录还没定、或文件不存在：全部放行。
-/// 合并文件里的 `permissions` 节优先，`load` 里先试它。
+/// 合并配置优先，再读独立文件。缺省保留任务能力，会话使用安全默认名单。
 pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
     let Some(dir) = dir else {
-        return default_policy();
+        return default_for_lane(lane);
     };
     // 合并文件里的 permissions 节优先；没有这一节才读单独的 permissions.json。
     if let Some(value) = crate::config::section(dir, "permissions", FILE_NAME) {
         return section_policy(&value, lane);
     }
-    load_file(&dir.join(FILE_NAME))
+    load_file(&dir.join(FILE_NAME), lane)
 }
 
 /// 读路径工具（read/search/list）的额外根目录配置。
@@ -260,9 +292,9 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
     parse_allow(allow, root.get("shell"))
 }
 
-pub fn load_file(path: &Path) -> Policy {
+fn load_file(path: &Path, lane: Lane) -> Policy {
     match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_policy(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_for_lane(lane),
         Err(e) => Policy::Broken {
             message: format!("打不开：{e}"),
         },
@@ -273,7 +305,7 @@ pub fn load_file(path: &Path) -> Policy {
             message: "文件超过 64 KiB".into(),
         },
         Ok(_) => match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_policy(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_for_lane(lane),
             Err(e) => Policy::Broken {
                 message: format!("打不开：{e}"),
             },
@@ -917,15 +949,16 @@ fn request_objects(value: &Value) -> Vec<&Value> {
     out
 }
 
-pub(crate) fn is_custom_tool_request(request: &Value, name: &str) -> bool {
-    request_objects(request).into_iter().any(|value| {
-        let Some(map) = value.as_object() else {
-            return false;
-        };
-        field(map, "toolName") == Some(name)
-            && field(map, "serverName").is_none()
-            && field(map, "mcpToolName").is_none()
-            && field(map, "kind") == Some("custom-tool")
+pub(crate) fn custom_tool_name(request: &Value) -> Option<&str> {
+    request_objects(request).into_iter().find_map(|value| {
+        let map = value.as_object()?;
+        if field(map, "kind") != Some("custom-tool")
+            || field(map, "serverName").is_some()
+            || field(map, "mcpToolName").is_some()
+        {
+            return None;
+        }
+        field(map, "toolName")
     })
 }
 
@@ -1077,10 +1110,10 @@ mod tests {
             _ => panic!("期望读合并文件的 permissions 节"),
         }
         let empty = temp_dir("empty");
-        assert!(matches!(
-            load(Some(&empty), Lane::Session),
-            Policy::AllowAll
-        ));
+        let session = load(Some(&empty), Lane::Session);
+        assert!(session.allow("read") && session.allow("rumi_task"));
+        assert!(!session.allow("edit") && !session.allow("shell") && !session.allow("rumi_note"));
+        assert_eq!(load(Some(&empty), Lane::Task), Policy::AllowAll);
         std::fs::write(
             dir.join("rumi.config.json"),
             r#"{"permissions":{"allow":"不是数组"}}"#,
@@ -1125,6 +1158,19 @@ mod tests {
         std::fs::write(&path, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
         assert!(matches!(read(Lane::Task), Policy::Broken { .. }));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mcp_catalogs_are_queried_only_for_potentially_authorized_servers() {
+        let session = resolve_lane_policy(
+            &json!({"session":{"allow":["rumi_note", "mcp/office/read_*"]},"task":{"allow":["mcp"]}}),
+            Lane::Session,
+        );
+        assert!(session.may_allow_mcp_server("office"));
+        assert!(!session.may_allow_mcp_server("other"));
+        assert!(session.allow("mcp/office/read_doc"));
+        assert!(!session.allow("mcp/office/write_doc"));
+        assert!(!default_for_lane(Lane::Session).may_allow_mcp_server("office"));
     }
 
     #[test]

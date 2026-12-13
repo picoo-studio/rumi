@@ -13,7 +13,7 @@ use rig_rmcp::rmcp::{RoleClient, ServiceExt};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::Deserialize;
 
-use crate::security::perm::{Lane, PermissionPolicy};
+use crate::security::perm::{self, PermissionPolicy, Policy};
 
 type CatalogCache = tokio::sync::Mutex<HashMap<(String, ServerConfig), Catalog>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
@@ -115,11 +115,10 @@ fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Du
     }
 }
 
-pub(crate) async fn load(config: Option<&str>) -> Loaded {
+pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
     let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
         return Loaded::default();
     };
-    let policy = crate::security::perm::load(crate::data_dir(), Lane::Task);
     let cache = CACHE.get_or_init(CatalogCache::default);
     let mut loaded = Loaded::default();
     let parsed: McpConfig = match serde_json::from_str(config) {
@@ -133,12 +132,12 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
     };
     let mut used_names = HashSet::new();
     for (server, cfg) in parsed.servers {
-        if cfg.is_disabled() {
+        if cfg.is_disabled() || !policy.may_allow_mcp_server(&server) {
             continue;
         }
         let key = (server, cfg);
         match catalog(cache, &key, fetch_catalog).await {
-            Ok(catalog) => loaded.admit(&key.0, &key.1, &policy, &mut used_names, catalog.tools),
+            Ok(catalog) => loaded.admit(&key.0, &key.1, policy, &mut used_names, catalog.tools),
             Err(error) => loaded
                 .warnings
                 .push(format!("rig-rmcp 连接 {} 失败：{error}", key.0)),
@@ -215,7 +214,9 @@ impl Loaded {
                 continue;
             }
             let key = format!("mcp/{server}/{mcp_name}");
-            if !policy.allow("mcp") && !policy.allow(&key) {
+            if perm::legacy_aide_mcp_tool(&mcp_name).is_some()
+                || !policy.allow("mcp") && !policy.allow(&key)
+            {
                 continue;
             }
             if ToolName::new(tool.name().to_string()).is_err() {
