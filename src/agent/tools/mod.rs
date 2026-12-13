@@ -22,7 +22,7 @@ use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::security::perm::{Lane, PermissionPolicy};
@@ -299,23 +299,19 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
             .denial
             .is_none()
     );
-    let branches = schema["oneOf"].as_array().unwrap();
-    let actions: Vec<_> = branches
-        .iter()
-        .flat_map(|branch| branch["properties"]["action"]["enum"].as_array().unwrap())
-        .map(|action| action.as_str().unwrap())
-        .collect();
-    assert_eq!(actions, ["create", "show", "wait", "verify"]);
-    assert!(
-        branches[0]["properties"]["dispatch"]["properties"]["output"]["properties"]
-            .get("store_session")
-            .is_none()
+    let fields = &schema["properties"];
+    assert_eq!(
+        fields["action"]["enum"],
+        json!(["create", "show", "wait", "verify"])
     );
-    assert!(branches[2]["properties"].get("receipt").is_none());
-    assert!(branches[3]["required"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("receipt")));
+    assert!(fields["dispatch"]["properties"]["output"]["properties"]
+        .get("store_session")
+        .is_none());
+    for field in ["from", "to", "priority", "resources"] {
+        assert!(fields.get(field).is_none(), "{field} is legacy-only");
+    }
+    let bytes = schema.to_string().len();
+    assert!(bytes <= 2_300, "task schema exceeds 2300 bytes: {bytes}");
 }
 
 #[cfg(test)]

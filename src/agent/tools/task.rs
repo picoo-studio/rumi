@@ -231,23 +231,53 @@ impl Tool for Task {
     }
 
     fn parameters(&self) -> Value {
-        let fields = task_fields();
-        action_schema([
-            action_branch(
-                &fields,
-                &["create"],
-                &["text", "assignee_bot", "dispatch", "acceptance"],
-                &["priority", "resources", "depends_on", "to", "from"],
-            ),
-            action_branch(&fields, &["show"], &["task_id"], &["detail", "offset"]),
-            action_branch(&fields, &["wait"], &["task_id"], &[]),
-            action_branch(
-                &fields,
-                &["verify"],
-                &["task_id", "acceptance_result", "receipt"],
-                &["from"],
-            ),
-        ])
+        json!({
+            "type":"object","additionalProperties":false,"required":["action"],
+            "properties":{
+                "action":{
+                    "type":"string","enum":["create","show","wait","verify"],
+                    "description":"create 需 text、assignee_bot、dispatch、acceptance；show/wait 需 task_id；verify 需 task_id、receipt、acceptance_result。"
+                },
+                "task_id":{"type":"string"},
+                "text":{"type":"string","description":"任务正文"},
+                "assignee_bot":{"type":"string","description":"执行器；Copilot CLI 用 copilot"},
+                "depends_on":{"type":"array","items":{"type":"string"},"description":"create 可选前置卡号"},
+                "dispatch":{
+                    "type":"object","additionalProperties":false,"required":["input","output"],
+                    "description":"只填输入版本与产物坐标，不指定执行手段",
+                    "properties":{
+                        "executor":{"type":"string","enum":["aide"],"description":"仅明确交 AIDE 时填"},
+                        "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
+                            "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
+                        "output":{"type":"object","additionalProperties":false,"required":["reference","subject"],
+                            "properties":{"reference":{"type":"string"},"subject":{"type":"string"}}}
+                    }
+                },
+                "acceptance":{"type":"array","minItems":1,"items":{"type":"string"},"description":"可核对的通过条件"},
+                "detail":{
+                    "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],
+                    "description":"仅 show；省略返回摘要"
+                },
+                "offset":{"type":"integer","minimum":0,"description":"show 续页用 next_offset"},
+                "receipt":{
+                    "type":"object","additionalProperties":false,"required":["dispatch_id","receipt_id"],
+                    "description":"原样复制 show 的 delivery_state.receipt",
+                    "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
+                },
+                "acceptance_result":{
+                    "type":"array","description":"原样复制验收项 text，evidence 填可回读证据；补验按 verification_return",
+                    "items":{
+                        "type":"object","additionalProperties":false,"required":["text","result","evidence"],
+                        "properties":{
+                            "text":{"type":"string"},
+                            "result":{"type":"string","enum":["pass","fail","unverified"]},
+                            "evidence":{"type":"string"},
+                            "step":{"type":"integer","minimum":0,"description":"步骤号；无步骤省略或填 0"}
+                        }
+                    }
+                }
+            }
+        })
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
@@ -258,88 +288,6 @@ impl Tool for Task {
         // Only narrow the advertised schema; older sessions still send every action here.
         execute(&tool_data_dir(), args, task_ctx)
     }
-}
-
-fn action_schema(branches: impl IntoIterator<Item = Value>) -> Value {
-    json!({"type": "object", "oneOf": branches.into_iter().collect::<Vec<_>>()})
-}
-
-fn action_branch(fields: &Value, actions: &[&str], required: &[&str], optional: &[&str]) -> Value {
-    let mut properties = serde_json::Map::new();
-    properties.insert("action".into(), json!({"type":"string","enum":actions}));
-    for &field in required.iter().chain(optional) {
-        properties.insert(
-            field.into(),
-            fields
-                .get(field)
-                .unwrap_or_else(|| panic!("缺少任务参数 {field}"))
-                .clone(),
-        );
-    }
-    let required: Vec<_> = std::iter::once("action")
-        .chain(required.iter().copied())
-        .collect();
-    json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
-}
-
-fn task_fields() -> Value {
-    let mut fields = json!({
-            "task_id":{"type":"string","description":"任务 ID"},
-            "detail":{"type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],"description":"仅 show：默认返回短摘要；按指定字段分页读原文或历史"},
-            "offset":{"type":"integer","minimum":0,"description":"仅 show 且带 detail 时使用：首段省略，续读用回执的 next_offset"},
-            "text":{"type":"string","description":"任务正文"},
-            "assignee_bot":{"type":"string","description":"按任务路由选择执行器；Copilot CLI 用 copilot"},
-            "to":{"type":"string","description":"可选私信目标"},
-            "priority":{"type":"integer","description":"任务优先级"},
-            "resources":{"type":"array","items":{"type":"string"},"description":"关联资源"},
-            "depends_on":{"type":"array","items":{"type":"string"},"description":"前置任务"},
-            "from":{"type":"string","description":"代操作人，通常省略"}
-    });
-    fields["acceptance"] = json!({
-        "type":"array",
-        "description":"至少一条可核对判据，不接受「已完成」这类空话",
-        "minItems":1,
-        "items":{"type":"string"}
-    });
-    fields["acceptance_result"] = json!({
-        "type":"array",
-        "description":"verify 必填；text 原样复制验收项原文，evidence 填可回读证据；退回补验按 verification_return",
-        "items":{
-            "type":"object","additionalProperties":false,
-            "properties":{
-                "text":{"type":"string","description":"验收项原文"},
-                "result":{"type":"string","enum":["pass","fail","unverified"]},
-                "evidence":{"type":"string","description":"验收证据"},
-                "step":{"type":"integer","minimum":0,"description":"对应步骤号；卡片还没有步骤时省略或填 0，按任务级验收落结论"}
-            },
-            "required":["text","result","evidence"]
-        }
-    });
-    fields["dispatch"] = json!({
-        "type":"object","additionalProperties":false,
-        "description":"create 必填；只写输入版本与产物坐标，不写命令、工具、方案、重试",
-        "required":["input","output"],
-        "properties":{
-            "executor":{"type":"string","enum":["aide"],"description":"仅明确交给 AIDE 执行的卡使用；不填仍走原执行器"},
-            "input":{"type":"object","additionalProperties":false,
-                "required":["reference","version"],
-                "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
-            "output":{"type":"object","additionalProperties":false,
-                "required":["reference","subject"],
-                "properties":{
-                    "reference":{"type":"string"},
-                    "subject":{"type":"string","description":"核对的行、条目或字段"}
-                }
-            }
-        }
-    });
-    fields["receipt"] = json!({
-        "type":"object","additionalProperties":false,
-        "description":"verify 必填，原样复制 show 的 delivery_state.receipt",
-        "required":["dispatch_id","receipt_id"],
-        "properties":{"dispatch_id":{"type":"string"},"receipt_id":{"type":"string"}}
-    });
-    fields
 }
 
 fn tool_data_dir() -> PathBuf {

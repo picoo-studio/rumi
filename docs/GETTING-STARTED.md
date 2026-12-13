@@ -486,7 +486,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 
 | 工具 | 管什么 |
 |---|---|
-| `rumi_task` | 主链路：`create`、`show`、`wait`、`verify`；每个动作只声明自身参数 |
+| `rumi_task` | 主链路：`create`、`show`、`wait`、`verify`；共用精简参数表，按动作填对应字段 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_bot` | bot 身份、职责和规则范围 |
@@ -500,7 +500,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 | **会话 lane**（chat／foreground） | Rig 按权限开放任务工具；普通聊天还可 `read`／`search`／`list`。Copilot 对话不下发工具 | 无 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话通过 `rumi_task` 提交的找卡与控制请求仍兼容；历史卡和回执无需迁移。
+任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
 
 会话仍会压缩上下文，不再按时长自动转卡。需要执行时显式建卡；要换执行者就在原卡发 `/reassign`。旧自动复审不再派发，历史回执保留；补验走原卡。Copilot 工具桥使用 v3，不再处理 v2 `tool.call`。旧 `rumi_bot` 会话与消息不再读写，不删除存量文件。
 
