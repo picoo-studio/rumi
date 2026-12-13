@@ -908,40 +908,13 @@ fn auto_spawned_hub_launch(port: u16) -> HubLaunch {
     }
 }
 
-fn spawn_stderr_path(data: &Path) -> PathBuf {
-    data.join(format!("hub-spawn-{}.stderr", std::process::id()))
-}
-
-fn read_spawn_stderr_tail(path: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return String::new();
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    const MAX: usize = 2048;
-    if trimmed.len() <= MAX {
-        return trimmed.to_string();
-    }
-    let mut start = trimmed.len() - MAX;
-    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("…{}", &trimmed[start..])
-}
-
-fn hub_start_fail_msg(status: impl std::fmt::Display, stderr_path: &Path) -> String {
-    let detail = read_spawn_stderr_tail(stderr_path);
-    if detail.is_empty() {
-        format!("hub 启动失败: {status}")
-    } else {
-        format!("hub 启动失败: {status}: {detail}")
-    }
-}
-
+const HUB_OUTPUT_LOG: &str = "hub.stdout.log";
 const HUB_START_TIMEOUT: Duration = Duration::from_secs(30);
 const HUB_START_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn hub_start_fail_msg(status: std::process::ExitStatus, log_path: &Path) -> String {
+    format!("hub 启动失败: {status}，日志：{}", log_path.display())
+}
 
 async fn wait_for_hub_ready<F>(mut probe: impl FnMut() -> F) -> Result<bool, String>
 where
@@ -968,15 +941,15 @@ async fn start_and_wait(
     data: &Path,
     launch: &HubLaunch,
 ) -> Result<(), String> {
-    let stderr_path = spawn_stderr_path(data);
-    let mut child = spawn_serve(token, data, launch, &stderr_path)?;
+    let log_path = data.join(HUB_OUTPUT_LOG);
+    let mut child = spawn_serve(token, data, launch, &log_path)?;
     let pid = child.id();
     let ready = wait_for_hub_ready(|| {
         let status = child.try_wait();
-        let stderr_path = stderr_path.as_path();
+        let log_path = log_path.as_path();
         async move {
             if let Some(status) = status.map_err(|e| format!("检查 hub 失败: {e}"))? {
-                return Err(hub_start_fail_msg(status, stderr_path));
+                return Err(hub_start_fail_msg(status, log_path));
             }
             Ok(read_hub_meta(data).is_some_and(|meta| meta.pid == pid)
                 && can_connect(host, launch.port).await)
@@ -990,23 +963,50 @@ async fn start_and_wait(
         .try_wait()
         .map_err(|e| format!("检查 hub 失败: {e}"))?
     {
-        return Err(hub_start_fail_msg(status, &stderr_path));
+        return Err(hub_start_fail_msg(status, &log_path));
     }
-    let detail = read_spawn_stderr_tail(&stderr_path);
-    let message = format!(
+    Err(format!(
         "hub 启动等待超时（{} 秒，PID {pid} 尚未就绪），日志：{}",
         HUB_START_TIMEOUT.as_secs(),
-        stderr_path.display()
-    );
-    if detail.is_empty() {
-        return Err(message);
-    }
-    Err(format!("{message}：{detail}"))
+        log_path.display()
+    ))
 }
 
 #[cfg(test)]
 mod hub_start_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_hub_appends_both_streams_to_one_log() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-hub-output-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(
+            data.join("serve"),
+            "printf 'stdout\\n'; printf 'stderr\\n' >&2",
+        )
+        .unwrap();
+        let log_path = data.join(HUB_OUTPUT_LOG);
+        std::fs::write(&log_path, "previous\n").unwrap();
+        let mut cmd = serve_command(
+            Path::new("/bin/sh"),
+            "",
+            &data,
+            &auto_spawned_hub_launch(0),
+            &log_path,
+        )
+        .unwrap();
+        assert!(cmd.current_dir(&data).status().unwrap().success());
+        let output = std::fs::read_to_string(log_path).unwrap();
+        let files = std::fs::read_dir(&data).unwrap().count();
+        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(output, "previous\nstdout\nstderr\n");
+        assert_eq!(files, 3);
+    }
 
     #[tokio::test]
     async fn hub_readiness_allows_slow_start() {
@@ -1310,10 +1310,10 @@ fn spawn_serve(
     token: &str,
     data: &Path,
     launch: &HubLaunch,
-    stderr_path: &Path,
+    log_path: &Path,
 ) -> Result<std::process::Child, String> {
     let exe = hub_spawn_exe()?;
-    let mut cmd = serve_command(&exe, token, data, launch, stderr_path)?;
+    let mut cmd = serve_command(&exe, token, data, launch, log_path)?;
     cmd.spawn().map_err(|e| format!("起 hub 失败: {e}"))
 }
 
@@ -1322,7 +1322,7 @@ fn serve_command(
     token: &str,
     data: &Path,
     launch: &HubLaunch,
-    stderr_path: &Path,
+    log_path: &Path,
 ) -> Result<Command, String> {
     std::fs::create_dir_all(data).map_err(|e| format!("创建 hub 数据目录失败: {e}"))?;
     let token_file = data.join("hub.token");
@@ -1344,16 +1344,14 @@ fn serve_command(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("保存 hub 口令文件失败: {e}"));
     }
-    let stderr_file = std::fs::OpenOptions::new()
+    let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(stderr_path)
-        .map_err(|e| format!("起 hub 失败: 打不开 stderr 日志: {e}"))?;
-    let stdout_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data.join("hub.stdout.log"))
-        .map_err(|e| format!("起 hub 失败: 打不开 stdout 日志: {e}"))?;
+        .open(log_path)
+        .map_err(|e| format!("起 hub 失败: 打不开日志: {e}"))?;
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|e| format!("起 hub 失败: 无法共享日志: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .arg("--port")
@@ -1369,7 +1367,7 @@ fn serve_command(
     }
     cmd.arg("--token-file").arg(&token_file);
     cmd.stdin(std::process::Stdio::null())
-        .stdout(stdout_file)
+        .stdout(log_file)
         .stderr(stderr_file);
     #[cfg(unix)]
     {
