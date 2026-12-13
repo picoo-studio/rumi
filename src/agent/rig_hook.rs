@@ -1,10 +1,7 @@
 //! Rig 循环的可观测性：房间步骤、轮次日志，以及工具返回截断。
 
 use std::collections::HashMap;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rig_agent::agent::{
@@ -50,33 +47,38 @@ enum PendingKind {
     Tool { turn: usize, arg_bytes: usize },
 }
 
-pub(crate) struct ObservabilityHook {
+#[derive(Default)]
+pub(super) struct HandoffBatch {
+    pub(super) ids: Vec<String>,
+    requested: bool,
+    needs_reply: bool,
+}
+
+pub(super) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
     /// 只有任务 lane 的 `rumi_plan` 会发 `Ev::Plan` 让 hub 写卡。
     plan_to_hub: bool,
     receipt_review: bool,
-    handoff_ids: Option<Arc<Mutex<Vec<String>>>>,
-    batch_needs_reply: AtomicBool,
+    handoff: Option<Arc<Mutex<HandoffBatch>>>,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
 
 impl ObservabilityHook {
-    pub(crate) fn new(
+    pub(super) fn new(
         tx: mpsc::Sender<Ev>,
         rec: Option<Arc<Rec>>,
         plan_to_hub: bool,
         receipt_review: bool,
-        handoff_ids: Option<Arc<Mutex<Vec<String>>>>,
+        handoff: Option<Arc<Mutex<HandoffBatch>>>,
     ) -> Self {
         Self {
             tx,
             rec,
             plan_to_hub,
             receipt_review,
-            handoff_ids,
-            batch_needs_reply: AtomicBool::new(false),
+            handoff,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -107,13 +109,14 @@ impl AgentHook for ObservabilityHook {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        if let Some(ids) = &self.handoff_ids {
-            let mut ids = ids.lock().unwrap();
-            if self.batch_needs_reply.swap(false, Ordering::Relaxed) {
-                ids.clear();
-            } else if !ids.is_empty() {
+        if let Some(handoff) = &self.handoff {
+            let mut batch = handoff.lock().unwrap();
+            if batch.requested && !batch.needs_reply {
+                batch.ids.sort_unstable();
+                batch.ids.dedup();
                 return CompletionCallAction::Stop(HANDOFF_STOP.into());
             }
+            *batch = HandoffBatch::default();
         }
         let prompt_bytes = encoded_len(&event.prompt);
         let history_bytes: usize = event
@@ -234,14 +237,17 @@ impl AgentHook for ObservabilityHook {
                 }
                 let output = event.tool_result().map(|result| result.output());
                 let raw = tool_output_text(event);
-                if let Some(ids) = &self.handoff_ids {
+                if let Some(handoff) = &self.handoff {
                     let candidate = (!failed && super::tools::task::is_task_tool(name))
                         .then(|| super::tools::task::handoff_candidate(args, &raw))
                         .flatten();
+                    let mut batch = handoff.lock().unwrap();
                     match candidate {
-                        Some((id, true)) => ids.lock().unwrap().push(id),
-                        Some((_, false)) => {}
-                        None => self.batch_needs_reply.store(true, Ordering::Relaxed),
+                        Some((id, requested)) => {
+                            batch.ids.push(id);
+                            batch.requested |= requested;
+                        }
+                        None => batch.needs_reply = true,
                     }
                 }
                 let original_bytes = raw.len();

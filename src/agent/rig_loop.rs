@@ -244,8 +244,11 @@ pub(crate) async fn run(
             preamble.push_str(hint);
         }
         preamble.push_str(&deferred_tools_block(&deferred));
-        let handoff_ids = matches!(opts.kind, "chat" | "foreground")
-            .then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+        let handoff_batch = matches!(opts.kind, "chat" | "foreground").then(|| {
+            Arc::new(std::sync::Mutex::new(
+                super::rig_hook::HandoffBatch::default(),
+            ))
+        });
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
@@ -256,7 +259,7 @@ pub(crate) async fn run(
                 opts.rec.clone(),
                 !crate::agent::tools::is_session_lane(opts.kind),
                 opts.kind == super::llm::RECEIPT_REVIEW,
-                handoff_ids.clone(),
+                handoff_batch.clone(),
             ))
             .build();
 
@@ -337,10 +340,11 @@ pub(crate) async fn run(
                 return Ok(answer);
             }
             Err(error) => {
-                let handoff = handoff_ids.as_ref().and_then(|ids| {
-                    let ids = ids.lock().unwrap();
-                    (!ids.is_empty() && error.to_string().contains(super::rig_hook::HANDOFF_STOP))
-                        .then(|| ids.join("、"))
+                let handoff = handoff_batch.as_ref().and_then(|batch| {
+                    let batch = batch.lock().unwrap();
+                    (!batch.ids.is_empty()
+                        && error.to_string().contains(super::rig_hook::HANDOFF_STOP))
+                    .then(|| batch.ids.join("、"))
                 });
                 if let Some(ids) = handoff {
                     let receipt = crate::ledger::task::session_handoff_reply(&ids);
@@ -576,6 +580,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_includes_every_new_card_in_the_batch() {
+        assert_handoff_batch(Some(("created", "card-2"))).await;
+    }
+
+    #[tokio::test]
     async fn handoff_does_not_hide_a_failed_sibling_tool_call() {
         assert_handoff_batch(Some(("fail", "fixture create rejected"))).await;
     }
@@ -587,8 +596,9 @@ mod tests {
     }
 
     async fn assert_handoff_batch(sibling: Option<(&str, &str)>) {
+        let second_create = sibling.is_some_and(|(mode, _)| mode == "created");
         let sibling = sibling.map(|(mode, result)| (mode.to_owned(), result.to_owned()));
-        let has_sibling = sibling.is_some();
+        let needs_reply = sibling.is_some() && !second_create;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -639,6 +649,7 @@ mod tests {
                         ));
                     }
                     let result = match args["text"].as_str() {
+                        Some("created") => r#"{"phase":"created","task_id":"card-2"}"#,
                         Some("duplicate") => r#"{"phase":"duplicate","task_id":"existing-card"}"#,
                         Some("wait") => {
                             r#"{"phase":"created","task_id":"card-2","observation":{"delivery_result":"actual-delivery"}}"#
@@ -650,7 +661,9 @@ mod tests {
             },
         );
         let (tx, mut rx) = mpsc::channel(64);
-        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let batch = Arc::new(std::sync::Mutex::new(
+            super::super::rig_hook::HandoffBatch::default(),
+        ));
         let agent = AgentBuilder::new(model)
             .dynamic_tools(vec![tool])
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
@@ -658,12 +671,12 @@ mod tests {
                 None,
                 false,
                 false,
-                Some(ids.clone()),
+                Some(batch.clone()),
             ))
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;
         server.abort();
-        if has_sibling {
+        if needs_reply {
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(calls.load(Ordering::Relaxed), 2);
         } else {
@@ -676,7 +689,12 @@ mod tests {
                     .contains(super::super::rig_hook::HANDOFF_STOP),
                 "{error}"
             );
-            assert_eq!(*ids.lock().unwrap(), ["card-1"]);
+            let expected = if second_create {
+                vec!["card-1", "card-2"]
+            } else {
+                vec!["card-1"]
+            };
+            assert_eq!(batch.lock().unwrap().ids, expected);
             assert_eq!(calls.load(Ordering::Relaxed), 1);
         }
         let events = std::iter::from_fn(|| rx.try_recv().ok());
