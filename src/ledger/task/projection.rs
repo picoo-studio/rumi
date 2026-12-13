@@ -53,10 +53,21 @@ pub fn list_open(data: &Path) -> Vec<TaskRecord> {
 /// 单卡读取按盘上时间戳回读：外部进程落终态后同进程的 `show` 立刻能看到，
 /// 不必等后台刷新；只读，不回灌缓存。
 pub fn projected(data: &Path, id: &str) -> Option<TaskRecord> {
+    projected_if(data, id, |_| true)
+}
+
+pub(crate) fn projected_if(
+    data: &Path,
+    id: &str,
+    include: impl FnOnce(&TaskRecord) -> bool,
+) -> Option<TaskRecord> {
     if !safe(id) {
         return None;
     }
     let record = ledger::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id))?;
+    if !include(&record) {
+        return None;
+    }
     project_records(data, vec![record], None).pop()
 }
 
@@ -323,6 +334,12 @@ mod tests {
         assert_eq!(card.job_id, "follow-up");
         assert_eq!(card.status, board.iter().find(|row| row.id == card.id).unwrap().status);
         assert_eq!(projected(&data, "card-a").unwrap().status, TaskStatus::Failed);
+        let is_running = |snapshot: &TaskRecord| snapshot.status == TaskStatus::Running;
+        assert_eq!(
+            projected_if(&data, "card-a", is_running).unwrap().status,
+            TaskStatus::Failed
+        );
+        assert!(projected_if(&data, "card-a", |snapshot| !is_running(snapshot)).is_none());
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

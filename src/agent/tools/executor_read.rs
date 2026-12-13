@@ -211,8 +211,7 @@ fn resolve_task_record(
         return Err("task_id 不能为空".into());
     }
     let id = crate::task_ops::resolve_task_id(data, task_id).ok_or(DENIED)?;
-    task::projected(data, &id)
-        .filter(|record| access.can_read(record))
+    task::projected_if(data, &id, |record| access.can_read(record))
         .ok_or_else(|| DENIED.to_string())
         .map(Some)
 }
