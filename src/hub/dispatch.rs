@@ -690,6 +690,7 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.chat = true;
         flags.submission_id = submission_id;
+        flags.defer_schedule = automatic;
         let prompt = format!(
             "{}只读复核任务 {id} 的回执 {}",
             if automatic { "自动" } else { "手动" },
@@ -4943,6 +4944,60 @@ mod relay_record_tests {
         }
     }
 
+    #[test]
+    fn manual_verification_dispatches_downstream_without_another_event() {
+        use crate::{agent::tools::task::TaskToolRequest, ledger::task};
+        use rumi_core::protocol::AcceptanceResult;
+
+        let mut inner = scratch_inner("verify-releases-dependency");
+        inner
+            .clients
+            .insert("copilot".into(), super::super::outbox::Outbox::new());
+        inner.agents.insert("copilot".into());
+        let parent = create(&mut inner, "核对前置文档", None);
+        let parent = parent["task_id"].as_str().unwrap();
+        inner.jobs.get_mut(parent).unwrap().life = Life::Inflight;
+        inner.finish_inflight(HUB_CHAT_HOST, parent, Phase::Done, "执行回执".into(), None);
+        let delivered = task::load(&inner.data, parent).unwrap();
+        assert_eq!(delivered.status, task::TaskStatus::Blocked);
+
+        let child = inner
+            .task_tool_local(TaskToolRequest::Create {
+                text: "只在前卡通过后读取下一份文档".into(),
+                runner: "copilot".into(),
+                to: None,
+                priority: 0,
+                resources: vec![],
+                depends_on: vec![parent.into()],
+                from: "smc".into(),
+                acceptance: vec!["回读文档原文".into()],
+                dispatch: test_dispatch(),
+            })
+            .unwrap();
+        let child = child["task_id"].as_str().unwrap();
+        inner.scheduling = false;
+        inner.schedule();
+        assert!(inner.jobs[child].life == Life::Queued);
+        assert!(inner.verify_task("smc", parent, vec![], None).is_err());
+        assert!(inner.jobs[child].life == Life::Queued);
+        let accepted = inner
+            .verify_task(
+                "smc",
+                parent,
+                vec![AcceptanceResult {
+                    text: "回读常量原文".into(),
+                    result: "pass".into(),
+                    evidence: "独立回读夹具，原文一致".into(),
+                    step: 0,
+                }],
+                delivered.receipt_ref(),
+            )
+            .unwrap();
+        assert_eq!(accepted.status, task::TaskStatus::Done);
+        assert!(inner.jobs[child].life == Life::Inflight);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool) {
         use crate::ledger::task::{self, TaskStatus};
         let mut inner = scratch_inner("card-receipt-recheck");
@@ -6496,6 +6551,66 @@ mod relay_record_tests {
     }
 
     #[test]
+    #[ignore]
+    fn measure_structured_dependency_dispatch() {
+        use crate::{agent::tools::task::TaskToolRequest, ledger::task};
+        use std::time::Instant;
+
+        let mut inner = scratch_inner("structured-dispatch-bench");
+        for i in 0..1000 {
+            let id = format!("fixture-{i}");
+            task::save(
+                &inner.data,
+                &task::TaskRecord {
+                    id: id.clone(),
+                    dispatch_id: id,
+                    scope: "room".into(),
+                    runner: "rumi".into(),
+                    goal: "历史任务的正文。".repeat(64),
+                    original_request: "历史任务的正文。".repeat(64),
+                    delivery_result: "历史回执。".repeat(128),
+                    source: task::TaskSource {
+                        from: "smc".into(),
+                        ..Default::default()
+                    },
+                    status: if i == 0 {
+                        task::TaskStatus::Paused
+                    } else {
+                        task::TaskStatus::Done
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        crate::ledger::enable_cache(&inner.data);
+        inner.scheduling = false;
+        let start = Instant::now();
+        for i in 0..25 {
+            let out = inner
+                .task_tool_local(TaskToolRequest::Create {
+                    text: format!("读取当前夹具第 {i} 行"),
+                    runner: "rumi".into(),
+                    to: None,
+                    priority: 0,
+                    resources: vec![],
+                    depends_on: vec!["fixture-0".into()],
+                    from: "smc".into(),
+                    acceptance: vec!["回读夹具原文".into()],
+                    dispatch: test_dispatch(),
+                })
+                .unwrap();
+            assert_eq!(out["phase"], "created");
+        }
+        assert!(inner.jobs.values().all(|job| job.life == Life::Queued));
+        eprintln!(
+            "25 structured creates + scheduling, 1000 historical cards: {:?}",
+            start.elapsed()
+        );
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn tool_create_returns_duplicate_receipt_with_duplicate_of() {
         let mut inner = scratch_inner("tool-create-duplicate-receipt");
         let first = create(&mut inner, "60 秒内重复提交这段正文", None);
@@ -6583,6 +6698,56 @@ mod relay_record_tests {
             assert!(original.depends_on.is_empty());
             std::fs::remove_dir_all(&inner.data).unwrap();
         }
+    }
+
+    #[test]
+    fn dependency_lookup_preserves_visibility_and_checks_transitive_edges() {
+        use crate::ledger::task;
+
+        let inner = scratch_inner("dependency-lookup");
+        let put = |id: &str, scope: &str, depends_on: &[&str], merged_from: &[&str]| {
+            task::save(
+                &inner.data,
+                &task::TaskRecord {
+                    id: id.into(),
+                    dispatch_id: id.into(),
+                    scope: scope.into(),
+                    runner: "copilot".into(),
+                    goal: "核对文档".into(),
+                    source: task::TaskSource {
+                        from: "owner".into(),
+                        ..Default::default()
+                    },
+                    depends_on: depends_on.iter().map(|id| (*id).into()).collect(),
+                    merged_from: merged_from.iter().map(|id| (*id).into()).collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        put("private", "dm", &[], &[]);
+        put("public", "room", &["private"], &[]);
+        put("absorbed", "room", &[], &[]);
+        put("merge", "room", &[], &["absorbed"]);
+        put("cycle", "room", &["cycle"], &[]);
+        crate::ledger::enable_cache(&inner.data);
+        assert_eq!(
+            inner
+                .validate_dependencies("owner", "", vec!["public".into(), "public".into()])
+                .unwrap(),
+            ["public"]
+        );
+        for id in ["public", "absorbed", "missing"] {
+            let error = inner
+                .validate_dependencies("guest", "", vec![id.into()])
+                .unwrap_err();
+            assert!(error.contains("不存在或不可见"), "{id}: {error}");
+        }
+        assert!(inner
+            .validate_dependencies("guest", "", vec!["cycle".into()])
+            .unwrap_err()
+            .contains("形成循环"));
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     /// 用户手打的 `Talk` 仍照旧落库，正文与 tag 与改动前一致。

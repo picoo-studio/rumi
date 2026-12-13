@@ -31,7 +31,11 @@ pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String>
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
 /// 终态复用任务视图投影；读取不改写快照。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
-    let mut records = list_in_repo(data, None);
+    project_list(data, snapshots(data))
+}
+
+pub(crate) fn project_list(data: &Path, records: Vec<TaskRecord>) -> Vec<TaskRecord> {
+    let mut records = project_records(data, records, None);
     for record in &mut records {
         project_dependency(data, record);
     }
@@ -282,6 +286,37 @@ pub fn view(
     person: &str,
 ) -> Vec<rumi_core::protocol::Task> {
     view_in_repo(data, rows, Some(person), None, None)
+}
+
+pub(crate) fn dependencies_visible(
+    data: &Path,
+    person: &str,
+    ids: &std::collections::HashSet<String>,
+    needs_board: bool,
+) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    // Modern room cards have their own board row. Preserve the legacy/DM
+    // origin rules and the board's merge-source exclusion.
+    if !needs_board {
+        let blocks = |record: &TaskRecord| record.merged_from.iter().any(|id| ids.contains(id));
+        if let Some(hidden) =
+            ledger::cache::with(data, |state| state.records.values().any(blocks))
+        {
+            return !hidden;
+        }
+    }
+    let rows = ledger::query(
+        data,
+        &ledger::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    let visible: std::collections::HashSet<_> =
+        view(data, &rows, person).into_iter().map(|task| task.id).collect();
+    ids.is_subset(&visible)
 }
 
 /// 变更动作用的任务查找：默认视图 + 软删卡按记录投影补进来。

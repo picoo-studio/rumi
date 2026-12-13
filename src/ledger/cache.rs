@@ -90,6 +90,15 @@ pub(super) fn with<T>(data: &Path, f: impl FnOnce(&mut State) -> T) -> Option<T>
 }
 
 impl State {
+    pub(super) fn row_or_snapshot(&self, id: &str) -> Option<JobRecord> {
+        self.rows.get(id).cloned().or_else(|| {
+            let record = self.records.get(id).filter(|record| !record.deleted)?;
+            Some(super::run::snapshot_root(record.clone(), |job| {
+                self.rows.contains_key(job)
+            }))
+        })
+    }
+
     fn record(&mut self, rec: TaskRecord) {
         self.bytes
             .insert(rec.id.clone(), super::context::measured_bytes(&rec));

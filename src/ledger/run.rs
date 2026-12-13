@@ -143,11 +143,15 @@ pub fn persist_meta(
 
 /// 最近的在前。目录不存在就返回空，不创建。
 pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
-    let mut rows = load_all(data);
     if let Some(id) = q.id.as_deref() {
+        if let Some(row) = super::cache::with(data, |state| state.row_or_snapshot(id)) {
+            return row.into_iter().collect();
+        }
+        let mut rows = load_all(data);
         rows.retain(|row| row.id == id);
         return rows;
     }
+    let mut rows = load_all(data);
     if rows.len() > q.limit {
         rows.truncate(q.limit);
     }
@@ -386,27 +390,34 @@ fn append_snapshot_roots(data: &Path, rows: &mut Vec<JobRecord>) {
         if known.contains(&record.id) {
             continue;
         }
-        // A snapshot-only root anchors its jobs, but is not a newer execution event.
-        let updated_ms = if record.jobs.iter().any(|id| known.contains(id)) {
-            record.created_ms
-        } else {
-            record.updated_ms
-        };
-        rows.push(JobRecord {
-            submission_id: record.source.submission_id,
-            id: record.id,
-            from: record.source.from,
-            runner: record.runner,
-            phase: record.status.as_str().into(),
-            snippet: snippet_of(&record.goal, &record.result),
-            task: record.goal,
-            result: record.result,
-            created_ms: record.created_ms,
-            updated_ms,
-            parent: String::new(),
-            kind: "managed_task".into(),
-            scope: record.scope,
-        });
+        rows.push(snapshot_root(record, |id| known.contains(id)));
+    }
+}
+
+pub(super) fn snapshot_root(
+    record: super::task::TaskRecord,
+    has_job: impl Fn(&str) -> bool,
+) -> JobRecord {
+    // A snapshot-only root anchors its jobs, but is not a newer execution event.
+    let updated_ms = if record.jobs.iter().any(|id| has_job(id)) {
+        record.created_ms
+    } else {
+        record.updated_ms
+    };
+    JobRecord {
+        submission_id: record.source.submission_id,
+        id: record.id,
+        from: record.source.from,
+        runner: record.runner,
+        phase: record.status.as_str().into(),
+        snippet: snippet_of(&record.goal, &record.result),
+        task: record.goal,
+        result: record.result,
+        created_ms: record.created_ms,
+        updated_ms,
+        parent: String::new(),
+        kind: "managed_task".into(),
+        scope: record.scope,
     }
 }
 

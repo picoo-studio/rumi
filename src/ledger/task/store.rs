@@ -511,13 +511,16 @@ pub(in crate::ledger) fn snapshots(data: &Path) -> Vec<TaskRecord> {
     matching(data, |record| !record.deleted)
 }
 
+/// The predicate runs under the ledger cache lock: inspect fields only, no ledger calls.
 pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> Vec<TaskRecord> {
-    // 谓词必须在放锁后执行。缓存是 std Mutex，不可重入；谓词里再调
-    // owner/load（它们会进入 cache::with）会把当前线程卡死。
     if let Some(mut records) = ledger::cache::with(data, |state| {
-        state.records.values().cloned().collect::<Vec<_>>()
+        state
+            .records
+            .values()
+            .filter(|record| predicate(record))
+            .cloned()
+            .collect::<Vec<_>>()
     }) {
-        records.retain(|record| predicate(record));
         records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
         return records;
     }

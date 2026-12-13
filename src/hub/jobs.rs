@@ -1987,49 +1987,45 @@ impl Inner {
         use crate::ledger::task::{self, RequirementUpdate, TaskStatus};
 
         let scope_name = if scope == Scope::Room { "room" } else { "dm" };
-        if let Some(record) = task::matching(&self.data, |record| {
+        let structured = flags.create_spec.is_some();
+        let similar = |record: &crate::ledger::task::TaskRecord| {
+            task::similar_request(&record.original_request, text)
+                || record
+                    .requirement_updates
+                    .iter()
+                    .any(|update| task::similar_request(&update.text, text))
+        };
+        let mut candidates = task::matching(&self.data, |record| {
             !record.deleted
                 && record.source.from == asker
                 && record.scope == scope_name
                 && record.runner == runner
-                && record.original_request.trim() == text.trim()
                 && same_submission_contract(record, Some(flags))
-                && record.awaiting_receipt_review()
-        })
-        .into_iter()
-        .next()
-        {
+                && (!structured || record.original_request.trim() == text)
+        });
+        if let Some(record) = candidates.iter().find(|record| {
+            record.original_request.trim() == text && record.awaiting_receipt_review()
+        }) {
             return MergeOutcome::AwaitingVerification(record.receipt_review_notice());
         }
-        let mut candidates: Vec<_> = task::list(&self.data)
+        if !structured {
+            candidates.retain(similar);
+        }
+        let mut candidates = task::project_list(&self.data, candidates)
             .into_iter()
             .filter(|record| {
-                !record.deleted
-                    && record.source.from == asker
-                    && record.scope == scope_name
-                    && record.runner == runner
-                    && same_submission_contract(record, Some(flags))
-                    && matches!(
-                        record.status,
-                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
-                    )
-                    && if flags.create_spec.is_some() {
-                        record.original_request == text
-                    } else {
-                        task::similar_request(&record.original_request, text)
-                            || record
-                                .requirement_updates
-                                .iter()
-                                .any(|update| task::similar_request(&update.text, text))
-                    }
-            })
-            .collect();
-        if candidates.len() != 1 {
+                matches!(
+                    record.status,
+                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
+                ) && (!structured || record.original_request == text)
+            });
+        let Some(record) = candidates.next() else {
+            return MergeOutcome::NotMerged;
+        };
+        if candidates.next().is_some() {
             return MergeOutcome::NotMerged;
         }
-
-        let record = candidates.pop().unwrap();
-        if flags.create_spec.is_some() {
+        if structured {
             return MergeOutcome::Merged(record.id);
         }
         // 合并上限：同一张卡只并一次。命中不并入，由建卡侧另建卡并标注原卡。
@@ -3444,7 +3440,7 @@ impl Inner {
             })
             && self.eligible(job)
         {
-            self.launch(&job_id);
+            self.launch_eligible(&job_id);
             return Ok(job_id);
         }
         if self.jobs[&job_id].receipt_review.is_none() {
@@ -3452,20 +3448,28 @@ impl Inner {
             self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
         }
         // Cron must persist its run ID before anything can launch.
-        if !self.jobs[&job_id].cron_only() {
+        if !flags.defer_schedule && !self.jobs[&job_id].cron_only() {
             self.schedule();
         }
         Ok(job_id)
     }
 
     pub(super) fn launch(&mut self, id: &str) -> LaunchResult {
+        if self
+            .jobs
+            .get(id)
+            .is_some_and(|job| job.life == Life::Queued && !self.eligible(job))
+        {
+            return LaunchResult::Blocked;
+        }
+        self.launch_eligible(id)
+    }
+
+    pub(super) fn launch_eligible(&mut self, id: &str) -> LaunchResult {
         let Some(job) = self.jobs.get(id) else {
             return LaunchResult::Handled;
         };
         let queued = job.life == Life::Queued;
-        if queued && !self.eligible(job) {
-            return LaunchResult::Blocked;
-        }
         let persist_dequeue = queued && !is_transient_direct_read(&self.data, job);
         let asker = job.asker.clone();
         let (host, request) = match self.job_request(id) {
@@ -4360,12 +4364,13 @@ impl Inner {
             let reported = parse_receipt_review_results(text)?;
             let output = local_review_output(&record);
             let results = review_results(&record, &reported, &review.evidence, output.as_deref());
-            self.verify_task(
+            self.apply_task_verification(
                 &job.asker,
                 &review.task_id,
                 results,
                 Some(review.receipt.clone()),
             )
+            .map(|(record, _)| record)
         })();
         let note = match &outcome {
             Ok(verified) if verified.status == TaskStatus::Done => {

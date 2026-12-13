@@ -354,26 +354,12 @@ impl Inner {
         if dependencies.is_empty() {
             return Ok(dependencies);
         }
-        let rows = crate::ledger::query(
-            &self.data,
-            &crate::ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let visible: HashSet<_> = crate::ledger::task::view(&self.data, &rows, who)
-            .into_iter()
-            .map(|task| task.id)
-            .collect();
-        let records: HashMap<_, _> = crate::ledger::task::list(&self.data)
-            .into_iter()
-            .filter(|record| visible.contains(&record.id))
-            .map(|record| (record.id.clone(), record))
-            .collect();
         dependencies.sort();
         dependencies.dedup();
         let mut visited = HashSet::new();
         let mut active = HashSet::new();
+        let mut needs_board = false;
+        let mut cycle = false;
         let mut stack: Vec<_> = dependencies.iter().cloned().map(|id| (id, false)).collect();
         while let Some((dependency, exiting)) = stack.pop() {
             if exiting {
@@ -382,17 +368,28 @@ impl Inner {
                 continue;
             }
             if dependency == id || active.contains(&dependency) {
-                return Err("任务依赖不能引用自身或形成循环".into());
+                cycle = true;
+                continue;
             }
             if visited.contains(&dependency) {
                 continue;
             }
-            let record = records
-                .get(&dependency)
+            let record = crate::ledger::task::load_current(&self.data, &dependency)
+                .filter(|record| !record.deleted && record.id == dependency)
                 .ok_or("依赖任务不存在或不可见；请指定完整任务 id")?;
+            needs_board |= record.dispatch_id.is_empty()
+                || record.scope != "room"
+                || record.source.from.is_empty()
+                || record.goal.is_empty();
             active.insert(dependency.clone());
             stack.push((dependency, true));
-            stack.extend(record.depends_on.iter().cloned().map(|id| (id, false)));
+            stack.extend(record.depends_on.into_iter().map(|id| (id, false)));
+        }
+        if !crate::ledger::task::dependencies_visible(&self.data, who, &visited, needs_board) {
+            return Err("依赖任务不存在或不可见；请指定完整任务 id".into());
+        }
+        if cycle {
+            return Err("任务依赖不能引用自身或形成循环".into());
         }
         Ok(dependencies)
     }
@@ -648,7 +645,7 @@ impl Inner {
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::ledger::{control, task};
         crate::ledger::enable_cache(&self.data);
-        let records = task::matching(&self.data, |record| {
+        let mut records = task::matching(&self.data, |record| {
             !record.deleted
                 && (matches!(
                     record.status,
@@ -657,10 +654,12 @@ impl Inner {
                 && record.confirmation.as_ref().is_some_and(|confirmation| {
                     confirmation.answer.is_some() && !confirmation.withdrawn
                 })
-                && !self.jobs.values().any(|job| {
-                    !interactive(&self.data, job)
-                        && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
-                })
+        });
+        records.retain(|record| {
+            !self.jobs.values().any(|job| {
+                !interactive(&self.data, job)
+                    && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+            })
         });
         if records.is_empty() {
             return false;
@@ -885,6 +884,27 @@ impl Inner {
         results: Vec<rumi_core::protocol::AcceptanceResult>,
         receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     ) -> Result<crate::ledger::task::TaskRecord, String> {
+        let (record, released) = self.apply_task_verification(who, id, results, receipt)?;
+        if released
+            && self
+                .jobs
+                .values()
+                .any(|job| job.life == Life::Queued && job.depends_on.contains(&record.id))
+        {
+            self.schedule();
+        }
+        self.publish_tasks();
+        Ok(record)
+    }
+
+    pub(super) fn apply_task_verification(
+        &self,
+        who: &str,
+        id: &str,
+        results: Vec<rumi_core::protocol::AcceptanceResult>,
+        receipt: Option<rumi_core::protocol::TaskReceiptRef>,
+    ) -> Result<(crate::ledger::task::TaskRecord, bool), String> {
+        use crate::ledger::task::TaskStatus;
         let record = crate::task_ops::resolve_task_id(&self.data, id)
             .and_then(|id| crate::ledger::task::load(&self.data, &id))
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
@@ -892,15 +912,15 @@ impl Inner {
         let hub_rechecker = (self.is_workspace_owner(who)
             || self.acts_for_owner(who, &record.source.from))
         .then_some(who);
-        let record = crate::ledger::task::apply_verified_results(
+        let verified = crate::ledger::task::apply_verified_results(
             &self.data,
             &record.id,
             results,
             hub_rechecker,
             receipt.as_ref(),
         )?;
-        self.publish_tasks();
-        Ok(record)
+        let released = record.status != TaskStatus::Done && verified.status == TaskStatus::Done;
+        Ok((verified, released))
     }
 
     pub(super) fn ensure_independent_verify_allowed(
@@ -1269,28 +1289,36 @@ impl Inner {
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
-        self.expire_verification_repairs(now_ms(), self.offline_queue_reroute_ms());
+        let reroute_ms = self.offline_queue_reroute_ms();
+        self.expire_verification_repairs(now_ms(), reroute_ms);
         self.queue_planned_tasks();
-        self.reroute_queued_jobs(now_ms(), self.offline_queue_reroute_ms());
+        self.reroute_queued_jobs(now_ms(), reroute_ms);
         let mut queue_write_failed = false;
         loop {
             let next = self
                 .jobs
                 .values()
-                .filter(|job| {
-                    job.life == Life::Queued
+                .filter(|job| job.life == Life::Queued)
+                .fold(None::<&Job>, |best, job| {
+                    let precedes = best.is_none_or(|best| {
+                        job.priority
+                            .cmp(&best.priority)
+                            .then_with(|| best.seq.cmp(&job.seq))
+                            .then_with(|| best.id.cmp(&job.id))
+                            .is_gt()
+                    });
+                    if precedes
                         && (!queue_write_failed || is_transient_direct_read(&self.data, job))
                         && self.eligible(job)
-                })
-                .max_by(|a, b| {
-                    a.priority
-                        .cmp(&b.priority)
-                        .then_with(|| b.seq.cmp(&a.seq))
-                        .then_with(|| b.id.cmp(&a.id))
+                    {
+                        Some(job)
+                    } else {
+                        best
+                    }
                 })
                 .map(|job| job.id.clone());
             let Some(id) = next else { break };
-            match self.launch(&id) {
+            match self.launch_eligible(&id) {
                 LaunchResult::Handled => {}
                 LaunchResult::Blocked => break,
                 LaunchResult::QueueWriteFailed => queue_write_failed = true,

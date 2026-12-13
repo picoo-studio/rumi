@@ -29,6 +29,8 @@ pub(super) struct AskFlags {
     pub(super) create_acceptance: Option<Vec<String>>,
     pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
     pub(super) receipt_review: Option<ReceiptReview>,
+    /// The current settlement will schedule after all of its writes.
+    pub(super) defer_schedule: bool,
 }
 
 impl AskFlags {
@@ -52,6 +54,7 @@ impl AskFlags {
             create_acceptance: None,
             create_spec: None,
             receipt_review: None,
+            defer_schedule: false,
         }
     }
 }

@@ -544,7 +544,9 @@ impl TaskRecord {
     }
 
     pub(crate) fn awaiting_receipt_review(&self) -> bool {
-        self.verification_repair_attempted && self.receipt_ref().is_some()
+        self.verification_repair_attempted
+            && !self.dispatch_id.is_empty()
+            && self.has_current_delivery()
     }
 
     pub(crate) fn receipt_review_notice(&self) -> String {
