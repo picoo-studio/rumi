@@ -21,6 +21,21 @@ fn verify_receipt(id: &str, record: &crate::ledger::task::TaskRecord) -> ServerM
     }
 }
 
+fn sys_reply(text: String) -> ServerMsg {
+    ServerMsg::Sys {
+        text,
+        ts: now_ms(),
+        tag: String::new(),
+        task_id: String::new(),
+    }
+}
+
+fn request_actor<'a>(connected: Option<&'a str>, from: Option<&'a str>) -> Result<&'a str, String> {
+    connected
+        .or_else(|| from.map(str::trim).filter(|who| !who.is_empty()))
+        .ok_or_else(|| "缺少 --from".into())
+}
+
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const OFFLINE_QUEUE_REROUTE_MS_DEFAULT: u64 = 60_000;
@@ -1407,31 +1422,6 @@ impl Inner {
                     },
                 );
             }
-            ClientMsg::TaskAnswer { answer, .. } => {
-                self.submit_task_answer(name, &who, answer);
-            }
-            ClientMsg::Note { id, action, args } => {
-                let result = self
-                    .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args });
-                match result {
-                    Ok(result) => self.send_to(
-                        name,
-                        &ServerMsg::NoteResult {
-                            id,
-                            result: Some(result),
-                            error: None,
-                        },
-                    ),
-                    Err(error) => self.send_to(
-                        name,
-                        &ServerMsg::NoteResult {
-                            id,
-                            result: None,
-                            error: Some(error),
-                        },
-                    ),
-                }
-            }
             ClientMsg::Ruminate {
                 id,
                 prompt_template,
@@ -1455,30 +1445,6 @@ impl Inner {
             ClientMsg::Crons => {
                 self.cron_subscribers.insert(name.to_string());
                 self.send_crons(name);
-            }
-            ClientMsg::CronControl { id, action, .. } => {
-                let msg = match self.cron_control(&who, &id, action) {
-                    Ok(text) => ServerMsg::Sys {
-                        text,
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-            }
-            ClientMsg::CronSave { def, .. } => {
-                let msg = match self.cron_put(&who, &def) {
-                    Ok(text) => ServerMsg::Sys {
-                        text,
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
             }
             ClientMsg::Task {
                 text,
@@ -1560,68 +1526,6 @@ impl Inner {
                     None,
                 );
             }
-            ClientMsg::TaskUpdate {
-                id,
-                priority,
-                resources,
-                depends_on,
-                acceptance,
-                ..
-            } => {
-                if let Err(message) =
-                    self.update_task(&who, &id, priority, resources, depends_on, acceptance)
-                {
-                    self.send_to(name, &ServerMsg::Err { message });
-                }
-            }
-            ClientMsg::TaskVerify {
-                id,
-                acceptance_result,
-                receipt,
-                ..
-            } => match self.verify_task(&who, &id, acceptance_result, receipt) {
-                Ok(record) => self.send_to(name, &verify_receipt(&id, &record)),
-                Err(message) => self.send_to(name, &ServerMsg::Err { message }),
-            },
-            ClientMsg::JobCancel { id, .. } => {
-                let reply = self.cancel_job(&who, &id);
-                let msg = match reply {
-                    Ok(()) => ServerMsg::Sys {
-                        text: format!("job {id} 已停止"),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-            }
-            ClientMsg::TaskControl {
-                id, action, text, ..
-            } => {
-                if let Err(message) = self.control_task(&who, &id, action, text.as_deref()) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                    // 客户端可能已乐观移除（如 dd），按 hub 为准把列表推回去。
-                    self.send_tasks(name);
-                }
-            }
-            ClientMsg::TaskReassign {
-                id, runner, note, ..
-            } => match self.reassign_task(&who, &id, &runner, note.as_deref()) {
-                Ok(()) => self.send_to(
-                    name,
-                    &ServerMsg::Sys {
-                        text: format!("任务 {id} 已改派给 {runner}"),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                ),
-                Err(message) => {
-                    self.send_to(name, &ServerMsg::Err { message });
-                    self.send_tasks(name);
-                }
-            },
             ClientMsg::Plan {
                 job_id,
                 items,
@@ -2023,6 +1927,16 @@ impl Inner {
                 let _ = to;
                 self.on_job_prog(name, job_id, phase, text, gateway_diag);
             }
+            other => {
+                if !self.handle_workspace_request(name, Some(&who), other) {
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "此连接不支持该消息".into(),
+                        },
+                    );
+                }
+            }
         }
         name.to_string()
     }
@@ -2334,37 +2248,29 @@ impl Inner {
         self.ruminations.insert(name.to_string(), (run, job));
     }
 
-    pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
-        match msg {
-            ClientMsg::TaskEvent {
-                job_id,
-                action,
-                target,
-                result,
-            } => self.on_task_event(name, &job_id, &action, &target, &result),
+    /// `connected` is the authenticated room identity; only silent RPC uses `from`.
+    fn handle_workspace_request(
+        &mut self,
+        name: &str,
+        connected: Option<&str>,
+        msg: ClientMsg,
+    ) -> bool {
+        let silent = connected.is_none();
+        let mut refresh_on_error = false;
+        let reply = match msg {
             ClientMsg::TaskAnswer { answer, from } => {
-                let who = from.unwrap_or_default().trim().to_string();
-                self.submit_task_answer(name, &who, answer);
-                name.to_string()
+                let who = request_actor(connected, from.as_deref()).unwrap_or_default();
+                self.submit_task_answer(name, who, answer);
+                return true;
             }
-
             ClientMsg::Note { id, action, args } => {
-                let result = self
-                    .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args });
-                let msg = match result {
-                    Ok(result) => ServerMsg::NoteResult {
-                        id,
-                        result: Some(result),
-                        error: None,
-                    },
-                    Err(error) => ServerMsg::NoteResult {
-                        id,
-                        result: None,
-                        error: Some(error),
-                    },
+                let (result, error) = match self
+                    .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args })
+                {
+                    Ok(value) => (Some(value), None),
+                    Err(message) => (None, Some(message)),
                 };
-                self.send_to(name, &msg);
-                name.to_string()
+                Ok(Some(ServerMsg::NoteResult { id, result, error }))
             }
             ClientMsg::TaskUpdate {
                 id,
@@ -2374,48 +2280,99 @@ impl Inner {
                 acceptance,
                 from,
             } => {
-                let who = from.unwrap_or_default().trim().to_string();
                 let acceptance_given = acceptance.is_some();
-                let reply = if who.is_empty() {
-                    Err("缺少 --from".into())
-                } else {
-                    self.update_task(&who, &id, priority, resources, depends_on, acceptance)
-                };
-                let msg = match reply {
-                    Ok(()) => ServerMsg::Sys {
-                        text: if acceptance_given {
-                            format!("任务 {id} 已更新，验收项立即生效")
-                        } else {
-                            format!("任务 {id} 调度信息已更新")
-                        },
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-                name.to_string()
+                request_actor(connected, from.as_deref())
+                    .and_then(|who| {
+                        self.update_task(who, &id, priority, resources, depends_on, acceptance)
+                    })
+                    .map(|()| {
+                        silent.then(|| {
+                            sys_reply(if acceptance_given {
+                                format!("任务 {id} 已更新，验收项立即生效")
+                            } else {
+                                format!("任务 {id} 调度信息已更新")
+                            })
+                        })
+                    })
             }
             ClientMsg::TaskVerify {
                 id,
                 acceptance_result,
                 receipt,
                 from,
+            } => request_actor(connected, from.as_deref())
+                .and_then(|who| self.verify_task(who, &id, acceptance_result, receipt))
+                .map(|record| Some(verify_receipt(&id, &record))),
+            ClientMsg::JobCancel { id, from } => request_actor(connected, from.as_deref())
+                .and_then(|who| self.cancel_job(who, &id))
+                .map(|()| Some(sys_reply(format!("job {id} 已停止")))),
+            ClientMsg::TaskControl {
+                id,
+                action,
+                text,
+                from,
             } => {
-                let who = from.unwrap_or_default().trim().to_string();
-                let reply = if who.is_empty() {
-                    Err("缺少 --from".into())
-                } else {
-                    self.verify_task(&who, &id, acceptance_result, receipt)
-                };
-                let msg = match reply {
-                    Ok(record) => verify_receipt(&id, &record),
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-                name.to_string()
+                refresh_on_error = !silent;
+                request_actor(connected, from.as_deref())
+                    .and_then(|who| self.control_task(who, &id, action, text.as_deref()))
+                    .map(|_| {
+                        silent.then(|| {
+                            sys_reply(format!(
+                                "任务 {id} 已{}",
+                                crate::ledger::control::verb(action)
+                            ))
+                        })
+                    })
             }
+            ClientMsg::TaskReassign {
+                id,
+                runner,
+                note,
+                from,
+            } => {
+                refresh_on_error = !silent;
+                request_actor(connected, from.as_deref())
+                    .and_then(|who| self.reassign_task(who, &id, &runner, note.as_deref()))
+                    .map(|()| Some(sys_reply(format!("任务 {id} 已改派给 {runner}"))))
+            }
+            ClientMsg::CronControl { id, action, from } => {
+                request_actor(connected, from.as_deref())
+                    .and_then(|who| self.cron_control(who, &id, action))
+                    .map(|text| Some(sys_reply(text)))
+            }
+            ClientMsg::CronSave { def, from } => {
+                let who = request_actor(connected, from.as_deref())
+                    .ok()
+                    .map(str::to_owned)
+                    .or_else(|| self.editor.clone())
+                    .filter(|who| !who.is_empty());
+                who.ok_or_else(|| "缺少 --from，且工作区没有主人".into())
+                    .and_then(|who| self.cron_put(&who, &def))
+                    .map(|text| Some(sys_reply(text)))
+            }
+            _ => return false,
+        };
+        match reply {
+            Ok(Some(msg)) => self.send_to(name, &msg),
+            Ok(None) => {}
+            Err(message) => {
+                self.send_to(name, &ServerMsg::Err { message });
+                if refresh_on_error {
+                    self.send_tasks(name);
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
+        match msg {
+            ClientMsg::TaskEvent {
+                job_id,
+                action,
+                target,
+                result,
+            } => self.on_task_event(name, &job_id, &action, &target, &result),
             ClientMsg::Assign {
                 text,
                 runner,
@@ -2427,119 +2384,6 @@ impl Inner {
             } => self.dispatch(
                 name, text, runner, from, priority, resources, depends_on, to,
             ),
-            ClientMsg::JobCancel { id, from } => {
-                let who = from.unwrap_or_default().trim().to_string();
-                let reply = if who.is_empty() {
-                    Err("缺少 --from".into())
-                } else {
-                    self.cancel_job(&who, &id)
-                };
-                let msg = match reply {
-                    Ok(()) => ServerMsg::Sys {
-                        text: format!("job {id} 已停止"),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-                name.to_string()
-            }
-            // `rumi task stop|pause|start|resume`：以 from 的身份操作，结果用 Err / Notice 回给这条连接。
-            ClientMsg::TaskControl {
-                id,
-                action,
-                text,
-                from,
-            } => {
-                let who = from.unwrap_or_default().trim().to_string();
-                let reply = if who.is_empty() {
-                    Err("缺少 --from".to_string())
-                } else {
-                    self.control_task(&who, &id, action, text.as_deref())
-                };
-                let msg = match reply {
-                    Ok(_) => ServerMsg::Sys {
-                        text: format!("任务 {id} 已{}", crate::ledger::control::verb(action)),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-                name.to_string()
-            }
-            // `rumi task reassign`：同样以 from 的身份。
-            ClientMsg::TaskReassign {
-                id,
-                runner,
-                note,
-                from,
-            } => {
-                let who = from.unwrap_or_default().trim().to_string();
-                let reply = if who.is_empty() {
-                    Err("缺少 --from".to_string())
-                } else {
-                    self.reassign_task(&who, &id, &runner, note.as_deref())
-                };
-                let msg = match reply {
-                    Ok(()) => ServerMsg::Sys {
-                        text: format!("任务 {id} 已改派给 {runner}"),
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-                name.to_string()
-            }
-            // `rumi cron run|pause|resume|delete|dry` 与 `rumi cron add`：同样以 from 的身份。
-            ClientMsg::CronControl { id, action, from } => {
-                let who = from.unwrap_or_default().trim().to_string();
-                let msg = if who.is_empty() {
-                    ServerMsg::Err {
-                        message: "缺少 --from".into(),
-                    }
-                } else {
-                    match self.cron_control(&who, &id, action) {
-                        Ok(text) => ServerMsg::Sys {
-                            text,
-                            ts: now_ms(),
-                            tag: String::new(),
-                            task_id: String::new(),
-                        },
-                        Err(message) => ServerMsg::Err { message },
-                    }
-                };
-                self.send_to(name, &msg);
-                name.to_string()
-            }
-            ClientMsg::CronSave { def, from } => {
-                // 工具没给 from 时，新建/更新都以工作区主人的身份（与任务里新建任务同口径）。
-                let who = from
-                    .map(|from| from.trim().to_string())
-                    .filter(|from| !from.is_empty())
-                    .or_else(|| self.editor.clone())
-                    .unwrap_or_default();
-                let msg = match if who.is_empty() {
-                    Err("缺少 --from，且工作区没有主人".into())
-                } else {
-                    self.cron_put(&who, &def)
-                } {
-                    Ok(text) => ServerMsg::Sys {
-                        text,
-                        ts: now_ms(),
-                        tag: String::new(),
-                        task_id: String::new(),
-                    },
-                    Err(message) => ServerMsg::Err { message },
-                };
-                self.send_to(name, &msg);
-                name.to_string()
-            }
             // 在任务里执行的 rumi 经 rumi_task.create 新建任务：静默连接没有登录身份，
             // 提出人记为工作区主人（第一个 --edit 连接），没有主人时拒绝。
             ClientMsg::TaskCreate {
@@ -2569,13 +2413,15 @@ impl Inner {
                 );
                 name.to_string()
             }
-            _ => {
-                self.send_to(
-                    name,
-                    &ServerMsg::Err {
-                        message: "只能派发".into(),
-                    },
-                );
+            other => {
+                if !self.handle_workspace_request(name, None, other) {
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "只能派发".into(),
+                        },
+                    );
+                }
                 name.to_string()
             }
         }
@@ -2955,28 +2801,32 @@ impl Inner {
             }
             .to_string());
         }
-        let names = self.agents();
         let background: Vec<_> = self
             .jobs
             .values()
             .filter(|job| job.life == Life::Inflight && !interactive(&self.data, job))
             .collect();
-        crate::agent::backends::choose_runner(&names, |name| {
-            let host = self.runner_host(name)?;
-            if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
-                || background
-                    .iter()
-                    .any(|job| resources.iter().any(|key| job.resources.contains(key)))
-            {
-                return None;
-            }
-            Some(
-                self.jobs
+        self.agents()
+            .into_iter()
+            .filter_map(|name| {
+                let host = self.runner_host(&name)?;
+                if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
+                    || background
+                        .iter()
+                        .any(|job| resources.iter().any(|key| job.resources.contains(key)))
+                {
+                    return None;
+                }
+                let load = self
+                    .jobs
                     .values()
                     .filter(|job| job.life == Life::Inflight && job_host(job) == host)
-                    .count(),
-            )
-        })
+                    .count();
+                Some((load, name))
+            })
+            .min()
+            .map(|(_, name)| name)
+            .ok_or_else(|| "没有可用执行席位：无可用宿主、槽位已满或资源冲突".into())
     }
 
     pub(super) fn resolve_qualified_runner(&self, target: &str) -> Result<String, String> {
@@ -6988,15 +6838,21 @@ mod relay_record_tests {
             .contains("独立验收方"));
         let outbox = super::super::outbox::Outbox::new();
         inner.clients.insert("silent".into(), outbox.clone());
-        inner.on_dispatch(
-            "silent",
-            ClientMsg::TaskVerify {
-                id: task_id.into(),
-                acceptance_result: results,
-                receipt: record.receipt_ref(),
-                from: Some("smc".into()),
-            },
-        );
+        inner.clients.insert("guest".into(), outbox.clone());
+        let verify = |from: Option<&str>| ClientMsg::TaskVerify {
+            id: task_id.into(),
+            acceptance_result: results.clone(),
+            receipt: record.receipt_ref(),
+            from: from.map(str::to_owned),
+        };
+        inner.on_client("guest", verify(Some("smc")));
+        inner.on_dispatch("silent", verify(None));
+        for expected in ["权限拒绝", "缺少 --from"] {
+            let frame = outbox.inner.lock().unwrap().q.pop_front().unwrap();
+            let reply = rumi_core::wire::read_msg::<ServerMsg>(&mut frame.frame.as_ref()).await;
+            assert!(matches!(reply, Ok(ServerMsg::Err { message }) if message.contains(expected)));
+        }
+        inner.on_dispatch("silent", verify(Some(" smc ")));
         let receipt = outbox.inner.lock().unwrap().q.pop_front().unwrap();
         let receipt = rumi_core::wire::read_msg::<ServerMsg>(&mut receipt.frame.as_ref()).await;
         let shown = crate::ledger::task::projected(&inner.data, task_id).unwrap();

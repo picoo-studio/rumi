@@ -447,7 +447,7 @@ impl ToolFace {
     fn mind_document_hint(&mut self, prompt: &str, reader: Option<&ToolName>) -> Option<String> {
         let reader = reader.filter(|name| self.mcp.iter().any(|tool| tool.name() == *name))?;
         let ids: BTreeSet<String> = crate::links::urls(prompt)
-            .filter_map(|url| crate::integrations::mind::document_id(&url).map(str::to_owned))
+            .filter_map(|url| crate::links::mind_document_id(&url).map(str::to_owned))
             .collect();
         if ids.is_empty() {
             return None;

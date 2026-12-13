@@ -124,7 +124,7 @@ fn settle_step_endings(steps: &mut [TaskStep], task_terminal: bool, ts: u64) {
 }
 
 fn settle_unended_steps(rec: &mut TaskRecord, ts: u64) {
-    let task_terminal = rec.status.is_closed() || rec.status == TaskStatus::Paused;
+    let task_terminal = rec.status.is_execution_terminal() || rec.status == TaskStatus::Paused;
     settle_step_endings(&mut rec.steps, task_terminal, ts);
     settle_step_endings(&mut rec.events, task_terminal, ts);
 }

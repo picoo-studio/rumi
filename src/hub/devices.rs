@@ -220,7 +220,7 @@ impl Inner {
             .map(|endpoint| rumi_core::protocol::Backend {
                 name: endpoint.target,
                 owner: self.seats[&endpoint.host].person.clone(),
-                state: crate::agent::backends::ONLINE.into(),
+                state: rumi_core::protocol::Backend::ONLINE.into(),
             })
             .collect()
     }

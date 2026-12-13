@@ -53,11 +53,7 @@ pub fn list_open(data: &Path) -> Vec<TaskRecord> {
         .into_iter()
         .filter(|record| record.archived.is_empty() && !is_closed(record.status))
         .collect();
-    let mut records = project_records(data, records, None);
-    for record in &mut records {
-        project_dependency(data, record);
-    }
-    records
+    project_list(data, records)
 }
 
 /// 详情与列表共用事件投影，但不为单卡查询重算所有提出人的视图。

@@ -653,6 +653,15 @@ pub struct Backend {
     pub state: String,
 }
 
+impl Backend {
+    pub const ONLINE: &'static str = "online";
+    pub const READY: &'static str = "ready";
+
+    pub fn accepts_jobs(&self) -> bool {
+        matches!(self.state.as_str(), Self::ONLINE | Self::READY)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceAction {

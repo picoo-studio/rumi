@@ -25,7 +25,7 @@ pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         || ui
             .backends
             .iter()
-            .any(|b| b.name == hit.token && crate::agent::backends::accepts(&b.state));
+            .any(|b| b.name == hit.token && b.accepts_jobs());
     if !online && !bots.iter().any(|name| name == &hit.token) {
         return Some(AgentRoute::Peer(hit.token));
     }

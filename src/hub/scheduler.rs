@@ -163,7 +163,7 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             if card.deleted
                 || !card.archived.is_empty()
                 || card.status == TaskStatus::Cancelled
-                || (card.status.is_closed() && card.jobs.last() == Some(&job.id))
+                || (card.status.is_execution_terminal() && card.jobs.last() == Some(&job.id))
                 || (card.has_current_delivery() && card.delivery_job == job.id)
             {
                 crate::log_err(data, &format!("跳过任务卡已收口的排队记录：{}", job.id));

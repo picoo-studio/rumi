@@ -211,8 +211,19 @@ impl Inner {
     }
 
     pub(super) fn backend_rows(&self) -> Vec<rumi_core::protocol::Backend> {
-        let mut rows =
-            crate::agent::backends::classify(&self.agents, |name| self.clients.contains_key(name));
+        use rumi_core::protocol::Backend;
+
+        let mut rows: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|name| self.clients.contains_key(*name))
+            .map(|name| Backend {
+                name: name.clone(),
+                owner: name.clone(),
+                state: Backend::READY.into(),
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         rows.extend(self.device_backends());
         rows
     }
