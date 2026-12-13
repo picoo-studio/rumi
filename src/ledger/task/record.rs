@@ -552,9 +552,36 @@ impl TaskRecord {
     }
 
     pub(crate) fn has_verified_failure(&self) -> bool {
-        self.acceptance_result
+        !self.acceptance_stale
+            && self
+                .acceptance_result
+                .iter()
+                .any(|result| result.result == "fail" && !result.evidence.trim().is_empty())
+    }
+
+    pub(crate) fn current_acceptance_checks(&self) -> Vec<AcceptanceResult> {
+        let results = if self.acceptance_stale {
+            &[][..]
+        } else {
+            &self.acceptance_result
+        };
+        rumi_core::protocol::acceptance_checks(&self.acceptance, results)
+    }
+
+    pub(crate) fn verification_gap_summary(&self) -> String {
+        let gaps = self
+            .current_acceptance_checks()
             .iter()
-            .any(|result| result.result == "fail" && !result.evidence.trim().is_empty())
+            .filter(|result| result.result != "pass")
+            .map(AcceptanceResult::display)
+            .collect::<Vec<_>>();
+        if gaps.is_empty() {
+            completion_error(self)
+                .unwrap_or("验收项已通过，但任务仍有未完成步骤")
+                .into()
+        } else {
+            gaps.join("\n")
+        }
     }
 
     pub(crate) fn current_delivery_result(&self) -> &str {
@@ -588,6 +615,10 @@ impl TaskRecord {
                 "job_id": self.verification_repair_job,
                 "checks": self.verification_rejected_checks,
                 "receipt": self.receipt_ref(),
+                "details": self.current_acceptance_checks()
+                    .into_iter()
+                    .filter(|result| result.result != "pass")
+                    .collect::<Vec<_>>(),
             })
         })
     }

@@ -675,10 +675,10 @@ impl Inner {
         {
             return Err("Rumi 是原执行器；请由独立验收方只读核对后提交 rumi_task.verify".into());
         }
-        if automatic {
-            self.check_automatic_receipt_review(record)?;
-        }
-        let submission_id = format!("receipt-recheck:{}", receipt.receipt_id);
+        let submission_id = format!(
+            "receipt-recheck:{id}:{}:{}",
+            receipt.dispatch_id, receipt.receipt_id
+        );
         if self
             .jobs
             .values()
@@ -686,19 +686,21 @@ impl Inner {
         {
             return Ok(format!("任务 {id} 的当前回执已有独立复核在处理"));
         }
+        self.check_receipt_review(record)?;
         let mut flags = AskFlags::task(None);
         flags.chat = true;
         flags.submission_id = submission_id;
-        if automatic {
-            flags.receipt_review = Some(ReceiptReview {
-                task_id: id.clone(),
-                receipt: receipt.clone(),
-                checks: record.acceptance.clone(),
-                evidence: Vec::new(),
-            });
-        }
-        let receipt = serde_json::json!(receipt);
-        let prompt = crate::prompts::cron::receipt_recheck_prompt(id, &receipt, automatic);
+        let prompt = format!(
+            "{}只读复核任务 {id} 的回执 {}",
+            if automatic { "自动" } else { "手动" },
+            receipt.receipt_id,
+        );
+        flags.receipt_review = Some(ReceiptReview {
+            task_id: id.clone(),
+            receipt,
+            checks: record.acceptance.clone(),
+            evidence: Vec::new(),
+        });
         self.assign_checked(RUMI, Scope::Dm, who, Some(RUMI.into()), prompt, flags)?;
         Ok(format!(
             "任务 {id} 已请求独立复核；原执行不重跑，复核结果见 Rumi 私聊"
@@ -4912,19 +4914,18 @@ mod relay_record_tests {
 
     #[test]
     fn receipt_review_runs_once_without_reopening_delivery() {
-        for partial in [false, true] {
-            run_receipt_review_without_reopening_delivery(partial);
+        for (automatic, partial) in [(true, false), (true, true), (false, true)] {
+            run_receipt_review_without_reopening_delivery(automatic, partial);
         }
     }
 
-    fn run_receipt_review_without_reopening_delivery(partial: bool) {
+    fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool) {
         use crate::ledger::task::{self, TaskStatus};
         let mut inner = scratch_inner("card-receipt-recheck");
-        std::fs::write(
-            inner.data.join("llm.json"),
-            r#"{"enable_rig_loop":true}"#,
-        )
-        .unwrap();
+        let rig_config = r#"{"enable_rig_loop":true}"#;
+        if automatic {
+            std::fs::write(inner.data.join("llm.json"), rig_config).unwrap();
+        }
         inner
             .clients
             .insert("copilot".into(), super::super::outbox::Outbox::new());
@@ -4961,8 +4962,28 @@ mod relay_record_tests {
         inner.finish_inflight("copilot", &delivered, Phase::Done, "执行回执".into(), None);
         let before = task::load(&inner.data, &id).unwrap();
         assert_eq!(before.status, TaskStatus::Blocked);
-        assert_eq!(inner.jobs.len(), 1, "review is queued without user action");
+        assert_eq!(inner.jobs.len(), usize::from(automatic));
         assert!(inner.continue_task("guest", &id, "/verify").is_err());
+        if !automatic {
+            assert!(inner
+                .continue_task("smc", &id, "/verify")
+                .unwrap_err()
+                .contains("Rig"));
+            inner
+                .verify_task(
+                    "smc",
+                    &id,
+                    vec![rumi_core::protocol::AcceptanceResult {
+                        text: "全仓搜索 other_api 结果为 0 处".into(),
+                        result: "fail".into(),
+                        evidence: "上轮独立检索仍有匹配".into(),
+                        step: 0,
+                    }],
+                    before.receipt_ref(),
+                )
+                .unwrap();
+            std::fs::write(inner.data.join("llm.json"), rig_config).unwrap();
+        }
         for text in ["/verify", "补验"] {
             assert!(inner
                 .continue_task("smc", &id, text)
@@ -5073,8 +5094,77 @@ mod relay_record_tests {
                 .evidence
                 .contains("不属于指定交付物"));
             assert_eq!(settled.acceptance_result[4].result, "pass");
-            assert_eq!(settled.acceptance_result[5].result, "unverified");
-            assert!(settled.acceptance_result[5].evidence.contains("指定词"));
+            if automatic {
+                assert_eq!(settled.acceptance_result[5].result, "unverified");
+                assert!(settled.acceptance_result[5].evidence.contains("指定词"));
+            } else {
+                assert_eq!(settled.acceptance_result[5].result, "fail");
+                assert_eq!(
+                    settled.acceptance_result[5].evidence,
+                    "上轮独立检索仍有匹配"
+                );
+            }
+            assert!(settled.verification_gap_summary().contains("cargo test"));
+            assert!(!settled.verification_gap_summary().contains("回读常量原文"));
+            assert_eq!(
+                settled.verification_return().unwrap()["details"][0]["text"],
+                "cargo test 通过"
+            );
+
+            let receipt = settled.receipt_ref();
+            let supply = |check: &str, evidence: &str| rumi_core::protocol::AcceptanceResult {
+                text: check.into(),
+                result: "pass".into(),
+                evidence: evidence.into(),
+                step: 0,
+            };
+            assert!(inner
+                .verify_task("smc", &id, Vec::new(), receipt.clone())
+                .is_err());
+            assert!(inner
+                .verify_task(
+                    "smc",
+                    &id,
+                    vec![
+                        supply("cargo test 通过", "同一版本测试 2 项通过"),
+                        supply("cargo test 通过。", "同一版本测试 2 项通过"),
+                    ],
+                    receipt.clone(),
+                )
+                .unwrap_err()
+                .contains("重复"));
+            let still_blocked = inner
+                .verify_task(
+                    "smc",
+                    &id,
+                    vec![supply("cargo test 通过", "同一版本测试 2 项通过")],
+                    receipt.clone(),
+                )
+                .unwrap();
+            assert_eq!(still_blocked.status, TaskStatus::Blocked);
+            assert_eq!(
+                still_blocked.acceptance_result[0],
+                settled.acceptance_result[0]
+            );
+            let done = inner
+                .verify_task(
+                    "smc",
+                    &id,
+                    vec![
+                        supply("另一项待核对", "核对第二行，内容一致"),
+                        supply("确认对应交付物", "确认交付路径为 output/source"),
+                        supply("全仓搜索 other_api 结果为 0 处", "独立检索交付根目录无结果"),
+                    ],
+                    receipt,
+                )
+                .unwrap();
+            assert_eq!(done.status, TaskStatus::Done);
+            assert_eq!(done.result, "执行回执");
+            assert_eq!(
+                done.acceptance_result[1],
+                still_blocked.acceptance_result[1]
+            );
+            assert_eq!(done.jobs, before.jobs);
         }
         assert_eq!(settled.jobs, before.jobs);
         assert_eq!(settled.receipt_ref(), before.receipt_ref());

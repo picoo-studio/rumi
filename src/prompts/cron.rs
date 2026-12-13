@@ -120,15 +120,3 @@ pub(crate) fn failure_signature_guidance() -> &'static str {
          需要改代码或文档的出 action=fix 提案并原样填 sig；属于产品取舍的标 product_decision=true；\n\
          不需要修（偶发、已被别的修复覆盖、只是版本未重装）出 action=review 并写明理由。只读排查，不在本任务里改代码。\n"
 }
-
-pub(crate) fn receipt_recheck_prompt(id: &str, receipt: &serde_json::Value, automatic: bool) -> String {
-    if automatic {
-        format!("自动只读复核任务 {id} 的回执 {receipt}")
-    } else {
-        format!(
-            "独立复核任务 {id} 的交付回执 {receipt}。先 rumi_task.show {id}，只读核对原产物；\
-             只对这个回执用 rumi_task.verify 逐项提交验收原文和可回读证据。\
-             查不到可验证证据就报告缺口，不得猜测通过。不要改产物、停止、改派或重跑原任务。"
-        )
-    }
-}

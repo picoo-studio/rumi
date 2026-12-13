@@ -468,7 +468,6 @@ fn current_receipt_review(
             && record.status == TaskStatus::Blocked
             && record.confirmation.is_none()
             && record.awaiting_receipt_review()
-            && !record.has_verified_failure()
             && record.receipt_ref().as_ref() == Some(&review.receipt)
             && record.acceptance == review.checks
             && !readable_receipt_checks(record).is_empty()
@@ -476,7 +475,8 @@ fn current_receipt_review(
 }
 
 fn readable_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<String> {
-    rumi_core::protocol::acceptance_checks(&record.acceptance, &record.acceptance_result)
+    record
+        .current_acceptance_checks()
         .into_iter()
         .filter(|result| {
             result.result == "unverified" && !requires_execution_evidence(&result.text)
@@ -3826,14 +3826,14 @@ impl Inner {
         phase
     }
 
-    pub(super) fn check_automatic_receipt_review(
+    pub(super) fn check_receipt_review(
         &self,
         record: &crate::ledger::task::TaskRecord,
     ) -> Result<(), String> {
         use crate::security::perm::{self, Lane, PermissionPolicy};
 
         if readable_receipt_checks(record).is_empty() {
-            return Err("剩余验收项需要独立运行回执，请由验收方补证。".into());
+            return Err("没有可自动只读复核的验收项；剩余验收项需要独立运行回执或纠正证据，请由验收方补证。".into());
         }
         if local_review_output(record).is_none() {
             return Err("Hub 找不到本地交付物，请核对交付位置。".into());
@@ -4306,7 +4306,7 @@ impl Inner {
             );
             return;
         };
-        let outcome = (|| -> Result<TaskStatus, String> {
+        let outcome = (|| -> Result<task::TaskRecord, String> {
             if phase != Phase::Done {
                 return Err(crate::clip_head(text, 300));
             }
@@ -4319,16 +4319,19 @@ impl Inner {
                 results,
                 Some(review.receipt.clone()),
             )
-            .map(|verified| verified.status)
         })();
         let note = match &outcome {
-            Ok(TaskStatus::Done) => "独立只读复核通过，任务已结案。".into(),
-            Ok(status) => format!(
-                "独立只读复核已回写逐项结果，任务状态：{}；缺证据的项目见验收清单。",
-                status.as_str()
+            Ok(verified) if verified.status == TaskStatus::Done => {
+                "独立只读复核通过，任务已结案。".into()
+            }
+            Ok(verified) => format!(
+                "独立只读复核已回写，任务仍为 {}：\n{}",
+                verified.status.as_str(),
+                verified.verification_gap_summary(),
             ),
             Err(reason) => {
-                let note = format!("自动只读复核未结案：{reason}；可用 /verify 手动复核。");
+                let note =
+                    format!("独立只读复核未完成：{reason}；可重试 /verify，或由独立验收方补证。");
                 record.result = crate::ledger::task_fold::with_note(&record.result, &note);
                 record.updated_ms = now_ms();
                 if let Err(error) = task::save(&self.data, &record) {
@@ -4660,14 +4663,13 @@ fn review_results(
     output: Option<&Path>,
 ) -> Vec<rumi_core::protocol::AcceptanceResult> {
     use crate::agent::llm::ReviewTool;
-    use rumi_core::protocol::{acceptance_checks, validate_acceptance_results};
+    use rumi_core::protocol::validate_acceptance_results;
 
-    acceptance_checks(&record.acceptance, &record.acceptance_result)
+    record
+        .current_acceptance_checks()
         .into_iter()
+        .filter(|check| check.result == "unverified")
         .map(|mut check| {
-            if check.result != "unverified" {
-                return check;
-            }
             let mut matching = reported.iter().filter(|item| item.check.text == check.text);
             let item = matching.next().filter(|_| matching.next().is_none());
             let result = (|| {

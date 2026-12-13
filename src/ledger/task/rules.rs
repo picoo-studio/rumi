@@ -105,8 +105,7 @@ fn literal_delivery_check(
     })
 }
 
-fn reconcile_literal_checks(rec: &TaskRecord, results: &mut Vec<AcceptanceResult>) -> Vec<String> {
-    let mut verified = Vec::new();
+fn reconcile_literal_checks(rec: &TaskRecord, results: &mut [AcceptanceResult]) {
     for check in &rec.acceptance {
         let Some(mut observed) = literal_delivery_check(
             check,
@@ -121,17 +120,11 @@ fn reconcile_literal_checks(rec: &TaskRecord, results: &mut Vec<AcceptanceResult
         ) else {
             continue;
         };
-        if observed.result == "pass" {
-            verified.push(check.clone());
-        }
         if let Some(result) = results.iter_mut().find(|result| result.text == *check) {
             observed.step = result.step;
             *result = observed;
-        } else {
-            results.push(observed);
         }
     }
-    verified
 }
 
 pub(super) fn fill_delivery_checks(
@@ -305,9 +298,14 @@ fn acceptance_item_error(check: &str, results: &[AcceptanceResult]) -> Option<&'
 
 pub(super) fn verification_repair_note(rec: &TaskRecord, reason: &str) -> String {
     if rec.awaiting_receipt_review() {
-        return format!("{reason}\n{}", rec.receipt_review_notice());
+        return format!(
+            "{}\n{}",
+            rec.verification_gap_summary(),
+            rec.receipt_review_notice()
+        );
     }
-    let instruction = crate::prompts::review::verification_repair_instruction(rec.dispatch_id.is_empty());
+    let instruction =
+        crate::prompts::review::verification_repair_instruction(rec.dispatch_id.is_empty());
     crate::prompts::review::verification_repair_note(
         reason,
         instruction,
@@ -883,27 +881,31 @@ pub(crate) fn apply_verified_results(
     receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
 ) -> Result<TaskRecord, String> {
     rumi_core::protocol::validate_acceptance_results(&results)?;
-    let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
+    let rec = load(data, task_id).ok_or("找不到任务记录")?;
     if rec.status == TaskStatus::NotExecuted {
         return Err("原操作未执行，无交付可验收".into());
     }
     if !rec.dispatch_id.is_empty() {
-        let current = rec.receipt_ref().ok_or_else(|| {
-            format!(
-                "缺少当前派单批次的有效回执，不能验收；待核验原文：{}",
-                rec.acceptance.join("；")
-            )
-        })?;
-        if receipt != Some(&current) {
-            return Err(
-                "验收回执引用缺失或已失效；请用 show 读取 delivery_state.receipt 后补验".into(),
-            );
-        }
-        if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
-            return Err("当前任务仍在排队或执行；请等本轮回执后再验收".into());
-        }
+        return apply_receipt_verification(data, rec, results, receipt);
     }
-    let checks: Vec<String> = rec
+    map_verification_results(&rec, &mut results)?;
+    let receipt_checks = if !results.is_empty() || rec.verification_repair_attempted {
+        fill_delivery_checks(&rec, &mut results)
+    } else {
+        Vec::new()
+    };
+    let rechecker = hub_rechecker.filter(|_| rec.verification_repair_attempted);
+    if rec.verification_repair_attempted {
+        ensure_fresh_verification(data, &rec, &results, &receipt_checks, rechecker.is_some())?;
+    }
+    save_verification(data, rec, results, rechecker)
+}
+
+fn map_verification_results(
+    rec: &TaskRecord,
+    results: &mut [AcceptanceResult],
+) -> Result<(), String> {
+    let checks: Vec<_> = rec
         .acceptance
         .iter()
         .map(|check| normalize_check(check))
@@ -911,7 +913,8 @@ pub(crate) fn apply_verified_results(
     if checks.is_empty() && !results.is_empty() {
         return Err("核对结果包含未约定验收项：该卡验收 0 项，请先为原卡补写验收项".into());
     }
-    for result in &mut results {
+    let mut seen = std::collections::HashSet::new();
+    for result in results {
         let normalized = normalize_check(&result.text);
         let Some(index) = checks.iter().position(|check| check == &normalized) else {
             let acceptance_preview = rec
@@ -926,48 +929,83 @@ pub(crate) fn apply_verified_results(
                 result.text, acceptance_preview
             ));
         };
+        if !seen.insert(index) {
+            return Err(format!("核对结果重复：{}", rec.acceptance[index]));
+        }
         if !rec.dispatch_id.is_empty() {
             result.text = rec.acceptance[index].clone();
         }
-    }
-    if rec.steps.is_empty() {
-        // 没有步骤的卡按任务级验收落结论（step=0）：没有步骤可挂，也就没有步骤能卡住
-        // 收口。这样这类卡的 verify 能受理，settle_after_verify 只按验收清单判完成。
-        for result in &mut results {
+        if rec.steps.is_empty() {
             result.step = 0;
+        } else if result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step) {
+            return Err("核对结果关联的步骤不存在".into());
         }
-    } else if results
-        .iter()
-        .any(|result| result.step != 0 && !rec.steps.iter().any(|step| step.n == result.step))
-    {
-        return Err("核对结果关联的步骤不存在".into());
     }
-    let mut receipt_checks = if !results.is_empty() || rec.verification_repair_attempted {
-        fill_delivery_checks(&rec, &mut results)
-    } else {
-        Vec::new()
-    };
-    if !rec.dispatch_id.is_empty() {
-        receipt_checks.extend(reconcile_literal_checks(&rec, &mut results));
-        results.sort_by_key(|result| {
-            rec.acceptance
-                .iter()
-                .position(|check| check == &result.text)
-        });
+    Ok(())
+}
+
+fn apply_receipt_verification(
+    data: &Path,
+    rec: TaskRecord,
+    mut updates: Vec<AcceptanceResult>,
+    receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
+) -> Result<TaskRecord, String> {
+    let current = rec.receipt_ref().ok_or_else(|| {
+        format!(
+            "缺少当前派单批次的有效回执，不能验收；待核验原文：{}",
+            rec.acceptance.join("；")
+        )
+    })?;
+    if receipt != Some(&current) {
+        return Err(
+            "验收回执引用缺失或已失效；请用 show 读取 delivery_state.receipt 后补验".into(),
+        );
     }
-    if !rec.dispatch_id.is_empty()
-        && results == rec.acceptance_result
-        && !rec.acceptance_stale
-        && (rec.status == TaskStatus::Done || acceptance_error(&rec.acceptance, &results).is_some())
-    {
+    if rec.deleted || rec.archive_moved() || rec.status == TaskStatus::Cancelled {
+        return Err("任务已停止、删除或归档，不能验收".into());
+    }
+    if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
+        return Err("当前任务仍在排队或执行；请等本轮回执后再验收".into());
+    }
+    validate_observable_checks(&rec.acceptance)?;
+    if rec.acceptance.is_empty() {
+        return Err("任务没有可核对的验收项".into());
+    }
+    if updates.is_empty() {
+        return Err("请至少提交一项验收结论；空列表不会清除本轮证据".into());
+    }
+    map_verification_results(&rec, &mut updates)?;
+    let mut results = rec.current_acceptance_checks();
+    for update in updates {
+        let item = results
+            .iter_mut()
+            .find(|item| item.text == update.text)
+            .ok_or_else(|| format!("验收项已变更：{}", update.text))?;
+        if update.result == "pass" {
+            let evidence = normalize_check(&update.evidence);
+            if evidence.is_empty()
+                || evidence == normalize_check(&update.text)
+                || (item.result != "pass" && evidence == normalize_check(&item.evidence))
+            {
+                return Err(format!("验收项「{}」缺少新的核对证据", update.text));
+            }
+        }
+        *item = update;
+    }
+    fill_delivery_checks(&rec, &mut results);
+    reconcile_literal_checks(&rec, &mut results);
+    if results == rec.acceptance_result && !rec.acceptance_stale {
         return Ok(rec);
     }
-    let rechecker = hub_rechecker.filter(|_| rec.verification_repair_attempted);
-    if rec.verification_repair_attempted {
-        if rec.dispatch_id.is_empty() || acceptance_error(&rec.acceptance, &results).is_none() {
-            ensure_fresh_verification(data, &rec, &results, &receipt_checks, rechecker.is_some())?;
-        }
-    }
+    save_verification(data, rec, results, None)
+}
+
+fn save_verification(
+    data: &Path,
+    mut rec: TaskRecord,
+    results: Vec<AcceptanceResult>,
+    rechecker: Option<&str>,
+) -> Result<TaskRecord, String> {
     rec.acceptance_result = results;
     rec.acceptance_stale = false;
     reset_verification_repair(&mut rec);
@@ -999,6 +1037,9 @@ pub(crate) fn apply_verified_results(
         None
     };
     let settled = settle_after_verify(&mut rec);
+    if rec.status == TaskStatus::Done && !rec.dispatch_id.is_empty() && settled.is_some() {
+        rec.result = ledger::task_fold::with_note(&rec.result, &rec.delivery_result);
+    }
     rec.updated_ms = now;
     save(data, &rec).map_err(|error| format!("验收结论保存失败：{error}"))?;
     append_log(
