@@ -322,6 +322,10 @@ pub(super) fn is_direct_session_read(job: &Job) -> bool {
     direct_session_operation(job).is_some_and(|operation| !operation.is_write())
 }
 
+fn is_transient_direct_read(data: &Path, job: &Job) -> bool {
+    is_direct_session_read(job) && interactive(data, job)
+}
+
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
     match ev {
         crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
@@ -3313,15 +3317,19 @@ impl Inner {
                 turn: None,
             },
         );
-        if let Err(message) = self.save_queue() {
-            self.jobs.remove(&job_id);
-            self.send_person(
-                asker,
-                &ServerMsg::Err {
-                    message: message.clone(),
-                },
-            );
-            return Err(message);
+        if flags.create_acceptance.is_some()
+            || !is_transient_direct_read(&self.data, &self.jobs[&job_id])
+        {
+            if let Err(message) = self.save_queue() {
+                self.jobs.remove(&job_id);
+                self.send_person(
+                    asker,
+                    &ServerMsg::Err {
+                        message: message.clone(),
+                    },
+                );
+                return Err(message);
+            }
         }
         if let Some(acceptance) = flags.create_acceptance {
             let job = &self.jobs[&job_id];
@@ -3350,8 +3358,7 @@ impl Inner {
         let job = &self.jobs[&job_id];
         // Keep the normal queue order when another turn may need a session slot.
         if !self.scheduling
-            && is_direct_session_read(job)
-            && interactive(&self.data, job)
+            && is_transient_direct_read(&self.data, job)
             && !self.jobs.values().any(|other| {
                 other.id != job_id
                     && other.life == Life::Queued
@@ -3381,6 +3388,7 @@ impl Inner {
         if queued && !self.eligible(job) {
             return;
         }
+        let persist_dequeue = queued && !is_transient_direct_read(&self.data, job);
         let asker = job.asker.clone();
         let (host, request) = match self.job_request(id) {
             Ok(Some(request)) => request,
@@ -3419,7 +3427,7 @@ impl Inner {
                 .map(|seat| seat.device.clone())
                 .unwrap_or_default()
         };
-        if queued {
+        if persist_dequeue {
             if let Err(message) = self.save_queue() {
                 let job = self.jobs.get_mut(id).unwrap();
                 job.life = Life::Queued;
@@ -3427,6 +3435,8 @@ impl Inner {
                 self.send_person(&asker, &ServerMsg::Err { message });
                 return;
             }
+        }
+        if queued {
             self.remember_job(id, "inflight", "");
         }
         if self.jobs[id].receipt_review.is_none() {
@@ -4156,7 +4166,11 @@ impl Inner {
                 self.remember_pending_question(&job, &full);
                 self.retire_superseded_queued_jobs(&job);
             }
-            self.promote(&job.runner);
+            if is_transient_direct_read(&self.data, &job) {
+                self.schedule();
+            } else {
+                self.promote(&job.runner);
+            }
             return;
         }
         if phase == Phase::Error && full.starts_with(crate::agent::llm::STARTUP_FAILED) {

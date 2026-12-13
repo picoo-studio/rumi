@@ -3636,6 +3636,39 @@ mod relay_record_tests {
     }
 
     #[tokio::test]
+    async fn direct_reads_keep_running_when_the_unrelated_task_queue_cannot_be_saved() {
+        let mut inner = scratch_inner("direct-read-without-queue-write");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        let card = create(&mut inner, "只读样本", None);
+        let card_id = card["task_id"].as_str().unwrap();
+        inner.jobs.get_mut(card_id).unwrap().held = true;
+        std::fs::create_dir(inner.data.join("log/queue.json.tmp")).unwrap();
+        std::fs::write(inner.data.join(crate::limits::CONFIG_FILE), r#"{"session":1}"#).unwrap();
+        inner.scheduling = false;
+
+        for (id, text) in [
+            ("read-first", format!("查卡 {card_id}")),
+            ("read-second", format!("{card_id} 到哪一步了？")),
+        ] {
+            inner.on_client("smc", room_ask(id, &text));
+        }
+        let reads: Vec<_> = inner.jobs.values().filter(|job| job.chat).collect();
+        assert_eq!(reads.len(), 2);
+        assert!(matches!(
+            (reads[0].life, reads[1].life),
+            (Life::Inflight, Life::Queued) | (Life::Queued, Life::Inflight)
+        ));
+        for _ in 0..2 {
+            let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
+            assert_eq!(phase, Phase::Done);
+            assert!(text.contains("只读样本"), "{text}");
+        }
+        assert!(inner.save_queue().is_err());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test]
     async fn older_direct_read_does_not_block_or_capture_chat_followups() {
         let mut inner = scratch_inner("direct-read-not-chat-host");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
