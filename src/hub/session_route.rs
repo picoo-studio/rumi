@@ -74,9 +74,12 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     {
         return Some(Direct::CopilotTasks);
     }
-    let id = ["查看任务卡", "查看任务", "查任务", "查卡", "任务 "]
-        .iter()
-        .find_map(|prefix| text.strip_prefix(prefix))
+    let id = progress_query_reference(text)
+        .or_else(|| {
+            ["查看任务卡", "查看任务", "查任务", "查卡", "任务 "]
+                .iter()
+                .find_map(|prefix| text.strip_prefix(prefix))
+        })
         .or_else(|| text.strip_suffix(" 看看这个"))
         .unwrap_or(text)
         .trim()
@@ -85,6 +88,39 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     let hex = |s: &str| s.bytes().all(|ch| ch.is_ascii_hexdigit());
     (time.len() == 11 && (1..=16).contains(&serial.len()) && hex(time) && hex(serial))
         .then_some(Direct::Task(id))
+}
+
+pub(super) fn progress_query_reference(text: &str) -> Option<&str> {
+    let text = text
+        .trim()
+        .trim_end_matches(['?', '？', '。', '!', '！'])
+        .trim();
+    if text.chars().count() > 120 || text.contains(['\n', '\r', '，', ',', '；', ';']) {
+        return None;
+    }
+    let reference = [
+        "现在怎么样了",
+        "怎么样了",
+        "怎么样",
+        "进度如何了",
+        "进度如何",
+        "进度怎样",
+        "到哪一步了",
+        "完成了吗",
+        "做完了吗",
+        "什么进度",
+        "的进度",
+    ]
+    .into_iter()
+    .find_map(|suffix| text.strip_suffix(suffix))?
+    .trim()
+    .trim_end_matches('的')
+    .trim();
+    let reference = reference.strip_prefix("任务 ").unwrap_or(reference).trim();
+    let reference = reference
+        .trim_matches(['`', '"', '「', '」', '“', '”'])
+        .trim();
+    (!reference.is_empty()).then_some(reference)
 }
 
 impl Direct<'_> {
@@ -289,6 +325,12 @@ fn render_task(value: &Value) -> Result<String, String> {
     if !title.is_empty() {
         text.push_str(&format!("\n{title}"));
     }
+    if let Some(result) = value["task"]["result"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        text.push_str(&format!("\n账本记录：{}", plain(result, 240)));
+    }
     Ok(text)
 }
 
@@ -402,6 +444,11 @@ mod tests {
         assert_eq!(direct(id), Some(Direct::Task(id)));
         assert_eq!(direct(&format!("查卡 `{id}`？")), Some(Direct::Task(id)));
         assert_eq!(direct(&format!("{id} 看看这个")), Some(Direct::Task(id)));
+        assert_eq!(
+            direct(&format!("任务 `{id}` 到哪一步了？")),
+            Some(Direct::Task(id))
+        );
+        assert_eq!(direct(&format!("{id} 完成了吗？")), Some(Direct::Task(id)));
         assert_eq!(direct("看看 AIDE 会话。"), Some(Direct::AideSessions));
         assert_eq!(direct("AIDE 怎么样？"), Some(Direct::AideSessions));
         assert_eq!(
@@ -419,6 +466,9 @@ mod tests {
             "1a26d7e8840-1b 看看这个，然后继续",
             "1a26d7e8840-1b 看看这个\n顺便恢复",
             "1a26d7e8840-1b 1a26d7e8840-1c 看看这个",
+            "1a26d7e8840-1b 到哪一步了，没完成就重跑",
+            "1a26d7e8840-1b\n完成了吗",
+            "1a26d7e8840-1b 和 1a26d7e8840-1c 完成了吗",
             "查卡 todo-123",
             "不用查卡 1a26d7e8840-1b",
         ] {

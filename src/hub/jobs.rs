@@ -763,39 +763,6 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     }
 }
 
-fn progress_query_reference(text: &str) -> Option<&str> {
-    let text = text
-        .trim()
-        .trim_end_matches(['?', '？', '。', '!', '！'])
-        .trim();
-    if text.chars().count() > 120 || text.contains(['\n', '\r', '，', ',', '；', ';']) {
-        return None;
-    }
-    let reference = [
-        "现在怎么样了",
-        "怎么样了",
-        "怎么样",
-        "进度如何了",
-        "进度如何",
-        "进度怎样",
-        "到哪一步了",
-        "完成了吗",
-        "做完了吗",
-        "什么进度",
-        "的进度",
-    ]
-    .into_iter()
-    .find_map(|suffix| text.strip_suffix(suffix))?
-    .trim()
-    .trim_end_matches('的')
-    .trim();
-    let reference = reference.strip_prefix("任务 ").unwrap_or(reference).trim();
-    let reference = reference
-        .trim_matches(['`', '"', '「', '」', '“', '”'])
-        .trim();
-    (!reference.is_empty()).then_some(reference)
-}
-
 impl Inner {
     fn is_progress_job(&self, job: &Job) -> bool {
         !job.cron_only()
@@ -808,7 +775,7 @@ impl Inner {
     }
 
     fn is_progress_query(&self, asker: &str, scope: Scope, text: &str) -> bool {
-        let Some(reference) = progress_query_reference(text) else {
+        let Some(reference) = super::session_route::progress_query_reference(text) else {
             return false;
         };
         self.jobs.values().any(|job| {

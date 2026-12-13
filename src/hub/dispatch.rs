@@ -3245,6 +3245,7 @@ mod relay_record_tests {
             &TaskRecord {
                 id: task_id.clone(),
                 title: "只给发起人看".into(),
+                result: "已核对当前配置，等人工确认".into(),
                 scope: "dm".into(),
                 source: TaskSource {
                     from: "smc".into(),
@@ -3255,7 +3256,15 @@ mod relay_record_tests {
         )
         .unwrap();
         let lookup = format!("{task_id} 看看这个");
+        let progress = format!("{task_id} 到哪一步了？");
         for (scope, asker, text, expected, phase) in [
+            (
+                Scope::Dm,
+                "smc",
+                progress.as_str(),
+                "已核对当前配置，等人工确认",
+                Phase::Done,
+            ),
             (
                 Scope::Dm,
                 "smc",
@@ -3266,7 +3275,7 @@ mod relay_record_tests {
             (
                 Scope::Dm,
                 "other",
-                lookup.as_str(),
+                progress.as_str(),
                 "无权读取",
                 Phase::Error,
             ),
