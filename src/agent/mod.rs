@@ -2,7 +2,6 @@
 
 pub(crate) mod archive;
 pub(crate) mod backends;
-pub(crate) mod cron_wizard;
 pub(crate) mod followup;
 mod gateway_prompt;
 mod inbox;

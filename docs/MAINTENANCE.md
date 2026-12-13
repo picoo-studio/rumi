@@ -12,7 +12,7 @@
 | `log/chat` | `archive.rs:607-632`（一行一条） | 追加；**有自动轮转**：超 `CHAT_MAX_BYTES = 10 MiB` 截断只留尾部（`src/hub/prune.rs:10`、`:242-266`） | 需保留（房间回放数据源，`src/hub/history.rs:266`） |
 | `log/jobs` | `archive.rs:296-390`（TSV 一行一次状态变化） | 追加；**有自动轮转**：每日 `prune_jobs` 只留活跃任务行（`prune.rs:296-326`） | 需保留（派发留档） |
 | `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；**有自动轮转**：每日清非活跃卡的 `.log`／`.event` 等，`<id>.json` 快照保留（`prune.rs:329-395`） | 需保留（任务卡本体） |
-| `log/cron/` | `src/cron.rs` | **无上限增长**（＝定时任务数） | 需保留 |
+| `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
 | `log/plan/` | `src/ledger/plan.rs` | **无上限增长**，一 job 一文件 | 可删，但丢步骤进度 |
 | `log/queue.json` | `src/hub/scheduler.rs:471-489`（tmp+rename） | 有界 | 需保留（队列快照） |
 | `log/index` | `archive.rs:622` | **无上限增长**，一行一轮 | 可删，但丢轮次→文件映射 |

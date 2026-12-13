@@ -14,15 +14,14 @@
 
 use std::sync::Weak;
 
-use crate::cron::expr as cron_expr;
-use crate::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
+use crate::integrations::cron::expr as cron_expr;
+use crate::integrations::cron::{
+    self, progress, self_heal, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger,
+};
 use crate::ledger::task::TaskStatus;
 use rumi_core::protocol::CronAction;
 
 use super::*;
-
-mod progress;
-mod self_heal;
 
 pub(super) const TICK_MS: i64 = 30_000;
 

@@ -3443,7 +3443,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_migrates_pending_first_run_into_normal_schedule_once() {
-        use crate::cron::{self, RunStatus};
+        use crate::integrations::cron::{self, RunStatus};
 
         let mut inner = scratch_inner("cron-first-run-migration");
         inner.machine.push("test-machine".into());
@@ -3481,8 +3481,8 @@ mod relay_record_tests {
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
-    fn cron_for_test(inner: &mut Inner, tag: &str) -> crate::cron::CronDef {
-        use crate::cron::{CronDef, CreatedBy, OnFail, Schedule};
+    fn cron_for_test(inner: &mut Inner, tag: &str) -> crate::integrations::cron::CronDef {
+        use crate::integrations::cron::{CronDef, CreatedBy, OnFail, Schedule};
 
         inner.machine.push("test-machine".into());
         let mut def = CronDef {
@@ -3505,13 +3505,13 @@ mod relay_record_tests {
             ..Default::default()
         };
         def.card.acceptance = vec!["包含巡检结果".into()];
-        crate::cron::save(&inner.data.join("log"), &def).unwrap();
+        crate::integrations::cron::save(&inner.data.join("log"), &def).unwrap();
         def
     }
 
     #[test]
     fn cron_only_runs_write_results_in_cron_without_task_cards() {
-        use crate::cron::{self, RunStatus};
+        use crate::integrations::cron::{self, RunStatus};
         use rumi_core::protocol::{CronAction, QUEUE_SKIPPED};
 
         let mut inner = scratch_inner("cron-run-only");
@@ -3579,7 +3579,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source() {
-        use crate::cron::{self, RunStatus, Watch};
+        use crate::integrations::cron::{self, RunStatus, Watch};
         use rumi_core::protocol::CronAction;
 
         let mut inner = scratch_inner("cron-watch");
@@ -3649,7 +3649,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_progress_requires_matching_write_receipt_and_output_change() {
-        use crate::cron::{self, RunStatus, Watch};
+        use crate::integrations::cron::{self, RunStatus, Watch};
         use rumi_core::protocol::CronAction;
 
         let mut inner = scratch_inner("cron-receipt");
@@ -3698,7 +3698,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_self_heal_reuses_candidate_only_when_its_signature_recurs() {
-        use crate::cron::{self, RunStatus, SelfHeal, Watch};
+        use crate::integrations::cron::{self, RunStatus, SelfHeal, Watch};
         use rumi_core::protocol::CronAction;
 
         let mut inner = scratch_inner("cron-signature-review");
@@ -3826,7 +3826,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_self_heal_drains_old_signatures_across_catchup_batches() {
-        use crate::cron::{self, CronRun, RunStatus, SelfHeal};
+        use crate::integrations::cron::{self, CronRun, RunStatus, SelfHeal};
 
         let mut inner = scratch_inner("cron-signature-backlog");
         let mut def = cron_for_test(&mut inner, "signature-backlog");
@@ -3908,7 +3908,7 @@ mod relay_record_tests {
 
     #[test]
     fn cron_only_interrupted_run_is_not_replayed_after_restart() {
-        use crate::cron::{self, RunStatus};
+        use crate::integrations::cron::{self, RunStatus};
         use rumi_core::protocol::CronAction;
 
         let mut inner = scratch_inner("cron-run-interrupted");
@@ -4064,7 +4064,7 @@ mod relay_record_tests {
         record.dispatch_spec.as_mut().unwrap().executor =
             Some(rumi_core::protocol::TaskExecutor::Aide);
         task::save(&inner.data, &record).unwrap();
-        let evidence = crate::aide::AideSession {
+        let evidence = crate::integrations::aide::AideSession {
             session_id: "evidence-session".into(),
             conclusion: "only evidence".into(),
             document_paths: Vec::new(),

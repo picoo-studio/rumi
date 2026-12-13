@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::aide::{Client, Config, PromptAttachment};
+use crate::integrations::aide::{Client, Config, PromptAttachment};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -70,11 +70,11 @@ async fn execute(
     client: &Client,
     action: Action,
     data: Option<&std::path::Path>,
-) -> Result<Value, crate::aide::Error> {
+) -> Result<Value, crate::integrations::aide::Error> {
     match action {
         Action::List { page, size } => {
             serde_json::to_value(client.list_workspace_sessions(page, size, None).await?)
-                .map_err(|_| crate::aide::Error::Response)
+                .map_err(|_| crate::integrations::aide::Error::Response)
         }
         Action::Create { title } => {
             let session = client.create_session(&title).await?;
@@ -93,10 +93,11 @@ async fn execute(
             Ok(body)
         }
         Action::Upload { local_path } => {
-            let cwd = std::env::current_dir()
-                .map_err(|_| crate::aide::Error::InvalidRequest("无法取得 Rumi 当前工作目录"))?;
+            let cwd = std::env::current_dir().map_err(|_| {
+                crate::integrations::aide::Error::InvalidRequest("无法取得 Rumi 当前工作目录")
+            })?;
             let receipt = client.upload_attachment(&cwd, &local_path).await?;
-            serde_json::to_value(receipt).map_err(|_| crate::aide::Error::Response)
+            serde_json::to_value(receipt).map_err(|_| crate::integrations::aide::Error::Response)
         }
         Action::History {
             session_id,
@@ -115,7 +116,7 @@ async fn execute(
                     let claim = FirstPromptClaim::take(&session_id)
                         .ok_or_else(|| bound_refusal(&task_id, "send"))?;
                     let sent = client.has_user_message(&session_id).await.map_err(|error| {
-                        crate::aide::Error::Rejected(format!(
+                        crate::integrations::aide::Error::Rejected(format!(
                             "无法确认 AIDE 会话里是否已发过指令：{error}；拒绝 send"
                         ))
                     });
@@ -232,7 +233,7 @@ fn refuse_interaction_if_bound(
     data: Option<&std::path::Path>,
     session_id: &str,
     action: &str,
-) -> Result<(), crate::aide::Error> {
+) -> Result<(), crate::integrations::aide::Error> {
     match bound_task_or_refuse(data, session_id, action)? {
         Some(task_id) => Err(bound_refusal(&task_id, action)),
         None => Ok(()),
@@ -244,19 +245,19 @@ fn bound_task_or_refuse(
     data: Option<&std::path::Path>,
     session_id: &str,
     action: &str,
-) -> Result<Option<String>, crate::aide::Error> {
+) -> Result<Option<String>, crate::integrations::aide::Error> {
     let Some(data) = data else {
         return Ok(None);
     };
     crate::ledger::task::aide_bound_task(data, session_id).map_err(|error| {
-        crate::aide::Error::Rejected(format!(
+        crate::integrations::aide::Error::Rejected(format!(
             "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 {action}，请在 Ruminations 确认任务关联状态"
         ))
     })
 }
 
-fn bound_refusal(task_id: &str, action: &str) -> crate::aide::Error {
-    crate::aide::Error::Rejected(format!(
+fn bound_refusal(task_id: &str, action: &str) -> crate::integrations::aide::Error {
+    crate::integrations::aide::Error::Rejected(format!(
         "AIDE 会话已挂到任务 {task_id}，不能用 {action}；任务待确认项和 AIDE 追问请由用户在 Ruminations 回复"
     ))
 }
@@ -373,19 +374,19 @@ fn non_empty(value: Option<String>) -> Option<String> {
     })
 }
 
-fn validated_magic_link(value: Option<String>) -> Result<String, crate::aide::Error> {
+fn validated_magic_link(value: Option<String>) -> Result<String, crate::integrations::aide::Error> {
     let Some(value) = non_empty(value) else {
-        return Err(crate::aide::Error::InvalidRequest(
+        return Err(crate::integrations::aide::Error::InvalidRequest(
             "send/answer/stop needs session_id or magic_link",
         ));
     };
     if value.starts_with("http://") || value.starts_with("https://") {
-        return Err(crate::aide::Error::InvalidRequest(
+        return Err(crate::integrations::aide::Error::InvalidRequest(
             "不要把 AIDE 页面链接当作发送通道，请传 session_id",
         ));
     }
     if !value.starts_with("ws://") && !value.starts_with("wss://") {
-        return Err(crate::aide::Error::InvalidRequest(
+        return Err(crate::integrations::aide::Error::InvalidRequest(
             "magic_link must be ws/wss",
         ));
     }

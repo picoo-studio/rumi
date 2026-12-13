@@ -77,7 +77,9 @@
 
 ## 开发
 
-源码按角色分区：`src/cli/`（子命令入口）、`src/hub/`（实时派发与执行协调）、`src/ledger/`（任务账本与执行批次记录）、`src/cron.rs`（定时任务定义与运行记录）、`src/client/`（TUI + runner）、`src/agent/`（agent、工具注册与权限）、`crates/rumi-core/`（线协议 + TCP 客户端）。
+源码按角色分区：`src/cli/`（子命令入口）、`src/hub/`（实时派发与执行协调）、`src/ledger/`（任务账本与执行批次记录）、`src/integrations/`（AIDE、Cron 等外围能力）、`src/client/`（TUI + runner）、`src/agent/`（agent、工具注册与权限）、`crates/rumi-core/`（线协议 + TCP 客户端）。
+
+明确的只读请求由 Hub 直达查询。Agent 提供模型和工具，不持有权威任务状态；Cron 定义、复盘与创建向导归集成层，到点仍交 Hub 调度。
 
 ```sh
 cargo build             # 构建

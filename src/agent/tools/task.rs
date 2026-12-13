@@ -1176,7 +1176,7 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
             .map(str::trim)
             .find(|value| !value.is_empty())
             .ok_or("link kind=aide 需要 session_id（或 reference）")?;
-        let session = crate::aide::AideSession {
+        let session = crate::integrations::aide::AideSession {
             session_id: session_id.to_string(),
             conclusion: args.conclusion.clone().unwrap_or_default(),
             document_paths: args.document_paths.clone().unwrap_or_default(),

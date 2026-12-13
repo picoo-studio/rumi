@@ -1744,9 +1744,9 @@ fn open_aide_session(ui: &mut UiState, target: &str) {
 /// 这个 AIDE 会话的可打开网址：先按 aide 配置的 url + workspace 拼，拼不出再翻任务记录。
 /// 配置读不到时不静默：带回固定提示，界面说清楚「用的是旧快照」。
 fn aide_session_url(ui: &UiState, session_id: &str) -> (Option<String>, Option<&'static str>) {
-    let warn = match crate::aide::Config::load() {
+    let warn = match crate::integrations::aide::Config::load() {
         Ok(config) => return (Some(config.session_link(session_id)), None),
-        Err(_) => Some(crate::aide::CONFIG_UNREADABLE),
+        Err(_) => Some(crate::integrations::aide::CONFIG_UNREADABLE),
     };
     for task in ui.tasks.records() {
         for link in &task.external_links {
@@ -2364,7 +2364,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     lead.push(Span::styled(" · ", style));
                     lead.push(Span::styled(label, external_link_style(&ui.palette, style)));
                     let line = Line::from(lead);
-                    let open = crate::aide::resolve_link(&link.kind, &link.open);
+                    let open = crate::integrations::aide::resolve_link(&link.kind, &link.open);
                     mark_external_spans(
                         &mut ui.tasks.external_links,
                         &mut ui.tasks.hits,
@@ -3836,9 +3836,9 @@ fn selected_task_link(ui: &UiState) -> Option<rumi_core::protocol::TaskExternalL
 /// 旧卡上的 `rumi aide show <id>` 命令形态同样落在这里，不再让已移除的子命令去终端报错。
 /// 取不到会话号时行为不变：网址交终端处理，命令形态才开新终端。
 fn open_task_link(ui: &mut UiState, link: &rumi_core::protocol::TaskExternalLink) {
-    let open = crate::aide::resolve_link(&link.kind, &link.open);
+    let open = crate::integrations::aide::resolve_link(&link.kind, &link.open);
     if link.kind.eq_ignore_ascii_case("aide") {
-        if let Some(session_id) = crate::aide::session_id_of(&open) {
+        if let Some(session_id) = crate::integrations::aide::session_id_of(&open) {
             open_aide_session(ui, &session_id);
             return;
         }
@@ -4264,8 +4264,8 @@ pub(super) fn click(
             // 旧记录里 AIDE 外链存的是命令（`rumi aide show …`），那个子命令已移除：
             // 统一改走浏览器跳会话页，不让点一下只弹一个报错的终端。
             // 列表行上带会话号的链接已被 `resolve_link` 重算成网址，同样落在这里。
-            if let Some(id) =
-                aide_command_session(&open).or_else(|| crate::aide::session_id_of(&open))
+            if let Some(id) = aide_command_session(&open)
+                .or_else(|| crate::integrations::aide::session_id_of(&open))
             {
                 open_aide_session(ui, &id);
             } else if let Err(error) = super::term_links::open_task_external(ui, &open) {

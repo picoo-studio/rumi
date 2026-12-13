@@ -487,7 +487,9 @@ fn view_in_repo(
             task.steps = display_steps(rec).to_vec();
             task.goal = rec.goal.clone();
             task.goal
-                .push_str(&crate::aide::task_session::block(&rec.aide_sessions));
+                .push_str(&crate::integrations::aide::task_session::block(
+                    &rec.aide_sessions,
+                ));
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();

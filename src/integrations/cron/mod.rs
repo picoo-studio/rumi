@@ -8,6 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod expr;
+pub(crate) mod progress;
+pub(crate) mod self_heal;
+pub(crate) mod wizard;
 
 /// 定义里只留最近这么多条运行摘要，全量在 jsonl。
 pub const RECENT_RUNS: usize = 20;

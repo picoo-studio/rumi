@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::client::device::rpc_target;
-use crate::cron::{self, CardStep, CronDef};
+use crate::integrations::cron::{self, CardStep, CronDef};
 use crate::ledger::archive_clean;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -573,7 +573,7 @@ async fn request(data: &Path, msg: ClientMsg, phase: &str) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cron::CardTemplate;
+    use crate::integrations::cron::CardTemplate;
 
     fn temp_log(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-cron-{tag}-{}", std::process::id()));

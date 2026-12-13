@@ -216,9 +216,10 @@ fn ensure_registered_session(record: &TaskRecord, session_id: &str) -> Result<()
     Ok(())
 }
 
-fn aide_client(data: &Path) -> Result<crate::aide::Client, String> {
-    let config = crate::aide::Config::load_from_dir(data).map_err(|error| error.to_string())?;
-    crate::aide::Client::new(config, std::time::Duration::from_secs(30))
+fn aide_client(data: &Path) -> Result<crate::integrations::aide::Client, String> {
+    let config = crate::integrations::aide::Config::load_from_dir(data)
+        .map_err(|error| error.to_string())?;
+    crate::integrations::aide::Client::new(config, std::time::Duration::from_secs(30))
         .map_err(|error| error.to_string())
 }
 
@@ -305,7 +306,7 @@ mod tests {
                 ..Default::default()
             },
             aide_execution_session: "registered".into(),
-            aide_sessions: vec![crate::aide::AideSession {
+            aide_sessions: vec![crate::integrations::aide::AideSession {
                 session_id: "unverified-link".into(),
                 conclusion: String::new(),
                 document_paths: vec![],

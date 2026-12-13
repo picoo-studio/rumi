@@ -186,11 +186,12 @@ pub(super) fn bind_aide_session_ids(rec: &mut TaskRecord) {
         {
             continue;
         }
-        rec.aide_sessions.push(crate::aide::AideSession {
-            session_id,
-            conclusion: String::new(),
-            document_paths: Vec::new(),
-        });
+        rec.aide_sessions
+            .push(crate::integrations::aide::AideSession {
+                session_id,
+                conclusion: String::new(),
+                document_paths: Vec::new(),
+            });
     }
 }
 
@@ -421,7 +422,7 @@ pub struct TaskRecord {
     #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: TaskCheckpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub aide_sessions: Vec<crate::aide::AideSession>,
+    pub aide_sessions: Vec<crate::integrations::aide::AideSession>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) aide_execution_session: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

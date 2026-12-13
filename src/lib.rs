@@ -1,10 +1,8 @@
 mod agent;
-pub(crate) mod aide;
 mod backups;
 mod cli;
 mod client;
 mod config;
-mod cron;
 mod device_rpc;
 mod device_state;
 mod health;

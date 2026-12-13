@@ -21,7 +21,7 @@ pub(super) struct State {
     pub(super) items: Vec<CronItem>,
     pub(super) selected: Option<String>,
     /// 对话创建进行中（`/cron new`）。
-    pub(super) wizard: Option<crate::agent::cron_wizard::Wizard>,
+    pub(super) wizard: Option<crate::integrations::cron::wizard::Wizard>,
     pub(super) offset: usize,
     pub(super) list: Rect,
     pub(super) list_max: usize,
@@ -695,7 +695,7 @@ fn linked_task_ids(c: &CronItem) -> Vec<String> {
 
 /// `/cron` 打开 Ruminations 的定时段；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
 pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    use crate::agent::cron_wizard::{Step, Wizard};
+    use crate::integrations::cron::wizard::{Step, Wizard};
     let arg = arg.trim();
     if arg.is_empty() {
         open(ui, None);

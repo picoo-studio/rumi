@@ -470,13 +470,14 @@ async fn execute_aide(
         return Err("AIDE 执行卡缺少指令，未发送".into());
     }
     let prompt = crate::agent::tools::bot::attach_duty(&job.duty, prompt);
-    let client = crate::aide::Client::configured().map_err(|error| error.to_string())?;
+    let client =
+        crate::integrations::aide::Client::configured().map_err(|error| error.to_string())?;
     let work = async {
         if !session_id.is_empty() {
             match client.continue_session(session_id, open, &prompt).await {
                 Ok(result) => return Ok(result),
-                Err(crate::aide::Error::InvalidRequest(
-                    crate::aide::NO_USABLE_LOCAL_SENDING_LINK,
+                Err(crate::integrations::aide::Error::InvalidRequest(
+                    crate::integrations::aide::NO_USABLE_LOCAL_SENDING_LINK,
                 )) => {}
                 Err(error) => return Err(error.to_string()),
             }

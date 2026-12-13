@@ -490,12 +490,14 @@ fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
     let mut warned = false;
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
-        if line.trim() == crate::aide::task_session::HEADING.trim() {
+        if line.trim() == crate::integrations::aide::task_session::HEADING.trim() {
             while lines
                 .peek()
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
-                match serde_json::from_str::<crate::aide::AideSession>(lines.next().unwrap()) {
+                match serde_json::from_str::<crate::integrations::aide::AideSession>(
+                    lines.next().unwrap(),
+                ) {
                     Ok(session) => {
                         if !warned {
                             if let Some(warn) = jump_warn {
@@ -525,7 +527,7 @@ fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
 ///
 /// 配置是本机权威，任务正文里的链接是建卡当时的快照，可能指向已过期的工作空间。
 fn aide_jump_template(text: &str) -> (Option<String>, Option<&'static str>) {
-    match crate::aide::Config::load() {
+    match crate::integrations::aide::Config::load() {
         Ok(config) => (Some(config.session_link("")), None),
         Err(_) => (
             text.split_whitespace()
@@ -534,7 +536,7 @@ fn aide_jump_template(text: &str) -> (Option<String>, Option<&'static str>) {
                 })
                 .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
                 .map(str::to_string),
-            Some(crate::aide::CONFIG_UNREADABLE),
+            Some(crate::integrations::aide::CONFIG_UNREADABLE),
         ),
     }
 }
@@ -564,7 +566,7 @@ fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {
 
 fn aide_session_details(
     out: &mut Vec<Detail>,
-    session: &crate::aide::AideSession,
+    session: &crate::integrations::aide::AideSession,
     jump_template: Option<&str>,
     note_links: bool,
 ) {

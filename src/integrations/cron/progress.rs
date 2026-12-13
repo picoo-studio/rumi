@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::tools::note;
-use crate::cron::{
+use crate::integrations::cron::{
     CronDef, CronRun, LessonCandidate, LessonRecheck, LessonVerdict, RunStatus, Trigger, Watch,
 };
 use crate::ledger::{control, task};
@@ -16,7 +16,7 @@ const REPORT: &str = r#"
 只选一个 kind。checked=核对完成但不能证明业务推进，no_change=明确无变化，blocked=受阻。完成巡检、例行记账、复述旧签名不算 progress。没有下一步时可省略 next_step，但 progress 和 blocked 必填。
 "#;
 
-pub(super) fn append_report(text: &mut String, run: &CronRun) {
+pub(crate) fn append_report(text: &mut String, run: &CronRun) {
     text.push_str(REPORT);
     text.push_str("本轮交付约束（优先于模板中的交付或记账要求）：\n");
     if run.trigger == Trigger::Dry {
@@ -40,11 +40,11 @@ pub(super) fn append_report(text: &mut String, run: &CronRun) {
     text.push_str("- 仅完成核对或形成候选、未产生上述交付时，返回 `checked` 并把结论和证据留在 JSON；不要用例行账本凑交付。\n");
 }
 
-pub(super) fn note_name(name: &str) -> &str {
+pub(crate) fn note_name(name: &str) -> &str {
     name.strip_suffix(".md").unwrap_or(name)
 }
 
-pub(super) fn validate(watch: &Watch) -> Result<(), String> {
+pub(crate) fn validate(watch: &Watch) -> Result<(), String> {
     if watch.task_ids.is_empty() && watch.notes.is_empty() && watch.recheck_minutes == 0 {
         return Err("watch 需要至少一个输入，或设置 recheck_minutes".into());
     }
@@ -80,7 +80,7 @@ fn note_version(data: &Path, name: &str, required: bool) -> Result<Option<String
     }
 }
 
-pub(super) fn input_version(data: &Path, def: &CronDef, watch: &Watch) -> Result<String, String> {
+pub(crate) fn input_version(data: &Path, def: &CronDef, watch: &Watch) -> Result<String, String> {
     validate(watch)?;
     let mut inputs = BTreeMap::new();
     for id in &watch.task_ids {
@@ -107,7 +107,7 @@ pub(super) fn input_version(data: &Path, def: &CronDef, watch: &Watch) -> Result
     Ok(sha256_hex(snapshot.to_string().as_bytes()))
 }
 
-pub(super) fn should_review(
+pub(crate) fn should_review(
     runs: &[CronRun],
     input_version: &str,
     now: i64,
@@ -126,7 +126,7 @@ pub(super) fn should_review(
     })
 }
 
-pub(super) fn output_versions(
+pub(crate) fn output_versions(
     data: &Path,
     watch: &Watch,
 ) -> Result<BTreeMap<String, Option<String>>, String> {
@@ -174,11 +174,11 @@ struct Report {
     lesson_rechecks: Vec<RecheckReport>,
 }
 
-pub(super) struct Settlement {
-    pub(super) status: RunStatus,
-    pub(super) reason: String,
-    pub(super) lessons: Vec<LessonCandidate>,
-    pub(super) lesson_rechecks: Vec<LessonRecheck>,
+pub(crate) struct Settlement {
+    pub(crate) status: RunStatus,
+    pub(crate) reason: String,
+    pub(crate) lessons: Vec<LessonCandidate>,
+    pub(crate) lesson_rechecks: Vec<LessonRecheck>,
 }
 
 fn short_line(field: &str) -> bool {
@@ -245,7 +245,7 @@ fn build_rechecks(run: &CronRun, report: &Report) -> Result<Vec<LessonRecheck>, 
         .collect()
 }
 
-pub(super) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlement, String> {
+pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlement, String> {
     let text = text.trim();
     if text.len() > 16_000 {
         return Err("定时结论超过 16000 字节".into());

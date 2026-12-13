@@ -137,11 +137,11 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         }
         if job.cron_only() {
             let has_run = crate::ledger::task::cron_of(&job.submission_id)
-                .and_then(|id| crate::cron::load(&data.join("log"), id))
+                .and_then(|id| crate::integrations::cron::load(&data.join("log"), id))
                 .is_some_and(|def| {
                     def.runs.iter().any(|run| {
                         run.job_id == job.id
-                            && run.status == crate::cron::RunStatus::Started
+                            && run.status == crate::integrations::cron::RunStatus::Started
                     })
                 });
             if !has_run {

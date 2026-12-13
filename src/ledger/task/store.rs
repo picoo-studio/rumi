@@ -76,10 +76,11 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
 pub(crate) fn bind_aide(
     data: &Path,
     id: &str,
-    sessions: &[crate::aide::AideSession],
+    sessions: &[crate::integrations::aide::AideSession],
 ) -> std::io::Result<()> {
     let workflow = aide_workflow(data, id)?;
-    let mut records = std::collections::BTreeMap::<String, Vec<&crate::aide::AideSession>>::new();
+    let mut records =
+        std::collections::BTreeMap::<String, Vec<&crate::integrations::aide::AideSession>>::new();
     for session in sessions {
         if session.session_id.trim().is_empty() || session.session_id.chars().any(char::is_control)
         {
@@ -106,7 +107,10 @@ pub(crate) fn bind_aide(
             .unwrap_or_else(|| load_disk(data, &target))
             .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{target}")))?;
         for session in sessions {
-            crate::aide::task_session::merge(&mut current.aide_sessions, session.clone());
+            crate::integrations::aide::task_session::merge(
+                &mut current.aide_sessions,
+                session.clone(),
+            );
         }
         save_snapshot(data, current)?;
     }
@@ -128,9 +132,9 @@ pub(crate) fn bind_aide_execution(data: &Path, id: &str, session_id: &str) -> st
         return Err(std::io::Error::other("AIDE 执行会话已属于其他任务"));
     }
     record.aide_execution_session = session_id.into();
-    crate::aide::task_session::merge(
+    crate::integrations::aide::task_session::merge(
         &mut record.aide_sessions,
-        crate::aide::AideSession {
+        crate::integrations::aide::AideSession {
             session_id: session_id.into(),
             conclusion: String::new(),
             document_paths: Vec::new(),
@@ -454,7 +458,10 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
             ledger::filing::append(data, &rec.id, filing)?;
         }
     }
-    crate::aide::task_session::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
+    crate::integrations::aide::task_session::checkpoint(
+        &mut rec.checkpoint.evidence,
+        &rec.aide_sessions,
+    );
     ledger::step_summary::normalize_steps(&mut rec.steps);
     spill_events(data, &mut rec);
     sync_auto_archive(&mut rec);

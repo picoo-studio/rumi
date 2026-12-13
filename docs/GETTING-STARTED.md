@@ -16,7 +16,7 @@
 | git（仓库内构建） | 必需，`build.rs` 编译期读 `HEAD` | `build.rs:7`（`expect("Git is required …")`）、`:31`（HEAD 必须是 commit id）、`:35`（前 7 位写进 `RUMI_BUILD_COMMIT`） |
 | `llm` 二进制（`PATH` 或 `RUMI_LLM_BIN`）**或** `llm.json` 网关 | 二选一，否则 agent 起不来；推荐用 magpie 作网关，见 §3.4 | `src/agent/llm.rs:3082-3086`；`:1529-1541`（有 `llm.json` 走网关）、`:1390`（没有才拉外部 `llm`） |
 | python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py:1` 等 |
-| macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron/mod.rs:37`、`src/client/tui/agents.rs:6` |
+| macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs:6` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
 | Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs:795`、`:896`；`src/agent/tools/tailscale.rs:47` |
 | 钉钉 DWS | 可选，读工作区数据和发钉钉消息 | [安装 DWS](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli)，再运行 `dws auth login` |
@@ -402,13 +402,13 @@ rumi notify status                  # 看最近投递结果
 
 | 字段 | 约束 | 来源 |
 |---|---|---|
-| `url` | 必须 HTTPS 源站（`http` 只允许 loopback），不许带用户名密码／query／fragment，路径必须 `/` | `src/aide/mod.rs:160-180` |
+| `url` | 必须 HTTPS 源站（`http` 只允许 loopback），不许带用户名密码／query／fragment，路径必须 `/` | `src/integrations/aide/mod.rs:160-180` |
 | `workspace`／`tenant`／`portfolio`／`key_file` | 四者必填，不许空白 | `mod.rs:181-189` |
 | `portfolio_version` | 可选，别名 `portfolioVersionCode` | `mod.rs:68-69` |
 | `key_file` | 相对路径按 `{data}` 展开 | `mod.rs:92-100` |
 | 整节 | `deny_unknown_fields`，多写键会失败 | `mod.rs:61-63` |
 
-不配这一节 ＝ 不接 AIDE，AIDE 相关能力不可用（`src/aide/mod.rs:64` 附近）。
+不配这一节 ＝ 不接 AIDE，AIDE 相关能力不可用（`src/integrations/aide/mod.rs:64` 附近）。
 
 ### 3.9 四个「不并进来」的独立文件
 
@@ -647,7 +647,7 @@ rumi config show/migrate
 
 ### Q8 AIDE 链接打不开或缺参数
 
-链接由 `Config::session_link` 一处产出（`src/aide/mod.rs:118`）。缺 `scenario=code` 或参数顺序不对都会出问题，标准形态是 7 个参数，`scenario=code` 在 `sessionId` 之前。已有任务卡里存的旧地址不回写，打开时以现拼结果为准。
+链接由 `Config::session_link` 一处产出（`src/integrations/aide/mod.rs:118`）。缺 `scenario=code` 或参数顺序不对都会出问题，标准形态是 7 个参数，`scenario=code` 在 `sessionId` 之前。已有任务卡里存的旧地址不回写，打开时以现拼结果为准。
 
 ### Q9 agent 起不来
 
