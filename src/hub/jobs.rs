@@ -315,23 +315,9 @@ fn direct_session_operation(job: &Job) -> Option<super::session_route::Direct<'_
         && job.images.is_empty()
         && job.receipt_review.is_none()
     {
-        return session_operation(&job.text, job.confirmed_aide_reply.as_deref());
+        return super::session_route::direct(&job.text);
     }
     None
-}
-
-fn session_operation<'a>(
-    text: &'a str,
-    confirmed_aide_reply: Option<&'a str>,
-) -> Option<super::session_route::Direct<'a>> {
-    use super::session_route::{self, Direct};
-    match confirmed_aide_reply {
-        Some(args) => Some(Direct::AideReply {
-            args,
-            confirmed: true,
-        }),
-        None => session_route::direct(text),
-    }
 }
 
 pub(super) fn is_direct_session_read(job: &Job) -> bool {
@@ -869,40 +855,6 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
 }
 
 impl Inner {
-    fn is_progress_job(&self, job: &Job) -> bool {
-        !job.cron_only()
-            && job.images.is_empty()
-            && (self.is_progress_query(&job.asker, job.scope, &job.text)
-                || (job.goal != job.text
-                    && self.is_progress_query(&job.asker, job.scope, &job.goal)))
-            && !self
-                .task_record_for_gate(job)
-                .is_some_and(|record| !record.acceptance.is_empty())
-    }
-
-    fn is_progress_query(&self, asker: &str, scope: Scope, text: &str) -> bool {
-        let Some(reference) = super::session_route::progress_query_reference(text) else {
-            return false;
-        };
-        self.jobs.values().any(|job| {
-            (job.task || job.managed)
-                && job.scope == scope
-                && (scope == Scope::Room || job.asker == asker)
-                && [job.id.as_str(), job.goal.as_str()].contains(&reference)
-        }) || !crate::ledger::task::matching(&self.data, |record| {
-            !record.deleted
-                && record.scope == if scope == Scope::Room { "room" } else { "dm" }
-                && (scope == Scope::Room || record.source.from == asker)
-                && [
-                    record.id.as_str(),
-                    record.title.as_str(),
-                    record.goal.as_str(),
-                ]
-                .contains(&reference)
-        })
-        .is_empty()
-    }
-
     pub(super) fn status_event(job: &Job) -> ServerMsg {
         ServerMsg::Prog {
             job_id: job.id.clone(),
@@ -993,7 +945,6 @@ impl Inner {
             })
         };
         let request_text = job.text.clone();
-        let confirmed_aide_reply = job.confirmed_aide_reply.clone();
         let session_key = if review.is_some() {
             format!("bg-receipt-review-{id}")
         } else {
@@ -1001,16 +952,14 @@ impl Inner {
         };
         let data = self.data.clone();
         tokio::spawn(async move {
-            if let Some(route) =
-                session_operation(&request_text, confirmed_aide_reply.as_deref()).filter(|_| direct)
-            {
+            if let Some(route) = super::session_route::direct(&request_text).filter(|_| direct) {
                 use crate::agent::llm::Ev;
                 let started = std::time::Instant::now();
                 let rec = crate::agent::archive::open_turn(&data, &id, &asker, &request_text);
                 let operation = route.operation();
                 let workspace = crate::agent::llm::cwd();
                 let (route_kind, action, failure) = match route {
-                    super::session_route::Direct::AideReply { .. } => {
+                    super::session_route::Direct::AideReply(_) => {
                         ("direct_write", "回复 AIDE", "AIDE 回复未确认")
                     }
                     super::session_route::Direct::Replace(_) => {
@@ -1024,7 +973,7 @@ impl Inner {
                 let (phase, text) = tokio::select! {
                     biased;
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                        let message = if matches!(route, super::session_route::Direct::AideReply { .. }) {
+                        let message = if matches!(route, super::session_route::Direct::AideReply(_)) {
                             "已停止等待 AIDE 回执；请先查原会话，勿直接重发"
                         } else {
                             STOPPED
@@ -1100,11 +1049,6 @@ impl Inner {
                 .is_none()
                 .then(|| crate::agent::archive::open_turn(&data, &id, &asker, &text))
                 .flatten();
-            if runner == RUMI && images.is_empty() {
-                if let Some(rec) = &rec {
-                    super::session_route::shadow(&data, &request_text, rec.clone());
-                }
-            }
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (duty, rules_scope) = crate::agent::tools::bot::prompt_for(&data, RUMI);
@@ -1558,7 +1502,7 @@ impl Inner {
     }
 
     pub(super) fn touch_job_progress(&self, job: &Job, ts: u64) {
-        if job.cron_only() || self.is_progress_job(job) {
+        if job.cron_only() {
             return;
         }
         let kind = job_kind(job);
@@ -1618,8 +1562,7 @@ impl Inner {
             });
         let requires_card = acceptance.is_some();
         let record = (project_card
-            && (requires_card
-                || (!is_transient_direct_read(&self.data, job) && !self.is_progress_job(job)))
+            && (requires_card || !is_transient_direct_read(&self.data, job))
             && !isolated_stop)
                 .then(|| {
                     crate::ledger::task::on_job_with_acceptance(
@@ -3343,44 +3286,7 @@ impl Inner {
             && flags.parent.is_empty()
             && flags.images.is_empty()
             && flags.receipt_review.is_none();
-        let aide_draft = if plain_chat && self.is_workspace_owner(asker) {
-            let history = match scope {
-                Scope::Room => Some(&self.room),
-                Scope::Dm => to
-                    .as_deref()
-                    .and_then(|peer| self.dms.get(&pair(asker, peer))),
-            };
-            history.and_then(|history| {
-                super::session_route::previous_aide_draft(
-                    history,
-                    asker,
-                    &flags.submission_id,
-                    &text,
-                    now_ms(),
-                )
-            })
-        } else {
-            None
-        };
-        let confirmed_aide_reply = aide_draft
-            .filter(|_| super::session_route::is_aide_confirmation(&text))
-            .map(|(session, reply)| format!("{session} {reply}"));
-        let direct_session =
-            plain_chat && session_operation(&text, confirmed_aide_reply.as_deref()).is_some();
-        if !direct_session
-            && flags.receipt_review.is_none()
-            && flags.create_acceptance.is_none()
-            && !flags.cron
-            && flags.images.is_empty()
-            && self.is_progress_query(asker, scope, &text)
-        {
-            flags.task = false;
-            flags.managed = false;
-            flags.edit = false;
-            flags.foreground = true;
-            flags.parent.clear();
-            flags.goal = None;
-        }
+        let direct_session = plain_chat && super::session_route::direct(&text).is_some();
         let runner = if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner) {
             flags.rumi = rumi_core::protocol::is_rumi(&agent);
             runner.trim()
@@ -3445,7 +3351,6 @@ impl Inner {
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
-                confirmed_aide_reply,
                 sent_text: String::new(),
                 images: flags.images,
                 answer: String::new(),
@@ -3811,7 +3716,7 @@ impl Inner {
         } else {
             false
         };
-        let prior = if rumi && !task && !chat && !self.is_progress_job(job) {
+        let prior = if rumi && !task && !chat {
             self.peer_progress(id, &runner)
         } else {
             String::new()
@@ -4317,20 +4222,6 @@ impl Inner {
         }
         if let Some(reason) = execution_report::guard_reason(&full) {
             self.record_guard(&job, &reason);
-            return;
-        }
-        if self.is_progress_job(&job) {
-            job.task = false;
-            job.managed = false;
-            job.parent.clear();
-            self.emit_terminal_with_archive_detail(
-                &job,
-                phase,
-                full,
-                gateway_archive_detail.as_deref(),
-                gateway_diag.clone(),
-            );
-            self.promote(&job.runner);
             return;
         }
         if job.chat {

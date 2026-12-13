@@ -20,7 +20,7 @@ pub(crate) async fn run(data: &Path, name: &str) -> Result<String, String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err("用法：查执行器 <名称>（只允许字母、数字、- 和 _）".into());
+        return Err("用法：!rumi run-read <名称>（只允许字母、数字、- 和 _）".into());
     }
     let path = data.join("integrations").join("read").join(name);
     let meta = std::fs::symlink_metadata(&path).map_err(|error| {

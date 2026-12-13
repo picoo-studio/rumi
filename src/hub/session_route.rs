@@ -1,22 +1,19 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     path::{Component, Path},
-    sync::Arc,
     time::Duration,
 };
 
 use rig_core::tool::content_hash;
 use rig_tools::workspace::{Local, Workspace};
-use rumi_core::protocol::{Hist, Phase, Scope, RUMI};
-use serde::Deserialize;
+use rumi_core::protocol::Scope;
 use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
-use crate::agent::{archive::Rec, llm, local_model};
 use crate::ledger::task::{self, TaskRecord};
 
-const AIDE_REPLY_COMMAND: &str = "回复 AIDE ";
-const AIDE_REPLY_USAGE: &str = "格式：回复 AIDE SES_<会话号> <原文>";
+const COMMAND_PREFIX: &str = "!rumi ";
+const AIDE_REPLY_USAGE: &str = "格式：!rumi aide-reply SES_<会话号> <原文>";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Direct<'a> {
@@ -24,8 +21,9 @@ pub(super) enum Direct<'a> {
     AideSessions,
     CopilotTasks,
     Replace(&'a str),
-    AideReply { args: &'a str, confirmed: bool },
+    AideReply(&'a str),
     Script(&'a str),
+    Invalid,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -35,197 +33,25 @@ pub(super) struct Grants {
 }
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
-    if let Some(args) = text.trim_start().strip_prefix(AIDE_REPLY_COMMAND) {
-        return Some(Direct::AideReply {
-            args,
-            confirmed: false,
-        });
+    let text = text.trim_start();
+    if text == "!rumi" {
+        return Some(Direct::Invalid);
     }
-    let text = text.trim();
-    if let Some(args) = text.strip_prefix("替换文件 ") {
-        return Some(Direct::Replace(args));
-    }
-    if text == "查执行器" {
-        return Some(Direct::Script(""));
-    }
-    if let Some(name) = text
-        .strip_prefix("查执行器")
-        .filter(|name| name.starts_with(char::is_whitespace))
-    {
-        return Some(Direct::Script(name.trim()));
-    }
-    if text.lines().count() != 1 {
-        return None;
-    }
-    let text = text.trim_end_matches(['。', '？', '?']).trim_end();
-    let normalized = text.to_ascii_lowercase().replace(' ', "");
-    if [
-        "aide会话",
-        "看看aide会话",
-        "查aide会话",
-        "查一下aide会话",
-        "查看aide会话",
-        "列出aide会话",
-        "aide会话列表",
-    ]
-    .contains(&normalized.as_str())
-    {
-        return Some(Direct::AideSessions);
-    }
-    if [
-        "copilot有哪些任务在处理",
-        "copilot有哪些任务正在处理",
-        "copilot正在处理哪些任务",
-        "copilot在处理什么任务",
-        "copilot在忙什么",
-    ]
-    .contains(&normalized.as_str())
-    {
-        return Some(Direct::CopilotTasks);
-    }
-    let id = progress_query_reference(text)
-        .or_else(|| {
-            ["查看任务卡", "查看任务", "查任务", "查卡", "任务 "]
-                .iter()
-                .find_map(|prefix| text.strip_prefix(prefix))
-        })
-        .or_else(|| text.strip_suffix(" 看看这个"))
-        .unwrap_or(text)
-        .trim()
-        .trim_matches('`');
-    let (time, serial) = id.split_once('-')?;
-    let hex = |s: &str| s.bytes().all(|ch| ch.is_ascii_hexdigit());
-    (time.len() == 11 && (1..=16).contains(&serial.len()) && hex(time) && hex(serial))
-        .then_some(Direct::Task(id))
-}
-
-pub(super) fn is_aide_confirmation(text: &str) -> bool {
-    let text = text.trim().trim_end_matches(['。', '！', '!']).trim_end();
-    let text = text
-        .strip_prefix("嗯，")
-        .or_else(|| text.strip_prefix("嗯,"))
-        .unwrap_or(text)
-        .trim_start();
-    matches!(
-        text,
-        "发吧"
-            | "你发吧"
-            | "确认发送"
-            | "发一下吧"
-            | "帮我发一下"
-            | "你回复一下吧"
-            | "回复一下吧"
-            | "帮我回复一下"
-    )
-}
-
-pub(super) fn replayable_text(text: &str) -> Option<&str> {
-    rumi_core::protocol::replayed_text(text).filter(|body| {
-        !body.trim_start().starts_with(AIDE_REPLY_COMMAND) && !is_aide_confirmation(body)
+    let command = text.strip_prefix(COMMAND_PREFIX)?;
+    let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+    Some(match name {
+        "aide-sessions" if args.is_empty() => Direct::AideSessions,
+        "copilot-tasks" if args.is_empty() => Direct::CopilotTasks,
+        "task" if !args.is_empty() && !args.contains(char::is_whitespace) => Direct::Task(args),
+        "run-read" => Direct::Script(args),
+        "replace" => Direct::Replace(args),
+        "aide-reply" => Direct::AideReply(args),
+        _ => Direct::Invalid,
     })
 }
 
-pub(super) fn previous_aide_draft<'a>(
-    history: &'a VecDeque<Hist>,
-    asker: &str,
-    submission_id: &str,
-    text: &str,
-    now: u64,
-) -> Option<(&'a str, &'a str)> {
-    if submission_id.is_empty() {
-        return None;
-    }
-    let mut recent = history.iter().rev().filter(|entry| {
-        matches!(
-            entry,
-            Hist::Msg { .. }
-                | Hist::Prog {
-                    phase: Phase::Done | Phase::Error,
-                    ..
-                }
-        )
-    });
-    let Hist::Msg {
-        id,
-        from,
-        text: shown,
-        ..
-    } = recent.next()?
-    else {
-        return None;
-    };
-    if id != submission_id || from != asker || shown != text {
-        return None;
-    }
-    let Hist::Prog {
-        asker: recipient,
-        runner,
-        phase: Phase::Done,
-        text: draft,
-        ts,
-        tag,
-        task_id,
-        ..
-    } = recent.next()?
-    else {
-        return None;
-    };
-    const MAX_DRAFT_AGE_MS: u64 = 5 * 60_000;
-    if recipient != asker
-        || runner != RUMI
-        || !tag.is_empty()
-        || !task_id.is_empty()
-        || *ts > now
-        || now - ts > MAX_DRAFT_AGE_MS
-    {
-        return None;
-    }
-    aide_draft(draft)
-}
-
-pub(super) fn aide_draft(draft: &str) -> Option<(&str, &str)> {
-    let (header, reply) = draft.strip_prefix("AIDE 回复草稿 ")?.split_once('\n')?;
-    let session_id = header.strip_suffix('：')?;
-    if !crate::integrations::aide::is_session_id(session_id)
-        || reply.trim().is_empty()
-        || reply.chars().count() > 2_000
-    {
-        return None;
-    }
-    Some((session_id, reply))
-}
-
-pub(super) fn progress_query_reference(text: &str) -> Option<&str> {
-    let text = text
-        .trim()
-        .trim_end_matches(['?', '？', '。', '!', '！'])
-        .trim();
-    if text.chars().count() > 120 || text.contains(['\n', '\r', '，', ',', '；', ';']) {
-        return None;
-    }
-    let reference = [
-        "现在怎么样了",
-        "怎么样了",
-        "怎么样",
-        "进度如何了",
-        "进度如何",
-        "进度怎样",
-        "到哪一步了",
-        "完成了吗",
-        "做完了吗",
-        "什么进度",
-        "的进度",
-    ]
-    .into_iter()
-    .find_map(|suffix| text.strip_suffix(suffix))?
-    .trim()
-    .trim_end_matches('的')
-    .trim();
-    let reference = reference.strip_prefix("任务 ").unwrap_or(reference).trim();
-    let reference = reference
-        .trim_matches(['`', '"', '「', '」', '“', '”'])
-        .trim();
-    (!reference.is_empty()).then_some(reference)
+pub(super) fn replayable_text(text: &str) -> Option<&str> {
+    rumi_core::protocol::replayed_text(text).filter(|body| direct(body).is_none())
 }
 
 impl Direct<'_> {
@@ -235,13 +61,14 @@ impl Direct<'_> {
             Self::AideSessions => "list",
             Self::CopilotTasks => "copilot_sessions",
             Self::Replace(_) => "edit",
-            Self::AideReply { .. } => "aide_reply",
+            Self::AideReply(_) => "aide_reply",
             Self::Script(_) => "script",
+            Self::Invalid => "invalid_command",
         }
     }
 
     pub(super) fn is_write(&self) -> bool {
-        matches!(self, Self::Replace(_) | Self::AideReply { .. })
+        matches!(self, Self::Replace(_) | Self::AideReply(_))
     }
 
     pub(super) async fn run(
@@ -292,11 +119,9 @@ impl Direct<'_> {
                 }
                 replace_file(workspace, data, args)
             }
-            Self::AideReply { args, confirmed } => {
-                if !grants.workspace_owner || (scope != Scope::Dm && !confirmed) {
-                    return Err(
-                        "AIDE 原会话回复只接受工作区主人的私信，或在房间确认刚展示的草稿".into(),
-                    );
+            Self::AideReply(args) => {
+                if !grants.workspace_owner || scope != Scope::Dm {
+                    return Err("AIDE 原会话回复只接受工作区主人的私信".into());
                 }
                 reply_to_aide(data, args).await
             }
@@ -307,6 +132,9 @@ impl Direct<'_> {
                 executor_read::ensure_session_read_allowed(data)?;
                 crate::integrations::read_script::run(data, name).await
             }
+            Self::Invalid => Err(
+                "未知命令或参数格式错误。!rumi 支持 task、aide-sessions、copilot-tasks、run-read、replace、aide-reply。".into(),
+            ),
         }
     }
 }
@@ -339,8 +167,8 @@ async fn reply_to_aide(data: &Path, args: &str) -> Result<String, String> {
 
 fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> {
     let fields: Vec<_> = args.split('`').collect();
-    let ["", file, " 中的 ", old, " 改成 ", new, ""] = fields.as_slice() else {
-        return Err("格式：替换文件 `相对路径` 中的 `原文` 改成 `新文`".into());
+    let ["", file, " ", old, " ", new, ""] = fields.as_slice() else {
+        return Err("格式：!rumi replace `相对路径` `原文` `新文`".into());
     };
     if file.is_empty()
         || old.is_empty()
@@ -534,175 +362,43 @@ fn render_aide(value: &Value) -> Result<String, String> {
     Ok(text)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Choice {
-    Answer,
-    Read,
-    Task,
-    Clarify,
-}
-
-pub(super) fn shadow(data: &Path, text: &str, rec: Arc<Rec>) {
-    if text.chars().take(241).count() > 240 {
-        return;
-    }
-    let normalized = text.to_ascii_lowercase();
-    if !["aide", "任务", "派单", "卡片", "查卡"]
-        .iter()
-        .any(|term| normalized.contains(term))
-    {
-        return;
-    }
-    let shadow = match llm::gateway_config_from(data) {
-        Ok(Some(config)) => config.model_routing.classifier_shadow,
-        Ok(_) => return,
-        Err(error) => {
-            crate::log_err(data, &error);
-            return;
-        }
-    };
-    let Some(shadow) = shadow else {
-        return;
-    };
-    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let Ok(slot) = SLOTS.try_acquire() else {
-        return;
-    };
-    let config = local_model::ChatConfig {
-        url: shadow.url,
-        model: shadow.model,
-        key_file: shadow.key_file,
-        timeout_ms: 500,
-        ..Default::default()
-    };
-    let text = text.to_owned();
-    tokio::spawn(async move {
-        let _slot = slot;
-        rec.section("session-route-shadow", classify(&config, &text).await);
-    });
-}
-
-async fn classify(config: &local_model::ChatConfig, text: &str) -> &'static str {
-    let loopback = reqwest::Url::parse(&config.url).ok().is_some_and(|url| {
-        url.host_str()
-            .and_then(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-            })
-            .is_some_and(|ip| ip.is_loopback())
-    });
-    if !loopback {
-        return "skipped: gateway is not a loopback IP";
-    }
-    let messages = json!([
-        {"role":"system","content":crate::prompts::system::SESSION_ROUTE_SHADOW},
-        {"role":"user","content":text}
-    ]);
-    match tokio::time::timeout(
-        Duration::from_millis(500),
-        local_model::chat_completion(config, messages),
-    )
-    .await
-    {
-        Ok(Ok(body)) => match serde_json::from_str::<Choice>(&body) {
-            Ok(Choice::Answer) => "answer",
-            Ok(Choice::Read) => "read",
-            Ok(Choice::Task) => "task",
-            Ok(Choice::Clarify) => "clarify",
-            Err(_) => "invalid response",
-        },
-        Ok(Err(_)) => "gateway error",
-        Err(_) => "timeout",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn aide_reply_only_matches_the_immediately_previous_draft_for_the_same_user() {
-        let draft = Hist::Prog {
-            job_id: "draft".into(),
-            scope: Scope::Room,
-            asker: "owner".into(),
-            runner: RUMI.into(),
-            to: None,
-            phase: Phase::Done,
-            text: "AIDE 回复草稿 SES_123456：\n原文。\n第二行。".into(),
-            ts: 1_000,
-            gateway_diag: None,
-            turn: None,
-            tool_actions: Vec::new(),
-            card_status: None,
-            tag: String::new(),
-            task_id: String::new(),
-        };
-        let message = |id: &str, from: &str, text: &str| Hist::Msg {
-            id: id.into(),
-            scope: Scope::Room,
-            from: from.into(),
-            to: None,
-            text: text.into(),
-            ts: 1_001,
-            tag: String::new(),
-            task_id: String::new(),
-        };
-        let confirmation = "嗯，你回复一下吧";
-        let current = message("current", "owner", confirmation);
-        let mut history = VecDeque::from([draft.clone(), current.clone()]);
-        assert_eq!(
-            previous_aide_draft(&history, "owner", "current", confirmation, 1_001),
-            Some(("SES_123456", "原文。\n第二行。"))
-        );
-        assert!(previous_aide_draft(&history, "owner", "current", confirmation, 301_001).is_none());
-        assert!(previous_aide_draft(&history, "owner", "previous", confirmation, 1_001).is_none());
-        history.insert(1, message("interleaved", "other", "先别发"));
-        assert!(previous_aide_draft(&history, "owner", "current", confirmation, 1_001).is_none());
-        for text in ["嗯", "可以", "发吧？", "先别发吧", "发吧，然后部署"] {
-            assert!(!is_aide_confirmation(text));
-        }
-        let history = VecDeque::from([draft, message("current", "other", confirmation)]);
-        assert!(previous_aide_draft(&history, "other", "current", confirmation, 1_001).is_none());
-        assert!(replayable_text("↩ owner：发吧").is_none());
+    fn quoted_commands_cannot_be_replayed_as_commands() {
+        assert!(replayable_text("↩ owner：!rumi aide-reply SES_123456 原文").is_none());
+        assert!(replayable_text("↩ owner：!rumi replace `file` `before` `after`").is_none());
+        assert_eq!(replayable_text("↩ owner：发吧"), Some("发吧"));
     }
 
     #[test]
-    fn only_exact_standalone_reads_bypass_the_model() {
+    fn only_explicit_commands_bypass_the_model() {
         let id = "1a26d7e8840-1b";
-        assert_eq!(direct(id), Some(Direct::Task(id)));
-        assert_eq!(direct(&format!("查卡 `{id}`？")), Some(Direct::Task(id)));
-        assert_eq!(direct(&format!("{id} 看看这个")), Some(Direct::Task(id)));
-        assert_eq!(
-            direct(&format!("任务 `{id}` 到哪一步了？")),
-            Some(Direct::Task(id))
-        );
-        assert_eq!(direct(&format!("{id} 完成了吗？")), Some(Direct::Task(id)));
-        assert_eq!(direct("看看 AIDE 会话。"), Some(Direct::AideSessions));
-        assert_eq!(
-            direct("Copilot 有哪些任务在处理？"),
-            Some(Direct::CopilotTasks)
-        );
+        assert_eq!(direct(&format!("!rumi task {id}")), Some(Direct::Task(id)));
+        assert_eq!(direct("!rumi aide-sessions"), Some(Direct::AideSessions));
+        assert_eq!(direct("!rumi copilot-tasks"), Some(Direct::CopilotTasks));
+        assert_eq!(direct("!rumi copilot-tasks 继续"), Some(Direct::Invalid));
         for text in [
-            "AIDE 怎么样？",
-            "看看 AIDE 怎么样",
-            "不要查 AIDE 会话",
-            "看 AIDE 会话，然后清理",
-            "看看 AIDE 会话\n清理任务",
-            "AIDE 会话有问题，发给 copilot",
-            "aide会话记录帮我看看",
-            "aide怎么样，帮我重启",
-            "Copilot 有哪些任务在处理，然后取消",
-            "1a26d7e8840-1b 看看这个，然后继续",
-            "1a26d7e8840-1b 看看这个\n顺便恢复",
-            "1a26d7e8840-1b 1a26d7e8840-1c 看看这个",
-            "1a26d7e8840-1b 到哪一步了，没完成就重跑",
-            "1a26d7e8840-1b\n完成了吗",
-            "1a26d7e8840-1b 和 1a26d7e8840-1c 完成了吗",
-            "查卡 todo-123",
-            "不用查卡 1a26d7e8840-1b",
+            id,
+            "aide会话",
+            "看看aide会话",
+            "查aide会话",
+            "查一下aide会话",
+            "查看aide会话",
+            "列出aide会话",
+            "aide会话列表",
+            "Copilot 有哪些任务在处理？",
+            "查卡 1a26d7e8840-1b",
+            "1a26d7e8840-1b 看看这个",
+            "1a26d7e8840-1b 到哪一步了？",
+            "1a26d7e8840-1b 完成了吗？",
+            "查执行器 health",
+            "替换文件 `file` 中的 `old` 改成 `new`",
+            "回复 AIDE SES_123456 原文",
+            "发吧",
+            "嗯，你回复一下吧",
         ] {
             assert_eq!(direct(text), None, "{text}");
         }
@@ -717,7 +413,7 @@ mod tests {
         std::fs::create_dir(&data).unwrap();
         let file = root.join("file.txt");
         std::fs::write(&file, "中文标题\r\n重复重复\r\n").unwrap();
-        let route = direct("替换文件 `file.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
+        let route = direct("!rumi replace `file.txt` `中文标题` `新标题`").unwrap();
         let edit = Grants {
             can_edit: true,
             ..Default::default()
@@ -740,12 +436,12 @@ mod tests {
         );
         std::fs::write(&policy, r#"{"permissions":{"session":{"allow":["edit"]}}}"#).unwrap();
         for input in [
-            "替换文件 `file.txt` 中的 `重复` 改成 `单个`",
-            "替换文件 `file.txt` 中的 `不存在` 改成 `新标题`",
-            "替换文件 `../file.txt` 中的 `中文标题` 改成 `新标题`",
-            "替换文件 `.git/config` 中的 `中文标题` 改成 `新标题`",
-            "替换文件 `rumi-data/rumi.config.json` 中的 `edit` 改成 `shell`",
-            "替换文件 `file.txt` 中的 `中文标题` 改成 `新标题`\n再运行命令",
+            "!rumi replace `file.txt` `重复` `单个`",
+            "!rumi replace `file.txt` `不存在` `新标题`",
+            "!rumi replace `../file.txt` `中文标题` `新标题`",
+            "!rumi replace `.git/config` `中文标题` `新标题`",
+            "!rumi replace `rumi-data/rumi.config.json` `edit` `shell`",
+            "!rumi replace `file.txt` `中文标题` `新标题`\n再运行命令",
         ] {
             let route = direct(input).unwrap();
             assert!(
@@ -763,7 +459,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&file, root.join("link.txt")).unwrap();
-            let link = direct("替换文件 `link.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
+            let link = direct("!rumi replace `link.txt` `中文标题` `新标题`").unwrap();
             assert!(link
                 .run(&data, Scope::Dm, "editor", None, edit, &root)
                 .await
@@ -785,40 +481,4 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test]
-    async fn classifier_reads_only_from_loopback_and_returns_a_fixed_choice() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
-                assert_eq!(body["model"], "local-router");
-                assert_eq!(body["messages"][1]["content"], "查任务近况");
-                axum::Json(json!({"choices": [{"message": {"content": "\"read\""}}]}))
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let key = std::env::temp_dir().join(format!("rumi-router-{}", rumi_core::protocol::nid()));
-        std::fs::write(&key, "test").unwrap();
-        let config = local_model::ChatConfig {
-            url,
-            model: "local-router".into(),
-            key_file: key.display().to_string(),
-            ..Default::default()
-        };
-        assert_eq!(classify(&config, "查任务近况").await, "read");
-        let remote = local_model::ChatConfig {
-            url: "https://example.invalid/v1/chat/completions".into(),
-            ..config
-        };
-        assert_eq!(
-            classify(&remote, "查任务近况").await,
-            "skipped: gateway is not a loopback IP"
-        );
-        std::fs::remove_file(key).unwrap();
-        server.abort();
-    }
 }

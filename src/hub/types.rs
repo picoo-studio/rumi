@@ -118,8 +118,6 @@ pub(super) struct Job {
     pub(super) to: Option<String>,
     pub(super) text: String,
     #[serde(skip)]
-    pub(super) confirmed_aide_reply: Option<String>,
-    #[serde(skip)]
     pub(super) sent_text: String,
     pub(super) goal: String,
     pub(super) images: Vec<Image>,

@@ -133,15 +133,8 @@ pub(crate) struct ChatConfig {
 pub(crate) struct ModelRouting {
     pub session: Option<String>,
     pub background: Option<String>,
-    pub classifier_shadow: Option<ClassifierShadow>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ClassifierShadow {
-    pub url: String,
-    pub model: String,
-    pub key_file: String,
+    #[serde(rename = "classifier_shadow")]
+    _retired_classifier_shadow: Option<serde_json::Value>,
 }
 
 impl ModelRouting {
@@ -149,12 +142,6 @@ impl ModelRouting {
         for (lane, model) in [
             ("session", self.session.as_deref()),
             ("background", self.background.as_deref()),
-            (
-                "classifier_shadow.model",
-                self.classifier_shadow
-                    .as_ref()
-                    .map(|route| route.model.as_str()),
-            ),
         ] {
             if model.is_some_and(|model| {
                 model.is_empty()

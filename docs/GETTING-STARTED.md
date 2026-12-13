@@ -313,13 +313,13 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 `session` 用于聊天和前台对话，`background` 用于任务、续跑和后台派发。模型名须是同一网关提供的模型或模型组；没配的 lane 沿用顶层 `model`。选模型不加请求，不换执行器，也不在失败后自动换模型。两条 lane 共用网关连接和上下文预算，预算按所选模型中较小的窗口配置。轮次日志的 `model_route` 记录 lane 和发给网关的模型名；磁盘上的 Copilot CLI 配置、AIDE 会话不受影响。
 
-Rumi 会话里的单独卡号、`查卡 <卡号>`、`<卡号> 看看这个`、`<卡号> 到哪一步了？` 和 `看看 AIDE 会话` 直接走 `rumi_executor`，不调用模型、不建卡；继续使用现有会话权限。查卡返回账本状态和已有结果摘要，只读失败直接报错，不改走任务。
+普通问话由 Rumi 结合会话理解，不根据措辞或单独一个卡号走固定路由。要跳过模型，可在 Rumi 会话明确发送 `!rumi task <卡号>`、`!rumi aide-sessions` 或 `!rumi copilot-tasks`。这些命令使用现有会话权限，不建卡；失败直接报错。
 
-`AIDE 怎么样` 直接列 AIDE 会话。`Copilot 有哪些任务在处理` 以 Hub 当前在途任务为准：没有可见任务就直接返回；有可见任务才调用 `copilot sessions list --local --json` 核对绑定。CLI 不提供运行状态，不返回无关会话，也不把本机未核对到的会话当成任务已结束。
+`!rumi copilot-tasks` 以 Hub 当前在途任务为准：有可见任务才调用 `copilot sessions list --local --json` 核对绑定。CLI 不提供运行状态，不返回无关会话，也不把本机未核对到的会话当成任务已结束。
 
-有 Hub 编辑授权的用户可私信 Rumi：``替换文件 `docs/example.md` 中的 `原文` 改成 `新文` ``。会话策略必须允许 `edit`，Hub 必须从目标 Git 工作区根目录启动。只替换已有普通文件中唯一匹配的单行文本，不经模型、不建卡；隐藏路径、软链接和 Rumi 数据目录不能编辑。失败直接返回原因，不自动派单。提交、推送、命令和外部写入不走这条路径。
+有 Hub 编辑授权的用户可私信 Rumi：``!rumi replace `docs/example.md` `原文` `新文` ``。会话策略必须允许 `edit`，Hub 必须从目标 Git 工作区根目录启动。只替换已有普通文件中唯一匹配的单行文本，不经模型、不建卡；隐藏路径、软链接和 Rumi 数据目录不能编辑。失败直接返回原因，不自动派单。提交、推送、命令和外部写入不走这条路径。
 
-**接入只读脚本（macOS/Linux）**：把以下示例保存为 Hub 数据目录中的 `integrations/read/health`（默认 `~/.rumi/integrations/read/health`），设为可执行（`chmod +x`）。工作空间主人在 Rumi 私信发 `查执行器 health` 即可；不重启、不建卡、不调用模型。
+**接入只读脚本（macOS/Linux）**：把以下示例保存为 Hub 数据目录中的 `integrations/read/health`（默认 `~/.rumi/integrations/read/health`），设为可执行（`chmod +x`）。工作空间主人在 Rumi 私信发 `!rumi run-read health` 即可；不重启、不建卡、不调用模型。
 
 ```sh
 #!/bin/sh
@@ -328,17 +328,7 @@ printf '%s\n' '{"text":"服务正常"}'
 
 脚本不接收聊天内容、参数或 stdin；stdout 只返回一个含非空 `text` 的 JSON 对象，最多 16 KiB、限时 5 秒。沿用 `rumi_executor` 会话白名单。脚本由 Hub 用户执行，不是沙箱，只安装可信且确实只读的脚本；目前不支持接单或写操作。
 
-可选配置 `model_routing.classifier_shadow`，用独立的本机模型做旁路评估，主网关不变：
-
-```json
-"classifier_shadow": {
-  "url": "http://127.0.0.1:11434/v1/chat/completions",
-  "model": "local-router",
-  "key_file": "~/.rumi/local-router.key"
-}
-```
-
-只接受回环 IP；`key_file` 使用本机网关的密钥。它只并行抽样未命中直读的短任务相关问句，最多等 500 ms，把 `answer`、`read`、`task` 或 `clarify` 写进轮次日志供评估；不影响回复、权限或建卡。默认关闭。
+旧配置 `model_routing.classifier_shadow` 已停用，可以删掉。
 
 ### 3.5 `prefer_hub` —— 只连一台就不用配
 
@@ -603,7 +593,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 - 建卡时在原有 `dispatch.input` / `dispatch.output` 旁设置 `"executor":"aide"`。该卡由配置了 AIDE 的 runner 执行，不调用本地模型。runner 创建会话后等 Hub 落盘确认才首发；续跑复用登记的执行会话，仅在本机缺少发送记录时重建并改绑。远端执行需要 Hub 和 runner 均升级。
 - 关联资料会话只登记会话、结论和文档坐标，不会把它切成新卡的执行会话，也不会发送消息。结果仍由 Hub 按任务验收规则处理；Rumi 的任务确认在原卡回答。
 - 人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡。任务 runner 不自动上传本地附件、不接受内联图片；请提供 AIDE 工作区资料坐标。AIDE 自己的待确认项不会自动转成 Rumi 任务确认；它和远端停止仍由人工通道处理。
-- 只回原会话、不派新任务时，Rumi 先展示 AIDE 会话号和回复草稿，工作区主人在同一会话紧接着说「发吧」或「你回复一下吧」即可。也可私信 `回复 AIDE SES_<会话号> <原文>`。只发到该未挂卡会话，等待受理回执，不调用模型、不建卡、不等待预览等后续结果。挂卡会话或 AIDE 的结构化追问仍在 Ruminations 原处回复。未确认受理时先查原会话，不重复发送。
+- 只回原会话、不派新任务时，工作区主人可私信 Rumi `!rumi aide-reply SES_<会话号> <原文>`。普通聊天确认不会触发发送。命令只发到该未挂卡会话，等待受理回执，不调用模型、不建卡、不等待预览等后续结果。挂卡会话或 AIDE 的结构化追问仍在 Ruminations 原处回复。未确认受理时先查原会话，不重复发送。
 - `upload` 接收 `local_path`，把 Rumi 当前工作目录内的普通文件上传到已配置的 AIDE 工作区，不发消息。上限 20 MiB，不接受隐藏路径；回执包含 `attachment`、`bytes` 和服务端返回的 `file_id`（若有），把 `attachment` 放入 `send.attachments` 即可。
 - `send` 的 `attachments` 可传 `{"type":"file","path":"docs/report.csv"}`（AIDE 工作区已有文件）或 `{"type":"image","url":"https://example.com/preview.png"}`（AIDE 可访问的图片），可省略 `text`。这不会上传本机文件。
 - `get` / `history` 在事件里返回 `attachments`；最新回复的文件引用另见 `get.last_ai_attachments`，不受正文截断影响。

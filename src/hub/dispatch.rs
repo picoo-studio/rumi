@@ -1507,7 +1507,7 @@ impl Inner {
                 };
                 let raw = runner.trim().to_string();
                 let resolved = if raw.is_empty() {
-                    self.resolve_unqualified_room_runner(name, &text, &resources)
+                    self.resolve_unqualified_room_runner(name, &text, &resources, true)
                 } else {
                     self.resolve_runner_for_resources(Some(&raw), &resources)
                         .map(|runner| (runner, None))
@@ -1818,8 +1818,10 @@ impl Inner {
                                 return name.to_string();
                             }
                         }
+                    } else if images.is_empty() && super::session_route::direct(&text).is_some() {
+                        (RUMI.into(), None)
                     } else {
-                        match self.resolve_unqualified_room_runner(name, &text, &[]) {
+                        match self.resolve_unqualified_room_runner(name, &text, &[], false) {
                             Ok(resolved) => resolved,
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
@@ -1830,12 +1832,6 @@ impl Inner {
                 } else {
                     (raw.unwrap_or_default(), None)
                 };
-                if ask {
-                    if let Some(message) = self.identity_runner_rejection(&runner, &text) {
-                        self.send_to(name, &ServerMsg::Err { message });
-                        return name.to_string();
-                    }
-                }
                 if ask
                     && legacy_replay.is_some()
                     && !text.contains('\n')
@@ -2684,7 +2680,7 @@ impl Inner {
             .map(|runner| runner.trim().is_empty())
             .unwrap_or(true)
         {
-            match self.resolve_unqualified_room_runner(session, &text, &resources) {
+            match self.resolve_unqualified_room_runner(session, &text, &resources, true) {
                 Ok((runner, reason)) => (runner, reason),
                 Err(message) => {
                     self.send_to(session, &ServerMsg::Err { message });
@@ -2737,8 +2733,10 @@ impl Inner {
         host: &str,
         text: &str,
         resources: &[String],
+        task: bool,
     ) -> Result<(String, Option<String>), String> {
-        let (hinted, from_sender_device) = self.hinted_runner_for_unqualified_room(host, text)?;
+        let (hinted, from_sender_device) =
+            self.hinted_runner_for_unqualified_room(host, text, task)?;
         if from_sender_device {
             let Some(preferred) = hinted.as_deref() else {
                 return self
@@ -2796,6 +2794,7 @@ impl Inner {
         &self,
         host: &str,
         text: &str,
+        task: bool,
     ) -> Result<(Option<String>, bool), String> {
         if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
             return Ok((Some(explicit), false));
@@ -2806,11 +2805,13 @@ impl Inner {
                 false,
             ));
         }
-        if let Some(device) = self.identity_device_hint(host, text)? {
-            return Ok((
-                Some(rumi_core::protocol::device_agent_target("*", &device, RUMI)),
-                false,
-            ));
+        if task {
+            if let Some(device) = self.identity_device_hint(host, text)? {
+                return Ok((
+                    Some(rumi_core::protocol::device_agent_target("*", &device, RUMI)),
+                    false,
+                ));
+            }
         }
         let Some(seat) = self.seats.get(host) else {
             return Ok((None, false));
@@ -3465,7 +3466,7 @@ mod relay_record_tests {
         let mut inner = scratch_inner("direct-copilot-lookup");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         inner.local_job_tx = tx;
-        inner.on_client("smc", room_ask("copilot-list", "Copilot 在忙什么？"));
+        inner.on_client("smc", room_ask("copilot-list", "!rumi copilot-tasks"));
         let read_id = inner.jobs.keys().next().unwrap().clone();
         inner.launch(&read_id);
         let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
@@ -3506,13 +3507,12 @@ mod relay_record_tests {
         crate::ledger::task::bind_aide_execution(&inner.data, &existing.id, "SES_100002").unwrap();
 
         let reply = "  先预览。\n通过后再确认。  ";
-        let command = format!("回复 AIDE SES_100001 {reply}");
+        let command = format!("!rumi aide-reply SES_100001 {reply}");
         let draft_reply = "先预览。\n通过后我再确认。";
         let server = tokio::spawn(async move {
             for (session, text, success) in [
                 ("SES_100001", reply, true),
                 ("SES_100003", "拒收样本", false),
-                ("SES_100004", draft_reply, true),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3553,14 +3553,14 @@ mod relay_record_tests {
             (
                 Scope::Dm,
                 "smc",
-                "回复 AIDE SES_100002 不应发送",
+                "!rumi aide-reply SES_100002 不应发送",
                 Phase::Error,
                 "请在 Ruminations",
             ),
             (
                 Scope::Dm,
                 "smc",
-                "回复 AIDE https://example.invalid 不应发送",
+                "!rumi aide-reply https://example.invalid 不应发送",
                 Phase::Error,
                 "格式",
             ),
@@ -3574,7 +3574,7 @@ mod relay_record_tests {
             (
                 Scope::Dm,
                 "smc",
-                "回复 AIDE SES_100003 拒收样本",
+                "!rumi aide-reply SES_100003 拒收样本",
                 Phase::Error,
                 "未确认送达",
             ),
@@ -3615,32 +3615,14 @@ mod relay_record_tests {
         inner.on_client("smc", room_ask("send-aide-draft", confirm));
         let send_job_id = inner.jobs.keys().next().unwrap().clone();
         assert_eq!(inner.jobs[&send_job_id].text, confirm);
-        inner.launch(&send_job_id);
-        let result =
-            direct_terminal_with_timeout(&mut inner, &mut rx, std::time::Duration::from_secs(8))
-                .await;
-        assert_eq!(result.0, Phase::Done, "{}", result.1);
-        assert!(result.1.contains("SES_100004 已受理原文"));
+        assert!(matches!(
+            inner.job_request(&send_job_id).unwrap(),
+            Some((_, Some(_)))
+        ));
         server.await.unwrap();
         assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
 
-        inner.on_client("smc", room_ask("repeat-aide-confirmation", confirm));
-        assert!(inner
-            .jobs
-            .values()
-            .all(|job| job.confirmed_aide_reply.is_none()));
-
-        let question = "你选哪个？\nA. 开始无关任务\nB. 稍后处理";
-        let drafted_question = format!("AIDE 回复草稿 SES_100004：\n{question}");
-        inner.emit_terminal(&draft_job, Phase::Done, drafted_question);
-        inner.on_client("smc", room_ask("ack-aide-draft", "可以"));
-        assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
-        assert!(inner
-            .jobs
-            .values()
-            .all(|job| job.confirmed_aide_reply.is_none()));
-
-        let quote = "↩ smc：回复 AIDE SES_100001 不要重发";
+        let quote = "↩ smc：!rumi aide-reply SES_100001 不要重发";
         inner
             .clients
             .insert(RUMI.into(), super::super::outbox::Outbox::new());
@@ -3688,13 +3670,12 @@ mod relay_record_tests {
             },
         )
         .unwrap();
-        let lookup = format!("{task_id} 看看这个");
-        let progress = format!("{task_id} 到哪一步了？");
+        let lookup = format!("!rumi task {task_id}");
         for (scope, asker, text, expected, phase) in [
             (
                 Scope::Dm,
                 "smc",
-                progress.as_str(),
+                lookup.as_str(),
                 "已核对当前配置，等人工确认",
                 Phase::Done,
             ),
@@ -3708,7 +3689,7 @@ mod relay_record_tests {
             (
                 Scope::Dm,
                 "other",
-                progress.as_str(),
+                lookup.as_str(),
                 "无权读取",
                 Phase::Error,
             ),
@@ -3722,7 +3703,7 @@ mod relay_record_tests {
             (
                 Scope::Dm,
                 "other",
-                "替换文件 `README.md` 中的 `原文` 改成 `新文`",
+                "!rumi replace `README.md` `原文` `新文`",
                 "只接受有编辑授权的私信",
                 Phase::Error,
             ),
@@ -3759,7 +3740,7 @@ mod relay_record_tests {
                 Scope::Dm,
                 "smc",
                 Some(RUMI.into()),
-                progress,
+                lookup,
                 AskFlags {
                     chat: true,
                     ..AskFlags::task(None)
@@ -3774,7 +3755,7 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn named_progress_only_matches_visible_undeleted_cards() {
+    fn natural_progress_never_changes_the_explicit_task_lane() {
         use crate::ledger::task::{self, TaskRecord, TaskSource};
 
         let mut inner = scratch_inner("named-progress-visibility");
@@ -3798,23 +3779,18 @@ mod relay_record_tests {
             )
             .unwrap();
         }
-        for (scope, asker, text, foreground) in [
-            (Scope::Dm, "smc", "本周发布进度如何？", true),
-            (Scope::Dm, "other", "本周发布进度如何？", false),
-            (Scope::Room, "smc", "本周发布进度如何？", false),
-            (Scope::Dm, "smc", "旧发布进度如何？", false),
-        ] {
+        for text in ["本周发布进度如何？", "本周发布现在怎么样了"] {
             let id = inner
                 .assign_checked(
                     RUMI,
-                    scope,
-                    asker,
-                    (scope == Scope::Dm).then(|| RUMI.into()),
+                    Scope::Dm,
+                    "smc",
+                    Some(RUMI.into()),
                     text.into(),
                     AskFlags::task(None),
                 )
                 .unwrap();
-            assert_eq!(inner.jobs[&id].foreground, foreground, "{text}");
+            assert!(!inner.jobs[&id].foreground, "{text}");
         }
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
@@ -3852,7 +3828,7 @@ mod relay_record_tests {
                     scope,
                     asker,
                     (scope == Scope::Dm).then(|| RUMI.into()),
-                    format!("查执行器 {suffix}"),
+                    format!("!rumi run-read {suffix}"),
                     AskFlags {
                         chat: true,
                         ..AskFlags::task(None)
@@ -3914,7 +3890,7 @@ mod relay_record_tests {
                 )
                 .unwrap()
         };
-        let read_id = direct(&mut inner, format!("查卡 {task_id}"));
+        let read_id = direct(&mut inner, format!("!rumi task {task_id}"));
         assert!(matches!(
             inner.job_request(&read_id).unwrap(),
             Some((host, None)) if host == HUB_CHAT_HOST
@@ -3932,7 +3908,7 @@ mod relay_record_tests {
         assert_eq!(phase, Phase::Done);
         assert!(text.contains("立即可查"), "{text}");
         assert!(inner.jobs[&model_id].life == Life::Inflight);
-        let write_id = direct(&mut inner, "替换文件 `test` 中的 `old` 改成 `new`".into());
+        let write_id = direct(&mut inner, "!rumi replace `test` `old` `new`".into());
         assert!(inner
             .waiting_reason(&inner.jobs[&write_id])
             .unwrap()
@@ -3951,7 +3927,10 @@ mod relay_record_tests {
         let status_before = inner.jobs[card_id].status.clone();
         inner.scheduling = false;
 
-        inner.on_client("smc", room_ask("direct-read", &format!("查卡 {card_id}")));
+        inner.on_client(
+            "smc",
+            room_ask("direct-read", &format!("!rumi task {card_id}")),
+        );
 
         assert_eq!(inner.jobs[card_id].status, status_before);
         let (phase, _) = direct_terminal(&mut inner, &mut rx).await;
@@ -3971,11 +3950,8 @@ mod relay_record_tests {
         std::fs::write(inner.data.join(crate::limits::CONFIG_FILE), r#"{"session":1}"#).unwrap();
         inner.scheduling = false;
 
-        for (id, text) in [
-            ("read-first", format!("查卡 {card_id}")),
-            ("read-second", format!("{card_id} 到哪一步了？")),
-        ] {
-            inner.on_client("smc", room_ask(id, &text));
+        for id in ["read-first", "read-second"] {
+            inner.on_client("smc", room_ask(id, &format!("!rumi task {card_id}")));
         }
         let reads: Vec<_> = inner.jobs.values().filter(|job| job.chat).collect();
         assert_eq!(reads.len(), 2);
@@ -4004,7 +3980,7 @@ mod relay_record_tests {
             "smc",
             room_ask(
                 "read-start",
-                &format!("查卡 {}", rumi_core::protocol::nid()),
+                &format!("!rumi task {}", rumi_core::protocol::nid()),
             ),
         );
         let read_id = inner.jobs.keys().next().unwrap().clone();
@@ -4122,7 +4098,13 @@ mod relay_record_tests {
         let reply = "你选哪个？\nA. 看原环境\nB. 看预览环境";
         inner.emit_terminal(&job, Phase::Done, reply.into());
 
-        for text in ["嗯", "做 B 吧", "那块还等我拍板不？"] {
+        for text in [
+            "嗯",
+            "做 B 吧",
+            "那块还等我拍板不？",
+            "查看 AIDE 会话",
+            "Copilot 在忙什么？",
+        ] {
             inner.on_client("smc", room_ask(&nid(), text));
             let id = inner.jobs.keys().next().unwrap().clone();
             let next = inner.jobs.remove(&id).unwrap();
