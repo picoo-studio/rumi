@@ -398,16 +398,31 @@ fn current_receipt_review(
             && !record.has_verified_failure()
             && record.receipt_ref().as_ref() == Some(&review.receipt)
             && record.acceptance == review.checks
-            && !pending_receipt_checks(record).is_empty()
+            && !readable_receipt_checks(record).is_empty()
     })
 }
 
-fn pending_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<String> {
+fn readable_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<String> {
     rumi_core::protocol::acceptance_checks(&record.acceptance, &record.acceptance_result)
         .into_iter()
-        .filter(|result| result.result == "unverified")
+        .filter(|result| {
+            result.result == "unverified" && !requires_execution_evidence(&result.text)
+        })
         .map(|result| result.text)
         .collect()
+}
+
+fn local_review_output(record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
+    let reference = &record.dispatch_spec.as_ref()?.output.reference;
+    if reference.trim().is_empty() {
+        return None;
+    }
+    let output = crate::agent::llm::cwd()
+        .join(reference)
+        .canonicalize()
+        .ok()?;
+    let meta = output.metadata().ok()?;
+    (meta.is_file() || meta.is_dir()).then_some(output)
 }
 
 impl Inner {
@@ -956,9 +971,18 @@ impl Inner {
                     });
                     return;
                 };
+                let Some(output) = local_review_output(&record) else {
+                    let _ = event_tx.send(LocalJobEvent::Prog {
+                        job_id: id,
+                        phase: Phase::Error,
+                        text: "Hub 已无法定位本地交付物，请核对交付位置".into(),
+                        gateway_diag: None,
+                    });
+                    return;
+                };
                 serde_json::json!({
-                    "output": record.dispatch_spec.as_ref().map(|spec| &spec.output),
-                    "acceptance": pending_receipt_checks(&record),
+                    "output": output,
+                    "acceptance": readable_receipt_checks(&record),
                     "receipt_excerpt": crate::clip_head(record.current_delivery_result(), 8_000),
                 })
                 .to_string()
@@ -3607,22 +3631,28 @@ impl Inner {
                 && record.status != crate::ledger::task::TaskStatus::Done
         });
         if let Some(record) = rejected {
-            let auto_review = record.delivery_job == job.id
+            let should_review = record.delivery_job == job.id
+                && record.awaiting_receipt_review()
                 && record.confirmation.is_none()
-                && !record.has_verified_failure()
-                && !pending_receipt_checks(record).is_empty()
-                && self
-                    .queue_receipt_recheck(&record.source.from, record, true)
-                    .is_ok();
+                && !record.has_verified_failure();
             phase = Phase::Error;
-            text = if auto_review {
-                format!(
-                    "任务 {} 已收到回执，自动只读复核已排队；不重跑原执行。",
-                    record.id
-                )
-            } else {
-                unsettled_card_report(record)
-            };
+            text = unsettled_card_report(record);
+            if should_review {
+                match self.queue_receipt_recheck(&record.source.from, record, true) {
+                    Ok(_) => {
+                        text = format!(
+                            "任务 {} 已收到回执，自动只读复核已排队；不重跑原执行。",
+                            record.id
+                        );
+                    }
+                    Err(reason) => {
+                        text = format!(
+                            "任务 {} 本轮未结案（{}）：已收到回执，原执行不重跑；自动只读复核未派发：{reason}",
+                            record.id, record.status.as_str(),
+                        );
+                    }
+                }
+            }
         }
         if card_phase.is_some()
             && record.as_ref().map(|record| record.status.as_str()) != card_phase
@@ -3656,6 +3686,30 @@ impl Inner {
             }),
         );
         phase
+    }
+
+    pub(super) fn check_automatic_receipt_review(
+        &self,
+        record: &crate::ledger::task::TaskRecord,
+    ) -> Result<(), String> {
+        use crate::security::perm::{self, Lane, PermissionPolicy};
+
+        if readable_receipt_checks(record).is_empty() {
+            return Err("剩余验收项需要独立运行回执，请由验收方补证。".into());
+        }
+        if local_review_output(record).is_none() {
+            return Err("Hub 找不到本地交付物，请核对交付位置。".into());
+        }
+        let policy = perm::load(Some(&self.data), Lane::Session);
+        if !policy.allow("read") && !policy.allow("search") {
+            return Err("会话权限未放行 read 或 search。".into());
+        }
+        if !crate::agent::llm::gateway_config_from(&self.data)?
+            .is_some_and(|config| config.enable_rig_loop)
+        {
+            return Err("未配置或启用 Rig 只读复核。".into());
+        }
+        Ok(())
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。
@@ -4096,12 +4150,7 @@ impl Inner {
                 return Err(crate::clip_head(text, 300));
             }
             let reported = parse_receipt_review_results(text)?;
-            let output = record.dispatch_spec.as_ref().and_then(|spec| {
-                crate::agent::llm::cwd()
-                    .join(&spec.output.reference)
-                    .canonicalize()
-                    .ok()
-            });
+            let output = local_review_output(&record);
             let results = review_results(&record, &reported, &review.evidence, output.as_deref());
             self.verify_task(
                 &job.asker,

@@ -675,6 +675,9 @@ impl Inner {
         {
             return Err("Rumi 是原执行器；请由独立验收方只读核对后提交 rumi_task.verify".into());
         }
+        if automatic {
+            self.check_automatic_receipt_review(record)?;
+        }
         let submission_id = format!("receipt-recheck:{}", receipt.receipt_id);
         if self
             .jobs
@@ -4478,6 +4481,11 @@ mod relay_record_tests {
     fn run_receipt_review_without_reopening_delivery(partial: bool) {
         use crate::ledger::task::{self, TaskStatus};
         let mut inner = scratch_inner("card-receipt-recheck");
+        std::fs::write(
+            inner.data.join("llm.json"),
+            r#"{"enable_rig_loop":true}"#,
+        )
+        .unwrap();
         inner
             .clients
             .insert("copilot".into(), super::super::outbox::Outbox::new());
@@ -4648,6 +4656,16 @@ mod relay_record_tests {
                 .as_str()
                 .unwrap()
                 .to_owned();
+            let output = inner.data.join("output");
+            std::fs::create_dir(&output).unwrap();
+            std::fs::write(
+                inner.data.join("llm.json"),
+                r#"{"enable_rig_loop":true}"#,
+            )
+            .unwrap();
+            let mut record = task::load(&inner.data, &id).unwrap();
+            record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
+            task::save(&inner.data, &record).unwrap();
             inner.continue_task("smc", &id, "/reassign copilot").unwrap();
             let job = inner.jobs.values_mut().next().unwrap();
             job.host = "copilot".into();
@@ -4675,6 +4693,75 @@ mod relay_record_tests {
             assert_eq!(record.status, TaskStatus::Blocked);
             assert!(record.acceptance_result.iter().all(|item| item.result == "unverified"));
             assert!(inner.jobs.is_empty());
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
+    }
+
+    #[test]
+    fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
+        use crate::ledger::task::{self, TaskStatus};
+
+        for (case, expected) in [
+            ("execution", "剩余验收项需要独立运行回执"),
+            ("missing-output", "Hub 找不到本地交付物"),
+            ("no-permission", "会话权限未放行 read 或 search"),
+            ("no-rig", "未配置或启用 Rig"),
+        ] {
+            let mut inner = scratch_inner(case);
+            inner
+                .clients
+                .insert("copilot".into(), super::super::outbox::Outbox::new());
+            inner.agents.insert("copilot".into());
+            let id = create(&mut inner, "复核路由样本", None)["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let output = inner.data.join("output");
+            if case != "missing-output" {
+                std::fs::create_dir(&output).unwrap();
+            }
+            if case != "no-rig" {
+                std::fs::write(inner.data.join("llm.json"), r#"{"enable_rig_loop":true}"#).unwrap();
+            }
+            if case == "no-permission" {
+                std::fs::write(
+                    inner.data.join(crate::config::CONFIG_FILE),
+                    r#"{"permissions":{"session":{"allow":["rumi_task"]}}}"#,
+                )
+                .unwrap();
+            }
+            let mut record = task::load(&inner.data, &id).unwrap();
+            record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
+            if case == "execution" {
+                record.acceptance = vec!["cargo test 通过".into()];
+            }
+            task::save(&inner.data, &record).unwrap();
+            inner
+                .continue_task("smc", &id, "/reassign copilot")
+                .unwrap();
+            let job = inner.jobs.values_mut().next().unwrap();
+            job.host = "copilot".into();
+            job.life = Life::Inflight;
+            let delivered = job.id.clone();
+            inner.finish_inflight(
+                "copilot",
+                &delivered,
+                Phase::Done,
+                "原执行回执".into(),
+                None,
+            );
+            let card = task::load(&inner.data, &id).unwrap();
+            assert_eq!(card.delivery_job, delivered);
+            assert_eq!(card.delivery_result, "原执行回执");
+            assert_eq!(card.status, TaskStatus::Blocked);
+            assert!(inner.jobs.is_empty(), "{case}");
+            assert!(
+                inner.room.iter().any(|entry| matches!(entry,
+                    Hist::Prog { job_id, text, .. }
+                        if job_id == &delivered && text.contains(expected)
+                )),
+                "{case}"
+            );
             std::fs::remove_dir_all(&inner.data).unwrap();
         }
     }
@@ -5204,18 +5291,15 @@ mod relay_record_tests {
 
             let card = crate::ledger::task::load(&inner.data, id).unwrap();
             assert_eq!(card.jobs, [id]);
-            assert_eq!(inner.jobs.len(), usize::from(phase == Phase::Done));
-            assert!(inner.jobs.values().all(|job| {
-                job.receipt_review.is_some() && job.runner == RUMI && !job.task && !job.edit
-            }));
+            assert!(inner.jobs.is_empty());
             let expected = match (verified, phase) {
                 (true, _) => {
                     assert_eq!(card.status.as_str(), "done");
-                    "自动只读复核"
+                    "Hub 找不到本地交付物"
                 }
                 (false, Phase::Done) => {
                     assert_eq!(card.status.as_str(), "blocked");
-                    "自动只读复核"
+                    "Hub 找不到本地交付物"
                 }
                 (false, _) => {
                     assert_ne!(card.status.as_str(), "done");
@@ -5478,7 +5562,7 @@ mod relay_record_tests {
             crate::ledger::Found::One(row) if row.phase == "blocked"));
         assert!(
             matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
-            if text.contains("本轮未结案") && text.contains("blocked") && text.contains("/verify"))
+            if text.contains("本轮未结案") && text.contains("blocked") && text.contains("Rumi 是原执行器"))
         );
         assert_eq!(
             record.verification_return().unwrap()["checks"],
