@@ -411,7 +411,6 @@ enum PreparedTask {
 enum TaskReply {
     Forward,
     Create {
-        duplicate: Option<String>,
         executor_hint: Option<String>,
         await_result: bool,
     },
@@ -434,12 +433,7 @@ impl TaskReply {
     fn finish(self, mut value: Value) -> Value {
         match self {
             Self::Forward => value,
-            Self::Create {
-                duplicate,
-                executor_hint,
-                ..
-            } => {
-                note_duplicate(&mut value, duplicate);
+            Self::Create { executor_hint, .. } => {
                 note_executor_prefix(&mut value, executor_hint);
                 value
             }
@@ -475,7 +469,6 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
             let dispatch = require_dispatch(&args)?;
-            let duplicate = duplicate_open_task(data, &text);
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
@@ -493,7 +486,6 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     dispatch: Some(dispatch),
                 },
                 TaskReply::Create {
-                    duplicate,
                     executor_hint,
                     await_result: args.await_result,
                 },
@@ -635,40 +627,6 @@ fn require_task_id(args: &TaskArgs) -> Result<&str, String> {
         .filter(|id| !id.is_empty())
         .ok_or("task_id 不能为空")?;
     Ok(id)
-}
-
-/// 同标题且未完结的任务：只提示、不拦，让人先决定是续跑还是确实要新开一张。
-fn duplicate_open_task(data: &Path, text: &str) -> Option<String> {
-    let title = crate::clip_head(crate::first_line(text), 200);
-    if title.is_empty() {
-        return None;
-    }
-    crate::ledger::task::list(data)
-        .into_iter()
-        .find(|rec| {
-            !rec.deleted
-                && rec.archived.is_empty()
-                && rec.title == title
-                && !matches!(
-                    rec.status,
-                    crate::ledger::task::TaskStatus::Done
-                        | crate::ledger::task::TaskStatus::Cancelled
-                )
-        })
-        .map(|rec| rec.id)
-}
-
-fn note_duplicate(out: &mut Value, duplicate: Option<String>) {
-    let (Some(id), Some(map)) = (duplicate, out.as_object_mut()) else {
-        return;
-    };
-    map.insert("duplicate_of".into(), json!(id));
-    map.insert(
-        "duplicate_hint".into(),
-        json!(format!(
-            "同名未完结任务 {id} 仍在进行；请回到原卡确认是否续跑，避免重复建卡"
-        )),
-    );
 }
 
 /// 标题执行器前缀的七类取值，顺序与 `R-执行器职责` §二 表格一致，改这里就够。
@@ -1819,6 +1777,48 @@ mod tests {
     }
 
     #[test]
+    fn task_create_keeps_hub_receipt_when_an_open_card_has_the_same_title() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("same-title-create");
+        let title = "[用户] 整理文件";
+        save(
+            &data,
+            &TaskRecord {
+                id: "other-card".into(),
+                title: title.into(),
+                dispatch_id: "other-dispatch".into(),
+                status: TaskStatus::Queued,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let args = json!({
+            "action": "create",
+            "text": title,
+            "assignee_bot": "copilot",
+            "acceptance": ["reports/orders.csv 首行是 id,name"],
+            "dispatch": {
+                "input": {"reference": "fixtures/orders.csv", "version": "v2"},
+                "output": {"reference": "reports/orders.csv", "subject": "首行"}
+            }
+        });
+        for receipt in [
+            json!({"phase": "created", "task_id": "new-card"}),
+            json!({
+                "phase": "duplicate", "task_id": "matching-card",
+                "duplicate_of": "matching-card", "duplicate_hint": "先 show 该卡判断续跑"
+            }),
+        ] {
+            let PreparedTask::Mutate(_, reply) = prepare(&data, &args, None).unwrap() else {
+                panic!("create must go to the Hub");
+            };
+            assert_eq!(reply.finish(receipt.clone()), receipt);
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
     fn executor_hint_uses_title_and_omits_known_prefixes() {
         assert_eq!(
             executor_prefix_hint("写一张卡\n[cron] 正文").as_deref(),
@@ -2252,7 +2252,6 @@ mod tests {
         );
         assert!(created_dispatch_id(&json!({"task_id": id})).is_err());
         let reply = TaskReply::Create {
-            duplicate: None,
             executor_hint: None,
             await_result: true,
         };
