@@ -1,7 +1,8 @@
 mod aide;
 mod cron;
-mod reach;
 
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::io::IsTerminal;
 
 const HELP: &str = "\
@@ -40,9 +41,38 @@ pub(super) async fn entry(args: &[String]) -> Result<(), String> {
     let result = match channel.as_str() {
         "aide" => aide::call(args, &data).await?,
         "cron" => cron::call(args).await?,
-        "reach" => reach::call(args).await?,
+        "reach" => reach(args).await?,
         _ => unreachable!(),
     };
     println!("{result}");
     Ok(())
+}
+
+async fn reach(args: Value) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        target: Option<String>,
+    }
+
+    use crate::device_rpc;
+    let args: Args =
+        serde_json::from_value(args).map_err(|error| format!("到机参数无效：{error}"))?;
+    let Some(target) = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return device_rpc::list_devices().await;
+    };
+    match device_rpc::reach_connection_status(target).await {
+        Ok(result) => Ok(json!({"route":"hub","result":result})),
+        Err(error) if device_rpc::is_hub_unconfigured_error(&error) => Err(error),
+        Err(hub_error) => Ok(json!({
+            "route":"ssh_fallback",
+            "hub_error":hub_error,
+            "result":crate::integrations::tailscale::reach_probe(target)?
+        })),
+    }
 }

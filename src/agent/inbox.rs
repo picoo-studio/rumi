@@ -1,3 +1,5 @@
+//! Per-turn follow-up and plan feedback delivery.
+
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -30,13 +32,26 @@ impl<T> Inbox<T> {
     }
 }
 
+static PLAN_REJECTIONS: Inbox<String> = Inbox::new();
+
+pub(crate) fn push_plan_rejection(job_id: &str, reason: &str) {
+    let (job_id, reason) = (job_id.trim(), reason.trim());
+    if !job_id.is_empty() && !reason.is_empty() {
+        PLAN_REJECTIONS.push(job_id, |item| item == reason, || reason.to_string());
+    }
+}
+
+pub(super) fn take_plan_rejections(job_id: &str) -> Vec<String> {
+    PLAN_REJECTIONS.drain(job_id)
+}
+
 pub(super) struct TurnInboxGuard<'a>(pub(super) Option<&'a str>);
 
 impl Drop for TurnInboxGuard<'_> {
     fn drop(&mut self) {
         if let Some(job_id) = self.0.filter(|id| !id.trim().is_empty()) {
             super::followup::clear(job_id);
-            super::plan_notice::clear(job_id);
+            PLAN_REJECTIONS.clear(job_id);
         }
     }
 }
@@ -44,7 +59,7 @@ impl Drop for TurnInboxGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{followup, plan_notice};
+    use crate::agent::followup;
 
     #[test]
     fn turn_inbox_deduplicates_each_channel_and_clears_only_its_job() {
@@ -54,24 +69,24 @@ mod tests {
         followup::push(job, "first", "same text");
         followup::push(job, "first", "ignored retry");
         followup::push(job, "second", "same text");
-        plan_notice::push(job, " rejected ");
-        plan_notice::push(job, "rejected");
-        plan_notice::push(other, "rejected");
+        push_plan_rejection(job, " rejected ");
+        push_plan_rejection(job, "rejected");
+        push_plan_rejection(other, "rejected");
 
         let messages = followup::drain(job);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].text, "same text");
         assert_eq!(messages[1].id, "second");
-        assert_eq!(plan_notice::drain(job), ["rejected"]);
+        assert_eq!(take_plan_rejections(job), ["rejected"]);
 
         followup::push(job, "late", "late message");
         followup::push(job, "yield:next-card", "");
-        plan_notice::push(job, "late notice");
+        push_plan_rejection(job, "late notice");
         assert_eq!(followup::write_lock(job).as_deref(), Some("next-card"));
         drop(guard);
         assert!(followup::drain(job).is_empty());
         assert!(followup::write_lock(job).is_none());
-        assert!(plan_notice::drain(job).is_empty());
-        assert_eq!(plan_notice::drain(other), ["rejected"]);
+        assert!(take_plan_rejections(job).is_empty());
+        assert_eq!(take_plan_rejections(other), ["rejected"]);
     }
 }

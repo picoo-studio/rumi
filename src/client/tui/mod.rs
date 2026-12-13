@@ -28,7 +28,6 @@ use tokio::sync::{mpsc, watch};
 use crate::agent::llm;
 use crate::cli::ensure_hub;
 use crate::client::execution::*;
-use crate::client::identity::*;
 use crate::client::mention::*;
 use crate::client::run_log::*;
 use crate::client::theme::{self, Palette};
@@ -81,6 +80,7 @@ mod state;
 mod terminal;
 
 pub use super::ClientOpts;
+use super::{save_name, saved_name};
 use agents::*;
 use commands as base_commands;
 use commands::{hand_error, restore_pending_send};
@@ -785,7 +785,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     } = msg
                     {
                         if tracked(&inflight, &side, &backgrounds, &queue, job_id) {
-                            crate::agent::plan_notice::push(job_id, reason);
+                            crate::agent::inbox::push_plan_rejection(job_id, reason);
                         }
                     }
                     if let ServerMsg::Cancel { ref job_id } = msg {
@@ -934,66 +934,30 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 update_running = false;
                 apply_update_result(&mut ui, result);
             }
-            Note::JobIdle(gen) => {
-                let bg_id = backgrounds
-                    .iter()
-                    .find_map(|(id, job)| (job.gen == gen).then(|| id.clone()));
-                let inflight_done = inflight.as_ref().is_some_and(|job| job.gen == gen);
-                let stale = !inflight_done && bg_id.is_none();
-                if inflight.as_ref().is_some_and(|j| j.gen == gen) {
-                    inflight = None;
-                }
-                if let Some(id) = bg_id {
-                    backgrounds.remove(&id);
-                }
-                if !stale {
-                    let pump = pump_job(
-                        &mut inflight,
-                        &mut queue,
-                        net_tx.as_ref(),
-                        &tx,
-                        CopilotLoc {
-                            bin: &bin,
-                            cwd: &cwd,
-                        },
-                        &mut job_gen,
-                        &ui.name,
-                    );
-                    if pump.reissued {
-                        reissue_wait = reissue_wait.saturating_add(1);
+            idle @ (Note::JobIdle(_) | Note::SideIdle(_)) => {
+                let pump_foreground = match idle {
+                    Note::JobIdle(gen) => {
+                        let bg_id = backgrounds
+                            .iter()
+                            .find_map(|(id, job)| (job.gen == gen).then(|| id.clone()));
+                        let inflight_done = inflight.as_ref().is_some_and(|job| job.gen == gen);
+                        if inflight_done {
+                            inflight = None;
+                        }
+                        if let Some(id) = &bg_id {
+                            backgrounds.remove(id);
+                        }
+                        inflight_done || bg_id.is_some()
                     }
-                    note_pump(&mut ui, &pump, false, false);
-                }
-                pump_backgrounds(
-                    &inflight,
-                    &mut backgrounds,
-                    &mut queue,
-                    net_tx.as_ref(),
-                    &tx,
-                    CopilotLoc {
-                        bin: &bin,
-                        cwd: &cwd,
-                    },
-                    &mut job_gen,
-                    background_limit,
-                );
-                fill_side(
-                    &mut side,
-                    &mut inflight,
-                    &mut queue,
-                    net_tx.as_ref(),
-                    &tx,
-                    &bin,
-                    &cwd,
-                    &mut side_gen,
-                );
-                ui.queued = queue.len();
-            }
-            Note::SideIdle(gen) => {
-                if side.as_ref().is_some_and(|j| j.gen == gen) {
-                    side = None;
-                }
-                if inflight.is_none() {
+                    Note::SideIdle(gen) => {
+                        if side.as_ref().is_some_and(|job| job.gen == gen) {
+                            side = None;
+                        }
+                        inflight.is_none()
+                    }
+                    _ => unreachable!(),
+                };
+                if pump_foreground {
                     let pump = pump_job(
                         &mut inflight,
                         &mut queue,

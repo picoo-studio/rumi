@@ -44,6 +44,13 @@ pub fn audit_submission(submission_id: &str) -> bool {
 }
 
 impl TaskStatus {
+    pub(crate) fn is_closed(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Failed | Self::NotExecuted | Self::Cancelled
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Planned => "planned",

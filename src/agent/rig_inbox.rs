@@ -6,7 +6,7 @@ use rig_agent::agent::{
 use rig_core::completion::Message;
 use tokio::sync::mpsc;
 
-use super::{followup, llm::Ev, plan_notice, rig_hook::HandoffBatch};
+use super::{followup, inbox, llm::Ev, rig_hook::HandoffBatch};
 
 pub(super) struct RigInbox {
     job_id: Option<String>,
@@ -116,7 +116,7 @@ impl InboxHook {
                 )))
                 .await;
         }
-        let notices = plan_notice::drain(job_id);
+        let notices = inbox::take_plan_rejections(job_id);
         self.inbox.remember(
             anchor,
             notices
@@ -187,7 +187,7 @@ mod tests {
             CompletionCallAction::Continue
         ));
         followup::push(job, "question-1", "more details");
-        plan_notice::push(job, "plan rejected");
+        inbox::push_plan_rejection(job, "plan rejected");
         assert!(matches!(
             hook.at_model_boundary(&history).await,
             CompletionCallAction::Patch(_)
@@ -225,7 +225,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let hook = InboxHook::new(Arc::clone(&inbox), tx, None);
         followup::push(job, "question-1", "more details");
-        plan_notice::push(job, "plan rejected");
+        inbox::push_plan_rejection(job, "plan rejected");
         followup::request_yield(job, "card");
         assert!(matches!(
             hook.at_model_boundary(&[]).await,
@@ -234,6 +234,6 @@ mod tests {
         ));
         assert!(inbox.take_messages().is_empty());
         assert_eq!(followup::drain(job).len(), 1);
-        assert_eq!(plan_notice::drain(job), ["plan rejected"]);
+        assert_eq!(inbox::take_plan_rejections(job), ["plan rejected"]);
     }
 }

@@ -4839,6 +4839,83 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn restart_pauses_an_interrupted_dispatch_without_replaying_it() {
+        use crate::ledger::task::{self, TaskStatus};
+
+        let mut inner = scratch_inner("restart-active-dispatch");
+        let created = create(&mut inner, "检查样本原文", None);
+        let id = created["task_id"].as_str().unwrap();
+        let job = inner.jobs.get_mut(id).unwrap();
+        job.life = Life::Inflight;
+        let job = job.clone();
+        inner.save_queue().unwrap();
+        inner.archive(&job, "inflight", "");
+        assert_eq!(
+            task::load(&inner.data, id).unwrap().status,
+            TaskStatus::Running
+        );
+
+        inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+        assert!(inner.reconcile_running_task_liveness(None, now_ms()));
+        let paused = task::load(&inner.data, id).unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.acceptance, ["回读常量原文"]);
+        assert!(paused.result.contains(task::EXECUTION_LOST_NOTE));
+        assert!(inner.jobs.is_empty());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
+        use crate::ledger::task::{self, TaskStatus};
+        use rumi_core::protocol::AcceptanceResult;
+
+        let mut inner = scratch_inner("restart-delivered-dispatch");
+        let created = create(&mut inner, "核对样本第一行", None);
+        let id = created["task_id"].as_str().unwrap();
+        let queue_path = inner.data.join("log/queue.json");
+        let stale_queue = std::fs::read(&queue_path).unwrap();
+        assert!(super::super::scheduler::load_queue(&inner.data)
+            .unwrap()
+            .contains_key(id));
+        let job = inner.jobs.get_mut(id).unwrap();
+        job.life = Life::Inflight;
+        job.host = HUB_CHAT_HOST.into();
+        inner.save_queue().unwrap();
+        inner.finish_inflight(
+            HUB_CHAT_HOST,
+            id,
+            Phase::Done,
+            "样本第一行原文".into(),
+            None,
+        );
+        let delivered = task::load(&inner.data, id).unwrap();
+        let receipt = delivered.receipt_ref().unwrap();
+        assert_eq!(delivered.status, TaskStatus::Blocked);
+
+        std::fs::write(&queue_path, stale_queue).unwrap();
+        inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+        assert!(inner.jobs.is_empty());
+        assert_eq!(std::fs::read_to_string(&queue_path).unwrap(), "[]");
+        let verified = inner
+            .verify_task(
+                "smc",
+                id,
+                vec![AcceptanceResult {
+                    text: "回读常量原文".into(),
+                    result: "pass".into(),
+                    evidence: "独立回读核对：样本第一行原文".into(),
+                    step: 0,
+                }],
+                Some(receipt),
+            )
+            .unwrap();
+        assert_eq!(verified.status, TaskStatus::Done);
+        assert_eq!(verified.current_delivery_result(), "样本第一行原文");
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn repository_executors_create_and_reassign_without_registry_or_seats() {
         use crate::{agent::tools::bot, ledger::task};
 

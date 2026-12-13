@@ -44,6 +44,22 @@ struct TurnChunkDisk {
     chunk: String,
 }
 
+impl TurnChunkDisk {
+    fn into_event(self, job_id: &str) -> ClientMsg {
+        ClientMsg::TaskEvent {
+            job_id: job_id.into(),
+            action: TURN_CHUNK_ACTION.into(),
+            target: serde_json::json!({
+                "seq": self.seq,
+                "source": self.source,
+                "done": self.done
+            })
+            .to_string(),
+            result: self.chunk,
+        }
+    }
+}
+
 fn turn_chunk_dir(data: &Path) -> PathBuf {
     data.join("log/t/relay")
 }
@@ -106,7 +122,7 @@ pub(crate) fn login(opts: &ClientOpts) -> Result<String, String> {
     let name = opts
         .name
         .clone()
-        .or_else(super::identity::saved_name)
+        .or_else(super::saved_name)
         .ok_or("runner 需要 --name，或先在 TUI 保存登录名")?;
     if !rumi_core::protocol::valid_name(&name) || rumi_core::protocol::is_rumi(&name) {
         return Err("runner 登录名无效".into());
@@ -250,19 +266,8 @@ impl Running {
                 let mut seq = 0u64;
                 for item in read_turn_chunks(&data_for_chunk, &id_for_chunk) {
                     seq = seq.max(item.seq);
-                    let target = serde_json::json!({
-                        "seq": item.seq,
-                        "source": item.source,
-                        "done": item.done
-                    })
-                    .to_string();
                     if net_for_chunk
-                        .send(ClientMsg::TaskEvent {
-                            job_id: id_for_chunk.clone(),
-                            action: TURN_CHUNK_ACTION.into(),
-                            target,
-                            result: item.chunk,
-                        })
+                        .send(item.into_event(&id_for_chunk))
                         .await
                         .is_err()
                     {
@@ -286,19 +291,8 @@ impl Running {
                             );
                             continue;
                         }
-                        let target = serde_json::json!({
-                            "seq": item.seq,
-                            "source": item.source,
-                            "done": item.done
-                        })
-                        .to_string();
                         if net_for_chunk
-                            .send(ClientMsg::TaskEvent {
-                                job_id: id_for_chunk.clone(),
-                                action: TURN_CHUNK_ACTION.into(),
-                                target,
-                                result: item.chunk,
-                            })
+                            .send(item.into_event(&id_for_chunk))
                             .await
                             .is_err()
                         {
@@ -313,21 +307,13 @@ impl Running {
                     done: true,
                     chunk: String::new(),
                 };
-                if append_turn_chunk(&data_for_chunk, &id_for_chunk, &done).is_ok() {
-                    let target = serde_json::json!({
-                        "seq": done.seq,
-                        "source": done.source,
-                        "done": done.done
-                    })
-                    .to_string();
-                    let _ = net_for_chunk
-                        .send(ClientMsg::TaskEvent {
-                            job_id: id_for_chunk.clone(),
-                            action: TURN_CHUNK_ACTION.into(),
-                            target,
-                            result: done.chunk,
-                        })
-                        .await;
+                match append_turn_chunk(&data_for_chunk, &id_for_chunk, &done) {
+                    Ok(()) => {
+                        let _ = net_for_chunk.send(done.into_event(&id_for_chunk)).await;
+                    }
+                    Err(error) => {
+                        crate::log_err(&data_for_chunk, &format!("runner 全文缓冲失败：{error}"));
+                    }
                 }
             });
             if job.rumi {
@@ -542,7 +528,7 @@ pub(crate) async fn connection_once(
                         ServerMsg::PlanRejected { job_id, reason } => {
                             // 计划没落卡：留给本 job 的下一次模型调用。
                             if running.jobs.contains_key(&job_id) {
-                                crate::agent::plan_notice::push(&job_id, &reason);
+                                crate::agent::inbox::push_plan_rejection(&job_id, &reason);
                             }
                         }
                         ServerMsg::Cleared { scope, a, b } => {

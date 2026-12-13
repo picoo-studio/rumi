@@ -109,17 +109,6 @@ pub(super) fn update_step_checks(rec: &mut TaskRecord, now: u64) {
         .map_or(0, |step| step.n);
 }
 
-fn is_terminal_task_status(status: TaskStatus) -> bool {
-    matches!(
-        status,
-        TaskStatus::Done
-            | TaskStatus::Failed
-            | TaskStatus::Cancelled
-            | TaskStatus::Paused
-            | TaskStatus::NotExecuted
-    )
-}
-
 fn settle_step_endings(steps: &mut [TaskStep], task_terminal: bool, ts: u64) {
     for step in steps {
         if step.ended_ms == 0
@@ -135,7 +124,7 @@ fn settle_step_endings(steps: &mut [TaskStep], task_terminal: bool, ts: u64) {
 }
 
 fn settle_unended_steps(rec: &mut TaskRecord, ts: u64) {
-    let task_terminal = is_terminal_task_status(rec.status);
+    let task_terminal = rec.status.is_closed() || rec.status == TaskStatus::Paused;
     settle_step_endings(&mut rec.steps, task_terminal, ts);
     settle_step_endings(&mut rec.events, task_terminal, ts);
 }

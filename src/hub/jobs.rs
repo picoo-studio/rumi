@@ -23,12 +23,6 @@ const LOST_STAYED_NOTE: &str = "执行端失联；未自动排队（执行者未
 const DELETED_TASKS_LIMIT: usize = 20;
 use super::*;
 
-enum FinishDisposition {
-    Empty,
-    Answer,
-    Blocked { reason: String },
-}
-
 /// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
 enum MergeOutcome {
     AwaitingVerification(String),
@@ -235,11 +229,7 @@ fn disconnect_pause_note(job: &Job, ts: u64) -> String {
 
 /// 执行失败的可见原因：用错误首行，别退回笼统措辞。
 fn failure_reason(full: &str, fallback: &str) -> String {
-    let line = full
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
+    let line = crate::first_line(full);
     if line.is_empty() {
         fallback.to_string()
     } else {
@@ -247,12 +237,6 @@ fn failure_reason(full: &str, fallback: &str) -> String {
     }
 }
 
-fn task_owner(data: &Path, job: &Job) -> Option<String> {
-    card_owner(data, job)
-}
-
-/// 会话 lane 终态尾部那一行：`⏱ 33s · 1 calls`，调用数超线再接「超线」。
-/// 只标注，不打断这一轮。
 /// 在历史里找到同 id 的发言，标成 `assign` 并写上卡号；返回重投需要的字段。
 fn retag_in<'a, I>(
     items: I,
@@ -521,26 +505,21 @@ fn same_submission_contract(
 }
 
 impl Inner {
+    fn execution_device_of<'a>(&'a self, job: &'a Job) -> &'a str {
+        if job.execution_device.trim().is_empty() {
+            self.seats
+                .get(&job.host)
+                .map_or("", |seat| seat.device.as_str())
+        } else {
+            &job.execution_device
+        }
+    }
+
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
         self.jobs.values().any(|job| {
-            if !matches!(job.life, Life::Inflight | Life::Queued) || interactive(&self.data, job) {
-                return false;
-            }
-            if task_owner(&self.data, job).as_deref() != Some(task_id) {
-                return false;
-            }
-            let Some(want_device) = device else {
-                return true;
-            };
-            let actual = if job.execution_device.trim().is_empty() {
-                self.seats
-                    .get(&job.host)
-                    .map(|seat| seat.device.as_str())
-                    .unwrap_or_default()
-            } else {
-                job.execution_device.as_str()
-            };
-            actual == want_device
+            !interactive(&self.data, job)
+                && card_owner(&self.data, job).as_deref() == Some(task_id)
+                && device.is_none_or(|want| self.execution_device_of(job) == want)
         })
     }
 
@@ -550,7 +529,7 @@ impl Inner {
             if job.life != Life::Queued
                 || interactive(&self.data, job)
                 || job.held
-                || task_owner(&self.data, job).as_deref() != Some(task_id)
+                || card_owner(&self.data, job).as_deref() != Some(task_id)
             {
                 continue;
             }
@@ -594,21 +573,8 @@ impl Inner {
                 if job.life != Life::Inflight || (!lane && !(job.task || job.managed)) {
                     return false;
                 }
-                if let Some(want) = device {
-                    let actual = if job.execution_device.trim().is_empty() {
-                        self.seats
-                            .get(&job.host)
-                            .map(|seat| seat.device.as_str())
-                            .unwrap_or_default()
-                    } else {
-                        job.execution_device.as_str()
-                    };
-                    if actual != want {
-                        return false;
-                    }
-                }
-                let last = self.latest_liveness_ts(job);
-                now.saturating_sub(last) > RUNNER_HEARTBEAT_LEASE_MS
+                device.is_none_or(|want| self.execution_device_of(job) == want)
+                    && now.saturating_sub(self.latest_liveness_ts(job)) > RUNNER_HEARTBEAT_LEASE_MS
             })
             .map(|job| job.id.clone())
             .collect();
@@ -622,7 +588,7 @@ impl Inner {
             let Some(job) = self.jobs.remove(&job_id) else {
                 continue;
             };
-            let note = match task_owner(&self.data, &job) {
+            let note = match card_owner(&self.data, &job) {
                 // 卡片去向由 settle 决定；archive 只写 job 行，免得归档说明盖掉卡片上的去向。
                 Some(task_id) => {
                     queue_changed |= self.hold_task_queue(&task_id);
@@ -4253,63 +4219,39 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
-        let verdict = if phase == Phase::Error {
-            FinishDisposition::Blocked {
-                reason: failure_reason(&full, "执行任务失败"),
-            }
-        } else if full.trim().is_empty() {
-            if job.task || job.managed || !job.parent.is_empty() {
-                FinishDisposition::Blocked {
-                    reason: "执行未返回交付回执".into(),
-                }
-            } else {
-                FinishDisposition::Empty
+        let empty = full.trim().is_empty();
+        let blocked = if phase == Phase::Error {
+            Some(failure_reason(&full, "执行任务失败"))
+        } else if empty && (job.task || job.managed || !job.parent.is_empty()) {
+            Some("执行未返回交付回执".into())
+        } else {
+            None
+        };
+        job.task |= phase == Phase::Error;
+        if let Some(reason) = blocked {
+            self.emit_terminal(&job, Phase::Error, room_line(full.trim(), &reason));
+            self.mark_blocked(&job, &reason);
+            if let Some(task_id) = crate::ledger::task::owner(&self.data, &job.id) {
+                self.stop_chain_on_pending_gate(&task_id, &job.id);
             }
         } else {
-            FinishDisposition::Answer
-        };
-        let runner = job.runner.clone();
-        job.task |= phase == Phase::Error;
-        match verdict {
-            FinishDisposition::Empty => {
-                let shown = room_line(&full, "已完成");
-                let reported = self.emit_terminal_with_archive_detail(
-                    &job,
-                    phase,
-                    shown,
-                    gateway_archive_detail.as_deref(),
-                    gateway_diag.clone(),
-                );
-                if reported == Phase::Done {
-                    self.retire_superseded_queued_jobs(&job);
+            let shown = room_line(&full, if empty { "已完成" } else { "已验收" });
+            let reported = self.emit_terminal_with_archive_detail(
+                &job,
+                phase,
+                shown.clone(),
+                gateway_archive_detail.as_deref(),
+                gateway_diag,
+            );
+            if reported == Phase::Done {
+                if job.task && !empty {
+                    self.archive(&job, "accepted", "");
+                    self.tell(&job, Phase::Accepted, &shown);
                 }
-            }
-            FinishDisposition::Answer => {
-                let shown = room_line(&full, "已验收");
-                let reported = self.emit_terminal_with_archive_detail(
-                    &job,
-                    phase,
-                    shown.clone(),
-                    gateway_archive_detail.as_deref(),
-                    gateway_diag.clone(),
-                );
-                if reported == Phase::Done {
-                    if job.task {
-                        self.archive(&job, "accepted", "");
-                        self.tell(&job, Phase::Accepted, &shown);
-                    }
-                    self.retire_superseded_queued_jobs(&job);
-                }
-            }
-            FinishDisposition::Blocked { reason } => {
-                self.emit_terminal(&job, Phase::Error, room_line(full.trim(), &reason));
-                self.mark_blocked(&job, &reason);
-                if let Some(task_id) = crate::ledger::task::owner(&self.data, &job.id) {
-                    self.stop_chain_on_pending_gate(&task_id, &job.id);
-                }
+                self.retire_superseded_queued_jobs(&job);
             }
         }
-        self.promote(&runner);
+        self.promote(&job.runner);
     }
 
     fn settle_receipt_review(

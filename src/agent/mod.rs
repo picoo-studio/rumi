@@ -3,11 +3,9 @@
 pub(crate) mod archive;
 pub(crate) mod backends;
 pub(crate) mod followup;
-mod gateway_prompt;
-mod inbox;
+pub(crate) mod inbox;
 pub(crate) mod llm;
 pub(crate) mod local_model;
-pub(crate) mod plan_notice;
 pub(crate) mod rig_hook;
 mod rig_inbox;
 pub(crate) mod rig_loop;

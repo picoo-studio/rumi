@@ -101,6 +101,8 @@ fn blocks_task_update(resources: bool, depends_on: bool, life: Life, tool_wait: 
 }
 
 pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
+    use crate::ledger::task::{self, TaskStatus};
+
     #[derive(Deserialize)]
     struct SavedJob {
         #[serde(flatten)]
@@ -116,6 +118,7 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         Err(error) => return Err(error),
     };
     let jobs: Vec<SavedJob> = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    let saved_count = jobs.len();
     let mut queue = HashMap::new();
     let mut ids = HashSet::new();
     let mut retired = Vec::new();
@@ -141,62 +144,73 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
                 continue;
             }
         }
-        if !job.dispatch_id.is_empty()
-            && !crate::ledger::task::owner(data, &job.id)
-                .or_else(|| crate::ledger::task::owner(data, &job.parent))
-                .and_then(|id| crate::ledger::task::load(data, &id))
-                .is_some_and(|record| record.dispatch_id == job.dispatch_id)
-        {
-            crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
-            continue;
+        let owner = task::owner(data, &job.id);
+        let record = owner.as_deref().and_then(|id| task::load(data, id));
+        if !job.dispatch_id.is_empty() {
+            let parent_card = owner
+                .is_none()
+                .then(|| task::owner(data, &job.parent).and_then(|id| task::load(data, &id)))
+                .flatten();
+            let Some(card) = record
+                .as_ref()
+                .or(parent_card.as_ref())
+                .filter(|card| card.dispatch_id == job.dispatch_id)
+            else {
+                crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
+                continue;
+            };
+            // A stale queue can still name the current batch after its receipt was saved.
+            if card.deleted
+                || !card.archived.is_empty()
+                || card.status == TaskStatus::Cancelled
+                || (card.status.is_closed() && card.jobs.last() == Some(&job.id))
+                || (card.has_current_delivery() && card.delivery_job == job.id)
+            {
+                crate::log_err(data, &format!("跳过任务卡已收口的排队记录：{}", job.id));
+                continue;
+            }
         }
-        if crate::ledger::task::owner(data, &job.id)
-            .and_then(|id| crate::ledger::task::load(data, &id))
-            .is_some_and(|record| {
-                crate::ledger::task::answer_withdrawn(&record, &job.submission_id)
-            })
-        {
+        if record.is_some_and(|card| task::answer_withdrawn(&card, &job.submission_id)) {
             continue;
         }
         queue.insert(job.id.clone(), job);
     }
-    if !retired.is_empty() {
-        use crate::ledger::task::{self, TaskStatus};
-        for (job, source) in retired {
-            let reason = "旧自动复审已退役；原执行回执保留，未验收的卡可显式补验";
-            if let Some(id) = task::owner(data, &job.id).or_else(|| task::owner(data, &source)) {
-                if let Some(mut record) = task::load(data, &id) {
-                    if record.jobs.last() == Some(&job.id)
-                        && matches!(record.status, TaskStatus::Queued | TaskStatus::Running)
-                        && !queue
-                            .values()
-                            .any(|queued| task::owner(data, &queued.id).as_ref() == Some(&id))
-                    {
-                        record.status = TaskStatus::Paused;
-                        record.updated_ms = now_ms();
-                        task::save(data, &record)?;
-                    }
+    for (job, source) in retired {
+        let reason = "旧自动复审已退役；原执行回执保留，未验收的卡可显式补验";
+        if let Some(id) = task::owner(data, &job.id).or_else(|| task::owner(data, &source)) {
+            if let Some(mut record) = task::load(data, &id) {
+                if record.jobs.last() == Some(&job.id)
+                    && matches!(record.status, TaskStatus::Queued | TaskStatus::Running)
+                    && !queue
+                        .values()
+                        .any(|queued| task::owner(data, &queued.id).as_ref() == Some(&id))
+                {
+                    record.status = TaskStatus::Paused;
+                    record.updated_ms = now_ms();
+                    task::save(data, &record)?;
                 }
             }
-            crate::ledger::persist_meta(
-                data,
-                &job.id,
-                &job.asker,
-                &job.runner,
-                "paused",
-                &job.text,
-                reason,
-                now_ms(),
-                &job.parent,
-                "review",
-                if job.scope == Scope::Room {
-                    "room"
-                } else {
-                    "dm"
-                },
-                &job.submission_id,
-            );
         }
+        crate::ledger::persist_meta(
+            data,
+            &job.id,
+            &job.asker,
+            &job.runner,
+            "paused",
+            &job.text,
+            reason,
+            now_ms(),
+            &job.parent,
+            "review",
+            if job.scope == Scope::Room {
+                "room"
+            } else {
+                "dm"
+            },
+            &job.submission_id,
+        );
+    }
+    if queue.len() != saved_count {
         write_queue(data, queue.values().collect())?;
     }
     Ok(queue)
@@ -400,7 +414,7 @@ impl Inner {
         let snapshots = crate::ledger::task::matching(&self.data, |record| {
             !record.deleted && !record.awaiting_receipt_review() && !record.pending.is_empty()
         });
-        if !snapshots.iter().any(|record| !record.pending.is_empty()) {
+        if snapshots.is_empty() {
             return;
         }
         let rows = crate::ledger::query(
@@ -431,14 +445,7 @@ impl Inner {
             if pending.ready_at_ms > 0 && now_ms() < pending.ready_at_ms {
                 continue;
             }
-            if crate::ledger::task::answer_withdrawn(&record, &pending.submission_id) {
-                record.pending.remove(0);
-                if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    self.review_error(&record.source.from, &format!("撤回待办清理失败：{error}"));
-                }
-                continue;
-            }
-            if record
+            let already_archived = record
                 .confirmation
                 .as_ref()
                 .and_then(|confirmation| confirmation.answer.as_ref())
@@ -448,49 +455,39 @@ impl Inner {
                         && row.parent == pending.parent
                         && row.runner == pending.runner
                         && row.task == pending.text
-                })
-            {
-                record.pending.remove(0);
-                if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    self.review_error(
-                        &record.source.from,
-                        &format!("确认续派待办消费失败：{error}"),
-                    );
-                }
-                continue;
-            }
-            if record.deleted || record.status == crate::ledger::task::TaskStatus::Cancelled {
-                record.pending.clear();
-                if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    self.review_error(&record.source.from, &format!("清空续派待办失败：{error}"));
-                }
-                continue;
-            }
+                });
             // A queued job may already be durable when consuming its task todo failed.
-            if self.jobs.values().any(|job| {
+            let remove = if crate::ledger::task::answer_withdrawn(&record, &pending.submission_id) {
+                Some((1, "撤回待办清理失败"))
+            } else if already_archived {
+                Some((1, "确认续派待办消费失败"))
+            } else if record.deleted || record.status == crate::ledger::task::TaskStatus::Cancelled
+            {
+                Some((record.pending.len(), "清空续派待办失败"))
+            } else if self.jobs.values().any(|job| {
                 job.parent == pending.parent
                     && job.runner == pending.runner
                     && job.text == pending.text
             }) {
-                record.pending.remove(0);
+                Some((1, "续派待办确认失败"))
+            } else {
+                None
+            };
+            if let Some((count, message)) = remove {
+                record.pending.drain(..count);
                 if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-                    self.review_error(&record.source.from, &format!("续派待办确认失败：{error}"));
+                    self.review_error(&record.source.from, &format!("{message}：{error}"));
                 }
                 continue;
             }
-            if record.pending.is_empty()
-                || matches!(
-                    record.status,
-                    crate::ledger::task::TaskStatus::Paused
-                        | crate::ledger::task::TaskStatus::Blocked
-                        | crate::ledger::task::TaskStatus::Cancelled
-                )
-                || self.jobs.values().any(|job| {
-                    !interactive(&self.data, job)
-                        && crate::ledger::task::owner(&self.data, &job.id).as_deref()
-                            == Some(&record.id)
-                })
-            {
+            if matches!(
+                record.status,
+                crate::ledger::task::TaskStatus::Paused | crate::ledger::task::TaskStatus::Blocked
+            ) || self.jobs.values().any(|job| {
+                !interactive(&self.data, job)
+                    && crate::ledger::task::owner(&self.data, &job.id).as_deref()
+                        == Some(&record.id)
+            }) {
                 continue;
             }
             let waiting_again = record.confirmation.as_ref().is_some_and(|confirmation| {

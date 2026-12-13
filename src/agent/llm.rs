@@ -1782,7 +1782,7 @@ async fn run_gateway_turn(
         return result;
     }
     let request_time = rumi_core::protocol::stamp();
-    let system = super::gateway_prompt::system_prompt(&config, opts);
+    let system = crate::prompts::system::system_prompt(&config, opts);
     let messages = json!([
         {"role":"system","content":system},
         {"role":"user","content":opts.prompt}

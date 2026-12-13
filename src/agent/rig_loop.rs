@@ -12,7 +12,6 @@ use rig_core::tool::DynamicTool;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
-use super::gateway_prompt::system_prompt;
 use super::inbox::TurnInboxGuard;
 use super::rig_inbox::{InboxHook, RigInbox};
 use crate::agent::llm::{Ev, Opts};
@@ -22,6 +21,7 @@ use crate::agent::rig_memory::{
     log_memory, plan_context, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
+use crate::prompts::system::system_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
 

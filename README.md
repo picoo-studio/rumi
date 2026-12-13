@@ -90,6 +90,8 @@
 
 明确的只读请求由 Hub 直达查询。Agent 提供模型和工具，不持有权威任务状态；Cron 定义、复盘与创建向导归集成层，到点仍交 Hub 调度。
 
+**从任务主线读代码**：`hub/dispatch.rs` 收请求与验收 → `hub/scheduler.rs` 恢复队列和选席 → `hub/jobs.rs` 派单与收回执 → `ledger/task/record.rs` 定义卡与回执批次，`ledger/task/lifecycle.rs` 更新状态。批次以任务卡为准，不从 `log/jobs` 反推；队列只恢复待派单，已落盘的交付可继续验收，不重派。重启时若只有在途记录、没有可恢复的队列项，卡暂停等待人工核对。
+
 ```sh
 cargo build             # 构建
 cargo test --workspace  # 全量测试

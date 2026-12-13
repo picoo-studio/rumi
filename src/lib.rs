@@ -19,7 +19,6 @@ mod repo_policy;
 mod ruminations;
 mod security;
 mod task_ops;
-mod tls;
 mod update;
 
 use std::path::{Path, PathBuf};
@@ -136,5 +135,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn init_rustls_crypto_provider() {
-    tls::ensure_rustls_crypto_provider();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }

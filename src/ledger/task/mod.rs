@@ -34,8 +34,6 @@ mod rules;
 pub use rules::*;
 mod store;
 pub use store::*;
-mod wakeup;
-pub(crate) use wakeup::TaskChanges;
 
 #[cfg(test)]
 mod tests;
