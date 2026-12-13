@@ -6,7 +6,7 @@ use rig_agent::agent::{
 use rig_core::completion::Message;
 use tokio::sync::mpsc;
 
-use super::{followup, llm::Ev, plan_notice};
+use super::{followup, llm::Ev, plan_notice, rig_hook::HandoffBatch};
 
 pub(super) struct RigInbox {
     job_id: Option<String>,
@@ -58,11 +58,16 @@ impl RigInbox {
 pub(super) struct InboxHook {
     inbox: Arc<RigInbox>,
     tx: mpsc::Sender<Ev>,
+    handoff: Option<Arc<Mutex<HandoffBatch>>>,
 }
 
 impl InboxHook {
-    pub(super) fn new(inbox: Arc<RigInbox>, tx: mpsc::Sender<Ev>) -> Self {
-        Self { inbox, tx }
+    pub(super) fn new(
+        inbox: Arc<RigInbox>,
+        tx: mpsc::Sender<Ev>,
+        handoff: Option<Arc<Mutex<HandoffBatch>>>,
+    ) -> Self {
+        Self { inbox, tx, handoff }
     }
 
     async fn at_model_boundary(&self, history: &[Arc<Message>]) -> CompletionCallAction {
@@ -83,6 +88,11 @@ impl InboxHook {
             anchor -= 1;
         }
         let fresh = followup::drain(job_id);
+        if !fresh.is_empty() {
+            if let Some(handoff) = &self.handoff {
+                handoff.lock().unwrap().require_reply();
+            }
+        }
         self.inbox.remember(
             anchor,
             fresh
@@ -156,7 +166,7 @@ mod tests {
         let _guard = TurnInboxGuard(Some(job));
         let inbox = Arc::new(RigInbox::for_job(Some(job.into())));
         let (tx, mut rx) = mpsc::channel(8);
-        let hook = InboxHook::new(Arc::clone(&inbox), tx);
+        let hook = InboxHook::new(Arc::clone(&inbox), tx, None);
         let call = ToolCall::from_wire(
             "call-1",
             ToolFunction::new(ToolName::new("test_tool").unwrap(), serde_json::json!({})),
@@ -213,7 +223,7 @@ mod tests {
         let _guard = TurnInboxGuard(Some(job));
         let inbox = Arc::new(RigInbox::for_job(Some(job.into())));
         let (tx, _rx) = mpsc::channel(4);
-        let hook = InboxHook::new(Arc::clone(&inbox), tx);
+        let hook = InboxHook::new(Arc::clone(&inbox), tx, None);
         followup::push(job, "question-1", "more details");
         plan_notice::push(job, "plan rejected");
         followup::request_yield(job, "card");

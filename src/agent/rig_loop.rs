@@ -253,7 +253,11 @@ pub(crate) async fn run(
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools.clone())
-            .add_hook(InboxHook::new(Arc::clone(&inbox), tx.clone()))
+            .add_hook(InboxHook::new(
+                Arc::clone(&inbox),
+                tx.clone(),
+                handoff_batch.clone(),
+            ))
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
@@ -584,29 +588,37 @@ mod tests {
 
     #[tokio::test]
     async fn successful_handoff_records_create_evidence_and_stops_before_another_model_request() {
-        assert_handoff_batch(None).await;
+        assert_handoff_batch(None, false).await;
     }
 
     #[tokio::test]
     async fn handoff_includes_every_new_card_in_the_batch() {
-        assert_handoff_batch(Some(("created", "card-2"))).await;
+        assert_handoff_batch(Some(("created", "card-2")), false).await;
     }
 
     #[tokio::test]
     async fn handoff_does_not_hide_a_failed_sibling_tool_call() {
-        assert_handoff_batch(Some(("fail", "fixture create rejected"))).await;
+        assert_handoff_batch(Some(("fail", "fixture create rejected")), false).await;
     }
 
     #[tokio::test]
     async fn handoff_does_not_hide_reuse_or_a_waited_delivery() {
-        assert_handoff_batch(Some(("duplicate", "existing-card"))).await;
-        assert_handoff_batch(Some(("wait", "actual-delivery"))).await;
+        assert_handoff_batch(Some(("duplicate", "existing-card")), false).await;
+        assert_handoff_batch(Some(("wait", "actual-delivery")), false).await;
     }
 
-    async fn assert_handoff_batch(sibling: Option<(&str, &str)>) {
+    #[tokio::test]
+    async fn handoff_does_not_drop_a_followup_arriving_during_create() {
+        assert_handoff_batch(None, true).await;
+    }
+
+    async fn assert_handoff_batch(sibling: Option<(&str, &str)>, followup: bool) {
+        let job = "rig-handoff-followup";
+        let followup_text = "Please summarize the task you just created.";
+        let _inbox_guard = TurnInboxGuard(followup.then_some(job));
         let second_create = sibling.is_some_and(|(mode, _)| mode == "created");
         let sibling = sibling.map(|(mode, result)| (mode.to_owned(), result.to_owned()));
-        let needs_reply = sibling.is_some() && !second_create;
+        let needs_reply = followup || (sibling.is_some() && !second_create);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -629,7 +641,12 @@ mod tests {
                         ("tool_calls", json!({"role":"assistant","tool_calls":tools}))
                     } else {
                         let tool_results = request["messages"].to_string();
-                        assert!(tool_results.contains(&sibling.unwrap().1));
+                        if let Some((_, result)) = sibling {
+                            assert!(tool_results.contains(&result));
+                        }
+                        if followup {
+                            assert!(tool_results.contains(followup_text));
+                        }
                         assert!(tool_results.contains("card-1"));
                         ("stop", json!({"role":"assistant","content":"both results accounted for"}))
                     };
@@ -649,8 +666,11 @@ mod tests {
             ToolName::new("rumi_task").unwrap(),
             "fixture",
             json!({"type":"object"}),
-            |args| {
+            move |args| {
                 Box::pin(async move {
+                    if followup {
+                        super::super::followup::push(job, "question-1", followup_text);
+                    }
                     if args["text"] == "fail" {
                         return Err(rig_core::tool::ToolExecutionError::other(
                             "fixture create rejected",
@@ -674,6 +694,11 @@ mod tests {
         ));
         let agent = AgentBuilder::new(model)
             .dynamic_tools(vec![tool])
+            .add_hook(InboxHook::new(
+                Arc::new(RigInbox::for_job(followup.then(|| job.into()))),
+                tx.clone(),
+                Some(batch.clone()),
+            ))
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx,
                 None,

@@ -54,6 +54,12 @@ pub(super) struct HandoffBatch {
     needs_reply: bool,
 }
 
+impl HandoffBatch {
+    pub(super) fn require_reply(&mut self) {
+        self.needs_reply = true;
+    }
+}
+
 pub(super) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
@@ -247,7 +253,7 @@ impl AgentHook for ObservabilityHook {
                             batch.ids.push(id);
                             batch.requested |= requested;
                         }
-                        None => batch.needs_reply = true,
+                        None => batch.require_reply(),
                     }
                 }
                 let original_bytes = raw.len();
