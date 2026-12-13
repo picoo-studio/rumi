@@ -36,14 +36,7 @@ fn stale_dependencies(data: &Path, depends_on: &[String]) -> Vec<(String, &'stat
 
 /// 依赖里第一个还该等的：存在、未删、未 Done。原文不变，防把真正的前置工序放过。
 fn blocking_dependency(data: &Path, depends_on: &[String]) -> Option<String> {
-    depends_on.iter().find_map(|id| {
-        let record = crate::ledger::task::load(data, id)?;
-        if record.deleted {
-            return None;
-        }
-        (record.status != crate::ledger::task::TaskStatus::Done)
-            .then(|| format!("等待依赖 {id}（{}）", record.status.as_str()))
-    })
+    crate::ledger::task::dependency_wait(data, depends_on).map(|wait| wait.reason())
 }
 
 /// 未交付的计划/排队卡可直接更新验收项；已暂停的卡保留原来的补写入口。
@@ -742,7 +735,12 @@ impl Inner {
             .jobs
             .values()
             .filter(|job| {
-                job.life == Life::Queued && !job.foreground && !job.chat && !job.held && !job.cron_only()
+                job.life == Life::Queued
+                    && !job.foreground
+                    && !job.chat
+                    && !job.held
+                    && !job.cron_only()
+                    && self.blocked_dependency(job).is_none()
             })
             .map(|job| (job.id.as_str(), job.priority, job.seq));
         rank_queue(pending)
@@ -1047,6 +1045,13 @@ impl Inner {
         self.waiting_reason(job).is_none()
     }
 
+    pub(super) fn blocked_dependency(&self, job: &Job) -> Option<String> {
+        match crate::ledger::task::dependency_wait(&self.data, &job.depends_on) {
+            Some(crate::ledger::task::DependencyWait::Blocked(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub(super) fn waiting_reason(&self, job: &Job) -> Option<String> {
         if job.held {
             return Some("已暂停，等待显式继续".into());
@@ -1090,9 +1095,6 @@ impl Inner {
         {
             return Some("确认回答已撤回，等待重新确认".into());
         }
-        // 依赖只剩一档：还该等的照原文拦。记录缺失或已删除的不再阻断
-        // （用户口径：「已不存在的情况应该也可以启动」），留痕见
-        // `trace_stale_dependencies`。
         if let Some(reason) = blocking_dependency(&self.data, &job.depends_on) {
             return Some(reason);
         }
@@ -1299,6 +1301,11 @@ impl Inner {
             .values()
             .filter(|job| job.life == Life::Queued && job.receipt_review.is_none())
             .map(|job| {
+                if !job.held {
+                    if let Some(reason) = self.blocked_dependency(job) {
+                        return (job.id.clone(), format!("已阻塞：{reason}"));
+                    }
+                }
                 let reason = self
                     .waiting_reason(job)
                     .unwrap_or_else(|| "等待调度派发".into());
@@ -1423,6 +1430,62 @@ mod tests {
         put(&data, "aa000000005-done", TaskStatus::Done, false);
         assert!(blocking_dependency(&data, &["aa000000005-done".to_string()]).is_none());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn unsuccessful_terminal_dependency_blocks_instead_of_waiting() {
+        use crate::ledger::task::{dependency_wait, projected, view, DependencyWait, TaskSource};
+
+        let data = scratch("terminal");
+        let active = "aa000000001-active";
+        let dependency = "aa000000002-dep";
+        let id = "aa000000003-card";
+        put(&data, active, TaskStatus::Running, false);
+        let card = TaskRecord {
+            id: id.into(),
+            title: id.into(),
+            goal: "核验依赖阻塞".into(),
+            scope: "room".into(),
+            source: TaskSource {
+                from: "owner".into(),
+                ..Default::default()
+            },
+            dispatch_id: id.into(),
+            status: TaskStatus::Queued,
+            depends_on: vec![active.into(), dependency.into()],
+            ..Default::default()
+        };
+        crate::ledger::task::save(&data, &card).unwrap();
+        for status in [
+            TaskStatus::NotExecuted,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ] {
+            put(&data, dependency, status, false);
+            let Some(DependencyWait::Blocked(reason)) = dependency_wait(&data, &card.depends_on)
+            else {
+                panic!("terminal prerequisite must take precedence over an active one");
+            };
+            assert!(reason.contains(dependency) && reason.contains(status.as_str()));
+            let shown = projected(&data, id).unwrap();
+            assert_eq!(shown.status, TaskStatus::Blocked);
+            assert_eq!(shown.result, reason);
+            let board = view(&data, &[], "owner");
+            let row = board.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.status, "blocked");
+            assert_eq!(row.result, reason);
+            assert_eq!(
+                crate::ledger::task::load(&data, id).unwrap().status,
+                TaskStatus::Queued
+            );
+        }
+        put(&data, dependency, TaskStatus::Done, false);
+        assert!(matches!(
+            dependency_wait(&data, &card.depends_on),
+            Some(DependencyWait::Pending(_))
+        ));
+        assert_eq!(projected(&data, id).unwrap().status, TaskStatus::Queued);
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

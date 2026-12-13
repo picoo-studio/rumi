@@ -1646,15 +1646,20 @@ impl Inner {
                         device: job.execution_device.clone(),
                         priority: job.priority,
                         resources: job.resources.clone(),
-                        waiting: (job.life == Life::Queued).then(
-                            || match queued_waiting_from_status(&job.status) {
+                        waiting: (job.life == Life::Queued).then(|| {
+                            if !job.held {
+                                if let Some(reason) = self.blocked_dependency(job) {
+                                    return reason;
+                                }
+                            }
+                            match queued_waiting_from_status(&job.status) {
                                 Some(reason) => format!("排队：{reason}"),
                                 None => self
                                     .waiting_reason(job)
                                     .map(|reason| format!("排队：{reason}"))
                                     .unwrap_or_else(|| "等待调度派发".into()),
-                            },
-                        ),
+                            }
+                        }),
                         queue_order: positions.get(id.as_str()).copied().unwrap_or(0),
                     },
                 )

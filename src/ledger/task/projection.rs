@@ -31,7 +31,11 @@ pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String>
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
 /// 终态复用任务视图投影；读取不改写快照。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
-    list_in_repo(data, None)
+    let mut records = list_in_repo(data, None);
+    for record in &mut records {
+        project_dependency(data, record);
+    }
+    records
 }
 
 /// 已关闭：完成或取消。两者都不再需要出现在初始化上下文里。
@@ -45,7 +49,11 @@ pub fn list_open(data: &Path) -> Vec<TaskRecord> {
         .into_iter()
         .filter(|record| record.archived.is_empty() && !is_closed(record.status))
         .collect();
-    project_records(data, records, None)
+    let mut records = project_records(data, records, None);
+    for record in &mut records {
+        project_dependency(data, record);
+    }
+    records
 }
 
 /// 详情与列表共用事件投影，但不为单卡查询重算所有提出人的视图。
@@ -62,7 +70,7 @@ pub(crate) fn projected_if(
     resolve_alias: impl FnOnce() -> Option<String>,
     include: impl FnOnce(&TaskRecord) -> bool,
 ) -> Option<TaskRecord> {
-    let record = load_current(data, id).or_else(|| {
+    let mut record = load_current(data, id).or_else(|| {
         let alias = resolve_alias()?;
         load_current(data, &alias)
     })?;
@@ -71,9 +79,21 @@ pub(crate) fn projected_if(
     }
     // Dispatch-bound cards only accept state changes at ledger write time.
     if !record.dispatch_id.is_empty() {
+        project_dependency(data, &mut record);
         return Some(record);
     }
-    project_records(data, vec![record], None).pop()
+    let mut record = project_records(data, vec![record], None).pop()?;
+    project_dependency(data, &mut record);
+    Some(record)
+}
+
+fn project_dependency(data: &Path, record: &mut TaskRecord) {
+    if record.status == TaskStatus::Queued {
+        if let Some(DependencyWait::Blocked(reason)) = dependency_wait(data, &record.depends_on) {
+            record.status = TaskStatus::Blocked;
+            record.result = reason;
+        }
+    }
 }
 
 fn list_in_repo(data: &Path, repo: Option<&Path>) -> Vec<TaskRecord> {
@@ -705,6 +725,14 @@ fn view_in_repo(
                 && (rec.status == TaskStatus::Paused || task.result.is_empty())
             {
                 task.result = crate::clip_ends(&rec.result, 2000);
+            }
+            if task.status == "queued" {
+                if let Some(DependencyWait::Blocked(reason)) =
+                    dependency_wait(data, &rec.depends_on)
+                {
+                    task.status = "blocked".into();
+                    task.result = reason;
+                }
             }
         } else {
             let origin = ledger::root(&rows, &task.job_id).expect("task has an origin row");

@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 pub use rumi_core::protocol::{StepStatus, TaskStep};
 use rumi_core::protocol::{Todo, TodoStatus};
 
+mod dependency;
+pub(crate) use dependency::*;
 mod events;
 pub use events::*;
 mod lifecycle;
