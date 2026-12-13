@@ -216,9 +216,13 @@ fn resolve_task_record(
     if task_id.is_empty() {
         return Err("task_id 不能为空".into());
     }
-    let id = crate::task_ops::resolve_task_id(data, task_id).ok_or(DENIED)?;
-    task::projected_if(data, &id, |record| access.can_read(record))
-        .ok_or_else(|| DENIED.to_string())
+    task::projected_if(
+        data,
+        task_id,
+        || crate::task_ops::resolve_task_alias(data, task_id),
+        |record| access.can_read(record),
+    )
+    .ok_or_else(|| DENIED.to_string())
 }
 
 fn ensure_registered_session(record: &TaskRecord, session_id: &str) -> Result<(), String> {
@@ -374,6 +378,48 @@ mod tests {
             .await
             .unwrap_err()
             .contains("参数无效"));
+    }
+
+    #[test]
+    fn fresh_exact_card_takes_precedence_over_a_cached_dispatch_alias() {
+        let fixture = Fixture::new();
+        let alias = TaskRecord {
+            id: "other-card".into(),
+            dispatch_id: "exact-card".into(),
+            scope: "room".into(),
+            ..Default::default()
+        };
+        task::save(&fixture.0, &alias).unwrap();
+        crate::ledger::enable_cache(&fixture.0);
+        let exact = TaskRecord {
+            id: "exact-card".into(),
+            scope: "dm".into(),
+            source: task::TaskSource {
+                from: "alice".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let external = Fixture::new();
+        task::save(&external.0, &exact).unwrap();
+        let path = Path::new("log/task/exact-card.json");
+        std::fs::rename(external.0.join(path), fixture.0.join(path)).unwrap();
+
+        let room = Access::for_session(rumi_core::protocol::Scope::Room, "alice").unwrap();
+        let dm = Access::for_session(rumi_core::protocol::Scope::Dm, "alice").unwrap();
+        assert_eq!(
+            resolve_task_record(&fixture.0, &dm, &exact.id).unwrap().id,
+            exact.id
+        );
+        assert_eq!(
+            resolve_task_record(&fixture.0, &room, &exact.id).unwrap_err(),
+            DENIED
+        );
+        std::fs::remove_file(fixture.0.join(path)).unwrap();
+        assert_eq!(
+            resolve_task_record(&fixture.0, &room, &exact.id).unwrap().id,
+            alias.id
+        );
     }
 
     #[tokio::test]

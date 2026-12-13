@@ -382,6 +382,10 @@ pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
     if task::load(data, id).is_some() {
         return Some(id.to_string());
     }
+    resolve_task_alias(data, id)
+}
+
+pub(crate) fn resolve_task_alias(data: &Path, id: &str) -> Option<String> {
     if let Some(task_id) = task::owner(data, id) {
         return Some(task_id);
     }
