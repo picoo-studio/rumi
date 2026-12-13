@@ -101,6 +101,52 @@ fn cleaned_answer_text(raw: &str) -> String {
     strip_think_blocks(raw).trim().to_string()
 }
 
+pub(crate) async fn complete_once(
+    data: &std::path::Path,
+    config: &ChatConfig,
+    system: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    use rig_core::completion::CompletionRequest;
+
+    let base_url = base_url_from_chat_url(&config.url)?;
+    let key = crate::config::llm_key(data, &config.key_file).ok_or("Hub 未配置可读的模型密钥")?;
+    let client = OpenAIConfig::new(key).with_base_url(base_url).client();
+    let model = client.chat(config.model.clone());
+    let request = CompletionRequest::new(rig_core::message::Message::user(prompt))
+        .preamble(system)
+        .temperature(0.0)
+        .max_tokens(4096)
+        .additional_params(chat_additional_params(config));
+    let response = model.call(request).await.map_err(|error| {
+        let report = error.report();
+        match report.http_status {
+            Some(status) if status >= 400 => format!("思考云模型请求失败（HTTP {status}）"),
+            _ => format!("思考云模型请求失败（Rig：{}）", report.kind.code()),
+        }
+    })?;
+    if response.error.is_some() || response.aborted.is_some() {
+        return Err("思考云模型未完成回复".into());
+    }
+    if response
+        .choice
+        .iter()
+        .any(|content| content.as_tool_call().is_some())
+    {
+        return Err("思考云模型返回了工具调用，而不是联结".into());
+    }
+    let text: String = response
+        .choice
+        .iter()
+        .filter_map(|content| content.as_text())
+        .collect();
+    let text = cleaned_answer_text(&text);
+    if text.is_empty() {
+        return Err("思考云模型未返回正文".into());
+    }
+    Ok(text)
+}
+
 pub(crate) async fn run(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,

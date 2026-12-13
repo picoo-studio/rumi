@@ -351,7 +351,7 @@ impl Default for ChatConfig {
     }
 }
 
-fn gateway_timeout(config: &ChatConfig) -> Result<Duration, ModelError> {
+pub(crate) fn gateway_timeout(config: &ChatConfig) -> Result<Duration, ModelError> {
     if !(100..=120_000).contains(&config.timeout_ms) {
         return Err(ModelError::InvalidConfiguration(
             "gateway timeout must be within 100–120000 ms".into(),
@@ -401,7 +401,7 @@ pub(crate) async fn chat_completion_with_http(
         },
     })?;
     let url = reqwest::Url::parse(&config.url).map_err(|_| GatewayHttpError {
-        error: ModelError::InvalidResponse,
+        error: ModelError::InvalidConfiguration("llm.url 不是有效的网址".into()),
         http: HttpRecord {
             host: "<unknown>".into(),
             path: "<unknown>".into(),
@@ -422,20 +422,24 @@ pub(crate) async fn chat_completion_with_http(
     let real_host = url.host_str().unwrap_or("<unknown>").to_string();
     let path = url.path().to_string();
     let model = config.model.clone();
-    let dns_ips = resolve_dns_ips(&url).await;
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     });
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || config.model.trim().is_empty()
-    {
+    let invalid = if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
+        Some("直连模式只支持 HTTPS 或本机 HTTP 网关")
+    } else if !url.username().is_empty() || url.password().is_some() {
+        Some("llm.url 不支持内嵌用户名或密码")
+    } else if config.model.trim().is_empty() {
+        Some("llm.model 不能为空")
+    } else {
+        None
+    };
+    if let Some(reason) = invalid {
         return Err(GatewayHttpError {
-            error: ModelError::InvalidResponse,
+            error: ModelError::InvalidConfiguration(reason.into()),
             http: HttpRecord {
                 host: real_host,
                 path,
@@ -447,12 +451,13 @@ pub(crate) async fn chat_completion_with_http(
                 failure_body: None,
                 source_ip: None,
                 remote_addr: None,
-                dns_ips: dns_ips.clone(),
+                dns_ips: Vec::new(),
                 no_proxy,
                 public_ip: None,
             },
         });
     }
+    let dns_ips = resolve_dns_ips(&url).await;
     let key_path = if let Some(home_relative) = config.key_file.strip_prefix("~/") {
         std::path::PathBuf::from(std::env::var_os("HOME").ok_or_else(|| GatewayHttpError {
             error: ModelError::InvalidResponse,

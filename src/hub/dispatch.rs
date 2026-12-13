@@ -5904,9 +5904,22 @@ mod relay_record_tests {
 
     #[tokio::test]
     async fn rumination_uses_a_background_slot_and_replies_only_to_the_requesting_socket() {
+        verify_rumination_transport(false).await;
+    }
+
+    #[tokio::test]
+    async fn rumination_uses_the_configured_rig_transport_without_tools_or_history() {
+        verify_rumination_transport(true).await;
+    }
+
+    async fn verify_rumination_transport(rig: bool) {
         use rumi_core::protocol::RuminationTerm;
 
-        let mut inner = scratch_inner("private-rumination");
+        let mut inner = scratch_inner(if rig {
+            "rig-rumination"
+        } else {
+            "direct-rumination"
+        });
         let requester = super::super::outbox::Outbox::new();
         let outsider = super::super::outbox::Outbox::new();
         inner.clients.insert("smc".into(), requester.clone());
@@ -5922,19 +5935,27 @@ mod relay_record_tests {
         std::fs::write(&key, "mock-key").unwrap();
         std::fs::write(
             inner.data.join("llm.json"),
-            json!({"url":url,"key_file":key}).to_string(),
+            json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"background":"background-model"}}).to_string(),
         )
         .unwrap();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(messages.len(), 2);
-                assert!(body.get("tools").is_none());
+                assert!(body.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+                assert_eq!(body["model"], "background-model");
+                assert_eq!(body["max_tokens"].as_u64(), rig.then_some(4096));
                 let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
                 assert_eq!(input["goal"], "用户授予的目标");
                 assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
-                axum::Json(json!({"choices":[{"message":{"content":"{\"label\":\"联结\",\"insight\":\"新想法\"}"}}]}))
+                axum::Json(json!({
+                    "id":"mock-completion", "object":"chat.completion", "model":"background-model",
+                    "choices":[{
+                        "index":0, "finish_reason":"stop",
+                        "message":{"role":"assistant","content":"{\"label\":\"联结\",\"insight\":\"新想法\"}"}
+                    }]
+                }))
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -5961,7 +5982,8 @@ mod relay_record_tests {
             serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
         };
         assert!(
-            matches!(message, ServerMsg::RuminationResult { id, result: Ok(link) } if id == "request" && link.label == "联结")
+            matches!(&message, ServerMsg::RuminationResult { id, result: Ok(link) } if id == "request" && link.label == "联结"),
+            "{message:?}"
         );
         assert!(outsider.inner.lock().unwrap().q.is_empty());
         assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
