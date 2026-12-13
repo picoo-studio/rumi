@@ -1,3 +1,5 @@
+mod copilot;
+
 use std::path::Path;
 
 use serde::Deserialize;
@@ -6,14 +8,17 @@ use serde_json::{json, Value};
 use crate::ledger::task::{self, TaskRecord};
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
+pub(crate) use copilot::{CopilotList, CopilotLookup, CopilotTask};
+
 pub(crate) const NAME: &str = "rumi_executor";
-const DESCRIPTION: &str = "只读查看执行器任务：show 查状态、历史或产物；list/get/history 查任务登记会话，或不带 task_id 直接只读 AIDE 会话。不建卡、不触发执行。";
+const DESCRIPTION: &str = "只读查询执行器：show 按任务卡查状态、历史或产物；按 channel 查询通道能力：aide 支持 list/get/history 查执行会话，copilot 支持 list 查当前会话可见的 Rumi 在途任务。不建卡、不触发执行。";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
 #[derive(Clone)]
 pub(crate) struct Access {
     asker: String,
     room: bool,
+    copilot: Option<CopilotLookup>,
 }
 
 impl Access {
@@ -28,13 +33,20 @@ impl Access {
             _ => return None,
         };
         Self::for_session(scope, &opts.asker)
+            .map(|access| access.with_copilot(opts.copilot_lookup.clone()))
     }
 
     pub(crate) fn for_session(scope: rumi_core::protocol::Scope, asker: &str) -> Option<Self> {
         (!asker.is_empty()).then(|| Self {
             asker: asker.into(),
             room: scope == rumi_core::protocol::Scope::Room,
+            copilot: None,
         })
+    }
+
+    pub(crate) fn with_copilot(mut self, lookup: Option<CopilotLookup>) -> Self {
+        self.copilot = lookup;
+        self
     }
 
     pub(crate) fn can_read(&self, record: &TaskRecord) -> bool {
@@ -47,6 +59,14 @@ impl Access {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Channel {
+    #[default]
+    Aide,
+    Copilot,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -56,6 +76,8 @@ enum Action {
         offset: Option<usize>,
     },
     List {
+        #[serde(default)]
+        channel: Channel,
         task_id: Option<String>,
         #[serde(default = "first_page")]
         page: u32,
@@ -63,12 +85,16 @@ enum Action {
         size: u32,
     },
     Get {
+        #[serde(default)]
+        channel: Channel,
         task_id: Option<String>,
         session_id: String,
         #[serde(default)]
         since: u64,
     },
     History {
+        #[serde(default)]
+        channel: Channel,
         task_id: Option<String>,
         session_id: String,
         #[serde(default = "first_page")]
@@ -100,7 +126,8 @@ pub(crate) fn definition() -> Value {
             "additionalProperties": false,
             "properties": {
                 "action": {"type":"string", "enum":["show", "list", "get", "history"]},
-                "task_id": {"type":"string", "description":"show 必填；list/get/history 可省略（省略时直接读取 AIDE 只读接口）"},
+                "channel": {"type":"string", "enum":["aide", "copilot"], "description":"list/get/history 使用；不传兼容旧调用，默认 aide。copilot 仅支持 list"},
+                "task_id": {"type":"string", "description":"show 必填；其余动作可按任务卡限定查询"},
                 "detail": super::task::show_detail_schema(),
                 "offset": {"type":"integer", "minimum":0},
                 "session_id": {"type":"string", "description":"AIDE get/history 必填；先用 list 查登记的 ID"},
@@ -161,6 +188,17 @@ async fn execute(
             super::task::show_record(&record, detail, offset)
         }
         Action::List {
+            channel: Channel::Copilot,
+            task_id,
+            page,
+            size,
+        } => {
+            let task = task_id.as_deref().map(resolve).transpose()?;
+            let list = copilot::list(access.copilot.as_ref(), task.as_ref(), page, size).await?;
+            serde_json::to_value(list).map_err(|error| error.to_string())
+        }
+        Action::List {
+            channel: Channel::Aide,
             task_id,
             page,
             size,
@@ -178,8 +216,10 @@ async fn execute(
                 .map_err(|error| error.to_string()),
         },
         Action::Get {
+            channel: Channel::Aide,
             task_id,
-            session_id, since, ..
+            session_id,
+            since,
         } => {
             if let Some(id) = task_id.as_deref() {
                 ensure_registered_session(&resolve(id)?, &session_id)?;
@@ -190,11 +230,11 @@ async fn execute(
                 .map_err(|error| error.to_string())
         }
         Action::History {
+            channel: Channel::Aide,
             task_id,
             session_id,
             page,
             size,
-            ..
         } => {
             if let Some(id) = task_id.as_deref() {
                 ensure_registered_session(&resolve(id)?, &session_id)?;
@@ -203,6 +243,10 @@ async fn execute(
                 .readonly_history(&session_id, page, size)
                 .await
                 .map_err(|error| error.to_string())
+        }
+        Action::Get { channel: Channel::Copilot, .. }
+        | Action::History { channel: Channel::Copilot, .. } => {
+            Err("Copilot 通道只支持 list 查询在途任务".into())
         }
     }
 }
@@ -313,6 +357,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copilot_reads_use_turn_lookup_only_after_policy_and_card_checks() {
+        let fixture = Fixture::new();
+        task::save(
+            &fixture.0,
+            &TaskRecord {
+                id: "private".into(),
+                scope: "dm".into(),
+                source: task::TaskSource {
+                    from: "bob".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut opts = crate::agent::llm::Opts::for_test();
+        opts.allow_tools = true;
+        opts.asker = "alice".into();
+        opts.history_key = "dm-alice".into();
+        opts.copilot_lookup = Some(std::sync::Arc::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async { Ok(vec![]) })
+            }
+        }));
+        let access = Access::for_turn(&opts).unwrap();
+        let list = json!({"action":"list","channel":"copilot"});
+        let denied = Policy::AllowList {
+            patterns: vec!["rumi_task".into()],
+        };
+        assert!(execute(&fixture.0, &denied, &access, &list)
+            .await
+            .unwrap_err()
+            .contains("未获授权"));
+        for (args, expected) in [
+            (
+                json!({"action":"list","channel":"copilot","task_id":"private"}),
+                DENIED,
+            ),
+            (
+                json!({"action":"get","channel":"copilot","session_id":"any"}),
+                "只支持 list",
+            ),
+            (
+                json!({"action":"list","channel":"copilot","size":0}),
+                "分页",
+            ),
+        ] {
+            let error = execute(&fixture.0, &Policy::AllowAll, &access, &args)
+                .await
+                .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            execute(&fixture.0, &Policy::AllowAll, &access, &list)
+                .await
+                .unwrap(),
+            json!({"tasks":[],"total":0})
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn protects_private_cards_and_does_not_trust_user_supplied_aide_links() {
         let fixture = Fixture::new();
         let record = TaskRecord {
@@ -334,12 +444,14 @@ mod tests {
         let alice = Access {
             asker: "alice".into(),
             room: false,
+            copilot: None,
         };
         let list = json!({"action":"list","task_id":record.id});
         for access in [
             Access {
                 asker: "bob".into(),
                 room: false,
+                copilot: None,
             },
             Access {
                 room: true,
@@ -427,6 +539,7 @@ mod tests {
         let room = Access {
             asker: "alice".into(),
             room: true,
+            copilot: None,
         };
         let model = TaskRecord {
             id: "task-model".into(),
@@ -499,6 +612,7 @@ mod tests {
         let room = Access {
             asker: "alice".into(),
             room: true,
+            copilot: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

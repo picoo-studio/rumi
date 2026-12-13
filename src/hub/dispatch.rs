@@ -3445,6 +3445,21 @@ mod relay_record_tests {
     }
 
     #[tokio::test]
+    async fn direct_copilot_lookup_uses_live_hub_without_requiring_cli_for_empty_results() {
+        let mut inner = scratch_inner("direct-copilot-lookup");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        inner.on_client("smc", room_ask("copilot-list", "Copilot 在忙什么？"));
+        let read_id = inner.jobs.keys().next().unwrap().clone();
+        inner.launch(&read_id);
+        let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
+        assert_eq!(phase, Phase::Done, "{text}");
+        assert!(text.contains("没有可见的 Copilot 在途任务"));
+        assert!(crate::ledger::task::projected(&inner.data, &read_id).is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test]
     async fn direct_session_actions_return_from_the_hub_without_creating_a_card() {
         use crate::ledger::task::{self, TaskRecord, TaskSource};
 

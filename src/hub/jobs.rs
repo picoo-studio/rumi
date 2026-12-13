@@ -956,11 +956,22 @@ impl Inner {
             can_edit: self.edit_granted(&asker, &runner),
             workspace_owner: self.is_workspace_owner(&asker),
         };
-        let copilot_tasks = if matches!(operation, Some(super::session_route::Direct::CopilotTasks))
-        {
-            super::session_route::visible_copilot_tasks(self, scope, &asker)
-        } else {
-            Vec::new()
+        let copilot_lookup: crate::agent::tools::executor_read::CopilotLookup = {
+            let event_tx = event_tx.clone();
+            let job_id = id.clone();
+            std::sync::Arc::new(move || {
+                let event_tx = event_tx.clone();
+                let job_id = job_id.clone();
+                Box::pin(async move {
+                    let (reply, tasks) = tokio::sync::oneshot::channel();
+                    event_tx
+                        .send(LocalJobEvent::CopilotTasks { job_id, reply })
+                        .map_err(|_| "Hub 无法接收 Copilot 任务查询")?;
+                    tasks
+                        .await
+                        .map_err(|_| "Hub 无法为当前会话查询 Copilot 任务".into())
+                })
+            })
         };
         let request_text = job.text.clone();
         let session_key = if review.is_some() {
@@ -989,7 +1000,7 @@ impl Inner {
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
                         (Phase::Error, STOPPED.into())
                     }
-                    result = route.run(&data, scope, &asker, &copilot_tasks, grants, &workspace) => match result {
+                    result = route.run(&data, scope, &asker, Some(copilot_lookup), grants, &workspace) => match result {
                         Ok(text) => (Phase::Done, text),
                         Err(error) => (Phase::Error, format!("{failure}：{error}")),
                     }
@@ -1089,6 +1100,7 @@ impl Inner {
                 runner: runner.clone(),
                 gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
+                copilot_lookup: review.is_none().then_some(copilot_lookup),
                 duty,
                 rules_scope,
             };
@@ -1135,6 +1147,17 @@ impl Inner {
             }
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
+            }
+            LocalJobEvent::CopilotTasks { job_id, reply } => {
+                if let Some(job) = self
+                    .jobs
+                    .get(&job_id)
+                    .filter(|job| job_host(job) == HUB_CHAT_HOST && job.life == Life::Inflight)
+                {
+                    let tasks =
+                        super::session_route::visible_copilot_tasks(self, job.scope, &job.asker);
+                    let _ = reply.send(tasks);
+                }
             }
             LocalJobEvent::Prog {
                 job_id,

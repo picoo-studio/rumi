@@ -539,7 +539,14 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 | **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-`rumi_executor` 不建卡：`show` 查各执行器的任务状态、历史和产物；`list` / `get` / `history` 查任务登记的 AIDE 会话，也可省略 `task_id` 直接只读 AIDE 会话。房间只能查房间卡；私信只能查本人发起的私信卡。AIDE 远端读取需要会话运行设备配置 AIDE，不枚举整个工作区，也不接受手填挂载链接作为授权。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。执行器内部轮询、人工通道和写操作不变。
+`rumi_executor` 只读、不建卡。`show` 按 `task_id` 查账本状态、历史和产物，不用指定通道。其他动作按 `channel` 路由，旧调用不传 `channel` 时仍默认 `aide`：
+
+| `channel` | 动作 |
+| --- | --- |
+| `aide` | `list` / `get` / `history`：查任务登记的执行会话；省略 `task_id` 则走配置设备的 AIDE 只读接口。不枚举整个工作区，不接受手填挂载链接作为任务授权。 |
+| `copilot` | `list`：查 Hub 中当前会话可见的 Rumi 在途任务，可用 `task_id` 限定卡片。仅显示经本机 CLI 列表核对且已绑定到该任务批次的会话 ID；CLI 列表不代表运行状态。 |
+
+房间只能查房间卡；私信只能查本人发起的私信卡。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
 
 本地模型的纯 HTTP 模式不调用工具；使用此能力需启用 Rig 循环。
 

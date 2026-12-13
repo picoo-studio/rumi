@@ -11,15 +11,14 @@ use rumi_core::protocol::Scope;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::agent::tools::executor_read;
+use crate::agent::tools::executor_read::{self, Channel, CopilotList, CopilotLookup, CopilotTask};
 use crate::agent::{archive::Rec, llm, local_model};
 use crate::ledger::task::TaskRecord;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Direct<'a> {
     Task(&'a str),
-    AideSessions,
-    CopilotTasks,
+    Channel(Channel),
     Replace(&'a str),
     Script(&'a str),
 }
@@ -62,7 +61,7 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     ]
     .contains(&normalized.as_str())
     {
-        return Some(Direct::AideSessions);
+        return Some(Direct::Channel(Channel::Aide));
     }
     if [
         "copilot有哪些任务在处理",
@@ -73,7 +72,7 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     ]
     .contains(&normalized.as_str())
     {
-        return Some(Direct::CopilotTasks);
+        return Some(Direct::Channel(Channel::Copilot));
     }
     let id = progress_query_reference(text)
         .or_else(|| {
@@ -128,8 +127,8 @@ impl Direct<'_> {
     pub(super) fn operation(&self) -> &'static str {
         match self {
             Self::Task(_) => "show",
-            Self::AideSessions => "list",
-            Self::CopilotTasks => "copilot_sessions",
+            Self::Channel(Channel::Aide) => "list",
+            Self::Channel(Channel::Copilot) => "copilot_sessions",
             Self::Replace(_) => "edit",
             Self::Script(_) => "script",
         }
@@ -144,25 +143,30 @@ impl Direct<'_> {
         data: &Path,
         scope: Scope,
         asker: &str,
-        copilot_tasks: &[CopilotTask],
+        copilot_lookup: Option<CopilotLookup>,
         grants: Grants,
         workspace: &Path,
     ) -> Result<String, String> {
-        let access =
-            || executor_read::Access::for_session(scope, asker).ok_or("会话身份不可用，未读取");
+        let access = || {
+            executor_read::Access::for_session(scope, asker)
+                .map(|access| access.with_copilot(copilot_lookup))
+                .ok_or("会话身份不可用，未读取")
+        };
         match self {
-            Self::Task(id) => {
-                Ok(render_task(&executor_read::read_session_task(data, &access()?, id)?))
-            }
-            Self::AideSessions => {
-                let args = json!({"action": "list"});
-                render_aide(&executor_read::call_from(data, &access()?, &args).await?)
-            }
-            Self::CopilotTasks => {
-                access()?;
-                executor_read::ensure_session_read_allowed(data)?;
-                read_copilot_tasks(copilot_tasks, crate::integrations::copilot::local_sessions())
-                    .await
+            Self::Task(id) => Ok(render_task(&executor_read::read_session_task(
+                data,
+                &access()?,
+                id,
+            )?)),
+            Self::Channel(channel) => {
+                let args = json!({"action": "list", "channel": channel});
+                let result = executor_read::call_from(data, &access()?, &args).await?;
+                match channel {
+                    Channel::Aide => render_aide(&result),
+                    Channel::Copilot => serde_json::from_value(result)
+                        .map(render_copilot)
+                        .map_err(|error| format!("Copilot 查询结果无效：{error}")),
+                }
             }
             Self::Replace(args) => {
                 use crate::security::perm::{self, Lane};
@@ -247,12 +251,6 @@ fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> 
     Ok(format!("已替换 `{file}` 中的一处文本。"))
 }
 
-pub(super) struct CopilotTask {
-    id: String,
-    title: String,
-    session: String,
-}
-
 pub(super) fn visible_copilot_tasks(
     hub: &super::Inner,
     scope: Scope,
@@ -283,30 +281,26 @@ pub(super) fn visible_copilot_tasks(
         .collect()
 }
 
-async fn read_copilot_tasks(
-    tasks: &[CopilotTask],
-    lookup: impl std::future::Future<Output = Result<BTreeSet<String>, String>>,
-) -> Result<String, String> {
-    if tasks.is_empty() {
-        return Ok("当前会话没有可见的 Copilot 在途任务。".into());
+fn render_copilot(list: CopilotList) -> String {
+    if list.total == 0 {
+        return "当前会话没有可见的 Copilot 在途任务。".into();
     }
-    Ok(render_copilot(tasks, &lookup.await?))
-}
-
-fn render_copilot(tasks: &[CopilotTask], sessions: &BTreeSet<String>) -> String {
     let mut text = format!(
         "Copilot：当前会话可见的 Rumi 在途任务 {} 个（CLI 本机会话列表不提供运行状态）",
-        tasks.len()
+        list.total
     );
-    for task in tasks {
-        let session = if !task.session.is_empty() && sessions.contains(&task.session) {
-            format!("本机会话 {}", plain(&task.session, 96))
+    if list.tasks.len() < list.total {
+        text.push_str(&format!("，显示前 {} 个", list.tasks.len()));
+    }
+    for task in list.tasks {
+        let session = if let Some(id) = task.local_session_id {
+            format!("本机会话 {}", plain(&id, 96))
         } else {
             "本机最近 100 个会话中未核对到当前批次".into()
         };
         text.push_str(&format!(
             "\n- {} · {} · {session}",
-            plain(&task.id, 48),
+            plain(&task.task_id, 48),
             plain(&task.title, 100)
         ));
     }
@@ -454,11 +448,17 @@ mod tests {
             Some(Direct::Task(id))
         );
         assert_eq!(direct(&format!("{id} 完成了吗？")), Some(Direct::Task(id)));
-        assert_eq!(direct("看看 AIDE 会话。"), Some(Direct::AideSessions));
-        assert_eq!(direct("AIDE 怎么样？"), Some(Direct::AideSessions));
+        assert_eq!(
+            direct("看看 AIDE 会话。"),
+            Some(Direct::Channel(Channel::Aide))
+        );
+        assert_eq!(
+            direct("AIDE 怎么样？"),
+            Some(Direct::Channel(Channel::Aide))
+        );
         assert_eq!(
             direct("Copilot 有哪些任务在处理？"),
-            Some(Direct::CopilotTasks)
+            Some(Direct::Channel(Channel::Copilot))
         );
         for text in [
             "不要查 AIDE 会话",
@@ -497,14 +497,14 @@ mod tests {
         };
         for (scope, grants) in [(Scope::Room, edit), (Scope::Dm, Grants::default())] {
             assert!(route
-                .run(&data, scope, "editor", &[], grants, &root)
+                .run(&data, scope, "editor", None, grants, &root)
                 .await
                 .is_err());
         }
         let policy = data.join(crate::config::CONFIG_FILE);
         std::fs::write(&policy, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
         assert!(route
-            .run(&data, Scope::Dm, "editor", &[], edit, &root)
+            .run(&data, Scope::Dm, "editor", None, edit, &root)
             .await
             .is_err());
         assert_eq!(
@@ -523,7 +523,7 @@ mod tests {
             let route = direct(input).unwrap();
             assert!(
                 route
-                    .run(&data, Scope::Dm, "editor", &[], edit, &root)
+                    .run(&data, Scope::Dm, "editor", None, edit, &root)
                     .await
                     .is_err(),
                 "{input}"
@@ -538,7 +538,7 @@ mod tests {
             std::os::unix::fs::symlink(&file, root.join("link.txt")).unwrap();
             let link = direct("替换文件 `link.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
             assert!(link
-                .run(&data, Scope::Dm, "editor", &[], edit, &root)
+                .run(&data, Scope::Dm, "editor", None, edit, &root)
                 .await
                 .is_err());
         }
@@ -547,7 +547,7 @@ mod tests {
             "中文标题\r\n重复重复\r\n"
         );
         let receipt = route
-            .run(&data, Scope::Dm, "editor", &[], edit, &root)
+            .run(&data, Scope::Dm, "editor", None, edit, &root)
             .await
             .unwrap();
         assert!(receipt.contains("file.txt"));
@@ -556,39 +556,6 @@ mod tests {
             "新标题\r\n重复重复\r\n"
         );
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn copilot_only_reports_cli_sessions_bound_to_visible_tasks() {
-        let text = read_copilot_tasks(
-            &[],
-            async { panic!("no visible tasks should skip the CLI") },
-        )
-        .await
-        .unwrap();
-        assert!(text.contains("当前会话没有可见的 Copilot 在途任务"));
-
-        let text = read_copilot_tasks(
-            &[
-                CopilotTask {
-                    id: "visible-task".into(),
-                    title: "Review".into(),
-                    session: "observed-session".into(),
-                },
-                CopilotTask {
-                    id: "another-task".into(),
-                    title: "Build".into(),
-                    session: "remote-session".into(),
-                },
-            ],
-            async { Ok(BTreeSet::from(["observed-session".into(), "unrelated-session".into()])) },
-        )
-        .await
-        .unwrap();
-        assert!(text.contains("本机会话 observed-session"));
-        assert!(text.contains("another-task · Build · 本机最近 100 个会话中未核对到"));
-        assert!(!text.contains("unrelated-session"));
-        assert!(!text.contains("remote-session"));
     }
 
     #[tokio::test]

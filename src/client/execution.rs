@@ -951,6 +951,7 @@ pub(super) fn packed(
         runner: String::new(),
         gateway_diag: None,
         task_id: None,
+        copilot_lookup: None,
         duty: String::new(),
         rules_scope: String::new(),
     }
