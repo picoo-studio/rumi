@@ -3663,6 +3663,88 @@ mod relay_record_tests {
     }
 
     #[test]
+    fn cron_self_heal_drains_old_signatures_across_catchup_batches() {
+        use crate::dispatch_log::cron::{self, CronRun, RunStatus, SelfHeal};
+
+        let mut inner = scratch_inner("cron-signature-backlog");
+        let mut def = cron_for_test(&mut inner, "signature-backlog");
+        let log = inner.data.join("log");
+        let logs = log.join("t");
+        std::fs::create_dir_all(&logs).unwrap();
+        let baseline = def.created_by.at - 3_600_000 * 2;
+        cron::append_run(
+            &log,
+            &CronRun {
+                cron_id: def.id.clone(),
+                run_id: "previous-review".into(),
+                status: RunStatus::Checked,
+                fired_at: baseline,
+                ended_at: baseline,
+                sigs: vec!["previous-signature".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let events = (0..11)
+            .map(|i| {
+                json!({
+                    "type":"rig.tool","phase":"end","success":false,"at_ms":baseline + 1,
+                    "tool":"test-tool","sig":format!("backlog-{i:02}"),"error":"unavailable"
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(logs.join("123-backlog"), events).unwrap();
+        def.self_heal = Some(SelfHeal {
+            window_hours: 1,
+            min_count: 1,
+            ..Default::default()
+        });
+        def.next_run = def.created_by.at;
+        cron::save(&log, &def).unwrap();
+
+        let mut seen = Vec::new();
+        for size in [5, 5, 1] {
+            inner.cron_tick(def.next_run);
+            def = cron::load(&log, &def.id).unwrap();
+            let run = def.last().unwrap();
+            assert_eq!(run.status, RunStatus::Started);
+            assert_eq!(run.sigs.len(), size);
+            seen.extend(run.sigs.clone());
+            let job_id = run.job_id.clone();
+            let job = inner.jobs.get_mut(&job_id).unwrap();
+            job.life = Life::Inflight;
+            job.host = "test-runner".into();
+            inner.finish_inflight(
+                "test-runner",
+                &job_id,
+                Phase::Done,
+                json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录"}).to_string(),
+                None,
+            );
+            def = cron::load(&log, &def.id).unwrap();
+            let completed = def.last().unwrap();
+            assert_eq!(completed.status, RunStatus::Checked);
+            assert_eq!(
+                completed.signature_backlog_since,
+                (size == 5).then_some(baseline)
+            );
+        }
+        assert_eq!(
+            seen,
+            (0..11)
+                .map(|i| format!("backlog-{i:02}"))
+                .collect::<Vec<_>>()
+        );
+        inner.cron_tick(def.next_run);
+        def = cron::load(&log, &def.id).unwrap();
+        assert_eq!(def.last().unwrap().status, RunStatus::NoChange);
+        assert!(inner.jobs.is_empty());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
     fn cron_only_interrupted_run_is_not_replayed_after_restart() {
         use crate::dispatch_log::cron::{self, RunStatus};
         use rumi_core::protocol::CronAction;

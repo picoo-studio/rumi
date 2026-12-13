@@ -10,6 +10,12 @@ const SELF_HEAL_MAX_WINDOWS: i64 = 7;
 /// 自愈复盘一次最多交给模型的新签名数，其余留到下一轮。
 const SELF_HEAL_MAX_SIGS: usize = 5;
 
+pub(super) struct Digest {
+    pub(super) keys: Vec<String>,
+    pub(super) text: String,
+    pub(super) backlog_since: Option<i64>,
+}
+
 /// 自愈复盘：代码汇总窗口内的失败签名，去掉已复盘、已建卡、已修复的，只剩新签名才派发。
 pub(super) fn digest(
     data: &Path,
@@ -17,19 +23,19 @@ pub(super) fn digest(
     gate: &cron::SelfHeal,
     runs: &[CronRun],
     now: i64,
-) -> Result<Option<(Vec<String>, String)>, String> {
+) -> Result<Option<Digest>, String> {
     let window_ms = i64::from(gate.window_hours.max(1)) * 3_600_000;
     let counted = |run: &&CronRun| {
         run.trigger != Trigger::Dry && (run.status.observed() || run.status == RunStatus::Started)
     };
-    // 离线错过的时段也要覆盖：从上次成功运行算起，最多回看 SELF_HEAL_MAX_WINDOWS 个窗口。
+    // 成功运行仅在没有积压时推进扫描起点；离线追赶仍受最大回看窗口限制。
     let last_ok = runs
         .iter()
         .filter(|run| run.status.observed() && !run.sigs.is_empty() && run.trigger != Trigger::Dry)
-        .map(|run| run.fired_at)
-        .max();
+        .max_by_key(|run| run.fired_at);
     let mut since = now - window_ms;
-    if let Some(at) = last_ok {
+    if let Some(run) = last_ok {
+        let at = run.signature_backlog_since.unwrap_or(run.fired_at);
         since = since.min(at).max(now - window_ms * SELF_HEAL_MAX_WINDOWS);
     }
     let mut reviewed = std::collections::BTreeMap::new();
@@ -62,6 +68,7 @@ pub(super) fn digest(
     let mut fresh = Vec::new();
     let mut keys = Vec::new();
     let mut triggers = Vec::new();
+    let mut backlog_since = None;
     for stat in stats {
         if !stat.qualifies(gate.min_count, gate.min_threads) {
             continue;
@@ -88,19 +95,24 @@ pub(super) fn digest(
         if reviewed.contains_key(key.as_str()) {
             continue;
         }
+        if fresh.len() == SELF_HEAL_MAX_SIGS {
+            backlog_since = Some(since);
+            break;
+        }
         triggers.push(format!("- {sig}：{reason}\n"));
         keys.push(key);
         fresh.push(stat);
-        if fresh.len() == SELF_HEAL_MAX_SIGS {
-            break;
-        }
     }
     if fresh.is_empty() {
         return Ok(None);
     }
     let hours = ((now - since).max(0) / 3_600_000).max(1) as u64;
-    let mut digest = health::digest(&fresh, hours);
-    digest.push_str("\n触发原因：\n");
-    digest.extend(triggers);
-    Ok(Some((keys, digest)))
+    let mut text = health::digest(&fresh, hours);
+    text.push_str("\n触发原因：\n");
+    text.extend(triggers);
+    Ok(Some(Digest {
+        keys,
+        text,
+        backlog_since,
+    }))
 }

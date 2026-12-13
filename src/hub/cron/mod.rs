@@ -542,9 +542,10 @@ impl Inner {
             }
         }
         let mut text = render_run(def, &run, dry);
-        if let Some((sigs, digest)) = signatures {
-            run.sigs = sigs;
-            text.push_str(&digest);
+        if let Some(digest) = signatures {
+            run.sigs = digest.keys;
+            run.signature_backlog_since = digest.backlog_since;
+            text.push_str(&digest.text);
         } else if def.self_heal.is_some() {
             text.push_str("\nHub 未发现需处理的失败签名，跳过签名环；不要重新扫描旧签名。\n");
         }

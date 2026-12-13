@@ -200,6 +200,9 @@ pub struct CronRun {
     /// 自愈复盘本次交给模型的新失败签名；运行成功后视为已复盘，之后不再重复派发。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sigs: Vec<String>,
+    /// 签名超出本轮上限时，下轮沿用的扫描起点（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_backlog_since: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub input_version: String,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
