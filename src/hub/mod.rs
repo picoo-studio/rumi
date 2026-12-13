@@ -471,8 +471,6 @@ mod join;
 mod lane_yield;
 mod link_mcp;
 mod outbox;
-mod pending_flow;
-mod pending_question;
 mod presence;
 mod prune;
 mod scheduler;

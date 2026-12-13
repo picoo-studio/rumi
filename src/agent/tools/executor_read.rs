@@ -1,17 +1,17 @@
 mod tasks;
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ledger::task::{self, TaskRecord};
+use crate::ledger::task::{self, TaskRecord, TaskStatus};
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
 pub(crate) use tasks::{CopilotList, ExecutorTask, TaskLookup};
 
 pub(crate) const NAME: &str = "rumi_executor";
-const DESCRIPTION: &str = "只读查询执行器：tasks 列当前会话可见的 Rumi 在途任务，可按任意执行器 channel 筛选；show 按卡查状态、历史或产物；AIDE 的 list/get/history 查执行会话。不建卡、不触发执行。";
+const DESCRIPTION: &str = "只读查证：board 查当前会话可见的任务账本，包含待开始、待确认、阻塞等，不局限于在途执行；tasks 按执行器查在途任务；show 查卡的状态、历史或产物；AIDE 的 list/get/history 查执行会话。不建卡、不触发执行。";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
 #[derive(Clone)]
@@ -62,6 +62,15 @@ impl Access {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Board {
+        query: Option<String>,
+        statuses: Option<Vec<TaskStatus>>,
+        needs_confirmation: Option<bool>,
+        #[serde(default = "first_page")]
+        page: u32,
+        #[serde(default = "default_list_size")]
+        size: u32,
+    },
     Show {
         task_id: String,
         detail: Option<super::task::ShowDetail>,
@@ -122,7 +131,10 @@ pub(crate) fn definition() -> Value {
             "required": ["action"],
             "additionalProperties": false,
             "properties": {
-                "action": {"type":"string", "enum":["show", "tasks", "list", "get", "history"]},
+                "action": {"type":"string", "enum":["board", "show", "tasks", "list", "get", "history"]},
+                "query": {"type":"string", "description":"仅 board；按卡号、标题或目标中的字面片段查候选，勿传整句问话"},
+                "statuses": {"type":"array", "items":{"enum":["planned","queued","running","paused","blocked","done","failed","not_executed","cancelled"]}, "description":"仅 board；按账本状态筛选。未指定 query/statuses 时不列已完成和已取消的卡"},
+                "needs_confirmation": {"type":"boolean", "description":"仅 board；按是否有未答且未撤回的确认项筛选"},
                 "channel": {"type":"string", "description":"tasks 按执行器名或 owner/device/agent 筛选，省略列所有执行器。list 默认 aide（查会话），传其他执行器则查在途任务。get/history 仅限 aide"},
                 "task_id": {"type":"string", "description":"show 必填；其余动作可按任务卡限定查询"},
                 "detail": super::task::show_detail_schema(),
@@ -176,6 +188,21 @@ async fn execute(
         .map_err(|error| format!("{NAME} 参数无效：{error}"))?;
     let resolve = |id| resolve_task_record(data, access, id);
     match action {
+        Action::Board {
+            query,
+            statuses,
+            needs_confirmation,
+            page,
+            size,
+        } => read_board(
+            data,
+            access,
+            query.as_deref(),
+            statuses.as_deref(),
+            needs_confirmation,
+            page,
+            size,
+        ),
         Action::Show {
             task_id,
             detail,
@@ -256,6 +283,64 @@ async fn execute(
                 .map_err(|error| error.to_string())
         }
     }
+}
+
+fn read_board(
+    data: &Path,
+    access: &Access,
+    query: Option<&str>,
+    statuses: Option<&[TaskStatus]>,
+    needs_confirmation: Option<bool>,
+    page: u32,
+    size: u32,
+) -> Result<Value, String> {
+    let query = query.map(str::trim);
+    if query.is_some_and(|query| query.is_empty() || query.chars().count() > 120) {
+        return Err("board 的 query 需为 1 到 120 字的任务引用".into());
+    }
+    if page == 0 || !(1..=100).contains(&size) || statuses.is_some_and(<[_]>::is_empty) {
+        return Err("board 需要 page >= 1、size 在 1 到 100 之间，statuses 不能是空数组".into());
+    }
+    let query = query.map(str::to_ascii_lowercase);
+    let mut records = task::list(data);
+    records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    let mut counts = BTreeMap::new();
+    let mut confirmation_count = 0;
+    let mut total = 0;
+    let mut rows = Vec::new();
+    let offset = (u64::from(page) - 1) * u64::from(size);
+    for record in records.iter().filter(|record| {
+        access.can_read(record)
+            && !record.archive_moved()
+            && statuses.map_or_else(
+                || query.is_some() || !task::is_closed(record.status),
+                |statuses| statuses.contains(&record.status),
+            )
+            && query.as_ref().is_none_or(|query| {
+                [&record.id, &record.title, &record.goal]
+                    .iter()
+                    .any(|value| value.to_ascii_lowercase().contains(query))
+            })
+    }) {
+        let pending = super::task::pending_confirmation(record).is_some();
+        if needs_confirmation.is_some_and(|expected| expected != pending) {
+            continue;
+        }
+        *counts.entry(record.status.as_str()).or_insert(0) += 1;
+        confirmation_count += usize::from(pending);
+        if total >= offset && rows.len() < size as usize {
+            rows.push(json!({
+                "task_id":record.id, "title":crate::clip_head(&record.title, 120),
+                "status":record.status, "runner":record.runner,
+                "needs_confirmation":pending, "updated_ms":record.updated_ms,
+            }));
+        }
+        total += 1;
+    }
+    Ok(json!({
+        "tasks":rows, "total":total, "counts_by_status":counts,
+        "confirmation_count":confirmation_count, "page":page, "size":size,
+    }))
 }
 
 async fn list_tasks(
@@ -390,6 +475,91 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("已拒绝 MCP 工具 send_aide_message"));
+    }
+
+    #[tokio::test]
+    async fn board_reads_waiting_and_blocked_tasks_without_exposing_private_cards() {
+        use rumi_core::protocol::{Scope, TaskConfirmation, TaskQuestion};
+
+        let fixture = Fixture::new();
+        let mut blocked = TaskRecord {
+            id: "blocked".into(),
+            title: "订单预览".into(),
+            scope: "room".into(),
+            status: TaskStatus::Blocked,
+            updated_ms: 20,
+            confirmation: Some(TaskConfirmation {
+                withdrawn: false,
+                step: 1,
+                answer: None,
+                question: TaskQuestion {
+                    prompt: "要换环境吗？".into(),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+        task::save(&fixture.0, &blocked).unwrap();
+        for (id, scope, status) in [
+            ("waiting", "room", TaskStatus::Planned),
+            ("private", "dm", TaskStatus::Blocked),
+            ("done", "room", TaskStatus::Done),
+        ] {
+            task::save(
+                &fixture.0,
+                &TaskRecord {
+                    id: id.into(),
+                    title: "订单修整".into(),
+                    scope: scope.into(),
+                    status,
+                    source: task::TaskSource {
+                        from: "bob".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let room = Access::for_session(Scope::Room, "alice").unwrap();
+        let board = json!({"action":"board","size":1});
+        let first = execute(&fixture.0, &Policy::AllowAll, &room, &board)
+            .await
+            .unwrap();
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["counts_by_status"], json!({"blocked":1,"planned":1}));
+        assert_eq!(first["confirmation_count"], 1);
+        assert_eq!(first["tasks"][0]["task_id"], "blocked");
+
+        let filtered = json!({"action":"board","query":"订单","statuses":["blocked"],"needs_confirmation":true});
+        let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)
+            .await
+            .unwrap();
+        assert_eq!(result["total"], 1);
+        let show = json!({"action":"show","task_id":result["tasks"][0]["task_id"]});
+        let result = execute(&fixture.0, &Policy::AllowAll, &room, &show)
+            .await
+            .unwrap();
+        assert_eq!(
+            result["task"]["pending_confirmation"]["prompt"],
+            "要换环境吗？"
+        );
+        blocked.confirmation.as_mut().unwrap().withdrawn = true;
+        task::save(&fixture.0, &blocked).unwrap();
+        let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)
+            .await
+            .unwrap();
+        assert_eq!(result["total"], 0);
+
+        let dm = Access::for_session(Scope::Dm, "bob").unwrap();
+        let result = execute(&fixture.0, &Policy::AllowAll, &dm, &board)
+            .await
+            .unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["tasks"][0]["task_id"], "private");
+        let denied = Policy::AllowList { patterns: vec![] };
+        assert!(execute(&fixture.0, &denied, &dm, &board).await.is_err());
+        assert_eq!(task::list(&fixture.0).len(), 4);
     }
 
     #[tokio::test]

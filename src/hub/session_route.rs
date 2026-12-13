@@ -67,8 +67,6 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
         "查看aide会话",
         "列出aide会话",
         "aide会话列表",
-        "aide怎么样",
-        "看看aide怎么样",
     ]
     .contains(&normalized.as_str())
     {
@@ -683,12 +681,13 @@ mod tests {
         );
         assert_eq!(direct(&format!("{id} 完成了吗？")), Some(Direct::Task(id)));
         assert_eq!(direct("看看 AIDE 会话。"), Some(Direct::AideSessions));
-        assert_eq!(direct("AIDE 怎么样？"), Some(Direct::AideSessions));
         assert_eq!(
             direct("Copilot 有哪些任务在处理？"),
             Some(Direct::CopilotTasks)
         );
         for text in [
+            "AIDE 怎么样？",
+            "看看 AIDE 怎么样",
             "不要查 AIDE 会话",
             "看 AIDE 会话，然后清理",
             "看看 AIDE 会话\n清理任务",

@@ -3631,11 +3631,7 @@ mod relay_record_tests {
             .all(|job| job.confirmed_aide_reply.is_none()));
 
         let question = "你选哪个？\nA. 开始无关任务\nB. 稍后处理";
-        inner.remember_pending_question(&draft_job, question);
         let drafted_question = format!("AIDE 回复草稿 SES_100004：\n{question}");
-        inner.remember_pending_question(&draft_job, &drafted_question);
-        let pending = super::super::pending_question::load(&inner.data);
-        assert_eq!(pending.len(), 1);
         inner.emit_terminal(&draft_job, Phase::Done, drafted_question);
         inner.on_client("smc", room_ask("ack-aide-draft", "可以"));
         assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
@@ -4114,6 +4110,35 @@ mod relay_record_tests {
         assert!(tasks(Scope::Dm, "smc", Some("other/laptop/custom")).is_empty());
         assert_eq!(tasks(Scope::Room, "smc", None).len(), 1);
         assert!(tasks(Scope::Dm, "stranger", None).is_empty());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn natural_approval_and_followup_stay_in_chat_with_the_preceding_choice() {
+        let mut inner = scratch_inner("natural-followup-history");
+        inner.on_client("smc", room_ask("initial", "订单预览现在该怎么处理？"));
+        let id = inner.jobs.keys().next().unwrap().clone();
+        let job = inner.jobs.remove(&id).unwrap();
+        let reply = "你选哪个？\nA. 看原环境\nB. 看预览环境";
+        inner.emit_terminal(&job, Phase::Done, reply.into());
+
+        for text in ["嗯", "做 B 吧", "那块还等我拍板不？"] {
+            inner.on_client("smc", room_ask(&nid(), text));
+            let id = inner.jobs.keys().next().unwrap().clone();
+            let next = inner.jobs.remove(&id).unwrap();
+            assert!(next.chat && !next.task && !next.managed, "{text}");
+            assert!(!super::super::jobs::is_direct_session_read(&next), "{text}");
+            let turns = crate::agent::rig_memory::load_turns(
+                &inner.data.join("hist.json"),
+                "room",
+                "smc",
+                "",
+                RUMI,
+            );
+            assert!(turns.iter().any(|turn| turn.text == reply));
+            assert_eq!(turns.last().unwrap().text, text);
+        }
+        assert!(crate::ledger::task::list(&inner.data).is_empty());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

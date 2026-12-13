@@ -3333,8 +3333,6 @@ impl Inner {
                 return Err(record.receipt_review_notice());
             }
         }
-        // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
-        // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
         let plain_chat = rumi_core::protocol::device_agent_parts(runner).is_none()
             && (flags.rumi || rumi_core::protocol::is_rumi(runner))
             && flags.chat
@@ -3369,18 +3367,6 @@ impl Inner {
             .map(|(session, reply)| format!("{session} {reply}"));
         let direct_session =
             plain_chat && session_operation(&text, confirmed_aide_reply.as_deref()).is_some();
-        if !direct_session
-            && aide_draft.is_none()
-            && flags.chat
-            && flags.receipt_review.is_none()
-            && flags.images.is_empty()
-        {
-            if let Some(card_id) =
-                self.answer_pending_question(runner, scope, asker, to.as_deref(), &text)
-            {
-                return Ok(card_id);
-            }
-        }
         if !direct_session
             && flags.receipt_review.is_none()
             && flags.create_acceptance.is_none()
@@ -4362,8 +4348,6 @@ impl Inner {
                 gateway_diag.clone(),
             );
             if phase == Phase::Done {
-                // 这轮以选项式提问收尾就落一条待答记录：下一句短回复才有指代可查。
-                self.remember_pending_question(&job, &full);
                 self.retire_superseded_queued_jobs(&job);
             }
             self.promote(&job.runner);

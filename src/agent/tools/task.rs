@@ -968,6 +968,16 @@ pub(super) fn show_record(
     }
 }
 
+pub(super) fn pending_confirmation(
+    record: &crate::ledger::task::TaskRecord,
+) -> Option<&rumi_core::protocol::TaskQuestion> {
+    record
+        .confirmation
+        .as_ref()
+        .filter(|confirmation| !confirmation.withdrawn && confirmation.answer.is_none())
+        .map(|confirmation| &confirmation.question)
+}
+
 fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
     let mut reply = json!({
         "phase":"shown",
@@ -984,6 +994,10 @@ fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
             "cursor": record.cursor,
             "step_count": record.steps.len(),
             "event_count": record.events.len(),
+            "pending_confirmation": pending_confirmation(record).map(|question| json!({
+                "title":crate::clip_head(&question.title, 120),
+                "prompt":crate::clip_head(&question.prompt, 240)
+            })),
             "acceptance_stale": record.acceptance_stale,
             "updated_ms": record.updated_ms
         }
