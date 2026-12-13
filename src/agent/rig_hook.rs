@@ -292,7 +292,7 @@ impl AgentHook for ObservabilityHook {
                 let action = tool_action_name(&name);
                 let target = if !failed
                     && super::tools::task::is_task_tool(&name)
-                    && tool_arg_action(args) == "create"
+                    && tool_arg_action(args).eq_ignore_ascii_case("create")
                 {
                     super::tools::task::created_id(&raw).map_or_else(
                         || tool_event_target(&name, args),

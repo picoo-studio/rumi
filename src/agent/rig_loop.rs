@@ -571,7 +571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_handoff_stops_before_another_model_request() {
+    async fn successful_handoff_records_create_evidence_and_stops_before_another_model_request() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -585,7 +585,7 @@ mod tests {
                         "id":"fixture","object":"chat.completion","created":1,"model":"mock",
                         "choices":[{"index":0,"finish_reason":"tool_calls","message":{
                             "role":"assistant","tool_calls":[{"id":"dispatch","type":"function",
-                            "function":{"name":"rumi_task","arguments":r#"{"action":"create","handoff":true}"#}}]
+                            "function":{"name":"rumi_task","arguments":r#"{"action":" CREATE ","handoff":true}"#}}]
                         }}]
                     }))
                 }
@@ -608,7 +608,7 @@ mod tests {
                 })
             },
         );
-        let (tx, _rx) = mpsc::channel(64);
+        let (tx, mut rx) = mpsc::channel(64);
         let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
         let agent = AgentBuilder::new(model)
             .dynamic_tools(vec![tool])
@@ -633,6 +633,17 @@ mod tests {
         );
         assert_eq!(*ids.lock().unwrap(), ["card-1"]);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let events = std::iter::from_fn(|| rx.try_recv().ok());
+        assert!(
+            events.into_iter().any(|event| matches!(
+                event,
+                Ev::ToolEvent { action, target, result }
+                    if action == "管理任务"
+                        && target == "create card-1"
+                        && result.starts_with("完成")
+            )),
+            "a successful handoff must carry the Hub's matching create evidence"
+        );
     }
 
     #[test]

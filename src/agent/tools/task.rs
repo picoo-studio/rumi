@@ -253,7 +253,7 @@ impl Tool for Task {
                 "handoff":{"type":"boolean","description":"只回卡号时 true"},
                 "await_result":{"type":"boolean","description":"create 后等一次；不与 handoff 同用"},
                 "text":{"type":"string"},
-                "assignee_bot":{"type":"string","description":"Copilot CLI: copilot；新 AIDE 任务用 aide 且须设 dispatch.executor=aide。回复已有 AIDE 会话不建卡"},
+                "assignee_bot":{"type":"string","description":"Copilot: copilot；新 AIDE: aide + dispatch.executor=aide；旧会话不建卡"},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":"前置卡号"},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
