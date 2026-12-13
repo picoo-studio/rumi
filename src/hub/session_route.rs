@@ -1,5 +1,12 @@
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Component, Path},
+    sync::Arc,
+    time::Duration,
+};
 
+use rig_core::tool::content_hash;
+use rig_tools::workspace::{Local, Workspace};
 use rumi_core::protocol::Scope;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -8,14 +15,18 @@ use crate::agent::tools::executor_read;
 use crate::agent::{archive::Rec, llm, local_model};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Read<'a> {
+pub(super) enum Direct<'a> {
     Task(&'a str),
     AideSessions,
     CopilotTasks,
+    Replace(&'a str),
 }
 
-pub(super) fn direct(text: &str) -> Option<Read<'_>> {
+pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     let text = text.trim();
+    if let Some(args) = text.strip_prefix("替换文件 ") {
+        return Some(Direct::Replace(args));
+    }
     if text.lines().count() != 1 {
         return None;
     }
@@ -34,7 +45,7 @@ pub(super) fn direct(text: &str) -> Option<Read<'_>> {
     ]
     .contains(&normalized.as_str())
     {
-        return Some(Read::AideSessions);
+        return Some(Direct::AideSessions);
     }
     if [
         "copilot有哪些任务在处理",
@@ -45,7 +56,7 @@ pub(super) fn direct(text: &str) -> Option<Read<'_>> {
     ]
     .contains(&normalized.as_str())
     {
-        return Some(Read::CopilotTasks);
+        return Some(Direct::CopilotTasks);
     }
     let id = ["查看任务卡", "查看任务", "查任务", "查卡", "任务 "]
         .iter()
@@ -57,16 +68,21 @@ pub(super) fn direct(text: &str) -> Option<Read<'_>> {
     let (time, serial) = id.split_once('-')?;
     let hex = |s: &str| s.bytes().all(|ch| ch.is_ascii_hexdigit());
     (time.len() == 11 && (1..=16).contains(&serial.len()) && hex(time) && hex(serial))
-        .then_some(Read::Task(id))
+        .then_some(Direct::Task(id))
 }
 
-impl Read<'_> {
+impl Direct<'_> {
     pub(super) fn operation(&self) -> &'static str {
         match self {
             Self::Task(_) => "show",
             Self::AideSessions => "list",
             Self::CopilotTasks => "copilot_sessions",
+            Self::Replace(_) => "edit",
         }
+    }
+
+    pub(super) fn is_write(&self) -> bool {
+        matches!(self, Self::Replace(_))
     }
 
     pub(super) async fn run(
@@ -75,25 +91,100 @@ impl Read<'_> {
         scope: Scope,
         asker: &str,
         copilot_tasks: &[CopilotTask],
+        can_edit: bool,
+        workspace: &Path,
     ) -> Result<String, String> {
         let access =
-            executor_read::Access::for_session(scope, asker).ok_or("会话身份不可用，未读取")?;
+            || executor_read::Access::for_session(scope, asker).ok_or("会话身份不可用，未读取");
         match self {
             Self::Task(id) => {
                 let args = json!({"action": "show", "task_id": id});
-                render_task(&executor_read::call_from(data, &access, &args).await?)
+                render_task(&executor_read::call_from(data, &access()?, &args).await?)
             }
             Self::AideSessions => {
                 let args = json!({"action": "list"});
-                render_aide(&executor_read::call_from(data, &access, &args).await?)
+                render_aide(&executor_read::call_from(data, &access()?, &args).await?)
             }
             Self::CopilotTasks => {
+                access()?;
                 executor_read::ensure_session_read_allowed(data)?;
                 let sessions = crate::integrations::copilot::local_sessions().await?;
                 Ok(render_copilot(copilot_tasks, &sessions))
             }
+            Self::Replace(args) => {
+                use crate::security::perm::{self, Lane};
+                if scope != Scope::Dm || !can_edit {
+                    return Err("直接替换只接受有编辑授权的私信".into());
+                }
+                let policy = perm::load(Some(data), Lane::Session);
+                if let Some(reason) =
+                    perm::reply_in(&policy, &json!({"toolName": "edit"}), Lane::Session).denial
+                {
+                    return Err(reason);
+                }
+                replace_file(workspace, data, args)
+            }
         }
     }
+}
+
+fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> {
+    let fields: Vec<_> = args.split('`').collect();
+    let ["", file, " 中的 ", old, " 改成 ", new, ""] = fields.as_slice() else {
+        return Err("格式：替换文件 `相对路径` 中的 `原文` 改成 `新文`".into());
+    };
+    if file.is_empty()
+        || old.is_empty()
+        || old == new
+        || [file, old, new]
+            .iter()
+            .any(|text| text.contains(['\n', '\r', '\0']))
+    {
+        return Err("只支持一处单行文本替换，原文不能为空，新旧文本不能相同".into());
+    }
+    let relative = Path::new(file);
+    if relative.components().any(
+        |part| !matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.')),
+    ) {
+        return Err("只能编辑工作区内的普通相对路径".into());
+    }
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    if !root.join(".git").exists() {
+        return Err("Hub 未从 Git 工作区根目录启动".into());
+    }
+    let data = data.canonicalize().map_err(|error| error.to_string())?;
+    let path = root.join(relative);
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("{file}：{error}"))?;
+    if canonical != path || canonical.starts_with(data) {
+        return Err("不能通过链接编辑文件，也不能修改 Rumi 数据目录".into());
+    }
+    let workspace: &dyn Workspace = &Local;
+    let raw = workspace
+        .read_text(&path)
+        .map_err(|error| error.to_string())?;
+    if raw.contains('\0') {
+        return Err("只能编辑文本文件".into());
+    }
+    let Some(at) = raw.find(old) else {
+        return Err("没有找到原文，文件未修改".into());
+    };
+    let next = at + old.chars().next().unwrap().len_utf8();
+    if raw[next..].contains(old) {
+        return Err("原文不唯一，文件未修改".into());
+    }
+    let expected = content_hash(raw.as_bytes());
+    let mut replacement = raw;
+    replacement.replace_range(at..at + old.len(), new);
+    if workspace
+        .write_if(&path, replacement.as_bytes(), Some(&expected))
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("文件已变化，未覆盖现有内容".into());
+    }
+    Ok(format!("已替换 `{file}` 中的一处文本。"))
 }
 
 pub(super) struct CopilotTask {
@@ -284,14 +375,14 @@ mod tests {
     #[test]
     fn only_exact_standalone_reads_bypass_the_model() {
         let id = "1a26d7e8840-1b";
-        assert_eq!(direct(id), Some(Read::Task(id)));
-        assert_eq!(direct(&format!("查卡 `{id}`？")), Some(Read::Task(id)));
-        assert_eq!(direct(&format!("{id} 看看这个")), Some(Read::Task(id)));
-        assert_eq!(direct("看看 AIDE 会话。"), Some(Read::AideSessions));
-        assert_eq!(direct("AIDE 怎么样？"), Some(Read::AideSessions));
+        assert_eq!(direct(id), Some(Direct::Task(id)));
+        assert_eq!(direct(&format!("查卡 `{id}`？")), Some(Direct::Task(id)));
+        assert_eq!(direct(&format!("{id} 看看这个")), Some(Direct::Task(id)));
+        assert_eq!(direct("看看 AIDE 会话。"), Some(Direct::AideSessions));
+        assert_eq!(direct("AIDE 怎么样？"), Some(Direct::AideSessions));
         assert_eq!(
             direct("Copilot 有哪些任务在处理？"),
-            Some(Read::CopilotTasks)
+            Some(Direct::CopilotTasks)
         );
         for text in [
             "不要查 AIDE 会话",
@@ -309,6 +400,79 @@ mod tests {
         ] {
             assert_eq!(direct(text), None, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn direct_replacement_checks_identity_policy_and_exact_match_before_writing() {
+        let root =
+            std::env::temp_dir().join(format!("rumi-replace-{}", rumi_core::protocol::nid()));
+        let data = root.join("rumi-data");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, "中文标题\r\n重复重复\r\n").unwrap();
+        let route = direct("替换文件 `file.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
+        for (scope, grant) in [(Scope::Room, true), (Scope::Dm, false)] {
+            assert!(route
+                .run(&data, scope, "editor", &[], grant, &root)
+                .await
+                .is_err());
+        }
+        let policy = data.join(crate::config::CONFIG_FILE);
+        std::fs::write(&policy, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
+        assert!(route
+            .run(&data, Scope::Dm, "editor", &[], true, &root)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "中文标题\r\n重复重复\r\n"
+        );
+        std::fs::write(&policy, r#"{"permissions":{"session":{"allow":["edit"]}}}"#).unwrap();
+        for input in [
+            "替换文件 `file.txt` 中的 `重复` 改成 `单个`",
+            "替换文件 `file.txt` 中的 `不存在` 改成 `新标题`",
+            "替换文件 `../file.txt` 中的 `中文标题` 改成 `新标题`",
+            "替换文件 `.git/config` 中的 `中文标题` 改成 `新标题`",
+            "替换文件 `rumi-data/rumi.config.json` 中的 `edit` 改成 `shell`",
+            "替换文件 `file.txt` 中的 `中文标题` 改成 `新标题`\n再运行命令",
+        ] {
+            let route = direct(input).unwrap();
+            assert!(
+                route
+                    .run(&data, Scope::Dm, "editor", &[], true, &root)
+                    .await
+                    .is_err(),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&policy).unwrap(),
+            r#"{"permissions":{"session":{"allow":["edit"]}}}"#
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, root.join("link.txt")).unwrap();
+            let link = direct("替换文件 `link.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
+            assert!(link
+                .run(&data, Scope::Dm, "editor", &[], true, &root)
+                .await
+                .is_err());
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "中文标题\r\n重复重复\r\n"
+        );
+        let receipt = route
+            .run(&data, Scope::Dm, "editor", &[], true, &root)
+            .await
+            .unwrap();
+        assert!(receipt.contains("file.txt"));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "新标题\r\n重复重复\r\n"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

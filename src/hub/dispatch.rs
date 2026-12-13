@@ -3205,7 +3205,7 @@ mod relay_record_tests {
     }
 
     #[tokio::test]
-    async fn direct_session_reads_return_from_the_hub_without_creating_a_card() {
+    async fn direct_session_actions_return_from_the_hub_without_creating_a_card() {
         use crate::ledger::task::{self, TaskRecord, TaskSource};
 
         let mut inner = scratch_inner("direct-session-reads");
@@ -3226,10 +3226,36 @@ mod relay_record_tests {
             },
         )
         .unwrap();
-        for (scope, asker, expected, phase) in [
-            (Scope::Dm, "smc", "只给发起人看", Phase::Done),
-            (Scope::Dm, "other", "无权读取", Phase::Error),
-            (Scope::Room, "smc", "无权读取", Phase::Error),
+        let lookup = format!("{task_id} 看看这个");
+        for (scope, asker, text, expected, phase) in [
+            (
+                Scope::Dm,
+                "smc",
+                lookup.as_str(),
+                "只给发起人看",
+                Phase::Done,
+            ),
+            (
+                Scope::Dm,
+                "other",
+                lookup.as_str(),
+                "无权读取",
+                Phase::Error,
+            ),
+            (
+                Scope::Room,
+                "smc",
+                lookup.as_str(),
+                "无权读取",
+                Phase::Error,
+            ),
+            (
+                Scope::Dm,
+                "other",
+                "替换文件 `README.md` 中的 `原文` 改成 `新文`",
+                "只接受有编辑授权的私信",
+                Phase::Error,
+            ),
         ] {
             let id = inner
                 .assign_checked(
@@ -3237,7 +3263,7 @@ mod relay_record_tests {
                     scope,
                     asker,
                     (scope == Scope::Dm).then(|| RUMI.into()),
-                    format!("{task_id} 看看这个"),
+                    text.into(),
                     AskFlags {
                         chat: true,
                         ..AskFlags::task(None)
@@ -3263,7 +3289,7 @@ mod relay_record_tests {
                 }
             })
             .await
-            .expect("direct read returned without a model");
+            .expect("direct action returned without a model");
             assert_eq!(terminal.0, phase);
             assert!(terminal.1.contains(expected), "{}", terminal.1);
             assert!(inner.jobs.is_empty());
