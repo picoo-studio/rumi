@@ -177,9 +177,14 @@ fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
         patterns: vec!["rumi_task".into()],
         shell: None,
     };
+    let allow = Policy::AllowList {
+        patterns: vec!["rumi_task".into(), "rumi_executor".into()],
+        shell: None,
+    };
     for kind in ["chat", "foreground"] {
         opts.kind = kind;
         assert!(advertised(&opts, &Policy::AllowAll));
+        assert!(advertised(&opts, &allow));
         assert!(!advertised(&opts, &deny));
     }
     for kind in ["bot", "continue", crate::agent::llm::RECEIPT_REVIEW] {

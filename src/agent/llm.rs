@@ -3454,11 +3454,12 @@ mod tests {
         };
         add_executor_read(&mut params, &opts, &denied);
         assert_eq!(params["availableTools"], json!([]));
-        add_executor_read(&mut params, &opts, &crate::security::perm::Policy::AllowAll);
-        assert_eq!(
-            params["availableTools"],
-            json!(["custom:rumi_executor_read"])
-        );
+        let allowed = crate::security::perm::Policy::AllowList {
+            patterns: vec!["rumi_executor".into()],
+            shell: None,
+        };
+        add_executor_read(&mut params, &opts, &allowed);
+        assert_eq!(params["availableTools"], json!(["custom:rumi_executor"]));
         assert_eq!(params["tools"], json!([executor_read::definition()]));
         for (kind, allowed) in [("custom-tool", true), ("mcp", false), ("shell", false)] {
             let request =

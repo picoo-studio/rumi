@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::dispatch_log::task::{self, TaskRecord};
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
-pub(crate) const NAME: &str = "rumi_executor_read";
+pub(crate) const NAME: &str = "rumi_executor";
 const DESCRIPTION: &str = "只读查看执行器任务：show 查状态、历史或产物；list/get/history 查任务登记会话，或不带 task_id 直接只读 AIDE 会话。不建卡、不触发执行。";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
