@@ -3950,8 +3950,11 @@ mod relay_record_tests {
         std::fs::write(inner.data.join(crate::limits::CONFIG_FILE), r#"{"session":1}"#).unwrap();
         inner.scheduling = false;
 
-        for id in ["read-first", "read-second"] {
-            inner.on_client("smc", room_ask(id, &format!("!rumi task {card_id}")));
+        for (id, text) in [
+            ("read-first", format!("!rumi task {card_id}")),
+            ("read-second", format!(" !rumi task {card_id}")),
+        ] {
+            inner.on_client("smc", room_ask(id, &text));
         }
         let reads: Vec<_> = inner.jobs.values().filter(|job| job.chat).collect();
         assert_eq!(reads.len(), 2);
