@@ -204,6 +204,7 @@ pub(crate) async fn run(
                 tx.clone(),
                 opts.rec.clone(),
                 !crate::agent::tools::is_session_lane(opts.kind),
+                opts.kind == super::llm::RECEIPT_REVIEW,
             ))
             .build();
 

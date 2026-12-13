@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::agent::archive::Rec;
-use crate::agent::llm::Ev;
+use crate::agent::llm::{Ev, ReviewReceipt, ReviewTool};
 use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
@@ -50,16 +50,23 @@ pub(crate) struct ObservabilityHook {
     rec: Option<Arc<Rec>>,
     /// 只有任务 lane 的 `rumi_plan` 会发 `Ev::Plan` 让 hub 写卡。
     plan_to_hub: bool,
+    receipt_review: bool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
 
 impl ObservabilityHook {
-    pub(crate) fn new(tx: mpsc::Sender<Ev>, rec: Option<Arc<Rec>>, plan_to_hub: bool) -> Self {
+    pub(crate) fn new(
+        tx: mpsc::Sender<Ev>,
+        rec: Option<Arc<Rec>>,
+        plan_to_hub: bool,
+        receipt_review: bool,
+    ) -> Self {
         Self {
             tx,
             rec,
             plan_to_hub,
+            receipt_review,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -214,7 +221,7 @@ impl AgentHook for ObservabilityHook {
                 // 再整条换成这段文本，模型就再也看不到图。含图片的返回整条放行，只有同一
                 // 结果里的文本／JSON 块照旧按上限裁剪。
                 let images = output.map(image_log).unwrap_or_default();
-                let (rewritten, truncated) = match output {
+                let (mut rewritten, truncated) = match output {
                     Some(output) if !images.is_empty() => {
                         match clip_text_blocks(output, TOOL_RESULT_MAX_CHARS) {
                             Some(clipped) => (Some(clipped), true),
@@ -281,6 +288,18 @@ impl AgentHook for ObservabilityHook {
                     result: result.clone(),
                 })
                 .await;
+                if self.receipt_review && !failed && !truncated && output.is_some() {
+                    if let Some(receipt) = review_receipt(name, args, &raw) {
+                        rewritten = Some(ToolOutput::text(
+                            json!({
+                                "receipt_id": &receipt.id,
+                                "output": raw,
+                            })
+                            .to_string(),
+                        ));
+                        self.emit(Ev::ReviewReceipt(receipt)).await;
+                    }
+                }
                 self.emit(Ev::Status(tool_completion_status(&action, &result)))
                     .await;
                 let active_tool = self.inflight_tools.lock().unwrap().values().min().cloned();
@@ -379,6 +398,37 @@ fn plan_update_for(
     }
     let args = serde_json::from_str::<Value>(args).ok()?;
     crate::agent::tools::plan::parse(&args).ok()
+}
+
+fn review_receipt(name: &str, args: &str, output: &str) -> Option<ReviewReceipt> {
+    let tool = match name {
+        "read" => ReviewTool::Read,
+        "search" => ReviewTool::Search,
+        _ => return None,
+    };
+    let args: Value = serde_json::from_str(args).ok()?;
+    let path = match args.get("path") {
+        Some(Value::Null) | None if tool == ReviewTool::Search => ".",
+        Some(path) => path.as_str()?,
+        None => return None,
+    };
+    let path = super::tools::absolute_from_tool_path(path)
+        .unwrap_or_else(|| crate::agent::llm::cwd().join(path))
+        .canonicalize()
+        .ok()?;
+    Some(ReviewReceipt {
+        id: rumi_core::protocol::nid(),
+        tool,
+        path,
+        search_pattern: args["pattern"].as_str().map(str::to_string),
+        unfiltered_no_matches: tool == ReviewTool::Search
+            && args.get("glob").is_none_or(Value::is_null)
+            && args["hidden"] == true
+            && args["pattern"]
+                .as_str()
+                .is_some_and(|pattern| !pattern.is_empty())
+            && output.trim() == "No matches.",
+    })
 }
 
 fn tool_output_text(event: OutcomeEvent<'_>) -> String {

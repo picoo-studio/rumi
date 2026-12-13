@@ -314,6 +314,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         context_bytes: None,
         status: record.status.as_str().into(),
         result: crate::clip_ends(&record.result, 2000),
+        delivery_result: delivery_preview(&record),
         created_ms: record.created_ms,
         updated_ms: record.updated_ms,
         priority: record.priority,
@@ -335,6 +336,15 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
             .unwrap_or_default()
             .to_string(),
         confirmation: record.confirmation.clone(),
+    }
+}
+
+fn delivery_preview(record: &TaskRecord) -> String {
+    match record.status {
+        TaskStatus::Blocked | TaskStatus::Paused | TaskStatus::Failed => {
+            crate::clip_ends(record.current_delivery_result(), 4000)
+        }
+        _ => String::new(),
     }
 }
 
@@ -482,6 +492,7 @@ fn view_in_repo(
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
             task.acceptance_result = rec.acceptance_result.clone();
+            task.delivery_result = delivery_preview(rec);
             task.external_links = rec.external_links.clone();
             task.confirmation = rec.confirmation.clone();
             task.execution_device = rec.execution_device.clone();
@@ -579,6 +590,7 @@ fn view_in_repo(
             no_go: Vec::new(),
             acceptance: Vec::new(),
             acceptance_result: Vec::new(),
+            delivery_result: String::new(),
             external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,

@@ -769,6 +769,7 @@ impl Inner {
                 task_id: id.clone(),
                 receipt: receipt.clone(),
                 checks: record.acceptance.clone(),
+                evidence: Vec::new(),
             });
         }
         let receipt = serde_json::json!(receipt);
@@ -4080,6 +4081,12 @@ mod relay_record_tests {
 
     #[test]
     fn receipt_review_runs_once_without_reopening_delivery() {
+        for partial in [false, true] {
+            run_receipt_review_without_reopening_delivery(partial);
+        }
+    }
+
+    fn run_receipt_review_without_reopening_delivery(partial: bool) {
         use crate::dispatch_log::task::{self, TaskStatus};
         let mut inner = scratch_inner("card-receipt-recheck");
         inner
@@ -4090,6 +4097,24 @@ mod relay_record_tests {
             .as_str()
             .unwrap()
             .to_string();
+        let output = inner.data.join("output");
+        std::fs::create_dir(&output).unwrap();
+        let source = output.join("source");
+        std::fs::write(&source, "const SAMPLE: u8 = 17;\n").unwrap();
+        let mut record = task::load(&inner.data, &id).unwrap();
+        record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
+        if partial {
+            record.acceptance.push("cargo test 通过".into());
+            record.acceptance.push("另一项待核对".into());
+            record.acceptance.push("确认对应交付物".into());
+            record
+                .acceptance
+                .push("全仓搜索 old_api 结果为 0 处".into());
+            record
+                .acceptance
+                .push("全仓搜索 other_api 结果为 0 处".into());
+        }
+        task::save(&inner.data, &record).unwrap();
         inner
             .continue_task("smc", &id, "/reassign copilot")
             .unwrap();
@@ -4123,16 +4148,98 @@ mod relay_record_tests {
         let review = inner.jobs.get_mut(&review_id).unwrap();
         review.host = HUB_CHAT_HOST.into();
         review.life = Life::Inflight;
-        inner.on_task_event(HUB_CHAT_HOST, &review_id, "读取文件", "fixture/output", "完成");
+        inner.on_local_job_event(LocalJobEvent::ReviewReceipt {
+            job_id: review_id.clone(),
+            receipt: crate::agent::llm::ReviewReceipt {
+                id: "local-search".into(),
+                tool: crate::agent::llm::ReviewTool::Search,
+                path: source.canonicalize().unwrap(),
+                search_pattern: Some("SAMPLE".into()),
+                unfiltered_no_matches: false,
+            },
+        });
+        let mut results = vec![json!({
+            "text":"回读常量原文", "result":"pass", "receipt_id":"local-search",
+            "evidence":"检索到预期常量"
+        })];
+        if partial {
+            inner.on_local_job_event(LocalJobEvent::ReviewReceipt {
+                job_id: review_id.clone(),
+                receipt: crate::agent::llm::ReviewReceipt {
+                    id: "outside-output".into(),
+                    tool: crate::agent::llm::ReviewTool::Read,
+                    path: inner.data.canonicalize().unwrap().join("unrelated"),
+                    search_pattern: None,
+                    unfiltered_no_matches: false,
+                },
+            });
+            inner.on_local_job_event(LocalJobEvent::ReviewReceipt {
+                job_id: review_id.clone(),
+                receipt: crate::agent::llm::ReviewReceipt {
+                    id: "empty-search".into(),
+                    tool: crate::agent::llm::ReviewTool::Search,
+                    path: output.canonicalize().unwrap(),
+                    search_pattern: Some("old_api".into()),
+                    unfiltered_no_matches: true,
+                },
+            });
+            results.push(json!({
+                "text":"cargo test 通过", "result":"pass", "receipt_id":"local-search",
+                "evidence":"执行者声称测试通过"
+            }));
+            results.push(json!({
+                "text":"另一项待核对", "result":"pass", "receipt_id":"foreign",
+                "evidence":"未登记的回执"
+            }));
+            results.push(json!({
+                "text":"确认对应交付物", "result":"pass", "receipt_id":"outside-output",
+                "evidence":"同一轮读取的无关产物"
+            }));
+            for text in [
+                "全仓搜索 old_api 结果为 0 处",
+                "全仓搜索 other_api 结果为 0 处",
+            ] {
+                results.push(json!({
+                    "text":text, "result":"pass", "receipt_id":"empty-search",
+                    "evidence":"没有匹配项"
+                }));
+            }
+        }
         inner.on_job_prog(
             HUB_CHAT_HOST,
             review_id,
             Phase::Done,
-            json!([{"text":"回读常量原文","result":"pass","evidence":"fixture/output:1 回读得到预期常量"}]).to_string(),
+            json!(results).to_string(),
             None,
         );
         let settled = task::load(&inner.data, &id).unwrap();
-        assert_eq!(settled.status, TaskStatus::Done);
+        assert_eq!(
+            settled.status,
+            if partial {
+                TaskStatus::Blocked
+            } else {
+                TaskStatus::Done
+            }
+        );
+        assert_eq!(settled.acceptance_result[0].result, "pass");
+        assert!(settled.acceptance_result[0]
+            .evidence
+            .contains("search [local-search]"));
+        if partial {
+            assert_eq!(settled.acceptance_result[1].result, "unverified");
+            assert!(settled.acceptance_result[1]
+                .evidence
+                .contains("独立构建或测试回执"));
+            assert_eq!(settled.acceptance_result[2].result, "unverified");
+            assert!(settled.acceptance_result[2].evidence.contains("本轮成功"));
+            assert_eq!(settled.acceptance_result[3].result, "unverified");
+            assert!(settled.acceptance_result[3]
+                .evidence
+                .contains("不属于指定交付物"));
+            assert_eq!(settled.acceptance_result[4].result, "pass");
+            assert_eq!(settled.acceptance_result[5].result, "unverified");
+            assert!(settled.acceptance_result[5].evidence.contains("指定词"));
+        }
         assert_eq!(settled.jobs, before.jobs);
         assert_eq!(settled.receipt_ref(), before.receipt_ref());
         assert!(inner.jobs.is_empty());

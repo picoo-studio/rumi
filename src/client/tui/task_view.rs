@@ -767,9 +767,20 @@ pub(super) fn detail(
         // 关着门禁：文本与位置都保持原样，仍在目标正文之后。
         out.extend(aide_details);
     }
+    if matches!(
+        task.status.as_str(),
+        "blocked" | "paused" | "failed" | "error"
+    ) && !task.delivery_result.trim().is_empty()
+    {
+        out.push(Detail::Blank);
+        out.push(Detail::Head("已交付 · 执行者原报告（未必通过验收）".into()));
+        out.push(Detail::Markdown(task.delivery_result.clone()));
+    }
     if !task.acceptance.is_empty() {
         let mut lines = Vec::new();
         let mut done = 0;
+        let mut failed = 0;
+        let mut unverified = 0;
         for result in
             rumi_core::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
                 .iter()
@@ -778,20 +789,22 @@ pub(super) fn detail(
             let passed = result.result == "pass";
             if passed {
                 done += 1;
+            } else if result.result == "fail" {
+                failed += 1;
+            } else {
+                unverified += 1;
             }
             lines.push(format!(
                 "- [{}] {}",
                 if passed { "x" } else { " " },
                 result.text
             ));
-            if result.result != "unverified" {
-                lines.push(format!("  - {}；{}", result.label(), result.evidence));
-            }
+            lines.push(format!("  - {}；{}", result.label(), result.evidence));
         }
         let total = lines.iter().filter(|line| line.starts_with("- [")).count();
         out.push(Detail::Blank);
         out.push(Detail::Markdown(format!(
-            "### 验收 Todos {done}/{total}\n{}",
+            "### 验收：通过 {done}/{total} · 未通过 {failed} · 未验证 {unverified}\n{}",
             lines.join("\n")
         )));
     }
@@ -1270,6 +1283,36 @@ mod tests {
         task.status = status.to_string();
         task.result = result.to_string();
         task
+    }
+
+    #[test]
+    fn blocked_delivery_shows_executor_report_and_partial_acceptance_separately() {
+        let mut task = card_with("blocked", "验收未齐", "核对产物");
+        task.delivery_result = "执行者报告".into();
+        task.acceptance = vec!["核对源码".into(), "验证构建".into()];
+        task.acceptance_result = vec![
+            rumi_core::protocol::AcceptanceResult {
+                text: "核对源码".into(),
+                result: "pass".into(),
+                evidence: "search [receipt]".into(),
+                step: 0,
+            },
+            rumi_core::protocol::AcceptanceResult {
+                text: "验证构建".into(),
+                result: "unverified".into(),
+                evidence: "缺独立构建回执".into(),
+                step: 0,
+            },
+        ];
+        let rows = detail(&task, &[], None, "", true);
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, Detail::Markdown(text) if text == "执行者报告")));
+        assert!(rows.iter().any(|row| matches!(row, Detail::Markdown(text)
+            if text.contains("通过 1/2") && text.contains("缺独立构建回执"))));
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, Detail::Head(text) if text == "阻塞：验收未齐")));
     }
 
     /// 追问落地后旧结论不再显示：结论段换成一行作废说明，等这一轮结束再更新。

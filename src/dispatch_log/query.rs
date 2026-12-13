@@ -194,6 +194,7 @@ pub(crate) fn task_list(
                 no_go: Vec::new(),
                 acceptance: Vec::new(),
                 acceptance_result: Vec::new(),
+                delivery_result: String::new(),
                 external_links: Vec::new(),
                 cron: String::new(),
                 confirmation: None,

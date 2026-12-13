@@ -48,11 +48,36 @@ pub enum Ev {
         target: String,
         result: String,
     },
+    ReviewReceipt(ReviewReceipt),
     /// Structured tool lifecycle, separate from model-authored status text.
     Execution(rumi_core::protocol::ExecutionState),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
     Plan(crate::agent::tools::plan::PlanUpdate),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewTool {
+    Read,
+    Search,
+}
+
+impl ReviewTool {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Search => "search",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewReceipt {
+    pub(crate) id: String,
+    pub(crate) tool: ReviewTool,
+    pub(crate) path: PathBuf,
+    pub(crate) search_pattern: Option<String>,
+    pub(crate) unfiltered_no_matches: bool,
 }
 
 #[derive(Debug, Default)]

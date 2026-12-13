@@ -679,7 +679,7 @@ fn select_root_for_path_arg(
     )))
 }
 
-fn absolute_from_tool_path(path: &str) -> Option<PathBuf> {
+pub(super) fn absolute_from_tool_path(path: &str) -> Option<PathBuf> {
     let path = path.trim();
     if path == "~" || path.starts_with("~/") {
         let home = std::env::var("HOME").ok()?;

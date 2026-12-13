@@ -359,6 +359,10 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
             target,
             result,
         }),
+        crate::agent::llm::Ev::ReviewReceipt(receipt) => Some(LocalJobEvent::ReviewReceipt {
+            job_id: job_id.into(),
+            receipt,
+        }),
         _ => None,
     }
 }
@@ -949,6 +953,16 @@ impl Inner {
                 result,
             } => {
                 self.on_task_event(HUB_CHAT_HOST, &job_id, &action, &target, &result);
+            }
+            LocalJobEvent::ReviewReceipt { job_id, receipt } => {
+                if let Some(review) = self
+                    .jobs
+                    .get_mut(&job_id)
+                    .filter(|job| job_host(job) == HUB_CHAT_HOST && job.life == Life::Inflight)
+                    .and_then(|job| job.receipt_review.as_mut())
+                {
+                    review.evidence.push(receipt);
+                }
             }
             LocalJobEvent::Client(msg) => {
                 self.on_client(HUB_CHAT_HOST, msg);
@@ -3724,6 +3738,16 @@ impl Inner {
             if let Some(claim) =
                 crate::dispatch_log::task::unsupported_completion(&self.data, job_id, &text)
             {
+                if let Some(task_id) = card_owner(&self.data, job) {
+                    crate::dispatch_log::task::append_log(
+                        &self.data,
+                        &task_id,
+                        "unverified_executor_report",
+                        None,
+                        job_id,
+                        &crate::clip_ends(&text, 8000),
+                    );
+                }
                 phase = Phase::Error;
                 text = format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执");
             }
@@ -3955,7 +3979,6 @@ impl Inner {
         text: &str,
     ) {
         use crate::dispatch_log::task::{self, TaskStatus};
-        use rumi_core::protocol::{acceptance_checks, validate_acceptance_results, AcceptanceResult};
         let Some(mut record) = current_receipt_review(&self.data, review) else {
             self.archive_card(
                 job,
@@ -3970,34 +3993,14 @@ impl Inner {
             if phase != Phase::Done {
                 return Err(crate::clip_head(text, 300));
             }
-            let readbacks = task::file_readbacks(&self.data, &job.id);
-            if readbacks.is_empty() {
-                return Err("本轮没有成功回读文件".into());
-            }
-            let mut results: Vec<AcceptanceResult> = parse_receipt_review_results(text)?;
-            validate_acceptance_results(&results)?;
-            let pending = pending_receipt_checks(&record);
-            if results.len() != pending.len()
-                || results
-                    .iter()
-                    .any(|item| !pending.contains(&item.text) || item.step != 0)
-                || results.iter().all(|item| item.result == "unverified")
-            {
-                return Err("待验项未逐项覆盖，或没有可确认的结论".into());
-            }
-            if results.iter().any(|item| {
-                item.result != "unverified"
-                    && !readbacks
-                        .iter()
-                        .any(|path| item.evidence.contains(path.as_str()))
-            }) {
-                return Err("验收证据未引用本轮成功回读的文件路径".into());
-            }
-            results.extend(
-                acceptance_checks(&record.acceptance, &record.acceptance_result)
-                    .into_iter()
-                    .filter(|item| item.result == "pass"),
-            );
+            let reported = parse_receipt_review_results(text)?;
+            let output = record.dispatch_spec.as_ref().and_then(|spec| {
+                crate::agent::llm::cwd()
+                    .join(&spec.output.reference)
+                    .canonicalize()
+                    .ok()
+            });
+            let results = review_results(&record, &reported, &review.evidence, output.as_deref());
             self.verify_task(
                 &job.asker,
                 &review.task_id,
@@ -4007,7 +4010,11 @@ impl Inner {
             .map(|verified| verified.status)
         })();
         let note = match &outcome {
-            Ok(status) => format!("独立只读复核已回写，任务状态：{}", status.as_str()),
+            Ok(TaskStatus::Done) => "独立只读复核通过，任务已结案。".into(),
+            Ok(status) => format!(
+                "独立只读复核已回写逐项结果，任务状态：{}；缺证据的项目见验收清单。",
+                status.as_str()
+            ),
             Err(reason) => {
                 let note = format!("自动只读复核未结案：{reason}；可用 /verify 手动复核。");
                 record.result = crate::dispatch_log::task_fold::with_note(&record.result, &note);
@@ -4369,20 +4376,171 @@ impl Inner {
     }
 }
 
-fn parse_receipt_review_results(
-    text: &str,
-) -> Result<Vec<rumi_core::protocol::AcceptanceResult>, String> {
+#[derive(Debug, Deserialize)]
+struct ReviewResult {
+    #[serde(flatten)]
+    check: rumi_core::protocol::AcceptanceResult,
+    #[serde(default)]
+    receipt_id: String,
+}
+
+fn review_results(
+    record: &crate::dispatch_log::task::TaskRecord,
+    reported: &[ReviewResult],
+    receipts: &[crate::agent::llm::ReviewReceipt],
+    output: Option<&Path>,
+) -> Vec<rumi_core::protocol::AcceptanceResult> {
+    use crate::agent::llm::ReviewTool;
+    use rumi_core::protocol::{acceptance_checks, validate_acceptance_results};
+
+    acceptance_checks(&record.acceptance, &record.acceptance_result)
+        .into_iter()
+        .map(|mut check| {
+            if check.result != "unverified" {
+                return check;
+            }
+            let mut matching = reported.iter().filter(|item| item.check.text == check.text);
+            let item = matching.next().filter(|_| matching.next().is_none());
+            let result = (|| {
+                if requires_execution_evidence(&check.text) {
+                    return Err("需要同一份交付的独立构建或测试回执；由验收方补验".into());
+                }
+                let item = item.ok_or("没有唯一的逐项复核结果；请重新复核此项")?;
+                let result = &item.check;
+                if result.step != 0
+                    || validate_acceptance_results(std::slice::from_ref(result)).is_err()
+                {
+                    return Err("逐项复核结果无效；请重新复核此项".into());
+                }
+                if result.result == "unverified" {
+                    return Err(crate::clip_head(
+                        if result.evidence.trim().is_empty() {
+                            "现有只读工具无法确认；由验收方补验"
+                        } else {
+                            result.evidence.trim()
+                        },
+                        300,
+                    ));
+                }
+                let output = output.ok_or("Hub 无法定位本地交付物；由验收方核对原产物")?;
+                let receipt = receipts
+                    .iter()
+                    .find(|receipt| receipt.id == item.receipt_id)
+                    .ok_or("缺少本轮成功的 read/search 回执；请重新复核此项")?;
+                if !receipt.path.starts_with(output) {
+                    return Err("工具回执不属于指定交付物；请重新核对交付路径".into());
+                }
+                if ["全仓", "全库", "整个仓库"]
+                    .iter()
+                    .any(|hint| check.text.contains(hint))
+                    && (receipt.tool != ReviewTool::Search || receipt.path != output)
+                {
+                    return Err("全仓验收需要覆盖交付根目录的 search 回执".into());
+                }
+                if ["0 处", "0处", "零匹配", "零处"]
+                    .iter()
+                    .any(|hint| check.text.contains(hint))
+                {
+                    let literal = zero_match_literal(&check.text);
+                    if literal.is_none() || receipt.search_pattern.as_deref() != literal {
+                        return Err("零匹配验收缺少与验收项指定词一致的 search 回执".into());
+                    }
+                    if result.result == "pass"
+                        && (!receipt.unfiltered_no_matches || receipt.path != output)
+                    {
+                        return Err(
+                            "零匹配验收需要交付根目录无过滤、无读取错误的 search 回执".into()
+                        );
+                    }
+                }
+                let path = receipt
+                    .path
+                    .strip_prefix(crate::agent::llm::cwd())
+                    .unwrap_or(&receipt.path);
+                Ok((
+                    result.result.clone(),
+                    format!(
+                        "{} [{}] {}；{}",
+                        receipt.tool.name(),
+                        receipt.id,
+                        path.display(),
+                        crate::clip_head(result.evidence.trim(), 300)
+                    ),
+                ))
+            })();
+            match result {
+                Ok((result, evidence)) => {
+                    check.result = result;
+                    check.evidence = evidence;
+                }
+                Err(reason) => check.evidence = reason,
+            }
+            check
+        })
+        .collect()
+}
+
+fn zero_match_literal(check: &str) -> Option<&str> {
+    let target = ["搜索", "检索"]
+        .iter()
+        .find_map(|verb| check.split_once(verb))?
+        .1
+        .trim_start();
+    let literal = if let Some(quoted) = target.strip_prefix('`') {
+        quoted.split_once('`')?.0
+    } else {
+        target.split_whitespace().next()?
+    };
+    (!literal.is_empty() && literal.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then_some(literal)
+}
+
+fn requires_execution_evidence(check: &str) -> bool {
+    let tokens: Vec<_> = check
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|token| !token.is_empty())
+        .collect();
+    tokens.windows(2).any(|pair| {
+        matches!(
+            pair,
+            ["cargo", "build" | "check" | "test" | "nextest" | "clippy"]
+                | ["npm" | "pnpm" | "yarn" | "go" | "make", "build" | "test"]
+        )
+    }) || tokens
+        .iter()
+        .any(|token| matches!(*token, "pytest" | "ctest"))
+        || [
+            "编译通过",
+            "编译成功",
+            "构建通过",
+            "构建成功",
+            "测试通过",
+            "测试成功",
+        ]
+        .iter()
+        .any(|hint| check.contains(hint))
+}
+
+fn parse_receipt_review_results(text: &str) -> Result<Vec<ReviewResult>, String> {
+    fn decode(text: &str) -> Option<Vec<ReviewResult>> {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(text).ok()?;
+        let empty = rows.is_empty();
+        let results: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect();
+        (empty || !results.is_empty()).then_some(results)
+    }
+
     let text = text.trim();
-    if let Ok(results) = serde_json::from_str::<Vec<rumi_core::protocol::AcceptanceResult>>(text) {
+    if let Some(results) = decode(text) {
         return Ok(results);
     }
 
     let mut candidates: Vec<&str> = Vec::new();
     collect_receipt_review_json_candidates(text, &mut candidates);
     for candidate in candidates {
-        if let Ok(results) =
-            serde_json::from_str::<Vec<rumi_core::protocol::AcceptanceResult>>(candidate.trim())
-        {
+        if let Some(results) = decode(candidate.trim()) {
             return Ok(results);
         }
     }
@@ -4493,8 +4651,8 @@ mod tests {
         let text = r#"[{"text":"a","result":"pass","evidence":"/tmp/a"}]"#;
         let parsed = parse_receipt_review_results(text).expect("plain json should parse");
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].text, "a");
-        assert_eq!(parsed[0].result, "pass");
+        assert_eq!(parsed[0].check.text, "a");
+        assert_eq!(parsed[0].check.result, "pass");
     }
 
     #[test]
@@ -4502,7 +4660,7 @@ mod tests {
         let text = "说明\n```json\n[{\"text\":\"a\",\"result\":\"fail\",\"evidence\":\"/tmp/a\"}]\n```\n结束";
         let parsed = parse_receipt_review_results(text).expect("fenced json should parse");
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].result, "fail");
+        assert_eq!(parsed[0].check.result, "fail");
     }
 
     #[test]
@@ -4511,7 +4669,7 @@ mod tests {
             "先说明：以下是复核结果\n[{\"text\":\"a\",\"result\":\"unverified\",\"evidence\":\"未回读\"}]\n以上。";
         let parsed = parse_receipt_review_results(text).expect("prefixed json should parse");
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].result, "unverified");
+        assert_eq!(parsed[0].check.result, "unverified");
     }
 
     #[test]
