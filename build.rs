@@ -20,15 +20,34 @@ fn git(args: &[&str]) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     embed_bot_duties();
-    for path in ["HEAD", "packed-refs", "logs/HEAD"] {
-        watch_git_path(path);
-    }
     let head = git(&["rev-parse", "--symbolic-full-name", "HEAD"]);
+    let branch_log = format!("logs/{head}");
+    let mut args = vec![
+        "rev-parse",
+        "--git-path",
+        "HEAD",
+        "--git-path",
+        "packed-refs",
+        "--git-path",
+        "logs/HEAD",
+    ];
     if head != "HEAD" {
-        watch_git_path(&head);
-        watch_git_path(&format!("logs/{head}"));
+        args.extend(["--git-path", &head, "--git-path", &branch_log]);
     }
-    let commit = git(&["rev-parse", "--verify", "HEAD"]);
+    args.extend(["--verify", "HEAD^{commit}"]);
+    let metadata = git(&args);
+    let mut lines = metadata.lines();
+    let commit = lines.next_back().expect("Git HEAD must be a commit ID");
+    assert_eq!(
+        lines.clone().count(),
+        if head == "HEAD" { 3 } else { 5 },
+        "Git must return every watched path"
+    );
+    for path in lines {
+        if Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
     assert!(
         commit.len() >= 7 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Git HEAD must be a commit ID"
@@ -55,25 +74,4 @@ fn embed_bot_duties() {
     entries.sort_unstable();
     let out = Path::new(&std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join("bot_duties.rs");
     fs::write(out, format!("&[{}]", entries.join(",\n"))).expect("write embedded bot definitions");
-}
-
-fn watch_git_path(name: &str) {
-    let path = git_git_path(name);
-    if Path::new(&path).exists() {
-        println!("cargo:rerun-if-changed={path}");
-    }
-}
-
-fn git_git_path(name: &str) -> String {
-    let output = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-path", name])
-        .output()
-        .expect("Git is required to resolve watched paths");
-    if output.status.success() {
-        return String::from_utf8(output.stdout)
-            .expect("Git output must be UTF-8")
-            .trim()
-            .to_string();
-    }
-    git(&["rev-parse", "--git-path", name])
 }
