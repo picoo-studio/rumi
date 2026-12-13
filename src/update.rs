@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::process_util::is_executable_file;
 
@@ -16,6 +16,31 @@ fn short_sha(sha: &str) -> &str {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UpdateOptions {
     pub restart: bool,
+    pub progress: bool,
+}
+
+struct UpdateProgress {
+    started: Option<Instant>,
+    stages: u8,
+}
+
+impl UpdateProgress {
+    fn new(options: UpdateOptions) -> Self {
+        Self {
+            started: options.progress.then(Instant::now),
+            stages: if options.restart { 4 } else { 3 },
+        }
+    }
+
+    fn stage(&self, stage: u8, message: &str) {
+        if let Some(started) = self.started {
+            eprintln!(
+                "[{stage}/{}] {message}（累计 {:.1} 秒）",
+                self.stages,
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
 }
 
 pub(crate) fn run_with_options(options: UpdateOptions) -> Result<String, String> {
@@ -42,12 +67,16 @@ pub(crate) fn run_target_with_options(
     expected: Option<&str>,
     options: UpdateOptions,
 ) -> Result<String, String> {
+    let progress = UpdateProgress::new(options);
     run_checked_target(
         data,
         cwd,
         expected,
-        crate::client::device::origin_main_sha,
-        build_and_install,
+        |repo| {
+            progress.stage(1, "拉取并快进到主线");
+            crate::client::device::origin_main_sha(repo)
+        },
+        |data, repo, sha, options| build_and_install(data, repo, sha, options, &progress),
         options,
     )
 }
@@ -193,8 +222,12 @@ fn build_and_install(
     repo: &Path,
     sha: &str,
     options: UpdateOptions,
+    progress: &UpdateProgress,
 ) -> Result<String, String> {
-    crate::client::device::build_fetched_main(repo, sha)?;
+    crate::client::device::checkout_fetched_main(repo, sha)?;
+    progress.stage(2, "编译 release");
+    crate::client::device::build_release(repo, options.progress)?;
+    progress.stage(3, "校验并安装");
     let (binary, deployment) = if options.restart {
         let deployment = crate::device_state::collect_at(data, repo);
         if !deployment.errors.is_empty() {
@@ -236,6 +269,7 @@ fn build_and_install(
     install_binary(&binary, &target)?;
     let mut message = format!("已安装新版本（{}），重启后生效", short_sha(sha));
     if let Some(deployment) = deployment {
+        progress.stage(4, "检查并重启");
         let processes = crate::client::device::collect_runtime_processes(data)?;
         let restarted = crate::cli::restart_outdated_runners(&processes, &binary, &deployment)?;
         let hub = restart_outdated_hub(data, &binary)?;

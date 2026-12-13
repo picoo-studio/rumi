@@ -377,7 +377,7 @@ pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
     Ok(sha)
 }
 
-fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
+pub(crate) fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
     if !matches!(target_sha.len(), 40 | 64) || !target_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("无效的目标提交 SHA".into());
     }
@@ -411,9 +411,13 @@ fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn build_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
-    checkout_fetched_main(cwd, target_sha)?;
-    let build = run_capture(cwd, "cargo", &["build", "--release"])?;
+pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<(), String> {
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "--release"]).current_dir(cwd);
+    if show_progress {
+        cargo.stderr(std::process::Stdio::inherit());
+    }
+    let build = cargo.output().map_err(|e| format!("cargo 执行失败：{e}"))?;
     if !build.status.success() {
         return Err(format!("cargo build --release 失败：{}", build.status));
     }

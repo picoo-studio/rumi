@@ -482,6 +482,7 @@ fn update_entry(args: &[String]) -> Result<(), String> {
         "{}",
         crate::update::run_with_options(crate::update::UpdateOptions {
             restart: parsed.restart,
+            progress: true,
         })?
     );
     Ok(())
