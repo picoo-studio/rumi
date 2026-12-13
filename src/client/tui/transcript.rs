@@ -2066,7 +2066,7 @@ mod tests {
     #[test]
     fn aide_chat_shows_its_private_command_and_receipt_without_showing_other_dms() {
         use super::super::{commands, net_apply};
-        use rumi_core::protocol::TAG_AIDE_CHAT;
+        use rumi_core::protocol::{ClientMsg, TAG_AIDE_CHAT};
 
         let mut ui = ui();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
