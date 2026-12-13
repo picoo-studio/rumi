@@ -741,7 +741,6 @@ pub(crate) fn completion_status_text(turn: usize) -> String {
 
 pub(crate) fn tool_action_name(name: &str) -> String {
     match normalized_tool_name(name).as_str() {
-        "rumi_aide" => "查询/操作 AIDE".into(),
         "rumi_bot" => "管理 Bot".into(),
         "rumi_cron" => "管理定时".into(),
         "rumi_devices" => "查询设备".into(),
@@ -768,7 +767,6 @@ pub(crate) fn tool_action_name(name: &str) -> String {
 
 pub(crate) fn tool_display_name(name: &str) -> String {
     let action: String = match normalized_tool_name(name).as_str() {
-        "rumi_aide" => "查询/操作 AIDE".into(),
         "rumi_bot" => "管理 Bot".into(),
         "rumi_cron" => "管理定时".into(),
         "rumi_devices" => "查询设备".into(),
@@ -971,9 +969,6 @@ pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
             (None, None) => None,
         },
         "shell" => field(&["command", "cmd"]),
-        "rumi_aide" => {
-            join_action_target(field(&["action"]), field(&["session_id", "title", "query"]))
-        }
         name if super::tools::task::is_task_tool(name) => {
             join_action_target(field(&["action"]), field(&["task_id", "id"]))
         }

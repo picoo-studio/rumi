@@ -54,7 +54,6 @@ RULE_SPECS = {
     "定时任务": ("元规则", ("cron", "task:cron"), ()),
     "笔记规范": ("元规则", ("tool:rumi_note",), ("entry: true",)),
     "笔记治理": ("元规则", ("tool:rumi_note",), ()),
-    "AIDE用法": ("查法", ("tool:rumi_aide",), ()),
     "外部通道准入": ("查法", (), ("mcp", "403", "tools/list")),
     "Chrome脚本": ("查法", (), ("osascript",)),
     "目标透传": ("守护", ("tool:rumi_task",), ("透传", "workflow-route", "prd")),

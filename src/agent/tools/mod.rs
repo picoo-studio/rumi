@@ -290,7 +290,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     }
     let registry = core_builtin();
     for name in [
-        "rumi_aide",
         "rumi_cron",
         "rumi_reach",
         "rumi_task_find",

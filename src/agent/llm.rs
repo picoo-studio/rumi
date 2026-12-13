@@ -205,7 +205,8 @@ impl TurnClock {
             Some("tool.execution_start" | "external_tool.requested") => {
                 if !self.active.contains_key(&id) {
                     self.tool_calls += 1;
-                    self.active.insert(id, (now, tool_wait_name(data)));
+                    let name = safe_tool_name(&tool_name(data)).unwrap_or_else(|| "工具".into());
+                    self.active.insert(id, (now, name));
                 }
             }
             Some("tool.execution_complete") => {
@@ -235,9 +236,6 @@ impl TurnClock {
         match self.active.values().min_by_key(|(started, _)| *started) {
             Some((started, label)) => {
                 let name = label.trim();
-                if name.ends_with("rumi_aide send") {
-                    return "正在发送 AIDE 消息（rumi_aide）".into();
-                }
                 let elapsed = started.elapsed().as_secs();
                 if name.is_empty() {
                     format!("工具 {}s", elapsed)
@@ -736,11 +734,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     } else {
         None
     };
-    let keyword = if name == "rumi_aide" && arg_str(data, "action").as_deref() == Some("send") {
-        Some("rumi_aide send".into())
-    } else {
-        tool_keyword(data, name, &command)
-    };
+    let keyword = tool_keyword(data, name, &command);
     ToolRun {
         label,
         receipt: (crate::agent::tools::task::is_task_tool(name)
@@ -765,14 +759,6 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
 }
 
 fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str) -> String {
-    if run.keyword.as_deref() == Some("rumi_aide send") {
-        return if elapsed.is_some() {
-            "正在等模型（inflight）"
-        } else {
-            "正在发送 AIDE 消息（rumi_aide）"
-        }
-        .into();
-    }
     let action = short_action(run.label, fallback);
     let mut target = tool_target(run, fallback);
     if matches!(action, "检索" | "执行" | "调用") && (target.is_empty() || target == action) {
@@ -1306,15 +1292,6 @@ fn step_for_tool(name: &str) -> &'static str {
 }
 
 const ACT_W: usize = 32;
-
-fn tool_wait_name(data: Option<&Value>) -> String {
-    if tool_name(data).eq_ignore_ascii_case("rumi_aide")
-        && arg_str(data, "action").as_deref() == Some("send")
-    {
-        return "rumi_aide send".into();
-    }
-    safe_tool_name(&tool_name(data)).unwrap_or_else(|| "工具".to_string())
-}
 
 fn tool_name(data: Option<&Value>) -> String {
     let primary = str_field(data, "toolName");
