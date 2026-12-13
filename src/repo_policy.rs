@@ -94,6 +94,22 @@ pub(crate) fn prepare_task_worktree(repo_root: &Path, task_id: &str) -> Result<P
     prepare_with_data(repo_root, task_id, &data)
 }
 
+pub(crate) fn prepare_local_task_worktree(
+    cwd: &Path,
+    task_id: &str,
+    data: &Path,
+) -> Result<PathBuf, String> {
+    let repo_root = PathBuf::from(git_text(cwd, &["rev-parse", "--show-toplevel"])?);
+    if is_linked_worktree(&repo_root)? {
+        preflight(&repo_root, task_id)?;
+        return Ok(repo_root);
+    }
+    let _guard = WorktreeGuard::acquire(&repo_root)?;
+    let dir = ensure_task_worktree(&repo_root, task_id, "refs/heads/main")?;
+    register_worktree(&repo_root, task_id, data)?;
+    Ok(dir)
+}
+
 fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<PathBuf, String> {
     let repo_root = PathBuf::from(git_text(repo_root, &["rev-parse", "--show-toplevel"])?);
     if is_linked_worktree(&repo_root)? {
@@ -131,7 +147,21 @@ fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<Pat
         "origin/main".to_string()
     };
 
-    let worktree_dir = task_worktree_path(&repo_root, task_id)?;
+    let worktree_dir = ensure_task_worktree(&repo_root, task_id, &start_point)?;
+    if !has_remote_task {
+        git(&worktree_dir, &["push", "-u", "origin", &branch_name])?;
+    }
+    register_worktree(&repo_root, task_id, data)?;
+    Ok(worktree_dir)
+}
+
+fn ensure_task_worktree(
+    repo_root: &Path,
+    task_id: &str,
+    start_point: &str,
+) -> Result<PathBuf, String> {
+    let branch_name = task_branch(task_id);
+    let worktree_dir = task_worktree_path(repo_root, task_id)?;
     if worktree_dir.exists() {
         let existing_root = git_text(&worktree_dir, &["rev-parse", "--show-toplevel"])?;
         if !same_path(Path::new(&existing_root), &worktree_dir) {
@@ -141,7 +171,7 @@ fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<Pat
             ));
         }
         preflight(&worktree_dir, task_id)?;
-        if !same_path(&common_dir(&worktree_dir)?, &common_dir(&repo_root)?) {
+        if !same_path(&common_dir(&worktree_dir)?, &common_dir(repo_root)?) {
             return Err("已有 worktree 不属于当前主仓".into());
         }
     } else {
@@ -151,7 +181,7 @@ fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<Pat
         std::fs::create_dir_all(root)
             .map_err(|error| format!("创建任务 worktree 根目录失败：{error}"))?;
         let local_ref = format!("refs/heads/{branch_name}");
-        let exists = git(&repo_root, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok();
+        let exists = git(repo_root, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok();
         let args = if exists {
             vec![
                 "worktree",
@@ -166,17 +196,12 @@ fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<Pat
                 "-b",
                 &branch_name,
                 worktree_dir.to_str().ok_or("路径不是 UTF-8")?,
-                &start_point,
+                start_point,
             ]
         };
-        git(&repo_root, &args)?;
+        git(repo_root, &args)?;
+        preflight(&worktree_dir, task_id)?;
     }
-
-    if !has_remote_task {
-        git(&worktree_dir, &["push", "-u", "origin", &branch_name])?;
-    }
-    preflight(&worktree_dir, task_id)?;
-    register_worktree(&repo_root, task_id, data)?;
     Ok(worktree_dir)
 }
 

@@ -359,9 +359,10 @@ async fn run_manual_continue(
     opts.rules_scope.clone_from(&job.rules_scope);
     opts.task_id = Some(request.task_id.clone());
     opts.source_job_id = (!job.job_id.is_empty()).then(|| job.job_id.clone());
-    // 钉死走 CLI 的执行器（copilot）：续跑也只用那个绝对路径。
-    llm::apply_pinned_bin(&mut opts, &job.voice);
-    prepare_task_context(&mut opts, job);
+    if let Err(error) = prepare_execution_context(&mut opts, job, crate::data_dir()).await {
+        finish(net, job, Err(error)).await;
+        return true;
+    }
     let mut artifact = start_artifact_receipt(&opts, job).await;
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
@@ -582,7 +583,7 @@ async fn register_aide_session(
 }
 
 #[cfg(test)]
-mod aide_tests {
+mod tests {
     use super::*;
     use serde_json::json;
 
@@ -596,6 +597,75 @@ mod aide_tests {
             "runner",
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn copilot_task_on_main_uses_its_own_worktree_before_any_tool_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-copilot-worktree-{}",
+            rumi_core::protocol::nid()
+        ));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "base").unwrap();
+        git(&["add", "README.md"]);
+        git(&[
+            "-c",
+            "user.name=Rumi Test",
+            "-c",
+            "user.email=rumi@example.invalid",
+            "commit",
+            "-m",
+            "baseline",
+        ]);
+        let mut job = job(
+            "改一行 README",
+            json!([{"from": crate::ledger::context::STATE_FROM, "text": r#"{"id":"card-1","acceptance":[]}"#}]),
+        );
+        job.voice = "copilot".into();
+        let mut opts = packed(
+            "copilot".into(),
+            repo.clone(),
+            job.text.clone(),
+            "plain",
+            None,
+        );
+        prepare_execution_context(&mut opts, &job, Some(&data))
+            .await
+            .unwrap();
+        assert_eq!(
+            opts.cwd.canonicalize().unwrap(),
+            repo.canonicalize().unwrap().join(".worktrees/card-1")
+        );
+        crate::repo_policy::preflight(&opts.cwd, "card-1").unwrap();
+        std::fs::write(opts.cwd.join("README.md"), "task change").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "base"
+        );
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "main");
+        assert!(git(&["remote"]).is_empty());
+        job.context_state = None;
+        assert!(prepare_execution_context(&mut opts, &job, Some(&data))
+            .await
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -903,9 +973,9 @@ pub(super) async fn drive(
     };
     let gateway_diag = Arc::new(Mutex::new(None));
     opts.gateway_diag = Some(gateway_diag.clone());
-    // 执行器钉死了 CLI 的（copilot），bin 在这里按执行器名定，不走调用方给的 which_bin()。
-    llm::apply_pinned_bin(&mut opts, &job.voice);
-    prepare_task_context(&mut opts, job);
+    if let Err(error) = prepare_execution_context(&mut opts, job, crate::data_dir()).await {
+        return (Err(error), None);
+    }
     let mut artifact = start_artifact_receipt(&opts, job).await;
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
@@ -1026,6 +1096,35 @@ async fn send_artifact_receipt(
     if let Err(error) = net.send(event).await {
         crate::log_err_here(&format!("产物写入回执发送失败：{error}"));
     }
+}
+
+async fn prepare_execution_context(
+    opts: &mut Opts,
+    job: &JobReq,
+    data: Option<&std::path::Path>,
+) -> Result<(), String> {
+    llm::apply_pinned_bin(opts, &job.voice);
+    prepare_task_context(opts, job);
+    if !job.task
+        || job.chat
+        || job.foreground
+        || job.cron
+        || !opts.allow_tools
+        || !job.voice.trim().eq_ignore_ascii_case("copilot")
+    {
+        return Ok(());
+    }
+    let task_id = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
+        .ok_or("Copilot 任务缺少卡号，未启动执行器")?;
+    let cwd = opts.cwd.clone();
+    let data = crate::cli::data_dir(data.and_then(std::path::Path::to_str));
+    opts.cwd = tokio::task::spawn_blocking(move || {
+        crate::repo_policy::prepare_local_task_worktree(&cwd, &task_id, &data)
+    })
+    .await
+    .map_err(|error| format!("Copilot worktree 准备线程退出：{error}"))?
+    .map_err(|error| format!("Copilot worktree 准备失败，未启动执行器：{error}"))?;
+    Ok(())
 }
 
 fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
