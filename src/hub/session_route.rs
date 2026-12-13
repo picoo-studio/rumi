@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path},
-    time::Duration,
 };
 
 use rig_core::tool::content_hash;
@@ -10,10 +9,10 @@ use rumi_core::protocol::Scope;
 use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
-use crate::ledger::task::{self, TaskRecord};
+use crate::integrations::aide::channel::Action as AideAction;
+use crate::ledger::task::TaskRecord;
 
 const COMMAND_PREFIX: &str = "!rumi ";
-const AIDE_REPLY_USAGE: &str = "格式：!rumi aide-reply SES_<会话号> <原文>";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Direct<'a> {
@@ -21,7 +20,7 @@ pub(super) enum Direct<'a> {
     AideSessions,
     CopilotTasks,
     Replace(&'a str),
-    AideReply(&'a str),
+    Aide(AideCommand, &'a str),
     Script(&'a str),
     Invalid,
 }
@@ -34,6 +33,12 @@ pub(super) struct Grants {
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     let text = text.trim_start();
+    if let Some(args) = text
+        .strip_prefix("/aide ")
+        .or_else(|| (text == "/aide").then_some(""))
+    {
+        return Some(parse_aide(args));
+    }
     if text == "!rumi" {
         return Some(Direct::Invalid);
     }
@@ -45,9 +50,16 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
         "task" if !args.is_empty() && !args.contains(char::is_whitespace) => Direct::Task(args),
         "run-read" => Direct::Script(args),
         "replace" => Direct::Replace(args),
-        "aide-reply" => Direct::AideReply(args),
+        "aide-reply" => Direct::Aide(AideCommand::Send, args),
+        "aide" => parse_aide(args),
         _ => Direct::Invalid,
     })
+}
+
+fn parse_aide(args: &str) -> Direct<'_> {
+    let args = args.trim_start();
+    let (action, args) = args.split_once(' ').unwrap_or((args, ""));
+    Direct::Aide(AideCommand::parse(action), args)
 }
 
 pub(super) fn replayable_text(text: &str) -> Option<&str> {
@@ -61,14 +73,19 @@ impl Direct<'_> {
             Self::AideSessions => "list",
             Self::CopilotTasks => "copilot_sessions",
             Self::Replace(_) => "edit",
-            Self::AideReply(_) => "aide_reply",
+            Self::Aide(command, _) => command.operation(),
             Self::Script(_) => "script",
             Self::Invalid => "invalid_command",
         }
     }
 
     pub(super) fn is_write(&self) -> bool {
-        matches!(self, Self::Replace(_) | Self::AideReply(_))
+        matches!(self, Self::Replace(_))
+            || matches!(self, Self::Aide(command, _) if command.is_write())
+    }
+
+    pub(super) fn private_chat(&self) -> bool {
+        matches!(self, Self::Aide(_, _))
     }
 
     pub(super) async fn run(
@@ -119,11 +136,17 @@ impl Direct<'_> {
                 }
                 replace_file(workspace, data, args)
             }
-            Self::AideReply(args) => {
-                if !grants.workspace_owner || scope != Scope::Dm {
-                    return Err("AIDE 原会话回复只接受工作区主人的私信".into());
+            Self::Aide(command, args) => {
+                if scope != Scope::Dm {
+                    return Err("AIDE 命令需要私信路由；请从 Rumi 对话框直接发送".into());
                 }
-                reply_to_aide(data, args).await
+                if command.is_write() && !grants.workspace_owner {
+                    return Err("AIDE 写入只允许工作区主人".into());
+                }
+                if !command.is_write() && *command != AideCommand::Help {
+                    executor_read::ensure_session_read_allowed(data)?;
+                }
+                command.run(args, data, workspace).await
             }
             Self::Script(name) => {
                 if scope != Scope::Dm || !grants.workspace_owner {
@@ -133,36 +156,158 @@ impl Direct<'_> {
                 crate::integrations::read_script::run(data, name).await
             }
             Self::Invalid => Err(
-                "未知命令或参数格式错误。!rumi 支持 task、aide-sessions、copilot-tasks、run-read、replace、aide-reply。".into(),
+                "未知命令或参数格式错误。!rumi 支持 task、aide、aide-sessions、copilot-tasks、run-read、replace。".into(),
             ),
         }
     }
 }
 
-async fn reply_to_aide(data: &Path, args: &str) -> Result<String, String> {
-    use crate::integrations::aide::{Client, Config};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AideCommand {
+    Help,
+    Invalid,
+    List,
+    Create,
+    Get,
+    History,
+    Send,
+    SendJson,
+    Answer,
+    Stop,
+    Upload,
+}
 
-    let (id, text) = args.split_once(' ').ok_or(AIDE_REPLY_USAGE)?;
-    if !crate::integrations::aide::is_session_id(id) || text.trim().is_empty() {
-        return Err(AIDE_REPLY_USAGE.into());
+const AIDE_HELP: &str = "AIDE 会话命令（加前缀 /aide，也支持 !rumi aide）：\n\
+list [页 [条数]] · create <标题> · get <SES_ID> [since]\n\
+history <SES_ID> [页 [条数]] · send <SES_ID> <原文> · answer <SES_ID> <回答>\n\
+stop <SES_ID> · upload <Hub 工作区相对路径> · send-json <JSON 附件与文本>";
+
+impl AideCommand {
+    fn parse(name: &str) -> Self {
+        match name {
+            "" | "help" => Self::Help,
+            "list" => Self::List,
+            "create" => Self::Create,
+            "get" => Self::Get,
+            "history" => Self::History,
+            "send" => Self::Send,
+            "send-json" => Self::SendJson,
+            "answer" => Self::Answer,
+            "stop" => Self::Stop,
+            "upload" => Self::Upload,
+            _ => Self::Invalid,
+        }
     }
-    if let Some(task_id) = task::aide_bound_task(data, id)
-        .map_err(|error| format!("无法确认 AIDE 会话的任务关联，未发送：{error}"))?
-    {
-        return Err(format!(
-            "会话已挂到任务 {task_id}，请在 Ruminations 的原任务中回复，未发送"
-        ));
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Help | Self::Invalid => "aide_help",
+            Self::List => "aide_list",
+            Self::Create => "aide_create",
+            Self::Get => "aide_get",
+            Self::History => "aide_history",
+            Self::Send | Self::SendJson => "aide_reply",
+            Self::Answer => "aide_answer",
+            Self::Stop => "aide_stop",
+            Self::Upload => "aide_upload",
+        }
     }
-    let client = Client::new(
-        Config::load_from_dir(data).map_err(|error| error.to_string())?,
-        Duration::from_secs(30),
-    )
-    .map_err(|error| error.to_string())?;
-    tokio::time::timeout(Duration::from_secs(30), client.send_prompt(id, text, &[]))
-        .await
-        .map_err(|_| "等待送达回执超时；请先查原会话，勿直接重发".to_string())?
-        .map_err(|error| format!("未确认送达：{error}；请先查原会话，勿直接重发"))?;
-    Ok(format!("AIDE {id} 已受理原文；未等待该会话执行结果。"))
+
+    fn is_write(self) -> bool {
+        matches!(
+            self,
+            Self::Create | Self::Send | Self::SendJson | Self::Answer | Self::Stop | Self::Upload
+        )
+    }
+
+    fn arguments(self, args: &str) -> Result<AideAction, String> {
+        use crate::integrations::aide::is_session_id;
+
+        let invalid = || format!("AIDE 参数格式错误。\n{AIDE_HELP}");
+        let mut words = args.split_whitespace();
+        let mut id = || {
+            words
+                .next()
+                .filter(|id| is_session_id(id))
+                .ok_or_else(invalid)
+        };
+        let mut value = match self {
+            Self::List => json!({"action":"list"}),
+            Self::Create if !args.trim().is_empty() => {
+                json!({"action":"create","title":args.trim()})
+            }
+            Self::Get => json!({"action":"get","session_id":id()?}),
+            Self::History => json!({"action":"history","session_id":id()?}),
+            Self::Stop => json!({"action":"stop","session_id":id()?}),
+            Self::Upload if !args.trim().is_empty() && Path::new(args.trim()).is_relative() => {
+                json!({"action":"upload","local_path":args.trim()})
+            }
+            Self::Send | Self::Answer => {
+                let (id, text) = args
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(invalid)?;
+                if !is_session_id(id) || text.trim().is_empty() {
+                    return Err(invalid());
+                }
+                let action = if self == Self::Send { "send" } else { "answer" };
+                json!({"action":action,"session_id":id,"text":text})
+            }
+            Self::SendJson => {
+                let mut value: serde_json::Map<String, Value> = serde_json::from_str(args)
+                    .map_err(|error| format!("AIDE send-json 参数无效：{error}"))?;
+                if value.insert("action".into(), json!("send")).is_some() {
+                    return Err("send-json 不需要 action 字段".into());
+                }
+                Value::Object(value)
+            }
+            _ => return Err(invalid()),
+        };
+        let numeric: &[&str] = match self {
+            Self::List | Self::History => &["page", "size"],
+            Self::Get => &["since"],
+            Self::Stop => &[],
+            _ => {
+                return serde_json::from_value(value)
+                    .map_err(|error| format!("AIDE 参数无效：{error}"))
+            }
+        };
+        for field in numeric {
+            if let Some(word) = words.next() {
+                let number = word.parse::<u64>().map_err(|_| invalid())?;
+                if *field != "since" && (number == 0 || (*field == "size" && number > 50)) {
+                    return Err("AIDE 页码从 1 开始，每页 1–50 条".into());
+                }
+                value[*field] = json!(number);
+            }
+        }
+        if words.next().is_some() {
+            return Err(invalid());
+        }
+        serde_json::from_value(value).map_err(|error| format!("AIDE 参数无效：{error}"))
+    }
+
+    async fn run(self, args: &str, data: &Path, workspace: &Path) -> Result<String, String> {
+        if self == Self::Help && args.trim().is_empty() {
+            return Ok(AIDE_HELP.into());
+        }
+        let result = self
+            .arguments(args)?
+            .run_in_session(data, workspace)
+            .await?;
+        let id = || field(&result, "session_id");
+        match self {
+            Self::List => render_aide(&result),
+            Self::Create => Ok(format!("AIDE 已创建会话 {}", id()?)),
+            Self::Send | Self::SendJson => {
+                Ok(format!("AIDE {} 已受理原文；未等待会话执行结果。", id()?))
+            }
+            Self::Answer => Ok(format!("AIDE {} 已受理回答。", id()?)),
+            Self::Stop => Ok(format!("AIDE {} 已受理停止请求。", id()?)),
+            _ => serde_json::to_string_pretty(&result)
+                .map_err(|error| format!("AIDE 回执无法显示：{error}")),
+        }
+    }
 }
 
 fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> {
@@ -351,7 +496,7 @@ fn render_aide(value: &Value) -> Result<String, String> {
         .as_array()
         .ok_or("读取结果缺少 sessions")?;
     let total = value["total"].as_u64().ok_or("读取结果缺少 total")?;
-    let count = sessions.len().min(20);
+    let count = sessions.len().min(50);
     let mut text = format!("AIDE 会话：共 {total} 个，显示 {count} 个");
     for session in sessions.iter().take(count) {
         let id = plain(field(session, "session_id")?, 96);
@@ -365,6 +510,231 @@ fn render_aide(value: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn aide_session_lane_exercises_every_operation_against_a_mock() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let root =
+            std::env::temp_dir().join(format!("rumi-aide-lane-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&root).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(root);
+        let workspace = &fixture.0;
+        let data = workspace.join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(workspace.join("probe.txt"), "synthetic attachment").unwrap();
+        std::fs::write(
+            data.join("key.json"),
+            r#"{"token":"test","app_key":"test"}"#,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = json!({"aide":{
+            "url":format!("http://{}", listener.local_addr().unwrap()),
+            "workspace":"mock","tenant":"mock","portfolio":"mock",
+            "portfolio_version":"version","key_file":"key.json"
+        }});
+        std::fs::write(data.join(crate::config::CONFIG_FILE), config.to_string()).unwrap();
+
+        let server = tokio::spawn(async move {
+            let steps = [
+                "createSession",
+                "listWorkspaceSessions",
+                "listWorkspaceSessions",
+                "getChatMessageHistory",
+                "listWorkspaceSessions",
+                "getChatMessageHistory",
+                "upload",
+                "chat:prompt",
+                "listWorkspaceSessions",
+                "getChatMessageHistory",
+                "chat:answer",
+                "chat:interrupt",
+                "chat:interrupt",
+            ];
+            for (index, step) in steps.into_iter().enumerate() {
+                let (stream, _) = listener.accept().await.unwrap();
+                if step.starts_with("chat:") {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let frame = ws.next().await.unwrap().unwrap();
+                    let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert_eq!(request["payload"]["type"], step);
+                    assert_eq!(request["payload"]["payload"]["session_id"], "SES_123456");
+                    let items = &request["payload"]["payload"]["message_content"];
+                    match step {
+                        "chat:prompt" => assert_eq!(
+                            items[0]["payload"]["path"],
+                            "/mnt/nas/cloud_data/attachments/probe.txt"
+                        ),
+                        "chat:answer" => assert_eq!(
+                            items[0],
+                            json!({"type":"ai_question","question_id":"question-1","answer":"yes"})
+                        ),
+                        _ => {}
+                    }
+                    if index == 11 {
+                        ws.send(Message::Text(
+                            json!({"kind":"event","payload":{"type":"chat:state",
+                            "payload":{"session_id":"SES_123456","state":"STREAMING"}}})
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.close(None).await.unwrap();
+                    } else {
+                        ws.send(Message::Text(
+                            json!({"kind":"response","id":request["id"],
+                            "payload":{"success":true}})
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    continue;
+                }
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(
+                    line.starts_with(&format!(
+                        "POST /v3/max/orca/public/{}/{step}{}",
+                        if step == "upload" {
+                            "filesystem"
+                        } else {
+                            "session"
+                        },
+                        if step == "upload" { "?" } else { " " }
+                    )),
+                    "{line}"
+                );
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(("content-length", value)) =
+                        line.to_ascii_lowercase().split_once(':')
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let data = if step == "upload" {
+                    assert!(String::from_utf8(body)
+                        .unwrap()
+                        .contains("synthetic attachment"));
+                    json!({"fileId":"file-1","path":"cloud_data/attachments/probe.txt"})
+                } else {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    match step {
+                        "createSession" => {
+                            assert_eq!(request["request"]["title"], "Synthetic probe");
+                            json!({"sessionId":"SES_123456"})
+                        }
+                        "listWorkspaceSessions" => {
+                            if index == 1 {
+                                assert_eq!(request["request"]["page"], 2);
+                                assert_eq!(request["request"]["size"], 1);
+                            } else {
+                                assert_eq!(request["request"]["sessionIds"], json!(["SES_123456"]));
+                            }
+                            json!({"total":1,"sessions":[{"sessionId":"SES_123456","status":"AWAITING_INPUT","title":"Synthetic probe"}]})
+                        }
+                        "getChatMessageHistory" => {
+                            assert_eq!(request["request"]["sessionId"], "SES_123456");
+                            if index == 5 {
+                                assert_eq!(request["request"]["page"], 2);
+                                assert_eq!(request["request"]["size"], 10);
+                            }
+                            json!({"total":1,"messages":[{"type":"ai_question","timestamp":2,"questions":[
+                                {"id":"question-1","question":"Continue?","options":[{"label":"Continue","value":"yes"}]}
+                            ]}]})
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                let response = json!({"success":true,"data":data}).to_string();
+                stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+
+        let owner = Grants {
+            workspace_owner: true,
+            ..Grants::default()
+        };
+        let run = async |text, grants| {
+            direct(text)
+                .unwrap()
+                .run(&data, Scope::Dm, "owner", None, grants, workspace)
+                .await
+        };
+        assert!(run("!rumi aide stop SES_123456", Grants::default())
+            .await
+            .unwrap_err()
+            .contains("工作区主人"));
+        assert!(run(
+            "!rumi aide send-json {\"magic_link\":\"ws://example.invalid\",\"text\":\"probe\"}",
+            owner
+        )
+        .await
+        .unwrap_err()
+        .contains("SES_"));
+        let card = TaskRecord {
+            id: rumi_core::protocol::nid(),
+            ..Default::default()
+        };
+        crate::ledger::task::save(&data, &card).unwrap();
+        crate::ledger::task::bind_aide_execution(&data, &card.id, "SES_999999").unwrap();
+        assert!(run("!rumi aide stop SES_999999", owner)
+            .await
+            .unwrap_err()
+            .contains(&card.id));
+        for (command, expected) in [
+            ("/aide create Synthetic probe", "已创建会话 SES_123456"),
+            (
+                "/aide list 2 1",
+                "SES_123456 · AWAITING_INPUT · Synthetic probe",
+            ),
+            ("!rumi aide get SES_123456", "effective_state"),
+            ("!rumi aide history SES_123456 2 10", "\"page\": 2"),
+            (
+                "!rumi aide upload probe.txt",
+                "/mnt/nas/cloud_data/attachments/probe.txt",
+            ),
+            (
+                r#"!rumi aide send-json {"session_id":"SES_123456","attachments":[{"type":"file","path":"/mnt/nas/cloud_data/attachments/probe.txt"}]}"#,
+                "已受理原文",
+            ),
+            ("!rumi aide answer SES_123456 Continue", "已受理回答"),
+        ] {
+            let receipt =
+                tokio::time::timeout(std::time::Duration::from_secs(8), run(command, owner))
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{command}: {error}"));
+            assert!(receipt.contains(expected), "{command}: {receipt}");
+        }
+        let stop = "!rumi aide stop SES_123456";
+        assert!(run(stop, owner).await.unwrap_err().contains("未确认送达"));
+        assert!(run(stop, owner).await.unwrap().contains("已受理停止请求"));
+        server.await.unwrap();
+    }
 
     #[test]
     fn quoted_commands_cannot_be_replayed_as_commands() {
@@ -480,5 +850,4 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
-
 }

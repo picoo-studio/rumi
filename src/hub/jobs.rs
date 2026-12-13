@@ -308,6 +308,16 @@ pub(super) fn is_direct_session_read(job: &Job) -> bool {
     direct_session_operation(job).is_some_and(|operation| !operation.is_write())
 }
 
+pub(super) fn private_chat_tag(job: &Job) -> &'static str {
+    if job.scope == Scope::Dm
+        && direct_session_operation(job).is_some_and(|route| route.private_chat())
+    {
+        rumi_core::protocol::TAG_AIDE_CHAT
+    } else {
+        ""
+    }
+}
+
 pub(super) fn is_transient_direct_read(data: &Path, job: &Job) -> bool {
     is_direct_session_read(job) && interactive(data, job)
 }
@@ -833,7 +843,7 @@ impl Inner {
             ts: now_ms(),
             gateway_diag: None,
             details: None,
-            tag: String::new(),
+            tag: private_chat_tag(job).into(),
             task_id: String::new(),
         }
     }
@@ -925,8 +935,11 @@ impl Inner {
                 let operation = route.operation();
                 let workspace = crate::agent::llm::cwd();
                 let (route_kind, action, failure) = match route {
-                    super::session_route::Direct::AideReply(_) => {
-                        ("direct_write", "回复 AIDE", "AIDE 回复未确认")
+                    super::session_route::Direct::Aide(_, _) if route.is_write() => {
+                        ("direct_write", "操作 AIDE", "AIDE 操作失败")
+                    }
+                    super::session_route::Direct::Aide(_, _) => {
+                        ("direct_read", "查询 AIDE", "AIDE 查询失败")
                     }
                     super::session_route::Direct::Replace(_) => {
                         ("direct_write", "替换文件", "替换失败")
@@ -939,8 +952,8 @@ impl Inner {
                 let (phase, text) = tokio::select! {
                     biased;
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                        let message = if matches!(route, super::session_route::Direct::AideReply(_)) {
-                            "已停止等待 AIDE 回执；请先查原会话，勿直接重发"
+                        let message = if route.private_chat() && route.is_write() {
+                            "已停止等待 AIDE 回执；请先核对 AIDE 状态，勿直接重试"
                         } else {
                             STOPPED
                         };
@@ -1336,8 +1349,13 @@ impl Inner {
                         )
             })
             .max_by_key(|job| job.accepted_ms)
-            .map(|job| crate::ledger::task::owner(&self.data, &job.id).unwrap_or(job.id.clone()));
-        if duplicate.is_some() {
+            .map(|job| {
+                (
+                    crate::ledger::task::owner(&self.data, &job.id).unwrap_or(job.id.clone()),
+                    private_chat_tag(job),
+                )
+            });
+        if let Some((_, tag)) = &duplicate {
             // A rejected submission is not an alias or continuation of the existing job.
             self.publish(
                 ServerMsg::Prog {
@@ -1351,7 +1369,7 @@ impl Inner {
                     ts: now_ms(),
                     gateway_diag: None,
                     details: None,
-                    tag: String::new(),
+                    tag: (*tag).into(),
                     task_id: String::new(),
                 },
                 None,
@@ -1360,7 +1378,7 @@ impl Inner {
                 None,
             );
         }
-        duplicate
+        duplicate.map(|(id, _)| id)
     }
 
     pub(super) fn relay_prog(&mut self, msg: &ServerMsg, watch: Option<&str>) {
@@ -3863,7 +3881,7 @@ impl Inner {
     /// 卡号有就带上（通知行靠它取卡名）；没有卡的维护类 job 也照样标成结果行。
     fn result_marker(&self, job: &Job) -> (String, String) {
         if !(job.task || job.managed) {
-            return (String::new(), String::new());
+            return (private_chat_tag(job).into(), String::new());
         }
         let card = crate::ledger::task::owner(&self.data, &job.id).unwrap_or_default();
         (rumi_core::protocol::TAG_RESULT.to_string(), card)

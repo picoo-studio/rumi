@@ -32,13 +32,17 @@ impl Client {
         &self,
         workspace_root: &Path,
         local_path: &Path,
+        private_data: Option<&Path>,
     ) -> Result<UploadReceipt, Error> {
         let root = workspace_root.to_path_buf();
         let local = local_path.to_path_buf();
         let key = self.config.key_file.clone();
-        let (filename, data) = tokio::task::spawn_blocking(move || read_file(&root, &local, &key))
-            .await
-            .map_err(|_| Error::Rejected("读取附件的任务异常退出".into()))??;
+        let private_data = private_data.map(Path::to_path_buf);
+        let (filename, data) = tokio::task::spawn_blocking(move || {
+            read_file(&root, &local, &key, private_data.as_deref())
+        })
+        .await
+        .map_err(|_| Error::Rejected("读取附件的任务异常退出".into()))??;
         let bytes = data.len();
         let remote_name: String = filename
             .chars()
@@ -103,7 +107,12 @@ impl Client {
     }
 }
 
-fn read_file(root: &Path, local: &Path, key_file: &Path) -> Result<(String, Vec<u8>), Error> {
+fn read_file(
+    root: &Path,
+    local: &Path,
+    key_file: &Path,
+    private_data: Option<&Path>,
+) -> Result<(String, Vec<u8>), Error> {
     let root = root
         .canonicalize()
         .map_err(|_| Error::InvalidRequest("无法解析当前工作目录"))?;
@@ -114,6 +123,14 @@ fn read_file(root: &Path, local: &Path, key_file: &Path) -> Result<(String, Vec<
     let relative = path
         .strip_prefix(&root)
         .map_err(|_| Error::InvalidRequest("只能上传当前工作目录内的文件"))?;
+    if let Some(private_data) = private_data {
+        let private_data = private_data
+            .canonicalize()
+            .map_err(|_| Error::InvalidRequest("无法解析 Rumi 数据目录"))?;
+        if path.starts_with(private_data) {
+            return Err(Error::InvalidRequest("不能上传 Rumi 数据目录内的文件"));
+        }
+    }
     if relative
         .iter()
         .any(|part| part.to_string_lossy().starts_with('.'))
@@ -249,7 +266,7 @@ mod tests {
         )
         .unwrap();
         let receipt = client
-            .upload_attachment(&fixture.0, Path::new("report.txt"))
+            .upload_attachment(&fixture.0, Path::new("report.txt"), None)
             .await
             .unwrap();
         server.await.unwrap();
@@ -279,13 +296,18 @@ mod tests {
         let out = outside.0.join("elsewhere.txt");
         for path in [&credentials, &hidden, &out] {
             std::fs::write(path, b"fixture").unwrap();
-            assert!(read_file(&workspace.0, path, &credentials).is_err());
+            assert!(read_file(&workspace.0, path, &credentials, None).is_err());
         }
         let large = workspace.0.join("large");
         std::fs::File::create(&large)
             .unwrap()
             .set_len(MAX_UPLOAD_BYTES + 1)
             .unwrap();
-        assert!(read_file(&workspace.0, &large, &credentials).is_err());
+        assert!(read_file(&workspace.0, &large, &credentials, None).is_err());
+        let data = workspace.0.join("rumi-data");
+        std::fs::create_dir(&data).unwrap();
+        let private = data.join("history.json");
+        std::fs::write(&private, "private data").unwrap();
+        assert!(read_file(&workspace.0, &private, &credentials, Some(&data)).is_err());
     }
 }

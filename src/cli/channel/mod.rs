@@ -1,4 +1,4 @@
-mod aide;
+use crate::integrations::aide::channel as aide;
 mod cron;
 
 use serde::Deserialize;

@@ -593,7 +593,9 @@ macOS/Linux 上，Hub 启动时找到 Rumi 主仓库，会把运行目录 `bots/
 - 建卡时在原有 `dispatch.input` / `dispatch.output` 旁设置 `"executor":"aide"`。该卡由配置了 AIDE 的 runner 执行，不调用本地模型。runner 创建会话后等 Hub 落盘确认才首发；续跑复用登记的执行会话，仅在本机缺少发送记录时重建并改绑。远端执行需要 Hub 和 runner 均升级。
 - 关联资料会话只登记会话、结论和文档坐标，不会把它切成新卡的执行会话，也不会发送消息。结果仍由 Hub 按任务验收规则处理；Rumi 的任务确认在原卡回答。
 - 人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡。任务 runner 不自动上传本地附件、不接受内联图片；请提供 AIDE 工作区资料坐标。AIDE 自己的待确认项不会自动转成 Rumi 任务确认；它和远端停止仍由人工通道处理。
-- 只回原会话、不派新任务时，工作区主人可私信 Rumi `!rumi aide-reply SES_<会话号> <原文>`。普通聊天确认不会触发发送。命令只发到该未挂卡会话，等待受理回执，不调用模型、不建卡、不等待预览等后续结果。挂卡会话或 AIDE 的结构化追问仍在 Ruminations 原处回复。未确认受理时先查原会话，不重复发送。
+- 在 Rumi 当前聊天框输入 `/aide` 看用法，不用切换页面。`/aide list [页 [条数]]`、`/aide get SES_<会话号>`、`/aide history SES_<会话号> [页 [条数]]` 直接查询；命令和回执只回给发起人，仍受会话读权限控制。
+- 工作区主人可用同一前缀执行 `create <标题>`、`send SES_<会话号> <原文>`、`answer SES_<会话号> <选项>`、`stop SES_<会话号>`。原 `!rumi aide-reply` 仍可用。命令不调用模型、不建卡，只等受理回执；普通聊天不会写入。挂卡会话的发信、答题和停止留在 Ruminations 原任务。未确认受理时先查原会话，不要直接重发。
+- `/aide upload <Hub 工作区相对路径>` 上传后返回 `attachment`；粘贴到 `/aide send-json {"session_id":"SES_123456","attachments":[...],"text":"请看附件"}`（用回执里的附件对象替换 `...`）。上传的是 Hub 上的文件，不是聊天客户端本地文件；附件命令不接受浏览器链接或会话传输凭据。
 - `upload` 接收 `local_path`，把 Rumi 当前工作目录内的普通文件上传到已配置的 AIDE 工作区，不发消息。上限 20 MiB，不接受隐藏路径；回执包含 `attachment`、`bytes` 和服务端返回的 `file_id`（若有），把 `attachment` 放入 `send.attachments` 即可。
 - `send` 的 `attachments` 可传 `{"type":"file","path":"docs/report.csv"}`（AIDE 工作区已有文件）或 `{"type":"image","url":"https://example.com/preview.png"}`（AIDE 可访问的图片），可省略 `text`。这不会上传本机文件。
 - `get` / `history` 在事件里返回 `attachments`；最新回复的文件引用另见 `get.last_ai_attachments`，不受正文截断影响。

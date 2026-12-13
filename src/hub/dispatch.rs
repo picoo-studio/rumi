@@ -1367,7 +1367,11 @@ impl Inner {
                 images,
                 id,
             } => {
-                let error = if images.is_empty() {
+                let aide_command =
+                    super::session_route::direct(&text).is_some_and(|route| route.private_chat());
+                let error = if aide_command {
+                    Some("AIDE 命令不接受输入框图片；请用 upload 和 send-json".into())
+                } else if images.is_empty() {
                     Some("没有图片".to_string())
                 } else if to.is_some() && runner.is_some() {
                     Some("私信图片不能指定其他执行者".to_string())
@@ -1399,6 +1403,14 @@ impl Inner {
                     }
                 };
                 (msg, images)
+            }
+            ClientMsg::Say { text, ask: true, id, .. }
+                if super::session_route::direct(&text).is_some_and(|route| route.private_chat()) =>
+            {
+                (
+                    ClientMsg::Dm { to: RUMI.into(), text, ask: true, id },
+                    Vec::new(),
+                )
             }
             msg => (msg, Vec::new()),
         };
@@ -1850,7 +1862,10 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                if !self.live(&to) {
+                let local_aide = ask
+                    && to == RUMI
+                    && super::session_route::direct(&text).is_some_and(|route| route.private_chat());
+                if !local_aide && !self.live(&to) {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -1861,7 +1876,12 @@ impl Inner {
                 }
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
-                let tag = self.source_tag(&who).to_string();
+                let tag = if local_aide {
+                    rumi_core::protocol::TAG_AIDE_CHAT
+                } else {
+                    self.source_tag(&who)
+                }
+                .to_string();
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,
@@ -3399,7 +3419,7 @@ mod relay_record_tests {
         });
         for (scope, asker, text, phase, expected) in [
             (Scope::Room, "smc", command.as_str(), Phase::Error, "私信"),
-            (Scope::Dm, "other", command.as_str(), Phase::Error, "私信"),
+            (Scope::Dm, "other", command.as_str(), Phase::Error, "工作区主人"),
             (
                 Scope::Dm,
                 "smc",
@@ -3429,19 +3449,33 @@ mod relay_record_tests {
                 "未确认送达",
             ),
         ] {
-            let id = inner
-                .assign_checked(
-                    RUMI,
-                    scope,
-                    asker,
-                    (scope == Scope::Dm).then(|| RUMI.into()),
-                    text.into(),
-                    AskFlags {
-                        chat: true,
-                        ..AskFlags::task(None)
-                    },
-                )
-                .unwrap();
+            let room_before = inner.room.len();
+            let id = if phase == Phase::Done {
+                inner.on_client("smc", room_ask("send-from-chat", text));
+                let job = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.text == text && job.life == Life::Queued)
+                    .expect("chat input should queue the AIDE command");
+                assert_eq!(job.scope, Scope::Dm);
+                assert_eq!(job.to.as_deref(), Some(RUMI));
+                assert_eq!(inner.room.len(), room_before);
+                job.id.clone()
+            } else {
+                inner
+                    .assign_checked(
+                        RUMI,
+                        scope,
+                        asker,
+                        (scope == Scope::Dm).then(|| RUMI.into()),
+                        text.into(),
+                        AskFlags {
+                            chat: true,
+                            ..AskFlags::task(None)
+                        },
+                    )
+                    .unwrap()
+            };
             inner.launch(&id);
             let result = direct_terminal_with_timeout(
                 &mut inner,
@@ -3452,6 +3486,17 @@ mod relay_record_tests {
             assert_eq!(result.0, phase, "{text}: {}", result.1);
             assert!(result.1.contains(expected), "{}", result.1);
             assert!(crate::ledger::task::owner(&inner.data, &id).is_none());
+            if phase == Phase::Done {
+                assert_eq!(inner.room.len(), room_before);
+                assert!(inner.task_pool("other").turns.iter().all(|turn| turn.job_id != id));
+                let dm = &inner.dms[&super::super::util::pair("smc", RUMI)];
+                assert!(dm.iter().any(|entry| matches!(entry,
+                    Hist::Msg { text, tag, .. } if text == &command && tag == rumi_core::protocol::TAG_AIDE_CHAT
+                )));
+                assert!(dm.iter().any(|entry| matches!(entry,
+                    Hist::Prog { job_id, tag, .. } if job_id == &id && tag == rumi_core::protocol::TAG_AIDE_CHAT
+                )));
+            }
         }
         inner.on_client("smc", room_ask("aide-draft", "你觉得应该怎么回复？"));
         let draft_job_id = inner.jobs.keys().next().unwrap().clone();

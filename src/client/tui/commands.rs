@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
+    Aide,
     Name,
     Hub,
     Tasks,
@@ -22,6 +23,7 @@ pub(super) enum Command {
 type CommandEntry = (Command, &'static [&'static str], &'static str, bool);
 
 pub(super) const COMMANDS: &[CommandEntry] = &[
+    (Command::Aide, &["aide"], "启动、查询或回复 AIDE 会话", true),
     (Command::Name, &["name", "名称"], "起名或改名", true),
     (Command::Hub, &["hub"], "列候选或切 hub", true),
     (Command::Tasks, &["tasks"], "切换任务／笔记／定时页", false),
@@ -246,6 +248,7 @@ pub(super) fn handle_cmd(
             return false;
         };
         match command {
+            Command::Aide => send_aide(ui, text, net_tx),
             Command::Tasks => {
                 tasks::toggle(ui);
                 if !request_task_pages(net_tx) {
@@ -319,6 +322,10 @@ pub(super) fn handle_cmd(
         restore_draft(ui, text);
         return false;
     }
+    if crate::integrations::aide::channel::is_session_command(text) {
+        send_aide(ui, text, net_tx);
+        return false;
+    }
     if let Some(route) = agent_route(ui, text) {
         match route {
             AgentRoute::Bad(msg) => {
@@ -333,6 +340,12 @@ pub(super) fn handle_cmd(
     }
     send_chat(ui, text, net_tx, Some(RUMI));
     false
+}
+
+fn send_aide(ui: &mut UiState, text: &str, net_tx: Option<&mpsc::Sender<ClientMsg>>) {
+    let id = super::activity::message_id();
+    let ok = send_ask(net_tx.filter(|_| !ui.name.is_empty()), text, Some(RUMI), &id);
+    sent(ui, text, ok, id);
 }
 
 pub(super) fn restore_draft(ui: &mut UiState, text: &str) {

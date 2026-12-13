@@ -256,10 +256,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             tag,
             task_id,
         } => {
+            let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             if from == ui.name {
                 if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
                     ui.pending_send.remove(i);
-                    super::activity::acknowledged(ui, &id, scope);
+                    super::activity::acknowledged(ui, &id, scope, peer.clone());
                     super::activity::sync_submission(ui);
                 }
             }
@@ -271,14 +272,13 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 bubble.text = text;
                 bubble.ts = ts;
                 bubble.scope = scope;
-                bubble.peer = dm_peer(&ui.name, scope, &from, to.as_deref());
+                bubble.peer = peer;
                 if !tag.is_empty() {
                     bubble.tag = tag;
                 }
                 bubble.task_id = task_id;
                 return;
             }
-            let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             // 人说的话不按正文前缀归类；旧记录里来源不是人名的，才算 bot 间通知。
             let tag = if tag.is_empty() && !rumi_core::protocol::valid_name(&from) {
                 rumi_core::protocol::TAG_BOT.to_string()
@@ -688,5 +688,5 @@ pub(super) fn dm_peer(me: &str, scope: Scope, from: &str, to: Option<&str>) -> O
 }
 
 pub(super) fn visible(b: &Bubble) -> bool {
-    b.scope == Scope::Room
+    b.scope == Scope::Room || b.tag == rumi_core::protocol::TAG_AIDE_CHAT
 }

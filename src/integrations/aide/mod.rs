@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+pub(crate) mod channel;
 mod read;
 pub(crate) use read::collect;
 pub(crate) mod task_session;
@@ -815,6 +816,7 @@ impl Client {
             &frame.to_string(),
             &request_id,
             session_id.as_deref(),
+            kind,
         )
         .await?;
         Ok(())
@@ -1423,6 +1425,7 @@ async fn websocket_send_text(
     text: &str,
     request_id: &str,
     session_id: Option<&str>,
+    request_kind: &str,
 ) -> Result<(), Error> {
     let (mut ws, _) = if url.scheme() == "wss" {
         crate::init_rustls_crypto_provider();
@@ -1511,7 +1514,7 @@ async fn websocket_send_text(
                     }
                     continue;
                 }
-                if session_accepted_by_event(&value, session_id) {
+                if session_accepted_by_event(&value, session_id, request_kind) {
                     break true;
                 }
             }
@@ -1690,7 +1693,7 @@ fn is_workspace_access_error(code: &str, msg: &str) -> bool {
         || msg.contains("不属于该工作空间")
 }
 
-fn session_accepted_by_event(value: &Value, session_id: Option<&str>) -> bool {
+fn session_accepted_by_event(value: &Value, session_id: Option<&str>, request_kind: &str) -> bool {
     let Some(session_id) = session_id.filter(|value| !value.is_empty()) else {
         return false;
     };
@@ -1698,16 +1701,17 @@ fn session_accepted_by_event(value: &Value, session_id: Option<&str>) -> bool {
         return false;
     }
     let payload = &value["payload"];
-    match payload["type"].as_str().unwrap_or_default() {
-        "chat:msg" => event_items(payload)
+    match (request_kind, payload["type"].as_str()) {
+        ("chat:prompt", Some("chat:msg")) => event_items(payload)
             .iter()
             .any(|item| item_session_matches(item, session_id)),
-        "chat:state" => event_items(payload).iter().any(|item| {
+        ("chat:prompt", Some("chat:state")) => event_items(payload).iter().any(|item| {
             item_session_matches(item, session_id)
-                && item["state"]
-                    .as_str()
-                    .is_some_and(|state| state == "STREAMING")
+                && item["state"] == "STREAMING"
         }),
+        ("chat:interrupt", Some("chat:state")) => event_items(payload)
+            .iter()
+            .any(|item| item_session_matches(item, session_id) && item["state"] == "STOPPED"),
         _ => false,
     }
 }

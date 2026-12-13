@@ -56,9 +56,11 @@ pub(super) fn sending(ui: &mut UiState, text: &str, id: &str) {
     });
 }
 
-pub(super) fn acknowledged(ui: &mut UiState, id: &str, scope: Scope) {
+pub(super) fn acknowledged(ui: &mut UiState, id: &str, scope: Scope, peer: Option<String>) {
     if let Some(submission) = &mut ui.progress.submission {
-        if submission.local_id == id && submission.scope == scope {
+        if submission.local_id == id {
+            submission.scope = scope;
+            submission.peer = peer;
             submission.id = Some(id.into());
         }
     }

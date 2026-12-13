@@ -323,7 +323,7 @@ impl Inner {
                 tool_actions: Vec::new(),
                 card_status: None,
                 gateway_diag: None,
-                tag: String::new(),
+                tag: super::jobs::private_chat_tag(job).into(),
                 task_id: String::new(),
             };
             if job.scope == Scope::Room {

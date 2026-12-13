@@ -2064,6 +2064,65 @@ mod tests {
     }
 
     #[test]
+    fn aide_chat_shows_its_private_command_and_receipt_without_showing_other_dms() {
+        use super::super::{commands, net_apply};
+        use rumi_core::protocol::TAG_AIDE_CHAT;
+
+        let mut ui = ui();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let command = "/aide send SES_123456  @reviewer please check  ";
+        commands::handle_cmd(&mut ui, command, Some(&tx), &mut None);
+        let ClientMsg::Say { text, ask: true, id, .. } = rx.try_recv().unwrap() else {
+            panic!("expected direct AIDE submission");
+        };
+        assert_eq!(text, command);
+        for (id, from, to, text, tag) in [
+            (id, "mac", RUMI, text, TAG_AIDE_CHAT),
+            ("unrelated".into(), "someone", "mac", "hidden-dm".into(), ""),
+        ] {
+            net_apply::apply_server(
+                &mut ui,
+                ServerMsg::Msg {
+                    id,
+                    scope: Scope::Dm,
+                    from: from.into(),
+                    to: Some(to.into()),
+                    text,
+                    ts: TS,
+                    tag: tag.into(),
+                    task_id: String::new(),
+                },
+            );
+        }
+        net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "aide-job".into(),
+                scope: Scope::Dm,
+                asker: "mac".into(),
+                runner: RUMI.into(),
+                to: Some(RUMI.into()),
+                phase: Phase::Done,
+                text: "AIDE receipt probe".into(),
+                ts: TS + 1,
+                gateway_diag: None,
+                details: None,
+                tag: TAG_AIDE_CHAT.into(),
+                task_id: String::new(),
+            },
+        );
+        let rendered = layout(&ui, 100)
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.body))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("/aide send SES_123456"));
+        assert!(rendered.contains("AIDE receipt probe"));
+        assert!(!rendered.contains("hidden-dm"));
+    }
+
+    #[test]
     fn turn_details_stay_folded_and_separate_in_live_and_replayed_turns() {
         use rumi_core::protocol::{Hist, TurnDetails, TurnStats};
 

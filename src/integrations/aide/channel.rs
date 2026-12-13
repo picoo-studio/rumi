@@ -1,7 +1,9 @@
+use std::{path::Path, time::Duration};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::integrations::aide::{Client, Config, PromptAttachment};
+use super::{is_session_id, Client, Config, PromptAttachment};
 use crate::prompts::aide::{
     ANSWERED_STAGE, CREATED_STAGE, GET_AWAITING_STAGE, GET_FINAL_WITHOUT_MESSAGE_STAGE,
     GET_FINAL_WITH_MESSAGE_STAGE, GET_RUNNING_STAGE, SENT_STAGE, STOPPED_STAGE,
@@ -59,24 +61,100 @@ pub(crate) enum Action {
     },
 }
 
-pub(super) async fn call(args: Value, data: &std::path::Path) -> Result<Value, String> {
+pub(crate) fn is_session_command(text: &str) -> bool {
+    let text = text.trim_start();
+    if let Some(command) = text.strip_prefix("!rumi ") {
+        matches!(command.split(' ').next(), Some("aide" | "aide-reply"))
+    } else {
+        text == "/aide" || text.starts_with("/aide ")
+    }
+}
+
+pub(crate) async fn call(args: Value, data: &Path) -> Result<Value, String> {
     let action: Action =
         serde_json::from_value(args).map_err(|error| format!("AIDE 通道参数无效：{error}"))?;
     let client = Config::load_from_dir(data)
-        .and_then(|config| Client::new(config, std::time::Duration::from_secs(30)))
+        .and_then(|config| Client::new(config, Duration::from_secs(30)))
         .map_err(|error| error.to_string())?;
-    execute(&client, action, Some(data))
+    execute(&client, action, data, None)
         .await
         .map_err(|error| error.to_string())
+}
+
+impl Action {
+    pub(crate) async fn run_in_session(
+        self,
+        data: &Path,
+        workspace: &Path,
+    ) -> Result<Value, String> {
+        let target = match &self {
+            Self::Send {
+                session_id,
+                magic_link,
+                ..
+            }
+            | Self::Answer {
+                session_id,
+                magic_link,
+                ..
+            } => Some((session_id, magic_link, None)),
+            Self::Stop {
+                session_id,
+                magic_link,
+            } => Some((session_id, magic_link, Some("stop"))),
+            _ => None,
+        };
+        if let Some((id, link, operation)) = target {
+            let id = id
+                .as_deref()
+                .filter(|id| link.is_none() && is_session_id(id))
+                .ok_or("请使用 SES_<会话号>，不要粘贴链接")?;
+            if let Some(operation) = operation {
+                refuse_interaction_if_bound(data, id, operation)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let timeout = Duration::from_secs(30);
+        let client = Config::load_from_dir(data)
+            .and_then(|config| Client::new(config, timeout))
+            .map_err(|error| error.to_string())?;
+        let delivery = target.is_some();
+        let read = matches!(
+            self,
+            Self::List { .. } | Self::Get { .. } | Self::History { .. }
+        );
+        let result = tokio::time::timeout(timeout, execute(&client, self, data, Some(workspace)))
+            .await
+            .map_err(|_| {
+                if delivery {
+                    "等待 AIDE 回执超时；请先查原会话，勿直接重发"
+                } else if read {
+                    "AIDE 查询超时"
+                } else {
+                    "等待 AIDE 回执超时；请先核对 AIDE 状态，勿直接重试写入"
+                }
+            })?;
+        result.map_err(|error| {
+            if delivery {
+                format!("未确认送达：{error}；请先查原会话，勿直接重发")
+            } else {
+                error.to_string()
+            }
+        })
+    }
 }
 
 async fn execute(
     client: &Client,
     action: Action,
-    data: Option<&std::path::Path>,
+    data: &Path,
+    session_workspace: Option<&Path>,
 ) -> Result<Value, crate::integrations::aide::Error> {
     match action {
         Action::List { page, size } => {
+            if session_workspace.is_some() {
+                return client.readonly_list_sessions(page, size).await;
+            }
             serde_json::to_value(client.list_workspace_sessions(page, size, None).await?)
                 .map_err(|_| crate::integrations::aide::Error::Response)
         }
@@ -97,17 +175,28 @@ async fn execute(
             Ok(body)
         }
         Action::Upload { local_path } => {
-            let cwd = std::env::current_dir().map_err(|_| {
-                crate::integrations::aide::Error::InvalidRequest("无法取得 Rumi 当前工作目录")
-            })?;
-            let receipt = client.upload_attachment(&cwd, &local_path).await?;
+            let cwd = match session_workspace {
+                Some(workspace) => workspace.to_path_buf(),
+                None => std::env::current_dir().map_err(|_| {
+                    crate::integrations::aide::Error::InvalidRequest("无法取得 Rumi 当前工作目录")
+                })?,
+            };
+            let receipt = client
+                .upload_attachment(&cwd, &local_path, session_workspace.map(|_| data))
+                .await?;
             serde_json::to_value(receipt).map_err(|_| crate::integrations::aide::Error::Response)
         }
         Action::History {
             session_id,
             page,
             size,
-        } => client.condensed_history(&session_id, page, size).await,
+        } => {
+            if session_workspace.is_some() {
+                client.readonly_history(&session_id, page, size).await
+            } else {
+                client.condensed_history(&session_id, page, size).await
+            }
+        }
         Action::Send {
             session_id,
             magic_link,
@@ -115,8 +204,11 @@ async fn execute(
             attachments,
         } => {
             if let Some(session_id) = non_empty(session_id.clone()) {
-                // 挂到任务的会话只放行第一条指令：我们这边还没发过消息，且本进程没放行过。
+                // 人工 CLI 可初始化挂卡会话；会话 lane 不代任务发信。
                 if let Some(task_id) = bound_task_or_refuse(data, &session_id, "send")? {
+                    if session_workspace.is_some() {
+                        return Err(bound_refusal(&task_id, "send"));
+                    }
                     let claim = FirstPromptClaim::take(&session_id)
                         .ok_or_else(|| bound_refusal(&task_id, "send"))?;
                     let sent = client.has_user_message(&session_id).await.map_err(|error| {
@@ -234,7 +326,7 @@ impl Drop for FirstPromptClaim {
 }
 
 fn refuse_interaction_if_bound(
-    data: Option<&std::path::Path>,
+    data: &Path,
     session_id: &str,
     action: &str,
 ) -> Result<(), crate::integrations::aide::Error> {
@@ -246,13 +338,10 @@ fn refuse_interaction_if_bound(
 
 /// 会话挂在哪个任务上；查不清时直接拒绝，避免误放行。
 fn bound_task_or_refuse(
-    data: Option<&std::path::Path>,
+    data: &Path,
     session_id: &str,
     action: &str,
 ) -> Result<Option<String>, crate::integrations::aide::Error> {
-    let Some(data) = data else {
-        return Ok(None);
-    };
     crate::ledger::task::aide_bound_task(data, session_id).map_err(|error| {
         crate::integrations::aide::Error::Rejected(format!(
             "无法确认 AIDE 会话是否已挂任务：{error}；拒绝 {action}，请在 Ruminations 确认任务关联状态"
@@ -262,7 +351,7 @@ fn bound_task_or_refuse(
 
 fn bound_refusal(task_id: &str, action: &str) -> crate::integrations::aide::Error {
     crate::integrations::aide::Error::Rejected(format!(
-        "AIDE 会话已挂到任务 {task_id}，不能用 {action}；任务待确认项和 AIDE 追问请由用户在 Ruminations 回复"
+        "AIDE 会话已挂到任务 {task_id}，不能用 {action}；请在 Ruminations 的原任务中操作"
     ))
 }
 
