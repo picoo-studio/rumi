@@ -873,8 +873,12 @@ impl Inner {
         let review = job.receipt_review.clone();
         let operation = direct_session_operation(job);
         let direct = operation.is_some();
-        let can_edit = self.edit_granted(&asker, &runner);
-        let copilot_tasks = if matches!(operation, Some(super::session_route::Direct::CopilotTasks)) {
+        let grants = super::session_route::Grants {
+            can_edit: self.edit_granted(&asker, &runner),
+            workspace_owner: self.is_workspace_owner(&asker),
+        };
+        let copilot_tasks = if matches!(operation, Some(super::session_route::Direct::CopilotTasks))
+        {
             super::session_route::visible_copilot_tasks(self, scope, &asker)
         } else {
             Vec::new()
@@ -906,7 +910,7 @@ impl Inner {
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
                         (Phase::Error, STOPPED.into())
                     }
-                    result = route.run(&data, scope, &asker, &copilot_tasks, can_edit, &workspace) => match result {
+                    result = route.run(&data, scope, &asker, &copilot_tasks, grants, &workspace) => match result {
                         Ok(text) => (Phase::Done, text),
                         Err(error) => (Phase::Error, format!("{failure}：{error}")),
                     }

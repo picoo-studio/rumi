@@ -309,6 +309,15 @@ Rumi 会话里的单独卡号、`查卡 <卡号>`、`<卡号> 看看这个` 和 
 
 有 Hub 编辑授权的用户可私信 Rumi：``替换文件 `docs/example.md` 中的 `原文` 改成 `新文` ``。会话策略必须允许 `edit`，Hub 必须从目标 Git 工作区根目录启动。只替换已有普通文件中唯一匹配的单行文本，不经模型、不建卡；隐藏路径、软链接和 Rumi 数据目录不能编辑。失败直接返回原因，不自动派单。提交、推送、命令和外部写入不走这条路径。
 
+**接入只读脚本（macOS/Linux）**：把以下示例保存为 Hub 数据目录中的 `integrations/read/health`（默认 `~/.rumi/integrations/read/health`），设为可执行（`chmod +x`）。工作空间主人在 Rumi 私信发 `查执行器 health` 即可；不重启、不建卡、不调用模型。
+
+```sh
+#!/bin/sh
+printf '%s\n' '{"text":"服务正常"}'
+```
+
+脚本不接收聊天内容、参数或 stdin；stdout 只返回一个含非空 `text` 的 JSON 对象，最多 16 KiB、限时 5 秒。沿用 `rumi_executor` 会话白名单。脚本由 Hub 用户执行，不是沙箱，只安装可信且确实只读的脚本；目前不支持接单或写操作。
+
 可选配置 `model_routing.classifier_shadow`，用独立的本机模型做旁路评估，主网关不变：
 
 ```json

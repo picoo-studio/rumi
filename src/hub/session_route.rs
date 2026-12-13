@@ -20,12 +20,28 @@ pub(super) enum Direct<'a> {
     AideSessions,
     CopilotTasks,
     Replace(&'a str),
+    Script(&'a str),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Grants {
+    pub(super) can_edit: bool,
+    pub(super) workspace_owner: bool,
 }
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     let text = text.trim();
     if let Some(args) = text.strip_prefix("替换文件 ") {
         return Some(Direct::Replace(args));
+    }
+    if text == "查执行器" {
+        return Some(Direct::Script(""));
+    }
+    if let Some(name) = text
+        .strip_prefix("查执行器")
+        .filter(|name| name.starts_with(char::is_whitespace))
+    {
+        return Some(Direct::Script(name.trim()));
     }
     if text.lines().count() != 1 {
         return None;
@@ -78,6 +94,7 @@ impl Direct<'_> {
             Self::AideSessions => "list",
             Self::CopilotTasks => "copilot_sessions",
             Self::Replace(_) => "edit",
+            Self::Script(_) => "script",
         }
     }
 
@@ -91,7 +108,7 @@ impl Direct<'_> {
         scope: Scope,
         asker: &str,
         copilot_tasks: &[CopilotTask],
-        can_edit: bool,
+        grants: Grants,
         workspace: &Path,
     ) -> Result<String, String> {
         let access =
@@ -113,7 +130,7 @@ impl Direct<'_> {
             }
             Self::Replace(args) => {
                 use crate::security::perm::{self, Lane};
-                if scope != Scope::Dm || !can_edit {
+                if scope != Scope::Dm || !grants.can_edit {
                     return Err("直接替换只接受有编辑授权的私信".into());
                 }
                 let policy = perm::load(Some(data), Lane::Session);
@@ -123,6 +140,13 @@ impl Direct<'_> {
                     return Err(reason);
                 }
                 replace_file(workspace, data, args)
+            }
+            Self::Script(name) => {
+                if scope != Scope::Dm || !grants.workspace_owner {
+                    return Err("只读脚本仅可由工作空间主人在私信中查询".into());
+                }
+                executor_read::ensure_session_read_allowed(data)?;
+                crate::integrations::read_script::run(data, name).await
             }
         }
     }
@@ -412,16 +436,20 @@ mod tests {
         let file = root.join("file.txt");
         std::fs::write(&file, "中文标题\r\n重复重复\r\n").unwrap();
         let route = direct("替换文件 `file.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
-        for (scope, grant) in [(Scope::Room, true), (Scope::Dm, false)] {
+        let edit = Grants {
+            can_edit: true,
+            ..Default::default()
+        };
+        for (scope, grants) in [(Scope::Room, edit), (Scope::Dm, Grants::default())] {
             assert!(route
-                .run(&data, scope, "editor", &[], grant, &root)
+                .run(&data, scope, "editor", &[], grants, &root)
                 .await
                 .is_err());
         }
         let policy = data.join(crate::config::CONFIG_FILE);
         std::fs::write(&policy, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
         assert!(route
-            .run(&data, Scope::Dm, "editor", &[], true, &root)
+            .run(&data, Scope::Dm, "editor", &[], edit, &root)
             .await
             .is_err());
         assert_eq!(
@@ -440,7 +468,7 @@ mod tests {
             let route = direct(input).unwrap();
             assert!(
                 route
-                    .run(&data, Scope::Dm, "editor", &[], true, &root)
+                    .run(&data, Scope::Dm, "editor", &[], edit, &root)
                     .await
                     .is_err(),
                 "{input}"
@@ -455,7 +483,7 @@ mod tests {
             std::os::unix::fs::symlink(&file, root.join("link.txt")).unwrap();
             let link = direct("替换文件 `link.txt` 中的 `中文标题` 改成 `新标题`").unwrap();
             assert!(link
-                .run(&data, Scope::Dm, "editor", &[], true, &root)
+                .run(&data, Scope::Dm, "editor", &[], edit, &root)
                 .await
                 .is_err());
         }
@@ -464,7 +492,7 @@ mod tests {
             "中文标题\r\n重复重复\r\n"
         );
         let receipt = route
-            .run(&data, Scope::Dm, "editor", &[], true, &root)
+            .run(&data, Scope::Dm, "editor", &[], edit, &root)
             .await
             .unwrap();
         assert!(receipt.contains("file.txt"));

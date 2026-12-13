@@ -3204,6 +3204,31 @@ mod relay_record_tests {
         job.id.clone()
     }
 
+    async fn direct_terminal(
+        inner: &mut Inner,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
+    ) -> (Phase, String) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let event = rx.recv().await.unwrap();
+                let report = match &event {
+                    super::super::types::LocalJobEvent::Prog { phase, text, .. }
+                        if matches!(phase, Phase::Done | Phase::Error) =>
+                    {
+                        Some((*phase, text.clone()))
+                    }
+                    _ => None,
+                };
+                inner.on_local_job_event(event);
+                if let Some(report) = report {
+                    break report;
+                }
+            }
+        })
+        .await
+        .expect("direct read returned without a model")
+    }
+
     #[tokio::test]
     async fn direct_session_actions_return_from_the_hub_without_creating_a_card() {
         use crate::ledger::task::{self, TaskRecord, TaskSource};
@@ -3271,30 +3296,61 @@ mod relay_record_tests {
                 )
                 .unwrap();
             inner.launch(&id);
-            let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                loop {
-                    let event = rx.recv().await.unwrap();
-                    let report = match &event {
-                        super::super::types::LocalJobEvent::Prog { phase, text, .. }
-                            if matches!(phase, Phase::Done | Phase::Error) =>
-                        {
-                            Some((*phase, text.clone()))
-                        }
-                        _ => None,
-                    };
-                    inner.on_local_job_event(event);
-                    if let Some(report) = report {
-                        break report;
-                    }
-                }
-            })
-            .await
-            .expect("direct action returned without a model");
+            let terminal = direct_terminal(&mut inner, &mut rx).await;
             assert_eq!(terminal.0, phase);
             assert!(terminal.1.contains(expected), "{}", terminal.1);
             assert!(inner.jobs.is_empty());
             assert!(task::owner(&inner.data, &id).is_none());
             assert!(task::load(&inner.data, &id).is_none());
+        }
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn script_lookup_runs_without_agent_or_card_only_in_owner_dm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut inner = scratch_inner("direct-script-reads");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        let scripts = inner.data.join("integrations/read");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let script = scripts.join("health");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"text\":\"adapter ready\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (scope, asker, suffix, expected, phase) in [
+            (Scope::Dm, "smc", "health", "adapter ready", Phase::Done),
+            (Scope::Room, "smc", "health", "主人在私信", Phase::Error),
+            (Scope::Dm, "other", "health", "主人在私信", Phase::Error),
+            (Scope::Dm, "smc", "missing", "未安装", Phase::Error),
+            (Scope::Dm, "smc", "../health", "用法", Phase::Error),
+            (Scope::Dm, "smc", "health\n继续", "用法", Phase::Error),
+        ] {
+            let id = inner
+                .assign_checked(
+                    RUMI,
+                    scope,
+                    asker,
+                    (scope == Scope::Dm).then(|| RUMI.into()),
+                    format!("查执行器 {suffix}"),
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .unwrap();
+            inner.launch(&id);
+            let (actual_phase, text) = direct_terminal(&mut inner, &mut rx).await;
+            assert_eq!(actual_phase, phase, "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(inner.jobs.is_empty());
+            assert!(crate::ledger::task::list(&inner.data).is_empty());
         }
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
