@@ -1,5 +1,6 @@
 //! Shared CLI/TUI update and reload helpers.
 
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -266,20 +267,27 @@ fn build_and_install(
         std::ffi::OsStr::new(RUMI_BIN_NAME),
         &binary,
     )?;
-    install_binary(&binary, &target)?;
-    let mut message = format!("已安装新版本（{}），重启后生效", short_sha(sha));
+    let installed = install_binary(&binary, &target)?;
+    let version = short_sha(sha);
+    let status = if installed {
+        format!("已安装新版本（{version}）")
+    } else {
+        format!("已是当前版本（{version}），无需安装")
+    };
     if let Some(deployment) = deployment {
         progress.stage(4, "检查并重启");
         let processes = crate::client::device::collect_runtime_processes(data)?;
         let restarted = crate::cli::restart_outdated_runners(&processes, &binary, &deployment)?;
         let hub = restart_outdated_hub(data, &binary)?;
-        message = format!(
-            "已安装新版本（{}），runner 重启 {} 个，hub={hub}",
-            short_sha(sha),
+        Ok(format!(
+            "{status}，runner 重启 {} 个，hub={hub}",
             restarted.len()
-        );
+        ))
+    } else if installed {
+        Ok(format!("{status}，重启后生效"))
+    } else {
+        Ok(status)
     }
-    Ok(message)
 }
 
 fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Result<(), String> {
@@ -301,6 +309,33 @@ mod tests {
         assert!(super::validate_install_commit(fetched, fetched, "1234567").is_ok());
         assert!(super::validate_install_commit(fetched, moved, "1234567").is_err());
         assert!(super::validate_install_commit(fetched, fetched, "fedcba0").is_err());
+    }
+
+    #[test]
+    fn installation_skips_identical_bytes_but_replaces_same_size_differences() {
+        use std::fs;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(format!("rumi-install-{}", rumi_core::protocol::nid()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("source");
+        let target = dir.join("target");
+        let mut bytes = vec![0; 70_001];
+        fs::write(&source, &bytes).unwrap();
+        fs::write(&target, &bytes).unwrap();
+        let before = fs::metadata(&target).unwrap().modified().unwrap();
+        fs::File::open(&source)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(!super::install_binary(&source, &target).unwrap());
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), before);
+
+        *bytes.last_mut().unwrap() = 1;
+        fs::write(&source, &bytes).unwrap();
+        assert!(super::install_binary(&source, &target).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -508,14 +543,51 @@ fn is_native_binary(path: &std::path::Path) -> bool {
         )
 }
 
-fn install_binary(source: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+fn same_binary(source: &mut std::fs::File, target: &Path, mut len: u64) -> io::Result<bool> {
+    let mut target = match std::fs::File::open(target) {
+        Ok(file) => file,
+        // An execute-only installation can still be replaced atomically.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut source_chunk = [0; 32 * 1024];
+    let mut target_chunk = [0; 32 * 1024];
+    while len > 0 {
+        let count = len.min(source_chunk.len() as u64) as usize;
+        source.read_exact(&mut source_chunk[..count])?;
+        target.read_exact(&mut target_chunk[..count])?;
+        if source_chunk[..count] != target_chunk[..count] {
+            return Ok(false);
+        }
+        len -= count as u64;
+    }
+    Ok(source.read(&mut source_chunk[..1])? == 0 && target.read(&mut target_chunk[..1])? == 0)
+}
+
+fn install_binary(source: &Path, target: &Path) -> Result<bool, String> {
+    use std::io::Seek;
+
     let source = std::fs::canonicalize(source).map_err(|e| format!("解析编译产物失败: {e}"))?;
     let target = std::fs::canonicalize(target).map_err(|e| format!("解析安装目标失败: {e}"))?;
     if source == target {
-        return Ok(());
+        return Ok(false);
     }
     let target_meta =
         std::fs::metadata(&target).map_err(|e| format!("读取安装目标权限失败: {e}"))?;
+    let mut input = std::fs::File::open(&source).map_err(|e| format!("读取编译产物失败: {e}"))?;
+    let source_meta = input
+        .metadata()
+        .map_err(|e| format!("读取编译产物元数据失败: {e}"))?;
+    if source_meta.len() == target_meta.len() {
+        if same_binary(&mut input, &target, source_meta.len())
+            .map_err(|e| format!("比较安装产物失败: {e}"))?
+        {
+            return Ok(false);
+        }
+        input
+            .rewind()
+            .map_err(|e| format!("回到编译产物开头失败: {e}"))?;
+    }
     let parent = target
         .parent()
         .ok_or_else(|| "安装目标没有父目录".to_string())?;
@@ -528,7 +600,6 @@ fn install_binary(source: &std::path::Path, target: &std::path::Path) -> Result<
             .as_nanos()
     ));
     let result = (|| -> Result<(), String> {
-        let mut input = std::fs::File::open(&source).map_err(|e| e.to_string())?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -540,11 +611,8 @@ fn install_binary(source: &std::path::Path, target: &std::path::Path) -> Result<
             .map_err(|e| e.to_string())?;
         output
             .set_times(
-                std::fs::FileTimes::new().set_modified(
-                    std::fs::metadata(&source)
-                        .and_then(|meta| meta.modified())
-                        .map_err(|e| e.to_string())?,
-                ),
+                std::fs::FileTimes::new()
+                    .set_modified(source_meta.modified().map_err(|e| e.to_string())?),
             )
             .map_err(|e| e.to_string())?;
         output.sync_all().map_err(|e| e.to_string())?;
@@ -554,5 +622,7 @@ fn install_binary(source: &std::path::Path, target: &std::path::Path) -> Result<
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    result.map_err(|e| format!("原子替换 {} 失败: {e}", target.display()))
+    result
+        .map(|()| true)
+        .map_err(|e| format!("原子替换 {} 失败: {e}", target.display()))
 }
