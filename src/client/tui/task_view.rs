@@ -1022,13 +1022,23 @@ pub(super) fn detail(
 }
 
 /// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。
-pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
-    match status {
+pub(super) fn toggle_action(task: &Task) -> Result<TaskAction, (&'static str, &'static str)> {
+    if super::cron::is_booking(&task.id) {
+        return Err(("预约只读", "预约行只读，Enter 查看定时"));
+    }
+    if task.status != "cancelled"
+        && task
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
+    {
+        return Err(("先答待决策", "请先回答步骤中的待决策（i 编辑）"));
+    }
+    match task.status.as_str() {
         "inflight" | "running" | "tool-wait" | "waiting" => Ok(TaskAction::Pause),
         "paused" | "blocked" => Ok(TaskAction::Resume),
         "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
-        "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
-        _ => Err("任务已结束，没有可暂停或继续的"),
+        _ => Err(("不可用", "任务已结束，没有可暂停或继续的")),
     }
 }
 

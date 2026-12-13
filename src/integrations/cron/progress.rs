@@ -250,13 +250,8 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
     if text.len() > 16_000 {
         return Err("定时结论超过 16000 字节".into());
     }
-    let body = text
-        .strip_prefix("```json\n")
-        .or_else(|| text.strip_prefix("```\n"))
-        .and_then(|body| body.strip_suffix("\n```"))
-        .unwrap_or(text);
     let report: Report =
-        serde_json::from_str(body).map_err(|error| format!("定时结论格式无效：{error}"))?;
+        crate::parse_model_report(text).map_err(|error| format!("定时结论格式无效：{error}"))?;
     let meaningful = |s: &str| !s.trim().is_empty() && s.len() <= 4000;
     let next = report.next_step.as_deref().unwrap_or("").trim();
     if !meaningful(&report.reason)
@@ -317,6 +312,24 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fenced_finding_is_checked_without_advancing_the_task() {
+        let run = CronRun {
+            sigs: vec!["sig".into()],
+            ..Default::default()
+        };
+        let report = json!({
+            "kind": "checked", "reason": "重复超时", "evidence": "两次都在同一步失败",
+            "lessons": [{
+                "signature":"sig", "applies_when":"同一步超时",
+                "recommendation":"核对配置", "verify":"重跑相同输入"
+            }]
+        });
+        let settled = settle(Path::new("."), &run, &format!("```json\n{report}\n```")).unwrap();
+        assert_eq!(settled.status, RunStatus::Checked);
+        assert_eq!(settled.lessons[0].signature, "sig");
+    }
 
     #[test]
     fn recheck_rejects_unrecalled_keys_and_model_selected_sources() {

@@ -16,23 +16,15 @@ pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &rumi_core::pr
 }
 
 fn selected_toggle_label(ui: &UiState) -> &'static str {
-    let Some(selected) = ui.tasks.selected_id() else {
+    let Some(task) = ui.tasks.selected_task() else {
         return "不可用";
     };
-    if super::cron::is_booking(selected) {
-        return "预约只读";
-    }
-    let Some(task) = ui.tasks.records().iter().find(|task| task.id == selected) else {
-        return "不可用";
-    };
-    if super::task_view::pending_confirmation(task).is_some() {
-        return "先答待决策";
-    }
-    match super::task_view::toggle_action(&task.status) {
+    match super::task_view::toggle_action(task) {
         Ok(TaskAction::Pause) => "暂停",
         Ok(TaskAction::Resume) => "继续",
         Ok(TaskAction::Start) if task.status == "cancelled" => "重启",
         Ok(TaskAction::Start) => "启动",
+        Err((label, _)) => label,
         _ => "不可用",
     }
 }

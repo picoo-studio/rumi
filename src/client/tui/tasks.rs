@@ -11,7 +11,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -60,7 +60,6 @@ pub(super) struct State {
     answers: HashMap<(String, String), AnswerDraft>,
     /// 最近删除：hub 只在用户翻这一档时下发，平时为空。
     deleted: Vec<Task>,
-    optimistic_deleted: HashMap<String, u64>,
     last_answer: Option<rumi_core::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
@@ -134,7 +133,6 @@ struct AnswerDraft {
 }
 
 const ANSWER_WAIT_MS: u64 = 15_000;
-const OPTIMISTIC_DELETE_HOLD_MS: u64 = 12_000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -323,14 +321,6 @@ impl State {
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
-        let now = rumi_core::protocol::now_ms();
-        let incoming_ids: HashSet<&str> = records.iter().map(|task| task.id.as_str()).collect();
-        self.optimistic_deleted
-            .retain(|id, until| *until > now && incoming_ids.contains(id.as_str()));
-        let records: Vec<Task> = records
-            .into_iter()
-            .filter(|task| !self.optimistic_deleted.contains_key(&task.id))
-            .collect();
         for task in &records {
             if let Some(confirmation) = &task.confirmation {
                 let key = (task.id.clone(), confirmation.question.id.clone());
@@ -3702,40 +3692,18 @@ fn send_control(
     };
 }
 
-/// 选中的任务 (id, status)；否则给提示。
-fn selected_task_control(ui: &mut UiState) -> Option<(String, String)> {
-    let Some(task) = ui.tasks.selected_task() else {
-        ui.toast = "先选中任务".into();
-        return None;
-    };
-    if super::cron::is_booking(&task.id) {
-        ui.toast = "预约行只读，Enter 查看定时".into();
-        return None;
-    }
-    Some((task.id.clone(), task.status.clone()))
-}
-
 /// 空格：暂停/继续切换。
 pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
-    if ui
-        .tasks
-        .selected_task()
-        .filter(|task| task.status != "cancelled")
-        .and_then(|task| task.confirmation.as_ref())
-        .is_some_and(|confirmation| confirmation.answer.is_none())
-    {
-        ui.toast = "请先回答步骤中的待决策（i 编辑）".into();
-        return;
-    }
-    let Some((id, status)) = selected_task_control(ui) else {
+    let Some(task) = ui.tasks.selected_task() else {
+        ui.toast = "先选中任务".into();
         return;
     };
-    match super::task_view::toggle_action(&status) {
-        Ok(action) => send_control(ui, net, id, action),
-        Err(reason) => ui.toast = reason.into(),
+    match super::task_view::toggle_action(task) {
+        Ok(action) => send_control(ui, net, task.id.clone(), action),
+        Err((_, reason)) => ui.toast = reason.into(),
     }
 }
-/// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。
+/// d：确认后向 Hub 请求删除；列表以 Hub 回推为准。
 pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     let Some(task) = ui.tasks.selected_task() else {
         ui.tasks.delete_confirm = None;
@@ -3758,45 +3726,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         ui.toast = reason.into();
         return;
     }
-    let msg = ClientMsg::TaskControl {
-        id: id.clone(),
-        action: TaskAction::Delete,
-        text: None,
-        from: None,
-    };
-    if !net.is_some_and(|net| net.try_send(msg).is_ok()) {
-        ui.toast = "还没连上，没删".into();
-        return;
-    }
-    ui.tasks.optimistic_deleted.insert(
-        id.clone(),
-        rumi_core::protocol::now_ms().saturating_add(OPTIMISTIC_DELETE_HOLD_MS),
-    );
-    let shown = ui.tasks.shown();
-    let records: Vec<_> = shown
-        .iter()
-        .filter(|task| task.scope == Scope::Room)
-        .filter(|task| ui.tasks.matches_pending(task))
-        .collect();
-    let next = records
-        .iter()
-        .position(|task| task.id == id)
-        .and_then(|index| {
-            index
-                .checked_sub(1)
-                .and_then(|previous| records.get(previous))
-                .or_else(|| records.get(index + 1))
-        })
-        .map(|task| task.id.clone());
-    // 乐观移除；hub 拒绝时会回 Err 并重推列表。
-    ui.tasks.records.retain(|task| task.id != id);
-    ui.tasks.selected = next;
-    ui.tasks.detail_scroll = 0;
-    ui.tasks.expanded_goal = None;
-    ui.tasks.goal_toggle = false;
-    ui.tasks.expanded_thinking = None;
-    ui.tasks.thinking_toggle = false;
-    ui.toast = "已删除任务".into();
+    send_control(ui, net, id, TaskAction::Delete);
 }
 
 /// Ruminations 中任务段 Enter：预约行或定时来源的任务 → 跳到定时段。返回 true = 已处理。
@@ -4569,6 +4499,29 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_waits_for_the_hubs_task_list() {
+        let mut ui = super::super::state::bare("owner");
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card", "job_id": "card", "scope": "room", "from": "owner",
+            "runner": "rumi", "title": "Card", "status": "paused", "result": "", "updated_ms": 1
+        }))
+        .unwrap();
+        ui.tasks.sync(vec![task.clone()]);
+        ui.tasks.selected = Some(task.id.clone());
+        let (tx, mut rx) = mpsc::channel(1);
+        delete_key(&mut ui, Some(&tx));
+        assert!(rx.try_recv().is_err());
+        delete_key(&mut ui, Some(&tx));
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::TaskControl {
+            id, action: TaskAction::Delete, ..
+        } if id == task.id));
+        ui.tasks.sync(vec![task]);
+        assert!(ui.tasks.selected_task().is_some());
+        ui.tasks.sync(Vec::new());
+        assert!(ui.tasks.records().is_empty());
+    }
 
     /// 「新增要求」正文加粗，`<< 来源` 前缀仍 dim：加粗只落在追问原文上，不整行。
     #[test]

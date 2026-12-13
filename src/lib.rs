@@ -87,6 +87,18 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
+pub(crate) fn parse_model_report<T: serde::de::DeserializeOwned>(
+    raw: &str,
+) -> serde_json::Result<T> {
+    let text = raw.trim();
+    let body = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|body| body.strip_suffix("```"))
+        .unwrap_or(text);
+    serde_json::from_str(body)
+}
+
 pub(crate) fn clip_head(s: &str, max: usize) -> String {
     if max == 0 || s.is_empty() {
         return String::new();

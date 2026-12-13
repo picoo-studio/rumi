@@ -17,13 +17,7 @@ pub(super) fn guard_reason(text: &str) -> Option<String> {
 }
 
 pub(super) fn not_executed_report(text: &str) -> Option<Result<String, &'static str>> {
-    let text = text.trim();
-    let body = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|body| body.strip_suffix("```"))
-        .unwrap_or(text);
-    let value: Value = serde_json::from_str(body).ok()?;
+    let value: Value = crate::parse_model_report(text).ok()?;
     if value["kind"] != "not_executed" {
         return None;
     }

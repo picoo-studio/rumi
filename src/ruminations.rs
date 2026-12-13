@@ -3,7 +3,6 @@ use std::{collections::BTreeSet, fs, io, path::Path};
 use rumi_core::protocol::{RuminationKind, RuminationLink, RuminationTerm};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 pub(crate) const GOAL_MAX: usize = 320;
 pub(crate) const LABEL_MAX: usize = 48;
@@ -35,7 +34,7 @@ pub(crate) fn one_line(text: &str, max: usize, field: &str) -> Result<String, St
 }
 
 fn cloud_key(name: &str) -> String {
-    format!("{:x}", Sha256::digest(name.as_bytes()))
+    crate::sha256_hex(name.as_bytes())
 }
 
 fn read(path: &Path) -> Result<Option<Cloud>, String> {
@@ -238,16 +237,9 @@ pub(crate) fn prompt(
     Ok(json!({ "mode":mode, "goal": goal, "terms": pair }).to_string())
 }
 
-pub(crate) fn json_body(raw: &str) -> &str {
-    let raw = raw.trim();
-    raw.strip_prefix("```json")
-        .and_then(|body| body.strip_suffix("```"))
-        .unwrap_or(raw)
-}
-
 fn parse_link(raw: &str) -> Result<RuminationLink, String> {
     let mut link: RuminationLink =
-        serde_json::from_str(json_body(raw)).map_err(|_| "模型未返回有效联结 JSON")?;
+        crate::parse_model_report(raw).map_err(|_| "模型未返回有效联结 JSON")?;
     link.label = one_line(&link.label, LABEL_MAX, "联结名称")?;
     link.insight = link.insight.trim().to_owned();
     if link.insight.is_empty()
