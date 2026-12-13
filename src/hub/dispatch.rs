@@ -4744,37 +4744,21 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn completion_claim_uses_current_receipts_and_preserves_them_in_history() {
+    fn chat_completion_preserves_original_text_and_tool_receipts() {
         let mut inner = scratch_inner("completion-receipt");
-        let answer = "已写入笔记，回读命中。";
-        for (events, phase, expected) in [
+        let with_receipts = "已写入笔记，回读命中。";
+        let snapshot = "源码已落盘但还没提交。";
+        let explanation = "上轮报错的原因：\n\n| 例子 |\n| --- |\n| 已建卡 |";
+        for (answer, events) in [
             (
+                with_receipts,
                 vec![
                     ("管理笔记", "write sample", "完成（2ms）"),
                     ("管理笔记", "get sample", "完成（已截断，5ms）"),
                 ],
-                Phase::Done,
-                answer,
             ),
-            (vec![], Phase::Error, "写笔记缺少本轮"),
-            (
-                vec![
-                    ("管理笔记", "write sample", "完成"),
-                    ("管理笔记", "get sample", "失败"),
-                ],
-                Phase::Error,
-                "回读缺少本轮",
-            ),
-            (
-                vec![("管理笔记", "get sample", "完成")],
-                Phase::Error,
-                "写笔记缺少本轮",
-            ),
-            (
-                vec![("管理笔记", "write sample", "未确认（8ms）")],
-                Phase::Error,
-                "写笔记缺少本轮",
-            ),
+            (snapshot, vec![]),
+            (explanation, vec![]),
         ] {
             let id = inner
                 .assign(
@@ -4811,12 +4795,11 @@ mod relay_record_tests {
             else {
                 panic!("missing chat result");
             };
-            assert_eq!(*actual, phase);
-            assert!(text.contains(expected), "{text}");
-            assert!(!text.contains("⏱"), "{text}");
+            assert_eq!(*actual, Phase::Done);
+            assert_eq!(text, answer);
             assert_eq!(tool_actions.len(), receipt_count);
             assert!(turn.is_some());
-            if phase == Phase::Done {
+            if receipt_count > 0 {
                 assert_eq!(
                     tool_actions,
                     &[
@@ -4828,20 +4811,33 @@ mod relay_record_tests {
         }
         let hist = inner.data.join("hist.json");
         let turns = crate::agent::rig_memory::load_turns(&hist, "room", "smc", "", "rumi");
-        assert!(turns.iter().any(|turn| turn.text == answer));
-        assert!(turns.iter().any(|turn| turn.text.contains("回读缺少本轮")));
-        assert!(turns.iter().all(|turn| !turn.text.contains("本轮工具回执")));
-        assert_eq!(
-            turns
-                .iter()
-                .filter(|turn| turn.text.contains(answer))
-                .count(),
-            1
-        );
         let lines = inner.transcript(Scope::Room, "smc", "rumi");
-        assert!(lines.iter().any(|line| line.text == answer));
-        assert!(lines.iter().any(|line| line.text.contains("回读缺少本轮")));
+        for answer in [with_receipts, snapshot, explanation] {
+            assert_eq!(turns.iter().filter(|turn| turn.text == answer).count(), 1);
+            assert!(lines.iter().any(|line| line.text == answer));
+        }
+        assert!(turns.iter().all(|turn| !turn.text.contains("本轮工具回执")));
         assert!(lines.iter().all(|line| !line.text.contains("本轮工具回执")));
+        let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
+    #[tokio::test]
+    async fn task_completion_rejects_claim_without_current_receipt() {
+        let mut inner = scratch_inner("task-completion-claim");
+        create(&mut inner, "核对常量原文并汇报结论", None);
+        let job = inner.jobs.values_mut().next().unwrap();
+        let id = job.id.clone();
+        job.host = HUB_CHAT_HOST.into();
+        job.life = Life::Inflight;
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已写入笔记。".into(), None);
+        assert!(
+            inner.room.iter().any(|entry| matches!(entry,
+                Hist::Prog { job_id, phase: Phase::Error, text, .. }
+                    if job_id == &id && text.contains("完成声明未验证：写笔记缺少本轮对应的成功工具回执")
+            )),
+            "{:?}",
+            inner.room
+        );
         let _ = std::fs::remove_dir_all(&inner.data);
     }
 
