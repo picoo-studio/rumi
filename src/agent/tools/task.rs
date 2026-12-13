@@ -1172,10 +1172,22 @@ fn attach_observation(value: &mut Value, id: &str, observation: Result<Value, St
 }
 
 async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value, String> {
-    use crate::ledger::task::{projected, TaskStatus};
+    wait_task_with_poll(data, task_id, budget, Duration::from_millis(250)).await
+}
+
+async fn wait_task_with_poll(
+    data: &Path,
+    task_id: &str,
+    budget: Duration,
+    poll_every: Duration,
+) -> Result<Value, String> {
+    use crate::ledger::task::{projected, snapshot_stamp, TaskChanges, TaskStatus};
     use tokio::time::{sleep_until, Instant};
+
     let deadline = Instant::now() + budget;
+    let mut changes = TaskChanges::subscribe(data, task_id);
     loop {
+        let stamp = snapshot_stamp(data, task_id);
         let record = projected(data, task_id).ok_or_else(|| format!("找不到任务: {task_id}"))?;
         if matches!(
             record.status,
@@ -1196,7 +1208,23 @@ async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value
                 "note": "等待超时，执行状态未知；不会判失败或重派，请按原任务 ID 核对"
             }));
         }
-        sleep_until(deadline.min(now + Duration::from_millis(250))).await;
+        // Legacy cards and dependencies can change the projection without touching this snapshot.
+        let snapshot_only = !record.dispatch_id.is_empty() && record.depends_on.is_empty();
+        drop(record);
+        loop {
+            tokio::select! {
+                _ = changes.changed() => break,
+                _ = sleep_until(deadline.min(Instant::now() + poll_every)) => {
+                    if Instant::now() >= deadline
+                        || !snapshot_only
+                        || stamp.is_none()
+                        || snapshot_stamp(data, task_id) != stamp
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1997,6 +2025,124 @@ mod tests {
         assert_eq!(receipt["result"], "已回报");
         assert_eq!(receipt["delivery_state"]["execution_delivered"], id);
         assert_eq!(receipt["delivery_state"]["acceptance_passed"], false);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_all_observers_after_a_local_status_is_saved() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("wait-local-wakeup");
+        let record = TaskRecord {
+            id: "await-local".into(),
+            status: TaskStatus::Running,
+            dispatch_id: "dispatch".into(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let slow = Duration::from_secs(10);
+        let mut wait = std::pin::pin!(async {
+            tokio::join!(
+                wait_task_with_poll(&data, &record.id, slow, slow),
+                wait_task_with_poll(&data, &record.id, slow, slow)
+            )
+        });
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("running task must not be reported as settled"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut settled = record.clone();
+        settled.status = TaskStatus::Blocked;
+        settled.result = "已交付，待验收".into();
+        save(&data, &settled).unwrap();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("local save should wake both observers before polling");
+        for reply in [first.unwrap(), second.unwrap()] {
+            assert_eq!(reply["status"], "blocked");
+            assert_eq!(reply["result"], settled.result);
+            assert_eq!(reply["delivery_state"]["acceptance_passed"], false);
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_observes_external_snapshot_replacements_without_a_wakeup() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("wait-external-replace");
+        let record = TaskRecord {
+            id: "await-external".into(),
+            status: TaskStatus::Running,
+            dispatch_id: "dispatch".into(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        let mut wait = std::pin::pin!(wait_task_with_poll(
+            &data,
+            &record.id,
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("running task must not be reported as settled"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut settled = record.clone();
+        settled.status = TaskStatus::Failed;
+        settled.result = "进程外写入的失败回执".into();
+        let tmp = data.join("log/task/external.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&settled).unwrap()).unwrap();
+        std::fs::rename(tmp, data.join("log/task/await-external.json")).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("external replacement should still be observed by polling")
+            .unwrap();
+        assert_eq!(reply["status"], "failed");
+        assert_eq!(reply["result"], settled.result);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_observes_a_failed_dependency_without_a_card_write() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("wait-dependency");
+        let mut prerequisite = TaskRecord {
+            id: "await-prerequisite".into(),
+            status: TaskStatus::Running,
+            ..Default::default()
+        };
+        let record = TaskRecord {
+            id: "await-dependent".into(),
+            status: TaskStatus::Queued,
+            dispatch_id: "dispatch".into(),
+            depends_on: vec![prerequisite.id.clone()],
+            ..Default::default()
+        };
+        save(&data, &prerequisite).unwrap();
+        save(&data, &record).unwrap();
+        let mut wait = std::pin::pin!(wait_task_with_poll(
+            &data,
+            &record.id,
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("running prerequisite must not block the card yet"),
+            _ = std::future::ready(()) => {}
+        }
+        prerequisite.status = TaskStatus::Failed;
+        save(&data, &prerequisite).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("dependency failure should be observed without a card write")
+            .unwrap();
+        assert_eq!(reply["status"], "blocked");
+        assert!(reply["result"].as_str().unwrap().contains(&prerequisite.id));
         std::fs::remove_dir_all(&data).unwrap();
     }
 

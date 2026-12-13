@@ -449,11 +449,11 @@ fn note_stem(name: &str) -> &str {
 }
 
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
-    let previous = ledger::cache::fresh_record(data, &rec.id)
+    let (prior_filing, prior_status) = ledger::cache::fresh_record(data, &rec.id)
         .unwrap_or_else(|| load_disk(data, &rec.id))
-        .and_then(|r| r.filing);
+        .map_or((None, None), |prior| (prior.filing, Some(prior.status)));
     ledger::filing::prepare(data, &mut rec);
-    if rec.filing != previous {
+    if rec.filing != prior_filing {
         if let Some(filing) = &rec.filing {
             ledger::filing::append(data, &rec.id, filing)?;
         }
@@ -470,9 +470,22 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
+    let wake = (prior_status != Some(rec.status)).then(|| rec.id.clone());
     crate::notify::saved(data, &rec);
     ledger::cache::saved(data, rec);
+    if let Some(id) = wake {
+        super::wakeup::wake(data, &id);
+    }
     Ok(())
+}
+
+pub(crate) fn snapshot_stamp(data: &Path, id: &str) -> Option<ledger::cache::Stamp> {
+    if safe(id) {
+        ledger::cache::stamp(&dir(data).join(format!("{id}.json")))
+            .filter(|(_, time)| time.is_some())
+    } else {
+        None
+    }
 }
 
 pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
