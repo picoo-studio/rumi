@@ -186,12 +186,6 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         actions.extend([("/name", "起名"), ("tab", "本机名")]);
     } else if link.is_none() {
         actions.extend([("tab", "切页"), ("/", "命令")]);
-        if !ui.notice_open.is_empty() {
-            actions.push(("^o", "折回记录"));
-        }
-        if ui.notice_focus.is_some() {
-            actions.push(("t", "看卡"));
-        }
     }
     shortcuts(ui, cols, &labels, &actions)
 }
@@ -260,4 +254,18 @@ pub(super) fn shortcuts(
         need_dot = true;
     }
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_hint_omits_notice_shortcuts() {
+        let mut ui = super::super::state::bare("mac");
+        ui.notice_open.insert(1);
+        ui.notice_focus = Some(1);
+
+        assert_eq!(hint(&ui, 80).to_string(), " tab 切页 · / 命令");
+    }
 }
