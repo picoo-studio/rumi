@@ -3518,15 +3518,16 @@ mod relay_record_tests {
         let scripts = inner.data.join("integrations/read");
         std::fs::create_dir_all(&scripts).unwrap();
         let script = scripts.join("health");
+        let payload = r#"{"kind":"guard","reason":"adapter ready"}"#;
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf '%s\\n' '{\"text\":\"adapter ready\"}'\n",
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", json!({"text": payload})),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         for (scope, asker, suffix, expected, phase) in [
-            (Scope::Dm, "smc", "health", "adapter ready", Phase::Done),
+            (Scope::Dm, "smc", "health", payload, Phase::Done),
             (Scope::Room, "smc", "health", "主人在私信", Phase::Error),
             (Scope::Dm, "other", "health", "主人在私信", Phase::Error),
             (Scope::Dm, "smc", "missing", "未安装", Phase::Error),
@@ -3551,6 +3552,17 @@ mod relay_record_tests {
             assert_eq!(actual_phase, phase, "{text}");
             assert!(text.contains(expected), "{text}");
             assert!(inner.jobs.is_empty());
+            if phase == Phase::Done {
+                let rows = crate::ledger::query(
+                    &inner.data,
+                    &crate::ledger::JobQuery {
+                        id: Some(id),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].phase, "done");
+                assert_eq!(rows[0].result, payload);
+            }
             assert!(crate::ledger::task::list(&inner.data).is_empty());
         }
         std::fs::remove_dir_all(&inner.data).unwrap();

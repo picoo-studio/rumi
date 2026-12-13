@@ -1187,7 +1187,7 @@ impl Inner {
         if job_host(job) != host || job.life != Life::Inflight {
             return;
         }
-        if job.receipt_review.is_some() {
+        if job.receipt_review.is_some() || direct_session_operation(job).is_some() {
             if matches!(phase, Phase::Done | Phase::Error) {
                 self.finish_inflight(host, &job_id, phase, text, gateway_diag);
             }
@@ -3886,7 +3886,10 @@ impl Inner {
             phase = Phase::Error;
             text = STOPPED.into();
         }
-        if job.cron_only() || job.receipt_review.is_some() {
+        if job.cron_only()
+            || job.receipt_review.is_some()
+            || direct_session_operation(job).is_some()
+        {
             if phase == Phase::Done && text.is_empty() {
                 text = job.answer.clone();
             }
@@ -4127,12 +4130,27 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
+        // Direct actions return display text, not an executor control report.
+        if direct_session_operation(&job).is_some() {
+            self.emit_terminal_with_archive_detail(
+                &job,
+                phase,
+                full,
+                gateway_archive_detail.as_deref(),
+                gateway_diag,
+            );
+            if is_transient_direct_read(&self.data, &job) {
+                self.schedule();
+            } else {
+                self.promote(&job.runner);
+            }
+            return;
+        }
         if let Some(reason) = execution_report::guard_reason(&full) {
             self.record_guard(&job, &reason);
             return;
         }
-        let direct_session = direct_session_operation(&job).is_some();
-        if !direct_session && self.is_progress_job(&job) {
+        if self.is_progress_job(&job) {
             job.task = false;
             job.managed = false;
             job.parent.clear();
@@ -4147,7 +4165,7 @@ impl Inner {
             return;
         }
         if job.chat {
-            let report = if phase == Phase::Done && !direct_session {
+            let report = if phase == Phase::Done {
                 crate::ledger::task::chat_task_receipt(&self.data, &job.id, &full)
                     .map(|receipt| format!("{receipt}\n\n{full}"))
                     .unwrap_or_else(|| full.clone())
@@ -4161,16 +4179,12 @@ impl Inner {
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
-            if phase == Phase::Done && !direct_session {
+            if phase == Phase::Done {
                 // 这轮以选项式提问收尾就落一条待答记录：下一句短回复才有指代可查。
                 self.remember_pending_question(&job, &full);
                 self.retire_superseded_queued_jobs(&job);
             }
-            if is_transient_direct_read(&self.data, &job) {
-                self.schedule();
-            } else {
-                self.promote(&job.runner);
-            }
+            self.promote(&job.runner);
             return;
         }
         if phase == Phase::Error && full.starts_with(crate::agent::llm::STARTUP_FAILED) {
