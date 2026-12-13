@@ -161,8 +161,8 @@ impl Direct<'_> {
             Self::CopilotTasks => {
                 access()?;
                 executor_read::ensure_session_read_allowed(data)?;
-                let sessions = crate::integrations::copilot::local_sessions().await?;
-                Ok(render_copilot(copilot_tasks, &sessions))
+                read_copilot_tasks(copilot_tasks, crate::integrations::copilot::local_sessions())
+                    .await
             }
             Self::Replace(args) => {
                 use crate::security::perm::{self, Lane};
@@ -281,6 +281,16 @@ pub(super) fn visible_copilot_tasks(
             })
         })
         .collect()
+}
+
+async fn read_copilot_tasks(
+    tasks: &[CopilotTask],
+    lookup: impl std::future::Future<Output = Result<BTreeSet<String>, String>>,
+) -> Result<String, String> {
+    if tasks.is_empty() {
+        return Ok("当前会话没有可见的 Copilot 在途任务。".into());
+    }
+    Ok(render_copilot(tasks, &lookup.await?))
 }
 
 fn render_copilot(tasks: &[CopilotTask], sessions: &BTreeSet<String>) -> String {
@@ -548,9 +558,17 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn copilot_only_reports_cli_sessions_bound_to_visible_tasks() {
-        let text = render_copilot(
+    #[tokio::test]
+    async fn copilot_only_reports_cli_sessions_bound_to_visible_tasks() {
+        let text = read_copilot_tasks(
+            &[],
+            async { panic!("no visible tasks should skip the CLI") },
+        )
+        .await
+        .unwrap();
+        assert!(text.contains("当前会话没有可见的 Copilot 在途任务"));
+
+        let text = read_copilot_tasks(
             &[
                 CopilotTask {
                     id: "visible-task".into(),
@@ -563,8 +581,10 @@ mod tests {
                     session: "remote-session".into(),
                 },
             ],
-            &BTreeSet::from(["observed-session".into(), "unrelated-session".into()]),
-        );
+            async { Ok(BTreeSet::from(["observed-session".into(), "unrelated-session".into()])) },
+        )
+        .await
+        .unwrap();
         assert!(text.contains("本机会话 observed-session"));
         assert!(text.contains("another-task · Build · 本机最近 100 个会话中未核对到"));
         assert!(!text.contains("unrelated-session"));
