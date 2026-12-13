@@ -194,8 +194,8 @@ fn build_and_install(
     sha: &str,
     options: UpdateOptions,
 ) -> Result<String, String> {
-    crate::client::device::run_origin_update(repo, sha)?;
-    let deployment = crate::device_state::collect_at(data, &repo);
+    crate::client::device::build_fetched_main(repo, sha)?;
+    let deployment = crate::device_state::collect_at(data, repo);
     if !deployment.errors.is_empty() {
         return Err(format!(
             "更新状态采集不完整：{}",
@@ -207,6 +207,9 @@ fn build_and_install(
         .head
         .as_deref()
         .ok_or("缺少源码 HEAD")?;
+    if head != sha {
+        return Err("构建期间源码 HEAD 已变化，未安装或重启".into());
+    }
     let release_sha = deployment
         .release
         .sha
