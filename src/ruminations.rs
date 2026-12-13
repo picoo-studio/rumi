@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path};
+use std::{collections::BTreeSet, fs, io, path::Path};
 
 use rumi_core::protocol::{RuminationLink, RuminationTerm};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,8 @@ pub(crate) struct Cloud {
     pub(crate) goal: String,
     pub(crate) terms: Vec<RuminationTerm>,
     pub(crate) links: Vec<SavedLink>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) removed_labels: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,20 +95,38 @@ pub(crate) fn open(data: &Path, name: &str, goal: Option<&str>) -> Result<Cloud,
 
 pub(crate) fn add_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud, String> {
     let label = one_line(label, LABEL_MAX, "词")?;
+    let key = label.to_lowercase();
     update(data, cloud, |current| {
         let mut current = current.ok_or("找不到要回流的思考云")?;
         if current
             .terms
             .iter()
-            .any(|term| term.label.to_lowercase() == label.to_lowercase())
+            .chain(current.links.iter().map(|link| &link.term))
+            .any(|term| term.label.to_lowercase() == key)
         {
             return Err("此词已在云中".into());
         }
+        current.removed_labels.remove(&key);
         current.terms.push(RuminationTerm {
             label,
             source: "手动录入".into(),
             excerpt: String::new(),
         });
+        Ok(current)
+    })
+}
+
+pub(crate) fn remove_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud, String> {
+    let key = one_line(label, LABEL_MAX, "词")?.to_lowercase();
+    update(data, cloud, |current| {
+        let mut current = current.ok_or("找不到要移除词条的思考云")?;
+        current
+            .terms
+            .retain(|term| term.label.to_lowercase() != key);
+        current
+            .links
+            .retain(|link| link.term.label.to_lowercase() != key);
+        current.removed_labels.insert(key);
         Ok(current)
     })
 }
@@ -138,6 +158,7 @@ pub(crate) fn save(
             return Ok(current);
         }
         crate::agent::tools::note::create_note_once(&data.join("notes"), &note, &content)?;
+        current.removed_labels.remove(&link.label.to_lowercase());
         current.links.insert(
             0,
             SavedLink {
@@ -245,6 +266,36 @@ mod tests {
             matches!(error, crate::agent::local_model::ModelError::InvalidConfiguration(reason)
             if reason.contains("HTTPS 或本机 HTTP"))
         );
+    }
+
+    #[test]
+    fn removing_saved_and_manual_terms_does_not_remove_the_saved_note() {
+        let data = std::env::temp_dir().join(format!(
+            "rumination-remove-link-{}",
+            rumi_core::protocol::nid()
+        ));
+        open(&data, "云", Some("目标")).unwrap();
+        let cloud = add_term(&data, "云", "手动词").unwrap();
+        let saved = save(
+            &data,
+            &cloud,
+            "receipt",
+            &[term("手动词", "手动录入"), term("另一个词", "词典")],
+            &RuminationLink {
+                label: "联结".into(),
+                insight: "应该保留的正文".into(),
+            },
+        )
+        .unwrap();
+        let path = data
+            .join("notes")
+            .join(format!("{}.md", saved.links[0].term.source));
+        remove_term(&data, "云", "手动词").unwrap();
+        remove_term(&data, "云", "联结").unwrap();
+        let reopened = open(&data, "云", None).unwrap();
+        assert!(reopened.terms.is_empty() && reopened.links.is_empty());
+        assert!(fs::read_to_string(path).unwrap().contains("应该保留的正文"));
+        fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

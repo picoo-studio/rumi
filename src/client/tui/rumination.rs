@@ -52,6 +52,7 @@ enum DraftState {
 enum Action {
     Primary,
     Add,
+    Remove,
     Undo,
     Close,
 }
@@ -78,12 +79,16 @@ impl State {
             .map(|link| &link.term)
             .chain(&self.cloud.terms)
             .chain(&self.seed)
-            .filter(|term| seen.insert(term.label.to_lowercase()))
+            .filter(|term| {
+                let key = term.label.to_lowercase();
+                !self.cloud.removed_labels.contains(&key) && seen.insert(key)
+            })
             .cloned()
             .collect();
         let index = |term: RuminationTerm| self.terms.iter().position(|t| t.label == term.label);
         self.focused = focused.and_then(index).unwrap_or_default();
-        self.slots = slots.map(|slot| slot.and_then(index));
+        let [a, b] = slots.map(|slot| slot.and_then(index));
+        self.slots = if a.is_none() { [b, None] } else { [a, b] };
         self.hits.clear();
     }
 
@@ -99,6 +104,10 @@ impl State {
             DraftState::Ready(link) => Some(link),
             DraftState::Pending(_) => None,
         }
+    }
+
+    fn can_remove(&self) -> bool {
+        self.adding.is_none() && self.draft.is_none() && self.terms.get(self.focused).is_some()
     }
 
     fn select(&mut self) {
@@ -273,6 +282,7 @@ pub(super) fn key(state: &mut State, key: KeyEvent, net: Option<&mpsc::Sender<Cl
         KeyCode::Char(' ') if state.draft.is_none() => state.select(),
         KeyCode::Char('+') => action(state, Action::Add, net),
         KeyCode::Backspace => action(state, Action::Undo, net),
+        KeyCode::Delete if key.kind == KeyEventKind::Press => action(state, Action::Remove, net),
         KeyCode::Up | KeyCode::Char('k') if state.preview().is_some() => {
             state.scroll = state.scroll.saturating_sub(1);
         }
@@ -307,6 +317,7 @@ fn action(state: &mut State, act: Action, net: Option<&mpsc::Sender<ClientMsg>>)
         Action::Close => unreachable!(),
         Action::Add if state.preview().is_none() => state.adding = Some(String::new()),
         Action::Add => {}
+        Action::Remove => remove_focused(state, crate::data_dir()),
         Action::Undo => {
             state.draft = None;
             if state.slots[1].take().is_none() {
@@ -333,6 +344,27 @@ fn action(state: &mut State, act: Action, net: Option<&mpsc::Sender<ClientMsg>>)
                 move_focus(state, 1);
             }
         }
+    }
+}
+
+fn remove_focused(state: &mut State, data: Option<&std::path::Path>) {
+    if !state.can_remove() {
+        return;
+    }
+    let index = state.focused;
+    let label = &state.terms[index].label;
+    let result = data
+        .ok_or_else(|| "找不到本机数据目录".into())
+        .and_then(|data| ruminations::remove_term(data, &state.cloud.name, label));
+    match result {
+        Ok(cloud) => {
+            state.status = format!("「{label}」已移出此云，源笔记保留");
+            state.cloud = cloud;
+            state.rebuild();
+            state.focused = index.min(state.terms.len().saturating_sub(1));
+            state.actions.clear();
+        }
+        Err(error) => state.status = error,
     }
 }
 
@@ -930,7 +962,7 @@ fn draw_dock(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette)
     } else if state.terms.is_empty() {
         "添加两个词，碰撞出一条新联结"
     } else {
-        "方向键浏览，或直接点击星点"
+        "方向键／点击选词 · Del 移除"
     };
     draw_line(
         frame,
@@ -961,10 +993,12 @@ fn draw_dock(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette)
     for (act, label) in [
         (Action::Primary, primary_text.as_str()),
         (Action::Add, " + 加词 "),
+        (Action::Remove, " Del 移除 "),
         (Action::Undo, " ↶ 撤回 "),
         (Action::Close, " Esc 返回 "),
     ] {
         if (act == Action::Add && (state.adding.is_some() || state.draft.is_some()))
+            || (act == Action::Remove && !state.can_remove())
             || (act == Action::Undo
                 && (state.adding.is_some() || state.pending() || state.slots[0].is_none()))
         {
@@ -1125,6 +1159,37 @@ mod tests {
         assert!(screen.contains("结 果 正 文"));
         assert!(state.actions.iter().any(|(act, _)| *act == Action::Primary));
     }
+    #[test]
+    fn removing_a_selected_dictionary_word_persists_and_promotes_the_other_slot() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let data =
+            std::env::temp_dir().join(format!("rumination-remove-{}", rumi_core::protocol::nid()));
+        let mut state = fixture();
+        state.cloud = ruminations::open(&data, "测试云", Some("目标")).unwrap();
+        state.seed = state.terms.clone();
+        let removed = state.seed[0].label.clone();
+        let kept = state.seed[1].label.clone();
+        state.slots = [Some(0), Some(1)];
+        let mut terminal = Terminal::new(TestBackend::new(108, 27)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette()))
+            .unwrap();
+        assert!(state.actions.iter().any(|(act, _)| *act == Action::Remove));
+
+        remove_focused(&mut state, Some(&data));
+        let [Some(a), None] = state.slots else {
+            panic!("remaining B should move to A");
+        };
+        assert_eq!(state.terms[a].label, kept);
+        state.cloud = ruminations::open(&data, "测试云", None).unwrap();
+        state.rebuild();
+        assert!(!state.terms.iter().any(|term| term.label == removed));
+        state.cloud = ruminations::add_term(&data, "测试云", &removed).unwrap();
+        state.rebuild();
+        assert!(state.terms.iter().any(|term| term.label == removed));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[test]
     fn only_a_matching_pending_result_becomes_a_preview() {
         let mut state = fixture();
