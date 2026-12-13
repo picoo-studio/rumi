@@ -956,20 +956,24 @@ impl Inner {
             can_edit: self.edit_granted(&asker, &runner),
             workspace_owner: self.is_workspace_owner(&asker),
         };
-        let copilot_lookup: crate::agent::tools::executor_read::CopilotLookup = {
+        let executor_task_lookup: crate::agent::tools::executor_read::TaskLookup = {
             let event_tx = event_tx.clone();
             let job_id = id.clone();
-            std::sync::Arc::new(move || {
+            std::sync::Arc::new(move |channel| {
                 let event_tx = event_tx.clone();
                 let job_id = job_id.clone();
                 Box::pin(async move {
                     let (reply, tasks) = tokio::sync::oneshot::channel();
                     event_tx
-                        .send(LocalJobEvent::CopilotTasks { job_id, reply })
-                        .map_err(|_| "Hub 无法接收 Copilot 任务查询")?;
+                        .send(LocalJobEvent::ExecutorTasks {
+                            job_id,
+                            channel,
+                            reply,
+                        })
+                        .map_err(|_| "Hub 无法接收执行器任务查询")?;
                     tasks
                         .await
-                        .map_err(|_| "Hub 无法为当前会话查询 Copilot 任务".into())
+                        .map_err(|_| "Hub 无法为当前会话查询执行器任务".into())
                 })
             })
         };
@@ -1000,7 +1004,7 @@ impl Inner {
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
                         (Phase::Error, STOPPED.into())
                     }
-                    result = route.run(&data, scope, &asker, Some(copilot_lookup), grants, &workspace) => match result {
+                    result = route.run(&data, scope, &asker, Some(executor_task_lookup), grants, &workspace) => match result {
                         Ok(text) => (Phase::Done, text),
                         Err(error) => (Phase::Error, format!("{failure}：{error}")),
                     }
@@ -1100,7 +1104,7 @@ impl Inner {
                 runner: runner.clone(),
                 gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
-                copilot_lookup: review.is_none().then_some(copilot_lookup),
+                executor_task_lookup: review.is_none().then_some(executor_task_lookup),
                 duty,
                 rules_scope,
             };
@@ -1148,14 +1152,22 @@ impl Inner {
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
             }
-            LocalJobEvent::CopilotTasks { job_id, reply } => {
+            LocalJobEvent::ExecutorTasks {
+                job_id,
+                channel,
+                reply,
+            } => {
                 if let Some(job) = self
                     .jobs
                     .get(&job_id)
                     .filter(|job| job_host(job) == HUB_CHAT_HOST && job.life == Life::Inflight)
                 {
-                    let tasks =
-                        super::session_route::visible_copilot_tasks(self, job.scope, &job.asker);
+                    let tasks = super::session_route::visible_executor_tasks(
+                        self,
+                        job.scope,
+                        &job.asker,
+                        channel.as_deref(),
+                    );
                     let _ = reply.send(tasks);
                 }
             }

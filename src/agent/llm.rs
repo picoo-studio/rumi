@@ -320,7 +320,7 @@ pub struct Opts {
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub task_id: Option<String>,
-    pub(crate) copilot_lookup: Option<executor_read::CopilotLookup>,
+    pub(crate) executor_task_lookup: Option<executor_read::TaskLookup>,
     /// Hub 按执行器选择的职责正文。
     pub duty: String,
     /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`（现状）。
@@ -350,7 +350,7 @@ impl Opts {
             runner: String::new(),
             gateway_diag: None,
             task_id: None,
-            copilot_lookup: None,
+            executor_task_lookup: None,
             duty: String::new(),
             rules_scope: String::new(),
         }

@@ -80,9 +80,10 @@ pub(super) enum LocalJobEvent {
         job_id: String,
         text: String,
     },
-    CopilotTasks {
+    ExecutorTasks {
         job_id: String,
-        reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::executor_read::CopilotTask>>,
+        channel: Option<String>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::executor_read::ExecutorTask>>,
     },
     Prog {
         job_id: String,

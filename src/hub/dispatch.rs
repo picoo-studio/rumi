@@ -3826,16 +3826,23 @@ mod relay_record_tests {
     }
 
     #[test]
-    fn copilot_lookup_only_includes_inflight_cards_visible_to_the_asker() {
+    fn executor_lookup_includes_visible_inflight_cards_across_builtin_and_custom_executors() {
         use crate::ledger::task;
+        use rumi_core::protocol::{
+            TaskDispatchSpec, TaskExecutor, TaskInputBaseline, TaskOutputLocation,
+        };
 
-        let mut inner = scratch_inner("copilot-lookup-scope");
-        for (scope, asker, runner, life) in [
-            (Scope::Dm, "smc", "copilot", Life::Inflight),
-            (Scope::Dm, "other", "copilot", Life::Inflight),
-            (Scope::Room, "smc", "copilot", Life::Inflight),
-            (Scope::Dm, "smc", "copilot", Life::Queued),
-            (Scope::Dm, "smc", "aide", Life::Inflight),
+        let mut inner = scratch_inner("executor-lookup-scope");
+        for (scope, asker, runner, life, native_aide) in [
+            (Scope::Dm, "smc", "copilot", Life::Inflight, false),
+            (Scope::Dm, "other", "copilot", Life::Inflight, false),
+            (Scope::Room, "smc", "copilot", Life::Inflight, false),
+            (Scope::Dm, "smc", "custom", Life::Queued, false),
+            (Scope::Dm, "smc", "copilot", Life::Inflight, true),
+            (Scope::Dm, "smc", "custom", Life::Inflight, false),
+            (Scope::Dm, "smc", "smc/laptop/custom", Life::Inflight, false),
+            (Scope::Dm, "smc", "dws", Life::Inflight, false),
+            (Scope::Dm, "smc", RUMI, Life::Inflight, false),
         ] {
             let id = rumi_core::protocol::nid();
             let job_id = inner
@@ -3857,6 +3864,17 @@ mod relay_record_tests {
                         from: asker.into(),
                         ..Default::default()
                     },
+                    dispatch_spec: native_aide.then(|| TaskDispatchSpec {
+                        input: TaskInputBaseline {
+                            reference: "input".into(),
+                            version: "v1".into(),
+                        },
+                        output: TaskOutputLocation {
+                            reference: "output".into(),
+                            subject: "result".into(),
+                        },
+                        executor: Some(TaskExecutor::Aide),
+                    }),
                     ..Default::default()
                 },
             )
@@ -3875,11 +3893,19 @@ mod relay_record_tests {
                 }
             );
         }
-        let tasks =
-            |scope, asker| super::super::session_route::visible_copilot_tasks(&inner, scope, asker);
-        assert_eq!(tasks(Scope::Dm, "smc").len(), 1);
-        assert_eq!(tasks(Scope::Room, "smc").len(), 1);
-        assert!(tasks(Scope::Dm, "stranger").is_empty());
+        let tasks = |scope, asker, channel| {
+            super::super::session_route::visible_executor_tasks(&inner, scope, asker, channel)
+        };
+        assert_eq!(tasks(Scope::Dm, "smc", None).len(), 6);
+        assert_eq!(tasks(Scope::Dm, "smc", Some("copilot")).len(), 1);
+        assert_eq!(tasks(Scope::Dm, "smc", Some("aide"))[0].executor, "aide");
+        assert_eq!(tasks(Scope::Dm, "smc", Some("custom")).len(), 2);
+        assert_eq!(tasks(Scope::Dm, "smc", Some("dws")).len(), 1);
+        assert_eq!(tasks(Scope::Dm, "smc", Some("llm"))[0].runner, RUMI);
+        assert_eq!(tasks(Scope::Dm, "smc", Some("*/laptop/custom")).len(), 1);
+        assert!(tasks(Scope::Dm, "smc", Some("other/laptop/custom")).is_empty());
+        assert_eq!(tasks(Scope::Room, "smc", None).len(), 1);
+        assert!(tasks(Scope::Dm, "stranger", None).is_empty());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

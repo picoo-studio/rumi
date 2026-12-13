@@ -1,4 +1,4 @@
-mod copilot;
+mod tasks;
 
 use std::path::Path;
 
@@ -8,17 +8,17 @@ use serde_json::{json, Value};
 use crate::ledger::task::{self, TaskRecord};
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
-pub(crate) use copilot::{CopilotList, CopilotLookup, CopilotTask};
+pub(crate) use tasks::{CopilotList, ExecutorTask, TaskLookup};
 
 pub(crate) const NAME: &str = "rumi_executor";
-const DESCRIPTION: &str = "只读查询执行器：show 按任务卡查状态、历史或产物；按 channel 查询通道能力：aide 支持 list/get/history 查执行会话，copilot 支持 list 查当前会话可见的 Rumi 在途任务。不建卡、不触发执行。";
+const DESCRIPTION: &str = "只读查询执行器：tasks 列当前会话可见的 Rumi 在途任务，可按任意执行器 channel 筛选；show 按卡查状态、历史或产物；AIDE 的 list/get/history 查执行会话。不建卡、不触发执行。";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
 #[derive(Clone)]
 pub(crate) struct Access {
     asker: String,
     room: bool,
-    copilot: Option<CopilotLookup>,
+    task_lookup: Option<TaskLookup>,
 }
 
 impl Access {
@@ -33,19 +33,19 @@ impl Access {
             _ => return None,
         };
         Self::for_session(scope, &opts.asker)
-            .map(|access| access.with_copilot(opts.copilot_lookup.clone()))
+            .map(|access| access.with_task_lookup(opts.executor_task_lookup.clone()))
     }
 
     pub(crate) fn for_session(scope: rumi_core::protocol::Scope, asker: &str) -> Option<Self> {
         (!asker.is_empty()).then(|| Self {
             asker: asker.into(),
             room: scope == rumi_core::protocol::Scope::Room,
-            copilot: None,
+            task_lookup: None,
         })
     }
 
-    pub(crate) fn with_copilot(mut self, lookup: Option<CopilotLookup>) -> Self {
-        self.copilot = lookup;
+    pub(crate) fn with_task_lookup(mut self, lookup: Option<TaskLookup>) -> Self {
+        self.task_lookup = lookup;
         self
     }
 
@@ -59,14 +59,6 @@ impl Access {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Channel {
-    #[default]
-    Aide,
-    Copilot,
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -76,8 +68,15 @@ enum Action {
         offset: Option<usize>,
     },
     List {
-        #[serde(default)]
-        channel: Channel,
+        channel: Option<String>,
+        task_id: Option<String>,
+        #[serde(default = "first_page")]
+        page: u32,
+        #[serde(default = "default_list_size")]
+        size: u32,
+    },
+    Tasks {
+        channel: Option<String>,
         task_id: Option<String>,
         #[serde(default = "first_page")]
         page: u32,
@@ -85,16 +84,14 @@ enum Action {
         size: u32,
     },
     Get {
-        #[serde(default)]
-        channel: Channel,
+        channel: Option<String>,
         task_id: Option<String>,
         session_id: String,
         #[serde(default)]
         since: u64,
     },
     History {
-        #[serde(default)]
-        channel: Channel,
+        channel: Option<String>,
         task_id: Option<String>,
         session_id: String,
         #[serde(default = "first_page")]
@@ -125,8 +122,8 @@ pub(crate) fn definition() -> Value {
             "required": ["action"],
             "additionalProperties": false,
             "properties": {
-                "action": {"type":"string", "enum":["show", "list", "get", "history"]},
-                "channel": {"type":"string", "enum":["aide", "copilot"], "description":"list/get/history 使用；不传兼容旧调用，默认 aide。copilot 仅支持 list"},
+                "action": {"type":"string", "enum":["show", "tasks", "list", "get", "history"]},
+                "channel": {"type":"string", "description":"tasks 按执行器名或 owner/device/agent 筛选，省略列所有执行器。list 默认 aide（查会话），传其他执行器则查在途任务。get/history 仅限 aide"},
                 "task_id": {"type":"string", "description":"show 必填；其余动作可按任务卡限定查询"},
                 "detail": super::task::show_detail_schema(),
                 "offset": {"type":"integer", "minimum":0},
@@ -187,40 +184,53 @@ async fn execute(
             let record = resolve(&task_id)?;
             super::task::show_record(&record, detail, offset)
         }
-        Action::List {
-            channel: Channel::Copilot,
+        Action::Tasks {
+            channel,
             task_id,
             page,
             size,
         } => {
             let task = task_id.as_deref().map(resolve).transpose()?;
-            let list = copilot::list(access.copilot.as_ref(), task.as_ref(), page, size).await?;
-            serde_json::to_value(list).map_err(|error| error.to_string())
+            let (tasks, total) = list_tasks(access, channel, task.as_ref(), page, size).await?;
+            Ok(json!({"tasks": tasks, "total": total}))
         }
         Action::List {
-            channel: Channel::Aide,
+            channel,
             task_id,
             page,
             size,
-        } => match task_id.as_deref().map(resolve).transpose()? {
-            Some(record) => {
+        } => {
+            let record = task_id.as_deref().map(resolve).transpose()?;
+            if let Some(channel) = channel.filter(|name| name != "aide") {
+                let copilot = channel == "copilot";
+                let (tasks, total) =
+                    list_tasks(access, Some(channel), record.as_ref(), page, size).await?;
+                if copilot {
+                    return serde_json::to_value(tasks::copilot_list(tasks, total).await?)
+                        .map_err(|error| error.to_string());
+                }
+                return Ok(json!({"tasks": tasks, "total": total}));
+            }
+            if let Some(record) = record {
                 let sessions: Vec<_> = (!record.aide_execution_session.is_empty())
                     .then(|| json!({"session_id":record.aide_execution_session}))
                     .into_iter()
                     .collect();
                 Ok(json!({"task_id": record.id, "sessions": sessions, "total": sessions.len()}))
+            } else {
+                aide_client(data)?
+                    .readonly_list_sessions(page, size)
+                    .await
+                    .map_err(|error| error.to_string())
             }
-            None => aide_client(data)?
-                .readonly_list_sessions(page, size)
-                .await
-                .map_err(|error| error.to_string()),
-        },
+        }
         Action::Get {
-            channel: Channel::Aide,
+            channel,
             task_id,
             session_id,
             since,
         } => {
+            ensure_session_channel(channel.as_deref())?;
             if let Some(id) = task_id.as_deref() {
                 ensure_registered_session(&resolve(id)?, &session_id)?;
             }
@@ -230,12 +240,13 @@ async fn execute(
                 .map_err(|error| error.to_string())
         }
         Action::History {
-            channel: Channel::Aide,
+            channel,
             task_id,
             session_id,
             page,
             size,
         } => {
+            ensure_session_channel(channel.as_deref())?;
             if let Some(id) = task_id.as_deref() {
                 ensure_registered_session(&resolve(id)?, &session_id)?;
             }
@@ -244,11 +255,36 @@ async fn execute(
                 .await
                 .map_err(|error| error.to_string())
         }
-        Action::Get { channel: Channel::Copilot, .. }
-        | Action::History { channel: Channel::Copilot, .. } => {
-            Err("Copilot 通道只支持 list 查询在途任务".into())
+    }
+}
+
+async fn list_tasks(
+    access: &Access,
+    channel: Option<String>,
+    task: Option<&TaskRecord>,
+    page: u32,
+    size: u32,
+) -> Result<(Vec<ExecutorTask>, usize), String> {
+    use rumi_core::protocol::{device_agent_parts, valid_runner};
+
+    if let Some(channel) = &channel {
+        let valid = if channel.contains('/') {
+            device_agent_parts(channel).is_some_and(|(_, _, agent)| valid_runner(&agent))
+        } else {
+            valid_runner(channel) && !channel.chars().any(char::is_control)
+        };
+        if !valid {
+            return Err("channel 须为执行器名或 owner/device/agent".into());
         }
     }
+    tasks::list(access.task_lookup.as_ref(), channel, task, page, size).await
+}
+
+fn ensure_session_channel(channel: Option<&str>) -> Result<(), String> {
+    if !matches!(channel, None | Some("aide")) {
+        return Err("get/history 只支持 AIDE 执行会话；查在途任务用 tasks".into());
+    }
+    Ok(())
 }
 
 fn resolve_task_record(
@@ -357,7 +393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copilot_reads_use_turn_lookup_only_after_policy_and_card_checks() {
+    async fn executor_tasks_read_custom_channels_only_after_policy_and_card_checks() {
         let fixture = Fixture::new();
         task::save(
             &fixture.0,
@@ -377,15 +413,24 @@ mod tests {
         opts.allow_tools = true;
         opts.asker = "alice".into();
         opts.history_key = "dm-alice".into();
-        opts.copilot_lookup = Some(std::sync::Arc::new({
+        opts.executor_task_lookup = Some(std::sync::Arc::new({
             let calls = calls.clone();
-            move || {
+            move |channel| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Box::pin(async { Ok(vec![]) })
+                assert!(matches!(channel.as_deref(), None | Some("custom-runner")));
+                Box::pin(async {
+                    Ok(vec![ExecutorTask {
+                        task_id: "visible".into(),
+                        title: "Review".into(),
+                        executor: "custom-runner".into(),
+                        runner: "custom-runner".into(),
+                        copilot_session: "internal-only".into(),
+                    }])
+                })
             }
         }));
         let access = Access::for_turn(&opts).unwrap();
-        let list = json!({"action":"list","channel":"copilot"});
+        let list = json!({"action":"tasks","channel":"custom-runner"});
         let denied = Policy::AllowList {
             patterns: vec!["rumi_task".into()],
         };
@@ -395,16 +440,20 @@ mod tests {
             .contains("未获授权"));
         for (args, expected) in [
             (
-                json!({"action":"list","channel":"copilot","task_id":"private"}),
+                json!({"action":"tasks","channel":"custom-runner","task_id":"private"}),
                 DENIED,
             ),
             (
-                json!({"action":"get","channel":"copilot","session_id":"any"}),
-                "只支持 list",
+                json!({"action":"get","channel":"custom-runner","session_id":"any"}),
+                "只支持 AIDE",
             ),
             (
-                json!({"action":"list","channel":"copilot","size":0}),
+                json!({"action":"tasks","channel":"custom-runner","size":0}),
                 "分页",
+            ),
+            (
+                json!({"action":"tasks","channel":"owner/device"}),
+                "owner/device/agent",
             ),
         ] {
             let error = execute(&fixture.0, &Policy::AllowAll, &access, &args)
@@ -413,13 +462,20 @@ mod tests {
             assert!(error.contains(expected), "{error}");
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert_eq!(
-            execute(&fixture.0, &Policy::AllowAll, &access, &list)
+        for args in [
+            list,
+            json!({"action":"tasks"}),
+            json!({"action":"list","channel":"custom-runner"}),
+        ] {
+            let result = execute(&fixture.0, &Policy::AllowAll, &access, &args)
                 .await
-                .unwrap(),
-            json!({"tasks":[],"total":0})
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+                .unwrap();
+            assert_eq!(result, json!({
+                "tasks":[{"task_id":"visible","title":"Review","executor":"custom-runner","runner":"custom-runner"}],
+                "total":1
+            }));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -444,14 +500,14 @@ mod tests {
         let alice = Access {
             asker: "alice".into(),
             room: false,
-            copilot: None,
+            task_lookup: None,
         };
         let list = json!({"action":"list","task_id":record.id});
         for access in [
             Access {
                 asker: "bob".into(),
                 room: false,
-                copilot: None,
+                task_lookup: None,
             },
             Access {
                 room: true,
@@ -539,7 +595,7 @@ mod tests {
         let room = Access {
             asker: "alice".into(),
             room: true,
-            copilot: None,
+            task_lookup: None,
         };
         let model = TaskRecord {
             id: "task-model".into(),
@@ -612,7 +668,7 @@ mod tests {
         let room = Access {
             asker: "alice".into(),
             room: true,
-            copilot: None,
+            task_lookup: None,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

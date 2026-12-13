@@ -11,14 +11,15 @@ use rumi_core::protocol::Scope;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::agent::tools::executor_read::{self, Channel, CopilotList, CopilotLookup, CopilotTask};
+use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
 use crate::agent::{archive::Rec, llm, local_model};
 use crate::ledger::task::TaskRecord;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Direct<'a> {
     Task(&'a str),
-    Channel(Channel),
+    AideSessions,
+    CopilotTasks,
     Replace(&'a str),
     Script(&'a str),
 }
@@ -61,7 +62,7 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     ]
     .contains(&normalized.as_str())
     {
-        return Some(Direct::Channel(Channel::Aide));
+        return Some(Direct::AideSessions);
     }
     if [
         "copilot有哪些任务在处理",
@@ -72,7 +73,7 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     ]
     .contains(&normalized.as_str())
     {
-        return Some(Direct::Channel(Channel::Copilot));
+        return Some(Direct::CopilotTasks);
     }
     let id = progress_query_reference(text)
         .or_else(|| {
@@ -127,8 +128,8 @@ impl Direct<'_> {
     pub(super) fn operation(&self) -> &'static str {
         match self {
             Self::Task(_) => "show",
-            Self::Channel(Channel::Aide) => "list",
-            Self::Channel(Channel::Copilot) => "copilot_sessions",
+            Self::AideSessions => "list",
+            Self::CopilotTasks => "copilot_sessions",
             Self::Replace(_) => "edit",
             Self::Script(_) => "script",
         }
@@ -143,13 +144,13 @@ impl Direct<'_> {
         data: &Path,
         scope: Scope,
         asker: &str,
-        copilot_lookup: Option<CopilotLookup>,
+        task_lookup: Option<TaskLookup>,
         grants: Grants,
         workspace: &Path,
     ) -> Result<String, String> {
         let access = || {
             executor_read::Access::for_session(scope, asker)
-                .map(|access| access.with_copilot(copilot_lookup))
+                .map(|access| access.with_task_lookup(task_lookup))
                 .ok_or("会话身份不可用，未读取")
         };
         match self {
@@ -158,12 +159,17 @@ impl Direct<'_> {
                 &access()?,
                 id,
             )?)),
-            Self::Channel(channel) => {
+            Self::AideSessions | Self::CopilotTasks => {
+                let channel = if matches!(self, Self::AideSessions) {
+                    "aide"
+                } else {
+                    "copilot"
+                };
                 let args = json!({"action": "list", "channel": channel});
                 let result = executor_read::call_from(data, &access()?, &args).await?;
-                match channel {
-                    Channel::Aide => render_aide(&result),
-                    Channel::Copilot => serde_json::from_value(result)
+                match self {
+                    Self::AideSessions => render_aide(&result),
+                    _ => serde_json::from_value(result)
                         .map(render_copilot)
                         .map_err(|error| format!("Copilot 查询结果无效：{error}")),
                 }
@@ -251,31 +257,71 @@ fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> 
     Ok(format!("已替换 `{file}` 中的一处文本。"))
 }
 
-pub(super) fn visible_copilot_tasks(
+pub(super) fn visible_executor_tasks(
     hub: &super::Inner,
     scope: Scope,
     asker: &str,
-) -> Vec<CopilotTask> {
+    channel: Option<&str>,
+) -> Vec<ExecutorTask> {
+    use rumi_core::protocol::{device_agent_parts, RUMI};
+
     let Some(access) = executor_read::Access::for_session(scope, asker) else {
         return Vec::new();
     };
+    let qualified = channel.and_then(device_agent_parts);
     let mut jobs: Vec<_> = hub
         .jobs
         .values()
-        .filter(|job| job.runner == "copilot" && job.life == super::Life::Inflight)
+        .filter(|job| job.life == super::Life::Inflight)
         .collect();
     jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.seq));
     let mut seen = BTreeSet::new();
     jobs.into_iter()
         .filter_map(|job| {
             let record = super::types::card_record(&hub.data, job)?;
-            if !access.can_read(&record) || !seen.insert(record.id.clone()) {
+            if !access.can_read(&record) {
                 return None;
             }
-            Some(CopilotTask {
-                id: record.id,
+            let address = device_agent_parts(&job.runner);
+            let runner_name = address
+                .as_ref()
+                .map_or(job.runner.as_str(), |(_, _, agent)| agent);
+            let runner_name = if runner_name == "llm" {
+                RUMI
+            } else {
+                runner_name
+            };
+            let executor =
+                if !job.chat && !job.foreground && crate::ledger::task::runs_on_aide(&record) {
+                    "aide"
+                } else {
+                    runner_name
+                };
+            let matches = match (channel, &qualified) {
+                (None, _) => true,
+                (Some(name), None) => executor == if name == "llm" { RUMI } else { name },
+                (_, Some((owner, device, agent))) => {
+                    let seat = hub.seats.get(super::job_host(job));
+                    let dispatched_owner = address.as_ref().map(|(owner, _, _)| owner.as_str());
+                    let dispatched_device = address.as_ref().map(|(_, device, _)| device.as_str());
+                    let actual_owner = dispatched_owner
+                        .filter(|owner| *owner != "*")
+                        .or_else(|| seat.map(|seat| seat.person.as_str()));
+                    let actual_device = dispatched_device.unwrap_or(&job.execution_device);
+                    (*owner == "*" || actual_owner == Some(owner.as_str()))
+                        && device == actual_device
+                        && (agent == runner_name || (agent == "llm" && runner_name == RUMI))
+                }
+            };
+            if !matches || !seen.insert(record.id.clone()) {
+                return None;
+            }
+            Some(ExecutorTask {
+                task_id: record.id,
                 title: record.title,
-                session: job.copilot_session.clone(),
+                executor: executor.into(),
+                runner: job.runner.clone(),
+                copilot_session: job.copilot_session.clone(),
             })
         })
         .collect()
@@ -448,17 +494,11 @@ mod tests {
             Some(Direct::Task(id))
         );
         assert_eq!(direct(&format!("{id} 完成了吗？")), Some(Direct::Task(id)));
-        assert_eq!(
-            direct("看看 AIDE 会话。"),
-            Some(Direct::Channel(Channel::Aide))
-        );
-        assert_eq!(
-            direct("AIDE 怎么样？"),
-            Some(Direct::Channel(Channel::Aide))
-        );
+        assert_eq!(direct("看看 AIDE 会话。"), Some(Direct::AideSessions));
+        assert_eq!(direct("AIDE 怎么样？"), Some(Direct::AideSessions));
         assert_eq!(
             direct("Copilot 有哪些任务在处理？"),
-            Some(Direct::Channel(Channel::Copilot))
+            Some(Direct::CopilotTasks)
         );
         for text in [
             "不要查 AIDE 会话",

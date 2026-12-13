@@ -526,6 +526,7 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 | 工具 | 管什么 |
 |---|---|
 | `rumi_task` | `create` 建卡、`show` 查详情、`wait` 等回执并返回结果摘要、`verify` 验收 |
+| `rumi_executor` | 会话内只读查执行器在途任务、任务卡或已支持的原生会话 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_bot` | bot 身份、职责和规则范围 |
@@ -539,12 +540,13 @@ macOS/Linux 上，Hub 找到 Rumi 主仓库时，会把运行目录 `bots/<bot>/
 | **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-`rumi_executor` 只读、不建卡。`show` 按 `task_id` 查账本状态、历史和产物，不用指定通道。其他动作按 `channel` 路由，旧调用不传 `channel` 时仍默认 `aide`：
+`rumi_executor` 只读、不建卡。`show` 按 `task_id` 查账本状态、历史和产物。`tasks` 列 Hub 当前可见的 Rumi 在途任务：不传 `channel` 查全部；传执行器名或 `owner/device/agent` 可筛选，支持内置、自定义和设备执行器。可用 `task_id` 限定卡片，用 `page` / `size` 分页。`tasks` 不调用执行器的原生接口。
 
-| `channel` | 动作 |
+| 兼容调用 | 动作 |
 | --- | --- |
-| `aide` | `list` / `get` / `history`：查任务登记的执行会话；省略 `task_id` 则走配置设备的 AIDE 只读接口。不枚举整个工作区，不接受手填挂载链接作为任务授权。 |
-| `copilot` | `list`：查 Hub 中当前会话可见的 Rumi 在途任务，可用 `task_id` 限定卡片。仅显示经本机 CLI 列表核对且已绑定到该任务批次的会话 ID；CLI 列表不代表运行状态。 |
+| `channel: "aide"` 或省略 | `list` / `get` / `history`：查任务登记的执行会话；省略 `task_id` 则走配置设备的 AIDE 只读接口。不枚举整个工作区，不接受手填挂载链接作为任务授权。 |
+| `channel: "copilot"` | `list`：在途任务外，还核对已经绑定到任务批次的本机 CLI 会话 ID；CLI 列表不代表运行状态。 |
+| 其他 `channel` | `list` 与 `tasks` 相同。 |
 
 房间只能查房间卡；私信只能查本人发起的私信卡。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
 

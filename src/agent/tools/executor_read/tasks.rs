@@ -4,16 +4,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::ledger::task::TaskRecord;
 
-pub(crate) type CopilotLookup = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Vec<CopilotTask>, String>> + Send>>
+pub(crate) type TaskLookup = Arc<
+    dyn Fn(
+            Option<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ExecutorTask>, String>> + Send>>
         + Send
         + Sync,
 >;
 
-pub(crate) struct CopilotTask {
-    pub(crate) id: String,
+#[derive(Serialize)]
+pub(crate) struct ExecutorTask {
+    pub(crate) task_id: String,
     pub(crate) title: String,
-    pub(crate) session: String,
+    pub(crate) executor: String,
+    pub(crate) runner: String,
+    #[serde(skip)]
+    pub(crate) copilot_session: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -30,18 +36,19 @@ pub(crate) struct CopilotRow {
 }
 
 pub(super) async fn list(
-    lookup: Option<&CopilotLookup>,
+    lookup: Option<&TaskLookup>,
+    channel: Option<String>,
     task: Option<&TaskRecord>,
     page: u32,
     size: u32,
-) -> Result<CopilotList, String> {
+) -> Result<(Vec<ExecutorTask>, usize), String> {
     if page == 0 || !(1..=100).contains(&size) {
-        return Err("Copilot 分页要求 page >= 1、1 <= size <= 100".into());
+        return Err("执行器分页要求 page >= 1、1 <= size <= 100".into());
     }
-    let lookup = lookup.ok_or("当前会话没有 Hub Copilot 任务查询能力")?;
-    let mut tasks = lookup().await?;
+    let lookup = lookup.ok_or("当前会话没有 Hub 在途任务查询能力")?;
+    let mut tasks = lookup(channel).await?;
     if let Some(task) = task {
-        tasks.retain(|row| row.id == task.id);
+        tasks.retain(|row| row.task_id == task.id);
     }
     let total = tasks.len();
     let offset = u64::from(page - 1) * u64::from(size);
@@ -50,11 +57,18 @@ pub(super) async fn list(
         .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         .take(size as usize)
         .collect();
+    Ok((tasks, total))
+}
+
+pub(super) async fn copilot_list(
+    tasks: Vec<ExecutorTask>,
+    total: usize,
+) -> Result<CopilotList, String> {
     corroborate(tasks, total, crate::integrations::copilot::local_sessions()).await
 }
 
 async fn corroborate(
-    tasks: Vec<CopilotTask>,
+    tasks: Vec<ExecutorTask>,
     total: usize,
     lookup: impl Future<Output = Result<BTreeSet<String>, String>>,
 ) -> Result<CopilotList, String> {
@@ -70,10 +84,11 @@ async fn corroborate(
         tasks: tasks
             .into_iter()
             .map(|task| CopilotRow {
-                task_id: task.id,
+                task_id: task.task_id,
                 title: task.title,
-                local_session_id: (!task.session.is_empty() && sessions.contains(&task.session))
-                    .then_some(task.session),
+                local_session_id: (!task.copilot_session.is_empty()
+                    && sessions.contains(&task.copilot_session))
+                .then_some(task.copilot_session),
             })
             .collect(),
     })
@@ -94,15 +109,19 @@ mod tests {
 
         let list = corroborate(
             vec![
-                CopilotTask {
-                    id: "visible-task".into(),
+                ExecutorTask {
+                    task_id: "visible-task".into(),
                     title: "Review".into(),
-                    session: "observed-session".into(),
+                    executor: "copilot".into(),
+                    runner: "copilot".into(),
+                    copilot_session: "observed-session".into(),
                 },
-                CopilotTask {
-                    id: "another-task".into(),
+                ExecutorTask {
+                    task_id: "another-task".into(),
                     title: "Build".into(),
-                    session: "remote-session".into(),
+                    executor: "copilot".into(),
+                    runner: "copilot".into(),
+                    copilot_session: "remote-session".into(),
                 },
             ],
             2,
