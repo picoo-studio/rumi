@@ -305,6 +305,8 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 Rumi 会话里的单独卡号、`查卡 <卡号>`、`<卡号> 看看这个` 和 `看看 AIDE 会话` 直接走 `rumi_executor`，不调用模型、不建卡；继续使用现有会话权限。只读失败直接报错，不改走任务。
 
+`AIDE 怎么样` 直接列 AIDE 会话。`Copilot 有哪些任务在处理` 直接调用 `copilot sessions list --local --json`，但 CLI 不提供运行状态，因此以 Hub 当前在途任务为准，只核对当前会话有权限看到的任务所绑定的 CLI 会话；不返回无关会话，也不把本机未核对到的会话当成任务已结束。
+
 可选配置 `model_routing.classifier_shadow`，用独立的本机模型做旁路评估，主网关不变：
 
 ```json

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use rumi_core::protocol::Scope;
 use serde::Deserialize;
@@ -11,6 +11,7 @@ use crate::agent::{archive::Rec, llm, local_model};
 pub(super) enum Read<'a> {
     Task(&'a str),
     AideSessions,
+    CopilotTasks,
 }
 
 pub(super) fn direct(text: &str) -> Option<Read<'_>> {
@@ -28,10 +29,23 @@ pub(super) fn direct(text: &str) -> Option<Read<'_>> {
         "查看aide会话",
         "列出aide会话",
         "aide会话列表",
+        "aide怎么样",
+        "看看aide怎么样",
     ]
     .contains(&normalized.as_str())
     {
         return Some(Read::AideSessions);
+    }
+    if [
+        "copilot有哪些任务在处理",
+        "copilot有哪些任务正在处理",
+        "copilot正在处理哪些任务",
+        "copilot在处理什么任务",
+        "copilot在忙什么",
+    ]
+    .contains(&normalized.as_str())
+    {
+        return Some(Read::CopilotTasks);
     }
     let id = ["查看任务卡", "查看任务", "查任务", "查卡", "任务 "]
         .iter()
@@ -51,6 +65,7 @@ impl Read<'_> {
         match self {
             Self::Task(_) => "show",
             Self::AideSessions => "list",
+            Self::CopilotTasks => "copilot_sessions",
         }
     }
 
@@ -59,19 +74,82 @@ impl Read<'_> {
         data: &Path,
         scope: Scope,
         asker: &str,
+        copilot_tasks: &[CopilotTask],
     ) -> Result<String, String> {
         let access =
             executor_read::Access::for_session(scope, asker).ok_or("会话身份不可用，未读取")?;
-        let args = match self {
-            Self::Task(id) => json!({"action": "show", "task_id": id}),
-            Self::AideSessions => json!({"action": "list"}),
-        };
-        let result = executor_read::call_from(data, &access, &args).await?;
         match self {
-            Self::Task(_) => render_task(&result),
-            Self::AideSessions => render_aide(&result),
+            Self::Task(id) => {
+                let args = json!({"action": "show", "task_id": id});
+                render_task(&executor_read::call_from(data, &access, &args).await?)
+            }
+            Self::AideSessions => {
+                let args = json!({"action": "list"});
+                render_aide(&executor_read::call_from(data, &access, &args).await?)
+            }
+            Self::CopilotTasks => {
+                executor_read::ensure_session_read_allowed(data)?;
+                let sessions = crate::integrations::copilot::local_sessions().await?;
+                Ok(render_copilot(copilot_tasks, &sessions))
+            }
         }
     }
+}
+
+pub(super) struct CopilotTask {
+    id: String,
+    title: String,
+    session: String,
+}
+
+pub(super) fn visible_copilot_tasks(
+    hub: &super::Inner,
+    scope: Scope,
+    asker: &str,
+) -> Vec<CopilotTask> {
+    let Some(access) = executor_read::Access::for_session(scope, asker) else {
+        return Vec::new();
+    };
+    let mut jobs: Vec<_> = hub
+        .jobs
+        .values()
+        .filter(|job| job.runner == "copilot" && job.life == super::Life::Inflight)
+        .collect();
+    jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.seq));
+    let mut seen = BTreeSet::new();
+    jobs.into_iter()
+        .filter_map(|job| {
+            let record = super::types::card_record(&hub.data, job)?;
+            if !access.can_read(&record) || !seen.insert(record.id.clone()) {
+                return None;
+            }
+            Some(CopilotTask {
+                id: record.id,
+                title: record.title,
+                session: job.copilot_session.clone(),
+            })
+        })
+        .collect()
+}
+
+fn render_copilot(tasks: &[CopilotTask], sessions: &BTreeSet<String>) -> String {
+    let mut text = format!(
+        "Copilot：当前会话可见的 Rumi 在途任务 {} 个（CLI 本机会话列表不提供运行状态）",
+        tasks.len()
+    );
+    for task in tasks {
+        let session = if !task.session.is_empty() && sessions.contains(&task.session) {
+            format!("本机会话 {}", plain(&task.session, 96))
+        } else {
+            "本机最近 100 个会话中未核对到当前批次".into()
+        };
+        text.push_str(&format!(
+            "\n- {} · {} · {session}",
+            plain(&task.id, 48),
+            plain(&task.title, 100)
+        ));
+    }
+    text
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -210,12 +288,19 @@ mod tests {
         assert_eq!(direct(&format!("查卡 `{id}`？")), Some(Read::Task(id)));
         assert_eq!(direct(&format!("{id} 看看这个")), Some(Read::Task(id)));
         assert_eq!(direct("看看 AIDE 会话。"), Some(Read::AideSessions));
+        assert_eq!(direct("AIDE 怎么样？"), Some(Read::AideSessions));
+        assert_eq!(
+            direct("Copilot 有哪些任务在处理？"),
+            Some(Read::CopilotTasks)
+        );
         for text in [
             "不要查 AIDE 会话",
             "看 AIDE 会话，然后清理",
             "看看 AIDE 会话\n清理任务",
             "AIDE 会话有问题，发给 copilot",
             "aide会话记录帮我看看",
+            "aide怎么样，帮我重启",
+            "Copilot 有哪些任务在处理，然后取消",
             "1a26d7e8840-1b 看看这个，然后继续",
             "1a26d7e8840-1b 看看这个\n顺便恢复",
             "1a26d7e8840-1b 1a26d7e8840-1c 看看这个",
@@ -224,6 +309,29 @@ mod tests {
         ] {
             assert_eq!(direct(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn copilot_only_reports_cli_sessions_bound_to_visible_tasks() {
+        let text = render_copilot(
+            &[
+                CopilotTask {
+                    id: "visible-task".into(),
+                    title: "Review".into(),
+                    session: "observed-session".into(),
+                },
+                CopilotTask {
+                    id: "another-task".into(),
+                    title: "Build".into(),
+                    session: "remote-session".into(),
+                },
+            ],
+            &BTreeSet::from(["observed-session".into(), "unrelated-session".into()]),
+        );
+        assert!(text.contains("本机会话 observed-session"));
+        assert!(text.contains("another-task · Build · 本机最近 100 个会话中未核对到"));
+        assert!(!text.contains("unrelated-session"));
+        assert!(!text.contains("remote-session"));
     }
 
     #[tokio::test]

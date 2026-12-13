@@ -108,6 +108,8 @@ pub(super) struct Job {
     pub(super) status: String,
     #[serde(skip)]
     pub(super) execution: rumi_core::protocol::ExecutionState,
+    #[serde(skip)]
+    pub(super) copilot_session: String,
     pub(super) life: Life,
     pub(super) seq: u64,
     pub(super) edit: bool,

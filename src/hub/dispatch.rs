@@ -425,6 +425,11 @@ impl Inner {
             if job.cron_only() {
                 return name.to_string();
             }
+            if job.runner == "copilot" && job.life == Life::Inflight {
+                if let Some(job) = self.jobs.get_mut(job_id) {
+                    job.copilot_session = target.to_string();
+                }
+            }
             if let Some(id) = crate::ledger::task::owner(&self.data, job_id) {
                 if let Err(error) = crate::ledger::task::add_external_link(
                     &self.data,
@@ -3265,6 +3270,64 @@ mod relay_record_tests {
             assert!(task::owner(&inner.data, &id).is_none());
             assert!(task::load(&inner.data, &id).is_none());
         }
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[test]
+    fn copilot_lookup_only_includes_inflight_cards_visible_to_the_asker() {
+        use crate::ledger::task;
+
+        let mut inner = scratch_inner("copilot-lookup-scope");
+        for (scope, asker, runner, life) in [
+            (Scope::Dm, "smc", "copilot", Life::Inflight),
+            (Scope::Dm, "other", "copilot", Life::Inflight),
+            (Scope::Room, "smc", "copilot", Life::Inflight),
+            (Scope::Dm, "smc", "copilot", Life::Queued),
+            (Scope::Dm, "smc", "aide", Life::Inflight),
+        ] {
+            let id = rumi_core::protocol::nid();
+            let job_id = inner
+                .assign_checked(
+                    RUMI,
+                    scope,
+                    asker,
+                    None,
+                    format!("fixture {id}"),
+                    AskFlags::task(None),
+                )
+                .unwrap();
+            task::save(
+                &inner.data,
+                &task::TaskRecord {
+                    id: job_id.clone(),
+                    scope: if scope == Scope::Room { "room" } else { "dm" }.into(),
+                    source: task::TaskSource {
+                        from: asker.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let job = inner.jobs.get_mut(&job_id).unwrap();
+            job.runner = runner.into();
+            job.host = "test-runner".into();
+            job.life = life;
+            inner.on_task_event("test-runner", &job_id, "llm_session", &id, "已登记");
+            assert_eq!(
+                inner.jobs[&job_id].copilot_session,
+                if runner == "copilot" && life == Life::Inflight {
+                    id.as_str()
+                } else {
+                    ""
+                }
+            );
+        }
+        let tasks =
+            |scope, asker| super::super::session_route::visible_copilot_tasks(&inner, scope, asker);
+        assert_eq!(tasks(Scope::Dm, "smc").len(), 1);
+        assert_eq!(tasks(Scope::Room, "smc").len(), 1);
+        assert!(tasks(Scope::Dm, "stranger").is_empty());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

@@ -37,7 +37,7 @@ impl Access {
         })
     }
 
-    fn can_read(&self, record: &TaskRecord) -> bool {
+    pub(crate) fn can_read(&self, record: &TaskRecord) -> bool {
         !record.deleted
             && if self.room {
                 record.scope == "room"
@@ -121,15 +121,24 @@ pub(crate) async fn call_from(data: &Path, access: &Access, args: &Value) -> Res
     execute(data, &perm::load(Some(data), Lane::Session), access, args).await
 }
 
+pub(crate) fn ensure_session_read_allowed(data: &Path) -> Result<(), String> {
+    ensure_allowed(&perm::load(Some(data), Lane::Session))
+}
+
+fn ensure_allowed(policy: &Policy) -> Result<(), String> {
+    if !policy.allow(NAME) {
+        return Err(format!("工具未获授权: {NAME}"));
+    }
+    Ok(())
+}
+
 async fn execute(
     data: &Path,
     policy: &Policy,
     access: &Access,
     args: &Value,
 ) -> Result<Value, String> {
-    if !policy.allow(NAME) {
-        return Err(format!("工具未获授权: {NAME}"));
-    }
+    ensure_allowed(policy)?;
     let action: Action = serde_json::from_value(args.clone())
         .map_err(|error| format!("{NAME} 参数无效：{error}"))?;
     match action {

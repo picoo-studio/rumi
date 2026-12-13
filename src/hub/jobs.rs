@@ -871,7 +871,13 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
-        let direct = direct_session_read(job).is_some();
+        let read = direct_session_read(job);
+        let direct = read.is_some();
+        let copilot_tasks = if matches!(read, Some(super::session_route::Read::CopilotTasks)) {
+            super::session_route::visible_copilot_tasks(self, scope, &asker)
+        } else {
+            Vec::new()
+        };
         let request_text = job.text.clone();
         let session_key = if review.is_some() {
             format!("bg-receipt-review-{id}")
@@ -893,7 +899,7 @@ impl Inner {
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
                         (Phase::Error, STOPPED.into())
                     }
-                    result = read.run(&data, scope, &asker) => match result {
+                    result = read.run(&data, scope, &asker, &copilot_tasks) => match result {
                         Ok(text) => (Phase::Done, text),
                         Err(error) => (Phase::Error, format!("只读查询失败：{error}")),
                     }
@@ -3168,6 +3174,7 @@ impl Inner {
                 answer: String::new(),
                 status: String::new(),
                 execution: rumi_core::protocol::ExecutionState::Running,
+                copilot_session: String::new(),
                 life: Life::Queued,
                 seq,
                 edit: flags.edit,
