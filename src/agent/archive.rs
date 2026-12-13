@@ -424,64 +424,86 @@ fn jobs_mu() -> &'static Mutex<HashMap<PathBuf, JobSnapshots>> {
 }
 
 pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
-    if raw.is_empty() {
-        return None;
-    }
-    let fields = split_escaped(raw);
-    if fields.len() < 7 {
+    let (fields, count) = job_fields(raw);
+    if count < 7 || fields[1].is_empty() {
         return None;
     }
     let ts = fields[0].parse().ok()?;
-    let id = fields[1].clone();
-    if id.is_empty() {
-        return None;
-    }
     // Eleven columns can mean a compact row with a submission ID, or an older
     // row without one. Only the old writer put a numeric iteration in column nine.
-    let kind_col = match fields.len() {
+    let kind_col = match count {
         10 => 8,
         11 if fields[8].parse::<u32>().is_err() => 8,
         _ => 9,
     };
     Some(JobLine {
-        submission_id: fields.get(kind_col + 2).cloned().unwrap_or_default(),
+        submission_id: unescape_job_field(fields[kind_col + 2]),
         ts,
-        id,
-        from: fields[2].clone(),
-        runner: fields[3].clone(),
-        phase: fields[4].clone(),
-        task: fields[5].clone(),
-        result: fields[6].clone(),
-        parent: fields.get(7).cloned().unwrap_or_default(),
-        kind: fields.get(kind_col).cloned().unwrap_or_default(),
-        scope: fields.get(kind_col + 1).cloned().unwrap_or_default(),
+        id: unescape_job_field(fields[1]),
+        from: unescape_job_field(fields[2]),
+        runner: unescape_job_field(fields[3]),
+        phase: unescape_job_field(fields[4]),
+        task: unescape_job_field(fields[5]),
+        result: unescape_job_field(fields[6]),
+        parent: unescape_job_field(fields[7]),
+        kind: unescape_job_field(fields[kind_col]),
+        scope: unescape_job_field(fields[kind_col + 1]),
     })
 }
 
-fn split_escaped(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => cur.push('\\'),
-                Some('t') => cur.push('\t'),
-                Some('n') => cur.push('\n'),
-                Some('r') => cur.push('\r'),
-                Some(c) => {
-                    cur.push('\\');
-                    cur.push(c);
-                }
-                None => cur.push('\\'),
-            }
-        } else if ch == '\t' {
-            out.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(ch);
+fn job_fields(raw: &str) -> ([&str; 12], usize) {
+    let mut fields = [""; 12];
+    let (mut count, mut start) = (0, 0);
+    for (tab, _) in raw.match_indices('\t') {
+        let field = &raw[start..tab];
+        // Legacy input can escape a literal tab as well as the writer's `\t`.
+        let slashes = field
+            .as_bytes()
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if slashes % 2 != 0 {
+            continue;
         }
+        fields[count] = field;
+        count += 1;
+        if count == fields.len() {
+            return (fields, count);
+        }
+        start = tab + 1;
     }
-    out.push(cur);
+    fields[count] = &raw[start..];
+    (fields, count + 1)
+}
+
+fn unescape_job_field(field: &str) -> String {
+    let Some((prefix, mut rest)) = field.split_once('\\') else {
+        return field.to_owned();
+    };
+    let mut out = String::with_capacity(field.len());
+    out.push_str(prefix);
+    loop {
+        let decoded = match rest.as_bytes().first() {
+            Some(b'\\') => Some('\\'),
+            Some(b't') => Some('\t'),
+            Some(b'n') => Some('\n'),
+            Some(b'r') => Some('\r'),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[1..];
+        } else {
+            out.push('\\');
+        }
+        let Some((plain, tail)) = rest.split_once('\\') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(plain);
+        rest = tail;
+    }
     out
 }
 
@@ -879,6 +901,28 @@ mod tests {
             assert_eq!(row.scope, "dm");
             assert_eq!(row.submission_id, submission);
         }
+    }
+
+    #[test]
+    fn execution_log_decodes_large_text_fields_without_changing_legacy_escapes() {
+        let dir = temp_dir("job-escapes");
+        let task = "一行\t第二列\n下一行\\末尾\\";
+        let result = "结果".repeat(512);
+        append_job_submission(
+            &dir, 42, "job", "owner", "runner", "done", task, &result, "", "task", "dm", "sub",
+        );
+        let row = read_job_lines(&dir).pop().unwrap();
+        assert_eq!(
+            (row.task.as_str(), row.result.as_str()),
+            (task, result.as_str())
+        );
+
+        let legacy =
+            parse_job_line("42\tjob\towner\trunner\tdone\tleft\\\tright\\未知\tends\\r\\").unwrap();
+        assert_eq!(legacy.task, "left\\\tright\\未知");
+        assert_eq!(legacy.result, "ends\r\\");
+        assert_eq!(legacy.parent, "");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 落盘位置 `{data}/log/t/<file>` 往上三级就是限额端要用的 data 目录。
