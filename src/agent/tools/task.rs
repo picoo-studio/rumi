@@ -330,10 +330,10 @@ fn created_dispatch_id(value: &Value) -> Result<&str, String> {
         .ok_or_else(|| "建卡回执没有可核对的派单 ID，未等待结果；请按原卡号查看".into())
 }
 
-pub(crate) fn handoff_id(args: &str, result: &str) -> Option<String> {
+pub(crate) fn handoff_candidate(args: &str, result: &str) -> Option<(String, bool)> {
     let args: TaskArgs = serde_json::from_str(args).ok()?;
-    if args.handoff && !args.await_result && Action::parse(&args.action).ok()? == Action::Create {
-        created_id(result)
+    if !args.await_result && Action::parse(&args.action).ok()? == Action::Create {
+        Some((created_id(result)?, args.handoff))
     } else {
         None
     }
@@ -1730,17 +1730,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_handoff_requires_opt_in_and_a_created_card() {
+    fn session_handoff_candidate_distinguishes_plain_create_from_opt_in() {
         let create = r#"{"action":"create","handoff":true}"#;
         let created = r#"{"phase":"created","task_id":"card-1"}"#;
-        assert_eq!(handoff_id(create, created).as_deref(), Some("card-1"));
-        assert_eq!(handoff_id(r#"{"action":"create"}"#, created), None);
         assert_eq!(
-            handoff_id(r#"{"action":"show","handoff":true}"#, created),
+            handoff_candidate(create, created),
+            Some(("card-1".into(), true))
+        );
+        assert_eq!(
+            handoff_candidate(r#"{"action":"create"}"#, created),
+            Some(("card-1".into(), false))
+        );
+        assert_eq!(
+            handoff_candidate(r#"{"action":"show","handoff":true}"#, created),
             None
         );
         assert_eq!(
-            handoff_id(create, r#"{"phase":"duplicate","task_id":"card-1"}"#),
+            handoff_candidate(create, r#"{"phase":"duplicate","task_id":"card-1"}"#),
             None
         );
     }

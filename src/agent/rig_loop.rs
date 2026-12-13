@@ -572,15 +572,23 @@ mod tests {
 
     #[tokio::test]
     async fn successful_handoff_records_create_evidence_and_stops_before_another_model_request() {
-        assert_handoff_batch(false).await;
+        assert_handoff_batch(None).await;
     }
 
     #[tokio::test]
     async fn handoff_does_not_hide_a_failed_sibling_tool_call() {
-        assert_handoff_batch(true).await;
+        assert_handoff_batch(Some(("fail", "fixture create rejected"))).await;
     }
 
-    async fn assert_handoff_batch(with_failure: bool) {
+    #[tokio::test]
+    async fn handoff_does_not_hide_reuse_or_a_waited_delivery() {
+        assert_handoff_batch(Some(("duplicate", "existing-card"))).await;
+        assert_handoff_batch(Some(("wait", "actual-delivery"))).await;
+    }
+
+    async fn assert_handoff_batch(sibling: Option<(&str, &str)>) {
+        let sibling = sibling.map(|(mode, result)| (mode.to_owned(), result.to_owned()));
+        let has_sibling = sibling.is_some();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -589,20 +597,23 @@ mod tests {
             "/v1/chat/completions",
             axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
                 let round = count.fetch_add(1, Ordering::Relaxed);
+                let sibling = sibling.clone();
                 async move {
                     let (reason, message) = if round == 0 {
                         let mut tools = vec![json!({"id":"dispatch","type":"function",
                             "function":{"name":"rumi_task","arguments":r#"{"action":" CREATE ","handoff":true}"#}})];
-                        if with_failure {
+                        if let Some((mode, _)) = &sibling {
                             tools.push(json!({"id":"other","type":"function",
-                                "function":{"name":"rumi_task","arguments":r#"{"action":"create","text":"fail"}"#}}));
+                                "function":{"name":"rumi_task","arguments":json!({
+                                    "action":"create","text":mode,"await_result":mode == "wait"
+                                }).to_string()}}));
                         }
                         ("tool_calls", json!({"role":"assistant","tool_calls":tools}))
                     } else {
                         let tool_results = request["messages"].to_string();
-                        assert!(tool_results.contains("fixture create rejected"));
+                        assert!(tool_results.contains(&sibling.unwrap().1));
                         assert!(tool_results.contains("card-1"));
-                        ("stop", json!({"role":"assistant","content":"one created, one failed"}))
+                        ("stop", json!({"role":"assistant","content":"both results accounted for"}))
                     };
                     axum::Json(json!({
                         "id":"fixture","object":"chat.completion","created":1,"model":"mock",
@@ -627,9 +638,14 @@ mod tests {
                             "fixture create rejected",
                         ));
                     }
-                    Ok(rig_core::tool::ToolOutput::text(
-                        r#"{"phase":"created","task_id":"card-1"}"#,
-                    ))
+                    let result = match args["text"].as_str() {
+                        Some("duplicate") => r#"{"phase":"duplicate","task_id":"existing-card"}"#,
+                        Some("wait") => {
+                            r#"{"phase":"created","task_id":"card-2","observation":{"delivery_result":"actual-delivery"}}"#
+                        }
+                        _ => r#"{"phase":"created","task_id":"card-1"}"#,
+                    };
+                    Ok(rig_core::tool::ToolOutput::text(result))
                 })
             },
         );
@@ -647,7 +663,7 @@ mod tests {
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;
         server.abort();
-        if with_failure {
+        if has_sibling {
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(calls.load(Ordering::Relaxed), 2);
         } else {

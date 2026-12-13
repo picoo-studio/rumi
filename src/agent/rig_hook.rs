@@ -57,7 +57,7 @@ pub(crate) struct ObservabilityHook {
     plan_to_hub: bool,
     receipt_review: bool,
     handoff_ids: Option<Arc<Mutex<Vec<String>>>>,
-    handoff_batch_failed: AtomicBool,
+    batch_needs_reply: AtomicBool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
@@ -76,7 +76,7 @@ impl ObservabilityHook {
             plan_to_hub,
             receipt_review,
             handoff_ids,
-            handoff_batch_failed: AtomicBool::new(false),
+            batch_needs_reply: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -109,7 +109,7 @@ impl AgentHook for ObservabilityHook {
     ) -> CompletionCallAction {
         if let Some(ids) = &self.handoff_ids {
             let mut ids = ids.lock().unwrap();
-            if self.handoff_batch_failed.swap(false, Ordering::Relaxed) {
+            if self.batch_needs_reply.swap(false, Ordering::Relaxed) {
                 ids.clear();
             } else if !ids.is_empty() {
                 return CompletionCallAction::Stop(HANDOFF_STOP.into());
@@ -235,12 +235,13 @@ impl AgentHook for ObservabilityHook {
                 let output = event.tool_result().map(|result| result.output());
                 let raw = tool_output_text(event);
                 if let Some(ids) = &self.handoff_ids {
-                    if failed {
-                        self.handoff_batch_failed.store(true, Ordering::Relaxed);
-                    } else if super::tools::task::is_task_tool(name) {
-                        if let Some(id) = super::tools::task::handoff_id(args, &raw) {
-                            ids.lock().unwrap().push(id);
-                        }
+                    let candidate = (!failed && super::tools::task::is_task_tool(name))
+                        .then(|| super::tools::task::handoff_candidate(args, &raw))
+                        .flatten();
+                    match candidate {
+                        Some((id, true)) => ids.lock().unwrap().push(id),
+                        Some((_, false)) => {}
+                        None => self.batch_needs_reply.store(true, Ordering::Relaxed),
                     }
                 }
                 let original_bytes = raw.len();
