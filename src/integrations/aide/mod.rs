@@ -1,5 +1,6 @@
 //! Native AIDE HTTP/WebSocket client. Credentials never leave the local client.
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -430,16 +431,19 @@ impl Client {
         if let Some(ids) = session_ids {
             request["sessionIds"] = json!(ids);
         }
-        self.post(
-            "listWorkspaceSessions",
-            json!({
-                "request": request,
-                "context": {
-                    "workspaceCode": self.config.workspace, "tenantCode": self.config.tenant
-                }
-            }),
-        )
-        .await
+        let mut page: SessionPage = self
+            .post(
+                "listWorkspaceSessions",
+                json!({
+                    "request": request,
+                    "context": {
+                        "workspaceCode": self.config.workspace, "tenantCode": self.config.tenant
+                    }
+                }),
+            )
+            .await?;
+        sort_sessions_by_last_active_desc(&mut page.sessions);
+        Ok(page)
     }
 
     pub async fn get_chat_message_history(
@@ -1020,6 +1024,19 @@ fn parse_timestamp(value: &Value) -> Option<u64> {
         .as_u64()
         .or_else(|| value.as_i64().and_then(|v| (v >= 0).then_some(v as u64)))
         .or_else(|| value.as_str().and_then(|v| v.trim().parse::<u64>().ok()))
+}
+
+fn sort_sessions_by_last_active_desc(sessions: &mut [Session]) {
+    sessions.sort_by(|left, right| {
+        let left_ts = left.extra.get("lastActiveAt").and_then(parse_timestamp);
+        let right_ts = right.extra.get("lastActiveAt").and_then(parse_timestamp);
+        match (left_ts, right_ts) {
+            (Some(left), Some(right)) => right.cmp(&left),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    });
 }
 
 fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
@@ -1890,5 +1907,43 @@ mod tests {
             &fixture()
         )
         .is_none());
+    }
+
+    #[test]
+    fn sort_sessions_orders_by_last_active_at_and_keeps_non_numeric_tail_stable() {
+        fn session(id: &str, last_active_at: Option<Value>) -> Session {
+            let mut extra = serde_json::Map::new();
+            if let Some(value) = last_active_at {
+                extra.insert("lastActiveAt".into(), value);
+            }
+            Session {
+                session_id: id.into(),
+                title: None,
+                status: None,
+                extra,
+            }
+        }
+
+        let mut sessions = vec![
+            session("s_missing_1", None),
+            session("s_100", Some(json!(100))),
+            session("s_bad", Some(json!("invalid"))),
+            session("s_300", Some(json!(300))),
+            session("s_missing_2", None),
+            session("s_200", Some(json!(200))),
+        ];
+        sort_sessions_by_last_active_desc(&mut sessions);
+        let ordered: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "s_300",
+                "s_200",
+                "s_100",
+                "s_missing_1",
+                "s_bad",
+                "s_missing_2"
+            ]
+        );
     }
 }
