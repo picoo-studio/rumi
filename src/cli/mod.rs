@@ -764,7 +764,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
   rumi config show      五个配置节与三个密钥各自由哪份文件在生效
-  rumi config reflection   配置任务结案后的常驻反思
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
   rumi channel --help   AIDE、定时和可达性的人工维护入口
   rumi device sync      从 Tailscale 同步设备到 rumi 配置

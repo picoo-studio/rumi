@@ -143,9 +143,6 @@ fn chat_input_active(ui: &UiState) -> bool {
 }
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
-    if ui.focus.open {
-        return;
-    }
     if ui.rumination.open {
         match content {
             Ok(clipboard::Content::Text(text)) => {
@@ -306,39 +303,14 @@ pub(super) fn handle_key(
             false
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::CONTROL {
-                match key.code {
-                    KeyCode::Char('t') => {
-                        ui.rumination.open = false;
-                        ui.focus.toggle(net_tx);
-                        return false;
-                    }
-                    KeyCode::Char('r') => {
-                        ui.focus.open = false;
-                        super::rumination::toggle(ui, net_tx);
-                        return false;
-                    }
-                    KeyCode::Char('f') if !ui.focus.open && !ui.rumination.open => {
-                        super::focus::toggle_pin(ui);
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            if ui.focus.open && !is_ctrl_c(&key) {
-                if key.modifiers.is_empty() {
-                    super::focus::key(ui, key.code);
-                }
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Char('r')
+                && key.modifiers == KeyModifiers::CONTROL
+            {
+                super::rumination::toggle(ui, net_tx);
                 return false;
             }
             if ui.rumination.open {
-                if key.kind == KeyEventKind::Press
-                    && key.code == KeyCode::Char('o')
-                    && key.modifiers.is_empty()
-                    && super::rumination::open_finding_source(ui)
-                {
-                    return false;
-                }
                 super::rumination::key(&mut ui.rumination, key, net_tx);
                 return false;
             }
@@ -381,10 +353,6 @@ pub(super) fn handle_key(
                 inflight,
                 &mut hist.one_shot,
             )
-        }
-        Event::Mouse(mouse) if ui.focus.open => {
-            super::focus::mouse(&mut ui.focus, mouse.kind);
-            false
         }
         Event::Mouse(mouse) if ui.rumination.open => {
             super::rumination::mouse(&mut ui.rumination, mouse, net_tx);
@@ -476,8 +444,7 @@ pub(super) fn handle_key(
         }
         Event::Resize(_, _) => false,
         Event::Paste(text)
-            if ui.focus.open
-                || ui.rumination.open
+            if ui.rumination.open
                 || term_links::confirmation_pending(ui)
                 || term_links::drawer_open(ui)
                 || super::progress::open(ui) =>
@@ -1207,70 +1174,6 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn focused_reflection_opens_on_the_pin_not_the_task_now_selected() {
-        use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
-        let data =
-            std::env::temp_dir().join(format!("rumi-focus-input-{}", rumi_core::protocol::nid()));
-        let mut ui = bare("tester");
-        for id in ["first", "second"] {
-            task::save(
-                &data,
-                &TaskRecord {
-                    id: id.into(),
-                    goal: id.into(),
-                    source: TaskSource {
-                        from: ui.name.clone(),
-                        ..TaskSource::default()
-                    },
-                    scope: "room".into(),
-                    status: TaskStatus::Running,
-                    ..TaskRecord::default()
-                },
-            )
-            .unwrap();
-        }
-        ui.tasks.sync(task::view(&data, &[], &ui.name));
-        tasks::open_task(&mut ui, "first");
-        let (tx, mut rx) = mpsc::channel(8);
-        let mut history = InputHist::default();
-        let mut press = |ui: &mut UiState, ch| {
-            handle_key(
-                ui,
-                Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)),
-                &mut history,
-                Some(&tx),
-                &mut None,
-            );
-        };
-        press(&mut ui, 't');
-        assert!(ui.focus.open);
-        assert!(rx.try_recv().is_err());
-        press(&mut ui, 't');
-        press(&mut ui, 'f');
-        assert_eq!(ui.focus.task_id(), Some("first"));
-        assert!(super::super::status::hint(&ui, 100)
-            .to_string()
-            .contains("焦点 first"));
-        tasks::open_task(&mut ui, "second");
-        press(&mut ui, 'r');
-        assert!(ui.rumination.open);
-        while let Ok(message) = rx.try_recv() {
-            assert!(!matches!(message, ClientMsg::ReflectFocus { .. }));
-        }
-        press(&mut ui, 't');
-        assert!(ui.focus.open);
-        assert!(!ui.rumination.open);
-        assert!(
-            matches!(rx.try_recv(), Ok(ClientMsg::ReflectFocus { task_id, .. }) if task_id == "first")
-        );
-        press(&mut ui, 't');
-        press(&mut ui, 't');
-        assert!(ui.focus.open);
-        assert!(rx.try_recv().is_err());
-        std::fs::remove_dir_all(data).unwrap();
-    }
 
     #[test]
     fn rumination_shortcuts_toggle_without_taking_over_composer_letters() {

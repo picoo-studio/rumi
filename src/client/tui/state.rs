@@ -137,7 +137,6 @@ pub(super) struct UiState {
     pub(super) notice_focus: Option<u64>,
     pub(super) dictionary: super::dictionary::Dictionary,
     pub(super) rumination: super::rumination::State,
-    pub(super) focus: super::focus::State,
     /// 开关 `notes.inline_links`：笔记阅读页把反引号里精确命中的笔记名挂成可点链接。
     /// 默认关；关着时渲染与旧版逐字节一致，要退就删这段或置 0。
     pub(super) note_links: bool,
@@ -208,7 +207,6 @@ pub(super) fn bare(name: &str) -> UiState {
         notice_focus: Default::default(),
         dictionary: Default::default(),
         rumination: Default::default(),
-        focus: Default::default(),
         note_links: Default::default(),
         tasks: Default::default(),
         term_links: Default::default(),

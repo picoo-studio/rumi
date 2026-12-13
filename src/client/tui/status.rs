@@ -102,9 +102,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     // 放弃重连后底栏要一直挂着原因；只靠 toast 过几秒就没人知道为什么空了。
     let offline = (link.is_none() && ui.conn_error.is_some()).then_some("未连上 hub");
     let toggle = selected_toggle_label(ui);
-    let focus = ui.focus.label();
     let mut labels = Vec::new();
-    labels.extend(focus.as_deref());
     for q in &queued {
         labels.push(q.as_str());
     }
@@ -170,10 +168,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if link.is_none() {
         actions.extend([("tab", "切页"), ("/", "命令")]);
     }
-    if super::tasks::task_focused(ui) {
-        actions.push(("Ctrl+F", "钉焦点"));
-    }
-    actions.extend([("Ctrl+T", "反思器"), ("Ctrl+R", "思考云")]);
+    actions.push(("Ctrl+R", "思考云"));
     shortcuts(ui, cols, &labels, &actions)
 }
 
@@ -255,7 +250,7 @@ mod tests {
 
         assert_eq!(
             hint(&ui, 80).to_string(),
-            " tab 切页 · / 命令 · Ctrl+T 反思器 · Ctrl+R 思考云"
+            " tab 切页 · / 命令 · Ctrl+R 思考云"
         );
     }
 }

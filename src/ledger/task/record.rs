@@ -508,8 +508,6 @@ pub struct TaskRecord {
     pub archived: String,
     pub created_ms: u64,
     pub updated_ms: u64,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub(crate) completed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

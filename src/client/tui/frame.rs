@@ -50,7 +50,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         super::progress::draw_drawer(frame, ui);
     }
     super::rumination::draw(frame, &mut ui.rumination, ui.palette);
-    super::focus::draw(frame, ui);
 }
 
 fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {

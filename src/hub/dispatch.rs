@@ -1436,49 +1436,6 @@ impl Inner {
             ClientMsg::Ruminate { id, goal, pair } => {
                 self.ruminate(name, id, goal, *pair);
             }
-            ClientMsg::ReflectFocus { id, task_id } => {
-                if id.is_empty() || id.len() > 128 {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "无效的焦点反思请求 id".into(),
-                        },
-                    );
-                } else if let Some(out) = self.clients.get(name).cloned() {
-                    let reply_id = id.clone();
-                    let request = self.reflector.request_focus(task_id, move |result| {
-                        deliver(
-                            &out,
-                            &ServerMsg::FocusReflection {
-                                id: reply_id,
-                                result,
-                            },
-                        );
-                    });
-                    if let Err(error) = request {
-                        self.send_to(
-                            name,
-                            &ServerMsg::FocusReflection {
-                                id,
-                                result: Err(error),
-                            },
-                        );
-                    }
-                }
-            }
-            ClientMsg::ReflectionFindings => {
-                if let Some(out) = self.clients.get(name).cloned() {
-                    let data = self.data.clone();
-                    tokio::task::spawn_blocking(move || {
-                        deliver(
-                            &out,
-                            &ServerMsg::ReflectionFindings {
-                                result: crate::reflector::findings(&data),
-                            },
-                        );
-                    });
-                }
-            }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
@@ -3172,7 +3129,6 @@ mod relay_record_tests {
             local_job_tx,
             local_job_cancels: HashMap::new(),
             ruminations: HashMap::new(),
-            reflector: Arc::new(crate::reflector::Runner::new(dir.clone())),
             followups: HashMap::new(),
             data: dir,
             seq: 1,
