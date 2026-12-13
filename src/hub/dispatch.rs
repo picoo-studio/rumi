@@ -6071,7 +6071,9 @@ mod relay_record_tests {
         assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
         if rig {
             assert_eq!(
-                crate::agent::tools::note::list_notes_with_total(&notes).unwrap().1,
+                crate::agent::tools::note::list_notes_with_total(&notes)
+                    .unwrap()
+                    .1,
                 2
             );
         } else {

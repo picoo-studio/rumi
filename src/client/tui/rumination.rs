@@ -204,7 +204,7 @@ pub(super) fn toggle(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     }
 }
 
-pub(super) fn open(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+fn open(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     let data = crate::data_dir();
     ui.rumination.open = true;
     if ui.rumination.draft.is_none() && ui.rumination.adding.is_none() {

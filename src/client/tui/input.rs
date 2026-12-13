@@ -304,11 +304,8 @@ pub(super) fn handle_key(
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             if key.kind == KeyEventKind::Press
-                && matches!(
-                    (key.code, key.modifiers),
-                    (KeyCode::Char('r'), KeyModifiers::CONTROL)
-                        | (KeyCode::F(6), KeyModifiers::NONE)
-                )
+                && key.code == KeyCode::Char('r')
+                && key.modifiers == KeyModifiers::CONTROL
             {
                 super::rumination::toggle(ui, net_tx);
                 return false;
@@ -1201,13 +1198,18 @@ mod tests {
             press(KeyCode::Char('r'), KeyModifiers::NONE),
             (false, "mr".into())
         );
-        for (code, modifiers) in [
-            (KeyCode::Char('r'), KeyModifiers::CONTROL),
-            (KeyCode::F(6), KeyModifiers::NONE),
-        ] {
-            assert_eq!(press(code, modifiers), (true, "mr".into()));
-            assert_eq!(press(code, modifiers), (false, "mr".into()));
-        }
+        assert_eq!(
+            press(KeyCode::F(6), KeyModifiers::NONE),
+            (false, "mr".into())
+        );
+        assert_eq!(
+            press(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            (true, "mr".into())
+        );
+        assert_eq!(
+            press(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            (false, "mr".into())
+        );
     }
 
     fn note_chat_ui() -> UiState {

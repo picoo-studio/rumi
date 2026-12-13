@@ -480,18 +480,11 @@ mod tests {
     }
 
     #[test]
-    fn rumination_completes_without_requiring_arguments() {
+    fn rumination_is_not_a_slash_command() {
         let mut ui = super::state::bare("tester");
-        ui.input = "/".into();
-        ui.cursor = 1;
-        let list = hits(&ui);
-        let command = list.iter().find(|hit| hit.show == "/ruminate").unwrap();
-        assert!(command.hint.contains("当前活跃"));
-
         ui.input = "/rum".into();
         ui.cursor = 4;
-        complete_input(&mut ui);
-        assert_eq!(ui.input, "/ruminate");
+        assert!(hits(&ui).is_empty());
     }
 
     #[test]

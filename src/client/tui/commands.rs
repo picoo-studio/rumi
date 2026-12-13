@@ -6,7 +6,6 @@ use super::*;
 pub(super) enum Command {
     Name,
     Hub,
-    Ruminate,
     Tasks,
     Cron,
     LegacyDraft,
@@ -25,12 +24,6 @@ type CommandEntry = (Command, &'static [&'static str], &'static str, bool);
 pub(super) const COMMANDS: &[CommandEntry] = &[
     (Command::Name, &["name", "名称"], "起名或改名", true),
     (Command::Hub, &["hub"], "列候选或切 hub", true),
-    (
-        Command::Ruminate,
-        &["ruminate"],
-        "打开当前活跃词云（Ctrl+R）",
-        false,
-    ),
     (Command::Tasks, &["tasks"], "切换任务／笔记／定时页", false),
     (Command::Cron, &["cron"], "查看或管理定时；new 新建", true),
     (
@@ -253,8 +246,6 @@ pub(super) fn handle_cmd(
             return false;
         };
         match command {
-            Command::Ruminate if arg.is_empty() => super::rumination::open(ui, net_tx),
-            Command::Ruminate => ui.toast = "按 Ctrl+R 打开当前活跃词云，无需创建云名或目标".into(),
             Command::Tasks => {
                 tasks::toggle(ui);
                 if !request_task_pages(net_tx) {
