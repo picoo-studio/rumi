@@ -32,6 +32,7 @@ enum FinishDisposition {
 /// 同主题合并的结局：没找到唯一同主题卡 / 已并入 / 触到合并上限要另建卡。
 enum MergeOutcome {
     AwaitingVerification(String),
+    Failed(String),
     NotMerged,
     Merged(String),
     /// 原卡已达 1 次合并上限：新建卡，正文标注不并入原卡。
@@ -496,6 +497,22 @@ fn local_review_output(record: &crate::ledger::task::TaskRecord) -> Option<PathB
         .ok()?;
     let meta = output.metadata().ok()?;
     (meta.is_file() || meta.is_dir()).then_some(output)
+}
+
+fn same_submission_contract(
+    record: &crate::ledger::task::TaskRecord,
+    flags: Option<&AskFlags>,
+) -> bool {
+    record.dispatch_spec.as_ref() == flags.and_then(|flags| flags.create_spec.as_ref())
+        && record.depends_on == flags.map_or(&[][..], |flags| flags.depends_on.as_slice())
+        && record.resources == flags.map_or(&[][..], |flags| flags.resources.as_slice())
+        && flags.is_none_or(|flags| {
+            record.priority == flags.priority
+                && flags
+                    .create_acceptance
+                    .as_ref()
+                    .is_none_or(|checks| &record.acceptance == checks)
+        })
 }
 
 impl Inner {
@@ -1315,7 +1332,7 @@ impl Inner {
         text: &str,
         images: &[Image],
         submission_id: &str,
-        aide: bool,
+        flags: Option<&AskFlags>,
     ) -> Option<String> {
         const RECENT_MS: u64 = 60_000;
         let duplicate = self
@@ -1325,7 +1342,9 @@ impl Inner {
                 job.life == Life::Inflight
                     && shown_runner(job) == runner
                     && job.scope == scope
-                    && (scope == Scope::Room || (job.asker == asker && job.to.as_deref() == to))
+                    && (job.asker == asker || scope == Scope::Room && job.chat)
+                    && job.to.as_deref() == to
+                    && job.chat == flags.is_none_or(|flags| flags.chat)
                     && job.text == text
                     && job.images == images
                     && job.accepted_ms != 0
@@ -1333,13 +1352,17 @@ impl Inner {
                     && crate::ledger::task::owner(&self.data, &job.id)
                         .and_then(|id| crate::ledger::task::load(&self.data, &id))
                         .as_ref()
-                        .is_some_and(crate::ledger::task::runs_on_aide)
-                        == aide
+                        .map_or_else(
+                            || job.chat,
+                            |record| {
+                                !record.deleted
+                                    && record.dispatch_id == job.dispatch_id
+                                    && same_submission_contract(record, flags)
+                            },
+                        )
             })
             .max_by_key(|job| job.accepted_ms)
-            .map(|job| {
-                crate::ledger::task::owner(&self.data, &job.id).unwrap_or(job.id.clone())
-            });
+            .map(|job| crate::ledger::task::owner(&self.data, &job.id).unwrap_or(job.id.clone()));
         if duplicate.is_some() {
             // A rejected submission is not an alias or continuation of the existing job.
             self.publish(
@@ -1806,8 +1829,6 @@ impl Inner {
         flags.depends_on = depends_on;
         flags.create_acceptance = acceptance;
         flags.create_spec = dispatch;
-        let aide = flags.create_spec.as_ref().and_then(|spec| spec.executor)
-            == Some(rumi_core::protocol::TaskExecutor::Aide);
         flags.edit = !chat && self.edit_granted(who, runner);
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         // submission_id 先建：去重与合并都靠它定位，无论是否落库都必须有值。
@@ -1864,7 +1885,7 @@ impl Inner {
             &text,
             &[],
             &flags.submission_id,
-            aide,
+            Some(&flags),
         ) {
             return Ok(StartIndependentOutcome::Reused {
                 task_id,
@@ -1897,10 +1918,11 @@ impl Inner {
                 to.as_deref(),
                 &text,
                 &flags.submission_id,
-                aide,
-                flags.create_spec.as_ref(),
+                &flags,
             ) {
-                MergeOutcome::AwaitingVerification(message) => return Err(message),
+                MergeOutcome::AwaitingVerification(message) | MergeOutcome::Failed(message) => {
+                    return Err(message);
+                }
                 MergeOutcome::Merged(task_id) => {
                     return Ok(StartIndependentOutcome::Reused {
                         task_id,
@@ -1960,8 +1982,7 @@ impl Inner {
         to: Option<&str>,
         text: &str,
         submission_id: &str,
-        aide: bool,
-        dispatch: Option<&rumi_core::protocol::TaskDispatchSpec>,
+        flags: &AskFlags,
     ) -> MergeOutcome {
         use crate::ledger::task::{self, RequirementUpdate, TaskStatus};
 
@@ -1972,7 +1993,7 @@ impl Inner {
                 && record.scope == scope_name
                 && record.runner == runner
                 && record.original_request.trim() == text.trim()
-                && record.dispatch_spec.as_ref() == dispatch
+                && same_submission_contract(record, Some(flags))
                 && record.awaiting_receipt_review()
         })
         .into_iter()
@@ -1987,16 +2008,20 @@ impl Inner {
                     && record.source.from == asker
                     && record.scope == scope_name
                     && record.runner == runner
-                    && task::runs_on_aide(record) == aide
+                    && same_submission_contract(record, Some(flags))
                     && matches!(
                         record.status,
                         TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
                     )
-                    && (task::similar_request(&record.original_request, text)
-                        || record
-                            .requirement_updates
-                            .iter()
-                            .any(|update| task::similar_request(&update.text, text)))
+                    && if flags.create_spec.is_some() {
+                        record.original_request == text
+                    } else {
+                        task::similar_request(&record.original_request, text)
+                            || record
+                                .requirement_updates
+                                .iter()
+                                .any(|update| task::similar_request(&update.text, text))
+                    }
             })
             .collect();
         if candidates.len() != 1 {
@@ -2004,6 +2029,9 @@ impl Inner {
         }
 
         let record = candidates.pop().unwrap();
+        if flags.create_spec.is_some() {
+            return MergeOutcome::Merged(record.id);
+        }
         // 合并上限：同一张卡只并一次。命中不并入，由建卡侧另建卡并标注原卡。
         if !record.requirement_updates.is_empty() {
             return MergeOutcome::Split(record.id);
@@ -2017,8 +2045,15 @@ impl Inner {
         let merged = match task::merge_requirement(&self.data, &record.id, update) {
             Ok(record) => record,
             Err(message) => {
-                self.send_to(session, &ServerMsg::Err { message });
-                return MergeOutcome::Merged(record.id.clone());
+                if !self.silent.contains(session) {
+                    self.send_to(
+                        session,
+                        &ServerMsg::Err {
+                            message: message.clone(),
+                        },
+                    );
+                }
+                return MergeOutcome::Failed(message);
             }
         };
 
@@ -2048,8 +2083,15 @@ impl Inner {
                 if let Err(error) = task::save(&self.data, &previous) {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
-                self.send_to(session, &ServerMsg::Err { message });
-                return MergeOutcome::Merged(record.id.clone());
+                if !self.silent.contains(session) {
+                    self.send_to(
+                        session,
+                        &ServerMsg::Err {
+                            message: message.clone(),
+                        },
+                    );
+                }
+                return MergeOutcome::Failed(message);
             }
             self.remember_job(&id, "queued", "");
         } else {
@@ -2087,7 +2129,7 @@ impl Inner {
                 if let Err(error) = task::save(&self.data, &previous) {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
-                return MergeOutcome::Merged(record.id.clone());
+                return MergeOutcome::Failed("归并后的任务未能派发".into());
             }
         }
 

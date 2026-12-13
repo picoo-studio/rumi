@@ -1831,7 +1831,8 @@ impl Inner {
                     && legacy_replay.is_some()
                     && !text.contains('\n')
                     && self.jobs.values().any(|job| {
-                        job.scope == Scope::Room
+                        job.chat
+                            && job.scope == Scope::Room
                             && job.asker == who
                             && job.text == text
                             && job.images == images
@@ -1890,7 +1891,7 @@ impl Inner {
                             &text,
                             &images,
                             &id,
-                            false,
+                            None,
                         )
                         .is_some()
                 {
@@ -1985,7 +1986,7 @@ impl Inner {
                             &text,
                             &images,
                             &id,
-                            false,
+                            None,
                         )
                         .is_some()
                 {
@@ -4095,6 +4096,29 @@ mod relay_record_tests {
         def.card.acceptance = vec!["包含巡检结果".into()];
         crate::integrations::cron::save(&inner.data.join("log"), &def).unwrap();
         def
+    }
+
+    #[test]
+    fn cron_rejects_partial_machine_names() {
+        use crate::integrations::cron;
+        use rumi_core::protocol::CronAction;
+
+        let mut inner = scratch_inner("cron-exact-machine");
+        let mut def = cron_for_test(&mut inner, "exact-machine");
+        for wrong in ["test", "test-machine-backup"] {
+            def.machine = wrong.into();
+            cron::save(&inner.data.join("log"), &def).unwrap();
+            for action in [CronAction::Run, CronAction::Dry] {
+                let error = inner.cron_control("smc", &def.id, action).unwrap_err();
+                assert!(error.contains("本机不跑"), "{error}");
+            }
+            assert!(inner.jobs.is_empty());
+        }
+        def.machine = " TEST-MACHINE ".into();
+        cron::save(&inner.data.join("log"), &def).unwrap();
+        inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+        assert_eq!(inner.jobs.len(), 1);
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     #[test]
@@ -6485,6 +6509,80 @@ mod relay_record_tests {
         assert_eq!(second["duplicate_of"], first_id);
         assert_eq!(second["task_id"], second["duplicate_of"]);
         assert_eq!(second["duplicate_hint"], "先 show 该卡判断续跑");
+    }
+
+    #[test]
+    fn tool_create_keeps_different_dispatch_contracts_separate() {
+        use crate::{agent::tools::task::TaskToolRequest, ledger::task};
+
+        for inflight in [false, true] {
+            let mut inner = scratch_inner("tool-create-contract");
+            let prerequisite = create(&mut inner, "读取前置夹具", None);
+            let prerequisite = prerequisite["task_id"].as_str().unwrap();
+            let text = "从固定夹具读取内容并记录这一行";
+            let first = create(&mut inner, text, None);
+            let first = first["task_id"].as_str().unwrap();
+            if inflight {
+                let job = inner.jobs.get_mut(first).unwrap();
+                job.life = Life::Inflight;
+                job.accepted_ms = now_ms();
+            }
+            for change in [
+                "dependency",
+                "version",
+                "output",
+                "checks",
+                "resource",
+                "priority",
+            ] {
+                let mut spec = test_dispatch().unwrap();
+                if change == "version" {
+                    spec.input.version = "v2".into();
+                }
+                if change == "output" {
+                    spec.output.reference = "fixture/other".into();
+                }
+                let out = inner
+                    .task_tool_local(TaskToolRequest::Create {
+                        text: text.into(),
+                        runner: "rumi".into(),
+                        to: None,
+                        priority: i32::from(change == "priority"),
+                        resources: if change == "resource" {
+                            vec!["fixture".into()]
+                        } else {
+                            vec![]
+                        },
+                        depends_on: if change == "dependency" {
+                            vec![prerequisite.into()]
+                        } else {
+                            vec![]
+                        },
+                        from: "smc".into(),
+                        acceptance: vec![if change == "checks" {
+                            "回读常量第二行"
+                        } else {
+                            "回读常量原文"
+                        }
+                        .into()],
+                        dispatch: Some(spec),
+                    })
+                    .unwrap();
+                assert_eq!(out["phase"], "created", "{change}: {out}");
+                let id = out["task_id"].as_str().unwrap();
+                assert_ne!(id, first);
+                if change == "dependency" {
+                    let job = &inner.jobs[id];
+                    assert!(job.life == Life::Queued);
+                    assert_eq!(job.depends_on, [prerequisite]);
+                    assert!(inner.waiting_reason(job).unwrap().contains(prerequisite));
+                }
+            }
+            let original = task::load(&inner.data, first).unwrap();
+            assert!(original.requirement_updates.is_empty());
+            assert!(original.depends_on.is_empty());
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
     }
 
     /// 用户手打的 `Talk` 仍照旧落库，正文与 tag 与改动前一致。

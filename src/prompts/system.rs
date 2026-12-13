@@ -47,13 +47,7 @@ pub(crate) fn compose_prompt(
     rules_scope: &str,
 ) -> String {
     let mut text = format!("{PREAMBLE_LINE}\n{duty}");
-    let mut render = config.rule_notes_opts();
-    let scope = rules_scope.trim().to_ascii_lowercase();
-    if !scope.is_empty() {
-        render.scope = scope;
-    }
-    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
-    let block = crate::agent::rule_notes::preamble_block_with(notes, cap, &render);
+    let block = rule_notes_block(notes, config, rules_scope);
     if !block.is_empty() {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -61,6 +55,16 @@ pub(crate) fn compose_prompt(
         text.push_str(&block);
     }
     text
+}
+
+pub(crate) fn rule_notes_block(notes: &Path, config: &ChatConfig, rules_scope: &str) -> String {
+    let mut render = config.rule_notes_opts();
+    let scope = rules_scope.trim().to_ascii_lowercase();
+    if !scope.is_empty() {
+        render.scope = scope;
+    }
+    let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
+    crate::agent::rule_notes::preamble_block_with(notes, cap, &render)
 }
 
 pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {

@@ -2349,7 +2349,7 @@ impl Engine {
             let _ = tx.send(Ev::Status("正在发送中".into())).await;
             self.session_request(
                 "session.send",
-                send_params(&sid, opts),
+                send_params(&sid, opts, &scoped_cli_rules(opts)),
                 "发送请求",
                 budget.request,
                 cancel,
@@ -2539,8 +2539,33 @@ fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
     rec.section(name, &gateway_log(body));
 }
 
-fn send_params(sid: &str, opts: &Opts) -> Value {
-    let prompt = super::tools::bot::attach_duty(&opts.duty, &opts.prompt);
+fn scoped_cli_rules(opts: &Opts) -> String {
+    if opts.rules_scope.trim().is_empty() {
+        return String::new();
+    }
+    let config = match load_gateway_config_if_present() {
+        Ok(config) => config.unwrap_or_default(),
+        Err(error) => {
+            crate::log_err_here(&format!("读取规则笔记配置失败：{error}"));
+            ChatConfig::default()
+        }
+    };
+    crate::prompts::system::rule_notes_block(
+        &super::tools::note::notes_dir(),
+        &config,
+        &opts.rules_scope,
+    )
+}
+
+fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
+    let scoped_prompt;
+    let prompt = if rules.is_empty() {
+        opts.prompt.as_str()
+    } else {
+        scoped_prompt = format!("{}\n\n{}", rules.trim_end(), opts.prompt);
+        &scoped_prompt
+    };
+    let prompt = super::tools::bot::attach_duty(&opts.duty, prompt);
     let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
@@ -3642,14 +3667,42 @@ mod tests {
     fn cli_send_params_include_the_selected_executor_duty() {
         let mut opts = Opts::for_test();
         opts.prompt = "继续核对交付".into();
-        assert_eq!(send_params("existing", &opts)["prompt"], "继续核对交付");
+        assert_eq!(send_params("existing", &opts, "")["prompt"], "继续核对交付");
         opts.duty = "只核对指定产物".into();
-        let payload = send_params("existing", &opts);
+        let payload = send_params("existing", &opts, "");
         assert_eq!(payload["sessionId"], "existing");
         assert_eq!(
             payload["prompt"],
             "执行器职责：\n只核对指定产物\n\n继续核对交付"
         );
+    }
+
+    #[test]
+    fn cli_send_params_include_only_matching_scoped_rules() {
+        let notes =
+            std::env::temp_dir().join(format!("rumi-cli-rules-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&notes).unwrap();
+        for (scope, rule) in [("copilot", "COPILOT_RULE"), ("rumi", "RUMI_RULE")] {
+            std::fs::write(
+                notes.join(format!("R-{scope}-fixture.md")),
+                format!("---\nscope: {scope}\nsummary: {rule}\n---\n## {rule}\n\nFixture.\n"),
+            )
+            .unwrap();
+        }
+        let mut opts = Opts::for_test();
+        opts.rules_scope = "copilot".into();
+        opts.prompt = "fixture request".into();
+        let rules = crate::prompts::system::rule_notes_block(
+            &notes,
+            &ChatConfig::default(),
+            &opts.rules_scope,
+        );
+        let payload = send_params("existing", &opts, &rules);
+        let prompt = payload["prompt"].as_str().unwrap();
+        assert!(prompt.contains("COPILOT_RULE"));
+        assert!(!prompt.contains("RUMI_RULE"));
+        assert!(prompt.ends_with("fixture request"));
+        std::fs::remove_dir_all(&notes).unwrap();
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub(crate) fn llm_prompt_for(scope: Scope, asker: &str, text: &str, transcript: 
 
 pub(crate) fn task_acceptance_assemble(base: &str, brief: &serde_json::Value, has_dispatch: bool) -> String {
     let instruction = if has_dispatch {
-        "涉及改写或删除，先在允许的范围内留存稳定的变更前基线。文件优先用写入或编辑工具交付；如用脚本生成，直接写到约定的产物坐标。逐项证据写入回执或引用可回读的持久产物，不要只给临时文件路径。由独立验收方复核结案；退回只读补验，不重做原操作。"
+        "涉及改写或删除，先在允许的范围内留存稳定的变更前基线。文件优先用写入或编辑工具交付；脚本生成文件时，写到约定的工作目录内产物，或明确约定的私有临时目录中新建文件。其他位置须用允许写到该位置、会记录文件写入回执的工具。逐项证据写入回执或引用可回读的持久产物，不要只给临时文件路径。由独立验收方复核结案；退回只读补验，不重做原操作。"
     } else {
         "其余验收项用 rumi_task verify 提交逐项结果，退回补验时先回读证据。"
     };

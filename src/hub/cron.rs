@@ -7,9 +7,8 @@
 //! 不要求其以在线设备连着；一时派不出去不记 skipped，等能跑时再补。
 //! 失败不重试，连续失败到 `on_fail.pause_after` 次自动暂停；用户手动终止不计入。
 //!
-//! 机器归属：`machine` 与本机机器名比对（不区分大小写，互相包含即算），本机机器名依次取
+//! 机器归属：`machine` 与本机机器名精确比对（忽略首尾空白和大小写），本机机器名取
 //! 环境变量 `RUMI_MACHINE`、macOS 电脑名（`scutil --get ComputerName`）、`hostname`。
-//! 例：`Mac Studio` 命中电脑名「briefguo的Mac Studio」，不命中「SM0397的MacBook Air」。
 //! `machine` 为空或本机名都取不到时不执行。
 
 use std::sync::Weak;
@@ -48,11 +47,7 @@ pub(super) fn machine_names() -> Vec<String> {
 
 pub(super) fn machine_ok(names: &[String], want: &str) -> bool {
     let want = want.trim().to_lowercase();
-    !want.is_empty()
-        && names.iter().any(|name| {
-            let name = name.to_lowercase();
-            name.contains(&want) || want.contains(&name)
-        })
+    !want.is_empty() && names.iter().any(|name| name.trim().to_lowercase() == want)
 }
 
 pub(super) async fn run_ticks(hub: Weak<Mutex<Inner>>) {

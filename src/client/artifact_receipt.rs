@@ -11,9 +11,15 @@ type Fingerprint = [u8; 32];
 pub(super) struct ArtifactReceipt {
     root: File,
     target: String,
-    before: Option<Fingerprint>,
+    event_target: String,
+    baseline: Baseline,
     shell_succeeded: bool,
     write_recorded: bool,
+}
+
+enum Baseline {
+    Workspace(Option<Fingerprint>),
+    PrivateTempAbsent(String),
 }
 
 impl ArtifactReceipt {
@@ -23,24 +29,44 @@ impl ArtifactReceipt {
             .as_str()
             .filter(|id| !id.is_empty())?;
         let target = state["dispatch"]["output"]["reference"].as_str()?;
-        if !workspace_file(target) {
-            return None;
-        }
-        let root = cwd.to_path_buf();
         let target = target.to_owned();
+        let root = cwd.to_path_buf();
         let snapshot = tokio::task::spawn_blocking(move || {
-            let root = open_workspace(&root)?;
-            let before = fingerprint(&root, &target)?;
-            Ok(Self {
+            let (root, target, event_target, baseline) =
+                if let Some(relative) = workspace_target(&root, &target) {
+                    let root = open_workspace(&root)?;
+                    let before = fingerprint(&root, &relative)?;
+                    (
+                        root,
+                        relative.clone(),
+                        relative,
+                        Baseline::Workspace(before),
+                    )
+                } else if let Some(temp) = private_temp_target(&std::env::temp_dir(), &target)? {
+                    let (root, name, event_target) = temp;
+                    if private_temp_file(&root, &name)?.is_some() {
+                        return Ok(None);
+                    }
+                    (
+                        root,
+                        name,
+                        event_target,
+                        Baseline::PrivateTempAbsent(target),
+                    )
+                } else {
+                    return Ok(None);
+                };
+            Ok(Some(Self {
                 root,
                 target,
-                before,
+                event_target,
+                baseline,
                 shell_succeeded: false,
                 write_recorded: false,
-            })
+            }))
         })
         .await;
-        report_snapshot(snapshot, "读取产物基线")
+        report_snapshot(snapshot, "读取产物基线").flatten()
     }
 
     pub(super) fn observe(&mut self, action: &str, target: &str, result: &str) {
@@ -49,7 +75,8 @@ impl ArtifactReceipt {
         }
         self.shell_succeeded |= matches!(action, "执行" | "执行命令");
         self.write_recorded |= matches!(action, "写入文件" | "修改文件" | "修改")
-            && Path::new(target) == Path::new(&self.target);
+            && (Path::new(target) == Path::new(&self.event_target)
+                || matches!(&self.baseline, Baseline::PrivateTempAbsent(path) if path == target));
     }
 
     pub(super) async fn finish(self, job_id: &str) -> Option<ClientMsg> {
@@ -57,8 +84,16 @@ impl ArtifactReceipt {
             return None;
         }
         let snapshot = tokio::task::spawn_blocking(move || {
-            let after = fingerprint(&self.root, &self.target)?;
-            Ok((after.is_some() && after != self.before).then_some(self.target))
+            let changed = match self.baseline {
+                Baseline::Workspace(before) => {
+                    let after = fingerprint(&self.root, &self.target)?;
+                    after.is_some() && after != before
+                }
+                Baseline::PrivateTempAbsent(path) => {
+                    verify_private_temp_file(&self.root, &path, &self.target)?
+                }
+            };
+            Ok(changed.then_some(self.event_target))
         })
         .await;
         let target = report_snapshot(snapshot, "核对产物写入").flatten()?;
@@ -88,19 +123,118 @@ fn report_snapshot<T>(
     }
 }
 
-fn workspace_file(target: &str) -> bool {
-    !target.is_empty()
+fn workspace_target(cwd: &Path, target: &str) -> Option<String> {
+    let path = Path::new(target);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(cwd).ok()?
+    } else {
+        path
+    };
+    let name = relative.to_str()?;
+    (!name.is_empty()
         && target.trim() == target
-        && target.chars().count() <= 96
-        && !target.starts_with('~')
-        && !target.contains([':', '\\'])
+        && name.trim() == name
+        && name.chars().count() <= 96
+        && !name.starts_with('~')
+        && !name.contains([':', '\\'])
         && !target.chars().any(char::is_control)
-        && Path::new(target).file_name().is_some()
-        && Path::new(target).components().all(|part| match part {
+        && relative.file_name().is_some()
+        && relative.components().all(|part| match part {
             Component::Normal(name) => name != ".git",
             Component::CurDir => true,
             _ => false,
-        })
+        }))
+    .then(|| name.to_owned())
+}
+
+#[cfg(unix)]
+fn private_temp_target(temp: &Path, target: &str) -> io::Result<Option<(File, String, String)>> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let path = Path::new(target);
+    if !path.is_absolute() {
+        return Ok(None);
+    }
+    let canonical;
+    let base = if path.starts_with(temp) {
+        temp
+    } else {
+        canonical = temp.canonicalize()?;
+        canonical.as_path()
+    };
+    let Some(relative) = workspace_target(base, target) else {
+        return Ok(None);
+    };
+    let mut parts = Path::new(&relative).components();
+    let (Some(Component::Normal(dir)), Some(Component::Normal(name)), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(None);
+    };
+    let name = name
+        .to_str()
+        .ok_or_else(|| io::Error::other("无效的临时产物名"))?;
+    let event_target = format!("TMPDIR/{relative}");
+    if event_target.chars().count() > 96 {
+        return Ok(None);
+    }
+    let temp = open_workspace(base)?;
+    let root = File::from(openat(
+        &temp,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = root.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Ok(None);
+    }
+    Ok(Some((root, name.to_owned(), event_target)))
+}
+
+#[cfg(unix)]
+fn private_temp_file(root: &File, target: &str) -> io::Result<Option<bool>> {
+    use rustix::fs::{statat, AtFlags, FileType};
+    use rustix::io::Errno;
+
+    match statat(root, target, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_uid == rustix::process::geteuid().as_raw()
+                && stat.st_nlink == 1,
+        )),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn verify_private_temp_file(root: &File, path: &str, target: &str) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some((current, _, _)) = private_temp_target(&std::env::temp_dir(), path)? else {
+        return Ok(false);
+    };
+    let (before, after) = (root.metadata()?, current.metadata()?);
+    Ok(before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && private_temp_file(root, target)? == Some(true))
+}
+
+#[cfg(not(unix))]
+fn private_temp_target(_: &Path, _: &str) -> io::Result<Option<(File, String, String)>> {
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn private_temp_file(_: &File, _: &str) -> io::Result<Option<bool>> {
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn verify_private_temp_file(_: &File, _: &str, _: &str) -> io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(unix)]
@@ -196,7 +330,10 @@ mod tests {
         let root = scratch();
         let target = "tmp/report.md";
         let job = "job-1";
-        let mut receipt = ArtifactReceipt::start(&root, &state(target)).await.unwrap();
+        let absolute = root.join(target);
+        let mut receipt = ArtifactReceipt::start(&root, &state(absolute.to_str().unwrap()))
+            .await
+            .unwrap();
         let status = std::process::Command::new("sh")
             .args(["-c", "mkdir tmp && printf '%s' report > tmp/report.md"])
             .current_dir(&root)
@@ -260,6 +397,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_temp_receipt_accepts_only_new_regular_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let workspace = scratch();
+        let private = scratch();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = private.join("chrome.txt");
+        let dispatch = state(path.to_str().unwrap());
+        let mut created = ArtifactReceipt::start(&workspace, &dispatch).await.unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", "printf '%s\\n' fixture-dom-content > \"$1\"", "sh"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        created.observe("执行命令", "命令", "完成（2ms）");
+        let Some(ClientMsg::TaskEvent {
+            job_id,
+            action,
+            target,
+            result,
+        }) = created.finish("chrome-job").await
+        else {
+            panic!("Chrome 的私有临时文件缺少写入回执");
+        };
+        assert!(target.starts_with("TMPDIR/") && target.ends_with("/chrome.txt"));
+        record_tool_event(
+            &workspace,
+            &job_id,
+            &action,
+            &target,
+            &result,
+            "chrome-script",
+        )
+        .unwrap();
+        assert_eq!(
+            unsupported_completion(&workspace, &job_id, "已写入 Chrome 结果"),
+            None
+        );
+        assert!(ArtifactReceipt::start(&workspace, &dispatch)
+            .await
+            .is_none());
+
+        std::fs::remove_file(&path).unwrap();
+        let mut linked = ArtifactReceipt::start(&workspace, &dispatch).await.unwrap();
+        linked.observe("执行命令", "命令", "完成");
+        symlink(workspace.join("not-the-artifact"), &path).unwrap();
+        assert!(linked.finish("chrome-job").await.is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ArtifactReceipt::start(&workspace, &dispatch)
+            .await
+            .is_none());
+        std::fs::remove_dir_all(&private).unwrap();
+        std::fs::remove_dir_all(&workspace).unwrap();
+    }
+
+    #[tokio::test]
     async fn snapshots_refuse_non_workspace_files_and_new_symlinks() {
         use std::os::unix::fs::symlink;
 
@@ -271,6 +466,7 @@ mod tests {
             "~/report.md",
             "https://example.test/a",
             ".git/config",
+            outside.join("report.md").to_str().unwrap(),
         ] {
             assert!(ArtifactReceipt::start(&root, &state(target))
                 .await
