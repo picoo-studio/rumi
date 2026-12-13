@@ -3336,6 +3336,21 @@ impl Inner {
         } else {
             self.remember_job(&job_id, "queued", "");
         }
+        let job = &self.jobs[&job_id];
+        // Keep the normal queue order when another turn may need a session slot.
+        if !self.scheduling
+            && is_direct_session_read(job)
+            && interactive(&self.data, job)
+            && !self.jobs.values().any(|other| {
+                other.id != job_id
+                    && other.life == Life::Queued
+                    && interactive(&self.data, other)
+            })
+            && self.eligible(job)
+        {
+            self.launch(&job_id);
+            return Ok(job_id);
+        }
         if self.jobs[&job_id].receipt_review.is_none() {
             let runner = shown_runner(self.jobs.get(&job_id).unwrap());
             self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));

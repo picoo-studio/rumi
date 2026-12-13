@@ -3528,6 +3528,25 @@ mod relay_record_tests {
     }
 
     #[tokio::test]
+    async fn direct_read_with_a_free_slot_skips_background_queue_maintenance() {
+        let mut inner = scratch_inner("direct-read-no-background-maintenance");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        let card = create(&mut inner, "暂停中的后台任务", None);
+        let card_id = card["task_id"].as_str().unwrap();
+        inner.jobs.get_mut(card_id).unwrap().held = true;
+        let status_before = inner.jobs[card_id].status.clone();
+        inner.scheduling = false;
+
+        inner.on_client("smc", room_ask("direct-read", &format!("查卡 {card_id}")));
+
+        assert_eq!(inner.jobs[card_id].status, status_before);
+        let (phase, _) = direct_terminal(&mut inner, &mut rx).await;
+        assert_eq!(phase, Phase::Done);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test]
     async fn older_direct_read_does_not_block_or_capture_chat_followups() {
         let mut inner = scratch_inner("direct-read-not-chat-host");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
