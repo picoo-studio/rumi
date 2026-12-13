@@ -290,6 +290,33 @@ pub struct RuminationTerm {
     pub label: String,
     pub source: String,
     pub excerpt: String,
+    #[serde(default, skip_serializing_if = "RuminationKind::is_keyword")]
+    pub kind: RuminationKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuminationKind {
+    #[default]
+    Keyword,
+    Conversation,
+    Note,
+    Task,
+    Executor,
+    Reflection,
+}
+
+impl RuminationKind {
+    fn is_keyword(&self) -> bool {
+        *self == Self::Keyword
+    }
+
+    pub fn is_object(self) -> bool {
+        matches!(
+            self,
+            Self::Conversation | Self::Note | Self::Task | Self::Executor
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

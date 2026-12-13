@@ -303,12 +303,18 @@ pub(super) fn handle_key(
             false
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if ui.rumination.open {
-                super::rumination::key(&mut ui.rumination, key, net_tx);
+            if key.kind == KeyEventKind::Press
+                && matches!(
+                    (key.code, key.modifiers),
+                    (KeyCode::Char('r'), KeyModifiers::CONTROL)
+                        | (KeyCode::F(6), KeyModifiers::NONE)
+                )
+            {
+                super::rumination::toggle(ui, net_tx);
                 return false;
             }
-            if key.code == KeyCode::F(6) && key.modifiers.is_empty() {
-                super::rumination::command(ui, "");
+            if ui.rumination.open {
+                super::rumination::key(&mut ui.rumination, key, net_tx);
                 return false;
             }
             if is_ctrl_c(&key) {
@@ -1171,6 +1177,38 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rumination_shortcuts_toggle_without_taking_over_composer_letters() {
+        let mut ui = bare("tester");
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        let mut press = |code, modifiers| {
+            handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(code, modifiers)),
+                &mut history,
+                None,
+                &mut inflight,
+            );
+            (ui.rumination.open, ui.input.clone())
+        };
+        assert_eq!(
+            press(KeyCode::Char('m'), KeyModifiers::NONE),
+            (false, "m".into())
+        );
+        assert_eq!(
+            press(KeyCode::Char('r'), KeyModifiers::NONE),
+            (false, "mr".into())
+        );
+        for (code, modifiers) in [
+            (KeyCode::Char('r'), KeyModifiers::CONTROL),
+            (KeyCode::F(6), KeyModifiers::NONE),
+        ] {
+            assert_eq!(press(code, modifiers), (true, "mr".into()));
+            assert_eq!(press(code, modifiers), (false, "mr".into()));
+        }
+    }
 
     fn note_chat_ui() -> UiState {
         let mut ui = bare("tester");

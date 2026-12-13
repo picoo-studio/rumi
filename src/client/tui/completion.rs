@@ -480,18 +480,18 @@ mod tests {
     }
 
     #[test]
-    fn rumination_is_listed_and_completes_ready_for_arguments() {
+    fn rumination_completes_without_requiring_arguments() {
         let mut ui = super::state::bare("tester");
         ui.input = "/".into();
         ui.cursor = 1;
         let list = hits(&ui);
         let command = list.iter().find(|hit| hit.show == "/ruminate").unwrap();
-        assert!(command.hint.contains("云名 | 目标"));
+        assert!(command.hint.contains("当前活跃"));
 
         ui.input = "/rum".into();
         ui.cursor = 4;
         complete_input(&mut ui);
-        assert_eq!(ui.input, "/ruminate ");
+        assert_eq!(ui.input, "/ruminate");
     }
 
     #[test]

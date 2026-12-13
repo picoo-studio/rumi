@@ -2290,7 +2290,7 @@ impl Inner {
             );
             return;
         }
-        let accepted = crate::ruminations::prompt(&goal, pair).and_then(|payload| {
+        let accepted = crate::ruminations::validate_pair(&pair).and_then(|()| {
             if self.ruminations.contains_key(name) {
                 return Err("此连接已有一次碰撞在运行".into());
             }
@@ -2298,28 +2298,28 @@ impl Inner {
             if self.node_task_count(host) >= self.node_background_limit(host)? {
                 return Err("Hub 后台槽位已满，请稍后再碰撞".into());
             }
-            Ok(payload)
+            Ok(())
         });
-        let payload = match accepted {
-            Ok(payload) => payload,
-            Err(error) => {
-                self.send_to(
-                    name,
-                    &ServerMsg::RuminationResult {
-                        id,
-                        result: Err(error),
-                    },
-                );
-                return;
-            }
-        };
+        if let Err(error) = accepted {
+            self.send_to(
+                name,
+                &ServerMsg::RuminationResult {
+                    id,
+                    result: Err(error),
+                },
+            );
+            return;
+        }
         let seat = name.to_string();
         let run = rumi_core::protocol::nid();
         let event_run = run.clone();
         let events = self.local_job_tx.clone();
         let data = self.data.clone();
         let job = tokio::spawn(async move {
-            let result = crate::ruminations::collide(&data, &payload).await;
+            let result = match crate::ruminations::prompt(&data, &goal, pair) {
+                Ok(payload) => crate::ruminations::collide(&data, &payload).await,
+                Err(error) => Err(error),
+            };
             if events
                 .send(super::types::LocalJobEvent::Rumination {
                     seat,
@@ -5958,7 +5958,7 @@ mod relay_record_tests {
     }
 
     async fn verify_rumination_transport(rig: bool) {
-        use rumi_core::protocol::RuminationTerm;
+        use rumi_core::protocol::{RuminationKind, RuminationTerm};
 
         let mut inner = scratch_inner(if rig {
             "rig-rumination"
@@ -5992,8 +5992,15 @@ mod relay_record_tests {
                 assert_eq!(body["model"], "background-model");
                 assert_eq!(body["max_tokens"].as_u64(), rig.then_some(4096));
                 let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-                assert_eq!(input["goal"], "用户授予的目标");
-                assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
+                if rig {
+                    assert!(input["goal"].is_null());
+                    assert_eq!(input["mode"], "reflection");
+                    assert_eq!(input["terms"][1]["excerpt"], "只传所选笔记正文");
+                    assert!(!input.to_string().contains("未选中的笔记正文"));
+                } else {
+                    assert_eq!(input["goal"], "用户授予的目标");
+                    assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
+                }
                 axum::Json(json!({
                     "id":"mock-completion", "object":"chat.completion", "model":"background-model",
                     "choices":[{
@@ -6004,16 +6011,46 @@ mod relay_record_tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let notes = inner.data.join("notes");
+        let (goal, pair) = if rig {
+            for (name, body) in [("选中", "只传所选笔记正文"), ("未选中", "未选中的笔记正文")]
+            {
+                crate::agent::tools::note::create_note_once(&notes, name, body).unwrap();
+            }
+            (
+                String::new(),
+                [
+                    RuminationTerm {
+                        label: "反思".into(),
+                        source: "常驻词".into(),
+                        excerpt: String::new(),
+                        kind: RuminationKind::Reflection,
+                    },
+                    RuminationTerm {
+                        label: "笔记 · 选中".into(),
+                        source: "选中".into(),
+                        excerpt: String::new(),
+                        kind: RuminationKind::Note,
+                    },
+                ],
+            )
+        } else {
+            (
+                "用户授予的目标".into(),
+                ["甲", "乙"].map(|label| RuminationTerm {
+                    label: label.into(),
+                    source: "测试词典".into(),
+                    excerpt: "只传所选词材料".into(),
+                    kind: RuminationKind::Keyword,
+                }),
+            )
+        };
         inner.on_client(
             "smc",
             ClientMsg::Ruminate {
                 id: "request".into(),
-                goal: "用户授予的目标".into(),
-                pair: Box::new(["甲", "乙"].map(|label| RuminationTerm {
-                    label: label.into(),
-                    source: "测试词典".into(),
-                    excerpt: "只传所选词材料".into(),
-                })),
+                goal,
+                pair: Box::new(pair),
             },
         );
         assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 1);
@@ -6032,7 +6069,14 @@ mod relay_record_tests {
         );
         assert!(outsider.inner.lock().unwrap().q.is_empty());
         assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
-        assert!(!inner.data.join("notes").exists());
+        if rig {
+            assert_eq!(
+                crate::agent::tools::note::list_notes_with_total(&notes).unwrap().1,
+                2
+            );
+        } else {
+            assert!(!notes.exists());
+        }
         assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
         server.abort();
         std::fs::remove_dir_all(&inner.data).unwrap();

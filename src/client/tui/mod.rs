@@ -50,6 +50,7 @@ mod notes;
 mod paint;
 mod progress;
 mod rumination;
+mod rumination_material;
 mod status;
 mod suggest;
 mod task_followup;
@@ -284,7 +285,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             dirty = false;
             drawn_at = Some(Instant::now());
         }
-        if ui.tasks.page == tasks::Page::Tasks {
+        if ui.tasks.page == tasks::Page::Tasks || ui.rumination.open {
             let fetch_content = tasks::notes_detail_visible(&ui);
             notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
         }
@@ -923,7 +924,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     );
                 }
             }
-            Note::Notes(loaded) => notes::apply_loaded(&mut ui.tasks.notes, loaded),
+            Note::Notes(loaded) => {
+                notes::apply_loaded(&mut ui.tasks.notes, loaded);
+                rumination::refresh(&mut ui);
+            }
             Note::Update(result) => {
                 update_running = false;
                 apply_update_result(&mut ui, result);

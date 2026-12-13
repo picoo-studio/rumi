@@ -13,19 +13,20 @@ use ratatui::{
     widgets::{canvas, Block, BorderType, Clear, Paragraph, Wrap},
     Frame,
 };
-use rumi_core::protocol::{ClientMsg, RuminationLink, RuminationTerm};
+use rumi_core::protocol::{ClientMsg, RuminationKind, RuminationLink, RuminationTerm};
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::UiState;
 use crate::client::theme::Palette;
-use crate::ruminations::{self, Cloud, LABEL_MAX};
+use crate::ruminations::{self, Cloud, ACTIVE_CLOUD, LABEL_MAX, REFLECTION};
 
 #[derive(Default)]
 pub(super) struct State {
     pub(super) open: bool,
     cloud: Cloud,
     seed: Vec<RuminationTerm>,
+    topics: String,
     terms: Vec<RuminationTerm>,
     focused: usize,
     slots: [Option<usize>; 2],
@@ -52,16 +53,13 @@ enum DraftState {
 enum Action {
     Primary,
     Add,
+    Reflect,
     Remove,
     Undo,
     Close,
 }
 
 impl State {
-    pub(super) fn can_resume(&self) -> bool {
-        !self.cloud.name.is_empty()
-    }
-
     pub(super) fn animating(&self) -> bool {
         self.open && self.pending()
     }
@@ -73,18 +71,34 @@ impl State {
             .map(|slot| slot.and_then(|i| self.terms.get(i).cloned()));
         let mut seen = HashSet::new();
         self.terms = self
-            .cloud
-            .links
+            .seed
             .iter()
-            .map(|link| &link.term)
+            .filter(|term| term.kind != RuminationKind::Keyword)
+            .chain(self.cloud.links.iter().map(|link| &link.term))
             .chain(&self.cloud.terms)
             .chain(&self.seed)
             .filter(|term| {
                 let key = term.label.to_lowercase();
-                !self.cloud.removed_labels.contains(&key) && seen.insert(key)
+                (term.kind == RuminationKind::Reflection
+                    || !self.cloud.removed_labels.contains(&key))
+                    && seen.insert(key)
             })
             .cloned()
             .collect();
+        self.topics = self
+            .seed
+            .iter()
+            .filter(|term| {
+                term.kind == RuminationKind::Keyword
+                    && !self
+                        .cloud
+                        .removed_labels
+                        .contains(&term.label.to_lowercase())
+            })
+            .take(4)
+            .map(|term| term.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
         let index = |term: RuminationTerm| self.terms.iter().position(|t| t.label == term.label);
         self.focused = focused.and_then(index).unwrap_or_default();
         let [a, b] = slots.map(|slot| slot.and_then(index));
@@ -107,7 +121,12 @@ impl State {
     }
 
     fn can_remove(&self) -> bool {
-        self.adding.is_none() && self.draft.is_none() && self.terms.get(self.focused).is_some()
+        self.adding.is_none()
+            && self.draft.is_none()
+            && self
+                .terms
+                .get(self.focused)
+                .is_some_and(|term| term.kind != RuminationKind::Reflection)
     }
 
     fn select(&mut self) {
@@ -177,47 +196,65 @@ impl State {
     }
 }
 
-pub(super) fn command(ui: &mut UiState, arg: &str) {
-    if arg.is_empty() {
-        if ui.rumination.can_resume() {
-            ui.rumination.open = true;
-        } else {
-            ui.toast = "用法：/ruminate 云名 | 目标（创建或改目标）；/ruminate 云名（打开）".into();
+pub(super) fn toggle(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    if ui.rumination.open {
+        ui.rumination.open = false;
+    } else {
+        open(ui, net);
+    }
+}
+
+pub(super) fn open(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let data = crate::data_dir();
+    ui.rumination.open = true;
+    if ui.rumination.draft.is_none() && ui.rumination.adding.is_none() {
+        if ui.rumination.cloud.name.is_empty() {
+            ui.rumination.cloud.name = ACTIVE_CLOUD.into();
         }
+        match data.map(|data| ruminations::open(data, ACTIVE_CLOUD)) {
+            Some(Ok(cloud)) => ui.rumination.cloud = cloud,
+            Some(Err(error)) => ui.rumination.status = error,
+            None => ui.rumination.status = "找不到本机数据目录；暂不能保存或移除词条".into(),
+        }
+        ui.dictionary.refresh_from_data_dir(data, ui.note_links);
+        rebuild_activity(ui);
+    }
+    if let Some(net) = net {
+        if net.try_send(ClientMsg::Tasks).is_err() {
+            ui.rumination.status = "任务列表刷新请求未发出".into();
+        }
+    }
+}
+
+pub(super) fn refresh(ui: &mut UiState) {
+    if !ui.rumination.open
+        || ui.rumination.draft.is_some()
+        || ui.rumination.adding.is_some()
+        || ui
+            .rumination
+            .slots
+            .iter()
+            .flatten()
+            .any(|&i| ui.rumination.terms[i].kind != RuminationKind::Reflection)
+    {
         return;
     }
-    let (name, goal) = arg
-        .split_once('|')
-        .map_or((arg, None), |(name, goal)| (name, Some(goal)));
-    let Some(data) = crate::data_dir() else {
-        ui.toast = "找不到本机数据目录".into();
-        return;
-    };
-    match ruminations::open(data, name, goal) {
-        Ok(cloud) => {
-            if ui.rumination.cloud.name != cloud.name || ui.rumination.cloud.goal != cloud.goal {
-                ui.rumination = State::default();
-            }
-            ui.rumination.cloud = cloud;
-            ui.dictionary
-                .refresh_from_data_dir(Some(data), ui.note_links);
-            ui.rumination.seed = ui
-                .dictionary
-                .entry_completions("")
-                .into_iter()
-                .filter(|item| item.name.chars().count() <= LABEL_MAX)
-                .take(128)
-                .map(|term| RuminationTerm {
-                    label: term.name.into(),
-                    source: format!("词典：{}", term.name),
-                    excerpt: ruminations::excerpt(term.hint),
-                })
-                .collect();
-            ui.rumination.rebuild();
-            ui.rumination.open = true;
-        }
-        Err(error) => ui.toast = error,
-    }
+    rebuild_activity(ui);
+}
+
+fn rebuild_activity(ui: &mut UiState) {
+    let mut seed = super::rumination_material::collect(ui, rumi_core::protocol::now_ms());
+    seed.insert(
+        0,
+        RuminationTerm {
+            kind: RuminationKind::Reflection,
+            label: REFLECTION.into(),
+            source: "常驻词".into(),
+            excerpt: "选一个任务、笔记、对话或执行器，复盘一条具体观察和改进。".into(),
+        },
+    );
+    ui.rumination.seed = seed;
+    ui.rumination.rebuild();
 }
 
 pub(super) fn reply(ui: &mut UiState, id: &str, result: Result<RuminationLink, String>) {
@@ -281,6 +318,7 @@ pub(super) fn key(state: &mut State, key: KeyEvent, net: Option<&mpsc::Sender<Cl
         KeyCode::Esc => action(state, Action::Close, net),
         KeyCode::Char(' ') if state.draft.is_none() => state.select(),
         KeyCode::Char('+') => action(state, Action::Add, net),
+        KeyCode::Char('r') if key.modifiers.is_empty() => action(state, Action::Reflect, net),
         KeyCode::Backspace => action(state, Action::Undo, net),
         KeyCode::Delete if key.kind == KeyEventKind::Press => action(state, Action::Remove, net),
         KeyCode::Up | KeyCode::Char('k') if state.preview().is_some() => {
@@ -317,6 +355,23 @@ fn action(state: &mut State, act: Action, net: Option<&mpsc::Sender<ClientMsg>>)
         Action::Close => unreachable!(),
         Action::Add if state.preview().is_none() => state.adding = Some(String::new()),
         Action::Add => {}
+        Action::Reflect if state.draft.is_none() => {
+            if let Some(index) = state
+                .terms
+                .iter()
+                .position(|term| term.kind == RuminationKind::Reflection)
+            {
+                state.slots = [Some(index), None];
+                if !state.terms[state.focused].kind.is_object() {
+                    if let Some(object) = state.terms.iter().position(|term| term.kind.is_object())
+                    {
+                        state.focused = object;
+                    }
+                }
+                state.status = "选一个任务、笔记、对话或执行器".into();
+            }
+        }
+        Action::Reflect => {}
         Action::Remove => remove_focused(state, crate::data_dir()),
         Action::Undo => {
             state.draft = None;
@@ -327,9 +382,6 @@ fn action(state: &mut State, act: Action, net: Option<&mpsc::Sender<ClientMsg>>)
         }
         Action::Primary if state.preview().is_some() => save(state, crate::data_dir()),
         Action::Primary if state.terms.is_empty() => state.adding = Some(String::new()),
-        Action::Primary if state.terms.len() == 1 && state.slots[0].is_some() => {
-            state.adding = Some(String::new());
-        }
         Action::Primary => {
             if state.slots == [Some(state.focused), None] {
                 state.status = "请选择另一个词；退格可撤回 A".into();
@@ -369,16 +421,21 @@ fn remove_focused(state: &mut State, data: Option<&std::path::Path>) {
 }
 
 fn collide(state: &mut State, a: usize, b: usize, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let pair = [state.terms[a].clone(), state.terms[b].clone()];
+    if let Err(error) = ruminations::validate_pair(&pair) {
+        state.slots[1] = None;
+        state.status = error;
+        return;
+    }
     let Some(net) = net else {
         state.status = "尚未连上 Hub".into();
         return;
     };
-    let pair = [state.terms[a].clone(), state.terms[b].clone()];
     let id = format!("{}-{}", std::process::id(), rumi_core::protocol::nid());
     if net
         .try_send(ClientMsg::Ruminate {
             id: id.clone(),
-            goal: state.cloud.goal.clone(),
+            goal: String::new(),
             pair: Box::new(pair.clone()),
         })
         .is_err()
@@ -606,8 +663,15 @@ pub(super) fn draw(frame: &mut Frame, state: &mut State, palette: Palette) {
     let goal = Rect::new(inner.x, inner.y, inner.width, goal_height);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("目标  ", Style::default().fg(palette.accent)),
-            Span::styled(&state.cloud.goal, Style::default().fg(palette.summary)),
+            Span::styled("近期线索  ", Style::default().fg(palette.accent)),
+            Span::styled(
+                if state.topics.is_empty() {
+                    "没有预设目标，选两项开始"
+                } else {
+                    &state.topics
+                },
+                Style::default().fg(palette.summary),
+            ),
         ]))
         .wrap(Wrap { trim: false }),
         goal,
@@ -979,8 +1043,6 @@ fn draw_dock(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette)
         "碰撞中…"
     } else if state.terms.is_empty() {
         "添加第一个词"
-    } else if state.terms.len() == 1 && state.slots[0].is_some() {
-        "添加第二个词"
     } else if state.slots[1].is_some() {
         "碰撞"
     } else if state.slots[0].is_some() {
@@ -992,12 +1054,20 @@ fn draw_dock(frame: &mut Frame, state: &mut State, area: Rect, palette: Palette)
     let mut x = area.x;
     for (act, label) in [
         (Action::Primary, primary_text.as_str()),
+        (Action::Reflect, " r 反思 "),
         (Action::Add, " + 加词 "),
         (Action::Remove, " Del 移除 "),
         (Action::Undo, " ↶ 撤回 "),
         (Action::Close, " Esc 返回 "),
     ] {
         if (act == Action::Add && (state.adding.is_some() || state.draft.is_some()))
+            || (act == Action::Reflect
+                && (state.adding.is_some()
+                    || state.draft.is_some()
+                    || !state
+                        .terms
+                        .iter()
+                        .any(|term| term.kind == RuminationKind::Reflection)))
             || (act == Action::Remove && !state.can_remove())
             || (act == Action::Undo
                 && (state.adding.is_some() || state.pending() || state.slots[0].is_none()))
@@ -1039,10 +1109,41 @@ mod tests {
                     label: label.into(),
                     source: "测试".into(),
                     excerpt: String::new(),
+                    kind: RuminationKind::Keyword,
                 })
                 .into(),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn reflection_waits_for_an_object_before_submitting() {
+        let mut ui = super::super::state::bare("tester");
+        ui.agents.push("runner".into());
+        let state = &mut ui.rumination;
+        state.open = true;
+        state.cloud.removed_labels.insert(REFLECTION.into());
+        refresh(&mut ui);
+        let state = &mut ui.rumination;
+        assert_eq!(state.terms[0].kind, RuminationKind::Reflection);
+        assert!(!state.can_remove());
+        let (tx, mut rx) = mpsc::channel(4);
+        key(
+            state,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(rx.try_recv().is_err());
+        key(
+            state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(ClientMsg::Ruminate { goal, pair, .. })
+            if goal.is_empty() && pair[0].kind == RuminationKind::Reflection
+                && pair[1].kind == RuminationKind::Executor && pair[1].source == "runner")
+        );
     }
 
     #[test]
@@ -1165,7 +1266,7 @@ mod tests {
         let data =
             std::env::temp_dir().join(format!("rumination-remove-{}", rumi_core::protocol::nid()));
         let mut state = fixture();
-        state.cloud = ruminations::open(&data, "测试云", Some("目标")).unwrap();
+        state.cloud = ruminations::open(&data, "测试云").unwrap();
         state.seed = state.terms.clone();
         let removed = state.seed[0].label.clone();
         let kept = state.seed[1].label.clone();
@@ -1181,7 +1282,7 @@ mod tests {
             panic!("remaining B should move to A");
         };
         assert_eq!(state.terms[a].label, kept);
-        state.cloud = ruminations::open(&data, "测试云", None).unwrap();
+        state.cloud = ruminations::open(&data, "测试云").unwrap();
         state.rebuild();
         assert!(!state.terms.iter().any(|term| term.label == removed));
         state.cloud = ruminations::add_term(&data, "测试云", &removed).unwrap();
