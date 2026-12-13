@@ -1,7 +1,7 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
 use crate::ledger::step_summary::outcome;
-use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
+use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
 pub(super) fn group(status: &str) -> usize {
@@ -324,11 +324,6 @@ fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
 fn step_progress_text(line: &str) -> Option<String> {
     let text = super::net_apply::normalize_step_progress_text(line);
     (!text.is_empty()).then(|| text.to_string())
-}
-
-/// 计划决定步骤总数；执行证据由步骤摘要承载，不生成额外步骤。
-pub(super) fn steps_or_plan(task: &Task, _plan: Option<&[Todo]>) -> Vec<TaskStep> {
-    task.steps.clone()
 }
 
 fn decision(out: &mut Vec<Detail>, confirmation: &rumi_core::protocol::TaskConfirmation) {

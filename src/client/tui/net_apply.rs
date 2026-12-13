@@ -162,17 +162,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
         }
-        ServerMsg::Plan {
-            job_id,
-            scope,
-            asker,
-            runner,
-            to,
-            items,
-        } => {
-            let peer = dm_peer(&ui.name, scope, &asker, to.as_deref());
-            ui.tasks.plan(job_id, scope, peer, runner, items);
-        }
+        ServerMsg::Plan { .. } => {}
         ServerMsg::Cancel { .. } => {}
         ServerMsg::Followup { .. } => {}
         ServerMsg::Ok {

@@ -15,9 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
-use rumi_core::protocol::{
-    ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, Todo, RUMI,
-};
+use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, RUMI};
 
 use super::{paint, Kind, UiState};
 
@@ -27,7 +25,6 @@ pub(super) struct State {
     records: Vec<Task>,
     /// Cron 预约行（只读，不混进 records）。
     bookings: Vec<Task>,
-    plans: Vec<Plan>,
     pub page: Page,
     pending_filter: super::task_view::Filter,
     pending_bar: Rect,
@@ -156,11 +153,6 @@ enum PaneMode {
     Split,
     DetailOnly,
     DetailChat,
-}
-
-struct Plan {
-    job_id: String,
-    items: Vec<Todo>,
 }
 
 struct EventsPane {
@@ -369,15 +361,6 @@ impl State {
             })
         {
             self.answer_focus = None;
-        }
-        for task in records.iter().rev() {
-            self.plan(
-                task.job_id.clone(),
-                task.scope,
-                task.peer.clone(),
-                task.runner.clone(),
-                task.todos.clone(),
-            );
         }
         self.records = records;
         self.records.sort_by(Self::task_order);
@@ -592,25 +575,6 @@ impl State {
 
     pub(super) fn delete_confirm_for(&self, selected: &str) -> bool {
         self.delete_confirm.as_deref() == Some(selected)
-    }
-
-    pub fn plan(
-        &mut self,
-        job_id: String,
-        _scope: Scope,
-        _peer: Option<String>,
-        _runner: String,
-        items: Vec<Todo>,
-    ) {
-        self.plans.retain(|plan| plan.job_id != job_id);
-        for task in &mut self.records {
-            if task.job_id == job_id {
-                task.todos.clone_from(&items);
-            }
-        }
-        if !items.is_empty() {
-            self.plans.push(Plan { job_id, items });
-        }
     }
 }
 
@@ -2503,12 +2467,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     .then(|| task.result.clone())
             })
         });
-    let plan = ui
-        .tasks
-        .plans
-        .iter()
-        .find(|plan| plan.job_id == task.job_id)
-        .map(|plan| plan.items.as_slice());
     let mut task_display = (*task).clone();
     if let Some(confirmation) = &mut task_display.confirmation {
         if let Some(draft) = ui
@@ -2520,10 +2478,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             confirmation.answer = draft.submission.clone();
         }
     }
-    let steps = super::task_view::steps_or_plan(&task_display, plan);
     let mut detail = super::task_view::detail(
         &task_display,
-        &steps,
+        &task_display.steps,
         live.as_deref(),
         &updated,
         ui.note_links,
