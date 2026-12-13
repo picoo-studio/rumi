@@ -449,9 +449,11 @@ fn note_stem(name: &str) -> &str {
 }
 
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
-    let (prior_filing, prior_status) = ledger::cache::fresh_record(data, &rec.id)
+    let (prior_filing, prior_dispatch) = ledger::cache::fresh_record(data, &rec.id)
         .unwrap_or_else(|| load_disk(data, &rec.id))
-        .map_or((None, None), |prior| (prior.filing, Some(prior.status)));
+        .map_or((None, None), |prior| {
+            (prior.filing, Some((prior.status, prior.dispatch_id)))
+        });
     ledger::filing::prepare(data, &mut rec);
     if rec.filing != prior_filing {
         if let Some(filing) = &rec.filing {
@@ -470,7 +472,9 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
-    let wake = (prior_status != Some(rec.status)).then(|| rec.id.clone());
+    let wake = prior_dispatch
+        .is_none_or(|(status, dispatch)| status != rec.status || dispatch != rec.dispatch_id)
+        .then(|| rec.id.clone());
     crate::notify::saved(data, &rec);
     ledger::cache::saved(data, rec);
     if let Some(id) = wake {

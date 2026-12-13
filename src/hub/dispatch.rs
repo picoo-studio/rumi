@@ -988,9 +988,13 @@ impl Inner {
                     false,
                     Some((acceptance, dispatch)),
                 )? {
-                    StartIndependentOutcome::Created { task_id, .. } => {
+                    StartIndependentOutcome::Created {
+                        task_id,
+                        dispatch_id,
+                    } => {
                         let mut out = serde_json::json!({
                             "task_id": task_id,
+                            "dispatch_id": dispatch_id,
                             "runner": runner,
                             "phase": "created",
                             "status": "queued",
@@ -5023,7 +5027,10 @@ mod relay_record_tests {
                 })
                 .unwrap();
             assert_eq!(receipt["phase"], "created");
-            receipt["task_id"].as_str().unwrap().to_owned()
+            let id = receipt["task_id"].as_str().unwrap();
+            let card = crate::ledger::task::load(&inner.data, id).unwrap();
+            assert_eq!(receipt["dispatch_id"], card.dispatch_id);
+            id.to_owned()
         };
         let left = create(
             &mut inner,
@@ -5694,6 +5701,22 @@ mod relay_record_tests {
         let card = crate::ledger::task::load(&inner.data, &job.id).unwrap();
         assert_eq!(card.acceptance, acceptance);
         assert_eq!(card.dispatch_spec, test_dispatch());
+        let frames = std::mem::take(&mut outbox.inner.lock().unwrap().q);
+        let mut created = None;
+        for frame in frames {
+            if let Ok(ServerMsg::Sys { text, .. }) =
+                rumi_core::wire::read_msg::<ServerMsg>(&mut frame.frame.as_ref()).await
+            {
+                if let Some(payload) =
+                    text.strip_prefix(crate::agent::tools::task::CREATE_RECEIPT_PREFIX)
+                {
+                    created = Some(serde_json::from_str::<serde_json::Value>(payload).unwrap());
+                }
+            }
+        }
+        let created = created.expect("silent create returns a receipt");
+        assert_eq!(created["task_id"], card.id);
+        assert_eq!(created["dispatch_id"], card.dispatch_id);
         let _ = std::fs::remove_dir_all(&inner.data);
     }
 

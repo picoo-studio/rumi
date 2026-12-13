@@ -320,6 +320,16 @@ fn created_task_id(value: &Value) -> Option<&str> {
         .filter(|id| crate::ledger::task::safe(id))
 }
 
+fn created_dispatch_id(value: &Value) -> Result<&str, String> {
+    value
+        .get("dispatch_id")
+        // Older remote Hubs returned the initial dispatch ID under job_id.
+        .or_else(|| value.get("job_id"))
+        .and_then(Value::as_str)
+        .filter(|id| crate::ledger::task::safe(id))
+        .ok_or_else(|| "建卡回执没有可核对的派单 ID，未等待结果；请按原卡号查看".into())
+}
+
 pub(crate) fn handoff_id(args: &str, result: &str) -> Option<String> {
     let args: TaskArgs = serde_json::from_str(args).ok()?;
     if args.handoff && !args.await_result && Action::parse(&args.action).ok()? == Action::Create {
@@ -361,11 +371,12 @@ pub(crate) fn clear_hub_dispatch() {
 pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     match prepare(data, args, task_ctx)? {
         PreparedTask::Ready(value) => Ok(value),
-        PreparedTask::Wait(id) => wait_task_sync(data, &id),
+        PreparedTask::Wait(id) => wait_task_sync(data, &id, None),
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating(data, req)?;
             if let Some(id) = reply.awaited_task_id(&value).map(str::to_owned) {
-                let observation = wait_task_sync(data, &id);
+                let observation = created_dispatch_id(&value)
+                    .and_then(|dispatch| wait_task_sync(data, &id, Some(dispatch)));
                 attach_observation(&mut value, &id, observation);
             }
             Ok(reply.finish(value))
@@ -376,11 +387,14 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
 async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     match prepare(data, args, task_ctx)? {
         PreparedTask::Ready(value) => Ok(value),
-        PreparedTask::Wait(id) => wait_task(data, &id, WAIT).await,
+        PreparedTask::Wait(id) => wait_task(data, &id, WAIT, None).await,
         PreparedTask::Mutate(req, reply) => {
             let mut value = request_mutating_async(data, req).await?;
             if let Some(id) = reply.awaited_task_id(&value).map(str::to_owned) {
-                let observation = wait_task(data, &id, WAIT).await;
+                let observation = match created_dispatch_id(&value) {
+                    Ok(dispatch) => wait_task(data, &id, WAIT, Some(dispatch)).await,
+                    Err(error) => Err(error),
+                };
                 attach_observation(&mut value, &id, observation);
             }
             Ok(reply.finish(value))
@@ -1155,13 +1169,14 @@ fn wait_target(data: &Path, args: &TaskArgs, task_ctx: Option<&str>) -> Result<S
     Ok(task_id)
 }
 
-fn wait_task_sync(data: &Path, id: &str) -> Result<Value, String> {
+fn wait_task_sync(data: &Path, id: &str, dispatch: Option<&str>) -> Result<Value, String> {
     let data = data.to_path_buf();
     let id = id.to_owned();
+    let dispatch = dispatch.map(str::to_owned);
     super::run_async_in_new_thread(
         "wait 运行时创建失败",
         "wait 线程异常退出",
-        move || async move { wait_task(&data, &id, WAIT).await },
+        move || async move { wait_task(&data, &id, WAIT, dispatch.as_deref()).await },
     )
 }
 
@@ -1171,8 +1186,13 @@ fn attach_observation(value: &mut Value, id: &str, observation: Result<Value, St
     value["note"] = json!("已建卡；后续状态和回执见 observation，不代表验收通过。");
 }
 
-async fn wait_task(data: &Path, task_id: &str, budget: Duration) -> Result<Value, String> {
-    wait_task_with_poll(data, task_id, budget, Duration::from_millis(250)).await
+async fn wait_task(
+    data: &Path,
+    task_id: &str,
+    budget: Duration,
+    dispatch: Option<&str>,
+) -> Result<Value, String> {
+    wait_task_with_poll(data, task_id, budget, Duration::from_millis(250), dispatch).await
 }
 
 async fn wait_task_with_poll(
@@ -1180,6 +1200,7 @@ async fn wait_task_with_poll(
     task_id: &str,
     budget: Duration,
     poll_every: Duration,
+    dispatch: Option<&str>,
 ) -> Result<Value, String> {
     use crate::ledger::task::{projected, snapshot_stamp, TaskChanges, TaskStatus};
     use tokio::time::{sleep_until, Instant};
@@ -1189,6 +1210,12 @@ async fn wait_task_with_poll(
     loop {
         let stamp = snapshot_stamp(data, task_id);
         let record = projected(data, task_id).ok_or_else(|| format!("找不到任务: {task_id}"))?;
+        if let Some(expected) = dispatch.filter(|expected| *expected != record.dispatch_id) {
+            return Ok(json!({
+                "phase": "wait_superseded", "task_id": task_id, "dispatch_id": expected,
+                "note": "本次派单已被替换；未读取新派单的回执，请按原卡号核对"
+            }));
+        }
         if matches!(
             record.status,
             TaskStatus::Done
@@ -1997,7 +2024,7 @@ mod tests {
             ..Default::default()
         };
         save(&data, &card).unwrap();
-        let receipt = wait_task(&data, id, Duration::ZERO).await.unwrap();
+        let receipt = wait_task(&data, id, Duration::ZERO, None).await.unwrap();
         assert_eq!(receipt["status"], "unknown");
         assert_eq!(receipt["task_id"], id);
         assert_eq!(load(&data, id).unwrap(), card);
@@ -2043,8 +2070,8 @@ mod tests {
         let slow = Duration::from_secs(10);
         let mut wait = std::pin::pin!(async {
             tokio::join!(
-                wait_task_with_poll(&data, &record.id, slow, slow),
-                wait_task_with_poll(&data, &record.id, slow, slow)
+                wait_task_with_poll(&data, &record.id, slow, slow, None),
+                wait_task_with_poll(&data, &record.id, slow, slow, None)
             )
         });
         tokio::select! {
@@ -2084,6 +2111,7 @@ mod tests {
             &record.id,
             Duration::from_secs(10),
             Duration::from_millis(10),
+            None,
         ));
         tokio::select! {
             biased;
@@ -2129,6 +2157,7 @@ mod tests {
             &record.id,
             Duration::from_secs(10),
             Duration::from_millis(10),
+            None,
         ));
         tokio::select! {
             biased;
@@ -2143,6 +2172,52 @@ mod tests {
             .unwrap();
         assert_eq!(reply["status"], "blocked");
         assert!(reply["result"].as_str().unwrap().contains(&prerequisite.id));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_wait_does_not_return_a_replacement_dispatch_receipt() {
+        use crate::ledger::task::{save, TaskRecord, TaskStatus};
+
+        let data = temp_data("wait-superseded");
+        let id = "await-reassigned";
+        let original = TaskRecord {
+            id: id.into(),
+            status: TaskStatus::Running,
+            dispatch_id: "original".into(),
+            ..Default::default()
+        };
+        save(&data, &original).unwrap();
+        let slow = Duration::from_secs(10);
+        let mut wait = std::pin::pin!(wait_task_with_poll(&data, id, slow, slow, Some("original")));
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("original dispatch is still running"),
+            _ = std::future::ready(()) => {}
+        }
+        let mut replacement = original.clone();
+        replacement.begin_dispatch("replacement".into());
+        save(&data, &replacement).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("reassignment should wake the original wait even if status is unchanged")
+            .unwrap();
+        assert_eq!(reply["phase"], "wait_superseded");
+        assert_eq!(reply["task_id"], id);
+        assert_eq!(reply["dispatch_id"], "original");
+
+        replacement.status = TaskStatus::Blocked;
+        replacement.delivery_dispatch_id = "replacement".into();
+        replacement.delivery_job = "replacement-job".into();
+        replacement.delivery_result = "新派单的结果".into();
+        save(&data, &replacement).unwrap();
+        let prior = wait_task(&data, id, Duration::ZERO, Some("original"))
+            .await
+            .unwrap();
+        assert_eq!(prior["phase"], "wait_superseded");
+        assert!(prior.get("delivery_result").is_none());
+        let latest = wait_task(&data, id, Duration::ZERO, None).await.unwrap();
+        assert_eq!(latest["delivery_result"], "新派单的结果");
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -2167,7 +2242,15 @@ mod tests {
 
         let data = temp_data("create-await-receipt");
         let id = "await-card";
-        let created = json!({"phase": "created", "task_id": id, "status": "queued"});
+        let created = json!({
+            "phase": "created", "task_id": id, "dispatch_id": "initial", "status": "queued"
+        });
+        assert_eq!(created_dispatch_id(&created).unwrap(), "initial");
+        assert_eq!(
+            created_dispatch_id(&json!({"job_id": "legacy-initial"})).unwrap(),
+            "legacy-initial"
+        );
+        assert!(created_dispatch_id(&json!({"task_id": id})).is_err());
         let reply = TaskReply::Create {
             duplicate: None,
             executor_hint: None,
@@ -2179,7 +2262,11 @@ mod tests {
             .is_none());
 
         let mut missing = created.clone();
-        attach_observation(&mut missing, id, wait_task(&data, id, Duration::ZERO).await);
+        attach_observation(
+            &mut missing,
+            id,
+            wait_task(&data, id, Duration::ZERO, None).await,
+        );
         assert_eq!(missing["observation"]["phase"], "wait_error");
         assert_eq!(created_id(&missing.to_string()).as_deref(), Some(id));
 
@@ -2196,7 +2283,7 @@ mod tests {
         attach_observation(
             &mut timed_out,
             id,
-            wait_task(&data, id, Duration::ZERO).await,
+            wait_task(&data, id, Duration::ZERO, None).await,
         );
         assert_eq!(timed_out["observation"]["phase"], "wait_timeout");
         assert_eq!(created_id(&timed_out.to_string()).as_deref(), Some(id));
@@ -2223,7 +2310,9 @@ mod tests {
             ..Default::default()
         };
         save(&data, &record).unwrap();
-        let reply = wait_task(&data, &record.id, Duration::ZERO).await.unwrap();
+        let reply = wait_task(&data, &record.id, Duration::ZERO, None)
+            .await
+            .unwrap();
         assert_eq!(reply["status"], "blocked");
         assert_eq!(reply["result"], record.result);
         let delivery = reply["delivery_result"].as_str().unwrap();
@@ -2235,7 +2324,9 @@ mod tests {
 
         record.dispatch_id = "new-dispatch".into();
         save(&data, &record).unwrap();
-        let reply = wait_task(&data, &record.id, Duration::ZERO).await.unwrap();
+        let reply = wait_task(&data, &record.id, Duration::ZERO, None)
+            .await
+            .unwrap();
         assert!(reply.get("delivery_result").is_none());
         assert!(reply["delivery_state"]["execution_delivered"].is_null());
         std::fs::remove_dir_all(&data).unwrap();

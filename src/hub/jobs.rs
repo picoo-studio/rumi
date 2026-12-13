@@ -42,6 +42,7 @@ enum MergeOutcome {
 pub(super) enum StartIndependentOutcome {
     Created {
         task_id: String,
+        dispatch_id: Option<String>,
     },
     Reused {
         task_id: String,
@@ -1939,6 +1940,7 @@ impl Inner {
                 self.attach_chat_followup(&job_id, who, &text);
                 return Ok(StartIndependentOutcome::Created {
                     task_id: job_id.clone(),
+                    dispatch_id: None,
                 });
             }
         }
@@ -1977,7 +1979,10 @@ impl Inner {
                 MergeOutcome::NotMerged => {}
             }
         }
+        // A dispatch-bound create uses its initial job ID as the dispatch ID.
+        let dispatch_bound = flags.create_spec.is_some();
         let job_id = self.assign_checked(runner, scope, who, to, text, flags)?;
+        let dispatch_id = dispatch_bound.then(|| job_id.clone());
         if let Some(reason) = fallback_reason.as_deref() {
             self.note_fallback_reason(&job_id, reason);
         }
@@ -1987,6 +1992,7 @@ impl Inner {
             let mut payload = serde_json::json!({
                 "task_id": task_id,
                 "job_id": job_id,
+                "dispatch_id": dispatch_id,
                 "runner": runner,
                 "phase": "created",
                 "status": "queued",
@@ -2011,7 +2017,10 @@ impl Inner {
                 },
             );
         }
-        Ok(StartIndependentOutcome::Created { task_id })
+        Ok(StartIndependentOutcome::Created {
+            task_id,
+            dispatch_id,
+        })
     }
 
     fn merge_similar_task(
