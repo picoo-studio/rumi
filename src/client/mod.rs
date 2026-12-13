@@ -1,5 +1,6 @@
 //! Connection, sending and desktop UI implementations; wiring only.
 
+mod artifact_receipt;
 pub(crate) mod device;
 pub(crate) mod execution;
 pub(crate) mod handshake;

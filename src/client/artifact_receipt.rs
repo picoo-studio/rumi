@@ -1,0 +1,291 @@
+use std::fs::File;
+use std::io;
+use std::path::{Component, Path};
+
+use rumi_core::protocol::ClientMsg;
+
+#[cfg(unix)]
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+type Fingerprint = [u8; 32];
+
+pub(super) struct ArtifactReceipt {
+    root: File,
+    target: String,
+    before: Option<Fingerprint>,
+    shell_succeeded: bool,
+    write_recorded: bool,
+}
+
+impl ArtifactReceipt {
+    pub(super) async fn start(cwd: &Path, state: &str) -> Option<Self> {
+        let state: serde_json::Value = serde_json::from_str(state).ok()?;
+        state["delivery_state"]["dispatch_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())?;
+        let target = state["dispatch"]["output"]["reference"].as_str()?;
+        if !workspace_file(target) {
+            return None;
+        }
+        let root = cwd.to_path_buf();
+        let target = target.to_owned();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let root = open_workspace(&root)?;
+            let before = fingerprint(&root, &target)?;
+            Ok(Self {
+                root,
+                target,
+                before,
+                shell_succeeded: false,
+                write_recorded: false,
+            })
+        })
+        .await;
+        report_snapshot(snapshot, "读取产物基线")
+    }
+
+    pub(super) fn observe(&mut self, action: &str, target: &str, result: &str) {
+        if !crate::dispatch_log::task::tool_event_succeeded(result) {
+            return;
+        }
+        self.shell_succeeded |= matches!(action, "执行" | "执行命令");
+        self.write_recorded |= matches!(action, "写入文件" | "修改文件" | "修改")
+            && Path::new(target) == Path::new(&self.target);
+    }
+
+    pub(super) async fn finish(self, job_id: &str) -> Option<ClientMsg> {
+        if !self.shell_succeeded || self.write_recorded {
+            return None;
+        }
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let after = fingerprint(&self.root, &self.target)?;
+            Ok((after.is_some() && after != self.before).then_some(self.target))
+        })
+        .await;
+        let target = report_snapshot(snapshot, "核对产物写入").flatten()?;
+        Some(ClientMsg::TaskEvent {
+            job_id: job_id.into(),
+            action: "写入文件".into(),
+            target,
+            result: "完成".into(),
+        })
+    }
+}
+
+fn report_snapshot<T>(
+    snapshot: Result<io::Result<T>, tokio::task::JoinError>,
+    operation: &str,
+) -> Option<T> {
+    match snapshot {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(error)) => {
+            crate::log_err_here(&format!("{operation}失败：{error}"));
+            None
+        }
+        Err(error) => {
+            crate::log_err_here(&format!("{operation}执行失败：{error}"));
+            None
+        }
+    }
+}
+
+fn workspace_file(target: &str) -> bool {
+    !target.is_empty()
+        && target.trim() == target
+        && target.chars().count() <= 96
+        && !target.starts_with('~')
+        && !target.contains([':', '\\'])
+        && !target.chars().any(char::is_control)
+        && Path::new(target).file_name().is_some()
+        && Path::new(target).components().all(|part| match part {
+            Component::Normal(name) => name != ".git",
+            Component::CurDir => true,
+            _ => false,
+        })
+}
+
+#[cfg(unix)]
+fn open_workspace(root: &Path) -> io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let fd = open(
+        root.canonicalize()?,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
+}
+
+#[cfg(unix)]
+fn fingerprint(root: &File, target: &str) -> io::Result<Option<Fingerprint>> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use rustix::io::Errno;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut dir = root.try_clone()?;
+    let target = Path::new(target);
+    for part in target.parent().into_iter().flat_map(Path::components) {
+        if let Component::Normal(name) = part {
+            dir = match openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty()) {
+                Ok(dir) => File::from(dir),
+                Err(Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("缺少产物文件名"))?;
+    let fd = match openat(&dir, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(io::Error::other("仅核对不超过 16 MiB 的普通文件"));
+    }
+    let mut hasher = Sha256::new();
+    if io::copy(&mut (&file).take(MAX_BYTES + 1), &mut hasher)? > MAX_BYTES {
+        return Err(io::Error::other("核对时产物超过 16 MiB"));
+    }
+    Ok(Some(hasher.finalize().into()))
+}
+
+#[cfg(not(unix))]
+fn open_workspace(_: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "当前平台不支持安全的产物回读",
+    ))
+}
+
+#[cfg(not(unix))]
+fn fingerprint(_: &File, _: &str) -> io::Result<Option<Fingerprint>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::dispatch_log::task::{record_tool_event, unsupported_completion};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn scratch() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-artifact-{}-{}",
+            std::process::id(),
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn state(target: &str) -> String {
+        json!({
+            "delivery_state": {"dispatch_id": "dispatch-1"},
+            "dispatch": {"output": {"reference": target}},
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn changed_script_artifact_satisfies_current_job_write_gate() {
+        let root = scratch();
+        let target = "tmp/report.md";
+        let job = "job-1";
+        let mut receipt = ArtifactReceipt::start(&root, &state(target)).await.unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", "mkdir tmp && printf '%s' report > tmp/report.md"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        record_tool_event(&root, job, "执行", "命令", "完成", "copilot").unwrap();
+        receipt.observe("执行", "命令", "完成");
+        assert_eq!(
+            unsupported_completion(&root, job, "已写入报告"),
+            Some("写入")
+        );
+
+        let Some(ClientMsg::TaskEvent {
+            job_id,
+            action,
+            target: observed,
+            result,
+        }) = receipt.finish(job).await
+        else {
+            panic!("写入应产生本轮产物回执");
+        };
+        assert_eq!(observed, target);
+        assert_eq!(job_id, job);
+        record_tool_event(&root, &job_id, &action, &observed, &result, "copilot").unwrap();
+        assert_eq!(unsupported_completion(&root, job, "已写入报告"), None);
+        assert_eq!(
+            unsupported_completion(&root, "other-job", "已写入报告"),
+            Some("写入")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unchanged_artifact_failed_shell_and_existing_write_do_not_emit_receipts() {
+        let root = scratch();
+        let path = root.join("report.md");
+        std::fs::write(&path, "original").unwrap();
+        let state = state("report.md");
+        let mut unchanged = ArtifactReceipt::start(&root, &state).await.unwrap();
+        unchanged.observe("执行", "命令", "完成");
+        std::fs::write(root.join("other.md"), "different artifact").unwrap();
+        assert!(unchanged.finish("job-1").await.is_none());
+
+        let mut failed = ArtifactReceipt::start(&root, &state).await.unwrap();
+        failed.observe("执行", "命令", "失败（1ms）");
+        std::fs::write(&path, "changed").unwrap();
+        assert!(failed.finish("job-1").await.is_none());
+
+        let mut modified = ArtifactReceipt::start(&root, &state).await.unwrap();
+        modified.observe("执行命令", "命令", "完成（1ms）");
+        std::fs::write(&path, "updated").unwrap();
+        assert!(modified.finish("job-1").await.is_some());
+
+        let mut existing = ArtifactReceipt::start(&root, &state).await.unwrap();
+        existing.observe("执行命令", "命令", "完成（1ms）");
+        existing.observe("修改文件", "report.md", "完成");
+        std::fs::write(&path, "changed again").unwrap();
+        assert!(existing.finish("job-1").await.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshots_refuse_non_workspace_files_and_new_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = scratch();
+        let outside = scratch();
+        std::fs::write(outside.join("report.md"), "outside").unwrap();
+        for target in [
+            "../report.md",
+            "~/report.md",
+            "https://example.test/a",
+            ".git/config",
+        ] {
+            assert!(ArtifactReceipt::start(&root, &state(target))
+                .await
+                .is_none());
+        }
+        let mut receipt = ArtifactReceipt::start(&root, &state("tmp/report.md"))
+            .await
+            .unwrap();
+        receipt.observe("执行", "命令", "完成");
+        symlink(&outside, root.join("tmp")).unwrap();
+        assert!(ArtifactReceipt::start(&root, &state("tmp/report.md"))
+            .await
+            .is_none());
+        assert!(receipt.finish("job-1").await.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+}

@@ -207,9 +207,13 @@ pub(super) fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind
     }
 }
 
+pub(crate) fn tool_event_succeeded(result: &str) -> bool {
+    tool_event_result_kind(result) == Some(ToolEventResultKind::Success)
+}
+
 impl ToolEvent {
     pub(super) fn succeeded(&self) -> bool {
-        tool_event_result_kind(&self.result) == Some(ToolEventResultKind::Success)
+        tool_event_succeeded(&self.result)
     }
 
     fn operation(&self) -> &str {

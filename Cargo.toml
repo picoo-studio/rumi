@@ -48,6 +48,9 @@ rig-tools = { version = "0.47.1", default-features = false }
 rig-rmcp = { version = "0.47.1", default-features = false }
 rmcp = { version = "3.11", default-features = false, features = ["transport-child-process", "which-command", "transport-streamable-http-client-reqwest"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38", features = ["fs"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

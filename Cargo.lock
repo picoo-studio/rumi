@@ -2375,6 +2375,7 @@ dependencies = [
  "ring",
  "rmcp",
  "rumi-core",
+ "rustix 0.38.44",
  "rustls",
  "semver",
  "serde",
