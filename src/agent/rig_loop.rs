@@ -244,6 +244,8 @@ pub(crate) async fn run(
             preamble.push_str(hint);
         }
         preamble.push_str(&deferred_tools_block(&deferred));
+        let handoff_ids = matches!(opts.kind, "chat" | "foreground")
+            .then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
@@ -254,6 +256,7 @@ pub(crate) async fn run(
                 opts.rec.clone(),
                 !crate::agent::tools::is_session_lane(opts.kind),
                 opts.kind == super::llm::RECEIPT_REVIEW,
+                handoff_ids.clone(),
             ))
             .build();
 
@@ -334,6 +337,16 @@ pub(crate) async fn run(
                 return Ok(answer);
             }
             Err(error) => {
+                let handoff = handoff_ids.as_ref().and_then(|ids| {
+                    let ids = ids.lock().unwrap();
+                    (!ids.is_empty() && error.to_string().contains(super::rig_hook::HANDOFF_STOP))
+                        .then(|| ids.join("、"))
+                });
+                if let Some(ids) = handoff {
+                    let receipt = format!("已派单：{ids}。后续看任务通知。");
+                    let _ = tx.send(Ev::Replace(receipt.clone())).await;
+                    return Ok(receipt);
+                }
                 // 让位收口不是失败：hub 已经把这一轮快照成任务卡，这里只回一行回执，
                 // 让对话 lane 立刻空出来给新消息。
                 if let Some(card_id) = yielded_card(&error.to_string()) {
@@ -555,6 +568,71 @@ mod tests {
         DynamicTool::new(ToolName::new(name).unwrap(), "", json!({}), |_| {
             Box::pin(async { Ok(rig_core::tool::ToolOutput::text("")) })
         })
+    }
+
+    #[tokio::test]
+    async fn successful_handoff_stops_before_another_model_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async {
+                    axum::Json(json!({
+                        "id":"fixture","object":"chat.completion","created":1,"model":"mock",
+                        "choices":[{"index":0,"finish_reason":"tool_calls","message":{
+                            "role":"assistant","tool_calls":[{"id":"dispatch","type":"function",
+                            "function":{"name":"rumi_task","arguments":r#"{"action":"create","handoff":true}"#}}]
+                        }}]
+                    }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let model = OpenAIConfig::new("mock-key")
+            .with_base_url(url)
+            .client()
+            .chat("mock");
+        let tool = DynamicTool::new(
+            ToolName::new("rumi_task").unwrap(),
+            "fixture",
+            json!({"type":"object"}),
+            |_| {
+                Box::pin(async {
+                    Ok(rig_core::tool::ToolOutput::text(
+                        r#"{"phase":"created","task_id":"card-1"}"#,
+                    ))
+                })
+            },
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = AgentBuilder::new(model)
+            .dynamic_tools(vec![tool])
+            .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
+                tx,
+                None,
+                false,
+                false,
+                Some(ids.clone()),
+            ))
+            .build();
+        let result = agent.prompt("dispatch once").max_turns(2).await;
+        server.abort();
+        let Err(error) = result else {
+            panic!("handoff did not stop Rig");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(super::super::rig_hook::HANDOFF_STOP),
+            "{error}"
+        );
+        assert_eq!(*ids.lock().unwrap(), ["card-1"]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

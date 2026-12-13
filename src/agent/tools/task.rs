@@ -137,6 +137,8 @@ impl Action {
 struct TaskArgs {
     action: String,
     #[serde(default)]
+    handoff: bool,
+    #[serde(default)]
     task_id: Option<String>,
     #[serde(default)]
     detail: Option<ShowDetail>,
@@ -243,15 +245,16 @@ impl Tool for Task {
             "properties":{
                 "action":{
                     "type":"string","enum":["create","show","wait","verify"],
-                    "description":"create 需 text、assignee_bot、dispatch、acceptance；show/wait 需 task_id；verify 需 task_id、receipt、acceptance_result。"
+                    "description":"create: text/assignee_bot/dispatch/acceptance; show/wait: task_id; verify: task_id/receipt/acceptance_result"
                 },
                 "task_id":{"type":"string"},
-                "text":{"type":"string","description":"任务正文"},
-                "assignee_bot":{"type":"string","description":"执行器；Copilot CLI 用 copilot"},
-                "depends_on":{"type":"array","items":{"type":"string"},"description":"create 可选前置卡号"},
+                "handoff":{"type":"boolean","description":"异步 create 成功即结束会话轮"},
+                "text":{"type":"string"},
+                "assignee_bot":{"type":"string","description":"Copilot CLI: copilot"},
+                "depends_on":{"type":"array","items":{"type":"string"},"description":"前置卡号"},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
-                    "description":"只填输入版本与产物坐标，不指定执行手段",
+                    "description":"输入版本及交付坐标；本机任务 worktree 用 worktree:相对路径",
                     "properties":{
                         "executor":{"type":"string","enum":["aide"],"description":"仅明确交 AIDE 时填"},
                         "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
@@ -276,7 +279,7 @@ impl Tool for Task {
                             "text":{"type":"string"},
                             "result":{"type":"string","enum":["pass","fail","unverified"]},
                             "evidence":{"type":"string"},
-                            "step":{"type":"integer","minimum":0,"description":"步骤号；无步骤省略或填 0"}
+                            "step":{"type":"integer","minimum":0}
                         }
                     }
                 }
@@ -309,6 +312,15 @@ pub(crate) fn created_id(result: &str) -> Option<String> {
         .as_str()
         .filter(|id| crate::ledger::task::safe(id))
         .map(str::to_string)
+}
+
+pub(crate) fn handoff_id(args: &str, result: &str) -> Option<String> {
+    let args: TaskArgs = serde_json::from_str(args).ok()?;
+    if args.handoff && Action::parse(&args.action).ok()? == Action::Create {
+        created_id(result)
+    } else {
+        None
+    }
 }
 
 pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
@@ -1645,6 +1657,22 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_handoff_requires_opt_in_and_a_created_card() {
+        let create = r#"{"action":"create","handoff":true}"#;
+        let created = r#"{"phase":"created","task_id":"card-1"}"#;
+        assert_eq!(handoff_id(create, created).as_deref(), Some("card-1"));
+        assert_eq!(handoff_id(r#"{"action":"create"}"#, created), None);
+        assert_eq!(
+            handoff_id(r#"{"action":"show","handoff":true}"#, created),
+            None
+        );
+        assert_eq!(
+            handoff_id(create, r#"{"phase":"duplicate","task_id":"card-1"}"#),
+            None
+        );
+    }
 
     #[test]
     fn task_legacy_list_requests_still_work() {

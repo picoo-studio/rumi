@@ -300,6 +300,93 @@ fn register_worktree(repo: &Path, task: &str, data: &Path) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
+pub(crate) fn registered_worktree_output(
+    cwd: &Path,
+    data: &Path,
+    task: &str,
+    relative: &Path,
+) -> Option<PathBuf> {
+    use std::path::Component;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let common = common_dir(cwd).ok()?;
+    let repo = common.parent()?;
+    let expected = task_worktree_path(repo, task).ok()?;
+    let record: ManagedWorktree = serde_json::from_slice(
+        &std::fs::read(common.join("rumi-worktrees").join(format!("{task}.json"))).ok()?,
+    )
+    .ok()?;
+    if record.task != task
+        || record.repo != repo.canonicalize().ok()?
+        || record.data != data.canonicalize().ok()?
+        || record.path != expected
+        || record.path.canonicalize().ok()? != record.path
+        || common_dir(&record.path).ok()? != common
+        || preflight(&record.path, task).is_err()
+    {
+        return None;
+    }
+    let output = record.path.join(relative).canonicalize().ok()?;
+    output.starts_with(&record.path).then_some(output)
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_only_the_registered_worktree_output() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-worktree-output-{}",
+            rumi_core::protocol::nid()
+        ));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        )
+        .unwrap();
+        let tree = prepare_local_task_worktree(&repo, "card-1", &data).unwrap();
+        std::fs::write(repo.join("output.txt"), "unrelated primary output").unwrap();
+        let locate = |data: &Path, card: &str, path: &str| {
+            registered_worktree_output(&repo, data, card, Path::new(path))
+        };
+        assert_eq!(locate(&data, "card-1", "output.txt"), None);
+        let output = tree.join("output.txt");
+        std::fs::write(&output, "current worktree delivery").unwrap();
+        assert_eq!(locate(&data, "card-1", "output.txt"), Some(output));
+        assert_eq!(locate(&data, "card-2", "output.txt"), None);
+        assert_eq!(locate(&repo, "card-1", "output.txt"), None);
+        assert_eq!(locate(&data, "card-1", "../output.txt"), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join("output.txt"), tree.join("outside.txt")).unwrap();
+            assert_eq!(locate(&data, "card-1", "outside.txt"), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn prune_reason(repo: &Path, record: &ManagedWorktree, active: &[PathBuf]) -> Result<(), String> {
     // 归属：新根 repo/.worktrees/<task>；旧根 ../<name>-worktrees/<task> 且目录仍在时也认，
     // 这样改路径前排下的旧登记还能被清掉，不用批量 git worktree move。

@@ -656,8 +656,8 @@ pub(super) fn session_summary(text: &str) -> Option<String> {
 pub(crate) async fn infer_session_update(
     data: &Path,
     question: &str,
-    progress: Option<&str>,
-) -> Result<String, String> {
+    progress: &str,
+) -> Result<Option<String>, String> {
     use crate::prompts::system::SESSION_UPDATE;
     let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
     if let Some(model) = config.model_routing.session.take() {
@@ -686,7 +686,12 @@ pub(crate) async fn infer_session_update(
     })
     .await
     .map_err(|_| "阶段回复模型请求超时")??;
-    session_summary(&text).ok_or_else(|| "模型未返回可公开的阶段回复".into())
+    if text.trim() == "NO_UPDATE" {
+        return Ok(None);
+    }
+    session_summary(&text)
+        .map(Some)
+        .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {
@@ -3777,10 +3782,10 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            let text = infer_session_update(&data, "怎样诊断房间回复消失？", None)
+            let text = infer_session_update(&data, "怎样诊断房间回复消失？", "已读取房间快照")
                 .await
                 .unwrap();
-            assert_eq!(text, "快照与房间记录可以先按时间对齐。");
+            assert_eq!(text.as_deref(), Some("快照与房间记录可以先按时间对齐。"));
             let body = rx.try_recv().unwrap();
             assert_eq!(body["model"], "session-model");
             assert!(body.get("tools").is_none_or(|tools| tools == &json!([])));
@@ -3788,7 +3793,7 @@ mod tests {
             assert_eq!(messages.len(), 2);
             assert_eq!(
                 serde_json::from_str::<Value>(messages[1]["content"].as_str().unwrap()).unwrap(),
-                json!({"question": "怎样诊断房间回复消失？", "public_progress": null})
+                json!({"question": "怎样诊断房间回复消失？", "public_progress": "已读取房间快照"})
             );
             assert!(rx.try_recv().is_err());
         }

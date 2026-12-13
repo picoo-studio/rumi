@@ -3294,10 +3294,15 @@ mod relay_record_tests {
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
             let forward = forward_local_chat("chat", ev_rx, &tx, Some(deadline), |progress| {
-                assert_eq!(progress.as_deref(), summary);
+                assert_eq!(Some(progress.as_str()), summary);
                 async { Some("模型生成的阶段回复".into()) }
             });
             let observe = async {
+                if summary.is_none() {
+                    tokio::time::sleep_until(deadline + std::time::Duration::from_millis(20)).await;
+                    drop(ev_tx);
+                    return;
+                }
                 loop {
                     if let LocalJobEvent::SessionUpdate {
                         job_id,
@@ -3320,7 +3325,9 @@ mod relay_record_tests {
             })
             .await
             .unwrap();
-            assert!(rx.try_recv().is_err());
+            while let Ok(event) = rx.try_recv() {
+                assert!(!matches!(event, LocalJobEvent::SessionUpdate { .. }));
+            }
         }
 
         let (ev_tx, ev_rx) = mpsc::channel(1);
@@ -3340,8 +3347,13 @@ mod relay_record_tests {
     #[tokio::test]
     async fn delayed_session_inference_does_not_hold_up_the_final_reply() {
         use super::super::jobs::forward_local_chat;
+        use crate::agent::llm::Ev;
 
         let (ev_tx, ev_rx) = mpsc::channel(1);
+        ev_tx
+            .send(Ev::SessionSummary("已核对资料".into()))
+            .await
+            .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let forward = forward_local_chat(

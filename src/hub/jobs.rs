@@ -405,7 +405,7 @@ pub(super) async fn forward_local_chat<F>(
     mut events: mpsc::Receiver<crate::agent::llm::Ev>,
     tx: &mpsc::UnboundedSender<LocalJobEvent>,
     update_at: Option<tokio::time::Instant>,
-    infer_update: impl FnOnce(Option<String>) -> F,
+    infer_update: impl FnOnce(String) -> F,
 ) where
     F: std::future::Future<Output = Option<String>>,
 {
@@ -439,7 +439,9 @@ pub(super) async fn forward_local_chat<F>(
             },
             _ = &mut timer, if waiting => {
                 waiting = false;
-                reply.set(infer_update.take().map(|infer| infer(summary.take())));
+                if let Some((infer, summary)) = infer_update.take().zip(summary.take()) {
+                    reply.set(Some(infer(summary)));
+                }
             }
             text = async {
                 match reply.as_mut().as_pin_mut() {
@@ -486,15 +488,17 @@ fn readable_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<Stri
         .collect()
 }
 
-fn local_review_output(record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
+fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
     let reference = &record.dispatch_spec.as_ref()?.output.reference;
     if reference.trim().is_empty() {
         return None;
     }
-    let output = crate::agent::llm::cwd()
-        .join(reference)
-        .canonicalize()
-        .ok()?;
+    let cwd = crate::agent::llm::cwd();
+    let output = if let Some(relative) = reference.strip_prefix("worktree:") {
+        crate::repo_policy::registered_worktree_output(&cwd, data, &record.id, Path::new(relative))?
+    } else {
+        cwd.join(reference).canonicalize().ok()?
+    };
     let meta = output.metadata().ok()?;
     (meta.is_file() || meta.is_dir()).then_some(output)
 }
@@ -1031,7 +1035,7 @@ impl Inner {
                     });
                     return;
                 };
-                let Some(output) = local_review_output(&record) else {
+                let Some(output) = local_review_output(&data, &record) else {
                     let _ = event_tx.send(LocalJobEvent::Prog {
                         job_id: id,
                         phase: Phase::Error,
@@ -1091,10 +1095,8 @@ impl Inner {
             let forward = forward_local_chat(&id, ev_rx, &event_tx, update_at, |summary| {
                 let (data, request, id) = (&data, &request_text, &id);
                 async move {
-                    match crate::agent::llm::infer_session_update(data, request, summary.as_deref())
-                        .await
-                    {
-                        Ok(text) => Some(text),
+                    match crate::agent::llm::infer_session_update(data, request, &summary).await {
+                        Ok(text) => text,
                         Err(error) => {
                             crate::log_err(data, &format!("会话 {id} 阶段回复：{error}"));
                             None
@@ -3890,7 +3892,7 @@ impl Inner {
         if readable_receipt_checks(record).is_empty() {
             return Err("没有可自动只读复核的验收项；剩余验收项需要独立运行回执或纠正证据，请由验收方补证。".into());
         }
-        if local_review_output(record).is_none() {
+        if local_review_output(&self.data, record).is_none() {
             return Err("Hub 找不到本地交付物，请核对交付位置。".into());
         }
         let policy = perm::load(Some(&self.data), Lane::Session);
@@ -4366,7 +4368,7 @@ impl Inner {
                 return Err(crate::clip_head(text, 300));
             }
             let reported = parse_receipt_review_results(text)?;
-            let output = local_review_output(&record);
+            let output = local_review_output(&self.data, &record);
             let results = review_results(&record, &reported, &review.evidence, output.as_deref());
             self.apply_task_verification(
                 &job.asker,

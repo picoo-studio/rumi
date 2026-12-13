@@ -20,6 +20,8 @@ use crate::agent::llm::{Ev, ReviewReceipt, ReviewTool};
 use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
+pub(super) const HANDOFF_STOP: &str = "rumi-session-handoff";
+
 /// 回给模型的单条工具输出上限（字符）。1M 口径：单张 30 万字节级 PNG 的 base64 就有
 /// 40 万字符，16K 会把它切成不可读；1M 容得下单图，只有真正畸形的超大输出才走到
 /// 下面的结构化瘦身。
@@ -51,6 +53,7 @@ pub(crate) struct ObservabilityHook {
     /// 只有任务 lane 的 `rumi_plan` 会发 `Ev::Plan` 让 hub 写卡。
     plan_to_hub: bool,
     receipt_review: bool,
+    handoff_ids: Option<Arc<Mutex<Vec<String>>>>,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
@@ -61,12 +64,14 @@ impl ObservabilityHook {
         rec: Option<Arc<Rec>>,
         plan_to_hub: bool,
         receipt_review: bool,
+        handoff_ids: Option<Arc<Mutex<Vec<String>>>>,
     ) -> Self {
         Self {
             tx,
             rec,
             plan_to_hub,
             receipt_review,
+            handoff_ids,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -97,6 +102,13 @@ impl AgentHook for ObservabilityHook {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
+        if self
+            .handoff_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.lock().unwrap().is_empty())
+        {
+            return CompletionCallAction::Stop(HANDOFF_STOP.into());
+        }
         let prompt_bytes = encoded_len(&event.prompt);
         let history_bytes: usize = event
             .history
@@ -216,6 +228,13 @@ impl AgentHook for ObservabilityHook {
                 }
                 let output = event.tool_result().map(|result| result.output());
                 let raw = tool_output_text(event);
+                if !failed && super::tools::task::is_task_tool(name) {
+                    if let Some((ids, id)) = self.handoff_ids.as_ref().and_then(|ids| {
+                        super::tools::task::handoff_id(args, &raw).map(|id| (ids, id))
+                    }) {
+                        ids.lock().unwrap().push(id);
+                    }
+                }
                 let original_bytes = raw.len();
                 // 图片块不进文本渲染与裁剪：`render()` 会把图片化成 base64 文本，超过上限
                 // 再整条换成这段文本，模型就再也看不到图。含图片的返回整条放行，只有同一
