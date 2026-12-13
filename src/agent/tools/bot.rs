@@ -85,7 +85,7 @@ struct BotRecord {
     bot: String,
     display_name: String,
     description: String,
-    /// 执行器归属（同 `RenderOpts.scope`）；空＝全量注入。
+    /// 执行器规则范围；空时使用运行配置或执行器名。
     rules_scope: String,
     archived: bool,
     created_ms: u64,
@@ -124,7 +124,7 @@ impl Tool for Bot {
                 "bot":{"type":"string","description":"bot 名"},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
-                "rules_scope":{"type":"string","description":"执行器归属：只把同 scope 的 R- 笔记注入开场；空＝全量"},
+                "rules_scope":{"type":"string","description":"执行器规则范围：注入同 scope 及全局 R- 笔记；空时使用运行配置或执行器名"},
                 "duty":{"type":"string","description":"职责正文全文，落盘 bots/{bot}/duty.md"},
                 "include_archived":{"type":"boolean","description":"是否包含已归档 bot"},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"description":"返回数量上限"}
@@ -370,7 +370,7 @@ pub(crate) fn executor_prompt(
     prompt_for(data, &executor)
 }
 
-/// bot 的执行器归属；bot 没登记时为空（＝全量注入，保持现状）。
+/// 返回 bot 显式设置的规则范围，未配置时为空。
 pub(crate) fn rules_scope_of(data: &Path, bot: &str) -> String {
     let bot = bot.trim();
     if bot.is_empty() {

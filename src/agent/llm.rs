@@ -323,7 +323,7 @@ pub struct Opts {
     pub(crate) executor_task_lookup: Option<executor_read::TaskLookup>,
     /// Hub 按执行器选择的职责正文。
     pub duty: String,
-    /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`（现状）。
+    /// 执行器 bot 的规则范围；空时用运行配置或当前执行器名。
     pub rules_scope: String,
 }
 
@@ -2356,7 +2356,7 @@ impl Engine {
             let _ = tx.send(Ev::Status("正在发送中".into())).await;
             self.session_request(
                 "session.send",
-                send_params(&sid, opts, &scoped_cli_rules(opts)),
+                send_params(&sid, opts, &cli_rules(opts)),
                 "发送请求",
                 budget.request,
                 cancel,
@@ -2546,33 +2546,44 @@ fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
     rec.section(name, &gateway_log(body));
 }
 
-fn scoped_cli_rules(opts: &Opts) -> String {
-    if opts.rules_scope.trim().is_empty() {
+fn cli_rules(opts: &Opts) -> String {
+    if opts.kind == RECEIPT_REVIEW {
         return String::new();
     }
+    execution_rules(
+        &opts.rules_scope,
+        &crate::prompts::system::executor_scope(&opts.runner),
+    )
+}
+
+pub(crate) fn execution_rules(rules_scope: &str, executor: &str) -> String {
     let config = match load_gateway_config_if_present() {
-        Ok(config) => config.unwrap_or_default(),
+        Ok(Some(config)) => config,
+        Ok(None) => rule_runtime_config(),
         Err(error) => {
             crate::log_err_here(&format!("读取规则笔记配置失败：{error}"));
-            ChatConfig::default()
+            rule_runtime_config()
         }
     };
     crate::prompts::system::rule_notes_block(
         &super::tools::note::notes_dir(),
         &config,
-        &opts.rules_scope,
+        rules_scope,
+        executor,
     )
 }
 
+fn rule_runtime_config() -> ChatConfig {
+    let mut config = ChatConfig::default();
+    if let Some(runtime) = crate::data_dir().and_then(crate::config::runtime) {
+        runtime.apply(&mut config);
+    }
+    config
+}
+
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
-    let scoped_prompt;
-    let prompt = if rules.is_empty() {
-        opts.prompt.as_str()
-    } else {
-        scoped_prompt = format!("{}\n\n{}", rules.trim_end(), opts.prompt);
-        &scoped_prompt
-    };
-    let prompt = super::tools::bot::attach_duty(&opts.duty, prompt);
+    let prompt = crate::prompts::system::attach_rules(rules, &opts.prompt);
+    let prompt = super::tools::bot::attach_duty(&opts.duty, &prompt);
     let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
@@ -3689,25 +3700,38 @@ mod tests {
         let notes =
             std::env::temp_dir().join(format!("rumi-cli-rules-{}", rumi_core::protocol::nid()));
         std::fs::create_dir(&notes).unwrap();
-        for (scope, rule) in [("copilot", "COPILOT_RULE"), ("rumi", "RUMI_RULE")] {
+        for (scope, rule) in [
+            ("copilot", "COPILOT_RULE"),
+            ("rumi", "RUMI_RULE"),
+            ("global", "GLOBAL_RULE"),
+            ("", "UNSCOPED_RULE"),
+        ] {
+            let name = if scope.is_empty() {
+                "R-unscoped.md".to_string()
+            } else {
+                format!("R-{scope}-fixture.md")
+            };
             std::fs::write(
-                notes.join(format!("R-{scope}-fixture.md")),
+                notes.join(name),
                 format!("---\nscope: {scope}\nsummary: {rule}\n---\n## {rule}\n\nFixture.\n"),
             )
             .unwrap();
         }
         let mut opts = Opts::for_test();
-        opts.rules_scope = "copilot".into();
+        opts.runner = "*/test-device/copilot".into();
         opts.prompt = "fixture request".into();
         let rules = crate::prompts::system::rule_notes_block(
             &notes,
             &ChatConfig::default(),
             &opts.rules_scope,
+            &crate::prompts::system::executor_scope(&opts.runner),
         );
         let payload = send_params("existing", &opts, &rules);
         let prompt = payload["prompt"].as_str().unwrap();
         assert!(prompt.contains("COPILOT_RULE"));
+        assert!(prompt.contains("GLOBAL_RULE"));
         assert!(!prompt.contains("RUMI_RULE"));
+        assert!(!prompt.contains("UNSCOPED_RULE"));
         assert!(prompt.ends_with("fixture request"));
         std::fs::remove_dir_all(&notes).unwrap();
     }

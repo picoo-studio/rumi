@@ -107,7 +107,7 @@ pub(crate) struct ChatConfig {
     /// Max characters of a section's leading sentence; 0 keeps heading names only.
     #[serde(default = "default_rule_notes_section_lead_max_chars")]
     pub rule_notes_section_lead_max_chars: u64,
-    /// Executor scope for rule notes; empty injects every note.
+    /// Fallback scope for rule notes; empty uses the current executor name.
     #[serde(default)]
     pub rule_notes_scope: String,
     pub timeout_ms: u64,

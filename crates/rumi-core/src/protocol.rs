@@ -966,7 +966,7 @@ pub enum ServerMsg {
         /// 执行器 bot 的职责正文（`bots/{bot}/duty.md`）。bot 没登记时为空。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         duty: String,
-        /// 执行器 bot 的 rules 归属：只把同 scope 的 R- 笔记注入开场。空＝全量。
+        /// 执行器 bot 的规则范围；空时使用运行配置或执行器名。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         rules_scope: String,
         #[serde(default, skip_serializing_if = "is_false")]

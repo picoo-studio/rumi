@@ -29,7 +29,7 @@ pub(super) struct JobReq {
     pub(super) prior: String,
     /// Hub 按执行器选择的职责正文。
     pub(super) duty: String,
-    /// 执行器 bot 的 rules 归属；空时用全局 `rule_notes_scope`。
+    /// 执行器 bot 的规则范围；空时用运行配置或当前执行器名。
     pub(super) rules_scope: String,
     pub(super) chat: bool,
     pub(super) task: bool,
@@ -478,7 +478,9 @@ async fn execute_aide(
     if prompt.trim().is_empty() {
         return Err("AIDE 执行卡缺少指令，未发送".into());
     }
-    let prompt = crate::agent::tools::bot::attach_duty(&job.duty, prompt);
+    let rules = llm::execution_rules(&job.rules_scope, "aide");
+    let prompt = crate::prompts::system::attach_rules(&rules, prompt);
+    let prompt = crate::agent::tools::bot::attach_duty(&job.duty, &prompt);
     let client =
         crate::integrations::aide::Client::configured().map_err(|error| error.to_string())?;
     let work = async {

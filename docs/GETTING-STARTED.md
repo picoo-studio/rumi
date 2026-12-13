@@ -394,11 +394,13 @@ rumi notify status                  # 看最近投递结果
 | `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
 | `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
 | `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
-| `rule_notes_scope` | 空 ＝ 全量 | 按执行器收窄注入范围 |
+| `rule_notes_scope` | 空 ＝ 用执行器名 | bot 未设 `rules_scope` 时使用的规则范围 |
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |
 
 来源：`src/config.rs:39-49`、`src/agent/local_model.rs:140-220`、`src/agent/shell_timeout.rs:9-10`。
+
+`R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: rumi,copilot` 指定执行器（优先于 `R-Copilot-…` 这样的文件名前缀），用 `scope: global` 标记全局规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
 
 **`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs:131-136`）。
 
