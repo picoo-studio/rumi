@@ -3507,6 +3507,52 @@ mod relay_record_tests {
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
+    #[test]
+    fn named_progress_only_matches_visible_undeleted_cards() {
+        use crate::ledger::task::{self, TaskRecord, TaskSource};
+
+        let mut inner = scratch_inner("named-progress-visibility");
+        for (id, title, deleted) in [
+            ("private-progress", "本周发布", false),
+            ("deleted-progress", "旧发布", true),
+        ] {
+            task::save(
+                &inner.data,
+                &TaskRecord {
+                    id: id.into(),
+                    title: title.into(),
+                    deleted,
+                    scope: "dm".into(),
+                    source: TaskSource {
+                        from: "smc".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        for (scope, asker, text, foreground) in [
+            (Scope::Dm, "smc", "本周发布进度如何？", true),
+            (Scope::Dm, "other", "本周发布进度如何？", false),
+            (Scope::Room, "smc", "本周发布进度如何？", false),
+            (Scope::Dm, "smc", "旧发布进度如何？", false),
+        ] {
+            let id = inner
+                .assign_checked(
+                    RUMI,
+                    scope,
+                    asker,
+                    (scope == Scope::Dm).then(|| RUMI.into()),
+                    text.into(),
+                    AskFlags::task(None),
+                )
+                .unwrap();
+            assert_eq!(inner.jobs[&id].foreground, foreground, "{text}");
+        }
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn script_lookup_runs_without_agent_or_card_only_in_owner_dm() {

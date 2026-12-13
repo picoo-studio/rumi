@@ -818,7 +818,8 @@ impl Inner {
         !job.cron_only()
             && job.images.is_empty()
             && (self.is_progress_query(&job.asker, job.scope, &job.text)
-                || self.is_progress_query(&job.asker, job.scope, &job.goal))
+                || (job.goal != job.text
+                    && self.is_progress_query(&job.asker, job.scope, &job.goal)))
             && !self
                 .task_record_for_gate(job)
                 .is_some_and(|record| !record.acceptance.is_empty())
@@ -833,18 +834,18 @@ impl Inner {
                 && job.scope == scope
                 && (scope == Scope::Room || job.asker == asker)
                 && [job.id.as_str(), job.goal.as_str()].contains(&reference)
-        }) || crate::ledger::task::list(&self.data)
-            .iter()
-            .any(|record| {
-                record.scope == if scope == Scope::Room { "room" } else { "dm" }
-                    && (scope == Scope::Room || record.source.from == asker)
-                    && [
-                        record.id.as_str(),
-                        record.title.as_str(),
-                        record.goal.as_str(),
-                    ]
-                    .contains(&reference)
-            })
+        }) || !crate::ledger::task::matching(&self.data, |record| {
+            !record.deleted
+                && record.scope == if scope == Scope::Room { "room" } else { "dm" }
+                && (scope == Scope::Room || record.source.from == asker)
+                && [
+                    record.id.as_str(),
+                    record.title.as_str(),
+                    record.goal.as_str(),
+                ]
+                .contains(&reference)
+        })
+        .is_empty()
     }
 
     pub(super) fn status_event(job: &Job) -> ServerMsg {
@@ -1497,8 +1498,10 @@ impl Inner {
                 })
             });
         let requires_card = acceptance.is_some();
-        let record =
-            (project_card && (requires_card || !self.is_progress_job(job)) && !isolated_stop)
+        let record = (project_card
+            && (requires_card
+                || (!is_transient_direct_read(&self.data, job) && !self.is_progress_job(job)))
+            && !isolated_stop)
                 .then(|| {
                     crate::ledger::task::on_job_with_acceptance(
                         &self.data,
@@ -3556,7 +3559,6 @@ impl Inner {
         let task =
             job.managed || job.cron_only() || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
-        let progress_query = self.is_progress_job(job);
         // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。后台 lane 的 job
         // （定时、任务执行、agent 派发）一律不带：它的上下文由派发文本自带。
         let background = !chat && !foreground;
@@ -3642,7 +3644,7 @@ impl Inner {
         } else {
             false
         };
-        let prior = if rumi && !task && !chat && !progress_query {
+        let prior = if rumi && !task && !chat && !self.is_progress_job(job) {
             self.peer_progress(id, &runner)
         } else {
             String::new()
