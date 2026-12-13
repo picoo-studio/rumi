@@ -572,21 +572,41 @@ mod tests {
 
     #[tokio::test]
     async fn successful_handoff_records_create_evidence_and_stops_before_another_model_request() {
+        assert_handoff_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn handoff_does_not_hide_a_failed_sibling_tool_call() {
+        assert_handoff_batch(true).await;
+    }
+
+    async fn assert_handoff_batch(with_failure: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move || {
-                count.fetch_add(1, Ordering::Relaxed);
-                async {
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let round = count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let (reason, message) = if round == 0 {
+                        let mut tools = vec![json!({"id":"dispatch","type":"function",
+                            "function":{"name":"rumi_task","arguments":r#"{"action":" CREATE ","handoff":true}"#}})];
+                        if with_failure {
+                            tools.push(json!({"id":"other","type":"function",
+                                "function":{"name":"rumi_task","arguments":r#"{"action":"create","text":"fail"}"#}}));
+                        }
+                        ("tool_calls", json!({"role":"assistant","tool_calls":tools}))
+                    } else {
+                        let tool_results = request["messages"].to_string();
+                        assert!(tool_results.contains("fixture create rejected"));
+                        assert!(tool_results.contains("card-1"));
+                        ("stop", json!({"role":"assistant","content":"one created, one failed"}))
+                    };
                     axum::Json(json!({
                         "id":"fixture","object":"chat.completion","created":1,"model":"mock",
-                        "choices":[{"index":0,"finish_reason":"tool_calls","message":{
-                            "role":"assistant","tool_calls":[{"id":"dispatch","type":"function",
-                            "function":{"name":"rumi_task","arguments":r#"{"action":" CREATE ","handoff":true}"#}}]
-                        }}]
+                        "choices":[{"index":0,"finish_reason":reason,"message":message}]
                     }))
                 }
             }),
@@ -600,8 +620,13 @@ mod tests {
             ToolName::new("rumi_task").unwrap(),
             "fixture",
             json!({"type":"object"}),
-            |_| {
-                Box::pin(async {
+            |args| {
+                Box::pin(async move {
+                    if args["text"] == "fail" {
+                        return Err(rig_core::tool::ToolExecutionError::other(
+                            "fixture create rejected",
+                        ));
+                    }
                     Ok(rig_core::tool::ToolOutput::text(
                         r#"{"phase":"created","task_id":"card-1"}"#,
                     ))
@@ -622,17 +647,22 @@ mod tests {
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;
         server.abort();
-        let Err(error) = result else {
-            panic!("handoff did not stop Rig");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains(super::super::rig_hook::HANDOFF_STOP),
-            "{error}"
-        );
-        assert_eq!(*ids.lock().unwrap(), ["card-1"]);
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        if with_failure {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        } else {
+            let Err(error) = result else {
+                panic!("handoff did not stop Rig");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains(super::super::rig_hook::HANDOFF_STOP),
+                "{error}"
+            );
+            assert_eq!(*ids.lock().unwrap(), ["card-1"]);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
         let events = std::iter::from_fn(|| rx.try_recv().ok());
         assert!(
             events.into_iter().any(|event| matches!(

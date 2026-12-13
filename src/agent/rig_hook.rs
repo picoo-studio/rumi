@@ -1,7 +1,10 @@
 //! Rig 循环的可观测性：房间步骤、轮次日志，以及工具返回截断。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Instant;
 
 use rig_agent::agent::{
@@ -54,6 +57,7 @@ pub(crate) struct ObservabilityHook {
     plan_to_hub: bool,
     receipt_review: bool,
     handoff_ids: Option<Arc<Mutex<Vec<String>>>>,
+    handoff_batch_failed: AtomicBool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
@@ -72,6 +76,7 @@ impl ObservabilityHook {
             plan_to_hub,
             receipt_review,
             handoff_ids,
+            handoff_batch_failed: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -102,12 +107,13 @@ impl AgentHook for ObservabilityHook {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        if self
-            .handoff_ids
-            .as_ref()
-            .is_some_and(|ids| !ids.lock().unwrap().is_empty())
-        {
-            return CompletionCallAction::Stop(HANDOFF_STOP.into());
+        if let Some(ids) = &self.handoff_ids {
+            let mut ids = ids.lock().unwrap();
+            if self.handoff_batch_failed.swap(false, Ordering::Relaxed) {
+                ids.clear();
+            } else if !ids.is_empty() {
+                return CompletionCallAction::Stop(HANDOFF_STOP.into());
+            }
         }
         let prompt_bytes = encoded_len(&event.prompt);
         let history_bytes: usize = event
@@ -228,11 +234,13 @@ impl AgentHook for ObservabilityHook {
                 }
                 let output = event.tool_result().map(|result| result.output());
                 let raw = tool_output_text(event);
-                if !failed && super::tools::task::is_task_tool(name) {
-                    if let Some((ids, id)) = self.handoff_ids.as_ref().and_then(|ids| {
-                        super::tools::task::handoff_id(args, &raw).map(|id| (ids, id))
-                    }) {
-                        ids.lock().unwrap().push(id);
+                if let Some(ids) = &self.handoff_ids {
+                    if failed {
+                        self.handoff_batch_failed.store(true, Ordering::Relaxed);
+                    } else if super::tools::task::is_task_tool(name) {
+                        if let Some(id) = super::tools::task::handoff_id(args, &raw) {
+                            ids.lock().unwrap().push(id);
+                        }
                     }
                 }
                 let original_bytes = raw.len();
