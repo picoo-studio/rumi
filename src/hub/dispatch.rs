@@ -3170,6 +3170,75 @@ mod relay_record_tests {
     }
 
     #[tokio::test]
+    async fn direct_session_reads_return_from_the_hub_without_creating_a_card() {
+        use crate::dispatch_log::task::{self, TaskRecord, TaskSource};
+
+        let mut inner = scratch_inner("direct-session-reads");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        let task_id = rumi_core::protocol::nid();
+        task::save(
+            &inner.data,
+            &TaskRecord {
+                id: task_id.clone(),
+                title: "只给发起人看".into(),
+                scope: "dm".into(),
+                source: TaskSource {
+                    from: "smc".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (scope, asker, expected, phase) in [
+            (Scope::Dm, "smc", "只给发起人看", Phase::Done),
+            (Scope::Dm, "other", "无权读取", Phase::Error),
+            (Scope::Room, "smc", "无权读取", Phase::Error),
+        ] {
+            let id = inner
+                .assign_checked(
+                    RUMI,
+                    scope,
+                    asker,
+                    (scope == Scope::Dm).then(|| RUMI.into()),
+                    format!("查卡 {task_id}"),
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .unwrap();
+            inner.launch(&id);
+            let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let event = rx.recv().await.unwrap();
+                    let report = match &event {
+                        super::super::types::LocalJobEvent::Prog { phase, text, .. }
+                            if matches!(phase, Phase::Done | Phase::Error) =>
+                        {
+                            Some((*phase, text.clone()))
+                        }
+                        _ => None,
+                    };
+                    inner.on_local_job_event(event);
+                    if let Some(report) = report {
+                        break report;
+                    }
+                }
+            })
+            .await
+            .expect("direct read returned without a model");
+            assert_eq!(terminal.0, phase);
+            assert!(terminal.1.contains(expected), "{}", terminal.1);
+            assert!(inner.jobs.is_empty());
+            assert!(task::owner(&inner.data, &id).is_none());
+            assert!(task::load(&inner.data, &id).is_none());
+        }
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test]
     async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
         use crate::agent::{followup, llm, local_model::ChatConfig, rig_loop};
         use tokio::{sync::oneshot, time::timeout};

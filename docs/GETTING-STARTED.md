@@ -303,6 +303,20 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 `session` 用于聊天和前台对话，`background` 用于任务、续跑和后台派发。模型名须是同一网关提供的模型或模型组；没配的 lane 沿用顶层 `model`。选模型不加请求，不换执行器，也不在失败后自动换模型。两条 lane 共用网关连接和上下文预算，预算按所选模型中较小的窗口配置。轮次日志的 `model_route` 记录 lane 和发给网关的模型名；磁盘上的 Copilot CLI 配置、AIDE 会话不受影响。
 
+Rumi 会话里的单独卡号、`查卡 <卡号>` 和 `看看 AIDE 会话` 直接走 `rumi_executor`，不调用模型、不建卡；继续使用现有会话权限。只读失败直接报错，不改走任务。
+
+可选配置 `model_routing.classifier_shadow`，用独立的本机模型做旁路评估，主网关不变：
+
+```json
+"classifier_shadow": {
+  "url": "http://127.0.0.1:11434/v1/chat/completions",
+  "model": "local-router",
+  "key_file": "~/.rumi/local-router.key"
+}
+```
+
+只接受回环 IP；`key_file` 使用本机网关的密钥。它只并行抽样未命中直读的短任务相关问句，最多等 500 ms，把 `answer`、`read`、`task` 或 `clarify` 写进轮次日志供评估；不影响回复、权限或建卡。默认关闭。
+
 ### 3.5 `prefer_hub` —— 只连一台就不用配
 
 ```json

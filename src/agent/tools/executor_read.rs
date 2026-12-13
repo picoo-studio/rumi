@@ -22,14 +22,18 @@ impl Access {
         {
             return None;
         }
-        let room = match opts.history_key.as_str() {
-            "room" => true,
-            key if key.starts_with("dm-") => false,
+        let scope = match opts.history_key.as_str() {
+            "room" => rumi_core::protocol::Scope::Room,
+            key if key.starts_with("dm-") => rumi_core::protocol::Scope::Dm,
             _ => return None,
         };
-        Some(Self {
-            asker: opts.asker.clone(),
-            room,
+        Self::for_session(scope, &opts.asker)
+    }
+
+    pub(crate) fn for_session(scope: rumi_core::protocol::Scope, asker: &str) -> Option<Self> {
+        (!asker.is_empty()).then(|| Self {
+            asker: asker.into(),
+            room: scope == rumi_core::protocol::Scope::Room,
         })
     }
 
@@ -110,6 +114,10 @@ pub(crate) fn definition() -> Value {
 
 pub(crate) async fn call(access: &Access, args: &Value) -> Result<Value, String> {
     let data = crate::data_dir().ok_or("执行器读取缺少数据目录")?;
+    call_from(data, access, args).await
+}
+
+pub(crate) async fn call_from(data: &Path, access: &Access, args: &Value) -> Result<Value, String> {
     execute(data, &perm::load(Some(data), Lane::Session), access, args).await
 }
 

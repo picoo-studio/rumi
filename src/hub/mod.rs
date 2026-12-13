@@ -471,6 +471,7 @@ mod pending_question;
 mod presence;
 mod prune;
 mod scheduler;
+mod session_route;
 mod task_pool;
 mod types;
 mod util;

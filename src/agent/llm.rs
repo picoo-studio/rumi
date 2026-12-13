@@ -1613,6 +1613,10 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
     let Some(data) = crate::data_dir() else {
         return Ok(None);
     };
+    gateway_config_from(data)
+}
+
+pub(crate) fn gateway_config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
     let path = data.join("llm.json");
     if !path.exists() {
         return Ok(None);
@@ -1622,7 +1626,7 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
         .map_err(|error| format!("llm.json 格式不对：{error}"))?;
     config.model_routing.validate()?;
     // rumi 自身的参数以 rumi.config.json 的 runtime 节为准；那一节没写的保持 llm.json 的值。
-    if let Some(runtime) = crate::config::runtime(&data) {
+    if let Some(runtime) = crate::config::runtime(data) {
         runtime.apply(&mut config);
     }
     Ok(Some(config))

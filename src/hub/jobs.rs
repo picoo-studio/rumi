@@ -300,6 +300,23 @@ fn interactive_turn(job: &Job) -> Option<rumi_core::protocol::TurnStats> {
     job.turn
 }
 
+fn direct_session_read(job: &Job) -> Option<super::session_route::Read<'_>> {
+    if job.runner == RUMI
+        && job.chat
+        && !job.background()
+        && !job.task
+        && !job.managed
+        && !job.cron
+        && job.parent.is_empty()
+        && job.watch.is_none()
+        && job.images.is_empty()
+        && job.receipt_review.is_none()
+    {
+        return super::session_route::direct(&job.text);
+    }
+    None
+}
+
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
     match ev {
         crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
@@ -844,7 +861,7 @@ impl Inner {
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.local_job_cancels.insert(job.id.clone(), cancel_tx);
         let asker = job.asker.clone();
         let runner = job.runner.clone();
@@ -854,6 +871,8 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
+        let direct = direct_session_read(job).is_some();
+        let request_text = job.text.clone();
         let session_key = if review.is_some() {
             format!("bg-receipt-review-{id}")
         } else {
@@ -861,6 +880,55 @@ impl Inner {
         };
         let data = self.data.clone();
         tokio::spawn(async move {
+            if let Some(read) = super::session_route::direct(&request_text).filter(|_| direct) {
+                use crate::agent::llm::Ev;
+                let started = std::time::Instant::now();
+                let rec = crate::agent::archive::open_turn(&data, &id, &asker, &request_text);
+                let operation = read.operation();
+                if let Some(rec) = &rec {
+                    rec.section("session-route", &format!("direct_read:{operation}"));
+                }
+                let (phase, text) = tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+                        (Phase::Error, STOPPED.into())
+                    }
+                    result = read.run(&data, scope, &asker) => match result {
+                        Ok(text) => (Phase::Done, text),
+                        Err(error) => (Phase::Error, format!("只读查询失败：{error}")),
+                    }
+                };
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if let Some(rec) = &rec {
+                    rec.section("answer", &text);
+                }
+                for ev in [
+                    Ev::TurnStats(rumi_core::protocol::TurnStats {
+                        tool_calls: 1,
+                        elapsed_ms,
+                    }),
+                    Ev::ToolEvent {
+                        action: "查询执行器".into(),
+                        target: operation.into(),
+                        result: crate::agent::rig_hook::tool_event_result(
+                            phase == Phase::Error,
+                            false,
+                            elapsed_ms,
+                        ),
+                    },
+                ] {
+                    if let Some(event) = local_chat_event(&id, ev) {
+                        let _ = event_tx.send(event);
+                    }
+                }
+                let _ = event_tx.send(LocalJobEvent::Prog {
+                    job_id: id,
+                    phase,
+                    text,
+                    gateway_diag: None,
+                });
+                return;
+            }
             let text = if let Some(review) = &review {
                 let Some(record) = current_receipt_review(&data, review) else {
                     let _ = event_tx.send(LocalJobEvent::Prog {
@@ -885,6 +953,11 @@ impl Inner {
                 .is_none()
                 .then(|| crate::agent::archive::open_turn(&data, &id, &asker, &text))
                 .flatten();
+            if runner == RUMI && images.is_empty() {
+                if let Some(rec) = &rec {
+                    super::session_route::shadow(&data, &request_text, rec.clone());
+                }
+            }
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (duty, rules_scope) = crate::agent::tools::bot::prompt_for(&data, RUMI);
@@ -3011,7 +3084,18 @@ impl Inner {
         }
         // 短回复先看有没有待答记录：命中就按记录解释指代，转成零上下文任务卡。
         // 不命中（含 hey 类寒暄）照旧走普通对话，不建卡。
-        if flags.chat && flags.receipt_review.is_none() && flags.images.is_empty() {
+        let direct_read = rumi_core::protocol::device_agent_parts(runner).is_none()
+            && (flags.rumi || rumi_core::protocol::is_rumi(runner))
+            && flags.chat
+            && !flags.task
+            && !flags.managed
+            && !flags.cron
+            && flags.watch.is_none()
+            && flags.parent.is_empty()
+            && flags.images.is_empty()
+            && flags.receipt_review.is_none()
+            && super::session_route::direct(&text).is_some();
+        if !direct_read && flags.chat && flags.receipt_review.is_none() && flags.images.is_empty() {
             if let Some(card_id) =
                 self.answer_pending_question(runner, scope, asker, to.as_deref(), &text)
             {
@@ -3040,7 +3124,8 @@ impl Inner {
         } else {
             runner.trim()
         };
-        if flags.chat
+        if !direct_read
+            && flags.chat
             && flags.receipt_review.is_none()
             && !flags.task
             && !flags.managed
@@ -3050,6 +3135,7 @@ impl Inner {
         {
             if let Some(id) = self
                 .running_session_job(runner, scope, asker, to.as_deref(), None)
+                .filter(|job| direct_session_read(job).is_none())
                 .map(|job| job.id.clone())
             {
                 self.attach_chat_followup(&id, asker, &text);
@@ -3891,7 +3977,8 @@ impl Inner {
             return;
         }
         if job.chat {
-            let report = if phase == Phase::Done {
+            let direct_read = direct_session_read(&job).is_some();
+            let report = if phase == Phase::Done && !direct_read {
                 crate::dispatch_log::task::chat_task_receipt(&self.data, &job.id, &full)
                     .map(|receipt| format!("{receipt}\n\n{full}"))
                     .unwrap_or_else(|| full.clone())
@@ -3905,7 +3992,7 @@ impl Inner {
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
-            if phase == Phase::Done {
+            if phase == Phase::Done && !direct_read {
                 // 这轮以选项式提问收尾就落一条待答记录：下一句短回复才有指代可查。
                 self.remember_pending_question(&job, &full);
                 self.retire_superseded_queued_jobs(&job);
