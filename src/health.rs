@@ -259,11 +259,6 @@ pub fn digest(stats: &[SigStat], window_hours: u64) -> String {
             stat.sample.replace('\n', " ")
         ));
     }
-    out.push_str(
-        "旧签名复发先查已有修复卡，优先更新原卡证据；不要为同一未解决问题重复建卡。\n\
-         逐个签名归因：工具描述/schema 与实现不一致、参数或身份（from）传错、权限规则、TUI 与 Hub 版本不一致、实现缺陷。\n\
-         需要改代码或文档的出 action=fix 提案并原样填 sig；属于产品取舍的标 product_decision=true；\n\
-         不需要修（偶发、已被别的修复覆盖、只是版本未重装）出 action=review 并写明理由。只读排查，不在本任务里改代码。\n",
-    );
+    out.push_str(crate::prompts::cron::failure_signature_guidance());
     out
 }

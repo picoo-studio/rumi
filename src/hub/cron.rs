@@ -155,64 +155,6 @@ pub(super) fn run_status(rec: &crate::ledger::task::TaskRecord) -> Option<RunSta
     }
 }
 
-fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
-    let card = &def.card;
-    let title = if card.title.trim().is_empty() {
-        def.name.as_str()
-    } else {
-        card.title.trim()
-    };
-    let mut out = format!("{title}\n");
-    if !card.goal.is_empty() {
-        out.push_str(&format!("目标：{}\n", card.goal));
-    }
-    out.push_str(&format!(
-        "来源：定时任务「{}」（{}，{}），运行 {}。\n",
-        def.name, def.id, def.schedule.human, run.run_id
-    ));
-    out.push_str("本轮运行只记入 Cron；不要为本轮或例行跟进创建任务卡。有验收项就逐项核对；没有业务变化不更新例行账本。\n");
-    if dry {
-        out.push_str("本次是试跑（dry-run）：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。\n");
-    }
-    if !card.kind.is_empty() {
-        out.push_str(&format!("类型：{}\n", card.kind));
-    }
-    if !card.scope_note.is_empty() {
-        out.push_str(&format!("范围：{}\n", card.scope_note));
-    }
-    if !card.no_go.is_empty() {
-        out.push_str(&format!("禁区：{}\n", card.no_go.join("；")));
-    }
-    if !card.decisions.is_empty() {
-        out.push_str("已拍板：\n");
-        for d in &card.decisions {
-            out.push_str(&format!("- {}：{}（{}）\n", d.q, d.choice, d.why));
-        }
-    }
-    if !card.steps.is_empty() {
-        out.push_str("步骤：\n");
-        let only_dry = dry && card.steps.iter().any(|s| s.dry);
-        for s in card.steps.iter().filter(|s| !only_dry || s.dry) {
-            out.push_str(&format!(
-                "{}. {} — {}；验收：{}",
-                s.n, s.title, s.target, s.check
-            ));
-            if !s.deps.is_empty() {
-                let deps: Vec<String> = s.deps.iter().map(u32::to_string).collect();
-                out.push_str(&format!("；依赖 {}", deps.join(",")));
-            }
-            out.push('\n');
-        }
-    }
-    if !card.acceptance.is_empty() {
-        out.push_str("验收：\n");
-        for a in &card.acceptance {
-            out.push_str(&format!("- {a}\n"));
-        }
-    }
-    out
-}
-
 impl Inner {
     pub(super) fn run_data_prune(&mut self, now: i64) {
         if self.last_prune_ms > 0 && now.saturating_sub(self.last_prune_ms) < 24 * 3600 * 1000 {
@@ -539,29 +481,28 @@ impl Inner {
                 return false;
             }
         }
-        let mut text = render_run(def, &run, dry);
+        let mut text = crate::prompts::cron::render_run(def, &run, dry);
         if let Some(digest) = signatures {
             run.sigs = digest.keys;
             run.signature_backlog_since = digest.backlog_since;
             text.push_str(&digest.text);
             if !dry {
-                text.push_str(self_heal::LESSON_REPORT);
+                text.push_str(crate::prompts::cron::LESSON_REPORT);
                 run.lesson_sources = digest.lesson_sources;
                 if !run.lesson_sources.is_empty() {
-                    text.push_str(self_heal::RECHECK_REPORT);
+                    text.push_str(crate::prompts::cron::RECHECK_REPORT);
                 }
             }
         } else if def.self_heal.is_some() {
-            text.push_str("\nHub 未发现需处理的失败签名，跳过签名环；不要重新扫描旧签名。\n");
+            text.push_str(crate::prompts::cron::no_signature_notice());
         }
         if let Some(watch) = &def.watch {
             if !watch_due && !matches!(trigger, Trigger::Manual | Trigger::Dry) {
-                text.push_str("\n观察输入未变，跳过普通跟进环。\n");
+                text.push_str(crate::prompts::cron::watch_skip_notice());
             } else {
-                text.push_str(&format!(
-                    "\n普通跟进环已触发。观察任务：{}；观察笔记：{}。\n",
-                    watch.task_ids.join("、"),
-                    watch.notes.join("、")
+                text.push_str(&crate::prompts::cron::watch_triggered_notice(
+                    &watch.task_ids.join("、"),
+                    &watch.notes.join("、"),
                 ));
             }
         }

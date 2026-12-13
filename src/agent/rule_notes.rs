@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const HEADER: &str = "## 规则笔记\n";
-const HINT: &str = "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n";
+const HEADER: &str = crate::prompts::system::RULE_NOTES_HEADER;
+const HINT: &str = crate::prompts::system::RULE_NOTES_HINT;
 const SUMMARY_MAX_CHARS: usize = 80;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -670,7 +670,7 @@ mod tests {
             rule_notes_preamble_max_chars: 12,
             ..ChatConfig::default()
         };
-        let prompt = crate::agent::gateway_prompt::compose_prompt(&dir, &config, "职责", "rumi");
+        let prompt = crate::prompts::system::compose_prompt(&dir, &config, "职责", "rumi");
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(prompt.contains(&format!("### R-Z\n{body}")));

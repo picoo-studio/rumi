@@ -301,7 +301,7 @@ impl ContinueRequest {
         if previous.is_empty() {
             return self.text.clone();
         }
-        format!("上一轮结论：\n{previous}\n\n用户这句：\n{}", self.text)
+        crate::prompts::task::continue_request_prompt(previous, &self.text)
     }
 
     pub(crate) fn encode(&self) -> String {

@@ -388,39 +388,7 @@ fn server_args_with_mcp(full: bool, mcp_path: Option<&Path>) -> Vec<String> {
 }
 
 pub fn prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) -> String {
-    let mut out = String::new();
-    if scope == Scope::Room {
-        out.push_str("频道: 房间\n");
-    } else {
-        out.push_str("频道: 私信\n");
-    }
-    let recent = recent_lines(transcript);
-    if !recent.is_empty() {
-        out.push_str("最近消息:\n");
-        for (from, body) in recent {
-            out.push_str(&crate::clip_head(&from, 32));
-            out.push_str(": ");
-            out.push_str(&crate::clip_head(&body, 180));
-            out.push('\n');
-        }
-    }
-    out.push_str("当前消息（来自 ");
-    out.push_str(asker);
-    out.push_str("）:\n");
-    out.push_str(text);
-    out
-}
-
-fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
-    transcript
-        .iter()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|line| (line.from.as_str(), line.text.as_str()))
-        .collect()
+    crate::prompts::task::llm_prompt_for(scope, asker, text, transcript)
 }
 
 pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {

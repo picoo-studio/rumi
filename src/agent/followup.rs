@@ -82,7 +82,7 @@ pub(super) fn clear(job_id: &str) {
 
 /// 写入被拒时的错误原文：必须点明写入权去了哪张卡，否则模型会反复重试。
 pub(crate) fn write_denial(card_id: &str) -> String {
-    format!("写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
+    crate::prompts::runtime::write_denial(card_id)
 }
 
 /// 只限制注入模型上下文的追问；收件箱与续跑仍保留原文。
@@ -90,8 +90,5 @@ pub(crate) const TEXT_MAX_CHARS: usize = 6_000;
 
 /// 插入模型上下文时的原文包装：标明是执行途中收到的追问。
 pub(crate) fn message_text(text: &str) -> String {
-    format!(
-        "【执行途中收到的追问】\n{}\n（请结合当前进度处理这条追问，再继续本任务。）",
-        crate::clip_head(text.trim(), TEXT_MAX_CHARS)
-    )
+    crate::prompts::runtime::followup_message_text(text, TEXT_MAX_CHARS)
 }

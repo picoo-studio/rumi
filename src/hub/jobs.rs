@@ -2166,9 +2166,12 @@ impl Inner {
         });
         let mut text =
             control::resume_prompt(&record.id, &record.goal, &record.result, Some(&record));
-        text.push_str(&format!(
-            "\n\n原任务确认回答（task_id={}，question_id={}，version={}，submission_id={}）：\n问题：{}\n",
-            record.id, answer.question_id, answer.version, answer.submission_id, confirmation.question.prompt,
+        text.push_str(&crate::prompts::task::confirmation_answer_header(
+            &record.id,
+            &answer.question_id,
+            &answer.version,
+            &answer.submission_id,
+            &confirmation.question.prompt,
         ));
         if let Some(option) = option {
             text.push_str(&format!("选择：{} — {}\n", option.id, option.label));
@@ -2177,20 +2180,15 @@ impl Inner {
             }
         }
         if !answer.text.trim().is_empty() {
-            text.push_str(&format!("输入：{}\n", answer.text));
+            text.push_str(&crate::prompts::task::confirmation_answer_input(&answer.text));
         }
-        text.push_str(&format!(
-            "原验收标准不变：{}\n仅按本次明确回答的范围续接；回答已接收不代表任务完成。",
-            record.acceptance.join("；"),
-        ));
+        text.push_str(&crate::prompts::task::confirmation_answer_footer(&record.acceptance));
         let reroute = rows
             .iter()
             .find(|row| row.id == record.id)
             .is_some_and(|root| source.from != root.from);
         let runner = if reroute {
-            text.push_str(
-                "\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；不要从头重跑。",
-            );
+            text.push_str(&crate::prompts::task::handoff_chain_note());
             RUMI.to_string()
         } else {
             source.runner.clone()
@@ -2639,9 +2637,7 @@ impl Inner {
                 );
                 let mut text = text;
                 let runner = if reroute {
-                    text.push_str(
-                        "\n\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；按上面的续跑信息接着做，不要从头重跑。",
-                    );
+                    text.push_str(&crate::prompts::task::handoff_chain_resume_note());
                     RUMI.to_string()
                 } else {
                     self.pinned_runner_for_resume(&task)

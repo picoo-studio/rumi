@@ -307,21 +307,18 @@ pub(super) fn verification_repair_note(rec: &TaskRecord, reason: &str) -> String
     if rec.awaiting_receipt_review() {
         return format!("{reason}\n{}", rec.receipt_review_notice());
     }
-    let instruction = if rec.dispatch_id.is_empty() {
-        VERIFY_REPAIR_INSTRUCTION
-    } else {
-        "修复指令：逐项回读补证据，提交本轮回执；由独立验收方引用当前回执提交 verify，不要只抄验收原文"
-    };
-    format!(
-        "完成被退回暂停：{reason}\n{instruction}\n{}",
-        verification_missing_payload(rec, reason)
+    let instruction = crate::prompts::review::verification_repair_instruction(rec.dispatch_id.is_empty());
+    crate::prompts::review::verification_repair_note(
+        reason,
+        instruction,
+        &verification_missing_payload(rec, reason),
     )
 }
 
 pub(super) fn verification_escalation_note(rec: &TaskRecord, reason: &str) -> String {
-    format!(
-        "验收修复仍缺失，已升级编排席：{reason}\n自动续跑已熔断（needs_orchestrator=true）；请编排席介入后再决定是否 start\n{}",
-        verification_missing_payload(rec, reason)
+    crate::prompts::review::verification_escalation_note(
+        reason,
+        &verification_missing_payload(rec, reason),
     )
 }
 

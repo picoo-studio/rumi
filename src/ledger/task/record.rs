@@ -6,8 +6,6 @@ use crate::ledger;
 /// Shown when a task's assignee is an archived / deleted bot and work cannot start.
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
 pub(super) const VERIFY_MISSING_REASON: &str = "验收依据未逐条回报，不能标记完成";
-pub(super) const VERIFY_REPAIR_INSTRUCTION: &str =
-    "修复指令：退回后先用工具补验，再按卡上 acceptance 提交 verify；未通过的验收项必须提供新证据，不能只重抄验收原文";
 pub(super) const VERIFY_ESCALATE_THRESHOLD: u32 = 2;
 
 // Ignore retired data in saved records without accepting it on new requests.
@@ -550,10 +548,7 @@ impl TaskRecord {
     }
 
     pub(crate) fn receipt_review_notice(&self) -> String {
-        format!(
-            "任务 {} 已交付，原执行不重跑；在卡片发送 /verify 启动独立复核，或由独立验收方用 rumi_task.show 读取验收项与回执，再逐项提交 rumi_task.verify。",
-            self.id
-        )
+        crate::prompts::review::receipt_review_notice(&self.id)
     }
 
     pub(crate) fn has_verified_failure(&self) -> bool {

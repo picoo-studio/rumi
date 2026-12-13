@@ -342,30 +342,20 @@ fn link_duty_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
-    let duty = duty.trim();
-    if duty.is_empty() {
-        Cow::Borrowed(prompt)
-    } else {
-        Cow::Owned(format!("执行器职责：\n{duty}\n\n{prompt}"))
-    }
+    crate::prompts::duty::attach_duty(duty, prompt)
 }
 
 /// 执行器的开场材料：`(duty 正文, rules scope)`。
 ///
 /// 本地 duty 优先；没有本地文件时，仓库执行器使用构建时内嵌的职责。
 pub(crate) fn prompt_for(data: &Path, bot: &str) -> (String, String) {
-    let bot = bot.trim();
-    if bot.is_empty() {
-        return (String::new(), String::new());
-    }
     let scope = rules_scope_of(data, bot);
-    if let Some(duty) = read_duty(data, bot) {
-        return (duty, scope);
-    }
-    if rumi_core::protocol::is_rumi(bot) {
-        return (EMBEDDED_RUMI_DUTY.to_string(), scope);
-    }
-    (repository_duty(bot).unwrap_or_default().to_string(), scope)
+    crate::prompts::duty::prompt_for(
+        bot,
+        scope,
+        read_duty(data, bot),
+        repository_duty(bot),
+    )
 }
 
 /// 派单侧的解析：rumi → rumi 自己的 bot；有 voice（设备端点 agent 名）就用它；
@@ -376,15 +366,8 @@ pub(crate) fn executor_prompt(
     voice: &str,
     runner: &str,
 ) -> (String, String) {
-    let qualified = rumi_core::protocol::device_agent_parts(runner).map(|(_, _, agent)| agent);
-    let executor = if rumi {
-        rumi_core::protocol::RUMI
-    } else if !voice.trim().is_empty() {
-        voice.trim()
-    } else {
-        qualified.as_deref().unwrap_or(runner).trim()
-    };
-    prompt_for(data, executor)
+    let executor = crate::prompts::duty::executor_name(rumi, voice, runner);
+    prompt_for(data, &executor)
 }
 
 /// bot 的执行器归属；bot 没登记时为空（＝全量注入，保持现状）。

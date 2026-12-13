@@ -14,6 +14,7 @@ mod limits;
 mod links;
 mod notify;
 mod process_util;
+mod prompts;
 mod repo_policy;
 mod ruminations;
 mod security;

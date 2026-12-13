@@ -425,9 +425,7 @@ impl ToolFace {
         }
         self.active.insert(reader.to_string());
         let ids = ids.into_iter().collect::<Vec<_>>().join("、");
-        Some(format!(
-            "\n执行提示：需要读取本轮 Mind 文档时，先调用 `{reader}`，每次在 `resourceId` 填一个文档 ID：{ids}。读取失败就回报工具错误，不要改派 AIDE。"
-        ))
+        Some(crate::prompts::runtime::mind_document_hint(reader, &ids))
     }
 
     /// 这一轮下发的工具，以及被压成名字清单的 MCP 工具名。
@@ -458,9 +456,7 @@ impl ToolFace {
         if !known || !self.active.insert(tool_name.to_string()) {
             return None;
         }
-        Some(format!(
-            "工具 `{tool_name}` 已按需装载，现在可以直接调用它；请重新发起这次调用。"
-        ))
+        Some(crate::prompts::runtime::tool_activated_feedback(tool_name))
     }
 }
 
@@ -469,10 +465,7 @@ fn deferred_tools_block(names: &[String]) -> String {
     if names.is_empty() {
         return String::new();
     }
-    format!(
-        "\n# 按需工具（只列名字，schema 未展开）：{}\n用到其中某个工具时直接按名字调用，系统会自动装载后重试，不需要事先申请。\n",
-        names.join(",")
-    )
+    crate::prompts::runtime::deferred_tools_block(names)
 }
 
 fn handle_unknown_tool_call(
@@ -490,18 +483,12 @@ fn handle_unknown_tool_call(
         .any(|tool| tool.name().as_str() == tool_name);
     let exists_in_system = crate::agent::tools::tool_exists_in_system(tool_name) || exists_in_rmcp;
     if exists_in_system && !exists_in_rmcp && !policy.allow(tool_name) {
-        return Some(format!(
-            "工具 `{tool_name}` 在当前权限策略中被拒绝，请不要调用它；在不使用该工具的前提下继续完成这次回答。"
-        ));
+        return Some(crate::prompts::runtime::denied_tool_feedback(tool_name));
     }
     if !exists_in_system {
-        return Some(format!(
-            "当前系统没有工具 `{tool_name}`，请不要再调用它；改用已可用工具或直接给出无需该工具的回答。"
-        ));
+        return Some(crate::prompts::runtime::missing_tool_feedback(tool_name));
     }
-    Some(format!(
-        "工具 `{tool_name}` 在当前会话不可用，请不要调用它；改用已可用工具或直接给出无需该工具的回答。"
-    ))
+    Some(crate::prompts::runtime::unavailable_tool_feedback(tool_name))
 }
 
 fn load_key(key_file: &str) -> Result<String, String> {
@@ -556,7 +543,7 @@ fn trim_trailing_slash(mut url: Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::gateway_prompt::{compose_prompt, duty_body_in, PREAMBLE_LINE};
+    use crate::prompts::system::{compose_prompt, duty_body_in, PREAMBLE_LINE};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

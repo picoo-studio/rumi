@@ -396,10 +396,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
 
 /// 续跑 prompt。有步骤：已完成摘要 + 从第 N 步开始 + 来源引用；没有步骤：旧的「目标＋上次结果」。
 pub fn resume_prompt(_task_id: &str, goal: &str, last: &str, rec: Option<&TaskRecord>) -> String {
-    let mut text = goal.trim().to_string();
-    if !last.trim().is_empty() {
-        text.push_str(&format!("\n\n{}", last.trim()));
-    }
+    let mut text = crate::prompts::task::resume_prompt(goal, last);
     if let Some(rec) = rec {
         append_return_reference(&mut text, rec);
     }
@@ -408,13 +405,13 @@ pub fn resume_prompt(_task_id: &str, goal: &str, last: &str, rec: Option<&TaskRe
 
 pub(crate) fn append_return_reference(text: &mut String, rec: &TaskRecord) {
     if let Some(reference) = rec.verification_return() {
-        text.push_str(&format!("\n\n验收退回引用：{reference}"));
+        crate::prompts::task::append_verification_return_reference(text, &reference);
     } else if rec.status == TaskStatus::Done {
         let reference = serde_json::json!({
             "id": format!("reopen:{}", rec.id),
             "checks": rec.acceptance,
         });
-        text.push_str(&format!("\n\n重开核对引用：{reference}"));
+        crate::prompts::task::append_reopen_checks_reference(text, &reference);
     }
 }
 /// 步骤标记：✓ 完成 ● 运行中 ○ 待跑 ✗ 失败 – 跳过。

@@ -441,12 +441,12 @@ async fn run_native_aide_card(
         if asked.trim().is_empty() {
             return Err("AIDE 执行卡缺少指令，未发送".into());
         }
-        let prompt = format!(
-            "{asked}\n\n输入坐标与版本：{}\n交付坐标：{}\n交付对象：{}\n验收项：{}\n逐项返回实际产物坐标和可回读证据，由 Rumi 验收；不要宣告结案。",
-            state["dispatch"]["input"],
-            state["dispatch"]["output"]["reference"],
-            state["dispatch"]["output"]["subject"],
-            state["acceptance"],
+        let prompt = crate::prompts::task::native_aide_card_prompt(
+            &asked,
+            &state["dispatch"]["input"],
+            &state["dispatch"]["output"]["reference"],
+            &state["dispatch"]["output"]["subject"],
+            &state["acceptance"],
         );
         execute_aide(job, net, task_id, session_id, "", &prompt, cancel).await
     }.await;
@@ -1036,9 +1036,9 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
         opts.task_id = crate::repo_policy::task_id_from_state(Some(state));
     }
     let base = std::mem::take(&mut opts.prompt);
-    opts.prompt = crate::ledger::context::assemble(&base, state);
+    opts.prompt = crate::prompts::task::assemble_with_task_state(&base, state);
     if let Some(logged) = opts.prompt_log.take() {
-        opts.prompt_log = Some(crate::ledger::context::assemble(&logged, state));
+        opts.prompt_log = Some(crate::prompts::task::assemble_with_task_state(&logged, state));
     }
 }
 

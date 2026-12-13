@@ -12,18 +12,6 @@ const SELF_HEAL_MAX_WINDOWS: i64 = 7;
 /// 自愈复盘一次最多交给模型的新签名数，其余留到下一轮。
 const SELF_HEAL_MAX_SIGS: usize = 5;
 
-pub(crate) const LESSON_REPORT: &str = r#"
-仅当本轮证据支持可复用结论时，可在 checked 或 progress 的 JSON 里另填 `lessons`：
-`[{"signature":"本轮去重键","applies_when":"适用条件","recommendation":"建议","verify":"如何复验"}]`。
-每个本轮去重键最多一条，必须精确复制（含 @ 后缀）；三个描述字段各一行、最多 400 字节，不含原始日志或敏感数据。不确定则省略。候选经验不算推进，不写入规则笔记。
-"#;
-
-pub(crate) const RECHECK_REPORT: &str = r#"
-若本轮对照了召回的候选，在 checked 或 progress 的 JSON 里可另填 `lesson_rechecks`：
-`[{"signature":"本轮去重键","verdict":"supported|contradicted|inconclusive","evidence":"本轮观察及依据"}]`。
-每个有召回候选的键最多一条；依据一行、最多 400 字节，不含原始日志或敏感数据。未能复验写 inconclusive 并说明缺什么；未核对则省略。复验结论不算业务推进，不升格为规则。
-"#;
-
 pub(crate) struct Digest {
     pub(crate) keys: Vec<String>,
     pub(crate) text: String,

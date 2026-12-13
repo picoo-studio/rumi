@@ -698,15 +698,7 @@ impl Inner {
             });
         }
         let receipt = serde_json::json!(receipt);
-        let prompt = if automatic {
-            format!("自动只读复核任务 {id} 的回执 {receipt}")
-        } else {
-            format!(
-                "独立复核任务 {id} 的交付回执 {receipt}。先 rumi_task.show {id}，只读核对原产物；\
-             只对这个回执用 rumi_task.verify 逐项提交验收原文和可回读证据。\
-             查不到可验证证据就报告缺口，不得猜测通过。不要改产物、停止、改派或重跑原任务。"
-            )
-        };
+        let prompt = crate::prompts::cron::receipt_recheck_prompt(id, &receipt, automatic);
         self.assign_checked(RUMI, Scope::Dm, who, Some(RUMI.into()), prompt, flags)?;
         Ok(format!(
             "任务 {id} 已请求独立复核；原执行不重跑，复核结果见 Rumi 私聊"
