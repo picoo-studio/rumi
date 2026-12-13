@@ -78,7 +78,7 @@ fn has_landing(line: &str) -> bool {
         is_path(token)
             || is_commit(token)
             || is_card_id(token)
-            || is_aide_session(token)
+            || crate::integrations::aide::is_session_id(token)
             || is_note_name(token)
     })
 }
@@ -112,15 +112,6 @@ pub(crate) fn is_card_id(token: &str) -> bool {
         && head.chars().all(|ch| ch.is_ascii_hexdigit())
         && (1..=8).contains(&tail.chars().count())
         && tail.chars().all(|ch| ch.is_ascii_alphanumeric())
-}
-
-/// AIDE 会话号：`SES_` + 至少 6 位数字。建会话是不留文件、不留提交的写操作，
-/// 会话号就是它唯一的落点——漏了它接手者会再建一个。
-fn is_aide_session(token: &str) -> bool {
-    let Some(rest) = token.strip_prefix("SES_") else {
-        return false;
-    };
-    rest.chars().count() >= 6 && rest.chars().all(|ch| ch.is_ascii_digit())
 }
 
 /// 笔记名：`R-`／`P-`／`A-`／`Archive-` 打头，名字非空且不像路径。

@@ -13,7 +13,10 @@ use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
 use crate::agent::{archive::Rec, llm, local_model};
-use crate::ledger::task::TaskRecord;
+use crate::ledger::task::{self, TaskRecord};
+
+const AIDE_REPLY_COMMAND: &str = "回复 AIDE ";
+const AIDE_REPLY_USAGE: &str = "格式：回复 AIDE SES_<会话号> <原文>";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Direct<'a> {
@@ -21,6 +24,7 @@ pub(super) enum Direct<'a> {
     AideSessions,
     CopilotTasks,
     Replace(&'a str),
+    AideReply(&'a str),
     Script(&'a str),
 }
 
@@ -31,6 +35,9 @@ pub(super) struct Grants {
 }
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
+    if let Some(args) = text.trim_start().strip_prefix(AIDE_REPLY_COMMAND) {
+        return Some(Direct::AideReply(args));
+    }
     let text = text.trim();
     if let Some(args) = text.strip_prefix("替换文件 ") {
         return Some(Direct::Replace(args));
@@ -131,12 +138,13 @@ impl Direct<'_> {
             Self::AideSessions => "list",
             Self::CopilotTasks => "copilot_sessions",
             Self::Replace(_) => "edit",
+            Self::AideReply(_) => "aide_reply",
             Self::Script(_) => "script",
         }
     }
 
     pub(super) fn is_write(&self) -> bool {
-        matches!(self, Self::Replace(_))
+        matches!(self, Self::Replace(_) | Self::AideReply(_))
     }
 
     pub(super) async fn run(
@@ -187,6 +195,12 @@ impl Direct<'_> {
                 }
                 replace_file(workspace, data, args)
             }
+            Self::AideReply(args) => {
+                if scope != Scope::Dm || !grants.workspace_owner {
+                    return Err("AIDE 原会话回复只接受工作区主人的私信".into());
+                }
+                reply_to_aide(data, args).await
+            }
             Self::Script(name) => {
                 if scope != Scope::Dm || !grants.workspace_owner {
                     return Err("只读脚本仅可由工作空间主人在私信中查询".into());
@@ -196,6 +210,32 @@ impl Direct<'_> {
             }
         }
     }
+}
+
+async fn reply_to_aide(data: &Path, args: &str) -> Result<String, String> {
+    use crate::integrations::aide::{Client, Config};
+
+    let (id, text) = args.split_once(' ').ok_or(AIDE_REPLY_USAGE)?;
+    if !crate::integrations::aide::is_session_id(id) || text.trim().is_empty() {
+        return Err(AIDE_REPLY_USAGE.into());
+    }
+    if let Some(task_id) = task::aide_bound_task(data, id)
+        .map_err(|error| format!("无法确认 AIDE 会话的任务关联，未发送：{error}"))?
+    {
+        return Err(format!(
+            "会话已挂到任务 {task_id}，请在 Ruminations 的原任务中回复，未发送"
+        ));
+    }
+    let client = Client::new(
+        Config::load_from_dir(data).map_err(|error| error.to_string())?,
+        Duration::from_secs(30),
+    )
+    .map_err(|error| error.to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), client.send_prompt(id, text, &[]))
+        .await
+        .map_err(|_| "等待送达回执超时；请先查原会话，勿直接重发".to_string())?
+        .map_err(|error| format!("未确认送达：{error}；请先查原会话，勿直接重发"))?;
+    Ok(format!("AIDE {id} 已受理原文；未等待该会话执行结果。"))
 }
 
 fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> {

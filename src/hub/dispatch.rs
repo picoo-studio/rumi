@@ -1922,6 +1922,12 @@ impl Inner {
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
                 let text = rumi_core::protocol::replayed_text(&text)
+                    .filter(|body| {
+                        !matches!(
+                            super::session_route::direct(body),
+                            Some(super::session_route::Direct::AideReply(_))
+                        )
+                    })
                     .unwrap_or(&text)
                     .to_string();
                 if to.is_empty() || text.trim().is_empty() {
@@ -3427,7 +3433,15 @@ mod relay_record_tests {
         inner: &mut Inner,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
     ) -> (Phase, String) {
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        direct_terminal_with_timeout(inner, rx, std::time::Duration::from_secs(2)).await
+    }
+
+    async fn direct_terminal_with_timeout(
+        inner: &mut Inner,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
+        timeout: std::time::Duration,
+    ) -> (Phase, String) {
+        tokio::time::timeout(timeout, async {
             loop {
                 let event = rx.recv().await.unwrap();
                 let report = match &event {
@@ -3445,7 +3459,7 @@ mod relay_record_tests {
             }
         })
         .await
-        .expect("direct read returned without a model")
+        .expect("direct action returned without a model")
     }
 
     #[tokio::test]
@@ -3460,6 +3474,151 @@ mod relay_record_tests {
         assert_eq!(phase, Phase::Done, "{text}");
         assert!(text.contains("没有可见的 Copilot 在途任务"));
         assert!(crate::ledger::task::projected(&inner.data, &read_id).is_none());
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aide_reply_sends_only_owner_dm_text_to_unbound_session_without_a_card() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let mut inner = scratch_inner("direct-aide-reply");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = tx;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = json!({"aide":{
+            "url":format!("http://{}", listener.local_addr().unwrap()),
+            "workspace":"mock","tenant":"mock","portfolio":"mock","key_file":"mock-key.json"
+        }});
+        std::fs::write(
+            inner.data.join(crate::config::CONFIG_FILE),
+            config.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            inner.data.join("mock-key.json"),
+            r#"{"token":"test","app_key":"test"}"#,
+        )
+        .unwrap();
+        let existing = crate::ledger::task::TaskRecord {
+            id: rumi_core::protocol::nid(),
+            ..Default::default()
+        };
+        crate::ledger::task::save(&inner.data, &existing).unwrap();
+        crate::ledger::task::bind_aide_execution(&inner.data, &existing.id, "SES_100002").unwrap();
+
+        let reply = "  先预览。\n通过后再确认。  ";
+        let command = format!("回复 AIDE SES_100001 {reply}");
+        let server = tokio::spawn(async move {
+            for (index, success) in [true, false].into_iter().enumerate() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let frame = ws.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(request["payload"]["type"], "chat:prompt");
+                assert_eq!(
+                    request["payload"]["payload"]["session_id"],
+                    if index == 0 { "SES_100001" } else { "SES_100003" }
+                );
+                assert_eq!(
+                    request["payload"]["payload"]["message_content"],
+                    json!([{"type":"text","displayText":if index == 0 { reply } else { "拒收样本" }}])
+                );
+                ws.send(Message::Text(
+                    json!({"kind":"response","id":request["id"],"payload":{"success":success}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                if success {
+                    ws.send(Message::Text(
+                        json!({"kind":"event","payload":{"type":"chat:state","payload":{
+                            "session_id":"SES_100001","state":"STREAMING"
+                        }}})
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        for (scope, asker, text, phase, expected) in [
+            (Scope::Room, "smc", command.as_str(), Phase::Error, "私信"),
+            (Scope::Dm, "other", command.as_str(), Phase::Error, "私信"),
+            (
+                Scope::Dm,
+                "smc",
+                "回复 AIDE SES_100002 不应发送",
+                Phase::Error,
+                "请在 Ruminations",
+            ),
+            (
+                Scope::Dm,
+                "smc",
+                "回复 AIDE https://example.invalid 不应发送",
+                Phase::Error,
+                "格式",
+            ),
+            (
+                Scope::Dm,
+                "smc",
+                command.as_str(),
+                Phase::Done,
+                "已受理原文",
+            ),
+            (
+                Scope::Dm,
+                "smc",
+                "回复 AIDE SES_100003 拒收样本",
+                Phase::Error,
+                "未确认送达",
+            ),
+        ] {
+            let id = inner
+                .assign_checked(
+                    RUMI,
+                    scope,
+                    asker,
+                    (scope == Scope::Dm).then(|| RUMI.into()),
+                    text.into(),
+                    AskFlags {
+                        chat: true,
+                        ..AskFlags::task(None)
+                    },
+                )
+                .unwrap();
+            inner.launch(&id);
+            let result = direct_terminal_with_timeout(
+                &mut inner,
+                &mut rx,
+                std::time::Duration::from_secs(8),
+            )
+            .await;
+            assert_eq!(result.0, phase, "{text}: {}", result.1);
+            assert!(result.1.contains(expected), "{}", result.1);
+            assert!(crate::ledger::task::owner(&inner.data, &id).is_none());
+        }
+        server.await.unwrap();
+        assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
+
+        let quote = "↩ smc：回复 AIDE SES_100001 不要重发";
+        inner
+            .clients
+            .insert(RUMI.into(), super::super::outbox::Outbox::new());
+        inner.on_client(
+            "smc",
+            ClientMsg::Dm {
+                to: RUMI.into(),
+                text: quote.into(),
+                ask: true,
+                id: rumi_core::protocol::nid(),
+            },
+        );
+        let quoted_job = inner.jobs.values().next().unwrap();
+        assert_eq!(quoted_job.text, quote);
+        assert!(super::super::session_route::direct(&quoted_job.text).is_none());
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 

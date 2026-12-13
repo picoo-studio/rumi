@@ -34,6 +34,11 @@ const SCENARIO: &str = "code";
 /// 只写这一句固定的原因，不把凭据或配置字段带到界面与日志里。
 pub(crate) const CONFIG_UNREADABLE: &str = "aide 配置读不到，AIDE 链接用的是任务里的旧快照";
 
+pub(crate) fn is_session_id(s: &str) -> bool {
+    s.strip_prefix("SES_")
+        .is_some_and(|digits| digits.len() >= 6 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// 任务外链里的 AIDE 会话号，两种形态都认：
 /// 浏览器网址的 `sessionId=` 参数，以及旧卡上的命令 `rumi aide show <id>`。取不到返回 None。
 pub(crate) fn session_id_of(open: &str) -> Option<String> {

@@ -253,7 +253,7 @@ impl Tool for Task {
                 "handoff":{"type":"boolean","description":"只回卡号时 true"},
                 "await_result":{"type":"boolean","description":"create 后等一次；不与 handoff 同用"},
                 "text":{"type":"string"},
-                "assignee_bot":{"type":"string","description":"Copilot CLI: copilot"},
+                "assignee_bot":{"type":"string","description":"Copilot CLI: copilot；新 AIDE 任务用 aide 且须设 dispatch.executor=aide。回复已有 AIDE 会话不建卡"},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":"前置卡号"},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
@@ -469,12 +469,18 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
             let dispatch = require_dispatch(&args)?;
+            let runner = resolve_assignee_bot(&args)?;
+            if runner.eq_ignore_ascii_case("aide")
+                && dispatch.executor != Some(rumi_core::protocol::TaskExecutor::Aide)
+            {
+                return Err("新 AIDE 任务须设 dispatch.executor=aide；回复已有 AIDE 会话走人工原会话入口。本次未建卡".into());
+            }
             let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
                     text,
-                    runner: resolve_assignee_bot(&args)?,
+                    runner,
                     to: args.to.filter(|to| !to.trim().is_empty()),
                     priority: args
                         .priority
@@ -1989,6 +1995,33 @@ mod tests {
             prepare(&data, &args, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _))
                 if runner == "copilot"
+        ));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn aide_assignment_does_not_fall_back_to_a_local_model() {
+        let data = temp_data("missing-aide-executor");
+        let mut args = json!({
+            "action": "create",
+            "assignee_bot": "aide",
+            "text": "生成任务书",
+            "acceptance": ["task.md 包含交付物清单"],
+            "dispatch": {
+                "input": {"reference": "fixture", "version": "v1"},
+                "output": {"reference": "task.md", "subject": "交付物清单"}
+            }
+        });
+        let Err(error) = prepare(&data, &args, None) else {
+            panic!("仅填 aide 名称不应派到本地模型");
+        };
+        assert!(error.contains("dispatch.executor=aide"));
+        assert!(crate::ledger::task::list(&data).is_empty());
+        args["dispatch"]["executor"] = json!("aide");
+        assert!(matches!(
+            prepare(&data, &args, None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _))
+                if spec.executor == Some(rumi_core::protocol::TaskExecutor::Aide)
         ));
         std::fs::remove_dir_all(&data).unwrap();
     }

@@ -992,10 +992,14 @@ impl Inner {
                 let rec = crate::agent::archive::open_turn(&data, &id, &asker, &request_text);
                 let operation = route.operation();
                 let workspace = crate::agent::llm::cwd();
-                let (route_kind, action, failure) = if route.is_write() {
-                    ("direct_write", "替换文件", "替换失败")
-                } else {
-                    ("direct_read", "查询执行器", "只读查询失败")
+                let (route_kind, action, failure) = match route {
+                    super::session_route::Direct::AideReply(_) => {
+                        ("direct_write", "回复 AIDE", "AIDE 回复未确认")
+                    }
+                    super::session_route::Direct::Replace(_) => {
+                        ("direct_write", "替换文件", "替换失败")
+                    }
+                    _ => ("direct_read", "查询执行器", "只读查询失败"),
                 };
                 if let Some(rec) = &rec {
                     rec.section("session-route", &format!("{route_kind}:{operation}"));
@@ -1003,7 +1007,12 @@ impl Inner {
                 let (phase, text) = tokio::select! {
                     biased;
                     _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                        (Phase::Error, STOPPED.into())
+                        let message = if matches!(route, super::session_route::Direct::AideReply(_)) {
+                            "已停止等待 AIDE 回执；请先查原会话，勿直接重发"
+                        } else {
+                            STOPPED
+                        };
+                        (Phase::Error, message.into())
                     }
                     result = route.run(&data, scope, &asker, Some(executor_task_lookup), grants, &workspace) => match result {
                         Ok(text) => (Phase::Done, text),
