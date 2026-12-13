@@ -706,7 +706,7 @@ mod tests {
         write_rule(&notes, "R-Copilot-改代码.md", "worktrees 改代码");
         write_rule(&notes, "R-Runner-回报.md", "回报格式");
         let config = ChatConfig::default();
-        let text = compose_prompt(&notes, &config, "duty 正文：代码执行器", "copilot");
+        let text = compose_prompt(&notes, &config, "duty 正文：代码执行器", "copilot", "rumi");
         assert!(text.starts_with(PREAMBLE_LINE), "首条仍是人格句");
         let duty_at = text.find("duty 正文：代码执行器").expect("duty 进开场");
         let copilot_at = text.find("worktrees 改代码").expect("本执行器的规则进开场");
@@ -739,16 +739,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// 没有 rules_scope 时保持现状：全量注入，不退化成空规则块。
     #[test]
-    fn empty_scope_keeps_every_rule() {
+    fn empty_scope_uses_executor_unless_runtime_overrides_it() {
         let notes = temp_notes("scope-empty");
         write_rule(&notes, "R-Copilot-改代码.md", "worktrees 改代码");
         write_rule(&notes, "R-Runner-回报.md", "回报格式");
+        write_rule(&notes, "R-未分类.md", "未分类正文");
+        let executor = crate::prompts::system::executor_scope("*/test-device/copilot");
         let config = ChatConfig::default();
-        let text = compose_prompt(&notes, &config, "duty 正文", "");
-        assert!(text.contains("worktrees 改代码"));
-        assert!(text.contains("回报格式"));
+        let native = compose_prompt(&notes, &config, "duty 正文", "", &executor);
+        assert!(native.contains("worktrees 改代码"));
+        assert!(!native.contains("回报格式"));
+        assert!(!native.contains("未分类正文"));
+
+        let config = ChatConfig {
+            rule_notes_scope: "runner".into(),
+            ..config
+        };
+        let fallback = compose_prompt(&notes, &config, "duty 正文", "", &executor);
+        assert!(fallback.contains("回报格式"));
+        assert!(!fallback.contains("worktrees 改代码"));
+        let explicit = compose_prompt(&notes, &config, "duty 正文", "copilot", &executor);
+        assert!(explicit.contains("worktrees 改代码"));
+        assert!(!explicit.contains("回报格式"));
         let _ = std::fs::remove_dir_all(&notes);
     }
 }

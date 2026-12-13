@@ -17,7 +17,7 @@ pub(crate) enum Mode {
 pub(crate) struct RenderOpts {
     pub mode: Mode,
     pub lead_max_chars: usize,
-    /// 执行器范围：空＝全给；非空只给 `scope` 与她有交集的篇（双方都可写逗号多值）。
+    /// 执行器范围：只注入匹配的规则以及显式全局规则。
     pub scope: String,
 }
 
@@ -95,15 +95,16 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
 }
 
 /// 执行器范围：文件名 `R-<执行器>-<概念>` 给默认值，frontmatter `scope:` 覆盖它。
-/// 两边都是集合、取交集：任一侧为空＝给所有执行器；两侧都非空时有一个共同执行器才进开场。
+/// 显式 `global` 对所有执行器生效；其余规则必须命中至少一个执行器。
 fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> bool {
     let own = note_scope(stem, fields);
     let wanted = scope_set(wanted);
-    wanted.is_empty() || own.is_empty() || own.iter().any(|one| wanted.contains(one))
+    own.iter()
+        .any(|one| one == "global" || wanted.contains(one))
 }
 
 /// `R-TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,copilot` 取多值。
-/// 都不是则返回空集（全给）。
+/// 都不是则返回空集（不自动注入）。
 fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
     if let Some(scope) = fields.get("scope") {
         let scope = scope_set(scope);
@@ -574,19 +575,19 @@ mod tests {
         assert!(!scope_allows("R-通用-纪律.md", &fields, "runner"));
     }
 
-    /// 空 scope 全给：没有 `scope:` 且文件名推导不出执行器时，任何执行器都注入。
     #[test]
-    fn empty_scope_goes_to_everyone() {
+    fn only_explicit_global_rules_go_to_everyone() {
         let none = BTreeMap::new();
-        assert_eq!(note_scope("R-任务卡.md", &none), Vec::<String>::new());
         for wanted in ["copilot", "rumi", "aide", ""] {
-            assert!(
-                scope_allows("R-任务卡.md", &none, wanted),
-                "wanted={wanted}"
-            );
+            assert!(!scope_allows("R-任务卡.md", &none, wanted));
+            assert!(scope_allows("R-任务卡.md", &fields("global"), wanted));
         }
-        // 只写残缺的 `scope:`（空串／纯逗号）也退回文件名推导，不另开特例。
-        assert!(scope_allows("R-任务卡.md", &fields(" , "), "copilot"));
+        assert!(!scope_allows("R-任务卡.md", &fields(" , "), "copilot"));
+        assert!(scope_allows(
+            "R-Copilot-任务卡.md",
+            &fields(" , "),
+            "copilot"
+        ));
     }
 
     /// `scope:` 覆盖文件名推导：文件名写 copilot，字段写 rumi 就只给 rumi。
@@ -645,7 +646,7 @@ mod tests {
         };
         assert!(render("copilot").contains("R-通用-纪律"));
         assert!(render("rumi").contains("R-通用-纪律"));
-        assert!(render("").contains("R-通用-纪律"));
+        assert!(render("").is_empty());
         assert!(!render("aide").contains("R-通用-纪律"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -655,7 +656,10 @@ mod tests {
         let dir = temp_notes();
         let body = "首段原文\n\n## 背景\n\n| 规则 | 原文 |\n| --- | --- |\n| A | B |\n\n末尾规则。";
         for (name, content) in [
-            ("R-A.md", "另一篇没有摘要，也没有标题。".into()),
+            (
+                "R-A.md",
+                "---\nscope: global\n---\n另一篇没有摘要，也没有标题。".into(),
+            ),
             (
                 "R-Z.md",
                 format!("---\npriority: 20\nscope: rumi\n---\n\n{body}\n"),
@@ -670,7 +674,7 @@ mod tests {
             rule_notes_preamble_max_chars: 12,
             ..ChatConfig::default()
         };
-        let prompt = crate::prompts::system::compose_prompt(&dir, &config, "职责", "rumi");
+        let prompt = crate::prompts::system::compose_prompt(&dir, &config, "职责", "", "rumi");
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(prompt.contains(&format!("### R-Z\n{body}")));
@@ -686,7 +690,7 @@ mod tests {
         let dir = temp_notes();
         std::fs::write(
             dir.join("R-规则.md"),
-            "---\nsummary: 摘要材料\n---\n## 1 章节要点\n\n完整正文",
+            "---\nscope: global\nsummary: 摘要材料\n---\n## 1 章节要点\n\n完整正文",
         )
         .expect("写笔记");
         let config = ChatConfig::default();

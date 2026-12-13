@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use crate::agent::llm::Opts;
 use crate::agent::local_model::ChatConfig;
@@ -18,10 +18,7 @@ pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     if !duty.is_empty() {
         return duty.to_string();
     }
-    let runner = opts.runner.trim();
-    let qualified = rumi_core::protocol::device_agent_parts(runner).map(|(_, _, agent)| agent);
-    let executor = qualified.as_deref().unwrap_or(runner);
-    if !executor.is_empty() && executor != "rumi-tui" && !rumi_core::protocol::is_rumi(executor) {
+    if executor_scope(&opts.runner) != rumi_core::protocol::RUMI {
         return String::new();
     }
     data.and_then(|dir| bot::read_duty(dir, rumi_core::protocol::RUMI))
@@ -29,6 +26,15 @@ pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
         .unwrap_or(bot::EMBEDDED_RUMI_DUTY)
         .trim()
         .to_string()
+}
+
+pub(crate) fn executor_scope(runner: &str) -> String {
+    let executor = crate::prompts::duty::executor_name(false, "", runner);
+    if executor.is_empty() || executor == "rumi-tui" || rumi_core::protocol::is_rumi(&executor) {
+        rumi_core::protocol::RUMI.into()
+    } else {
+        executor
+    }
 }
 
 pub(crate) fn receipt_review_system_prompt() -> &'static str {
@@ -45,9 +51,10 @@ pub(crate) fn compose_prompt(
     config: &ChatConfig,
     duty: &str,
     rules_scope: &str,
+    executor: &str,
 ) -> String {
     let mut text = format!("{PREAMBLE_LINE}\n{duty}");
-    let block = rule_notes_block(notes, config, rules_scope);
+    let block = rule_notes_block(notes, config, rules_scope, executor);
     if !block.is_empty() {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -57,14 +64,29 @@ pub(crate) fn compose_prompt(
     text
 }
 
-pub(crate) fn rule_notes_block(notes: &Path, config: &ChatConfig, rules_scope: &str) -> String {
+pub(crate) fn rule_notes_block(
+    notes: &Path,
+    config: &ChatConfig,
+    rules_scope: &str,
+    executor: &str,
+) -> String {
     let mut render = config.rule_notes_opts();
-    let scope = rules_scope.trim().to_ascii_lowercase();
+    let scope = rules_scope.trim();
     if !scope.is_empty() {
-        render.scope = scope;
+        render.scope = scope.to_string();
+    } else if render.scope.is_empty() {
+        render.scope = executor.to_string();
     }
     let cap = usize::try_from(config.rule_notes_preamble_max_chars).unwrap_or(usize::MAX);
     crate::agent::rule_notes::preamble_block_with(notes, cap, &render)
+}
+
+pub(crate) fn attach_rules<'a>(rules: &str, prompt: &'a str) -> Cow<'a, str> {
+    if rules.is_empty() {
+        Cow::Borrowed(prompt)
+    } else {
+        Cow::Owned(format!("{}\n\n{prompt}", rules.trim_end()))
+    }
 }
 
 pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
@@ -76,5 +98,6 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         config,
         &duty_body_in(crate::data_dir(), opts),
         &opts.rules_scope,
+        &executor_scope(&opts.runner),
     )
 }
