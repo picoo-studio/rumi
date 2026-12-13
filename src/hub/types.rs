@@ -68,6 +68,10 @@ pub(super) struct ReceiptReview {
 }
 
 pub(super) enum LocalJobEvent {
+    SessionUpdate {
+        job_id: String,
+        summary: Option<String>,
+    },
     Prog {
         job_id: String,
         phase: Phase,

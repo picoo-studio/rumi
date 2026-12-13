@@ -1799,6 +1799,7 @@ pub enum Hist {
 
 /// 历史条目上的机器可识别标记。空串＝人类发言或旧记录。
 pub const TAG_BOT: &str = "bot";
+pub const TAG_SESSION_UPDATE: &str = "session_update";
 /// 任务派发与建卡回报。
 pub const TAG_DISPATCH: &str = "dispatch";
 /// 人类发言形成了任务卡：原消息改标成一行系统通知，卡号进 `task_id`。

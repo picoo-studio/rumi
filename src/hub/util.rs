@@ -149,7 +149,9 @@ pub(super) fn settled_hist(h: &Hist) -> bool {
 
 pub(super) fn hist_line(h: &Hist) -> Option<Line> {
     match h {
-        Hist::Msg { from, text, .. } => Some(Line {
+        Hist::Msg {
+            from, text, tag, ..
+        } if tag != rumi_core::protocol::TAG_SESSION_UPDATE => Some(Line {
             from: from.clone(),
             text: text.clone(),
         }),

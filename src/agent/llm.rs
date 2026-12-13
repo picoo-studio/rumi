@@ -38,6 +38,8 @@ pub enum Ev {
     Replace(String),
     /// 已确认还会继续工作的公开说明；不是草稿、推理或工具日志。
     Milestone(String),
+    /// Public assistant prose accompanying a tool call, never reasoning or tool output.
+    SessionSummary(String),
     /// 固定词表的公开工具状态；不携带参数、输出或推理。
     Activity(String),
     /// 这一轮的执行侧统计：工具调用数与耗时。会话 lane 的判据用它，不用秒数。
@@ -650,6 +652,9 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
+        if let Some(summary) = session_summary(&text) {
+            out.push(Ev::SessionSummary(summary));
+        }
         let text = text
             .lines()
             .map(one_line)
@@ -664,6 +669,20 @@ fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
             out.push(Ev::Milestone(text));
         }
     }
+}
+
+pub(super) fn session_summary(text: &str) -> Option<String> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    if text.is_empty()
+        || secretish(text)
+        || ["think", "reasoning", "analysis"]
+            .iter()
+            .any(|tag| lower.contains(&format!("<{tag}")) || lower.contains(&format!("</{tag}")))
+    {
+        return None;
+    }
+    Some(crate::clip_head(text, 360))
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {
@@ -3417,6 +3436,30 @@ mod tests {
     use super::*;
 
     const COPILOT_BIN: &str = "copilot";
+
+    #[test]
+    fn delayed_session_update_ignores_reasoning_and_unconfirmed_text() {
+        let mut acc = Acc::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"assistant.reasoning","data":{"content":"private reasoning"}}),
+            json!({"type":"assistant.message_delta","data":{"deltaContent":"unfinished"}}),
+            json!({"type":"assistant.message","data":{"content":"<think>private</think>","toolRequests":[{}]}}),
+            json!({"type":"assistant.message","data":{"content":"bearer example","toolRequests":[{}]}}),
+            json!({"type":"assistant.message","data":{"content":"已找到资料，接下来核对出处。","toolRequests":[{}]}}),
+            json!({"type":"assistant.message","data":{"content":"最终答案"}}),
+        ] {
+            feed(&mut acc, &event.to_string(), &mut events);
+        }
+        let summaries: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ev::SessionSummary(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries, ["已找到资料，接下来核对出处。"]);
+    }
 
     #[test]
     fn tool_receipt_keeps_elapsed_time_without_upgrading_unknown_results() {

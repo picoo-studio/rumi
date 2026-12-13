@@ -3207,6 +3207,106 @@ mod relay_record_tests {
         job.id.clone()
     }
 
+    #[tokio::test]
+    async fn delayed_session_update_uses_only_public_prose_and_sends_once() {
+        use super::super::{jobs::forward_local_chat, types::LocalJobEvent};
+        use crate::agent::llm::Ev;
+
+        for summary in [Some("已核对资料，接下来检查出处"), None] {
+            let (ev_tx, ev_rx) = mpsc::channel(8);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            ev_tx
+                .send(Ev::Milestone("internal thought".into()))
+                .await
+                .unwrap();
+            ev_tx
+                .send(Ev::Delta("unfinished draft".into()))
+                .await
+                .unwrap();
+            if let Some(text) = summary {
+                ev_tx
+                    .send(Ev::SessionSummary("previous update".into()))
+                    .await
+                    .unwrap();
+                ev_tx.send(Ev::SessionSummary(text.into())).await.unwrap();
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
+            let forward = forward_local_chat("chat", ev_rx, &tx, Some(deadline));
+            let observe = async {
+                loop {
+                    if let LocalJobEvent::SessionUpdate {
+                        job_id,
+                        summary: sent,
+                    } = rx.recv().await.unwrap()
+                    {
+                        assert_eq!(job_id, "chat");
+                        assert_eq!(sent.as_deref(), summary);
+                        break;
+                    }
+                }
+                ev_tx
+                    .send(Ev::SessionSummary("late update".into()))
+                    .await
+                    .unwrap();
+                drop(ev_tx);
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(forward, observe);
+            })
+            .await
+            .unwrap();
+            assert!(rx.try_recv().is_err());
+        }
+
+        let (ev_tx, ev_rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drop(ev_tx);
+        forward_local_chat("finished", ev_rx, &tx, Some(tokio::time::Instant::now())).await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn delayed_session_update_is_private_and_preserves_the_final_reply() {
+        use super::super::{outbox::Outbox, types::LocalJobEvent};
+        let mut inner = scratch_inner("private-session-update");
+        let id = active_chat(&mut inner);
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.scope = Scope::Dm;
+        job.to = Some(RUMI.into());
+        let requester = Outbox::new();
+        let outsider = Outbox::new();
+        inner.clients.insert("smc".into(), requester.clone());
+        inner.clients.insert("other".into(), outsider.clone());
+        let update = || LocalJobEvent::SessionUpdate {
+            job_id: id.clone(),
+            summary: None,
+        };
+        inner.on_local_job_event(update());
+        let to_requester: ServerMsg = {
+            let queue = requester.inner.lock().unwrap();
+            serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
+        };
+        assert!(
+            matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "还在处理。")
+        );
+        assert!(outsider.inner.lock().unwrap().q.is_empty());
+        let log = &inner.dms[&pair("smc", RUMI)];
+        assert!(
+            matches!(log.back(), Some(Hist::Msg { tag, .. }) if tag == rumi_core::protocol::TAG_SESSION_UPDATE)
+        );
+        assert!(hist_line(log.back().unwrap()).is_none());
+        assert!(inner.jobs[&id].life == Life::Inflight);
+
+        inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已核对完毕。".into(), None);
+        inner.on_local_job_event(update());
+        let log = &inner.dms[&pair("smc", RUMI)];
+        assert_eq!(log.len(), 2);
+        assert!(
+            matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text == "已核对完毕。")
+        );
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     async fn direct_terminal(
         inner: &mut Inner,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::types::LocalJobEvent>,
@@ -3580,7 +3680,7 @@ mod relay_record_tests {
         reply
             .send(response(
                 json!({
-                    "role": "assistant", "content": null,
+                    "role": "assistant", "content": "接下来查看资料清单。",
                     "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"list","arguments":"{}"}}]
                 }),
                 "tool_calls",
@@ -3596,18 +3696,21 @@ mod relay_record_tests {
             ))
             .unwrap();
         let answer = timeout(wait, run).await.unwrap().unwrap().unwrap();
+        let mut summaries = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let llm::Ev::ToolEvent {
-                action,
-                target,
-                result,
-            } = event
-            {
-                if action == followup::INJECTED_ACTION {
+            match event {
+                llm::Ev::ToolEvent {
+                    action,
+                    target,
+                    result,
+                } if action == followup::INJECTED_ACTION => {
                     inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
                 }
+                llm::Ev::SessionSummary(text) => summaries.push(text),
+                _ => {}
             }
         }
+        assert_eq!(summaries, ["接下来查看资料清单。"]);
         assert!(!inner.followups.contains_key(&id));
         inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
         assert!(inner.jobs.is_empty());

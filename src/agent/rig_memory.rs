@@ -269,13 +269,15 @@ fn turns_from_hist(
         .iter()
         .filter_map(|item| match item {
             Hist::Msg {
-                id, from, text, ts, ..
-            } if !text.trim().is_empty() => Some(HistoryTurn {
-                id: id.clone(),
-                ts: *ts,
-                from: from.clone(),
-                text: text.clone(),
-            }),
+                id, from, text, ts, tag, ..
+            } if tag != rumi_core::protocol::TAG_SESSION_UPDATE && !text.trim().is_empty() => {
+                Some(HistoryTurn {
+                    id: id.clone(),
+                    ts: *ts,
+                    from: from.clone(),
+                    text: text.clone(),
+                })
+            }
             Hist::Prog {
                 job_id,
                 runner: job_runner,
