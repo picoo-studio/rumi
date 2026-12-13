@@ -240,20 +240,9 @@ fn task_result_line(data: &Path, job_id: &str, text: &str) -> Option<String> {
         .map(|record| record.title)
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| task_id.clone());
-    Some(summary_line(&task_id, &title, text))
-}
-
-pub(crate) fn summary_line(task_id: &str, title: &str, text: &str) -> String {
-    let first = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    format!(
-        "任务 {task_id}「{}」有结果：{}（全文在该任务里，追问请在 Ruminations 选中该任务）",
-        crate::clip_head(title.trim(), 40),
-        crate::clip_head(first, 80)
-    )
+    Some(crate::prompts::runtime::task_result_history_line(
+        &task_id, &title, text,
+    ))
 }
 
 fn same_pair(a: &str, b: &str, c: &str, d: &str) -> bool {

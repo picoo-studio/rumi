@@ -130,11 +130,10 @@ pub(super) fn executor_hint_sentence(data: &Path, device: &str, text: &str) -> O
     if !device_supports_binding(data, device, &binding) {
         return None;
     }
-    Some(format!(
-        "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，参数填写 nodeId={}；若读取失败，须回报 MCP 返回的错误码。",
-        binding.domain,
-        binding.capabilities.join(" / "),
-        binding.node_id
+    Some(crate::prompts::runtime::link_mcp_hint(
+        &binding.domain,
+        &binding.capabilities,
+        &binding.node_id,
     ))
 }
 

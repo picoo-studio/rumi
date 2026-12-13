@@ -5,6 +5,18 @@ pub(crate) const HANDOFF_CHAIN_CORE: &str =
 
 pub(crate) const NOT_EXECUTED_INSTRUCTION: &str = r#"若实际核对确认任务前置条件不成立，或工具明确拒绝所需权限，且未开始修改，只返回一个 JSON 对象（不加代码围栏）：{"kind":"not_executed","reason":"不满足的条件或缺少的权限","evidence":"实际查询范围及结果，或工具返回的权限错误"}。这不是交付或验收通过。未核实原因或已经修改时不要使用。"#;
 
+pub(crate) const PENDING_ANSWER_INTRO: &str =
+    "【按待答记录转任务】对话里这句回复本身不带上下文，这里按落盘的待答记录解释指代。\n\n";
+pub(crate) const PENDING_ANSWER_NEXT_STEPS: &str = "\n下一步：\n\
+    1. 按上面的被选答案执行，结论写在这张卡里，带落点（文件/提交/卡号）。\n\
+    2. 房间原对话不会自动带回：需要更多上下文时以上面的原问题为准。\n";
+pub(crate) const PENDING_ANSWER_NO_GO: &str =
+    "不要按长度或关键词猜指代：指代只认卡里的原问题与被选答案";
+
+pub(crate) fn pending_answer_acceptance(label: &str) -> String {
+    format!("按被选答案「{label}」做完，结论带落点（文件/提交/卡号）")
+}
+
 pub(crate) fn llm_prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) -> String {
     let mut out = String::new();
     if scope == Scope::Room {

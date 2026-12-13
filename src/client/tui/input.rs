@@ -212,13 +212,14 @@ pub(super) fn submit_images(
         return false;
     }
     let mut text = if raw.is_empty() {
-        "请识别图片内容".to_string()
+        crate::prompts::runtime::IMAGE_ONLY_REQUEST.to_string()
     } else {
         raw.to_string()
     };
     if find_mention(ui, &text).is_some_and(|hit| mention_body(&text, hit.start, hit.end).is_empty())
     {
-        text.push_str(" 请识别图片内容");
+        text.push(' ');
+        text.push_str(crate::prompts::runtime::IMAGE_ONLY_REQUEST);
     }
     let runner = match agent_route(ui, &text) {
         Some(AgentRoute::Bad(e)) => {

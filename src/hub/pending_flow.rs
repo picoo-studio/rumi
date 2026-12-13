@@ -163,11 +163,8 @@ impl Inner {
                 status: rumi_core::protocol::StepStatus::Pending,
                 ..Default::default()
             }],
-            acceptance: vec![format!(
-                "按被选答案「{}」做完，结论带落点（文件/提交/卡号）",
-                picked.label
-            )],
-            no_go: vec!["不要按长度或关键词猜指代：指代只认卡里的原问题与被选答案".into()],
+            acceptance: vec![crate::prompts::task::pending_answer_acceptance(&picked.label)],
+            no_go: vec![crate::prompts::task::PENDING_ANSWER_NO_GO.into()],
             ..Default::default()
         };
         if let Err(error) = task::save(&self.data, &record) {

@@ -418,7 +418,7 @@ async fn classify(config: &local_model::ChatConfig, text: &str) -> &'static str 
         return "skipped: gateway is not a loopback IP";
     }
     let messages = json!([
-        {"role":"system","content":"Classify the user request. Reply with exactly one JSON string: \"answer\", \"read\", \"task\", or \"clarify\". Read means an explicit read-only lookup. Task means an action that needs execution."},
+        {"role":"system","content":crate::prompts::system::SESSION_ROUTE_SHADOW},
         {"role":"user","content":text}
     ]);
     match tokio::time::timeout(

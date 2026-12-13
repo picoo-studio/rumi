@@ -1,3 +1,27 @@
+pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
+
+pub(crate) fn link_mcp_hint(domain: &str, capabilities: &[String], node_id: &str) -> String {
+    format!(
+        "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，参数填写 nodeId={}；若读取失败，须回报 MCP 返回的错误码。",
+        domain,
+        capabilities.join(" / "),
+        node_id
+    )
+}
+
+pub(crate) fn task_result_history_line(task_id: &str, title: &str, text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    format!(
+        "任务 {task_id}「{}」有结果：{}（全文在该任务里，追问请在 Ruminations 选中该任务）",
+        crate::clip_head(title.trim(), 40),
+        crate::clip_head(first, 80)
+    )
+}
+
 pub(crate) fn write_denial(card_id: &str) -> String {
     format!("写入权已转任务 {card_id}（这一轮让位后只读），改文件请在 {card_id} 里继续")
 }

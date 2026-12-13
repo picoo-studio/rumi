@@ -1357,7 +1357,7 @@ impl Inner {
                     return name.to_string();
                 }
                 let text = if text.trim().is_empty() {
-                    "请识别图片内容".to_string()
+                    crate::prompts::runtime::IMAGE_ONLY_REQUEST.to_string()
                 } else {
                     text
                 };

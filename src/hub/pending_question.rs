@@ -269,10 +269,7 @@ pub(crate) fn interpret(reply: &str, options: &[PendingOption]) -> Option<usize>
 
 /// 卡片正文：原问题、选项、你回的那句、被选答案，四样齐全才能脱离对话执行。
 pub(crate) fn card_body(record: &PendingQuestion, reply: &str, picked: &PendingOption) -> String {
-    let mut body = String::new();
-    body.push_str(
-        "【按待答记录转任务】对话里这句回复本身不带上下文，这里按落盘的待答记录解释指代。\n\n",
-    );
+    let mut body = crate::prompts::task::PENDING_ANSWER_INTRO.to_string();
     body.push_str(&format!(
         "原问题（question_id {}，version {}）：\n",
         record.question_id, record.version
@@ -287,9 +284,7 @@ pub(crate) fn card_body(record: &PendingQuestion, reply: &str, picked: &PendingO
         crate::clip_head(reply.trim(), 120)
     ));
     body.push_str(&format!("→ 被选答案：{}（{}）\n", picked.id, picked.label));
-    body.push_str("\n下一步：\n");
-    body.push_str("1. 按上面的被选答案执行，结论写在这张卡里，带落点（文件/提交/卡号）。\n");
-    body.push_str("2. 房间原对话不会自动带回：需要更多上下文时以上面的原问题为准。\n");
+    body.push_str(crate::prompts::task::PENDING_ANSWER_NEXT_STEPS);
     body
 }
 
