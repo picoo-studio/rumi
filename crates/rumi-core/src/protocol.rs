@@ -285,6 +285,19 @@ pub struct Device {
     pub deployment: Option<DeploymentState>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuminationTerm {
+    pub label: String,
+    pub source: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuminationLink {
+    pub label: String,
+    pub insight: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -318,6 +331,11 @@ pub enum ClientMsg {
         deployment: Option<DeploymentState>,
     },
     Tasks,
+    Ruminate {
+        id: String,
+        goal: String,
+        pair: Box<[RuminationTerm; 2]>,
+    },
     /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
     Note {
         id: String,
@@ -809,6 +827,10 @@ pub enum ServerMsg {
         result: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    RuminationResult {
+        id: String,
+        result: Result<RuminationLink, String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
     DeletedTasks {

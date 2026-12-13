@@ -146,6 +146,32 @@ fn note_sha256(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
+pub(crate) fn create_note_once(notes: &Path, name: &str, content: &str) -> Result<(), String> {
+    if !valid_name(name) {
+        return Err(name_error(name));
+    }
+    std::fs::create_dir_all(notes).map_err(|e| format!("创建笔记目录失败：{e}"))?;
+    let _lock = notes_lock(notes, false).map_err(|e| format!("获取笔记写锁失败：{e}"))?;
+    let path = notes.join(file_name(name));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let existing =
+                std::fs::read_to_string(&path).map_err(|e| format!("读取已有笔记失败：{e}"))?;
+            if existing == content {
+                return Ok(());
+            }
+            return Err("同名笔记已有不同内容，未覆盖".into());
+        }
+        Ok(_) => return Err("同名路径不是普通笔记，未覆盖".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("检查笔记路径失败：{e}")),
+    }
+    if notes_stats(notes).count >= MAX_NOTES {
+        return Err(format!("notes 已有 {MAX_NOTES} 篇，无法新建"));
+    }
+    write_note(notes, name, content).map(|_| ())
+}
+
 /// 写入（同名覆盖）。由上层持写锁。返回落盘绝对路径。
 fn write_note(notes: &Path, name: &str, content: &str) -> Result<PathBuf, String> {
     if !valid_name(name) {

@@ -68,6 +68,11 @@ pub(super) struct ReceiptReview {
 }
 
 pub(super) enum LocalJobEvent {
+    Rumination {
+        seat: String,
+        run: String,
+        reply: ServerMsg,
+    },
     SessionUpdate {
         job_id: String,
         summary: Option<String>,

@@ -49,6 +49,7 @@ mod markdown;
 mod notes;
 mod paint;
 mod progress;
+mod rumination;
 mod status;
 mod suggest;
 mod task_followup;
@@ -177,6 +178,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: progress::State::default(),
+        rumination: rumination::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
@@ -286,10 +288,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             let fetch_content = tasks::notes_detail_visible(&ui);
             notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
         }
-        let thinking = ui
-            .bubbles
-            .iter()
-            .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+        let thinking = ui.rumination.animating()
+            || ui
+                .bubbles
+                .iter()
+                .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         // 两个到点就重绘的 deadline 取最近的一个：term_links 的待确认回复、
         // 空闲 Ctrl-C 的待确认退出。
         let confirmation_wait = [
@@ -341,6 +344,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 continue;
             }
             _ = version_check.tick() => {
+                dirty |= ui.rumination.tick();
                 if !version_notified && crate::update::path_binary()
                     .is_some_and(|binary| crate::update::newer_binary(&binary, started))
                 {
@@ -900,6 +904,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 });
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
+                ui.rumination.disconnected();
                 if !ui.want_restart {
                     let up_for = up_at.take().map(|t| t.elapsed());
                     if reset_fail_streak(up_for) {

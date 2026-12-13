@@ -1433,6 +1433,9 @@ impl Inner {
                     ),
                 }
             }
+            ClientMsg::Ruminate { id, goal, pair } => {
+                self.ruminate(name, id, goal, *pair);
+            }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
@@ -2271,6 +2274,66 @@ impl Inner {
         }
     }
 
+    fn ruminate(
+        &mut self,
+        name: &str,
+        id: String,
+        goal: String,
+        pair: [rumi_core::protocol::RuminationTerm; 2],
+    ) {
+        if id.is_empty() || id.len() > 128 {
+            self.send_to(
+                name,
+                &ServerMsg::Err {
+                    message: "无效的碰撞请求 id".into(),
+                },
+            );
+            return;
+        }
+        let accepted = crate::ruminations::prompt(&goal, pair).and_then(|payload| {
+            if self.ruminations.contains_key(name) {
+                return Err("此连接已有一次碰撞在运行".into());
+            }
+            let host = super::types::HUB_CHAT_HOST;
+            if self.node_task_count(host) >= self.node_background_limit(host)? {
+                return Err("Hub 后台槽位已满，请稍后再碰撞".into());
+            }
+            Ok(payload)
+        });
+        let payload = match accepted {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.send_to(
+                    name,
+                    &ServerMsg::RuminationResult {
+                        id,
+                        result: Err(error),
+                    },
+                );
+                return;
+            }
+        };
+        let seat = name.to_string();
+        let run = rumi_core::protocol::nid();
+        let event_run = run.clone();
+        let events = self.local_job_tx.clone();
+        let data = self.data.clone();
+        let job = tokio::spawn(async move {
+            let result = crate::ruminations::collide(&data, &payload).await;
+            if events
+                .send(super::types::LocalJobEvent::Rumination {
+                    seat,
+                    run: event_run,
+                    reply: ServerMsg::RuminationResult { id, result },
+                })
+                .is_err()
+            {
+                crate::log_err(&data, "思考云回复未送达：Hub 已退出");
+            }
+        });
+        self.ruminations.insert(name.to_string(), (run, job));
+    }
+
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
             ClientMsg::TaskEvent {
@@ -2284,6 +2347,7 @@ impl Inner {
                 self.submit_task_answer(name, &who, answer);
                 name.to_string()
             }
+
             ClientMsg::Note { id, action, args } => {
                 let result = self
                     .note_tool_local(crate::agent::tools::note::NoteToolRequest { action, args });
@@ -3064,6 +3128,7 @@ mod relay_record_tests {
             turn_chunk_seq: HashMap::new(),
             local_job_tx,
             local_job_cancels: HashMap::new(),
+            ruminations: HashMap::new(),
             followups: HashMap::new(),
             data: dir,
             seq: 1,
@@ -5835,6 +5900,75 @@ mod relay_record_tests {
             inner.room
         );
         let _ = std::fs::remove_dir_all(&inner.data);
+    }
+
+    #[tokio::test]
+    async fn rumination_uses_a_background_slot_and_replies_only_to_the_requesting_socket() {
+        use rumi_core::protocol::RuminationTerm;
+
+        let mut inner = scratch_inner("private-rumination");
+        let requester = super::super::outbox::Outbox::new();
+        let outsider = super::super::outbox::Outbox::new();
+        inner.clients.insert("smc".into(), requester.clone());
+        inner.clients.insert("other".into(), outsider.clone());
+        let (events, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        inner.local_job_tx = events;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let key = inner.data.join("test.key");
+        std::fs::write(&key, "mock-key").unwrap();
+        std::fs::write(
+            inner.data.join("llm.json"),
+            json!({"url":url,"key_file":key}).to_string(),
+        )
+        .unwrap();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 2);
+                assert!(body.get("tools").is_none());
+                let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(input["goal"], "用户授予的目标");
+                assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
+                axum::Json(json!({"choices":[{"message":{"content":"{\"label\":\"联结\",\"insight\":\"新想法\"}"}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        inner.on_client(
+            "smc",
+            ClientMsg::Ruminate {
+                id: "request".into(),
+                goal: "用户授予的目标".into(),
+                pair: Box::new(["甲", "乙"].map(|label| RuminationTerm {
+                    label: label.into(),
+                    source: "测试词典".into(),
+                    excerpt: "只传所选词材料".into(),
+                })),
+            },
+        );
+        assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 1);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        inner.on_local_job_event(event);
+        let message: ServerMsg = {
+            let queue = requester.inner.lock().unwrap();
+            serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
+        };
+        assert!(
+            matches!(message, ServerMsg::RuminationResult { id, result: Ok(link) } if id == "request" && link.label == "联结")
+        );
+        assert!(outsider.inner.lock().unwrap().q.is_empty());
+        assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
+        assert!(!inner.data.join("notes").exists());
+        assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
+        server.abort();
+        std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
     #[tokio::test]

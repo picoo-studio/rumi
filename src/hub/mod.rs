@@ -80,6 +80,7 @@ pub(super) struct Inner {
     turn_chunk_seq: HashMap<String, u64>,
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
+    ruminations: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
     /// 已让位的对话 job → 接管写入权的任务卡。同一轮只让位一次。
@@ -237,6 +238,7 @@ pub async fn start_hub(
         turn_chunk_seq: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
+        ruminations: HashMap::new(),
         followups: HashMap::new(),
         data,
         seq,

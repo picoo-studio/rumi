@@ -170,6 +170,7 @@ pub(super) fn handle_cmd(
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
+            "ruminate" => super::rumination::command(ui, arg),
             "tasks" => {
                 tasks::toggle(ui);
                 if !request_task_pages(net_tx) {
@@ -229,7 +230,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/hub 列候选或切 hub  /reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空"
+                    "/ruminate 云名 | 目标 打开思考云 · F6 返回云 · /hub 切 hub · /reload 重载 · /stop 停下 · /clear 清空"
                         .into()
                 };
             }

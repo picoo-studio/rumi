@@ -86,6 +86,7 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
+        ServerMsg::RuminationResult { id, result } => super::rumination::reply(ui, &id, result),
         receipt @ ServerMsg::AideSessionReceipt { .. } => {
             crate::client::execution::receive_aide_session_ack(&receipt);
         }

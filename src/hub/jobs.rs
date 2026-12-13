@@ -1066,6 +1066,17 @@ impl Inner {
 
     pub(super) fn on_local_job_event(&mut self, event: LocalJobEvent) {
         match event {
+            LocalJobEvent::Rumination { seat, run, reply } => {
+                if self
+                    .ruminations
+                    .get(&seat)
+                    .is_some_and(|(id, _)| id == &run)
+                {
+                    self.ruminations.remove(&seat);
+                    self.send_to(&seat, &reply);
+                    self.schedule();
+                }
+            }
             LocalJobEvent::SessionUpdate { job_id, summary } => {
                 self.publish_session_update(&job_id, summary);
             }

@@ -1602,7 +1602,7 @@ fn copilot_voice_key(voice: &str, opts: &Opts) -> String {
     }
 }
 
-fn gateway_error(error: ModelError) -> String {
+pub(crate) fn gateway_error(error: ModelError) -> String {
     match error {
         ModelError::GatewayTimedOut { .. } => "LLM 网关超时".into(),
         ModelError::HttpStatus(code) => format!("LLM 网关返回 HTTP {code}"),

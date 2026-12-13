@@ -15,6 +15,7 @@ mod links;
 mod notify;
 mod process_util;
 mod repo_policy;
+mod ruminations;
 mod security;
 mod task_ops;
 mod tls;

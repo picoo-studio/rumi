@@ -143,6 +143,16 @@ fn chat_input_active(ui: &UiState) -> bool {
 }
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
+    if ui.rumination.open {
+        match content {
+            Ok(clipboard::Content::Text(text)) => {
+                super::rumination::paste(&mut ui.rumination, &text)
+            }
+            Ok(clipboard::Content::Image(_)) => ui.toast = "思考云只接受文本词条".into(),
+            Err(error) => ui.toast = error,
+        }
+        return;
+    }
     if term_links::confirmation_pending(ui) {
         ui.toast = "请先按 Enter 确认或 Esc 取消".into();
         return;
@@ -293,6 +303,14 @@ pub(super) fn handle_key(
             false
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if ui.rumination.open {
+                super::rumination::key(&mut ui.rumination, key, net_tx);
+                return false;
+            }
+            if key.code == KeyCode::F(6) && key.modifiers.is_empty() {
+                super::rumination::command(ui, "");
+                return false;
+            }
             if is_ctrl_c(&key) {
                 match super::commands::request_stop(
                     ui,
@@ -332,6 +350,10 @@ pub(super) fn handle_key(
                 inflight,
                 &mut hist.one_shot,
             )
+        }
+        Event::Mouse(mouse) if ui.rumination.open => {
+            super::rumination::mouse(&mut ui.rumination, mouse);
+            false
         }
         Event::Mouse(_) if term_links::confirmation_pending(ui) => false,
         Event::Mouse(mouse) if super::progress::open(ui) => {
@@ -419,7 +441,8 @@ pub(super) fn handle_key(
         }
         Event::Resize(_, _) => false,
         Event::Paste(text)
-            if term_links::confirmation_pending(ui)
+            if ui.rumination.open
+                || term_links::confirmation_pending(ui)
                 || term_links::drawer_open(ui)
                 || super::progress::open(ui) =>
         {
