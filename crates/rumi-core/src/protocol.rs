@@ -924,7 +924,7 @@ pub enum ServerMsg {
     Sys {
         text: String,
         ts: u64,
-        /// 机器可识别标记：空＝人类/旧记录，`bot`＝bot 间通知，`dispatch`＝任务派发与建卡回报。
+        /// 机器可识别标记：空＝人类/旧记录，`executor`＝执行器通知，`dispatch`＝任务派发与建卡回报。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         tag: String,
         /// 有任务卡时填卡号。
@@ -972,10 +972,10 @@ pub enum ServerMsg {
         /// Where the other rumi turn is, if this job is the second slot.
         #[serde(default)]
         prior: String,
-        /// 执行器 bot 的职责正文（`bots/{bot}/duty.md`）。bot 没登记时为空。
+        /// 执行器职责正文；未登记时为空。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         duty: String,
-        /// 执行器 bot 的规则范围；空时使用运行配置或执行器名。
+        /// 执行器规则范围；空时使用运行配置或执行器名。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         rules_scope: String,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -1810,7 +1810,7 @@ pub enum Hist {
     Sys {
         text: String,
         ts: u64,
-        /// 机器可识别标记：空＝人类/旧记录，`bot`＝bot 间通知，`dispatch`＝任务派发与建卡回报。
+        /// 机器可识别标记：空＝人类/旧记录，`executor`＝执行器通知，`dispatch`＝任务派发与建卡回报。
         #[serde(default, skip_serializing_if = "String::is_empty")]
         tag: String,
         /// 有任务卡时填卡号。
@@ -1857,7 +1857,7 @@ pub enum Hist {
 }
 
 /// 历史条目上的机器可识别标记。空串＝人类发言或旧记录。
-pub const TAG_BOT: &str = "bot";
+pub const TAG_EXECUTOR: &str = "executor";
 pub const TAG_SESSION_UPDATE: &str = "session_update";
 pub const TAG_TASK_STATUS: &str = "task_status";
 /// 任务派发与建卡回报。
@@ -2039,7 +2039,7 @@ pub fn valid_name(name: &str) -> bool {
     !is_rumi(name) && (1..=24).contains(&n) && !name.chars().any(|c| c.is_whitespace() || c == '/')
 }
 
-/// Name a task can be assigned to: rumi (or an alias) or any valid peer/bot name.
+/// Name a task can be assigned to: rumi (or an alias) or any valid executor name.
 pub fn valid_runner(name: &str) -> bool {
     is_rumi(name) || valid_name(name)
 }

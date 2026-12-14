@@ -21,7 +21,7 @@ pub(super) struct Bubble {
     pub(super) status: String,
     pub(super) phase: Phase,
     pub(super) ts: u64,
-    /// 机器可识别标记：空＝人类/旧记录，`bot`＝bot 间通知，`dispatch`＝任务派发与建卡回报。
+    /// 机器可识别标记：空＝人类/旧记录，`executor`＝执行器通知，`dispatch`＝任务派发与建卡回报。
     pub(super) tag: String,
     /// 有任务卡时的卡号；折叠行的卡号从这里来。
     pub(super) task_id: String,

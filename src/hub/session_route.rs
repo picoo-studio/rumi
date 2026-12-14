@@ -8,7 +8,7 @@ use rig_tools::workspace::{Local, Workspace};
 use rumi_core::protocol::Scope;
 use serde_json::json;
 
-use crate::agent::tools::executor_read::{self, ExecutorTask, TaskLookup};
+use crate::agent::tools::task_read::{self, ExecutorTask, TaskLookup};
 use crate::ledger::task::TaskRecord;
 
 const COMMAND_PREFIX: &str = "!rumi ";
@@ -70,12 +70,12 @@ impl Direct<'_> {
         workspace: &Path,
     ) -> Result<String, String> {
         let access = || {
-            executor_read::Access::for_session(scope, asker)
+            task_read::Access::for_session(scope, asker)
                 .map(|access| access.with_task_lookup(task_lookup))
                 .ok_or("会话身份不可用，未读取")
         };
         match self {
-            Self::Task(id) => Ok(render_task(&executor_read::read_session_task(
+            Self::Task(id) => Ok(render_task(&task_read::read_session_task(
                 data,
                 &access()?,
                 id,
@@ -95,7 +95,7 @@ impl Direct<'_> {
                 if scope != Scope::Dm || !grants.workspace_owner {
                     return Err("只读脚本仅可由工作空间主人在私信中查询".into());
                 }
-                executor_read::ensure_session_read_allowed(data)?;
+                task_read::ensure_session_read_allowed(data)?;
                 crate::integrations::read_script::run(data, name).await
             }
             Self::Invalid => Err("未知命令或参数格式错误。\n\n\
@@ -175,7 +175,7 @@ pub(super) fn visible_executor_tasks(
 ) -> Vec<ExecutorTask> {
     use rumi_core::protocol::{device_agent_parts, RUMI};
 
-    let Some(access) = executor_read::Access::for_session(scope, asker) else {
+    let Some(access) = task_read::Access::for_session(scope, asker) else {
         return Vec::new();
     };
     let qualified = channel.and_then(device_agent_parts);

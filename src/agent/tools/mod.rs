@@ -7,8 +7,8 @@
 //! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
 //! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
 
-pub(crate) mod bot;
-pub(crate) mod executor_read;
+pub(crate) mod executor;
+pub(crate) mod task_read;
 pub(crate) mod list;
 pub(crate) mod note;
 pub(crate) mod plan;
@@ -108,7 +108,6 @@ impl Registry {
 
 fn core_builtin() -> Registry {
     let mut reg = Registry::new();
-    reg.register(bot::Bot);
     reg.register(task::Task);
     reg.register(plan::Plan);
     reg.register(note::Note);
@@ -122,7 +121,7 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
 const CODING_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "search", "list", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
-    if CODING_TOOL_NAMES.contains(&name) || name == executor_read::NAME {
+    if CODING_TOOL_NAMES.contains(&name) || name == executor::NAME {
         return true;
     }
     let reg = core_builtin();
@@ -144,17 +143,21 @@ pub(crate) fn advertised_rig_for_session(
         opts.task_id.as_deref(),
         opts.source_job_id.as_deref(),
     );
-    if let Some(access) =
-        executor_read::Access::for_turn(opts).filter(|_| policy.allow(executor_read::NAME))
-    {
-        tools.push(executor_read::rig(access));
+    if let Some(access) = task_read::Access::for_turn(opts) {
+        if policy.allow(executor::NAME) {
+            tools.push(executor::rig(access.online_executors().map(<[_]>::to_vec)));
+        }
+        if policy.allow(task_read::NAME) {
+            tools.retain(|tool| tool.name().as_str() != task_read::NAME);
+            tools.push(task_read::rig(access, opts.task_id.clone()));
+        }
     }
     tools
 }
 
 #[cfg(test)]
 #[test]
-fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
+fn task_reads_are_only_advertised_in_permitted_interactive_turns() {
     use crate::security::perm::Policy;
     let mut opts = crate::agent::llm::Opts::for_test();
     opts.asker = "alice".into();
@@ -163,7 +166,7 @@ fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
     let advertised = |opts: &crate::agent::llm::Opts, policy: &Policy| {
         advertised_rig_for_session(opts, ShellTimeoutSettings::default(), policy)
             .iter()
-            .any(|tool| tool.name().as_str() == executor_read::NAME)
+            .any(|tool| tool.name().as_str() == executor::NAME)
     };
     let deny = Policy::AllowList {
         patterns: vec!["rumi_task".into()],
@@ -177,13 +180,13 @@ fn executor_reads_are_only_advertised_in_permitted_interactive_turns() {
         assert!(advertised(&opts, &allow));
         assert!(!advertised(&opts, &deny));
     }
-    for kind in ["bot", "continue", crate::agent::llm::RECEIPT_REVIEW] {
+    for kind in ["workspace", "continue", crate::agent::llm::RECEIPT_REVIEW] {
         opts.kind = kind;
         assert!(!advertised(&opts, &Policy::AllowAll));
     }
     assert!(!advertised_for(&Policy::AllowAll)
         .iter()
-        .any(|tool| tool["name"] == executor_read::NAME));
+        .any(|tool| tool["name"] == executor::NAME));
 }
 
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
@@ -260,7 +263,7 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
         names(crate::agent::llm::RECEIPT_REVIEW, &all),
         ["list", "read", "search"].map(str::to_string).into()
     );
-    let task = names("bot", &all);
+    let task = names("workspace", &all);
     assert!(task.contains("write") && task.contains("shell"));
 }
 
@@ -271,14 +274,14 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     let workerone = advertised_for(&policy);
     let rig = advertised_rig_for_session_with_policy(
         &policy,
-        "bot",
+        "workspace",
         true,
         Path::new("."),
         ShellTimeoutSettings::default(),
         None,
         None,
     );
-    let common = ["rumi_task", "rumi_note", "rumi_plan", "rumi_bot"];
+    let common = ["rumi_task", "rumi_note", "rumi_plan"];
     assert_eq!(workerone.len(), common.len());
     for name in common {
         assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
@@ -1130,7 +1133,7 @@ pub async fn handle_event(
     sid: &str,
     event: &Value,
     lane: Option<Lane>,
-    read_access: Option<&executor_read::Access>,
+    read_access: Option<&task_read::Access>,
 ) -> Result<Option<Value>, String> {
     if event.get("type").and_then(Value::as_str) != Some("external_tool.requested") {
         return Ok(None);
@@ -1150,8 +1153,13 @@ pub async fn handle_event(
         .filter(|name| !name.is_empty())
         .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-    let reply = if let Some(access) = read_access.filter(|_| name == executor_read::NAME) {
-        match executor_read::call(access, &args).await {
+    let reply = if let Some(access) = read_access.filter(|_| name == executor::NAME) {
+        match executor::call_session(access.online_executors(), &args) {
+            Ok(value) => ToolReply::success(text_of(value)),
+            Err(error) => ToolReply::failure(error),
+        }
+    } else if let Some(access) = read_access.filter(|_| name == task_read::NAME && task_read::is_read(&args)) {
+        match task_read::call(access, &args).await {
             Ok(value) => ToolReply::success(text_of(value)),
             Err(error) => ToolReply::failure(error),
         }
@@ -1185,7 +1193,7 @@ mod tool_description_budget_tests {
         ("rumi_task", 77, 88),
         ("rumi_plan", 160, 176),
         ("rumi_note", 271, 288),
-        ("rumi_bot", 256, 272),
+        ("rumi_executor", 256, 272),
         ("list", 164, 176),
     ];
 
@@ -1196,7 +1204,7 @@ mod tool_description_budget_tests {
             ("rumi_task", task::Task.description().len()),
             ("rumi_plan", plan::Plan.description().len()),
             ("rumi_note", note::Note.description().len()),
-            ("rumi_bot", bot::Bot.description().len()),
+            ("rumi_executor", executor::Executor.description().len()),
             ("list", list::BoundedList::default().description().len()),
         ]
     }

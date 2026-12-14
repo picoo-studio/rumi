@@ -13,15 +13,15 @@ pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
     }
 }
 
-pub(crate) fn prompt_for(bot: &str, scope: String, duty: Option<String>) -> (String, String) {
-    let bot = bot.trim();
-    if bot.is_empty() {
+pub(crate) fn prompt_for(executor: &str, scope: String, duty: Option<String>) -> (String, String) {
+    let executor = executor.trim();
+    if executor.is_empty() {
         return (String::new(), String::new());
     }
     if let Some(duty) = duty {
         return (duty, scope);
     }
-    if rumi_core::protocol::is_rumi(bot) {
+    if rumi_core::protocol::is_rumi(executor) {
         return (EMBEDDED_RUMI_DUTY.to_string(), scope);
     }
     (String::new(), scope)

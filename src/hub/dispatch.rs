@@ -9,6 +9,16 @@ const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const OFFLINE_QUEUE_REROUTE_MS_DEFAULT: u64 = 60_000;
 const OFFLINE_QUEUE_REROUTE_ENV: &str = "RUMI_OFFLINE_QUEUE_REROUTE_MS";
 
+fn room_mention(text: &str) -> Option<(&str, &str)> {
+    let address = text.trim_start().strip_prefix('@')?;
+    let separator = |c: char| c.is_whitespace() || "，。！？、,!?:：;；".contains(c);
+    let end = address.find(separator).unwrap_or(address.len());
+    Some((
+        &address[..end],
+        address[end..].trim_start_matches(separator),
+    ))
+}
+
 #[derive(Deserialize)]
 struct TurnChunkMeta {
     seq: u64,
@@ -48,7 +58,7 @@ impl Inner {
                         .is_some_and(|target| valid_name(target))
                 })
             {
-                return Some("显式 @ 指定 bot，不改派");
+                return Some("显式 @ 指定执行器，不改派");
             }
             if self.identity_server_hint(text).is_some()
                 || super::link_mcp::detect(&self.data, text).is_some_and(|binding| {
@@ -1471,7 +1481,19 @@ impl Inner {
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let (runner, fallback_reason) = if ask {
-                    if let Some(explicit) = raw.as_deref() {
+                    if room_mention(&text).is_some() {
+                        match self.explicit_runner_hint_from_text(&text) {
+                            Ok(Some(runner)) => (runner, None),
+                            Ok(None) => {
+                                self.reject_chat(name, &id, "请写明 @执行器 名称".into());
+                                return name.to_string();
+                            }
+                            Err(message) => {
+                                self.reject_chat(name, &id, message);
+                                return name.to_string();
+                            }
+                        }
+                    } else if let Some(explicit) = raw.as_deref() {
                         match self.resolve_runner_for_resources(Some(explicit), &[]) {
                             Ok(runner) => (runner, None),
                             Err(message) => {
@@ -1493,6 +1515,13 @@ impl Inner {
                 } else {
                     (raw.unwrap_or_default(), None)
                 };
+                let direct_request = room_mention(&text)
+                    .filter(|(target, _)| ask && !rumi_core::protocol::is_rumi(target))
+                    .map(|(_, body)| body);
+                if direct_request.is_some_and(str::is_empty) {
+                    self.reject_chat(name, &id, "请在 @执行器 后写明指令".into());
+                    return name.to_string();
+                }
                 if ask
                     && legacy_replay.is_some()
                     && !id.starts_with("chat-v1-")
@@ -1572,8 +1601,10 @@ impl Inner {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
                     flags.submission_id = id.clone();
-                    flags.chat = true;
-                    self.assign(&runner, Scope::Room, &who, None, text, flags)
+                    flags.chat = direct_request.is_none();
+                    flags.task = direct_request.is_some();
+                    let request = direct_request.unwrap_or(&text).to_owned();
+                    self.assign(&runner, Scope::Room, &who, None, request, flags)
                 } else {
                     None
                 };
@@ -2220,23 +2251,17 @@ impl Inner {
     }
 
     fn explicit_runner_hint_from_text(&self, text: &str) -> Result<Option<String>, String> {
-        let Some(address) = text.trim_start().strip_prefix('@') else {
+        let Some((token, _)) = room_mention(text) else {
             return Ok(None);
         };
-        let separator = |c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c);
-        let token = address
-            .split(separator)
-            .next()
-            .map(str::trim)
-            .unwrap_or_default();
         if token.is_empty() {
             return Ok(None);
         }
         if token.contains('/') {
-            return Err("@ 目标暂只支持 bot 名，不支持设备/路径目标".into());
+            return Err("@ 目标须使用执行器名，不支持设备/路径目标".into());
         }
         if !rumi_core::protocol::valid_runner(token) {
-            return Err("@ 目标须为有效 bot 名（1-24，不能含空白或 /）".into());
+            return Err("@ 目标须为有效执行器名（1-24，不能含空白或 /）".into());
         }
         let candidate = if rumi_core::protocol::is_rumi(token) {
             RUMI.to_string()

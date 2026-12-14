@@ -3,7 +3,7 @@
 use super::*;
 use crate::ledger;
 
-/// Shown when a task's assignee is an archived / deleted bot and work cannot start.
+/// Shown when a task's assignee is an archived executor and work cannot start.
 pub const RETIRED_ADAPTER: &str =
     "旧版执行适配器已退出，未启动任务；请用独立执行器新建任务，原回执保留";
 

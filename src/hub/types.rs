@@ -85,7 +85,7 @@ pub(super) enum LocalJobEvent {
     ExecutorTasks {
         job_id: String,
         channel: Option<String>,
-        reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::executor_read::ExecutorTask>>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::task_read::ExecutorTask>>,
     },
     Prog {
         job_id: String,

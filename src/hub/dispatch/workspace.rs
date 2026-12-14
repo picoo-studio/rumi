@@ -219,7 +219,7 @@ impl Inner {
     ) -> Result<String, String> {
         let runner = runner.trim();
         if runner.is_empty() {
-            return Err("create 缺 assignee_bot：请显式指定执行器；本次未建卡".into());
+            return Err("create 缺 assignee：请显式指定执行器；本次未建卡".into());
         }
         self.resolve_runner_for_resources(Some(runner), resources)
     }

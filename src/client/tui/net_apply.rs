@@ -292,9 +292,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 bubble.task_id = task_id;
                 return;
             }
-            // 人说的话不按正文前缀归类；旧记录里来源不是人名的，才算 bot 间通知。
+            // 人说的话不按正文前缀归类；旧记录里来源不是人名的，才算 执行器通知。
             let tag = if tag.is_empty() && !rumi_core::protocol::valid_name(&from) {
-                rumi_core::protocol::TAG_BOT.to_string()
+                rumi_core::protocol::TAG_EXECUTOR.to_string()
             } else {
                 tag
             };

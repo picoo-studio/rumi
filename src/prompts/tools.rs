@@ -1,22 +1,10 @@
-pub(crate) mod bot {
-    pub(crate) const DESCRIPTION: &str =
-        "管理执行器身份：duty 写职责正文，rules_scope 定 R- 笔记归属。";
-    pub(crate) const NAME: &str = "bot 名";
-    pub(crate) const RULES_SCOPE: &str =
-        "执行器规则范围：注入同 scope 及全局 R- 笔记；空时使用运行配置或执行器名";
-    pub(crate) const DUTY: &str = "职责正文全文，落盘 bots/{bot}/duty.md";
-    pub(crate) const INCLUDE_ARCHIVED: &str = "是否包含已归档 bot";
-    pub(crate) const LIMIT: &str = "返回数量上限";
-}
-
-pub(crate) mod executor_read {
-    pub(crate) const DESCRIPTION: &str = "只读查证：board 查当前会话可见的任务账本；tasks 按执行器查在途任务；show 查卡的状态、历史或产物。不建卡、不触发执行。";
+pub(crate) mod task_read {
+    pub(crate) const DESCRIPTION: &str = "管理任务卡。board 查当前会话可见的账本；tasks 按执行器查在途任务；show 查单卡；create 派单；wait 等待；verify 验收。";
     pub(crate) const QUERY: &str = "仅 board；按卡号、标题或目标中的字面片段查候选，勿传整句问话";
     pub(crate) const STATUSES: &str =
         "仅 board；按账本状态筛选。未指定 query/statuses 时不列已完成和已取消的卡";
     pub(crate) const NEEDS_CONFIRMATION: &str = "仅 board；按是否有未答且未撤回的确认项筛选";
-    pub(crate) const CHANNEL: &str = "tasks/list 按执行器名或 owner/device/agent 筛选，省略列所有执行器";
-    pub(crate) const TASK_ID: &str = "show 必填；其余动作可按任务卡限定查询";
+    pub(crate) const CHANNEL: &str = "tasks 按执行器名或 owner/device/agent 筛选，省略列全部可见在途任务";
 }
 
 pub(crate) mod note {
@@ -47,10 +35,10 @@ pub(crate) mod task {
     pub(crate) const DESCRIPTION: &str = "建卡、查卡、等结果、验收。wait 超时不判失败、不重派。";
     pub(crate) const DETAIL: &str = "仅 show；省略返回摘要";
     pub(crate) const ACTION: &str =
-        "create: text/assignee_bot/dispatch/acceptance; others: task_id";
+        "create: text/assignee/dispatch/acceptance; others: task_id";
     pub(crate) const HANDOFF: &str = "只回卡号时 true";
     pub(crate) const AWAIT_RESULT: &str = "create 后等一次；不与 handoff 同用";
-    pub(crate) const ASSIGNEE_BOT: &str = "已注册执行器或已知设备目标";
+    pub(crate) const ASSIGNEE: &str = "已注册执行器或已知设备目标";
     pub(crate) const DEPENDS_ON: &str = "前置卡号";
     pub(crate) const OUTPUT_REFERENCE: &str =
         "worktree:相对路径；ledger:卡1,卡2 → 逐卡验收 ledger:卡1=状态,卡2=状态，非依赖";

@@ -79,14 +79,11 @@ impl Inner {
         Ok(())
     }
 
-    /// 按来源定会话记录的 tag：已配置的 bot 发的话算 bot 间通知，人留空。
+    /// 执行器发出的通知带机器标记，人工发言留空。
     /// 不能按 agent 席位判：TUI 自己也是 agent 席位连上来的，那样人的话会被当成通知折起来。
     pub(super) fn source_tag(&self, who: &str) -> &'static str {
-        if crate::agent::tools::bot::list_active_names(&self.data)
-            .iter()
-            .any(|bot| bot == who)
-        {
-            rumi_core::protocol::TAG_BOT
+        if crate::agent::tools::executor::is_registered_active(&self.data, who) {
+            rumi_core::protocol::TAG_EXECUTOR
         } else {
             ""
         }
@@ -352,10 +349,10 @@ fn normalize_disk(dir: &Path, disk: Disk) -> HistoryState {
     (room, dms, disk.contexts, disk.legacy_review_receipts)
 }
 
-/// 修旧数据：`bot` 标记按当前 bot 名册重算（以前按 agent 席位判，人说的话被误标），
+/// 旧的执行器通知标记按当前名册重算（早期按运行席位判定，可能误标人工消息）。
 /// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。
 fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
-    let mut bots = None;
+    let mut executors = None;
     let mut assignments = HashMap::new();
     for item in items {
         let Hist::Msg {
@@ -364,13 +361,15 @@ fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
         else {
             continue;
         };
-        if tag == rumi_core::protocol::TAG_BOT {
-            let active = bots.get_or_insert_with(|| {
-                crate::agent::tools::bot::list_active_names(dir)
+        if tag == "bot" {
+            let active = executors.get_or_insert_with(|| {
+                crate::agent::tools::executor::list_active_names(dir)
                     .into_iter()
                     .collect::<HashSet<_>>()
             });
-            if !active.contains(from.as_str()) {
+            if active.contains(from.as_str()) {
+                *tag = rumi_core::protocol::TAG_EXECUTOR.into();
+            } else {
                 tag.clear();
             }
         }
@@ -590,7 +589,7 @@ mod tests {
             ["live", "retired", "human"].map(|name| {
                 serde_json::json!({
                     "t": "msg", "id": name, "scope": scope, "from": name,
-                    "text": "message", "ts": 1, "tag": rumi_core::protocol::TAG_BOT,
+                    "text": "message", "ts": 1, "tag": "bot",
                 })
             })
         };
@@ -609,7 +608,7 @@ mod tests {
                     _ => panic!("expected a chat message"),
                 })
                 .collect();
-            assert_eq!(tags, [rumi_core::protocol::TAG_BOT, "", ""]);
+            assert_eq!(tags, [rumi_core::protocol::TAG_EXECUTOR, "", ""]);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -20,7 +20,7 @@
 | `log/archive/<date>/` | `src/ledger/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | **无上限增长**，无 TTL | 可删（已校验副本） |
 | `error.log` | `src/lib.rs:37-52` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`（`prune.rs:11`、`:221-240`） | 可删 |
 | `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
-| `log/bot/` | `src/agent/tools/bot.rs:574-588` | 按 bot 与消息数增长，无轮转 | 需保留（用了 bot 才存在） |
+| `executors/` | `src/agent/tools/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |
 | `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
 | `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
@@ -55,7 +55,7 @@
 | `notes-migration/` | 32,768 | 3 |
 | `archive/`、`runtime/` | 各 8,192 | 1、2 |
 | `hub-tunnel/`、`secrets/` | 各 4,096 | 各 1 |
-| `bots/`、`spool/` | 0 | 0（仓库默认职责在 `src/prompts/duties/`） |
+| `executors/`、`spool/` | 0 | 0（仓库默认职责在 `src/prompts/duties/`） |
 
 `log/` 合计 **382,423,040 B（约 365 MiB）**：
 

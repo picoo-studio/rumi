@@ -119,7 +119,7 @@ fn apply_missing_assignee(data: &std::path::Path, task: &mut rumi_core::protocol
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return;
     }
-    if !crate::agent::tools::bot::is_archived_name(data, &task.runner) {
+    if !crate::agent::tools::executor::is_archived_name(data, &task.runner) {
         return;
     }
     let marker = crate::ledger::task::MISSING_ASSIGNEE;
@@ -987,7 +987,7 @@ impl Inner {
             can_edit: self.edit_granted(&asker, &runner),
             workspace_owner: self.is_workspace_owner(&asker),
         };
-        let executor_task_lookup: crate::agent::tools::executor_read::TaskLookup = {
+        let executor_task_lookup: crate::agent::tools::task_read::TaskLookup = {
             let event_tx = event_tx.clone();
             let job_id = id.clone();
             std::sync::Arc::new(move |channel| {
@@ -1015,6 +1015,7 @@ impl Inner {
             crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner)
         };
         let data = self.data.clone();
+        let online_executors = self.agents();
         tokio::spawn(async move {
             if let Some(route) = super::session_route::direct(&request_text).filter(|_| direct) {
                 use crate::agent::llm::Ev;
@@ -1156,7 +1157,7 @@ impl Inner {
                 .flatten();
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let (duty, rules_scope) = crate::agent::tools::bot::prompt_for(&data, RUMI);
+            let (duty, rules_scope) = crate::agent::tools::executor::prompt_for(&data, RUMI);
             let opts = crate::agent::llm::Opts {
                 command_only: false,
                 bin: crate::agent::llm::which_bin(),
@@ -1182,6 +1183,7 @@ impl Inner {
                 gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
                 executor_task_lookup: review.is_none().then_some(executor_task_lookup),
+                online_executors: Some(online_executors),
                 duty,
                 rules_scope,
             };
@@ -3824,7 +3826,7 @@ impl Inner {
                     let duty = if backend.name == RUMI {
                         None
                     } else {
-                        crate::agent::tools::bot::read_duty(&self.data, &backend.name)
+                        crate::agent::tools::executor::read_duty(&self.data, &backend.name)
                             .map(|body| crate::clip_head(&body, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
@@ -3879,7 +3881,7 @@ impl Inner {
             String::new()
         };
         let (duty, rules_scope) =
-            crate::agent::tools::bot::executor_prompt(&self.data, rumi, &voice, &runner)?;
+            crate::agent::tools::executor::executor_prompt(&self.data, rumi, &voice, &runner)?;
         Ok(Some((
             host,
             Some(ServerMsg::Job {

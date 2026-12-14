@@ -74,7 +74,7 @@ jobs = 4
 ```json
 {
   "permissions": {
-    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_plan", "rumi_bot"]
+    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_plan", "rumi_executor", "rumi_executor/manage"]
   }
 }
 ```
@@ -143,7 +143,7 @@ rumi runner
 `executors/<id>/`，生成 `executor.json`、`adapter.py` 和 `duty.md`，不覆盖现有实例，也不启动进程或接触服务。
 
 按 [Python 执行器规范](https://github.com/picoo-studio/rumi-executor-python) 实现 `execute`，
-先用合成输入验证；需要执行或交付时上线后用 `rumi send --to <id> …`。只读查询优先走实例同名的 MCP，
+先用合成输入验证；上线后用 `@<id> 指令` 或 `rumi send --to <id> …` 派单。只读查询走实例同名的 MCP，
 不必建卡。Rumi 内置定时不是外部执行器：在对话里创建定时，到点由 Hub 派单。
 
 ### 2.4 从旧配置迁移
@@ -397,7 +397,7 @@ rumi notify status                                 # 看最近投递结果
 | `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
 | `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
 | `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
-| `rule_notes_scope` | 空 ＝ 用执行器名 | bot 未设 `rules_scope` 时使用的规则范围 |
+| `rule_notes_scope` | 空 ＝ 用执行器名 | 实例未设 `rules_scope` 时使用的规则范围 |
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |
 
@@ -491,7 +491,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 `rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
 
-没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须显式指定已登记执行器或已知设备目标，回执会给出 `assignee_bot` 对应的实际目标；标题无需写执行器前缀。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
+没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须通过 `assignee` 显式指定已登记执行器或已知设备目标；标题无需写执行器前缀。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
 
 收到非 Rumi 执行器的有效回执后，Hub 对未验证、可定位交付物的只读验收项自动排一次独立复核。`worktree:.` 指本卡已登记的 worktree 根目录；相对产物路径一律从本卡 worktree 解析，不回退到主仓库。没有登记 worktree 的本地产物需给 Hub 能读取的绝对路径。形如「全仓搜索 `old_api` 零命中」的单一固定词检查，在会话放行 `search` 时由 Hub 用 Git 直接核对（含隐藏和忽略文件），不依赖模型。其他只读项仍需 Rig 和 `read` 或 `search` 回执。复核结果或不能复核的原因写回任务卡，不重跑原任务。
 
@@ -503,9 +503,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 ### 4.4 工作台工具
 
-外部执行器以任意有效 ID 作为 agent 接入 `rumi-core` 任务协议；在 Hub 本地运行的身份用 `rumi_bot create` 登记。定义保存在 `{data}/log/bot/bots.json`，职责可放在 `{data}/bots/<id>/duty.md`。Rumi 只初始化自身职责，不导入仓库目录里的执行器名单。
+外部执行器以实例 ID 接入 `rumi-core` 任务协议。实例定义在 `{data}/executors/<id>/executor.json`，职责由清单的 `duty` 指向同目录文件；未定义时默认读 `duty.md`。`rumi_executor list` 合并实例清单和当前会话开始时 Hub 的在线名单。日常只读与身份写入分权：`update`、`archive` 须另有 `rumi_executor/manage` 权限。
 
-Hub 本地登记的身份默认用 §3.4 的回合后端。管理员可在该身份的登记记录中设置 `"command":"worker-bin"`（PATH 裸名或绝对路径），让兼容 headless JSON-RPC 的命令直接执行、不回退到模型网关。它不是任意 shell 命令，也不由 `rumi_bot` 修改。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，正常在执行器中调用即可，不需要在 Hub 注册工具。
+管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
 
 链接不再按品牌自动选执行设备。需要按链接绑定 MCP 能力时，在 Hub 的 `{data}/link-mcp-routes.json` 显式配置，例如 `{"routes":[{"domains":["docs.example"],"capabilities":["document-reader*"],"path_marker":"items","query_parameter":"id"}]}`。路径规则取 `/items/` 后一段，无匹配时才读 `id` 查询参数；两项至少填一项。能力名精确匹配，末尾 `*` 才表示前缀。旧规则须改为这两个字段，未配置则不做链接路由；工具仍可按既有权限调用。
 
@@ -517,7 +517,7 @@ Hub 本地登记的身份默认用 §3.4 的回合后端。管理员可在该身
 | `rumi_executor` | 会话内只读查任务卡和各执行器的在途任务 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
-| `rumi_bot` | bot 身份、职责和规则范围 |
+| `rumi_executor` | 执行器名单、在线状态、职责和规则范围 |
 
 会话和任务的工具边界见下表。旧 `rumi_cron`、`rumi_reach` 不再注册；旧白名单可移除这两个名字，存量任务或定时定义中的旧调用说明不会自动改写。
 
@@ -536,7 +536,7 @@ Hub 本地登记的身份默认用 §3.4 的回合后端。管理员可在该身
 
 任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
 
-会话仍会压缩上下文，不再按时长自动转卡。需要执行时显式建卡；要换执行者就在原卡发 `/reassign`。旧自动复审不再派发，历史回执保留；补验走原卡。无界面执行工具协议使用 v3，不再处理 v2 `tool.call`。旧 `rumi_bot` 会话与消息不再读写，不删除存量文件。
+普通会话仍会压缩上下文，不再按时长自动转卡；房间开头 `@<执行器> 指令` 是显式派单。换执行者在原卡发 `/reassign`。旧自动复审不再派发，历史回执保留；补验走原卡。无界面执行工具协议使用 v3，不再处理 v2 `tool.call`。
 
 同一发起人、同一房间或私信、同一执行者的文本追问，优先插入当前 Rig 会话的下一次推理，不另起并行轮次。当前轮结束前未确认注入的追问合并续接一次；带图消息保留原图，等同一会话空闲后再执行。
 
@@ -574,7 +574,7 @@ Hub 本地登记的身份默认用 §3.4 的回合后端。管理员可在该身
 
 - Ruminations → Notes 按本机日期和最后修改时间筛选普通笔记：「活跃」是今天，「以前」是更早。规则和归档仍独立；`/` 搜索跨全部分类。
 - `rumi_note` 是**笔记与长期规则的唯一入口**，根固定 `{data}/notes/`，不越出笔记目录。
-- 不要写进 `rumi_bot` 的身份短字段或 `bots/{bot}/duty.md`（那是执行器提示词本体，不是笔记）。
+- 不要写进执行器身份的短字段或 `executors/<id>/duty.md`（那是执行器提示词本体，不是笔记）。
 - 四类前缀：`R-`（规则）、`P-`（进行中事项）、`A-`（长期结论）、`Archive-`（下线归档）。
 - `R-*.md` 每篇 ≤ 8KB，超了拆篇，不开续篇。
 

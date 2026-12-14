@@ -155,7 +155,8 @@ struct TaskArgs {
     #[serde(default)]
     receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     #[serde(default)]
-    assignee_bot: Option<String>,
+    #[serde(alias = "assignee_bot")]
+    assignee: Option<String>,
     /// 以下三个旧名不在 schema 里下发，只做兼容解析（老调用方仍能用）。
     #[serde(default)]
     runner: Option<String>,
@@ -249,7 +250,7 @@ impl Tool for Task {
                 "handoff":{"type":"boolean","description":prompt::HANDOFF},
                 "await_result":{"type":"boolean","description":prompt::AWAIT_RESULT},
                 "text":{"type":"string"},
-                "assignee_bot":{"type":"string","description":prompt::ASSIGNEE_BOT},
+                "assignee":{"type":"string","description":prompt::ASSIGNEE},
                 "depends_on":{"type":"array","items":{"type":"string"},"description":prompt::DEPENDS_ON},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
@@ -447,7 +448,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let text = require_create_text(&args)?;
             let acceptance = require_create_acceptance(&args)?;
             let dispatch = require_dispatch(&args)?;
-            let runner = resolve_assignee_bot(&args)?;
+            let runner = resolve_assignee(&args)?;
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
@@ -635,41 +636,41 @@ fn require_create_acceptance(args: &TaskArgs) -> Result<Vec<String>, String> {
     Ok(items)
 }
 
-fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
+fn resolve_assignee(args: &TaskArgs) -> Result<String, String> {
     let raw = args
-        .assignee_bot
+        .assignee
         .as_deref()
         .or(args.runner.as_deref())
         .unwrap_or_default()
         .trim()
         .to_string();
     if raw.is_empty() {
-        return Err("create 缺 assignee_bot：请显式指定执行器；本次未建卡".into());
+        return Err("create 缺 assignee：请显式指定执行器；本次未建卡".into());
     }
     if !(rumi_core::protocol::valid_runner(&raw)
         || rumi_core::protocol::is_device_agent_target(&raw))
     {
-        return Err("assignee_bot 非法（需执行器名称或 owner/device/agent 格式的设备目标）".into());
+        return Err("assignee 非法（需执行器名称或 owner/device/agent 格式的设备目标）".into());
     }
     Ok(raw)
 }
 
 fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
-    let bot = args
-        .assignee_bot
+    let executor = args
+        .assignee
         .as_deref()
         .or(args.reassign_to_bot.as_deref())
         .or(args.runner.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or("reassign 需要 assignee_bot")?
+        .ok_or("reassign 需要 assignee")?
         .to_string();
-    if !(rumi_core::protocol::valid_runner(&bot)
-        || rumi_core::protocol::is_device_agent_target(&bot))
+    if !(rumi_core::protocol::valid_runner(&executor)
+        || rumi_core::protocol::is_device_agent_target(&executor))
     {
-        return Err("assignee_bot 非法（需执行器名称或 owner/device/agent 格式的设备目标）".into());
+        return Err("assignee 非法（需执行器名称或 owner/device/agent 格式的设备目标）".into());
     }
-    Ok(bot)
+    Ok(executor)
 }
 
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {
@@ -1676,7 +1677,7 @@ mod tests {
         let mut create = json!({
             "action": "create",
             "text": "整理文件",
-            "assignee_bot": "workerone",
+            "assignee": "workerone",
             "acceptance": ["reports/orders.csv 首行是 id,name"],
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
@@ -1720,7 +1721,7 @@ mod tests {
         let args = json!({
             "action": "create",
             "text": title,
-            "assignee_bot": "workerone",
+            "assignee": "workerone",
             "acceptance": ["reports/orders.csv 首行是 id,name"],
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
@@ -1895,8 +1896,8 @@ mod tests {
         let Err(error) = prepare(&data, &args, None) else {
             panic!("未显式指定执行器，不应建卡");
         };
-        assert!(error.contains("缺 assignee_bot"));
-        args["assignee_bot"] = json!("workerone");
+        assert!(error.contains("缺 assignee"));
+        args["assignee"] = json!("workerone");
         assert!(matches!(
             prepare(&data, &args, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _))
@@ -1910,7 +1911,7 @@ mod tests {
         let data = temp_data("explicit-dispatch-adapter");
         let mut args = json!({
             "action": "create",
-            "assignee_bot": "test-executor",
+            "assignee": "test-executor",
             "text": "生成任务书",
             "acceptance": ["task.md 包含交付物清单"],
             "dispatch": {

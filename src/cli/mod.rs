@@ -65,7 +65,7 @@ fn removed_command(command: &str) -> Option<&'static str> {
         "jobs" | "log" => "rumi jobs/log 已移除；请改用 rumi_task 工具",
         "cron" => "rumi cron 已移除；请在对话中管理定时，或使用 rumi channel cron",
         "prefs" => "rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则",
-        "agent" => "rumi agent 已移除：执行器提示词挂在 bot 上，用 rumi_bot create/update 写 duty 与 rules_scope",
+        "agent" => "rumi agent 已移除：请用 /executor new 创建实例，使用 rumi_executor 管理职责",
         _ => return None,
     })
 }
@@ -818,15 +818,15 @@ rumi — 多客户端聊天室，驱动本机 LLM
 
 房间：聊天与会话
   Enter                发送；房间消息未写 @ 时交给 rumi
-  @名字 内容           发给指定对象；@rumi、@llm 为 @rumi 的别名
-  Tab                  补全 /命令、@名字；未起名时补全本机名
+  @执行器 内容         直接派单；@rumi（别名 @llm）仍是对话
+  Tab                  补全 /命令、@执行器；未起名时补全本机名
   /name [名字]         起名或改名，记住后下次直接进入
   /stop                停止当前执行并清空待执行队列
   /clear               清空当前会话，重开一列
   /help                显示房间命令提示
   /quit                退出客户端（别名 /q）
 
-  rumi 是唯一执行者，及其别名共用执行池；工具按修改授权和 permissions.json 放行。
+  /executor new ID [职责]  创建外部执行器骨架，不启动服务。
 
 房间：连接与更新
   /reconnect           手动重连

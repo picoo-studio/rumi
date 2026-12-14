@@ -2,8 +2,8 @@
 //!
 //! 职责单一：只管笔记（含日记）的写入、修改、改名、合并、删除、列表、读取。
 //! - 不碰其他路径：任意文件读写是工作区 `read`/`write`/`edit` 的职责；本工具的名字不允许含路径分隔符，无法穿越出 notes 根。
-//! - 这也是用户要求记下的规则或长期约定的入口；不要写进 rumi_bot 或某个 agent。
-//! - 可复用的知识一律进这里：bot 短身份文本有上限，超长拒写只会提示改用本工具。
+//! - 这也是用户要求记下的规则或长期约定的入口；不要写进 执行器职责。
+//! - 可复用的知识一律进这里：执行器短描述有上限，超长拒写只会提示改用本工具。
 //! - 不做任务状态：那是 `rumi_task` 的地盘。
 //! `write` 新建或整篇覆盖；`edit` 按原文精确替换一处；`rename` 整理名字；`merge` 多篇合成一篇；`delete` 删除不要的笔记；`get` 读全文；`list` 列目录。
 //! `rename`/`merge` 会同步其他笔记里对旧名的引用；`delete` 只列出仍引用它的笔记，不自动改。
@@ -58,7 +58,7 @@ const WARN_PROJECT_BYTES: usize = 5 * 1024;
 /// 目录总量软预算。
 const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 进程数据目录；hub 未 set 时按 env/HOME 解析（与 task/cron/bot 工具一致）。
+/// 进程数据目录；hub 未 set 时按 env/HOME 解析（与 任务与定时 工具一致）。
 pub(crate) fn notes_dir() -> PathBuf {
     crate::data_dir_or_default().join("notes")
 }

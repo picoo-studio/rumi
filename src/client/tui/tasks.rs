@@ -956,7 +956,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     Some(areas[2])
 }
 
-/// 后台 lane：定时、任务执行、agent 派发、bot 间 send。这些条目单独排在任务页，
+/// 后台 lane：定时、任务执行、agent 派发、执行器派单。这些条目单独排在任务页，
 /// 与用户消息触发的交互 lane 不共用一个会话。
 fn background_lane(task: &Task) -> bool {
     matches!(
@@ -1223,7 +1223,7 @@ fn assignee_is_missing(task: &Task) -> bool {
         return false;
     }
     task.result.contains(crate::ledger::task::MISSING_ASSIGNEE)
-        || crate::agent::tools::bot::is_archived_name(&crate::data_dir_or_default(), &task.runner)
+        || crate::agent::tools::executor::is_archived_name(&crate::data_dir_or_default(), &task.runner)
 }
 
 fn missing_assignee_label(task: &Task) -> Option<String> {
@@ -1232,7 +1232,7 @@ fn missing_assignee_label(task: &Task) -> Option<String> {
 
 fn reassign_candidates(ui: &UiState) -> Vec<String> {
     let mut names = vec![RUMI.to_string()];
-    names.extend(super::agents::configured_bots());
+    names.extend(super::agents::configured_executors());
     for device in &ui.devices {
         if device.device.trim().is_empty() {
             continue;
@@ -2383,11 +2383,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         live.as_deref(),
         &updated,
     );
-    // 其余字段压在完整标题下方：Bot／会话／缺指派／来自定时 与
+    // 其余字段压在完整标题下方：执行器／会话／缺指派／来自定时 与
     // task_view 产出的「优先级 · 上下文」并成一段顶部字段区。
     let mut top_fields: Vec<super::task_view::Detail> = Vec::new();
     if let Some(executor) = task_execution_label(ui, task) {
-        top_fields.push(super::task_view::Detail::Meta(format!("Bot：{executor}")));
+        top_fields.push(super::task_view::Detail::Meta(format!("执行器：{executor}")));
     }
     // 后台 lane 的条目用独立会话，不占聊天上下文，这里标出来。
     if background_lane(task) {

@@ -21,7 +21,7 @@ use crate::agent::model_gateway::{
     ChatConfig, GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
     GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
-use crate::agent::tools::executor_read;
+use crate::agent::tools::task_read;
 use crate::process_util::{is_executable_file, shell_quote};
 use crate::security::log_redaction::gateway_log;
 use rumi_core::protocol::{validate_images, Image, Line, Scope, STOPPED};
@@ -317,10 +317,11 @@ pub struct Opts {
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub task_id: Option<String>,
-    pub(crate) executor_task_lookup: Option<executor_read::TaskLookup>,
+    pub(crate) executor_task_lookup: Option<task_read::TaskLookup>,
+    pub(crate) online_executors: Option<Vec<String>>,
     /// Hub 按执行器选择的职责正文。
     pub duty: String,
-    /// 执行器 bot 的规则范围；空时用运行配置或当前执行器名。
+    /// 执行器规则范围；空时用运行配置或当前执行器名。
     pub rules_scope: String,
 }
 
@@ -349,6 +350,7 @@ impl Opts {
             gateway_diag: None,
             task_id: None,
             executor_task_lookup: None,
+            online_executors: None,
             duty: String::new(),
             rules_scope: String::new(),
         }
@@ -1973,7 +1975,7 @@ struct Rpc {
 struct SessionEvents {
     tx: mpsc::UnboundedSender<Value>,
     tool_lane: Option<crate::security::perm::Lane>,
-    read_access: Option<executor_read::Access>,
+    read_access: Option<task_read::Access>,
 }
 
 struct Unlisten<'a> {
@@ -2540,7 +2542,7 @@ fn rule_runtime_config() -> ChatConfig {
 
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
     let prompt = crate::prompts::system::attach_rules(rules, &opts.prompt);
-    let prompt = super::tools::bot::attach_duty(&opts.duty, &prompt);
+    let prompt = super::tools::executor::attach_duty(&opts.duty, &prompt);
     let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
@@ -2637,8 +2639,14 @@ fn turn_tool_params(
     } else {
         Vec::new()
     };
-    if executor_read::Access::for_turn(opts).is_some() && policy.allow(executor_read::NAME) {
-        tools.push(executor_read::definition());
+    if task_read::Access::for_turn(opts).is_some() {
+        if policy.allow(task_read::NAME) {
+            tools.retain(|tool| tool["name"] != task_read::NAME);
+            tools.push(task_read::definition());
+        }
+        if policy.allow(crate::agent::tools::executor::NAME) {
+            tools.push(crate::agent::tools::executor::definition());
+        }
     }
     with_local_tools(sid, &opts.cwd, headless_tools_enabled(opts), tools)
 }
@@ -2650,8 +2658,8 @@ fn worker_params(
     voice: Option<&str>,
 ) -> Result<Value, String> {
     let mut params = turn_params(sid, opts);
-    // plain=具名 worker；bot=rumi 工作区任务（hub 空 voice）。其余保留 CLI 默认。
-    if !matches!(opts.kind, "plain" | "bot") || !opts.allow_tools {
+    // plain=具名 worker；workspace=rumi 工作区任务（hub 空 voice）。其余保留 CLI 默认。
+    if !matches!(opts.kind, "plain" | "workspace") || !opts.allow_tools {
         return Ok(params);
     }
     let Some(dir) = dir else {
@@ -2725,7 +2733,7 @@ impl Rpc {
                 tool_lane: opts
                     .allow_tools
                     .then(|| crate::security::perm::Lane::for_turn(opts.kind)),
-                read_access: executor_read::Access::for_turn(opts),
+                read_access: task_read::Access::for_turn(opts),
             },
         );
         rx
@@ -3476,7 +3484,7 @@ mod tests {
         });
         opts.asker = "alice".into();
         opts.history_key = "room".into();
-        let access = executor_read::Access::for_turn(&opts).unwrap();
+        let access = task_read::Access::for_turn(&opts).unwrap();
         let denied = crate::security::perm::Policy::AllowList { patterns: vec![] };
         let allowed = crate::security::perm::Policy::AllowList {
             patterns: vec!["rumi_note".into(), "rumi_executor".into()],
@@ -3492,15 +3500,15 @@ mod tests {
                 params["availableTools"],
                 json!(["custom:rumi_note", "custom:rumi_executor"])
             );
-            assert_eq!(params["tools"][1], executor_read::definition());
+            assert_eq!(params["tools"][1], crate::agent::tools::executor::definition());
             assert_eq!(headless_mcp_config(&opts), None);
         }
         for (kind, allowed) in [("custom-tool", true), ("mcp", false), ("shell", false)] {
             let request =
-                json!({"data":{"permissionRequest":{"kind":kind,"toolName":executor_read::NAME}}});
+                json!({"data":{"permissionRequest":{"kind":kind,"toolName":task_read::NAME}}});
             assert_eq!(
                 crate::security::perm::custom_tool_name(&request),
-                allowed.then_some(executor_read::NAME)
+                allowed.then_some(task_read::NAME)
             );
         }
         let rejected = crate::agent::tools::handle_event("test", &request, None, Some(&access))
@@ -3514,7 +3522,7 @@ mod tests {
             crate::agent::tools::HEADLESS_TOOLS_DISABLED
         );
 
-        opts.kind = "bot";
+        opts.kind = "workspace";
         assert!(headless_tools_enabled(&opts));
         assert_eq!(headless_mcp_config(&opts), Some("configured MCP"));
         assert!(turn_params("test", &opts).get("availableTools").is_none());
@@ -3532,7 +3540,7 @@ mod tests {
         std::fs::write(&config, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
 
         let mut opts = Opts::for_test();
-        opts.kind = "bot";
+        opts.kind = "workspace";
         opts.allow_tools = true;
         let error = headless_permissions_preflight(&opts, Some(&dir)).unwrap_err();
         assert!(error.contains(crate::config::CONFIG_FILE), "{error}");
@@ -3753,9 +3761,9 @@ mod tests {
                 "foreground",
                 json!({"session": "fast", "background": "strong"}),
             ),
-            ("bot", json!({"session": "fast", "background": "strong"})),
+            ("workspace", json!({"session": "fast", "background": "strong"})),
             ("continue", json!({"background": "strong"})),
-            ("bot", json!({"session": "fast"})),
+            ("workspace", json!({"session": "fast"})),
         ] {
             let config = serde_json::from_value(json!({
                 "url": url, "model": "default", "key_file": key, "model_routing": routes

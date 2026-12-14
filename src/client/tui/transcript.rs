@@ -32,7 +32,7 @@ pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// 系统行为单行、灰字：进入、离开、改名、授权、断线、收到消息；完成通知前置绿色 ✓。
 /// 待决记录首行用黄色 ? 标记，续行保持原缩进。
 /// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
-/// 名字（含 rumi）可点。点了往输入框补 @名字，光标留在后面。
+/// 执行器名（含 rumi）可点。点了往输入框补 @执行器，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
 /// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
 const CLUSTER: u64 = 5 * 60 * 1000;
@@ -517,7 +517,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         }
     }
     if builder.is_empty() {
-        let empty = "  还没有话。回车发送，@名字 问对方。";
+        let empty = "  还没有话。回车发送，@执行器 派单。";
         let style = Style::default().fg(ui.palette.dim);
         builder.push(signature(|h| empty.hash(h)), move || Block {
             lines: vec![Line::from(Span::styled(empty, style))],

@@ -316,8 +316,7 @@ pub(super) fn handle_cmd(
                 ui.toast = msg;
                 restore_draft(ui, text);
             }
-            AgentRoute::Mine => send_chat(ui, text, net_tx, None),
-            AgentRoute::Peer(to) => send_chat(ui, text, net_tx, Some(&to)),
+            AgentRoute::Executor(to) => send_chat(ui, text, net_tx, Some(&to)),
             AgentRoute::Rumi => send_chat(ui, text, net_tx, Some(RUMI)),
         }
         return false;
@@ -391,7 +390,18 @@ fn send_chat(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     runner: Option<&str>,
 ) {
-    let wire = note_chat_payload(ui, text);
+    let wire = if let Some(executor) = runner.filter(|name| !rumi_core::protocol::is_rumi(name)) {
+        if let Some(hit) =
+            super::mentions::find_mention(ui, text).filter(|hit| hit.token == executor)
+        {
+            let body = mention_body(text, hit.start, hit.end);
+            format!("@{executor} {}", note_chat_payload(ui, &body))
+        } else {
+            note_chat_payload(ui, text)
+        }
+    } else {
+        note_chat_payload(ui, text)
+    };
     if queue_chat(ui, text, &wire, net_tx, runner) {
         tasks::note_chat_sent(ui, net_tx);
     }

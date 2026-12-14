@@ -3,11 +3,11 @@
 use super::*;
 
 impl Inner {
-    pub(super) fn is_defined_bot(&self, runner: &str) -> bool {
-        crate::agent::tools::bot::is_defined_executor(&self.data, runner)
+    pub(super) fn is_local_executor(&self, runner: &str) -> bool {
+        crate::agent::tools::executor::is_defined_executor(&self.data, runner)
     }
 
-    /// Defined bots can run locally; known device targets can wait for their seat.
+    /// Local executors can run here; registered remote executors can wait for their seat.
     /// Empty means "let the hub pick".
     pub(super) fn assignee_rejection(&self, runner: &str) -> Option<String> {
         let name = runner.trim();
@@ -17,27 +17,28 @@ impl Inner {
         if name.contains('/') {
             return self.resolve_qualified_runner(name).err();
         }
-        if rumi_core::protocol::valid_name(name)
-            && (self.is_defined_bot(name) || self.runner_host_unselected(name).is_some())
-        {
+        if self.assignee_missing(name) {
+            return Some(format!("执行器 {name} 已归档"));
+        }
+        if rumi_core::protocol::valid_name(name) && (crate::agent::tools::executor::is_registered_active(&self.data, name)
+            || self.runner_host_unselected(name).is_some()) {
             return None;
         }
-        let mut bots = crate::agent::tools::bot::list_active_names(&self.data);
-        bots.sort_unstable();
+        let executors = crate::agent::tools::executor::list_active_names(&self.data);
         Some(format!(
-            "无法指派给 {name}：未知执行器。可指派给 rumi、已定义的 bot（{}）或已知设备目标",
-            bots.join("、")
+            "无法指派给 {name}：未知执行器。可指派给 rumi、已登记的执行器（{}）或已知在线目标",
+            executors.join("、")
         ))
     }
 
-    /// True when the runner is a bot that has been archived, so the task cannot
+    /// True when the executor has been archived, so the task cannot
     /// wait for it to come back and must be reassigned.
     pub(super) fn assignee_missing(&self, runner: &str) -> bool {
         let name = runner.trim();
-        if name.is_empty() || rumi_core::protocol::is_rumi(name) || self.is_defined_bot(name) {
+        if name.is_empty() || rumi_core::protocol::is_rumi(name) {
             return false;
         }
-        crate::agent::tools::bot::is_archived_name(&self.data, name)
+        crate::agent::tools::executor::is_archived_name(&self.data, name)
     }
 
     pub(super) fn peers(&self) -> Vec<String> {
@@ -233,10 +234,13 @@ impl Inner {
         if runner.contains('/') {
             return self.qualified_host(runner).ok();
         }
+        if self.assignee_missing(runner) {
+            return None;
+        }
         if let Some(host) = self.runner_host_unselected(runner) {
             return Some(self.execution_host(host, rumi_core::protocol::is_rumi(runner)));
         }
-        if rumi_core::protocol::is_rumi(runner) || self.is_defined_bot(runner) {
+        if rumi_core::protocol::is_rumi(runner) || self.is_local_executor(runner) {
             return Some(HUB_CHAT_HOST.into());
         }
         None

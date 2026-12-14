@@ -58,6 +58,50 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
 }
 
 #[test]
+fn mention_addresses_the_registered_executor_and_writes_one_task() {
+    let mut hub = scratch_inner("direct-executor-mention");
+    hub.agents.insert("mock-executor".into());
+    hub.clients.insert("mock-executor".into(), Outbox::new());
+    let id = "chat-v1-test-epoch-1";
+    let send = || ClientMsg::Say {
+        text: "@mock-executor: 合成指令".into(),
+        ask: true,
+        runner: None,
+        id: id.into(),
+    };
+    hub.on_client("smc", send());
+    hub.on_client("smc", send());
+    let job = hub.jobs.values().next().unwrap();
+    assert_eq!(hub.jobs.len(), 1);
+    assert!(!job.chat);
+    assert_eq!(job.text, "合成指令");
+    assert_eq!(job.runner, "mock-executor");
+    let card = crate::ledger::task::load(&hub.data, &job.id).unwrap();
+    assert_eq!(card.runner, "mock-executor");
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-2", "@rumi 普通对话"));
+    assert!(hub.jobs.values().any(|job| job.runner == RUMI && job.chat));
+    for (id, archived) in [("offline", false), ("retired", true)] {
+        let dir = hub.data.join("executors").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("executor.json"),
+            serde_json::json!({"id": id, "archived": archived}).to_string(),
+        )
+        .unwrap();
+    }
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-3", "@offline 排队"));
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-4", "@retired 不派单"));
+    let queued = hub
+        .jobs
+        .values()
+        .find(|job| job.runner == "offline")
+        .unwrap();
+    assert!(matches!(queued.life, Life::Queued));
+    assert!(crate::ledger::task::load(&hub.data, &queued.id).is_some());
+    assert!(!hub.jobs.values().any(|job| job.runner == "retired"));
+}
+
+#[test]
 fn chat_replay_does_not_dispatch_again_after_history_rolls() {
     let mut inner = scratch_inner("chat-receipt-replay");
     let id = "chat-v1-test-epoch-1";
@@ -509,7 +553,7 @@ async fn direct_session_actions_return_from_the_hub_without_creating_a_card() {
     }
     std::fs::write(
         inner.data.join(crate::config::CONFIG_FILE),
-        r#"{"permissions":{"session":{"allow":["rumi_task"]}}}"#,
+        r#"{"permissions":{"session":{"allow":["rumi_executor"]}}}"#,
     )
     .unwrap();
     let id = inner
@@ -528,7 +572,7 @@ async fn direct_session_actions_return_from_the_hub_without_creating_a_card() {
     inner.launch(&id);
     let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
     assert_eq!(phase, Phase::Error);
-    assert!(text.contains("工具未获授权: rumi_executor"), "{text}");
+    assert!(text.contains("工具未获授权: rumi_task"), "{text}");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -1746,10 +1790,10 @@ fn restart_pauses_only_tasks_with_a_retired_adapter() {
 
 #[test]
 fn registered_executors_share_the_same_dispatch_and_archive_rules() {
-    use crate::{agent::tools::bot, ledger::task};
+    use crate::{agent::tools::executor, ledger::task};
 
     let mut inner = scratch_inner("registered-executors");
-    assert!(bot::list_active_names(&inner.data).is_empty());
+    assert!(executor::list_active_names(&inner.data).is_empty());
     let registry = inner.data.join("log/bot");
     std::fs::create_dir_all(&registry).unwrap();
     assert!(inner.resolve_runner(Some("worker-alpha")).is_err());

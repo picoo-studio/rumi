@@ -226,8 +226,7 @@ pub(super) fn submit_images(
             ui.toast = e;
             return false;
         }
-        Some(AgentRoute::Mine) => None,
-        Some(AgentRoute::Peer(peer)) => Some(peer),
+        Some(AgentRoute::Executor(executor)) => Some(executor),
         Some(AgentRoute::Rumi) | None => Some(RUMI.into()),
     };
     let id = super::activity::message_id(ui);
@@ -1002,7 +1001,9 @@ pub(super) fn click_name(ui: &mut UiState, col: u16, row: u16) {
     else {
         return;
     };
-    insert_mention(ui, &name);
+    if super::mentions::executor_names(ui).contains(&name) {
+        insert_mention(ui, &name);
+    }
 }
 
 pub(super) fn insert_mention(ui: &mut UiState, name: &str) {

@@ -27,7 +27,7 @@ pub(super) struct JobReq {
     pub(super) voice: String,
     /// Hub 按执行器选择的职责正文。
     pub(super) duty: String,
-    /// 执行器 bot 的规则范围；空时用运行配置或当前执行器名。
+    /// 执行器规则范围；空时用运行配置或当前执行器名。
     pub(super) rules_scope: String,
     pub(super) chat: bool,
     pub(super) task: bool,
@@ -51,7 +51,7 @@ impl JobReq {
         &self,
         data: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>, String> {
-        crate::agent::tools::bot::execution_command(data, &self.voice)
+        crate::agent::tools::executor::execution_command(data, &self.voice)
     }
 
     pub(super) fn from_server(msg: ServerMsg, name: &str) -> Option<Self> {
@@ -568,7 +568,7 @@ pub(super) async fn bot_turn(
         } else if chat {
             "chat"
         } else {
-            "bot"
+            "workspace"
         },
         rec,
     );
@@ -704,6 +704,7 @@ pub(super) fn packed(
         gateway_diag: None,
         task_id: None,
         executor_task_lookup: None,
+        online_executors: None,
         duty: String::new(),
         rules_scope: String::new(),
     }

@@ -65,11 +65,11 @@ pub(super) fn hits_for(ui: &UiState, slot: &Slot) -> Vec<Hit> {
             end,
             bare,
         } => {
-            let mut hits = peer_hits(ui, typed, *start, *end, !bare);
-            if !bare {
-                hits.extend(agent_hits(ui, typed, *start, *end));
+            if *bare {
+                peer_hits(ui, typed, *start, *end, false)
+            } else {
+                agent_hits(ui, typed, *start, *end)
             }
-            hits
         }
         Slot::Name { typed, start, end } => name_arg_hits(ui, typed, *start, *end),
         Slot::Hash { typed, start, end } => hash_hits(ui, typed, *start, *end),
@@ -205,12 +205,8 @@ pub(super) fn naming_arg(input: &str) -> bool {
     matches!(cmd, "/名称" | "/name")
 }
 
-pub(super) fn agent_hits(_ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
-    let mut names = vec![RUMI.to_string()];
-    names.extend(super::agents::configured_bots());
-    names.sort();
-    names.dedup();
-    names
+pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
+    super::mentions::executor_names(ui)
         .into_iter()
         .filter(|name| name.starts_with(typed))
         .map(|name| Hit {

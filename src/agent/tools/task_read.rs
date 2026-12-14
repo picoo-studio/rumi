@@ -5,16 +5,17 @@ use std::{collections::BTreeMap, path::Path};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::Tool;
 use crate::ledger::{
     control::pending_confirmation,
     task::{self, TaskRecord, TaskStatus},
 };
-use crate::prompts::tools::executor_read as prompt;
+use crate::prompts::tools::task_read as prompt;
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
 pub(crate) use tasks::{ExecutorTask, TaskLookup};
 
-pub(crate) const NAME: &str = "rumi_executor";
+pub(crate) const NAME: &str = "rumi_task";
 const DENIED: &str = "任务不存在，或当前会话无权读取";
 
 #[derive(Clone)]
@@ -22,6 +23,7 @@ pub(crate) struct Access {
     asker: String,
     room: bool,
     task_lookup: Option<TaskLookup>,
+    online_executors: Option<Vec<String>>,
 }
 
 impl Access {
@@ -35,8 +37,11 @@ impl Access {
             key if key.starts_with("dm-") => rumi_core::protocol::Scope::Dm,
             _ => return None,
         };
-        Self::for_session(scope, &opts.asker)
-            .map(|access| access.with_task_lookup(opts.executor_task_lookup.clone()))
+        Self::for_session(scope, &opts.asker).map(|mut access| {
+            access.task_lookup = opts.executor_task_lookup.clone();
+            access.online_executors = opts.online_executors.clone();
+            access
+        })
     }
 
     pub(crate) fn for_session(scope: rumi_core::protocol::Scope, asker: &str) -> Option<Self> {
@@ -44,7 +49,12 @@ impl Access {
             asker: asker.into(),
             room: scope == rumi_core::protocol::Scope::Room,
             task_lookup: None,
+            online_executors: None,
         })
+    }
+
+    pub(super) fn online_executors(&self) -> Option<&[String]> {
+        self.online_executors.as_deref()
     }
 
     pub(crate) fn with_task_lookup(mut self, lookup: Option<TaskLookup>) -> Self {
@@ -106,27 +116,36 @@ fn default_list_size() -> u32 {
 }
 
 pub(crate) fn definition() -> Value {
-    json!({
-        "name": NAME,
-        "description": prompt::DESCRIPTION,
-        "parameters": {
-            "type": "object",
-            "required": ["action"],
-            "additionalProperties": false,
-            "properties": {
-                "action": {"type":"string", "enum":["board", "show", "tasks", "list"]},
+    let mut parameters = super::task::Task.parameters();
+    let properties = parameters["properties"]
+        .as_object_mut()
+        .expect("task properties");
+    let enum_values = properties
+        .get_mut("action")
+        .and_then(|action| action["enum"].as_array_mut())
+        .expect("task actions");
+    enum_values.extend(["board", "tasks"].map(|action| json!(action)));
+    let read = json!({
                 "query": {"type":"string", "description":prompt::QUERY},
                 "statuses": {"type":"array", "items":{"enum":["planned","queued","running","paused","blocked","done","failed","not_executed","cancelled"]}, "description":prompt::STATUSES},
                 "needs_confirmation": {"type":"boolean", "description":prompt::NEEDS_CONFIRMATION},
                 "channel": {"type":"string", "description":prompt::CHANNEL},
-                "task_id": {"type":"string", "description":prompt::TASK_ID},
-                "detail": super::task::show_detail_schema(),
-                "offset": {"type":"integer", "minimum":0},
                 "page": {"type":"integer", "minimum":1},
                 "size": {"type":"integer", "minimum":1, "maximum":100}
-            }
-        }
-    })
+    });
+    properties.extend(read.as_object().expect("read properties").clone());
+    json!({"name":NAME,"description":prompt::DESCRIPTION,"parameters":parameters})
+}
+
+pub(super) fn is_read(args: &Value) -> bool {
+    matches!(
+        args.get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("board" | "show" | "tasks" | "list")
+    )
 }
 
 pub(crate) async fn call(access: &Access, args: &Value) -> Result<Value, String> {
@@ -304,7 +323,7 @@ fn resolve_task_record(data: &Path, access: &Access, task_id: &str) -> Result<Ta
     .ok_or_else(|| DENIED.to_string())
 }
 
-pub(super) fn rig(access: Access) -> rig_core::tool::DynamicTool {
+pub(super) fn rig(access: Access, task_id: Option<String>) -> rig_core::tool::DynamicTool {
     use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 
     DynamicTool::new_with_context(
@@ -313,7 +332,18 @@ pub(super) fn rig(access: Access) -> rig_core::tool::DynamicTool {
         definition()["parameters"].clone(),
         move |_, args| {
             let access = access.clone();
+            let task_id = task_id.clone();
             Box::pin(async move {
+                if !is_read(&args) {
+                    let reply =
+                        super::invoke_builtin_async(NAME, &args, task_id.as_deref(), Lane::Session)
+                            .await;
+                    return if reply.result_type == "failure" {
+                        Err(ToolExecutionError::other(reply.text))
+                    } else {
+                        Ok(ToolOutput::text(reply.text))
+                    };
+                }
                 call(&access, &args)
                     .await
                     .map(|value| ToolOutput::text(value.to_string()))
@@ -491,7 +521,7 @@ mod tests {
         let access = Access::for_turn(&opts).unwrap();
         let list = json!({"action":"tasks","channel":"custom-runner"});
         let denied = Policy::AllowList {
-            patterns: vec!["rumi_task".into()],
+            patterns: vec!["rumi_executor".into()],
         };
         assert!(execute(&fixture.0, &denied, &access, &list)
             .await
@@ -558,6 +588,7 @@ mod tests {
             asker: "alice".into(),
             room: false,
             task_lookup: None,
+            online_executors: None,
         };
         let show = json!({"action":"show","task_id":record.id});
         for access in [
@@ -565,6 +596,7 @@ mod tests {
                 asker: "bob".into(),
                 room: false,
                 task_lookup: None,
+                online_executors: None,
             },
             Access {
                 room: true,
@@ -579,7 +611,7 @@ mod tests {
             );
         }
         let denied = Policy::AllowList {
-            patterns: vec!["rumi_task".into()],
+            patterns: vec!["rumi_executor".into()],
         };
         assert_eq!(
             execute(&fixture.0, &denied, &alice, &show)
@@ -649,6 +681,7 @@ mod tests {
             asker: "alice".into(),
             room: true,
             task_lookup: None,
+            online_executors: None,
         };
         let model = TaskRecord {
             id: "task-model".into(),

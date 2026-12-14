@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path};
 
 use crate::agent::llm::Opts;
 use crate::agent::model_gateway::ChatConfig;
-use crate::agent::tools::{bot, note};
+use crate::agent::tools::{executor, note};
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
@@ -15,7 +15,7 @@ pub(crate) const RUMINATION_LINK: &str = "按 instruction 处理。terms 是数�
 const SESSION_FOLLOWUP: &str = "\
 ## 会话追问
 结合当前会话和当前发言者，理解他刚在问哪个对象、现在要知道什么；有歧义且会影响结果再澄清。\
-查进展有卡号用 rumi_executor show，只有名称就用 board 查候选；问任务总览也用 board，别把只列在途的 tasks 当成全部任务。\
+查进展有卡号用 rumi_task show，只有名称就用 board 查候选；问任务总览也用 board，别把只列在途的 tasks 当成全部任务。\
 只读查询留在会话，不建卡、不触发执行、不重派。
 进展先报有没有待用户决定的事，再报当前状态和可核对的依据。问原因时给具体证据，没查实就说没查实；只有对照过前后证据才说有变化。工具不可用时，不把历史消息当成实时状态。
 普通应答、选方向或只记问题不授权启动；只做用户明确授权的动作，不替他选默认项，也不扩大范围。";
@@ -28,7 +28,7 @@ pub(crate) fn duty_body_in(data: Option<&Path>, opts: &Opts) -> String {
     if executor_scope(&opts.runner) != rumi_core::protocol::RUMI {
         return String::new();
     }
-    data.and_then(|dir| bot::read_duty(dir, rumi_core::protocol::RUMI))
+    data.and_then(|dir| executor::read_duty(dir, rumi_core::protocol::RUMI))
         .as_deref()
         .unwrap_or(super::duty::EMBEDDED_RUMI_DUTY)
         .trim()

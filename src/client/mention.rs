@@ -6,10 +6,9 @@ pub(super) struct Mention {
     pub(super) token: String,
     pub(super) start: usize,
     pub(super) end: usize,
-    pub(super) mine: bool,
 }
 
-pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<Mention> {
+pub(super) fn locate_mention(text: &str, names: &[String]) -> Option<Mention> {
     let mut i = 0;
     while i < text.len() {
         let rel = text[i..].find('@')?;
@@ -24,7 +23,6 @@ pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<M
             .find(|n| after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len()))
         {
             return Some(Mention {
-                mine: name == "llm" || name == me,
                 end: skip_punct(text, at + 1 + name.len()),
                 token: name.clone(),
                 start: at,
@@ -39,7 +37,6 @@ pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<M
                     end: skip_punct(text, at + 1 + token.len()),
                     token: token.to_string(),
                     start: at,
-                    mine: false,
                 });
             }
         }
@@ -50,7 +47,7 @@ pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<M
 
 pub(super) fn prompt_text(text: &str) -> String {
     let names = vec![RUMI.to_string(), "llm".to_string(), "rumi".to_string()];
-    match locate_mention(text, &names, "") {
+    match locate_mention(text, &names) {
         Some(hit) => mention_body(text, hit.start, hit.end),
         None => text.to_string(),
     }
