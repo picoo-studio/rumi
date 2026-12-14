@@ -96,10 +96,6 @@ fn project_dependency(data: &Path, record: &mut TaskRecord) {
     }
 }
 
-fn list_in_repo(data: &Path, repo: Option<&Path>) -> Vec<TaskRecord> {
-    project_records(data, snapshots(data), repo)
-}
-
 fn project_records(
     data: &Path,
     mut records: Vec<TaskRecord>,
@@ -177,8 +173,11 @@ pub fn reconcile(data: &Path) -> std::io::Result<()> {
 }
 
 fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
-    for record in list_in_repo(data, Some(repo)) {
-        if load(data, &record.id).as_ref() != Some(&record) {
+    let legacy = matching(data, |record| {
+        !record.deleted && record.dispatch_id.is_empty()
+    });
+    for record in project_records(data, legacy, Some(repo)) {
+        if inspect(data, &record.id, |current| current == &record) != Some(true) {
             save(data, &record)?;
         }
     }
@@ -359,6 +358,17 @@ mod tests {
             ..Default::default()
         };
         save(&data, &record).unwrap();
+        save(
+            &data,
+            &TaskRecord {
+                id: "legacy".into(),
+                jobs: vec!["legacy".into()],
+                dispatch_id: String::new(),
+                status: TaskStatus::Running,
+                ..record.clone()
+            },
+        )
+        .unwrap();
         ledger::persist_meta(
             &data,
             "card",
@@ -377,6 +387,20 @@ mod tests {
             &data, "old-job", "owner", "runner", "cleared", "Old job", "", 2, "card", "task",
             "room", "",
         );
+        ledger::persist_meta(
+            &data,
+            "legacy",
+            "owner",
+            "runner",
+            "done",
+            "Legacy goal",
+            "Legacy receipt",
+            3,
+            "",
+            "task",
+            "room",
+            "",
+        );
         reconcile_in_repo(&data, &data).unwrap();
         let rows = ledger::query(
             &data,
@@ -385,7 +409,10 @@ mod tests {
                 limit: usize::MAX,
             },
         );
-        let shown = view(&data, &rows, "owner").pop().unwrap();
+        let shown = view(&data, &rows, "owner")
+            .into_iter()
+            .find(|task| task.id == "card")
+            .unwrap();
         assert_eq!(
             (
                 shown.status.as_str(),
@@ -395,6 +422,7 @@ mod tests {
             ("queued", "current", "Current snapshot")
         );
         assert_eq!(load(&data, "card").unwrap().status, TaskStatus::Queued);
+        assert_eq!(load(&data, "legacy").unwrap().status, TaskStatus::Done);
         assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Queued);
         std::fs::remove_dir_all(&data).unwrap();
     }
