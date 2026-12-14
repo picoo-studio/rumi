@@ -285,7 +285,8 @@ pub(crate) async fn run(
         }
         // 压缩会替换起始历史；重试输入在其后追加，保留原文。
         prepared.history.extend(inbox.take_messages());
-        if let Some(feedback) = pending_feedback.take() {
+        let retry_feedback = pending_feedback.take();
+        if let Some(feedback) = retry_feedback.as_deref() {
             prepared
                 .history
                 .push(rig_core::message::Message::user(feedback));
@@ -368,7 +369,10 @@ pub(crate) async fn run(
                 if let Some(feedback) =
                     handle_unknown_tool_call(&error, &rmcp, Lane::for_turn(opts.kind))
                 {
-                    // 只把「这个工具不可用」回灌给模型，不设次数上限：换不换路是模型的事。
+                    // 无工具回合已经收到相同纠正，再重跑只会重复这条路径。
+                    if !opts.allow_tools && retry_feedback.as_deref() == Some(feedback.as_str()) {
+                        return Err(message);
+                    }
                     pending_feedback = Some(feedback);
                     continue;
                 }
@@ -539,6 +543,143 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    #[tokio::test]
+    async fn conversation_dry_run_measures_the_rig_execution_path() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-path-replay-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+        for (prompt, replies, allow_tools, expected, budget) in [
+            (
+                "Why does the Hub read task logs at startup?",
+                vec![answer("To restore task status, not to rerun tasks.")],
+                false,
+                Some("To restore task status, not to rerun tasks."),
+                (1, 0, 0),
+            ),
+            (
+                "Check the task log fixture and explain what replay does.",
+                vec![
+                    tool_call(
+                        "read",
+                        json!({"path": "src/agent/fixtures/replay-task-log.txt"}),
+                    ),
+                    answer("Replay restores status without rerunning tasks."),
+                ],
+                true,
+                Some("Replay restores status without rerunning tasks."),
+                (2, 1, 0),
+            ),
+            (
+                "Continue the previous scheduled job.",
+                vec![answer("Which scheduled job should I continue?")],
+                false,
+                Some("Which scheduled job should I continue?"),
+                (1, 0, 0),
+            ),
+            (
+                "Continue the previous scheduled job.",
+                vec![
+                    tool_call("fixture_missing_scheduler", json!({})),
+                    answer("Which scheduled job should I continue?"),
+                ],
+                false,
+                Some("Which scheduled job should I continue?"),
+                (2, 1, 1),
+            ),
+            (
+                "Continue the previous scheduled job.",
+                vec![tool_call("fixture_missing_scheduler", json!({})); 3],
+                false,
+                None,
+                (2, 2, 1),
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let (trace_tx, mut trace) = mpsc::unbounded_channel();
+            let index = Arc::new(AtomicUsize::new(0));
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                    let round = index.fetch_add(1, Ordering::Relaxed);
+                    let reply = replies.get(round).cloned();
+                    trace_tx
+                        .send((request, reply.as_ref().is_some_and(|r| r["finish_reason"] == "tool_calls")))
+                        .unwrap();
+                    async move {
+                        axum::Json(match reply {
+                            Some(choice) => json!({
+                                "id":"fixture","object":"chat.completion","created":1,"model":"mock",
+                                "choices":[choice]
+                            }),
+                            None => json!({"error":{"message":"fixture script exhausted"}}),
+                        })
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let config =
+                serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+            let mut opts = Opts::for_test();
+            opts.prompt = prompt.into();
+            opts.allow_tools = allow_tools;
+            let (tx, mut events) = mpsc::channel(128);
+            let (_stop, mut stop) = watch::channel(false);
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(5), run(&opts, &tx, &mut stop, &config))
+                    .await
+                    .expect("replay timed out");
+            server.abort();
+            let requests: Vec<_> = std::iter::from_fn(|| trace.try_recv().ok()).collect();
+            let attempts = requests.iter().filter(|(_, asked)| *asked).count();
+            let retries = requests
+                .iter()
+                .filter(|(request, _)| {
+                    request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| {
+                            message["role"] == "user"
+                                && message["content"]
+                                    .to_string()
+                                    .contains("fixture_missing_scheduler")
+                        })
+                })
+                .count();
+            assert_eq!((requests.len(), attempts, retries), budget, "{prompt}");
+            assert_eq!(outcome.as_deref().ok(), expected, "{outcome:?}");
+            if expected.is_none() {
+                assert!(outcome.unwrap_err().contains("fixture_missing_scheduler"));
+            }
+            if allow_tools {
+                assert!(requests[1].0["messages"]
+                    .to_string()
+                    .contains("does not run the tasks again"));
+            }
+            let completed_tools = std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| matches!(event, Ev::ToolEvent { result, .. } if result.starts_with("完成")))
+                .count();
+            assert_eq!(completed_tools, usize::from(allow_tools));
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn answer(text: &str) -> serde_json::Value {
+        json!({"index":0,"finish_reason":"stop","message":{"role":"assistant","content":text}})
+    }
+
+    fn tool_call(name: &str, args: serde_json::Value) -> serde_json::Value {
+        json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
+            {"id":"fixture-call","type":"function","function":{"name":name,"arguments":args.to_string()}}
+        ]}})
+    }
 
     #[tokio::test]
     async fn successful_handoff_records_create_evidence_and_stops_before_another_model_request() {
