@@ -294,26 +294,49 @@ impl Inner {
     }
 }
 
-async fn reflect(data: &Path, turn: &Turn) -> Result<Decision, String> {
-    if crate::agent::model_gateway::config_from(data)?.is_none() {
-        return Ok(Decision::Skip);
+#[derive(Serialize)]
+struct ReflectionPrompt<'a> {
+    active_intents: Vec<ReflectionIntent<'a>>,
+    answer: &'a str,
+    question: &'a str,
+}
+
+#[derive(Serialize)]
+struct ReflectionIntent<'a> {
+    id: &'a str,
+    title: &'a str,
+    trigger: &'a str,
+}
+
+impl<'a> ReflectionPrompt<'a> {
+    fn new(turn: &'a Turn, intents: &'a Intents) -> Self {
+        Self {
+            active_intents: intents
+                .active_for(turn)
+                .map(|item| ReflectionIntent {
+                    id: &item.id,
+                    title: &item.title,
+                    trigger: &item.trigger,
+                })
+                .collect(),
+            answer: &turn.answer,
+            question: &turn.question,
+        }
     }
+}
+
+async fn reflect(data: &Path, turn: &Turn) -> Result<Decision, String> {
+    let Some(session) = llm::SessionCompletion::configured(data)? else {
+        return Ok(Decision::Skip);
+    };
     let intents = Intents::load(data, &turn.owner)?;
-    let active: Vec<_> = intents
-        .active_for(turn)
-        .map(|item| {
-            serde_json::json!({
-                "id": item.id, "title": item.title, "trigger": item.trigger,
-            })
-        })
-        .collect();
-    let prompt = serde_json::json!({
-        "question": turn.question, "answer": turn.answer, "active_intents": active,
-    });
-    let raw = llm::complete_session_once(data, REFLECT, &prompt.to_string(), &[]).await?;
+    let prompt = ReflectionPrompt::new(turn, &intents);
+    let input = serde_json::to_string(&prompt)
+        .map_err(|error| format!("编码 Loop 复盘请求失败：{error}"))?;
+    let raw = session.complete(data, REFLECT, &input, &[]).await?;
     let decision = crate::parse_model_report(&raw).map_err(|_| "模型未返回有效的 Loop 决定")?;
     if let Decision::Match { id } = &decision {
-        if !intents.active_for(turn).any(|item| item.id == *id) {
+        if !prompt.active_intents.iter().any(|item| item.id == id) {
             return Err("模型返回了未提供的 Loop ID".into());
         }
     }
@@ -402,9 +425,19 @@ mod tests {
         let id = intents.pending[0].id.clone();
         intents.review(&id, true).unwrap();
         turn.completed_ms = intents.active[0].approved_ms;
-        assert!(intents.active_for(&turn).next().is_none());
+        assert!(ReflectionPrompt::new(&turn, &intents)
+            .active_intents
+            .is_empty());
         turn.completed_ms += 1;
-        assert_eq!(intents.active_for(&turn).next().unwrap().id, id);
+        assert_eq!(
+            serde_json::to_string(&ReflectionPrompt::new(&turn, &intents)).unwrap(),
+            serde_json::json!({
+                "question": turn.question,
+                "answer": turn.answer,
+                "active_intents": [{"id":id, "title":"Check receipt", "trigger":"When stuck"}]
+            })
+            .to_string()
+        );
     }
 
     #[test]

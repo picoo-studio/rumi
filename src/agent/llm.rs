@@ -764,17 +764,6 @@ fn direct_session_messages<'a>(
     ]
 }
 
-pub(crate) async fn complete_session_once(
-    data: &Path,
-    system: &str,
-    prompt: &str,
-    images: &[Image],
-) -> Result<String, String> {
-    SessionCompletion::load(data)?
-        .complete(data, system, prompt, images)
-        .await
-}
-
 pub(crate) struct SessionCompletion {
     config: model_gateway::ChatConfig,
     timeout: Duration,
@@ -782,15 +771,21 @@ pub(crate) struct SessionCompletion {
 
 impl SessionCompletion {
     pub(crate) fn load(data: &Path) -> Result<Self, String> {
-        let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
+        Self::configured(data)?.ok_or_else(|| "Hub 未配置会话模型网关".into())
+    }
+
+    pub(crate) fn configured(data: &Path) -> Result<Option<Self>, String> {
+        let Some(mut config) = model_gateway::config_from(data)? else {
+            return Ok(None);
+        };
         if let Some(model) = config.model_routing.session.take() {
             config.model = model;
         }
         let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
-        Ok(Self { config, timeout })
+        Ok(Some(Self { config, timeout }))
     }
 
-    async fn complete(
+    pub(crate) async fn complete(
         self,
         data: &Path,
         system: &str,
