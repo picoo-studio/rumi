@@ -9,7 +9,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use reqwest::Client;
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -400,7 +400,7 @@ pub(crate) fn gateway_timeout(config: &ChatConfig) -> Result<Duration, ModelErro
 /// OpenAI-compatible transport. Errors deliberately exclude URLs, bodies and credentials.
 pub(crate) async fn chat_completion(
     config: &ChatConfig,
-    messages: Value,
+    messages: impl Serialize,
 ) -> Result<String, ModelError> {
     request_completion(config, messages, false)
         .await
@@ -416,9 +416,29 @@ pub(crate) async fn chat_completion_with_http(
     request_completion(config, messages, true).await
 }
 
+#[derive(Serialize)]
+pub(crate) struct TextMessage<'a> {
+    pub(crate) content: &'a str,
+    pub(crate) role: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
+}
+
+#[derive(Serialize)]
+struct CompletionRequest<'a, M> {
+    chat_template_kwargs: ChatTemplateKwargs,
+    messages: M,
+    model: &'a str,
+    stream: bool,
+    temperature: u8,
+}
+
 async fn request_completion(
     config: &ChatConfig,
-    messages: Value,
+    messages: impl Serialize,
     audit_network: bool,
 ) -> Result<(String, HttpRecord), GatewayHttpError> {
     let mut http = HttpRecord {
@@ -460,15 +480,16 @@ async fn request_completion(
     }
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)
         .map_err(|_| http.failure(ModelError::InvalidResponse))?;
-    let payload = serde_json::json!({
-        "model": config.model,
-        "messages": messages,
-        "stream": false,
-        "temperature": 0,
-        "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
-    });
-    let payload =
-        serde_json::to_vec(&payload).map_err(|_| http.failure(ModelError::InvalidResponse))?;
+    let payload = serde_json::to_vec(&CompletionRequest {
+        chat_template_kwargs: ChatTemplateKwargs {
+            enable_thinking: config.enable_thinking,
+        },
+        messages,
+        model: &config.model,
+        stream: false,
+        temperature: 0,
+    })
+    .map_err(|_| http.failure(ModelError::InvalidResponse))?;
     if payload.len() > 128 * 1024 {
         return Err(http.failure(ModelError::InvalidResponse));
     }
@@ -853,10 +874,11 @@ mod tests {
         let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            axum::routing::post(move |body: axum::body::Bytes| {
                 let sent = sent.clone();
                 async move {
-                    if body["messages"][0]["content"] == "mock-error" {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    if parsed["messages"][0]["content"] == "mock-error" {
                         return (
                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
                             [("x-request-id", "mock-503")],
@@ -881,8 +903,17 @@ mod tests {
             key_file: key.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let messages = json!([{"role":"user","content":"「订单」进度？\n请引用 \"status\"。"}]);
-        let short = request_completion(&config, messages.clone(), false).await;
+        let content = "「订单」进度？\n请引用 \"status\"。";
+        let messages = json!([{"role":"user","content":content}]);
+        let short = request_completion(
+            &config,
+            [TextMessage {
+                content,
+                role: "user",
+            }],
+            false,
+        )
+        .await;
         let audited = chat_completion_with_http(&config, messages.clone()).await;
         let oversize = chat_completion(
             &config,
@@ -897,8 +928,18 @@ mod tests {
         let (short_answer, short_http) = short.unwrap();
         let (audited_answer, audited_http) = audited.unwrap();
         assert_eq!(short_answer, audited_answer);
+        let legacy_payload = json!({
+            "model": config.model,
+            "messages": messages,
+            "stream": false,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
+        });
         for _ in 0..2 {
-            assert_eq!(observed.try_recv().unwrap()["messages"], messages);
+            assert_eq!(
+                observed.try_recv().unwrap().as_ref(),
+                serde_json::to_vec(&legacy_payload).unwrap()
+            );
         }
         assert_eq!(oversize, Err(ModelError::InvalidResponse));
         assert!(observed.try_recv().is_err());

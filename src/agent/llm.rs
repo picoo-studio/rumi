@@ -712,24 +712,37 @@ pub(crate) async fn complete_session_once(
             }));
             super::rig_loop::complete_message_once(data, &config, system, Message::User { content })
                 .await
+        } else if images.is_empty() {
+            use model_gateway::TextMessage;
+
+            model_gateway::chat_completion(
+                &config,
+                [
+                    TextMessage {
+                        content: system,
+                        role: "system",
+                    },
+                    TextMessage {
+                        content: prompt,
+                        role: "user",
+                    },
+                ],
+            )
+            .await
+            .map_err(gateway_error)
         } else {
-            let content = if images.is_empty() {
-                json!(prompt)
-            } else {
-                let mut parts = vec![json!({"type":"text", "text":prompt})];
-                parts.extend(images.iter().map(|image| {
-                    json!({
-                        "type":"image_url",
-                        "image_url":{"url":format!("data:{};base64,{}", image.mime_type, image.data)}
-                    })
-                }));
-                json!(parts)
-            };
+            let mut parts = vec![json!({"type":"text", "text":prompt})];
+            parts.extend(images.iter().map(|image| {
+                json!({
+                    "type":"image_url",
+                    "image_url":{"url":format!("data:{};base64,{}", image.mime_type, image.data)}
+                })
+            }));
             model_gateway::chat_completion(
                 &config,
                 json!([
                     {"role":"system","content":system},
-                    {"role":"user","content":content}
+                    {"role":"user","content":parts}
                 ]),
             )
             .await
