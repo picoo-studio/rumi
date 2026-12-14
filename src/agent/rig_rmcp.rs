@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -13,10 +13,12 @@ use rig_rmcp::rmcp::{RoleClient, ServiceExt};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::sync::{Mutex, OnceCell};
 
 use crate::security::perm::{PermissionPolicy, Policy};
 
-type CatalogCache = tokio::sync::Mutex<HashMap<(String, ServerConfig), Catalog>>;
+type CatalogSlot = Arc<OnceCell<Result<Catalog, String>>>;
+type CatalogCache = Mutex<HashMap<(String, ServerConfig), CatalogSlot>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -272,22 +274,29 @@ async fn catalog<'a, F>(
 where
     F: std::future::Future<Output = Result<Catalog, String>>,
 {
-    {
+    let slot = {
         let mut cache = cache.lock().await;
-        if let Some(cached) = cache.get(key) {
-            if !cached.connection.is_closed() {
-                return Ok(cached.clone());
-            }
+        let slot = cache.entry(key.clone()).or_default();
+        if slot.get().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|cached| cached.connection.is_closed())
+        }) {
+            *slot = CatalogSlot::default();
+        }
+        Arc::clone(slot)
+    };
+    let result = slot.get_or_init(|| fetch(&key.0, &key.1)).await;
+    if result.is_err() {
+        let mut cache = cache.lock().await;
+        if cache
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
             cache.remove(key);
         }
     }
-    let fresh = fetch(&key.0, &key.1).await?;
-    let mut cache = cache.lock().await;
-    let current = cache.entry(key.clone()).or_insert_with(|| fresh.clone());
-    if current.connection.is_closed() {
-        *current = fresh;
-    }
-    Ok(current.clone())
+    result.clone()
 }
 
 async fn fetch_catalog(server: &str, cfg: &ServerConfig) -> Result<Catalog, String> {
@@ -599,11 +608,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_cold_loads_discover_the_same_catalog_once() {
+        use std::cell::Cell;
+
+        let cache = CatalogCache::default();
+        let key = ("test".to_owned(), ServerConfig::default());
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(ToolServer.serve(server));
+        let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试")
+            .await
+            .unwrap();
+        let _server = server.await.unwrap().unwrap();
+        let shared = Catalog {
+            tools: connection.tools().await.unwrap(),
+            connection,
+        };
+        let discoveries = Cell::new(0);
+        let first = catalog(&cache, &key, |_, _| async {
+            discoveries.set(discoveries.get() + 1);
+            tokio::task::yield_now().await;
+            Ok(shared.clone())
+        });
+        let second = catalog(&cache, &key, |_, _| async {
+            discoveries.set(discoveries.get() + 1);
+            Ok(shared.clone())
+        });
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap().tools.len(), 2);
+        assert_eq!(second.unwrap().tools.len(), 2);
+        assert_eq!(discoveries.get(), 1);
+    }
+
+    #[tokio::test]
     async fn failed_catalog_is_retried_and_cached_tools_are_filtered_again() {
         let cache = CatalogCache::default();
         let key = ("test".to_owned(), ServerConfig::default());
-        let failed = catalog(&cache, &key, |_, _| async { Err("offline".into()) }).await;
-        assert!(failed.is_err());
+        let first = catalog(&cache, &key, |_, _| async {
+            tokio::task::yield_now().await;
+            Err("offline".into())
+        });
+        let second = catalog(&cache, &key, |_, _| async {
+            panic!("并发请求应共用这一次失败，下一轮才重连")
+        });
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.err().as_deref(), Some("offline"));
+        assert_eq!(second.err().as_deref(), Some("offline"));
 
         let (client, server) = tokio::io::duplex(8192);
         let server = tokio::spawn(ToolServer.serve(server));
