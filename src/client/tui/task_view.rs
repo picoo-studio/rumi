@@ -1,6 +1,7 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
 use crate::ledger::step_summary::outcome;
+use crate::ledger::task::TaskStatus;
 use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskConfirmation, TaskStep};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
@@ -73,10 +74,8 @@ pub(super) fn list_status(task: &Task) -> &str {
 /// 已结束的任务不再占任务列表：完成、停止、失败都已在收尾时落成 `P-` 日记。
 /// 暂停、阻塞都还要接着处理，仍留在活跃列表里。
 pub(super) fn ended(status: &str) -> bool {
-    matches!(
-        status,
-        "done" | "accepted" | "cancelled" | "failed" | "not_executed"
-    )
+    status == "accepted"
+        || TaskStatus::from_name(status).is_some_and(TaskStatus::is_execution_terminal)
 }
 
 pub(super) const GROUPS: [&str; 4] = ["待决", "运行中", "待开始", "已结束"];
@@ -177,23 +176,13 @@ pub(super) fn external_link_label(link: &rumi_core::protocol::TaskExternalLink) 
     }
 }
 
-fn task_ended(task: &Task) -> bool {
-    crate::ledger::task::TaskStatus::from_phase(&task.status, &task.result).is_some_and(
-        |status| {
-            matches!(
-                status,
-                crate::ledger::task::TaskStatus::Done
-                    | crate::ledger::task::TaskStatus::Failed
-                    | crate::ledger::task::TaskStatus::Cancelled
-                    | crate::ledger::task::TaskStatus::Paused
-                    | crate::ledger::task::TaskStatus::NotExecuted
-            )
-        },
-    )
+fn execution_stopped(task: &Task) -> bool {
+    TaskStatus::from_phase(&task.status, &task.result)
+        .is_some_and(|status| status.is_execution_terminal() || status == TaskStatus::Paused)
 }
 
 fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
-    if task_ended(task) {
+    if execution_stopped(task) {
         return None;
     }
     let index = steps
@@ -231,7 +220,7 @@ fn step_outcome(status: StepStatus, inline: Option<&str>) -> String {
 }
 
 fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active: bool) -> String {
-    let end = if active && !task_ended(task) {
+    let end = if active && !execution_stopped(task) {
         Some(now)
     } else if step.ended_ms > 0 {
         Some(step.ended_ms)
@@ -942,7 +931,7 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
-            let live_running = !task_ended(task) && !paused;
+            let live_running = !execution_stopped(task);
             let status = if live_running {
                 StepStatus::Running
             } else {

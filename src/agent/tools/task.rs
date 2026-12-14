@@ -881,8 +881,7 @@ fn list_tasks(
         None if include_deleted => with_deleted()
             .into_iter()
             .filter(|record| {
-                !record.archive_moved()
-                    && (record.deleted || !crate::ledger::task::is_closed(record.status))
+                !record.archive_moved() && (record.deleted || !record.status.is_closed())
             })
             .collect(),
         None => crate::ledger::task::list_open(data),

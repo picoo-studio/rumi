@@ -316,7 +316,7 @@ fn read_board(
         access.can_read(record)
             && !record.archive_moved()
             && statuses.map_or_else(
-                || query.is_some() || !task::is_closed(record.status),
+                || query.is_some() || !record.status.is_closed(),
                 |statuses| statuses.contains(&record.status),
             )
             && query.as_ref().is_none_or(|query| {
@@ -507,6 +507,9 @@ mod tests {
             ("waiting", "room", TaskStatus::Planned),
             ("private", "dm", TaskStatus::Blocked),
             ("done", "room", TaskStatus::Done),
+            ("cancelled", "room", TaskStatus::Cancelled),
+            ("failed", "room", TaskStatus::Failed),
+            ("skipped", "room", TaskStatus::NotExecuted),
         ] {
             task::save(
                 &fixture.0,
@@ -529,8 +532,11 @@ mod tests {
         let first = execute(&fixture.0, &Policy::AllowAll, &room, &board)
             .await
             .unwrap();
-        assert_eq!(first["total"], 2);
-        assert_eq!(first["counts_by_status"], json!({"blocked":1,"planned":1}));
+        assert_eq!(first["total"], 4);
+        assert_eq!(
+            first["counts_by_status"],
+            json!({"blocked":1,"planned":1,"failed":1,"not_executed":1})
+        );
         assert_eq!(first["confirmation_count"], 1);
         assert_eq!(first["tasks"][0]["task_id"], "blocked");
 
@@ -570,7 +576,7 @@ mod tests {
         assert_eq!(result["tasks"][0]["task_id"], "private");
         let denied = Policy::AllowList { patterns: vec![] };
         assert!(execute(&fixture.0, &denied, &dm, &board).await.is_err());
-        assert_eq!(task::list(&fixture.0).len(), 4);
+        assert_eq!(task::list(&fixture.0).len(), 7);
     }
 
     #[tokio::test]

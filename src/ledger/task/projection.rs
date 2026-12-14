@@ -42,16 +42,11 @@ pub(crate) fn project_list(data: &Path, records: Vec<TaskRecord>) -> Vec<TaskRec
     records
 }
 
-/// 已关闭：完成或取消。两者都不再需要出现在初始化上下文里。
-pub fn is_closed(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
-}
-
 /// 活跃任务（未删除、未归档、未关闭）。初始化与默认列表只该看到这些。
 pub fn list_open(data: &Path) -> Vec<TaskRecord> {
     let records: Vec<TaskRecord> = snapshots(data)
         .into_iter()
-        .filter(|record| record.archived.is_empty() && !is_closed(record.status))
+        .filter(|record| record.archived.is_empty() && !record.status.is_closed())
         .collect();
     project_list(data, records)
 }

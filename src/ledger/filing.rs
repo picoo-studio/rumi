@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::task::{self, TaskRecord, TaskStatus};
+use super::task::{self, TaskRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,10 +33,6 @@ pub struct Filing {
     pub confidence: u8,
     pub source: Source,
     pub closed_at: u64,
-}
-
-pub(super) fn terminal(rec: &TaskRecord) -> bool {
-    matches!(rec.status, TaskStatus::Done | TaskStatus::Cancelled)
 }
 
 fn inbox(closed_at: u64) -> Filing {
@@ -113,7 +109,7 @@ fn metadata_rule(rec: &TaskRecord, closed_at: u64) -> Option<Filing> {
 
 /// Called with the per-task snapshot lock held. Inbox is durable before any network work.
 pub(super) fn prepare(data: &Path, rec: &mut TaskRecord) {
-    if !terminal(rec) {
+    if !rec.status.is_closed() {
         if rec
             .filing
             .as_ref()
