@@ -27,6 +27,8 @@ struct Manifest {
     rules_scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inherit_mcp: Option<bool>,
     local: bool,
     archived: bool,
     #[serde(flatten)]
@@ -342,16 +344,30 @@ pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapt
     }))
 }
 
-pub(crate) fn execution_command(data: &Path, name: &str) -> Result<Option<PathBuf>, String> {
-    let command = manifest(data, name.trim())?
-        .filter(|entry| entry.local && !entry.archived)
-        .and_then(|entry| entry.command);
-    if let Some(path) = command.as_deref() {
-        if !path.is_absolute() && path.file_name() != Some(path.as_os_str()) {
-            return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
-        }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExecutorCommand {
+    pub(crate) bin: PathBuf,
+    pub(crate) inherit_mcp: bool,
+}
+
+pub(crate) fn execution_command(
+    data: &Path,
+    name: &str,
+) -> Result<Option<ExecutorCommand>, String> {
+    let Some(entry) = manifest(data, name.trim())?.filter(|entry| entry.local && !entry.archived)
+    else {
+        return Ok(None);
+    };
+    let Some(bin) = entry.command else {
+        return Ok(None);
+    };
+    if !bin.is_absolute() && bin.file_name() != Some(bin.as_os_str()) {
+        return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
     }
-    Ok(command)
+    Ok(Some(ExecutorCommand {
+        bin,
+        inherit_mcp: entry.inherit_mcp.unwrap_or(true),
+    }))
 }
 
 #[cfg(test)]
@@ -420,7 +436,10 @@ mod tests {
         assert!(has_local_turn_manifest(&data, "local-worker"));
         assert_eq!(
             execution_command(&data, "local-worker").unwrap(),
-            Some(PathBuf::from("worker-test"))
+            Some(ExecutorCommand {
+                bin: PathBuf::from("worker-test"),
+                inherit_mcp: true,
+            })
         );
         change_identity(
             &data,

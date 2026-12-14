@@ -1156,6 +1156,7 @@ impl Inner {
             let (duty, rules_scope) = crate::executor::prompt_for(&data, RUMI);
             let opts = crate::agent::llm::Opts {
                 command_only: false,
+                omit_rumi_mcp: false,
                 bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),
                 prompt: text,
@@ -2125,7 +2126,7 @@ impl Inner {
         if self.silent.contains(name) {
             let mut receipt = self.created_task_receipt(&task_id, dispatch_id.as_deref(), runner);
             receipt["job_id"] = serde_json::json!(job_id);
-            receipt["note"] = serde_json::json!("已创建后台任务并开始排队/执行，尚未完成");
+            receipt["note"] = serde_json::json!("已创建后台任务；创建回执不代表执行器已接单");
             self.send_silent_create_receipt(name, receipt);
         }
         Ok(StartIndependentOutcome::Created {
@@ -2145,7 +2146,7 @@ impl Inner {
             "dispatch_id": dispatch_id,
             "runner": runner,
             "phase": "created",
-            "status": "queued"
+            "status": crate::ledger::task::load(&self.data, task_id).map(|card| card.status)
         });
         if let Some(warning) = crate::ledger::task::create_split_warning(&self.data, task_id) {
             receipt["split_warning"] = serde_json::json!(warning);
@@ -3500,6 +3501,12 @@ impl Inner {
                 String::new()
             }
         };
+        if !flags.chat && host == HUB_CHAT_HOST && self.uses_python_executor(runner) {
+            if let Err(error) = self.require_python_adapter(runner) {
+                self.review_error(asker, &error);
+                return Err(error);
+            }
+        }
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
@@ -3611,7 +3618,7 @@ impl Inner {
         }
         if self.jobs[&job_id].receipt_review.is_none() {
             let runner = shown_runner(self.jobs.get(&job_id).unwrap());
-            self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
+            self.update_status(&job_id, format!("{runner} 已排队，等待调度"));
         }
         // Cron must persist its run ID before anything can launch.
         if !flags.defer_schedule && !self.jobs[&job_id].cron_only() {
@@ -3690,10 +3697,9 @@ impl Inner {
         if self.jobs[id].receipt_review.is_none() {
             let runner = shown_runner(&self.jobs[id]);
             let status = match &request {
-                Some(ServerMsg::Job { text, .. }) => format!(
-                    "{runner} 正在处理（准备处理 {}；等待接通）",
-                    crate::agent::llm::one_line(text)
-                ),
+                Some(ServerMsg::Job { text, .. }) => {
+                    format!("{runner} 正在接通（{}）", crate::agent::llm::one_line(text))
+                }
                 _ => format!("{runner} 正在处理（Hub 直达）"),
             };
             self.update_status(id, status);
@@ -3727,6 +3733,15 @@ impl Inner {
         !rumi_core::protocol::is_rumi(executor) && !self.has_local_turn_manifest(executor)
     }
 
+    fn require_python_adapter(
+        &self,
+        runner: &str,
+    ) -> Result<crate::executor::PythonAdapter, String> {
+        crate::executor::python_adapter(&self.data, runner).and_then(|adapter| {
+            adapter.ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
+        })
+    }
+
     fn launch_local_job(&mut self, id: &str, request: ServerMsg) {
         let Some(job) = self.jobs.get(id) else {
             return;
@@ -3738,10 +3753,7 @@ impl Inner {
         let execution_device = job.execution_device.clone();
         let edit = job.edit;
         if self.uses_python_executor(&runner) {
-            let adapter = crate::executor::python_adapter(&self.data, &runner)
-                .and_then(|adapter| {
-                    adapter.ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
-                });
+            let adapter = self.require_python_adapter(&runner);
             tokio::spawn(super::external_executor::run(
                 id.into(),
                 adapter,
@@ -4452,7 +4464,7 @@ impl Inner {
             self.emit_terminal_with_archive_detail(
                 &job,
                 phase,
-                report,
+                report.clone(),
                 gateway_archive_detail.as_deref(),
                 gateway_diag.clone(),
             );
@@ -4467,7 +4479,7 @@ impl Inner {
                         job.reflection_followup,
                     ))
                 };
-                self.reflect_on_chat(&job.asker, &job.id, &question, &full);
+                self.reflect_on_chat(&job.asker, &job.id, &question, &report);
             }
             if interactive(&self.data, &job) {
                 self.schedule();

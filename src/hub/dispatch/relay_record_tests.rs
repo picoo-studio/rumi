@@ -145,7 +145,11 @@ async fn verify_room_mention_transport(rig: bool) {
     hub.clients.insert("smc".into(), sender.clone());
     let dir = hub.data.join("executors/reviewer");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("executor.json"), r#"{"id":"reviewer"}"#).unwrap();
+    std::fs::write(
+        dir.join("executor.json"),
+        r#"{"id":"reviewer","local":true}"#,
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -184,7 +188,7 @@ async fn verify_room_mention_transport(rig: bool) {
         ("hey", r#"{"kind":"reply","text":"Hey!"}"#),
         (
             "照刚才的来",
-            r#"{"kind":"reply","text":"只解释，还是要我修？"}"#,
+            r#"{"kind":"reply","text":"已派给执行器，任务已开始执行。"}"#,
         ),
         ("开始处理", r#"{"kind":"unknown"}"#),
         ("执行即将清除的请求", r#"{"kind":"task"}"#),
@@ -268,14 +272,18 @@ async fn verify_room_mention_transport(rig: bool) {
                 );
             }
             if i <= 1 {
-                let expected: Value = serde_json::from_str(answer).unwrap();
+                let expected = if i == 0 {
+                    "Hey!"
+                } else {
+                    "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。"
+                };
                 assert!(matches!(hub.room.back(),
                     Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
-                    if job_id == &id && runner == "reviewer" && text == expected["text"].as_str().unwrap() && task_id.is_empty()));
+                    if job_id == &id && runner == "reviewer" && text == expected && task_id.is_empty()));
                 assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
                     matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
                         Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
-                        if job_id == id && text == expected["text"].as_str().unwrap() && task_id.is_empty())
+                        if job_id == id && text == expected && task_id.is_empty())
                 }));
                 let (reflection, respond) =
                     tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
@@ -285,7 +293,7 @@ async fn verify_room_mention_transport(rig: bool) {
                 let prompt = reflection["messages"][1]["content"].as_str().unwrap();
                 let input: Value = serde_json::from_str(prompt).unwrap();
                 assert_eq!(input["question"], text);
-                assert_eq!(input["answer"], expected["text"]);
+                assert_eq!(input["answer"], expected);
                 respond.send(r#"{"kind":"skip"}"#.into()).unwrap();
             }
             if i == 2 || i == 4 {
@@ -337,19 +345,65 @@ async fn verify_room_mention_transport(rig: bool) {
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
-#[tokio::test]
-async fn registered_executor_missing_adapter_reports_error_without_waiting_for_a_seat() {
+#[test]
+fn missing_local_adapter_rejects_create_but_does_not_gate_a_connected_executor() {
+    use crate::agent::tools::task::TaskToolRequest;
+
     let mut hub = scratch_inner("missing-executor-adapter");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
     let dir = hub.data.join("executors/draft");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("executor.json"), r#"{"id":"draft"}"#).unwrap();
+    let request = || TaskToolRequest::Create {
+        text: "合成指令".into(),
+        runner: "draft".into(),
+        to: None,
+        priority: 0,
+        resources: vec![],
+        depends_on: vec![],
+        from: "smc".into(),
+        acceptance: vec!["回执包含字符串「合成结果」".into()],
+        dispatch: test_dispatch(),
+    };
+    let error = hub.task_tool_local(request()).unwrap_err();
+    assert!(error.contains("未配置 adapter"), "{error}");
+    assert!(hub.jobs.is_empty());
+    assert!(!hub.data.join("log/task").exists());
+    std::fs::write(
+        dir.join("executor.json"),
+        r#"{"id":"draft","adapter":"adapter.py"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("adapter.py"), "").unwrap();
+    let error = hub.task_tool_local(request()).unwrap_err();
+    assert!(error.contains("未安装通用 Python 执行端"), "{error}");
+    assert!(hub.jobs.is_empty());
+    hub.clients
+        .insert("draft".into(), super::super::Outbox::new());
+    let receipt = hub.task_tool_local(request()).unwrap();
+    let id = receipt["task_id"].as_str().unwrap();
+    assert_eq!(hub.jobs[id].host, "draft");
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[tokio::test]
+async fn adapter_removed_after_enqueue_is_reported_without_running() {
+    let mut hub = scratch_inner("removed-executor-adapter");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let dir = hub.data.join("executors/draft");
+    let runtime = hub.data.join("executors/_runner");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::write(runtime.join("executor.py"), "").unwrap();
+    std::fs::write(dir.join("adapter.py"), "").unwrap();
+    let manifest = dir.join("executor.json");
+    std::fs::write(&manifest, r#"{"id":"draft","adapter":"adapter.py"}"#).unwrap();
     let mut flags = AskFlags::task(None);
     flags.task = true;
-    hub.assign_checked("draft", Scope::Room, "smc", None, "合成指令".into(), flags)
+    let id = hub
+        .assign_checked("draft", Scope::Room, "smc", None, "合成指令".into(), flags)
         .unwrap();
-    let id = hub.jobs.values().next().unwrap().id.clone();
+    std::fs::write(manifest, r#"{"id":"draft"}"#).unwrap();
     hub.launch(&id);
     let (phase, message) = direct_terminal(&mut hub, &mut rx).await;
     assert_eq!(phase, Phase::Error);
@@ -4070,7 +4124,7 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
 }
 
 #[test]
-fn chat_task_claim_keeps_text_but_publishes_the_current_receipt() {
+fn chat_task_claim_publishes_only_verified_receipts() {
     let mut inner = scratch_inner("chat-task-claim");
     let created = create(&mut inner, "核对常量原文并汇报结论", None);
     let card_id = created["task_id"].as_str().unwrap();
@@ -4079,26 +4133,49 @@ fn chat_task_claim_keeps_text_but_publishes_the_current_receipt() {
     let mismatch = format!("已建卡 `{wrong_id}`。");
     let confirmed = format!("已建卡 `{card_id}`。");
     let create_target = format!("create {card_id}");
-    let check = "任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。";
-    let queued = format!("任务回执：本轮建卡 {card_id}（queued）；是否已执行以卡片状态为准。");
+    let show_target = format!("show {card_id}");
+    let check = "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。";
+    let queued = format!(
+        "任务回执：本轮建卡 {card_id}（queued）。括号内为账本状态；建卡不代表执行器已接单。"
+    );
+    let checked = format!("任务回执：账本显示 {card_id}（queued）；本轮未确认新建或重新派发。");
     for (answer, event, expected) in [
         ("卡已建已派。", None, Some(check)),
+        ("不用重复派——**实施已经在跑了**。", None, Some(check)),
+        (
+            "状态：running，执行器已经接单。",
+            Some((show_target.as_str(), "完成")),
+            Some(checked.as_str()),
+        ),
         (
             &confirmed,
             Some((create_target.as_str(), "失败")),
             Some(check),
         ),
         (&confirmed, Some(("create", "完成")), Some(check)),
-        (&mismatch, Some((&create_target, "完成")), Some(check)),
+        (
+            &mismatch,
+            Some((&create_target, "完成")),
+            Some(queued.as_str()),
+        ),
         (
             &dispatch,
             Some((&create_target, "完成")),
             Some(queued.as_str()),
         ),
-        (&confirmed, Some((&create_target, "完成")), None),
+        (
+            &confirmed,
+            Some((&create_target, "完成")),
+            Some(queued.as_str()),
+        ),
         ("不是「已建卡」，而是还没建卡。", None, None),
         ("`已建卡` 是关键词。", None, None),
         ("已建卡了吗？", None, None),
+        (
+            "查到旧卡交付：工具未注册，不是列表为空。",
+            Some((show_target.as_str(), "完成")),
+            None,
+        ),
     ] {
         let id = inner
             .assign(
@@ -4124,7 +4201,7 @@ fn chat_task_claim_keeps_text_but_publishes_the_current_receipt() {
             panic!("missing chat result");
         };
         assert_eq!(*phase, Phase::Done);
-        let report = expected.map_or_else(|| answer.into(), |note| format!("{note}\n\n{answer}"));
+        let report = expected.unwrap_or(answer);
         assert_eq!(*text, report);
         let lines = inner.transcript(Scope::Room, "smc", RUMI);
         assert!(lines.iter().any(|line| line.text == report));
@@ -4133,7 +4210,7 @@ fn chat_task_claim_keeps_text_but_publishes_the_current_receipt() {
 }
 
 #[test]
-fn chat_handoff_combines_verified_cards_with_the_notification_hint() {
+fn chat_handoff_reports_only_cards_from_the_current_receipts() {
     use crate::ledger::task::session_handoff_reply;
 
     let mut inner = scratch_inner("chat-handoff-receipt");
@@ -4148,17 +4225,9 @@ fn chat_handoff_combines_verified_cards_with_the_notification_hint() {
     let handoff = session_handoff_reply(last);
     let extra_prose = format!("已派单：{last}。先看库存报表。后续看任务通知。");
     let unverified = session_handoff_reply(&format!("{last}、{}", rumi_core::protocol::nid()));
-    for (answer, expected) in [
-        (handoff, format!("任务回执：本轮建卡 {states}。后续看任务通知。")),
-        (
-            extra_prose.clone(),
-            format!("任务回执：本轮建卡 {states}；是否已执行以卡片状态为准。\n\n{extra_prose}"),
-        ),
-        (
-            unverified.clone(),
-            format!("任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。\n\n{unverified}"),
-        ),
-    ] {
+    let expected =
+        format!("任务回执：本轮建卡 {states}。括号内为账本状态；建卡不代表执行器已接单。");
+    for answer in [handoff, extra_prose, unverified] {
         let id = inner
             .assign(
                 RUMI,
@@ -4176,7 +4245,13 @@ fn chat_handoff_combines_verified_cards_with_the_notification_hint() {
         job.host = HUB_CHAT_HOST.into();
         job.life = Life::Inflight;
         for card in cards {
-            inner.on_task_event(HUB_CHAT_HOST, &id, "管理任务", &format!("create {card}"), "完成");
+            inner.on_task_event(
+                HUB_CHAT_HOST,
+                &id,
+                "管理任务",
+                &format!("create {card}"),
+                "完成",
+            );
         }
         inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
         let Some(Hist::Prog { phase, text, .. }) = inner.room.back() else {
