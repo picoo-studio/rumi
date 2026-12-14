@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ledger;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::watch;
 
@@ -577,6 +577,23 @@ pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> 
         return records;
     }
     all_disk(data).into_iter().filter(predicate).collect()
+}
+
+/// Card IDs for artifact cleanup and job-log IDs (including the card roots).
+pub(crate) fn retention_ids(data: &Path) -> (HashSet<String>, HashSet<String>) {
+    let mut tasks = HashSet::new();
+    let mut jobs = HashSet::new();
+    let mut retain = |record: &TaskRecord| {
+        if !record.deleted && !record.archive_moved() {
+            tasks.insert(record.id.clone());
+            jobs.insert(record.id.clone());
+            jobs.extend(record.jobs.iter().cloned());
+        }
+    };
+    if ledger::cache::with(data, |state| state.records.values().for_each(&mut retain)).is_none() {
+        all_disk(data).iter().for_each(retain);
+    }
+    (tasks, jobs)
 }
 
 pub(super) fn all(data: &Path) -> Vec<TaskRecord> {

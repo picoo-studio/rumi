@@ -83,9 +83,8 @@ pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     summary.chat_truncated += truncate_chat(data)?;
     // Retention depends on persisted card IDs, not the projected task status.
     // Share the same card selection across both cleanup passes.
-    let retained = crate::ledger::task::matching(data, |rec| !rec.deleted && !rec.archive_moved());
-    let task_ids = retained.iter().map(|rec| rec.id.as_str()).collect();
-    summary.jobs_pruned_lines += prune_jobs(data, &retained)?;
+    let (task_ids, job_ids) = crate::ledger::task::retention_ids(data);
+    summary.jobs_pruned_lines += prune_jobs(data, job_ids)?;
     summary.task_cleaned += cleanup_task_artifacts(data, &task_ids);
     summary.aide_transports +=
         cleanup_dir_older_than(data, "aide-transports", now_ms, AIDE_TRANSPORT_TTL_MS);
@@ -276,12 +275,7 @@ fn truncate_chat(data: &Path) -> Result<usize, String> {
     Ok(1)
 }
 
-fn active_job_ids(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for rec in retained {
-        ids.insert(rec.id.clone());
-        ids.extend(rec.jobs.iter().cloned());
-    }
+fn include_queued_job_ids(data: &Path, ids: &mut HashSet<String>) {
     let queue_path = data.join("log/queue.json");
     if let Ok(text) = std::fs::read_to_string(queue_path) {
         if let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
@@ -292,7 +286,6 @@ fn active_job_ids(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> 
             }
         }
     }
-    ids
 }
 
 fn job_line_id(line: &str) -> Option<&str> {
@@ -301,12 +294,12 @@ fn job_line_id(line: &str) -> Option<&str> {
     parts.next()
 }
 
-fn prune_jobs(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> Result<usize, String> {
+fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, String> {
     let path = data.join("log/jobs");
     if !path.is_file() {
         return Ok(0);
     }
-    let keep_ids = active_job_ids(data, retained);
+    include_queued_job_ids(data, &mut keep_ids);
     if keep_ids.is_empty() {
         return Ok(0);
     }
@@ -337,7 +330,7 @@ fn prune_jobs(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> Resu
     Ok(removed)
 }
 
-fn cleanup_task_artifacts(data: &Path, active: &HashSet<&str>) -> usize {
+fn cleanup_task_artifacts(data: &Path, active: &HashSet<String>) -> usize {
     let dir = data.join("log/task");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
@@ -457,11 +450,11 @@ mod tests {
         let log = "1\told\tkeep without retention IDs\r\n2\tqueued\tkeep when queued";
         fs::write(&path, log).unwrap();
 
-        assert_eq!(prune_jobs(&data, &[]).unwrap(), 0);
+        assert_eq!(prune_jobs(&data, HashSet::new()).unwrap(), 0);
         assert_eq!(fs::read_to_string(&path).unwrap(), log);
 
         fs::write(data.join("log/queue.json"), r#"[{"id":"queued"}]"#).unwrap();
-        assert_eq!(prune_jobs(&data, &[]).unwrap(), 1);
+        assert_eq!(prune_jobs(&data, HashSet::new()).unwrap(), 1);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "2\tqueued\tkeep when queued\n"
@@ -495,17 +488,20 @@ mod tests {
         let jobs = data.join("log/jobs");
         fs::write(
             &jobs,
-            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n3\tmoved-job\tdrop\n4\tdeleted-job\tdrop\n5\tqueued-job\tkeep\n",
+            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n3\tmoved-job\tdrop\n4\tdeleted-job\tdrop\n5\tqueued-job\tkeep\n6\tlive\tkeep root\n",
         )
         .unwrap();
         fs::write(data.join("log/queue.json"), r#"[{"id":"queued-job"}]"#).unwrap();
 
+        let on_disk_ids = task::retention_ids(&data);
+        crate::ledger::enable_cache(&data);
+        assert_eq!(task::retention_ids(&data), on_disk_ids);
         let summary = run(&data, rumi_core::protocol::now_ms()).unwrap();
 
         assert_eq!(summary.jobs_pruned_lines, 2);
         assert_eq!(
             fs::read_to_string(jobs).unwrap(),
-            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n5\tqueued-job\tkeep\n"
+            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n5\tqueued-job\tkeep\n6\tlive\tkeep root\n"
         );
         for (id, kept) in [
             ("live", true),
