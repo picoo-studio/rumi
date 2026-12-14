@@ -133,8 +133,9 @@ impl MentionTools {
             .as_ref()
             .filter(|_| self.definitions.iter().any(|tool| tool.name == name))
             .ok_or("所选工具不在目标执行器已授权的只读清单中")?;
-        let summary =
-            crate::security::log_redaction::tool_log(&Value::Object(arguments.clone()).to_string());
+        let summary = serde_json::to_string(&arguments)
+            .map(crate::security::log_redaction::tool_log_owned)
+            .map_err(|error| format!("编码只读工具查询参数失败：{error}"))?;
         let mut params = rig_rmcp::rmcp::model::CallToolRequestParams::new(name.to_owned());
         params.arguments = Some(arguments);
         let result = tokio::time::timeout(
@@ -154,7 +155,7 @@ impl MentionTools {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let text = crate::security::log_redaction::tool_log(&text);
+        let text = crate::security::log_redaction::tool_log_owned(text);
         if result.is_error == Some(true) {
             return Err(format!("只读工具 {name} 查询失败：{text}"));
         }

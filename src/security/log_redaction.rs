@@ -27,14 +27,24 @@ enum LogKind {
 }
 
 pub(crate) fn gateway_log(text: &str) -> String {
-    redact(text, LogKind::Gateway)
+    redact(text, LogKind::Gateway).into_owned()
 }
 
 pub(crate) fn tool_log(text: &str) -> String {
-    redact(text, LogKind::Tool)
+    redact(text, LogKind::Tool).into_owned()
 }
 
-fn redact(text: &str, kind: LogKind) -> String {
+pub(crate) fn tool_log_owned(text: String) -> String {
+    match redact(&text, LogKind::Tool) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(redacted) => redacted,
+    }
+}
+
+fn redact(text: &str, kind: LogKind) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\n') {
+        return redact_line(text, kind);
+    }
     let mut out = String::new();
     for (index, line) in text.lines().enumerate() {
         if index != 0 {
@@ -42,7 +52,7 @@ fn redact(text: &str, kind: LogKind) -> String {
         }
         out.push_str(&redact_line(line, kind));
     }
-    out
+    Cow::Owned(out)
 }
 
 fn redact_line(line: &str, kind: LogKind) -> Cow<'_, str> {
@@ -206,6 +216,23 @@ mod tests {
         for kind in [LogKind::Tool, LogKind::Gateway] {
             assert!(matches!(redact_line(line, kind), Cow::Borrowed(text) if text == line));
         }
+    }
+
+    #[test]
+    fn owned_tool_receipt_reuses_unchanged_json_but_preserves_redaction() {
+        let input = r#"{"title":"订单","status":"IDLE"}"#.to_owned();
+        let original = input.as_ptr();
+        let output = tool_log_owned(input);
+        assert_eq!(output.as_ptr(), original);
+        assert_eq!(output, r#"{"title":"订单","status":"IDLE"}"#);
+        assert_eq!(
+            tool_log_owned("会话\r\nTOKEN=placeholder\r\n".to_owned()),
+            "会话\nTOKEN=[REDACTED]"
+        );
+        assert_eq!(
+            tool_log_owned(r#"{"detail":"token=placeholder"}"#.to_owned()),
+            r#"{"detail":"token=[REDACTED]"}"#
+        );
     }
 
     #[test]
