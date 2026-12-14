@@ -157,10 +157,8 @@ pub(crate) async fn run(
     } else {
         opts.history_key.clone()
     };
-    let policy = crate::security::perm::load(
-        crate::data_dir(),
-        crate::security::perm::Lane::for_turn(opts.kind),
-    );
+    let lane = Lane::for_turn(opts.kind);
+    let policy = crate::security::perm::load(crate::data_dir(), lane);
     let rmcp = if opts.allow_tools && opts.kind != super::llm::RECEIPT_REVIEW {
         crate::agent::rig_rmcp::load(opts.mcp_config.as_deref(), &policy).await
     } else {
@@ -219,7 +217,7 @@ pub(crate) async fn run(
     if !core_tools.is_empty() || !rmcp.tools.is_empty() {
         core_tools.push(results.tool());
     }
-    let mut tool_face = ToolFace::new(core_tools, rmcp.tools.clone());
+    let mut tool_face = ToolFace::new(core_tools, rmcp.tools);
 
     let mut overflowed = false;
     loop {
@@ -363,25 +361,26 @@ pub(crate) async fn run(
                     delivered_tool_feedback.clear();
                     continue;
                 }
-                if let Some(feedback) = tool_face.activate(&error) {
-                    // 按需工具：装载后重跑一轮，不算换路失败。
-                    delivered_tool_feedback.clear();
-                    pending_feedback = Some(feedback);
-                    continue;
-                }
-                if let Some(feedback) =
-                    handle_unknown_tool_call(&error, &rmcp, Lane::for_turn(opts.kind))
-                {
-                    if let Some(delivered) = retry_feedback {
-                        delivered_tool_feedback.insert(delivered);
+                let PromptError::UnknownToolCall { tool_name, .. } = &error else {
+                    return Err(message);
+                };
+                let feedback = match tool_face.correct_unknown(tool_name, |name| {
+                    crate::security::perm::load(crate::data_dir(), lane).allow(name)
+                }) {
+                    ToolCorrection::Activated(feedback) => {
+                        delivered_tool_feedback.clear();
+                        pending_feedback = Some(feedback);
+                        continue;
                     }
-                    if delivered_tool_feedback.contains(&feedback) {
-                        return Err(message);
-                    }
-                    pending_feedback = Some(feedback);
-                    continue;
+                    ToolCorrection::Feedback(feedback) => feedback,
+                };
+                if let Some(delivered) = retry_feedback {
+                    delivered_tool_feedback.insert(delivered);
                 }
-                return Err(message);
+                if delivered_tool_feedback.contains(&feedback) {
+                    return Err(message);
+                }
+                pending_feedback = Some(feedback);
             }
         }
     }
@@ -444,6 +443,11 @@ struct ToolFace {
     active: BTreeSet<String>,
 }
 
+enum ToolCorrection {
+    Activated(String),
+    Feedback(String),
+}
+
 impl ToolFace {
     fn new(core: Vec<DynamicTool>, mcp: Vec<DynamicTool>) -> Self {
         let mut active = BTreeSet::new();
@@ -471,19 +475,31 @@ impl ToolFace {
         (tools, deferred)
     }
 
-    /// 模型按名调了没展开的工具：装载它，下一轮即可正常调用。
-    fn activate(&mut self, error: &PromptError) -> Option<String> {
-        let PromptError::UnknownToolCall { tool_name, .. } = error else {
-            return None;
+    fn correct_unknown(
+        &mut self,
+        name: &str,
+        allow_local: impl FnOnce(&str) -> bool,
+    ) -> ToolCorrection {
+        use crate::prompts::runtime::{
+            denied_tool_feedback, missing_tool_feedback, tool_activated_feedback,
+            unavailable_tool_feedback,
         };
-        let known = self
-            .mcp
-            .iter()
-            .any(|tool| tool.name().as_str() == tool_name.as_str());
-        if !known || !self.active.insert(tool_name.to_string()) {
-            return None;
+
+        if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
+            if !self.active.contains(name) {
+                self.active.insert(name.to_owned());
+                return ToolCorrection::Activated(tool_activated_feedback(name));
+            }
+            return ToolCorrection::Feedback(unavailable_tool_feedback(name));
         }
-        Some(crate::prompts::runtime::tool_activated_feedback(tool_name))
+        let feedback = if !crate::agent::tools::tool_exists_in_system(name) {
+            missing_tool_feedback(name)
+        } else if !allow_local(name) {
+            denied_tool_feedback(name)
+        } else {
+            unavailable_tool_feedback(name)
+        };
+        ToolCorrection::Feedback(feedback)
     }
 }
 
@@ -493,31 +509,6 @@ fn deferred_tools_block(names: &[String]) -> String {
         return String::new();
     }
     crate::prompts::runtime::deferred_tools_block(names)
-}
-
-fn handle_unknown_tool_call(
-    error: &PromptError,
-    rmcp: &crate::agent::rig_rmcp::Loaded,
-    lane: Lane,
-) -> Option<String> {
-    let PromptError::UnknownToolCall { tool_name, .. } = error else {
-        return None;
-    };
-    let policy = crate::security::perm::load(crate::data_dir(), lane);
-    let exists_in_rmcp = rmcp
-        .tools
-        .iter()
-        .any(|tool| tool.name().as_str() == tool_name);
-    let exists_in_system = crate::agent::tools::tool_exists_in_system(tool_name) || exists_in_rmcp;
-    if exists_in_system && !exists_in_rmcp && !policy.allow(tool_name) {
-        return Some(crate::prompts::runtime::denied_tool_feedback(tool_name));
-    }
-    if !exists_in_system {
-        return Some(crate::prompts::runtime::missing_tool_feedback(tool_name));
-    }
-    Some(crate::prompts::runtime::unavailable_tool_feedback(
-        tool_name,
-    ))
 }
 
 fn base_url_from_chat_url(url: &str) -> Result<String, String> {
@@ -578,6 +569,44 @@ mod tests {
             }])
             .to_string()
         );
+    }
+
+    #[test]
+    fn tool_correction_checks_local_policy_only_for_known_local_tools() {
+        let mcp = (0..DEFER_MCP_TOOLS_MIN)
+            .map(|index| {
+                DynamicTool::new(
+                    ToolName::new(format!("fixture_mcp_{index}")).unwrap(),
+                    "fixture",
+                    json!({"type":"object"}),
+                    |_| Box::pin(async { unreachable!() }),
+                )
+            })
+            .collect();
+        let mut face = ToolFace::new(Vec::new(), mcp);
+        assert!(face.split().0.is_empty());
+        assert!(matches!(
+            face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
+            ToolCorrection::Activated(_)
+        ));
+        let (active, _) = face.split();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name().as_str(), "fixture_mcp_0");
+        assert!(matches!(
+            face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
+            ToolCorrection::Feedback(text)
+                if text == crate::prompts::runtime::unavailable_tool_feedback("fixture_mcp_0")
+        ));
+        assert!(matches!(
+            face.correct_unknown("fixture_missing", |_| panic!("no policy for missing tools")),
+            ToolCorrection::Feedback(text)
+                if text == crate::prompts::runtime::missing_tool_feedback("fixture_missing")
+        ));
+        assert!(matches!(
+            face.correct_unknown("read", |name| { assert_eq!(name, "read"); false }),
+            ToolCorrection::Feedback(text)
+                if text == crate::prompts::runtime::denied_tool_feedback("read")
+        ));
     }
 
     #[tokio::test]
