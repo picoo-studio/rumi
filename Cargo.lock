@@ -2369,7 +2369,6 @@ dependencies = [
  "rig-memory",
  "rig-rmcp",
  "rig-tools",
- "ring",
  "rmcp",
  "rumi-core",
  "rustix 0.38.44",
