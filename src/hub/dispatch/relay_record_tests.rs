@@ -1191,106 +1191,45 @@ fn natural_design_worker_reply_is_an_ordinary_chat_followup() {
 }
 
 #[tokio::test]
-async fn delayed_session_update_uses_only_public_prose_and_sends_once() {
+async fn delayed_session_update_sends_once_even_without_model_prose() {
     use super::super::{jobs::forward_local_chat, types::LocalJobEvent};
     use crate::agent::llm::Ev;
 
-    for summary in [Some("已核对资料，接下来检查出处"), None] {
-        let (ev_tx, ev_rx) = mpsc::channel(8);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        ev_tx
-            .send(Ev::Milestone("internal thought".into()))
-            .await
-            .unwrap();
-        ev_tx
-            .send(Ev::Delta("unfinished draft".into()))
-            .await
-            .unwrap();
-        if let Some(text) = summary {
-            ev_tx
-                .send(Ev::SessionSummary("previous update".into()))
-                .await
-                .unwrap();
-            ev_tx.send(Ev::SessionSummary(text.into())).await.unwrap();
-        }
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
-        let forward = forward_local_chat("chat", ev_rx, &tx, Some(deadline), |progress| {
-            assert_eq!(Some(progress.as_str()), summary);
-            async { Some("模型生成的阶段回复".into()) }
-        });
-        let observe = async {
-            if summary.is_none() {
-                tokio::time::sleep_until(deadline + std::time::Duration::from_millis(20)).await;
-                drop(ev_tx);
-                return;
-            }
-            loop {
-                if let LocalJobEvent::SessionUpdate { job_id, text } = rx.recv().await.unwrap() {
-                    assert_eq!(job_id, "chat");
-                    assert_eq!(text, "模型生成的阶段回复");
-                    break;
-                }
-            }
-            ev_tx
-                .send(Ev::SessionSummary("late update".into()))
-                .await
-                .unwrap();
-            drop(ev_tx);
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            tokio::join!(forward, observe);
-        })
-        .await
-        .unwrap();
-        while let Ok(event) = rx.try_recv() {
-            assert!(!matches!(event, LocalJobEvent::SessionUpdate { .. }));
-        }
-    }
-
     let (ev_tx, ev_rx) = mpsc::channel(1);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    drop(ev_tx);
-    forward_local_chat(
-        "finished",
-        ev_rx,
-        &tx,
-        Some(tokio::time::Instant::now()),
-        |_| async { panic!("a finished turn must not start another inference") },
-    )
-    .await;
-    assert!(rx.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn delayed_session_inference_does_not_hold_up_the_final_reply() {
-    use super::super::jobs::forward_local_chat;
-    use crate::agent::llm::Ev;
-
-    let (ev_tx, ev_rx) = mpsc::channel(1);
-    ev_tx
-        .send(Ev::SessionSummary("已核对资料".into()))
-        .await
-        .unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let forward = forward_local_chat(
         "chat",
         ev_rx,
         &tx,
         Some(tokio::time::Instant::now()),
-        |_| async {
-            started_tx.send(()).unwrap();
-            std::future::pending().await
-        },
     );
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        tokio::join!(forward, async move {
-            started_rx.await.unwrap();
+        tokio::join!(forward, async {
+            assert!(
+                matches!(rx.recv().await, Some(LocalJobEvent::SessionUpdate { job_id }) if job_id == "chat")
+            );
+            ev_tx
+                .send(Ev::Delta("unfinished draft".into()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                rx.recv().await,
+                Some(LocalJobEvent::Prog {
+                    phase: Phase::Streaming,
+                    ..
+                })
+            ));
             drop(ev_tx);
         });
     })
     .await
     .unwrap();
+    assert!(rx.try_recv().is_err());
+
+    let (ev_tx, ev_rx) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    drop(ev_tx);
+    forward_local_chat("finished", ev_rx, &tx, Some(tokio::time::Instant::now())).await;
     assert!(rx.try_recv().is_err());
 }
 
@@ -1306,17 +1245,29 @@ fn delayed_session_update_is_private_and_preserves_the_final_reply() {
     let outsider = Outbox::new();
     inner.clients.insert("smc".into(), requester.clone());
     inner.clients.insert("other".into(), outsider.clone());
-    let update = || LocalJobEvent::SessionUpdate {
-        job_id: id.clone(),
-        text: "已找到两份资料，正在核对出处。".into(),
-    };
+    let update = || LocalJobEvent::SessionUpdate { job_id: id.clone() };
     inner.on_local_job_event(update());
     let to_requester: ServerMsg = {
         let queue = requester.inner.lock().unwrap();
         serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
     };
     assert!(
-        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "阶段进展：已找到两份资料，正在核对出处。")
+        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "阶段进展：仍在处理，尚无最终答复。")
+    );
+    inner.on_job_prog(
+        HUB_CHAT_HOST,
+        id.clone(),
+        Phase::Pulse,
+        json!({"state":"tool_wait","tool":"private tool metadata","started_ms":1}).to_string(),
+        None,
+    );
+    inner.on_local_job_event(update());
+    let to_requester: ServerMsg = {
+        let queue = requester.inner.lock().unwrap();
+        serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
+    };
+    assert!(
+        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "阶段进展：正在等待工具返回，尚无最终答复。")
     );
     assert!(outsider.inner.lock().unwrap().q.is_empty());
     let log = &inner.dms[&pair("smc", RUMI)];
@@ -1329,7 +1280,7 @@ fn delayed_session_update_is_private_and_preserves_the_final_reply() {
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已核对完毕。".into(), None);
     inner.on_local_job_event(update());
     let log = &inner.dms[&pair("smc", RUMI)];
-    assert_eq!(log.len(), 2);
+    assert_eq!(log.len(), 3);
     assert!(
         matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text == "已核对完毕。")
     );
@@ -1961,21 +1912,13 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
         ))
         .unwrap();
     let answer = timeout(wait, run).await.unwrap().unwrap().unwrap();
-    let mut summaries = Vec::new();
     while let Ok(event) = events.try_recv() {
-        match event {
-            llm::Ev::ToolEvent {
-                action,
-                target,
-                result,
-            } if action == followup::INJECTED_ACTION => {
+        if let llm::Ev::ToolEvent { action, target, result } = event {
+            if action == followup::INJECTED_ACTION {
                 inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
             }
-            llm::Ev::SessionSummary(text) => summaries.push(text),
-            _ => {}
         }
     }
-    assert_eq!(summaries, ["接下来查看资料清单。"]);
     assert!(!inner.followups.contains_key(&id));
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
     assert!(inner.jobs.is_empty());

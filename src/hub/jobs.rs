@@ -378,34 +378,17 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
     }
 }
 
-pub(super) async fn forward_local_chat<F>(
+pub(super) async fn forward_local_chat(
     job_id: &str,
     mut events: mpsc::Receiver<crate::agent::llm::Ev>,
     tx: &mpsc::UnboundedSender<LocalJobEvent>,
     update_at: Option<tokio::time::Instant>,
-    infer_update: impl FnOnce(String) -> F,
-) where
-    F: std::future::Future<Output = Option<String>>,
-{
-    let timer = async {
-        if let Some(deadline) = update_at {
-            tokio::time::sleep_until(deadline).await;
-        }
-    };
-    tokio::pin!(timer);
-    let mut summary = None;
-    let mut waiting = update_at.is_some();
-    let mut infer_update = Some(infer_update);
-    let mut reply = std::pin::pin!(None::<F>);
+) {
+    let mut deadline = update_at;
     loop {
         tokio::select! {
             biased;
             event = events.recv() => match event {
-                Some(crate::agent::llm::Ev::SessionSummary(text)) => {
-                    if waiting {
-                        summary = Some(text);
-                    }
-                }
                 Some(event) => {
                     if let Some(event) = local_chat_event(job_id, event) {
                         if tx.send(event).is_err() {
@@ -415,23 +398,14 @@ pub(super) async fn forward_local_chat<F>(
                 }
                 None => return,
             },
-            _ = &mut timer, if waiting => {
-                waiting = false;
-                if let Some((infer, summary)) = infer_update.take().zip(summary.take()) {
-                    reply.set(Some(infer(summary)));
+            _ = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep_until(at).await;
                 }
-            }
-            text = async {
-                match reply.as_mut().as_pin_mut() {
-                    Some(reply) => reply.await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                reply.set(None);
-                if let Some(text) = text {
-                    if tx.send(LocalJobEvent::SessionUpdate { job_id: job_id.into(), text }).is_err() {
-                        return;
-                    }
+            }, if deadline.is_some() => {
+                deadline = None;
+                if tx.send(LocalJobEvent::SessionUpdate { job_id: job_id.into() }).is_err() {
+                    return;
                 }
             }
         }
@@ -978,7 +952,7 @@ impl Inner {
         let review = job.receipt_review.clone();
         let operation = direct_session_operation(job);
         let direct = operation.is_some();
-        let update_at = (!direct && !job.cron && interactive(&self.data, job))
+        let update_at = (!direct && review.is_none() && !job.cron && interactive(&self.data, job))
             .then(|| tokio::time::Instant::now() + SESSION_UPDATE_DELAY);
         let grants = super::session_route::Grants {
             can_edit: self.edit_granted(&asker, &runner),
@@ -1183,18 +1157,7 @@ impl Inner {
                 duty,
                 rules_scope,
             };
-            let forward = forward_local_chat(&id, ev_rx, &event_tx, update_at, |summary| {
-                let (data, request, id) = (&data, &request_text, &id);
-                async move {
-                    match crate::agent::llm::infer_session_update(data, request, &summary).await {
-                        Ok(text) => text,
-                        Err(error) => {
-                            crate::log_err(data, &format!("会话 {id} 阶段回复：{error}"));
-                            None
-                        }
-                    }
-                }
-            });
+            let forward = forward_local_chat(&id, ev_rx, &event_tx, update_at);
             let work = crate::agent::llm::run(opts, ev_tx, cancel_rx);
             let (result, _) = tokio::join!(work, forward);
             let (phase, text) = match result {
@@ -1234,8 +1197,8 @@ impl Inner {
                     self.schedule();
                 }
             }
-            LocalJobEvent::SessionUpdate { job_id, text } => {
-                self.publish_session_update(&job_id, text);
+            LocalJobEvent::SessionUpdate { job_id } => {
+                self.publish_session_update(&job_id);
             }
             LocalJobEvent::ExecutorTasks {
                 job_id,
@@ -1296,7 +1259,7 @@ impl Inner {
         }
     }
 
-    fn publish_session_update(&mut self, job_id: &str, text: String) {
+    fn publish_session_update(&mut self, job_id: &str) {
         let Some(job) = self.jobs.get(job_id).filter(|job| {
             job_host(job) == HUB_CHAT_HOST
                 && job.life == Life::Inflight
@@ -1309,6 +1272,10 @@ impl Inner {
         let scope = job.scope;
         let asker = job.asker.clone();
         let runner = shown_runner(job);
+        let status = match job.execution {
+            rumi_core::protocol::ExecutionState::Running => "仍在处理，尚无最终答复。",
+            rumi_core::protocol::ExecutionState::ToolWait { .. } => "正在等待工具返回，尚无最终答复。",
+        };
         let (from, to) = if scope == Scope::Dm {
             (job.to.clone().unwrap_or(runner), Some(asker.clone()))
         } else {
@@ -1319,7 +1286,7 @@ impl Inner {
             scope,
             from: from.clone(),
             to,
-            text: format!("阶段进展：{text}"),
+            text: format!("阶段进展：{status}"),
             ts: now_ms(),
             tag: rumi_core::protocol::TAG_SESSION_UPDATE.into(),
             task_id: String::new(),

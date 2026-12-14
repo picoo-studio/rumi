@@ -351,9 +351,6 @@ impl AgentHook for ObservabilityHook {
                 let (success, http_status, error, usage, thinking_note) = match event.outcome {
                     Ok(answered) => {
                         let response = event.completion();
-                        if let Some(summary) = response.and_then(public_tool_summary) {
-                            self.emit(Ev::SessionSummary(summary)).await;
-                        }
                         let usage = response.map(|response| {
                             json!({
                                 "input_tokens": response.usage.input_tokens,
@@ -562,26 +559,6 @@ pub(crate) fn tool_display_name(name: &str) -> String {
 
 pub(crate) fn tool_completion_status(action: &str, result: &str) -> String {
     format!("{action} · {result}")
-}
-
-fn public_tool_summary(response: &CompletionResponse) -> Option<String> {
-    if !response
-        .choice
-        .iter()
-        .any(|item| matches!(item, AssistantContent::ToolCall(_)))
-    {
-        return None;
-    }
-    let prose = response
-        .choice
-        .iter()
-        .filter_map(|item| match item {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    super::llm::session_summary(&prose)
 }
 
 /// 从单轮模型返回中提取脱敏后的推理/思路摘要，写入进行中任务的步骤明细。

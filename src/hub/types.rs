@@ -93,7 +93,6 @@ pub(super) enum LocalJobEvent {
     },
     SessionUpdate {
         job_id: String,
-        text: String,
     },
     ExecutorTasks {
         job_id: String,

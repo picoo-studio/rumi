@@ -36,8 +36,6 @@ pub enum Ev {
     Replace(String),
     /// 已确认还会继续工作的公开说明；不是草稿、推理或工具日志。
     Milestone(String),
-    /// Public assistant prose accompanying a tool call, never reasoning or tool output.
-    SessionSummary(String),
     /// 固定词表的公开工具状态；不携带参数、输出或推理。
     Activity(String),
     /// 这一轮的执行侧统计：工具调用数与耗时。会话 lane 的判据用它，不用秒数。
@@ -622,9 +620,6 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
-        if let Some(summary) = session_summary(&text) {
-            out.push(Ev::SessionSummary(summary));
-        }
         let text = text
             .lines()
             .map(one_line)
@@ -639,40 +634,6 @@ fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
             out.push(Ev::Milestone(text));
         }
     }
-}
-
-pub(super) fn session_summary(text: &str) -> Option<String> {
-    let text = text.trim();
-    let lower = text.to_ascii_lowercase();
-    if text.is_empty()
-        || secretish(text)
-        || ["think", "reasoning", "analysis"]
-            .iter()
-            .any(|tag| lower.contains(&format!("<{tag}")) || lower.contains(&format!("</{tag}")))
-    {
-        return None;
-    }
-    Some(crate::clip_head(text, 360))
-}
-
-pub(crate) async fn infer_session_update(
-    data: &Path,
-    question: &str,
-    progress: &str,
-) -> Result<Option<String>, String> {
-    use crate::prompts::system::SESSION_UPDATE;
-    let prompt = json!({
-        "question": crate::clip_head(question, 4_000),
-        "public_progress": progress,
-    })
-    .to_string();
-    let text = complete_session_once(data, SESSION_UPDATE, &prompt, &[]).await?;
-    if text.trim() == "NO_UPDATE" {
-        return Ok(None);
-    }
-    session_summary(&text)
-        .map(Some)
-        .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
 pub(crate) enum RoomMentionRoute {
@@ -3490,30 +3451,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delayed_session_update_ignores_reasoning_and_unconfirmed_text() {
-        let mut acc = Acc::default();
-        let mut events = Vec::new();
-        for event in [
-            json!({"type":"assistant.reasoning","data":{"content":"private reasoning"}}),
-            json!({"type":"assistant.message_delta","data":{"deltaContent":"unfinished"}}),
-            json!({"type":"assistant.message","data":{"content":"<think>private</think>","toolRequests":[{}]}}),
-            json!({"type":"assistant.message","data":{"content":"bearer example","toolRequests":[{}]}}),
-            json!({"type":"assistant.message","data":{"content":"已找到资料，接下来核对出处。","toolRequests":[{}]}}),
-            json!({"type":"assistant.message","data":{"content":"最终答案"}}),
-        ] {
-            feed(&mut acc, &event.to_string(), &mut events);
-        }
-        let summaries: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                Ev::SessionSummary(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(summaries, ["已找到资料，接下来核对出处。"]);
-    }
-
-    #[test]
     fn tool_receipt_keeps_elapsed_time_without_upgrading_unknown_results() {
         let mut acc = Acc::default();
         let mut events = Vec::new();
@@ -3767,64 +3704,6 @@ mod tests {
             Entry::Voice("example").engine_route(&opts).0,
             full_voice_key
         );
-    }
-
-    #[tokio::test]
-    async fn session_update_uses_one_model_request_without_tools_or_history() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-session-update-{}",
-            rumi_core::protocol::nid()
-        ));
-        std::fs::create_dir(&data).unwrap();
-        let key = data.join("mock.key");
-        std::fs::write(&key, "mock-key").unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        );
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
-                tx.send(body).unwrap();
-                axum::Json(json!({
-                    "id": "test", "object": "chat.completion", "created": 1, "model": "mock",
-                    "choices": [{
-                        "index": 0, "finish_reason": "stop",
-                        "message": {"role": "assistant", "content": "快照与房间记录可以先按时间对齐。"}
-                    }]
-                }))
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        for rig in [false, true] {
-            std::fs::write(
-                data.join("llm.json"),
-                json!({
-                    "url": url, "model": "default", "key_file": key, "enable_rig_loop": rig,
-                    "model_routing": {"session": "session-model"}
-                })
-                .to_string(),
-            )
-            .unwrap();
-            let text = infer_session_update(&data, "怎样诊断房间回复消失？", "已读取房间快照")
-                .await
-                .unwrap();
-            assert_eq!(text.as_deref(), Some("快照与房间记录可以先按时间对齐。"));
-            let body = rx.try_recv().unwrap();
-            assert_eq!(body["model"], "session-model");
-            assert!(body.get("tools").is_none_or(|tools| tools == &json!([])));
-            let messages = body["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 2);
-            assert_eq!(
-                serde_json::from_str::<Value>(messages[1]["content"].as_str().unwrap()).unwrap(),
-                json!({"question": "怎样诊断房间回复消失？", "public_progress": "已读取房间快照"})
-            );
-            assert!(rx.try_recv().is_err());
-        }
-        server.abort();
-        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
