@@ -4168,6 +4168,51 @@ fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
 }
 
 #[test]
+fn rejected_receipt_can_return_to_same_executor_only_with_repair_instructions() {
+    use crate::ledger::task::{self, TaskStatus};
+    use rumi_core::protocol::AcceptanceResult;
+
+    let mut hub = scratch_inner("same-executor-repair");
+    hub.clients
+        .insert("workerone".into(), super::super::outbox::Outbox::new());
+    hub.agents.insert("workerone".into());
+    let created = create(&mut hub, "核对产物", None);
+    let id = created["task_id"].as_str().unwrap();
+    hub.reassign_task("smc", id, "workerone", None).unwrap();
+    let job = hub.jobs.values_mut().next().unwrap();
+    job.host = "workerone".into();
+    job.life = Life::Inflight;
+    let job_id = job.id.clone();
+    hub.finish_inflight("workerone", &job_id, Phase::Done, "旧交付".into(), None);
+    let receipt = task::load(&hub.data, id).unwrap().receipt_ref().unwrap();
+    let note = "修正产物，不要重复原操作";
+    assert!(hub.reassign_task("smc", id, "workerone", Some(note)).is_err());
+    hub.verify_task(
+        "smc",
+        id,
+        vec![AcceptanceResult {
+            text: "回读常量原文".into(),
+            result: "fail".into(),
+            evidence: "独立核对发现实际值不匹配".into(),
+            step: 0,
+        }],
+        Some(receipt.clone()),
+    )
+    .unwrap();
+    assert!(hub.reassign_task("smc", id, "workerone", None).is_err());
+    hub.reassign_task("smc", id, "workerone", Some(note)).unwrap();
+    let record = task::load(&hub.data, id).unwrap();
+    assert_eq!(record.status, TaskStatus::Queued);
+    assert_eq!(record.runner, "workerone");
+    assert_ne!(record.dispatch_id, receipt.dispatch_id);
+    assert!(record.receipt_ref().is_none());
+    assert_eq!(hub.jobs.len(), 1);
+    assert!(hub.jobs.values().next().unwrap().text.contains(note));
+    assert!(hub.reassign_task("smc", id, "workerone", Some(note)).is_err());
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[test]
 fn verification_cannot_override_a_failed_literal_receipt_check() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("verify-literal-receipt");

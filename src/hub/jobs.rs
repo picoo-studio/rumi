@@ -3000,9 +3000,7 @@ impl Inner {
             .map(|record| record.runner.as_str())
             .filter(|name| !name.is_empty())
             .unwrap_or(task.runner.as_str());
-        if current == runner && !self.assignee_missing(current) {
-            return Err("已经是这个执行者".into());
-        }
+        let same_runner = current == runner && !self.assignee_missing(current);
         if !self.is_workspace_owner(who)
             && !crate::ledger::control::same_requester_identity(&task.from, who)
             && !rumi_core::protocol::is_rumi(who)
@@ -3025,6 +3023,11 @@ impl Inner {
             if !record.has_verified_failure() || note.is_none() {
                 return Err(record.receipt_review_notice());
             }
+            if same_runner {
+                self.ensure_independent_verify_allowed(who, record)?;
+            }
+        } else if same_runner {
+            return Err("已经是这个执行者".into());
         }
 
         let queued: Vec<_> = self
