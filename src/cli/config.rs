@@ -1,6 +1,6 @@
 //! `rumi config`：rumi 自有配置与密钥的落点查询，以及一次性迁移。
 //!
-//! 迁移只搬 rumi 自己的东西：四个独立配置文件整份搬进 `rumi.config.json`，
+//! 迁移只搬 rumi 自己的东西：三个独立配置文件整份搬进 `rumi.config.json`，
 //! `llm.json` 里 rumi 自身的参数搬进同一文件的 `runtime` 节（连接参数留在原地），
 //! `llm.key`／`hub.token`／`llm.token` 的值复制进 `rumi.key`。
 //!
@@ -13,7 +13,9 @@ use serde_json::{Map, Value};
 
 use crate::backups::{Batch, Kind};
 use crate::cli::data_dir;
-use crate::config::{config_path, describe_sources, key_path, RUNTIME_FIELDS, SECTIONS};
+use crate::config::{
+    config_path, describe_sources, key_path, read_legacy_key, KEY_SOURCES, RUNTIME_FIELDS, SECTIONS,
+};
 
 const USAGE: &str = "rumi config —— rumi 自有配置与密钥
 
@@ -28,20 +30,13 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       修改前在 backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
       两个新文件已存在时拒绝覆盖，确认要重写再加 --force。";
 
-/// 迁移时整份搬走的四个文件（runtime 节由 llm.json 单独处理）。
+/// 迁移时整份搬走的文件（runtime 节由 llm.json 单独处理）。
 fn moved_files() -> impl Iterator<Item = (&'static str, &'static str)> {
     SECTIONS
         .iter()
         .copied()
         .filter(|(section, _)| *section != "runtime")
 }
-
-/// 迁移时复制进 rumi.key 的三个旧文件，键名 → 文件名。
-const KEY_SOURCES: [(&str, &str); 3] = [
-    ("llm", "llm.key"),
-    ("hub_token", "hub.token"),
-    ("github", "llm.token"),
-];
 
 pub(crate) fn entry(args: &[String]) -> i32 {
     let mut action: Option<String> = None;
@@ -172,7 +167,7 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
     // 密钥：只复制值，旧文件原地保留。
     let mut keys = Map::new();
     for (field, file) in KEY_SOURCES {
-        if let Some(text) = read_trimmed(&data.join(file)) {
+        if let Some(text) = read_legacy_key(&data.join(file)) {
             keys.insert(field.to_string(), Value::String(text));
         }
     }
@@ -255,12 +250,6 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
-}
-
 fn pretty(value: &Value) -> String {
     let mut text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into());
     text.push('\n');
@@ -331,6 +320,7 @@ mod tests {
         std::fs::write(dir.join("llm.json"), llm_original).expect("写 llm.json");
         std::fs::write(dir.join("llm.key"), "sk-test\n").expect("写口令");
         std::fs::write(dir.join("hub.token"), "hub-token\n").expect("写 hub 口令");
+        std::fs::write(dir.join("llm.token"), "test-github\n").expect("写 GitHub 令牌");
 
         let notes = migrate(&dir, false).expect("迁移成功");
         assert!(!notes.is_empty());
@@ -362,8 +352,13 @@ mod tests {
             .expect("密钥是 JSON");
         assert_eq!(keys["llm"], "sk-test");
         assert_eq!(keys["hub_token"], "hub-token");
+        assert_eq!(keys["github"], "test-github");
         assert!(dir.join("hub.token").exists(), "hub.token 文件原地保留");
         assert_eq!(crate::config::hub_token(&dir).as_deref(), Some("hub-token"));
+        assert_eq!(
+            crate::config::github_token(&dir).as_deref(),
+            Some("test-github")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
