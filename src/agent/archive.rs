@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sha2::{Digest, Sha256};
-
 use rumi_core::protocol::{now_ms, Hist, Phase, Scope};
 
 pub(crate) const CHAT_LOG_PATH: &str = "log/chat";
@@ -146,7 +144,7 @@ impl Rec {
             spilled = serde_json::json!({
                 "type": kind,
                 "rumi_prompt": {
-                    "sha256": format!("{:x}", Sha256::digest(line.as_bytes())),
+                    "sha256": crate::sha256_hex(line.as_bytes()),
                     "bytes": line.len(),
                     "head": &line[..head_end],
                     "tail": &line[tail_start..],
