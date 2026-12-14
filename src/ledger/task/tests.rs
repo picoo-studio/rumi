@@ -207,7 +207,10 @@ mod requirement_merge_tests {
 
 #[cfg(test)]
 mod completion_claim_guard_tests {
-    use super::{link, save, unsupported_completion, AcceptanceResult, TaskRecord, TaskStatus};
+    use super::{
+        chat_task_report, link, save, unsupported_completion, AcceptanceResult, TaskRecord,
+        TaskStatus,
+    };
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -216,6 +219,23 @@ mod completion_claim_guard_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    #[test]
+    fn chat_claim_checks_current_statements_after_quotes_and_questions() {
+        let dir = scratch("chat-current");
+        let background = "快照显示：已派；「已建卡」只是例子。已建卡？";
+        assert_eq!(chat_task_report(&dir, "job-chat-current", background), None);
+        assert_eq!(
+            chat_task_report(
+                &dir,
+                "job-chat-current",
+                &format!("{background}\n本轮我**已*经*建卡**。")
+            )
+            .as_deref(),
+            Some("任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -233,6 +253,10 @@ mod completion_claim_guard_tests {
             Some("写入")
         );
         assert_eq!(check("快照显示：旧报告已写入。已建卡"), Some("建卡"));
+        assert_eq!(
+            check("快照显示：旧报告已写入；「已建卡」只是例子。\n已写入新报告，已建卡。"),
+            Some("写入")
+        );
         assert_eq!(
             check(&format!("{snapshot}\n- 本轮已写入结算报告。")),
             Some("写入")

@@ -1,5 +1,7 @@
 //! Tool evidence and completion-claim checks.
 
+use std::{borrow::Cow, ops::ControlFlow};
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::*;
@@ -314,8 +316,11 @@ pub(crate) fn cron_note_write_receipt(data: &Path, job_id: &str, note: &str) -> 
     })
 }
 
-fn completion_claim_prose(text: &str) -> String {
-    let mut prose = String::with_capacity(text.len());
+fn walk_completion_clauses(
+    text: &str,
+    separators: &[char],
+    mut visit: impl FnMut(&str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut fenced = false;
     let mut snapshot_report = false;
     let mut historical_section = false;
@@ -346,11 +351,12 @@ fn completion_claim_prose(text: &str) -> String {
             .split_inclusive(['。', '；', ';'])
             .filter(|sentence| !historical_statement(sentence, historical_bullet))
         {
-            prose.push_str(sentence);
-            prose.push('\n');
+            for clause in sentence.split(separators) {
+                visit(clause)?;
+            }
         }
     }
-    prose
+    ControlFlow::Continue(())
 }
 
 pub(crate) fn session_handoff_reply(ids: &str) -> String {
@@ -416,10 +422,14 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         return Some(report);
     }
 
-    let prose = completion_claim_prose(text);
-    let claim = prose
-        .split(['\n', '。', '；', '，', ';', ',', '—'])
-        .any(chat_task_claim);
+    let claim = walk_completion_clauses(text, &['。', '；', '，', ';', ',', '—'], |clause| {
+        if chat_task_claim(clause) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
     if !claim {
         return None;
     }
@@ -433,8 +443,21 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
     }
 }
 
+fn normalize_claim_clause(clause: &str) -> Cow<'_, str> {
+    let clause = if clause.contains('*') {
+        Cow::Owned(clause.replace('*', ""))
+    } else {
+        Cow::Borrowed(clause)
+    };
+    if clause.contains("已经") {
+        Cow::Owned(clause.replace("已经", "已"))
+    } else {
+        clause
+    }
+}
+
 fn chat_task_claim(clause: &str) -> bool {
-    let clause = clause.replace('*', "").replace("已经", "已");
+    let clause = normalize_claim_clause(clause);
     if clause.contains(['?', '？']) {
         return false;
     }
@@ -492,9 +515,8 @@ pub(crate) fn unsupported_completion(
     text: &str,
 ) -> Option<&'static str> {
     let mut claims = Vec::new();
-    let text = completion_claim_prose(text);
-    for clause in text.split(['\n', '。', '；', '，', ';', ',']) {
-        let clause = clause.replace('*', "").replace("已经", "已");
+    let _ = walk_completion_clauses(text, &['。', '；', '，', ';', ','], |clause| {
+        let clause = normalize_claim_clause(clause);
         let has = |phrases: &[&str]| phrases.iter().any(|phrase| clause.contains(phrase));
         let created = has(&[
             "已创建",
@@ -536,7 +558,8 @@ pub(crate) fn unsupported_completion(
         if has(&["回读命中", "已回读", "回读成功"]) {
             claims.push(("回读", "", &[][..]));
         }
-    }
+        ControlFlow::Continue(())
+    });
     if claims.is_empty() {
         return None;
     }
@@ -588,7 +611,7 @@ fn historical_statement(sentence: &str, historical_bullet: bool) -> bool {
             .any(|marker| sentence.contains(marker))
 }
 
-fn without_example_cells(text: &str) -> std::borrow::Cow<'_, str> {
+fn without_example_cells(text: &str) -> Cow<'_, str> {
     if !text.contains('|') {
         return text.into();
     }
@@ -635,13 +658,17 @@ fn without_example_cells(text: &str) -> std::borrow::Cow<'_, str> {
     output.into()
 }
 
-fn without_quoted_text(line: &str) -> String {
+fn without_quoted_text(line: &str) -> Cow<'_, str> {
+    let opener_at = |text: &str| {
+        text.char_indices()
+            .find(|&(_, ch)| matches!(ch, '「' | '『' | '“' | '"'))
+    };
+    let Some((mut start, mut opener)) = opener_at(line) else {
+        return Cow::Borrowed(line);
+    };
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    while let Some((start, opener)) = rest
-        .char_indices()
-        .find(|&(_, ch)| matches!(ch, '「' | '『' | '“' | '"'))
-    {
+    loop {
         let closer = match opener {
             '「' => '」',
             '『' => '』',
@@ -656,9 +683,13 @@ fn without_quoted_text(line: &str) -> String {
         } else {
             out.push(opener);
         }
+        let Some(next) = opener_at(rest) else {
+            break;
+        };
+        (start, opener) = next;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// 让位快照用：按发生顺序取该 job 的工具事件「动作 + 结果」行。
