@@ -11,6 +11,7 @@ const AIDE_TRANSPORT_TTL_MS: u64 = 30 * DAY_MS;
 const CHAT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
 const SPAWN_STDERR_TTL_MS: u64 = DAY_MS;
+const RUNTIME_BATCH_MIN: usize = 8;
 /// 后台 lane 的会话线（bg-<job>）一个 job 一条，job 结束后没人再读它；
 /// 检查点按天回收，避免按 job 数无限累积。
 const LANE_CHECKPOINT_TTL_MS: u64 = DAY_MS;
@@ -108,6 +109,7 @@ fn cleanup_runtime(data: &Path) -> usize {
         return 0;
     };
     let mut removed = 0usize;
+    let mut registrations = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -126,23 +128,41 @@ fn cleanup_runtime(data: &Path) -> usize {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        let pid = value
+        let Some(pid) = value
             .get("pid")
             .and_then(serde_json::Value::as_u64)
             .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|&pid| pid == pid_from_name);
+            .filter(|&pid| pid == pid_from_name)
+        else {
+            continue;
+        };
         let started_at = value
             .get("started_at")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
-            .trim()
-            .to_string();
-        let dead = match pid {
-            Some(pid) if !started_at.is_empty() => {
-                !crate::device_state::process_start(pid).is_ok_and(|start| start == started_at)
+            .trim();
+        registrations.push((path, pid, started_at.to_owned()));
+    }
+    // A full process scan costs more than a couple of targeted probes.
+    let starts = if registrations.len() >= RUNTIME_BATCH_MIN {
+        match crate::device_state::process_starts() {
+            Ok(processes) => Some(processes),
+            Err(error) => {
+                crate::log_err(data, &format!("跳过运行状态清理：{error}"));
+                return 0;
             }
-            Some(pid) => crate::device_state::process_start(pid).is_err(),
-            None => false,
+        }
+    } else {
+        None
+    };
+    for (path, pid, started_at) in registrations {
+        let dead = if let Some(processes) = &starts {
+            processes.get(&pid).is_none_or(|actual| {
+                !actual.is_empty() && !started_at.is_empty() && actual != &started_at
+            })
+        } else {
+            !crate::device_state::process_start(pid)
+                .is_ok_and(|actual| started_at.is_empty() || actual == started_at)
         };
         if dead && std::fs::remove_file(&path).is_ok() {
             removed += 1;
@@ -559,8 +579,30 @@ mod tests {
         for file in [&dead, &unrelated, &mismatched] {
             fs::write(file, &content).unwrap();
         }
+        let pid = std::process::id();
+        let live = runtime.join(format!("{pid}.json"));
+        fs::write(&live, format!(r#"{{"pid":{pid}}}"#)).unwrap();
         assert_eq!(cleanup_runtime(&data), 1);
-        assert!(!dead.exists() && unrelated.exists() && mismatched.exists());
+        assert!(!dead.exists() && unrelated.exists() && mismatched.exists() && live.exists());
+        let start = crate::device_state::process_start(pid).unwrap();
+        fs::write(
+            &live,
+            serde_json::json!({"pid": pid, "started_at": start}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(cleanup_runtime(&data), 0);
+        for pid in ((i32::MAX - RUNTIME_BATCH_MIN as i32 + 1)..i32::MAX).rev() {
+            fs::write(
+                runtime.join(format!("{pid}.json")),
+                format!(r#"{{"pid":{pid}}}"#),
+            )
+            .unwrap();
+        }
+        assert_eq!(cleanup_runtime(&data), RUNTIME_BATCH_MIN - 1);
+        assert!(live.exists());
+        fs::write(&live, format!(r#"{{"pid":{pid},"started_at":"stale"}}"#)).unwrap();
+        assert_eq!(cleanup_runtime(&data), 1);
+        assert!(!live.exists());
         fs::remove_dir_all(&data).unwrap();
     }
 }

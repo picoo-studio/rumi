@@ -101,6 +101,23 @@ pub(crate) fn process_start(pid: u32) -> Result<String, String> {
     })
 }
 
+pub(crate) fn process_starts() -> Result<HashMap<u32, String>, String> {
+    let text = capture(Path::new("."), "ps", &["-axo", "pid=,lstart="])?;
+    let mut starts = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let pid = parts
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .ok_or("ps 输出缺少进程 PID")?;
+        starts.insert(pid, parts.collect::<Vec<_>>().join(" "));
+    }
+    if starts.is_empty() {
+        return Err("ps 未返回进程列表".into());
+    }
+    Ok(starts)
+}
+
 pub(crate) struct Registration(PathBuf);
 
 impl Registration {
