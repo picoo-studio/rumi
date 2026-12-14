@@ -664,9 +664,7 @@ pub(crate) async fn infer_session_update(
         "public_progress": progress,
     })
     .to_string();
-    let text = complete_session_once(data, SESSION_UPDATE, &prompt)
-        .await?
-        .ok_or("Hub 未配置会话模型网关")?;
+    let text = complete_session_once(data, SESSION_UPDATE, &prompt).await?;
     if text.trim() == "NO_UPDATE" {
         return Ok(None);
     }
@@ -675,14 +673,12 @@ pub(crate) async fn infer_session_update(
         .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
-pub(crate) async fn complete_session_once(
+async fn complete_session_once(
     data: &Path,
     system: &str,
     prompt: &str,
-) -> Result<Option<String>, String> {
-    let Some(mut config) = gateway_config_from(data)? else {
-        return Ok(None);
-    };
+) -> Result<String, String> {
+    let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
     if let Some(model) = config.model_routing.session.take() {
         config.model = model;
     }
@@ -704,7 +700,6 @@ pub(crate) async fn complete_session_once(
     })
     .await
     .map_err(|_| "会话模型请求超时")?
-    .map(Some)
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {

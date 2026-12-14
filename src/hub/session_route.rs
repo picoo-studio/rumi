@@ -66,24 +66,6 @@ pub(super) fn replayable_text(text: &str) -> Option<&str> {
     rumi_core::protocol::replayed_text(text).filter(|body| direct(body).is_none())
 }
 
-#[derive(Clone)]
-pub(super) struct AideIntent {
-    target: String,
-    current: String,
-    history: Vec<String>,
-}
-
-pub(super) struct AideReply {
-    target: String,
-    text: String,
-}
-
-impl AideReply {
-    pub(super) fn into_command(self) -> String {
-        format!("!rumi aide send {} {}", self.target, self.text)
-    }
-}
-
 pub(super) fn aide_chat_text(text: &str) -> Option<String> {
     let Direct::Aide(AideCommand::Send, args) = direct(text)? else {
         return None;
@@ -95,76 +77,6 @@ pub(super) fn aide_chat_text(text: &str) -> Option<String> {
 fn aide_message_parts(args: &str) -> Option<(&str, &str)> {
     let (id, text) = args.trim_start().split_once(char::is_whitespace)?;
     (crate::integrations::aide::is_session_id(id) && !text.trim().is_empty()).then_some((id, text))
-}
-
-fn aide_targets(text: &str) -> BTreeSet<&str> {
-    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|id| crate::integrations::aide::is_session_id(id))
-        .collect()
-}
-
-impl AideIntent {
-    pub(super) fn new(current: &str, history: Vec<&str>) -> Option<Self> {
-        if current.trim_start().starts_with('↩') || current.chars().count() > 4_000 {
-            return None;
-        }
-        let current_targets = aide_targets(current);
-        let targets = if current_targets.is_empty() {
-            history
-                .iter()
-                .map(|line| aide_targets(line))
-                .find(|targets| !targets.is_empty())?
-        } else {
-            current_targets
-        };
-        if targets.len() != 1 {
-            return None;
-        }
-        Some(Self {
-            target: (*targets.first()?).to_owned(),
-            current: current.to_owned(),
-            history: history
-                .into_iter()
-                .map(|line| crate::clip_head(line, 2_000))
-                .collect(),
-        })
-    }
-
-    pub(super) async fn classify(self, data: &Path) -> Result<Option<AideReply>, String> {
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
-        enum Reply {
-            None,
-            Send { text: String },
-        }
-        let prompt = json!({
-            "current": self.current,
-            "target": self.target,
-            "history": self.history,
-        })
-        .to_string();
-        let output = crate::agent::llm::complete_session_once(
-            data,
-            crate::prompts::system::AIDE_REPLY_INTENT,
-            &prompt,
-        )
-        .await?;
-        let Some(output) = output else {
-            return Ok(None);
-        };
-        match serde_json::from_str::<Reply>(&output)
-            .map_err(|_| "模型未返回有效的 AIDE 发送意图")?
-        {
-            Reply::None => Ok(None),
-            Reply::Send { text } if !text.trim().is_empty() && text.chars().count() <= 2_000 => {
-                Ok(Some(AideReply {
-                    target: self.target,
-                    text,
-                }))
-            }
-            Reply::Send { .. } => Err("AIDE 代发正文为空或超过 2000 字".into()),
-        }
-    }
 }
 
 impl Direct<'_> {
@@ -839,25 +751,6 @@ mod tests {
         assert!(replayable_text("↩ owner：!rumi aide-reply SES_123456 原文").is_none());
         assert!(replayable_text("↩ owner：!rumi replace `file` `before` `after`").is_none());
         assert_eq!(replayable_text("↩ owner：发吧"), Some("发吧"));
-    }
-
-    #[test]
-    fn aide_intent_uses_a_single_known_target_rather_than_a_command_prefix() {
-        let current = "回复 AIDE SES_123456：原文";
-        assert!(direct(current).is_none());
-        assert_eq!(
-            AideIntent::new(current, vec![]).unwrap().target,
-            "SES_123456"
-        );
-        let previous = vec!["现在讨论 SES_100001"];
-        assert_eq!(
-            AideIntent::new("把原文发给这个会话", previous.clone())
-                .unwrap()
-                .target,
-            "SES_100001"
-        );
-        assert!(AideIntent::new("↩ owner：发吧", previous).is_none());
-        assert!(AideIntent::new("查 SES_100001 和 SES_100002", vec![]).is_none());
     }
 
     #[test]

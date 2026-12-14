@@ -1832,7 +1832,6 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id.clone();
                     flags.chat = true;
-                    flags.aide_intent = legacy_replay.is_none();
                     self.assign(&runner, Scope::Room, &who, None, text, flags)
                 } else {
                     None
@@ -1848,7 +1847,6 @@ impl Inner {
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
                 let legacy_replay = super::session_route::replayable_text(&text);
-                let aide_intent = legacy_replay.is_none();
                 let text = legacy_replay.unwrap_or(&text).to_string();
                 let id = accept_line_id(&id);
                 if to.is_empty() || text.trim().is_empty() {
@@ -1928,7 +1926,6 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id.clone();
                     flags.chat = true;
-                    flags.aide_intent = aide_intent;
                     if let Some(job_id) =
                         self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags)
                     {
@@ -3201,6 +3198,21 @@ mod relay_record_tests {
         job.id.clone()
     }
 
+    #[test]
+    fn natural_aide_reply_is_an_ordinary_chat_followup() {
+        let mut inner = scratch_inner("aide-as-ordinary-chat");
+        let job = active_chat(&mut inner);
+        let text = "回复 AIDE SES_100001：请先预览";
+
+        inner.on_client("smc", room_ask("aide-followup", text));
+
+        assert_eq!(inner.jobs.len(), 1);
+        assert_eq!(inner.followups[&job][0].text, text);
+        assert!(inner.dms.is_empty());
+        assert_eq!(crate::agent::followup::drain(&job).len(), 1);
+        std::fs::remove_dir_all(&inner.data).unwrap();
+    }
+
     #[tokio::test]
     async fn delayed_session_update_uses_only_public_prose_and_sends_once() {
         use super::super::{jobs::forward_local_chat, types::LocalJobEvent};
@@ -3431,13 +3443,10 @@ mod relay_record_tests {
 
         let reply = "  先预览。\n通过后再确认。  ";
         let command = format!("/aide send SES_100001 {reply}");
-        let delegated_reply = "请先预览，暂不要执行。";
         let server = tokio::spawn(async move {
             for (session, text, success) in [
                 ("SES_100001", reply, true),
                 ("SES_100003", "拒收样本", false),
-                ("SES_100004", delegated_reply, true),
-                ("SES_100005", "先预览。\n先不执行。", true),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3554,122 +3563,6 @@ mod relay_record_tests {
                 )));
             }
         }
-        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!(
-            "http://{}/v1/chat/completions",
-            gateway.local_addr().unwrap()
-        );
-        let key = inner.data.join("test-model.key");
-        std::fs::write(&key, "mock-model-key").unwrap();
-        std::fs::write(
-            inner.data.join("llm.json"),
-            json!({"url":url,"model":"mock","key_file":key}).to_string(),
-        )
-        .unwrap();
-        let app = axum::Router::new().route(
-            "/v1/chat/completions",
-            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
-                assert!(body.get("tools").is_none());
-                let input: Value =
-                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-                let reply = match input["current"].as_str().unwrap() {
-                    "回复 AIDE SES_100004：请先预览，暂不要执行。" => {
-                        assert_eq!(input["target"], "SES_100004");
-                        json!({"intent":"send","text":delegated_reply})
-                    }
-                    "给刚才那个会话发：先预览。\n先不执行。" => {
-                        assert_eq!(input["target"], "SES_100005");
-                        assert_eq!(input["history"][0], "现在讨论 SES_100005");
-                        json!({"intent":"send","text":"先预览。\n先不执行。"})
-                    }
-                    "SES_100006 现在进展怎样？只起草别发" => json!({"intent":"none"}),
-                    "给 SES_100002 发一句先别执行" => {
-                        json!({"intent":"send","text":"先别执行"})
-                    }
-                    other => panic!("unexpected intent input: {other}"),
-                };
-                axum::Json(json!({"choices":[{"message":{
-                    "content":reply.to_string()
-                }}]}))
-            }),
-        );
-        let gateway = tokio::spawn(async move { axum::serve(gateway, app).await.unwrap() });
-        let request = "回复 AIDE SES_100004：请先预览，暂不要执行。";
-        inner.on_client("other", room_ask("unauthorized-intent", request));
-        let (_, unauthorized) = inner.jobs.drain().next().unwrap();
-        assert!(unauthorized.aide_intent.is_none());
-        let readonly = super::super::session_route::AideIntent::new(
-            "SES_100006 现在进展怎样？只起草别发",
-            vec![],
-        )
-        .unwrap();
-        assert!(readonly.classify(&inner.data).await.unwrap().is_none());
-        for (request, phase, expected) in [
-            (
-                "给 SES_100002 发一句先别执行",
-                Phase::Error,
-                "请在 Ruminations",
-            ),
-            (request, Phase::Done, "SES_100004 已受理原文"),
-            (
-                "给刚才那个会话发：先预览。\n先不执行。",
-                Phase::Done,
-                "SES_100005 已受理原文",
-            ),
-        ] {
-            if expected.starts_with("SES_100005") {
-                inner.on_client(
-                    "smc",
-                    ClientMsg::Say {
-                        text: "现在讨论 SES_100005".into(),
-                        ask: false,
-                        runner: None,
-                        id: rumi_core::protocol::nid(),
-                    },
-                );
-            }
-            let id = rumi_core::protocol::nid();
-            inner.on_client("smc", room_ask(&id, request));
-            inner.on_client("smc", room_ask(&id, request));
-            assert_eq!(inner.jobs.len(), 1);
-            let job_id = inner.jobs.keys().next().unwrap().clone();
-            assert!(inner.jobs[&job_id].aide_intent.is_some());
-            inner.launch(&job_id);
-            tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                loop {
-                    let event = rx.recv().await.unwrap();
-                    let classified = matches!(event, LocalJobEvent::AideReply { .. });
-                    inner.on_local_job_event(event);
-                    if classified {
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert!(!inner.jobs.contains_key(&job_id));
-            assert_eq!(inner.jobs.len(), 1);
-            let send_id = inner.jobs.keys().next().unwrap().clone();
-            assert_eq!(inner.jobs[&send_id].scope, Scope::Dm);
-            assert!(inner.jobs[&send_id].text.starts_with("!rumi aide send "));
-            inner.launch(&send_id);
-            let result = direct_terminal_with_timeout(
-                &mut inner,
-                &mut rx,
-                std::time::Duration::from_secs(8),
-            )
-            .await;
-            assert_eq!(result.0, phase, "{}", result.1);
-            assert!(result.1.contains(expected), "{}", result.1);
-            if phase == Phase::Done {
-                assert!(result.1.ends_with(request.split_once('：').unwrap().1));
-                assert!(!result.1.contains("!rumi aide send"));
-            }
-            assert!(inner.room.iter().all(|entry| !matches!(
-                entry, Hist::Prog { job_id, .. } if job_id == &send_id
-            )));
-        }
-        gateway.abort();
         server.await.unwrap();
         assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
 
