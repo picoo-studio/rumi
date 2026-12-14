@@ -243,8 +243,7 @@ fn require_id(args: &Args) -> Result<&str, String> {
 }
 
 fn parse_def(value: Value) -> Result<CronDef, String> {
-    let def: CronDef =
-        serde_json::from_value(value).map_err(|error| format!("定义 JSON 格式不对：{error}"))?;
+    let def = CronDef::from_input(value).map_err(|error| format!("定时定义无效：{error}"))?;
     validate_def(&def)?;
     Ok(def)
 }
@@ -334,7 +333,7 @@ const RUNTIME_KEYS: [&str; 7] = [
 ];
 
 /// 定义里允许 patch 的顶层字段（card 单独处理，见 `normalize_patch`）。
-const SAVE_KEYS: [&str; 13] = [
+const SAVE_KEYS: [&str; 12] = [
     "name",
     "schedule",
     "tz",
@@ -346,7 +345,6 @@ const SAVE_KEYS: [&str; 13] = [
     "defer_when_busy",
     "enabled",
     "dry_run",
-    "self_heal",
     "watch",
 ];
 
@@ -358,6 +356,9 @@ fn normalize_patch(patch: Value) -> Result<Value, String> {
     let mut out = serde_json::Map::new();
     let mut card = serde_json::Map::new();
     for (key, value) in fields {
+        if key == "self_heal" {
+            return Err(cron::SELF_HEAL_RETIRED.into());
+        }
         if CARD_ALIASES.contains(&key.as_str()) {
             if card.insert(key.clone(), value).is_some() {
                 return Err(format!(
@@ -507,6 +508,9 @@ fn validate_steps(steps: &[CardStep]) -> Result<(), String> {
 
 fn update_def(log: &Path, id: &str, patch: Value) -> Result<(CronDef, Value), String> {
     let old = cron::load(log, id).ok_or_else(|| format!("找不到定时任务 {id}"))?;
+    if old.retired() {
+        return Err(cron::SELF_HEAL_RETIRED.into());
+    }
     let patch = normalize_patch(patch)?;
     let changed = match patch.get("card") {
         Some(Value::Object(card)) => inspect_card_patch(card)?,
@@ -515,9 +519,6 @@ fn update_def(log: &Path, id: &str, patch: Value) -> Result<(CronDef, Value), St
     let mut merged = serde_json::to_value(&old).map_err(|error| error.to_string())?;
     if old.watch.is_none() && patch.get("watch").is_some() {
         merged["watch"] = json!(cron::Watch::default());
-    }
-    if old.self_heal.is_none() && patch.get("self_heal").is_some() {
-        merged["self_heal"] = json!(cron::SelfHeal::default());
     }
     let plain_keys: Vec<String> = patch
         .as_object()

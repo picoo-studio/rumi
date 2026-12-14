@@ -15,7 +15,7 @@ use std::sync::Weak;
 
 use crate::integrations::cron::expr as cron_expr;
 use crate::integrations::cron::{
-    self, progress, self_heal, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger,
+    self, progress, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger,
 };
 use crate::ledger::task::TaskStatus;
 use rumi_core::protocol::CronAction;
@@ -114,25 +114,21 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
     } else {
         Trigger::Schedule
     };
-    // 自愈复盘错过运行总是补跑一次，不看 on_miss。
-    let decision =
-        if trigger == Trigger::Catchup && def.on_miss == OnMiss::Skip && def.self_heal.is_none() {
-            Decision::Skip {
-                due,
-                trigger,
-                reason: "错过运行时刻，按设置不补跑",
-            }
-        } else if busy(def)
-            && (def.on_overlap == OnOverlap::Skip || def.watch.is_some() || def.self_heal.is_some())
-        {
-            Decision::Skip {
-                due,
-                trigger,
-                reason: "上次运行未结束，本次跳过",
-            }
-        } else {
-            Decision::Fire { due, trigger }
-        };
+    let decision = if trigger == Trigger::Catchup && def.on_miss == OnMiss::Skip {
+        Decision::Skip {
+            due,
+            trigger,
+            reason: "错过运行时刻，按设置不补跑",
+        }
+    } else if busy(def) && (def.on_overlap == OnOverlap::Skip || def.watch.is_some()) {
+        Decision::Skip {
+            due,
+            trigger,
+            reason: "上次运行未结束，本次跳过",
+        }
+    } else {
+        Decision::Fire { due, trigger }
+    };
     (decision, next)
 }
 
@@ -229,8 +225,13 @@ impl Inner {
                     changed = true;
                     continue;
                 }
-                run.status = RunStatus::Failed;
-                run.reason = "执行已中断，未收到结果；不会自动重跑本次运行".into();
+                if def.retired() {
+                    run.status = RunStatus::Stopped;
+                    run.reason = cron::SELF_HEAL_RETIRED.into();
+                } else {
+                    run.status = RunStatus::Failed;
+                    run.reason = "执行已中断，未收到结果；不会自动重跑本次运行".into();
+                }
             } else {
                 let Some(rec) = crate::ledger::task::load(&self.data, &run.task_id) else {
                     continue;
@@ -253,7 +254,7 @@ impl Inner {
         let mut touched = false;
         for mut def in cron::load_all(&self.cron_log()) {
             let mut changed = self.cron_refresh(&mut def, now);
-            if !machine_ok(&self.machine, &def.machine) {
+            if def.retired() || !machine_ok(&self.machine, &def.machine) {
                 if changed {
                     self.cron_save(&def);
                     touched = true;
@@ -284,10 +285,7 @@ impl Inner {
             let (mut decision, next) = decide(&def, now);
             if let Decision::Skip { due, trigger, .. } = &decision {
                 if self.cron_deferred.get(&def.id) == Some(due)
-                    && !(busy(&def)
-                        && (def.on_overlap == OnOverlap::Skip
-                            || def.watch.is_some()
-                            || def.self_heal.is_some()))
+                    && !(busy(&def) && (def.on_overlap == OnOverlap::Skip || def.watch.is_some()))
                 {
                     decision = Decision::Fire {
                         due: *due,
@@ -398,47 +396,26 @@ impl Inner {
             return true;
         }
         let inspection = (|| {
-            let gated = def.watch.is_some() || def.self_heal.is_some();
-            let history = if gated {
-                cron::read_runs(&self.cron_log(), &def.id)
-                    .map_err(|error| format!("读取调度历史：{error}"))?
-            } else {
-                Vec::new()
+            let Some(watch) = &def.watch else {
+                return Ok::<_, String>(true);
             };
-            let watch_due = if let Some(watch) = &def.watch {
-                run.input_version = progress::input_version(&self.data, def, watch)?;
-                progress::should_review(&history, &run.input_version, now, watch.recheck_minutes)
-            } else {
-                false
-            };
-            let signatures = match &def.self_heal {
-                Some(gate) => self_heal::digest(&self.data, def, gate, &history, now)?,
-                None => None,
-            };
+            let history = cron::read_runs(&self.cron_log(), &def.id)
+                .map_err(|error| format!("读取调度历史：{error}"))?;
+            run.input_version = progress::input_version(&self.data, def, watch)?;
+            let watch_due =
+                progress::should_review(&history, &run.input_version, now, watch.recheck_minutes);
             let forced = matches!(trigger, Trigger::Manual | Trigger::Dry);
-            let runnable = !gated || forced || watch_due || signatures.is_some();
-            if runnable {
-                if let Some(watch) = &def.watch {
-                    if watch_due || forced {
-                        run.output_versions = progress::output_versions(&self.data, watch)?;
-                    } else {
-                        run.input_version.clear();
-                    }
-                }
+            if watch_due || forced {
+                run.output_versions = progress::output_versions(&self.data, watch)?;
             }
-            Ok::<_, String>((runnable, watch_due, signatures))
+            Ok(watch_due || forced)
         })();
-        let (watch_due, signatures) = match inspection {
-            Ok((true, watch_due, signatures)) => (watch_due, signatures),
-            Ok((false, _, _)) => {
+        match inspection {
+            Ok(true) => {}
+            Ok(false) => {
                 // This was an observation, not an execution or a new baseline.
                 run.status = RunStatus::NoChange;
-                run.reason = if def.watch.is_none() {
-                    "没有新的或达到升级条件的失败签名，本次不派发"
-                } else {
-                    "观察输入无变化且未到复查时间，本次不派发"
-                }
-                .into();
+                run.reason = "观察输入无变化且未到复查时间，本次不派发".into();
                 run.input_version.clear();
                 run.ended_at = now;
                 self.cron_record(def, run);
@@ -451,7 +428,7 @@ impl Inner {
                 self.cron_record(def, run);
                 return true;
             }
-        };
+        }
         // 任务线还在跑就不派：cron 只占空当，不跟用户任务抢队列位。
         // 记 Skipped 而不是排队——排队会在本地攒成多条 cron 卡，把任务线挤在后面。
         // defer_when_busy=true 的卡改成延后重试：返回 false 由调用方回滚 last_due 并记 deferred，
@@ -477,29 +454,11 @@ impl Inner {
             }
         }
         let mut text = crate::prompts::cron::render_run(def, &run, dry);
-        if let Some(digest) = signatures {
-            run.sigs = digest.keys;
-            run.signature_backlog_since = digest.backlog_since;
-            text.push_str(&digest.text);
-            if !dry {
-                text.push_str(crate::prompts::cron::LESSON_REPORT);
-                run.lesson_sources = digest.lesson_sources;
-                if !run.lesson_sources.is_empty() {
-                    text.push_str(crate::prompts::cron::RECHECK_REPORT);
-                }
-            }
-        } else if def.self_heal.is_some() {
-            text.push_str(crate::prompts::cron::no_signature_notice());
-        }
         if let Some(watch) = &def.watch {
-            if !watch_due && !matches!(trigger, Trigger::Manual | Trigger::Dry) {
-                text.push_str(crate::prompts::cron::watch_skip_notice());
-            } else {
-                text.push_str(&crate::prompts::cron::watch_triggered_notice(
-                    &watch.task_ids.join("、"),
-                    &watch.notes.join("、"),
-                ));
-            }
+            text.push_str(&crate::prompts::cron::watch_triggered_notice(
+                &watch.task_ids.join("、"),
+                &watch.notes.join("、"),
+            ));
         }
         progress::append_report(&mut text, &run);
         let mut flags = AskFlags::task(None);
@@ -562,21 +521,17 @@ impl Inner {
             (RunStatus::Failed, reason)
         } else if structured {
             match progress::settle(&self.data, &run, text) {
-                Ok(result) => {
-                    run.lessons = result.lessons;
-                    run.lesson_rechecks = result.lesson_rechecks;
-                    (result.status, result.reason)
-                }
+                Ok(result) => (result.status, result.reason),
                 Err(error) => (RunStatus::Failed, error),
             }
-        } else if let Some(claim) = crate::ledger::task::unsupported_completion(
-            &self.data, &job.id, text,
-        ) {
+        } else if let Some(claim) =
+            crate::ledger::task::unsupported_completion(&self.data, &job.id, text)
+        {
             (
                 RunStatus::Failed,
                 format!("完成声明未验证：{claim}缺少本轮对应的成功工具回执"),
             )
-        } else if !run.input_version.is_empty() || !run.sigs.is_empty() {
+        } else if !run.input_version.is_empty() {
             (
                 RunStatus::Failed,
                 "带观察门槛的定时运行缺少结构化结论".into(),
@@ -621,6 +576,9 @@ impl Inner {
         if !self.may_manage_cron(who, &def.created_by.from) {
             return Err(cron_owner_refusal(&def.created_by.from, who));
         }
+        if def.retired() && action != CronAction::Delete {
+            return Err(cron::SELF_HEAL_RETIRED.into());
+        }
         let now = now_ms() as i64;
         let mut no_dispatch = None;
         match action {
@@ -653,11 +611,7 @@ impl Inner {
                 if !machine_ok(&self.machine, &def.machine) {
                     return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
                 }
-                if busy(&def)
-                    && (def.on_overlap == OnOverlap::Skip
-                        || def.watch.is_some()
-                        || def.self_heal.is_some())
-                {
+                if busy(&def) && (def.on_overlap == OnOverlap::Skip || def.watch.is_some()) {
                     return Err("上次运行未结束，先处理上一次".into());
                 }
                 let trigger = if action == CronAction::Dry {
@@ -695,8 +649,8 @@ impl Inner {
 
     /// 新建或覆盖（`ClientMsg::CronSave`）。发起人固定为 who；校验表达式与时区，算好下次运行。
     pub(super) fn cron_put(&mut self, who: &str, json: &str) -> Result<String, String> {
-        let mut def: CronDef =
-            serde_json::from_str(json).map_err(|e| format!("定时任务格式不对：{e}"))?;
+        let value = serde_json::from_str(json).map_err(|e| format!("定时任务格式不对：{e}"))?;
+        let mut def = CronDef::from_input(value)?;
         let spec = cron_expr::parse(&def.schedule.expr)?;
         cron_expr::tz_offset(&def.tz)?;
         if def.name.trim().is_empty() {
@@ -712,6 +666,9 @@ impl Inner {
         let updating = if let Some(old) = cron::load(&log, &def.id) {
             if !self.may_manage_cron(who, &old.created_by.from) {
                 return Err(cron_owner_refusal(&old.created_by.from, who));
+            }
+            if old.retired() {
+                return Err(cron::SELF_HEAL_RETIRED.into());
             }
             def.runs = old.runs;
             def.last_due = old.last_due;

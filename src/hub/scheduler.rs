@@ -149,15 +149,22 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             retired.push((job, review_of));
             continue;
         }
+        let cron = task::cron_of(&job.submission_id)
+            .and_then(|id| crate::integrations::cron::load(&data.join("log"), id));
+        if cron.as_ref().is_some_and(|def| def.retired()) {
+            crate::log_err(
+                data,
+                &format!("跳过已下线的 self_heal 定时执行：{}", job.id),
+            );
+            continue;
+        }
         if job.cron_only() {
-            let has_run = crate::ledger::task::cron_of(&job.submission_id)
-                .and_then(|id| crate::integrations::cron::load(&data.join("log"), id))
-                .is_some_and(|def| {
-                    def.runs.iter().any(|run| {
-                        run.job_id == job.id
-                            && run.status == crate::integrations::cron::RunStatus::Started
-                    })
-                });
+            let has_run = cron.is_some_and(|def| {
+                def.runs.iter().any(|run| {
+                    run.job_id == job.id
+                        && run.status == crate::integrations::cron::RunStatus::Started
+                })
+            });
             if !has_run {
                 crate::log_err(data, &format!("跳过没有运行记录的定时执行：{}", job.id));
                 continue;

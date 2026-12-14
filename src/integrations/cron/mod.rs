@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod expr;
 pub(crate) mod progress;
-pub(crate) mod self_heal;
+pub(crate) const SELF_HEAL_RETIRED: &str =
+    "self_heal 已下线；旧定义已停用，如需巡检请另建普通 Cron 或 watch Cron";
 
 /// 定义里只留最近这么多条运行摘要，全量在 jsonl。
 pub const RECENT_RUNS: usize = 20;
@@ -110,35 +111,6 @@ pub struct CreatedBy {
     pub at: i64,
 }
 
-/// 自愈复盘的汇总口径：滚动窗口内同一失败签名出现次数或会话数达到门槛才算数。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SelfHeal {
-    /// 汇总窗口（小时）；与运行频率无关，跨轮次按签名去重。
-    pub window_hours: u32,
-    /// 同一签名在窗口内至少出现的次数。
-    pub min_count: u32,
-    /// 或者至少出现在这么多个会话里。
-    pub min_threads: u32,
-    /// Once per reviewed signature, escalate after this many new occurrences. 0 disables it.
-    pub repeat_count: u32,
-}
-
-pub const SELF_HEAL_WINDOW_HOURS: u32 = 24;
-pub const SELF_HEAL_MIN_COUNT: u32 = 3;
-pub const SELF_HEAL_MIN_THREADS: u32 = 2;
-
-impl Default for SelfHeal {
-    fn default() -> Self {
-        Self {
-            window_hours: SELF_HEAL_WINDOW_HOURS,
-            min_count: SELF_HEAL_MIN_COUNT,
-            min_threads: SELF_HEAL_MIN_THREADS,
-            repeat_count: 10,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
@@ -226,15 +198,13 @@ pub struct CronRun {
     pub status: RunStatus,
     pub reason: String,
     pub ended_at: i64,
-    /// 自愈复盘本次交给模型的新失败签名；运行成功后视为已复盘，之后不再重复派发。
+    /// Historical `self_heal` fields remain readable in run receipts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sigs: Vec<String>,
-    /// 签名超出本轮上限时，下轮沿用的扫描起点（毫秒）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_backlog_since: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lessons: Vec<LessonCandidate>,
-    /// 本轮实际召回的候选来源，按本轮完整去重键索引。
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub lesson_sources: std::collections::BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -272,9 +242,9 @@ pub struct CronDef {
     pub last_due: i64,
     pub fail_streak: u32,
     pub paused_reason: String,
-    /// 设了就是自愈复盘：到点先按失败签名做代码汇总，只有新签名才派发；错过运行总是补跑一次。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub self_heal: Option<SelfHeal>,
+    /// Keep the original marker so an old gated definition never becomes an ungated one.
+    #[serde(rename = "self_heal", skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_self_heal: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch: Option<Watch>,
     /// 最近运行摘要，最新在后；无卡运行尚未结束时不淘汰。
@@ -302,7 +272,7 @@ impl Default for CronDef {
             last_due: 0,
             fail_streak: 0,
             paused_reason: String::new(),
-            self_heal: None,
+            legacy_self_heal: None,
             watch: None,
             runs: Vec::new(),
         }
@@ -310,6 +280,17 @@ impl Default for CronDef {
 }
 
 impl CronDef {
+    pub(crate) fn from_input(value: serde_json::Value) -> Result<Self, String> {
+        if value.get("self_heal").is_some() {
+            return Err(SELF_HEAL_RETIRED.into());
+        }
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.legacy_self_heal.is_some()
+    }
+
     pub fn last(&self) -> Option<&CronRun> {
         self.runs.last()
     }
@@ -379,7 +360,13 @@ pub fn load(log: &Path, id: &str) -> Option<CronDef> {
         return None;
     }
     let text = std::fs::read_to_string(dir(log).join(format!("{id}.json"))).ok()?;
-    serde_json::from_str(&text).ok()
+    let mut def: CronDef = serde_json::from_str(&text).ok()?;
+    if def.retired() {
+        def.enabled = false;
+        def.next_run = 0;
+        def.paused_reason = SELF_HEAL_RETIRED.into();
+    }
+    Some(def)
 }
 
 /// 全部定义，按 id 排序；坏文件跳过。

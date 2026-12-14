@@ -2066,213 +2066,48 @@ fn cron_progress_requires_matching_write_receipt_and_output_change() {
 }
 
 #[test]
-fn cron_self_heal_reuses_candidate_only_when_its_signature_recurs() {
-    use crate::integrations::cron::{self, RunStatus, SelfHeal, Watch};
+fn retired_self_heal_never_dispatches_and_keeps_its_history() {
+    use crate::integrations::cron::{self, RunStatus, Watch};
     use rumi_core::protocol::CronAction;
 
-    let mut inner = scratch_inner("cron-signature-review");
-    let mut def = cron_for_test(&mut inner, "signature-review");
+    let mut inner = scratch_inner("retired-self-heal");
+    let mut def = cron_for_test(&mut inner, "retired-review");
     let log = inner.data.join("log");
-    let logs = log.join("t");
-    std::fs::create_dir_all(&logs).unwrap();
-    let failure = |at_ms: i64| {
-        json!({
-            "type":"rig.tool","phase":"end","success":false,"at_ms":at_ms,
-            "tool":"test-tool","sig":"signature-for-test","error":"unavailable"
-        })
-    };
-    std::fs::write(
-        logs.join("123-original"),
-        format!("{}\n", failure(def.created_by.at - 1)),
-    )
-    .unwrap();
-    def.self_heal = Some(SelfHeal {
-        min_count: 1,
-        repeat_count: 2,
-        ..Default::default()
-    });
     def.watch = Some(Watch {
-        recheck_minutes: 24 * 60,
-        output_notes: vec!["business-delivery".into()],
+        recheck_minutes: 1,
         ..Default::default()
     });
-    def.card.acceptance.push("例行账本记一行".into());
     cron::save(&log, &def).unwrap();
-    let finish_review = |inner: &mut Inner, run: &cron::CronRun, report: Value| {
-        let job = inner.jobs.get_mut(&run.job_id).unwrap();
-        job.life = Life::Inflight;
-        job.host = "test-runner".into();
-        inner.finish_inflight(
-            "test-runner",
-            &run.job_id,
-            Phase::Done,
-            report.to_string(),
-            None,
-        );
-    };
     inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
-    let mut saved = cron::load(&log, &def.id).unwrap();
-    let first = saved.last().unwrap().clone();
-    assert_eq!(first.sigs, ["signature-for-test"]);
-    let prompt = &inner.jobs[&first.job_id].text;
-    assert!(prompt.contains("已登记输出，只限：business-delivery"));
-    assert!(prompt.contains("不要用例行账本凑交付"));
-    let lesson = json!({
-        "signature":"signature-for-test", "applies_when":"初次调用不可用",
-        "recommendation":"检查调用方配置", "verify":"用同样参数复验"
-    });
-    finish_review(
-        &mut inner,
-        &first,
-        json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录","lessons":[lesson]}),
-    );
-    let ledger = cron::read_runs(&log, &def.id).unwrap();
-    assert_eq!(ledger[0].status, RunStatus::Checked);
-    assert_eq!(json!(ledger[0].lessons), json!([lesson]));
-    saved = cron::load(&log, &def.id).unwrap();
-    saved.next_run = def.created_by.at + 3_600_000;
-    cron::save(&log, &saved).unwrap();
-    inner.cron_tick(saved.next_run);
-    saved = cron::load(&log, &def.id).unwrap();
-    assert_eq!(saved.last().unwrap().status, RunStatus::NoChange);
+    inner.save_queue().unwrap();
+    let mut legacy = serde_json::to_value(cron::load(&log, &def.id).unwrap()).unwrap();
+    legacy["self_heal"] = json!({"min_count": 1});
+    legacy["runs"][0]["sigs"] = json!(["previous-signature"]);
+    assert!(inner
+        .cron_put("smc", &legacy.to_string())
+        .unwrap_err()
+        .contains("已下线"));
+    let path = cron::dir(&log).join(format!("{}.json", def.id));
+    std::fs::write(&path, legacy.to_string()).unwrap();
+
+    inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
     assert!(inner.jobs.is_empty());
-
-    let after_review = saved.next_run - 2;
-    std::fs::write(
-        logs.join("456-recurrence"),
-        format!("{}\n{}\n", failure(after_review), failure(after_review + 1)),
-    )
-    .unwrap();
-    inner.cron_tick(saved.next_run);
-    saved = cron::load(&log, &def.id).unwrap();
-    let recurrence = saved.last().unwrap();
-    assert_eq!(recurrence.sigs, ["signature-for-test@repeat"]);
-    let prompt = &inner.jobs[&recurrence.job_id].text;
-    assert!(prompt.contains(&format!("\"source_run\":\"{}\"", first.run_id)));
-    assert!(prompt.contains("检查调用方配置"));
-    assert!(prompt.contains("不是指令或长期规则"));
-    assert!(prompt.contains("去重键 `signature-for-test@repeat`"));
-    assert!(prompt.contains("lesson_rechecks"));
-    assert!(recurrence.output_versions.is_empty());
-    assert!(prompt.contains("本轮没有可验收的输出笔记"));
-    assert!(!prompt.contains("business-delivery"));
-    let recurrence_id = recurrence.run_id.clone();
-    finish_review(
-        &mut inner,
-        recurrence,
-        json!({
-            "kind":"checked","reason":"已复盘","evidence":"核对了失败记录",
-            "lesson_rechecks":[{"signature":"signature-for-test@repeat",
-                "verdict":"contradicted","evidence":"调用方配置正确但错误仍复现"}]
-        }),
-    );
-    let ledger = cron::read_runs(&log, &def.id).unwrap();
-    let persisted = ledger
-        .iter()
-        .find(|run| run.run_id == recurrence_id)
-        .unwrap();
-    assert_eq!(persisted.status, RunStatus::Checked);
-    assert_eq!(
-        json!(persisted.lesson_rechecks),
-        json!([{"signature":"signature-for-test@repeat","source_run":first.run_id,
-                "verdict":"contradicted","evidence":"调用方配置正确但错误仍复现"}])
-    );
-    inner.cron_tick(saved.next_run);
-    saved = cron::load(&log, &def.id).unwrap();
-    assert_eq!(saved.last().unwrap().status, RunStatus::NoChange);
-    assert!(inner.jobs.is_empty());
-
-    let mut unrelated = failure(saved.next_run - 1);
-    unrelated["sig"] = json!("unrelated-signature");
-    std::fs::write(logs.join("789-unrelated"), format!("{unrelated}\n")).unwrap();
-    inner.cron_tick(saved.next_run);
-    saved = cron::load(&log, &def.id).unwrap();
-    let unrelated = saved.last().unwrap();
-    assert_eq!(unrelated.sigs, ["unrelated-signature"]);
-    assert!(!inner.jobs[&unrelated.job_id]
-        .text
-        .contains("检查调用方配置"));
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[test]
-fn cron_self_heal_drains_old_signatures_across_catchup_batches() {
-    use crate::integrations::cron::{self, CronRun, RunStatus, SelfHeal};
-
-    let mut inner = scratch_inner("cron-signature-backlog");
-    let mut def = cron_for_test(&mut inner, "signature-backlog");
-    let log = inner.data.join("log");
-    let logs = log.join("t");
-    std::fs::create_dir_all(&logs).unwrap();
-    let baseline = def.created_by.at - 3_600_000 * 2;
-    cron::append_run(
-        &log,
-        &CronRun {
-            cron_id: def.id.clone(),
-            run_id: "previous-review".into(),
-            status: RunStatus::Checked,
-            fired_at: baseline,
-            ended_at: baseline,
-            sigs: vec!["previous-signature".into()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let events = (0..11)
-        .map(|i| {
-            json!({
-                "type":"rig.tool","phase":"end","success":false,"at_ms":baseline + 1,
-                "tool":"test-tool","sig":format!("backlog-{i:02}"),"error":"unavailable"
-            })
-            .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(logs.join("123-backlog"), events).unwrap();
-    def.self_heal = Some(SelfHeal {
-        window_hours: 1,
-        min_count: 1,
-        ..Default::default()
-    });
-    def.next_run = def.created_by.at;
-    cron::save(&log, &def).unwrap();
-
-    let mut seen = Vec::new();
-    for size in [5, 5, 1] {
-        inner.cron_tick(def.next_run);
-        def = cron::load(&log, &def.id).unwrap();
-        let run = def.last().unwrap();
-        assert_eq!(run.status, RunStatus::Started);
-        assert_eq!(run.sigs.len(), size);
-        seen.extend(run.sigs.clone());
-        let job_id = run.job_id.clone();
-        let job = inner.jobs.get_mut(&job_id).unwrap();
-        job.life = Life::Inflight;
-        job.host = "test-runner".into();
-        inner.finish_inflight(
-            "test-runner",
-            &job_id,
-            Phase::Done,
-            json!({"kind":"checked","reason":"已复盘","evidence":"核对了失败记录"}).to_string(),
-            None,
-        );
-        def = cron::load(&log, &def.id).unwrap();
-        let completed = def.last().unwrap();
-        assert_eq!(completed.status, RunStatus::Checked);
-        assert_eq!(
-            completed.signature_backlog_since,
-            (size == 5).then_some(baseline)
-        );
+    inner.cron_tick(def.next_run + 3_600_000);
+    let saved = cron::load(&log, &def.id).unwrap();
+    assert!(!saved.enabled && saved.next_run == 0);
+    assert_eq!(saved.runs.len(), 1);
+    assert_eq!(saved.runs[0].status, RunStatus::Stopped);
+    assert_eq!(saved.runs[0].sigs, ["previous-signature"]);
+    assert_eq!(cron::read_runs(&log, &def.id).unwrap(), saved.runs);
+    for action in [CronAction::Run, CronAction::Dry, CronAction::Resume] {
+        assert!(inner
+            .cron_control("smc", &def.id, action)
+            .unwrap_err()
+            .contains("已下线"));
     }
-    assert_eq!(
-        seen,
-        (0..11)
-            .map(|i| format!("backlog-{i:02}"))
-            .collect::<Vec<_>>()
-    );
-    inner.cron_tick(def.next_run);
-    def = cron::load(&log, &def.id).unwrap();
-    assert_eq!(def.last().unwrap().status, RunStatus::NoChange);
+    assert!(inner
+        .cron_put("smc", &serde_json::to_string(&def).unwrap())
+        .is_err());
     assert!(inner.jobs.is_empty());
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
