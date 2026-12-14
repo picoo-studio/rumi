@@ -370,16 +370,16 @@ impl Default for ChatConfig {
 }
 
 pub(crate) fn config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
-    let path = data.join("llm.json");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
+    let bytes = match std::fs::read(data.join(crate::config::RUNTIME.1)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("llm.json 读不了：{error}")),
+    };
     let mut config = serde_json::from_slice::<ChatConfig>(&bytes)
         .map_err(|error| format!("llm.json 格式不对：{error}"))?;
     config.model_routing.validate()?;
     // The runtime section overrides legacy runtime fields in llm.json.
-    if let Some(runtime) = crate::config::runtime(data) {
+    if let Some(runtime) = crate::config::runtime_with_legacy(data, Some(&bytes)) {
         runtime.apply(&mut config);
     }
     Ok(Some(config))
@@ -923,6 +923,39 @@ mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::json;
+
+    #[test]
+    fn model_config_reloads_legacy_and_applies_runtime_overrides() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-model-config-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&data).unwrap();
+        assert!(config_from(&data).unwrap().is_none());
+        std::fs::write(
+            data.join(crate::config::RUNTIME.1),
+            r#"{"model":"first","card_goal_max_chars":800,"shell_timeout_secs":42}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config_from(&data).unwrap().unwrap().card_goal_max_chars,
+            800
+        );
+
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"runtime":{"card_goal_max_chars":900}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            data.join(crate::config::RUNTIME.1),
+            r#"{"model":"second","card_goal_max_chars":700,"shell_timeout_secs":43}"#,
+        )
+        .unwrap();
+        let config = config_from(&data).unwrap().unwrap();
+        assert_eq!(config.model, "second");
+        assert_eq!(config.card_goal_max_chars, 900);
+        assert_eq!(config.shell_timeout_secs, 43);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn gateway_response_reuses_single_chunk_and_checks_cumulative_bytes() {

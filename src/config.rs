@@ -185,6 +185,10 @@ impl Runtime {
 
 /// 读 `runtime` 节。节坏了只提示一次并整节回落 `llm.json`，别的节不受影响。
 pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
+    runtime_with_legacy(dir, None)
+}
+
+pub(crate) fn runtime_with_legacy(dir: &Path, legacy_bytes: Option<&[u8]>) -> Option<Runtime> {
     let value = section(dir, RUNTIME)?;
     let runtime = match serde_json::from_value::<Runtime>(value.clone()) {
         Ok(runtime) => runtime,
@@ -193,7 +197,15 @@ pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
             return None;
         }
     };
-    if let Some(overlap) = runtime_overlap(dir, &value) {
+    let read_legacy;
+    let legacy_bytes = match legacy_bytes {
+        Some(bytes) => Some(bytes),
+        None => {
+            read_legacy = std::fs::read(dir.join(RUNTIME.1)).ok();
+            read_legacy.as_deref()
+        }
+    };
+    if let Some(overlap) = legacy_bytes.and_then(|bytes| runtime_overlap(bytes, &value)) {
         warn_once(
             "runtime:both",
             &format!("runtime 节与 llm.json 都写了 {overlap}，以 {CONFIG_FILE} 为准"),
@@ -203,13 +215,8 @@ pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
 }
 
 /// `runtime` 节与 `llm.json` 都写了的字段，顿号连成一句给提示用。
-fn runtime_overlap(dir: &Path, section: &Value) -> Option<String> {
-    let Ok(bytes) = std::fs::read(dir.join(RUNTIME.1)) else {
-        return None;
-    };
-    let Ok(llm) = serde_json::from_slice::<Value>(&bytes) else {
-        return None;
-    };
+fn runtime_overlap(legacy_bytes: &[u8], section: &Value) -> Option<String> {
+    let llm: Value = serde_json::from_slice(legacy_bytes).ok()?;
     let mut both: Vec<&str> = RUNTIME_FIELDS
         .iter()
         .copied()
