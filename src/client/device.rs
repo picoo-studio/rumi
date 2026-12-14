@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rumi_core::protocol::{sha_prefix_matches, ClientKind};
+use rumi_core::protocol::ClientKind;
 use serde::{Deserialize, Serialize};
 
 mod hub_config;
@@ -175,12 +175,6 @@ fn run_capture(cwd: &Path, bin: &str, args: &[&str]) -> Result<std::process::Out
 
 fn short_sha(sha: &str) -> String {
     sha.chars().take(12).collect()
-}
-
-pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> bool {
-    let runtime = runtime_sha.trim();
-    let target = target_sha.trim();
-    !runtime.is_empty() && !target.is_empty() && sha_prefix_matches(runtime, target)
 }
 
 pub(crate) fn update_repo_candidate(cwd: &Path) -> PathBuf {

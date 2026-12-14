@@ -391,7 +391,7 @@ fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Res
     if head != expected {
         return Err("构建期间源码 HEAD 已变化，未安装或重启".into());
     }
-    if !crate::client::device::runtime_matches_target(release_sha, head) {
+    if !rumi_core::protocol::sha_prefix_matches(release_sha, head) {
         return Err("release 与源码 HEAD 不一致，未安装或重启".into());
     }
     Ok(())
@@ -568,6 +568,7 @@ mod tests {
         assert!(super::validate_install_commit(fetched, fetched, "1234567").is_ok());
         assert!(super::validate_install_commit(fetched, moved, "1234567").is_err());
         assert!(super::validate_install_commit(fetched, fetched, "fedcba0").is_err());
+        assert!(super::validate_install_commit(fetched, fetched, " \t").is_err());
     }
 
     #[test]
