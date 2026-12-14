@@ -25,13 +25,7 @@ pub fn pending_confirmation(rec: &TaskRecord) -> Option<&TaskConfirmation> {
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
     if let Some(rec) = rec {
         let completed = task::completion_error(rec).is_none();
-        if rec.status == TaskStatus::Done
-            && completed
-            && !matches!(
-                status,
-                "queued" | "inflight" | "running" | "continue" | "handoff"
-            )
-        {
+        if rec.status == TaskStatus::Done && completed && !super::is_unfinished_task_phase(status) {
             return "done".into();
         }
         let verified = completed

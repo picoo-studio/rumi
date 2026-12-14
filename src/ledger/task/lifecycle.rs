@@ -685,12 +685,7 @@ pub const EXECUTION_LOST_NOTE: &str = "执行端重启/断线，进程已不在"
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
 /// 返回是否改了。
 pub fn pause_orphan(task: &mut rumi_core::protocol::Task, alive: bool) -> bool {
-    if alive
-        || !matches!(
-            task.status.as_str(),
-            "queued" | "inflight" | "running" | "continue" | "handoff"
-        )
-    {
+    if alive || !ledger::is_unfinished_task_phase(&task.status) {
         return false;
     }
     task.status = "paused".into();

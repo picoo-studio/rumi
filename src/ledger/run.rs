@@ -79,6 +79,14 @@ pub(crate) fn is_live_phase(phase: &str) -> bool {
     matches!(phase, "queued" | "inflight" | "running" | "scheduled")
 }
 
+/// Task recovery also recognizes legacy continuation and handoff rows as unfinished.
+pub(crate) fn is_unfinished_task_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "queued" | "inflight" | "running" | "continue" | "handoff"
+    )
+}
+
 fn stored_text(text: &str) -> String {
     let mut chars = text
         .chars()

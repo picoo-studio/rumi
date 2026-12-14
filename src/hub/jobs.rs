@@ -890,10 +890,7 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
         let Some(row) = jobs.get(task.job_id.as_str()) else {
             continue;
         };
-        if !matches!(
-            row.phase.as_str(),
-            "queued" | "inflight" | "running" | "continue" | "handoff"
-        ) {
+        if !crate::ledger::is_unfinished_task_phase(&row.phase) {
             continue;
         }
         let result = if record.result.trim().is_empty() {
@@ -5220,11 +5217,16 @@ mod tests {
         use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
 
         let data = std::env::temp_dir().join(format!("rumi-paused-recovery-{}", nid()));
-        for (id, scope, owner) in [
-            ("room", "room", "alice"),
-            ("private", "dm", "bob"),
-            ("hidden", "dm", " outsider "),
-        ] {
+        let cases = [
+            ("room", "room", "alice", "running", "paused"),
+            ("private", "dm", "bob", "running", "paused"),
+            ("hidden", "dm", " outsider ", "running", "running"),
+            ("continued", "room", "alice", "continue", "paused"),
+            ("handed-off", "room", "alice", "handoff", "paused"),
+            ("scheduled", "room", "alice", "scheduled", "scheduled"),
+            ("finished", "room", "alice", "done", "done"),
+        ];
+        for (id, scope, owner, phase, _) in cases {
             task::save(
                 &data,
                 &TaskRecord {
@@ -5241,16 +5243,12 @@ mod tests {
             )
             .unwrap();
             crate::ledger::persist_meta(
-                &data, id, owner, "runner", "running", "work", "", 100, "", "task", scope, "",
+                &data, id, owner, "runner", phase, "work", "", 100, "", "task", scope, "",
             );
         }
 
         project_paused_task_jobs(&data);
-        for (id, expected) in [
-            ("room", "paused"),
-            ("private", "paused"),
-            ("hidden", "running"),
-        ] {
+        for (id, _, _, _, expected) in cases {
             let rows = crate::ledger::query(
                 &data,
                 &crate::ledger::JobQuery {
