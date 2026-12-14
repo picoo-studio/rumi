@@ -1042,7 +1042,6 @@ impl Inner {
                         target: operation.into(),
                         result: crate::agent::rig_hook::tool_event_result(
                             phase == Phase::Error,
-                            false,
                             elapsed_ms,
                         ),
                     },

@@ -220,12 +220,8 @@ pub(crate) async fn run(
     let mut delivered_tool_feedback = HashSet::new();
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
-    let results = super::rig_results::TurnResults::default();
-    let mut core_tools =
+    let core_tools =
         crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
-    if !core_tools.is_empty() || !rmcp.tools.is_empty() {
-        core_tools.push(results.tool());
-    }
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools);
 
     let mut overflowed = false;
@@ -257,7 +253,6 @@ pub(crate) async fn run(
                 !crate::agent::tools::is_session_lane(opts.kind),
                 opts.kind == super::llm::RECEIPT_REVIEW,
                 handoff_batch.clone(),
-                results.clone(),
             ))
             .build();
 
@@ -780,6 +775,15 @@ mod tests {
                     .expect("replay timed out");
             server.abort();
             let requests: Vec<_> = std::iter::from_fn(|| trace.try_recv().ok()).collect();
+            if allow_tools {
+                for (request, _) in &requests {
+                    let tools = request["tools"].as_array().expect("tool-enabled request");
+                    assert!(!tools.is_empty());
+                    assert!(tools
+                        .iter()
+                        .all(|tool| tool["function"]["name"] != "rumi_result_page"));
+                }
+            }
             let attempts = requests.iter().filter(|(_, asked)| *asked).count();
             let retries = requests
                 .iter()
@@ -847,6 +851,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_tool_output_reaches_the_model_without_pagination() {
+        let text = format!("{}尾", "x".repeat(1_000_001));
+        assert_handoff_batch(Some(("large", &text)), false).await;
+    }
+
+    #[tokio::test]
     async fn handoff_does_not_drop_a_followup_arriving_during_create() {
         assert_handoff_batch(None, true).await;
     }
@@ -856,6 +866,9 @@ mod tests {
         let followup_text = "Please summarize the task you just created.";
         let _inbox_guard = TurnInboxGuard(followup.then_some(job));
         let second_create = sibling.is_some_and(|(mode, _)| mode == "created");
+        let large_output = sibling
+            .filter(|(mode, _)| *mode == "large")
+            .map(|(_, output)| Arc::<str>::from(output));
         let sibling = sibling.map(|(mode, result)| (mode.to_owned(), result.to_owned()));
         let needs_reply = followup || (sibling.is_some() && !second_create);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -906,6 +919,7 @@ mod tests {
             "fixture",
             json!({"type":"object"}),
             move |args| {
+                let large_output = large_output.clone();
                 Box::pin(async move {
                     if followup {
                         super::super::followup::push(job, "question-1", followup_text);
@@ -913,6 +927,11 @@ mod tests {
                     if args["text"] == "fail" {
                         return Err(rig_core::tool::ToolExecutionError::other(
                             "fixture create rejected",
+                        ));
+                    }
+                    if args["text"] == "large" {
+                        return Ok(rig_core::tool::ToolOutput::text(
+                            large_output.as_deref().unwrap(),
                         ));
                     }
                     let result = match args["text"].as_str() {
@@ -944,7 +963,6 @@ mod tests {
                 false,
                 false,
                 Some(batch.clone()),
-                Default::default(),
             ))
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;

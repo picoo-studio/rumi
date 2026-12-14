@@ -1,4 +1,4 @@
-//! Rig 循环的可观测性：房间步骤、轮次日志，以及工具结果分页。
+//! Rig 循环的可观测性：房间步骤和轮次日志。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -58,7 +58,6 @@ pub(super) struct ObservabilityHook {
     plan_to_hub: bool,
     receipt_review: bool,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
-    results: super::rig_results::TurnResults,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
@@ -70,7 +69,6 @@ impl ObservabilityHook {
         plan_to_hub: bool,
         receipt_review: bool,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
-        results: super::rig_results::TurnResults,
     ) -> Self {
         Self {
             tx,
@@ -78,7 +76,6 @@ impl ObservabilityHook {
             plan_to_hub,
             receipt_review,
             handoff,
-            results,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -252,8 +249,6 @@ impl AgentHook for ObservabilityHook {
                 }
                 let original_bytes = raw.len();
                 let images = output.map(image_log).unwrap_or_default();
-                let mut rewritten = output.and_then(|output| self.results.paginate(output));
-                let paginated = rewritten.is_some();
 
                 let mut entry = json!({
                     "type": "rig.tool",
@@ -263,7 +258,6 @@ impl AgentHook for ObservabilityHook {
                     "tool": name,
                     "arg_bytes": arg_bytes,
                     "output_bytes": original_bytes,
-                    "paginated": paginated,
                     "elapsed_ms": elapsed_ms,
                     "success": !failed,
                 });
@@ -290,7 +284,7 @@ impl AgentHook for ObservabilityHook {
                 }
                 self.log_event(entry);
 
-                let result = tool_event_result(failed, paginated, elapsed_ms);
+                let result = tool_event_result(failed, elapsed_ms);
                 let action = tool_action_name(&name);
                 let target = if !failed
                     && super::tools::task::is_task_tool(&name)
@@ -309,7 +303,8 @@ impl AgentHook for ObservabilityHook {
                     result: result.clone(),
                 })
                 .await;
-                if self.receipt_review && !failed && !paginated && output.is_some() {
+                let mut rewritten = None;
+                if self.receipt_review && !failed && output.is_some() {
                     if let Some(receipt) = review_receipt(name, args, &raw) {
                         rewritten = Some(ToolOutput::text(
                             json!({
@@ -493,12 +488,9 @@ fn image_bytes(source: &DocumentSourceKind) -> usize {
     }
 }
 
-pub(crate) fn tool_event_result(failed: bool, paginated: bool, elapsed_ms: u64) -> String {
-    match (failed, paginated) {
-        (true, _) => format!("失败（{}ms）", elapsed_ms.max(1)),
-        (false, true) => format!("完成（已分页，{}ms）", elapsed_ms.max(1)),
-        (false, false) => format!("完成（{}ms）", elapsed_ms.max(1)),
-    }
+pub(crate) fn tool_event_result(failed: bool, elapsed_ms: u64) -> String {
+    let status = if failed { "失败" } else { "完成" };
+    format!("{status}（{}ms）", elapsed_ms.max(1))
 }
 
 pub(crate) fn completion_status_text(turn: usize) -> String {
