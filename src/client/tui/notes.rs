@@ -1322,10 +1322,7 @@ fn pending_options(
 ) -> Option<Vec<OptionRow>> {
     let id = link_task_id(records, link)?;
     let task = records.iter().find(|task| task.id == id)?;
-    let confirmation = task.confirmation.as_ref()?;
-    if confirmation.withdrawn || confirmation.answer.is_some() || task.status != "blocked" {
-        return None;
-    }
+    let confirmation = super::task_view::pending_confirmation(task)?;
     if task.from != ui.name {
         return None;
     }

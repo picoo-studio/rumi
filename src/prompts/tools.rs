@@ -51,11 +51,10 @@ pub(crate) mod task {
         "create: text/assignee_bot/dispatch/acceptance; others: task_id";
     pub(crate) const HANDOFF: &str = "只回卡号时 true";
     pub(crate) const AWAIT_RESULT: &str = "create 后等一次；不与 handoff 同用";
-    pub(crate) const ASSIGNEE_BOT: &str =
-        "Copilot: copilot；新 AIDE: aide + dispatch.executor=aide；旧会话不建卡";
+    pub(crate) const ASSIGNEE_BOT: &str = "copilot；新 AIDE: aide + executor=aide；旧会话不建卡";
     pub(crate) const DEPENDS_ON: &str = "前置卡号";
-    pub(crate) const DISPATCH: &str = "本机产物用 worktree:相对路径";
-    pub(crate) const EXECUTOR: &str = "仅明确交 AIDE 时填";
+    pub(crate) const OUTPUT_REFERENCE: &str =
+        "worktree:相对路径；ledger:卡1,卡2 → 逐卡验收 ledger:卡1=状态,卡2=状态，非依赖";
     pub(crate) const ACCEPTANCE: &str = "可核对的通过条件";
     pub(crate) const OFFSET: &str = "show 续页用 next_offset";
     pub(crate) const RECEIPT: &str = "原样复制 show 的 delivery_state.receipt";

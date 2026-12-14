@@ -12,13 +12,13 @@ use std::path::Path;
 
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
 pub use rumi_core::protocol::same_requester_identity;
-use rumi_core::protocol::TaskAction;
+use rumi_core::protocol::{TaskAction, TaskConfirmation};
 
 /// 未回答且未撤回的确认才算待决；视图、门闩与完成校验共用。
-pub fn pending_confirmation(rec: &TaskRecord) -> Option<&rumi_core::protocol::TaskConfirmation> {
+pub fn pending_confirmation(rec: &TaskRecord) -> Option<&TaskConfirmation> {
     rec.confirmation
         .as_ref()
-        .filter(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
+        .filter(|confirmation| confirmation.is_pending())
 }
 
 /// 合并旧链与记录；只有未答确认能显示 blocked，终态不能遗留 running。

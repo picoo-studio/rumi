@@ -15,6 +15,8 @@
 
 use std::collections::HashSet;
 
+use rumi_core::protocol::TaskConfirmation;
+
 use super::task::{normalize_check, StepStatus, TaskRecord, TaskStep};
 
 /// 卡片正文的三段小标题。读卡顺序：本轮结论 → 已做核对 → 还差什么。
@@ -108,10 +110,7 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
     let mut moved: Vec<u32> = Vec::new();
     for step in std::mem::take(&mut rec.steps) {
         let settled = matches!(step.status, StepStatus::Done | StepStatus::Skipped);
-        let pending_decision = step
-            .confirmations
-            .iter()
-            .any(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn);
+        let pending_decision = step.confirmations.iter().any(TaskConfirmation::is_pending);
         if !settled || pending_decision {
             kept.push(step);
             continue;
