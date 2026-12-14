@@ -12,7 +12,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, RUMI};
@@ -1219,19 +1218,13 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
     set_page(ui, Page::Current);
 }
 
-fn task_data_dir() -> PathBuf {
-    crate::data_dir()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::cli::data_dir(None))
-}
-
 fn assignee_is_missing(task: &Task) -> bool {
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return false;
     }
     task.result
         .contains(crate::ledger::task::MISSING_ASSIGNEE)
-        || crate::agent::tools::bot::is_archived_name(&task_data_dir(), &task.runner)
+        || crate::agent::tools::bot::is_archived_name(&crate::data_dir_or_default(), &task.runner)
 }
 
 fn missing_assignee_label(task: &Task) -> Option<String> {
@@ -1793,7 +1786,7 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
     {
         return;
     }
-    match super::notes::link_note_to_task(&super::notes::link_dir(), task_id, &note) {
+    match super::notes::link_note_to_task(&crate::data_dir_or_default(), task_id, &note) {
         Ok(()) => {
             super::notes::attach_note_link(&mut ui.tasks.records, task_id, &note);
             if let Some(net) = net {
@@ -3765,7 +3758,7 @@ pub(super) fn toggle_events(ui: &mut UiState) {
     let Some(id) = ui.tasks.selected.clone() else {
         return;
     };
-    toggle_events_at(ui, &task_data_dir(), &id);
+    toggle_events_at(ui, &crate::data_dir_or_default(), &id);
 }
 
 fn toggle_events_at(ui: &mut UiState, data: &std::path::Path, id: &str) {

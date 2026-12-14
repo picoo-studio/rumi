@@ -37,9 +37,7 @@ pub(super) fn sanitize_name(raw: &str) -> String {
 }
 
 pub(super) fn configured_bots() -> Vec<String> {
-    let data = crate::data_dir()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None));
+    let data = crate::data_dir_or_default();
     crate::agent::tools::bot::list_active_names(&data)
 }
 
