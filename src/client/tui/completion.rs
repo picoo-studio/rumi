@@ -533,6 +533,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hash_list_keeps_each_candidate_on_one_line() {
+        let data = temp_data("single-line");
+        let notes = data.join("notes");
+        note(
+            &notes,
+            "P-长摘要",
+            "一段在窄窗口肯定放不下的中文摘要",
+            Some(10),
+        );
+        note(&notes, "P-短摘要", "短摘要", Some(0));
+        let mut ui = ui_with(&data);
+        ui.input = "#P-".into();
+        ui.cursor = 3;
+
+        let narrow = super::suggest::lines(&ui, 24);
+        assert_eq!(narrow.len(), 2);
+        assert!(narrow.iter().all(|line| line.width() <= 24));
+        assert!(narrow[0].to_string().contains("#P-长摘要"));
+        assert!(narrow[0].to_string().ends_with('…'));
+        assert!(narrow[1].to_string().contains("#P-短摘要"));
+
+        let wide = super::suggest::lines(&ui, 80);
+        assert_eq!(wide.len(), 2);
+        assert!(wide[0]
+            .to_string()
+            .contains("一段在窄窗口肯定放不下的中文摘要"));
+        std::fs::remove_dir_all(&data).expect("remove temp notes");
+    }
+
     /// 全量列表按 mtime 从新到旧。
     #[test]
     fn hash_list_is_newest_first() {
