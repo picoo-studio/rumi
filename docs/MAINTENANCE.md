@@ -40,6 +40,8 @@
 
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 
+`tunnel-connect` 的 SSH 隧道状态写入 `runtime/hub-tunnel/`；旧根层 `hub-tunnel/` 的控制套接字仍受支持。`tunnel-status` 用 `stopped` 表示无状态、`starting` 表示正在连接、`stale` 表示有目录但没有控制路径；控制路径存在时，须通过 SSH 检查才报告 `running`。重连可回收新位置的残留状态，不自动移除控制路径或旧目录。
+
 - `config-migrate/`：从命令回执定位批次。停用相关进程后，将原文件按名复制回数据目录并保留私有权限；只移开本次新建、迁移前不存在的合并文件，否则新配置仍优先生效。不要用旧批次覆盖之后的有效修改。
 - `history-corrupt/`：从错误日志定位批次。副本可能不是合法 JSON，只用于取证或离线修复；不要直接覆盖可用的 `hist.json`。备份失败时 Hub 拒绝启动并保留原文件。
 
