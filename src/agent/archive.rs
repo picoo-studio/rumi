@@ -7,7 +7,7 @@
 //!
 //! 分节和截断在 src/agent/prompt.rs。整份 log/chat 不进提示。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -384,13 +384,24 @@ pub(crate) fn append_job_submission(
 }
 
 /// 读 `log/jobs`。缺文件或坏行跳过，不改别的文件。
-pub(crate) fn read_job_lines(dir: &Path) -> Vec<JobLine> {
+pub(crate) fn read_job_lines(dir: &Path, ids: Option<&HashSet<&str>>) -> Vec<JobLine> {
     let _g = jobs_mu().lock().unwrap();
     let Ok(bytes) = std::fs::read(dir.join("log/jobs")) else {
         return Vec::new();
     };
     String::from_utf8_lossy(&bytes)
         .lines()
+        .filter(|raw| {
+            ids.is_none_or(|ids| {
+                job_log_id(raw).is_some_and(|id| {
+                    if id.contains('\\') {
+                        ids.contains(decode_log_field(id).as_str())
+                    } else {
+                        ids.contains(id)
+                    }
+                })
+            })
+        })
         .filter_map(parse_job_line)
         .collect()
 }
@@ -959,7 +970,7 @@ mod tests {
             )
             .unwrap();
         }
-        let rows = read_job_lines(&dir);
+        let rows = read_job_lines(&dir, None);
         assert_eq!(
             rows.iter()
                 .map(|row| (
@@ -1011,7 +1022,10 @@ mod tests {
         append(3, "done", "done");
         append(2, "newer", "inflight");
         append(1, "old", "inflight");
-        let ids: Vec<_> = read_job_lines(&dir).into_iter().map(|row| row.id).collect();
+        let ids: Vec<_> = read_job_lines(&dir, None)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
         assert_eq!(ids, ["newer", "done", "old"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1025,7 +1039,7 @@ mod tests {
             &dir, 42, "job", "owner", "runner", "done", task, &result, "", "task", "dm", "sub",
         )
         .unwrap();
-        let row = read_job_lines(&dir).pop().unwrap();
+        let row = read_job_lines(&dir, None).pop().unwrap();
         assert_eq!(
             (row.task.as_str(), row.result.as_str()),
             (task, result.as_str())

@@ -171,11 +171,32 @@ pub(crate) fn job_results(data: &Path, ids: &HashSet<&str>) -> HashMap<String, S
     }) {
         return results;
     }
-    load_all(data)
-        .into_iter()
-        .filter(|row| ids.contains(row.id.as_str()))
-        .map(|row| (row.id, row.result))
-        .collect()
+    let mut results: HashMap<_, _> = super::cache::read_rows(data, |rows| {
+        ids.iter()
+            .filter_map(|&id| rows.get(id).map(|row| (id.to_owned(), row.result.clone())))
+            .collect()
+    })
+    .unwrap_or_else(|| {
+        archive_events_for(data, Some(ids))
+            .into_iter()
+            .map(|(id, events)| {
+                let result = fold_archive_row(&id, events).result;
+                (id, result)
+            })
+            .collect()
+    });
+    for &id in ids {
+        if !results.contains_key(id) {
+            if let Some(result) = super::task::inspect(data, id, |record| {
+                (!record.deleted && record.id == id).then(|| record.result.clone())
+            })
+            .flatten()
+            {
+                results.insert(id.to_owned(), result);
+            }
+        }
+    }
+    results
 }
 
 pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord> {
@@ -389,26 +410,33 @@ pub(crate) fn format_ts(ts: u64) -> String {
 }
 
 fn load_all(data: &Path) -> Vec<JobRecord> {
-    let mut rows = super::cache::rows(data).unwrap_or_else(|| {
-        archive_events(data)
-            .into_iter()
-            .map(|(id, mut evs)| {
-                evs.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
-                fold(&id, &evs)
-            })
-            .collect()
-    });
+    let mut rows = super::cache::read_rows(data, |rows| rows.values().cloned().collect())
+        .unwrap_or_else(|| {
+            archive_events(data)
+                .into_iter()
+                .map(|(id, events)| fold_archive_row(&id, events))
+                .collect()
+        });
     append_snapshot_roots(data, &mut rows);
     rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     rows
 }
 
+fn fold_archive_row(id: &str, mut events: Vec<Ev>) -> JobRecord {
+    events.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
+    fold(id, &events)
+}
+
 pub(super) fn archive_events(data: &Path) -> HashMap<String, Vec<Ev>> {
+    archive_events_for(data, None)
+}
+
+fn archive_events_for(data: &Path, ids: Option<&HashSet<&str>>) -> HashMap<String, Vec<Ev>> {
     let mut by_id: HashMap<String, Vec<Ev>> = HashMap::new();
-    for line in archive::read_job_lines(data) {
+    for line in archive::read_job_lines(data, ids) {
         push_ev(&mut by_id, line_ev(line));
     }
-    for ev in hist_events(data) {
+    for ev in hist_events_for(data, ids) {
         push_ev(&mut by_id, ev);
     }
     by_id
@@ -600,6 +628,10 @@ struct HistDm {
 }
 
 pub(super) fn hist_events(dir: &Path) -> Vec<Ev> {
+    hist_events_for(dir, None)
+}
+
+fn hist_events_for(dir: &Path, ids: Option<&HashSet<&str>>) -> Vec<Ev> {
     let Ok(bytes) = std::fs::read(dir.join("hist.json")) else {
         return Vec::new();
     };
@@ -613,7 +645,12 @@ pub(super) fn hist_events(dir: &Path) -> Vec<Ev> {
     history_events(
         disk.room
             .iter()
-            .chain(disk.dms.iter().flat_map(|dm| &dm.log)),
+            .chain(disk.dms.iter().flat_map(|dm| &dm.log))
+            .filter(|item| {
+                ids.is_none_or(
+                    |ids| matches!(item, Hist::Prog { job_id, .. } if ids.contains(job_id.as_str())),
+                )
+            }),
     )
 }
 
@@ -716,7 +753,7 @@ mod tests {
             "room",
             "",
         );
-        let disk = archive::read_job_lines(&data).pop().unwrap();
+        let disk = archive::read_job_lines(&data, None).pop().unwrap();
         let live = query(
             &data,
             &JobQuery {
@@ -730,6 +767,43 @@ mod tests {
         assert_eq!(disk.result, body);
         assert_eq!((live.task, live.result), (disk.task, disk.result));
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn cold_task_replay_folds_only_selected_archive_and_legacy_events() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-cold-jobs-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(data.join("log")).unwrap();
+        let legacy_id = "legacy\\job";
+        std::fs::write(
+            data.join("log/jobs"),
+            concat!(
+                "1\tlegacy\\\\job\towner\trunner\tdone\t检查交付\t旧回执\t\ttask\troom\n",
+                "1\tunrelated\towner\trunner\tdone\t检查交付\t另一张卡\t\ttask\troom\n",
+            ),
+        )
+        .unwrap();
+        let history = |job_id, text| {
+            serde_json::json!({
+                "t":"prog", "job_id":job_id, "scope":"room", "asker":"owner",
+                "runner":"runner", "phase":"done", "text":text, "ts":2,
+            })
+        };
+        let mirrored = serde_json::json!({"room":[
+            history(legacy_id, "较新的回执"),
+            history("history-only", "只有旧聊天归档"),
+            history("unrelated", "另一张卡的回执"),
+        ]});
+        std::fs::write(data.join("hist.json"), mirrored.to_string()).unwrap();
+
+        let ids = HashSet::from([legacy_id, "history-only"]);
+        let selected = archive_events_for(&data, Some(&ids));
+        let results = job_results(&data, &ids);
+        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[legacy_id].len(), 2);
+        assert_eq!(results[legacy_id], "较新的回执");
+        assert_eq!(results["history-only"], "只有旧聊天归档");
     }
 
     #[test]

@@ -370,8 +370,11 @@ pub(super) fn persisted(
     write(&event)
 }
 
-pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
-    if let Some(rows) = with(data, |state| state.rows.values().cloned().collect()) {
+pub(super) fn read_rows<T>(
+    data: &Path,
+    project: impl Fn(&HashMap<String, JobRecord>) -> T,
+) -> Option<T> {
+    if let Some(rows) = with(data, |state| project(&state.rows)) {
         return Some(rows);
     }
     // Keep the TUI cache separate: this process must observe writes by the hub and
@@ -388,7 +391,7 @@ pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
     if state.files.insert(hist, next_hist) != Some(next_hist) {
         refresh_history(data, &mut state);
     }
-    Some(state.rows.values().cloned().collect())
+    Some(project(&state.rows))
 }
 
 fn refresh_jobs(data: &Path, state: &mut State, next: Option<Stamp>) {
@@ -660,7 +663,8 @@ mod tests {
 
         fn refresh(&self) {
             refresh(&self.data, &self.cache);
-            let mut cached = rows(&self.data).unwrap();
+            let mut cached: Vec<_> =
+                read_rows(&self.data, |rows| rows.values().cloned().collect()).unwrap();
             cached.sort_by(|a, b| a.id.cmp(&b.id));
             let mut disk: Vec<_> = super::super::run::archive_events(&self.data)
                 .into_iter()
@@ -835,7 +839,7 @@ mod tests {
         fs::write(&jobs, &line).unwrap();
         assert_eq!(query(&data, &filter), expected);
         drop(tui);
-        assert!(rows(&data).is_none());
+        assert!(read_rows(&data, HashMap::len).is_none());
         assert_eq!(query(&data, &filter), expected);
         fs::remove_file(&jobs).unwrap();
         fs::remove_dir(jobs.parent().unwrap()).unwrap();
