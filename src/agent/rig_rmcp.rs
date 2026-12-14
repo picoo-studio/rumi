@@ -107,9 +107,9 @@ pub(crate) struct MentionTools {
 
 #[derive(Serialize)]
 pub(crate) struct MentionTool {
-    name: String,
     description: String,
     input_schema: Map<String, Value>,
+    name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<Map<String, Value>>,
 }

@@ -485,8 +485,9 @@ async fn verify_room_mention_transport(rig: bool) {
                 .await
                 .unwrap()
                 .unwrap();
-        let input: Value =
-            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        let input: Value = serde_json::from_str(prompt).unwrap();
+        assert_eq!(prompt, input.to_string());
         assert_eq!(input["duty"], "维护评审会话，按页查询。");
         assert_eq!(input["message"], text);
         if page == 2 {

@@ -1,6 +1,7 @@
 use super::super::history::TRANSCRIPT_LINES;
 use super::*;
 use crate::agent::llm::{resolve_room_mention, RoomMentionRoute};
+use crate::agent::rig_rmcp::MentionTool;
 use crate::client::mention::{locate_mention, mention_body};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -37,8 +38,20 @@ pub(super) struct MentionContext {
 
 #[derive(Serialize)]
 struct Exchange {
-    question: String,
     answer: String,
+    question: String,
+}
+
+#[derive(Serialize)]
+struct MentionPrompt<'a> {
+    duty: Option<&'a str>,
+    executor: &'a str,
+    message: &'a str,
+    previous_exchange: Option<&'a Exchange>,
+    read_tools: &'a [MentionTool],
+    read_tools_unavailable: bool,
+    recent_room: &'a [Line],
+    speaker: &'a str,
 }
 
 fn previous_exchange(room: &VecDeque<Hist>, asker: &str, runner: &str) -> Option<(usize, usize)> {
@@ -144,18 +157,20 @@ impl Inner {
                     (Default::default(), true)
                 }
             };
-            let prompt = serde_json::json!({
-                "executor": mention.runner,
-                "duty": duty,
-                "read_tools": tools.definitions(),
-                "read_tools_unavailable": tools_unavailable,
-                "speaker": mention.asker,
-                "recent_room": context.recent_room,
-                "previous_exchange": context.previous_exchange,
-                "message": mention.text,
+            let prompt = serde_json::to_string(&MentionPrompt {
+                duty: duty.as_deref(),
+                executor: &mention.runner,
+                message: &mention.text,
+                previous_exchange: context.previous_exchange.as_ref(),
+                read_tools: tools.definitions(),
+                read_tools_unavailable: tools_unavailable,
+                recent_room: &context.recent_room,
+                speaker: &mention.asker,
             });
-            let route =
-                resolve_room_mention(&data, &prompt.to_string(), &mention.images, &tools).await;
+            let route = match prompt {
+                Ok(prompt) => resolve_room_mention(&data, &prompt, &mention.images, &tools).await,
+                Err(error) => Err(format!("编码会话请求失败：{error}")),
+            };
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
                 mention,
