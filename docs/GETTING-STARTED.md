@@ -19,7 +19,6 @@
 | macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs:6` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
 | Tailscale CLI | 可选，设备同步与跨机可达性探测 | `src/cli/mod.rs:795`、`:896`；`src/agent/tools/tailscale.rs:47` |
-| 钉钉 DWS | 可选，读工作区数据和发钉钉消息 | [安装 DWS](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli)，再运行 `dws auth login` |
 
 **Rust 版本**：仓库**没有** `rust-toolchain`／`rust-toolchain.toml`，不钉版本，跟随本机 stable。一条需留意：`hyper-util` 要 rustc ≥1.85，已被 `Cargo.lock` 钉在 0.1.20（`Cargo.toml:40` 注释）。
 
@@ -394,7 +393,7 @@ rumi notify status                                 # 看最近投递结果
 
 来源：`src/config.rs:39-49`、`src/agent/local_model.rs:140-220`、`src/agent/shell_timeout.rs:9-10`。
 
-`R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: rumi,copilot` 指定执行器（优先于 `R-Copilot-…` 这样的文件名前缀），用 `scope: global` 标记全局规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
+`R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名前缀），用 `scope: global` 标记所有执行器共用的规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
 
 **`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs:131-136`）。
 
@@ -470,9 +469,6 @@ rumi notify status                                 # 看最近投递结果
 [外部调用方] ──HTTP 提交──> [Hub (rumi serve)：任务账本、派单、验收、记账、判停]
                                       ↕ 统一任务握手
                              [可插拔执行器]
-                              ├── 用户 / Rumi TUI / Rumi runner
-                              ├── Copilot CLI headless / AIDE / Cron
-                              └── Chrome 脚本 / Figma / DWS
 ```
 
 Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客户端）。
@@ -484,7 +480,7 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | **Hub**（`rumi serve`） | 单点权威：路由、任务队列、设备注册、AIDE 会话桥 |
 | **桌面端**（`rumi --edit`） | 可编辑的 Rumi TUI，可作为执行器接单 |
 | **Runner**（`rumi runner`） | 无界面执行端，同机多端只有一个持执行权 |
-| **可插拔执行器** | 九类按能力接单：用户、Rumi TUI、Rumi runner、Copilot CLI headless、AIDE、Cron、Chrome 脚本、Figma、DWS |
+| **扩展执行器** | 用自己的 ID 接入；无内置厂商名单。共用任务批次、回执和验收规则，执行方式由自身决定 |
 | **外部调用方** | 走 HTTP 提交任务；提交和认领是不同角色，同一方也可作为执行器接单 |
 
 存储、调度和线协议并非同一张表：`CronDef` 保存调度策略，`CronItem` 是展示投影；Hub 的 `Job` 保存队列状态，`ServerMsg::Job` 只下发执行所需字段；`TaskRecord` 是任务账本，`Task` 是面向客户端的视图。改字段时先弄清谁需要它，不必每层都加。
@@ -509,9 +505,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 `rumi_task show` 默认返回不超过 8 KiB 的摘要。需要原文时指定 `detail`（如 `events`、`steps`、`result` 或 `delivery_result`）；有 `next_offset` 就用它续读。`format=json` 的各页需先拼接 `content` 再解析。
 
-没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须显式指定 `assignee_bot`（Copilot CLI 用 `copilot`），回执会给出选中的执行器。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
+没卡号先在桌面任务列表找卡。查卡可用卡号、关联执行号或当前派单批次号；长期引用请用卡号。`rumi_task create` 必须显式指定已登记执行器或已知设备目标，回执会给出 `assignee_bot` 对应的实际目标；标题无需写执行器前缀。卡片追问栏可直接发送 `/reassign <执行器> [交接说明]`；运行中的卡须先停止并确认退出。改派命令不作为原任务追问执行，`rumi_task show` 摘要可查最近改派结果。
 
-收到非 Rumi 执行器的有效回执后，Hub 对未验证、可定位交付物的只读验收项自动排一次独立复核。`worktree:.` 指本卡已登记的 worktree 根目录；Copilot 的相对产物路径也相对本卡 worktree，不回退到主仓库。形如「全仓搜索 `old_api` 零命中」的单一固定词检查，在会话放行 `search` 时由 Hub 用 Git 直接核对（含隐藏和忽略文件），不依赖模型。其他只读项仍需 Rig 和 `read` 或 `search` 回执。复核结果或不能复核的原因写回任务卡，不重跑原任务。
+收到非 Rumi 执行器的有效回执后，Hub 对未验证、可定位交付物的只读验收项自动排一次独立复核。`worktree:.` 指本卡已登记的 worktree 根目录；相对产物路径一律从本卡 worktree 解析，不回退到主仓库。没有登记 worktree 的本地产物需给 Hub 能读取的绝对路径。形如「全仓搜索 `old_api` 零命中」的单一固定词检查，在会话放行 `search` 时由 Hub 用 Git 直接核对（含隐藏和忽略文件），不依赖模型。其他只读项仍需 Rig 和 `read` 或 `search` 回执。复核结果或不能复核的原因写回任务卡，不重跑原任务。
 
 批量处置房间任务、只交账本状态时，`dispatch.output.reference` 用 `ledger:<完整卡号>,<完整卡号>`；这些卡号由 `show` 的 `ledger_targets` 展示，不是 `depends_on`。验收项示例：`ledger:1a000-1=cancelled,1a000-2=not_executed`。可分组，但每张登记卡恰好核对一次。执行器交付纯 JSON，例如 `{"task_statuses":[{"task_id":"1a000-1","status":"cancelled"},{"task_id":"1a000-2","status":"not_executed"}]}`。Hub 对照原回执和目标卡当前快照，不读文件、不调用模型；少一张或状态不符就保留未验证。这只证明状态一致，不证明「由本次操作改变」「已实际派发过」等过程，额外验收项仍须独立补证。
 
@@ -521,12 +517,16 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 ### 4.4 工作台工具
 
-macOS/Linux 上，Hub 启动时找到 Rumi 主仓库，会把运行目录 `bots/<bot>/duty.md` 软链到主仓库的 `src/prompts/duties/<bot>/duty.md`。指向同一主仓库旧默认路径的软链会自动迁移；已有普通文件保留为同目录的 `duty.md.local-*.bak`，不覆盖自定义 Bot 和外部软链。后续改主仓库职责即可，不用重启 Hub；`rumi_bot` 不会通过软链写主仓库。派单和续跑按实际执行器下发职责，包括 Copilot CLI 和原生 AIDE（即使 AIDE 任务经另一个 Bot 的席位接收）。
+外部执行器以任意有效 ID 作为 agent 接入 `rumi-core` 任务协议；在 Hub 本地运行的身份用 `rumi_bot create` 登记。定义保存在 `{data}/log/bot/bots.json`，职责可放在 `{data}/bots/<id>/duty.md`。Rumi 只初始化自身职责，不导入仓库目录里的执行器名单。
+
+本地身份默认走本机模型设置。管理员可在该身份的登记记录中设置 `"command":"worker-bin"`（PATH 裸名或绝对路径），让兼容 headless JSON-RPC 的命令直接执行、不回退到模型网关。它不是任意 shell 命令，也不由 `rumi_bot` 修改。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，正常在执行器中调用即可，不需要在 Hub 注册工具。
+
+**升级旧安装**：旧内置身份不再自动可派单。升级前把实际使用的职责从旧仓库软链保存为普通文件，按需登记原 ID；已经升级可从上个版本取回原文，再替换失效软链。对原来依靠名字直启 CLI 的身份，应先配置 `command` 再重新派单。旧卡和回执不改写。
 
 | 工具 | 管什么 |
 |---|---|
 | `rumi_task` | `create` 建卡、`show` 查详情、`wait` 等回执并返回结果摘要、`verify` 验收 |
-| `rumi_executor` | 会话内只读查执行器在途任务、任务卡或已支持的原生会话 |
+| `rumi_executor` | 会话内只读查任务卡和各执行器的在途任务 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_bot` | bot 身份、职责和规则范围 |
@@ -540,13 +540,7 @@ macOS/Linux 上，Hub 启动时找到 Rumi 主仓库，会把运行目录 `bots/
 | **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-`rumi_executor` 只读、不建卡。`show` 按 `task_id` 查账本状态、历史和产物。`tasks` 列 Hub 当前可见的 Rumi 在途任务：不传 `channel` 查全部；传执行器名或 `owner/device/agent` 可筛选，支持内置、自定义和设备执行器。可用 `task_id` 限定卡片，用 `page` / `size` 分页。`tasks` 不调用执行器的原生接口。
-
-| 兼容调用 | 动作 |
-| --- | --- |
-| `channel: "aide"` 或省略 | `list` / `get` / `history`：查任务登记的执行会话；省略 `task_id` 则走配置设备的 AIDE 只读接口。不枚举整个工作区，不接受手填挂载链接作为任务授权。 |
-| `channel: "copilot"` | `list`：在途任务外，还核对已经绑定到任务批次的本机 CLI 会话 ID；CLI 列表不代表运行状态。 |
-| 其他 `channel` | `list` 与 `tasks` 相同。 |
+`rumi_executor` 只读、不建卡。`show` 按 `task_id` 查账本状态、历史和产物。`tasks`（兼容别名 `list`）列 Hub 当前可见的在途任务：不传 `channel` 查全部，传执行器 ID 或 `owner/device/agent` 筛选。可按任务卡限定，并用 `page` / `size` 分页。原生会话走对应集成命令，不通过执行器 ID 隐式调用外部服务。
 
 房间只能查房间卡；私信只能查本人发起的私信卡。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
 
@@ -596,9 +590,9 @@ macOS/Linux 上，Hub 启动时找到 Rumi 主仓库，会把运行目录 `bots/
 - 四类前缀：`R-`（规则）、`P-`（进行中事项）、`A-`（长期结论）、`Archive-`（下线归档）。
 - `R-*.md` 每篇 ≤ 8KB，超了拆篇，不开续篇。
 
-### 4.8 AIDE 桥
+### 4.8 旧版 AIDE 会话桥
 
-- 建卡时在原有 `dispatch.input` / `dispatch.output` 旁设置 `"executor":"aide"`。该卡由配置了 AIDE 的 runner 执行，不调用本地模型。runner 创建会话后等 Hub 落盘确认才首发；续跑复用登记的执行会话，仅在本机缺少发送记录时重建并改绑。远端执行需要 Hub 和 runner 均升级。
+- 保留旧卡 `dispatch.executor: "aide"` 的运行与续跑。它是历史适配协议，不是执行器 ID。runner 创建会话后等 Hub 落盘确认才首发；续跑复用登记的执行会话，仅在本机缺少发送记录时重建并改绑。新增执行器走统一任务协议。
 - 关联资料会话只登记会话、结论和文档坐标，不会把它切成新卡的执行会话，也不会发送消息。结果仍由 Hub 按任务验收规则处理；Rumi 的任务确认在原卡回答。
 - 人工维护用 Ruminations 或 `rumi channel aide`；CLI 新建会话不自动挂卡。任务 runner 不自动上传本地附件、不接受内联图片；请提供 AIDE 工作区资料坐标。AIDE 自己的待确认项不会自动转成 Rumi 任务确认；它和远端停止仍由人工通道处理。
 - 在 Rumi 当前聊天框输入 `/aide` 看用法，不用切换页面。`/aide list [页 [条数]]`、`/aide get SES_<会话号>`、`/aide history SES_<会话号> [页 [条数]]` 直接查询；命令和回执只回给发起人，仍受会话读权限控制。

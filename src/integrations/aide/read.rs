@@ -33,10 +33,6 @@ impl Client {
         Ok(body)
     }
 
-    pub async fn readonly_get_session(&self, session_id: &str, since: u64) -> Result<Value, Error> {
-        self.get_aide_session(session_id, since).await
-    }
-
     pub async fn readonly_history(
         &self,
         session_id: &str,

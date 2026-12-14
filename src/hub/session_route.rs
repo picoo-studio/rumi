@@ -8,8 +8,9 @@ use rig_tools::workspace::{Local, Workspace};
 use rumi_core::protocol::Scope;
 use serde_json::{json, Value};
 
-use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
+use crate::agent::tools::executor_read::{self, ExecutorTask, TaskLookup};
 use crate::integrations::aide::channel::{session_command, Action as AideAction};
+use crate::integrations::copilot::CopilotList;
 use crate::ledger::task::TaskRecord;
 
 const COMMAND_PREFIX: &str = "!rumi ";
@@ -110,20 +111,17 @@ impl Direct<'_> {
                 &access()?,
                 id,
             )?)),
-            Self::AideSessions | Self::CopilotTasks => {
-                let channel = if matches!(self, Self::AideSessions) {
-                    "aide"
-                } else {
-                    "copilot"
-                };
-                let args = json!({"action": "list", "channel": channel});
-                let result = executor_read::call_from(data, &access()?, &args).await?;
-                match self {
-                    Self::AideSessions => render_aide(&result),
-                    _ => serde_json::from_value(result)
-                        .map(render_copilot)
-                        .map_err(|error| format!("Copilot 查询结果无效：{error}")),
-                }
+            Self::AideSessions => {
+                access()?;
+                executor_read::ensure_session_read_allowed(data)?;
+                AideCommand::List.run("", data, workspace).await
+            }
+            Self::CopilotTasks => {
+                let (tasks, total) =
+                    executor_read::list_session_tasks(data, &access()?, "copilot").await?;
+                crate::integrations::copilot::local_tasks(tasks, total)
+                    .await
+                    .map(render_copilot)
             }
             Self::Replace(args) => {
                 use crate::security::perm::{self, Lane};
@@ -434,15 +432,9 @@ pub(super) fn visible_executor_tasks(
             } else {
                 runner_name
             };
-            let executor =
-                if !job.chat && !job.foreground && crate::ledger::task::runs_on_aide(&record) {
-                    "aide"
-                } else {
-                    runner_name
-                };
             let matches = match (channel, &qualified) {
                 (None, _) => true,
-                (Some(name), None) => executor == if name == "llm" { RUMI } else { name },
+                (Some(name), None) => runner_name == if name == "llm" { RUMI } else { name },
                 (_, Some((owner, device, agent))) => {
                     let seat = hub.seats.get(super::job_host(job));
                     let dispatched_owner = address.as_ref().map(|(owner, _, _)| owner.as_str());
@@ -462,9 +454,9 @@ pub(super) fn visible_executor_tasks(
             Some(ExecutorTask {
                 task_id: record.id,
                 title: record.title,
-                executor: executor.into(),
+                executor: runner_name.into(),
                 runner: job.runner.clone(),
-                copilot_session: job.copilot_session.clone(),
+                session_id: job.session_id.clone(),
             })
         })
         .collect()

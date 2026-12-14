@@ -1327,14 +1327,15 @@ pub struct TaskOption {
 pub struct TaskDispatchSpec {
     pub input: TaskInputBaseline,
     pub output: TaskOutputLocation,
+    /// Legacy execution adapter, independent of the assignee identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<TaskExecutor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum TaskExecutor {
-    Aide,
+    #[serde(rename = "aide")]
+    LegacySession,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,16 +1,8 @@
 use std::borrow::Cow;
 
 #[cfg(unix)]
-pub(crate) const REPOSITORY_DUTY_DIR: &str = "src/prompts/duties";
+pub(crate) const RUMI_DUTY_PATH: &str = "src/prompts/duties/rumi/duty.md";
 pub(crate) const EMBEDDED_RUMI_DUTY: &str = include_str!("duties/rumi/duty.md");
-pub(crate) const REPOSITORY_DUTIES: &[(&str, &str)] =
-    include!(concat!(env!("OUT_DIR"), "/bot_duties.rs"));
-
-pub(crate) fn repository_duty(bot: &str) -> Option<&'static str> {
-    REPOSITORY_DUTIES
-        .iter()
-        .find_map(|(name, duty)| (*name == bot).then_some(*duty))
-}
 
 pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
     let duty = duty.trim();
@@ -21,12 +13,7 @@ pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
     }
 }
 
-pub(crate) fn prompt_for(
-    bot: &str,
-    scope: String,
-    duty: Option<String>,
-    repository_duty: Option<&str>,
-) -> (String, String) {
+pub(crate) fn prompt_for(bot: &str, scope: String, duty: Option<String>) -> (String, String) {
     let bot = bot.trim();
     if bot.is_empty() {
         return (String::new(), String::new());
@@ -37,7 +24,7 @@ pub(crate) fn prompt_for(
     if rumi_core::protocol::is_rumi(bot) {
         return (EMBEDDED_RUMI_DUTY.to_string(), scope);
     }
-    (repository_duty.unwrap_or_default().to_string(), scope)
+    (String::new(), scope)
 }
 
 pub(crate) fn executor_name(rumi: bool, voice: &str, runner: &str) -> String {

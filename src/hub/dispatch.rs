@@ -388,9 +388,9 @@ impl Inner {
             if job.cron_only() {
                 return name.to_string();
             }
-            if job.runner == "copilot" && job.life == Life::Inflight {
+            if job.life == Life::Inflight {
                 if let Some(job) = self.jobs.get_mut(job_id) {
-                    job.copilot_session = target.to_string();
+                    job.session_id = target.to_string();
                 }
             }
             if let Some(id) = crate::ledger::task::owner(&self.data, job_id) {

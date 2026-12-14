@@ -5,7 +5,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::Tool;
-use crate::prompts::duty::{repository_duty, EMBEDDED_RUMI_DUTY, REPOSITORY_DUTIES};
+use crate::prompts::duty::EMBEDDED_RUMI_DUTY;
 use crate::prompts::tools::bot as prompt;
 
 pub struct Bot;
@@ -78,6 +78,9 @@ struct BotRecord {
     description: String,
     /// 执行器规则范围；空时使用运行配置或执行器名。
     rules_scope: String,
+    /// Operator-managed headless JSON-RPC command. The model cannot set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<PathBuf>,
     archived: bool,
     created_ms: u64,
     updated_ms: u64,
@@ -90,6 +93,7 @@ impl Default for BotRecord {
             display_name: String::new(),
             description: String::new(),
             rules_scope: String::new(),
+            command: None,
             archived: false,
             created_ms: 0,
             updated_ms: 0,
@@ -183,16 +187,35 @@ fn duty_dir_bot(bot: &str) -> &str {
 
 /// 读职责正文；文件缺失或全空白返回 `None`。正文原样返回，不做裁剪。
 pub(crate) fn read_duty(data: &Path, bot: &str) -> Option<String> {
+    match load_duty(data, bot) {
+        Ok(duty) => duty,
+        Err(error) => {
+            crate::log_err(data, &error);
+            None
+        }
+    }
+}
+
+fn load_duty(data: &Path, bot: &str) -> Result<Option<String>, String> {
     let bot = bot.trim();
     // rumi 自身也算执行器身份，`valid_name` 会把它排除，这里按路径安全性判。
     if !safe_bot_dir(bot) {
-        return None;
+        return Ok(None);
     }
-    let text = std::fs::read_to_string(duty_path(data, bot)).ok()?;
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
+    let path = duty_path(data, bot);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok((!text.trim().is_empty()).then_some(text)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!(
+            "无法读取执行器 {bot} 的职责 {}：{error}",
+            path.display()
+        )),
     }
 }
 
@@ -237,8 +260,8 @@ fn write_duty(data: &Path, bot: &str, text: &str) -> Result<(), String> {
 pub(crate) fn sync_duties(data: &Path) {
     #[cfg(unix)]
     if let Some(repo) = repository_root_for_duties() {
-        if let Err(error) = link_repository_duties(data, &repo) {
-            crate::log_err(data, &format!("同步主仓 Bot 职责失败：{error}"));
+        if let Err(error) = link_rumi_duty(data, &repo) {
+            crate::log_err(data, &format!("同步主仓 Rumi 职责失败：{error}"));
         }
     }
     if read_duty(data, rumi_core::protocol::RUMI).is_none() {
@@ -259,8 +282,7 @@ fn repository_root_for_duties() -> Option<PathBuf> {
                 .map(crate::client::device::resolved_update_repo),
         )
         .find(|repo| {
-            repo.join(crate::prompts::duty::REPOSITORY_DUTY_DIR)
-                .join("rumi/duty.md")
+            repo.join(crate::prompts::duty::RUMI_DUTY_PATH)
                 .is_file()
                 && std::fs::read_to_string(repo.join("Cargo.toml"))
                     .is_ok_and(|manifest| manifest.lines().any(|line| line == "name = \"rumi\""))
@@ -268,38 +290,20 @@ fn repository_root_for_duties() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn link_repository_duties(data: &Path, repo: &Path) -> std::io::Result<()> {
+fn link_rumi_duty(data: &Path, repo: &Path) -> std::io::Result<()> {
     use std::fs;
     let repo = fs::canonicalize(repo)?;
-    let source = fs::canonicalize(repo.join(crate::prompts::duty::REPOSITORY_DUTY_DIR))?;
-    let legacy = repo.join("bots");
-    let target = data.join("bots");
-    if fs::canonicalize(&target).ok().as_ref() == Some(&source) {
+    let from = repo.join(crate::prompts::duty::RUMI_DUTY_PATH);
+    let to = duty_path(data, rumi_core::protocol::RUMI);
+    if to == from {
         return Ok(());
     }
-    ensure_local_directory(&target)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if !entry.file_type()?.is_dir() || !name.to_str().is_some_and(safe_bot_dir) {
-            continue;
-        }
-        let from = entry.path().join("duty.md");
-        match fs::symlink_metadata(&from) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-        let dir = target.join(&name);
-        let result = ensure_local_directory(&dir).and_then(|()| {
-            link_duty_file(&from, &dir.join("duty.md"), &legacy.join(name).join("duty.md"))
-        });
-        if let Err(error) = result {
-            crate::log_err(data, &format!("同步 {} 失败：{error}", dir.display()));
-        }
+    if !fs::symlink_metadata(&from)?.is_file() {
+        return Err(std::io::Error::other("主仓职责不是普通文件"));
     }
-    Ok(())
+    ensure_local_directory(&data.join("bots"))?;
+    ensure_local_directory(to.parent().expect("duty has a bot directory"))?;
+    link_duty_file(&from, &to, &repo.join("bots/rumi/duty.md"))
 }
 
 #[cfg(unix)]
@@ -353,15 +357,10 @@ pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
 
 /// 执行器的开场材料：`(duty 正文, rules scope)`。
 ///
-/// 本地 duty 优先；没有本地文件时，仓库执行器使用构建时内嵌的职责。
+/// 外部执行器的职责来自本地配置，不从仓库推断身份。
 pub(crate) fn prompt_for(data: &Path, bot: &str) -> (String, String) {
     let scope = rules_scope_of(data, bot);
-    crate::prompts::duty::prompt_for(
-        bot,
-        scope,
-        read_duty(data, bot),
-        repository_duty(bot),
-    )
+    crate::prompts::duty::prompt_for(bot, scope, read_duty(data, bot))
 }
 
 /// 派单侧的解析：rumi → rumi 自己的 bot；有 voice（设备端点 agent 名）就用它；
@@ -371,9 +370,14 @@ pub(crate) fn executor_prompt(
     rumi: bool,
     voice: &str,
     runner: &str,
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let executor = crate::prompts::duty::executor_name(rumi, voice, runner);
-    prompt_for(data, &executor)
+    let scope = rules_scope_of(data, &executor);
+    Ok(crate::prompts::duty::prompt_for(
+        &executor,
+        scope,
+        load_duty(data, &executor)?,
+    ))
 }
 
 /// 返回 bot 显式设置的规则范围，未配置时为空。
@@ -393,7 +397,7 @@ pub(crate) fn rules_scope_of(data: &Path, bot: &str) -> String {
 fn normalized_scope(raw: &str) -> Result<String, String> {
     let scope = raw.trim().to_ascii_lowercase();
     if scope.chars().any(char::is_whitespace) {
-        return Err("rules_scope 不能含空白（写执行器名，如 copilot）".into());
+        return Err("rules_scope 不能含空白".into());
     }
     Ok(scope)
 }
@@ -436,6 +440,7 @@ fn create_bot(data: &Path, bots: &mut Vec<BotRecord>, args: &Args) -> Result<Val
         display_name,
         description,
         rules_scope,
+        command: None,
         archived: false,
         created_ms: now,
         updated_ms: now,
@@ -557,31 +562,30 @@ pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn list_executor_names(data: &Path) -> Vec<String> {
-    let mut names = list_active_names(data);
-    names.extend(
-        REPOSITORY_DUTIES
-            .iter()
-            .map(|&(name, _)| name)
-            .filter(|name| rumi_core::protocol::valid_name(name))
-            .map(str::to_owned),
-    );
-    names.sort_unstable();
-    names.dedup();
-    names
+pub(crate) fn execution_command(data: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    if name.trim().is_empty() {
+        return Ok(None);
+    }
+    let command = load_json::<BotRecord>(&bots_path(data))?
+        .into_iter()
+        .find(|entry| !entry.archived && entry.bot == name.trim())
+        .and_then(|entry| entry.command);
+    if let Some(path) = command.as_deref() {
+        if !path.is_absolute() && path.file_name() != Some(path.as_os_str()) {
+            return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
+        }
+    }
+    Ok(command)
 }
 
 pub(crate) fn is_defined_executor(data: &Path, name: &str) -> bool {
     rumi_core::protocol::valid_name(name)
-        && (repository_duty(name).is_some()
-            || list_active_names(data).iter().any(|bot| bot == name))
+        && list_active_names(data).iter().any(|bot| bot == name)
 }
 
-/// A registry archive only removes names without a repository definition.
 pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
     let name = name.trim();
     !name.is_empty()
-        && repository_duty(name).is_none()
         && load_json::<BotRecord>(&bots_path(data))
             .unwrap_or_default()
             .into_iter()
@@ -751,19 +755,19 @@ mod tests {
             &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
         )
         .expect("建 aide");
-        let copilot = executor_prompt(&data, false, "copilot", "mac");
-        let aide = executor_prompt(&data, false, "aide", "mac");
+        let copilot = executor_prompt(&data, false, "copilot", "mac").unwrap();
+        let aide = executor_prompt(&data, false, "aide", "mac").unwrap();
         assert_eq!(copilot, ("代码职责".to_string(), "copilot".to_string()));
         assert_eq!(aide, ("资产职责".to_string(), "aide".to_string()));
         assert_eq!(
-            executor_prompt(&data, false, "", "*/test-device/copilot"),
+            executor_prompt(&data, false, "", "*/test-device/copilot").unwrap(),
             copilot,
             "qualified runners still have a bot even without an execution voice"
         );
         assert_ne!(copilot, aide, "两个执行器的开场材料必须不同");
         // 只有 runner、没有 voice 且 runner 不是 bot：两字段留空，派单照常。
         assert_eq!(
-            executor_prompt(&data, false, "", "mac/briefguodeMac-Studio/mac"),
+            executor_prompt(&data, false, "", "mac/briefguodeMac-Studio/mac").unwrap(),
             (String::new(), String::new())
         );
         let _ = std::fs::remove_dir_all(&data);
@@ -787,59 +791,69 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn repository_duty_links_migrate_only_legacy_defaults() {
+    fn repository_sync_only_initializes_rumis_own_duty() {
         use std::fs;
         use std::os::unix::fs::symlink;
         let fixture = temp_dir("link-repository-duties");
         let data = fixture.join("data");
         let repo = fixture.join("repo");
-        let source = repo.join(crate::prompts::duty::REPOSITORY_DUTY_DIR);
-        for bot in ["copilot", "aide", "dws"] {
-            let dir = source.join(bot);
+        let source = repo.join(crate::prompts::duty::RUMI_DUTY_PATH);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "Rumi 职责").unwrap();
+        let templates = source.parent().unwrap().parent().unwrap();
+        for name in ["custom", "unregistered"] {
+            let dir = templates.join(name);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("duty.md"), format!("仓库 {bot}")).unwrap();
+            fs::write(dir.join("duty.md"), "仓库模板").unwrap();
         }
-        write_duty(&data, "copilot", "旧本地职责").unwrap();
         write_duty(&data, "custom", "自定义职责").unwrap();
-        let legacy = duty_path(&data, "aide");
+        let legacy = duty_path(&data, rumi_core::protocol::RUMI);
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         symlink(
-            fs::canonicalize(&repo).unwrap().join("bots/aide/duty.md"),
+            fs::canonicalize(&repo).unwrap().join("bots/rumi/duty.md"),
             &legacy,
         )
         .unwrap();
-        let external = fixture.join("external/bots/dws/duty.md");
-        fs::create_dir_all(external.parent().unwrap()).unwrap();
-        fs::write(&external, "外部职责").unwrap();
-        let dws = duty_path(&data, "dws");
-        fs::create_dir_all(dws.parent().unwrap()).unwrap();
-        symlink(&external, &dws).unwrap();
         assert!(!legacy.exists());
-        link_repository_duties(&data, &repo).unwrap();
-        link_repository_duties(&data, &repo).unwrap();
-        let copilot = duty_path(&data, "copilot");
-        let source = fs::canonicalize(&source).unwrap();
+        link_rumi_duty(&data, &repo).unwrap();
+        link_rumi_duty(&data, &repo).unwrap();
         assert_eq!(
-            fs::read_link(&copilot).unwrap(),
-            source.join("copilot/duty.md")
+            fs::read_link(legacy).unwrap(),
+            fs::canonicalize(&source).unwrap()
         );
-        assert_eq!(read_duty(&data, "aide").as_deref(), Some("仓库 aide"));
-        assert_eq!(fs::read_link(&dws).unwrap(), external);
-        assert_eq!(read_duty(&data, "dws").as_deref(), Some("外部职责"));
         assert_eq!(read_duty(&data, "custom").as_deref(), Some("自定义职责"));
-        let backups: Vec<_> = fs::read_dir(copilot.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "bak"))
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "旧本地职责");
-        assert!(write_duty(&data, "copilot", "不要覆盖仓库").is_err());
-        fs::write(source.join("copilot/duty.md"), "更新了主仓职责").unwrap();
-        assert_eq!(
-            read_duty(&data, "copilot").as_deref(),
-            Some("更新了主仓职责")
-        );
+        assert!(!duty_path(&data, "unregistered").exists());
+        assert!(prompt_for(&data, "unregistered").0.is_empty());
+        assert!(list_active_names(&data).is_empty());
+        let external_duty = duty_path(&data, "external-worker");
+        fs::create_dir_all(external_duty.parent().unwrap()).unwrap();
+        symlink(templates.join("removed/duty.md"), external_duty).unwrap();
+        assert!(executor_prompt(&data, false, "external-worker", "").is_err());
         fs::remove_dir_all(&fixture).unwrap();
+    }
+
+    #[test]
+    fn operator_command_is_only_loaded_for_an_active_exact_identity() {
+        let data = temp_dir("operator-command");
+        let path = bots_path(&data);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            r#"[
+                {"bot":"worker","command":"worker-bin"},
+                {"bot":"archived","command":"worker-bin","archived":true},
+                {"bot":"invalid","command":"relative/path"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            execution_command(&data, "worker").unwrap(),
+            Some(PathBuf::from("worker-bin"))
+        );
+        for name in ["archived", "unregistered", "WORKER"] {
+            assert!(execution_command(&data, name).unwrap().is_none());
+        }
+        assert!(execution_command(&data, "invalid").is_err());
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

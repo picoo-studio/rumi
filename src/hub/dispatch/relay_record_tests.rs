@@ -985,7 +985,7 @@ async fn older_direct_read_does_not_block_or_capture_chat_followups() {
 }
 
 #[test]
-fn executor_lookup_includes_visible_inflight_cards_across_builtin_and_custom_executors() {
+fn executor_lookup_filters_by_assignee_instead_of_backend() {
     use crate::ledger::task;
     use rumi_core::protocol::{
         TaskDispatchSpec, TaskExecutor, TaskInputBaseline, TaskOutputLocation,
@@ -993,14 +993,14 @@ fn executor_lookup_includes_visible_inflight_cards_across_builtin_and_custom_exe
 
     let mut inner = scratch_inner("executor-lookup-scope");
     for (scope, asker, runner, life, native_aide) in [
-        (Scope::Dm, "smc", "copilot", Life::Inflight, false),
-        (Scope::Dm, "other", "copilot", Life::Inflight, false),
-        (Scope::Room, "smc", "copilot", Life::Inflight, false),
+        (Scope::Dm, "smc", "worker", Life::Inflight, false),
+        (Scope::Dm, "other", "worker", Life::Inflight, false),
+        (Scope::Room, "smc", "worker", Life::Inflight, false),
         (Scope::Dm, "smc", "custom", Life::Queued, false),
-        (Scope::Dm, "smc", "copilot", Life::Inflight, true),
+        (Scope::Dm, "smc", "worker", Life::Inflight, true),
         (Scope::Dm, "smc", "custom", Life::Inflight, false),
         (Scope::Dm, "smc", "smc/laptop/custom", Life::Inflight, false),
-        (Scope::Dm, "smc", "dws", Life::Inflight, false),
+        (Scope::Dm, "smc", "observer", Life::Inflight, false),
         (Scope::Dm, "smc", RUMI, Life::Inflight, false),
     ] {
         let id = rumi_core::protocol::nid();
@@ -1032,7 +1032,7 @@ fn executor_lookup_includes_visible_inflight_cards_across_builtin_and_custom_exe
                         reference: "output".into(),
                         subject: "result".into(),
                     },
-                    executor: Some(TaskExecutor::Aide),
+                    executor: Some(TaskExecutor::LegacySession),
                 }),
                 ..Default::default()
             },
@@ -1044,8 +1044,8 @@ fn executor_lookup_includes_visible_inflight_cards_across_builtin_and_custom_exe
         job.life = life;
         inner.on_task_event("test-runner", &job_id, "llm_session", &id, "已登记");
         assert_eq!(
-            inner.jobs[&job_id].copilot_session,
-            if runner == "copilot" && life == Life::Inflight {
+            inner.jobs[&job_id].session_id,
+            if life == Life::Inflight {
                 id.as_str()
             } else {
                 ""
@@ -1056,10 +1056,11 @@ fn executor_lookup_includes_visible_inflight_cards_across_builtin_and_custom_exe
         super::super::session_route::visible_executor_tasks(&inner, scope, asker, channel)
     };
     assert_eq!(tasks(Scope::Dm, "smc", None).len(), 6);
-    assert_eq!(tasks(Scope::Dm, "smc", Some("copilot")).len(), 1);
-    assert_eq!(tasks(Scope::Dm, "smc", Some("aide"))[0].executor, "aide");
+    let rows = tasks(Scope::Dm, "smc", Some("worker"));
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.executor == "worker"));
     assert_eq!(tasks(Scope::Dm, "smc", Some("custom")).len(), 2);
-    assert_eq!(tasks(Scope::Dm, "smc", Some("dws")).len(), 1);
+    assert_eq!(tasks(Scope::Dm, "smc", Some("observer")).len(), 1);
     assert_eq!(tasks(Scope::Dm, "smc", Some("llm"))[0].runner, RUMI);
     assert_eq!(tasks(Scope::Dm, "smc", Some("*/laptop/custom")).len(), 1);
     assert!(tasks(Scope::Dm, "smc", Some("other/laptop/custom")).is_empty());
@@ -1892,26 +1893,27 @@ fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
 }
 
 #[test]
-fn repository_executors_create_and_reassign_without_registry_or_seats() {
+fn registered_executors_share_the_same_dispatch_and_archive_rules() {
     use crate::{agent::tools::bot, ledger::task};
 
-    let mut inner = scratch_inner("repository-executors");
+    let mut inner = scratch_inner("registered-executors");
     assert!(bot::list_active_names(&inner.data).is_empty());
-    for name in [
-        "aide",
-        "chrome-script",
-        "copilot",
-        "cron",
-        "dws",
-        "rumi-runner",
-    ] {
-        assert_eq!(inner.resolve_runner(Some(name)).unwrap(), name);
-        assert_eq!(inner.runner_host(name).as_deref(), Some(HUB_CHAT_HOST));
-    }
+    let registry = inner.data.join("log/bot");
+    std::fs::create_dir_all(&registry).unwrap();
+    assert!(inner.resolve_runner(Some("worker-alpha")).is_err());
+    assert!(inner.runner_host("worker-alpha").is_none());
+    std::fs::write(
+        registry.join("bots.json"),
+        r#"[{"bot":"worker-alpha"},{"bot":"worker-beta"}]"#,
+    )
+    .unwrap();
+    let dir = inner.data.join("bots/worker-alpha");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("duty.md"), "本地执行职责").unwrap();
     let result = inner
         .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
             text: "检查样本记录".into(),
-            runner: "dws".into(),
+            runner: "worker-alpha".into(),
             to: None,
             priority: 0,
             resources: Vec::new(),
@@ -1922,33 +1924,30 @@ fn repository_executors_create_and_reassign_without_registry_or_seats() {
         })
         .unwrap();
     let id = result["task_id"].as_str().unwrap();
-    assert_eq!(task::load(&inner.data, id).unwrap().runner, "dws");
+    assert_eq!(task::load(&inner.data, id).unwrap().runner, "worker-alpha");
     assert_eq!(job_host(&inner.jobs[id]), HUB_CHAT_HOST);
     let (host, request) = inner.job_request(id).unwrap().unwrap();
     assert_eq!(host, HUB_CHAT_HOST);
     assert!(matches!(
         request,
         Some(ServerMsg::Job { voice, duty, .. })
-            if voice == "dws" && Some(duty.as_str()) == crate::prompts::duty::repository_duty("dws")
+            if voice == "worker-alpha" && duty == "本地执行职责"
     ));
-    inner.reassign_task("smc", id, "copilot", None).unwrap();
-    assert_eq!(task::load(&inner.data, id).unwrap().runner, "copilot");
+    inner.reassign_task("smc", id, "worker-beta", None).unwrap();
+    assert_eq!(task::load(&inner.data, id).unwrap().runner, "worker-beta");
     assert_eq!(job_host(inner.jobs.values().next().unwrap()), HUB_CHAT_HOST);
 
     let error = inner.resolve_runner(Some("not-an-executor")).unwrap_err();
-    assert!(error.contains("未知执行器") && error.contains("dws"));
+    assert!(error.contains("未知执行器") && error.contains("worker-alpha"));
 
-    let registry = inner.data.join("log/bot");
-    std::fs::create_dir_all(&registry).unwrap();
     std::fs::write(
         registry.join("bots.json"),
-        r#"[{"bot":"custom"},{"bot":"retired","archived":true},{"bot":"dws","archived":true}]"#,
+        r#"[{"bot":"worker-alpha","archived":true},{"bot":"worker-beta"}]"#,
     )
     .unwrap();
-    assert_eq!(inner.resolve_runner(Some("custom")).unwrap(), "custom");
-    assert_eq!(inner.runner_host("custom").as_deref(), Some(HUB_CHAT_HOST));
-    assert!(inner.resolve_runner(Some("retired")).is_err());
-    assert!(!inner.assignee_missing("dws"));
+    assert!(inner.resolve_runner(Some("worker-alpha")).is_err());
+    assert!(inner.assignee_missing("worker-alpha"));
+    assert!(inner.runner_host("worker-alpha").is_none());
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -2000,7 +1999,7 @@ fn aide_binding_is_persisted_only_for_the_active_aide_batch() {
     let mut record = task::load(&inner.data, &id).unwrap();
     assert!(record.aide_execution_session.is_empty());
     record.dispatch_spec.as_mut().unwrap().executor =
-        Some(rumi_core::protocol::TaskExecutor::Aide);
+        Some(rumi_core::protocol::TaskExecutor::LegacySession);
     task::save(&inner.data, &record).unwrap();
     let evidence = crate::integrations::aide::AideSession {
         session_id: "evidence-session".into(),
@@ -2051,12 +2050,10 @@ fn aide_binding_is_persisted_only_for_the_active_aide_batch() {
 #[test]
 fn aide_create_does_not_merge_with_model_work_or_launch_on_an_old_runner() {
     let mut inner = scratch_inner("aide-runner-capability");
-    let runner = "copilot";
-    for (bot, duty) in [("aide", "AIDE 独立职责"), ("copilot", "Copilot 独立职责")] {
-        let path = crate::agent::tools::bot::duty_path(&inner.data, bot);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, duty).unwrap();
-    }
+    let runner = "test-executor";
+    let path = crate::agent::tools::bot::duty_path(&inner.data, runner);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "同一执行器职责").unwrap();
     inner
         .join(
             &super::super::outbox::Outbox::new(),
@@ -2091,7 +2088,7 @@ fn aide_create_does_not_merge_with_model_work_or_launch_on_an_old_runner() {
             .unwrap()
     };
     let model = create(&mut inner, None);
-    let aide = create(&mut inner, Some(rumi_core::protocol::TaskExecutor::Aide));
+    let aide = create(&mut inner, Some(rumi_core::protocol::TaskExecutor::LegacySession));
     assert_ne!(aide["task_id"], model["task_id"]);
     let id = aide["task_id"].as_str().unwrap();
     assert!(inner.job_request(id).unwrap_err().contains("请升级"));
@@ -2105,13 +2102,13 @@ fn aide_create_does_not_merge_with_model_work_or_launch_on_an_old_runner() {
     else {
         panic!("新版 runner 应收到 AIDE 执行卡");
     };
-    assert_eq!(duty, "AIDE 独立职责");
+    assert_eq!(duty, "同一执行器职责");
     let model_id = model["task_id"].as_str().unwrap();
     let (_, Some(ServerMsg::Job { duty, .. })) = inner.job_request(model_id).unwrap().unwrap()
     else {
-        panic!("普通任务应收到 Copilot 执行卡");
+        panic!("新版 runner 应收到普通执行卡");
     };
-    assert_eq!(duty, "Copilot 独立职责");
+    assert_eq!(duty, "同一执行器职责");
     let state = transcript
         .iter()
         .find(|line| line.from == crate::ledger::context::STATE_FROM)
@@ -2948,7 +2945,7 @@ fn aide_worktree_without_a_local_checkout_points_to_the_bound_session() {
     let mut record = task::load(&inner.data, &id).unwrap();
     record.acceptance = vec!["核对两个文件的内容".into()];
     let spec = record.dispatch_spec.as_mut().unwrap();
-    spec.executor = Some(rumi_core::protocol::TaskExecutor::Aide);
+    spec.executor = Some(rumi_core::protocol::TaskExecutor::LegacySession);
     spec.output.reference = "worktree:.".into();
 
     let unbound = inner.check_receipt_review(&record).unwrap_err();

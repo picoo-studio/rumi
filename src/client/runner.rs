@@ -209,13 +209,11 @@ impl Drop for Running {
     }
 }
 
-pub(super) fn initial_job_dir(job: &JobReq, base_dir: &Path) -> Result<PathBuf, String> {
-    if job.rumi
-        && job.edit
-        && !job.review
-        && !job.runs_on_aide()
-        && !job.uses_local_copilot_task_worktree()
-    {
+pub(super) fn initial_job_dir(job: &JobReq, base_dir: &Path, data: &Path) -> Result<PathBuf, String> {
+    if job.rumi && job.edit && !job.review && !job.runs_on_aide() {
+        if job.is_command_task() && job.local_command(data)?.is_some() {
+            return Ok(base_dir.to_owned());
+        }
         if let Some(task_id) = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
         {
             return crate::repo_policy::prepare_task_worktree(base_dir, &task_id);
@@ -493,7 +491,7 @@ pub(crate) async fn connection_once(
                             if job.scope == Scope::Dm && !opts.accept_dm {
                                 finish(&net, &job, Err("未接受私信任务".into())).await;
                             } else {
-                                let dir = match initial_job_dir(&job, cwd) {
+                                let dir = match initial_job_dir(&job, cwd, &opts.data) {
                                     Ok(dir) => dir,
                                     Err(error) => {
                                         finish(&net, &job, Err(error)).await;

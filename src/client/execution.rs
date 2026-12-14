@@ -44,12 +44,15 @@ pub(super) struct JobReq {
 }
 
 impl JobReq {
-    pub(super) fn uses_local_copilot_task_worktree(&self) -> bool {
-        self.task
-            && !self.chat
-            && !self.foreground
-            && !self.cron
-            && self.voice.trim().eq_ignore_ascii_case("copilot")
+    pub(super) fn is_command_task(&self) -> bool {
+        self.task && !self.chat && !self.foreground && !self.cron
+    }
+
+    pub(super) fn local_command(
+        &self,
+        data: &std::path::Path,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        crate::agent::tools::bot::execution_command(data, &self.voice)
     }
 
     pub(super) fn from_server(msg: ServerMsg, name: &str) -> Option<Self> {
@@ -147,8 +150,7 @@ pub(crate) async fn run_from_server_job(
     req.execution_device = execution_device;
     req.execution_role = "hub".into();
     let rumi = req.rumi;
-    // 执行器钉死了 CLI 的（copilot），这里就取那个绝对路径；其余执行器仍是 which_bin()。
-    let bin = crate::agent::llm::which_bin_for(&req.voice);
+    let bin = crate::agent::llm::which_bin();
     let cwd = crate::agent::llm::cwd();
     if rumi {
         run_rumi(
@@ -456,7 +458,7 @@ async fn execute_aide(
     if prompt.trim().is_empty() {
         return Err("AIDE 执行卡缺少指令，未发送".into());
     }
-    let rules = llm::execution_rules(&job.rules_scope, "aide");
+    let rules = llm::execution_rules(&job.rules_scope, &job.runner);
     let prompt = crate::prompts::system::attach_rules(&rules, prompt);
     let prompt = crate::agent::tools::bot::attach_duty(&job.duty, &prompt);
     let client =
@@ -576,15 +578,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copilot_task_on_main_uses_its_own_worktree_before_any_tool_runs() {
+    async fn configured_command_uses_its_own_worktree_before_any_tool_runs() {
         let root = std::env::temp_dir().join(format!(
-            "rumi-copilot-worktree-{}",
+            "rumi-command-worktree-{}",
             rumi_core::protocol::nid()
         ));
         let repo = root.join("repo");
         let data = root.join("data");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir(&data).unwrap();
+        let registry = data.join("log/bot");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(
+            registry.join("bots.json"),
+            r#"[{"bot":"sample-worker","command":"test-worker"}]"#,
+        )
+        .unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .args(args)
@@ -614,17 +623,19 @@ mod tests {
             "改一行 README",
             json!([{"from": crate::ledger::context::STATE_FROM, "text": r#"{"id":"card-1","acceptance":[]}"#}]),
         );
-        job.voice = "copilot".into();
+        job.voice = "sample-worker".into();
         job.rumi = true;
         job.edit = true;
         let mut other_executor = job.clone();
         other_executor.voice.clear();
-        assert!(super::super::runner::initial_job_dir(&other_executor, &repo).is_err());
-        let cwd = super::super::runner::initial_job_dir(&job, &repo).unwrap();
-        let mut opts = packed("copilot".into(), cwd, job.text.clone(), "plain", None);
+        assert!(super::super::runner::initial_job_dir(&other_executor, &repo, &data).is_err());
+        let cwd = super::super::runner::initial_job_dir(&job, &repo, &data).unwrap();
+        let mut opts = packed("default-worker".into(), cwd, job.text.clone(), "plain", None);
         prepare_execution_context(&mut opts, &job, Some(&data))
             .await
             .unwrap();
+        assert_eq!(opts.bin, std::path::Path::new("test-worker"));
+        assert!(opts.command_only);
         assert_eq!(
             opts.cwd.canonicalize().unwrap(),
             repo.canonicalize().unwrap().join(".worktrees/card-1")
@@ -883,6 +894,7 @@ pub(super) fn packed(
 ) -> Opts {
     Opts {
         bin,
+        command_only: false,
         cwd,
         prompt,
         prompt_log: None,
@@ -1061,21 +1073,32 @@ async fn prepare_execution_context(
     job: &JobReq,
     data: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    llm::apply_pinned_bin(opts, &job.voice);
+    let default_data;
+    let data = match data {
+        Some(data) => data,
+        None => {
+            default_data = crate::data_dir_or_default();
+            &default_data
+        }
+    };
+    if let Some(command) = job.local_command(data)? {
+        opts.bin = command;
+        opts.command_only = true;
+    }
     prepare_task_context(opts, job);
-    if !opts.allow_tools || !job.uses_local_copilot_task_worktree() {
+    if !opts.allow_tools || !opts.command_only || !job.is_command_task() {
         return Ok(());
     }
     let task_id = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
-        .ok_or("Copilot 任务缺少卡号，未启动执行器")?;
+        .ok_or("命令执行任务缺少卡号，未启动执行器")?;
     let cwd = opts.cwd.clone();
-    let data = crate::cli::data_dir(data.and_then(std::path::Path::to_str));
+    let data = data.to_owned();
     opts.cwd = tokio::task::spawn_blocking(move || {
         crate::repo_policy::prepare_local_task_worktree(&cwd, &task_id, &data)
     })
     .await
-    .map_err(|error| format!("Copilot worktree 准备线程退出：{error}"))?
-    .map_err(|error| format!("Copilot worktree 准备失败，未启动执行器：{error}"))?;
+    .map_err(|error| format!("worktree 准备线程退出：{error}"))?
+    .map_err(|error| format!("worktree 准备失败，未启动执行器：{error}"))?;
     Ok(())
 }
 

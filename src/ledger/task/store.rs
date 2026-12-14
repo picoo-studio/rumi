@@ -184,7 +184,7 @@ pub(crate) fn bind_aide_execution(data: &Path, id: &str, session_id: &str) -> st
 
 pub(crate) fn runs_on_aide(record: &TaskRecord) -> bool {
     record.dispatch_spec.as_ref().and_then(|spec| spec.executor)
-        == Some(rumi_core::protocol::TaskExecutor::Aide)
+        == Some(rumi_core::protocol::TaskExecutor::LegacySession)
 }
 
 fn aide_workflow(data: &Path, task: &str) -> std::io::Result<Vec<TaskRecord>> {

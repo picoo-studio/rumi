@@ -593,16 +593,12 @@ fn local_review_output_from(
         return None;
     }
     let path = Path::new(reference);
-    let addressed = rumi_core::protocol::device_agent_parts(&record.runner);
-    let runner = addressed
-        .as_ref()
-        .map_or(record.runner.as_str(), |(_, _, name)| name);
     let output = if let Some(relative) = reference.strip_prefix("worktree:") {
         crate::repo_policy::registered_worktree_output(cwd, data, &record.id, Path::new(relative))?
-    } else if path.is_relative() && runner.eq_ignore_ascii_case("copilot") {
+    } else if path.is_relative() {
         crate::repo_policy::registered_worktree_output(cwd, data, &record.id, path)?
     } else {
-        cwd.join(path).canonicalize().ok()?
+        path.canonicalize().ok()?
     };
     let meta = output.metadata().ok()?;
     (meta.is_file() || meta.is_dir()).then_some(output)
@@ -1191,6 +1187,7 @@ impl Inner {
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (duty, rules_scope) = crate::agent::tools::bot::prompt_for(&data, RUMI);
             let opts = crate::agent::llm::Opts {
+                command_only: false,
                 bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),
                 prompt: text,
@@ -3562,7 +3559,7 @@ impl Inner {
                 answer: String::new(),
                 status: String::new(),
                 execution: rumi_core::protocol::ExecutionState::Running,
-                copilot_session: String::new(),
+                session_id: String::new(),
                 life: Life::Queued,
                 seq,
                 edit: flags.edit,
@@ -3882,7 +3879,7 @@ impl Inner {
                 .to_string(),
             });
         }
-        let aide = if !chat && !foreground {
+        if !chat && !foreground {
             let manual = job
                 .submission_id
                 .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX);
@@ -3918,22 +3915,14 @@ impl Inner {
                     text: crate::ledger::context::task_state(&record),
                 });
             }
-            aide
-        } else {
-            false
-        };
+        }
         let prior = if rumi && !task && !chat {
             self.peer_progress(id, &runner)
         } else {
             String::new()
         };
-        // 执行器提示词挂在 bot 上：duty 正文（`bots/{bot}/duty.md`）与 rules 归属都按
-        // 派单目标执行器取。未登记的仓库执行器仍有内嵌职责。
-        let (duty, rules_scope) = if aide {
-            crate::agent::tools::bot::prompt_for(&self.data, "aide")
-        } else {
-            crate::agent::tools::bot::executor_prompt(&self.data, rumi, &voice, &runner)
-        };
+        let (duty, rules_scope) =
+            crate::agent::tools::bot::executor_prompt(&self.data, rumi, &voice, &runner)?;
         Ok(Some((
             host,
             Some(ServerMsg::Job {
