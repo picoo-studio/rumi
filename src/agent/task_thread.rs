@@ -2,7 +2,6 @@
 //! 不读房间聊天，也不读其他任务。执行与追问都从这里取历史。
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
@@ -73,22 +72,13 @@ pub(crate) fn load_turns(
             }
         })
         .collect();
-    let results = OnceCell::new();
-    let result = |job: &str| {
-        results
-            .get_or_init(|| {
-                let ids = record
-                    .jobs
-                    .iter()
-                    .map(String::as_str)
-                    .chain(std::iter::once(record.id.as_str()))
-                    .collect();
-                crate::ledger::job_results(data, &ids)
-            })
-            .get(job)
-            .map(String::as_str)
-    };
-    build(&record, &logs, result, asker, current_job)
+    build(
+        &record,
+        &logs,
+        |ids| crate::ledger::job_results(data, ids),
+        asker,
+        current_job,
+    )
 }
 
 #[derive(Deserialize)]
@@ -128,10 +118,17 @@ impl<'a> ReplayEvent<'a> {
     }
 }
 
-fn build<'a>(
+fn terminal_event(event: &str) -> bool {
+    matches!(
+        event,
+        "phase:done" | "phase:blocked" | "phase:error" | "phase:paused"
+    )
+}
+
+fn build(
     record: &crate::ledger::task::TaskRecord,
     logs: &[ReplayEvent<'_>],
-    result: impl Fn(&str) -> Option<&'a str>,
+    load_results: impl FnOnce(&HashSet<&str>) -> HashMap<String, String>,
     asker: &str,
     current_job: Option<&str>,
 ) -> Vec<HistoryTurn> {
@@ -151,6 +148,7 @@ fn build<'a>(
 
     let mut covered = HashSet::new();
     let mut requeued = HashMap::new();
+    let mut terminal = HashSet::new();
     for (index, line) in logs.iter().enumerate() {
         let job = line.job_id.as_ref();
         match line.event.as_ref() {
@@ -160,10 +158,26 @@ fn build<'a>(
             "followup_requeued" if !job.is_empty() => {
                 requeued.insert(job, index);
             }
+            event if terminal_event(event) && !job.is_empty() && current_job != Some(job) => {
+                terminal.insert(job);
+            }
             _ => {}
         }
     }
-    let mut answered: HashSet<&str> = HashSet::new();
+    terminal.retain(|job| !covered.contains(job));
+    let mut results = HashMap::new();
+    if !terminal.is_empty() {
+        let ids = record
+            .jobs
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(record.id.as_str()))
+            .filter(|id| terminal.contains(id))
+            .collect::<HashSet<_>>();
+        if !ids.is_empty() {
+            results = load_results(&ids);
+        }
+    }
 
     for (index, line) in logs.iter().enumerate() {
         let event = line.event.as_ref();
@@ -193,17 +207,11 @@ fn build<'a>(
             "continue_result" if !note.is_empty() => {
                 out.push(RUMI, ts, note.to_string());
             }
-            "phase:done" | "phase:blocked" | "phase:error" | "phase:paused" => {
-                if job.is_empty()
-                    || current_job == Some(job)
-                    || covered.contains(job)
-                    || !answered.insert(job)
-                {
-                    continue;
-                }
-                let Some(result) = result(job).map(str::trim) else {
+            event if terminal_event(event) => {
+                let Some(result) = results.remove(job) else {
                     continue;
                 };
+                let result = result.trim();
                 if result.is_empty() {
                     continue;
                 }
@@ -331,7 +339,13 @@ mod tests {
             .map(|line| ReplayEvent::parse(line).unwrap())
             .collect();
 
-        let turns = build(&record, &logs, |_| None, "owner", None);
+        let turns = build(
+            &record,
+            &logs,
+            |_| panic!("unexpected lookup"),
+            "owner",
+            None,
+        );
         let expected = "执行记录：\n（前 3 条省略）\n- tool-4\n- tool-5\n- tool-6\n- tool-7\n\
                         - tool-8\n- tool-9\n- tool-10\n- tool-11\n- tool-12\n- tool-13\n\
                         - tool-14\n- tool-15";
@@ -370,7 +384,13 @@ mod tests {
             .map(|line| ReplayEvent::parse(line).unwrap())
             .collect();
 
-        let turns = build(&record, &logs, |_| None, "owner", Some("resume"));
+        let turns = build(
+            &record,
+            &logs,
+            |_| panic!("unexpected lookup"),
+            "owner",
+            Some("resume"),
+        );
         let replayed: Vec<_> = turns[1..]
             .iter()
             .map(|turn| (turn.ts, turn.text.as_str()))
@@ -421,6 +441,51 @@ mod tests {
                 "旧卡的交付",
                 "上次执行回执",
                 &prompt::conclusion("旧卡的交付")
+            ]
+        );
+    }
+
+    #[test]
+    fn task_replay_looks_up_only_uncovered_terminal_jobs_from_the_card() {
+        let record = task::TaskRecord {
+            id: "card".into(),
+            jobs: ["live", "covered", "current", "run"]
+                .map(str::to_owned)
+                .into(),
+            ..task::TaskRecord::default()
+        };
+        let logs: Vec<_> = [
+            r#"{"event":"phase:done","job_id":"unrelated"}"#,
+            r#"{"event":"phase:done","job_id":"card"}"#,
+            r#"{"event":"phase:paused","job_id":"run"}"#,
+            r#"{"event":"phase:done","job_id":"run"}"#,
+            r#"{"event":"phase:done","job_id":"covered"}"#,
+            r#"{"event":"continue_result","job_id":"covered","note":"已回执"}"#,
+            r#"{"event":"phase:done","job_id":"current"}"#,
+        ]
+        .into_iter()
+        .map(|line| ReplayEvent::parse(line).unwrap())
+        .collect();
+        let turns = build(
+            &record,
+            &logs,
+            |ids| {
+                assert_eq!(*ids, HashSet::from(["card", "run"]));
+                HashMap::from([
+                    ("card".into(), "卡号兼容回执".into()),
+                    ("run".into(), "等待复核".into()),
+                ])
+            },
+            "owner",
+            Some("current"),
+        );
+        let history: Vec<_> = turns[1..].iter().map(|turn| turn.text.as_str()).collect();
+        assert_eq!(
+            history,
+            [
+                "卡号兼容回执",
+                "（这一轮未完成：paused）\n等待复核",
+                "已回执"
             ]
         );
     }
