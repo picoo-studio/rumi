@@ -446,80 +446,83 @@ pub(super) fn line_ev(line: JobLine) -> Ev {
 }
 
 pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
-    let mut submission_id = String::new();
-    let mut from = String::new();
-    let mut runner = String::new();
-    let mut phase = String::new();
-    let mut task = String::new();
-    let mut result = String::new();
-    let mut answer = String::new();
-    let mut parent = String::new();
-    let mut kind = String::new();
-    let mut scope = String::new();
+    let mut submission_id = "";
+    let mut from = "";
+    let mut runner = "";
+    let mut phase = "";
+    let mut task = "";
+    let mut result = "";
+    let mut answer = "";
+    let mut parent = "";
+    let mut kind = "";
+    let mut scope = "";
     let created_ms = evs[0].ts;
     let mut updated_ms = evs[0].ts;
     for ev in effective_events(evs) {
         if !ev.submission_id.is_empty() {
-            submission_id = ev.submission_id.clone();
+            submission_id = &ev.submission_id;
         }
         if ev.ts >= updated_ms {
             updated_ms = ev.ts;
         }
         if !ev.from.is_empty() {
-            from = ev.from.clone();
+            from = &ev.from;
         }
         if !ev.runner.is_empty() {
-            runner = ev.runner.clone();
+            runner = &ev.runner;
         }
         if !ev.phase.is_empty() {
-            phase = ev.phase.clone();
+            phase = &ev.phase;
         }
         if !ev.task.is_empty() {
-            task = ev.task.clone();
+            task = &ev.task;
         }
         if !ev.result.is_empty() {
-            result = clip_chars(&ev.result, archive::JOB_TEXT_CHARS);
+            result = &ev.result;
             if ev.phase != "blocked" {
-                answer = result.clone();
+                answer = result;
             }
         }
         if !ev.parent.is_empty() {
-            parent = ev.parent.clone();
+            parent = &ev.parent;
         }
         if !ev.kind.is_empty() {
-            kind = ev.kind.clone();
+            kind = &ev.kind;
         }
         if !ev.scope.is_empty() {
-            scope = ev.scope.clone();
+            scope = &ev.scope;
         }
     }
-    if kind.is_empty() && matches!(phase.as_str(), "blocked" | "continue" | "handoff") {
-        kind = "task".into();
+    if kind.is_empty() && matches!(phase, "blocked" | "continue" | "handoff") {
+        kind = "task";
     }
+    let mut result_text = clip_chars(result, archive::JOB_TEXT_CHARS);
     if phase == "blocked" && !answer.is_empty() && answer != result {
-        if answer.contains(&result) {
-            result = answer;
+        let answer = clip_chars(answer, archive::JOB_TEXT_CHARS);
+        if answer.contains(&result_text) {
+            result_text = answer;
         } else {
-            let reason = crate::clip_head(&format!("卡点：{result}\n\n"), archive::JOB_TEXT_CHARS);
+            let reason =
+                crate::clip_head(&format!("卡点：{result_text}\n\n"), archive::JOB_TEXT_CHARS);
             let budget = archive::JOB_TEXT_CHARS.saturating_sub(reason.chars().count());
-            result = reason + &crate::clip_ends(&answer, budget);
+            result_text = reason + &crate::clip_ends(&answer, budget);
         }
     }
-    let snippet = snippet_of(&task, &result);
+    let snippet = snippet_of(task, &result_text);
     JobRecord {
-        submission_id,
+        submission_id: submission_id.into(),
         id: id.to_string(),
-        from,
-        runner,
-        phase,
+        from: from.into(),
+        runner: runner.into(),
+        phase: phase.into(),
         snippet,
-        task,
-        result,
+        task: task.into(),
+        result: result_text,
         created_ms,
         updated_ms,
-        parent,
-        kind,
-        scope,
+        parent: parent.into(),
+        kind: kind.into(),
+        scope: scope.into(),
     }
 }
 
@@ -542,11 +545,8 @@ fn snippet_of(task: &str, result: &str) -> String {
     let src = if task.trim().is_empty() { result } else { task };
     let mut out = String::new();
     let mut truncated = false;
-    for ch in src.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        if out.chars().count() >= 80 {
+    for (index, ch) in src.chars().filter(|ch| !ch.is_control()).enumerate() {
+        if index >= 80 {
             truncated = true;
             break;
         }
@@ -559,12 +559,10 @@ fn snippet_of(task: &str, result: &str) -> String {
 }
 
 fn clip_chars(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
+    match s.char_indices().nth(n) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
     }
-    let mut out: String = s.chars().take(n).collect();
-    out.push('…');
-    out
 }
 
 #[derive(Deserialize)]
@@ -697,6 +695,25 @@ mod tests {
             )
             .result,
             "recovered terminal"
+        );
+    }
+
+    #[test]
+    fn blocked_result_keeps_the_latest_answer_and_clips_on_character_boundaries() {
+        let older = event(1, 1, "done", "older");
+        let answer = "界".repeat(archive::JOB_TEXT_CHARS + 1);
+        let latest = event(2, 1, "done", &answer);
+        let blocker = event(3, 1, "blocked", "waiting");
+        let row = fold("job", &[older, latest.clone(), blocker]);
+        assert!(row.result.starts_with("卡点：waiting\n\n界"));
+        assert!(row.result.ends_with('…'));
+        assert_eq!(row.result.chars().count(), archive::JOB_TEXT_CHARS);
+
+        let same_prefix = event(3, 1, "blocked", &format!("{answer}different suffix"));
+        let row = fold("job", &[latest, same_prefix]);
+        assert_eq!(
+            row.result,
+            format!("{}…", "界".repeat(archive::JOB_TEXT_CHARS))
         );
     }
 }
