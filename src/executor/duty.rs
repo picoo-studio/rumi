@@ -1,14 +1,13 @@
-use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use rumi_core::protocol::{is_rumi, RUMI};
 
-use super::{directory, manifest, read_manifest, read_optional, safe_id};
+use super::{directory, legacy, manifest, read_manifest, read_optional, safe_id};
 use crate::prompts::duty::{self, EMBEDDED_RUMI_DUTY};
 
-fn normalized(id: &str) -> &str {
+pub(super) fn normalized(id: &str) -> &str {
     if id == "rumi-tui" || is_rumi(id) {
         RUMI
     } else {
@@ -16,7 +15,7 @@ fn normalized(id: &str) -> &str {
     }
 }
 
-fn path(data: &Path, id: &str) -> Result<PathBuf, String> {
+pub(super) fn path(data: &Path, id: &str) -> Result<PathBuf, String> {
     let dir = directory(data, id);
     let current = read_manifest(data, id)?;
     let rel = current.as_ref().and_then(|entry| entry.extra.get("duty"));
@@ -52,22 +51,11 @@ pub(super) fn load(data: &Path, id: &str) -> Result<Option<String>, String> {
     let text = if let Some(text) = read_optional(&primary)? {
         Some(text)
     } else if read_manifest(data, id)?.is_none() {
-        read_optional(&data.join("bots").join(id).join("duty.md"))?
+        legacy::read_duty(data, id)?
     } else {
         None
     };
     Ok(text.filter(|text| !text.trim().is_empty()))
-}
-
-pub(super) fn preserve_legacy(data: &Path, id: &str) -> Result<(), String> {
-    let id = normalized(id);
-    let old = data.join("bots").join(id).join("duty.md");
-    if old.is_file() && !path(data, id)?.exists() {
-        if let Some(text) = read_optional(&old)? {
-            write(data, id, &text)?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn read_duty(data: &Path, id: &str) -> Option<String> {
@@ -141,10 +129,6 @@ fn repository_root() -> Option<PathBuf> {
                 .map(crate::client::device::resolved_update_repo)
                 .filter(has_duty)
         })
-}
-
-pub(crate) fn attach_duty<'a>(duty: &str, prompt: &'a str) -> Cow<'a, str> {
-    duty::attach_duty(duty, prompt)
 }
 
 pub(crate) fn prompt_for(data: &Path, id: &str) -> (String, String) {

@@ -374,6 +374,7 @@ pub struct TaskRecord {
     pub status: TaskStatus,
     pub kind: TaskKind,
     pub scope: String,
+    /// Persisted assignee (executor ID or qualified device target), not the execution device.
     pub runner: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_reassign: Option<ReassignReceipt>,

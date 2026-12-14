@@ -2,7 +2,8 @@ use std::{borrow::Cow, path::Path};
 
 use crate::agent::llm::Opts;
 use crate::agent::model_gateway::ChatConfig;
-use crate::agent::tools::{executor, note};
+use crate::agent::tools::note;
+use crate::executor;
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";

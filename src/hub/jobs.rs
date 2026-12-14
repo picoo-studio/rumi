@@ -119,7 +119,7 @@ fn apply_missing_assignee(data: &std::path::Path, task: &mut rumi_core::protocol
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return;
     }
-    if !crate::agent::tools::executor::is_archived_name(data, &task.runner) {
+    if !crate::executor::is_archived_name(data, &task.runner) {
         return;
     }
     let marker = crate::ledger::task::MISSING_ASSIGNEE;
@@ -1153,7 +1153,7 @@ impl Inner {
                 .flatten();
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let (duty, rules_scope) = crate::agent::tools::executor::prompt_for(&data, RUMI);
+            let (duty, rules_scope) = crate::executor::prompt_for(&data, RUMI);
             let opts = crate::agent::llm::Opts {
                 command_only: false,
                 bin: crate::agent::llm::which_bin(),
@@ -3723,8 +3723,8 @@ impl Inner {
         LaunchResult::Handled
     }
 
-    fn uses_python_executor(&self, runner: &str) -> bool {
-        !rumi_core::protocol::is_rumi(runner) && !self.is_local_executor(runner)
+    pub(super) fn uses_python_executor(&self, executor: &str) -> bool {
+        !rumi_core::protocol::is_rumi(executor) && !self.has_local_turn_manifest(executor)
     }
 
     fn launch_local_job(&mut self, id: &str, request: ServerMsg) {
@@ -3738,7 +3738,7 @@ impl Inner {
         let execution_device = job.execution_device.clone();
         let edit = job.edit;
         if self.uses_python_executor(&runner) {
-            let adapter = crate::agent::tools::executor::python_adapter(&self.data, &runner)
+            let adapter = crate::executor::python_adapter(&self.data, &runner)
                 .and_then(|adapter| {
                     adapter.ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
                 });
@@ -3856,7 +3856,7 @@ impl Inner {
                     let duty = if backend.name == RUMI {
                         None
                     } else {
-                        crate::agent::tools::executor::read_duty(&self.data, &backend.name)
+                        crate::executor::read_duty(&self.data, &backend.name)
                             .map(|body| crate::clip_head(&body, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
@@ -3911,7 +3911,7 @@ impl Inner {
             String::new()
         };
         let (duty, rules_scope) =
-            crate::agent::tools::executor::executor_prompt(&self.data, rumi, &voice, &runner)?;
+            crate::executor::executor_prompt(&self.data, rumi, &voice, &runner)?;
         Ok(Some((
             host,
             Some(ServerMsg::Job {

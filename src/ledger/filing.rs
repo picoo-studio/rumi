@@ -99,8 +99,11 @@ fn metadata_rule(rec: &TaskRecord, closed_at: u64) -> Option<Filing> {
     if rec.commit_files.iter().any(|file| {
         file.starts_with("src/hub/")
             || file.starts_with("crates/rumi-core/")
-            || file.starts_with("bots/")
+            || file == "src/executor.rs"
+            || file.starts_with("src/executor/")
             || file.starts_with("src/prompts/duties/")
+            // Older task cards can still reference the former repository paths.
+            || file.starts_with("bots/")
     }) {
         return Some(project("rumi", closed_at));
     }

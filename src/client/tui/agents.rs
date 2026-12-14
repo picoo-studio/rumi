@@ -38,7 +38,7 @@ pub(super) fn sanitize_name(raw: &str) -> String {
 
 pub(super) fn configured_executors() -> Vec<String> {
     let data = crate::data_dir_or_default();
-    crate::agent::tools::executor::list_active_names(&data)
+    crate::executor::list_active_names(&data)
 }
 
 #[allow(dead_code)] // 在线人数还没做，先不画。

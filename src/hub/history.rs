@@ -91,7 +91,7 @@ impl Inner {
     /// 执行器发出的通知带机器标记，人工发言留空。
     /// 不能按 agent 席位判：TUI 自己也是 agent 席位连上来的，那样人的话会被当成通知折起来。
     pub(super) fn source_tag(&self, who: &str) -> &'static str {
-        if crate::agent::tools::executor::is_registered_active(&self.data, who) {
+        if crate::executor::is_registered_active(&self.data, who) {
             rumi_core::protocol::TAG_EXECUTOR
         } else {
             ""
@@ -372,7 +372,7 @@ fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
         };
         if tag == "bot" {
             let active = executors.get_or_insert_with(|| {
-                crate::agent::tools::executor::list_active_names(dir)
+                crate::executor::list_active_names(dir)
                     .into_iter()
                     .collect::<HashSet<_>>()
             });
@@ -586,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn room_and_private_history_keep_only_active_bot_tags() {
+    fn room_and_private_history_normalize_legacy_executor_tags() {
         let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
         std::fs::create_dir_all(dir.join("log/bot")).unwrap();
         std::fs::write(

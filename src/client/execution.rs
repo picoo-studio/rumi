@@ -53,7 +53,7 @@ impl JobReq {
         &self,
         data: &std::path::Path,
     ) -> Result<Option<std::path::PathBuf>, String> {
-        crate::agent::tools::executor::execution_command(data, &self.voice)
+        crate::executor::execution_command(data, &self.voice)
     }
 
     pub(super) fn from_server(msg: ServerMsg, name: &str) -> Option<Self> {
@@ -296,7 +296,7 @@ pub(super) async fn run_rumi(
         prompt_text(&job.text)
     };
     let rec = turn_rec_with_relay(&job, relay);
-    bot_turn(
+    run_rumi_turn(
         &job,
         &net,
         bin,
@@ -485,11 +485,11 @@ mod tests {
         let data = root.join("data");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir(&data).unwrap();
-        let registry = data.join("log/bot");
+        let registry = data.join("executors/sample-worker");
         std::fs::create_dir_all(&registry).unwrap();
         std::fs::write(
-            registry.join("bots.json"),
-            r#"[{"bot":"sample-worker","command":"test-worker"}]"#,
+            registry.join("executor.json"),
+            r#"{"id":"sample-worker","local":true,"command":"test-worker"}"#,
         )
         .unwrap();
         let git = |args: &[&str]| {
@@ -560,7 +560,7 @@ mod tests {
     }
 }
 
-pub(super) async fn bot_turn(
+async fn run_rumi_turn(
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
     bin: std::path::PathBuf,

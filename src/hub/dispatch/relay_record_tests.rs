@@ -2280,21 +2280,27 @@ fn restart_pauses_only_tasks_with_a_retired_adapter() {
 
 #[test]
 fn registered_executors_share_the_same_dispatch_and_archive_rules() {
-    use crate::{agent::tools::executor, ledger::task};
+    use crate::{executor, ledger::task};
 
     let mut inner = scratch_inner("registered-executors");
     assert!(executor::list_active_names(&inner.data).is_empty());
-    let registry = inner.data.join("log/bot");
-    std::fs::create_dir_all(&registry).unwrap();
     assert!(inner.resolve_runner(Some("worker-alpha")).is_err());
     assert!(inner.runner_host("worker-alpha").is_none());
+    let registry = inner.data.join("executors");
+    let dir = registry.join("worker-alpha");
+    let beta = registry.join("worker-beta");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
     std::fs::write(
-        registry.join("bots.json"),
-        r#"[{"bot":"worker-alpha"},{"bot":"worker-beta"}]"#,
+        dir.join("executor.json"),
+        r#"{"id":"worker-alpha","local":true}"#,
     )
     .unwrap();
-    let dir = inner.data.join("bots/worker-alpha");
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        beta.join("executor.json"),
+        r#"{"id":"worker-beta","local":true}"#,
+    )
+    .unwrap();
     std::fs::write(dir.join("duty.md"), "本地执行职责").unwrap();
     let result = inner
         .task_tool_local(crate::agent::tools::task::TaskToolRequest::Create {
@@ -2329,8 +2335,8 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
     assert!(error.contains("未知执行器") && error.contains("worker-alpha"));
 
     std::fs::write(
-        registry.join("bots.json"),
-        r#"[{"bot":"worker-alpha","archived":true},{"bot":"worker-beta"}]"#,
+        dir.join("executor.json"),
+        r#"{"id":"worker-alpha","local":true,"archived":true}"#,
     )
     .unwrap();
     assert!(inner.resolve_runner(Some("worker-alpha")).is_err());

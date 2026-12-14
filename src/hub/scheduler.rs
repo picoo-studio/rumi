@@ -1181,7 +1181,7 @@ impl Inner {
         let runner = &shown_runner(job);
         let host = self.runner_host_for_job(job);
         if host.is_none() {
-            if self.is_local_executor(runner) {
+            if self.has_local_turn_manifest(runner) {
                 return Some("等待执行席位（执行器已登记）".into());
             }
             if self.runner_host(runner).is_some() && self.execution_job_host(job).is_none() {
@@ -1201,8 +1201,7 @@ impl Inner {
             .collect();
         if !job.chat
             && host.as_deref() == Some(HUB_CHAT_HOST)
-            && !rumi_core::protocol::is_rumi(runner)
-            && !self.is_local_executor(runner)
+            && self.uses_python_executor(runner)
         {
             if let Some(other) = active
                 .iter()

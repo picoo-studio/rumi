@@ -129,6 +129,7 @@ pub(super) struct Job {
     pub(super) id: String,
     pub(super) scope: Scope,
     pub(super) asker: String,
+    /// Assigned executor or explicitly qualified device target.
     pub(super) runner: String,
     /// Client that actually runs the job. Empty means runner is that client.
     pub(super) host: String,
@@ -214,9 +215,7 @@ pub(super) fn job_kind(job: &Job) -> &'static str {
     }
 }
 
-/// 终态回报要不要挡在聊天历史之外。按来源判，不看调度 lane：机器人自己派给自己的
-/// 活（定时任务）是后台作业，只进任务线与日志；派给执行者的任务与对话
-/// 仍是给人看的正式回答，照旧落 hist。
+/// 定时任务的终态只进任务线和执行日志；普通派单与对话的回答仍进聊天历史。
 pub(super) fn hidden_report(job: &Job) -> bool {
     job.cron
 }

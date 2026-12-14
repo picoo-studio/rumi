@@ -38,7 +38,7 @@ pub(crate) mod task {
         "create: text/assignee/dispatch/acceptance; others: task_id";
     pub(crate) const HANDOFF: &str = "只回卡号时 true";
     pub(crate) const AWAIT_RESULT: &str = "create 后等一次；不与 handoff 同用";
-    pub(crate) const ASSIGNEE: &str = "已注册执行器或已知设备目标";
+    pub(crate) const ASSIGNEE: &str = "接这个任务的执行器 ID，或明确指定的 owner/device/agent 设备目标";
     pub(crate) const DEPENDS_ON: &str = "前置卡号";
     pub(crate) const OUTPUT_REFERENCE: &str =
         "worktree:相对路径；ledger:卡1,卡2 → 逐卡验收 ledger:卡1=状态,卡2=状态，非依赖";

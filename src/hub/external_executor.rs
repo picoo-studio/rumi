@@ -7,7 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
 
 use super::types::LocalJobEvent;
-use crate::agent::tools::executor::PythonAdapter;
+use crate::executor::PythonAdapter;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "snake_case")]

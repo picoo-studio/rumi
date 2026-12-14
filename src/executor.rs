@@ -1,0 +1,474 @@
+//! Executor identity and configuration. The Hub owns dispatch and runtime placement.
+
+mod duty;
+mod legacy;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rumi_core::protocol::{is_rumi, valid_name, RUMI};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub(crate) use duty::{executor_prompt, prompt_for, read_duty, sync_duties};
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Manifest {
+    // Read-only alias; executor manifests are always written with `id`.
+    #[serde(alias = "bot")]
+    id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    display_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    rules_scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<PathBuf>,
+    local: bool,
+    archived: bool,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Identity {
+    id: String,
+    display_name: String,
+    description: String,
+    rules_scope: String,
+    local: bool,
+    archived: bool,
+}
+
+impl From<Manifest> for Identity {
+    fn from(entry: Manifest) -> Self {
+        Self {
+            id: entry.id,
+            display_name: entry.display_name,
+            description: entry.description,
+            rules_scope: entry.rules_scope,
+            local: entry.local,
+            archived: entry.archived,
+        }
+    }
+}
+
+pub(crate) struct Revision {
+    pub(crate) duty: Option<String>,
+    pub(crate) rules_scope: Option<String>,
+    pub(crate) display_name: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+pub(crate) enum Change {
+    Update(Revision),
+    Archive,
+}
+
+fn builtin() -> Manifest {
+    Manifest {
+        id: RUMI.into(),
+        local: true,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn identities(data: &Path, include_archived: bool) -> Result<Vec<Identity>, String> {
+    let mut entries = manifests(data)?;
+    entries.entry(RUMI.into()).or_insert_with(builtin);
+    Ok(entries
+        .into_values()
+        .filter(|entry| include_archived || !entry.archived)
+        .map(Identity::from)
+        .collect())
+}
+
+fn managed_manifest(data: &Path, id: &str) -> Result<Manifest, String> {
+    let id = id.trim();
+    if !safe_id(id) {
+        return Err("需要有效的执行器 ID".into());
+    }
+    let id = if is_rumi(id) { RUMI } else { id };
+    match manifest(data, id)? {
+        Some(entry) => Ok(entry),
+        None if id == RUMI => Ok(builtin()),
+        None => Err(format!("执行器不存在：{id}")),
+    }
+}
+
+pub(crate) fn identity_with_duty(
+    data: &Path,
+    id: &str,
+) -> Result<(Identity, Option<String>), String> {
+    let entry = managed_manifest(data, id)?;
+    let duty = duty::load(data, &entry.id)?;
+    Ok((entry.into(), duty))
+}
+
+pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<Identity, String> {
+    let mut entry = managed_manifest(data, id)?;
+    let id = entry.id.as_str();
+    let has_no_manifest = read_manifest(data, id)?.is_none();
+    let new_duty = match change {
+        Change::Archive => {
+            if id == RUMI {
+                return Err("不能归档 Rumi 内置执行器".into());
+            }
+            entry.archived = true;
+            None
+        }
+        Change::Update(revision) => {
+            if let Some(value) = revision.display_name {
+                entry.display_name = short(value, 40, "display_name")?;
+            }
+            if let Some(value) = revision.description {
+                entry.description = short(value, 200, "description")?;
+            }
+            if let Some(value) = revision.rules_scope {
+                let value = value.trim().to_ascii_lowercase();
+                if value.chars().any(char::is_whitespace) {
+                    return Err("rules_scope 不能含空白".into());
+                }
+                entry.rules_scope = value;
+            }
+            revision.duty
+        }
+    };
+    if let Some(value) = new_duty {
+        if value.trim().is_empty() {
+            return Err("duty 不能为空".into());
+        }
+        duty::write(data, id, &value)?;
+        entry
+            .extra
+            .entry("duty".into())
+            .or_insert_with(|| Value::String("duty.md".into()));
+    } else if has_no_manifest {
+        legacy::preserve_duty(data, id)?;
+    }
+    save(data, &entry)?;
+    Ok(entry.into())
+}
+
+fn short(value: String, max: usize, field: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.chars().count() > max {
+        return Err(format!("{field} 超过 {max} 字；可复用知识请写笔记"));
+    }
+    Ok(value.into())
+}
+
+pub(crate) fn safe_id(id: &str) -> bool {
+    (valid_name(id) || is_rumi(id))
+        && id != "."
+        && !id.contains("..")
+        && !id.contains('\\')
+        && !id.chars().any(char::is_control)
+}
+
+fn directory(data: &Path, id: &str) -> PathBuf {
+    data.join("executors").join(id)
+}
+
+fn read_manifest(data: &Path, id: &str) -> Result<Option<Manifest>, String> {
+    let path = directory(data, id).join("executor.json");
+    let Some(text) = read_optional(&path)? else {
+        return Ok(None);
+    };
+    let entry: Manifest = serde_json::from_str(&text)
+        .map_err(|error| format!("解析 {} 失败：{error}", path.display()))?;
+    if entry.id != id {
+        return Err(format!("{} 的 ID 与目录不一致", path.display()));
+    }
+    Ok(Some(entry))
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("读取 {} 失败：{error}", path.display())),
+    }
+}
+
+fn manifest(data: &Path, id: &str) -> Result<Option<Manifest>, String> {
+    if !safe_id(id) {
+        return Ok(None);
+    }
+    if let Some(entry) = read_manifest(data, id)? {
+        return Ok(Some(entry));
+    }
+    Ok(legacy::manifests(data)?.remove(id))
+}
+
+fn manifests(data: &Path) -> Result<BTreeMap<String, Manifest>, String> {
+    let mut entries = legacy::manifests(data)?;
+    let dirs = match fs::read_dir(data.join("executors")) {
+        Ok(dirs) => dirs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) => return Err(format!("读取执行器目录失败：{error}")),
+    };
+    for dir in dirs {
+        let dir = dir.map_err(|error| format!("读取执行器目录项失败：{error}"))?;
+        if !dir.file_type().map_err(|error| error.to_string())?.is_dir() {
+            continue;
+        }
+        if let Ok(id) = dir.file_name().into_string() {
+            if safe_id(&id) {
+                if let Some(entry) = read_manifest(data, &id)? {
+                    entries.insert(id, entry);
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn save(data: &Path, entry: &Manifest) -> Result<(), String> {
+    let directory = directory(data, &entry.id);
+    duty::ensure_directory(&data.join("executors")).map_err(|error| error.to_string())?;
+    duty::ensure_directory(&directory).map_err(|error| error.to_string())?;
+    let path = directory.join("executor.json");
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!("{} 不是普通文件，未覆盖", path.display()));
+    }
+    let tmp = directory.join(format!(".executor-{}.tmp", rumi_core::protocol::nid()));
+    let bytes = serde_json::to_vec_pretty(entry).map_err(|error| error.to_string())?;
+    fs::write(&tmp, bytes).map_err(|error| format!("写入 {} 失败：{error}", tmp.display()))?;
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("更新 {} 失败：{error}", path.display()));
+    }
+    Ok(())
+}
+
+fn logged<T: Default>(data: &Path, value: Result<T, String>) -> T {
+    value.unwrap_or_else(|error| {
+        crate::log_err(data, &error);
+        T::default()
+    })
+}
+
+pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
+    logged(data, manifests(data))
+        .into_values()
+        .filter(|entry| !entry.archived && valid_name(&entry.id))
+        .map(|entry| entry.id)
+        .collect()
+}
+
+pub(crate) fn has_local_turn_manifest(data: &Path, name: &str) -> bool {
+    logged(data, manifest(data, name)).is_some_and(|entry| entry.local && !entry.archived)
+}
+
+pub(crate) fn is_registered_active(data: &Path, name: &str) -> bool {
+    logged(data, manifest(data, name)).is_some_and(|entry| !entry.archived)
+}
+
+pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
+    logged(data, manifest(data, name)).is_some_and(|entry| entry.archived)
+}
+
+pub(crate) struct PythonAdapter {
+    pub(crate) directory: PathBuf,
+    pub(crate) script: PathBuf,
+    pub(crate) runtime: PathBuf,
+    pub(crate) env_files: BTreeMap<String, PathBuf>,
+}
+
+pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapter>, String> {
+    let Some(entry) = manifest(data, id)?.filter(|entry| !entry.archived && !entry.local) else {
+        return Ok(None);
+    };
+    let script = entry
+        .extra
+        .get("adapter")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("执行器 {id} 未配置 adapter，任务未执行"))?;
+    let directory = directory(data, id)
+        .canonicalize()
+        .map_err(|error| format!("读取执行器 {id} 的实例目录失败：{error}"))?;
+    let resolve = |value: &str| {
+        let value = Path::new(value);
+        if !value
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(format!("执行器 {id} 的配置须使用实例目录内的相对文件"));
+        }
+        directory
+            .join(value)
+            .canonicalize()
+            .ok()
+            .filter(|file| file.starts_with(&directory) && file.is_file())
+            .ok_or_else(|| format!("执行器 {id} 的实例文件缺失或指向目录外"))
+    };
+    let script = resolve(script)?;
+    let mut env_files = BTreeMap::new();
+    if let Some(files) = entry.extra.get("env_files") {
+        let files = files
+            .as_object()
+            .ok_or_else(|| format!("执行器 {id} 的 env_files 须为对象"))?;
+        for (key, file) in files {
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return Err(format!("执行器 {id} 的 env_files 键无效"));
+            }
+            let file = file
+                .as_str()
+                .ok_or_else(|| format!("执行器 {id} 的 env_files 须指定文件路径"))?;
+            env_files.insert(key.clone(), resolve(file)?);
+        }
+    }
+    let runtime = data
+        .join("executors/_runner/executor.py")
+        .canonicalize()
+        .ok()
+        .filter(|file| file.is_file())
+        .ok_or("未安装通用 Python 执行端 executors/_runner/executor.py，任务未执行")?;
+    Ok(Some(PythonAdapter {
+        directory,
+        script,
+        runtime,
+        env_files,
+    }))
+}
+
+pub(crate) fn execution_command(data: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    let command = manifest(data, name.trim())?
+        .filter(|entry| entry.local && !entry.archived)
+        .and_then(|entry| entry.command);
+    if let Some(path) = command.as_deref() {
+        if !path.is_absolute() && path.file_name() != Some(path.as_os_str()) {
+            return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
+        }
+    }
+    Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn list_uses_registered_identity_without_connection_state() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-identities-{}", rumi_core::protocol::nid()));
+        for id in ["offline", "connected"] {
+            let dir = directory(&data, id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("executor.json"),
+                json!({"id":id,"adapter":"adapter.py"}).to_string(),
+            )
+            .unwrap();
+        }
+        let rows = identities(&data, false).unwrap();
+        for id in ["connected", "offline"] {
+            let row = serde_json::to_value(rows.iter().find(|row| row.id == id).unwrap()).unwrap();
+            assert!(row.get("online").is_none());
+            assert_eq!(row["local"], false);
+        }
+        change_identity(
+            &data,
+            "connected",
+            Change::Update(Revision {
+                duty: Some("read only".into()),
+                rules_scope: Some("connected".into()),
+                display_name: None,
+                description: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            prompt_for(&data, "connected"),
+            ("read only".into(), "connected".into())
+        );
+        assert_eq!(
+            fs::read_to_string(directory(&data, "connected").join("executor.json"))
+                .unwrap()
+                .parse::<Value>()
+                .unwrap()["adapter"],
+            "adapter.py"
+        );
+        assert!(!has_local_turn_manifest(&data, "offline"));
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn legacy_identity_updates_only_the_canonical_executor_manifest() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-identity-migrate-{}",
+            rumi_core::protocol::nid()
+        ));
+        let old = data.join("log/bot/bots.json");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let original = r#"[{"bot":"local-worker","command":"worker-test","rules_scope":"before"}]"#;
+        fs::write(&old, original).unwrap();
+        let legacy_duty = data.join("bots/local-worker/duty.md");
+        fs::create_dir_all(legacy_duty.parent().unwrap()).unwrap();
+        fs::write(&legacy_duty, "old duty").unwrap();
+        assert!(has_local_turn_manifest(&data, "local-worker"));
+        assert_eq!(
+            execution_command(&data, "local-worker").unwrap(),
+            Some(PathBuf::from("worker-test"))
+        );
+        change_identity(
+            &data,
+            "local-worker",
+            Change::Update(Revision {
+                duty: None,
+                rules_scope: Some("after".into()),
+                display_name: None,
+                description: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), original);
+        let path = directory(&data, "local-worker").join("executor.json");
+        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["id"], "local-worker");
+        assert_eq!(saved["command"], "worker-test");
+        assert!(saved.get("bot").is_none());
+        fs::remove_file(old).unwrap();
+        fs::remove_file(legacy_duty).unwrap();
+        assert_eq!(
+            prompt_for(&data, "local-worker"),
+            ("old duty".into(), "after".into())
+        );
+        assert!(has_local_turn_manifest(&data, "local-worker"));
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn archiving_an_imported_identity_prevents_legacy_dispatch() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-executor-archive-{}",
+            rumi_core::protocol::nid()
+        ));
+        let old = data.join("log/bot/bots.json");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, r#"[{"bot":"local-worker","command":"worker-test"}]"#).unwrap();
+        assert!(is_registered_active(&data, "local-worker"));
+
+        change_identity(&data, "local-worker", Change::Archive).unwrap();
+
+        assert!(old.is_file());
+        assert!(is_archived_name(&data, "local-worker"));
+        assert!(!is_registered_active(&data, "local-worker"));
+        assert!(!list_active_names(&data)
+            .iter()
+            .any(|id| id == "local-worker"));
+        assert_eq!(execution_command(&data, "local-worker").unwrap(), None);
+        fs::remove_dir_all(&data).unwrap();
+    }
+}

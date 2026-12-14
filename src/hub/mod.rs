@@ -210,7 +210,7 @@ pub async fn start_hub(
     if room.is_empty() && std::fs::metadata(data.join("hist.json")).map_or(true, |m| m.len() == 0) {
         room.extend(crate::agent::archive::read_room_chat_tail(&data, HISTORY));
     }
-    crate::agent::tools::executor::sync_duties(&data);
+    crate::executor::sync_duties(&data);
     let (task_notice_tx, mut task_notice_rx) = mpsc::unbounded_channel();
     let notify = crate::notify::start(data.clone(), Some(task_notice_tx))?;
     let editors = load_editors(&data);

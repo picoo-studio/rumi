@@ -31,8 +31,8 @@ pub(super) fn create(data: &Path, arg: &str) -> Result<String, String> {
             "执行器 ID 须为 1–24 个小写字母、数字或连字符，以字母或数字开头，不能用保留名".into(),
         );
     }
-    if crate::agent::tools::executor::is_defined_executor(data, id)
-        || crate::agent::tools::executor::is_archived_name(data, id)
+    if crate::executor::is_registered_active(data, id)
+        || crate::executor::is_archived_name(data, id)
     {
         return Err(format!("执行器 {id} 已登记，未覆盖"));
     }

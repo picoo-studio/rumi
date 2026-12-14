@@ -2588,7 +2588,7 @@ fn rule_runtime_config() -> ChatConfig {
 
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
     let prompt = crate::prompts::system::attach_rules(rules, &opts.prompt);
-    let prompt = super::tools::executor::attach_duty(&opts.duty, &prompt);
+    let prompt = crate::prompts::duty::attach_duty(&opts.duty, &prompt);
     let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(

@@ -3,11 +3,11 @@
 use super::*;
 
 impl Inner {
-    pub(super) fn is_local_executor(&self, runner: &str) -> bool {
-        crate::agent::tools::executor::is_defined_executor(&self.data, runner)
+    pub(super) fn has_local_turn_manifest(&self, executor: &str) -> bool {
+        crate::executor::has_local_turn_manifest(&self.data, executor)
     }
 
-    /// Local executors can run here; registered remote executors can wait for their seat.
+    /// Validate the assignment target independently of seat availability.
     /// Empty means "let the hub pick".
     pub(super) fn assignee_rejection(&self, runner: &str) -> Option<String> {
         let name = runner.trim();
@@ -20,11 +20,13 @@ impl Inner {
         if self.assignee_missing(name) {
             return Some(format!("执行器 {name} 已归档"));
         }
-        if rumi_core::protocol::valid_name(name) && (crate::agent::tools::executor::is_registered_active(&self.data, name)
-            || self.runner_host_unselected(name).is_some()) {
+        if rumi_core::protocol::valid_name(name)
+            && (crate::executor::is_registered_active(&self.data, name)
+                || self.runner_host_unselected(name).is_some())
+        {
             return None;
         }
-        let executors = crate::agent::tools::executor::list_active_names(&self.data);
+        let executors = crate::executor::list_active_names(&self.data);
         Some(format!(
             "无法指派给 {name}：未知执行器。可指派给 rumi、已登记的执行器（{}）或兼容执行端",
             executors.join("、")
@@ -38,7 +40,7 @@ impl Inner {
         if name.is_empty() || rumi_core::protocol::is_rumi(name) {
             return false;
         }
-        crate::agent::tools::executor::is_archived_name(&self.data, name)
+        crate::executor::is_archived_name(&self.data, name)
     }
 
     pub(super) fn peers(&self) -> Vec<String> {
@@ -213,7 +215,7 @@ impl Inner {
     }
 
     pub(super) fn executor_names(&self) -> Vec<String> {
-        let mut names = crate::agent::tools::executor::list_active_names(&self.data);
+        let mut names = crate::executor::list_active_names(&self.data);
         names.retain(|name| !rumi_core::protocol::is_rumi(name));
         names.push(RUMI.into());
         names.sort();
@@ -250,7 +252,7 @@ impl Inner {
             return Some(self.execution_host(host, rumi_core::protocol::is_rumi(runner)));
         }
         if rumi_core::protocol::is_rumi(runner)
-            || crate::agent::tools::executor::is_registered_active(&self.data, runner)
+            || crate::executor::is_registered_active(&self.data, runner)
         {
             return Some(HUB_CHAT_HOST.into());
         }

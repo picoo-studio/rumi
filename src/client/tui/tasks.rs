@@ -1223,7 +1223,7 @@ fn assignee_is_missing(task: &Task) -> bool {
         return false;
     }
     task.result.contains(crate::ledger::task::MISSING_ASSIGNEE)
-        || crate::agent::tools::executor::is_archived_name(&crate::data_dir_or_default(), &task.runner)
+        || crate::executor::is_archived_name(&crate::data_dir_or_default(), &task.runner)
 }
 
 fn missing_assignee_label(task: &Task) -> Option<String> {

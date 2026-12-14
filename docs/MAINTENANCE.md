@@ -20,7 +20,7 @@
 | `log/archive/<date>/` | `src/ledger/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | **无上限增长**，无 TTL | 可删（已校验副本） |
 | `log/service/error.log` | `src/lib.rs` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`；旧根层错误日志仍纳入轮转 | 可删 |
 | `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
-| `executors/` | `src/agent/tools/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |
+| `executors/` | `src/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |
 | `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
 | `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
@@ -37,6 +37,8 @@
 新副本统一写入 `log/backups/<来源>/<批次>/`，保留原文件名；Unix 上备份目录为 `0700`、文件为 `0600`。暂不自动过期。已有 `backups/`、`.bak`、人工快照、`Archive-*` 笔记和 `log/archive/` 不自动迁移。
 
 数据目录的顶层分类为 `log/`、`executors/`、`notes/`、`rooms/`、`runtime/`；主配置和密钥仍在根层。MCP stderr 写到 `log/mcp/`，共享构建缓存、通知待发队列和集成脚本归到 `runtime/`。已有 `notify/outbox/` 在新队列不存在时继续使用，升级不自动搬动旧目录。Figma、Android 等工具可把本地资产放到 `executors/<id>/`；只有安装了可执行适配器并登记清单才可独立派单。
+
+执行器清单与职责的写入只走 `executors/<id>/`。旧名册 `log/bot/bots.json` 和职责 `bots/<id>/duty.md` 仅作读取回退；同 ID 的新清单优先，旧身份经更新或归档后按原 ID 写入新清单，旧文件不改动。不要在未核对存量身份前删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
 
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 

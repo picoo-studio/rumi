@@ -503,9 +503,11 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 核对确认前置条件不成立（例如唯一匹配为 0 篇），或工具明确拒绝所需权限，且未开始修改时，执行器可回报 `{"kind":"not_executed","reason":"…","evidence":"…"}`。Hub 核对当前批次、本轮工具记录和已记录的写入或交付，符合时单独以「未执行」结束：不造交付回执、不触发补验、不算通过也不解锁依赖。该回报不是对任意 shell 副作用的证明。
 
-### 4.4 工作台工具
+### 4.4 执行器与工作台工具
 
-外部执行器由 `{data}/executors/<id>/executor.json` 登记。给执行器派单时，Hub 按需在本机运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。配置缺失或执行出错会在任务卡上报错，不等待手工连接。只安装可信适配器，它以 Hub 的本机账户权限运行。
+**执行器（executor）是谁接任务；执行端（runner）是任务在哪跑。** `rumi` 是内置执行器；其他执行器有自己的 ID、职责和规则范围。建卡或改派用 `assignee` 指定执行器；只有需要绑定具体设备时才写 `owner/device/agent`。Hub 负责选运行位置；登记名单不代表执行端已在线。协议和既有卡片里的 `runner` 字段是历史命名，记录指派目标，不代表实际运行设备。
+
+外部执行器由 `{data}/executors/<id>/executor.json` 登记。使用 Python 适配器的执行器由 Hub 按需在本机运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。配置缺失或执行出错会在任务卡上报错，不等待手工连接。只安装可信适配器，它以 Hub 的本机账户权限运行。
 
 `rumi_executor list` 查登记名单。日常只读与身份写入分权：`update`、`archive` 须另有 `rumi_executor/manage` 权限。
 
@@ -517,11 +519,10 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 | 工具 | 管什么 |
 |---|---|
-| `rumi_task` | `create` 建卡、`show` 查详情、`wait` 等回执并返回结果摘要、`verify` 验收 |
-| `rumi_executor` | 会话内只读查任务卡和各执行器的在途任务 |
+| `rumi_task` | 建卡、查详情、查执行器在途任务、改派、等回执和验收 |
+| `rumi_executor` | 查登记身份、职责和规则范围；不查任务状态或在线席位 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
-| `rumi_executor` | 执行器名单、职责和规则范围 |
 
 会话和任务的工具边界见下表。旧 `rumi_cron`、`rumi_reach` 不再注册；旧白名单可移除这两个名字，存量任务或定时定义中的旧调用说明不会自动改写。
 
@@ -532,9 +533,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | **会话 lane**（chat／foreground） | 按 `permissions.session.allow` 下发该后端支持的工具；如允许 `rumi_note` 可直接写笔记 | Rig 可显式授权 |
 | **任务 lane** | 按任务权限开放执行工具 | 保持原策略 |
 
-`rumi_executor` 只读、不建卡。`show` 按 `task_id` 查账本状态、历史和产物。`tasks`（兼容别名 `list`）列 Hub 当前可见的在途任务：不传 `channel` 查全部，传执行器 ID 或 `owner/device/agent` 筛选。可按任务卡限定，并用 `page` / `size` 分页。外部会话由其执行器处理，不通过执行器 ID 隐式调用外部服务。
+查任务用 `rumi_task`。`show` 按 `task_id` 查账本状态、历史和产物。兼容入口 `tasks`（别名 `list`）列 Hub 当前可见的在途任务：不传 `channel` 查全部，传执行器 ID 或 `owner/device/agent` 筛选。可按任务卡限定，并用 `page` / `size` 分页。外部会话由其执行器处理，不通过执行器 ID 隐式调用外部服务。
 
-房间只能查房间卡；私信只能查本人发起的私信卡。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
+房间只能查房间卡；私信只能查本人发起的私信卡。会话名单要开放任务查询，请加入 `rumi_task`；仅开放执行器身份查询则加入 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
 
 模型网关的直接 HTTP 模式不调用工具；通过网关使用此能力需启用 Rig 循环。
 
