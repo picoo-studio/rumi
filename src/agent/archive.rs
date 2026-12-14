@@ -7,7 +7,7 @@
 //!
 //! 分节和截断在 src/agent/prompt.rs。整份 log/chat 不进提示。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-use rumi_core::protocol::{Hist, Phase, Scope};
+use rumi_core::protocol::{now_ms, Hist, Phase, Scope};
+
+pub(crate) const CHAT_LOG_PATH: &str = "log/chat";
 
 pub struct Rec {
     file: Mutex<BufWriter<File>>,
@@ -436,17 +438,17 @@ pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
         _ => 9,
     };
     Some(JobLine {
-        submission_id: unescape_job_field(fields[kind_col + 2]),
+        submission_id: decode_log_field(fields[kind_col + 2]),
         ts,
-        id: unescape_job_field(fields[1]),
-        from: unescape_job_field(fields[2]),
-        runner: unescape_job_field(fields[3]),
-        phase: unescape_job_field(fields[4]),
-        task: unescape_job_field(fields[5]),
-        result: unescape_job_field(fields[6]),
-        parent: unescape_job_field(fields[7]),
-        kind: unescape_job_field(fields[kind_col]),
-        scope: unescape_job_field(fields[kind_col + 1]),
+        id: decode_log_field(fields[1]),
+        from: decode_log_field(fields[2]),
+        runner: decode_log_field(fields[3]),
+        phase: decode_log_field(fields[4]),
+        task: decode_log_field(fields[5]),
+        result: decode_log_field(fields[6]),
+        parent: decode_log_field(fields[7]),
+        kind: decode_log_field(fields[kind_col]),
+        scope: decode_log_field(fields[kind_col + 1]),
     })
 }
 
@@ -476,7 +478,19 @@ fn job_fields(raw: &str) -> ([&str; 12], usize) {
     (fields, count + 1)
 }
 
-fn unescape_job_field(field: &str) -> String {
+fn escape_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn decode_log_field(field: &str) -> String {
     let Some((prefix, mut rest)) = field.split_once('\\') else {
         return field.to_owned();
     };
@@ -654,8 +668,55 @@ fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
     let _ = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(root.join("chat"))
+        .open(dir.join(CHAT_LOG_PATH))
         .and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
+pub(crate) fn read_room_chat_tail(dir: &Path, limit: usize) -> Vec<Hist> {
+    let Ok(file) = File::open(dir.join(CHAT_LOG_PATH)) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::new(file);
+    let mut rows = VecDeque::<(String, u64, usize)>::new();
+    let mut line = String::new();
+    while let Ok(1..) = reader.read_line(&mut line) {
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        let mut parts = line.splitn(3, '\t');
+        let timestamp = parts.next().unwrap_or_default();
+        if parts.next() != Some("room") {
+            line.clear();
+            continue;
+        }
+        let ts = timestamp.parse().unwrap_or_else(|_| now_ms());
+        let slot = rows.len();
+        let recycled = if slot == limit.max(1) {
+            rows.pop_front().unwrap().0
+        } else {
+            String::new()
+        };
+        rows.push_back((std::mem::replace(&mut line, recycled), ts, slot));
+        line.clear();
+    }
+    rows.into_iter()
+        .map(|(line, ts, slot)| {
+            let mut fields = line.splitn(4, '\t').skip(2);
+            Hist::Msg {
+                id: format!("chat-{ts}-{slot}"),
+                scope: Scope::Room,
+                from: fields.next().unwrap_or_default().to_string(),
+                to: None,
+                text: decode_log_field(fields.next().unwrap_or_default()),
+                ts,
+                tag: String::new(),
+                task_id: String::new(),
+            }
+        })
+        .collect()
 }
 
 fn append_index(dir: &Path, line: &str) -> std::io::Result<()> {
@@ -814,18 +875,6 @@ fn one_line(s: &str) -> String {
     out
 }
 
-fn escape_into(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,6 +895,50 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, vec![b'x'; bytes]).expect("写 turn 文件");
         path
+    }
+
+    #[test]
+    fn room_chat_tail_preserves_legacy_rows_and_escapes() {
+        let dir = temp_dir("chat-tail");
+        std::fs::create_dir(dir.join("log")).unwrap();
+        let path = dir.join(CHAT_LOG_PATH);
+        std::fs::write(
+            &path,
+            b"1\troom\told\told\n2\tdm\tprivate\tignored\n3\troom\talice\ta\\tb\\q\\\r\n4\troom\tbob\tlast",
+        )
+        .unwrap();
+        let fields = |rows: Vec<Hist>| {
+            rows.into_iter()
+                .map(|row| match row {
+                    Hist::Msg { id, from, text, .. } => (id, from, text),
+                    _ => panic!("expected room message"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fields(read_room_chat_tail(&dir, 2)),
+            [
+                ("chat-3-1".into(), "alice".into(), "a\tb\\q\\".into()),
+                ("chat-4-2".into(), "bob".into(), "last".into()),
+            ]
+        );
+        std::fs::write(
+            &path,
+            b"1\troom\talice\tfirst\n\xff\n2\troom\tbob\tignored\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fields(read_room_chat_tail(&dir, 0)),
+            [("chat-1-0".into(), "alice".into(), "first".into())]
+        );
+        std::fs::write(&path, b"").unwrap();
+        let text = "甲\t乙\n丙\r丁\\n";
+        append_chat(&dir, 5, "room", "bob", text);
+        assert_eq!(
+            fields(read_room_chat_tail(&dir, 2)),
+            [("chat-5-0".into(), "bob".into(), text.into())]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn file_count(dir: &Path) -> usize {

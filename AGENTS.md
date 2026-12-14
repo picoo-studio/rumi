@@ -7,6 +7,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | 客户端消息与派发路由 | `src/hub/dispatch.rs`；房间／静默 RPC 的工作区操作与本地工具请求看 `src/hub/dispatch/workspace.rs` |
 | 队列、执行、回执 | `src/hub/scheduler.rs`（队列与调度）→ `src/hub/jobs.rs`（执行与收口） |
 | 任务状态与持久化 | `src/ledger/task/record.rs`（模型）、`lifecycle.rs`（状态变更）、`store.rs`（读写）；人工验收和任务操作先看 Hub 调用链 |
+| 聊天与执行归档 | `src/agent/archive.rs` 管 `log/chat`、`log/jobs` 的读写格式；Hub 负责何时回放和清理 |
 | 命令行、TUI、执行端 | `src/cli/`、`src/client/tui/`、`src/client/runner.rs` |
 | 模型、工具、提示词、外部能力 | `src/agent/`、`src/prompts/`、`src/integrations/` |
 
