@@ -417,9 +417,9 @@ pub(crate) async fn chat_completion_with_http(
 }
 
 #[derive(Serialize)]
-pub(crate) struct TextMessage<'a> {
-    pub(crate) content: &'a str,
-    pub(crate) role: &'a str,
+pub(crate) struct CompletionMessage<T> {
+    pub(crate) content: T,
+    pub(crate) role: &'static str,
 }
 
 #[derive(Serialize)]
@@ -907,7 +907,7 @@ mod tests {
         let messages = json!([{"role":"user","content":content}]);
         let short = request_completion(
             &config,
-            [TextMessage {
+            [CompletionMessage {
                 content,
                 role: "user",
             }],

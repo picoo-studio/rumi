@@ -692,6 +692,77 @@ pub(crate) async fn resolve_room_mention(
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum DirectSessionContent<'a> {
+    Text(&'a str),
+    Parts(Vec<DirectSessionPart<'a>>),
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum DirectSessionPart<'a> {
+    Text {
+        text: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+    Image {
+        image_url: DirectSessionImage<'a>,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct DirectSessionImage<'a> {
+    #[serde(serialize_with = "serialize_image_data_url")]
+    url: &'a Image,
+}
+
+fn serialize_image_data_url<S: serde::Serializer>(
+    image: &&Image,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!(
+        "data:{};base64,{}",
+        image.mime_type, image.data
+    ))
+}
+
+fn direct_session_messages<'a>(
+    system: &'a str,
+    prompt: &'a str,
+    images: &'a [Image],
+) -> [model_gateway::CompletionMessage<DirectSessionContent<'a>>; 2] {
+    use model_gateway::CompletionMessage;
+
+    let content = if images.is_empty() {
+        DirectSessionContent::Text(prompt)
+    } else {
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        parts.push(DirectSessionPart::Text {
+            text: prompt,
+            kind: "text",
+        });
+        parts.extend(images.iter().map(|image| DirectSessionPart::Image {
+            image_url: DirectSessionImage { url: image },
+            kind: "image_url",
+        }));
+        DirectSessionContent::Parts(parts)
+    };
+    [
+        CompletionMessage {
+            content: DirectSessionContent::Text(system),
+            role: "system",
+        },
+        CompletionMessage {
+            content,
+            role: "user",
+        },
+    ]
+}
+
 pub(crate) async fn complete_session_once(
     data: &Path,
     system: &str,
@@ -712,41 +783,10 @@ pub(crate) async fn complete_session_once(
             }));
             super::rig_loop::complete_message_once(data, &config, system, Message::User { content })
                 .await
-        } else if images.is_empty() {
-            use model_gateway::TextMessage;
-
-            model_gateway::chat_completion(
-                &config,
-                [
-                    TextMessage {
-                        content: system,
-                        role: "system",
-                    },
-                    TextMessage {
-                        content: prompt,
-                        role: "user",
-                    },
-                ],
-            )
-            .await
-            .map_err(gateway_error)
         } else {
-            let mut parts = vec![json!({"type":"text", "text":prompt})];
-            parts.extend(images.iter().map(|image| {
-                json!({
-                    "type":"image_url",
-                    "image_url":{"url":format!("data:{};base64,{}", image.mime_type, image.data)}
-                })
-            }));
-            model_gateway::chat_completion(
-                &config,
-                json!([
-                    {"role":"system","content":system},
-                    {"role":"user","content":parts}
-                ]),
-            )
-            .await
-            .map_err(gateway_error)
+            model_gateway::chat_completion(&config, direct_session_messages(system, prompt, images))
+                .await
+                .map_err(gateway_error)
         }
     })
     .await
@@ -3462,6 +3502,34 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_session_messages_keep_image_order_and_legacy_wire_bytes() {
+        let system = "只读查询";
+        let prompt = "截图里的 \"状态\"？\n请核对。";
+        let images = [
+            Image {
+                mime_type: "image/png".into(),
+                data: "AA==".into(),
+            },
+            Image {
+                mime_type: "image/jpeg".into(),
+                data: "AQI=".into(),
+            },
+        ];
+        let legacy = json!([
+            {"role": "system", "content": system},
+            {"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AQI="}}
+            ]}
+        ]);
+        assert_eq!(
+            serde_json::to_vec(&direct_session_messages(system, prompt, &images)).unwrap(),
+            serde_json::to_vec(&legacy).unwrap()
+        );
+    }
 
     #[test]
     fn tool_receipt_keeps_elapsed_time_without_upgrading_unknown_results() {
