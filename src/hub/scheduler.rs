@@ -145,7 +145,7 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             }
         }
         let owner = task::owner(data, &job.id);
-        let record = owner.as_deref().and_then(|id| task::load(data, id));
+        let record = task::load(data, owner.as_deref().unwrap_or(&job.id));
         let parent_card = owner
             .is_none()
             .then(|| task::owner(data, &job.parent).and_then(|id| task::load(data, &id)))
@@ -174,7 +174,10 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             {
                 let mut paused = card.clone();
                 paused.status = TaskStatus::Paused;
-                paused.result = task::RETIRED_ADAPTER.into();
+                if !paused.result.is_empty() {
+                    paused.result.push_str("\n\n");
+                }
+                paused.result.push_str(task::RETIRED_ADAPTER);
                 paused.updated_ms = now_ms();
                 task::save(data, &paused)?;
             }

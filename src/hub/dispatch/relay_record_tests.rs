@@ -1716,6 +1716,7 @@ fn restart_pauses_only_tasks_with_a_retired_adapter() {
     let path = inner.data.join("log/task").join(format!("{id}.json"));
     let mut snapshot = serde_json::to_value(task::load(&inner.data, id).unwrap()).unwrap();
     snapshot["dispatch_spec"]["executor"] = json!("retired-v1");
+    snapshot["result"] = json!("原执行进度");
     snapshot["historical_sessions"] = json!([{"id":"old-session","result":"原始证据"}]);
     std::fs::write(&path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
 
@@ -1726,7 +1727,8 @@ fn restart_pauses_only_tasks_with_a_retired_adapter() {
     assert!(inner.jobs.contains_key(current_id));
     let card = task::load(&inner.data, id).unwrap();
     assert_eq!(card.status, TaskStatus::Paused);
-    assert_eq!(card.result, RETIRED_ADAPTER);
+    assert!(card.result.starts_with("原执行进度"));
+    assert!(card.result.ends_with(RETIRED_ADAPTER));
     assert_eq!(
         crate::task_ops::continue_request(&card, None)
             .err()

@@ -614,12 +614,12 @@ mod tests {
             " workerone "
         ));
         assert!(scope_allows(
-            "R-DESIGN_WORKER-用法.md",
+            "R-WORKERTWO-用法.md",
             &BTreeMap::new(),
             "workerone,workertwo"
         ));
         assert!(!scope_allows(
-            "R-DESIGN_WORKER-用法.md",
+            "R-WORKERTWO-用法.md",
             &BTreeMap::new(),
             "workerone,runner"
         ));

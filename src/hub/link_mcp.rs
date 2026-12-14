@@ -178,37 +178,6 @@ fn supports(server: &str, capabilities: &[String]) -> bool {
     if server.is_empty() {
         return false;
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn link_routing_requires_config_and_uses_its_id_and_capability_rules() {
-            let data = std::env::temp_dir()
-                .join(format!("rumi-link-routes-{}", rumi_core::protocol::nid()));
-            std::fs::create_dir(&data).unwrap();
-            let url = "https://docs.example/items/abc-17";
-            assert!(detect(&data, url).is_none());
-            std::fs::write(
-                data.join(ROUTES_FILE),
-                r#"{"routes":[
-                    {"domains":["docs.example"],"capabilities":["reader"],"path_marker":"items"},
-                    {"domains":["table.example"],"capabilities":["records-*"],"query_parameter":"id"}
-                ]}"#,
-            )
-            .unwrap();
-            assert!(detect(&data, "https://docs.example.other/items/abc-17").is_none());
-            let binding = detect(&data, &format!("https://docs.example/other {url}")).unwrap();
-            assert_eq!(binding.node_id, "abc-17");
-            assert!(supports("reader", &binding.capabilities));
-            assert!(!supports("reader-extra", &binding.capabilities));
-            let binding = detect(&data, "https://table.example/view?id=table-1").unwrap();
-            assert_eq!(binding.node_id, "table-1");
-            assert!(supports("records-read", &binding.capabilities));
-            std::fs::remove_dir_all(&data).unwrap();
-        }
-    }
     capabilities.iter().any(|capability| {
         if let Some(prefix) = capability.strip_suffix('*') {
             !prefix.is_empty() && server.starts_with(prefix)
@@ -216,4 +185,35 @@ fn supports(server: &str, capabilities: &[String]) -> bool {
             server == *capability
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_routing_requires_config_and_uses_its_id_and_capability_rules() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-link-routes-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&data).unwrap();
+        let url = "https://docs.example/items/abc-17";
+        assert!(detect(&data, url).is_none());
+        std::fs::write(
+                data.join(ROUTES_FILE),
+                r#"{"routes":[
+                    {"domains":["docs.example"],"capabilities":["reader"],"path_marker":"items"},
+                    {"domains":["table.example"],"capabilities":["records-*"],"query_parameter":"id"}
+                ]}"#,
+            )
+            .unwrap();
+        assert!(detect(&data, "https://docs.example.other/items/abc-17").is_none());
+        let binding = detect(&data, &format!("https://docs.example/other {url}")).unwrap();
+        assert_eq!(binding.node_id, "abc-17");
+        assert!(supports("reader", &binding.capabilities));
+        assert!(!supports("reader-extra", &binding.capabilities));
+        let binding = detect(&data, "https://table.example/view?id=table-1").unwrap();
+        assert_eq!(binding.node_id, "table-1");
+        assert!(supports("records-read", &binding.capabilities));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 }
