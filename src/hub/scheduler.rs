@@ -975,6 +975,9 @@ impl Inner {
         }
         if !record.dispatch_id.is_empty()
             && (self.is_task_assignee(who, &record.runner)
+                || self
+                    .local_turn_alias(&record.runner)
+                    .is_some_and(|alias| self.is_task_assignee(who, &alias))
                 || !(self.is_workspace_owner(who) || self.acts_for_owner(who, &record.source.from)))
         {
             return Err("当前派单须由独立验收方写入结论；执行者只提交回执和证据".into());

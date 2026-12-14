@@ -451,10 +451,7 @@ fn git_zero_match_checks(record: &crate::ledger::task::TaskRecord) -> Vec<(Strin
     readable_receipt_checks(record)
         .into_iter()
         .filter_map(|check| {
-            if !["全仓搜索", "全仓库搜索", "全库搜索", "整个仓库搜索"]
-                .iter()
-                .any(|prefix| check.trim_start().starts_with(prefix))
-            {
+            if !explicit_worktree_search(&check) {
                 return None;
             }
             let literal = zero_match_literal(&check)?;
@@ -518,7 +515,7 @@ fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) ->
 fn review_worktree(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
     if !readable_receipt_checks(record)
         .iter()
-        .any(|check| whole_repo_check(check))
+        .any(|check| explicit_worktree_search(check))
     {
         return None;
     }
@@ -3658,15 +3655,12 @@ impl Inner {
                 return LaunchResult::Handled;
             }
         };
+        let local_device = self.local_execution_device().unwrap_or_default().to_owned();
         let job = self.jobs.get_mut(id).unwrap();
         job.life = Life::Inflight;
         job.host = host.clone();
         job.execution_device = if host == HUB_CHAT_HOST {
-            self.local_device
-                .as_ref()
-                .map(|(device, _)| device.clone())
-                .or_else(|| self.machine.first().cloned())
-                .unwrap_or_default()
+            local_device
         } else {
             self.seats
                 .get(&host)
@@ -3790,7 +3784,10 @@ impl Inner {
             return Ok(Some((host, None)));
         }
         let runner = job.runner.clone();
-        let voice = if let Some(voice) = self.qualified_voice(&runner) {
+        let local_voice = (host == HUB_CHAT_HOST)
+            .then(|| self.local_turn_alias(&runner))
+            .flatten();
+        let voice = if let Some(voice) = local_voice.or_else(|| self.qualified_voice(&runner)) {
             voice
         } else if job.chat {
             shown_runner(job)
@@ -4997,7 +4994,7 @@ fn review_results(
                 }
                 let output = output.ok_or("Hub 无法定位本地交付物；由验收方核对原产物")?;
                 let whole_repo = whole_repo_check(&check.text);
-                let scope = if whole_repo {
+                let scope = if explicit_worktree_search(&check.text) {
                     worktree.unwrap_or(output)
                 } else {
                     output
@@ -5059,6 +5056,16 @@ fn whole_repo_check(check: &str) -> bool {
     ["全仓", "全库", "整个仓库"]
         .iter()
         .any(|hint| check.contains(hint))
+}
+
+fn explicit_worktree_search(check: &str) -> bool {
+    ["全仓库", "全仓", "全库", "整个仓库"]
+        .iter()
+        .find_map(|prefix| check.trim_start().strip_prefix(prefix))
+        .is_some_and(|tail| {
+            let tail = tail.trim_start();
+            tail.starts_with("搜索") || tail.starts_with("检索")
+        })
 }
 
 fn zero_match_check(check: &str) -> bool {
@@ -5424,7 +5431,7 @@ mod tests {
         let root = Path::new("/worktrees/card");
         let checks = [
             "全仓搜索 old_api（含隐藏文件）零命中",
-            "方案文档列出改动范围",
+            "方案文档列出全仓改动范围",
             "高优先级改进在 worktree 落地，回传实际提交哈希与改动文件清单",
             "worktree 内 cargo test --locked --workspace 通过",
         ];

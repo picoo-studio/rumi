@@ -54,7 +54,7 @@ pub(crate) fn task_acceptance_assemble(
     };
     let worktree_receipt = if has_dispatch && output.starts_with("worktree:") {
         r#"
-若交付包含实际 Git 提交，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。写明验收方可在同一提交复跑的实际验证命令、结果及未验证项；执行者的回执不等于独立验收。"#
+用非交互测试或基准验证，使用隔离的数据目录，不要启动 Rumi TUI 或重启工作区 Hub。若交付包含实际 Git 提交，另起一行输出 RUMI_COMMIT {"sha":"实际提交哈希","files":["实际改动的仓库相对路径"],"message":"实际提交说明"}。写明验收方可在同一提交复跑的实际验证命令、结果及未验证项；执行者的回执不等于独立验收。"#
     } else {
         ""
     };

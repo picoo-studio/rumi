@@ -3,8 +3,27 @@
 use super::*;
 
 impl Inner {
+    pub(super) fn local_execution_device(&self) -> Option<&str> {
+        self.local_device
+            .as_ref()
+            .map(|(device, _)| device.as_str())
+            .or_else(|| self.machine.first().map(String::as_str))
+    }
+
+    pub(super) fn local_turn_alias(&self, runner: &str) -> Option<String> {
+        let (owner, device, agent) = rumi_core::protocol::device_agent_parts(runner)?;
+        (owner == "*"
+            && self.local_execution_device() == Some(device.as_str())
+            && crate::executor::has_local_turn_manifest(&self.data, &agent))
+        .then_some(agent)
+    }
+
     pub(super) fn has_local_turn_manifest(&self, executor: &str) -> bool {
-        crate::executor::has_local_turn_manifest(&self.data, executor)
+        if rumi_core::protocol::is_device_agent_target(executor) {
+            self.local_turn_alias(executor).is_some()
+        } else {
+            crate::executor::has_local_turn_manifest(&self.data, executor)
+        }
     }
 
     /// Validate the assignment target independently of seat availability.

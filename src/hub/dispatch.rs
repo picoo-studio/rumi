@@ -2298,6 +2298,7 @@ impl Inner {
             .into_iter()
             .map(|row| row.device)
             .collect();
+        known.extend(self.local_execution_device().map(str::to_owned));
         known.extend(crate::client::device::load_linked_devices(&self.data).devices);
         known.extend(self.jobs.values().filter_map(|job| {
             rumi_core::protocol::device_agent_parts(&job.runner).map(|(_, device, _)| device)

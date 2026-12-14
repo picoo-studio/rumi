@@ -2551,6 +2551,49 @@ fn restart_pauses_only_tasks_with_a_retired_adapter() {
 }
 
 #[test]
+fn resuming_a_pinned_local_command_uses_the_same_executor_without_a_remote_seat() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut hub = scratch_inner("resume-pinned-local-command");
+    hub.machine.push("fixture-mac".into());
+    let executor = hub.data.join("executors/copilot");
+    std::fs::create_dir_all(&executor).unwrap();
+    std::fs::write(
+        executor.join("executor.json"),
+        r#"{"id":"copilot","local":true,"command":"copilot-fixture"}"#,
+    )
+    .unwrap();
+    let id = create(&mut hub, "非交互构建验证", None)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.jobs.clear();
+    let mut record = task::load(&hub.data, &id).unwrap();
+    record.status = TaskStatus::Paused;
+    record.runner = "copilot".into();
+    record.execution_device = "fixture-mac".into();
+    task::save(&hub.data, &record).unwrap();
+
+    hub.continue_task("smc", &id, "继续").unwrap();
+    let resumed = hub.jobs.values().next().unwrap();
+    assert_eq!(resumed.runner, "*/fixture-mac/copilot");
+    assert!(hub.eligible(resumed));
+    let (host, request) = hub.job_request(&resumed.id).unwrap().unwrap();
+    assert_eq!(host, HUB_CHAT_HOST);
+    assert!(!hub.uses_python_executor(&resumed.runner));
+    assert!(matches!(request, Some(ServerMsg::Job { voice, .. }) if voice == "copilot"));
+    assert!(hub.runner_host("*/other-mac/copilot").is_none());
+    assert!(hub.runner_host("other/fixture-mac/copilot").is_none());
+    record.runner = resumed.runner.clone();
+    hub.editor = Some("copilot".into());
+    assert!(hub
+        .ensure_independent_verify_allowed("copilot", &record)
+        .is_err());
+
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[test]
 fn registered_executors_share_the_same_dispatch_and_archive_rules() {
     use crate::{executor, ledger::task};
 

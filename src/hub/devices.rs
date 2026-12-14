@@ -185,7 +185,13 @@ impl Inner {
     }
 
     pub(super) fn qualified_host(&self, target: &str) -> Result<String, String> {
-        self.device_endpoint(target).map(|e| e.host)
+        if let Some(endpoint) = self.matching_device_endpoint(target)? {
+            return Ok(endpoint.host);
+        }
+        if self.local_turn_alias(target).is_some() {
+            return Ok(HUB_CHAT_HOST.into());
+        }
+        Err(format!("{target} 不在线或没有此 agent"))
     }
 
     fn probe_host(&self, target: &str) -> Result<String, String> {
