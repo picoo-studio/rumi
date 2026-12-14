@@ -188,10 +188,12 @@ pub(super) fn visible_executor_tasks(
     let mut seen = BTreeSet::new();
     jobs.into_iter()
         .filter_map(|job| {
-            let record = super::types::card_record(&hub.data, job)?;
-            if !access.can_read(&record) {
-                return None;
-            }
+            let (task_id, title) = super::types::inspect_job_card(&hub.data, job, |record| {
+                access
+                    .can_read(record)
+                    .then(|| (record.id.clone(), record.title.clone()))
+            })
+            .flatten()?;
             let address = device_agent_parts(&job.runner);
             let runner_name = address
                 .as_ref()
@@ -217,12 +219,12 @@ pub(super) fn visible_executor_tasks(
                         && (agent == runner_name || (agent == "llm" && runner_name == RUMI))
                 }
             };
-            if !matches || !seen.insert(record.id.clone()) {
+            if !matches || !seen.insert(task_id.clone()) {
                 return None;
             }
             Some(ExecutorTask {
-                task_id: record.id,
-                title: record.title,
+                task_id,
+                title,
                 executor: runner_name.into(),
                 runner: job.runner.clone(),
             })

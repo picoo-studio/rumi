@@ -324,9 +324,8 @@ fn process_runner_restart_plan(
     }
     let tokens = split_command_tokens(&process.command);
     let data = runner_restart_data_dir(&tokens);
-    if crate::update::protected_data_dir(&data)
-        || command_option(&tokens, "--port").as_deref() == Some("18787")
-    {
+    let port = command_option(&tokens, "--port").and_then(|port| port.parse().ok());
+    if crate::update::protected_hub(&data, port) {
         return None;
     }
     if tokens.len() < 2 || !tokens.iter().skip(1).any(|token| token == "runner") {
@@ -1199,7 +1198,7 @@ async fn reload_hub_ex(
     data: &Path,
     force_exe: bool,
 ) -> Result<bool, String> {
-    if port == 18787 || crate::update::protected_data_dir(data) {
+    if crate::update::protected_hub(data, Some(port)) {
         return Err("18787 本地 hub 受保护，已跳过".into());
     }
     if !is_loopback(host) {

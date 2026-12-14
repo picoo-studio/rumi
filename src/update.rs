@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::process_util::is_executable_file;
 
 const RUMI_BIN_NAME: &str = "rumi";
+const PROTECTED_HUB_PORT: u16 = 18787;
 
 fn short_sha(sha: &str) -> &str {
     let end = sha.len().min(7);
@@ -90,11 +91,7 @@ fn run_checked_target(
     action: impl FnOnce(&Path, &Path, &str, UpdateOptions) -> Result<String, String>,
     options: UpdateOptions,
 ) -> Result<String, String> {
-    if protected_data_dir(data)
-        || crate::cli::read_hub_meta(data)
-            .and_then(|meta| meta.launch)
-            .is_some_and(|launch| launch.port == 18787)
-    {
+    if protected_deployment(data) {
         return Err("18787 本地 hub 受保护，已跳过".into());
     }
     let (repo, common_dir) = crate::client::device::primary_repo_and_common_dir(cwd)?;
@@ -201,11 +198,8 @@ fn restart_outdated_hub(data: &Path, binary: &Path) -> Result<String, String> {
     let Some(launch) = &meta.launch else {
         return Ok("无需（缺少启动配置）".into());
     };
-    if protected_hub(data, launch.port) {
-        return Ok("无需（受保护或 18787，已跳过）".into());
-    }
     match hub_action(data, &meta, binary)? {
-        HubAction::Skip => Ok("无需（受保护或缺少启动配置，已跳过）".into()),
+        HubAction::Skip => Ok("无需（受保护或 18787，已跳过）".into()),
         HubAction::Unchanged => Ok("无需".into()),
         HubAction::Deferred => {
             let token = hub_restart_token(&meta, data)?;
@@ -302,6 +296,46 @@ fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn protected_deployment_rejects_update_and_worker_before_side_effects() {
+        use std::fs;
+        use std::path::Path;
+
+        let data =
+            std::env::temp_dir().join(format!("rumi-protection-{}", rumi_core::protocol::nid()));
+        fs::create_dir(&data).unwrap();
+        let stale = data.join("activation.lock");
+        fs::write(&stale, "unchanged").unwrap();
+        assert!(!super::protected_deployment(&data));
+        assert!(super::protected_hub(&data, Some(18787)));
+
+        let meta = serde_json::json!({
+            "pid": 1, "exe": "fixture", "build": "fixture",
+            "launch": {"host": "127.0.0.1", "port": 18787, "http_port": 0}
+        });
+        fs::write(data.join("hub.json"), meta.to_string()).unwrap();
+        let result = super::run_checked_target(
+            &data,
+            Path::new("unused"),
+            None,
+            |_| panic!("must not fetch the update target"),
+            |_, _, _, _| panic!("must not install an update"),
+            super::UpdateOptions::default(),
+        );
+        assert_eq!(result.unwrap_err(), "18787 本地 hub 受保护，已跳过");
+        super::worker(&[
+            data.to_string_lossy().into_owned(),
+            "invalid pid".into(),
+            "".into(),
+            "".into(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(fs::read_to_string(stale).unwrap(), "unchanged");
+        assert!(!data.join("reload.lock").exists());
+        fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn installation_requires_both_source_and_binary_to_match_the_fetched_commit() {
         let fetched = "1234567890abcdef1234567890abcdef12345678";
@@ -377,14 +411,18 @@ pub(crate) fn newer_binary(binary: &Path, started: std::time::SystemTime) -> boo
         .is_ok_and(|modified| modified > started)
 }
 
-fn protected_hub(data: &Path, port: u16) -> bool {
-    port == 18787 || protected_data_dir(data)
+fn protected_deployment(data: &Path) -> bool {
+    protected_hub(data, None)
+        || crate::cli::read_hub_meta(data)
+            .and_then(|meta| meta.launch)
+            .is_some_and(|launch| launch.port == PROTECTED_HUB_PORT)
 }
 
-pub(crate) fn protected_data_dir(data: &Path) -> bool {
-    crate::client::device::load_preferred_hub(data)
-        .ok()
-        .is_some_and(|hub| hub.port == Some(18787))
+pub(crate) fn protected_hub(data: &Path, port: Option<u16>) -> bool {
+    port == Some(PROTECTED_HUB_PORT)
+        || crate::client::device::load_preferred_hub(data)
+            .ok()
+            .is_some_and(|hub| hub.port == Some(PROTECTED_HUB_PORT))
         || data.components().any(|part| part.as_os_str() == "18787")
         || std::fs::canonicalize(data)
             .ok()
@@ -402,7 +440,7 @@ fn hub_action(data: &Path, meta: &crate::cli::HubMeta, binary: &Path) -> Result<
     let Some(launch) = &meta.launch else {
         return Ok(HubAction::Skip);
     };
-    if protected_hub(data, launch.port) {
+    if protected_hub(data, Some(launch.port)) {
         return Ok(HubAction::Skip);
     }
     let build = crate::cli::exe_build(binary).ok_or("读不到新二进制版本")?;
@@ -424,11 +462,7 @@ pub(crate) async fn worker(args: &[String]) -> Result<(), String> {
         return Err("无效重载参数".into());
     }
     let data = Path::new(&args[0]);
-    if protected_data_dir(data)
-        || crate::cli::read_hub_meta(data)
-            .and_then(|meta| meta.launch)
-            .is_some_and(|launch| launch.port == 18787)
-    {
+    if protected_deployment(data) {
         return Ok(());
     }
     let pid: u32 = args[1].parse().map_err(|_| "无效 hub PID")?;

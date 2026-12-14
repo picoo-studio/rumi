@@ -1,0 +1,2 @@
+Task log events restore execution status after a Hub restart.
+Replaying those events does not run the tasks again.
