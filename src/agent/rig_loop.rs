@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -210,6 +210,7 @@ pub(crate) async fn run(
     let ckpt_dir = data.map(checkpoint_dir);
     let checkpoint = OnceCell::new();
     let mut pending_feedback: Option<String> = None;
+    let mut delivered_tool_feedback = HashSet::new();
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
     let results = super::rig_results::TurnResults::default();
@@ -359,17 +360,22 @@ pub(crate) async fn run(
                 let message = failure_message(&error.to_string(), config);
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
+                    delivered_tool_feedback.clear();
                     continue;
                 }
                 if let Some(feedback) = tool_face.activate(&error) {
                     // 按需工具：装载后重跑一轮，不算换路失败。
+                    delivered_tool_feedback.clear();
                     pending_feedback = Some(feedback);
                     continue;
                 }
                 if let Some(feedback) =
                     handle_unknown_tool_call(&error, &rmcp, Lane::for_turn(opts.kind))
                 {
-                    if retry_feedback.as_deref() == Some(feedback.as_str()) {
+                    if let Some(delivered) = retry_feedback {
+                        delivered_tool_feedback.insert(delivered);
+                    }
+                    if delivered_tool_feedback.contains(&feedback) {
                         return Err(message);
                     }
                     pending_feedback = Some(feedback);
@@ -630,11 +636,12 @@ mod tests {
                 "Check whether the requested scheduler tool is available.",
                 vec![
                     tool_call("fixture_missing_scheduler", json!({})),
+                    tool_call("fixture_missing_timer", json!({})),
                     answer("The requested scheduler tool is not available."),
                 ],
                 true,
                 Some("The requested scheduler tool is not available."),
-                (2, 1, 1, 0),
+                (3, 2, 2, 0),
             ),
             (
                 "Check whether the requested scheduler tool is available.",
@@ -642,6 +649,18 @@ mod tests {
                 true,
                 None,
                 (2, 2, 1, 0),
+            ),
+            (
+                "Check whether either scheduler tool is available.",
+                vec![
+                    tool_call("fixture_missing_scheduler", json!({})),
+                    tool_call("fixture_missing_timer", json!({})),
+                    tool_call("fixture_missing_scheduler", json!({})),
+                    tool_call("fixture_missing_timer", json!({})),
+                ],
+                true,
+                None,
+                (3, 3, 2, 0),
             ),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -694,9 +713,7 @@ mod tests {
                         .iter()
                         .any(|message| {
                             message["role"] == "user"
-                                && message["content"]
-                                    .to_string()
-                                    .contains("fixture_missing_scheduler")
+                                && message["content"].to_string().contains("fixture_missing_")
                         })
                 })
                 .count();
