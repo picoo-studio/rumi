@@ -87,17 +87,6 @@ pub(crate) fn is_unfinished_task_phase(phase: &str) -> bool {
     )
 }
 
-fn stored_text(text: &str) -> String {
-    let mut chars = text
-        .chars()
-        .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control());
-    let mut stored: String = chars.by_ref().take(archive::JOB_TEXT_CHARS).collect();
-    if chars.next().is_some() {
-        stored.push('…');
-    }
-    stored
-}
-
 /// 多记上游、迭代、类型和频道。新增元数据为空时保留旧行格式。
 pub fn persist_meta(
     data: &Path,
@@ -113,22 +102,6 @@ pub fn persist_meta(
     scope: &str,
     submission_id: &str,
 ) {
-    let write = || {
-        archive::append_job_submission(
-            data,
-            ts,
-            id,
-            from,
-            runner,
-            phase,
-            task,
-            result,
-            parent,
-            kind,
-            scope,
-            submission_id,
-        )
-    };
     super::cache::persisted(
         data,
         Ev {
@@ -139,13 +112,28 @@ pub fn persist_meta(
             from: from.into(),
             runner: runner.into(),
             phase: phase.into(),
-            task: stored_text(task),
-            result: stored_text(result),
+            task: archive::normalize_job_text(task),
+            result: archive::normalize_job_text(result),
             parent: parent.into(),
             kind: kind.into(),
             scope: scope.into(),
         },
-        write,
+        |event| {
+            archive::append_job_submission(
+                data,
+                event.ts,
+                &event.id,
+                &event.from,
+                &event.runner,
+                &event.phase,
+                &event.task,
+                &event.result,
+                &event.parent,
+                &event.kind,
+                &event.scope,
+                &event.submission_id,
+            )
+        },
     );
 }
 
@@ -684,6 +672,48 @@ mod tests {
             kind: String::new(),
             scope: "room".into(),
         }
+    }
+
+    #[test]
+    fn job_archive_and_live_cache_keep_the_same_normalized_text() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-normalized-job-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&data).unwrap();
+        crate::ledger::enable_cache(&data);
+        let body = format!("\0{}\r\n\tail", "界".repeat(archive::JOB_TEXT_CHARS));
+        persist_meta(
+            &data,
+            "job",
+            "owner",
+            "runner",
+            "done",
+            "原\t文\r\n",
+            &body,
+            1,
+            "",
+            "task",
+            "room",
+            "",
+        );
+        let disk = archive::read_job_lines(&data).pop().unwrap();
+        let live = query(
+            &data,
+            &JobQuery {
+                id: Some("job".into()),
+                limit: 1,
+            },
+        )
+        .pop()
+        .unwrap();
+        assert_eq!(disk.task, "原\t文\n");
+        assert_eq!(
+            disk.result,
+            format!("{}…", "界".repeat(archive::JOB_TEXT_CHARS))
+        );
+        assert_eq!((live.task, live.result), (disk.task, disk.result));
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]

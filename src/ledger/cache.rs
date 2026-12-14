@@ -328,11 +328,12 @@ pub(super) fn planned(data: &Path, job: &str, items: &[rumi_core::protocol::Todo
     });
 }
 
-pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
-    let mut write = Some(write);
-    if with(data, |state| {
+pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce(&Ev)) {
+    let mut pending = Some((event, write));
+    with(data, |state| {
         let path = data.join("log/jobs");
-        write.take().unwrap()();
+        let (event, write) = pending.take().unwrap();
+        write(&event);
         // 事件是追加进已存在的文件，目录条目与 mtime 都不变；拿目录 stamp 当门禁会把这次写入
         // 判成"没发生"，缓存 rows 缺行 → resume/start 报「任务链不完整」。写入已完成即入账。
         let after = stamp(&path);
@@ -345,10 +346,9 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
             state.jobs.carry.clear();
         }
         state.files.insert(path, after);
-    })
-    .is_none()
-    {
-        write.take().unwrap()();
+    });
+    if let Some((event, write)) = pending {
+        write(&event);
     }
 }
 

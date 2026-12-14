@@ -283,6 +283,11 @@ fn turn_name(ts: u64, id: &str) -> String {
 /// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
 pub(crate) const JOB_TEXT_CHARS: usize = 4000;
 
+pub(crate) fn normalize_job_text(text: &str) -> String {
+    clip_store(text, JOB_TEXT_CHARS)
+}
+
+/// `task` and `result` are already normalized for both the archive and the ledger cache.
 pub(crate) fn append_job_submission(
     dir: &Path,
     ts: u64,
@@ -304,8 +309,6 @@ pub(crate) fn append_job_submission(
     if std::fs::create_dir_all(&root).is_err() {
         return;
     }
-    let task = clip_store(task, JOB_TEXT_CHARS);
-    let result = clip_store(result, JOB_TEXT_CHARS);
     let mut line = String::new();
     line.push_str(&ts.to_string());
     line.push('\t');
@@ -317,9 +320,9 @@ pub(crate) fn append_job_submission(
     line.push('\t');
     escape_into(&mut line, phase);
     line.push('\t');
-    escape_into(&mut line, &task);
+    escape_into(&mut line, task);
     line.push('\t');
-    escape_into(&mut line, &result);
+    escape_into(&mut line, result);
     if !parent.is_empty() || !kind.is_empty() || !scope.is_empty() || !submission_id.is_empty() {
         line.push('\t');
         escape_into(&mut line, parent);
