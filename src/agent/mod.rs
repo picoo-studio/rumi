@@ -4,6 +4,7 @@ pub(crate) mod archive;
 pub(crate) mod followup;
 pub(crate) mod inbox;
 pub(crate) mod llm;
+pub(crate) mod mention_table;
 pub(crate) mod model_gateway;
 pub(crate) mod rig_hook;
 mod rig_inbox;

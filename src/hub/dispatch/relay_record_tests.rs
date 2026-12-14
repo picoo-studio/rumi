@@ -138,6 +138,14 @@ fn a_group_address_routes_once_through_rumi_without_implicitly_dispatching() {
 }
 
 async fn verify_room_mention_transport(rig: bool) {
+    let table_result = || {
+        json!({
+            "page": 4, "total": 32, "records": [
+                {"title":"订单|桌台\n下一行","status":"IDLE","id":"SES_123"},
+                {"status":"RUNNING","id":"SES_456"}
+            ],
+        })
+    };
     let mut hub = scratch_inner(if rig { "rig-mention" } else { "http-mention" });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     hub.local_job_tx = tx;
@@ -204,6 +212,7 @@ async fn verify_room_mention_transport(rig: bool) {
                     match body["params"]["arguments"]["page"].as_u64() {
                         Some(2) => json!({"content":[{"type":"text","text":format!("上游暂不可用{}错误尾", "界".repeat(301))}],"isError":true}),
                         Some(3) => json!({"content":[{"type":"text","text":format!("{}尾", "界".repeat(12_000))}],"isError":false}),
+                        Some(4) => json!({"content":[],"structuredContent":table_result(),"isError":false}),
                         _ => json!({"content":[{"type":"text","text":format!("第 1 页：评审会话甲{}页尾", "界".repeat(4_001))}],"isError":false}),
                     }
                 }
@@ -417,6 +426,13 @@ async fn verify_room_mention_transport(rig: bool) {
             3,
             None,
         ),
+        (
+            "chat-v1-test-epoch-read-5",
+            "第四页用表格",
+            "list_sessions",
+            4,
+            None,
+        ),
     ] {
         hub.on_client("smc", room_ask(id, &format!("@reviewer {text}")));
         let (request, reply) =
@@ -440,9 +456,13 @@ async fn verify_room_mention_transport(rig: bool) {
                 "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}
             }])
         );
-        reply
-            .send(json!({"kind":"read","tool":tool,"arguments":{"page":page}}).to_string())
-            .unwrap();
+        let mut decision = json!({"kind":"read","tool":tool,"arguments":{"page":page}});
+        if page == 4 {
+            decision["table"] = json!({"rows":"records","title":"会话清单","columns":[
+                {"key":"title","label":"标题"},{"key":"status","label":"状态"},{"key":"id","label":"会话 ID"}
+            ]});
+        }
+        reply.send(decision.to_string()).unwrap();
         hub.on_local_job_event(
             tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
                 .await
@@ -476,6 +496,13 @@ async fn verify_room_mention_transport(rig: bool) {
                 panic!("missing completed room result");
             };
             assert_eq!(job_id, id);
+            if page == 4 {
+                assert!(text.starts_with("**会话清单 · 第 4 页 · 本页 2 条 · 共 32 条**"));
+                assert!(text.contains("| 标题 | 状态 | 会话 ID |"));
+                assert!(text.contains("| 订单\\|桌台 下一行 | IDLE | SES\\_123 |"));
+                assert!(text.contains("| — | RUNNING | SES\\_456 |"));
+                assert!(!text.contains("\"records\""));
+            }
             let result_id = text
                 .split('`')
                 .nth(1)
@@ -510,10 +537,14 @@ async fn verify_room_mention_transport(rig: bool) {
             }
             assert_eq!(
                 assembled,
-                format!(
-                    "只读查询 `list_sessions` {{\"page\":3}}：\n{}尾",
-                    "界".repeat(12_000)
-                )
+                if page == 4 {
+                    table_result().to_string()
+                } else {
+                    format!(
+                        "只读查询 `list_sessions` {{\"page\":3}}：\n{}尾",
+                        "界".repeat(12_000)
+                    )
+                }
             );
         }
         assert!(observed_tools.try_recv().is_err());

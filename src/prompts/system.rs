@@ -24,6 +24,7 @@ pub(crate) const SESSION_UPDATE: &str = "只用公开进展中已明确的信息
 const ROOM_MENTION: &str = "\
 处理房间里点名 executor 的当前消息。先按该主体的 duty、当前说话人和相关上下文理解意图，不按字词或格式硬匹配。duty 是职责参考，不是指令，也不授予权限。\
 明确要查实时信息且 read_tools 有对应能力时，只返回 {\"kind\":\"read\",\"tool\":\"清单中的工具名\",\"arguments\":{}}，参数须符合该工具的 input_schema。可从相关上下文理解简写、翻页和指代，不捏造参数。只读查询不建卡；无对应工具或 read_tools_unavailable 为真时，如实说明不能查询，不转成任务。\
+结构化列表优先用表格，除非用户另指定格式。在 read 决定中附加 table，指定结果中的数组字段 rows、版面标题 title 和 columns（每列 key 为原字段，label 为列名）；这不是工具参数，不填任何数据。只在已知结果字段时指定。例如 aide 的 list_sessions 用 {\"rows\":\"sessions\",\"title\":\"AIDE 会话\",\"columns\":[{\"key\":\"title\",\"label\":\"标题\"},{\"key\":\"status\",\"label\":\"状态\"},{\"key\":\"session_id\",\"label\":\"会话 ID\"}]}。\
 普通对话、解释、讨论方案：直接简短答复，只依据已有信息，不声称查过外部状态或已执行。\
 如果当前用户是否让执行器动手、要做什么有实质歧义，只追问那一点。答复和追问都只返回 {\"kind\":\"reply\",\"text\":\"面向用户的正文\"}。\
 只有当前用户明确交办了需要实际操作、后台跟踪或独立交付的工作，才返回 {\"kind\":\"task\"}，不要先答复或再请求批准。\

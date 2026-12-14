@@ -108,6 +108,13 @@ pub(crate) struct MentionTool {
     name: String,
     description: String,
     input_schema: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_schema: Option<Map<String, Value>>,
+}
+
+pub(crate) struct MentionReadReceipt {
+    pub(crate) label: String,
+    pub(crate) body: String,
 }
 
 impl MentionTools {
@@ -119,7 +126,7 @@ impl MentionTools {
         &self,
         name: &str,
         arguments: Map<String, Value>,
-    ) -> Result<String, String> {
+    ) -> Result<MentionReadReceipt, String> {
         let catalog = self
             .catalog
             .as_ref()
@@ -153,7 +160,10 @@ impl MentionTools {
         if text.trim().is_empty() {
             return Err(format!("只读工具 {name} 没有返回可显示的回执"));
         }
-        Ok(format!("只读查询 `{name}` {summary}：\n{text}"))
+        Ok(MentionReadReceipt {
+            label: format!("只读查询 `{name}` {summary}："),
+            body: text,
+        })
     }
 }
 
@@ -210,6 +220,7 @@ fn mention_definitions(
             name: tool.name.to_string(),
             description: tool.description.as_deref().unwrap_or_default().into(),
             input_schema: (*tool.input_schema).clone(),
+            output_schema: tool.output_schema.as_deref().cloned(),
         })
         .collect()
 }

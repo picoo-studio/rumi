@@ -676,9 +676,16 @@ pub(crate) async fn infer_session_update(
 }
 
 pub(crate) enum RoomMentionRoute {
-    Reply { text: String },
-    ReadResult { text: String },
-    Task { context: Option<String> },
+    Reply {
+        text: String,
+    },
+    ReadResult {
+        receipt: super::rig_rmcp::MentionReadReceipt,
+        table: Option<super::mention_table::TableIntent>,
+    },
+    Task {
+        context: Option<String>,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -690,6 +697,7 @@ enum RoomMentionDecision {
     Read {
         tool: String,
         arguments: serde_json::Map<String, Value>,
+        table: Option<super::mention_table::TableIntent>,
     },
     Task {
         context: Option<String>,
@@ -710,8 +718,13 @@ pub(crate) async fn resolve_room_mention(
                 text: text.trim().to_owned(),
             })
         }
-        Ok(RoomMentionDecision::Read { tool, arguments }) => Ok(RoomMentionRoute::ReadResult {
-            text: tools.call(&tool, arguments).await?,
+        Ok(RoomMentionDecision::Read {
+            tool,
+            arguments,
+            table,
+        }) => Ok(RoomMentionRoute::ReadResult {
+            receipt: tools.call(&tool, arguments).await?,
+            table,
         }),
         Ok(RoomMentionDecision::Task { context }) => Ok(RoomMentionRoute::Task { context }),
         _ => Err("会话模型未返回有效的回复、只读查询或派单决定".into()),

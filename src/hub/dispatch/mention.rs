@@ -107,73 +107,28 @@ impl Inner {
             text,
             images,
         } = mention;
-        let is_read_result = matches!(&route, Ok(RoomMentionRoute::ReadResult { .. }));
-        match route {
-            Ok(
-                RoomMentionRoute::Reply { text: answer }
-                | RoomMentionRoute::ReadResult { text: answer },
-            ) => {
-                let answer = if is_read_result {
-                    answer
-                } else {
-                    crate::ledger::task::chat_task_report(&self.data, &id, &answer)
-                        .unwrap_or(answer)
-                };
-                let ts = now_ms();
-                let display = match crate::hub::room_result::for_chat(&self.data, &answer) {
-                    Ok(display) => display.unwrap_or_else(|| answer.clone()),
-                    Err(error) => {
-                        crate::log_err(&self.data, &format!("保存房间长回复失败：{error}"));
-                        self.room_mention_failed(
-                            &asker,
-                            &runner,
-                            id,
-                            "完整回复未保存，请重新发送".into(),
-                        );
-                        return;
+        let (answer, is_read_result) = match route {
+            Ok(RoomMentionRoute::ReadResult { receipt, table }) => {
+                let markdown = table.and_then(|table| {
+                    use crate::hub::room_result;
+                    let text = table.markdown(&receipt.body, room_result::INLINE_BYTES - 128)?;
+                    match room_result::save(&self.data, &receipt.body) {
+                        Ok(id) => Some(format!("{text}\n\n原始 JSON：`rumi result {id}`")),
+                        Err(error) => {
+                            crate::log_err(&self.data, &format!("保存查询原始回执失败：{error}"));
+                            None
+                        }
                     }
-                };
-                let hist = Hist::Prog {
-                    job_id: id.clone(),
-                    scope: Scope::Room,
-                    asker: asker.clone(),
-                    runner: runner.clone(),
-                    to: None,
-                    phase: Phase::Done,
-                    text: display.clone(),
-                    ts,
-                    gateway_diag: None,
-                    turn: None,
-                    tool_actions: Vec::new(),
-                    card_status: None,
-                    tag: String::new(),
-                    task_id: String::new(),
-                };
-                if let Err(error) = self.persist_chat_item(&hist, None) {
-                    crate::log_err(&self.data, &format!("执行器回复保存失败：{error}"));
-                    self.room_mention_failed(
-                        &asker,
-                        &runner,
-                        id,
-                        "执行器回复未保存，请重新发送".into(),
-                    );
-                    return;
-                }
-                self.fanout(
-                    &room_mention_outcome(
-                        id.clone(),
-                        asker.clone(),
-                        runner,
-                        Phase::Done,
-                        display,
-                        ts,
-                    ),
-                    None,
-                );
-                if !is_read_result {
-                    self.reflect_on_chat(&asker, &id, &text, &answer);
-                }
+                });
+                (
+                    markdown.unwrap_or_else(|| format!("{}\n{}", receipt.label, receipt.body)),
+                    true,
+                )
             }
+            Ok(RoomMentionRoute::Reply { text: answer }) => (
+                crate::ledger::task::chat_task_report(&self.data, &id, &answer).unwrap_or(answer),
+                false,
+            ),
             Ok(RoomMentionRoute::Task { context }) => {
                 let mut flags = AskFlags::task(None);
                 flags.images = images;
@@ -189,12 +144,51 @@ impl Inner {
                     }
                     Err(error) => self.room_mention_failed(&asker, &runner, id, error),
                 }
+                return;
             }
             Err(error) => {
                 let message = format!("@{runner} 未处理，未派单：{error}");
                 crate::log_err(&self.data, &message);
                 self.room_mention_failed(&asker, &runner, id, message);
+                return;
             }
+        };
+        let ts = now_ms();
+        let display = match crate::hub::room_result::for_chat(&self.data, &answer) {
+            Ok(display) => display.unwrap_or_else(|| answer.clone()),
+            Err(error) => {
+                crate::log_err(&self.data, &format!("保存房间长回复失败：{error}"));
+                self.room_mention_failed(&asker, &runner, id, "完整回复未保存，请重新发送".into());
+                return;
+            }
+        };
+        let hist = Hist::Prog {
+            job_id: id.clone(),
+            scope: Scope::Room,
+            asker: asker.clone(),
+            runner: runner.clone(),
+            to: None,
+            phase: Phase::Done,
+            text: display.clone(),
+            ts,
+            gateway_diag: None,
+            turn: None,
+            tool_actions: Vec::new(),
+            card_status: None,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        if let Err(error) = self.persist_chat_item(&hist, None) {
+            crate::log_err(&self.data, &format!("执行器回复保存失败：{error}"));
+            self.room_mention_failed(&asker, &runner, id, "执行器回复未保存，请重新发送".into());
+            return;
+        }
+        self.fanout(
+            &room_mention_outcome(id.clone(), asker.clone(), runner, Phase::Done, display, ts),
+            None,
+        );
+        if !is_read_result {
+            self.reflect_on_chat(&asker, &id, &text, &answer);
         }
     }
 

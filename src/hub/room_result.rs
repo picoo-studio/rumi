@@ -6,13 +6,22 @@ use rumi_core::protocol::{nid, ResultPage};
 
 use crate::result_page::{invalid_offset, text_page, PAGE_BYTES};
 
-const INLINE_BYTES: usize = 24 * 1024;
+pub(super) const INLINE_BYTES: usize = 24 * 1024;
 const DIR: &str = "log/room-results";
 
 pub(super) fn for_chat(data: &Path, text: &str) -> io::Result<Option<String>> {
     if text.len() <= INLINE_BYTES {
         return Ok(None);
     }
+    let id = save(data, text)?;
+    Ok(Some(format!(
+        "完整回复已保存（{} 字节）。在终端运行 `rumi result {id}` 读取全文。\n\n预览：\n{}",
+        text.len(),
+        crate::clip_head(text, 600),
+    )))
+}
+
+pub(super) fn save(data: &Path, text: &str) -> io::Result<String> {
     let id = nid();
     let dir = data.join(DIR);
     std::fs::create_dir_all(&dir)?;
@@ -34,11 +43,7 @@ pub(super) fn for_chat(data: &Path, text: &str) -> io::Result<Option<String>> {
         }
         return Err(error);
     }
-    Ok(Some(format!(
-        "完整回复已保存（{} 字节）。在终端运行 `rumi result {id}` 读取全文。\n\n预览：\n{}",
-        text.len(),
-        crate::clip_head(text, 600),
-    )))
+    Ok(id)
 }
 
 pub(super) fn read(data: &Path, id: &str, offset: u64) -> Result<ResultPage, String> {
