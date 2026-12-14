@@ -200,6 +200,12 @@ pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
 }
 
 pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
+    primary_repo_and_common_dir(cwd).map(|(repo, _)| repo)
+}
+
+pub(crate) fn primary_repo_and_common_dir(
+    cwd: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     // A standard common Git directory identifies the same root from any linked worktree.
     if let Ok(output) = run_capture(
         cwd,
@@ -218,7 +224,11 @@ pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
             })
         {
             if let Some(root) = common.parent() {
-                return Ok(root.to_path_buf());
+                // Git directory overrides can resolve differently from the primary checkout.
+                let reusable = ["GIT_DIR", "GIT_COMMON_DIR"]
+                    .iter()
+                    .all(|name| std::env::var_os(name).is_none());
+                return Ok((root.to_path_buf(), reusable.then(|| common.to_path_buf())));
             }
         }
     }
@@ -231,7 +241,7 @@ pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
         .next()
         .and_then(|line| line.strip_prefix("worktree "))
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+        .map(|root| (PathBuf::from(root), None))
         .ok_or("无法确定主仓目录".into())
 }
 
@@ -1245,7 +1255,10 @@ mod tests {
             ],
         );
         git(&main, &["worktree", "add", "-qd", linked.to_str().unwrap()]);
-        assert_eq!(primary_repo(&linked).unwrap(), main);
+        assert_eq!(
+            primary_repo_and_common_dir(&linked).unwrap(),
+            (main.clone(), Some(main.join(".git")))
+        );
 
         git(
             &dir,
@@ -1264,7 +1277,10 @@ mod tests {
             .unwrap()
             .strip_prefix("worktree ")
             .unwrap();
-        assert_eq!(primary_repo(&relocated).unwrap(), Path::new(expected));
+        assert_eq!(
+            primary_repo_and_common_dir(&relocated).unwrap(),
+            (PathBuf::from(expected), None)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
