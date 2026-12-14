@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 use crate::security::perm::{PermissionPolicy, Policy};
 
-type CatalogSlot = Arc<OnceCell<Result<Catalog, String>>>;
+type CatalogSlot = Arc<OnceCell<Result<Arc<Catalog>, String>>>;
 type CatalogCache = Mutex<HashMap<(String, ServerConfig), CatalogSlot>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -93,7 +93,6 @@ struct ServerTimeouts {
     list_tools: Duration,
 }
 
-#[derive(Clone)]
 struct Catalog {
     connection: McpConnection,
     tools: Vec<McpTool>,
@@ -101,17 +100,17 @@ struct Catalog {
 
 #[derive(Default)]
 pub(crate) struct MentionTools {
-    catalog: Option<Catalog>,
+    catalog: Option<Arc<Catalog>>,
     definitions: Vec<MentionTool>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct MentionTool {
     description: String,
-    input_schema: Map<String, Value>,
+    input_schema: Arc<Map<String, Value>>,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_schema: Option<Map<String, Value>>,
+    output_schema: Option<Arc<Map<String, Value>>>,
 }
 
 pub(crate) struct MentionReadReceipt {
@@ -221,8 +220,8 @@ fn mention_definitions(
         .map(|tool| MentionTool {
             name: tool.name.to_string(),
             description: tool.description.as_deref().unwrap_or_default().into(),
-            input_schema: (*tool.input_schema).clone(),
-            output_schema: tool.output_schema.as_deref().cloned(),
+            input_schema: Arc::clone(&tool.input_schema),
+            output_schema: tool.output_schema.clone(),
         })
         .collect()
 }
@@ -257,7 +256,7 @@ pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
         }
         let key = (server, cfg);
         match catalog(cache, &key, fetch_catalog).await {
-            Ok(catalog) => loaded.admit(&key.0, &key.1, policy, &mut used_names, catalog.tools),
+            Ok(catalog) => loaded.admit(&key.0, &key.1, policy, &mut used_names, &catalog.tools),
             Err(error) => loaded
                 .warnings
                 .push(format!("rig-rmcp 连接 {} 失败：{error}", key.0)),
@@ -270,7 +269,7 @@ async fn catalog<'a, F>(
     cache: &CatalogCache,
     key: &'a (String, ServerConfig),
     fetch: impl FnOnce(&'a str, &'a ServerConfig) -> F,
-) -> Result<Catalog, String>
+) -> Result<Arc<Catalog>, String>
 where
     F: std::future::Future<Output = Result<Catalog, String>>,
 {
@@ -286,7 +285,9 @@ where
         }
         Arc::clone(slot)
     };
-    let result = slot.get_or_init(|| fetch(&key.0, &key.1)).await;
+    let result = slot
+        .get_or_init(|| async { fetch(&key.0, &key.1).await.map(Arc::new) })
+        .await;
     if result.is_err() {
         let mut cache = cache.lock().await;
         if cache
@@ -324,15 +325,15 @@ impl Loaded {
         cfg: &ServerConfig,
         policy: &dyn PermissionPolicy,
         used_names: &mut HashSet<String>,
-        tools: Vec<McpTool>,
+        tools: &[McpTool],
     ) {
         let patterns = cfg.tools.as_deref().unwrap_or_default();
         let mut matched = vec![false; patterns.len()];
-        for mut tool in tools {
-            let mcp_name = tool.definition().name.clone();
+        for tool in tools {
+            let mcp_name = tool.definition().name.as_ref();
             if let Some(hit) = patterns
                 .iter()
-                .position(|pattern| glob_match(pattern.trim(), &mcp_name))
+                .position(|pattern| glob_match(pattern.trim(), mcp_name))
             {
                 matched[hit] = true;
             } else if !patterns.is_empty() {
@@ -342,10 +343,11 @@ impl Loaded {
             if !policy.allow("mcp") && !policy.allow(&key) {
                 continue;
             }
+            let mut tool = tool.clone();
             if ToolName::new(tool.name().to_string()).is_err() {
                 let name = unique_name(
                     used_names,
-                    sanitize_name(server, &mcp_name, false),
+                    sanitize_name(server, mcp_name, false),
                     |candidate| ToolName::new(candidate.to_string()).is_ok(),
                 );
                 if let Ok(valid) = ToolName::new(name.clone()) {
@@ -580,7 +582,7 @@ mod tests {
     use rig_rmcp::rmcp::{
         model::{
             ErrorData, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-            ServerConfig as ServerInfo, Tool,
+            ServerConfig as ServerInfo, Tool, ToolAnnotations,
         },
         service::{RequestContext, RoleServer},
         ServerHandler,
@@ -601,7 +603,17 @@ mod tests {
         ) -> Result<ListToolsResult, ErrorData> {
             Ok(ListToolsResult::with_all_items(
                 ["allowed", "other"]
-                    .map(|name| Tool::new(name, name, std::sync::Arc::default()))
+                    .map(|name| {
+                        let input =
+                            Map::from_iter([("type".into(), Value::String("object".into()))]);
+                        let mut tool = Tool::new(name, name, Arc::new(input))
+                            .with_annotations(ToolAnnotations::default().read_only(true));
+                        tool.output_schema = Some(Arc::new(Map::from_iter([(
+                            "type".into(),
+                            Value::String("object".into()),
+                        )])));
+                        tool
+                    })
                     .to_vec(),
             ))
         }
@@ -627,15 +639,17 @@ mod tests {
         let first = catalog(&cache, &key, |_, _| async {
             discoveries.set(discoveries.get() + 1);
             tokio::task::yield_now().await;
-            Ok(shared.clone())
+            Ok(shared)
         });
         let second = catalog(&cache, &key, |_, _| async {
             discoveries.set(discoveries.get() + 1);
-            Ok(shared.clone())
+            panic!("并发请求应共用这一次发现")
         });
         let (first, second) = tokio::join!(first, second);
-        assert_eq!(first.unwrap().tools.len(), 2);
-        assert_eq!(second.unwrap().tools.len(), 2);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.tools.len(), 2);
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(discoveries.get(), 1);
     }
 
@@ -679,21 +693,34 @@ mod tests {
             &key.1,
             &crate::security::perm::Policy::AllowAll,
             &mut HashSet::new(),
-            recovered.tools,
+            &recovered.tools,
         );
         assert_eq!(open.tools.len(), 2);
 
+        let policy = crate::security::perm::Policy::AllowList {
+            patterns: vec!["mcp/test/allowed".into()],
+        };
         let mut restricted = Loaded::default();
-        restricted.admit(
-            &key.0,
-            &key.1,
-            &crate::security::perm::Policy::AllowList {
-                patterns: vec!["mcp/test/allowed".into()],
-            },
-            &mut HashSet::new(),
-            cached.tools,
-        );
+        restricted.admit(&key.0, &key.1, &policy, &mut HashSet::new(), &cached.tools);
         assert_eq!(restricted.tools.len(), 1);
         assert_eq!(restricted.tools[0].name().as_str(), "allowed");
+
+        let mentions = mention_definitions(&key.0, &key.1, &policy, &cached.tools);
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].name, "allowed");
+        let published = recovered
+            .tools
+            .iter()
+            .map(McpTool::definition)
+            .find(|tool| tool.name == "allowed")
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &mentions[0].input_schema,
+            &published.input_schema
+        ));
+        assert!(Arc::ptr_eq(
+            mentions[0].output_schema.as_ref().unwrap(),
+            published.output_schema.as_ref().unwrap(),
+        ));
     }
 }
