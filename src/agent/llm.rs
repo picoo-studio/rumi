@@ -318,7 +318,6 @@ pub struct Opts {
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub task_id: Option<String>,
     pub(crate) executor_task_lookup: Option<task_read::TaskLookup>,
-    pub(crate) online_executors: Option<Vec<String>>,
     /// Hub 按执行器选择的职责正文。
     pub duty: String,
     /// 执行器规则范围；空时用运行配置或当前执行器名。
@@ -350,7 +349,6 @@ impl Opts {
             gateway_diag: None,
             task_id: None,
             executor_task_lookup: None,
-            online_executors: None,
             duty: String::new(),
             rules_scope: String::new(),
         }
@@ -3130,7 +3128,7 @@ async fn tail_stderr(stderr: impl AsyncRead + Unpin, slot: Arc<Mutex<String>>) {
     }
 }
 
-fn kill_pid(pid: Option<u32>) {
+pub(crate) fn kill_pid(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };

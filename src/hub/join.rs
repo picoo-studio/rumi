@@ -310,7 +310,7 @@ impl Inner {
                 chat_epoch: self.chat_epoch.clone(),
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
-                agents: self.agents(),
+                agents: self.executor_names(),
                 room,
                 dm,
                 devices: self.device_list(),

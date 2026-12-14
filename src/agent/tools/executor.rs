@@ -15,7 +15,8 @@ pub(crate) use duty::{attach_duty, executor_prompt, prompt_for, read_duty, sync_
 
 pub(crate) const NAME: &str = "rumi_executor";
 const MANAGE: &str = "rumi_executor/manage";
-const DESCRIPTION: &str = "查询执行器身份与在线状态；update 改职责或规则范围，archive 归档。创建外部实例用 /executor new。";
+const DESCRIPTION: &str =
+    "查询执行器身份；update 改职责或规则范围，archive 归档。创建外部实例用 /executor new。";
 
 pub struct Executor;
 
@@ -77,7 +78,7 @@ impl Tool for Executor {
 
     fn call(&self, args: &Value) -> Result<Value, String> {
         let data = crate::data_dir_or_default();
-        execute(&data, &perm::load(Some(&data), Lane::Task), None, args)
+        execute(&data, &perm::load(Some(&data), Lane::Task), args)
     }
 }
 
@@ -85,21 +86,20 @@ pub(crate) fn definition() -> Value {
     json!({"name":NAME,"description":DESCRIPTION,"parameters":Executor.parameters()})
 }
 
-pub(super) fn call_session(online: Option<&[String]>, args: &Value) -> Result<Value, String> {
+pub(super) fn call_session(args: &Value) -> Result<Value, String> {
     let data = crate::data_dir_or_default();
-    execute(&data, &perm::load(Some(&data), Lane::Session), online, args)
+    execute(&data, &perm::load(Some(&data), Lane::Session), args)
 }
 
-pub(super) fn rig(online: Option<Vec<String>>) -> rig_core::tool::DynamicTool {
+pub(super) fn rig() -> rig_core::tool::DynamicTool {
     use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
     DynamicTool::new_with_context(
         rig_core::message::ToolName::new(NAME).expect("valid executor tool name"),
         DESCRIPTION,
         Executor.parameters(),
-        move |_, args| {
-            let online = online.clone();
+        |_, args| {
             Box::pin(async move {
-                call_session(online.as_deref(), &args)
+                call_session(&args)
                     .map(|value| ToolOutput::text(value.to_string()))
                     .map_err(ToolExecutionError::other)
             })
@@ -107,12 +107,7 @@ pub(super) fn rig(online: Option<Vec<String>>) -> rig_core::tool::DynamicTool {
     )
 }
 
-fn execute(
-    data: &Path,
-    policy: &dyn PermissionPolicy,
-    online: Option<&[String]>,
-    args: &Value,
-) -> Result<Value, String> {
+fn execute(data: &Path, policy: &dyn PermissionPolicy, args: &Value) -> Result<Value, String> {
     if !policy.allow(NAME) {
         return Err(format!("工具未获授权: {NAME}"));
     }
@@ -124,17 +119,10 @@ fn execute(
         local: true,
         ..Default::default()
     });
-    for id in online.into_iter().flatten().filter(|id| valid_name(id)) {
-        entries.entry(id.clone()).or_insert_with(|| Manifest {
-            id: id.clone(),
-            ..Default::default()
-        });
-    }
     let view = |entry: &Manifest| {
         json!({
             "id":entry.id,"display_name":entry.display_name,"description":entry.description,
-            "rules_scope":entry.rules_scope,"local":entry.local,"archived":entry.archived,
-            "online":online.map(|names| names.contains(&entry.id))
+            "rules_scope":entry.rules_scope,"local":entry.local,"archived":entry.archived
         })
     };
     if args.action == "list" {
@@ -346,6 +334,70 @@ pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
     logged(data, manifest(data, name)).is_some_and(|entry| entry.archived)
 }
 
+pub(crate) struct PythonAdapter {
+    pub(crate) directory: PathBuf,
+    pub(crate) script: PathBuf,
+    pub(crate) runtime: PathBuf,
+    pub(crate) env_files: BTreeMap<String, PathBuf>,
+}
+
+pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapter>, String> {
+    let Some(entry) = manifest(data, id)?.filter(|entry| !entry.archived && !entry.local) else {
+        return Ok(None);
+    };
+    let script = entry
+        .extra
+        .get("adapter")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("执行器 {id} 未配置 adapter，任务未执行"))?;
+    let directory = directory(data, id)
+        .canonicalize()
+        .map_err(|error| format!("读取执行器 {id} 的实例目录失败：{error}"))?;
+    let resolve = |value: &str| {
+        let value = Path::new(value);
+        if !value
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(format!("执行器 {id} 的配置须使用实例目录内的相对文件"));
+        }
+        directory
+            .join(value)
+            .canonicalize()
+            .ok()
+            .filter(|file| file.starts_with(&directory) && file.is_file())
+            .ok_or_else(|| format!("执行器 {id} 的实例文件缺失或指向目录外"))
+    };
+    let script = resolve(script)?;
+    let mut env_files = BTreeMap::new();
+    if let Some(files) = entry.extra.get("env_files") {
+        let files = files
+            .as_object()
+            .ok_or_else(|| format!("执行器 {id} 的 env_files 须为对象"))?;
+        for (key, file) in files {
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return Err(format!("执行器 {id} 的 env_files 键无效"));
+            }
+            let file = file
+                .as_str()
+                .ok_or_else(|| format!("执行器 {id} 的 env_files 须指定文件路径"))?;
+            env_files.insert(key.clone(), resolve(file)?);
+        }
+    }
+    let runtime = data
+        .join("executors/_runner/executor.py")
+        .canonicalize()
+        .ok()
+        .filter(|file| file.is_file())
+        .ok_or("未安装通用 Python 执行端 executors/_runner/executor.py，任务未执行")?;
+    Ok(Some(PythonAdapter {
+        directory,
+        script,
+        runtime,
+        env_files,
+    }))
+}
+
 pub(crate) fn execution_command(data: &Path, name: &str) -> Result<Option<PathBuf>, String> {
     let command = manifest(data, name.trim())?
         .filter(|entry| entry.local && !entry.archived)
@@ -364,7 +416,7 @@ mod tests {
     use crate::security::perm::Policy;
 
     #[test]
-    fn list_combines_manifest_identity_with_connected_executors() {
+    fn list_uses_registered_identity_without_connection_state() {
         let data =
             std::env::temp_dir().join(format!("rumi-identities-{}", rumi_core::protocol::nid()));
         for id in ["offline", "connected"] {
@@ -376,22 +428,15 @@ mod tests {
             )
             .unwrap();
         }
-        let call = |policy: &Policy, args| {
-            execute(
-                &data,
-                policy,
-                Some(&["connected".into(), "ephemeral".into()]),
-                &args,
-            )
-        };
+        let call = |policy: &Policy, args| execute(&data, policy, &args);
         let read = Policy::AllowList {
             patterns: vec![NAME.into()],
         };
         let result = call(&read, json!({"action":"list"})).unwrap();
         let rows = result["items"].as_array().unwrap();
-        for (id, online) in [("connected", true), ("ephemeral", true), ("offline", false)] {
+        for id in ["connected", "offline"] {
             let row = rows.iter().find(|row| row["id"] == id).unwrap();
-            assert_eq!(row["online"], online);
+            assert!(row.get("online").is_none());
             assert_eq!(row["local"], false);
         }
         assert!(call(&read, json!({"action":"archive","id":"connected"})).is_err());
@@ -432,7 +477,6 @@ mod tests {
         execute(
             &data,
             &Policy::AllowAll,
-            None,
             &json!({
                 "action":"update","id":"local-worker","rules_scope":"after"
             }),

@@ -145,7 +145,7 @@ pub(crate) fn advertised_rig_for_session(
     );
     if let Some(access) = task_read::Access::for_turn(opts) {
         if policy.allow(executor::NAME) {
-            tools.push(executor::rig(access.online_executors().map(<[_]>::to_vec)));
+            tools.push(executor::rig());
         }
         if policy.allow(task_read::NAME) {
             tools.retain(|tool| tool.name().as_str() != task_read::NAME);
@@ -1153,8 +1153,8 @@ pub async fn handle_event(
         .filter(|name| !name.is_empty())
         .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-    let reply = if let Some(access) = read_access.filter(|_| name == executor::NAME) {
-        match executor::call_session(access.online_executors(), &args) {
+    let reply = if read_access.is_some() && name == executor::NAME {
+        match executor::call_session(&args) {
             Ok(value) => ToolReply::success(text_of(value)),
             Err(error) => ToolReply::failure(error),
         }

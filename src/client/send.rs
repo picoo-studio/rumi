@@ -186,7 +186,7 @@ where
         .ok_or_else(|| format!("缺少 {flag}"))
 }
 
-/// 不给 runner 时，在线执行器 只有一个就用它，否则列出。
+/// 没有显式指定时，只在候选唯一的情况下自动选择。
 pub(crate) fn pick_runner(explicit: Option<&str>, agents: &[String]) -> Result<String, String> {
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(name.to_string());
@@ -199,7 +199,7 @@ pub(crate) fn pick_runner(explicit: Option<&str>, agents: &[String]) -> Result<S
     }
     match names.as_slice() {
         [one] => Ok(one.clone()),
-        [] => Err("没有在线执行器".into()),
+        [] => Err("没有可自动选择的执行器，请用 --to 指定".into()),
         many => Err(format!("多个执行器，用 --to 指定: {}", many.join(", "))),
     }
 }

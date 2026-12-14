@@ -1015,7 +1015,6 @@ impl Inner {
             crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner)
         };
         let data = self.data.clone();
-        let online_executors = self.agents();
         tokio::spawn(async move {
             if let Some(route) = super::session_route::direct(&request_text).filter(|_| direct) {
                 use crate::agent::llm::Ev;
@@ -1183,7 +1182,6 @@ impl Inner {
                 gateway_diag: Some(gateway_diag.clone()),
                 task_id: None,
                 executor_task_lookup: review.is_none().then_some(executor_task_lookup),
-                online_executors: Some(online_executors),
                 duty,
                 rules_scope,
             };
@@ -3726,6 +3724,20 @@ impl Inner {
         let runner = job.runner.clone();
         let execution_device = job.execution_device.clone();
         let edit = job.edit;
+        if !rumi_core::protocol::is_rumi(&runner) && !self.is_local_executor(&runner) {
+            let adapter = crate::agent::tools::executor::python_adapter(&self.data, &runner)
+                .and_then(|adapter| {
+                    adapter.ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
+                });
+            tokio::spawn(super::external_executor::run(
+                id.into(),
+                adapter,
+                request,
+                cancel_rx,
+                event_tx,
+            ));
+            return;
+        }
         tokio::spawn(async move {
             let (net_tx, mut net_rx) = mpsc::channel(64);
             let forward = async {

@@ -503,7 +503,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 ### 4.4 工作台工具
 
-外部执行器以实例 ID 接入 `rumi-core` 任务协议。实例定义在 `{data}/executors/<id>/executor.json`，职责由清单的 `duty` 指向同目录文件；未定义时默认读 `duty.md`。`rumi_executor list` 合并实例清单和当前会话开始时 Hub 的在线名单。日常只读与身份写入分权：`update`、`archive` 须另有 `rumi_executor/manage` 权限。
+外部执行器由 `{data}/executors/<id>/executor.json` 登记。给执行器派单时，Hub 按需在本机运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。配置缺失或执行出错会在任务卡上报错，不等待手工连接。只安装可信适配器，它以 Hub 的本机账户权限运行。
+
+`rumi_executor list` 查登记名单。日常只读与身份写入分权：`update`、`archive` 须另有 `rumi_executor/manage` 权限。
 
 管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
 
@@ -517,7 +519,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | `rumi_executor` | 会话内只读查任务卡和各执行器的在途任务 |
 | `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
-| `rumi_executor` | 执行器名单、在线状态、职责和规则范围 |
+| `rumi_executor` | 执行器名单、职责和规则范围 |
 
 会话和任务的工具边界见下表。旧 `rumi_cron`、`rumi_reach` 不再注册；旧白名单可移除这两个名字，存量任务或定时定义中的旧调用说明不会自动改写。
 

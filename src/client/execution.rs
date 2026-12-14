@@ -704,7 +704,6 @@ pub(super) fn packed(
         gateway_diag: None,
         task_id: None,
         executor_task_lookup: None,
-        online_executors: None,
         duty: String::new(),
         rules_scope: String::new(),
     }

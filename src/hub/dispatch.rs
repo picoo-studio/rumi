@@ -514,7 +514,7 @@ impl Inner {
         }
         let request = crate::task_ops::continue_request(&record, Some(text))?;
         if self.runner_host(&record.runner).is_none() {
-            return Err("原执行器不在线；未改派、未新建会话".into());
+            return Err("无法继续使用原执行器；未改派、未新建会话".into());
         }
         if record.jobs.is_empty() {
             let bound = crate::ledger::task::on_job(

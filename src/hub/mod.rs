@@ -473,6 +473,7 @@ mod clear;
 mod cron;
 mod devices;
 mod dispatch;
+mod external_executor;
 mod execution_report;
 mod editors;
 mod history;

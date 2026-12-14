@@ -23,7 +23,6 @@ pub(crate) struct Access {
     asker: String,
     room: bool,
     task_lookup: Option<TaskLookup>,
-    online_executors: Option<Vec<String>>,
 }
 
 impl Access {
@@ -39,7 +38,6 @@ impl Access {
         };
         Self::for_session(scope, &opts.asker).map(|mut access| {
             access.task_lookup = opts.executor_task_lookup.clone();
-            access.online_executors = opts.online_executors.clone();
             access
         })
     }
@@ -49,12 +47,7 @@ impl Access {
             asker: asker.into(),
             room: scope == rumi_core::protocol::Scope::Room,
             task_lookup: None,
-            online_executors: None,
         })
-    }
-
-    pub(super) fn online_executors(&self) -> Option<&[String]> {
-        self.online_executors.as_deref()
     }
 
     pub(crate) fn with_task_lookup(mut self, lookup: Option<TaskLookup>) -> Self {
@@ -588,7 +581,6 @@ mod tests {
             asker: "alice".into(),
             room: false,
             task_lookup: None,
-            online_executors: None,
         };
         let show = json!({"action":"show","task_id":record.id});
         for access in [
@@ -596,7 +588,6 @@ mod tests {
                 asker: "bob".into(),
                 room: false,
                 task_lookup: None,
-                online_executors: None,
             },
             Access {
                 room: true,
@@ -681,7 +672,6 @@ mod tests {
             asker: "alice".into(),
             room: true,
             task_lookup: None,
-            online_executors: None,
         };
         let model = TaskRecord {
             id: "task-model".into(),

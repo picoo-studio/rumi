@@ -841,7 +841,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
 
 派发选项（rumi send）
   --from SOURCE        通知来源，默认 External；仅写通知，不进入房间
-  --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
+  --to RUNNER          指定执行器；省略时只在候选唯一时自动选择
   --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi
                         可与 --to 组合，不可与 --dm 同用
   --dm PEER            改发私信，忽略 --to

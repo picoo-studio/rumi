@@ -26,7 +26,7 @@ impl Inner {
         }
         let executors = crate::agent::tools::executor::list_active_names(&self.data);
         Some(format!(
-            "无法指派给 {name}：未知执行器。可指派给 rumi、已登记的执行器（{}）或已知在线目标",
+            "无法指派给 {name}：未知执行器。可指派给 rumi、已登记的执行器（{}）或兼容执行端",
             executors.join("、")
         ))
     }
@@ -212,6 +212,15 @@ impl Inner {
         }
     }
 
+    pub(super) fn executor_names(&self) -> Vec<String> {
+        let mut names = self.agents();
+        names.extend(crate::agent::tools::executor::list_active_names(&self.data));
+        names.retain(|name| !self.assignee_missing(name));
+        names.sort();
+        names.dedup();
+        names
+    }
+
     pub(super) fn backend_rows(&self) -> Vec<rumi_core::protocol::Backend> {
         use rumi_core::protocol::Backend;
 
@@ -240,7 +249,9 @@ impl Inner {
         if let Some(host) = self.runner_host_unselected(runner) {
             return Some(self.execution_host(host, rumi_core::protocol::is_rumi(runner)));
         }
-        if rumi_core::protocol::is_rumi(runner) || self.is_local_executor(runner) {
+        if rumi_core::protocol::is_rumi(runner)
+            || crate::agent::tools::executor::is_registered_active(&self.data, runner)
+        {
             return Some(HUB_CHAT_HOST.into());
         }
         None
@@ -275,7 +286,7 @@ impl Inner {
     pub(super) fn presence(&self) -> ServerMsg {
         ServerMsg::Presence {
             peers: self.peers(),
-            agents: self.agents(),
+            agents: self.executor_names(),
             devices: self.device_list(),
             backends: self.backend_rows(),
         }

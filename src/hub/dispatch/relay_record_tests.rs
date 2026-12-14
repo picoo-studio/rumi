@@ -80,7 +80,7 @@ fn mention_addresses_the_registered_executor_and_writes_one_task() {
     assert_eq!(card.runner, "mock-executor");
     hub.on_client("smc", room_ask("chat-v1-test-epoch-2", "@rumi 普通对话"));
     assert!(hub.jobs.values().any(|job| job.runner == RUMI && job.chat));
-    for (id, archived) in [("offline", false), ("retired", true)] {
+    for (id, archived) in [("configured", false), ("retired", true)] {
         let dir = hub.data.join("executors").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -89,16 +89,42 @@ fn mention_addresses_the_registered_executor_and_writes_one_task() {
         )
         .unwrap();
     }
-    hub.on_client("smc", room_ask("chat-v1-test-epoch-3", "@offline 排队"));
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-3", "@configured 直接派单"));
     hub.on_client("smc", room_ask("chat-v1-test-epoch-4", "@retired 不派单"));
     let queued = hub
         .jobs
         .values()
-        .find(|job| job.runner == "offline")
+        .find(|job| job.runner == "configured")
         .unwrap();
     assert!(matches!(queued.life, Life::Queued));
+    assert_eq!(
+        hub.runner_host_for_job(queued).as_deref(),
+        Some(HUB_CHAT_HOST)
+    );
     assert!(crate::ledger::task::load(&hub.data, &queued.id).is_some());
     assert!(!hub.jobs.values().any(|job| job.runner == "retired"));
+}
+
+#[tokio::test]
+async fn registered_executor_missing_adapter_reports_error_without_waiting_for_a_seat() {
+    let mut hub = scratch_inner("missing-executor-adapter");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let dir = hub.data.join("executors/draft");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("executor.json"), r#"{"id":"draft"}"#).unwrap();
+
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-1", "@draft 合成指令"));
+    let id = hub.jobs.values().next().unwrap().id.clone();
+    hub.launch(&id);
+    let (phase, message) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(message.contains("未配置 adapter"), "{message}");
+    assert!(!hub.jobs.contains_key(&id));
+    let card = crate::ledger::task::load(&hub.data, &id).unwrap();
+    assert_eq!(card.status, crate::ledger::task::TaskStatus::Paused);
+    assert!(card.result.contains("未配置 adapter"), "{}", card.result);
+    std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[test]
