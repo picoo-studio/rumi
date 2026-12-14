@@ -1870,7 +1870,10 @@ impl Inner {
                     return name.to_string();
                 }
                 let ts = now_ms();
-                let shown = image_caption(&text, &images);
+                let shown = local_aide
+                    .then(|| super::session_route::aide_chat_text(&text))
+                    .flatten()
+                    .unwrap_or_else(|| image_caption(&text, &images));
                 let tag = if local_aide {
                     rumi_core::protocol::TAG_AIDE_CHAT
                 } else {
@@ -3427,7 +3430,7 @@ mod relay_record_tests {
         crate::ledger::task::bind_aide_execution(&inner.data, &existing.id, "SES_100002").unwrap();
 
         let reply = "  先预览。\n通过后再确认。  ";
-        let command = format!("!rumi aide-reply SES_100001 {reply}");
+        let command = format!("/aide send SES_100001 {reply}");
         let delegated_reply = "请先预览，暂不要执行。";
         let server = tokio::spawn(async move {
             for (session, text, success) in [
@@ -3542,8 +3545,9 @@ mod relay_record_tests {
                 assert_eq!(inner.room.len(), room_before);
                 assert!(inner.task_pool("other").turns.iter().all(|turn| turn.job_id != id));
                 let dm = &inner.dms[&super::super::util::pair("smc", RUMI)];
+                let display = format!("AIDE 回复 · SES_100001\n{reply}");
                 assert!(dm.iter().any(|entry| matches!(entry,
-                    Hist::Msg { text, tag, .. } if text == &command && tag == rumi_core::protocol::TAG_AIDE_CHAT
+                    Hist::Msg { text, tag, .. } if text == &display && tag == rumi_core::protocol::TAG_AIDE_CHAT
                 )));
                 assert!(dm.iter().any(|entry| matches!(entry,
                     Hist::Prog { job_id, tag, .. } if job_id == &id && tag == rumi_core::protocol::TAG_AIDE_CHAT
@@ -3647,6 +3651,7 @@ mod relay_record_tests {
             assert_eq!(inner.jobs.len(), 1);
             let send_id = inner.jobs.keys().next().unwrap().clone();
             assert_eq!(inner.jobs[&send_id].scope, Scope::Dm);
+            assert!(inner.jobs[&send_id].text.starts_with("!rumi aide send "));
             inner.launch(&send_id);
             let result = direct_terminal_with_timeout(
                 &mut inner,
@@ -3656,6 +3661,10 @@ mod relay_record_tests {
             .await;
             assert_eq!(result.0, phase, "{}", result.1);
             assert!(result.1.contains(expected), "{}", result.1);
+            if phase == Phase::Done {
+                assert!(result.1.ends_with(request.split_once('：').unwrap().1));
+                assert!(!result.1.contains("!rumi aide send"));
+            }
             assert!(inner.room.iter().all(|entry| !matches!(
                 entry, Hist::Prog { job_id, .. } if job_id == &send_id
             )));

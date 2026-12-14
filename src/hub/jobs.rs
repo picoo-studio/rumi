@@ -1701,17 +1701,22 @@ impl Inner {
                 && job.to.as_deref() == to
         });
         if let Some(job) = job {
-            let fallback = ServerMsg::Msg {
-                id: id.into(),
-                scope: job.scope,
-                from: job.asker.clone(),
-                to: job.to.clone(),
-                text: image_caption(&job.text, &job.images),
-                ts: now_ms(),
-                tag: String::new(),
-                task_id: String::new(),
-            };
-            let msg = stored.as_ref().and_then(stored_msg).unwrap_or(fallback);
+            let msg = stored
+                .as_ref()
+                .and_then(stored_msg)
+                .unwrap_or_else(|| ServerMsg::Msg {
+                    id: id.into(),
+                    scope: job.scope,
+                    from: job.asker.clone(),
+                    to: job.to.clone(),
+                    text: (!private_chat_tag(job).is_empty())
+                        .then(|| super::session_route::aide_chat_text(&job.text))
+                        .flatten()
+                        .unwrap_or_else(|| image_caption(&job.text, &job.images)),
+                    ts: now_ms(),
+                    tag: private_chat_tag(job).into(),
+                    task_id: String::new(),
+                });
             let status = (!job.status.is_empty()).then(|| Self::status_event(job));
             self.send_to(name, &msg);
             if let Some(status) = status {

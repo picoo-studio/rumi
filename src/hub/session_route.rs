@@ -80,8 +80,21 @@ pub(super) struct AideReply {
 
 impl AideReply {
     pub(super) fn into_command(self) -> String {
-        format!("!rumi aide-reply {} {}", self.target, self.text)
+        format!("!rumi aide send {} {}", self.target, self.text)
     }
+}
+
+pub(super) fn aide_chat_text(text: &str) -> Option<String> {
+    let Direct::Aide(AideCommand::Send, args) = direct(text)? else {
+        return None;
+    };
+    let (id, body) = aide_message_parts(args)?;
+    Some(format!("AIDE 回复 · {id}\n{body}"))
+}
+
+fn aide_message_parts(args: &str) -> Option<(&str, &str)> {
+    let (id, text) = args.trim_start().split_once(char::is_whitespace)?;
+    (crate::integrations::aide::is_session_id(id) && !text.trim().is_empty()).then_some((id, text))
 }
 
 fn aide_targets(text: &str) -> BTreeSet<&str> {
@@ -331,13 +344,7 @@ impl AideCommand {
                 json!({"action":"upload","local_path":args.trim()})
             }
             Self::Send | Self::Answer => {
-                let (id, text) = args
-                    .trim_start()
-                    .split_once(char::is_whitespace)
-                    .ok_or_else(invalid)?;
-                if !is_session_id(id) || text.trim().is_empty() {
-                    return Err(invalid());
-                }
+                let (id, text) = aide_message_parts(args).ok_or_else(invalid)?;
                 let action = if self == Self::Send { "send" } else { "answer" };
                 json!({"action":action,"session_id":id,"text":text})
             }
@@ -379,17 +386,20 @@ impl AideCommand {
         if self == Self::Help && args.trim().is_empty() {
             return Ok(AIDE_HELP.into());
         }
-        let result = self
-            .arguments(args)?
-            .run_in_session(data, workspace)
-            .await?;
+        let action = self.arguments(args)?;
+        let body = match (self, &action) {
+            (Self::Send, AideAction::Send { text, .. }) => format!("\n{text}"),
+            _ => String::new(),
+        };
+        let result = action.run_in_session(data, workspace).await?;
         let id = || field(&result, "session_id");
         match self {
             Self::List => render_aide(&result),
             Self::Create => Ok(format!("AIDE 已创建会话 {}", id()?)),
-            Self::Send | Self::SendJson => {
-                Ok(format!("AIDE {} 已受理原文；未等待会话执行结果。", id()?))
-            }
+            Self::Send | Self::SendJson => Ok(format!(
+                "AIDE {} 已受理原文；未等待会话执行结果。{body}",
+                id()?
+            )),
             Self::Answer => Ok(format!("AIDE {} 已受理回答。", id()?)),
             Self::Stop => Ok(format!("AIDE {} 已受理停止请求。", id()?)),
             _ => serde_json::to_string_pretty(&result)

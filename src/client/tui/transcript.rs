@@ -2064,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn aide_chat_shows_its_private_command_and_receipt_without_showing_other_dms() {
+    fn aide_chat_shows_readable_reply_and_receipt_without_showing_other_dms() {
         use super::super::{commands, net_apply};
         use rumi_core::protocol::{ClientMsg, TAG_AIDE_CHAT};
 
@@ -2072,12 +2072,24 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let command = "/aide send SES_123456  @reviewer please check  ";
         commands::handle_cmd(&mut ui, command, Some(&tx), &mut None);
-        let ClientMsg::Say { text, ask: true, id, .. } = rx.try_recv().unwrap() else {
+        let ClientMsg::Say {
+            text,
+            ask: true,
+            id,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
             panic!("expected direct AIDE submission");
         };
         assert_eq!(text, command);
         for (id, from, to, text, tag) in [
-            (id, "mac", RUMI, text, TAG_AIDE_CHAT),
+            (
+                id,
+                "mac",
+                RUMI,
+                "AIDE 回复 · SES_123456\n  @reviewer please check  ".into(),
+                TAG_AIDE_CHAT,
+            ),
             ("unrelated".into(), "someone", "mac", "hidden-dm".into(), ""),
         ] {
             net_apply::apply_server(
@@ -2117,7 +2129,9 @@ mod tests {
             .flat_map(|block| rows(&block.body))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered.contains("/aide send SES_123456"));
+        assert!(rendered.contains("AIDE 回复 · SES_123456"));
+        assert!(rendered.contains("@reviewer please check"));
+        assert!(!rendered.contains("/aide send"));
         assert!(rendered.contains("AIDE receipt probe"));
         assert!(!rendered.contains("hidden-dm"));
     }
