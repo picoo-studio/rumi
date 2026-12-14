@@ -386,24 +386,53 @@ pub(crate) fn append_job_submission(
 /// 读 `log/jobs`。缺文件或坏行跳过，不改别的文件。
 pub(crate) fn read_job_lines(dir: &Path, ids: Option<&HashSet<&str>>) -> Vec<JobLine> {
     let _g = jobs_mu().lock().unwrap();
-    let Ok(bytes) = std::fs::read(dir.join("log/jobs")) else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter(|raw| {
-            ids.is_none_or(|ids| {
-                job_log_id(raw).is_some_and(|id| {
-                    if id.contains('\\') {
-                        ids.contains(decode_log_field(id).as_str())
-                    } else {
-                        ids.contains(id)
-                    }
-                })
-            })
+    let path = dir.join("log/jobs");
+    let result = if let Some(ids) = ids {
+        File::open(&path).and_then(|file| read_selected_job_lines(BufReader::new(file), ids))
+    } else {
+        std::fs::read(&path).map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(parse_job_line)
+                .collect()
         })
-        .filter_map(parse_job_line)
-        .collect()
+    };
+    match result {
+        Ok(rows) => rows,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            crate::log_err(
+                dir,
+                &format!("读取执行归档失败 {}：{error}", path.display()),
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn read_selected_job_lines(
+    mut reader: impl BufRead,
+    ids: &HashSet<&str>,
+) -> std::io::Result<Vec<JobLine>> {
+    let mut raw = Vec::new();
+    let mut rows = Vec::new();
+    while reader.read_until(b'\n', &mut raw)? != 0 {
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(line) = text.lines().next() {
+            let selected = job_log_id(line).is_some_and(|id| {
+                if id.contains('\\') {
+                    ids.contains(decode_log_field(id).as_str())
+                } else {
+                    ids.contains(id)
+                }
+            });
+            if selected {
+                rows.extend(parse_job_line(line));
+            }
+        }
+        raw.clear();
+    }
+    Ok(rows)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -954,6 +983,24 @@ mod tests {
 
     fn file_count(dir: &Path) -> usize {
         std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn streamed_job_selection_matches_bulk_replay_on_legacy_records() {
+        let bytes = b"1\told\\\\id\towner\trunner\tdone\trequest\tfirst\xff\r\n\
+                      2\tunrelated\towner\trunner\tdone\tdiscard\tanswer\n\
+                      malformed\n\
+                      3\told\\\\id\towner\trunner\tdone\trequest\tlast\r";
+        let ids = HashSet::from(["old\\id"]);
+        let expected: Vec<_> = String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(parse_job_line)
+            .filter(|row| ids.contains(row.id.as_str()))
+            .collect();
+        let rows =
+            read_selected_job_lines(BufReader::with_capacity(7, bytes.as_slice()), &ids).unwrap();
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]
