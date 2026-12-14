@@ -1001,6 +1001,7 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
+        let aide_intent = job.aide_intent.clone();
         let operation = direct_session_operation(job);
         let direct = operation.is_some();
         let update_at = (!direct && !job.cron && interactive(&self.data, job))
@@ -1104,6 +1105,30 @@ impl Inner {
                     gateway_diag: None,
                 });
                 return;
+            }
+            if let Some(intent) = aide_intent {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => Err(STOPPED.into()),
+                    result = intent.classify(&data) => result
+                        .map_err(|error| format!("AIDE 意图识别失败，未发送：{error}")),
+                };
+                match result {
+                    Ok(Some(reply)) => {
+                        let _ = event_tx.send(LocalJobEvent::AideReply { job_id: id, reply });
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(text) => {
+                        let _ = event_tx.send(LocalJobEvent::Prog {
+                            job_id: id,
+                            phase: Phase::Error,
+                            text,
+                            gateway_diag: None,
+                        });
+                        return;
+                    }
+                }
             }
             let text = if let Some(review) = &review {
                 use crate::security::perm::{self, Lane, PermissionPolicy};
@@ -1260,6 +1285,39 @@ impl Inner {
             }
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
+            }
+            LocalJobEvent::AideReply { job_id, reply } => {
+                let Some(job) = self.jobs.get(&job_id).filter(|job| {
+                    job_host(job) == HUB_CHAT_HOST
+                        && job.life == Life::Inflight
+                        && job.aide_intent.is_some()
+                }) else {
+                    return;
+                };
+                let asker = job.asker.clone();
+                let result = if job.isolated_stop {
+                    Err(STOPPED.into())
+                } else if !self.is_workspace_owner(&asker) {
+                    Err("AIDE 写入只允许工作区主人，未发送".into())
+                } else {
+                    let mut flags = AskFlags::task(None);
+                    flags.chat = true;
+                    flags.defer_schedule = true;
+                    flags.submission_id = format!("aide-intent:{job_id}");
+                    self.assign_checked(
+                        RUMI,
+                        Scope::Dm,
+                        &asker,
+                        Some(RUMI.into()),
+                        reply.into_command(),
+                        flags,
+                    )
+                };
+                let (phase, text) = match result {
+                    Ok(_) => (Phase::Done, "AIDE 代发已排队，受理结果将私发给你。".into()),
+                    Err(error) => (Phase::Error, error),
+                };
+                self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text, None);
             }
             LocalJobEvent::ExecutorTasks {
                 job_id,
@@ -3446,6 +3504,45 @@ impl Inner {
             .ok()
     }
 
+    fn aide_intent_for_chat(
+        &self,
+        scope: Scope,
+        asker: &str,
+        submission_id: &str,
+        text: &str,
+    ) -> Option<super::session_route::AideIntent> {
+        let history = if scope == Scope::Room {
+            &self.room
+        } else {
+            self.dms.get(&pair(asker, RUMI))?
+        };
+        let mut earlier = history.iter().rev();
+        earlier.find(|entry| matches!(entry, Hist::Msg { id, .. } if id == submission_id))?;
+        let recent = earlier
+            .filter_map(|entry| match entry {
+                Hist::Msg {
+                    from,
+                    text,
+                    task_id,
+                    ..
+                } if from == asker && task_id.is_empty() => Some(text.as_str()),
+                Hist::Prog {
+                    asker: recipient,
+                    runner,
+                    phase: Phase::Done,
+                    text,
+                    task_id,
+                    ..
+                } if recipient == asker && runner == RUMI && task_id.is_empty() => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .take(4)
+            .collect();
+        super::session_route::AideIntent::new(text, recent)
+    }
+
     pub(super) fn assign_checked(
         &mut self,
         runner: &str,
@@ -3476,6 +3573,10 @@ impl Inner {
             && flags.images.is_empty()
             && flags.receipt_review.is_none();
         let direct_session = plain_chat && super::session_route::direct(&text).is_some();
+        let aide_intent =
+            (plain_chat && !direct_session && flags.aide_intent && self.is_workspace_owner(asker))
+                .then(|| self.aide_intent_for_chat(scope, asker, &flags.submission_id, &text))
+                .flatten();
         let runner = if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner) {
             flags.rumi = rumi_core::protocol::is_rumi(&agent);
             runner.trim()
@@ -3486,6 +3587,7 @@ impl Inner {
             runner.trim()
         };
         if !direct_session
+            && aide_intent.is_none()
             && flags.chat
             && flags.receipt_review.is_none()
             && !flags.task
@@ -3532,6 +3634,7 @@ impl Inner {
             job_id.clone(),
             Job {
                 id: job_id.clone(),
+                aide_intent,
                 scope,
                 asker: asker.to_string(),
                 runner: runner.to_string(),

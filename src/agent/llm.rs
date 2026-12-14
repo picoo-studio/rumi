@@ -664,7 +664,9 @@ pub(crate) async fn infer_session_update(
         "public_progress": progress,
     })
     .to_string();
-    let text = complete_session_once(data, SESSION_UPDATE, &prompt).await?;
+    let text = complete_session_once(data, SESSION_UPDATE, &prompt)
+        .await?
+        .ok_or("Hub 未配置会话模型网关")?;
     if text.trim() == "NO_UPDATE" {
         return Ok(None);
     }
@@ -677,8 +679,10 @@ pub(crate) async fn complete_session_once(
     data: &Path,
     system: &str,
     prompt: &str,
-) -> Result<String, String> {
-    let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
+) -> Result<Option<String>, String> {
+    let Some(mut config) = gateway_config_from(data)? else {
+        return Ok(None);
+    };
     if let Some(model) = config.model_routing.session.take() {
         config.model = model;
     }
@@ -700,6 +704,7 @@ pub(crate) async fn complete_session_once(
     })
     .await
     .map_err(|_| "会话模型请求超时")?
+    .map(Some)
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {

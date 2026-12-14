@@ -1832,6 +1832,7 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id.clone();
                     flags.chat = true;
+                    flags.aide_intent = legacy_replay.is_none();
                     self.assign(&runner, Scope::Room, &who, None, text, flags)
                 } else {
                     None
@@ -1846,9 +1847,9 @@ impl Inner {
             }
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
-                let text = super::session_route::replayable_text(&text)
-                    .unwrap_or(&text)
-                    .to_string();
+                let legacy_replay = super::session_route::replayable_text(&text);
+                let aide_intent = legacy_replay.is_none();
+                let text = legacy_replay.unwrap_or(&text).to_string();
                 let id = accept_line_id(&id);
                 if to.is_empty() || text.trim().is_empty() {
                     self.reject_chat(name, &id, "用法 /dm 名字 内容".into());
@@ -1924,6 +1925,7 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id.clone();
                     flags.chat = true;
+                    flags.aide_intent = aide_intent;
                     if let Some(job_id) =
                         self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags)
                     {
@@ -3564,58 +3566,88 @@ mod relay_record_tests {
             "/v1/chat/completions",
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
                 assert!(body.get("tools").is_none());
-                let instruction = body["messages"][1]["content"].as_str().unwrap();
-                let reply = match instruction {
-                    "告诉它先预览" => Some(delegated_reply),
-                    "只起草，先别发" => None,
-                    _ => panic!("unexpected instruction: {instruction}"),
+                let input: Value =
+                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let reply = match input["current"].as_str().unwrap() {
+                    "回复 AIDE SES_100004：请先预览，暂不要执行。" => {
+                        assert_eq!(input["target"], "SES_100004");
+                        json!({"intent":"send","text":delegated_reply})
+                    }
+                    "给刚才那个会话发：先预览。\n先不执行。" => {
+                        assert_eq!(input["target"], "SES_100005");
+                        assert_eq!(input["history"][0], "现在讨论 SES_100005");
+                        json!({"intent":"send","text":"先预览。\n先不执行。"})
+                    }
+                    "SES_100006 现在进展怎样？只起草别发" => json!({"intent":"none"}),
+                    "给 SES_100002 发一句先别执行" => {
+                        json!({"intent":"send","text":"先别执行"})
+                    }
+                    other => panic!("unexpected intent input: {other}"),
                 };
                 axum::Json(json!({"choices":[{"message":{
-                    "content":json!({"text":reply}).to_string()
+                    "content":reply.to_string()
                 }}]}))
             }),
         );
         let gateway = tokio::spawn(async move { axum::serve(gateway, app).await.unwrap() });
-        for (request, person, phase, expected) in [
+        let request = "回复 AIDE SES_100004：请先预览，暂不要执行。";
+        inner.on_client("other", room_ask("unauthorized-intent", request));
+        let (_, unauthorized) = inner.jobs.drain().next().unwrap();
+        assert!(unauthorized.aide_intent.is_none());
+        let readonly = super::super::session_route::AideIntent::new(
+            "SES_100006 现在进展怎样？只起草别发",
+            vec![],
+        )
+        .unwrap();
+        assert!(readonly.classify(&inner.data).await.unwrap().is_none());
+        for (request, phase, expected) in [
             (
-                "帮我回复 AIDE SES_100004，告诉它先预览",
-                "other",
-                Phase::Error,
-                "工作区主人",
-            ),
-            (
-                "帮我回复 AIDE SES_100002，告诉它先预览",
-                "smc",
+                "给 SES_100002 发一句先别执行",
                 Phase::Error,
                 "请在 Ruminations",
             ),
+            (request, Phase::Done, "SES_100004 已受理原文"),
             (
-                "帮我回复 AIDE SES_100006，只起草，先别发",
-                "smc",
-                Phase::Error,
-                "未发送",
-            ),
-            (
-                "帮我回复 AIDE SES_100004，告诉它先预览",
-                "smc",
+                "给刚才那个会话发：先预览。\n先不执行。",
                 Phase::Done,
-                "SES_100004 已受理代发",
-            ),
-            (
-                "帮我回复 AIDE SES_100005：先预览。\n先不执行。",
-                "smc",
-                Phase::Done,
-                "SES_100005 已受理代发",
+                "SES_100005 已受理原文",
             ),
         ] {
-            let room_before = inner.room.len();
+            if expected.starts_with("SES_100005") {
+                inner.on_client(
+                    "smc",
+                    ClientMsg::Say {
+                        text: "现在讨论 SES_100005".into(),
+                        ask: false,
+                        runner: None,
+                        id: rumi_core::protocol::nid(),
+                    },
+                );
+            }
             let id = rumi_core::protocol::nid();
-            inner.on_client(person, room_ask(&id, request));
-            inner.on_client(person, room_ask(&id, request));
+            inner.on_client("smc", room_ask(&id, request));
+            inner.on_client("smc", room_ask(&id, request));
             assert_eq!(inner.jobs.len(), 1);
             let job_id = inner.jobs.keys().next().unwrap().clone();
-            assert_eq!(inner.jobs[&job_id].scope, Scope::Dm);
+            assert!(inner.jobs[&job_id].aide_intent.is_some());
             inner.launch(&job_id);
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    let event = rx.recv().await.unwrap();
+                    let classified = matches!(event, LocalJobEvent::AideReply { .. });
+                    inner.on_local_job_event(event);
+                    if classified {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!inner.jobs.contains_key(&job_id));
+            assert_eq!(inner.jobs.len(), 1);
+            let send_id = inner.jobs.keys().next().unwrap().clone();
+            assert_eq!(inner.jobs[&send_id].scope, Scope::Dm);
+            inner.launch(&send_id);
             let result = direct_terminal_with_timeout(
                 &mut inner,
                 &mut rx,
@@ -3624,7 +3656,9 @@ mod relay_record_tests {
             .await;
             assert_eq!(result.0, phase, "{}", result.1);
             assert!(result.1.contains(expected), "{}", result.1);
-            assert_eq!(inner.room.len(), room_before);
+            assert!(inner.room.iter().all(|entry| !matches!(
+                entry, Hist::Prog { job_id, .. } if job_id == &send_id
+            )));
         }
         gateway.abort();
         server.await.unwrap();

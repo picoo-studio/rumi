@@ -325,7 +325,7 @@ impl Drop for FirstPromptClaim {
     }
 }
 
-pub(crate) fn refuse_interaction_if_bound(
+fn refuse_interaction_if_bound(
     data: &Path,
     session_id: &str,
     action: &str,

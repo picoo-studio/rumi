@@ -18,6 +18,7 @@ pub(super) struct AskFlags {
     pub(super) task: bool,
     pub(super) goal: Option<String>,
     pub(super) chat: bool,
+    pub(super) aide_intent: bool,
     pub(super) managed: bool,
     /// 定时运行：占专用槽位，不与用户任务抢。
     pub(super) cron: bool,
@@ -44,6 +45,7 @@ impl AskFlags {
             task: false,
             goal: None,
             chat: false,
+            aide_intent: false,
             managed: false,
             cron: false,
             submission_id: String::new(),
@@ -87,6 +89,10 @@ pub(super) enum LocalJobEvent {
         channel: Option<String>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::agent::tools::executor_read::ExecutorTask>>,
     },
+    AideReply {
+        job_id: String,
+        reply: super::session_route::AideReply,
+    },
     Prog {
         job_id: String,
         phase: Phase,
@@ -114,6 +120,9 @@ pub(super) enum LocalJobEvent {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Job {
     pub(super) id: String,
+    // Restoring queued chat must not grant fresh authority to send an external message.
+    #[serde(skip)]
+    pub(super) aide_intent: Option<super::session_route::AideIntent>,
     pub(super) scope: Scope,
     pub(super) asker: String,
     pub(super) runner: String,
