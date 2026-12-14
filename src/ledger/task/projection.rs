@@ -123,7 +123,7 @@ fn project_records(
         .map(|record| (record.id.as_str(), record))
         .collect();
     let projected: std::collections::HashMap<_, _> =
-        view_in_repo(data, &rows, None, repo, Some(&projected_records))
+        view_in_repo(data, &rows, None, repo, Some(&projected_records), |_| true)
             .into_iter()
             .map(|task| (task.id.clone(), task))
             .collect();
@@ -290,7 +290,15 @@ pub fn view(
     rows: &[ledger::JobRecord],
     person: &str,
 ) -> Vec<rumi_core::protocol::Task> {
-    view_in_repo(data, rows, Some(person), None, None)
+    view_in_repo(data, rows, Some(person), None, None, |_| true)
+}
+
+pub(crate) fn paused_recovery_views(
+    data: &Path,
+    rows: &[ledger::JobRecord],
+    selected: impl Fn(&str) -> bool,
+) -> Vec<rumi_core::protocol::Task> {
+    view_in_repo(data, rows, None, None, None, selected)
 }
 
 pub(crate) fn dependencies_visible(
@@ -483,7 +491,7 @@ mod tests {
 
         let record = load(&data, "card-a").unwrap();
         let selected = std::collections::HashMap::from([(record.id.as_str(), &record)]);
-        let views = view_in_repo(&data, &rows, None, None, Some(&selected));
+        let views = view_in_repo(&data, &rows, None, None, Some(&selected), |_| true);
         let [card] = views.as_slice() else {
             panic!("expected only card-a, built {} views", views.len());
         };
@@ -591,6 +599,7 @@ fn view_in_repo(
     person: Option<&str>,
     repo: Option<&Path>,
     projected_records: Option<&std::collections::HashMap<&str, &TaskRecord>>,
+    selected: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
@@ -675,8 +684,10 @@ fn view_in_repo(
         }
     }
     // Keep the full lineage and merge index, but only build views that the caller uses.
-    let includes = |id: &str| projected_records.is_none_or(|records| records.contains_key(id));
-    let mut tasks = ledger::task_list(&rows, person, includes);
+    let includes = |id: &str| {
+        selected(id) && projected_records.is_none_or(|records| records.contains_key(id))
+    };
+    let mut tasks = ledger::task_list(&rows, person, &includes);
     let deleted: HashSet<String> = recs
         .values()
         .filter(|rec| rec.deleted)
