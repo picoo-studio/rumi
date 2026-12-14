@@ -533,7 +533,7 @@ fn char_len(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::local_model::ChatConfig;
+    use crate::agent::model_gateway::ChatConfig;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 

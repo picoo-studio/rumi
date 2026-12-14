@@ -465,7 +465,7 @@ pub(super) fn after_switch(
     if explicit {
         return format!("已切到 {label} · 显式 --host 启动，不写 prefer-hub.json");
     }
-    if crate::config::section(data, "prefer_hub", "prefer-hub.json").is_some() {
+    if crate::config::section(data, crate::config::PREFER_HUB).is_some() {
         return format!(
             "已切到 {label} · {} 的 prefer_hub 节优先，改那处才生效，prefer-hub.json 未写",
             crate::config::CONFIG_FILE

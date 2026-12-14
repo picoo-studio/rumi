@@ -9,8 +9,8 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-pub const FILE_NAME: &str = "permissions.json";
-const TOOL_ROOTS_SECTION: &str = "tool_roots";
+pub const FILE_NAME: &str = crate::config::PERMISSIONS.1;
+const TOOL_ROOTS_SECTION: &str = crate::config::TOOL_ROOTS.0;
 pub(crate) const TASK_ENV: &str = "RUMI_TASK_EXECUTION";
 
 pub(crate) fn in_task_process() -> bool {
@@ -150,7 +150,7 @@ pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
         return default_for_lane(lane);
     };
     // 合并文件里的 permissions 节优先；没有这一节才读单独的 permissions.json。
-    if let Some(value) = crate::config::section(dir, "permissions", FILE_NAME) {
+    if let Some(value) = crate::config::section(dir, crate::config::PERMISSIONS) {
         return section_policy(&value, lane);
     }
     load_file(&dir.join(FILE_NAME), lane)
@@ -164,7 +164,7 @@ pub fn coding_tool_extra_roots(dir: Option<&Path>) -> Vec<String> {
     let Some(dir) = dir else {
         return Vec::new();
     };
-    if let Some(value) = crate::config::section(dir, TOOL_ROOTS_SECTION, FILE_NAME) {
+    if let Some(value) = crate::config::section(dir, crate::config::TOOL_ROOTS) {
         return parse_tool_roots_section(&value);
     }
     let Ok(text) = std::fs::read_to_string(dir.join(FILE_NAME)) else {

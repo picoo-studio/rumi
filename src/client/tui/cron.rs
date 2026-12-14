@@ -737,7 +737,7 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         );
         return;
     };
-    // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
+    // TUI 不传模型钩子，只走规则，抽不出就追问。
     let step = if text.is_empty() {
         wizard.feed("", None)
     } else {

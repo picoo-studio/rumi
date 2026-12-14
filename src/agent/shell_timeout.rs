@@ -4,7 +4,7 @@
 //! 命令会连取消都送不进去。执行端的刹车（总耗时、连续工具失败）已全部移除，
 //! 这里不再有对应的兜底。
 
-use crate::agent::local_model::ChatConfig;
+use crate::agent::model_gateway::ChatConfig;
 
 pub(crate) const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 60;
 pub(crate) const DEFAULT_SHELL_TIMEOUT_MAX_SECS: u64 = 600;

@@ -11,6 +11,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | 命令行、TUI、执行端 | `src/cli/`、`src/client/tui/`、`src/client/runner.rs` |
 | 数据目录 | 启动时由 `src/cli/mod.rs` 解析参数与环境；内部需默认目录时复用 `data_dir_or_default()`，必须已有目录时用 `data_dir()` |
 | 配置与密钥来源 | `src/config.rs` 定义读取优先级和旧文件映射；`src/cli/config.rs` 做备份和迁移 |
+| 客户端 Hub 地址与回落链 | `src/client/device/hub_config.rs` 负责配置校验、连接候选和口令选择 |
 | 模型、工具、提示词、外部能力 | `src/agent/`、`src/prompts/`、`src/integrations/` |
 
 **只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续验收，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理。Cron 定义留在集成层，到点交由 Hub 调度普通任务。

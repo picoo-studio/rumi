@@ -57,8 +57,9 @@ impl Hook {
 
 fn config(data: &Path) -> Result<Config, String> {
     // 合并文件的 notify 节优先；没有这一节才读单独的 notify.json。
+    let legacy = crate::config::NOTIFY.1;
     let (config, source): (Config, &str) = if let Some(value) =
-        crate::config::section(data, "notify", "notify.json")
+        crate::config::section(data, crate::config::NOTIFY)
     {
         let config = serde_json::from_value(value).map_err(|_| {
             format!(
@@ -68,7 +69,7 @@ fn config(data: &Path) -> Result<Config, String> {
         })?;
         (config, "notify 节")
     } else {
-        let bytes = match std::fs::read(data.join("notify.json")) {
+        let bytes = match std::fs::read(data.join(legacy)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
             Err(_) => return Err("无法读取 notify.json（详情已脱敏）".into()),
@@ -76,7 +77,7 @@ fn config(data: &Path) -> Result<Config, String> {
         // serde/reqwest 错误可能带原始值，绝不将其传给日志或 CLI。
         let config: Config =
             serde_json::from_slice(&bytes).map_err(|_| "notify.json 格式无效（详情已脱敏）")?;
-        (config, "notify.json")
+        (config, legacy)
     };
     let mut names = HashSet::new();
     for hook in &config.hooks {

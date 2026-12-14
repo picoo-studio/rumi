@@ -14,7 +14,7 @@
 |---|---|---|
 | Rust（edition 2021） | 必需，编 `rumi` 与 `rumi-core` | `Cargo.toml:8`；workspace 成员 `Cargo.toml:1-3` |
 | git（仓库内构建） | 必需，`build.rs` 编译期读 `HEAD` | `build.rs:7`（`expect("Git is required …")`）、`:31`（HEAD 必须是 commit id）、`:35`（前 7 位写进 `RUMI_BUILD_COMMIT`） |
-| `llm` 二进制（`PATH` 或 `RUMI_LLM_BIN`）**或** `llm.json` 网关 | 二选一，否则 agent 起不来；推荐用 magpie 作网关，见 §3.4 | `src/agent/llm.rs:3082-3086`；`:1529-1541`（有 `llm.json` 走网关）、`:1390`（没有才拉外部 `llm`） |
+| 模型网关（`llm.json`）**或** headless 命令（`RUMI_LLM_BIN` 或 PATH 中的 `llm`） | Rumi agent 默认回合需要其一，不是 Hub 启动或外部执行器接入的前置条件 | §3.4 |
 | python3 | 只在跑 `scripts/` 下开发脚本时需要，运行 rumi 本身不需要 | `scripts/land-check.py:1` 等 |
 | macOS：`scutil` | 取电脑名（cron 执行端身份、TUI 设备名），其它平台回落 `hostname` | `src/hub/cron.rs`、`src/client/tui/agents.rs:6` |
 | macOS：`launchd` | 装开机守护；Linux 走 `systemd` | `src/cli/service.rs:26-35`、`:487`、`src/client/runner.rs:654` |
@@ -255,12 +255,14 @@ chmod 600 ~/.rumi/rumi.key
 
 旧文件 `llm.key`／`hub.token`／`llm.token` 仍在读，新文件优先但旧文件不删（`src/cli/config.rs:6-9`）。
 
-### 3.4 LLM：二选一，否则 agent 起不来
+### 3.4 Rumi agent 回合后端
 
-| 路径 | 条件 | 来源 |
+| 后端 | 默认选择条件 | 职责 |
 |---|---|---|
-| `llm.json` 存在 → 走 OpenAI 兼容网关 | 最省事 | `src/agent/llm.rs:1529-1541` |
-| `llm.json` 缺失 → 拉外部 `llm` 二进制 | 需 `PATH` 里有 `llm` 或设 `RUMI_LLM_BIN` | `src/agent/llm.rs:1390`、`:3082-3086` |
+| 模型网关 | 数据目录存在 `llm.json` | 通过 HTTP 调用 OpenAI 兼容端点；网关可以在本机，也可以在远端 |
+| headless 命令 | 没有 `llm.json` | 启动 `RUMI_LLM_BIN` 指定的程序，未指定则找 `llm`；程序须兼容 headless JSON-RPC |
+
+`src/agent/llm.rs` 是回合入口，`src/agent/model_gateway.rs` 管网关配置和 HTTP 客户端。`llm.json`、`llm` 命令和外部执行器 ID 是三件事：网关和命令是回合后端，外部执行器走 Hub 任务协议（§4.4）。显式登记的 `command` 不回退到网关；原 headless 会话不能切到网关续接。
 
 最小 `~/.rumi/llm.json`：
 
@@ -284,7 +286,7 @@ git archive 5216808:third_party/max-qa-agent tools | tar -xf - -C "$HOME/.rumi/i
 按平台选用对应二进制。
 用 `scripts/maxqa.py status` 核对路径；已有配置仍引用旧仓内路径的，重新 `scripts/maxqa.py enable <组件名>` 更新配置，再按需重启 Hub。未使用 MaxQA 的环境不需要迁移。
 
-其余键走 `#[serde(default)]`，缺省（`src/agent/local_model.rs:285` 的 `impl Default`）：
+其余键走 `#[serde(default)]`，缺省见 `src/agent/model_gateway.rs` 的 `ChatConfig::default`：
 
 ```
 url      https://llm-gw.maxiot-inc.com/v1/chat/completions
@@ -381,7 +383,7 @@ rumi notify status                                 # 看最近投递结果
 | 字段 | 缺省 | 管什么 |
 |---|---|---|
 | `card_goal_max_chars` | 4000（`0` ＝ 关掉检查） | 建卡目标字数提醒线 |
-| `turn_log_active_max_bytes` | 50 MiB（`local_model.rs:140`） | 单轮日志活动目录上限，超了自动压缩轮转 |
+| `turn_log_active_max_bytes` | 50 MiB | 单轮日志活动目录上限，超了自动压缩轮转 |
 | `turn_log_archive_max_bytes` | 200 MiB（`:141`） | 归档上限，超了删最旧 |
 | `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
 | `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
@@ -390,7 +392,7 @@ rumi notify status                                 # 看最近投递结果
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |
 
-来源：`src/config.rs:39-49`、`src/agent/local_model.rs:140-220`、`src/agent/shell_timeout.rs:9-10`。
+来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`。
 
 `R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名前缀），用 `scope: global` 标记所有执行器共用的规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
 
@@ -494,7 +496,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 外部执行器以任意有效 ID 作为 agent 接入 `rumi-core` 任务协议；在 Hub 本地运行的身份用 `rumi_bot create` 登记。定义保存在 `{data}/log/bot/bots.json`，职责可放在 `{data}/bots/<id>/duty.md`。Rumi 只初始化自身职责，不导入仓库目录里的执行器名单。
 
-本地身份默认走本机模型设置。管理员可在该身份的登记记录中设置 `"command":"worker-bin"`（PATH 裸名或绝对路径），让兼容 headless JSON-RPC 的命令直接执行、不回退到模型网关。它不是任意 shell 命令，也不由 `rumi_bot` 修改。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，正常在执行器中调用即可，不需要在 Hub 注册工具。
+Hub 本地登记的身份默认用 §3.4 的回合后端。管理员可在该身份的登记记录中设置 `"command":"worker-bin"`（PATH 裸名或绝对路径），让兼容 headless JSON-RPC 的命令直接执行、不回退到模型网关。它不是任意 shell 命令，也不由 `rumi_bot` 修改。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，正常在执行器中调用即可，不需要在 Hub 注册工具。
 
 链接不再按品牌自动选执行设备。需要按链接绑定 MCP 能力时，在 Hub 的 `{data}/link-mcp-routes.json` 显式配置，例如 `{"routes":[{"domains":["docs.example"],"capabilities":["document-reader*"],"path_marker":"items","query_parameter":"id"}]}`。路径规则取 `/items/` 后一段，无匹配时才读 `id` 查询参数；两项至少填一项。能力名精确匹配，末尾 `*` 才表示前缀。旧规则须改为这两个字段，未配置则不做链接路由；工具仍可按既有权限调用。
 
@@ -521,7 +523,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 房间只能查房间卡；私信只能查本人发起的私信卡。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
 
-本地模型的纯 HTTP 模式不调用工具；使用此能力需启用 Rig 循环。
+模型网关的直接 HTTP 模式不调用工具；通过网关使用此能力需启用 Rig 循环。
 
 任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
 
@@ -642,7 +644,7 @@ rumi config show/migrate
 
 ### Q7 agent 起不来
 
-第 4 节二选一没满足：`llm.json` 不存在且 `PATH` 里没有 `llm` 二进制（`src/agent/llm.rs:3082-3086`）。写个最小 `llm.json` 或设 `RUMI_LLM_BIN`。
+Rumi agent 没找到回合后端：若没有 `llm.json`，确认 `RUMI_LLM_BIN` 指向可执行的 headless 程序，或 PATH 中有兼容的 `llm` 命令（§3.4）。
 
 ### Q8 磁盘一直涨
 
