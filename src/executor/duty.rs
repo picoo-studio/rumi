@@ -4,10 +4,10 @@ use std::path::{Component, Path, PathBuf};
 
 use rumi_core::protocol::{is_rumi, RUMI};
 
-use super::{directory, legacy, manifest, read_manifest, read_optional, safe_id};
+use super::{directory, read_manifest, read_optional, safe_id};
 use crate::prompts::duty::{self, EMBEDDED_RUMI_DUTY};
 
-pub(super) fn normalized(id: &str) -> &str {
+fn normalized(id: &str) -> &str {
     if id == "rumi-tui" || is_rumi(id) {
         RUMI
     } else {
@@ -15,7 +15,7 @@ pub(super) fn normalized(id: &str) -> &str {
     }
 }
 
-pub(super) fn path(data: &Path, id: &str) -> Result<PathBuf, String> {
+fn path(data: &Path, id: &str) -> Result<PathBuf, String> {
     let dir = directory(data, id);
     let current = read_manifest(data, id)?;
     let rel = current.as_ref().and_then(|entry| entry.extra.get("duty"));
@@ -47,15 +47,7 @@ pub(super) fn load(data: &Path, id: &str) -> Result<Option<String>, String> {
     if !safe_id(id) {
         return Ok(None);
     }
-    let primary = path(data, id)?;
-    let text = if let Some(text) = read_optional(&primary)? {
-        Some(text)
-    } else if read_manifest(data, id)?.is_none() {
-        legacy::read_duty(data, id)?
-    } else {
-        None
-    };
-    Ok(text.filter(|text| !text.trim().is_empty()))
+    Ok(read_optional(&path(data, id)?)?.filter(|text| !text.trim().is_empty()))
 }
 
 pub(crate) fn read_duty(data: &Path, id: &str) -> Option<String> {
@@ -151,7 +143,7 @@ pub(crate) fn executor_prompt(
 }
 
 fn rules_scope(data: &Path, id: &str) -> Result<String, String> {
-    Ok(manifest(data, normalized(id))?
+    Ok(read_manifest(data, normalized(id))?
         .filter(|entry| !entry.archived)
         .map_or_else(String::new, |entry| entry.rules_scope))
 }

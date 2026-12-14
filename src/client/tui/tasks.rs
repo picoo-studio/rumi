@@ -591,9 +591,7 @@ fn sanitize_detail_title(raw: &str, task: &Task) -> String {
             continue;
         }
         if !runner.is_empty()
-            && (item == format!("@{runner}")
-                || item == format!("agent: {runner}")
-                || item == format!("bot: {runner}"))
+            && (item == format!("@{runner}") || item == format!("agent: {runner}"))
         {
             continue;
         }

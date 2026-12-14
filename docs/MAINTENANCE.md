@@ -38,7 +38,7 @@
 
 数据目录的顶层分类为 `log/`、`executors/`、`notes/`、`rooms/`、`runtime/`；主配置和密钥仍在根层。MCP stderr 写到 `log/mcp/`，共享构建缓存、通知待发队列和集成脚本归到 `runtime/`。已有 `notify/outbox/` 在新队列不存在时继续使用，升级不自动搬动旧目录。Figma、Android 等工具可把本地资产放到 `executors/<id>/`；只有安装了可执行适配器并登记清单才可独立派单。
 
-执行器清单与职责的写入只走 `executors/<id>/`。旧名册 `log/bot/bots.json` 和职责 `bots/<id>/duty.md` 仅作读取回退；同 ID 的新清单优先，旧身份经更新或归档后按原 ID 写入新清单，旧文件不改动。不要在未核对存量身份前删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
+执行器清单与职责统一从 `executors/<id>/` 读取和写入。升级前若有只存在旧目录的执行器，按原 ID 登记 `executor.json` 并保存职责正文；Rumi 不会自动迁移或删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
 
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 

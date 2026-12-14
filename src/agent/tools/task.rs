@@ -155,13 +155,10 @@ struct TaskArgs {
     #[serde(default)]
     receipt: Option<rumi_core::protocol::TaskReceiptRef>,
     #[serde(default)]
-    #[serde(alias = "assignee_bot")]
     assignee: Option<String>,
-    /// 以下三个旧名不在 schema 里下发，只做兼容解析（老调用方仍能用）。
+    /// 以下两个字段不在 schema 里下发，只做兼容解析。
     #[serde(default)]
     runner: Option<String>,
-    #[serde(default, rename = "reassign_to_bot")]
-    legacy_reassign_target: Option<String>,
     #[serde(default)]
     to: Option<String>,
     #[serde(default)]
@@ -659,7 +656,6 @@ fn require_reassign_target(args: &TaskArgs) -> Result<String, String> {
     let executor = args
         .assignee
         .as_deref()
-        .or(args.legacy_reassign_target.as_deref())
         .or(args.runner.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())

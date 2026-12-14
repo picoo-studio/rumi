@@ -102,8 +102,6 @@ fn metadata_rule(rec: &TaskRecord, closed_at: u64) -> Option<Filing> {
             || file == "src/executor.rs"
             || file.starts_with("src/executor/")
             || file.starts_with("src/prompts/duties/")
-            // Older task cards can still reference the former repository paths.
-            || file.starts_with("bots/")
     }) {
         return Some(project("rumi", closed_at));
     }

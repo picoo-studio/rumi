@@ -1,7 +1,6 @@
 //! Executor identity and configuration. The Hub owns dispatch and runtime placement.
 
 mod duty;
-mod legacy;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,8 +15,6 @@ pub(crate) use duty::{executor_prompt, prompt_for, read_duty, sync_duties};
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Manifest {
-    // Read-only alias; executor manifests are always written with `id`.
-    #[serde(alias = "bot")]
     id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     display_name: String,
@@ -94,7 +91,7 @@ fn managed_manifest(data: &Path, id: &str) -> Result<Manifest, String> {
         return Err("需要有效的执行器 ID".into());
     }
     let id = if is_rumi(id) { RUMI } else { id };
-    match manifest(data, id)? {
+    match read_manifest(data, id)? {
         Some(entry) => Ok(entry),
         None if id == RUMI => Ok(builtin()),
         None => Err(format!("执行器不存在：{id}")),
@@ -113,7 +110,6 @@ pub(crate) fn identity_with_duty(
 pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<Identity, String> {
     let mut entry = managed_manifest(data, id)?;
     let id = entry.id.as_str();
-    let has_no_manifest = read_manifest(data, id)?.is_none();
     let new_duty = match change {
         Change::Archive => {
             if id == RUMI {
@@ -148,8 +144,6 @@ pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<I
             .extra
             .entry("duty".into())
             .or_insert_with(|| Value::String("duty.md".into()));
-    } else if has_no_manifest {
-        legacy::preserve_duty(data, id)?;
     }
     save(data, &entry)?;
     Ok(entry.into())
@@ -176,6 +170,9 @@ fn directory(data: &Path, id: &str) -> PathBuf {
 }
 
 fn read_manifest(data: &Path, id: &str) -> Result<Option<Manifest>, String> {
+    if !safe_id(id) {
+        return Ok(None);
+    }
     let path = directory(data, id).join("executor.json");
     let Some(text) = read_optional(&path)? else {
         return Ok(None);
@@ -202,18 +199,8 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn manifest(data: &Path, id: &str) -> Result<Option<Manifest>, String> {
-    if !safe_id(id) {
-        return Ok(None);
-    }
-    if let Some(entry) = read_manifest(data, id)? {
-        return Ok(Some(entry));
-    }
-    Ok(legacy::manifests(data)?.remove(id))
-}
-
 fn manifests(data: &Path) -> Result<BTreeMap<String, Manifest>, String> {
-    let mut entries = legacy::manifests(data)?;
+    let mut entries = BTreeMap::new();
     let dirs = match fs::read_dir(data.join("executors")) {
         Ok(dirs) => dirs,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
@@ -225,10 +212,8 @@ fn manifests(data: &Path) -> Result<BTreeMap<String, Manifest>, String> {
             continue;
         }
         if let Ok(id) = dir.file_name().into_string() {
-            if safe_id(&id) {
-                if let Some(entry) = read_manifest(data, &id)? {
-                    entries.insert(id, entry);
-                }
+            if let Some(entry) = read_manifest(data, &id)? {
+                entries.insert(id, entry);
             }
         }
     }
@@ -269,15 +254,15 @@ pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
 }
 
 pub(crate) fn has_local_turn_manifest(data: &Path, name: &str) -> bool {
-    logged(data, manifest(data, name)).is_some_and(|entry| entry.local && !entry.archived)
+    logged(data, read_manifest(data, name)).is_some_and(|entry| entry.local && !entry.archived)
 }
 
 pub(crate) fn is_registered_active(data: &Path, name: &str) -> bool {
-    logged(data, manifest(data, name)).is_some_and(|entry| !entry.archived)
+    logged(data, read_manifest(data, name)).is_some_and(|entry| !entry.archived)
 }
 
 pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
-    logged(data, manifest(data, name)).is_some_and(|entry| entry.archived)
+    logged(data, read_manifest(data, name)).is_some_and(|entry| entry.archived)
 }
 
 pub(crate) struct PythonAdapter {
@@ -288,7 +273,8 @@ pub(crate) struct PythonAdapter {
 }
 
 pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapter>, String> {
-    let Some(entry) = manifest(data, id)?.filter(|entry| !entry.archived && !entry.local) else {
+    let Some(entry) = read_manifest(data, id)?.filter(|entry| !entry.archived && !entry.local)
+    else {
         return Ok(None);
     };
     let script = entry
@@ -354,7 +340,8 @@ pub(crate) fn execution_command(
     data: &Path,
     name: &str,
 ) -> Result<Option<ExecutorCommand>, String> {
-    let Some(entry) = manifest(data, name.trim())?.filter(|entry| entry.local && !entry.archived)
+    let Some(entry) =
+        read_manifest(data, name.trim())?.filter(|entry| entry.local && !entry.archived)
     else {
         return Ok(None);
     };
@@ -421,29 +408,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_identity_updates_only_the_canonical_executor_manifest() {
+    fn updating_identity_preserves_runtime_config_until_archived() {
         let data = std::env::temp_dir().join(format!(
-            "rumi-identity-migrate-{}",
+            "rumi-identity-archive-{}",
             rumi_core::protocol::nid()
         ));
-        let old = data.join("log/bot/bots.json");
-        fs::create_dir_all(old.parent().unwrap()).unwrap();
-        let original = r#"[{"bot":"local-worker","command":"worker-test","rules_scope":"before"}]"#;
-        fs::write(&old, original).unwrap();
-        let legacy_duty = data.join("bots/local-worker/duty.md");
-        fs::create_dir_all(legacy_duty.parent().unwrap()).unwrap();
-        fs::write(&legacy_duty, "old duty").unwrap();
-        assert!(has_local_turn_manifest(&data, "local-worker"));
-        assert_eq!(
-            execution_command(&data, "local-worker").unwrap(),
-            Some(ExecutorCommand {
-                bin: PathBuf::from("worker-test"),
-                inherit_mcp: true,
-            })
-        );
+        let id = "local-worker";
+        let dir = directory(&data, id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("executor.json"),
+            json!({"id":id,"local":true,"command":"worker-test","inherit_mcp":false}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("duty.md"), "existing duty").unwrap();
         change_identity(
             &data,
-            "local-worker",
+            id,
             Change::Update(Revision {
                 duty: None,
                 rules_scope: Some("after".into()),
@@ -452,42 +433,22 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(fs::read_to_string(&old).unwrap(), original);
-        let path = directory(&data, "local-worker").join("executor.json");
-        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved["id"], "local-worker");
-        assert_eq!(saved["command"], "worker-test");
-        assert!(saved.get("bot").is_none());
-        fs::remove_file(old).unwrap();
-        fs::remove_file(legacy_duty).unwrap();
         assert_eq!(
-            prompt_for(&data, "local-worker"),
-            ("old duty".into(), "after".into())
+            prompt_for(&data, id),
+            ("existing duty".into(), "after".into())
         );
-        assert!(has_local_turn_manifest(&data, "local-worker"));
-        fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn archiving_an_imported_identity_prevents_legacy_dispatch() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-executor-archive-{}",
-            rumi_core::protocol::nid()
-        ));
-        let old = data.join("log/bot/bots.json");
-        fs::create_dir_all(old.parent().unwrap()).unwrap();
-        fs::write(&old, r#"[{"bot":"local-worker","command":"worker-test"}]"#).unwrap();
-        assert!(is_registered_active(&data, "local-worker"));
-
-        change_identity(&data, "local-worker", Change::Archive).unwrap();
-
-        assert!(old.is_file());
-        assert!(is_archived_name(&data, "local-worker"));
-        assert!(!is_registered_active(&data, "local-worker"));
-        assert!(!list_active_names(&data)
-            .iter()
-            .any(|id| id == "local-worker"));
-        assert_eq!(execution_command(&data, "local-worker").unwrap(), None);
+        assert_eq!(
+            execution_command(&data, id).unwrap(),
+            Some(ExecutorCommand {
+                bin: PathBuf::from("worker-test"),
+                inherit_mcp: false,
+            })
+        );
+        change_identity(&data, id, Change::Archive).unwrap();
+        assert!(is_archived_name(&data, id));
+        assert!(!is_registered_active(&data, id));
+        assert!(list_active_names(&data).is_empty());
+        assert_eq!(execution_command(&data, id).unwrap(), None);
         fs::remove_dir_all(&data).unwrap();
     }
 }
