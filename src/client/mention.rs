@@ -2,13 +2,13 @@
 
 use rumi_core::protocol::{valid_name, RUMI};
 
-pub(super) struct Mention {
-    pub(super) token: String,
-    pub(super) start: usize,
-    pub(super) end: usize,
+pub(crate) struct Mention {
+    pub(crate) token: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
-pub(super) fn locate_mention(text: &str, names: &[String]) -> Option<Mention> {
+pub(crate) fn locate_mention(text: &str, names: &[String]) -> Option<Mention> {
     let mut i = 0;
     while i < text.len() {
         let rel = text[i..].find('@')?;
@@ -53,7 +53,7 @@ pub(super) fn prompt_text(text: &str) -> String {
     }
 }
 
-pub(super) fn mention_body(text: &str, start: usize, end: usize) -> String {
+pub(crate) fn mention_body(text: &str, start: usize, end: usize) -> String {
     let before = text[..start].trim();
     let after = text[end..].trim();
     match (before.is_empty(), after.is_empty()) {

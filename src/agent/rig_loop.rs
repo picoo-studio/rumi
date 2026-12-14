@@ -105,6 +105,21 @@ pub(crate) async fn complete_once(
     system: &str,
     prompt: &str,
 ) -> Result<String, String> {
+    complete_message_once(
+        data,
+        config,
+        system,
+        rig_core::message::Message::user(prompt),
+    )
+    .await
+}
+
+pub(crate) async fn complete_message_once(
+    data: &std::path::Path,
+    config: &ChatConfig,
+    system: &str,
+    message: rig_core::message::Message,
+) -> Result<String, String> {
     use rig_core::completion::CompletionRequest;
 
     let base_url = base_url_from_chat_url(&config.url)?;
@@ -112,7 +127,7 @@ pub(crate) async fn complete_once(
         .map_err(|_| "Hub 未配置可读的模型密钥")?;
     let client = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = client.chat(config.model.clone());
-    let request = CompletionRequest::new(rig_core::message::Message::user(prompt))
+    let request = CompletionRequest::new(message)
         .preamble(system)
         .temperature(0.0)
         .max_tokens(4096)
@@ -132,7 +147,7 @@ pub(crate) async fn complete_once(
         .iter()
         .any(|content| content.as_tool_call().is_some())
     {
-        return Err("思考云模型返回了工具调用，而不是联结".into());
+        return Err("思考云模型返回了工具调用，而不是正文".into());
     }
     let text: String = response
         .choice

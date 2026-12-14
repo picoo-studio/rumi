@@ -28,18 +28,13 @@ pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
 }
 
 pub(super) fn executor_names(ui: &UiState) -> Vec<String> {
-    let mut names = vec![RUMI.to_string()];
-    names.extend(ui.agents.iter().cloned());
-    names.extend(
-        ui.backends
-            .iter()
-            .filter(|b| b.accepts_jobs())
-            .map(|b| b.name.clone()),
-    );
-    names.extend(super::agents::configured_executors());
-    names.retain(|name| rumi_core::protocol::valid_runner(name));
+    let mut names = ui.agents.clone();
+    names.retain(|name| {
+        rumi_core::protocol::valid_runner(name) && !rumi_core::protocol::is_rumi(name)
+    });
     names.sort();
     names.dedup();
+    names.insert(0, RUMI.to_string());
     names
 }
 

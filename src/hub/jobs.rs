@@ -1215,6 +1215,13 @@ impl Inner {
 
     pub(super) fn on_local_job_event(&mut self, event: LocalJobEvent) {
         match event {
+            LocalJobEvent::RoomMention {
+                decision_id,
+                mention,
+                route,
+            } => {
+                self.finish_room_mention(&decision_id, mention, route);
+            }
             LocalJobEvent::Rumination { seat, run, reply } => {
                 if self
                     .ruminations
@@ -3496,7 +3503,7 @@ impl Inner {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
-        let dispatch_id = if flags.create_spec.is_some() {
+        let dispatch_id = if flags.create_spec.is_some() || flags.require_new_card {
             job_id.clone()
         } else if flags.task || flags.managed {
             crate::ledger::task::owner(&self.data, &flags.parent)
@@ -3518,6 +3525,7 @@ impl Inner {
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
+                room_context: flags.room_context,
                 sent_text: String::new(),
                 images: flags.images,
                 answer: String::new(),
@@ -3549,9 +3557,10 @@ impl Inner {
                 turn: None,
             },
         );
-        if flags.create_acceptance.is_some()
-            || !is_transient_direct_read(&self.data, &self.jobs[&job_id])
-        {
+        let acceptance = flags
+            .create_acceptance
+            .or_else(|| flags.require_new_card.then(Vec::new));
+        if acceptance.is_some() || !is_transient_direct_read(&self.data, &self.jobs[&job_id]) {
             if let Err(message) = self.save_queue() {
                 self.jobs.remove(&job_id);
                 self.send_person(
@@ -3563,7 +3572,7 @@ impl Inner {
                 return Err(message);
             }
         }
-        if let Some(acceptance) = flags.create_acceptance {
+        if let Some(acceptance) = acceptance {
             let job = &self.jobs[&job_id];
             let waiting = self.waiting_reason(job);
             if self
@@ -3801,6 +3810,10 @@ impl Inner {
         {
             text.push_str("\n\n");
             text.push_str(&hint);
+        }
+        if let Some(context) = &job.room_context {
+            text.push_str("\n\n【房间上下文，仅供参考】\n");
+            text.push_str(context);
         }
         let images = job.images.clone();
         let edit = job.edit;

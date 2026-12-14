@@ -211,7 +211,12 @@ pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) ->
         .filter(|name| name.starts_with(typed))
         .map(|name| Hit {
             show: format!("@{name}"),
-            hint: String::new(),
+            hint: if name == RUMI {
+                "会话助手"
+            } else {
+                "执行器"
+            }
+            .into(),
             replace: format!("@{name} "),
             start,
             end,
@@ -473,6 +478,23 @@ mod tests {
 
     fn shows(hits: &[Hit]) -> Vec<String> {
         hits.iter().map(|hit| hit.show.clone()).collect()
+    }
+
+    #[test]
+    fn room_mention_completion_keeps_people_devices_and_aliases_out() {
+        let mut ui = super::state::bare("tester");
+        ui.input = "@".into();
+        ui.cursor = 1;
+        ui.agents = ["rumi", "llm", "reviewer", "reviewer"]
+            .map(str::to_owned)
+            .to_vec();
+        ui.peers = vec!["smc".into()];
+        ui.backends.push(rumi_core::protocol::Backend {
+            name: "smc".into(),
+            owner: "smc".into(),
+            state: rumi_core::protocol::Backend::READY.into(),
+        });
+        assert_eq!(shows(&hits(&ui)), ["@rumi", "@reviewer"]);
     }
 
     #[test]

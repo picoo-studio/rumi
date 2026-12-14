@@ -213,9 +213,9 @@ impl Inner {
     }
 
     pub(super) fn executor_names(&self) -> Vec<String> {
-        let mut names = self.agents();
-        names.extend(crate::agent::tools::executor::list_active_names(&self.data));
-        names.retain(|name| !self.assignee_missing(name));
+        let mut names = crate::agent::tools::executor::list_active_names(&self.data);
+        names.retain(|name| !rumi_core::protocol::is_rumi(name));
+        names.push(RUMI.into());
         names.sort();
         names.dedup();
         names

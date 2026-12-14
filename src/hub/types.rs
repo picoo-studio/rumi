@@ -17,6 +17,7 @@ pub(super) struct AskFlags {
     pub(super) parent: String,
     pub(super) task: bool,
     pub(super) goal: Option<String>,
+    pub(super) room_context: Option<String>,
     pub(super) chat: bool,
     pub(super) managed: bool,
     /// 定时运行：占专用槽位，不与用户任务抢。
@@ -28,6 +29,7 @@ pub(super) struct AskFlags {
     pub(super) depends_on: Vec<String>,
     pub(super) create_acceptance: Option<Vec<String>>,
     pub(super) create_spec: Option<rumi_core::protocol::TaskDispatchSpec>,
+    pub(super) require_new_card: bool,
     pub(super) receipt_review: Option<ReceiptReview>,
     /// The current settlement will schedule after all of its writes.
     pub(super) defer_schedule: bool,
@@ -43,6 +45,7 @@ impl AskFlags {
             parent: String::new(),
             task: false,
             goal: None,
+            room_context: None,
             chat: false,
             managed: false,
             cron: false,
@@ -53,6 +56,7 @@ impl AskFlags {
             depends_on: Vec::new(),
             create_acceptance: None,
             create_spec: None,
+            require_new_card: false,
             receipt_review: None,
             defer_schedule: false,
         }
@@ -73,6 +77,11 @@ pub(super) struct ReceiptReview {
 }
 
 pub(super) enum LocalJobEvent {
+    RoomMention {
+        decision_id: String,
+        mention: super::dispatch::mention::RoomMention,
+        route: Result<crate::agent::llm::RoomMentionRoute, String>,
+    },
     Rumination {
         seat: String,
         run: String,
@@ -123,6 +132,8 @@ pub(super) struct Job {
     pub(super) execution_device: String,
     pub(super) to: Option<String>,
     pub(super) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) room_context: Option<String>,
     #[serde(skip)]
     pub(super) sent_text: String,
     pub(super) goal: String,

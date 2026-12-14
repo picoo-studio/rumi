@@ -2,6 +2,7 @@
 //! 共享工作区请求由 `workspace` 处理。
 
 use super::*;
+pub(super) mod mention;
 mod workspace;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
@@ -1320,8 +1321,12 @@ impl Inner {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
+                let address = room_mention(&text);
+                let direct_request = ask
+                    .then(|| mention::request_body(&text, address, raw.as_ref()))
+                    .flatten();
                 let (runner, fallback_reason) = if ask {
-                    if room_mention(&text).is_some() {
+                    if address.is_some() {
                         match self.explicit_runner_hint_from_text(&text) {
                             Ok(Some(runner)) => (runner, None),
                             Ok(None) => {
@@ -1355,11 +1360,8 @@ impl Inner {
                 } else {
                     (raw.unwrap_or_default(), None)
                 };
-                let direct_request = room_mention(&text)
-                    .filter(|(target, _)| ask && !rumi_core::protocol::is_rumi(target))
-                    .map(|(_, body)| body);
-                if direct_request.is_some_and(str::is_empty) {
-                    self.reject_chat(name, &id, "请在 @执行器 后写明指令".into());
+                if direct_request.as_deref().is_some_and(str::is_empty) && images.is_empty() {
+                    self.reject_chat(name, &id, "请在 @执行器 后写上要聊或交办的内容".into());
                     return name.to_string();
                 }
                 if ask
@@ -1390,6 +1392,9 @@ impl Inner {
                     );
                     return name.to_string();
                 }
+                let mention_history = direct_request
+                    .as_ref()
+                    .map(|_| self.transcript(Scope::Room, &who, &runner));
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
                 let tag = self.source_tag(&who).to_string();
@@ -1437,23 +1442,29 @@ impl Inner {
                 {
                     return name.to_string();
                 }
-                let assigned = if ask {
+                if let (Some(body), Some(history)) = (direct_request, mention_history) {
+                    self.route_room_mention(
+                        mention::RoomMention {
+                            id,
+                            asker: who,
+                            runner,
+                            text: body.into_owned(),
+                            images,
+                        },
+                        history,
+                    );
+                } else if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
                     flags.submission_id = id.clone();
-                    flags.chat = direct_request.is_none();
-                    flags.task = direct_request.is_some();
-                    let request = direct_request.unwrap_or(&text).to_owned();
-                    self.assign(&runner, Scope::Room, &who, None, request, flags)
-                } else {
-                    None
-                };
-                // 建了卡：这条发言收成一行系统通知，卡号挂上去。没建卡（闲聊）就不动。
-                if let Some(job_id) = assigned.as_deref() {
-                    self.tag_assign_for_job(job_id);
-                }
-                if let (Some(job_id), Some(reason)) = (assigned, fallback_reason.as_deref()) {
-                    self.note_fallback_reason(&job_id, reason);
+                    flags.chat = true;
+                    if let Some(job_id) = self.assign(&runner, Scope::Room, &who, None, text, flags)
+                    {
+                        self.tag_assign_for_job(&job_id);
+                        if let Some(reason) = fallback_reason.as_deref() {
+                            self.note_fallback_reason(&job_id, reason);
+                        }
+                    }
                 }
             }
             ClientMsg::Dm { to, text, ask, id } => {

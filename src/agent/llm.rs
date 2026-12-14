@@ -664,7 +664,7 @@ pub(crate) async fn infer_session_update(
         "public_progress": progress,
     })
     .to_string();
-    let text = complete_session_once(data, SESSION_UPDATE, &prompt).await?;
+    let text = complete_session_once(data, SESSION_UPDATE, &prompt, &[]).await?;
     if text.trim() == "NO_UPDATE" {
         return Ok(None);
     }
@@ -673,7 +673,37 @@ pub(crate) async fn infer_session_update(
         .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
-async fn complete_session_once(data: &Path, system: &str, prompt: &str) -> Result<String, String> {
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RoomMentionRoute {
+    Reply { text: String },
+    Task { context: Option<String> },
+}
+
+pub(crate) async fn resolve_room_mention(
+    data: &Path,
+    prompt: &str,
+    images: &[Image],
+) -> Result<RoomMentionRoute, String> {
+    let raw =
+        complete_session_once(data, crate::prompts::system::ROOM_MENTION, prompt, images).await?;
+    match crate::parse_model_report(&raw) {
+        Ok(RoomMentionRoute::Reply { text }) if !text.trim().is_empty() => {
+            Ok(RoomMentionRoute::Reply {
+                text: text.trim().to_owned(),
+            })
+        }
+        Ok(task @ RoomMentionRoute::Task { .. }) => Ok(task),
+        _ => Err("会话模型未返回有效的回复或派单决定".into()),
+    }
+}
+
+async fn complete_session_once(
+    data: &Path,
+    system: &str,
+    prompt: &str,
+    images: &[Image],
+) -> Result<String, String> {
     let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
     if let Some(model) = config.model_routing.session.take() {
         config.model = model;
@@ -681,13 +711,31 @@ async fn complete_session_once(data: &Path, system: &str, prompt: &str) -> Resul
     let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
     tokio::time::timeout(timeout, async {
         if config.enable_rig_loop {
-            super::rig_loop::complete_once(data, &config, system, prompt).await
+            use rig_core::message::{ImageMediaType, Message, UserContent};
+            let mut content = vec![UserContent::text(prompt)];
+            content.extend(images.iter().map(|image| {
+                UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
+            }));
+            super::rig_loop::complete_message_once(data, &config, system, Message::User { content })
+                .await
         } else {
+            let content = if images.is_empty() {
+                json!(prompt)
+            } else {
+                let mut parts = vec![json!({"type":"text", "text":prompt})];
+                parts.extend(images.iter().map(|image| {
+                    json!({
+                        "type":"image_url",
+                        "image_url":{"url":format!("data:{};base64,{}", image.mime_type, image.data)}
+                    })
+                }));
+                json!(parts)
+            };
             model_gateway::chat_completion(
                 &config,
                 json!([
                     {"role":"system","content":system},
-                    {"role":"user","content":prompt}
+                    {"role":"user","content":content}
                 ]),
             )
             .await

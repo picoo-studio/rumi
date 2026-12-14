@@ -12,6 +12,7 @@ fn scratch_inner(tag: &str) -> Inner {
     Inner {
         chat_epoch: "test-epoch".into(),
         chat_receipts: HashMap::new(),
+        pending_room_mentions: HashMap::new(),
         token: String::new(),
         clients: HashMap::new(),
         silent: HashSet::new(),
@@ -58,29 +59,13 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
 }
 
 #[test]
-fn mention_addresses_the_registered_executor_and_writes_one_task() {
-    let mut hub = scratch_inner("direct-executor-mention");
-    hub.agents.insert("mock-executor".into());
-    hub.clients.insert("mock-executor".into(), Outbox::new());
-    let id = "chat-v1-test-epoch-1";
-    let send = || ClientMsg::Say {
-        text: "@mock-executor: 合成指令".into(),
-        ask: true,
-        runner: None,
-        id: id.into(),
-    };
-    hub.on_client("smc", send());
-    hub.on_client("smc", send());
-    let job = hub.jobs.values().next().unwrap();
-    assert_eq!(hub.jobs.len(), 1);
-    assert!(!job.chat);
-    assert_eq!(job.text, "合成指令");
-    assert_eq!(job.runner, "mock-executor");
-    let card = crate::ledger::task::load(&hub.data, &job.id).unwrap();
-    assert_eq!(card.runner, "mock-executor");
-    hub.on_client("smc", room_ask("chat-v1-test-epoch-2", "@rumi 普通对话"));
-    assert!(hub.jobs.values().any(|job| job.runner == RUMI && job.chat));
-    for (id, archived) in [("configured", false), ("retired", true)] {
+fn room_mention_picker_lists_only_logical_executor_names() {
+    let mut hub = scratch_inner("room-mention-picker");
+    for name in ["smc", "llm", RUMI] {
+        hub.clients.insert(name.into(), Outbox::new());
+        hub.agents.insert(name.into());
+    }
+    for (id, archived) in [("configured", false), ("retired", true), ("llm", false)] {
         let dir = hub.data.join("executors").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -89,20 +74,203 @@ fn mention_addresses_the_registered_executor_and_writes_one_task() {
         )
         .unwrap();
     }
-    hub.on_client("smc", room_ask("chat-v1-test-epoch-3", "@configured 直接派单"));
-    hub.on_client("smc", room_ask("chat-v1-test-epoch-4", "@retired 不派单"));
-    let queued = hub
-        .jobs
-        .values()
-        .find(|job| job.runner == "configured")
-        .unwrap();
-    assert!(matches!(queued.life, Life::Queued));
-    assert_eq!(
-        hub.runner_host_for_job(queued).as_deref(),
-        Some(HUB_CHAT_HOST)
+    assert!(
+        matches!(hub.presence(), ServerMsg::Presence { agents, peers, backends, .. }
+        if agents == ["configured", "rumi"]
+            && peers.contains(&"smc".into())
+            && backends.iter().any(|backend| backend.name == "smc"))
     );
-    assert!(crate::ledger::task::load(&hub.data, &queued.id).is_some());
-    assert!(!hub.jobs.values().any(|job| job.runner == "retired"));
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-1", "@llm 普通对话"));
+    assert!(hub.jobs.values().any(|job| job.runner == RUMI && job.chat));
+    hub.on_client("smc", room_ask("chat-v1-test-epoch-2", "@retired 不派单"));
+    assert_eq!(hub.jobs.len(), 1);
+    assert!(!hub
+        .room
+        .iter()
+        .any(|entry| matches!(entry, Hist::Msg { text, .. } if text.starts_with("@retired"))));
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[tokio::test]
+async fn room_mention_uses_one_model_turn_for_replies_and_task_handoffs() {
+    verify_room_mention_transport(false).await;
+    verify_room_mention_transport(true).await;
+}
+
+async fn verify_room_mention_transport(rig: bool) {
+    let mut hub = scratch_inner(if rig { "rig-mention" } else { "http-mention" });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let sender = Outbox::new();
+    hub.clients.insert("smc".into(), sender.clone());
+    let dir = hub.data.join("executors/reviewer");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("executor.json"), r#"{"id":"reviewer"}"#).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let key = hub.data.join("test.key");
+    std::fs::write(&key, "mock-key").unwrap();
+    std::fs::write(
+        hub.data.join("llm.json"),
+        json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"session":"session-model"}}).to_string(),
+    )
+    .unwrap();
+    let (requests, mut calls) = mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let (reply, response) = tokio::sync::oneshot::channel::<String>();
+                requests.send((body, reply)).unwrap();
+                axum::Json(json!({
+                    "id":"test","object":"chat.completion","created":1,"model":"session-model",
+                    "choices":[{"index":0,"finish_reason":"stop",
+                        "message":{"role":"assistant","content":response.await.unwrap()}}]
+                }))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let image = Image {
+        mime_type: "image/png".into(),
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==".into(),
+    };
+
+    let cases = [
+        (
+            "能解释这个失败吗？",
+            r#"{"kind":"reply","text":"这是示例错误。"}"#,
+        ),
+        (
+            "照刚才的来",
+            r#"{"kind":"reply","text":"只解释，还是要我修？"}"#,
+        ),
+        ("开始处理", r#"{"kind":"unknown"}"#),
+        ("执行即将清除的请求", r#"{"kind":"task"}"#),
+        ("模拟任务卡保存失败", r#"{"kind":"task"}"#),
+        (
+            "能修好这个失败吗？",
+            r#"{"kind":"task","context":"失败现象见用户图片。"}"#,
+        ),
+    ];
+    let card_dir = hub.data.join("log/task");
+    for (i, (text, answer)) in cases.into_iter().enumerate() {
+        let id = format!("chat-v1-test-epoch-room-{i}");
+        let inline = i == cases.len() - 1;
+        let send = || ClientMsg::Ask {
+            text: if inline {
+                format!("{text} @reviewer")
+            } else {
+                format!("@reviewer {text}")
+            },
+            to: None,
+            runner: Some(if inline { "reviewer" } else { RUMI }.into()),
+            images: vec![image.clone()],
+            id: id.clone(),
+        };
+        hub.on_client("smc", send());
+        hub.on_client("smc", send());
+        let (request, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(request["model"], "session-model");
+        assert!(request
+            .get("tools")
+            .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+        let content = request["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            format!("data:image/png;base64,{}", image.data)
+        );
+        let input: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(input["executor"], "reviewer");
+        assert_eq!(input["message"], text);
+        if i == 1 {
+            assert!(input["recent_room"].to_string().contains("这是示例错误。"));
+        }
+        assert!(hub.jobs.is_empty());
+        assert!(crate::ledger::task::list(&hub.data).is_empty());
+        if i == 3 {
+            hub.clear("smc", None);
+        }
+        if i == 4 {
+            std::fs::write(&card_dir, "not a directory").unwrap();
+        }
+        reply.send(answer.to_owned()).unwrap();
+        hub.on_local_job_event(
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if i < cases.len() - 1 {
+            assert!(hub.jobs.is_empty());
+            assert!(crate::ledger::task::list(&hub.data).is_empty());
+            if i == 3 {
+                assert!(hub.room.is_empty());
+            } else {
+                assert!(
+                    matches!(hub.find_line(&id), Some(Hist::Msg { task_id, .. }) if task_id.is_empty())
+                );
+            }
+            if i <= 1 {
+                let expected: Value = serde_json::from_str(answer).unwrap();
+                assert!(matches!(hub.room.back(),
+                    Some(Hist::Msg { from, text, task_id, .. })
+                    if from == "reviewer" && text == expected["text"].as_str().unwrap() && task_id.is_empty()));
+            }
+            if i == 2 || i == 4 {
+                assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
+                    matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+                        Ok(ServerMsg::Err { message }) if message.contains(if i == 2 { "未派单" } else { "未派发" }))
+                }));
+            }
+            if i == 4 {
+                assert!(super::super::scheduler::load_queue(&hub.data)
+                    .unwrap()
+                    .is_empty());
+                std::fs::remove_file(&card_dir).unwrap();
+            }
+        } else {
+            hub.on_client("smc", send());
+            let job = hub.jobs.values().next().unwrap();
+            assert_eq!(hub.jobs.len(), 1);
+            assert!(!job.chat);
+            assert_eq!(job.runner, "reviewer");
+            assert_eq!(job.images, [image.clone()]);
+            assert_eq!(job.text, text);
+            assert_eq!(job.room_context.as_deref(), Some("失败现象见用户图片。"));
+            let card = crate::ledger::task::load(&hub.data, &job.id).unwrap();
+            assert_eq!(card.runner, "reviewer");
+            assert_eq!(card.original_request, text);
+            assert_eq!(card.dispatch_id, job.dispatch_id);
+            assert_eq!(
+                super::super::scheduler::load_queue(&hub.data)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(hub
+                .room
+                .iter()
+                .any(|entry| matches!(entry, Hist::Msg { id: saved, task_id, .. }
+                if saved == &id && task_id == &card.id)));
+        }
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), calls.recv())
+            .await
+            .is_err()
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[tokio::test]
@@ -113,8 +281,10 @@ async fn registered_executor_missing_adapter_reports_error_without_waiting_for_a
     let dir = hub.data.join("executors/draft");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("executor.json"), r#"{"id":"draft"}"#).unwrap();
-
-    hub.on_client("smc", room_ask("chat-v1-test-epoch-1", "@draft 合成指令"));
+    let mut flags = AskFlags::task(None);
+    flags.task = true;
+    hub.assign_checked("draft", Scope::Room, "smc", None, "合成指令".into(), flags)
+        .unwrap();
     let id = hub.jobs.values().next().unwrap().id.clone();
     hub.launch(&id);
     let (phase, message) = direct_terminal(&mut hub, &mut rx).await;

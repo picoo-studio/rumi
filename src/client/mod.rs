@@ -7,7 +7,7 @@ pub(crate) mod device;
 pub(crate) mod execution;
 pub(crate) mod handshake;
 pub(crate) mod http;
-mod mention;
+pub(crate) mod mention;
 mod run_log;
 pub(crate) mod runner;
 pub(crate) mod send;

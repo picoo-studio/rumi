@@ -83,6 +83,7 @@ impl Inner {
             return name.to_string();
         }
         self.room.clear();
+        self.pending_room_mentions.clear();
         self.clear_dm_history(&who, RUMI);
         for (_, receipt) in self.chat_receipts.values_mut() {
             if matches!(
