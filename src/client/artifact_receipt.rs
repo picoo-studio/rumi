@@ -340,7 +340,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        record_tool_event(&root, job, "执行", "命令", "完成", "copilot").unwrap();
+        record_tool_event(&root, job, "执行", "命令", "完成", "workerone").unwrap();
         receipt.observe("执行", "命令", "完成");
         assert_eq!(
             unsupported_completion(&root, job, "已写入报告"),
@@ -358,7 +358,7 @@ mod tests {
         };
         assert_eq!(observed, target);
         assert_eq!(job_id, job);
-        record_tool_event(&root, &job_id, &action, &observed, &result, "copilot").unwrap();
+        record_tool_event(&root, &job_id, &action, &observed, &result, "workerone").unwrap();
         assert_eq!(unsupported_completion(&root, job, "已写入报告"), None);
         assert_eq!(
             unsupported_completion(&root, "other-job", "已写入报告"),
@@ -429,7 +429,7 @@ mod tests {
             &action,
             &target,
             &result,
-            "chrome-script",
+            "asset-script",
         )
         .unwrap();
         assert_eq!(

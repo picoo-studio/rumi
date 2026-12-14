@@ -3,7 +3,6 @@
 //! 业务模块负责触发条件和数据，只从这里引用固定的模型指令。
 //! 用户文案和运行期自定义职责不在此处维护。
 
-pub(crate) mod aide;
 pub(crate) mod cron;
 pub(crate) mod duty;
 pub(crate) mod review;

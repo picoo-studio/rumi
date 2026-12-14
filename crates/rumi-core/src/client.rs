@@ -1,7 +1,7 @@
 //! Async TCP client for a rumi hub.
 //!
 //! Chat-only callers join with [`Join::chat`]. That sets `agent` and `editor`
-//! to false, so the phone does not register a copilot and does not take the
+//! to false, so the phone does not register a agent and does not take the
 //! workspace. The desktop `rumi --edit` client still owns LLM.
 
 use std::io::{self, ErrorKind};
@@ -21,7 +21,7 @@ const OUT_CAP: usize = 32;
 pub struct Join {
     pub name: String,
     pub token: String,
-    /// Desktop clients set this so the name can be `@`'d as a copilot.
+    /// Desktop clients set this so the name can be `@`'d as a agent.
     /// Phone clients leave it false.
     pub agent: bool,
     /// Workspace owner. Phone clients leave it false.
@@ -38,7 +38,7 @@ pub struct Join {
 }
 
 impl Join {
-    /// Chat only. Does not claim a copilot or the rumi workspace.
+    /// Chat only. Does not claim a agent or the rumi workspace.
     pub fn chat(name: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -123,12 +123,11 @@ impl Client {
             device: join.device,
             client_kind: join.client_kind,
             session: join.session,
-            aide_execution: false,
         })
         .await
     }
 
-    /// Room message. `ask` asks the sender's own copilot when `runner` is empty.
+    /// Room message. `ask` asks the sender's own agent when `runner` is empty.
     /// A phone has none: pass the desktop agent's name through [`Client::say_to`].
     pub async fn say(&self, text: impl Into<String>, ask: bool) -> io::Result<()> {
         self.say_to(text, ask, None).await
@@ -171,7 +170,7 @@ impl Client {
         .await
     }
 
-    /// Room message. `runner` is whose copilot answers. Empty means the sender.
+    /// Room message. `runner` is whose agent answers. Empty means the sender.
     pub async fn say_to(
         &self,
         text: impl Into<String>,

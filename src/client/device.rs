@@ -958,13 +958,7 @@ pub(crate) fn prepare_mcp_config(data: &Path) -> Result<Option<String>, String> 
     }
     let source = std::env::var_os("RUMI_MCP_CONFIG")
         .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join(".copilot/mcp-config.json"))
-                .filter(|path| path.is_file())
-        });
+        .filter(|path| path.is_file());
     if let Some(source) = source.filter(|path| path != &target) {
         let config = read_mcp_config_file(&source)?;
         save_mcp_config(data, &config)?;
@@ -1062,11 +1056,7 @@ pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let managed = home.join(".rumi/mcp.json");
-    if managed.is_file() {
-        return Some(managed);
-    }
-    let legacy = home.join(".copilot/mcp-config.json");
-    legacy.is_file().then_some(legacy)
+    managed.is_file().then_some(managed)
 }
 
 fn normalize_devices(devices: Vec<String>) -> Vec<String> {

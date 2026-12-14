@@ -18,7 +18,10 @@ fn task_checkpoint_round_trips_legacy_card_shape() {
         serde_json::to_value(card).unwrap()["checkpoint"],
         legacy["checkpoint"]
     );
-    for data in [serde_json::json!({}), serde_json::json!({"checkpoint": null})] {
+    for data in [
+        serde_json::json!({}),
+        serde_json::json!({"checkpoint": null}),
+    ] {
         let card: TaskRecord = serde_json::from_value(data).unwrap();
         assert_eq!(card.checkpoint, TaskCheckpoint::default());
     }
@@ -189,9 +192,9 @@ mod completion_claim_guard_tests {
     fn snapshot_progress_does_not_claim_a_write_in_this_turn() {
         let dir = scratch("snapshot");
         let snapshot =
-            "查了本地的会话快照（`tmp/aide_recent_sessions.md`），注意这是快照，不是实时状态：\n\
+            "查了本地的会话快照（`tmp/design_worker_recent_sessions.md`），注意这是快照，不是实时状态：\n\
                         \n**最新活跃会话的进展**（结算页任务书，最后 AI 回复 12-12 11:38）：\n\
-                        - **关键点：源码已落盘但还没提交**——这是待办，卡在 AIDE 侧的提交动作。";
+                        - **关键点：源码已落盘但还没提交**——这是待办，卡在 DESIGN_WORKER 侧的提交动作。";
         let check = |text: &str| unsupported_completion(&dir, "job-snapshot", text);
         assert_eq!(check(snapshot), None);
         assert_eq!(check("快照显示：源码已落盘但还没提交。"), None);
@@ -447,14 +450,20 @@ mod verification_repair_loop_tests {
     #[test]
     fn delivery_keeps_original_output_without_bypassing_other_checks() {
         for (tag, runner, output, extra, expected) in [
-            ("mismatch", "copilot", "bye", None, "fail"),
+            ("mismatch", "workerone", "bye", None, "fail"),
             ("wrong-runner", "rumi", "hi", None, "unverified"),
-            ("mixed", "copilot", "hi", Some("检查变更范围"), "unverified"),
+            (
+                "mixed",
+                "workerone",
+                "hi",
+                Some("检查变更范围"),
+                "unverified",
+            ),
         ] {
             let dir = scratch(tag);
             let id = "1a26939c8f4-1079";
             let mut card = base_card(id);
-            card.acceptance = vec!["Copilot 执行器回执中包含字符串「hi」".into()];
+            card.acceptance = vec!["Workerone 执行器回执中包含字符串「hi」".into()];
             card.acceptance.extend(extra.map(str::to_string));
             save(&dir, &card).unwrap();
             let card = on_job(
@@ -492,7 +501,7 @@ mod verification_repair_loop_tests {
                 &JobEvent {
                     id,
                     dispatch_id: id,
-                    runner: "aide",
+                    runner: "workertwo",
                     phase: "done",
                     kind: "managed_task",
                     result: output,
@@ -635,12 +644,8 @@ mod verification_repair_loop_tests {
         assert_eq!(persisted.delivery_state()["execution_delivered"], id);
         assert_eq!(persisted.delivery_state()["acceptance_passed"], false);
         assert_eq!(persisted.delivery_state()["gate_released"], false);
-        let prompt = crate::ledger::control::resume_prompt(
-            id,
-            "原目标",
-            "补了新证据再交",
-            Some(&persisted),
-        );
+        let prompt =
+            crate::ledger::control::resume_prompt(id, "原目标", "补了新证据再交", Some(&persisted));
         assert!(prompt.contains("甲项") && !prompt.contains("乙项"));
         let fresh = AcceptanceResult {
             evidence: "sample 第二次核对通过".into(),

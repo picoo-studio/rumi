@@ -7,7 +7,6 @@ use serde::Deserialize;
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const OUTBOX_TTL_MS: u64 = 7 * DAY_MS;
-const AIDE_TRANSPORT_TTL_MS: u64 = 30 * DAY_MS;
 const CHAT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
 const SPAWN_STDERR_TTL_MS: u64 = DAY_MS;
@@ -26,7 +25,6 @@ pub(super) struct Summary {
     pub chat_truncated: usize,
     pub jobs_pruned_lines: usize,
     pub task_cleaned: usize,
-    pub aide_transports: usize,
     pub legacy_files: usize,
     pub lane_checkpoints: usize,
 }
@@ -41,7 +39,6 @@ impl Summary {
             + self.chat_truncated
             + self.jobs_pruned_lines
             + self.task_cleaned
-            + self.aide_transports
             + self.legacy_files
             + self.lane_checkpoints
             > 0
@@ -49,7 +46,7 @@ impl Summary {
 
     pub(super) fn describe(&self) -> String {
         format!(
-            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} aide={} legacy={} lane={}",
+            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} legacy={} lane={}",
             self.runtime_dead,
             self.spawn_stderr,
             self.outbox,
@@ -58,7 +55,6 @@ impl Summary {
             self.chat_truncated,
             self.jobs_pruned_lines,
             self.task_cleaned,
-            self.aide_transports,
             self.legacy_files,
             self.lane_checkpoints
         )
@@ -88,8 +84,6 @@ pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     let (task_ids, job_ids) = crate::ledger::task::retention_ids(data);
     summary.jobs_pruned_lines += prune_jobs(data, job_ids)?;
     summary.task_cleaned += cleanup_task_artifacts(data, &task_ids);
-    summary.aide_transports +=
-        cleanup_dir_older_than(data, "aide-transports", now_ms, AIDE_TRANSPORT_TTL_MS);
     summary.lane_checkpoints += cleanup_lane_checkpoints(data, now_ms);
     summary.legacy_files += cleanup_legacy_files(data);
     Ok(summary)
@@ -422,30 +416,6 @@ fn cleanup_task_artifacts(data: &Path, active: &HashSet<String>) -> usize {
             if std::fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
-        }
-    }
-    removed
-}
-
-fn cleanup_dir_older_than(data: &Path, dir: &str, now_ms: u64, ttl_ms: u64) -> usize {
-    let root = data.join(dir);
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let age_ms = modified_ms(&path).map_or(0, |modified| now_ms.saturating_sub(modified));
-        if age_ms < ttl_ms {
-            continue;
-        }
-        let deleted = if path.is_dir() {
-            std::fs::remove_dir_all(&path).is_ok()
-        } else {
-            std::fs::remove_file(&path).is_ok()
-        };
-        if deleted {
-            removed += 1;
         }
     }
     removed

@@ -72,7 +72,7 @@ struct Block {
     replies: Vec<ReplyMark>,
     names: Vec<NameMark>,
     notices: Vec<NoticeMark>,
-    /// 正文里可点的任务号、笔记名、AIDE 会话号（行号相对本段首行）。
+    /// 正文里可点的任务号、笔记名（行号相对本段首行）。
     links: Vec<LinkMark>,
 }
 
@@ -357,7 +357,7 @@ pub(super) struct NameMark {
     pub name: String,
 }
 
-/// 正文里一个可点词条：任务号、笔记全名、AIDE 会话号、网址都走这一条路。
+/// 正文里一个可点词条：任务号、笔记全名、网址都走这一条路。
 #[derive(Clone)]
 pub(super) struct LinkMark {
     pub line: usize,
@@ -1624,7 +1624,7 @@ fn remember_names(marks: &mut Vec<NameMark>, lines: &[Line], origin: usize, chip
     }
 }
 
-/// 整段名字一个热区。`名字 · copilot` 拆成两个，点谁补谁。裁切掉的不单独成区。
+/// 整段名字一个热区。`名字 · assistant` 拆成两个，点谁补谁。裁切掉的不单独成区。
 fn name_chips(label: &str, shown: &str) -> Vec<NameChip> {
     if shown.is_empty() {
         return Vec::new();
@@ -1897,7 +1897,6 @@ impl<'a> RefCheck<'a> {
                     Some((MissingKind::Task, id.to_string(), "（查无此卡）"))
                 }
             }
-            // AIDE sessions can exist without any local task binding.
             _ => None,
         }
     }
@@ -2080,79 +2079,6 @@ mod tests {
             .iter()
             .any(|row| row.contains("/cron resume <名称或 ID>")));
         assert!(rendered.iter().all(|row| !row.contains('`')));
-    }
-
-    #[test]
-    fn aide_chat_shows_readable_reply_and_receipt_without_showing_other_dms() {
-        use super::super::{commands, net_apply};
-        use rumi_core::protocol::{ClientMsg, TAG_AIDE_CHAT};
-
-        let mut ui = ui();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let command = "/aide send SES_123456  @reviewer please check  ";
-        commands::handle_cmd(&mut ui, command, Some(&tx), &mut None);
-        let ClientMsg::Say {
-            text,
-            ask: true,
-            id,
-            ..
-        } = rx.try_recv().unwrap()
-        else {
-            panic!("expected direct AIDE submission");
-        };
-        assert_eq!(text, command);
-        for (id, from, to, text, tag) in [
-            (
-                id,
-                "mac",
-                RUMI,
-                "AIDE 回复 · SES_123456\n  @reviewer please check  ".into(),
-                TAG_AIDE_CHAT,
-            ),
-            ("unrelated".into(), "someone", "mac", "hidden-dm".into(), ""),
-        ] {
-            net_apply::apply_server(
-                &mut ui,
-                ServerMsg::Msg {
-                    id,
-                    scope: Scope::Dm,
-                    from: from.into(),
-                    to: Some(to.into()),
-                    text,
-                    ts: TS,
-                    tag: tag.into(),
-                    task_id: String::new(),
-                },
-            );
-        }
-        net_apply::apply_server(
-            &mut ui,
-            ServerMsg::Prog {
-                job_id: "aide-job".into(),
-                scope: Scope::Dm,
-                asker: "mac".into(),
-                runner: RUMI.into(),
-                to: Some(RUMI.into()),
-                phase: Phase::Done,
-                text: "AIDE receipt probe".into(),
-                ts: TS + 1,
-                gateway_diag: None,
-                details: None,
-                tag: TAG_AIDE_CHAT.into(),
-                task_id: String::new(),
-            },
-        );
-        let rendered = layout(&ui, 100)
-            .blocks
-            .iter()
-            .flat_map(|block| rows(&block.body))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(rendered.contains("AIDE 回复 · SES_123456"));
-        assert!(rendered.contains("@reviewer please check"));
-        assert!(!rendered.contains("/aide send"));
-        assert!(rendered.contains("AIDE receipt probe"));
-        assert!(!rendered.contains("hidden-dm"));
     }
 
     #[test]
@@ -2510,70 +2436,6 @@ mod tests {
         assert!(!text.contains("（查无此卡）"), "存在任务不该报查无：{text}");
         // 防止未来改动把 CARD 从默认任务集中移走，留一个显式断言。
         assert!(ui.tasks.records().iter().any(|task| task.id == CARD));
-    }
-
-    #[test]
-    fn unbound_aide_session_remains_clickable_without_a_missing_marker() {
-        let mut ui = super::super::state::bare("mac");
-        ui.note_links = true;
-        let session = "SES_2129031078013440000";
-        for text in [
-            format!("AIDE 会话 {session} 已处理完成。"),
-            format!("AIDE 会话 `{session}` 已处理完成。"),
-        ] {
-            let rows = paint_body(&ui, &text, Style::default(), 200);
-            assert!(!body_text(&rows).contains("（查无此会话）"));
-            assert!(rows
-                .iter()
-                .flat_map(|row| row.links.iter().flatten())
-                .any(
-                    |link| matches!(link.kind, super::super::dictionary::LinkKind::Session)
-                        && link.target == session
-                ));
-        }
-    }
-
-    #[test]
-    fn existing_session_id_has_no_missing_marker() {
-        let mut ui = super::super::state::bare("mac");
-        let session = "SES_2129031078013440000";
-        super::super::net_apply::apply_server(
-            &mut ui,
-            ServerMsg::Tasks {
-                tasks: vec![serde_json::from_value(serde_json::json!({
-                    "id": "1a24session-9f",
-                    "job_id": "job-session-1",
-                    "scope": "room",
-                    "peer": null,
-                    "from": "mac",
-                    "runner": "mac",
-                    "title": "会话校验",
-                    "status": "running",
-                    "result": "",
-                    "created_ms": 1,
-                    "updated_ms": 2,
-                    "external_links": [{
-                        "kind": "aide",
-                        "ref": session,
-                        "open": format!("https://aide.maxiot.com/?code=ws&sessionId={session}"),
-                        "label": "AIDE 会话"
-                    }]
-                }))
-                .expect("任务")],
-                pool: None,
-            },
-        );
-        let rows = paint_body(
-            &ui,
-            &format!("AIDE 会话 {session} 已处理完成。"),
-            Style::default(),
-            200,
-        );
-        let text = body_text(&rows);
-        assert!(
-            !text.contains("（查无此会话）"),
-            "存在会话不该报查无：{text}"
-        );
     }
 
     fn paint_note_fixture(

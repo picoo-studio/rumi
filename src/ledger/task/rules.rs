@@ -202,6 +202,9 @@ pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String
 pub(crate) fn validate_dispatch_spec(
     spec: &rumi_core::protocol::TaskDispatchSpec,
 ) -> Result<(), String> {
+    if spec.executor.is_some() {
+        return Err(RETIRED_ADAPTER.into());
+    }
     let fields = [
         ("input.reference", &spec.input.reference),
         ("input.version", &spec.input.version),
@@ -514,7 +517,6 @@ pub fn merge_requirement(
         ));
     }
     rec.goal.push_str(&addition);
-    bind_aide_session_ids(&mut rec);
     if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
         rec.acceptance.push(update.acceptance.clone());
     }

@@ -29,9 +29,8 @@
 [外部调用方] ──HTTP 提交──> [Hub (rumi serve)：任务账本、派单、验收、记账、判停]
                                       ↕ 统一任务握手
                              [可插拔执行器]
-                              ├── 用户 / Rumi TUI / Rumi runner
-                              ├── Copilot CLI headless / AIDE / Cron
-                              └── Chrome 脚本 / Figma / DWS
+                              ├── Rumi TUI / Rumi runner
+                              └── 独立进程（可自行调用任意 CLI 或脚本）
 ```
 
 ## 5 分钟跑起来
@@ -42,7 +41,7 @@
 
 | 部件／概念 | 一句话 |
 |---|---|
-| Hub（`rumi serve`） | 单点权威：路由、任务队列、设备注册、AIDE 会话桥 |
+| Hub（`rumi serve`） | 单点权威：路由、任务队列、设备注册 |
 | 桌面端（`rumi --edit`） | 可编辑的 Rumi TUI，可作为执行器接单 |
 | Runner（`rumi runner`） | 无界面执行端，同机多端只一个持执行权 |
 | 可插拔执行器 | 按能力接单；Rumi TUI、Rumi runner 与外部执行器都走同一套任务握手 |
@@ -65,7 +64,7 @@
 
 | 你想做什么 | 去哪 |
 |---|---|
-| 把配置配对（`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime`／`aide`） | `docs/GETTING-STARTED.md` §三、配置示例 |
+| 把配置配对（`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime`） | `docs/GETTING-STARTED.md` §三、配置示例 |
 | 跑不起来、报错对不上 | `docs/GETTING-STARTED.md` §二、§五 FAQ |
 | 弄清 `~/.rumi` 里都是什么、哪个能删、占了多大 | `docs/MAINTENANCE.md` |
 | 改代码 | [开发入口](AGENTS.md) |
@@ -80,9 +79,9 @@
 
 ## 数据目录
 
-默认 `~/.rumi/`：合并配置 `rumi.config.json` 装 `permissions`／`prefer_hub`／`notify`／`aide`／`runtime` 五节（`src/config.rs:31-38`），口令与密钥在 `rumi.key`，另有 `mcp.json`（**刻意不并**，整份当字符串转发给 hub 与 llm 二进制，`src/config.rs:6`）、`hub.token`、`notes/`（笔记与长期规则）、`log/`（任务、聊天、轮次日志）。
+默认 `~/.rumi/`：合并配置 `rumi.config.json` 装 `permissions`／`prefer_hub`／`notify`／`runtime` 四节（`src/config.rs:31-38`），口令与密钥在 `rumi.key`，另有 `mcp.json`（**刻意不并**，整份当字符串转发给 hub 与 llm 二进制，`src/config.rs:6`）、`hub.token`、`notes/`（笔记与长期规则）、`log/`（任务、聊天、轮次日志）。
 
-早期的 `aide.json`／`notify.json`／`permissions.json` 已并入 `rumi.config.json`，旧文件只在缺对应节时兜底；`rumi config migrate` 一次性搬迁，旧文件改名 `.bak` 保留。每个目录能不能删、本机实测占多少，见 `docs/MAINTENANCE.md`。
+早期的 `notify.json`／`permissions.json` 已并入 `rumi.config.json`，旧文件只在缺对应节时兜底；`rumi config migrate` 一次性搬迁，旧文件改名 `.bak` 保留。每个目录能不能删、本机实测占多少，见 `docs/MAINTENANCE.md`。
 
 ## 开发
 

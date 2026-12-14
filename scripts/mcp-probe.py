@@ -7,7 +7,7 @@ mcp-configs.json[<device>]（值是 JSON 内容，不是路径）；工具名以
 
 用法：
   scripts/mcp-probe.py                     # 逐层核 mcp.json 里全部 server（device=mac）
-  scripts/mcp-probe.py dingtalk-ai-table   # 只核一个
+  scripts/mcp-probe.py document-server   # 只核一个
   scripts/mcp-probe.py --device smc        # 换设备看 hub 下发的那份配置
   scripts/mcp-probe.py --json
 退出码：0 全部三层过；1 有 server 在某层断；2 用法错。

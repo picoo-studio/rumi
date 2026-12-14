@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use rig_agent::completion::PromptError;
 use rig_agent::AgentBuilder;
-use rig_core::message::ToolName;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::tool::DynamicTool;
 use serde_json::json;
@@ -232,7 +231,6 @@ pub(crate) async fn run(
 
     let core_tools = crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools.clone());
-    let mind_hint = tool_face.mind_document_hint(&opts.prompt, rmcp.mind_read_tool.as_ref());
 
     let mut overflowed = false;
     loop {
@@ -240,9 +238,6 @@ pub(crate) async fn run(
         let (tools, deferred) = tool_face.split();
         let tools_blob = compose_tools_blob(&tools);
         let mut preamble = system_prompt(config, opts);
-        if let Some(hint) = &mind_hint {
-            preamble.push_str(hint);
-        }
         preamble.push_str(&deferred_tools_block(&deferred));
         let handoff_batch = matches!(opts.kind, "chat" | "foreground").then(|| {
             Arc::new(std::sync::Mutex::new(
@@ -444,19 +439,6 @@ impl ToolFace {
         Self { core, mcp, active }
     }
 
-    fn mind_document_hint(&mut self, prompt: &str, reader: Option<&ToolName>) -> Option<String> {
-        let reader = reader.filter(|name| self.mcp.iter().any(|tool| tool.name() == *name))?;
-        let ids: BTreeSet<String> = crate::links::urls(prompt)
-            .filter_map(|url| crate::links::mind_document_id(&url).map(str::to_owned))
-            .collect();
-        if ids.is_empty() {
-            return None;
-        }
-        self.active.insert(reader.to_string());
-        let ids = ids.into_iter().collect::<Vec<_>>().join("、");
-        Some(crate::prompts::runtime::mind_document_hint(reader, &ids))
-    }
-
     /// 这一轮下发的工具，以及被压成名字清单的 MCP 工具名。
     fn split(&self) -> (Vec<DynamicTool>, Vec<String>) {
         let mut tools = self.core.clone();
@@ -517,7 +499,9 @@ fn handle_unknown_tool_call(
     if !exists_in_system {
         return Some(crate::prompts::runtime::missing_tool_feedback(tool_name));
     }
-    Some(crate::prompts::runtime::unavailable_tool_feedback(tool_name))
+    Some(crate::prompts::runtime::unavailable_tool_feedback(
+        tool_name,
+    ))
 }
 
 fn load_key(key_file: &str) -> Result<String, String> {
@@ -573,18 +557,11 @@ fn trim_trailing_slash(mut url: Url) -> Url {
 mod tests {
     use super::*;
     use crate::prompts::system::{compose_prompt, duty_body_in, PREAMBLE_LINE};
+    use rig_core::message::ToolName;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    const MIND_DOC_ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
-
-    fn mock_mcp_tool(name: &str) -> DynamicTool {
-        DynamicTool::new(ToolName::new(name).unwrap(), "", json!({}), |_| {
-            Box::pin(async { Ok(rig_core::tool::ToolOutput::text("")) })
-        })
-    }
 
     #[tokio::test]
     async fn successful_handoff_records_create_evidence_and_stops_before_another_model_request() {
@@ -759,45 +736,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mind_link_advertises_only_the_loaded_reader() {
-        let reader = mock_mcp_tool("published_mind_reader");
-        let name = reader.name().clone();
-        let mut mcp = vec![reader];
-        mcp.extend((1..DEFER_MCP_TOOLS_MIN).map(|i| mock_mcp_tool(&format!("other_{i}"))));
-        let mut face = ToolFace::new(Vec::new(), mcp);
-        let prompt =
-            format!("读一下 （https://mind.maxiot-inc.com/docs/{MIND_DOC_ID}/?from=chat）。");
-
-        assert!(face.split().0.is_empty());
-        let hint = face.mind_document_hint(&prompt, Some(&name)).unwrap();
-        assert!(hint.contains(&format!("`{name}`")));
-        assert!(hint.contains("`resourceId`"));
-        assert!(hint.contains(MIND_DOC_ID));
-        let (active, deferred) = face.split();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].name(), &name);
-        assert_eq!(deferred.len(), DEFER_MCP_TOOLS_MIN - 1);
-    }
-
-    #[test]
-    fn mind_hint_ignores_invalid_links_and_unavailable_readers() {
-        let reader = mock_mcp_tool("get_document");
-        let name = reader.name().clone();
-        let mut face = ToolFace::new(Vec::new(), vec![reader]);
-        let valid = format!("https://mind.maxiot-inc.com/docs/{MIND_DOC_ID}");
-        for invalid in [
-            format!("https://mind.maxiot-inc.com.evil.example/docs/{MIND_DOC_ID}"),
-            format!("{valid}/edit"),
-            "https://mind.maxiot-inc.com/docs/not-a-uuid".into(),
-        ] {
-            assert!(face.mind_document_hint(&invalid, Some(&name)).is_none());
-        }
-        assert!(face.mind_document_hint(&valid, None).is_none());
-        let mut no_tools = ToolFace::new(Vec::new(), Vec::new());
-        assert!(no_tools.mind_document_hint(&valid, Some(&name)).is_none());
-    }
-
     fn temp_notes(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
@@ -816,14 +754,20 @@ mod tests {
     #[test]
     fn preamble_puts_duty_first_and_narrows_rules_by_scope() {
         let notes = temp_notes("preamble");
-        write_rule(&notes, "R-Copilot-改代码.md", "worktrees 改代码");
+        write_rule(&notes, "R-Workerone-改代码.md", "worktrees 改代码");
         write_rule(&notes, "R-Runner-回报.md", "回报格式");
         let config = ChatConfig::default();
-        let text = compose_prompt(&notes, &config, "duty 正文：代码执行器", "copilot", "rumi");
+        let text = compose_prompt(
+            &notes,
+            &config,
+            "duty 正文：代码执行器",
+            "workerone",
+            "rumi",
+        );
         assert!(text.starts_with(PREAMBLE_LINE), "首条仍是人格句");
         let duty_at = text.find("duty 正文：代码执行器").expect("duty 进开场");
-        let copilot_at = text.find("worktrees 改代码").expect("本执行器的规则进开场");
-        assert!(duty_at < copilot_at, "顺序 duty → 规则块");
+        let code_worker_at = text.find("worktrees 改代码").expect("本执行器的规则进开场");
+        assert!(duty_at < code_worker_at, "顺序 duty → 规则块");
         assert!(
             !text.contains("回报格式"),
             "别的执行器的规则不进这张卡的开场：{text}"
@@ -847,7 +791,7 @@ mod tests {
         opts.duty = "job 带来的 duty".into();
         assert_eq!(duty_body_in(Some(&data), &opts), "job 带来的 duty");
         opts.duty.clear();
-        opts.runner = "*/test-device/copilot".into();
+        opts.runner = "*/test-device/workerone".into();
         assert!(duty_body_in(Some(&data), &opts).is_empty());
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -855,10 +799,10 @@ mod tests {
     #[test]
     fn empty_scope_uses_executor_unless_runtime_overrides_it() {
         let notes = temp_notes("scope-empty");
-        write_rule(&notes, "R-Copilot-改代码.md", "worktrees 改代码");
+        write_rule(&notes, "R-Workerone-改代码.md", "worktrees 改代码");
         write_rule(&notes, "R-Runner-回报.md", "回报格式");
         write_rule(&notes, "R-未分类.md", "未分类正文");
-        let executor = crate::prompts::system::executor_scope("*/test-device/copilot");
+        let executor = crate::prompts::system::executor_scope("*/test-device/workerone");
         let config = ChatConfig::default();
         let native = compose_prompt(&notes, &config, "duty 正文", "", &executor);
         assert!(native.contains("worktrees 改代码"));
@@ -872,7 +816,7 @@ mod tests {
         let fallback = compose_prompt(&notes, &config, "duty 正文", "", &executor);
         assert!(fallback.contains("回报格式"));
         assert!(!fallback.contains("worktrees 改代码"));
-        let explicit = compose_prompt(&notes, &config, "duty 正文", "copilot", &executor);
+        let explicit = compose_prompt(&notes, &config, "duty 正文", "workerone", &executor);
         assert!(explicit.contains("worktrees 改代码"));
         assert!(!explicit.contains("回报格式"));
         let _ = std::fs::remove_dir_all(&notes);

@@ -670,7 +670,7 @@ fn append_inline_code(
     let text = strip_emoji(text, false);
     let style = inline_code_style(ui, base);
     let pad = !matches!(ui.palette.code_bg, Color::Reset);
-    // 反引号里正好是笔记全名、任务号或 AIDE 会话号：整段挂链接，点了直接跳，不经过模型。
+    // 反引号里正好是笔记全名或任务号：整段挂链接，点了直接跳，不经过模型。
     // 名字只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
     let target = if note_links {
         let trimmed = text.trim();
@@ -685,14 +685,6 @@ fn append_inline_code(
                     .filter(|(end, _)| *end == trimmed.len())
                     .map(|(_, id)| DictLink {
                         kind: LinkKind::Task,
-                        target: id.to_string(),
-                    })
-            })
-            .or_else(|| {
-                session_id_at(trimmed, 0)
-                    .filter(|(end, _)| *end == trimmed.len())
-                    .map(|(_, id)| DictLink {
-                        kind: LinkKind::Session,
                         target: id.to_string(),
                     })
             })
@@ -788,39 +780,6 @@ pub(super) fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
     Some((i, &text[at..i]))
 }
 
-/// AIDE 会话号形态（如 `SES_2129031078013440000`）：`SES_` 后 6–32 位数字，两侧非词字符。
-/// 与任务号同一套边界规则，`SI261124-0076157`、`SES_12` 一类不会误认。
-pub(super) fn session_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
-    const PREFIX: &str = "SES_";
-    if at >= text.len() || !text.is_char_boundary(at) || !text[at..].starts_with(PREFIX) {
-        return None;
-    }
-    if text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let head = at + PREFIX.len();
-    let mut i = head;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    let digits = i - head;
-    if !(6..=32).contains(&digits) {
-        return None;
-    }
-    if bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    {
-        return None;
-    }
-    Some((i, &text[at..i]))
-}
-
 fn is_ref_word(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-')
 }
@@ -850,7 +809,6 @@ pub(super) fn note_name_at(text: &str, at: usize) -> Option<(usize, &str)> {
 }
 
 /// 裸网址形态：以 http:// 或 https:// 起头，到空白或非 ASCII 字符止，尾部标点剪掉。
-/// 只给任务详情与正文里的 AIDE 跳转行用，不做协议校验，点开交给浏览器。
 fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
     if at >= text.len() || !text.is_char_boundary(at) {
         return None;
@@ -921,17 +879,6 @@ pub(super) fn linked_plain_spans(
                         end,
                         DictLink {
                             kind: LinkKind::Task,
-                            target: id.to_string(),
-                        },
-                    )
-                })
-            })
-            .or_else(|| {
-                session_id_at(text, i).map(|(end, id)| {
-                    (
-                        end,
-                        DictLink {
-                            kind: LinkKind::Session,
                             target: id.to_string(),
                         },
                     )
@@ -1036,21 +983,6 @@ fn paint_inline(
                     Span::styled(text[i..end].to_string(), term_style),
                     Some(DictLink {
                         kind: LinkKind::Task,
-                        target: id.to_string(),
-                    }),
-                ));
-                i = end;
-                plain = end;
-                continue;
-            }
-            if let Some((end, id)) = session_id_at(text, i) {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                spans.push((
-                    Span::styled(text[i..end].to_string(), term_style),
-                    Some(DictLink {
-                        kind: LinkKind::Session,
                         target: id.to_string(),
                     }),
                 ));
@@ -1192,17 +1124,6 @@ fn dict_link_from_dest(dest: &str) -> Option<DictLink> {
         }
         return Some(DictLink {
             kind: LinkKind::Task,
-            target: id.to_string(),
-        });
-    }
-    if let Some(id) = value.strip_prefix("rumi-session:") {
-        let id = id.replace("%20", " ");
-        let id = id.trim();
-        if id.is_empty() {
-            return None;
-        }
-        return Some(DictLink {
-            kind: LinkKind::Session,
             target: id.to_string(),
         });
     }
@@ -1587,8 +1508,6 @@ fn is_emoji_base(ch: char) -> bool {
 mod tests {
     use super::*;
 
-    const SESSION: &str = "SES_2129031078013440000";
-
     #[test]
     fn note_names_are_complete_tokens() {
         for name in ["R-Rumi-任务卡", "P-项目2.md", "A-build-2", "Archive-记录"] {
@@ -1599,86 +1518,5 @@ mod tests {
         assert_eq!(note_name_at("wordR-任务卡", 4), None);
         assert_eq!(note_name_at("R-任务卡_extra", 0), None);
         assert_eq!(note_name_at("R-.md", 0), None);
-    }
-
-    fn test_ui() -> UiState {
-        let mut ui = super::super::state::bare("mac");
-        ui.note_links = true;
-        ui
-    }
-
-    fn render(text: &str) -> Vec<MdLine> {
-        paint_markdown_with(&test_ui(), text, Style::default(), 200, true)
-    }
-
-    /// 正文里所有 AIDE 会话链接目标，按出现顺序。
-    fn sessions(text: &str) -> Vec<String> {
-        render(text)
-            .into_iter()
-            .flat_map(|line| line.links)
-            .flatten()
-            .filter(|link| matches!(link.kind, LinkKind::Session))
-            .map(|link| link.target)
-            .collect()
-    }
-
-    /// 可见字（去掉代码底色垫的空白）的样式序列，用来核对底色没被链接改动。
-    fn visible_styles(lines: &[MdLine]) -> Vec<Style> {
-        lines
-            .iter()
-            .flat_map(|line| {
-                line.spans
-                    .iter()
-                    .filter(|span| !span.content.trim().is_empty())
-                    .map(|span| span.style)
-            })
-            .collect()
-    }
-
-    /// 反引号里的会话号整段命中就挂 Session 链接，与裸文同一口径。
-    #[test]
-    fn inline_code_session_id_becomes_link() {
-        assert_eq!(
-            sessions(&format!("看 `{SESSION}` 这条")),
-            vec![SESSION.to_string()]
-        );
-        assert_eq!(
-            sessions(&format!("看 {SESSION} 这条")),
-            vec![SESSION.to_string()],
-            "裸文照旧可点"
-        );
-    }
-
-    /// 字数不够、带前缀、尾巴多字的都不挂：整段命中才算会话号。
-    #[test]
-    fn inline_code_session_id_needs_full_match() {
-        for text in [
-            "`SES_12`",
-            "`XSES_2129031078013440000`",
-            "`SES_2129031078013440000x`",
-            "`SES_`",
-            "`rumi aide show SES_2129031078013440000`",
-        ] {
-            assert!(sessions(text).is_empty(), "{text} 不该挂链接");
-        }
-    }
-
-    /// 挂上链接后还是代码形态：字色与底色跟同样的普通反引号片段逐项相同。
-    #[test]
-    fn inline_code_session_link_keeps_code_style() {
-        let linked = render(&format!("`{SESSION}`"));
-        let plain = render("`SES_12`");
-        assert!(
-            !visible_styles(&plain).is_empty(),
-            "普通反引号片段有可见字，比对不是空对空"
-        );
-        assert_eq!(visible_styles(&linked), visible_styles(&plain));
-        let linked_session = linked.iter().any(|line| {
-            line.links
-                .iter()
-                .flatten()
-                .any(|link| matches!(link.kind, LinkKind::Session))
-        });
-        assert!(linked_session, "整段挂上 Session 链接");
     }
 }

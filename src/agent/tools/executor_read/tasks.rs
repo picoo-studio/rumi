@@ -18,8 +18,6 @@ pub(crate) struct ExecutorTask {
     pub(crate) title: String,
     pub(crate) executor: String,
     pub(crate) runner: String,
-    #[serde(skip)]
-    pub(crate) session_id: String,
 }
 
 pub(super) async fn list(

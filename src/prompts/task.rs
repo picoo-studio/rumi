@@ -37,7 +37,11 @@ pub(crate) fn llm_prompt_for(scope: Scope, asker: &str, text: &str, transcript: 
     out
 }
 
-pub(crate) fn task_acceptance_assemble(base: &str, brief: &serde_json::Value, has_dispatch: bool) -> String {
+pub(crate) fn task_acceptance_assemble(
+    base: &str,
+    brief: &serde_json::Value,
+    has_dispatch: bool,
+) -> String {
     let instruction = if brief["dispatch"]["output"]["reference"]
         .as_str()
         .is_some_and(|reference| reference.starts_with("ledger:"))
@@ -63,7 +67,10 @@ pub(crate) fn resume_prompt(goal: &str, last: &str) -> String {
     text
 }
 
-pub(crate) fn append_verification_return_reference(text: &mut String, reference: &serde_json::Value) {
+pub(crate) fn append_verification_return_reference(
+    text: &mut String,
+    reference: &serde_json::Value,
+) {
     text.push_str(&format!("\n\n验收退回引用：{reference}"));
 }
 
@@ -73,18 +80,6 @@ pub(crate) fn append_reopen_checks_reference(text: &mut String, reference: &serd
 
 pub(crate) fn continue_request_prompt(previous: &str, text: &str) -> String {
     format!("上一轮结论：\n{previous}\n\n用户这句：\n{text}")
-}
-
-pub(crate) fn native_aide_card_prompt(
-    asked: &str,
-    input: &serde_json::Value,
-    output_reference: &serde_json::Value,
-    output_subject: &serde_json::Value,
-    acceptance: &serde_json::Value,
-) -> String {
-    format!(
-        "{asked}\n\n输入坐标与版本：{input}\n交付坐标：{output_reference}\n交付对象：{output_subject}\n验收项：{acceptance}\n逐项返回实际产物坐标和可回读证据，由 Rumi 验收；不要宣告结案。"
-    )
 }
 
 pub(crate) fn assemble_with_task_state(base: &str, state: &str) -> String {

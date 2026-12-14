@@ -13,19 +13,17 @@ use rig_rmcp::rmcp::{RoleClient, ServiceExt};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::Deserialize;
 
-use crate::security::perm::{self, PermissionPolicy, Policy};
+use crate::security::perm::{PermissionPolicy, Policy};
 
 type CatalogCache = tokio::sync::Mutex<HashMap<(String, ServerConfig), Catalog>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
-const MIND_READ_TOOL: &str = "get_document";
 
 #[derive(Clone, Default)]
 pub(crate) struct Loaded {
     pub(crate) tools: Vec<DynamicTool>,
     pub(crate) warnings: Vec<String>,
-    pub(crate) mind_read_tool: Option<ToolName>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,15 +63,6 @@ impl ServerConfig {
         self.command
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-    }
-
-    fn serves_mind(&self) -> bool {
-        self.stdio_command().is_none()
-            && self
-                .url
-                .as_deref()
-                .and_then(|url| reqwest::Url::parse(url).ok())
-                .is_some_and(|url| crate::links::is_mind_endpoint(&url))
     }
 
     fn is_disabled(&self) -> bool {
@@ -199,10 +188,8 @@ impl Loaded {
         used_names: &mut HashSet<String>,
         tools: Vec<McpTool>,
     ) {
-        let serves_mind = cfg.serves_mind();
         let patterns = cfg.tools.as_deref().unwrap_or_default();
         let mut matched = vec![false; patterns.len()];
-        let mut mind_read_tool = None;
         for mut tool in tools {
             let mcp_name = tool.definition().name.clone();
             if let Some(hit) = patterns
@@ -214,9 +201,7 @@ impl Loaded {
                 continue;
             }
             let key = format!("mcp/{server}/{mcp_name}");
-            if perm::legacy_aide_mcp_tool(&mcp_name).is_some()
-                || !policy.allow("mcp") && !policy.allow(&key)
-            {
+            if !policy.allow("mcp") && !policy.allow(&key) {
                 continue;
             }
             if ToolName::new(tool.name().to_string()).is_err() {
@@ -242,9 +227,6 @@ impl Loaded {
             };
             let dyn_name = dynamic.name().to_string();
             if used_names.insert(dyn_name) {
-                if serves_mind && mcp_name == MIND_READ_TOOL {
-                    mind_read_tool = Some(dynamic.name().clone());
-                }
                 self.tools.push(dynamic);
             }
         }
@@ -256,9 +238,6 @@ impl Loaded {
                     ));
                 }
             }
-        }
-        if self.mind_read_tool.is_none() {
-            self.mind_read_tool = mind_read_tool;
         }
     }
 }

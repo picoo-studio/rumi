@@ -184,7 +184,7 @@ pub struct Watch {
     pub task_ids: Vec<String>,
     pub notes: Vec<String>,
     pub output_notes: Vec<String>,
-    /// Full inspection interval for sources Hub cannot observe (for example MR/AIDE); 0 disables it.
+    /// Full inspection interval for sources Hub cannot observe (for example merge requests); 0 disables it.
     pub recheck_minutes: u32,
 }
 

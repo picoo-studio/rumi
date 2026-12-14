@@ -56,17 +56,7 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     {
         // A stale hub snapshot must not undo a CLI correction or completed model filing.
         rec.filing = previous.filing;
-        rec.aide_execution_session = previous.aide_execution_session;
-        let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
-        for session in incoming {
-            if !rec
-                .aide_sessions
-                .iter()
-                .any(|current| current.session_id == session.session_id)
-            {
-                rec.aide_sessions.push(session);
-            }
-        }
+        rec.historical_fields = previous.historical_fields;
         let incoming_links = std::mem::take(&mut rec.external_links);
         rec.external_links = previous.external_links;
         for link in incoming_links {
@@ -103,150 +93,6 @@ pub(crate) fn note_receipt_review(
     save_snapshot(data, record)
 }
 
-pub(crate) fn bind_aide(
-    data: &Path,
-    id: &str,
-    sessions: &[crate::integrations::aide::AideSession],
-) -> std::io::Result<()> {
-    let workflow = aide_workflow(data, id)?;
-    let mut records =
-        std::collections::BTreeMap::<String, Vec<&crate::integrations::aide::AideSession>>::new();
-    for session in sessions {
-        if session.session_id.trim().is_empty() || session.session_id.chars().any(char::is_control)
-        {
-            return Err(std::io::Error::other("AIDE 会话 id 不能为空"));
-        }
-        let owner = aide_owner(data, &session.session_id)?;
-        if owner
-            .as_ref()
-            .is_some_and(|owner| !workflow.iter().any(|record| &record.id == owner))
-        {
-            return Err(std::io::Error::other(
-                "AIDE 会话已属于其他任务工作流，不能跨任务绑定",
-            ));
-        }
-        let owner = owner.unwrap_or_else(|| id.to_string());
-        records.entry(id.into()).or_default().push(session);
-        if owner != id {
-            records.entry(owner).or_default().push(session);
-        }
-    }
-    for (target, sessions) in records {
-        let _lock = snapshot_lock(data, &target)?;
-        let mut current = ledger::cache::fresh_record(data, &target)
-            .unwrap_or_else(|| load_disk(data, &target))
-            .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{target}")))?;
-        for session in sessions {
-            crate::integrations::aide::task_session::merge(
-                &mut current.aide_sessions,
-                session.clone(),
-            );
-        }
-        save_snapshot(data, current)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn bind_aide_execution(data: &Path, id: &str, session_id: &str) -> std::io::Result<()> {
-    if session_id.is_empty()
-        || session_id.contains(|ch: char| ch.is_whitespace() || ch.is_control())
-        || session_id.contains("://")
-    {
-        return Err(std::io::Error::other("AIDE 执行会话 ID 不合法"));
-    }
-    let _lock = snapshot_lock(data, id)?;
-    let mut record = ledger::cache::fresh_record(data, id)
-        .unwrap_or_else(|| load_disk(data, id))
-        .ok_or_else(|| std::io::Error::other("任务不存在"))?;
-    if aide_owner(data, session_id)?.is_some_and(|owner| owner != id) {
-        return Err(std::io::Error::other("AIDE 执行会话已属于其他任务"));
-    }
-    record.aide_execution_session = session_id.into();
-    crate::integrations::aide::task_session::merge(
-        &mut record.aide_sessions,
-        crate::integrations::aide::AideSession {
-            session_id: session_id.into(),
-            conclusion: String::new(),
-            document_paths: Vec::new(),
-        },
-    );
-    maybe_push_external_link(
-        &mut record.external_links,
-        rumi_core::protocol::TaskExternalLink {
-            kind: "aide".into(),
-            r#ref: session_id.into(),
-            open: format!("rumi aide show {session_id} --since 0"),
-            label: "AIDE 会话".into(),
-        },
-    );
-    save_snapshot(data, record)
-}
-
-pub(crate) fn runs_on_aide(record: &TaskRecord) -> bool {
-    record.dispatch_spec.as_ref().and_then(|spec| spec.executor)
-        == Some(rumi_core::protocol::TaskExecutor::LegacySession)
-}
-
-fn aide_workflow(data: &Path, task: &str) -> std::io::Result<Vec<TaskRecord>> {
-    let mut records = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut current = task.to_string();
-    while !current.is_empty() {
-        if !seen.insert(current.clone()) {
-            return Err(std::io::Error::other("AIDE 工作流 parent_task 存在循环"));
-        }
-        let record = load(data, &current)
-            .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{current}")))?;
-        current = record.parent_task.clone();
-        records.push(record);
-    }
-    Ok(records)
-}
-
-/// 若该 AIDE 会话已挂到某个任务，返回任务 id。
-pub(crate) fn aide_bound_task(data: &Path, session_id: &str) -> Result<Option<String>, String> {
-    aide_owner(data, session_id).map_err(|error| error.to_string())
-}
-
-fn aide_owner(data: &Path, session_id: &str) -> std::io::Result<Option<String>> {
-    let records: Vec<_> = list(data)
-        .into_iter()
-        .filter(|record| {
-            record
-                .aide_sessions
-                .iter()
-                .any(|session| session.session_id == session_id)
-        })
-        .collect();
-    if records.is_empty() {
-        return Ok(None);
-    }
-    let mut owners = Vec::new();
-    for candidate in &records {
-        let mut depth = None;
-        let mut owns_all = true;
-        for record in &records {
-            let workflow = aide_workflow(data, &record.id)?;
-            if !workflow.iter().any(|ancestor| ancestor.id == candidate.id) {
-                owns_all = false;
-                break;
-            }
-            if record.id == candidate.id {
-                depth = Some(workflow.len());
-            }
-        }
-        if owns_all {
-            owners.push((depth.unwrap_or(usize::MAX), candidate.id.clone()));
-        }
-    }
-    owners.sort_by_key(|(depth, _)| *depth);
-    owners
-        .into_iter()
-        .next()
-        .map(|(_, owner)| Some(owner))
-        .ok_or_else(|| std::io::Error::other("AIDE 会话存在冲突或无归属历史"))
-}
-
 pub(crate) fn add_external_link(
     data: &Path,
     id: &str,
@@ -258,88 +104,6 @@ pub(crate) fn add_external_link(
         .ok_or_else(|| std::io::Error::other("任务不存在"))?;
     maybe_push_external_link(&mut rec.external_links, link);
     save_snapshot(data, rec)
-}
-
-/// 卡面提示：结论来自会话，前因看链接。不搬对话原文，只多这一句。
-pub(crate) const SESSION_ORIGIN_NOTE: &str = "本卡结论来自会话，前因见链接";
-
-/// 「正文短」的上限：过了这个字数，卡面自己交代了事情，不再补链接。
-const CONTEXT_MAX_CHARS: usize = 48;
-
-/// 指代词：卡面只有一句结论时，前因都落在这些词后面。
-const CONTEXT_PRONOUNS: [&str; 14] = [
-    "这个",
-    "那个",
-    "这件",
-    "那件",
-    "这条",
-    "那条",
-    "这句",
-    "那句",
-    "上面",
-    "刚才",
-    "前面",
-    "上一条",
-    "照旧",
-    "按这个",
-];
-
-/// 自述背景的标记：卡面已经写了缘起或验收，就不算缺上下文。
-const CONTEXT_BACKGROUND: [&str; 8] = [
-    "背景",
-    "原因",
-    "缘起",
-    "验收",
-    "落点",
-    "路径",
-    "目标",
-    "问题：",
-];
-
-/// 改派前判定：卡面正文是不是只有一句靠对话解释的结论。
-///
-/// 只认三条同时成立：正文短（单段、不超过 [`CONTEXT_MAX_CHARS`] 字）、含指代词、
-/// 没写背景。缺一条都不补——宁可让接手方追问，也不拿猜测改写任务正文。
-pub(crate) fn context_driven_goal(goal: &str) -> bool {
-    let text = goal.trim();
-    if text.is_empty() || text.chars().count() > CONTEXT_MAX_CHARS {
-        return false;
-    }
-    if text.lines().filter(|line| !line.trim().is_empty()).count() > 1 {
-        return false;
-    }
-    if CONTEXT_BACKGROUND.iter().any(|mark| text.contains(mark)) {
-        return false;
-    }
-    CONTEXT_PRONOUNS.iter().any(|mark| text.contains(mark))
-}
-
-/// 上下文驱动的卡：把卡上已绑定的当前会话挂成链接，卡面补一句提示。
-///
-/// 返回挂上的 session_id；卡面信息充实、卡上没有会话、或已经补过时返回 `None`。
-/// 只写链接与一句话，不写入对话原文，也不改写任务本身的要求。
-pub(crate) fn attach_session_origin(rec: &mut TaskRecord) -> Option<String> {
-    if rec.goal.contains(SESSION_ORIGIN_NOTE) || !context_driven_goal(&rec.goal) {
-        return None;
-    }
-    let session = rec
-        .aide_sessions
-        .iter()
-        .rev()
-        .map(|session| session.session_id.trim())
-        .find(|id| !id.is_empty())?
-        .to_string();
-    maybe_push_external_link(
-        &mut rec.external_links,
-        rumi_core::protocol::TaskExternalLink {
-            kind: "aide".into(),
-            r#ref: session.clone(),
-            open: format!("rumi aide show {session} --since 0"),
-            label: "AIDE 会话".into(),
-        },
-    );
-    rec.goal = format!("{}\n\n{}", rec.goal.trim_end(), SESSION_ORIGIN_NOTE);
-    Some(session)
 }
 
 /// 笔记改名/合并后同步任务卡上的 `kind=note` 链接，免得旧名留在卡上变成死链。
@@ -490,10 +254,6 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
             ledger::filing::append(data, &rec.id, filing)?;
         }
     }
-    crate::integrations::aide::task_session::checkpoint(
-        &mut rec.checkpoint.evidence,
-        &rec.aide_sessions,
-    );
     ledger::step_summary::normalize_steps(&mut rec.steps);
     spill_events(data, &mut rec);
     sync_auto_archive(&mut rec);

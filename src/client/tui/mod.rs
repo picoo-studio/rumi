@@ -591,7 +591,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            CopilotLoc {
+                            RunnerLoc {
                                 bin: &bin,
                                 cwd: &cwd,
                             },
@@ -607,7 +607,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            CopilotLoc {
+                            RunnerLoc {
                                 bin: &bin,
                                 cwd: &cwd,
                             },
@@ -948,7 +948,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         &mut queue,
                         net_tx.as_ref(),
                         &tx,
-                        CopilotLoc {
+                        RunnerLoc {
                             bin: &bin,
                             cwd: &cwd,
                         },
@@ -966,7 +966,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     &mut queue,
                     net_tx.as_ref(),
                     &tx,
-                    CopilotLoc {
+                    RunnerLoc {
                         bin: &bin,
                         cwd: &cwd,
                     },

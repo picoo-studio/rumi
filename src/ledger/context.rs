@@ -176,7 +176,6 @@ fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
         "result": rec.result,
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,
-        "aide_sessions": rec.aide_sessions,
     }))
 }
 
@@ -219,8 +218,6 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
         "result": rec.result,
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,
-        "aide_sessions": rec.aide_sessions,
-        "aide_execution_session": rec.aide_execution_session,
     })
     .to_string()
 }
@@ -261,7 +258,7 @@ mod tests {
     fn executor_prompt_keeps_request_and_card_acceptance() {
         let rec = TaskRecord {
             id: "1a26939c8f4-1079".into(),
-            acceptance: vec!["Copilot 执行器回执中包含字符串「hi」".into()],
+            acceptance: vec!["Workerone 执行器回执中包含字符串「hi」".into()],
             result: "不要把旧结果误送给执行器".into(),
             ..Default::default()
         };

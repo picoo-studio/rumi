@@ -309,8 +309,7 @@ pub(crate) fn dependencies_visible(
     // origin rules and the board's merge-source exclusion.
     if !needs_board {
         let blocks = |record: &TaskRecord| record.merged_from.iter().any(|id| ids.contains(id));
-        if let Some(hidden) =
-            ledger::cache::with(data, |state| state.records.values().any(blocks))
+        if let Some(hidden) = ledger::cache::with(data, |state| state.records.values().any(blocks))
         {
             return !hidden;
         }
@@ -322,8 +321,10 @@ pub(crate) fn dependencies_visible(
             limit: usize::MAX,
         },
     );
-    let visible: std::collections::HashSet<_> =
-        view(data, &rows, person).into_iter().map(|task| task.id).collect();
+    let visible: std::collections::HashSet<_> = view(data, &rows, person)
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
     ids.is_subset(&visible)
 }
 
@@ -443,7 +444,8 @@ mod tests {
 
     #[test]
     fn single_card_projection_keeps_its_latest_job_without_building_other_cards() {
-        let data = std::env::temp_dir().join(format!("rumi-card-projection-{}", std::process::id()));
+        let data =
+            std::env::temp_dir().join(format!("rumi-card-projection-{}", std::process::id()));
         for id in ["card-a", "card-b"] {
             save(
                 &data,
@@ -491,8 +493,14 @@ mod tests {
             panic!("expected only card-a, built {} views", views.len());
         };
         assert_eq!(card.job_id, "follow-up");
-        assert_eq!(card.status, board.iter().find(|row| row.id == card.id).unwrap().status);
-        assert_eq!(projected(&data, "card-a").unwrap().status, TaskStatus::Failed);
+        assert_eq!(
+            card.status,
+            board.iter().find(|row| row.id == card.id).unwrap().status
+        );
+        assert_eq!(
+            projected(&data, "card-a").unwrap().status,
+            TaskStatus::Failed
+        );
         let is_running = |snapshot: &TaskRecord| snapshot.status == TaskStatus::Running;
         assert_eq!(
             projected_if(&data, "card-a", || None, is_running)
@@ -500,9 +508,7 @@ mod tests {
                 .status,
             TaskStatus::Failed
         );
-        assert!(
-            projected_if(&data, "card-a", || None, |snapshot| !is_running(snapshot)).is_none()
-        );
+        assert!(projected_if(&data, "card-a", || None, |snapshot| !is_running(snapshot)).is_none());
         std::fs::remove_dir_all(&data).unwrap();
     }
 }
@@ -679,9 +685,8 @@ fn view_in_repo(
         }
     }
     // Keep the full lineage and merge index, but only build views that the caller uses.
-    let includes = |id: &str| {
-        selected(id) && projected_records.is_none_or(|records| records.contains_key(id))
-    };
+    let includes =
+        |id: &str| selected(id) && projected_records.is_none_or(|records| records.contains_key(id));
     let mut tasks = ledger::task_list(&rows, person, &includes);
     let deleted: HashSet<String> = recs
         .values()
@@ -748,10 +753,6 @@ fn view_in_repo(
             task.cursor = rec.cursor;
             task.steps = display_steps(rec).to_vec();
             task.goal = rec.goal.clone();
-            task.goal
-                .push_str(&crate::integrations::aide::task_session::block(
-                    &rec.aide_sessions,
-                ));
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();

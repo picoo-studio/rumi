@@ -1,12 +1,11 @@
 //! 本地自定义工具。工作台在这里加工具，不必分叉 LLM CLI。
 //!
 //! `session.create` 带上 [`advertised`]。CLI 回调 `external_tool.requested`
-//! 时在这里执行，再由 copilot 模块回
+//! 时在这里执行，再由 无界面执行协议回
 //! `session.tools.handlePendingToolCall`。
 //!
 //! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
 //! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
-//! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod bot;
 pub(crate) mod executor_read;
@@ -269,7 +268,7 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
 #[test]
 fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     let policy = crate::security::perm::Policy::AllowAll;
-    let copilot = advertised_for(&policy);
+    let workerone = advertised_for(&policy);
     let rig = advertised_rig_for_session_with_policy(
         &policy,
         "bot",
@@ -280,9 +279,9 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
     );
     let common = ["rumi_task", "rumi_note", "rumi_plan", "rumi_bot"];
-    assert_eq!(copilot.len(), common.len());
+    assert_eq!(workerone.len(), common.len());
     for name in common {
-        assert!(copilot.iter().any(|tool| tool["name"] == name), "{name}");
+        assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
         assert!(
             rig.iter().any(|tool| tool.name().as_str() == name),
             "{name}"
@@ -310,13 +309,13 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
     let policy = crate::security::perm::Policy::AllowList {
         patterns: vec!["rumi_task".to_owned()],
     };
-    let copilot = advertised_for(&policy);
+    let workerone = advertised_for(&policy);
     let rig = rig_tools_for(&core_builtin().tools, &policy, None, Lane::Task);
-    assert_eq!(copilot.len(), 1);
+    assert_eq!(workerone.len(), 1);
     assert_eq!(rig.len(), 1);
-    assert_eq!(copilot[0]["name"], "rumi_task");
+    assert_eq!(workerone[0]["name"], "rumi_task");
     assert_eq!(rig[0].name().as_str(), "rumi_task");
-    let schema = &copilot[0]["parameters"];
+    let schema = &workerone[0]["parameters"];
     assert_eq!(&rig[0].definition().parameters, schema);
     assert!(
         crate::security::perm::reply(&policy, &json!({"toolName": "rumi_task"}))
@@ -374,7 +373,10 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     };
     let results = (names("chat"), names("foreground"), names("continue"));
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(results.0, ["edit", "read", "rumi_note", "rumi_task", "write"]);
+    assert_eq!(
+        results.0,
+        ["edit", "read", "rumi_note", "rumi_task", "write"]
+    );
     assert_eq!(results.1, results.0);
     assert_eq!(results.2, ["search", "shell"]);
 }
@@ -729,8 +731,7 @@ fn push_coding_tool<T>(
                     );
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
-                        crate::security::perm::reply(&current_policy(lane), &request)
-                            .denial
+                        crate::security::perm::reply(&current_policy(lane), &request).denial
                     {
                         return Err(ToolExecutionError::refused(denial));
                     }
@@ -957,13 +958,7 @@ pub fn invoke(
 }
 
 fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>, lane: Lane) -> ToolReply {
-    invoke(
-        &core_builtin(),
-        &current_policy(lane),
-        name,
-        args,
-        task_ctx,
-    )
+    invoke(&core_builtin(), &current_policy(lane), name, args, task_ctx)
 }
 
 async fn invoke_builtin_async(
@@ -1129,7 +1124,7 @@ mod outside_root_guidance_tests {
 
 /// 协议 v3：`external_tool.requested` → `session.tools.handlePendingToolCall` 的参数。
 /// 会话与请求 id 在执行工具前校验；坏请求必须显式失败，不能留下悬空等待。
-pub(crate) const COPILOT_TOOLS_DISABLED: &str = "当前 Copilot 会话未启用该工具";
+pub(crate) const HEADLESS_TOOLS_DISABLED: &str = "当前执行会话未启用该工具";
 
 pub async fn handle_event(
     sid: &str,
@@ -1167,7 +1162,7 @@ pub async fn handle_event(
             .await
             .map_err(|error| format!("本地工具执行失败：{error}"))?
     } else {
-        ToolReply::failure(COPILOT_TOOLS_DISABLED)
+        ToolReply::failure(HEADLESS_TOOLS_DISABLED)
     };
     Ok(Some(json!({
         "sessionId": sid,

@@ -182,12 +182,6 @@ struct TaskArgs {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
-    document_paths: Option<Vec<String>>,
-    #[serde(default)]
     choice: Option<String>,
     #[serde(default)]
     question_id: Option<String>,
@@ -404,13 +398,8 @@ enum PreparedTask {
 
 enum TaskReply {
     Forward,
-    Create {
-        await_result: bool,
-    },
-    Reassign {
-        task_id: String,
-        runner: String,
-    },
+    Create { await_result: bool },
+    Reassign { task_id: String, runner: String },
 }
 
 impl TaskReply {
@@ -465,9 +454,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     text,
                     runner,
                     to: args.to.filter(|to| !to.trim().is_empty()),
-                    priority: args
-                        .priority
-                        .unwrap_or(crate::ledger::task::AUTO_PRIORITY),
+                    priority: args.priority.unwrap_or(crate::ledger::task::AUTO_PRIORITY),
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
@@ -928,11 +915,11 @@ fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
             "updated_ms": record.updated_ms
         }
     });
-    if let Some(targets) = record
-        .dispatch_spec
-        .as_ref()
-        .and_then(|spec| crate::ledger::task::ledger_targets(&spec.output.reference).ok().flatten())
-    {
+    if let Some(targets) = record.dispatch_spec.as_ref().and_then(|spec| {
+        crate::ledger::task::ledger_targets(&spec.output.reference)
+            .ok()
+            .flatten()
+    }) {
         let mut targets: Vec<_> = targets.into_iter().collect();
         targets.sort_unstable();
         reply["task"]["ledger_targets"] = json!(targets);
@@ -1226,27 +1213,6 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("link 需要 kind")?;
-    if kind.eq_ignore_ascii_case("aide") {
-        let session_id = [args.session_id.as_deref(), args.reference.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|value| !value.is_empty())
-            .ok_or("link kind=aide 需要 session_id（或 reference）")?;
-        let session = crate::integrations::aide::AideSession {
-            session_id: session_id.to_string(),
-            conclusion: args.conclusion.clone().unwrap_or_default(),
-            document_paths: args.document_paths.clone().unwrap_or_default(),
-        };
-        crate::ledger::task::bind_aide(data, id, &[session])
-            .map_err(|error| error.to_string())?;
-        return Ok(json!({
-            "phase":"linked",
-            "task_id": id,
-            "kind":"aide",
-            "reference": session_id
-        }));
-    }
     let reference = args
         .reference
         .as_deref()
@@ -1321,9 +1287,7 @@ fn ensure_answer_owner(data: &Path, task_id: &str, from: &str) -> Result<(), Str
     let owner = crate::ledger::task::load(data, task_id)
         .map(|record| record.source.from)
         .unwrap_or_default();
-    if !owner.trim().is_empty()
-        && !crate::ledger::control::same_requester_identity(&owner, from)
-    {
+    if !owner.trim().is_empty() && !crate::ledger::control::same_requester_identity(&owner, from) {
         return Err("只能由原任务提出人回答".into());
     }
     Ok(())
@@ -1713,7 +1677,7 @@ mod tests {
         let mut create = json!({
             "action": "create",
             "text": "整理文件",
-            "assignee_bot": "copilot",
+            "assignee_bot": "workerone",
             "acceptance": ["reports/orders.csv 首行是 id,name"],
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
@@ -1757,7 +1721,7 @@ mod tests {
         let args = json!({
             "action": "create",
             "text": title,
-            "assignee_bot": "copilot",
+            "assignee_bot": "workerone",
             "acceptance": ["reports/orders.csv 首行是 id,name"],
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
@@ -1795,7 +1759,7 @@ mod tests {
         let history = "历史\n".repeat(6000);
         let record = TaskRecord {
             id: "show-summary".into(),
-            runner: "copilot".into(),
+            runner: "workerone".into(),
             jobs: vec!["job-summary".into()],
             last_reassign: Some(crate::ledger::task::ReassignReceipt {
                 runner: "mac".into(),
@@ -1824,7 +1788,7 @@ mod tests {
         let reply = execute(&data, &json!({"action":"show", "task_id":record.id}), None).unwrap();
         assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
         assert_eq!(reply["phase"], "shown");
-        assert_eq!(reply["task"]["runner"], "copilot");
+        assert_eq!(reply["task"]["runner"], "workerone");
         assert_eq!(reply["task"]["latest_job_id"], "job-summary");
         assert_eq!(
             reply["task"]["last_reassign"]["error"],
@@ -1933,11 +1897,11 @@ mod tests {
             panic!("未显式指定执行器，不应建卡");
         };
         assert!(error.contains("缺 assignee_bot"));
-        args["assignee_bot"] = json!("copilot");
+        args["assignee_bot"] = json!("workerone");
         assert!(matches!(
             prepare(&data, &args, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _))
-                if runner == "copilot"
+                if runner == "workerone"
         ));
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -1960,12 +1924,11 @@ mod tests {
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _))
                 if spec.executor.is_none()
         ));
-        args["dispatch"]["executor"] = json!("aide");
-        assert!(matches!(
-            prepare(&data, &args, None),
-            Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _))
-                if spec.executor == Some(rumi_core::protocol::TaskExecutor::LegacySession)
-        ));
+        args["dispatch"]["executor"] = json!("retired-v1");
+        assert_eq!(
+            prepare(&data, &args, None).err().as_deref(),
+            Some(crate::ledger::task::RETIRED_ADAPTER)
+        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -2227,9 +2190,7 @@ mod tests {
             "legacy-initial"
         );
         assert!(created_dispatch_id(&json!({"task_id": id})).is_err());
-        let reply = TaskReply::Create {
-            await_result: true,
-        };
+        let reply = TaskReply::Create { await_result: true };
         assert_eq!(reply.awaited_task_id(&created), Some(id));
         assert!(reply
             .awaited_task_id(&json!({"phase": "reused", "task_id": id}))
@@ -2373,7 +2334,7 @@ mod tests {
     #[test]
     fn control_from_prefers_agent_runner_from_task_ctx() {
         let data = temp_data("control-from-task-ctx");
-        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "t1", "smc", "workerone");
         write_task(&data, "ctx1", "smc", "rumi");
         let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 runner");
         assert_eq!(from, "rumi");
@@ -2382,7 +2343,7 @@ mod tests {
     #[test]
     fn control_from_unwraps_device_target_runner() {
         let data = temp_data("control-from-device-target");
-        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "t1", "smc", "workerone");
         write_task(&data, "ctx1", "smc", "smc/MBP/rumi");
         let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 agent 名");
         assert_eq!(from, "rumi");
@@ -2391,7 +2352,7 @@ mod tests {
     #[test]
     fn control_from_keeps_explicit_from() {
         let data = temp_data("control-from-explicit");
-        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "t1", "smc", "workerone");
         write_task(&data, "ctx1", "smc", "rumi");
         let from = resolve_control_from(&data, "t1", Some("operator".into()), Some("ctx1"))
             .expect("显式 from 应优先");

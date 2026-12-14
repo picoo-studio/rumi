@@ -20,9 +20,9 @@ const MAX_FACTS: usize = 12;
 
 /// 从工具事件里挑出「带落点」的事实行。
 ///
-/// 判据只看有没有可核对的位置：文件路径、提交号、任务卡号、AIDE 会话号、笔记名。
+/// 判据只看有没有可核对的位置：文件路径、提交号、任务卡号、笔记名。
 /// 纯叙述性的进度行不带落点，写进卡也没法核对，直接丢掉——卡片体积有限，宁缺勿滥。
-/// 但漏一个落点的代价是接手者重做一遍（实测过 AIDE 里建出两个会话），所以宁可多列。
+/// 但漏一个落点的代价是接手者重做一遍，所以宁可多列。
 pub(crate) fn landed_facts(lines: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in lines.iter().map(|line| line.trim()) {
@@ -75,11 +75,7 @@ fn has_landing(line: &str) -> bool {
                     | '：'
             )
         });
-        is_path(token)
-            || is_commit(token)
-            || is_card_id(token)
-            || crate::integrations::aide::is_session_id(token)
-            || is_note_name(token)
+        is_path(token) || is_commit(token) || is_card_id(token) || is_note_name(token)
     })
 }
 
@@ -137,7 +133,7 @@ fn facts_block(facts: &[String]) -> String {
     let mut block = String::new();
     if facts.is_empty() {
         block.push_str(
-            "- （这一轮还没产出可核对的落点：没有提交号、没有带路径的文件、没有卡号、没有 AIDE 会话号、没有笔记名）\n",
+            "- （这一轮还没产出可核对的落点：没有提交号、没有带路径的文件、没有卡号、没有笔记名）\n",
         );
         return block;
     }
@@ -152,7 +148,7 @@ fn facts_block(facts: &[String]) -> String {
 /// 释放时按最新工具事件重写「已完成事实」那一段，正文其余部分一字不动。
 ///
 /// 快照发生在被打断的那一刻，老 job 手上那个工具调用还没回来；等它收口之后再算
-/// 一次，落点才齐（AIDE 会话号、笔记名都是这一步才补上的）。找不到那一段就原样
+/// 一次，落点才齐（笔记名都是这一步才补上的）。找不到那一段就原样
 /// 返回，不去猜别人的正文结构。
 pub(crate) fn refresh_facts(body: &str, facts: &[String]) -> String {
     let Some(start) = body.find(FACTS_HEAD) else {

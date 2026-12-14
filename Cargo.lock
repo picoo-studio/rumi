@@ -2067,7 +2067,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -2076,7 +2075,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -2383,7 +2381,6 @@ dependencies = [
  "sha2 0.10.9",
  "simdutf8",
  "tokio",
- "tokio-tungstenite",
  "unicode-width 0.2.0",
 ]
 

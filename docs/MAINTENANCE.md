@@ -23,8 +23,8 @@
 | `log/bot/` | `src/agent/tools/bot.rs:574-588` | 按 bot 与消息数增长，无轮转 | 需保留（用了 bot 才存在） |
 | `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
 | `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
-| `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`copilot.token`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
-| `runtime/*.json`、`aide-transports/` | 心跳／AIDE 传输 | 按进程存活或 TTL 清理 | 交给清理器 |
+| `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
+| `runtime/*.json` | 心跳 | 按进程存活清理 | 交给清理器 |
 | `backups/` | 配置迁移与损坏历史的恢复副本 | 按来源与批次写入，当前不自动删除 | 核对恢复需求后手动清理 |
 | `backup/`、`notes.bak.*` 等旧副本 | 历史备份或人工快照 | 不归当前备份写入或清理机制管理 | 先确认来源，不按文件名批量清理 |
 
@@ -51,7 +51,6 @@
 | `backup/` | 5,935,104 | 7 |
 | `notes/` | 1,024,000 | 173 |
 | `notes.bak.20261203-124450-orig/` | 335,872 | 56 |
-| `aide-transports/` | 221,184 | 54 |
 | `app-trace/` | 86,016 | 20 |
 | `notes-migration/` | 32,768 | 3 |
 | `archive/`、`runtime/` | 各 8,192 | 1、2 |

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) struct CopilotLoc<'a> {
+pub(super) struct RunnerLoc<'a> {
     pub(super) bin: &'a std::path::Path,
     pub(super) cwd: &'a std::path::Path,
 }
@@ -25,7 +25,7 @@ pub(super) fn pump_backgrounds(
     queue: &mut VecDeque<JobReq>,
     net: Option<&mpsc::Sender<ClientMsg>>,
     notes: &mpsc::UnboundedSender<Note>,
-    loc: CopilotLoc<'_>,
+    loc: RunnerLoc<'_>,
     job_gen: &mut u64,
     limit: usize,
 ) {
@@ -52,7 +52,7 @@ pub(super) fn pump_job(
     queue: &mut VecDeque<JobReq>,
     net: Option<&mpsc::Sender<ClientMsg>>,
     notes: &mpsc::UnboundedSender<Note>,
-    loc: CopilotLoc<'_>,
+    loc: RunnerLoc<'_>,
     job_gen: &mut u64,
     name: &str,
 ) -> Pump {
@@ -223,8 +223,7 @@ pub(super) fn voice_job_key(job: &JobReq) -> String {
 pub(super) const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
 
 /// hub 判活用 `progress.max(heartbeat).max(accepted)`，180s 全空就判「执行端失联」
-/// 并把卡按回排队。TUI 只手攥着 job 却没进度时（本地队列排着、模型还没出首字、
-/// 长命 AIDE 等待），一条 progress 都没有，于是被误杀——所以本地还攥着的 job
+/// 并把卡按回排队。TUI 只手攥着 job 却没进度时（本地队列排着、执行端还没返回首段进度），一条 progress 都没有，于是被误杀——所以本地还攥着的 job
 /// 每 30s 补一次心跳，排队就老老实实排队，不再被当失联。
 pub(super) fn held_job_ids(
     inflight: &Option<Inflight>,

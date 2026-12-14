@@ -2,7 +2,7 @@ pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
 
 pub(crate) fn link_mcp_hint(domain: &str, capabilities: &[String], node_id: &str) -> String {
     format!(
-        "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，参数填写 nodeId={}；若读取失败，须回报 MCP 返回的错误码。",
+        "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，资源 ID 为 {}，按工具参数填写；若读取失败，须回报 MCP 返回的错误。",
         domain,
         capabilities.join(" / "),
         node_id
@@ -30,12 +30,6 @@ pub(crate) fn followup_message_text(text: &str, max_chars: usize) -> String {
     format!(
         "【执行途中收到的追问】\n{}\n（请结合当前进度处理这条追问，再继续本任务。）",
         crate::clip_head(text.trim(), max_chars)
-    )
-}
-
-pub(crate) fn mind_document_hint(reader: &str, ids: &str) -> String {
-    format!(
-        "\n执行提示：需要读取本轮 Mind 文档时，先调用 `{reader}`，每次在 `resourceId` 填一个文档 ID：{ids}。读取失败就回报工具错误，不要改派 AIDE。"
     )
 }
 

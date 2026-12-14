@@ -675,11 +675,7 @@ pub(crate) async fn infer_session_update(
         .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
-async fn complete_session_once(
-    data: &Path,
-    system: &str,
-    prompt: &str,
-) -> Result<String, String> {
+async fn complete_session_once(data: &Path, system: &str, prompt: &str) -> Result<String, String> {
     let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
     if let Some(model) = config.model_routing.session.take() {
         config.model = model;
@@ -1445,14 +1441,14 @@ fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
 pub(crate) const EXECUTION_TOOLS_REQUIRED: &str =
     "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力";
 
-fn copilot_tools_enabled(opts: &Opts) -> bool {
+fn headless_tools_enabled(opts: &Opts) -> bool {
     opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind)
 }
 
-fn copilot_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(), String> {
+fn headless_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(), String> {
     use crate::security::perm::{self, Lane, Policy};
 
-    if !copilot_tools_enabled(opts) {
+    if !headless_tools_enabled(opts) {
         return Ok(());
     }
     if let Policy::Broken { message } = perm::load(data, Lane::Task) {
@@ -1463,10 +1459,10 @@ fn copilot_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(),
     Ok(())
 }
 
-fn copilot_mcp_config(opts: &Opts) -> Option<&str> {
+fn headless_mcp_config(opts: &Opts) -> Option<&str> {
     opts.mcp_config
         .as_deref()
-        .filter(|_| copilot_tools_enabled(opts))
+        .filter(|_| headless_tools_enabled(opts))
 }
 
 pub async fn run(
@@ -1526,13 +1522,13 @@ impl Entry<'_> {
             Self::Default | Self::Resume { voice: "", .. } => (
                 bin_key(
                     &opts.bin,
-                    copilot_tools_enabled(opts),
-                    copilot_mcp_config(opts),
+                    headless_tools_enabled(opts),
+                    headless_mcp_config(opts),
                 ),
                 None,
             ),
             Self::Voice(voice) | Self::Resume { voice, .. } => {
-                (copilot_voice_key(voice, opts), Some(&opts.cwd))
+                (headless_voice_key(voice, opts), Some(&opts.cwd))
             }
         }
     }
@@ -1572,9 +1568,9 @@ async fn drive_turn(
     let engine = engine_for_key(
         &key,
         &opts.bin,
-        copilot_tools_enabled(&opts),
+        headless_tools_enabled(&opts),
         cwd,
-        copilot_mcp_config(&opts),
+        headless_mcp_config(&opts),
     )
     .await
     .map_err(|error| {
@@ -1585,13 +1581,20 @@ async fn drive_turn(
         }
     })?;
     engine
-        .turn_session(&opts, &tx, &mut cancel, TurnBudget::default(), started, session)
+        .turn_session(
+            &opts,
+            &tx,
+            &mut cancel,
+            TurnBudget::default(),
+            started,
+            session,
+        )
         .await
 }
 
-fn copilot_voice_key(voice: &str, opts: &Opts) -> String {
-    let key = voice_key(voice, &opts.bin, &opts.cwd, copilot_mcp_config(opts));
-    if copilot_tools_enabled(opts) {
+fn headless_voice_key(voice: &str, opts: &Opts) -> String {
+    let key = voice_key(voice, &opts.bin, &opts.cwd, headless_mcp_config(opts));
+    if headless_tools_enabled(opts) {
         key
     } else {
         format!("chat\0{key}")
@@ -2258,7 +2261,7 @@ impl Engine {
         started: Instant,
         resume: Option<&str>,
     ) -> Result<String, String> {
-        copilot_permissions_preflight(opts, crate::data_dir())
+        headless_permissions_preflight(opts, crate::data_dir())
             .map_err(|error| startup_error(opts, started, error))?;
         if let Some(rec) = &opts.rec {
             let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
@@ -2651,7 +2654,7 @@ fn turn_tool_params(
     if executor_read::Access::for_turn(opts).is_some() && policy.allow(executor_read::NAME) {
         tools.push(executor_read::definition());
     }
-    with_local_tools(sid, &opts.cwd, copilot_tools_enabled(opts), tools)
+    with_local_tools(sid, &opts.cwd, headless_tools_enabled(opts), tools)
 }
 
 fn worker_params(
@@ -2848,7 +2851,7 @@ impl Rpc {
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": {"code": -32601, "message": "Copilot CLI tool protocol v2 is no longer supported; upgrade to v3"},
+                    "error": {"code": -32601, "message": "Headless tool protocol v2 is no longer supported; use v3"},
                 })
             }
             "hooks.invoke" => {
@@ -3023,14 +3026,12 @@ impl Rpc {
                 use perm::PermissionPolicy;
                 let policy = perm::load(crate::data_dir(), perm::Lane::Session);
                 match perm::custom_tool_name(params) {
-                    Some(name) if policy.allow(name) => {
-                        perm::reply(&policy, params)
-                    }
+                    Some(name) if policy.allow(name) => perm::reply(&policy, params),
                     Some(name) => Reply::deny(&format!("工具未获授权: {name}")),
-                    None => Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED),
+                    None => Reply::deny(crate::agent::tools::HEADLESS_TOOLS_DISABLED),
                 }
             }
-            None => Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED),
+            None => Reply::deny(crate::agent::tools::HEADLESS_TOOLS_DISABLED),
         };
         if surface {
             if let Some(message) = &reply.denial {
@@ -3405,7 +3406,6 @@ pub fn session_id() -> String {
 mod tests {
     use super::*;
 
-
     #[test]
     fn delayed_session_update_ignores_reasoning_and_unconfirmed_text() {
         let mut acc = Acc::default();
@@ -3480,7 +3480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_exposes_only_configured_copilot_custom_tools() {
+    async fn conversation_exposes_only_configured_headless_custom_tools() {
         let mut opts = Opts::for_test();
         opts.allow_tools = true;
         opts.mcp_config = Some("configured MCP".into());
@@ -3491,9 +3491,7 @@ mod tests {
         opts.asker = "alice".into();
         opts.history_key = "room".into();
         let access = executor_read::Access::for_turn(&opts).unwrap();
-        let denied = crate::security::perm::Policy::AllowList {
-            patterns: vec![],
-        };
+        let denied = crate::security::perm::Policy::AllowList { patterns: vec![] };
         let allowed = crate::security::perm::Policy::AllowList {
             patterns: vec!["rumi_note".into(), "rumi_executor".into()],
         };
@@ -3509,7 +3507,7 @@ mod tests {
                 json!(["custom:rumi_note", "custom:rumi_executor"])
             );
             assert_eq!(params["tools"][1], executor_read::definition());
-            assert_eq!(copilot_mcp_config(&opts), None);
+            assert_eq!(headless_mcp_config(&opts), None);
         }
         for (kind, allowed) in [("custom-tool", true), ("mcp", false), ("shell", false)] {
             let request =
@@ -3527,19 +3525,19 @@ mod tests {
         assert_eq!(rejected["result"]["resultType"], "failure");
         assert_eq!(
             rejected["result"]["textResultForLlm"],
-            crate::agent::tools::COPILOT_TOOLS_DISABLED
+            crate::agent::tools::HEADLESS_TOOLS_DISABLED
         );
 
         opts.kind = "bot";
-        assert!(copilot_tools_enabled(&opts));
-        assert_eq!(copilot_mcp_config(&opts), Some("configured MCP"));
+        assert!(headless_tools_enabled(&opts));
+        assert_eq!(headless_mcp_config(&opts), Some("configured MCP"));
         assert!(turn_params("test", &opts).get("availableTools").is_none());
     }
 
     #[test]
-    fn copilot_preflight_reports_missing_task_allow_without_falling_back() {
+    fn headless_preflight_reports_missing_task_allow_without_falling_back() {
         let dir = std::env::temp_dir().join(format!(
-            "rumi-copilot-permissions-{}",
+            "rumi-workerone-permissions-{}",
             rumi_core::protocol::nid()
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -3550,21 +3548,21 @@ mod tests {
         let mut opts = Opts::for_test();
         opts.kind = "bot";
         opts.allow_tools = true;
-        let error = copilot_permissions_preflight(&opts, Some(&dir)).unwrap_err();
+        let error = headless_permissions_preflight(&opts, Some(&dir)).unwrap_err();
         assert!(error.contains(crate::config::CONFIG_FILE), "{error}");
         assert!(error.contains("task.allow"), "{error}");
 
         opts.kind = "chat";
-        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_ok());
+        assert!(headless_permissions_preflight(&opts, Some(&dir)).is_ok());
         opts.kind = "continue";
-        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_err());
+        assert!(headless_permissions_preflight(&opts, Some(&dir)).is_err());
 
         std::fs::write(
             config,
             r#"{"permissions":{"session":{"allow":["read"]},"task":{"allow":["read"]}}}"#,
         )
         .unwrap();
-        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_ok());
+        assert!(headless_permissions_preflight(&opts, Some(&dir)).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3593,7 +3591,7 @@ mod tests {
             std::env::temp_dir().join(format!("rumi-cli-rules-{}", rumi_core::protocol::nid()));
         std::fs::create_dir(&notes).unwrap();
         for (scope, rule) in [
-            ("copilot", "COPILOT_RULE"),
+            ("workerone", "CODE_WORKER_RULE"),
             ("rumi", "RUMI_RULE"),
             ("global", "GLOBAL_RULE"),
             ("", "UNSCOPED_RULE"),
@@ -3610,7 +3608,7 @@ mod tests {
             .unwrap();
         }
         let mut opts = Opts::for_test();
-        opts.runner = "*/test-device/copilot".into();
+        opts.runner = "*/test-device/workerone".into();
         opts.prompt = "fixture request".into();
         let rules = crate::prompts::system::rule_notes_block(
             &notes,
@@ -3620,7 +3618,7 @@ mod tests {
         );
         let payload = send_params("existing", &opts, &rules);
         let prompt = payload["prompt"].as_str().unwrap();
-        assert!(prompt.contains("COPILOT_RULE"));
+        assert!(prompt.contains("CODE_WORKER_RULE"));
         assert!(prompt.contains("GLOBAL_RULE"));
         assert!(!prompt.contains("RUMI_RULE"));
         assert!(!prompt.contains("UNSCOPED_RULE"));
@@ -3658,7 +3656,10 @@ mod tests {
         );
         let full_voice_key = voice.0;
         opts.allow_tools = false;
-        assert_ne!(Entry::Voice("example").engine_route(&opts).0, full_voice_key);
+        assert_ne!(
+            Entry::Voice("example").engine_route(&opts).0,
+            full_voice_key
+        );
     }
 
     #[tokio::test]
@@ -3782,5 +3783,4 @@ mod tests {
         )
         .is_err());
     }
-
 }

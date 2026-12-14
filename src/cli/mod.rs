@@ -13,8 +13,8 @@ use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
 use rumi_core::protocol::{now_ms, valid_name};
 
-pub(crate) mod config;
 mod channel;
+pub(crate) mod config;
 pub(crate) mod device;
 pub(crate) mod service;
 
@@ -63,7 +63,6 @@ fn removed_command(command: &str) -> Option<&'static str> {
         "fix" => "rumi fix 已移除；请改用 rumi_task 工具",
         "task" => "rumi task 已移除；请改用 rumi_task 工具",
         "jobs" | "log" => "rumi jobs/log 已移除；请改用 rumi_task 工具",
-        "aide" => "rumi aide 已移除；请在 Ruminations 操作或人工使用 rumi channel aide",
         "cron" => "rumi cron 已移除；请在 Ruminations /cron 操作或人工使用 rumi channel cron",
         "prefs" => "rumi prefs 已移除；长期偏好请用 rumi_note 记成 R- 规则",
         "agent" => "rumi agent 已移除：执行器提示词挂在 bot 上，用 rumi_bot create/update 写 duty 与 rules_scope",
@@ -124,7 +123,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Worktree => crate::repo_policy::worktree_entry(args),
             Config => std::process::exit(crate::cli::config::entry(args)),
             Notify => crate::notify::entry(args).await,
-            Open => crate::client::term_uri::entry(args).await.map_err(Into::into),
+            Open => crate::client::term_uri::entry(args)
+                .await
+                .map_err(Into::into),
             Send => std::process::exit(crate::client::send::entry(args).await),
             Channel => channel::entry(args).await.map_err(Into::into),
             Device => std::process::exit(crate::cli::device::entry(args).await),
@@ -766,7 +767,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
                         测试本机出站 webhook；status 查看最近投递结果
   rumi config show      五个配置节与三个密钥各自由哪份文件在生效
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
-  rumi channel --help   AIDE、定时和可达性的人工维护入口
+  rumi channel --help   定时和可达性的人工维护入口
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
@@ -840,7 +841,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   本机连不上 hub 时自动后台拉起；发现旧版 hub 仅提示，不自动替换或重启。
 
 派发选项（rumi send）
-  --from SOURCE        通知来源，默认 Grok Bot；仅写通知，不进入房间
+  --from SOURCE        通知来源，默认 External；仅写通知，不进入房间
   --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
   --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi
                         可与 --to 组合，不可与 --dm 同用

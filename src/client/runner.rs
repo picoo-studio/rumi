@@ -209,8 +209,12 @@ impl Drop for Running {
     }
 }
 
-pub(super) fn initial_job_dir(job: &JobReq, base_dir: &Path, data: &Path) -> Result<PathBuf, String> {
-    if job.rumi && job.edit && !job.review && !job.runs_on_aide() {
+pub(super) fn initial_job_dir(
+    job: &JobReq,
+    base_dir: &Path,
+    data: &Path,
+) -> Result<PathBuf, String> {
+    if job.rumi && job.edit && !job.review && !job.has_retired_adapter() {
         if job.is_command_task() && job.local_command(data)?.is_some() {
             return Ok(base_dir.to_owned());
         }
@@ -366,7 +370,6 @@ pub(crate) async fn connection_once(
             device: device.clone(),
             client_kind: ClientKind::Desktop,
             session: SESSION.into(),
-            aide_execution: true,
         },
     )
     .await?;
@@ -454,9 +457,6 @@ pub(crate) async fn connection_once(
                         }
                         Err(error) => break 'connection Err(error.to_string()),
                     };
-                    if super::execution::receive_aide_session_ack(&msg) {
-                        continue 'connection;
-                    }
                     match msg {
                         ServerMsg::DeviceUpdate { .. } => {}
                         ServerMsg::DeviceReply { id, result, error }

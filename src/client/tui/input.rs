@@ -207,10 +207,6 @@ pub(super) fn submit_images(
         return false;
     };
     let raw = ui.input.trim();
-    if crate::integrations::aide::channel::is_session_command(raw) {
-        ui.toast = "AIDE 命令不接受输入框图片；请移除图片，或用 upload 和 send-json".into();
-        return false;
-    }
     if raw.starts_with('/') && !attachments::starts_with_image(raw) {
         ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
         return false;
@@ -754,11 +750,7 @@ fn room_key_tracked(
             let text = std::mem::take(&mut ui.input);
             ui.cursor = 0;
             *hist_pos = None;
-            let text = if crate::integrations::aide::channel::is_session_command(&text) {
-                text.trim_start().to_string()
-            } else {
-                text.trim().to_string()
-            };
+            let text = text.trim().to_string();
             if text.is_empty() {
                 return false;
             }
@@ -873,7 +865,7 @@ pub(super) fn click_notice(ui: &mut UiState, col: u16, row: u16) -> bool {
     true
 }
 
-/// 点聊天正文里的可点词条：任务号跳卡、笔记全名跳篇、AIDE 会话号开会话页。
+/// 点聊天正文里的可点词条：任务号跳卡、笔记全名跳篇。
 pub(super) fn click_link(
     ui: &mut UiState,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
@@ -889,7 +881,7 @@ pub(super) fn click_link(
         return false;
     };
     // 任务与笔记都住在 Ruminations 页：先切页再跳，点完直接看到落点。
-    // 网址与 AIDE 会话只交给外部打开，不打断当前对话。
+    // 网址只交给外部打开，不打断当前对话。
     if matches!(
         link.kind,
         super::dictionary::LinkKind::Note | super::dictionary::LinkKind::Task

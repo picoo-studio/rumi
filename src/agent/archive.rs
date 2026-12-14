@@ -1,5 +1,5 @@
 //! 留档。追加写，不重写整文件，不走 JSON。
-//! 对话在 log/chat，一行一条。copilot 全文在 log/t/<毫秒时间戳>-<id>。
+//! 对话在 log/chat，一行一条。执行全文在 log/t/<毫秒时间戳>-<id>。
 //! 派发在 log/jobs，一行一条快照。不改 log/chat，不改 hist.json。
 //! 同一 id 复用首次时间戳和文件，index 只追加一次，历史重复行仍可读。
 //! 不归档流式 *_delta；prompt 事件只留哈希、字节数和头尾，全文留在 prompt 节。

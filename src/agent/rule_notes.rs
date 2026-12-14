@@ -103,7 +103,7 @@ fn scope_allows(stem: &str, fields: &BTreeMap<String, String>, wanted: &str) -> 
         .any(|one| one == "global" || wanted.contains(one))
 }
 
-/// `R-TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,copilot` 取多值。
+/// `R-TUI-xxx` → `[tui]`；`scope: runner` 直接取字段，`scope: rumi,workerone` 取多值。
 /// 都不是则返回空集（不自动注入）。
 fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
     if let Some(scope) = fields.get("scope") {
@@ -555,83 +555,83 @@ mod tests {
         out
     }
 
-    /// 多值 scope 命中其中之一即注入：`scope: rumi,copilot` 两个执行器都拿得到。
+    /// 多值 scope 命中其中之一即注入：`scope: rumi,workerone` 两个执行器都拿得到。
     #[test]
     fn multi_scope_matches_each_listed_executor() {
-        let fields = fields("rumi,copilot");
-        assert!(scope_allows("R-通用-纪律.md", &fields, "copilot"));
+        let fields = fields("rumi,workerone");
+        assert!(scope_allows("R-通用-纪律.md", &fields, "workerone"));
         assert!(scope_allows("R-通用-纪律.md", &fields, "rumi"));
         assert_eq!(
             note_scope("R-通用-纪律.md", &fields),
-            vec!["rumi".to_string(), "copilot".to_string()]
+            vec!["rumi".to_string(), "workerone".to_string()]
         );
     }
 
     /// 多值 scope 不命中：交集为空就不进开场，不退化成全给。
     #[test]
     fn multi_scope_misses_unlisted_executor() {
-        let fields = fields("rumi,copilot");
-        assert!(!scope_allows("R-通用-纪律.md", &fields, "aide"));
+        let fields = fields("rumi,workerone");
+        assert!(!scope_allows("R-通用-纪律.md", &fields, "workertwo"));
         assert!(!scope_allows("R-通用-纪律.md", &fields, "runner"));
     }
 
     #[test]
     fn only_explicit_global_rules_go_to_everyone() {
         let none = BTreeMap::new();
-        for wanted in ["copilot", "rumi", "aide", ""] {
+        for wanted in ["workerone", "rumi", "workertwo", ""] {
             assert!(!scope_allows("R-任务卡.md", &none, wanted));
             assert!(scope_allows("R-任务卡.md", &fields("global"), wanted));
         }
-        assert!(!scope_allows("R-任务卡.md", &fields(" , "), "copilot"));
+        assert!(!scope_allows("R-任务卡.md", &fields(" , "), "workerone"));
         assert!(scope_allows(
-            "R-Copilot-任务卡.md",
+            "R-Workerone-任务卡.md",
             &fields(" , "),
-            "copilot"
+            "workerone"
         ));
     }
 
-    /// `scope:` 覆盖文件名推导：文件名写 copilot，字段写 rumi 就只给 rumi。
+    /// `scope:` 覆盖文件名推导：文件名写 workerone，字段写 rumi 就只给 rumi。
     #[test]
     fn frontmatter_scope_overrides_filename_tag() {
         let fields = fields("rumi");
-        assert!(scope_allows("R-Copilot-纪律.md", &fields, "rumi"));
-        assert!(!scope_allows("R-Copilot-纪律.md", &fields, "copilot"));
+        assert!(scope_allows("R-Workerone-纪律.md", &fields, "rumi"));
+        assert!(!scope_allows("R-Workerone-纪律.md", &fields, "workerone"));
         // 没有字段时仍按文件名单值推导，行为不变。
         let none = BTreeMap::new();
-        assert_eq!(note_scope("R-Copilot-纪律.md", &none), vec!["copilot"]);
-        assert!(scope_allows("R-Copilot-纪律.md", &none, "Copilot"));
+        assert_eq!(note_scope("R-Workerone-纪律.md", &none), vec!["workerone"]);
+        assert!(scope_allows("R-Workerone-纪律.md", &none, "Workerone"));
     }
 
     /// 空白与大小写不敏感，两侧都成立；`rules_scope` 侧同样可写逗号多值。
     #[test]
     fn scope_match_ignores_case_and_spaces() {
-        let fields = fields(" Rumi , COPILOT ");
-        assert!(scope_allows("R-通用-纪律.md", &fields, "copilot"));
+        let fields = fields(" Rumi , WORKERONE ");
+        assert!(scope_allows("R-通用-纪律.md", &fields, "workerone"));
         assert!(scope_allows("R-通用-纪律.md", &fields, "RUMI"));
         assert!(scope_allows(
-            "R-Copilot-纪律.md",
+            "R-Workerone-纪律.md",
             &BTreeMap::new(),
-            " copilot "
+            " workerone "
         ));
         assert!(scope_allows(
-            "R-AIDE-用法.md",
+            "R-DESIGN_WORKER-用法.md",
             &BTreeMap::new(),
-            "copilot,aide"
+            "workerone,workertwo"
         ));
         assert!(!scope_allows(
-            "R-AIDE-用法.md",
+            "R-DESIGN_WORKER-用法.md",
             &BTreeMap::new(),
-            "copilot,runner"
+            "workerone,runner"
         ));
     }
 
-    /// 端到端：同一篇 `scope: rumi,copilot` 在两份执行器开场里都出现，别的执行器没有。
+    /// 端到端：同一篇 `scope: rumi,workerone` 在两份执行器开场里都出现，别的执行器没有。
     #[test]
     fn preamble_injects_multi_scope_note_to_both_executors() {
         let dir = temp_notes();
         std::fs::write(
             dir.join("R-通用-纪律.md"),
-            "---\nsummary: 通用纪律\nscope: rumi,copilot\n---\n## 1 通用\n\n判据一句话。\n",
+            "---\nsummary: 通用纪律\nscope: rumi,workerone\n---\n## 1 通用\n\n判据一句话。\n",
         )
         .expect("写笔记");
         let render = |scope: &str| {
@@ -644,10 +644,10 @@ mod tests {
                 },
             )
         };
-        assert!(render("copilot").contains("R-通用-纪律"));
+        assert!(render("workerone").contains("R-通用-纪律"));
         assert!(render("rumi").contains("R-通用-纪律"));
         assert!(render("").is_empty());
-        assert!(!render("aide").contains("R-通用-纪律"));
+        assert!(!render("workertwo").contains("R-通用-纪律"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

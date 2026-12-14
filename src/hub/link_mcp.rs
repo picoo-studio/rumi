@@ -8,93 +8,50 @@ const ROUTES_FILE: &str = "link-mcp-routes.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LinkMcpBinding {
     pub(super) domain: String,
-    pub(super) url: String,
     pub(super) node_id: String,
     pub(super) capabilities: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RouteTable {
     routes: Vec<RouteRule>,
 }
 
-impl Default for RouteTable {
-    fn default() -> Self {
-        Self {
-            routes: vec![RouteRule {
-                domains: vec!["alidocs.dingtalk.com".into()],
-                capabilities: vec![
-                    "dingtalk-doc*".into(),
-                    "dingtalk-aitable*".into(),
-                    "dingtalk-*".into(),
-                ],
-                extractor: Extractor::AlidocsNode,
-            }],
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RouteRule {
     domains: Vec<String>,
     capabilities: Vec<String>,
-    extractor: Extractor,
-}
-
-impl Default for RouteRule {
-    fn default() -> Self {
-        Self {
-            domains: Vec::new(),
-            capabilities: Vec::new(),
-            extractor: Extractor::None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-enum Extractor {
-    #[default]
-    None,
-    AlidocsNode,
+    path_marker: Option<String>,
+    query_parameter: Option<String>,
 }
 
 pub(super) fn detect(data: &Path, text: &str) -> Option<LinkMcpBinding> {
-    let table = load_routes(data);
+    let table = match load_routes(data) {
+        Ok(table) => table,
+        Err(error) => {
+            crate::log_err(data, &format!("读取链接路由规则失败：{error}"));
+            return None;
+        }
+    };
     for url in crate::links::urls(text) {
-        let host = url
-            .host_str()?
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let Some(rule) = table
+        let Some(host) = url.host_str().map(|host| host.trim_end_matches('.')) else {
+            continue;
+        };
+        for rule in table
             .routes
             .iter()
-            .find(|rule| rule.domains.iter().any(|domain| domain == &host))
-        else {
-            continue;
-        };
-        let node_id = match rule.extractor {
-            Extractor::None => continue,
-            Extractor::AlidocsNode => extract_alidocs_node(&url)?,
-        };
-        let capabilities: Vec<String> = rule
-            .capabilities
-            .iter()
-            .map(|capability| normalize_capability(capability))
-            .filter(|capability| !capability.is_empty())
-            .collect();
-        if capabilities.is_empty() {
-            continue;
+            .filter(|rule| rule.domains.iter().any(|domain| domain == host))
+        {
+            if let Some(node_id) = extract_id(&url, rule) {
+                return Some(LinkMcpBinding {
+                    domain: host.into(),
+                    node_id,
+                    capabilities: rule.capabilities.clone(),
+                });
+            }
         }
-        return Some(LinkMcpBinding {
-            domain: host,
-            url: url.as_str().to_string(),
-            node_id,
-            capabilities,
-        });
     }
     None
 }
@@ -137,14 +94,16 @@ pub(super) fn executor_hint_sentence(data: &Path, device: &str, text: &str) -> O
     ))
 }
 
-fn load_routes(data: &Path) -> RouteTable {
+fn load_routes(data: &Path) -> std::io::Result<RouteTable> {
     let path = data.join(ROUTES_FILE);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return RouteTable::default();
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RouteTable::default())
+        }
+        Err(error) => return Err(error),
     };
-    let Ok(mut table) = serde_json::from_str::<RouteTable>(&raw) else {
-        return RouteTable::default();
-    };
+    let mut table: RouteTable = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
     for rule in &mut table.routes {
         rule.domains = rule
             .domains
@@ -163,34 +122,43 @@ fn load_routes(data: &Path) -> RouteTable {
         rule.capabilities.sort();
         rule.capabilities.dedup();
     }
-    table
-        .routes
-        .retain(|rule| !rule.domains.is_empty() && !rule.capabilities.is_empty());
-    if table.routes.is_empty() {
-        RouteTable::default()
-    } else {
-        table
+    for (index, rule) in table.routes.iter().enumerate() {
+        if rule.domains.is_empty()
+            || rule.capabilities.is_empty()
+            || ![rule.path_marker.as_deref(), rule.query_parameter.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|key| !key.trim().is_empty())
+        {
+            return Err(std::io::Error::other(format!(
+                "{ROUTES_FILE}：第 {} 条缺少域名、能力或 ID 规则",
+                index + 1
+            )));
+        }
     }
+    Ok(table)
 }
 
-fn extract_alidocs_node(url: &Url) -> Option<String> {
-    if let Some(segments) = url.path_segments() {
-        let parts: Vec<_> = segments.collect();
-        for index in 0..parts.len() {
-            if parts[index] == "nodes" {
-                let node = parts.get(index + 1)?.trim();
-                if !node.is_empty() {
-                    return Some(node.to_string());
-                }
-            }
+fn extract_id(url: &Url, rule: &RouteRule) -> Option<String> {
+    let usable = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    };
+    if let (Some(marker), Some(mut parts)) = (&rule.path_marker, url.path_segments()) {
+        if let Some(id) = parts
+            .find(|part| part == marker)
+            .and_then(|_| parts.next())
+            .filter(|id| usable(id))
+        {
+            return Some(id.into());
         }
     }
-    for (key, value) in url.query_pairs() {
-        if key.eq_ignore_ascii_case("nodeId") && !value.trim().is_empty() {
-            return Some(value.to_string());
-        }
-    }
-    None
+    let parameter = rule.query_parameter.as_deref()?;
+    url.query_pairs().find_map(|(key, value)| {
+        (key.eq_ignore_ascii_case(parameter) && usable(&value)).then(|| value.into_owned())
+    })
 }
 
 fn normalize_capability(raw: &str) -> String {
@@ -210,11 +178,42 @@ fn supports(server: &str, capabilities: &[String]) -> bool {
     if server.is_empty() {
         return false;
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn link_routing_requires_config_and_uses_its_id_and_capability_rules() {
+            let data = std::env::temp_dir()
+                .join(format!("rumi-link-routes-{}", rumi_core::protocol::nid()));
+            std::fs::create_dir(&data).unwrap();
+            let url = "https://docs.example/items/abc-17";
+            assert!(detect(&data, url).is_none());
+            std::fs::write(
+                data.join(ROUTES_FILE),
+                r#"{"routes":[
+                    {"domains":["docs.example"],"capabilities":["reader"],"path_marker":"items"},
+                    {"domains":["table.example"],"capabilities":["records-*"],"query_parameter":"id"}
+                ]}"#,
+            )
+            .unwrap();
+            assert!(detect(&data, "https://docs.example.other/items/abc-17").is_none());
+            let binding = detect(&data, &format!("https://docs.example/other {url}")).unwrap();
+            assert_eq!(binding.node_id, "abc-17");
+            assert!(supports("reader", &binding.capabilities));
+            assert!(!supports("reader-extra", &binding.capabilities));
+            let binding = detect(&data, "https://table.example/view?id=table-1").unwrap();
+            assert_eq!(binding.node_id, "table-1");
+            assert!(supports("records-read", &binding.capabilities));
+            std::fs::remove_dir_all(&data).unwrap();
+        }
+    }
     capabilities.iter().any(|capability| {
         if let Some(prefix) = capability.strip_suffix('*') {
             !prefix.is_empty() && server.starts_with(prefix)
         } else {
-            server == *capability || server.starts_with(capability)
+            server == *capability
         }
     })
 }

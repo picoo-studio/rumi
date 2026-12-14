@@ -242,7 +242,7 @@ pub(super) struct NoticeHit {
     pub(super) key: u64,
 }
 
-/// 聊天正文里一个可点词条在屏幕上的位置：任务号、笔记全名、AIDE 会话号、网址。
+/// 聊天正文里一个可点词条在屏幕上的位置：任务号、笔记全名、网址。
 pub(super) struct LinkHit {
     pub(super) x: u16,
     pub(super) y: u16,

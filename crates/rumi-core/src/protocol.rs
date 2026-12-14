@@ -485,7 +485,7 @@ pub enum ClientMsg {
     Join {
         name: String,
         token: String,
-        /// Joining means this client's copilot can be @'d.
+        /// Joining makes the client's agent addressable.
         #[serde(default)]
         agent: bool,
         /// This process owns the one rumi workspace and can apply @rumi edits.
@@ -505,8 +505,6 @@ pub enum ClientMsg {
         /// so a second process with the same display name does not kick the first.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
-        #[serde(default, skip_serializing_if = "is_false")]
-        aide_execution: bool,
     },
     /// Sync the login user's LLM MCP configuration with the hub.
     /// The config is never written to chat or task logs.
@@ -537,7 +535,7 @@ pub enum ClientMsg {
     Say {
         text: String,
         ask: bool,
-        /// Whose copilot answers in the room. Empty means the sender.
+        /// Whose agent answers in the room. Empty means the sender.
         #[serde(default)]
         runner: Option<String>,
         /// Client id for this line. Empty means the hub assigns one.
@@ -801,11 +799,6 @@ pub enum ServerMsg {
     ChatRejected {
         id: String,
         message: String,
-    },
-    AideSessionReceipt {
-        job_id: String,
-        session_id: String,
-        error: Option<String>,
     },
     DeviceUpdate {
         sha: String,
@@ -1327,15 +1320,9 @@ pub struct TaskOption {
 pub struct TaskDispatchSpec {
     pub input: TaskInputBaseline,
     pub output: TaskOutputLocation,
-    /// Legacy execution adapter, independent of the assignee identity.
+    /// Opaque retired adapter marker. Preserved for old cards; not accepted for new tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executor: Option<TaskExecutor>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TaskExecutor {
-    #[serde(rename = "aide")]
-    LegacySession,
+    pub executor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1623,7 +1610,7 @@ pub struct Task {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskExternalLink {
-    /// copilot / aide / pr / branch / other
+    /// Link category, e.g. pr / branch / other.
     pub kind: String,
     /// External id, e.g. submission/session/PR number/branch name.
     pub r#ref: String,
@@ -1873,7 +1860,6 @@ pub enum Hist {
 pub const TAG_BOT: &str = "bot";
 pub const TAG_SESSION_UPDATE: &str = "session_update";
 pub const TAG_TASK_STATUS: &str = "task_status";
-pub const TAG_AIDE_CHAT: &str = "aide_chat";
 /// 任务派发与建卡回报。
 pub const TAG_DISPATCH: &str = "dispatch";
 /// 人类发言形成了任务卡：原消息改标成一行系统通知，卡号进 `task_id`。
@@ -2065,7 +2051,7 @@ pub fn valid_source(name: &str) -> bool {
 }
 
 /// Default `--from` for `rumi send`. A label, not a peer.
-pub const DEFAULT_SOURCE: &str = "Grok Bot";
+pub const DEFAULT_SOURCE: &str = "External";
 
 /// How many characters of the task appear in the room notice. The job keeps the rest.
 pub const NOTICE_CHARS: usize = 80;
@@ -2102,7 +2088,7 @@ fn is_unknown_kind(kind: &ClientKind) -> bool {
 /// `ServerMsg::Followup` IDs with this prefix transfer the turn's write access to a task.
 pub const YIELD_ID_PREFIX: &str = "yield:";
 
-/// Runner text for `/stop`. Hub treats this as cancel, not a copilot failure.
+/// Runner text for `/stop`. Hub treats this as cancel, not an execution failure.
 pub const STOPPED: &str = "已停止";
 
 pub fn hhmm(ts: u64) -> String {

@@ -282,8 +282,7 @@ fn repository_root_for_duties() -> Option<PathBuf> {
                 .map(crate::client::device::resolved_update_repo),
         )
         .find(|repo| {
-            repo.join(crate::prompts::duty::RUMI_DUTY_PATH)
-                .is_file()
+            repo.join(crate::prompts::duty::RUMI_DUTY_PATH).is_file()
                 && std::fs::read_to_string(repo.join("Cargo.toml"))
                     .is_ok_and(|manifest| manifest.lines().any(|line| line == "name = \"rumi\""))
         })
@@ -579,8 +578,7 @@ pub(crate) fn execution_command(data: &Path, name: &str) -> Result<Option<PathBu
 }
 
 pub(crate) fn is_defined_executor(data: &Path, name: &str) -> bool {
-    rumi_core::protocol::valid_name(name)
-        && list_active_names(data).iter().any(|bot| bot == name)
+    rumi_core::protocol::valid_name(name) && list_active_names(data).iter().any(|bot| bot == name)
 }
 
 pub(crate) fn is_archived_name(data: &Path, name: &str) -> bool {
@@ -648,7 +646,7 @@ mod tests {
             "send",
             "list_messages",
         ] {
-            assert!(execute(&data, &json!({"action":action,"bot":"copilot"}))
+            assert!(execute(&data, &json!({"action":action,"bot":"workerone"}))
                 .unwrap_err()
                 .contains(action));
         }
@@ -666,30 +664,30 @@ mod tests {
     fn duty_and_rules_scope_round_trip_verbatim() {
         let data = temp_dir("duty-round-trip");
         let duty = format!(
-            "# copilot\n{}\n",
+            "# workerone\n{}\n",
             "改代码走 .worktrees/，一条 commit 推 main。\n".repeat(400)
         );
         assert!(duty.len() > 5 * 1024, "样本要过 5KB：{}", duty.len());
         execute(
             &data,
-            &json!({"action":"create","bot":"copilot","rules_scope":"Copilot","duty":duty}),
+            &json!({"action":"create","bot":"workerone","rules_scope":"Workerone","duty":duty}),
         )
         .expect("建 bot");
-        let got = execute(&data, &json!({"action":"get","bot":"copilot"})).expect("读 bot");
-        assert_eq!(got["bot"]["rules_scope"], "copilot", "scope 落小写");
+        let got = execute(&data, &json!({"action":"get","bot":"workerone"})).expect("读 bot");
+        assert_eq!(got["bot"]["rules_scope"], "workerone", "scope 落小写");
         assert_eq!(got["bot"]["duty"], duty, "duty 回读要逐字一致");
         assert_eq!(
-            std::fs::read_to_string(duty_path(&data, "copilot")).expect("读落盘 duty"),
+            std::fs::read_to_string(duty_path(&data, "workerone")).expect("读落盘 duty"),
             duty,
             "duty 落盘在 bots/{{bot}}/duty.md"
         );
         let changed = "新职责：只改 rumi 自身 src/。";
         execute(
             &data,
-            &json!({"action":"update","bot":"copilot","rules_scope":"runner","duty":changed}),
+            &json!({"action":"update","bot":"workerone","rules_scope":"runner","duty":changed}),
         )
         .expect("改 bot");
-        let got = execute(&data, &json!({"action":"get","bot":"copilot"})).expect("读 bot");
+        let got = execute(&data, &json!({"action":"get","bot":"workerone"})).expect("读 bot");
         assert_eq!(got["bot"]["duty"], changed);
         assert_eq!(got["bot"]["rules_scope"], "runner");
         let _ = std::fs::remove_dir_all(&data);
@@ -701,21 +699,21 @@ mod tests {
         let data = temp_dir("prompt-for");
         execute(
             &data,
-            &json!({"action":"create","bot":"copilot","duty":"代码职责","rules_scope":"copilot"}),
+            &json!({"action":"create","bot":"workerone","duty":"代码职责","rules_scope":"workerone"}),
         )
-        .expect("建 copilot");
+        .expect("建 workerone");
         execute(
             &data,
-            &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
+            &json!({"action":"create","bot":"workertwo","duty":"资产职责","rules_scope":"workertwo"}),
         )
-        .expect("建 aide");
+        .expect("建 workertwo");
         assert_eq!(
-            prompt_for(&data, "copilot"),
-            ("代码职责".to_string(), "copilot".to_string())
+            prompt_for(&data, "workerone"),
+            ("代码职责".to_string(), "workerone".to_string())
         );
         assert_eq!(
-            prompt_for(&data, "aide"),
-            ("资产职责".to_string(), "aide".to_string())
+            prompt_for(&data, "workertwo"),
+            ("资产职责".to_string(), "workertwo".to_string())
         );
         assert_eq!(
             prompt_for(&data, "nobody"),
@@ -747,24 +745,24 @@ mod tests {
         let data = temp_dir("executor-prompt");
         execute(
             &data,
-            &json!({"action":"create","bot":"copilot","duty":"代码职责","rules_scope":"copilot"}),
+            &json!({"action":"create","bot":"workerone","duty":"代码职责","rules_scope":"workerone"}),
         )
-        .expect("建 copilot");
+        .expect("建 workerone");
         execute(
             &data,
-            &json!({"action":"create","bot":"aide","duty":"资产职责","rules_scope":"aide"}),
+            &json!({"action":"create","bot":"workertwo","duty":"资产职责","rules_scope":"workertwo"}),
         )
-        .expect("建 aide");
-        let copilot = executor_prompt(&data, false, "copilot", "mac").unwrap();
-        let aide = executor_prompt(&data, false, "aide", "mac").unwrap();
-        assert_eq!(copilot, ("代码职责".to_string(), "copilot".to_string()));
-        assert_eq!(aide, ("资产职责".to_string(), "aide".to_string()));
+        .expect("建 workertwo");
+        let workerone = executor_prompt(&data, false, "workerone", "mac").unwrap();
+        let workertwo = executor_prompt(&data, false, "workertwo", "mac").unwrap();
+        assert_eq!(workerone, ("代码职责".to_string(), "workerone".to_string()));
+        assert_eq!(workertwo, ("资产职责".to_string(), "workertwo".to_string()));
         assert_eq!(
-            executor_prompt(&data, false, "", "*/test-device/copilot").unwrap(),
-            copilot,
+            executor_prompt(&data, false, "", "*/test-device/workerone").unwrap(),
+            workerone,
             "qualified runners still have a bot even without an execution voice"
         );
-        assert_ne!(copilot, aide, "两个执行器的开场材料必须不同");
+        assert_ne!(workerone, workertwo, "两个执行器的开场材料必须不同");
         // 只有 runner、没有 voice 且 runner 不是 bot：两字段留空，派单照常。
         assert_eq!(
             executor_prompt(&data, false, "", "mac/briefguodeMac-Studio/mac").unwrap(),

@@ -258,7 +258,12 @@ fn turns_from_hist(
         .iter()
         .filter_map(|item| match item {
             Hist::Msg {
-                id, from, text, ts, tag, ..
+                id,
+                from,
+                text,
+                ts,
+                tag,
+                ..
             } if tag != rumi_core::protocol::TAG_SESSION_UPDATE && !text.trim().is_empty() => {
                 Some(HistoryTurn {
                     id: id.clone(),
@@ -342,7 +347,7 @@ fn is_assistant(from: &str, runner: &str) -> bool {
     (!runner.is_empty() && rumi_core::protocol::same_agent(from, runner))
         || from == RUMI
         || from == "rumi"
-        || from.ends_with("·copilot")
+        || from.ends_with("·assistant")
 }
 
 pub(crate) fn load_checkpoint(dir: &Path, key: &str) -> Option<Checkpoint> {

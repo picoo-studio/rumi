@@ -151,22 +151,6 @@ pub(crate) fn read_session_task(
     resolve_task_record(data, access, task_id)
 }
 
-pub(crate) async fn list_session_tasks(
-    data: &Path,
-    access: &Access,
-    channel: &str,
-) -> Result<(Vec<ExecutorTask>, usize), String> {
-    ensure_session_read_allowed(data)?;
-    list_tasks(
-        access,
-        Some(channel.into()),
-        None,
-        first_page(),
-        default_list_size(),
-    )
-    .await
-}
-
 fn ensure_allowed(policy: &Policy) -> Result<(), String> {
     if !policy.allow(NAME) {
         return Err(format!("工具未获授权: {NAME}"));
@@ -307,11 +291,7 @@ async fn list_tasks(
     tasks::list(access.task_lookup.as_ref(), channel, task, page, size).await
 }
 
-fn resolve_task_record(
-    data: &Path,
-    access: &Access,
-    task_id: &str,
-) -> Result<TaskRecord, String> {
+fn resolve_task_record(data: &Path, access: &Access, task_id: &str) -> Result<TaskRecord, String> {
     let task_id = task_id.trim();
     if task_id.is_empty() {
         return Err("task_id 不能为空".into());
@@ -367,17 +347,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn session_lane_still_denies_legacy_aide_write_tools() {
-        let request = json!({"toolName":"send_aide_message"});
-        let denied = perm::reply(&Policy::AllowAll, &request);
-        assert!(denied
-            .denial
-            .as_deref()
-            .unwrap_or_default()
-            .contains("已拒绝 MCP 工具 send_aide_message"));
     }
 
     #[tokio::test]
@@ -511,7 +480,6 @@ mod tests {
                         title: "Review".into(),
                         executor: "custom-runner".into(),
                         runner: "custom-runner".into(),
-                        session_id: "internal-only".into(),
                     }])
                 })
             }
@@ -558,10 +526,13 @@ mod tests {
             let result = execute(&fixture.0, &Policy::AllowAll, &access, &args)
                 .await
                 .unwrap();
-            assert_eq!(result, json!({
-                "tasks":[{"task_id":"visible","title":"Review","executor":"custom-runner","runner":"custom-runner"}],
-                "total":1
-            }));
+            assert_eq!(
+                result,
+                json!({
+                    "tasks":[{"task_id":"visible","title":"Review","executor":"custom-runner","runner":"custom-runner"}],
+                    "total":1
+                })
+            );
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
     }
@@ -607,7 +578,9 @@ mod tests {
             patterns: vec!["rumi_task".into()],
         };
         assert_eq!(
-            execute(&fixture.0, &denied, &alice, &show).await.unwrap_err(),
+            execute(&fixture.0, &denied, &alice, &show)
+                .await
+                .unwrap_err(),
             format!("工具未获授权: {NAME}")
         );
         let shown = execute(&fixture.0, &Policy::AllowAll, &alice, &show)
@@ -658,7 +631,9 @@ mod tests {
         );
         std::fs::remove_file(fixture.0.join(path)).unwrap();
         assert_eq!(
-            resolve_task_record(&fixture.0, &room, &exact.id).unwrap().id,
+            resolve_task_record(&fixture.0, &room, &exact.id)
+                .unwrap()
+                .id,
             alias.id
         );
     }

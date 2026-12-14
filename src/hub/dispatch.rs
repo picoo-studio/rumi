@@ -338,52 +338,6 @@ impl Inner {
             }
             return name.to_string();
         }
-        if action == crate::task_ops::AIDE_SESSION_ACTION {
-            use crate::ledger::task;
-            let manual_aide = job
-                .submission_id
-                .starts_with(crate::task_ops::CONTINUE_SUBMISSION_PREFIX)
-                && matches!(
-                    crate::task_ops::ContinueRequest::decode(&job.text),
-                    Ok(Some(request)) if request.kind == "aide"
-                );
-            let outcome = task::owner(&self.data, job_id)
-                .and_then(|id| task::load(&self.data, &id))
-                .filter(|record| {
-                    job.life == Life::Inflight
-                        && !job.chat
-                        && !job.foreground
-                        && !record.deleted
-                        && record.status != task::TaskStatus::Cancelled
-                        && (manual_aide || task::runs_on_aide(record))
-                })
-                .ok_or_else(|| "此执行批次不是 AIDE 任务，不能登记会话".to_string())
-                .and_then(|record| {
-                    task::bind_aide_execution(&self.data, &record.id, target)
-                        .map_err(|error| format!("AIDE 会话登记失败：{error}"))
-                });
-            let error = match outcome {
-                Ok(()) => {
-                    self.publish_tasks();
-                    None
-                }
-                Err(message) => {
-                    crate::log_err(&self.data, &message);
-                    Some(message)
-                }
-            };
-            let ack = ServerMsg::AideSessionReceipt {
-                job_id: job_id.into(),
-                session_id: target.into(),
-                error,
-            };
-            if name == HUB_CHAT_HOST {
-                crate::client::execution::receive_aide_session_ack(&ack);
-            } else {
-                self.send_to(name, &ack);
-            }
-            return name.to_string();
-        }
         if action == "llm_session" {
             if job.cron_only() {
                 return name.to_string();
@@ -451,8 +405,7 @@ impl Inner {
         let task_id = crate::task_ops::resolve_task_id(&self.data, id).ok_or("任务不存在")?;
         let id = task_id.as_str();
         let record = crate::ledger::task::load(&self.data, id).ok_or("任务不存在")?;
-        let who = if crate::ledger::control::same_requester_identity(&record.source.from, who)
-        {
+        let who = if crate::ledger::control::same_requester_identity(&record.source.from, who) {
             who.to_string()
         } else if self.acts_for_owner(who, &record.source.from) {
             // 代主人续跑：以原提出人的身份入队，不改掉任务的提出人。
@@ -1164,11 +1117,7 @@ impl Inner {
                 images,
                 id,
             } => {
-                let aide_command =
-                    super::session_route::direct(&text).is_some_and(|route| route.private_chat());
-                let error = if aide_command {
-                    Some("AIDE 命令不接受输入框图片；请用 upload 和 send-json".into())
-                } else if images.is_empty() {
+                let error = if images.is_empty() {
                     Some("没有图片".to_string())
                 } else if to.is_some() && runner.is_some() {
                     Some("私信图片不能指定其他执行者".to_string())
@@ -1200,14 +1149,6 @@ impl Inner {
                     }
                 };
                 (msg, images)
-            }
-            ClientMsg::Say { text, ask: true, id, .. }
-                if super::session_route::direct(&text).is_some_and(|route| route.private_chat()) =>
-            {
-                (
-                    ClientMsg::Dm { to: RUMI.into(), text, ask: true, id },
-                    Vec::new(),
-                )
             }
             msg => (msg, Vec::new()),
         };
@@ -1344,7 +1285,11 @@ impl Inner {
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job.cron_only() && job_host(job) == name && job.life == Life::Inflight
                 }) {
-                    self.reject_plan_with_receipt(name, &job_id, "本轮只记 Cron 结果，不写任务卡计划");
+                    self.reject_plan_with_receipt(
+                        name,
+                        &job_id,
+                        "本轮只记 Cron 结果，不写任务卡计划",
+                    );
                     return name.to_string();
                 }
                 if self.jobs.get(&job_id).is_some_and(|job| {
@@ -1656,24 +1601,13 @@ impl Inner {
                     self.reject_chat(name, &id, "不能私信自己".into());
                     return name.to_string();
                 }
-                let local_aide = ask
-                    && to == RUMI
-                    && super::session_route::direct(&text).is_some_and(|route| route.private_chat());
-                if !local_aide && !self.live(&to) {
+                if !self.live(&to) {
                     self.reject_chat(name, &id, format!("{to} 不在线"));
                     return name.to_string();
                 }
                 let ts = now_ms();
-                let shown = local_aide
-                    .then(|| super::session_route::aide_chat_text(&text))
-                    .flatten()
-                    .unwrap_or_else(|| image_caption(&text, &images));
-                let tag = if local_aide {
-                    rumi_core::protocol::TAG_AIDE_CHAT
-                } else {
-                    self.source_tag(&who)
-                }
-                .to_string();
+                let shown = image_caption(&text, &images);
+                let tag = self.source_tag(&who).to_string();
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,

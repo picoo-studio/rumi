@@ -1222,8 +1222,7 @@ fn assignee_is_missing(task: &Task) -> bool {
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return false;
     }
-    task.result
-        .contains(crate::ledger::task::MISSING_ASSIGNEE)
+    task.result.contains(crate::ledger::task::MISSING_ASSIGNEE)
         || crate::agent::tools::bot::is_archived_name(&crate::data_dir_or_default(), &task.runner)
 }
 
@@ -1621,7 +1620,6 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
 }
 
 /// 笔记正文里的 AVG 式链接落地：任务 -> 任务卡，笔记 -> 笔记页，网址 -> 浏览器，
-/// AIDE 会话 -> 浏览器跳到会话页；cmd 一类只提示不执行，避免点一下就跑命令。
 pub(super) fn follow_dict_link(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
@@ -1636,100 +1634,9 @@ pub(super) fn follow_dict_link(
             };
         }
         LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, net, &link.target),
-        LinkKind::Session => open_aide_session(ui, &link.target),
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
         LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
     }
-}
-
-/// 旧版 AIDE 外链的命令形态：`rumi aide show <会话号> …` 取出会话号，别的命令不认。
-fn aide_command_session(open: &str) -> Option<String> {
-    let rest = open.trim().strip_prefix("rumi aide show ")?;
-    let id = rest.split_whitespace().next()?.trim();
-    (!id.is_empty() && id != "--since").then(|| id.to_string())
-}
-
-/// AIDE 会话链接落地：找得到会话页网址就交给浏览器，找不到就说清楚缺什么，不静默。
-///
-/// 网址来源按顺序取：链接本身就是网址 -> 任务卡上 kind=aide 的登记（`ref` 对得上）
-/// -> 任务正文里带 `sessionId=<id>` 的 AIDE 网址。三处都没有就只报缺口，不乱跳。
-fn open_aide_session(ui: &mut UiState, target: &str) {
-    let wanted = target.trim();
-    if wanted.is_empty() {
-        ui.toast = "AIDE 会话 id 为空".into();
-        return;
-    }
-    if super::term_links::is_external_url(wanted) {
-        ui.toast = match super::term_links::open_in_browser(wanted) {
-            Ok(()) => format!("已打开 AIDE 会话 {wanted}"),
-            Err(error) => error,
-        };
-        return;
-    }
-    let (url, warn) = aide_session_url(ui, wanted);
-    match url {
-        Some(url) => {
-            ui.toast = match super::term_links::open_in_browser(&url) {
-                Ok(()) => match warn {
-                    Some(warn) => format!("已打开 AIDE 会话 {wanted} · {warn}"),
-                    None => format!("已打开 AIDE 会话 {wanted}"),
-                },
-                Err(error) => error,
-            };
-        }
-        None => {
-            ui.toast = format!(
-                "找不到 AIDE 会话 {wanted} 的跳转网址：任务卡上没有登记带 sessionId 的链接"
-            );
-            if let Some(warn) = warn {
-                ui.toast = format!("{} · {}", ui.toast, warn);
-            }
-        }
-    }
-}
-
-/// 这个 AIDE 会话的可打开网址：先按 aide 配置的 url + workspace 拼，拼不出再翻任务记录。
-/// 配置读不到时不静默：带回固定提示，界面说清楚「用的是旧快照」。
-fn aide_session_url(ui: &UiState, session_id: &str) -> (Option<String>, Option<&'static str>) {
-    let warn = match crate::integrations::aide::Config::load() {
-        Ok(config) => return (Some(config.session_link(session_id)), None),
-        Err(_) => Some(crate::integrations::aide::CONFIG_UNREADABLE),
-    };
-    for task in ui.tasks.records() {
-        for link in &task.external_links {
-            if link.kind.eq_ignore_ascii_case("aide")
-                && (link.r#ref == session_id || link.r#ref.ends_with(session_id))
-                && super::term_links::is_external_url(&link.open)
-            {
-                return (Some(link.open.clone()), warn);
-            }
-        }
-        if let Some(url) = aide_url_in_text(&task.goal, session_id) {
-            return (Some(url), warn);
-        }
-    }
-    (None, warn)
-}
-
-/// 任务正文里的 AIDE 网址：`sessionId=<id>` 命中即取整条，与 hub 侧提取链接同一口径。
-fn aide_url_in_text(text: &str, session_id: &str) -> Option<String> {
-    for token in text.split_whitespace().map(|token| {
-        token.trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && !"?&=/_-.%".contains(ch))
-    }) {
-        if !token.starts_with("https://aide.maxiot.com/") || !token.contains("?") {
-            continue;
-        }
-        let Some((_, query)) = token.split_once("?") else {
-            continue;
-        };
-        if query.split("&").any(|pair| {
-            pair.split_once("=")
-                .is_some_and(|(key, value)| key == "sessionId" && value == session_id)
-        }) {
-            return Some(token.to_string());
-        }
-    }
-    None
 }
 
 /// 先按任务 id、再按任务标题精确匹配，最后退到同名笔记。
@@ -2311,13 +2218,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     lead.push(Span::styled(" · ", style));
                     lead.push(Span::styled(label, external_link_style(&ui.palette, style)));
                     let line = Line::from(lead);
-                    let open = crate::integrations::aide::resolve_link(&link.kind, &link.open);
                     mark_external_spans(
                         &mut ui.tasks.external_links,
                         &mut ui.tasks.hits,
                         &line,
                         Rect::new(list_area.x, list_area.y + i as u16, width as u16, 1),
-                        &open,
+                        &link.open,
                     );
                     row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
                     lines.push(line);
@@ -2476,7 +2382,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         &task_display.steps,
         live.as_deref(),
         &updated,
-        ui.note_links,
     );
     // 其余字段压在完整标题下方：Bot／会话／缺指派／来自定时 与
     // task_view 产出的「优先级 · 上下文」并成一段顶部字段区。
@@ -2812,12 +2717,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-                Detail::Link(t) => (
-                    t,
-                    Style::default()
-                        .fg(ui.palette.mention)
-                        .add_modifier(Modifier::UNDERLINED),
-                ),
                 Detail::AnswerSubmit => {
                     // 正文只留状态，不留按钮：作答入口统一在底部操作区。
                     let waiting = draft.sent_ms.is_some_and(|sent| {
@@ -3282,9 +3181,11 @@ fn answer_key(ui: &UiState) -> Option<(String, String)> {
 
 fn focus_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
-    if ui.tasks.selected_task().is_some_and(|task| {
-        !crate::ledger::control::same_requester_identity(&task.from, &ui.name)
-    }) {
+    if ui
+        .tasks
+        .selected_task()
+        .is_some_and(|task| !crate::ledger::control::same_requester_identity(&task.from, &ui.name))
+    {
         ui.toast = "只能由原任务提出人回答".into();
         return;
     }
@@ -3294,9 +3195,11 @@ fn focus_answer(ui: &mut UiState, index: usize) {
 
 fn choose_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
-    if ui.tasks.selected_task().is_some_and(|task| {
-        !crate::ledger::control::same_requester_identity(&task.from, &ui.name)
-    }) {
+    if ui
+        .tasks
+        .selected_task()
+        .is_some_and(|task| !crate::ledger::control::same_requester_identity(&task.from, &ui.name))
+    {
         return;
     }
     let choice = ui
@@ -3709,18 +3612,23 @@ fn selected_task_link(ui: &UiState) -> Option<rumi_core::protocol::TaskExternalL
         .cloned()
 }
 
-/// 选中任务的那条外链按当前配置打开：AIDE 链接取到会话号就按本机配置重算网址再开浏览器，
-/// 旧卡上的 `rumi aide show <id>` 命令形态同样落在这里，不再让已移除的子命令去终端报错。
-/// 取不到会话号时行为不变：网址交终端处理，命令形态才开新终端。
 fn open_task_link(ui: &mut UiState, link: &rumi_core::protocol::TaskExternalLink) {
-    let open = crate::integrations::aide::resolve_link(&link.kind, &link.open);
-    if link.kind.eq_ignore_ascii_case("aide") {
-        if let Some(session_id) = crate::integrations::aide::session_id_of(&open) {
-            open_aide_session(ui, &session_id);
-            return;
-        }
-    }
-    if let Err(error) = super::term_links::open_task_external(ui, &open) {
+    open_external_reference(ui, &link.open);
+}
+
+fn open_external_reference(ui: &mut UiState, value: &str) {
+    let value = value.trim();
+    let known_command = ["llm --resume ", "rumi task show "].iter().any(|prefix| {
+        value.strip_prefix(prefix).is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    });
+    if !(super::term_links::is_external_url(value) || known_command) {
+        ui.toast = "外链没有可打开的网址或本地任务引用".into();
+    } else if let Err(error) = super::term_links::open_task_external(ui, value) {
         ui.toast = error;
     }
 }
@@ -4142,18 +4050,7 @@ pub(super) fn click(
             focus_answer(ui, index);
         }
         Some(Action::AnswerSubmit) => submit_answer(ui, net),
-        Some(Action::ExternalLink(open)) => {
-            // 旧记录里 AIDE 外链存的是命令（`rumi aide show …`），那个子命令已移除：
-            // 统一改走浏览器跳会话页，不让点一下只弹一个报错的终端。
-            // 列表行上带会话号的链接已被 `resolve_link` 重算成网址，同样落在这里。
-            if let Some(id) = aide_command_session(&open)
-                .or_else(|| crate::integrations::aide::session_id_of(&open))
-            {
-                open_aide_session(ui, &id);
-            } else if let Err(error) = super::term_links::open_task_external(ui, &open) {
-                ui.toast = error;
-            }
-        }
+        Some(Action::ExternalLink(open)) => open_external_reference(ui, &open),
         Some(Action::AnswerOpen) => focus_answer(ui, 0),
         // 点底部追问行：回到输入态，已经打的字不动。
         Some(Action::FollowupInput) => {

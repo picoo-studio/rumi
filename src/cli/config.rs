@@ -19,10 +19,10 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
 
 用法
   rumi config show [--data DIR]
-      打印五个节（permissions／prefer_hub／notify／aide／runtime）与三个密钥
+      打印四个节（permissions／prefer_hub／notify／runtime）与三个密钥
       （llm／hub_token／github）各自由哪份文件在生效。
   rumi config migrate [--data DIR] [--force]
-      把 permissions.json／prefer-hub.json／notify.json／aide.json 并进 rumi.config.json，
+      把 permissions.json／prefer-hub.json／notify.json 并进 rumi.config.json，
       llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
       llm.key／hub.token／llm.token 复制进 rumi.key（0600）。
       修改前在 backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
