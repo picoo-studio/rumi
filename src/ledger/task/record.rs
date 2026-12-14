@@ -189,22 +189,24 @@ pub fn infer_priority(text: &str) -> i32 {
 pub(super) fn maybe_push_external_link(
     links: &mut Vec<rumi_core::protocol::TaskExternalLink>,
     mut link: rumi_core::protocol::TaskExternalLink,
-) {
+) -> Option<&rumi_core::protocol::TaskExternalLink> {
     link.kind = link.kind.trim().to_lowercase();
     link.r#ref = link.r#ref.trim().to_string();
     link.open = link.open.trim().to_string();
     link.label = link.label.trim().to_string();
     if link.kind.is_empty() || link.r#ref.is_empty() || link.open.is_empty() {
-        return;
+        return None;
     }
-    if !links.iter().any(|existing| {
+    if let Some(index) = links.iter().position(|existing| {
         existing.kind == link.kind
             && existing.r#ref == link.r#ref
             && existing.open == link.open
             && existing.label == link.label
     }) {
-        links.push(link);
+        return Some(&links[index]);
     }
+    links.push(link);
+    links.last()
 }
 
 fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {

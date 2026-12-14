@@ -189,16 +189,16 @@ pub(crate) fn link_task(
     reference: &str,
     open: Option<String>,
     label: Option<String>,
-) -> Result<String, String> {
-    let task_id = resolve_task_id(data, id).ok_or_else(|| format!("没有任务 {id}"))?;
+) -> Result<(String, rumi_core::protocol::TaskExternalLink), String> {
     let kind = kind.trim();
     if kind.is_empty() {
         return Err("link 需要 kind".into());
     }
     let reference = reference.trim();
     if reference.is_empty() {
-        return Err("link 需要 ref".into());
+        return Err("link 需要 reference".into());
     }
+    let task_id = resolve_task_id(data, id).ok_or_else(|| format!("没有任务 {id}"))?;
     let link = rumi_core::protocol::TaskExternalLink {
         kind: kind.to_string(),
         r#ref: reference.to_string(),
@@ -208,9 +208,8 @@ pub(crate) fn link_task(
         .into(),
         label: label.unwrap_or_else(|| format!("{kind}:{reference}")),
     };
-    task::add_external_link(data, &task_id, link)
-        .map_err(|error| error.to_string())
-        .map(|_| task_id)
+    let link = task::add_external_link(data, &task_id, link).map_err(|error| error.to_string())?;
+    Ok((task_id, link))
 }
 
 pub(crate) const CONTINUE_ACTION: &str = "task_continue";

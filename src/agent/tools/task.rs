@@ -1207,37 +1207,21 @@ fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
 
 fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
     let id = require_task_id(args)?;
-    let kind = args
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or("link 需要 kind")?;
-    let reference = args
-        .reference
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or("link 需要 reference")?;
-    let task_id = crate::task_ops::link_task(
+    let (task_id, link) = crate::task_ops::link_task(
         data,
         id,
-        kind,
-        reference,
+        args.kind.as_deref().unwrap_or_default(),
+        args.reference.as_deref().unwrap_or_default(),
         args.open.clone(),
         args.label.clone(),
     )?;
     Ok(json!({
         "phase":"linked",
         "task_id": task_id,
-        "kind": kind,
-        "reference": reference,
-        "open": crate::links::without_sensitive_query(
-            &args.open
-                .clone()
-                .unwrap_or_else(|| format!("rumi task show {task_id}"))
-        ),
-        "label": args.label.clone().unwrap_or_else(|| format!("{kind}:{reference}")),
+        "kind": link.kind,
+        "reference": link.r#ref,
+        "open": link.open,
+        "label": link.label,
     }))
 }
 
@@ -1668,6 +1652,49 @@ mod tests {
     fn task_legacy_list_requests_still_work() {
         let data = temp_data("legacy-list");
         assert!(execute(&data, &json!({"action": "list", "status": "all"}), None).is_ok());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn task_link_receipt_matches_the_saved_link() {
+        let data = temp_data("link-receipt");
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord {
+                id: "link-card".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut args = json!({
+            "action": "link",
+            "task_id": "link-card",
+            "kind": " NOTE ",
+            "reference": " plan.md ",
+            "open": " https://example.test/plan?token=placeholder ",
+            "label": " Plan ",
+        });
+        let receipt = execute(&data, &args, None).unwrap();
+        assert_eq!(execute(&data, &args, None).unwrap(), receipt);
+        args["open"] = json!("  ");
+        assert!(execute(&data, &args, None).is_err());
+
+        let record = crate::ledger::task::load(&data, "link-card").unwrap();
+        let [link] = record.external_links.as_slice() else {
+            panic!("expected exactly one saved link");
+        };
+        assert_eq!(link.open, "https://example.test/plan");
+        assert_eq!(
+            receipt,
+            json!({
+                "phase": "linked",
+                "task_id": record.id,
+                "kind": link.kind,
+                "reference": link.r#ref,
+                "open": link.open,
+                "label": link.label,
+            })
+        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 

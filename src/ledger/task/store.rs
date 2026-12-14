@@ -97,13 +97,18 @@ pub(crate) fn add_external_link(
     data: &Path,
     id: &str,
     link: rumi_core::protocol::TaskExternalLink,
-) -> std::io::Result<()> {
+) -> std::io::Result<rumi_core::protocol::TaskExternalLink> {
     let _lock = snapshot_lock(data, id)?;
     let mut rec = ledger::cache::fresh_record(data, id)
         .unwrap_or_else(|| load_disk(data, id))
         .ok_or_else(|| std::io::Error::other("任务不存在"))?;
-    maybe_push_external_link(&mut rec.external_links, link);
-    save_snapshot(data, rec)
+    let link = maybe_push_external_link(&mut rec.external_links, link)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "任务链接缺少有效字段")
+        })?
+        .clone();
+    save_snapshot(data, rec)?;
+    Ok(link)
 }
 
 /// 笔记改名/合并后同步任务卡上的 `kind=note` 链接，免得旧名留在卡上变成死链。
