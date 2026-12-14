@@ -1,6 +1,7 @@
 //! Model gateway configuration, OpenAI-compatible HTTP transport, and diagnostics.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -436,6 +437,25 @@ struct CompletionRequest<'a, M> {
     temperature: u8,
 }
 
+const MAX_COMPLETION_REQUEST_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct CompletionBody(Vec<u8>);
+
+impl io::Write for CompletionBody {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_COMPLETION_REQUEST_BYTES - self.0.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn request_completion(
     config: &ChatConfig,
     messages: impl Serialize,
@@ -480,19 +500,20 @@ async fn request_completion(
     }
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)
         .map_err(|_| http.failure(ModelError::InvalidResponse))?;
-    let payload = serde_json::to_vec(&CompletionRequest {
-        chat_template_kwargs: ChatTemplateKwargs {
-            enable_thinking: config.enable_thinking,
+    let mut payload = CompletionBody::default();
+    serde_json::to_writer(
+        &mut payload,
+        &CompletionRequest {
+            chat_template_kwargs: ChatTemplateKwargs {
+                enable_thinking: config.enable_thinking,
+            },
+            messages,
+            model: &config.model,
+            stream: false,
+            temperature: 0,
         },
-        messages,
-        model: &config.model,
-        stream: false,
-        temperature: 0,
-    })
+    )
     .map_err(|_| http.failure(ModelError::InvalidResponse))?;
-    if payload.len() > 128 * 1024 {
-        return Err(http.failure(ModelError::InvalidResponse));
-    }
     let client = gateway_client()
         .await
         .map_err(|_| http.failure(ModelError::InvalidResponse))?;
@@ -503,7 +524,7 @@ async fn request_completion(
             .post(url)
             .bearer_auth(&key)
             .header(CONTENT_TYPE, "application/json")
-            .body(payload)
+            .body(payload.0)
             .send(),
     )
     .await
@@ -915,9 +936,33 @@ mod tests {
         )
         .await;
         let audited = chat_completion_with_http(&config, messages.clone()).await;
+        let legacy_payload = json!({
+            "model": config.model,
+            "messages": messages,
+            "stream": false,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
+        });
+        let mut empty_payload = legacy_payload.clone();
+        empty_payload["messages"][0]["content"] = json!("");
+        let room = MAX_COMPLETION_REQUEST_BYTES - serde_json::to_vec(&empty_payload).unwrap().len();
+        let mut content = "x".repeat(room - 2);
+        content.push('\\');
+        let exact = chat_completion(
+            &config,
+            [CompletionMessage {
+                content: content.as_str(),
+                role: "user",
+            }],
+        )
+        .await;
+        content.push('x');
         let oversize = chat_completion(
             &config,
-            json!([{"role":"user","content":"\\".repeat(64 * 1024)}]),
+            [CompletionMessage {
+                content: content.as_str(),
+                role: "user",
+            }],
         )
         .await;
         let failed =
@@ -928,19 +973,17 @@ mod tests {
         let (short_answer, short_http) = short.unwrap();
         let (audited_answer, audited_http) = audited.unwrap();
         assert_eq!(short_answer, audited_answer);
-        let legacy_payload = json!({
-            "model": config.model,
-            "messages": messages,
-            "stream": false,
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
-        });
         for _ in 0..2 {
             assert_eq!(
                 observed.try_recv().unwrap().as_ref(),
                 serde_json::to_vec(&legacy_payload).unwrap()
             );
         }
+        assert_eq!(exact.unwrap(), "mock answer");
+        assert_eq!(
+            observed.try_recv().unwrap().len(),
+            MAX_COMPLETION_REQUEST_BYTES
+        );
         assert_eq!(oversize, Err(ModelError::InvalidResponse));
         assert!(observed.try_recv().is_err());
         assert!(short_http.dns_ips.is_empty());
