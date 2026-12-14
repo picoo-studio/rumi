@@ -79,10 +79,7 @@ type NoteNameCache = (NoteSign, Vec<NoteName>);
 impl Dictionary {
     /// 内容指纹：词条库变了，正文的缓存段落就要重算。
     pub(super) fn fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.glossary.entries().hash(&mut hasher);
-        hasher.finish()
+        self.glossary.fingerprint()
     }
 
     /// `#` 补全第一路：词条库按词条名前缀过滤（忽略大小写），空前缀返回全部。
@@ -206,34 +203,37 @@ impl Dictionary {
             }
         }
         self.checked_at = Some(Instant::now());
-        self.refresh_table(&notes_dir.join(DICTIONARY_FILE));
-        self.refresh_notes(notes_dir);
+        let table_changed = self.refresh_table(&notes_dir.join(DICTIONARY_FILE));
+        let entries_changed = self.refresh_notes(notes_dir);
         if note_names {
             self.refresh_note_names(notes_dir);
         }
-        self.rebuild();
+        if table_changed || entries_changed {
+            self.rebuild();
+        }
     }
 
-    fn refresh_table(&mut self, path: &Path) {
+    fn refresh_table(&mut self, path: &Path) -> bool {
         let mtime = fs::metadata(path)
             .ok()
             .and_then(|meta| meta.modified().ok());
         if let Some((cached_path, cached_mtime, _)) = &self.table {
             if cached_path == path && *cached_mtime == mtime {
-                return;
+                return false;
             }
         }
         let parsed = fs::read_to_string(path)
             .map(|text| parse_entries(&text))
             .unwrap_or_default();
         self.table = Some((path.to_path_buf(), mtime, parsed));
+        true
     }
 
-    fn refresh_notes(&mut self, dir: &Path) {
+    fn refresh_notes(&mut self, dir: &Path) -> bool {
         let sign = scan_entry_files(dir);
         if let Some((cached, _)) = &self.notes {
             if *cached == sign {
-                return;
+                return false;
             }
         }
         let parsed = sign
@@ -245,6 +245,7 @@ impl Dictionary {
             })
             .collect();
         self.notes = Some((sign, parsed));
+        true
     }
 
     /// 全量 `.md` 篇名：`.md` 一个不少，`entry: true` 与否跟词条无关。
@@ -373,6 +374,37 @@ mod tests {
         let mut dict = Dictionary::default();
         dict.refresh_from_notes_dir(dir, true);
         dict
+    }
+
+    #[test]
+    fn glossary_skips_unchanged_refresh_and_invalidates_on_definition_edit() {
+        let dir = temp_dir("unchanged-glossary");
+        note(
+            &dir,
+            "R-任务",
+            "---\nentry: true\nsummary: 初始定义\n---\n",
+            1,
+        );
+        let mut dict = refreshed(&dir);
+        let entries = dict.glossary.entries().as_ptr();
+        let fingerprint = dict.fingerprint();
+
+        dict.checked_at = None;
+        dict.refresh_from_notes_dir(&dir, true);
+        assert_eq!(dict.glossary.entries().as_ptr(), entries);
+        assert_eq!(dict.fingerprint(), fingerprint);
+
+        note(
+            &dir,
+            "R-任务",
+            "---\nentry: true\nsummary: 更新定义\n---\n",
+            2,
+        );
+        dict.checked_at = None;
+        dict.refresh_from_notes_dir(&dir, true);
+        assert_eq!(dict.lookup("任务").unwrap().definition, "更新定义");
+        assert_ne!(dict.fingerprint(), fingerprint);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// `#P-` 的 hint 是 frontmatter `summary` 第一分句，不是正文首句。

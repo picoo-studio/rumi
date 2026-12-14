@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use super::links::{parse_link, DictLink};
@@ -302,10 +304,17 @@ pub(crate) fn hash_term_start(text: &str, at: usize) -> Option<usize> {
     Some(at + 1)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct GlossaryIndex {
     entries: Vec<DictEntry>,
     by_first: HashMap<char, Vec<usize>>,
+    fingerprint: u64,
+}
+
+impl Default for GlossaryIndex {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl GlossaryIndex {
@@ -325,11 +334,21 @@ impl GlossaryIndex {
                 by_first.entry(first).or_default().push(index);
             }
         }
-        Self { entries, by_first }
+        let mut hasher = DefaultHasher::new();
+        entries.as_slice().hash(&mut hasher);
+        Self {
+            entries,
+            by_first,
+            fingerprint: hasher.finish(),
+        }
     }
 
     pub(crate) fn entries(&self) -> &[DictEntry] {
         &self.entries
+    }
+
+    pub(crate) fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     pub(crate) fn match_at(&self, text: &str, at: usize) -> Option<(usize, &DictEntry)> {
