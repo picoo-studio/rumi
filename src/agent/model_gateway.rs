@@ -166,6 +166,21 @@ const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
 pub(crate) const GATEWAY_NO_PROXY: bool = true;
 
+async fn gateway_client() -> Result<&'static Client, reqwest::Error> {
+    static CLIENT: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_try_init(|| async {
+            let builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+            let builder = if GATEWAY_NO_PROXY {
+                builder.no_proxy()
+            } else {
+                builder
+            };
+            builder.build()
+        })
+        .await
+}
+
 /// 私网段判定：网关落在这些段里只能直连，任何系统代理都会把它挡在门外。
 /// 返回应加进代理 Bypass 的 CIDR，用于给出可执行的修法而不只是描述现象。
 fn bypass_cidr(ip: std::net::IpAddr) -> Option<&'static str> {
@@ -522,11 +537,7 @@ pub(crate) async fn chat_completion_with_http(
             },
         });
     }
-    let mut client_builder = Client::builder().redirect(reqwest::redirect::Policy::none());
-    if no_proxy {
-        client_builder = client_builder.no_proxy();
-    }
-    let client = client_builder.build().map_err(|_| GatewayHttpError {
+    let client = gateway_client().await.map_err(|_| GatewayHttpError {
         error: ModelError::InvalidResponse,
         http: HttpRecord {
             host: real_host.clone(),

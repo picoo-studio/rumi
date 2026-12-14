@@ -3707,29 +3707,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_model_routing_sends_the_lane_model_and_preserves_the_default() {
+    async fn gateway_model_routing_reuses_connection_and_reads_current_key() {
+        use axum::extract::ConnectInfo;
+        use reqwest::header::{HeaderMap, AUTHORIZATION};
+        use std::net::SocketAddr;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
+        let (requests, mut observed) = mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
-                axum::Json(json!({"choices": [{"message": {"content": body["model"]}}]}))
-            }),
+            axum::routing::post(
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      headers: HeaderMap,
+                      axum::Json(body): axum::Json<Value>| {
+                    let requests = requests.clone();
+                    async move {
+                        requests
+                            .send((peer, headers[AUTHORIZATION].clone()))
+                            .unwrap();
+                        axum::Json(json!({"choices": [{"message": {"content": body["model"]}}]}))
+                    }
+                },
+            ),
         );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        });
         let key = std::env::temp_dir().join(format!(
             "rumi-model-routing-{}-{}.key",
             std::process::id(),
             rumi_core::protocol::nid()
         ));
-        std::fs::write(&key, "mock-key").unwrap();
         let (tx, _rx) = mpsc::channel(16);
         let (_cancel_tx, mut cancel) = watch::channel(false);
         let mut results = Vec::new();
-        for (kind, routes) in [
+        for (index, (kind, routes)) in [
             ("chat", json!({"session": "fast"})),
             (
                 "foreground",
@@ -3738,7 +3758,11 @@ mod tests {
             ("workspace", json!({"session": "fast", "background": "strong"})),
             ("continue", json!({"background": "strong"})),
             ("workspace", json!({"session": "fast"})),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(&key, format!("mock-key-{index}")).unwrap();
             let config = serde_json::from_value(json!({
                 "url": url, "model": "default", "key_file": key, "model_routing": routes
             }))
@@ -3753,6 +3777,14 @@ mod tests {
             results.into_iter().collect::<Result<Vec<_>, _>>().unwrap(),
             ["fast", "fast", "strong", "strong", "default"]
         );
+        let mut connections = std::collections::HashSet::new();
+        for index in 0..5 {
+            let (peer, auth) = observed.try_recv().unwrap();
+            assert_eq!(auth.to_str().unwrap(), format!("Bearer mock-key-{index}"));
+            connections.insert(peer);
+        }
+        assert!(observed.try_recv().is_err());
+        assert_eq!(connections.len(), 1);
     }
 
     #[test]
