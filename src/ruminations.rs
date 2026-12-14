@@ -1,15 +1,19 @@
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::path::Path;
+#[cfg(test)]
+use std::{collections::BTreeSet, fs, io};
 
 use rumi_core::protocol::{RuminationKind, RuminationLink, RuminationTerm};
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub(crate) const TEMPLATE_MAX: usize = 2_000;
 pub(crate) const LABEL_MAX: usize = 48;
-pub(crate) const ACTIVE_CLOUD: &str = "当前活跃";
+#[cfg(test)]
 pub(crate) const REFLECTION: &str = "反思";
 const EXCERPT_MAX: usize = 320;
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Cloud {
     pub(crate) name: String,
@@ -21,6 +25,7 @@ pub(crate) struct Cloud {
     pub(crate) prompt_template: String,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedLink {
     pub(crate) term: RuminationTerm,
@@ -35,10 +40,12 @@ fn one_line(text: &str, max: usize, field: &str) -> Result<String, String> {
     Ok(text.into())
 }
 
+#[cfg(test)]
 fn cloud_key(name: &str) -> String {
     crate::sha256_hex(name.as_bytes())
 }
 
+#[cfg(test)]
 fn read(path: &Path) -> Result<Option<Cloud>, String> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -49,6 +56,7 @@ fn read(path: &Path) -> Result<Option<Cloud>, String> {
     }
 }
 
+#[cfg(test)]
 fn update(
     data: &Path,
     name: &str,
@@ -75,6 +83,7 @@ fn update(
     Ok(cloud)
 }
 
+#[cfg(test)]
 pub(crate) fn open(data: &Path, name: &str) -> Result<Cloud, String> {
     let name = one_line(name, LABEL_MAX, "云名")?;
     read(
@@ -85,6 +94,7 @@ pub(crate) fn open(data: &Path, name: &str) -> Result<Cloud, String> {
     .map(|current| current.unwrap_or_else(|| empty_cloud(&name)))
 }
 
+#[cfg(test)]
 fn empty_cloud(name: &str) -> Cloud {
     Cloud {
         name: name.into(),
@@ -92,6 +102,7 @@ fn empty_cloud(name: &str) -> Cloud {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn save_template(data: &Path, cloud: &str, template: &str) -> Result<Cloud, String> {
     let template = template.trim();
     template_parts(template, |_, _| {})?;
@@ -102,6 +113,7 @@ pub(crate) fn save_template(data: &Path, cloud: &str, template: &str) -> Result<
     })
 }
 
+#[cfg(test)]
 pub(crate) fn add_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud, String> {
     let label = one_line(label, LABEL_MAX, "词")?;
     if label == REFLECTION {
@@ -129,6 +141,7 @@ pub(crate) fn add_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud, S
     })
 }
 
+#[cfg(test)]
 pub(crate) fn remove_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud, String> {
     let key = one_line(label, LABEL_MAX, "词")?.to_lowercase();
     if key == REFLECTION {
@@ -147,6 +160,7 @@ pub(crate) fn remove_term(data: &Path, cloud: &str, label: &str) -> Result<Cloud
     })
 }
 
+#[cfg(test)]
 pub(crate) fn save(
     data: &Path,
     cloud: &Cloud,

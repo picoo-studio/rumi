@@ -89,7 +89,9 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        ServerMsg::RuminationResult { id, result } => super::rumination::reply(ui, &id, result),
+        ServerMsg::RuminationResult { .. } => {}
+        ServerMsg::LoopIntents { result } => ui.rumination.sync(result),
+        ServerMsg::LoopIntentReviewed { id, result } => ui.rumination.reviewed(&id, result),
         ServerMsg::TaskMerged {
             scope,
             asker,
@@ -154,7 +156,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.task_pool = pool;
             ui.tasks.sync(records);
             super::activity::sync_submission(ui);
-            super::rumination::refresh(ui);
         }
         ServerMsg::DeletedTasks { tasks } => ui.tasks.set_deleted(tasks),
         ServerMsg::Crons { crons } => {

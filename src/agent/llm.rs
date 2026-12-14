@@ -698,7 +698,7 @@ pub(crate) async fn resolve_room_mention(
     }
 }
 
-async fn complete_session_once(
+pub(crate) async fn complete_session_once(
     data: &Path,
     system: &str,
     prompt: &str,
@@ -1400,7 +1400,7 @@ fn clip_width(s: &str, max: usize) -> String {
     out
 }
 
-fn secretish(s: &str) -> bool {
+pub(crate) fn secretish(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     l.contains("sk-")
         || l.contains("ghp_")

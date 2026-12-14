@@ -106,13 +106,6 @@ impl State {
             .find(|entry| same_note(&entry.name, name))
     }
 
-    pub(super) fn cached_text(&self, entry: &Entry) -> Option<&str> {
-        cached_content(self, entry)?
-            .as_ref()
-            .ok()
-            .map(String::as_str)
-    }
-
     pub(super) fn has_search_bar(&self) -> bool {
         self.searching || !self.query.is_empty()
     }

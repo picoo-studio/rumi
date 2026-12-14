@@ -332,6 +332,16 @@ pub struct RuminationLink {
     pub insight: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopIntent {
+    pub id: String,
+    pub title: String,
+    pub trigger: String,
+    pub goal: String,
+    pub source_id: String,
+    pub evidence: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -365,6 +375,11 @@ pub enum ClientMsg {
         deployment: Option<DeploymentState>,
     },
     Tasks,
+    LoopIntents,
+    ReviewLoopIntent {
+        id: String,
+        approve: bool,
+    },
     Ruminate {
         id: String,
         #[serde(default)]
@@ -868,6 +883,13 @@ pub enum ServerMsg {
         result: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    LoopIntents {
+        result: Result<Vec<LoopIntent>, String>,
+    },
+    LoopIntentReviewed {
+        id: String,
+        result: Result<Vec<LoopIntent>, String>,
     },
     RuminationResult {
         id: String,

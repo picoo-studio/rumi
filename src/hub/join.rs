@@ -368,6 +368,7 @@ impl Inner {
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
         self.task_subscribers.remove(name);
+        self.loop_subscribers.remove(name);
         self.cron_subscribers.remove(name);
         if silent {
             return;

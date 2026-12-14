@@ -49,7 +49,6 @@ mod notes;
 mod paint;
 mod progress;
 mod rumination;
-mod rumination_material;
 mod status;
 mod suggest;
 mod task_followup;
@@ -287,16 +286,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             dirty = false;
             drawn_at = Some(Instant::now());
         }
-        if ui.tasks.page == tasks::Page::Tasks || ui.rumination.open {
+        if ui.tasks.page == tasks::Page::Tasks {
             let fetch_content = tasks::notes_detail_visible(&ui);
             notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
-            rumination::request_notes(&mut ui.rumination, ui.tasks.notes.remote, &tx);
         }
-        let thinking = ui.rumination.animating()
-            || ui
-                .bubbles
-                .iter()
-                .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+        let thinking = ui
+            .bubbles
+            .iter()
+            .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         // 两个到点就重绘的 deadline 取最近的一个：term_links 的待确认回复、
         // 空闲 Ctrl-C 的待确认退出。
         let confirmation_wait = [
@@ -348,7 +345,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 continue;
             }
             _ = version_check.tick() => {
-                dirty |= ui.rumination.tick();
                 if !version_notified && crate::update::path_binary()
                     .is_some_and(|binary| crate::update::newer_binary(&binary, started))
                 {
@@ -624,6 +620,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = note;
                         }
                         commands::replay_pending_sends(&mut ui, net_tx.as_ref());
+                        rumination::request(&mut ui.rumination, net_tx.as_ref());
                         if let Some(net) = &net_tx {
                             if net.try_send(ClientMsg::Tasks).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
@@ -915,9 +912,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Notes(loaded) => {
                 notes::apply_loaded(&mut ui.tasks.notes, loaded);
-                rumination::refresh(&mut ui);
             }
-            Note::RuminationNotes(id, result) => ui.rumination.apply_notes(&id, result),
             Note::Update(result) => {
                 update_running = false;
                 apply_update_result(&mut ui, result);

@@ -1219,6 +1219,9 @@ impl Inner {
             } => {
                 self.finish_room_mention(&decision_id, mention, route);
             }
+            LocalJobEvent::LoopReflection { turn, decision } => {
+                self.finish_loop_reflection(turn, decision);
+            }
             LocalJobEvent::Rumination { seat, run, reply } => {
                 if self
                     .ruminations
@@ -3524,6 +3527,7 @@ impl Inner {
                 text,
                 room_context: flags.room_context,
                 sent_text: String::new(),
+                reflection_followup: String::new(),
                 images: flags.images,
                 answer: String::new(),
                 status: String::new(),
@@ -4454,6 +4458,16 @@ impl Inner {
             );
             if phase == Phase::Done {
                 self.retire_superseded_queued_jobs(&job);
+                let question = if job.reflection_followup.is_empty() {
+                    std::borrow::Cow::Borrowed(job.text.as_str())
+                } else {
+                    std::borrow::Cow::Owned(format!(
+                        "{}\n\n执行中追问：{}",
+                        crate::clip_head(&job.text, 900),
+                        job.reflection_followup,
+                    ))
+                };
+                self.reflect_on_chat(&job.asker, &job.id, &question, &full);
             }
             if interactive(&self.data, &job) {
                 self.schedule();

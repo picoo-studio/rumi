@@ -563,7 +563,13 @@ impl Inner {
         if list.is_empty() {
             self.followups.remove(job_id);
         }
-        if !item.chat {
+        if item.chat {
+            if let Some(job) = self.jobs.get_mut(job_id).filter(|job| {
+                job.chat && job.asker == item.who && !crate::agent::llm::secretish(&item.text)
+            }) {
+                job.reflection_followup = crate::clip_head(&item.text, 1400);
+            }
+        } else {
             crate::ledger::task::append_log(
                 &self.data,
                 &item.task_id,
@@ -1046,6 +1052,13 @@ impl Inner {
                 pair,
             } => {
                 self.ruminate(name, id, prompt_template, *pair);
+            }
+            ClientMsg::LoopIntents => {
+                self.loop_subscribers.insert(name.into());
+                self.send_loop_intents(name, &who);
+            }
+            ClientMsg::ReviewLoopIntent { id, approve } => {
+                self.review_loop_intent(name, &who, &id, approve);
             }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());

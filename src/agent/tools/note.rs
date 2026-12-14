@@ -142,6 +142,7 @@ fn note_sha256(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
+#[cfg(test)]
 pub(crate) fn create_note_once(notes: &Path, name: &str, content: &str) -> Result<(), String> {
     if !valid_name(name) {
         return Err(name_error(name));

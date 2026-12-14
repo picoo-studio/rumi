@@ -85,6 +85,9 @@ pub(super) struct Inner {
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
     ruminations: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
+    loop_slots: Arc<tokio::sync::Semaphore>,
+    loop_backlog: Arc<tokio::sync::Semaphore>,
+    loop_subscribers: HashSet<String>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
     /// 已让位的对话 job → 接管写入权的任务卡。同一轮只让位一次。
@@ -251,6 +254,9 @@ pub async fn start_hub(
         local_job_tx,
         local_job_cancels: HashMap::new(),
         ruminations: HashMap::new(),
+        loop_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        loop_backlog: Arc::new(tokio::sync::Semaphore::new(64)),
+        loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data,
         seq,
@@ -480,6 +486,7 @@ mod execution_report;
 mod editors;
 mod history;
 mod jobs;
+mod loop_intents;
 mod join;
 mod lane_yield;
 mod link_mcp;

@@ -40,6 +40,9 @@ fn scratch_inner(tag: &str) -> Inner {
         local_job_tx,
         local_job_cancels: HashMap::new(),
         ruminations: HashMap::new(),
+        loop_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        loop_backlog: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
+        loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data: dir,
         seq: 1,
@@ -92,7 +95,7 @@ fn room_mention_picker_lists_only_logical_executor_names() {
 }
 
 #[tokio::test]
-async fn room_mention_uses_one_model_turn_for_replies_and_task_handoffs() {
+async fn room_mention_routes_once_then_reflects_only_on_replies() {
     verify_room_mention_transport(false).await;
     verify_room_mention_transport(true).await;
 }
@@ -274,6 +277,16 @@ async fn verify_room_mention_transport(rig: bool) {
                         Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
                         if job_id == id && text == expected["text"].as_str().unwrap() && task_id.is_empty())
                 }));
+                let (reflection, respond) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let prompt = reflection["messages"][1]["content"].as_str().unwrap();
+                let input: Value = serde_json::from_str(prompt).unwrap();
+                assert_eq!(input["question"], text);
+                assert_eq!(input["answer"], expected["text"]);
+                respond.send(r#"{"kind":"skip"}"#.into()).unwrap();
             }
             if i == 2 || i == 4 {
                 assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
@@ -682,6 +695,167 @@ fn active_chat(inner: &mut Inner) -> String {
     let job = inner.jobs.values_mut().next().expect("chat job");
     job.life = Life::Inflight;
     job.id.clone()
+}
+
+#[tokio::test]
+async fn completed_chat_proposes_private_loop_then_approved_match_creates_only_a_draft() {
+    let mut hub = scratch_inner("loop-cloud");
+    let (events, mut reflected) = mpsc::unbounded_channel();
+    hub.local_job_tx = events;
+    let owner = Outbox::new();
+    let other = Outbox::new();
+    hub.clients.insert("smc".into(), owner.clone());
+    hub.clients.insert("guest".into(), other.clone());
+    hub.on_client("smc", ClientMsg::LoopIntents);
+    hub.on_client("guest", ClientMsg::LoopIntents);
+    let latest = |outbox: &Outbox| {
+        let queue = outbox.inner.lock().unwrap();
+        serde_json::from_slice::<ServerMsg>(&queue.q.back().unwrap().frame[4..]).unwrap()
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key = hub.data.join("test.key");
+    std::fs::write(&key, "mock-key").unwrap();
+    std::fs::write(
+        hub.data.join("llm.json"),
+        json!({
+            "url": format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
+            "key_file": key,
+            "enable_rig_loop": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (calls, mut requests) = mpsc::channel(2);
+    let server = tokio::spawn(async move {
+        let endpoint = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                let (reply, result) = tokio::sync::oneshot::channel::<Value>();
+                calls.send((body, reply)).await.unwrap();
+                let decision = result.await.unwrap().to_string();
+                axum::Json(json!({
+                    "choices": [{"message":{"role":"assistant", "content":decision}, "finish_reason":"stop"}]
+                }))
+            }
+        });
+        axum::serve(
+            listener,
+            axum::Router::new().route("/v1/chat/completions", endpoint),
+        )
+        .await
+        .unwrap();
+    });
+    let wait = std::time::Duration::from_secs(5);
+    let initial = active_chat(&mut hub);
+    let host = job_host(&hub.jobs[&initial]).to_string();
+    hub.on_client(
+        "smc",
+        room_ask("loop-clarification", "追问后状态卡在已收件"),
+    );
+    let injected = hub.followups[&initial][0].id.clone();
+    hub.on_task_event(
+        &host,
+        &initial,
+        crate::agent::followup::INJECTED_ACTION,
+        &injected,
+        "",
+    );
+    hub.finish_inflight(&host, &initial, Phase::Done, "已说明修复方向".into(), None);
+    assert!(matches!(
+        latest(&owner),
+        ServerMsg::Prog {
+            phase: Phase::Done,
+            ..
+        }
+    ));
+    let (request, reply) = tokio::time::timeout(wait, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request["messages"].to_string().contains("已说明修复方向"));
+    assert!(request["messages"]
+        .to_string()
+        .contains("追问后状态卡在已收件"));
+    assert!(request.get("tools").is_none());
+    reply
+        .send(json!({
+            "kind":"propose","title":"检查追问回执","trigger":"用户报告追问状态卡住",
+            "goal":"生成回执链的最小回归测试"
+        }))
+        .unwrap();
+    hub.on_local_job_event(
+        tokio::time::timeout(wait, reflected.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let ServerMsg::LoopIntents {
+        result: Ok(pending),
+    } = latest(&owner)
+    else {
+        panic!("no proposed Loop in the cloud");
+    };
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].source_id, initial);
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    hub.on_client("guest", ClientMsg::LoopIntents);
+    assert!(
+        matches!(latest(&other), ServerMsg::LoopIntents { result: Ok(items) } if items.is_empty())
+    );
+    let id = pending[0].id.clone();
+    hub.on_client(
+        "guest",
+        ClientMsg::ReviewLoopIntent {
+            id: id.clone(),
+            approve: true,
+        },
+    );
+    assert!(matches!(
+        latest(&other),
+        ServerMsg::LoopIntentReviewed { result: Err(_), .. }
+    ));
+    hub.on_client(
+        "smc",
+        ClientMsg::ReviewLoopIntent {
+            id: id.clone(),
+            approve: true,
+        },
+    );
+    assert!(
+        matches!(latest(&owner), ServerMsg::LoopIntentReviewed { result: Ok(items), .. } if items.is_empty())
+    );
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+
+    // The following turn must finish later than the approval, even with a millisecond clock.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    hub.on_client("smc", room_ask("loop-new-turn", "追问后又卡住了"));
+    let job = hub.jobs.values_mut().next().unwrap();
+    job.life = Life::Inflight;
+    let next = job.id.clone();
+    let host = job_host(job).to_string();
+    hub.finish_inflight(&host, &next, Phase::Done, "已收到反馈".into(), None);
+    let (request, reply) = tokio::time::timeout(wait, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request["messages"].to_string().contains(&id));
+    reply.send(json!({"kind":"match","id":id})).unwrap();
+    hub.on_local_job_event(
+        tokio::time::timeout(wait, reflected.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let cards = crate::ledger::task::list(&hub.data);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].status, crate::ledger::task::TaskStatus::Planned);
+    assert_eq!(cards[0].goal, "生成回执链的最小回归测试");
+    assert_eq!(cards[0].source.submission_id, next);
+    assert!(hub.jobs.is_empty(), "a Loop must not execute its draft");
+    crate::agent::followup::drain(&initial);
+    server.abort();
+    std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[test]

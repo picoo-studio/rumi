@@ -144,13 +144,6 @@ fn chat_input_active(ui: &UiState) -> bool {
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
     if ui.rumination.open {
-        match content {
-            Ok(clipboard::Content::Text(text)) => {
-                super::rumination::paste(&mut ui.rumination, &text)
-            }
-            Ok(clipboard::Content::Image(_)) => ui.toast = "思考云只接受文本词条".into(),
-            Err(error) => ui.toast = error,
-        }
         return;
     }
     if term_links::confirmation_pending(ui) {
@@ -354,7 +347,7 @@ pub(super) fn handle_key(
             )
         }
         Event::Mouse(mouse) if ui.rumination.open => {
-            super::rumination::mouse(&mut ui.rumination, mouse, net_tx);
+            super::rumination::mouse(&mut ui.rumination, mouse);
             false
         }
         Event::Mouse(_) if term_links::confirmation_pending(ui) => false,

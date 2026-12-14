@@ -79,7 +79,7 @@ impl Inner {
             images,
         } = mention;
         match route {
-            Ok(RoomMentionRoute::Reply { text }) => {
+            Ok(RoomMentionRoute::Reply { text: answer }) => {
                 let ts = now_ms();
                 let hist = Hist::Prog {
                     job_id: id.clone(),
@@ -88,7 +88,7 @@ impl Inner {
                     runner: runner.clone(),
                     to: None,
                     phase: Phase::Done,
-                    text: text.clone(),
+                    text: answer.clone(),
                     ts,
                     gateway_diag: None,
                     turn: None,
@@ -108,9 +108,17 @@ impl Inner {
                     return;
                 }
                 self.fanout(
-                    &room_mention_outcome(id, asker, runner, Phase::Done, text, ts),
+                    &room_mention_outcome(
+                        id.clone(),
+                        asker.clone(),
+                        runner,
+                        Phase::Done,
+                        answer.clone(),
+                        ts,
+                    ),
                     None,
                 );
+                self.reflect_on_chat(&asker, &id, &text, &answer);
             }
             Ok(RoomMentionRoute::Task { context }) => {
                 let mut flags = AskFlags::task(None);
