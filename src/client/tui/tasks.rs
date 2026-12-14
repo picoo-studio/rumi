@@ -2485,7 +2485,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         &updated,
         ui.note_links,
     );
-    // 标题占第一行，其余字段压在标题下方：Bot／会话／缺指派／来自定时 与
+    // 其余字段压在完整标题下方：Bot／会话／缺指派／来自定时 与
     // task_view 产出的「优先级 · 上下文」并成一段顶部字段区。
     let mut top_fields: Vec<super::task_view::Detail> = Vec::new();
     if let Some(executor) = task_execution_label(ui, task) {
@@ -3092,13 +3092,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     ui.tasks.goal_toggle = goal_toggle;
     ui.tasks.thinking_toggle = thinking_toggle;
     // 头部规范：标题（含状态）→ meta（来源 · 更新时间 · id）→ 字段区。
-    title_lines.insert(
-        title_lines.len().min(1),
-        Line::from(Span::styled(
-            format!("{} · 更新 {updated} · {}", task.from, task.id),
-            Style::default().fg(ui.palette.dim),
-        )),
-    );
+    title_lines.push(Line::from(Span::styled(
+        format!("{} · 更新 {updated} · {}", task.from, task.id),
+        Style::default().fg(ui.palette.dim),
+    )));
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);
@@ -4456,6 +4453,48 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_task_title_stays_above_update_metadata() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let first = "修复标题折行后被任务元数据打断的问题";
+        let last = "长标题的后半段和状态应当保持相邻";
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "card", "job_id": "card", "scope": "room", "from": "mac",
+            "runner": "mac", "title": format!("{first}\n{last}"), "status": "blocked",
+            "result": "", "updated_ms": 1
+        }))
+        .unwrap();
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        ui.tasks.selected = Some(task.id.clone());
+        ui.tasks.sync(vec![task]);
+        let mut terminal = Terminal::new(TestBackend::new(44, 24)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+
+        let rows = &ui.selectable_lines;
+        let meta = rows
+            .iter()
+            .position(|row| row.starts_with("mac · 更新 "))
+            .expect("update metadata should be visible");
+        assert!(
+            meta > 1,
+            "the whole title must wrap above metadata: {rows:?}"
+        );
+        let title: String = rows[..meta]
+            .iter()
+            .flat_map(|row| row.chars().filter(|ch| !ch.is_whitespace()))
+            .collect();
+        assert_eq!(title, format!("{first}{last}·blocked"));
+        assert!(rows[meta + 1..]
+            .iter()
+            .any(|row| row.starts_with("优先级 ")));
+    }
 
     #[test]
     fn delete_waits_for_the_hubs_task_list() {
