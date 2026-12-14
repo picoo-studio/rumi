@@ -1090,7 +1090,9 @@ impl Inner {
         if job.held {
             return Some("已暂停，等待显式继续".into());
         }
-        if card_record(&self.data, job).is_some_and(|record| record.awaiting_receipt_review()) {
+        if inspect_job_card(&self.data, job, |record| record.awaiting_receipt_review())
+            == Some(true)
+        {
             return Some("已交付，等待独立验收；原执行不重跑".into());
         }
         // 让位交接卡：老 job 还在跑就不开跑。它手上那个工具调用会跑完，

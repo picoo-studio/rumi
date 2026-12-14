@@ -287,7 +287,8 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     inspect(data, id, TaskRecord::clone)
 }
 
-pub(super) fn inspect<T>(data: &Path, id: &str, project: impl Fn(&TaskRecord) -> T) -> Option<T> {
+/// `project` 在缓存锁内执行，不得再调用账本。
+pub(crate) fn inspect<T>(data: &Path, id: &str, project: impl Fn(&TaskRecord) -> T) -> Option<T> {
     if !safe(id) {
         return None;
     }

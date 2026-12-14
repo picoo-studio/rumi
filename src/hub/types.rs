@@ -212,13 +212,17 @@ pub(super) fn card_owner(data: &Path, job: &Job) -> Option<String> {
         .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
 }
 
-/// 这条 job 落到的卡（自己同名的那张，或已经收进名单的那张）。
-pub(super) fn card_record(data: &Path, job: &Job) -> Option<crate::ledger::task::TaskRecord> {
-    if let Some(record) = crate::ledger::task::load(data, &job.id) {
-        return Some(record);
-    }
-    let card = card_owner(data, job)?;
-    crate::ledger::task::load(data, &card)
+/// 先读同名卡，再读登记的归属卡；不复制整张快照。
+pub(super) fn inspect_job_card<T>(
+    data: &Path,
+    job: &Job,
+    project: impl Fn(&crate::ledger::task::TaskRecord) -> T,
+) -> Option<T> {
+    use crate::ledger::task::inspect;
+    inspect(data, &job.id, &project).or_else(|| {
+        let card = card_owner(data, job)?;
+        inspect(data, &card, project)
+    })
 }
 
 /// 有没有卡。
@@ -232,10 +236,10 @@ pub(super) fn carded(data: &Path, job: &Job) -> bool {
     if job.task || job.managed {
         return true;
     }
-    let Some(record) = card_record(data, job) else {
-        return false;
-    };
-    job.life == Life::Inflight || record.jobs.last().map_or(true, |last| last == &job.id)
+    inspect_job_card(data, job, |record| {
+        job.life == Life::Inflight || record.jobs.last().is_none_or(|last| last == &job.id)
+    })
+    .unwrap_or(false)
 }
 
 /// 交互 lane（chat / foreground）只接没有卡的那一轮问答。
