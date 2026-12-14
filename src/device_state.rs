@@ -251,6 +251,14 @@ fn repository_head_and_dirty(
 }
 
 pub(crate) fn collect_at(data: &Path, repo: &Path) -> DeploymentState {
+    collect_with_release(data, repo, || release_path(repo))
+}
+
+pub(crate) fn collect_with_release(
+    data: &Path,
+    repo: &Path,
+    release_path: impl FnOnce() -> Result<PathBuf, String>,
+) -> DeploymentState {
     let mut errors = Vec::new();
     let (head, dirty) = repository_head_and_dirty(repo, &mut errors);
     let origin_main = read_value(
@@ -270,7 +278,7 @@ pub(crate) fn collect_at(data: &Path, repo: &Path) -> DeploymentState {
         )
         .and_then(|text| text.parse::<u64>().map_err(|_| "落后计数无效".into())),
     );
-    let release = read_value(&mut errors, release_path(repo))
+    let release = read_value(&mut errors, release_path())
         .map(|path| binary_state(&path, &mut errors))
         .unwrap_or_default();
     let registered = read_value(&mut errors, registrations(data));

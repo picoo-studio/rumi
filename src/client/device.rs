@@ -413,9 +413,15 @@ pub(crate) fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<(), String> {
+pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<PathBuf, String> {
     let mut cargo = Command::new("cargo");
-    cargo.args(["build", "--release"]).current_dir(cwd);
+    cargo
+        .args([
+            "build",
+            "--release",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(cwd);
     if show_progress {
         cargo.stderr(std::process::Stdio::inherit());
     }
@@ -423,7 +429,64 @@ pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<(), Strin
     if !build.status.success() {
         return Err(format!("cargo build --release 失败：{}", build.status));
     }
-    Ok(())
+    built_release_path(&build.stdout)
+}
+
+fn built_release_path(output: &[u8]) -> Result<PathBuf, String> {
+    #[derive(Deserialize)]
+    #[serde(tag = "reason", rename_all = "kebab-case")]
+    enum Message {
+        CompilerArtifact {
+            target: Target,
+            executable: Option<PathBuf>,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(Deserialize)]
+    struct Target {
+        name: String,
+        kind: Vec<String>,
+    }
+
+    let mut path = None;
+    for line in output
+        .split(|&byte| byte == b'\n')
+        .filter(|line| line.starts_with(b"{"))
+    {
+        let msg = serde_json::from_slice::<Message>(line)
+            .map_err(|error| format!("读取 Cargo 构建结果失败：{error}"))?;
+        if let Message::CompilerArtifact {
+            target,
+            executable: Some(exe),
+        } = msg
+        {
+            if target.name == "rumi" && target.kind.iter().any(|kind| kind == "bin") {
+                if path.as_ref().is_some_and(|previous| previous != &exe) {
+                    return Err("Cargo 返回多个 Rumi 可执行产物".into());
+                }
+                path = Some(exe);
+            }
+        }
+    }
+    path.ok_or_else(|| "Cargo 未返回 Rumi 可执行产物".into())
+}
+
+#[cfg(test)]
+#[test]
+fn release_path_comes_from_the_rumi_executable_artifact() {
+    let output = br#"
+{"reason":"compiler-artifact","target":{"name":"helper","kind":["bin"]},"executable":"/target/release/helper"}
+{"reason":"compiler-artifact","target":{"name":"rumi","kind":["lib"]},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"rumi","kind":["bin"]},"executable":"/custom/target-triple/release/rumi","fresh":true}
+{"reason":"build-finished","success":true}
+"#;
+    assert_eq!(
+        built_release_path(output).unwrap(),
+        PathBuf::from("/custom/target-triple/release/rumi")
+    );
+    assert!(built_release_path(br#"{"reason":"build-finished","success":true}"#).is_err());
 }
 
 fn hostname_label() -> String {

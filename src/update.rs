@@ -227,10 +227,11 @@ fn build_and_install(
 ) -> Result<String, String> {
     crate::client::device::checkout_fetched_main(repo, sha)?;
     progress.stage(2, "编译 release");
-    crate::client::device::build_release(repo, options.progress)?;
+    let binary = crate::client::device::build_release(repo, options.progress)?;
     progress.stage(3, "校验并安装");
     let (binary, deployment) = if options.restart {
-        let deployment = crate::device_state::collect_at(data, repo);
+        let deployment =
+            crate::device_state::collect_with_release(data, repo, || Ok(binary.clone()));
         if !deployment.errors.is_empty() {
             return Err(format!(
                 "更新状态采集不完整：{}",
@@ -250,9 +251,8 @@ fn build_and_install(
                 .as_deref()
                 .ok_or("缺少 release sha")?,
         )?;
-        (PathBuf::from(&deployment.release.path), Some(deployment))
+        (binary, Some(deployment))
     } else {
-        let binary = crate::device_state::release_path(repo)?;
         let version = crate::device_state::release_version(&binary)?;
         let release_sha =
             crate::client::device::extract_build_commit(&version).ok_or("release 版本缺少 sha")?;
