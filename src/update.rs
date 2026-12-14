@@ -2,7 +2,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::process_util::is_executable_file;
@@ -76,7 +76,7 @@ pub(crate) fn run_target_with_options(
         expected,
         |repo| {
             progress.stage(1, "拉取并快进到主线");
-            crate::client::device::origin_main_sha(repo)
+            origin_main_sha(repo)
         },
         |data, repo, sha, options| build_and_install(data, repo, sha, options, &progress),
         options,
@@ -101,6 +101,60 @@ fn run_checked_target(
         return Err("主线已变化".into());
     }
     action(data, &repo, &sha, options)
+}
+
+fn git_output(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+    Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|error| format!("git 执行失败：{error}"))
+}
+
+fn origin_main_sha(cwd: &Path) -> Result<String, String> {
+    let output = git_output(cwd, &["fetch", "origin", "main"])?;
+    if !output.status.success() {
+        return Err(format!("git fetch 失败：{}", output.status));
+    }
+    let output = git_output(cwd, &["rev-parse", "refs/remotes/origin/main"])?;
+    if !output.status.success() {
+        return Err(format!("读取 origin/main 失败：{}", output.status));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err("FETCH_HEAD 为空".into());
+    }
+    Ok(sha)
+}
+
+fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
+    if !matches!(target_sha.len(), 40 | 64) || !target_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的目标提交 SHA".into());
+    }
+    let status = crate::device_state::worktree_status(cwd)?;
+    if status.branch != "main" {
+        return Err("主仓目录不在 main，跳过更新".into());
+    }
+
+    if status.dirty {
+        return Err("工作区不干净，跳过更新".into());
+    }
+
+    if status.head.ok_or("读取源码提交失败：HEAD 为空")? != target_sha {
+        let merge = git_output(cwd, &["merge", "--ff-only", target_sha])?;
+        if !merge.status.success() {
+            return Err(format!("git merge --ff-only 失败：{}", merge.status));
+        }
+
+        let source_after = crate::device_state::source_head_sha(cwd)?;
+        if source_after != target_sha {
+            let short: String = source_after.chars().take(12).collect();
+            return Err(format!(
+                "更新后源码提交不匹配：期望 {target_sha}，实际 {short}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_legacy_update_state(data: &Path, repo: &Path, common_dir: Option<PathBuf>) {
@@ -209,7 +263,7 @@ fn build_and_install(
     options: UpdateOptions,
     progress: &UpdateProgress,
 ) -> Result<String, String> {
-    crate::client::device::checkout_fetched_main(repo, sha)?;
+    checkout_fetched_main(repo, sha)?;
     progress.stage(2, "编译 release");
     let binary = build_release(repo, options.progress)?;
     progress.stage(3, "校验并安装");
@@ -345,6 +399,66 @@ fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_fast_forwards_only_to_the_fetched_commit() {
+        use super::{checkout_fetched_main, git_output, origin_main_sha};
+        use crate::device_state::source_head_sha;
+        use std::fs;
+
+        let dir =
+            std::env::temp_dir().join(format!("rumi-pinned-update-{}", rumi_core::protocol::nid()));
+        let repo = dir.join("checkout");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = git_output(&repo, args).unwrap();
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Update Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let base = source_head_sha(&repo).unwrap();
+        git(&["switch", "-c", "remote-history"]);
+        git(&["commit", "--allow-empty", "-m", "fetched"]);
+        let fetched = source_head_sha(&repo).unwrap();
+        git(&["init", "--bare", "../origin.git"]);
+        git(&["remote", "add", "origin", "../origin.git"]);
+        git(&["push", "origin", "HEAD:refs/heads/main"]);
+        let target = origin_main_sha(&repo).unwrap();
+        assert_eq!(target, fetched);
+        git(&["commit", "--allow-empty", "-m", "newer"]);
+        git(&["push", "origin", "HEAD:refs/heads/main"]);
+        assert_eq!(
+            checkout_fetched_main(&repo, &target).unwrap_err(),
+            "主仓目录不在 main，跳过更新"
+        );
+        git(&["switch", "--detach", "main"]);
+        assert_eq!(
+            checkout_fetched_main(&repo, &target).unwrap_err(),
+            "主仓目录不在 main，跳过更新"
+        );
+        git(&["switch", "main"]);
+
+        fs::write(repo.join("untracked"), "local change").unwrap();
+        assert_eq!(
+            checkout_fetched_main(&repo, &target).unwrap_err(),
+            "工作区不干净，跳过更新"
+        );
+        git(&["add", "untracked"]);
+        assert_eq!(
+            checkout_fetched_main(&repo, &target).unwrap_err(),
+            "工作区不干净，跳过更新"
+        );
+        assert_eq!(source_head_sha(&repo).unwrap(), base);
+        git(&["rm", "-f", "untracked"]);
+
+        checkout_fetched_main(&repo, &target).unwrap();
+        assert_eq!(source_head_sha(&repo).unwrap(), target);
+        checkout_fetched_main(&repo, &target).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn release_path_comes_from_the_rumi_executable_artifact() {
         let output = br#"

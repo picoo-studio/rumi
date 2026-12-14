@@ -36,8 +36,6 @@ use std::process::Command;
 use rumi_core::protocol::{sha_prefix_matches, ClientKind};
 use serde::{Deserialize, Serialize};
 
-use crate::device_state::source_head_sha;
-
 mod hub_config;
 pub(crate) use hub_config::{
     hub_candidates, is_loopback_host, load_preferred_hub, local_hub_token, rpc_target,
@@ -340,52 +338,6 @@ fn option_arg(tokens: &[&str], flag: &str) -> Option<String> {
         index += 1;
     }
     None
-}
-
-pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
-    let output = run_capture(cwd, "git", &["fetch", "origin", "main"])?;
-    if !output.status.success() {
-        return Err(format!("git fetch 失败：{}", output.status));
-    }
-    let output = run_capture(cwd, "git", &["rev-parse", "refs/remotes/origin/main"])?;
-    if !output.status.success() {
-        return Err(format!("读取 origin/main 失败：{}", output.status));
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if sha.is_empty() {
-        return Err("FETCH_HEAD 为空".into());
-    }
-    Ok(sha)
-}
-
-pub(crate) fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
-    if !matches!(target_sha.len(), 40 | 64) || !target_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("无效的目标提交 SHA".into());
-    }
-    let status = crate::device_state::worktree_status(cwd)?;
-    if status.branch != "main" {
-        return Err("主仓目录不在 main，跳过更新".into());
-    }
-
-    if status.dirty {
-        return Err("工作区不干净，跳过更新".into());
-    }
-
-    if status.head.ok_or("读取源码提交失败：HEAD 为空")? != target_sha {
-        let merge = run_capture(cwd, "git", &["merge", "--ff-only", target_sha])?;
-        if !merge.status.success() {
-            return Err(format!("git merge --ff-only 失败：{}", merge.status));
-        }
-
-        let source_after = source_head_sha(cwd)?;
-        if source_after != target_sha {
-            return Err(format!(
-                "更新后源码提交不匹配：期望 {target_sha}，实际 {}",
-                short_sha(&source_after)
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn hostname_label() -> String {
@@ -940,54 +892,6 @@ mod tests {
             repo
         );
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn update_fast_forwards_only_to_the_fetched_commit() {
-        let dir = temp_dir("pinned-update");
-        let git = |args: &[&str]| {
-            let output = run_capture(&dir, "git", args).unwrap();
-            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
-        };
-        git(&["init", "-b", "main"]);
-        git(&["config", "user.name", "Update Test"]);
-        git(&["config", "user.email", "test@example.invalid"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        git(&["commit", "--allow-empty", "-m", "base"]);
-        let base = source_head_sha(&dir).unwrap();
-        git(&["switch", "-c", "remote-history"]);
-        git(&["commit", "--allow-empty", "-m", "fetched"]);
-        let fetched = source_head_sha(&dir).unwrap();
-        git(&["commit", "--allow-empty", "-m", "newer"]);
-        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        assert_eq!(
-            checkout_fetched_main(&dir, &fetched).unwrap_err(),
-            "主仓目录不在 main，跳过更新"
-        );
-        git(&["switch", "--detach", "main"]);
-        assert_eq!(
-            checkout_fetched_main(&dir, &fetched).unwrap_err(),
-            "主仓目录不在 main，跳过更新"
-        );
-        git(&["switch", "main"]);
-
-        std::fs::write(dir.join("untracked"), "local change").unwrap();
-        assert_eq!(
-            checkout_fetched_main(&dir, &fetched).unwrap_err(),
-            "工作区不干净，跳过更新"
-        );
-        git(&["add", "untracked"]);
-        assert_eq!(
-            checkout_fetched_main(&dir, &fetched).unwrap_err(),
-            "工作区不干净，跳过更新"
-        );
-        assert_eq!(source_head_sha(&dir).unwrap(), base);
-        git(&["rm", "-f", "untracked"]);
-
-        checkout_fetched_main(&dir, &fetched).unwrap();
-        assert_eq!(source_head_sha(&dir).unwrap(), fetched);
-        checkout_fetched_main(&dir, &fetched).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
