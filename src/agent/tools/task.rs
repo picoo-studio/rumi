@@ -1279,14 +1279,7 @@ fn ensure_answer_owner(data: &Path, task_id: &str, from: &str) -> Result<(), Str
 }
 
 fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
-    let route = resolve_task_route(
-        CONNECTION.get().is_some(),
-        hub_dispatch_available(),
-        Some(data),
-        crate::client::saved_name(),
-        || crate::cli::data_dir(None),
-    );
-    match route {
+    match resolve_mutating_route(data) {
         TaskRoute::InProcess => {
             let connection = CONNECTION
                 .get()
@@ -1302,14 +1295,7 @@ fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> 
 }
 
 async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
-    let route = resolve_task_route(
-        CONNECTION.get().is_some(),
-        hub_dispatch_available(),
-        Some(data),
-        crate::client::saved_name(),
-        || crate::cli::data_dir(None),
-    );
-    match route {
+    match resolve_mutating_route(data) {
         TaskRoute::InProcess => {
             let connection = CONNECTION
                 .get()
@@ -1322,6 +1308,16 @@ async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Val
             request_from_data_async(&data, req).await
         }
     }
+}
+
+fn resolve_mutating_route(data: &Path) -> TaskRoute {
+    resolve_task_route(
+        CONNECTION.get().is_some(),
+        hub_dispatch_available(),
+        Some(data),
+        crate::client::saved_name(),
+        crate::data_dir_or_default,
+    )
 }
 
 impl TaskToolRequest {
@@ -2385,5 +2381,79 @@ mod tests {
         let from = resolve_control_from(&data, "t1", Some("operator".into()), Some("ctx1"))
             .expect("显式 from 应优先");
         assert_eq!(from, "operator");
+    }
+
+    #[test]
+    fn task_route_prefers_in_process_connection() {
+        let route = resolve_task_route(true, true, Some(Path::new("/tmp/ignored")), None, || {
+            PathBuf::from("/tmp/fallback")
+        });
+        assert_eq!(route, TaskRoute::InProcess);
+    }
+
+    #[test]
+    fn task_route_prefers_hub_dispatch_with_saved_owner() {
+        let route = resolve_task_route(
+            false,
+            true,
+            Some(Path::new("/tmp/ignored")),
+            Some("mac".into()),
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(
+            route,
+            TaskRoute::HubLocal {
+                owner: "mac".into()
+            }
+        );
+    }
+
+    #[test]
+    fn task_route_uses_default_owner_without_saved_name() {
+        let route = resolve_task_route(
+            false,
+            true,
+            Some(Path::new("/tmp/ignored")),
+            None,
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(
+            route,
+            TaskRoute::HubLocal {
+                owner: rumi_core::protocol::DEFAULT_SOURCE.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn task_route_uses_process_data_before_fallback() {
+        let route = resolve_task_route(
+            false,
+            false,
+            Some(Path::new("/tmp/process-data")),
+            Some("mac".into()),
+            || panic!("fallback should not run when process data exists"),
+        );
+        assert_eq!(
+            route,
+            TaskRoute::PreferredHub {
+                data: PathBuf::from("/tmp/process-data"),
+                owner: "mac".into()
+            }
+        );
+    }
+
+    #[test]
+    fn task_route_falls_back_to_cli_data_dir_when_process_data_missing() {
+        let route = resolve_task_route(false, false, None, Some("mac".into()), || {
+            PathBuf::from("/tmp/fallback-data")
+        });
+        assert_eq!(
+            route,
+            TaskRoute::PreferredHub {
+                data: PathBuf::from("/tmp/fallback-data"),
+                owner: "mac".into()
+            }
+        );
     }
 }
