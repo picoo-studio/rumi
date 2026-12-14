@@ -111,9 +111,9 @@ impl Inner {
             Ok(RoomMentionRoute::ReadResult { receipt, table }) => {
                 let markdown = table.and_then(|table| {
                     use crate::hub::room_result;
-                    let text = table.markdown(&receipt.body, room_result::INLINE_BYTES - 128)?;
+                    let text = table.markdown(&receipt.body, room_result::INLINE_BYTES)?;
                     match room_result::save(&self.data, &receipt.body) {
-                        Ok(id) => Some(format!("{text}\n\n原始 JSON：`rumi result {id}`")),
+                        Ok(_) => Some(text),
                         Err(error) => {
                             crate::log_err(&self.data, &format!("保存查询原始回执失败：{error}"));
                             None

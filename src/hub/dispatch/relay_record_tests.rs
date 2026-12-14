@@ -496,20 +496,29 @@ async fn verify_room_mention_transport(rig: bool) {
                 panic!("missing completed room result");
             };
             assert_eq!(job_id, id);
-            if page == 4 {
+            let result_id = if page == 4 {
                 assert!(text.starts_with("**会话清单 · 第 4 页 · 本页 2 条 · 共 32 条**"));
                 assert!(text.contains("| 标题 | 状态 | 会话 ID |"));
                 assert!(text.contains("| 订单\\|桌台 下一行 | IDLE | SES\\_123 |"));
-                assert!(text.contains("| — | RUNNING | SES\\_456 |"));
+                assert!(text.ends_with("| — | RUNNING | SES\\_456 |"));
                 assert!(!text.contains("\"records\""));
-            }
-            let result_id = text
-                .split('`')
-                .nth(1)
-                .unwrap()
-                .strip_prefix("rumi result ")
-                .unwrap()
-                .to_owned();
+                let expected = table_result().to_string();
+                std::fs::read_dir(hub.data.join("log/room-results"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| std::fs::read_to_string(entry.path()).unwrap() == expected)
+                    .expect("table JSON is still archived")
+                    .file_name()
+                    .into_string()
+                    .unwrap()
+            } else {
+                text.split('`')
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("rumi result ")
+                    .unwrap()
+                    .to_owned()
+            };
             let reader = Outbox::new();
             hub.clients.insert("~result-reader".into(), reader.clone());
             let mut assembled = String::new();
