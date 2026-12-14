@@ -348,12 +348,6 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
                 })
         }
 
-        crate::agent::llm::Ev::Plan(update) => Some(LocalJobEvent::Client(ClientMsg::Plan {
-            job_id: job_id.into(),
-            items: update.items,
-            meta: update.meta,
-            meta_only: update.meta_only,
-        })),
         crate::agent::llm::Ev::TurnStats(stats) => {
             Some(LocalJobEvent::Client(ClientMsg::TurnStats {
                 job_id: job_id.into(),

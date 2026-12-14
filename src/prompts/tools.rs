@@ -20,17 +20,6 @@ pub(crate) mod note {
     pub(crate) const NEW_TEXT: &str = "替换后的文本";
 }
 
-pub(crate) mod plan {
-    pub(crate) const DESCRIPTION: &str = "维护当前会话的目标、范围、步骤、进度和验收项。步骤在这里定；升任务时单向映射成卡上 steps/cursor，卡上不改 steps。";
-    pub(crate) const GOAL: &str = "目标，一句话";
-    pub(crate) const SCOPE: &str = "修改范围";
-    pub(crate) const NO_GO: &str = "禁区";
-    pub(crate) const ACCEPTANCE: &str = "待验清单，不含通过或失败结论";
-    pub(crate) const ITEMS: &str = "当前步骤";
-    pub(crate) const SUMMARY: &str = "这一步的结果，一两句";
-    pub(crate) const REDO: &str = "确实要重做已完成的这一步";
-}
-
 pub(crate) mod task {
     pub(crate) const DESCRIPTION: &str = "建卡、查卡、等结果、验收。wait 超时不判失败、不重派。";
     pub(crate) const DETAIL: &str = "仅 show；省略返回摘要";
@@ -59,22 +48,6 @@ pub(crate) mod workspace {
         "shell 参数必须是 JSON 对象，例如 {\"command\":\"git status\"}";
     pub(crate) const SHELL_COMMAND_REQUIRED: &str =
         "shell 需要非空字符串参数 command（整条命令行，按 sh -c 执行），例如 {\"command\":\"git status\"}；可选 cwd、timeout_secs";
-    pub(crate) const LIST_PATH: &str = "目录；相对于工作区根目录";
-    pub(crate) const LIST_HIDDEN: &str = "包含隐藏文件";
-    pub(crate) const LIST_GLOB: &str = "文件名通配符";
-
-    pub(crate) fn list(default_depth: usize, max_depth: usize, default_limit: usize) -> String {
-        format!("列出工作区文件和目录，目录以 `/` 结尾；默认深度 {default_depth}，最多 {max_depth}；默认最多 {default_limit} 项，到上限即停，跳过 .git、target 等噪声目录。")
-    }
-
-    pub(crate) fn list_depth(default: usize) -> String {
-        format!("递归深度，默认 {default}")
-    }
-
-    pub(crate) fn list_limit(default: usize) -> String {
-        format!("返回数量上限，默认 {default}")
-    }
-
     pub(crate) fn scoped_description(base: &str, roots: &[PathBuf]) -> String {
         let root = if roots.is_empty() {
             "当前工作目录".into()

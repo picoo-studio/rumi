@@ -31,8 +31,7 @@ fn execution_label(rec: &task::TaskRecord) -> String {
 
 /// 进度视图：状态取自 `status`／待确认，细节取自计划步骤。
 ///
-/// 任务卡不设可单独写入的进度字段：计划只由 `rumi_plan` 更新，
-/// 进度由系统按 steps 汇总，避免和会话里的计划各记一本账。
+/// 任务卡不另存进度，由系统按已有步骤汇总。
 struct ProgressView {
     status: String,
     headline: String,

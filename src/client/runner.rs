@@ -522,12 +522,6 @@ pub(crate) async fn connection_once(
                                 );
                             }
                         }
-                        ServerMsg::PlanRejected { job_id, reason } => {
-                            // 计划没落卡：留给本 job 的下一次模型调用。
-                            if running.jobs.contains_key(&job_id) {
-                                crate::agent::inbox::push_plan_rejection(&job_id, &reason);
-                            }
-                        }
                         ServerMsg::Cleared { scope, a, b } => {
                             for (cancel, job) in running.jobs.values() {
                                 if !job.task && job_in_clear(job, scope, &a, &b, &name) {

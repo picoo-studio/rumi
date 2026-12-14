@@ -9,9 +9,8 @@
 
 pub(crate) mod executor;
 pub(crate) mod task_read;
-pub(crate) mod list;
 pub(crate) mod note;
-pub(crate) mod plan;
+mod search;
 pub(crate) mod task;
 
 use std::path::{Component, Path, PathBuf};
@@ -109,7 +108,6 @@ impl Registry {
 fn core_builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(task::Task);
-    reg.register(plan::Plan);
     reg.register(note::Note);
     reg
 }
@@ -118,7 +116,7 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
     crate::security::perm::load(crate::data_dir(), lane)
 }
 
-const CODING_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "search", "list", "shell"];
+const CODING_TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "search", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
     if CODING_TOOL_NAMES.contains(&name) || name == executor::NAME {
@@ -227,7 +225,7 @@ fn advertised_rig_for_session_with_policy(
     let lane = Lane::for_turn(kind);
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id, job_id, lane);
     if kind == crate::agent::llm::RECEIPT_REVIEW {
-        tools.retain(|tool| matches!(tool.name().as_str(), "read" | "search" | "list"));
+        tools.retain(|tool| matches!(tool.name().as_str(), "read" | "search"));
     }
     tools
 }
@@ -261,10 +259,14 @@ fn rig_conversation_uses_configured_permissions_but_review_remains_read_only() {
     let all = crate::security::perm::Policy::AllowAll;
     assert_eq!(
         names(crate::agent::llm::RECEIPT_REVIEW, &all),
-        ["list", "read", "search"].map(str::to_string).into()
+        ["read", "search"].map(str::to_string).into()
     );
     let task = names("workspace", &all);
     assert!(task.contains("write") && task.contains("shell"));
+    let legacy_list_only = crate::security::perm::Policy::AllowList {
+        patterns: vec!["list".into()],
+    };
+    assert!(names("workspace", &legacy_list_only).is_empty());
 }
 
 #[cfg(test)]
@@ -281,7 +283,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
         None,
     );
-    let common = ["rumi_task", "rumi_note", "rumi_plan"];
+    let common = ["rumi_task", "rumi_note"];
     assert_eq!(workerone.len(), common.len());
     for name in common {
         assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
@@ -292,6 +294,8 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     }
     let registry = core_builtin();
     for name in [
+        "list",
+        "rumi_plan",
         "rumi_cron",
         "rumi_reach",
         "rumi_task_find",
@@ -480,13 +484,7 @@ fn coding_tools_for(
     );
     push_multi_root_coding_tool(
         &mut tools,
-        |root| rig_tools::Search { root },
-        &roots,
-        policy,
-    );
-    push_multi_root_coding_tool(
-        &mut tools,
-        |root| list::BoundedList { root },
+        |root| search::Search { root },
         &roots,
         policy,
     );
@@ -702,7 +700,7 @@ fn push_coding_tool<T>(
     let yield_job = job_id.map(str::to_owned);
     let description = if T::NAME == "shell" {
         shell_tool_description(shell_timeout, lane)
-    } else if matches!(T::NAME, "read" | "write" | "edit" | "search" | "list") {
+    } else if matches!(T::NAME, "read" | "write" | "edit" | "search") {
         scoped_tool_description(&adapter.tool().description())
     } else {
         adapter.tool().description()
@@ -743,7 +741,7 @@ fn push_coding_tool<T>(
                         .await;
                 }
                 let result = adapter.run_with(context, args).await;
-                if matches!(T::NAME, "read" | "write" | "edit" | "search" | "list") {
+                if matches!(T::NAME, "read" | "write" | "edit" | "search") {
                     return with_outside_root_guidance(result);
                 }
                 result
@@ -1189,23 +1187,19 @@ mod tool_description_budget_tests {
     use super::*;
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
-    const BUDGET: [(&str, usize, usize); 5] = [
+    const BUDGET: [(&str, usize, usize); 3] = [
         ("rumi_task", 77, 88),
-        ("rumi_plan", 160, 176),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
-        ("list", 164, 176),
     ];
 
-    const TOTAL_BUDGET: usize = 914;
+    const TOTAL_BUDGET: usize = 578;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()),
-            ("rumi_plan", plan::Plan.description().len()),
             ("rumi_note", note::Note.description().len()),
             ("rumi_executor", executor::Executor.description().len()),
-            ("list", list::BoundedList::default().description().len()),
         ]
     }
 

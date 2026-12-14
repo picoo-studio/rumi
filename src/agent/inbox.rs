@@ -1,4 +1,4 @@
-//! Per-turn follow-up and plan feedback delivery.
+//! Per-turn follow-up delivery.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -32,26 +32,12 @@ impl<T> Inbox<T> {
     }
 }
 
-static PLAN_REJECTIONS: Inbox<String> = Inbox::new();
-
-pub(crate) fn push_plan_rejection(job_id: &str, reason: &str) {
-    let (job_id, reason) = (job_id.trim(), reason.trim());
-    if !job_id.is_empty() && !reason.is_empty() {
-        PLAN_REJECTIONS.push(job_id, |item| item == reason, || reason.to_string());
-    }
-}
-
-pub(super) fn take_plan_rejections(job_id: &str) -> Vec<String> {
-    PLAN_REJECTIONS.drain(job_id)
-}
-
 pub(super) struct TurnInboxGuard<'a>(pub(super) Option<&'a str>);
 
 impl Drop for TurnInboxGuard<'_> {
     fn drop(&mut self) {
         if let Some(job_id) = self.0.filter(|id| !id.trim().is_empty()) {
             super::followup::clear(job_id);
-            PLAN_REJECTIONS.clear(job_id);
         }
     }
 }
@@ -62,31 +48,26 @@ mod tests {
     use crate::agent::followup;
 
     #[test]
-    fn turn_inbox_deduplicates_each_channel_and_clears_only_its_job() {
+    fn turn_inbox_deduplicates_followups_and_clears_only_its_job() {
         let job = "turn-inbox-guard";
         let other = "turn-inbox-other-job";
         let guard = TurnInboxGuard(Some(job));
         followup::push(job, "first", "same text");
         followup::push(job, "first", "ignored retry");
         followup::push(job, "second", "same text");
-        push_plan_rejection(job, " rejected ");
-        push_plan_rejection(job, "rejected");
-        push_plan_rejection(other, "rejected");
+        followup::push(other, "other", "other message");
 
         let messages = followup::drain(job);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].text, "same text");
         assert_eq!(messages[1].id, "second");
-        assert_eq!(take_plan_rejections(job), ["rejected"]);
 
         followup::push(job, "late", "late message");
         followup::push(job, "yield:next-card", "");
-        push_plan_rejection(job, "late notice");
         assert_eq!(followup::write_lock(job).as_deref(), Some("next-card"));
         drop(guard);
         assert!(followup::drain(job).is_empty());
         assert!(followup::write_lock(job).is_none());
-        assert!(take_plan_rejections(job).is_empty());
-        assert_eq!(take_plan_rejections(other), ["rejected"]);
+        assert_eq!(followup::drain(other)[0].text, "other message");
     }
 }

@@ -534,7 +534,7 @@ pub(crate) fn on_job_with_acceptance(
     Some(rec)
 }
 
-/// 一次 rumi_plan：items 为 None 时只写内容（简单任务）。
+/// 兼容执行端计划上报：items 为 None 时只写内容。
 pub fn on_plan_update(
     data: &Path,
     job_id: &str,

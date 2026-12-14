@@ -9,8 +9,6 @@ use rig_tools::FilesListed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::prompts::tools::workspace as prompt;
-
 const NOISE_DIRS: [&str; 11] = [
     ".git",
     "target",
@@ -31,12 +29,13 @@ const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 500;
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BoundedList {
+pub(super) struct Search {
     pub(crate) root: Root,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-pub(crate) struct ListArgs {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreeArgs {
     path: Option<String>,
     depth: Option<usize>,
     limit: Option<usize>,
@@ -48,58 +47,46 @@ pub(crate) struct ListArgs {
 }
 
 struct Listing {
-    args: ListArgs,
+    args: TreeArgs,
     root: PathBuf,
     limit: usize,
     skip: usize,
     entries: Vec<String>,
 }
 
-impl Tool for BoundedList {
-    const NAME: &'static str = "list";
-    type Args = ListArgs;
+impl Tool for Search {
+    const NAME: &'static str = "search";
+    type Args = Value;
     type Output = String;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        prompt::list(DEFAULT_DEPTH, MAX_DEPTH, DEFAULT_LIMIT)
+        format!(
+            "{} Set tree=true instead of pattern/files for a bounded directory tree.",
+            rig_tools::Search::default().description()
+        )
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": prompt::LIST_PATH
-                },
-                "depth": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": prompt::list_depth(DEFAULT_DEPTH)
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": prompt::list_limit(DEFAULT_LIMIT)
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "续读使用上次的 next_offset，其余过滤条件保持不变"
-                },
-                "hidden": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": prompt::LIST_HIDDEN
-                },
-                "glob": {
-                    "type": "string",
-                    "description": prompt::LIST_GLOB
-                }
-            },
-            "additionalProperties": false
-        })
+        let mut schema = rig_tools::Search::default().parameters();
+        schema
+            .as_object_mut()
+            .expect("search schema is an object")
+            .remove("required");
+        let fields = schema["properties"]
+            .as_object_mut()
+            .expect("search schema defines properties");
+        fields.extend([
+            ("tree".into(), json!({"type":"boolean","description":"目录树模式，不传 pattern 或 files；跳过 .git、target 等噪声目录"})),
+            ("depth".into(), json!({"type":"integer","minimum":1,"description":format!("仅目录树：深度，默认 {DEFAULT_DEPTH}，最多 {MAX_DEPTH}")})),
+            ("limit".into(), json!({"type":"integer","minimum":1,"description":format!("仅目录树：条数，默认 {DEFAULT_LIMIT}，最多 {MAX_LIMIT}")})),
+            ("offset".into(), json!({"type":"integer","minimum":0,"description":"仅目录树：续读传上次的 next_offset"})),
+        ]);
+        if let Some(pattern) = fields.get_mut("pattern") {
+            pattern["description"] =
+                json!("正文或文件搜索必填；files=true 且 pattern 为空时列文件；tree=true 时不传");
+        }
+        schema
     }
 
     fn annotations(&self) -> ToolAnnotations {
@@ -109,15 +96,43 @@ impl Tool for BoundedList {
     }
 
     fn footprint(&self, args: &Self::Args) -> Touches {
-        let path = args.path.as_deref().unwrap_or(".");
+        let path = args["path"].as_str().unwrap_or(".");
         Touches::Reads(Scope::Paths(vec![self.root.resolve(path)]))
     }
 
     async fn call(
         &self,
         context: &mut ToolContext,
-        args: Self::Args,
+        mut args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
+        let tree = match args.as_object_mut().and_then(|args| args.remove("tree")) {
+            None => false,
+            Some(Value::Bool(tree)) => tree,
+            Some(_) => return Err(ToolExecutionError::invalid_args("tree 须为布尔值")),
+        };
+        if tree {
+            let args = serde_json::from_value(args).map_err(|error| {
+                ToolExecutionError::invalid_args(format!("search 目录树参数无效：{error}"))
+            })?;
+            return self.tree(context, args).await;
+        }
+        let args = serde_json::from_value(args).map_err(|error| {
+            ToolExecutionError::invalid_args(format!("search 参数无效：{error}"))
+        })?;
+        rig_tools::Search {
+            root: self.root.clone(),
+        }
+        .call(context, args)
+        .await
+    }
+}
+
+impl Search {
+    async fn tree(
+        &self,
+        context: &mut ToolContext,
+        args: TreeArgs,
+    ) -> Result<String, ToolExecutionError> {
         let depth = args.depth.unwrap_or(DEFAULT_DEPTH).min(MAX_DEPTH);
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         if depth == 0 {
@@ -293,7 +308,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn bounded_list_preserves_filters_and_publishes_rig_facts() {
+    async fn search_tree_preserves_filters_pagination_and_rig_facts() {
         let dir = std::env::temp_dir().join(format!(
             "rumi-rig-list-{}-{}",
             std::process::id(),
@@ -310,7 +325,7 @@ mod tests {
         ] {
             fs::write(dir.join(file), "").unwrap();
         }
-        let tool = BoundedList {
+        let tool = Search {
             root: Root {
                 base: Some(dir.clone()),
                 confine: true,
@@ -318,15 +333,11 @@ mod tests {
             },
         };
         let mut context = ToolContext::default();
-        let text = tool.call(&mut context, ListArgs::default()).await.unwrap();
+        let text = tool.call(&mut context, json!({"tree":true})).await.unwrap();
         assert_eq!(text, "src/\ntarget/\n");
 
         let mut context = ToolContext::default();
-        let args = ListArgs {
-            depth: Some(5),
-            glob: Some("*.rs".into()),
-            ..ListArgs::default()
-        };
+        let args = json!({"tree":true,"depth":5,"glob":"*.rs"});
         let text = tool.call(&mut context, args.clone()).await.unwrap();
         assert_eq!(text, "src/a.rs\nsrc/deep/b.rs\n");
 
@@ -334,10 +345,7 @@ mod tests {
         let text = tool
             .call(
                 &mut context,
-                ListArgs {
-                    limit: Some(1),
-                    ..args.clone()
-                },
+                json!({"tree":true,"depth":5,"glob":"*.rs","limit":1}),
             )
             .await
             .unwrap();
@@ -349,15 +357,21 @@ mod tests {
         let text = tool
             .call(
                 &mut ToolContext::default(),
-                ListArgs {
-                    limit: Some(1),
-                    offset: 1,
-                    ..args
-                },
+                json!({"tree":true,"depth":5,"glob":"*.rs","limit":1,"offset":1}),
             )
             .await
             .unwrap();
         assert_eq!(text, "src/deep/b.rs\n");
+        fs::write(dir.join("src/a.rs"), "matching line\n").unwrap();
+        let text = tool
+            .call(&mut context, json!({"pattern":"matching","path":"src"}))
+            .await
+            .unwrap();
+        assert!(text.contains("src/a.rs:1: matching line"), "{text}");
+        assert!(tool
+            .call(&mut context, json!({"tree":true,"pattern":"matching"}))
+            .await
+            .is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

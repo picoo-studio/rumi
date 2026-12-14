@@ -54,8 +54,6 @@ impl HandoffBatch {
 pub(super) struct ObservabilityHook {
     tx: mpsc::Sender<Ev>,
     rec: Option<Arc<Rec>>,
-    /// 只有任务 lane 的 `rumi_plan` 会发 `Ev::Plan` 让 hub 写卡。
-    plan_to_hub: bool,
     receipt_review: bool,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
     pending: Mutex<HashMap<u64, Pending>>,
@@ -66,14 +64,12 @@ impl ObservabilityHook {
     pub(super) fn new(
         tx: mpsc::Sender<Ev>,
         rec: Option<Arc<Rec>>,
-        plan_to_hub: bool,
         receipt_review: bool,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
     ) -> Self {
         Self {
             tx,
             rec,
-            plan_to_hub,
             receipt_review,
             handoff,
             pending: Mutex::new(HashMap::new()),
@@ -223,15 +219,6 @@ impl AgentHook for ObservabilityHook {
 
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
-                // `rumi_plan` 的成功只回到模型手里时，hub 永远收不到计划：卡上的 steps 是
-                // hub 侧 `ClientMsg::Plan` 的单向映射（`ledger::task::on_plan_update`），
-                // 所以任务 lane 在这里补一次事件。参数与工具本身同口径；解析失败按模型写错
-                // 处理，不回执、不改工具结果。
-                if self.plan_to_hub {
-                    if let Some(update) = plan_update_for(&name, args, failed) {
-                        self.emit(Ev::Plan(update)).await;
-                    }
-                }
                 let output = event.tool_result().map(|result| result.output());
                 let raw = tool_output_text(event);
                 if let Some(handoff) = &self.handoff {
@@ -285,7 +272,13 @@ impl AgentHook for ObservabilityHook {
                 self.log_event(entry);
 
                 let result = tool_event_result(failed, elapsed_ms);
-                let action = tool_action_name(&name);
+                let action = if name == "search"
+                    && serde_json::from_str::<Value>(args).is_ok_and(|args| args["tree"] == true)
+                {
+                    "列出文件".into()
+                } else {
+                    tool_action_name(&name)
+                };
                 let target = if !failed
                     && super::tools::task::is_task_tool(&name)
                     && tool_arg_action(args).eq_ignore_ascii_case("create")
@@ -401,21 +394,6 @@ fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
         .unwrap_or(0)
 }
 
-/// 这一条工具结果要不要作为计划发给 hub。
-///
-/// 参数解析不出来按模型写错处理，不回执、不改工具结果。
-fn plan_update_for(
-    name: &str,
-    args: &str,
-    failed: bool,
-) -> Option<crate::agent::tools::plan::PlanUpdate> {
-    if failed || name != "rumi_plan" {
-        return None;
-    }
-    let args = serde_json::from_str::<Value>(args).ok()?;
-    crate::agent::tools::plan::parse(&args).ok()
-}
-
 fn review_receipt(name: &str, args: &str, output: &str) -> Option<ReviewReceipt> {
     let tool = match name {
         "read" => ReviewTool::Read,
@@ -423,6 +401,9 @@ fn review_receipt(name: &str, args: &str, output: &str) -> Option<ReviewReceipt>
         _ => return None,
     };
     let args: Value = serde_json::from_str(args).ok()?;
+    if tool == ReviewTool::Search && args["tree"] == true {
+        return None;
+    }
     let path = match args.get("path") {
         Some(Value::Null) | None if tool == ReviewTool::Search => ".",
         Some(path) => path.as_str()?,
@@ -506,12 +487,10 @@ pub(crate) fn tool_action_name(name: &str) -> String {
         "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
         name if super::tools::task::is_task_tool(name) => "管理任务".into(),
-        "rumi_plan" => "更新计划".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
         "edit" => "修改文件".into(),
         "search" => "检索代码".into(),
-        "list" => "列出文件".into(),
         "shell" => "执行命令".into(),
         _ => {
             let shown = one_line_tool_name(name);
@@ -532,12 +511,10 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
         name if super::tools::task::is_task_tool(name) => "管理任务".into(),
-        "rumi_plan" => "更新计划".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
         "edit" => "修改文件".into(),
         "search" => "检索代码".into(),
-        "list" => "列出文件".into(),
         "shell" => "执行命令".into(),
         _ => {
             return crate::agent::llm::safe_tool_name(name)
@@ -673,7 +650,7 @@ pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
         })
     };
     let raw = match normalized_tool_name(name).as_str() {
-        "read" | "write" | "edit" | "list" => field(&["path", "file_path", "dir"]),
+        "read" | "write" | "edit" => field(&["path", "file_path", "dir"]),
         "search" => match (field(&["pattern", "query"]), field(&["path", "paths"])) {
             (Some(pat), Some(path)) => Some(format!("{pat} ({path})")),
             (Some(pat), None) => Some(pat),
@@ -691,7 +668,6 @@ pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
         "rumi_cron" | "rumi_executor" | "rumi_devices" | "rumi_reach" => {
             join_action_target(field(&["action"]), field(&["id", "name", "device"]))
         }
-        "rumi_plan" => field(&["title", "summary"]),
         _ => field(&[
             "action",
             "path",
@@ -750,34 +726,10 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// 任务 lane 的 `rumi_plan` 成功要变成一条计划事件；失败、别的工具、坏参数都不发。
+
     #[test]
-    fn plan_call_becomes_plan_event() {
-        let args = json!({
-            "goal": "把追问接上",
-            "items": [
-                {"id": "s1", "title": "第一步", "status": "pending"},
-                {"id": "s2", "title": "第二步", "status": "pending"},
-            ],
-        })
-        .to_string();
-        let update = plan_update_for("rumi_plan", &args, false).expect("成功调用该发计划");
-        assert_eq!(update.items.len(), 2);
-        assert_eq!(
-            update.meta.as_ref().map(|meta| meta.goal.as_str()),
-            Some("把追问接上")
-        );
-        assert!(
-            plan_update_for("rumi_plan", &args, true).is_none(),
-            "工具失败不该发计划"
-        );
-        assert!(
-            plan_update_for("rumi_task", &args, false).is_none(),
-            "别的工具不该发计划"
-        );
-        assert!(
-            plan_update_for("rumi_plan", "{ not json", false).is_none(),
-            "参数解析不出来不该发计划"
-        );
+    fn a_directory_tree_is_not_search_evidence_for_receipt_review() {
+        assert!(review_receipt("search", r#"{"tree":true}"#, "src/\n").is_none());
+        assert!(review_receipt("search", r#"{"pattern":"needle"}"#, "No matches.").is_some());
     }
 }

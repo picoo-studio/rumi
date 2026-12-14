@@ -142,7 +142,7 @@ fn default_for_lane(lane: Lane) -> Policy {
     match lane {
         Lane::Task => default_policy(),
         Lane::Session => Policy::AllowList {
-            patterns: ["read", "search", "list", "rumi_task", "rumi_executor"]
+            patterns: ["read", "search", "rumi_task", "rumi_executor"]
                 .map(str::to_owned)
                 .into(),
         },
@@ -177,7 +177,7 @@ pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
     load_file(&dir.join(FILE_NAME), lane)
 }
 
-/// 读路径工具（read/search/list）的额外根目录配置。
+/// 读路径工具（read/search）的额外根目录配置。
 ///
 /// 优先读合并配置里的 `tool_roots` 节；没有再看 `permissions.json` 顶层同名键。
 /// 这个配置与 lane allow 判定解耦：写坏只忽略这项，不影响权限策略本身。

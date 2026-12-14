@@ -775,7 +775,7 @@ impl Inner {
     }
 
     /// 计划没写进卡：留痕，并把原因回给执行端。
-    /// `rumi_plan` 工具早已返回成功，只有这条回执能让模型在下一轮看见失败原因。
+    /// 外部执行端通过这条回执得知计划为何未保存。
     /// 只在执行端就是本 job 的持有者时投递——门禁失败常因 job 已经不在执行，那时没人可收。
     fn reject_plan_with_receipt(&mut self, host: &str, job_id: &str, reason: &str) {
         crate::ledger::task::reject_plan(&self.data, job_id, host, reason);
@@ -1176,14 +1176,15 @@ impl Inner {
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job_host(job) == name && job.life == Life::Inflight && !job.chat
                 }) {
-                    let validation = crate::agent::tools::plan::validate(&items).and_then(|()| {
-                        crate::ledger::task::validate_plan_results(
-                            &self.data,
-                            &job_id,
-                            (!meta_only).then_some(items.as_slice()),
-                            meta.as_ref(),
-                        )
-                    });
+                    let validation =
+                        crate::ledger::task::validate_plan_items(&items).and_then(|()| {
+                            crate::ledger::task::validate_plan_results(
+                                &self.data,
+                                &job_id,
+                                (!meta_only).then_some(items.as_slice()),
+                                meta.as_ref(),
+                            )
+                        });
                     match validation {
                         Ok(()) if meta_only => {
                             if let Some(job) = self.jobs.get(&job_id) {

@@ -74,7 +74,7 @@ jobs = 4
 ```json
 {
   "permissions": {
-    "allow": ["read", "write", "edit", "search", "list", "rumi_task", "rumi_note", "rumi_plan", "rumi_executor", "rumi_executor/manage"]
+    "allow": ["read", "write", "edit", "search", "rumi_task", "rumi_note", "rumi_executor", "rumi_executor/manage"]
   }
 }
 ```
@@ -218,7 +218,9 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`list`、`rumi_task`、`rumi_executor`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+
+目录树用 `search` 的 `tree: true`，可传 `depth`、`limit` 和 `offset`，默认跳过噪声目录的子树。旧白名单中的 `list` 不再生效，也不会自动授予 `search`；需要该能力时显式启用 `search`。
 
 #### 名字匹配规则
 
@@ -235,7 +237,7 @@ rumi config show
 #### 一份保守起点
 
 ```json
-"allow": ["read", "search", "list", "rumi_task", "rumi_plan", "rumi_note"]
+"allow": ["read", "search", "rumi_task", "rumi_note"]
 ```
 
 只读 + 任务卡 + 笔记，不含 `write`／`edit`／`shell`。要它改代码再加 `write`。
@@ -449,7 +451,7 @@ Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找
 
 ## 四、功能说明
 
-**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。建任务卡时必须写 `acceptance`；只有需要跟踪步骤时才用 `rumi_plan`。结案看当前交付回执与逐项证据，不要求补写计划。Hub 能直接核对的回执项当场记账，未核实的项再用 `verify`。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
+**总览**：Hub（`rumi serve`）维护权威任务账本，负责派单、验收、记账和判停；Rumi TUI（`rumi --edit`）和 Rumi runner（`rumi runner`）是可插拔执行器。建任务卡时必须写 `acceptance`。结案看当前交付回执与逐项证据，不要求补写计划。Hub 能直接核对的回执项当场记账，未核实的项再用 `verify`。长期规则落在笔记（`rumi_note`），定时定义由 Hub 调度器读取。
 
 下面十节是明细，按「架构 → 部件 → 任务卡 → 工具面 → lane → 定时任务 → 笔记 → 旧任务迁移 → 跨机 → CLI」排列，各自成表，按需要跳着查即可。
 
@@ -480,7 +482,6 @@ Rust 编写，单二进制 + 一个核心库 `rumi-core`（线协议 + TCP 客�
 | 阶段 | 谁做 | 关键点 |
 |---|---|---|
 | 建卡 | `rumi_task create` | 必填 `dispatch` 和可核对的 `acceptance`；只给输入版本、产物坐标和通过条件，不指定执行手段 |
-| 写步骤 | `rumi_plan` | **步骤只能由 `rumi_plan` 产生**，`create` 只建壳 |
 | 执行 | 认领任务的执行器 | 按任务卡交付并提交回执；代码任务一任务一 worktree，改动只落在 worktree 内 |
 | 验收 | Hub 或独立验收方 | Hub 可自动核对明确的字面回执；其它检查由独立验收方用 `verify` 并原样带上 `show` 返回的 `delivery_state.receipt`，逐项引用 `acceptance` 原文 |
 | 结案 | Hub | 必须有当前派单的有效回执且逐项通过；改派后旧回执只留档，同一回执重复提交不重复记账 |
@@ -525,10 +526,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 |---|---|
 | `rumi_task` | 建卡、查详情、查执行器在途任务、改派、等回执和验收 |
 | `rumi_executor` | 查登记身份、职责和规则范围；不查任务状态或在线席位 |
-| `rumi_plan` | 结构化步骤上报，桌面显示完成比例 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 
-会话和任务的工具边界见下表。旧 `rumi_cron`、`rumi_reach` 不再注册；旧白名单可移除这两个名字，存量任务或定时定义中的旧调用说明不会自动改写。
+会话和任务的工具边界见下表。旧 `rumi_cron`、`rumi_reach`、`rumi_plan` 不再注册；旧白名单可移除这些名字，存量任务或定时定义中的旧调用说明不会自动改写。历史步骤仍可查，外部执行端的计划上报协议仍兼容。
 
 ### 4.5 两条 lane 与权限
 
@@ -647,7 +647,7 @@ rumi config show/migrate
 
 1. 卡上 `acceptance` 是否为空 → 空则 verify 无从比对，先为原卡补写（未交付的计划或排队卡、已暂停的卡可补）。
 2. `acceptance_result[].text` 是否与卡上**原文逐字一致** → 差一个字就报「核对结果包含未约定验收项」。
-3. `steps` 是否为空数组而步骤只写进 `goal` 文本 → cron 建卡的历史问题；步骤只能由 `rumi_plan` 产生。
+3. `steps` 可以为空；任务以交付和验收为准，不需要补造历史步骤。
 
 能明确核对的回执包含项（例如 ``回执含 `alpha` 与 `beta` ``）可从自由文本执行回执逐项生成结论；其余验收项仍需提交证据。退回后，工作区主人或代主人核验的 Hub 可先用只读工具核对，再通过 `verify` 提交新证据，不必等原执行器补交工具事件。退回的暂停或排队任务若无执行中的补验，等待超过 `RUMI_OFFLINE_QUEUE_REROUTE_MS`（默认 60000 毫秒）会停止排队并标为阻塞，可改派或继续由 Hub 补验。
 

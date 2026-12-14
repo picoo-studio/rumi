@@ -786,15 +786,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             );
                         }
                     }
-                    if let ServerMsg::PlanRejected {
-                        ref job_id,
-                        ref reason,
-                    } = msg
-                    {
-                        if tracked(&inflight, &side, &backgrounds, &queue, job_id) {
-                            crate::agent::inbox::push_plan_rejection(job_id, reason);
-                        }
-                    }
                     if let ServerMsg::Cancel { ref job_id } = msg {
                         if let Some(job) = cancel_queued(&mut queue, job_id) {
                             ui.queued = queue.len();

@@ -875,7 +875,7 @@ pub enum ServerMsg {
         items: Vec<Todo>,
     },
     /// 计划没写进任务卡：回执只回执行端，由它在下一次模型调用前插进上下文。
-    /// `rumi_plan` 工具早已返回成功，只有这条能让模型知道自己没写成。
+    /// 将计划未保存的原因返回给上报计划的执行端。
     PlanRejected {
         job_id: String,
         reason: String,
@@ -1100,7 +1100,7 @@ pub enum TodoStatus {
     Skipped,
 }
 
-/// `rumi_plan` 的一步。后四个字段可选，旧格式（id/title/status）照常解析。
+/// 执行端计划的一步。后四个字段可选，旧格式（id/title/status）照常解析。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Todo {
@@ -1119,7 +1119,7 @@ pub struct Todo {
     pub redo: bool,
 }
 
-/// `rumi_plan` 可同时设置的任务内容。全部可选，空的不覆盖。
+/// 执行端计划可同时设置的任务内容。全部可选，空的不覆盖。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanMeta {

@@ -6,7 +6,7 @@ use rig_agent::agent::{
 use rig_core::completion::Message;
 use tokio::sync::mpsc;
 
-use super::{followup, inbox, llm::Ev, rig_hook::HandoffBatch};
+use super::{followup, llm::Ev, rig_hook::HandoffBatch};
 
 pub(super) struct RigInbox {
     job_id: Option<String>,
@@ -116,24 +116,6 @@ impl InboxHook {
                 )))
                 .await;
         }
-        let notices = inbox::take_plan_rejections(job_id);
-        if !notices.is_empty() {
-            self.inbox.remember(
-                anchor,
-                notices
-                    .iter()
-                    .map(|reason| Message::user(crate::prompts::task::plan_rejection(reason))),
-            );
-        }
-        for reason in notices {
-            let _ = self
-                .tx
-                .send(Ev::Milestone(format!(
-                    "计划回执已插入：{}",
-                    crate::clip_head(reason.trim(), 60)
-                )))
-                .await;
-        }
         match self.inbox.patched_history(history) {
             Some(history) => CompletionCallAction::Patch(RequestPatch::new().history(history)),
             None => CompletionCallAction::Continue,
@@ -190,7 +172,6 @@ mod tests {
         ));
         let question = "more details ".repeat(4096);
         followup::push(job, "question-1", &question);
-        inbox::push_plan_rejection(job, "plan rejected");
         let CompletionCallAction::Patch(first) = hook.at_model_boundary(&history).await else {
             panic!("expected the new inputs to be inserted");
         };
@@ -206,16 +187,12 @@ mod tests {
             panic!("expected the earlier inputs to be reinserted");
         };
         let patched = patch.history.unwrap();
-        let inputs = vec![
-            Message::user(followup::message_text(&question)),
-            Message::user(crate::prompts::task::plan_rejection("plan rejected")),
-        ];
-        assert_eq!(patched.len(), 5);
-        assert_eq!([&*patched[1], &*patched[2]], [&inputs[0], &inputs[1]]);
+        let input = Message::user(followup::message_text(&question));
+        assert_eq!(patched.len(), 4);
+        assert_eq!(*patched[1], input);
         assert!(Arc::ptr_eq(&first[1], &patched[1]));
-        assert!(Arc::ptr_eq(&first[2], &patched[2]));
-        assert_eq!(patched[3..], history[1..]);
-        assert_eq!(inbox.take_messages(), inputs);
+        assert_eq!(patched[2..], history[1..]);
+        assert_eq!(inbox.take_messages(), [input]);
         assert!(matches!(
             hook.at_model_boundary(&history).await,
             CompletionCallAction::Continue
@@ -230,7 +207,6 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let hook = InboxHook::new(Arc::clone(&inbox), tx, None);
         followup::push(job, "question-1", "more details");
-        inbox::push_plan_rejection(job, "plan rejected");
         followup::request_yield(job, "card");
         assert!(matches!(
             hook.at_model_boundary(&[]).await,
@@ -239,6 +215,5 @@ mod tests {
         ));
         assert!(inbox.take_messages().is_empty());
         assert_eq!(followup::drain(job).len(), 1);
-        assert_eq!(inbox::take_plan_rejections(job), ["plan rejected"]);
     }
 }

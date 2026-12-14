@@ -2034,7 +2034,7 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
         .send(response(
             json!({
                 "role": "assistant", "content": "接下来查看资料清单。",
-                "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"list","arguments":"{}"}}]
+                "tool_calls": [{"id":"call-1", "type":"function", "function":{"name":"search","arguments":"{\"tree\":true}"}}]
             }),
             "tool_calls",
         ))
@@ -2049,13 +2049,16 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
         ))
         .unwrap();
     let answer = timeout(wait, run).await.unwrap().unwrap().unwrap();
+    let mut listed = false;
     while let Ok(event) = events.try_recv() {
         if let llm::Ev::ToolEvent { action, target, result } = event {
+            listed |= action == "列出文件" && result.starts_with("完成");
             if action == followup::INJECTED_ACTION {
                 inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
             }
         }
     }
+    assert!(listed);
     assert!(!inner.followups.contains_key(&id));
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, answer, None);
     assert!(inner.jobs.is_empty());
@@ -2515,6 +2518,42 @@ fn create(inner: &mut Inner, text: &str, to: Option<String>) -> serde_json::Valu
             dispatch: test_dispatch(),
         })
         .expect("工具建卡应成功")
+}
+
+#[test]
+fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
+    let mut inner = scratch_inner("external-plan");
+    let created = create(&mut inner, "检查样本原文", None);
+    let id = created["task_id"].as_str().unwrap();
+    let host = "workerone";
+    let out = Outbox::new();
+    inner.clients.insert(host.into(), out.clone());
+    let job = inner.jobs.get_mut(id).unwrap();
+    job.host = host.into();
+    job.life = Life::Inflight;
+
+    let item = json!({"id":"step-1","title":"回读样本","status":"pending"});
+    let plan = |items| ClientMsg::Plan {
+        job_id: id.into(),
+        items: serde_json::from_value(items).unwrap(),
+        meta: None,
+        meta_only: false,
+    };
+    inner.on_client(host, plan(json!([item])));
+    let record = crate::ledger::task::load(&inner.data, id).unwrap();
+    assert_eq!(record.steps.len(), 1);
+    assert_eq!(record.steps[0].title, "核对：回读样本");
+
+    inner.on_client(host, plan(json!([item, item])));
+    assert_eq!(
+        crate::ledger::task::load(&inner.data, id).unwrap().steps,
+        record.steps
+    );
+    assert!(out.inner.lock().unwrap().q.iter().any(|entry| matches!(
+        serde_json::from_slice::<ServerMsg>(&entry.frame[4..]),
+        Ok(ServerMsg::PlanRejected { job_id, reason }) if job_id == id && reason.contains("唯一")
+    )));
+    std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
 #[test]

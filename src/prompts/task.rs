@@ -119,13 +119,6 @@ pub(crate) fn confirmation_answer_footer(acceptance: &[String]) -> String {
     )
 }
 
-pub(crate) fn plan_rejection(reason: &str) -> String {
-    format!(
-        "【计划没写进任务卡】{}\n（rumi_plan 那次调用返回了成功，但计划没有落到任务卡上；请按原因修正后重发。）",
-        reason.trim()
-    )
-}
-
 pub(crate) fn merged_followup(text: &str, goal: &str) -> String {
     format!("同一任务新增要求：\n{text}\n\n完整任务目标：\n{goal}")
 }

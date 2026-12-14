@@ -1,5 +1,7 @@
 //! Requirements, plan mapping and acceptance policy.
 
+use std::collections::HashSet;
+
 use super::*;
 use crate::ledger;
 
@@ -719,7 +721,7 @@ fn settle_previous_running_steps(steps: &mut [TaskStep], now: u64) {
     }
 }
 
-/// `rumi_plan` 快照 → steps/cursor（单向）。按序号 n（缺省按位置）对齐旧步骤：
+/// 执行端计划快照 → steps/cursor（单向）。按序号 n（缺省按位置）对齐旧步骤：
 /// 保留起止时间；已 done 的步骤若新 plan 标 pending 或缺失，保留 done（除非 redo）。
 /// 返回 (steps, cursor, 被保留的序号)。
 pub fn steps_from_plan(
@@ -828,6 +830,41 @@ pub fn steps_from_plan(
     (steps, cursor, kept)
 }
 
+pub(crate) fn validate_plan_items(items: &[Todo]) -> Result<(), String> {
+    if items.len() > 32 {
+        return Err("任务计划最多 32 步".into());
+    }
+    let mut ids = HashSet::new();
+    let mut numbers = HashSet::new();
+    let mut running = None;
+    for (index, item) in items.iter().enumerate() {
+        let step = index + 1;
+        if item.id.trim().is_empty()
+            || item.id.len() > 80
+            || !ids.insert(&item.id)
+            || item.title.trim().is_empty()
+            || item.title.chars().count() > 240
+        {
+            return Err(format!(
+                "第 {step} 步的 ID 须唯一且不超过 80 字节，标题须为 1–240 字"
+            ));
+        }
+        if item.n.is_some_and(|n| n == 0 || !numbers.insert(n)) {
+            return Err(format!("第 {step} 步的序号须为正数且唯一"));
+        }
+        if item.summary.chars().count() > 400 {
+            return Err(format!("第 {step} 步的摘要不能超过 400 字"));
+        }
+        if item.status == TodoStatus::InProgress {
+            if let Some(previous) = running {
+                return Err(format!("第 {previous}、{step} 步不能同时进行"));
+            }
+            running = Some(step);
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_plan_results(
     data: &Path,
     job_id: &str,
@@ -837,7 +874,7 @@ pub fn validate_plan_results(
     let _ = items;
     if let Some(meta) = meta {
         if meta.acceptance_result.is_some() {
-            return Err("验收结论请用 rumi_task.verify 写入，rumi_plan 只保留待验清单".into());
+            return Err("验收结论请用 rumi_task.verify 写入，计划只保留待验清单".into());
         }
         validate_observable_checks(&meta.acceptance)?;
         if !meta.acceptance.is_empty()
@@ -845,7 +882,7 @@ pub fn validate_plan_results(
                 .and_then(|id| load(data, &id))
                 .is_some_and(|rec| rec.dispatch_spec.is_some() && rec.acceptance != meta.acceptance)
         {
-            return Err("派单验收项由建卡方确定；执行者不能用 rumi_plan 改写".into());
+            return Err("派单验收项由建卡方确定；执行者不能通过计划改写".into());
         }
     }
     Ok(())

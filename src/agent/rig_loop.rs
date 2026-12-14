@@ -211,7 +211,6 @@ pub(crate) async fn run(
         _ => Vec::new(),
     };
     // 在跑的 job 都接执行途中的追问：任务线、对话线都在下一次模型调用边界插入。
-    // 计划回执同口径：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
     let inbox = Arc::new(RigInbox::for_job(opts.source_job_id.clone()));
     let _inbox = TurnInboxGuard(opts.source_job_id.as_deref());
     let ckpt_dir = data.map(checkpoint_dir);
@@ -250,7 +249,6 @@ pub(crate) async fn run(
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
-                !crate::agent::tools::is_session_lane(opts.kind),
                 opts.kind == super::llm::RECEIPT_REVIEW,
                 handoff_batch.clone(),
             ))
@@ -960,7 +958,6 @@ mod tests {
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx,
                 None,
-                false,
                 false,
                 Some(batch.clone()),
             ))

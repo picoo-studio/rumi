@@ -51,7 +51,6 @@ pub enum Ev {
     Execution(rumi_core::protocol::ExecutionState),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
-    Plan(crate::agent::tools::plan::PlanUpdate),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,10 +416,6 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                 });
             }
         }
-        "rumi.plan" => match crate::agent::tools::plan::parse(data.unwrap_or(&Value::Null)) {
-            Ok(update) => out.push(Ev::Plan(update)),
-            Err(error) => crate::log_err_here(&error),
-        },
         "assistant.turn_start"
         | "model.call_start"
         | "model.turn_started"
@@ -3082,7 +3077,7 @@ impl Rpc {
                         return;
                     }
                 };
-                let result = body["result"].clone();
+                let result = &body["result"];
                 if requested["data"]["toolName"]
                     .as_str()
                     .is_some_and(crate::agent::tools::task::is_task_tool)
@@ -3100,21 +3095,12 @@ impl Rpc {
                         }
                     }
                 }
-                match tokio::time::timeout(
+                let response = tokio::time::timeout(
                     Duration::from_secs(20),
                     rpc.call("session.tools.handlePendingToolCall", body),
                 )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        let mut params = requested["data"].clone();
-                        params["sessionId"] = Value::String(sid);
-                        rpc.publish_plan(&params, &result);
-                    }
-                    response => {
-                        rpc.bridge_result(&sid, "session.tools.handlePendingToolCall", response)
-                    }
-                }
+                .await;
+                rpc.bridge_result(&sid, "session.tools.handlePendingToolCall", response);
             });
         }
         if let Some(events) = self.events.lock().unwrap().get(&sid) {
@@ -3141,19 +3127,6 @@ impl Rpc {
         if let Some(events) = self.events.lock().unwrap().get(sid) {
             let _ = events.tx.send(json!({"type":"session.error",
                     "data":{"message":technical_error(&reason)}}));
-        }
-    }
-    fn publish_plan(&self, params: &Value, result: &Value) {
-        if params["toolName"] != "rumi_plan" || result["resultType"] != "success" {
-            return;
-        }
-        let Some(sid) = params["sessionId"].as_str() else {
-            return;
-        };
-        if let Some(events) = self.events.lock().unwrap().get(sid) {
-            let _ = events
-                .tx
-                .send(json!({"type": "rumi.plan", "data": params["arguments"]}));
         }
     }
 
