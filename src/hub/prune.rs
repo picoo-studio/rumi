@@ -333,7 +333,25 @@ fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, Strin
     if keep_ids.is_empty() {
         return Ok(0);
     }
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            crate::log_err(
+                data,
+                &format!("跳过任务日志清理：读取 log/jobs 失败：{error}"),
+            );
+            return Ok(0);
+        }
+    };
+    // The SIMD loop is slower than std's validator without compiler optimization.
+    let text = if cfg!(debug_assertions) {
+        std::str::from_utf8(&bytes).ok()
+    } else {
+        simdutf8::basic::from_utf8(&bytes).ok()
+    };
+    let Some(text) = text else {
+        crate::log_err(data, "跳过任务日志清理：log/jobs 不是有效的 UTF-8");
         return Ok(0);
     };
     let mut removed = 0usize;
@@ -471,6 +489,21 @@ mod tests {
     use super::*;
     use crate::ledger::task::{self, TaskRecord, AUTO_ARCHIVED};
     use std::fs;
+
+    #[test]
+    fn job_pruning_leaves_invalid_utf8_untouched() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        let path = data.join("log/jobs");
+        let bytes = b"1\tstale\tremove only from valid logs\n2\tlive\tbroken \xff\n";
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            prune_jobs(&data, HashSet::from(["live".into()])).unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn chat_pruning_keeps_the_same_tail_at_a_split_unicode_boundary() {
