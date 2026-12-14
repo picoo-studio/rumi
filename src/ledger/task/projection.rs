@@ -200,11 +200,7 @@ fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Pat
             | "cancelled"
             | "not_executed"
     ) {
-        let phase = if latest.phase == "cleared" {
-            ledger::control::effective("cleared", &latest.result, Some(record))
-        } else {
-            latest.phase.clone()
-        };
+        let phase = ledger::control::effective(&latest.phase, &latest.result, Some(record));
         if let Some(status) = TaskStatus::from_phase(&phase, &latest.result) {
             record.status = status;
         }
@@ -832,6 +828,53 @@ mod tests {
         assert_eq!(
             projected(&data, "legacy-card").unwrap().status,
             TaskStatus::Running
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn single_card_projection_keeps_paused_legacy_snapshot_on_error_row() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-card-projection-legacy-paused-{}",
+            rumi_core::protocol::nid()
+        ));
+        save(
+            &data,
+            &TaskRecord {
+                id: "legacy-paused".into(),
+                goal: "Legacy paused".into(),
+                status: TaskStatus::Paused,
+                scope: "room".into(),
+                source: TaskSource {
+                    from: "owner".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ledger::persist_meta(
+            &data,
+            "legacy-paused",
+            "owner",
+            "runner",
+            "error",
+            "Legacy paused",
+            "Execution failed",
+            1,
+            "",
+            "task",
+            "room",
+            "",
+        );
+
+        assert_eq!(
+            projected_baseline(&data, "legacy-paused").unwrap().status,
+            TaskStatus::Paused
+        );
+        assert_eq!(
+            projected(&data, "legacy-paused").unwrap().status,
+            TaskStatus::Paused
         );
         std::fs::remove_dir_all(&data).unwrap();
     }
