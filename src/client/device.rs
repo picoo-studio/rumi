@@ -194,9 +194,13 @@ pub(crate) fn source_head_sha(cwd: &Path) -> Result<String, String> {
     Ok(sha)
 }
 
-pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
+pub(crate) fn update_repo_candidate(cwd: &Path) -> PathBuf {
     let executable = std::env::current_exe().ok();
-    let repo = resolve_update_repo(executable.as_deref(), cwd);
+    resolve_update_repo(executable.as_deref(), cwd)
+}
+
+pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
+    let repo = update_repo_candidate(cwd);
     primary_repo(&repo).unwrap_or(repo)
 }
 

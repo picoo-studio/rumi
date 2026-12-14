@@ -56,7 +56,7 @@ pub(crate) fn run_at_with_options(data: &Path, options: UpdateOptions) -> Result
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     run_target_with_options(
         data,
-        &crate::client::device::resolved_update_repo(&cwd),
+        &crate::client::device::update_repo_candidate(&cwd),
         None,
         options,
     )
