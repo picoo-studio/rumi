@@ -18,7 +18,7 @@
 | `log/index` | `archive.rs:622` | **无上限增长**，一行一轮 | 可删，但丢轮次→文件映射 |
 | `log/index.lock` | `archive.rs:198-204`（0 字节） | 不增长 | 需保留（锁文件） |
 | `log/archive/<date>/` | `src/ledger/archive_clean.rs:205-262`（复制 + sha256 + 回读校验后才移除源） | **无上限增长**，无 TTL | 可删（已校验副本） |
-| `error.log` | `src/lib.rs:37-52` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`（`prune.rs:11`、`:221-240`） | 可删 |
+| `log/service/error.log` | `src/lib.rs` | 追加；**有自动轮转**：超 1 MiB 转 `.1`／`.2`；旧根层错误日志仍纳入轮转 | 可删 |
 | `log/dev/`、`log/notes-backup*/`、`log/r-*/`、`log/cfg-sync*/`、`log/fact-check/`、`log/rule-usage/`、`log/rule-summary-backup*/`、`log/mcp-backup*/`、`log/*.tgz`、`log/hub-*.log` | **源码中未找到写入方**（全仓 grep 无匹配），疑为历史维护与手工产物 | 不增长 | 可删；语义**未核实** |
 | `executors/` | `src/agent/tools/executor.rs` | 按实例增长，无轮转 | 需保留（清单、职责和本机私有配置） |
 | `rooms/<room>/` | **源码中未找到写入方**，是旧版按房间分数据目录的遗留 | 不增长（旧数据） | 可删；本机占 1.3 GB，语义**未核实** |
@@ -36,7 +36,9 @@
 
 新副本统一写入 `log/backups/<来源>/<批次>/`，保留原文件名；Unix 上备份目录为 `0700`、文件为 `0600`。暂不自动过期。已有 `backups/`、`.bak`、人工快照、`Archive-*` 笔记和 `log/archive/` 不自动迁移。
 
-数据目录的顶层分类为 `log/`、`executors/`、`notes/`、`rooms/`、`runtime/`；配置文件仍原地。MCP stderr 写到 `log/mcp/`，共享构建缓存、通知待发队列和集成脚本归到 `runtime/`。已有 `notify/outbox/` 在新队列不存在时继续使用，升级不自动搬动旧目录。Figma、Android 等工具可把本地资产放到 `executors/<id>/`；只有安装了可执行适配器并登记清单才可独立派单。
+数据目录的顶层分类为 `log/`、`executors/`、`notes/`、`rooms/`、`runtime/`；主配置和密钥仍在根层。MCP stderr 写到 `log/mcp/`，共享构建缓存、通知待发队列和集成脚本归到 `runtime/`。已有 `notify/outbox/` 在新队列不存在时继续使用，升级不自动搬动旧目录。Figma、Android 等工具可把本地资产放到 `executors/<id>/`；只有安装了可执行适配器并登记清单才可独立派单。
+
+Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 
 - `config-migrate/`：从命令回执定位批次。停用相关进程后，将原文件按名复制回数据目录并保留私有权限；只移开本次新建、迁移前不存在的合并文件，否则新配置仍优先生效。不要用旧批次覆盖之后的有效修改。
 - `history-corrupt/`：从错误日志定位批次。副本可能不是合法 JSON，只用于取证或离线修复；不要直接覆盖可用的 `hist.json`。备份失败时 Hub 拒绝启动并保留原文件。

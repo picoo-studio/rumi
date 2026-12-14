@@ -76,8 +76,10 @@ pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     let (outbox, locks) = cleanup_outbox(data, now_ms);
     summary.outbox += outbox;
     summary.outbox_lock += locks;
-    summary.rotated_logs += rotate_file(data, "error.log");
-    summary.rotated_logs += rotate_file(data, "reload.log");
+    for dir in [data.to_path_buf(), data.join("log/service")] {
+        summary.rotated_logs += rotate_file(&dir, "error.log");
+        summary.rotated_logs += rotate_file(&dir, "reload.log");
+    }
     summary.chat_truncated += truncate_chat(data)?;
     // Retention depends on persisted card IDs, not the projected task status.
     // Share the same card selection across both cleanup passes.
@@ -246,10 +248,10 @@ fn cleanup_outbox(data: &Path, now_ms: u64) -> (usize, usize) {
 
 fn rotate_file(data: &Path, name: &str) -> usize {
     let path = data.join(name);
-    let Ok(meta) = std::fs::metadata(&path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return 0;
     };
-    if meta.len() <= LOG_ROTATE_BYTES {
+    if !meta.is_file() || meta.len() <= LOG_ROTATE_BYTES {
         return 0;
     }
     let one = data.join(format!("{name}.1"));

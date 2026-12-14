@@ -395,15 +395,9 @@ fn wait_runner_lock_taken(data: &Path, limit: Duration) -> bool {
 fn spawn_runner(exe: &Path, args: &[String], data: &Path) -> Result<u32, String> {
     std::fs::create_dir_all(data)
         .map_err(|error| format!("创建 runner 数据目录失败（{}）：{error}", data.display()))?;
-    let stderr = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data.join("runner.stderr.log"))
+    let stderr = crate::open_service_log(&crate::service_log_path(data, "runner.stderr.log"))
         .map_err(|error| format!("打开 runner stderr 日志失败：{error}"))?;
-    let stdout = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data.join("runner.stdout.log"))
+    let stdout = crate::open_service_log(&crate::service_log_path(data, "runner.stdout.log"))
         .map_err(|error| format!("打开 runner stdout 日志失败：{error}"))?;
     let mut command = Command::new(exe);
     command
@@ -864,7 +858,7 @@ HTTP 派发
   log/jobs               内部执行留档
   log/chat             对话记录
   log/t/               每轮 LLM 全文
-  error.log            断线原因，房间也会留一行提示
+  log/service/error.log  断线原因，房间也会留一行提示
 
   断线后自动重连，未完成任务重新向 hub 申请；已提交未入账的消息重连后补发，
   同一句不会记两次。同机可开多个客户端，互不踢出。
@@ -957,7 +951,7 @@ async fn start_and_wait(
     data: &Path,
     launch: &HubLaunch,
 ) -> Result<(), String> {
-    let log_path = data.join(HUB_OUTPUT_LOG);
+    let log_path = crate::service_log_path(data, HUB_OUTPUT_LOG);
     let mut child = spawn_serve(token, data, launch, &log_path)?;
     let pid = child.id();
     let ready = wait_for_hub_ready(|| {
@@ -1006,22 +1000,22 @@ mod hub_start_tests {
             "printf 'stdout\\n'; printf 'stderr\\n' >&2",
         )
         .unwrap();
-        let log_path = data.join(HUB_OUTPUT_LOG);
-        std::fs::write(&log_path, "previous\n").unwrap();
-        let mut cmd = serve_command(
-            Path::new("/bin/sh"),
-            "",
-            &data,
-            &auto_spawned_hub_launch(0),
-            &log_path,
-        )
-        .unwrap();
-        assert!(cmd.current_dir(&data).status().unwrap().success());
-        let output = std::fs::read_to_string(log_path).unwrap();
-        let files = std::fs::read_dir(&data).unwrap().count();
+        let log_path = crate::service_log_path(&data, HUB_OUTPUT_LOG);
+        for _ in 0..2 {
+            let mut cmd = serve_command(
+                Path::new("/bin/sh"),
+                "",
+                &data,
+                &auto_spawned_hub_launch(0),
+                &log_path,
+            )
+            .unwrap();
+            assert!(cmd.current_dir(&data).status().unwrap().success());
+        }
+        let output = std::fs::read_to_string(data.join("log/service/hub.stdout.log")).unwrap();
+        assert!(!data.join(HUB_OUTPUT_LOG).exists());
         std::fs::remove_dir_all(&data).unwrap();
-        assert_eq!(output, "previous\nstdout\nstderr\n");
-        assert_eq!(files, 3);
+        assert_eq!(output, "stdout\nstderr\nstdout\nstderr\n");
     }
 
     #[tokio::test]
@@ -1360,11 +1354,8 @@ fn serve_command(
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("保存 hub 口令文件失败: {e}"));
     }
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .map_err(|e| format!("起 hub 失败: 打不开日志: {e}"))?;
+    let log_file =
+        crate::open_service_log(log_path).map_err(|e| format!("起 hub 失败: 打不开日志: {e}"))?;
     let stderr_file = log_file
         .try_clone()
         .map_err(|e| format!("起 hub 失败: 无法共享日志: {e}"))?;

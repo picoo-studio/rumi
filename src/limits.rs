@@ -1,5 +1,5 @@
 //! 执行位上限的唯一解析处：hub 调度、池视图、客户端本地队列共用这一份。
-//! 可选 `{data}/execution-nodes.json`：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`。
+//! 可选 `{data}/runtime/config/execution-nodes.json`：`{"default":8,"nodes":{"owner/device":2},"cron":1,"session":8}`。
 //! 生效值按「本机节点名 > default > BACKGROUND_SLOTS」取；0 或非法配置返回错误，不派发。
 //! 对话 lane 不单列配额：缺省跟任务 lane 同容量（`session` 只在要单独收紧时写）。
 //! 配置文件只在这里读：别的模块别再自己解析一遍。
@@ -27,7 +27,15 @@ pub(crate) struct NodeLimits {
 impl NodeLimits {
     /// 缺文件当没配；读到但解析不了、或默认值/节点值写了 0，都算配置错。
     pub(crate) fn load(data: &Path) -> Result<Self, String> {
-        let bytes = match std::fs::read(data.join(CONFIG_FILE)) {
+        let current = data.join("runtime/config").join(CONFIG_FILE);
+        let bytes = std::fs::read(current).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                std::fs::read(data.join(CONFIG_FILE))
+            } else {
+                Err(error)
+            }
+        });
+        let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
@@ -116,5 +124,26 @@ impl LocalLimits {
 
     pub(crate) fn error(&self) -> Option<&str> {
         self.limits.as_ref().err().map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_limits_override_legacy_without_masking_invalid_configuration() {
+        let data = std::env::temp_dir().join(format!("rumi-limits-{}", rumi_core::protocol::nid()));
+        let config = data.join("runtime/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(data.join(CONFIG_FILE), r#"{"default":2}"#).unwrap();
+        assert_eq!(background_limit(&data, "worker").unwrap(), 2);
+
+        let current = config.join(CONFIG_FILE);
+        std::fs::write(&current, r#"{"default":3}"#).unwrap();
+        assert_eq!(background_limit(&data, "worker").unwrap(), 3);
+        std::fs::write(&current, r#"{"default":0}"#).unwrap();
+        assert!(background_limit(&data, "worker").is_err());
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

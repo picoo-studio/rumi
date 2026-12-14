@@ -57,19 +57,30 @@ pub(crate) fn data_dir_or_default() -> PathBuf {
         .unwrap_or_else(|| cli::data_dir(None))
 }
 
-/// Append one line to `{dir}/error.log`. Returns a short path for the room.
-pub(crate) fn log_err(dir: &Path, text: &str) -> String {
-    let _ = std::fs::create_dir_all(dir);
-    let path = dir.join("error.log");
-    let line = format!("{} {text}\n", rumi_core::protocol::stamp());
-    let _ = std::fs::OpenOptions::new()
+pub(crate) fn service_log_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join("log/service").join(name)
+}
+
+pub(crate) fn open_service_log(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
-        .and_then(|mut f| {
-            use std::io::Write;
-            f.write_all(line.as_bytes())
-        });
+        .open(path)
+}
+
+/// Append one line to the service error log. Returns a short path for the room.
+pub(crate) fn log_err(dir: &Path, text: &str) -> String {
+    let path = service_log_path(dir, "error.log");
+    let line = format!("{} {text}\n", rumi_core::protocol::stamp());
+    if let Err(error) = open_service_log(&path).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(line.as_bytes())
+    }) {
+        eprintln!("日志 {} 写入失败：{error}", short_path(&path));
+    }
     short_path(&path)
 }
 
