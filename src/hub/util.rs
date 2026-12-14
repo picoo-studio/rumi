@@ -30,13 +30,13 @@ pub(super) fn pair(a: &str, b: &str) -> String {
 
 pub(super) fn progress_line(job: &Job) -> String {
     let step = if !job.status.trim().is_empty() {
-        clip_chars(job.status.trim(), 24)
+        crate::clip_prefix_with_ellipsis(job.status.trim(), 24)
     } else if !job.answer.trim().is_empty() {
-        clip_chars(job.answer.trim(), 24)
+        crate::clip_prefix_with_ellipsis(job.answer.trim(), 24)
     } else {
         "刚开始".into()
     };
-    let what = clip_chars(requirement_line(&job.goal), 12);
+    let what = crate::clip_prefix_with_ellipsis(requirement_line(&job.goal), 12);
     if what.is_empty() {
         step
     } else {
@@ -55,18 +55,6 @@ fn requirement_line(text: &str) -> &str {
             None => return text.lines().next().unwrap_or("").trim(),
         }
     }
-}
-
-pub(super) fn clip_chars(s: &str, n: usize) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i >= n {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 pub(super) fn room_line(full: &str, fallback: &str) -> String {

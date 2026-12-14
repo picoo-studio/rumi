@@ -4876,7 +4876,7 @@ impl Inner {
         let reason = if reason.is_empty() {
             "执行者没给失败原因".to_string()
         } else {
-            crate::hub::util::clip_chars(&reason, REPORT_REASON_CHARS)
+            crate::clip_prefix_with_ellipsis(&reason, REPORT_REASON_CHARS)
         };
         format!("{head}：{card}｜{reason}")
     }

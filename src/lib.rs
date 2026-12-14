@@ -113,6 +113,22 @@ pub(crate) fn parse_model_report<T: serde::de::DeserializeOwned>(
     serde_json::from_str(body)
 }
 
+/// Keep up to `max` characters before the truncation marker, not including it.
+pub(crate) fn clip_prefix_with_ellipsis(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
+#[test]
+fn prefix_clipping_keeps_the_full_character_budget_before_the_marker() {
+    assert_eq!(clip_prefix_with_ellipsis("a界", 2), "a界");
+    assert_eq!(clip_prefix_with_ellipsis("a界🙂", 2), "a界…");
+    assert_eq!(clip_prefix_with_ellipsis("界", 0), "…");
+    assert_eq!(clip_prefix_with_ellipsis("", 0), "");
+}
+
 pub(crate) fn clip_head(s: &str, max: usize) -> String {
     if max == 0 || s.is_empty() {
         return String::new();

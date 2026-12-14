@@ -496,9 +496,9 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     if kind.is_empty() && matches!(phase, "blocked" | "continue" | "handoff") {
         kind = "task";
     }
-    let mut result_text = clip_chars(result, archive::JOB_TEXT_CHARS);
+    let mut result_text = crate::clip_prefix_with_ellipsis(result, archive::JOB_TEXT_CHARS);
     if phase == "blocked" && !answer.is_empty() && answer != result {
-        let answer = clip_chars(answer, archive::JOB_TEXT_CHARS);
+        let answer = crate::clip_prefix_with_ellipsis(answer, archive::JOB_TEXT_CHARS);
         if answer.contains(&result_text) {
             result_text = answer;
         } else {
@@ -556,13 +556,6 @@ fn snippet_of(task: &str, result: &str) -> String {
         out.push('…');
     }
     out
-}
-
-fn clip_chars(s: &str, n: usize) -> String {
-    match s.char_indices().nth(n) {
-        Some((end, _)) => format!("{}…", &s[..end]),
-        None => s.to_string(),
-    }
 }
 
 #[derive(Deserialize)]
