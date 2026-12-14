@@ -362,20 +362,16 @@ pub(crate) fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), 
     if !matches!(target_sha.len(), 40 | 64) || !target_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("无效的目标提交 SHA".into());
     }
-    let branch = run_capture(cwd, "git", &["symbolic-ref", "--short", "HEAD"])?;
-    if !branch.status.success() || String::from_utf8_lossy(&branch.stdout).trim() != "main" {
+    let status = crate::device_state::worktree_status(cwd)?;
+    if status.branch != "main" {
         return Err("主仓目录不在 main，跳过更新".into());
     }
 
-    let dirty = run_capture(cwd, "git", &["status", "--porcelain"])?;
-    if !dirty.status.success() {
-        return Err(format!("git status 失败：{}", dirty.status));
-    }
-    if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
+    if status.dirty {
         return Err("工作区不干净，跳过更新".into());
     }
 
-    if source_head_sha(cwd)? != target_sha {
+    if status.head.ok_or("读取源码提交失败：HEAD 为空")? != target_sha {
         let merge = run_capture(cwd, "git", &["merge", "--ff-only", target_sha])?;
         if !merge.status.success() {
             return Err(format!("git merge --ff-only 失败：{}", merge.status));
@@ -964,16 +960,33 @@ mod tests {
         let fetched = source_head_sha(&dir).unwrap();
         git(&["commit", "--allow-empty", "-m", "newer"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        assert!(checkout_fetched_main(&dir, &fetched).is_err());
+        assert_eq!(
+            checkout_fetched_main(&dir, &fetched).unwrap_err(),
+            "主仓目录不在 main，跳过更新"
+        );
+        git(&["switch", "--detach", "main"]);
+        assert_eq!(
+            checkout_fetched_main(&dir, &fetched).unwrap_err(),
+            "主仓目录不在 main，跳过更新"
+        );
         git(&["switch", "main"]);
 
         std::fs::write(dir.join("untracked"), "local change").unwrap();
-        assert!(checkout_fetched_main(&dir, &fetched).is_err());
+        assert_eq!(
+            checkout_fetched_main(&dir, &fetched).unwrap_err(),
+            "工作区不干净，跳过更新"
+        );
+        git(&["add", "untracked"]);
+        assert_eq!(
+            checkout_fetched_main(&dir, &fetched).unwrap_err(),
+            "工作区不干净，跳过更新"
+        );
         assert_eq!(source_head_sha(&dir).unwrap(), base);
-        std::fs::remove_file(dir.join("untracked")).unwrap();
+        git(&["rm", "-f", "untracked"]);
 
         checkout_fetched_main(&dir, &fetched).unwrap();
         assert_eq!(source_head_sha(&dir).unwrap(), fetched);
+        checkout_fetched_main(&dir, &fetched).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
