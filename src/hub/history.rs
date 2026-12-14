@@ -335,6 +335,7 @@ pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
 /// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。
 fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
     let mut bots = None;
+    let mut assignments = HashMap::new();
     for item in items {
         let Hist::Msg {
             from, tag, task_id, ..
@@ -353,17 +354,20 @@ fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
             }
         }
         if tag == rumi_core::protocol::TAG_ASSIGN {
-            let card = crate::ledger::task::load(dir, task_id);
+            let card = assignments.entry(task_id.clone()).or_insert_with(|| {
+                if crate::ledger::task::load(dir, task_id).is_some() {
+                    Some(task_id.clone())
+                } else {
+                    crate::ledger::task::owner(dir, task_id)
+                }
+            });
             match card {
+                Some(real) if real != task_id => task_id.clone_from(real),
                 Some(_) => {}
-                // 卡号写成了 job 号：能找回真卡就更正，找不回就不挂标记。
-                None => match crate::ledger::task::owner(dir, task_id) {
-                    Some(real) => *task_id = real,
-                    None => {
-                        tag.clear();
-                        task_id.clear();
-                    }
-                },
+                None => {
+                    tag.clear();
+                    task_id.clear();
+                }
             }
         }
     }
@@ -644,6 +648,43 @@ mod tests {
                 })
                 .collect();
             assert_eq!(tags, [rumi_core::protocol::TAG_BOT, "", ""]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn room_and_private_history_repair_repeated_assignment_tags() {
+        use rumi_core::protocol::TAG_ASSIGN;
+
+        let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
+        let tasks = dir.join("log/task");
+        std::fs::create_dir_all(tasks.join("job")).unwrap();
+        std::fs::write(tasks.join("card.json"), r#"{"id":"card"}"#).unwrap();
+        std::fs::write(tasks.join("job/old-job"), "card").unwrap();
+        let msgs = |scope: &str| {
+            ["card", "old-job", "unknown"].map(|id| {
+                serde_json::json!({
+                    "t": "msg", "id": id, "scope": scope, "from": "owner",
+                    "text": "assigned", "ts": 1, "tag": TAG_ASSIGN, "task_id": id,
+                })
+            })
+        };
+        let history = serde_json::json!({
+            "room": msgs("room"),
+            "dms": [{"a":"owner", "b":"runner", "log":msgs("dm")}],
+        });
+        std::fs::write(dir.join("hist.json"), history.to_string()).unwrap();
+
+        let (room, dms, _, _) = load_disk(&dir).unwrap();
+        for log in [&room, &dms[&pair("owner", "runner")]] {
+            let tags: Vec<_> = log
+                .iter()
+                .map(|item| match item {
+                    Hist::Msg { tag, task_id, .. } => (tag.as_str(), task_id.as_str()),
+                    _ => panic!("expected a chat message"),
+                })
+                .collect();
+            assert_eq!(tags, [(TAG_ASSIGN, "card"), (TAG_ASSIGN, "card"), ("", "")]);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
