@@ -159,26 +159,35 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
 }
 
 pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord> {
-    find_root(id, |id| rows.iter().find(|row| row.id == id))
+    find_root(id, |id| rows.iter().find(|row| row.id == id), None)
 }
 
 fn find_root<'a>(
     id: &str,
     lookup: impl Fn(&str) -> Option<&'a JobRecord>,
+    memo: Option<&mut HashMap<&'a str, Option<&'a JobRecord>>>,
 ) -> Option<&'a JobRecord> {
     let mut row = lookup(id)?;
     let mut seen = HashSet::new();
-    while !row.parent.is_empty() {
+    let root = loop {
+        if row.parent.is_empty() {
+            break Some(row);
+        }
+        if let Some(&root) = memo.as_ref().and_then(|memo| memo.get(row.id.as_str())) {
+            break root;
+        }
         if !seen.insert(row.id.as_str()) {
-            return None;
+            break None;
         }
-        let parent = lookup(&row.parent)?;
-        if parent.scope != row.scope {
-            return None;
-        }
+        let Some(parent) = lookup(&row.parent).filter(|parent| parent.scope == row.scope) else {
+            break None;
+        };
         row = parent;
+    };
+    if let Some(memo) = memo {
+        memo.extend(seen.into_iter().map(|id| (id, root)));
     }
-    Some(row)
+    root
 }
 
 pub(crate) fn task_list(
@@ -192,10 +201,11 @@ pub(crate) fn task_list(
         index.entry(row.id.as_str()).or_insert(row);
     }
     let lookup = |id: &str| index.get(id).copied();
+    let mut roots = HashMap::new();
     let mut jobs: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut tasks: HashMap<&str, Task> = HashMap::new();
     for row in rows {
-        let Some(origin) = find_root(&row.id, lookup) else {
+        let Some(origin) = find_root(&row.id, lookup, Some(&mut roots)) else {
             continue;
         };
         if !includes(&origin.id) {
@@ -666,6 +676,36 @@ mod tests {
             kind: String::new(),
             scope: "room".into(),
         }
+    }
+
+    #[test]
+    fn task_list_keeps_valid_lineage_and_skips_invalid_branches() {
+        let row = |id: &str, parent: &str, scope: &str, ts| {
+            let ev = Ev {
+                id: id.into(),
+                parent: parent.into(),
+                scope: scope.into(),
+                kind: "task".into(),
+                ..event(ts, 1, "done", "receipt")
+            };
+            fold(id, &[ev])
+        };
+        let rows = [
+            row("leaf", "middle", "room", 3),
+            row("cross-scope", "middle", "dm", 4),
+            row("missing", "absent", "room", 5),
+            row("missing-child", "missing", "room", 6),
+            row("cycle-a", "cycle-b", "room", 7),
+            row("cycle-b", "cycle-a", "room", 8),
+            row("cycle-child", "cycle-a", "room", 9),
+            row("middle", "root", "room", 2),
+            row("root", "", "room", 1),
+        ];
+        let tasks = task_list(&rows, None, |_| true);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "root");
+        assert_eq!(tasks[0].job_id, "leaf");
+        assert_eq!(tasks[0].jobs, ["leaf", "middle", "root"]);
     }
 
     #[test]
