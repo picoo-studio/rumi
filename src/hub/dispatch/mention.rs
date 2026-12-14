@@ -193,6 +193,8 @@ impl Inner {
         mention: RoomMention,
         route: Result<RoomMentionRoute, String>,
     ) {
+        use crate::hub::room_result;
+
         if self
             .pending_room_mentions
             .get(&mention.id)
@@ -209,10 +211,9 @@ impl Inner {
             text,
             images,
         } = mention;
-        let (answer, is_read_result) = match route {
+        let (display, reflection) = match route {
             Ok(RoomMentionRoute::ReadResult { receipt, table }) => {
                 let markdown = table.and_then(|table| {
-                    use crate::hub::room_result;
                     let text = table.markdown(&receipt.body, room_result::INLINE_BYTES)?;
                     match room_result::save(&self.data, &receipt.body) {
                         Ok(_) => Some(text),
@@ -222,15 +223,19 @@ impl Inner {
                         }
                     }
                 });
-                (
-                    markdown.unwrap_or_else(|| format!("{}\n{}", receipt.label, receipt.body)),
-                    true,
-                )
+                let display = match markdown {
+                    Some(markdown) => Ok(markdown),
+                    None => room_result::for_query(&self.data, &receipt.label, &receipt.body),
+                };
+                (display, None)
             }
-            Ok(RoomMentionRoute::Reply { text: answer }) => (
-                crate::ledger::task::chat_task_report(&self.data, &id, &answer).unwrap_or(answer),
-                false,
-            ),
+            Ok(RoomMentionRoute::Reply { text: answer }) => {
+                let answer = crate::ledger::task::chat_task_report(&self.data, &id, &answer)
+                    .unwrap_or(answer);
+                let display = room_result::for_chat(&self.data, &answer)
+                    .map(|display| display.unwrap_or_else(|| answer.clone()));
+                (display, Some(answer))
+            }
             Ok(RoomMentionRoute::Task { context }) => {
                 let mut flags = AskFlags::task(None);
                 flags.images = images;
@@ -256,8 +261,8 @@ impl Inner {
             }
         };
         let ts = now_ms();
-        let display = match crate::hub::room_result::for_chat(&self.data, &answer) {
-            Ok(display) => display.unwrap_or_else(|| answer.clone()),
+        let display = match display {
+            Ok(display) => display,
             Err(error) => {
                 crate::log_err(&self.data, &format!("保存房间长回复失败：{error}"));
                 self.room_mention_failed(&asker, &runner, id, "完整回复未保存，请重新发送".into());
@@ -289,7 +294,7 @@ impl Inner {
             &room_mention_outcome(id.clone(), asker.clone(), runner, Phase::Done, display, ts),
             None,
         );
-        if !is_read_result {
+        if let Some(answer) = reflection {
             self.reflect_on_chat(&asker, &id, &text, &answer);
         }
     }
