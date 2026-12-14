@@ -666,9 +666,10 @@ impl Inner {
                     record.status,
                     task::TaskStatus::Blocked | task::TaskStatus::Planned
                 ) || (record.status == task::TaskStatus::Queued && record.pending.is_empty()))
-                && record.confirmation.as_ref().is_some_and(|confirmation| {
-                    confirmation.answer.is_some() && !confirmation.withdrawn
-                })
+                && record
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(rumi_core::protocol::TaskConfirmation::has_active_answer)
         });
         records.retain(|record| {
             !self.jobs.values().any(|job| {

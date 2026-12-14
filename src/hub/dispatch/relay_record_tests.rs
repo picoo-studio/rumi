@@ -225,6 +225,46 @@ fn retires_only_legacy_queue_confirmations_without_inventing_a_job() {
     assert!(inner.jobs.contains_key(&queued));
 }
 
+#[test]
+fn recovery_leaves_withdrawn_answers_and_pauses_orphaned_active_answers() {
+    use crate::ledger::task::{self, TaskRecord, TaskStatus};
+    use rumi_core::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
+
+    let mut inner = scratch_inner("recover-active-confirmation");
+    let make_record = |id: &str, withdrawn| TaskRecord {
+        id: id.into(),
+        status: TaskStatus::Queued,
+        confirmation: Some(TaskConfirmation {
+            withdrawn,
+            step: 0,
+            question: TaskQuestion {
+                id: "question".into(),
+                ..Default::default()
+            },
+            answer: Some(TaskAnswer {
+                task_id: id.into(),
+                question_id: "question".into(),
+                submission_id: "submission".into(),
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    };
+    let active = make_record("active", false);
+    let withdrawn = make_record("withdrawn", true);
+    task::save(&inner.data, &active).unwrap();
+    task::save(&inner.data, &withdrawn).unwrap();
+
+    assert!(inner.settle_answered_confirmations());
+    let recovered = task::load(&inner.data, &active.id).unwrap();
+    assert_eq!(recovered.status, TaskStatus::Paused);
+    assert!(recovered.result.contains("执行链不完整"));
+    assert_eq!(recovered.confirmation, active.confirmation);
+    assert_eq!(task::load(&inner.data, &withdrawn.id), Some(withdrawn));
+    assert!(inner.jobs.is_empty());
+    assert!(!inner.settle_answered_confirmations());
+}
+
 fn active_chat(inner: &mut Inner) -> String {
     inner.on_client("smc", room_ask("chat-start", "整理会话里的资料"));
     let job = inner.jobs.values_mut().next().expect("chat job");

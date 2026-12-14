@@ -271,7 +271,7 @@ pub(crate) fn settle_answered_confirmation(
         || !rec
             .confirmation
             .as_ref()
-            .is_some_and(|confirmation| confirmation.answer.is_some() && !confirmation.withdrawn)
+            .is_some_and(TaskConfirmation::has_active_answer)
     {
         return Ok(false);
     }
