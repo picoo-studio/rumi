@@ -369,8 +369,7 @@ pub(crate) async fn run(
                 if let Some(feedback) =
                     handle_unknown_tool_call(&error, &rmcp, Lane::for_turn(opts.kind))
                 {
-                    // 无工具回合已经收到相同纠正，再重跑只会重复这条路径。
-                    if !opts.allow_tools && retry_feedback.as_deref() == Some(feedback.as_str()) {
+                    if retry_feedback.as_deref() == Some(feedback.as_str()) {
                         return Err(message);
                     }
                     pending_feedback = Some(feedback);
@@ -588,7 +587,7 @@ mod tests {
                 vec![answer("To restore task status, not to rerun tasks.")],
                 false,
                 Some("To restore task status, not to rerun tasks."),
-                (1, 0, 0),
+                (1, 0, 0, 0),
             ),
             (
                 "Check the task log fixture and explain what replay does.",
@@ -601,14 +600,14 @@ mod tests {
                 ],
                 true,
                 Some("Replay restores status without rerunning tasks."),
-                (2, 1, 0),
+                (2, 1, 0, 1),
             ),
             (
                 "Continue the previous scheduled job.",
                 vec![answer("Which scheduled job should I continue?")],
                 false,
                 Some("Which scheduled job should I continue?"),
-                (1, 0, 0),
+                (1, 0, 0, 0),
             ),
             (
                 "Continue the previous scheduled job.",
@@ -618,14 +617,31 @@ mod tests {
                 ],
                 false,
                 Some("Which scheduled job should I continue?"),
-                (2, 1, 1),
+                (2, 1, 1, 0),
             ),
             (
                 "Continue the previous scheduled job.",
                 vec![tool_call("fixture_missing_scheduler", json!({})); 3],
                 false,
                 None,
-                (2, 2, 1),
+                (2, 2, 1, 0),
+            ),
+            (
+                "Check whether the requested scheduler tool is available.",
+                vec![
+                    tool_call("fixture_missing_scheduler", json!({})),
+                    answer("The requested scheduler tool is not available."),
+                ],
+                true,
+                Some("The requested scheduler tool is not available."),
+                (2, 1, 1, 0),
+            ),
+            (
+                "Check whether the requested scheduler tool is available.",
+                vec![tool_call("fixture_missing_scheduler", json!({})); 3],
+                true,
+                None,
+                (2, 2, 1, 0),
             ),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -684,20 +700,23 @@ mod tests {
                         })
                 })
                 .count();
-            assert_eq!((requests.len(), attempts, retries), budget, "{prompt}");
+            let completed_tools = std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| matches!(event, Ev::ToolEvent { result, .. } if result.starts_with("完成")))
+                .count();
+            assert_eq!(
+                (requests.len(), attempts, retries, completed_tools),
+                budget,
+                "{prompt}"
+            );
             assert_eq!(outcome.as_deref().ok(), expected, "{outcome:?}");
             if expected.is_none() {
                 assert!(outcome.unwrap_err().contains("fixture_missing_scheduler"));
             }
-            if allow_tools {
+            if completed_tools != 0 {
                 assert!(requests[1].0["messages"]
                     .to_string()
                     .contains("does not run the tasks again"));
             }
-            let completed_tools = std::iter::from_fn(|| events.try_recv().ok())
-                .filter(|event| matches!(event, Ev::ToolEvent { result, .. } if result.starts_with("完成")))
-                .count();
-            assert_eq!(completed_tools, usize::from(allow_tools));
         }
         std::fs::remove_dir_all(data).unwrap();
     }
