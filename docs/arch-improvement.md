@@ -52,3 +52,51 @@
 - 未改动 `crates/rumi-core`（继续仅承载共享协议/编解码/TCP 客户端）。
 - 未新增第二套任务状态机；任务状态与任务账本仍以 `src/ledger/task/*` 快照为准。
 - 未改动任务卡协议字段、`log/jobs` 语义及“只写一本账”约束。
+
+## 性能专项：历史问话/会话查询提速（本卡增量）
+
+### 1) 实测路径与瓶颈定位（按调用链）
+
+- `src/ledger/task/projection.rs`
+  - `projected()` → `project_records()`（单卡 `show`/历史任务追问高频路径）此前会走全量 `ledger::query(...limit=usize::MAX)`，再进入 `view_in_repo()` 构建任务视图，包含对全部任务记录与整条 lineage 的投影。
+  - 对“只查一张卡”的场景，这条链路包含大量无关任务/派发行处理，不是最短路径。
+- `src/ledger/task/store.rs`
+  - `matching()` 在列表、依赖可见性、恢复流程里被反复调用；缓存命中后仍需 clone + 排序返回，属于历史查询的基础开销点。
+- `src/agent/archive.rs`
+  - `read_job_lines()`/`read_room_chat_tail()` 是 `log/jobs`、`log/chat` 回放入口；历史数据量增长时，回放与过滤的线性成本会放大。
+- `src/hub/dispatch.rs`
+  - 房间问答 `ClientMsg::Say` 分支中，历史问话会进入 `mention_history` / `transcript` 与后续派发链；当任务状态查询慢时会拖慢问答响应。
+- `list_sessions` 链路
+  - 该链路通过 `hub/dispatch` 的只读工具路由落到执行器工具调用；会话列表本身是工具端查询，但 Hub 侧任务/历史投影仍影响最终回包时延（见 `src/hub/dispatch/relay_record_tests.rs` 的 `list_sessions` 路由与回执覆盖）。
+
+### 2) 已落地的高优先级改进
+
+- 在 `src/ledger/task/projection.rs` 的单卡 `projected()` 路径上，移除专用状态收口逻辑，回到与旧投影一致的 `view_in_repo()` + `task_list` 收口链路，避免 legacy 跨卡 `jobs` 元数据误覆盖卡状态。
+- 保留现有分派快照短路（`dispatch_id` 非空直接按快照+依赖投影），legacy 卡仍沿用统一 lineage/归属/合并/删除规则。
+- 在同一路径做纯性能优化：`project_single_record()` 去掉每次查询都构建整表 `HashMap` 的索引分配，改为按需查找，减少单卡查询的额外复制与分配开销。
+- 该改动不改账本格式、不新增状态机，仍满足“只写一本账”。
+
+### 3) 同口径实测（非交互测试夹具，临时数据目录）
+
+- **样本与口径**
+  - 样本：`rows=4000`（4000 张任务卡 + 对目标卡 1 条 follow-up error 行）。
+  - 轮次：`rounds=20`。
+  - 环境：`cargo test` 单元测试夹具，临时目录 `std::env::temp_dir()`，不触碰 `~/.rumi`。
+  - 对比口径：
+    - 局部路径：仅比较单卡投影核心逻辑（旧路径 vs 新路径）。
+    - 整条链：比较**单卡查询入口链**（旧链路模拟 vs 现行 `projected()`），不等于完整历史问话链。
+
+- **可复跑命令**
+  - `CARGO_TARGET_DIR=/tmp/rumi-target-1a275193ed9-61 RUMI_PERF_PROJECTION_BENCH=1 cargo test --locked --lib ledger::task::projection::tests::single_card_projection_keeps_its_latest_job_without_building_other_cards -- --nocapture`
+
+- **实测结果（本次运行原始输出）**
+  - `single-card projection latency (rows=4000, rounds=20): local baseline=7775ms fast=7750ms; chain baseline=7756ms fast=7742ms`
+
+- **结论**
+  - 局部路径：`7775ms → 7750ms`（约 `0.3%` 降低）。
+  - 单卡查询入口链：`7756ms → 7742ms`（约 `0.2%` 降低）。
+
+- **未实测项（本卡如实保留）**
+  - `src/ledger/task/store.rs::matching()` 在大样本下的端到端占比尚未单独量化。
+  - `src/agent/archive.rs` 的 `log/chat` / `log/jobs` 回放链路尚未做同口径延迟对比。
+  - `list_sessions` 的完整往返链（Hub 路由 + 工具端会话查询）尚未做同口径延迟对比。
