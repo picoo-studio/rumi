@@ -86,6 +86,22 @@ fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
 }
 
 pub(crate) fn process_start(pid: u32) -> Result<String, String> {
+    static SELF_START: std::sync::OnceLock<(u32, String)> = std::sync::OnceLock::new();
+    let is_self = pid == std::process::id();
+    // Only our own PID cannot be recycled while we are using this cache.
+    if is_self {
+        if let Some((_, start)) = SELF_START.get().filter(|(cached, _)| *cached == pid) {
+            return Ok(start.clone());
+        }
+    }
+    let start = query_process_start(pid)?;
+    if is_self {
+        let _ = SELF_START.set((pid, start.clone()));
+    }
+    Ok(start)
+}
+
+fn query_process_start(pid: u32) -> Result<String, String> {
     capture(
         Path::new("."),
         "ps",
