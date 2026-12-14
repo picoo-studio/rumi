@@ -9,7 +9,7 @@ use rig_rmcp::rmcp::transport::{
     which_command, ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport,
     TokioChildProcess,
 };
-use rig_rmcp::rmcp::{RoleClient, ServiceExt};
+use rig_rmcp::rmcp::{model::Tool, RoleClient, ServiceExt};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -100,17 +100,45 @@ struct Catalog {
 
 #[derive(Default)]
 pub(crate) struct MentionTools {
-    catalog: Option<Arc<Catalog>>,
-    definitions: Vec<MentionTool>,
+    selection: Option<MentionSelection>,
+}
+
+struct MentionSelection {
+    catalog: Arc<Catalog>,
+    allowed: Vec<usize>,
+}
+
+impl MentionSelection {
+    fn definitions(&self) -> impl Iterator<Item = &Tool> {
+        self.allowed
+            .iter()
+            .map(|&index| self.catalog.tools[index].definition())
+    }
 }
 
 #[derive(Serialize)]
-pub(crate) struct MentionTool {
-    description: String,
-    input_schema: Arc<Map<String, Value>>,
-    name: String,
+struct MentionTool<'a> {
+    description: &'a str,
+    input_schema: &'a Map<String, Value>,
+    name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_schema: Option<Arc<Map<String, Value>>>,
+    output_schema: Option<&'a Map<String, Value>>,
+}
+
+impl Serialize for MentionTools {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.selection
+                .iter()
+                .flat_map(MentionSelection::definitions)
+                .map(|tool| MentionTool {
+                    description: tool.description.as_deref().unwrap_or_default(),
+                    input_schema: &tool.input_schema,
+                    name: &tool.name,
+                    output_schema: tool.output_schema.as_deref(),
+                }),
+        )
+    }
 }
 
 pub(crate) struct MentionReadReceipt {
@@ -119,19 +147,16 @@ pub(crate) struct MentionReadReceipt {
 }
 
 impl MentionTools {
-    pub(crate) fn definitions(&self) -> &[MentionTool] {
-        &self.definitions
-    }
-
     pub(crate) async fn call(
         &self,
         name: &str,
         arguments: Map<String, Value>,
     ) -> Result<MentionReadReceipt, String> {
         let catalog = self
-            .catalog
+            .selection
             .as_ref()
-            .filter(|_| self.definitions.iter().any(|tool| tool.name == name))
+            .filter(|selection| selection.definitions().any(|tool| tool.name == name))
+            .map(|selection| &selection.catalog)
             .ok_or("所选工具不在目标执行器已授权的只读清单中")?;
         let summary = serde_json::to_string(&arguments)
             .map(crate::security::log_redaction::tool_log_owned)
@@ -192,40 +217,35 @@ pub(crate) async fn load_mention_tools(
     let key = (server.to_owned(), cfg);
     let cache = CACHE.get_or_init(CatalogCache::default);
     let catalog = catalog(cache, &key, fetch_catalog).await?;
-    let definitions = mention_definitions(server, &key.1, &policy, &catalog.tools);
-    Ok(MentionTools {
-        catalog: Some(catalog),
-        definitions,
-    })
+    Ok(select_mention_tools(server, &key.1, &policy, catalog))
 }
 
-fn mention_definitions(
+fn select_mention_tools(
     server: &str,
     cfg: &ServerConfig,
     policy: &Policy,
-    tools: &[McpTool],
-) -> Vec<MentionTool> {
+    catalog: Arc<Catalog>,
+) -> MentionTools {
     let patterns = cfg.tools.as_deref().unwrap_or_default();
-    tools
+    let allowed = catalog
+        .tools
         .iter()
         .map(McpTool::definition)
-        .filter(|tool| {
-            tool.annotations
-                .as_ref()
-                .is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true))
-                && (patterns.is_empty()
-                    || patterns
-                        .iter()
-                        .any(|pattern| glob_match(pattern.trim(), &tool.name)))
-                && policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name))
+        .enumerate()
+        .filter_map(|(index, tool)| {
+            let allowed = tool.annotations.as_ref().is_some_and(|a| {
+                a.read_only_hint == Some(true) && a.destructive_hint != Some(true)
+            }) && (patterns.is_empty()
+                || patterns
+                    .iter()
+                    .any(|pattern| glob_match(pattern.trim(), &tool.name)))
+                && policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name));
+            allowed.then_some(index)
         })
-        .map(|tool| MentionTool {
-            name: tool.name.to_string(),
-            description: tool.description.as_deref().unwrap_or_default().into(),
-            input_schema: Arc::clone(&tool.input_schema),
-            output_schema: tool.output_schema.clone(),
-        })
-        .collect()
+        .collect();
+    MentionTools {
+        selection: Some(MentionSelection { catalog, allowed }),
+    }
 }
 
 fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {
@@ -596,7 +616,7 @@ mod tests {
             let tools = load_mention_tools(config, "reviewer", || panic!("unused policy loaded"))
                 .await
                 .unwrap();
-            assert!(tools.definitions().is_empty());
+            assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
         }
 
         let mut policy_loads = 0;
@@ -607,7 +627,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(policy_loads, 1);
-        assert!(tools.definitions().is_empty());
+        assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
     }
 
     #[derive(Clone)]
@@ -727,22 +747,22 @@ mod tests {
         assert_eq!(restricted.tools.len(), 1);
         assert_eq!(restricted.tools[0].name().as_str(), "allowed");
 
-        let mentions = mention_definitions(&key.0, &key.1, &policy, &cached.tools);
-        assert_eq!(mentions.len(), 1);
-        assert_eq!(mentions[0].name, "allowed");
-        let published = recovered
-            .tools
-            .iter()
-            .map(McpTool::definition)
-            .find(|tool| tool.name == "allowed")
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            &mentions[0].input_schema,
-            &published.input_schema
-        ));
-        assert!(Arc::ptr_eq(
-            mentions[0].output_schema.as_ref().unwrap(),
-            published.output_schema.as_ref().unwrap(),
-        ));
+        let mentions = select_mention_tools(&key.0, &key.1, &policy, Arc::clone(&cached));
+        assert_eq!(
+            serde_json::to_string(&mentions).unwrap(),
+            r#"[{"description":"allowed","input_schema":{"type":"object"},"name":"allowed","output_schema":{"type":"object"}}]"#
+        );
+        let next_policy = Policy::AllowList {
+            patterns: vec!["mcp/test/other".into()],
+        };
+        let next = select_mention_tools(&key.0, &key.1, &next_policy, cached);
+        assert_eq!(
+            serde_json::to_string(&next).unwrap(),
+            r#"[{"description":"other","input_schema":{"type":"object"},"name":"other","output_schema":{"type":"object"}}]"#
+        );
+        assert_eq!(
+            next.call("allowed", Map::new()).await.err().as_deref(),
+            Some("所选工具不在目标执行器已授权的只读清单中"),
+        );
     }
 }

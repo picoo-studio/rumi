@@ -1,7 +1,7 @@
 use super::super::history::TRANSCRIPT_LINES;
 use super::*;
 use crate::agent::llm::{resolve_room_mention, RoomMentionRoute, SessionCompletion};
-use crate::agent::rig_rmcp::MentionTool;
+use crate::agent::rig_rmcp::MentionTools;
 use crate::client::mention::{locate_mention, mention_body};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -49,7 +49,7 @@ struct MentionPrompt<'a> {
     executor: &'a str,
     message: &'a str,
     previous_exchange: Option<&'a Exchange>,
-    read_tools: &'a [MentionTool],
+    read_tools: &'a MentionTools,
     read_tools_unavailable: bool,
     recent_room: &'a [Line],
     speaker: &'a str,
@@ -130,7 +130,7 @@ async fn decide_room_mention(
         executor: &mention.runner,
         message: &mention.text,
         previous_exchange: context.previous_exchange.as_ref(),
-        read_tools: tools.definitions(),
+        read_tools: &tools,
         read_tools_unavailable: tools_unavailable,
         recent_room: &context.recent_room,
         speaker: &mention.asker,
