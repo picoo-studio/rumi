@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use reqwest::Client;
 use reqwest::Url;
 use serde::Deserialize;
@@ -42,7 +42,7 @@ pub(crate) struct HttpFailureBody {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub(crate) struct HttpRecord {
     pub host: String,
     pub path: String,
@@ -63,6 +63,27 @@ pub(crate) struct HttpRecord {
 pub(crate) struct GatewayHttpError {
     pub error: ModelError,
     pub http: HttpRecord,
+}
+
+impl HttpRecord {
+    fn failure(&self, error: ModelError) -> GatewayHttpError {
+        GatewayHttpError {
+            error,
+            http: self.clone(),
+        }
+    }
+
+    fn timed_failure(
+        &self,
+        error: ModelError,
+        kind: Option<HttpErrorKind>,
+        duration_ms: u128,
+    ) -> GatewayHttpError {
+        let mut failure = self.failure(error);
+        failure.http.duration_ms = duration_ms;
+        failure.http.error_kind = kind;
+        failure
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -400,47 +421,22 @@ async fn request_completion(
     messages: Value,
     audit_network: bool,
 ) -> Result<(String, HttpRecord), GatewayHttpError> {
-    let no_proxy = GATEWAY_NO_PROXY;
-    let gateway_timeout = gateway_timeout(config).map_err(|error| GatewayHttpError {
-        error,
-        http: HttpRecord {
-            host: "<unknown>".into(),
-            path: "<unknown>".into(),
-            model: config.model.clone(),
-            status: None,
-            request_id: None,
-            duration_ms: 0,
-            error_kind: None,
-            failure_body: None,
-            source_ip: None,
-            remote_addr: None,
-            dns_ips: Vec::new(),
-            no_proxy,
-            public_ip: None,
-        },
-    })?;
-    let url = reqwest::Url::parse(&config.url).map_err(|_| GatewayHttpError {
-        error: ModelError::InvalidConfiguration("llm.url 不是有效的网址".into()),
-        http: HttpRecord {
-            host: "<unknown>".into(),
-            path: "<unknown>".into(),
-            model: config.model.clone(),
-            status: None,
-            request_id: None,
-            duration_ms: 0,
-            error_kind: None,
-            failure_body: None,
-            source_ip: None,
-            remote_addr: None,
-            dns_ips: Vec::new(),
-            no_proxy,
-            public_ip: None,
-        },
+    let mut http = HttpRecord {
+        host: "<unknown>".into(),
+        path: "<unknown>".into(),
+        model: config.model.clone(),
+        no_proxy: GATEWAY_NO_PROXY,
+        ..HttpRecord::default()
+    };
+    let gateway_timeout = gateway_timeout(config).map_err(|error| http.failure(error))?;
+    let url = reqwest::Url::parse(&config.url).map_err(|_| {
+        http.failure(ModelError::InvalidConfiguration(
+            "llm.url 不是有效的网址".into(),
+        ))
     })?;
     let host = redact_host(url.host_str());
-    let real_host = url.host_str().unwrap_or("<unknown>").to_string();
-    let path = url.path().to_string();
-    let model = config.model.clone();
+    http.host = url.host_str().unwrap_or("<unknown>").to_string();
+    http.path = url.path().to_string();
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
@@ -457,50 +453,13 @@ async fn request_completion(
         None
     };
     if let Some(reason) = invalid {
-        return Err(GatewayHttpError {
-            error: ModelError::InvalidConfiguration(reason.into()),
-            http: HttpRecord {
-                host: real_host,
-                path,
-                model,
-                status: None,
-                request_id: None,
-                duration_ms: 0,
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: None,
-                dns_ips: Vec::new(),
-                no_proxy,
-                public_ip: None,
-            },
-        });
+        return Err(http.failure(ModelError::InvalidConfiguration(reason.into())));
     }
-    let dns_ips = if audit_network {
-        resolve_dns_ips(&url).await
-    } else {
-        Vec::new()
-    };
-    let key = crate::config::llm_key(crate::data_dir(), &config.key_file).map_err(|_| {
-        GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: None,
-                request_id: None,
-                duration_ms: 0,
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: None,
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        }
-    })?;
+    if audit_network {
+        http.dns_ips = resolve_dns_ips(&url).await;
+    }
+    let key = crate::config::llm_key(crate::data_dir(), &config.key_file)
+        .map_err(|_| http.failure(ModelError::InvalidResponse))?;
     let payload = serde_json::json!({
         "model": config.model,
         "messages": messages,
@@ -508,116 +467,51 @@ async fn request_completion(
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
     });
-    if serde_json::to_vec(&payload)
-        .map_err(|_| GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: None,
-                request_id: None,
-                duration_ms: 0,
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: None,
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        })?
-        .len()
-        > 128 * 1024
-    {
-        return Err(GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: None,
-                request_id: None,
-                duration_ms: 0,
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: None,
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        });
+    let payload =
+        serde_json::to_vec(&payload).map_err(|_| http.failure(ModelError::InvalidResponse))?;
+    if payload.len() > 128 * 1024 {
+        return Err(http.failure(ModelError::InvalidResponse));
     }
-    let client = gateway_client().await.map_err(|_| GatewayHttpError {
-        error: ModelError::InvalidResponse,
-        http: HttpRecord {
-            host: real_host.clone(),
-            path: path.clone(),
-            model: model.clone(),
-            status: None,
-            request_id: None,
-            duration_ms: 0,
-            error_kind: None,
-            failure_body: None,
-            source_ip: None,
-            remote_addr: None,
-            dns_ips: dns_ips.clone(),
-            no_proxy,
-            public_ip: None,
-        },
-    })?;
+    let client = gateway_client()
+        .await
+        .map_err(|_| http.failure(ModelError::InvalidResponse))?;
     let started = tokio::time::Instant::now();
     let mut response = tokio::time::timeout(
         gateway_timeout,
-        client.post(url).bearer_auth(&key).json(&payload).send(),
+        client
+            .post(url)
+            .bearer_auth(&key)
+            .header(CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send(),
     )
     .await
-    .map_err(|_| GatewayHttpError {
-        error: ModelError::GatewayTimedOut {
-            phase: "connect",
-            connect_ms: None,
-            first_byte_ms: None,
-            total_ms: started.elapsed().as_millis(),
-            host: host.clone(),
-        },
-        http: HttpRecord {
-            host: real_host.clone(),
-            path: path.clone(),
-            model: model.clone(),
-            status: None,
-            request_id: None,
-            duration_ms: started.elapsed().as_millis(),
-            error_kind: Some(HttpErrorKind::Timeout),
-            failure_body: None,
-            source_ip: None,
-            remote_addr: None,
-            dns_ips: dns_ips.clone(),
-            no_proxy,
-            public_ip: None,
-        },
+    .map_err(|_| {
+        let total_ms = started.elapsed().as_millis();
+        http.timed_failure(
+            ModelError::GatewayTimedOut {
+                phase: "connect",
+                connect_ms: None,
+                first_byte_ms: None,
+                total_ms,
+                host: host.clone(),
+            },
+            Some(HttpErrorKind::Timeout),
+            total_ms,
+        )
     })?
-    .map_err(|_| GatewayHttpError {
-        error: ModelError::InvalidResponse,
-        http: HttpRecord {
-            host: real_host.clone(),
-            path: path.clone(),
-            model: model.clone(),
-            status: None,
-            request_id: None,
-            duration_ms: started.elapsed().as_millis(),
-            error_kind: Some(HttpErrorKind::Network),
-            failure_body: None,
-            source_ip: None,
-            remote_addr: None,
-            dns_ips: dns_ips.clone(),
-            no_proxy,
-            public_ip: None,
-        },
+    .map_err(|_| {
+        http.timed_failure(
+            ModelError::InvalidResponse,
+            Some(HttpErrorKind::Network),
+            started.elapsed().as_millis(),
+        )
     })?;
     let connect_ms = started.elapsed().as_millis();
     let status = response.status().as_u16();
-    let remote_addr = response.remote_addr().map(|addr| addr.to_string());
+    http.status = Some(status);
+    http.remote_addr = response.remote_addr().map(|addr| addr.to_string());
+    http.request_id = response_request_id(response.headers());
     let source_ip = if audit_network {
         response
             .remote_addr()
@@ -626,166 +520,72 @@ async fn request_completion(
     } else {
         None
     };
-    let request_id = response_request_id(response.headers());
     if !response.status().is_success() {
-        let failure_body = read_failure_body_preview(
+        http.failure_body = read_failure_body_preview(
             &mut response,
             gateway_timeout,
             HTTP_FAILURE_BODY_PREVIEW_BYTES,
         )
         .await;
-        return Err(GatewayHttpError {
-            error: ModelError::HttpStatus(status),
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: Some(status),
-                request_id,
-                duration_ms: started.elapsed().as_millis(),
-                error_kind: Some(HttpErrorKind::HttpStatus),
-                failure_body,
-                source_ip,
-                remote_addr,
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        });
+        http.source_ip = source_ip;
+        return Err(http.timed_failure(
+            ModelError::HttpStatus(status),
+            Some(HttpErrorKind::HttpStatus),
+            started.elapsed().as_millis(),
+        ));
     }
     let mut body = Vec::new();
     let mut first_byte_ms = None;
     while let Some(chunk) = tokio::time::timeout(gateway_timeout, response.chunk())
         .await
-        .map_err(|_| GatewayHttpError {
-            error: ModelError::GatewayTimedOut {
-                phase: if first_byte_ms.is_none() {
-                    "first_byte"
-                } else {
-                    "body"
+        .map_err(|_| {
+            let total_ms = started.elapsed().as_millis();
+            http.timed_failure(
+                ModelError::GatewayTimedOut {
+                    phase: if first_byte_ms.is_none() {
+                        "first_byte"
+                    } else {
+                        "body"
+                    },
+                    connect_ms: Some(connect_ms),
+                    first_byte_ms,
+                    total_ms,
+                    host: host.clone(),
                 },
-                connect_ms: Some(connect_ms),
-                first_byte_ms,
-                total_ms: started.elapsed().as_millis(),
-                host: host.clone(),
-            },
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: Some(status),
-                request_id: request_id.clone(),
-                duration_ms: started.elapsed().as_millis(),
-                error_kind: Some(HttpErrorKind::Timeout),
-                failure_body: None,
-                source_ip: None,
-                remote_addr: remote_addr.clone(),
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
+                Some(HttpErrorKind::Timeout),
+                total_ms,
+            )
         })?
-        .map_err(|_| GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: Some(status),
-                request_id: request_id.clone(),
-                duration_ms: started.elapsed().as_millis(),
-                error_kind: Some(HttpErrorKind::Network),
-                failure_body: None,
-                source_ip: None,
-                remote_addr: remote_addr.clone(),
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
+        .map_err(|_| {
+            http.timed_failure(
+                ModelError::InvalidResponse,
+                Some(HttpErrorKind::Network),
+                started.elapsed().as_millis(),
+            )
         })?
     {
         if first_byte_ms.is_none() {
             first_byte_ms = Some(started.elapsed().as_millis());
         }
         if chunk.len() > (16 * 1024usize).saturating_sub(body.len()) {
-            return Err(GatewayHttpError {
-                error: ModelError::ResponseTooLarge,
-                http: HttpRecord {
-                    host: real_host.clone(),
-                    path: path.clone(),
-                    model: model.clone(),
-                    status: Some(status),
-                    request_id: request_id.clone(),
-                    duration_ms: started.elapsed().as_millis(),
-                    error_kind: None,
-                    failure_body: None,
-                    source_ip: None,
-                    remote_addr: remote_addr.clone(),
-                    dns_ips: dns_ips.clone(),
-                    no_proxy,
-                    public_ip: None,
-                },
-            });
+            return Err(http.timed_failure(
+                ModelError::ResponseTooLarge,
+                None,
+                started.elapsed().as_millis(),
+            ));
         }
         body.extend_from_slice(&chunk);
     }
-    let response: Value = serde_json::from_slice(&body).map_err(|_| GatewayHttpError {
-        error: ModelError::InvalidResponse,
-        http: HttpRecord {
-            host: real_host.clone(),
-            path: path.clone(),
-            model: model.clone(),
-            status: Some(status),
-            request_id: request_id.clone(),
-            duration_ms: started.elapsed().as_millis(),
-            error_kind: None,
-            failure_body: None,
-            source_ip: None,
-            remote_addr: remote_addr.clone(),
-            dns_ips: dns_ips.clone(),
-            no_proxy,
-            public_ip: None,
-        },
-    })?;
+    http.duration_ms = started.elapsed().as_millis();
+    let response: Value =
+        serde_json::from_slice(&body).map_err(|_| http.failure(ModelError::InvalidResponse))?;
     let content = response["choices"][0]["message"]["content"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: Some(status),
-                request_id: request_id.clone(),
-                duration_ms: started.elapsed().as_millis(),
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: remote_addr.clone(),
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        })?;
-    Ok((
-        content,
-        HttpRecord {
-            host: real_host,
-            path,
-            model,
-            status: Some(status),
-            request_id,
-            duration_ms: started.elapsed().as_millis(),
-            error_kind: None,
-            failure_body: None,
-            source_ip,
-            remote_addr,
-            dns_ips,
-            no_proxy,
-            public_ip: None,
-        },
-    ))
+        .ok_or_else(|| http.failure(ModelError::InvalidResponse))?;
+    http.duration_ms = started.elapsed().as_millis();
+    http.source_ip = source_ip;
+    Ok((content, http))
 }
 
 async fn resolve_dns_ips(url: &reqwest::Url) -> Vec<String> {
@@ -1040,19 +840,34 @@ fn redact_host(host: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
     use serde_json::json;
 
     #[tokio::test]
-    async fn short_completion_omits_network_probes_but_audited_turn_keeps_them() {
+    async fn gateway_preserves_wire_messages_size_limit_and_error_diagnostics() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://localhost:{}/v1/chat/completions",
             listener.local_addr().unwrap().port()
         );
+        let (sent, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(|| async {
-                axum::Json(json!({"choices":[{"message":{"content":"mock answer"}}]}))
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    if body["messages"][0]["content"] == "mock-error" {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            [("x-request-id", "mock-503")],
+                            "mock unavailable",
+                        )
+                            .into_response();
+                    }
+                    sent.send(body).unwrap();
+                    axum::Json(json!({"choices":[{"message":{"content":"mock answer"}}]}))
+                        .into_response()
+                }
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1066,17 +881,38 @@ mod tests {
             key_file: key.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let messages = json!([{"role":"user","content":"现在到哪一步了？"}]);
+        let messages = json!([{"role":"user","content":"「订单」进度？\n请引用 \"status\"。"}]);
         let short = request_completion(&config, messages.clone(), false).await;
-        let audited = chat_completion_with_http(&config, messages).await;
+        let audited = chat_completion_with_http(&config, messages.clone()).await;
+        let oversize = chat_completion(
+            &config,
+            json!([{"role":"user","content":"\\".repeat(64 * 1024)}]),
+        )
+        .await;
+        let failed =
+            chat_completion_with_http(&config, json!([{"role":"user","content":"mock-error"}]))
+                .await;
         server.abort();
         std::fs::remove_file(key).unwrap();
         let (short_answer, short_http) = short.unwrap();
         let (audited_answer, audited_http) = audited.unwrap();
         assert_eq!(short_answer, audited_answer);
+        for _ in 0..2 {
+            assert_eq!(observed.try_recv().unwrap()["messages"], messages);
+        }
+        assert_eq!(oversize, Err(ModelError::InvalidResponse));
+        assert!(observed.try_recv().is_err());
         assert!(short_http.dns_ips.is_empty());
         assert!(short_http.source_ip.is_none());
         assert!(audited_http.dns_ips.iter().any(|ip| ip == "127.0.0.1"));
         assert_eq!(audited_http.source_ip.as_deref(), Some("127.0.0.1"));
+        let failure = failed.unwrap_err();
+        assert_eq!(failure.error, ModelError::HttpStatus(503));
+        assert_eq!(failure.http.status, Some(503));
+        assert_eq!(failure.http.request_id.as_deref(), Some("mock-503"));
+        assert_eq!(
+            failure.http.failure_body.unwrap().preview,
+            "mock unavailable"
+        );
     }
 }
