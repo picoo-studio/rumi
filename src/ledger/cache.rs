@@ -130,6 +130,18 @@ impl State {
         })
     }
 
+    pub(super) fn job_result(&self, id: &str) -> Option<&str> {
+        self.rows
+            .get(id)
+            .map(|row| row.result.as_str())
+            .or_else(|| {
+                self.records
+                    .get(id)
+                    .filter(|record| !record.deleted)
+                    .map(|record| record.result.as_str())
+            })
+    }
+
     fn record(&mut self, rec: TaskRecord) {
         self.bytes.remove(&rec.id);
         self.records.insert(rec.id.clone(), rec);

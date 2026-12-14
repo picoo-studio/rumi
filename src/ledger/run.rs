@@ -156,6 +156,28 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     rows
 }
 
+pub(crate) fn job_results(data: &Path, ids: &HashSet<&str>) -> HashMap<String, String> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    if let Some(results) = super::cache::with(data, |state| {
+        ids.iter()
+            .filter_map(|&id| {
+                state
+                    .job_result(id)
+                    .map(|result| (id.into(), result.into()))
+            })
+            .collect()
+    }) {
+        return results;
+    }
+    load_all(data)
+        .into_iter()
+        .filter(|row| ids.contains(row.id.as_str()))
+        .map(|row| (row.id, row.result))
+        .collect()
+}
+
 pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord> {
     find_root(id, |id| rows.iter().find(|row| row.id == id), None)
 }

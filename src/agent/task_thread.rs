@@ -1,7 +1,8 @@
 //! 任务线：每个任务自己的一条上下文。只由任务卡、该任务的执行过程、结果和对它的追问组成，
 //! 不读房间聊天，也不读其他任务。执行与追问都从这里取历史。
 
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::agent::rig_memory::HistoryTurn;
@@ -48,24 +49,28 @@ pub(crate) fn load_turns(
         return Vec::new();
     };
     let logs = crate::ledger::task::read_log(data, task_id);
-    let results: HashMap<String, String> = crate::ledger::query(
-        data,
-        &crate::ledger::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    )
-    .into_iter()
-    .filter(|row| record.jobs.contains(&row.id) || row.id == record.id)
-    .map(|row| (row.id, row.result))
-    .collect();
-    build(&record, &logs, &results, asker, current_job)
+    let results = OnceCell::new();
+    let result = |job: &str| {
+        results
+            .get_or_init(|| {
+                let ids = record
+                    .jobs
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(record.id.as_str()))
+                    .collect();
+                crate::ledger::job_results(data, &ids)
+            })
+            .get(job)
+            .map(String::as_str)
+    };
+    build(&record, &logs, result, asker, current_job)
 }
 
-fn build(
+fn build<'a>(
     record: &crate::ledger::task::TaskRecord,
     logs: &[serde_json::Value],
-    results: &HashMap<String, String>,
+    result: impl Fn(&str) -> Option<&'a str>,
     asker: &str,
     current_job: Option<&str>,
 ) -> Vec<HistoryTurn> {
@@ -134,7 +139,7 @@ fn build(
                 {
                     continue;
                 }
-                let Some(result) = results.get(job).map(|text| text.trim()) else {
+                let Some(result) = result(job).map(str::trim) else {
                     continue;
                 };
                 if result.is_empty() {
@@ -210,4 +215,56 @@ impl Thread<'_> {
 
 fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{self, task};
+
+    #[test]
+    fn task_replay_gets_only_its_results_with_or_without_the_hub_cache() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-task-replay-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&data).unwrap();
+        let card = task::TaskRecord {
+            id: "card".into(),
+            title: "核对交付".into(),
+            jobs: vec!["run".into(), "current".into()],
+            result: "旧卡的交付".into(),
+            ..task::TaskRecord::default()
+        };
+        task::save(&data, &card).unwrap();
+        for (job, result) in [
+            ("run", "上次执行回执"),
+            ("current", "本轮回执不应回放"),
+            ("unrelated", "另一张卡的回执"),
+        ] {
+            ledger::persist_meta(
+                &data, job, "owner", RUMI, "done", "", result, 1, "", "task", "room", "",
+            );
+        }
+        for job in ["card", "run", "current", "unrelated"] {
+            task::append_log(&data, &card.id, "phase:done", None, job, "");
+        }
+
+        let cold = load_turns(&data, &card.id, "owner", Some("current"));
+        ledger::enable_cache(&data);
+        let cached = load_turns(&data, &card.id, "owner", Some("current"));
+        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(cold, cached);
+        let receipts: Vec<_> = cached
+            .iter()
+            .filter(|turn| turn.from == RUMI)
+            .map(|turn| turn.text.as_str())
+            .collect();
+        assert_eq!(
+            receipts,
+            [
+                "旧卡的交付",
+                "上次执行回执",
+                &prompt::conclusion("旧卡的交付")
+            ]
+        );
+    }
 }
