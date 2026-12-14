@@ -353,72 +353,86 @@ fn completion_claim_prose(text: &str) -> String {
     prose
 }
 
-const HANDOFF_PREFIX: &str = "已派单：";
-const HANDOFF_SUFFIX: &str = "。后续看任务通知。";
-
 pub(crate) fn session_handoff_reply(ids: &str) -> String {
-    format!("{HANDOFF_PREFIX}{ids}{HANDOFF_SUFFIX}")
+    format!("已建卡：{ids}。后续看任务通知。")
 }
 
 pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
-    let prose = completion_claim_prose(text);
-    let clauses: Vec<_> = prose
-        .split(['\n', '。', '；', '，', ';', ','])
-        .filter_map(chat_task_claim)
-        .collect();
-    if clauses.is_empty() {
-        return None;
-    }
-
-    let mut cards: Vec<_> = read_tool_events(data, job_id)
+    let events = read_tool_events(data, job_id);
+    let mut created = std::collections::BTreeMap::new();
+    let mut checked = std::collections::BTreeMap::new();
+    for event in events
         .iter()
         .filter(|event| event.succeeded() && event.action == "管理任务")
-        .filter_map(|event| load(data, event.target.strip_prefix("create ")?))
-        .collect();
-    cards.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    cards.dedup_by(|a, b| a.id == b.id);
-
-    let mut card_ids = clauses.iter().flat_map(|(clause, _)| {
-        clause
-            .split(|ch: char| !(ch.is_ascii_hexdigit() || ch == '-'))
-            .filter(|word| {
-                word.split_once('-').is_some_and(|(time, seq)| {
-                    time.len() >= 10 && !seq.is_empty() && !seq.contains('-')
-                })
-            })
-    });
-    let handoff_ids = text
-        .strip_prefix(HANDOFF_PREFIX)
-        .and_then(|rest| rest.strip_suffix(HANDOFF_SUFFIX))
-        .filter(|ids| ids.split('、').all(safe));
-    let has_card = |id: &str| cards.iter().any(|card| card.id == id);
-    let unmatched = card_ids.any(|id| !has_card(id))
-        || handoff_ids.is_some_and(|ids| ids.split('、').any(|id| !has_card(id)));
-    if cards.is_empty() || unmatched {
-        return Some(format!(
-            "任务回执：本轮没有匹配的成功建卡回执，下文建卡或派单说法未获证实。\n\n{text}"
-        ));
-    }
-    if clauses.iter().any(|(_, dispatched)| *dispatched) {
-        let states = cards
-            .iter()
-            .map(|card| format!("{}（{}）", card.id, card.status.as_str()))
-            .collect::<Vec<_>>()
-            .join("、");
-        if handoff_ids.is_some() {
-            return Some(format!("任务回执：本轮建卡 {states}。后续看任务通知。"));
+    {
+        let Some((action, id)) = event.target.split_once(' ') else {
+            continue;
+        };
+        match action {
+            "create" => {
+                if let Some(card) = load(data, id) {
+                    created.insert(card.id.clone(), card);
+                }
+            }
+            "show" | "wait" => {
+                if let Some(card) =
+                    load(data, id).or_else(|| owner(data, id).and_then(|id| load(data, &id)))
+                {
+                    checked.insert(card.id, card.status);
+                }
+            }
+            _ => {}
         }
-        return Some(format!(
-            "任务回执：本轮建卡 {states}；是否已执行以卡片状态为准。\n\n{text}"
-        ));
     }
-    None
+    let states = |cards: std::collections::BTreeMap<String, TaskStatus>| {
+        cards
+            .into_iter()
+            .map(|(id, status)| format!("{id}（{}）", status.as_str()))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    if !created.is_empty() {
+        let current = created
+            .iter()
+            .map(|(id, card)| (id.clone(), card.status))
+            .collect();
+        let mut report = format!(
+            "任务回执：本轮建卡 {}。括号内为账本状态；建卡不代表执行器已接单。",
+            states(current)
+        );
+        for (id, card) in created {
+            let result = card.current_delivery_result();
+            if !result.is_empty() {
+                report.push_str(&format!(
+                    "\n\n{id} 的执行器回执（不等于验收）：\n{}",
+                    crate::clip_head(result, 1_000)
+                ));
+            }
+        }
+        return Some(report);
+    }
+
+    let prose = completion_claim_prose(text);
+    let claim = prose
+        .split(['\n', '。', '；', '，', ';', ',', '—'])
+        .any(chat_task_claim);
+    if !claim {
+        return None;
+    }
+    if checked.is_empty() {
+        Some("任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。".into())
+    } else {
+        Some(format!(
+            "任务回执：账本显示 {}；本轮未确认新建或重新派发。",
+            states(checked)
+        ))
+    }
 }
 
-fn chat_task_claim(clause: &str) -> Option<(String, bool)> {
+fn chat_task_claim(clause: &str) -> bool {
     let clause = clause.replace('*', "").replace("已经", "已");
     if clause.contains(['?', '？']) {
-        return None;
+        return false;
     }
     let statement = clause.trim_start_matches([' ', '-', '•']);
     let statement = ["本轮", "这轮", "本次", "刚刚"]
@@ -455,8 +469,17 @@ fn chat_task_claim(clause: &str) -> Option<(String, bool)> {
             .strip_prefix(prefix)
             .is_some_and(|tail| !tail.trim_start().starts_with('的'))
     });
-    let combined = created && statement.contains("已派");
-    (created || dispatched).then_some((clause, dispatched || combined))
+    let running = [
+        "实施已在跑",
+        "执行已在跑",
+        "任务已开始执行",
+        "执行器已接单",
+        "当前 running",
+        "状态：running",
+    ]
+    .iter()
+    .any(|phrase| statement.starts_with(phrase));
+    created || dispatched || running
 }
 
 pub(crate) fn unsupported_completion(

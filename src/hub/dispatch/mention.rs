@@ -80,6 +80,8 @@ impl Inner {
         } = mention;
         match route {
             Ok(RoomMentionRoute::Reply { text: answer }) => {
+                let answer = crate::ledger::task::chat_task_report(&self.data, &id, &answer)
+                    .unwrap_or(answer);
                 let ts = now_ms();
                 let hist = Hist::Prog {
                     job_id: id.clone(),

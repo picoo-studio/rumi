@@ -647,14 +647,7 @@ pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from) {
         return Some(path);
     }
-    if let Some(data) = crate::data_dir() {
-        let managed = mcp_config_path(data);
-        if managed.is_file() {
-            return Some(managed);
-        }
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let managed = home.join(".rumi/mcp.json");
+    let managed = mcp_config_path(&crate::data_dir_or_default());
     managed.is_file().then_some(managed)
 }
 

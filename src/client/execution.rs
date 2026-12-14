@@ -52,7 +52,7 @@ impl JobReq {
     pub(super) fn local_command(
         &self,
         data: &std::path::Path,
-    ) -> Result<Option<std::path::PathBuf>, String> {
+    ) -> Result<Option<crate::agent::tools::executor::ExecutorCommand>, String> {
         crate::agent::tools::executor::execution_command(data, &self.voice)
     }
 
@@ -485,11 +485,11 @@ mod tests {
         let data = root.join("data");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir(&data).unwrap();
-        let registry = data.join("log/bot");
+        let registry = data.join("executors/sample-worker");
         std::fs::create_dir_all(&registry).unwrap();
         std::fs::write(
-            registry.join("bots.json"),
-            r#"[{"bot":"sample-worker","command":"test-worker"}]"#,
+            registry.join("executor.json"),
+            r#"{"id":"sample-worker","local":true,"command":"test-worker","inherit_mcp":false}"#,
         )
         .unwrap();
         let git = |args: &[&str]| {
@@ -535,11 +535,13 @@ mod tests {
             "plain",
             None,
         );
+        opts.mcp_config = Some("requester MCP".into());
         prepare_execution_context(&mut opts, &job, Some(&data))
             .await
             .unwrap();
         assert_eq!(opts.bin, std::path::Path::new("test-worker"));
         assert!(opts.command_only);
+        assert!(opts.omit_rumi_mcp);
         assert_eq!(
             opts.cwd.canonicalize().unwrap(),
             repo.canonicalize().unwrap().join(".worktrees/card-1")
@@ -721,6 +723,7 @@ pub(super) fn packed(
     Opts {
         bin,
         command_only: false,
+        omit_rumi_mcp: false,
         cwd,
         prompt,
         prompt_log: None,
@@ -908,8 +911,9 @@ async fn prepare_execution_context(
         }
     };
     if let Some(command) = job.local_command(data)? {
-        opts.bin = command;
+        opts.bin = command.bin;
         opts.command_only = true;
+        opts.omit_rumi_mcp = !command.inherit_mcp;
     }
     prepare_task_context(opts, job);
     if !opts.allow_tools || !opts.command_only || !job.is_command_task() {

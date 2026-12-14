@@ -296,6 +296,7 @@ fn technical_error(reason: &str) -> String {
 pub struct Opts {
     pub bin: PathBuf,
     pub(crate) command_only: bool,
+    pub(crate) omit_rumi_mcp: bool,
     pub cwd: PathBuf,
     pub prompt: String,
     pub images: Vec<Image>,
@@ -331,6 +332,7 @@ impl Opts {
         Self {
             bin: PathBuf::from("rumi"),
             command_only: false,
+            omit_rumi_mcp: false,
             cwd: PathBuf::from("."),
             prompt: String::new(),
             images: Vec::new(),
@@ -1506,6 +1508,9 @@ fn headless_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<()
 }
 
 fn headless_mcp_config(opts: &Opts) -> Option<&str> {
+    if opts.omit_rumi_mcp {
+        return Some(r#"{"mcpServers":{}}"#);
+    }
     opts.mcp_config
         .as_deref()
         .filter(|_| headless_tools_enabled(opts))
