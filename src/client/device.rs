@@ -330,28 +330,6 @@ pub(crate) fn scan_runtime_processes(
     Ok(rows)
 }
 
-pub(crate) fn extract_build_commit(text: &str) -> Option<String> {
-    for token in text.split_whitespace() {
-        if let Some((_, tail)) = token.rsplit_once('.') {
-            if is_hex_commit(tail) {
-                return Some(short_sha(tail));
-            }
-        }
-        if is_hex_commit(token) {
-            return Some(short_sha(token));
-        }
-    }
-    None
-}
-
-fn is_hex_commit(text: &str) -> bool {
-    let trimmed = text.trim_matches(|c: char| !c.is_ascii_hexdigit());
-    !trimmed.is_empty()
-        && trimmed.len() >= 7
-        && trimmed.chars().all(|c| c.is_ascii_hexdigit())
-        && trimmed == text
-}
-
 fn command_has_subcommand(command: &str, subcommand: &str) -> bool {
     command
         .split_whitespace()

@@ -57,6 +57,16 @@ pub(crate) fn release_version(path: &Path) -> Result<String, String> {
     capture(path.parent().unwrap_or(Path::new(".")), exe, &["--version"])
 }
 
+pub(crate) fn release_commit(version: &str) -> Result<&str, String> {
+    for token in version.split_whitespace() {
+        let candidate = token.rsplit_once('.').map_or(token, |(_, tail)| tail);
+        if candidate.len() >= 7 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(&candidate[..candidate.len().min(12)]);
+        }
+    }
+    Err("release 版本缺少 sha".into())
+}
+
 fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
     let mtime_ms = read_value(
         errors,
@@ -70,13 +80,10 @@ fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
             }),
     );
     let version = mtime_ms.and_then(|_| read_value(errors, release_version(path)));
-    let sha = version.as_deref().and_then(|version| {
-        read_value(
-            errors,
-            crate::client::device::extract_build_commit(version)
-                .ok_or("release 版本缺少 sha".into()),
-        )
-    });
+    let sha = version
+        .as_deref()
+        .and_then(|version| read_value(errors, release_commit(version)))
+        .map(str::to_owned);
     BinaryState {
         path: path.display().to_string(),
         version,
@@ -392,6 +399,22 @@ pub(crate) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_commit_accepts_version_suffix_and_legacy_standalone_sha() {
+        assert_eq!(
+            release_commit("rumi 0.1.0+20261214.Abc1234").unwrap(),
+            "Abc1234"
+        );
+        assert_eq!(
+            release_commit("rumi 0.1.0 0123456789abcdef").unwrap(),
+            "0123456789ab"
+        );
+        assert_eq!(
+            release_commit("rumi 0.1.0.123456 (abcdef0)").unwrap_err(),
+            "release 版本缺少 sha"
+        );
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
