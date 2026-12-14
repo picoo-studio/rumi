@@ -120,23 +120,18 @@ pub(crate) struct RuntimeProcessInfo {
 }
 
 fn git_root_from_executable(executable: &Path) -> Option<PathBuf> {
-    let mut directory = executable.parent()?;
-    loop {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(directory)
-            .arg("rev-parse")
-            .arg("--show-toplevel")
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !root.is_empty() {
-                return Some(PathBuf::from(root));
-            }
-        }
-        directory = directory.parent()?;
+    // Git already searches the ancestors of the executable's directory.
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(executable.parent()?)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let root = String::from_utf8_lossy(&output.stdout);
+    let root = root.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
 fn resolve_update_repo(executable: Option<&Path>, cwd: &Path) -> PathBuf {
@@ -1197,6 +1192,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    #[test]
+    fn repository_discovery_prefers_the_executable_and_falls_back_to_cwd() {
+        let dir = temp_dir("repo-discovery");
+        let repo = dir.join("repo");
+        let build = repo.join("target/release");
+        let installed = dir.join("installed/bin");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        assert_eq!(
+            resolve_update_repo(Some(&build.join("rumi")), &installed),
+            repo.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_update_repo(Some(&installed.join("rumi")), &repo),
+            repo
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
