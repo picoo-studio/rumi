@@ -7,6 +7,7 @@ use crate::client::handshake::JoinFail;
 pub(super) type Conn = (
     tokio::net::tcp::OwnedReadHalf,
     tokio::net::tcp::OwnedWriteHalf,
+    ServerMsg,
 );
 
 pub(super) fn spawn_boot(
@@ -53,6 +54,7 @@ pub(super) fn schedule_reconnect(
 ) {
     *fails += 1;
     let Some(toast) = reconnect_toast(*fails, why) else {
+        super::commands::restore_pending_sends(ui);
         ui.toast = gave_up_toast(why);
         return;
     };
@@ -155,7 +157,7 @@ pub(super) async fn dial(
         .map_err(|e| JoinFail::Transient(e.to_string()))?;
     rumi_core::tcp::tune_socket(&sock);
     let (mut r, mut w) = sock.into_split();
-    crate::client::handshake::send_join_and_confirm(
+    let welcome = crate::client::handshake::join_reply(
         &mut r,
         &mut w,
         &ClientMsg::Join {
@@ -175,7 +177,7 @@ pub(super) async fn dial(
     crate::client::handshake::write_msg_with_timeout(&mut w, &ClientMsg::McpConfig { config })
         .await
         .map_err(|e| JoinFail::Transient(e.to_string()))?;
-    Ok((r, w))
+    Ok((r, w, welcome))
 }
 
 pub(super) async fn net_loop(

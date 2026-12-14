@@ -1422,7 +1422,7 @@ impl Inner {
                     validate_images(&images).err()
                 };
                 if let Some(message) = error {
-                    self.send_to(name, &ServerMsg::Err { message });
+                    self.reject_chat(name, &accept_line_id(&id), message);
                     return name.to_string();
                 }
                 let text = if text.trim().is_empty() {
@@ -1760,11 +1760,14 @@ impl Inner {
             } => {
                 let legacy_replay = super::session_route::replayable_text(&text);
                 let text = legacy_replay.unwrap_or(&text).to_string();
+                let id = accept_line_id(&id);
                 if text.trim().is_empty() {
+                    if id.starts_with("chat-v1-") {
+                        self.reject_chat(name, &id, "消息不能为空".into());
+                    }
                     return name.to_string();
                 }
-                let id = accept_line_id(&id);
-                if self.replay_line(name, &id) {
+                if self.replay_line(name, &who, &id, Scope::Room, None) {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
@@ -1773,7 +1776,7 @@ impl Inner {
                         match self.resolve_runner_for_resources(Some(explicit), &[]) {
                             Ok(runner) => (runner, None),
                             Err(message) => {
-                                self.send_to(name, &ServerMsg::Err { message });
+                                self.reject_chat(name, &id, message);
                                 return name.to_string();
                             }
                         }
@@ -1786,7 +1789,7 @@ impl Inner {
                         match self.resolve_unqualified_room_runner(name, &text, &[], false) {
                             Ok(resolved) => resolved,
                             Err(message) => {
-                                self.send_to(name, &ServerMsg::Err { message });
+                                self.reject_chat(name, &id, message);
                                 return name.to_string();
                             }
                         }
@@ -1796,6 +1799,7 @@ impl Inner {
                 };
                 if ask
                     && legacy_replay.is_some()
+                    && !id.starts_with("chat-v1-")
                     && !text.contains('\n')
                     && self.jobs.values().any(|job| {
                         job.chat
@@ -1834,7 +1838,11 @@ impl Inner {
                     tag: tag.clone(),
                     task_id: String::new(),
                 };
-                self.push_room(entry);
+                if let Err(error) = self.accept_chat(entry) {
+                    crate::log_err(&self.data, &format!("聊天消息保存失败：{error}"));
+                    self.reject_chat(name, &id, "Hub 未保存消息，请稍后重试".into());
+                    return name.to_string();
+                }
                 self.fanout(
                     &ServerMsg::Msg {
                         id: id.clone(),
@@ -1894,26 +1902,16 @@ impl Inner {
                 let text = super::session_route::replayable_text(&text)
                     .unwrap_or(&text)
                     .to_string();
+                let id = accept_line_id(&id);
                 if to.is_empty() || text.trim().is_empty() {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "用法 /dm 名字 内容".into(),
-                        },
-                    );
+                    self.reject_chat(name, &id, "用法 /dm 名字 内容".into());
                     return name.to_string();
                 }
-                let id = accept_line_id(&id);
-                if self.replay_line(name, &id) {
+                if self.replay_line(name, &who, &id, Scope::Dm, Some(&to)) {
                     return name.to_string();
                 }
                 if to == who {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: "不能私信自己".into(),
-                        },
-                    );
+                    self.reject_chat(name, &id, "不能私信自己".into());
                     return name.to_string();
                 }
                 let confirm_aide = ask
@@ -1926,12 +1924,7 @@ impl Inner {
                         || super::session_route::direct(&text)
                             .is_some_and(|route| route.private_chat()));
                 if !local_aide && !self.live(&to) {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: format!("{to} 不在线"),
-                        },
-                    );
+                    self.reject_chat(name, &id, format!("{to} 不在线"));
                     return name.to_string();
                 }
                 let ts = now_ms();
@@ -1952,7 +1945,11 @@ impl Inner {
                     tag: tag.clone(),
                     task_id: String::new(),
                 };
-                self.push_dm(&who, &to, hist);
+                if let Err(error) = self.accept_chat(hist) {
+                    crate::log_err(&self.data, &format!("聊天消息保存失败：{error}"));
+                    self.reject_chat(name, &id, "Hub 未保存消息，请稍后重试".into());
+                    return name.to_string();
+                }
                 let msg = ServerMsg::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,
@@ -3042,6 +3039,8 @@ mod relay_record_tests {
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let (local_job_tx, _local_job_rx) = tokio::sync::mpsc::unbounded_channel();
         Inner {
+            chat_epoch: "test-epoch".into(),
+            chat_receipts: HashMap::new(),
             token: String::new(),
             clients: HashMap::new(),
             silent: HashSet::new(),
@@ -3085,6 +3084,54 @@ mod relay_record_tests {
             runner: Some(RUMI.into()),
             id: id.into(),
         }
+    }
+
+    #[test]
+    fn chat_replay_does_not_dispatch_again_after_history_rolls() {
+        let mut inner = scratch_inner("chat-receipt-replay");
+        let id = "chat-v1-test-epoch-1";
+        inner.on_client("smc", room_ask(id, "整理会话里的资料"));
+        assert_eq!(inner.jobs.len(), 1);
+        assert!(inner.find_line(id).is_some());
+
+        inner.jobs.clear();
+        inner.room.clear();
+        let sender = Outbox::new();
+        let other = Outbox::new();
+        inner.clients.insert("smc".into(), sender.clone());
+        inner.clients.insert("other".into(), other.clone());
+        inner.on_client("smc", room_ask(id, "整理会话里的资料"));
+        inner.on_client("other", room_ask(id, "整理会话里的资料"));
+        let reply = |outbox: &Outbox| {
+            let frame = outbox.inner.lock().unwrap().q.pop_front().unwrap().frame;
+            serde_json::from_slice::<ServerMsg>(&frame[4..]).unwrap()
+        };
+        assert!(matches!(reply(&sender), ServerMsg::Msg { id: sent, .. } if sent == id));
+        assert!(matches!(reply(&other), ServerMsg::ChatRejected { id: sent, .. } if sent == id));
+        assert!(inner.jobs.is_empty());
+        assert!(inner.room.is_empty());
+
+        inner.chat_epoch = "new-epoch".into();
+        inner.chat_receipts.clear();
+        inner.on_client("smc", room_ask(id, "整理会话里的资料"));
+        assert!(matches!(reply(&sender), ServerMsg::ChatRejected { id: sent, .. } if sent == id));
+        assert!(inner.jobs.is_empty());
+        assert!(inner.room.is_empty());
+    }
+
+    #[test]
+    fn chat_receipt_is_not_issued_if_history_cannot_be_saved() {
+        let mut inner = scratch_inner("chat-receipt-save-error");
+        std::fs::create_dir(inner.data.join("hist.json")).unwrap();
+        let id = "chat-v1-test-epoch-2";
+        inner.on_client("smc", room_ask(id, "整理会话里的资料"));
+        assert!(inner.find_line(id).is_none());
+        assert!(inner.chat_receipts.is_empty());
+        assert!(inner.jobs.is_empty());
+        std::fs::remove_dir(inner.data.join("hist.json")).unwrap();
+        inner.on_client("smc", room_ask(id, "整理会话里的资料"));
+        assert!(inner.find_line(id).is_some());
+        assert_eq!(inner.jobs.len(), 1);
     }
 
     #[test]

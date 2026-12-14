@@ -343,9 +343,7 @@ pub(super) fn handle_cmd(
 }
 
 fn send_aide(ui: &mut UiState, text: &str, net_tx: Option<&mpsc::Sender<ClientMsg>>) {
-    let id = super::activity::message_id();
-    let ok = send_ask(net_tx.filter(|_| !ui.name.is_empty()), text, Some(RUMI), &id);
-    sent(ui, text, ok, id);
+    queue_chat(ui, text, text, net_tx, Some(RUMI));
 }
 
 pub(super) fn restore_draft(ui: &mut UiState, text: &str) {
@@ -355,33 +353,55 @@ pub(super) fn restore_draft(ui: &mut UiState, text: &str) {
     }
 }
 
-/// hub 拒收或断线时：把尚未确认的原文放回输入框。
-pub(super) fn restore_pending_send(ui: &mut UiState) {
-    if let Some(pending) = ui.pending_send.pop_front() {
+pub(super) fn restore_pending_send(ui: &mut UiState, id: &str) {
+    if let Some(index) = ui.pending_send.iter().position(|pending| pending.id == id) {
+        let pending = ui.pending_send.remove(index).expect("pending index found");
+        restore_unsent(ui, pending);
+    }
+}
+
+fn restore_unsent(ui: &mut UiState, pending: PendingSend) {
+    super::activity::forget_submission(ui, &pending.id);
+    if ui.input.is_empty() && ui.images.is_empty() {
         ui.bubbles.retain(|bubble| {
             bubble.kind != Kind::Human || bubble.job_id.as_deref() != Some(&pending.id)
         });
-        super::activity::forget_submission(ui, &pending.id);
         restore_draft(ui, &pending.text);
+        if let ClientMsg::Ask { images, .. } = pending.message {
+            ui.images = images;
+        }
+    } else if let Some(bubble) = ui
+        .bubbles
+        .iter_mut()
+        .find(|bubble| bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(&pending.id))
+    {
+        bubble.text = format!("（未确认收件）{}", pending.text);
     }
 }
 
 pub(super) fn restore_pending_sends(ui: &mut UiState) {
-    ui.progress.submission = None;
-    let drafts = ui
-        .pending_send
-        .iter()
-        .map(|p| p.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
     while let Some(pending) = ui.pending_send.pop_front() {
-        ui.bubbles.retain(|bubble| {
-            bubble.kind != Kind::Human || bubble.job_id.as_deref() != Some(&pending.id)
-        });
-        super::activity::forget_submission(ui, &pending.id);
+        restore_unsent(ui, pending);
     }
-    if !drafts.is_empty() {
-        restore_draft(ui, &drafts);
+}
+
+pub(super) fn replay_pending_sends(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let prefix = format!("chat-v1-{}-", ui.chat_epoch);
+    let mut skipped = 0;
+    for pending in std::mem::take(&mut ui.pending_send) {
+        let safe_to_replay = !ui.chat_epoch.is_empty()
+            && pending.id.starts_with(&prefix)
+            && pending.owner == ui.name
+            && pending.queued_at.elapsed() < std::time::Duration::from_secs(30);
+        if safe_to_replay && net.is_some_and(|net| net.try_send(pending.message.clone()).is_ok()) {
+            ui.pending_send.push_back(pending);
+        } else {
+            skipped += 1;
+            restore_unsent(ui, pending);
+        }
+    }
+    if skipped > 0 {
+        ui.toast = format!("{skipped} 条消息未确认收件，未自动重发；请核对历史");
     }
 }
 
@@ -392,12 +412,9 @@ fn send_chat(
     runner: Option<&str>,
 ) {
     let wire = note_chat_payload(ui, text);
-    let id = super::activity::message_id();
-    let ok = send_ask(net_tx, &wire, runner, &id);
-    if ok {
+    if queue_chat(ui, text, &wire, net_tx, runner) {
         tasks::note_chat_sent(ui, net_tx);
     }
-    sent(ui, text, ok, id);
 }
 
 fn note_chat_payload(ui: &UiState, text: &str) -> String {
@@ -420,19 +437,34 @@ fn compose_note_chat_payload(text: &str, note: &str) -> String {
     out
 }
 
-/// 发送失败不静默：提示并把原文放回输入框。
-/// 本地入队成功则记下 pending，等 Msg 回音或 Err/断线再处理。
-fn sent(ui: &mut UiState, text: &str, ok: bool, id: String) {
-    if ok {
-        super::activity::sending(ui, text, &id);
-        ui.pending_send.push_back(PendingSend {
-            id,
-            text: text.into(),
-        });
+fn queue_chat(
+    ui: &mut UiState,
+    text: &str,
+    wire: &str,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    runner: Option<&str>,
+) -> bool {
+    let id = super::activity::message_id(ui);
+    let message = chat_message(wire, runner, &id);
+    if !ui.name.is_empty() && net.is_some_and(|net| net.try_send(message.clone()).is_ok()) {
+        track_chat(ui, text, id, message);
+        true
     } else {
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
         restore_draft(ui, text);
+        false
     }
+}
+
+pub(super) fn track_chat(ui: &mut UiState, text: &str, id: String, message: ClientMsg) {
+    super::activity::sending(ui, text, &id);
+    ui.pending_send.push_back(PendingSend {
+        id,
+        text: text.into(),
+        message,
+        owner: ui.name.clone(),
+        queued_at: Instant::now(),
+    });
 }
 
 pub(super) fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
@@ -508,18 +540,103 @@ pub(super) fn send_ask(
     let Some(tx) = net_tx else {
         return false;
     };
-    tx.try_send(ClientMsg::Say {
+    tx.try_send(chat_message(text, runner, id)).is_ok()
+}
+
+fn chat_message(text: &str, runner: Option<&str>, id: &str) -> ClientMsg {
+    ClientMsg::Say {
         text: text.into(),
         ask: true,
         runner: runner.map(str::to_string),
         id: id.into(),
-    })
-    .is_ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_replays_only_unacknowledged_frames_at_the_same_hub() {
+        let mut ui = super::super::state::bare("smc");
+        ui.chat_epoch = "epoch".into();
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(queue_chat(&mut ui, "one", "one", Some(&tx), Some(RUMI)));
+        assert!(queue_chat(
+            &mut ui,
+            "two",
+            "wire two",
+            Some(&tx),
+            Some(RUMI)
+        ));
+        let first = ui.pending_send[0].id.clone();
+        let second = ui.pending_send[1].id.clone();
+        let _ = rx.try_recv().unwrap();
+        let original = rx.try_recv().unwrap();
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Ok {
+                name: "smc".into(),
+                chat_epoch: "epoch".into(),
+                active_jobs: None,
+                peers: vec![],
+                agents: vec![],
+                room: vec![Hist::Msg {
+                    id: first,
+                    scope: Scope::Room,
+                    from: "smc".into(),
+                    to: None,
+                    text: "one".into(),
+                    ts: 1,
+                    tag: String::new(),
+                    task_id: String::new(),
+                }],
+                dm: vec![],
+                devices: vec![],
+                backends: vec![],
+            },
+        );
+        replay_pending_sends(&mut ui, Some(&tx));
+        assert_eq!(
+            serde_json::to_value(rx.try_recv().unwrap()).unwrap(),
+            serde_json::to_value(original).unwrap()
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.pending_send[0].id, second);
+
+        ui.chat_epoch = "different".into();
+        replay_pending_sends(&mut ui, Some(&tx));
+        assert!(rx.try_recv().is_err());
+        assert!(ui.pending_send.is_empty());
+        assert_eq!(ui.input, "two");
+    }
+
+    #[test]
+    fn rejection_restores_only_the_matching_message() {
+        let mut ui = super::super::state::bare("smc");
+        ui.chat_epoch = "epoch".into();
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(queue_chat(&mut ui, "one", "one", Some(&tx), Some(RUMI)));
+        assert!(queue_chat(&mut ui, "two", "two", Some(&tx), Some(RUMI)));
+        let id = ui.pending_send[1].id.clone();
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Err {
+                message: "unrelated".into(),
+            },
+        );
+        assert_eq!(ui.pending_send.len(), 2);
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::ChatRejected {
+                id,
+                message: "rejected".into(),
+            },
+        );
+        assert_eq!(ui.pending_send.len(), 1);
+        assert_eq!(ui.pending_send[0].text, "one");
+        assert_eq!(ui.input, "two");
+    }
 
     #[test]
     fn compose_note_chat_payload_wraps_reference() {

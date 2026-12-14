@@ -42,7 +42,10 @@ fn soft_tag(tag: &str, task_id: &str, text: &str) -> (String, String) {
 
 pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
     match item {
-        Hist::Msg { id, .. } => ui.bubbles.iter().any(|b| b.job_id.as_deref() == Some(id)),
+        Hist::Msg { id, from, .. } => {
+            !(from == &ui.name && ui.pending_send.iter().any(|pending| pending.id == *id))
+                && ui.bubbles.iter().any(|b| b.job_id.as_deref() == Some(id))
+        }
         Hist::TaskMerged {
             scope,
             asker,
@@ -165,6 +168,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         ServerMsg::Followup { .. } => {}
         ServerMsg::Ok {
             name,
+            chat_epoch,
             peers,
             agents,
             room,
@@ -175,6 +179,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             ui.task_pool = None;
             ui.name = name;
+            ui.chat_epoch = chat_epoch;
             crate::agent::tools::task::set_owner(&ui.name);
             ui.peers = peers;
             ui.devices = devices;
@@ -193,8 +198,15 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         }
         ServerMsg::Err { message } => {
             ui.toast = message;
-            // 本地 try_send 已清空输入；hub 拒收时必须回填，否则表现为「吃消息」。
-            restore_pending_send(ui);
+            if ui.chat_epoch.is_empty() {
+                if let Some(id) = ui.pending_send.front().map(|pending| pending.id.clone()) {
+                    restore_pending_send(ui, &id);
+                }
+            }
+        }
+        ServerMsg::ChatRejected { id, message } => {
+            ui.toast = message;
+            restore_pending_send(ui, &id);
         }
         ServerMsg::Presence {
             peers,
@@ -258,7 +270,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             if from == ui.name {
-                if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
+                if let Some(i) = ui
+                    .pending_send
+                    .iter()
+                    .position(|pending| pending.id == id && pending.owner == from)
+                {
                     ui.pending_send.remove(i);
                     super::activity::acknowledged(ui, &id, scope, peer.clone());
                     super::activity::sync_submission(ui);

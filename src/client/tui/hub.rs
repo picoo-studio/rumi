@@ -455,12 +455,13 @@ pub(super) fn after_switch(
 
 /// 换 hub 前清本机缓存：气泡、任务／cron／笔记页、设备与执行端都属旧 hub。
 pub(super) fn clear_cache(ui: &mut UiState) {
+    super::commands::restore_pending_sends(ui);
     ui.bubbles.clear();
     ui.peers.clear();
     ui.devices.clear();
     ui.agents.clear();
     ui.backends.clear();
-    ui.pending_send.clear();
+    ui.chat_epoch.clear();
     ui.task_pool = None;
     ui.conn_error = None;
     ui.notice_open.clear();

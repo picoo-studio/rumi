@@ -49,6 +49,17 @@ pub(crate) async fn send_join_and_confirm(
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
     join: &ClientMsg,
 ) -> Result<Vec<Backend>, JoinFail> {
+    match join_reply(read, write, join).await? {
+        ServerMsg::Ok { backends, .. } => Ok(backends),
+        _ => unreachable!("join_reply returns only a welcome on success"),
+    }
+}
+
+pub(crate) async fn join_reply(
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    join: &ClientMsg,
+) -> Result<ServerMsg, JoinFail> {
     write_msg_with_timeout(write, join)
         .await
         .map_err(|e| JoinFail::Transient(e.to_string()))?;
@@ -57,7 +68,7 @@ pub(crate) async fn send_join_and_confirm(
         .map_err(|_| JoinFail::Transient("hub 登录超时".to_string()))?
         .map_err(|e| JoinFail::Transient(e.to_string()))?;
     match reply {
-        ServerMsg::Ok { backends, .. } => Ok(backends),
+        ServerMsg::Ok { .. } => Ok(reply),
         ServerMsg::Err { message } => Err(JoinFail::Refused(message)),
         _ => Err(JoinFail::Transient("hub 未确认登录".into())),
     }

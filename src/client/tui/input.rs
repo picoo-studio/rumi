@@ -234,7 +234,7 @@ pub(super) fn submit_images(
         Some(AgentRoute::Peer(peer)) => Some(peer),
         Some(AgentRoute::Rumi) | None => Some(RUMI.into()),
     };
-    let id = super::activity::message_id();
+    let id = super::activity::message_id(ui);
     let msg = ClientMsg::Ask {
         text: text.clone(),
         to: None,
@@ -246,20 +246,19 @@ pub(super) fn submit_images(
         ui.toast = format!("图片消息无法发送: {e}");
         return false;
     }
-    if let Err(e) = tx.try_send(msg) {
+    if let Err(e) = tx.try_send(msg.clone()) {
         ui.toast = format!("图片消息未发送: {e}");
         return false;
     }
     history.push(text.clone());
     *hist_pos = None;
-    super::activity::sending(ui, &text, &id);
-    ui.pending_send.push_back(PendingSend { id, text });
+    super::commands::track_chat(ui, &text, id, msg);
     ui.input.clear();
     ui.images.clear();
     ui.cursor = 0;
     ui.comp_key.clear();
     ui.comp_i = 0;
-    ui.toast = "图片消息已发送".into();
+    ui.toast = "图片消息等待 Hub 确认".into();
     false
 }
 

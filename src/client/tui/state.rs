@@ -30,6 +30,9 @@ pub(super) struct Bubble {
 pub(super) struct PendingSend {
     pub(super) id: String,
     pub(super) text: String,
+    pub(super) message: ClientMsg,
+    pub(super) owner: String,
+    pub(super) queued_at: Instant,
 }
 
 pub(super) struct Inflight {
@@ -44,15 +47,7 @@ pub(super) enum Note {
     Key(Event),
     TermOpen(crate::client::term_uri::Request),
     Clipboard(Result<clipboard::Content, String>),
-    Boot(
-        Result<
-            (
-                tokio::net::tcp::OwnedReadHalf,
-                tokio::net::tcp::OwnedWriteHalf,
-            ),
-            String,
-        >,
-    ),
+    Boot(Result<super::reconnect::Conn, String>),
     Srv(ServerMsg),
     Down(String),
     JobIdle(u64),
@@ -83,8 +78,9 @@ pub(super) struct UiState {
     /// 连不上 hub 的常驻原因；成功登录后清空。面板空着时要能说出为什么，
     /// 不能只靠一句几秒后消失的 toast。
     pub(super) conn_error: Option<String>,
-    /// 已交给本地发送队列、尚等 hub 回音的原文；Err/断线时回填。
+    /// 等待 Hub 回音的原帧；同一 Hub 重连时沿用原 ID。
     pub(super) pending_send: VecDeque<PendingSend>,
+    pub(super) chat_epoch: String,
     pub(super) accept_dm: bool,
     #[allow(dead_code)] // 只从启动参数写入，任务侧目前固定开工具
     pub(super) allow_tools: bool,
@@ -168,6 +164,7 @@ pub(super) fn bare(name: &str) -> UiState {
         toast: Default::default(),
         conn_error: Default::default(),
         pending_send: Default::default(),
+        chat_epoch: String::new(),
         accept_dm: Default::default(),
         allow_tools: Default::default(),
         queued: Default::default(),

@@ -6,6 +6,50 @@ use std::io::BufRead;
 pub(super) type LegacyReviewReceipts = HashMap<String, serde_json::Value>;
 
 impl Inner {
+    pub(super) fn reject_chat(&mut self, name: &str, id: &str, message: String) {
+        let reply = if id.starts_with("chat-v1-") {
+            ServerMsg::ChatRejected {
+                id: id.into(),
+                message,
+            }
+        } else {
+            ServerMsg::Err { message }
+        };
+        self.send_to(name, &reply);
+    }
+
+    pub(super) fn accept_chat(&mut self, item: Hist) -> std::io::Result<()> {
+        let Hist::Msg { id, from, to, .. } = &item else {
+            return Err(std::io::Error::other("收件回执需要聊天消息"));
+        };
+        let key = to.as_ref().map(|to| pair(from, to));
+        let log = match &key {
+            Some(key) => self.dms.entry(key.clone()).or_default(),
+            None => &mut self.room,
+        };
+        let evicted = (log.len() >= HISTORY).then(|| log.pop_front()).flatten();
+        log.push_back(item.clone());
+        if let Err(error) = self.try_save() {
+            let log = match &key {
+                Some(key) => self.dms.get_mut(key).expect("chat log just inserted"),
+                None => &mut self.room,
+            };
+            log.pop_back();
+            if let Some(evicted) = evicted {
+                log.push_front(evicted);
+            }
+            return Err(error);
+        }
+        crate::agent::archive::keep(&self.data, &item);
+        if id.starts_with("chat-v1-") {
+            self.chat_receipts
+                .retain(|_, (at, _)| at.elapsed().as_secs() < 120);
+            self.chat_receipts
+                .insert(id.clone(), (std::time::Instant::now(), item));
+        }
+        Ok(())
+    }
+
     /// 按来源定会话记录的 tag：已配置的 bot 发的话算 bot 间通知，人留空。
     /// 不能按 agent 席位判：TUI 自己也是 agent 席位连上来的，那样人的话会被当成通知折起来。
     pub(super) fn source_tag(&self, who: &str) -> &'static str {

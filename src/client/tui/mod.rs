@@ -136,6 +136,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         toast: String::new(),
         conn_error: None,
         pending_send: VecDeque::new(),
+        chat_epoch: String::new(),
         accept_dm: opts.accept_dm,
         allow_tools: opts.allow_tools,
         queued: 0,
@@ -556,7 +557,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     );
                 }
                 match result {
-                    Ok((read, write)) => {
+                    Ok((read, write, welcome)) => {
                         let switch_toast = match switching {
                             Some(switch) => {
                                 // 断了旧连接（旧 net_loop 见 sender 关上即退出）、清了旧缓存，
@@ -570,9 +571,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         };
                         let again = recon_fails > 0;
                         ui.conn_error = None;
-                        if !ui.login.is_empty() {
-                            ui.name = ui.login.clone();
-                        }
+                        apply_server(&mut ui, welcome);
                         save_name(&ui.name);
                         up_at = Some(Instant::now());
                         recon_gen.fetch_add(1, Ordering::SeqCst);
@@ -621,6 +620,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = note;
                         } else if let Some(note) = crate::cli::take_hub_note() {
                             ui.toast = note;
+                        }
+                        commands::replay_pending_sends(&mut ui, net_tx.as_ref());
+                        if let Some(net) = &net_tx {
+                            if net.try_send(ClientMsg::Tasks).is_err() {
+                                ui.toast = "任务列表请求没发出去".into();
+                            }
+                            let _ = net.try_send(ClientMsg::Crons);
+                            let _ = net.try_send(ClientMsg::DeletedTasks);
                         }
                     }
                     Err(e) => {
@@ -835,39 +842,17 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         );
                         ui.queued = queue.len();
                     }
-                    let joined = matches!(msg, ServerMsg::Ok { .. });
                     apply_server(&mut ui, msg);
                     base_commands::send_pending_stop(&mut ui, net_tx.as_ref());
-                    if joined {
-                        if let Some(net) = &net_tx {
-                            let snapshot = crate::client::device::local_update_snapshot();
-                            let _ = net.try_send(ClientMsg::DeviceStatus {
-                                sha: snapshot.sha,
-                                update_state: snapshot.update_state,
-                                update_error: snapshot.update_error,
-                                deployment: Some(
-                                    crate::device_state::collect_async(
-                                        opts.data.clone(),
-                                        cwd.clone(),
-                                    )
-                                    .await
-                                    .map_err(io::Error::other)?,
-                                ),
-                            });
-                            if net.try_send(ClientMsg::Tasks).is_err() {
-                                ui.toast = "任务列表请求没发出去".into();
-                            }
-                            let _ = net.try_send(ClientMsg::Crons);
-                            // 最近删除单独取一次：有软删卡时分类行才会多出这一档。
-                            let _ = net.try_send(ClientMsg::DeletedTasks);
-                        }
-                    }
                 }
             }
             Note::Down(why) => {
                 ui.task_pool = None;
                 ui.tasks.notes.set_remote(false);
-                commands::restore_pending_sends(&mut ui);
+                if ui.chat_epoch.is_empty() {
+                    commands::restore_pending_sends(&mut ui);
+                }
+                ui.chat_epoch.clear();
                 let had_voices = !voices.is_empty();
                 if suspend(&mut inflight, &mut side, &mut backgrounds, &mut queue) || had_voices {
                     reissue_wait = 0;

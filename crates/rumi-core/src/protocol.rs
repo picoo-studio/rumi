@@ -798,6 +798,10 @@ fn same_runner_address(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    ChatRejected {
+        id: String,
+        message: String,
+    },
     AideSessionReceipt {
         job_id: String,
         session_id: String,
@@ -884,6 +888,8 @@ pub enum ServerMsg {
     },
     Ok {
         name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        chat_epoch: String,
         /// Hub-owned queued and inflight jobs. Missing on older hubs, not zero.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_jobs: Option<usize>,

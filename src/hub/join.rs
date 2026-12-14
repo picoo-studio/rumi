@@ -339,6 +339,7 @@ impl Inner {
             tx,
             &ServerMsg::Ok {
                 name: person.to_string(),
+                chat_epoch: self.chat_epoch.clone(),
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.agents(),
@@ -361,6 +362,7 @@ impl Inner {
             tx,
             &ServerMsg::Ok {
                 name: key.clone(),
+                chat_epoch: String::new(),
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.dispatch_agents(),

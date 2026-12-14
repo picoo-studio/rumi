@@ -1591,8 +1591,35 @@ impl Inner {
         })
     }
 
-    pub(super) fn replay_line(&mut self, name: &str, id: &str) -> bool {
-        if let Some(job) = self.jobs.values().find(|job| job.submission_id == id) {
+    pub(super) fn replay_line(
+        &mut self,
+        name: &str,
+        who: &str,
+        id: &str,
+        scope: Scope,
+        to: Option<&str>,
+    ) -> bool {
+        if id.starts_with("chat-v1-") && !id.starts_with(&format!("chat-v1-{}-", self.chat_epoch)) {
+            self.reject_chat(name, id, "Hub 已切换或重启，未重发消息；请核对历史".into());
+            return true;
+        }
+        let stored = self
+            .find_line(id)
+            .or_else(|| self.chat_receipts.get(id).map(|(_, item)| item.clone()));
+        if stored.as_ref().is_some_and(|item| {
+            !matches!(item, Hist::Msg { from, scope: saved, to: peer, .. }
+                if from == who && *saved == scope && peer.as_deref() == to)
+        }) {
+            self.reject_chat(name, id, "消息 ID 已被占用".into());
+            return true;
+        }
+        let job = self.jobs.values().find(|job| {
+            job.submission_id == id
+                && job.asker == who
+                && job.scope == scope
+                && job.to.as_deref() == to
+        });
+        if let Some(job) = job {
             let fallback = ServerMsg::Msg {
                 id: id.into(),
                 scope: job.scope,
@@ -1603,11 +1630,7 @@ impl Inner {
                 tag: String::new(),
                 task_id: String::new(),
             };
-            let msg = self
-                .find_line(id)
-                .as_ref()
-                .and_then(stored_msg)
-                .unwrap_or(fallback);
+            let msg = stored.as_ref().and_then(stored_msg).unwrap_or(fallback);
             let status = (!job.status.is_empty()).then(|| Self::status_event(job));
             self.send_to(name, &msg);
             if let Some(status) = status {
@@ -1615,7 +1638,7 @@ impl Inner {
             }
             return true;
         }
-        let Some(item) = self.find_line(id) else {
+        let Some(item) = stored else {
             return false;
         };
         if let Some(msg) = stored_msg(&item) {

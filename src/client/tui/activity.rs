@@ -18,10 +18,14 @@ pub(super) struct Submission {
     stop_sent: bool,
 }
 
-pub(super) fn message_id() -> String {
+pub(super) fn message_id(ui: &UiState) -> String {
     let id = rumi_core::protocol::nid();
     let random = std::collections::hash_map::RandomState::new().hash_one(&id);
-    format!("{id}-{random:x}")
+    if ui.chat_epoch.is_empty() {
+        format!("{id}-{random:x}")
+    } else {
+        format!("chat-v1-{}-{random:x}", ui.chat_epoch)
+    }
 }
 
 pub(super) fn sending(ui: &mut UiState, text: &str, id: &str) {
@@ -273,9 +277,9 @@ fn submission_status(ui: &UiState) -> Option<&str> {
                 Some(bubble.status.as_str())
             }
         } else if submission.id.is_some() {
-            Some("处理中")
+            Some("Hub 已收件")
         } else {
-            Some("发送中")
+            Some("等待 Hub 收件")
         }
     })
 }

@@ -69,6 +69,8 @@ pub(super) struct Inner {
     editors: HashSet<String>,
     room: VecDeque<Hist>,
     dms: HashMap<String, VecDeque<Hist>>,
+    chat_epoch: String,
+    chat_receipts: HashMap<String, (std::time::Instant, Hist)>,
     contexts: HashMap<String, Context>,
     legacy_review_receipts: LegacyReviewReceipts,
     jobs: HashMap<String, Job>,
@@ -213,6 +215,8 @@ pub async fn start_hub(
         .unwrap_or(0)
         .saturating_add(1);
     let inner = Arc::new(Mutex::new(Inner {
+        chat_epoch: crate::agent::llm::session_id(),
+        chat_receipts: HashMap::new(),
         token,
         clients: HashMap::new(),
         silent: HashSet::new(),
