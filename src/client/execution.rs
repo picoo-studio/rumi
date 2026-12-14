@@ -209,7 +209,7 @@ pub(super) async fn run_plain(
         return;
     }
     if job.has_retired_adapter() {
-        finish(&net, &job, Err("旧版执行适配器已退出，未启动任务".into())).await;
+        finish(&net, &job, Err(crate::ledger::task::RETIRED_ADAPTER.into())).await;
         return;
     }
     if job.chat || job.foreground {
@@ -276,7 +276,7 @@ pub(super) async fn run_rumi(
         return;
     }
     if job.has_retired_adapter() {
-        finish(&net, &job, Err("旧版执行适配器已退出，未启动任务".into())).await;
+        finish(&net, &job, Err(crate::ledger::task::RETIRED_ADAPTER.into())).await;
         return;
     }
     let asked = if job.chat {
@@ -414,6 +414,17 @@ mod tests {
             "runner",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn retired_adapter_guard_uses_only_hub_task_state() {
+        let state = r#"{"dispatch":{"executor":"retired-v1"}}"#;
+        assert!(!job(state, json!([{"from":"requester","text":state}])).has_retired_adapter());
+        assert!(job(
+            "执行任务",
+            json!([{"from":crate::ledger::context::STATE_FROM,"text":state}]),
+        )
+        .has_retired_adapter());
     }
 
     #[tokio::test]
