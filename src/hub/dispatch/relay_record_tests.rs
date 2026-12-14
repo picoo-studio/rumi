@@ -261,6 +261,13 @@ async fn verify_room_mention_transport(rig: bool) {
                 .unwrap()
                 .unwrap();
         assert_eq!(request["model"], "session-model");
+        let system = &request["messages"][0]["content"];
+        let system = system
+            .as_str()
+            .or_else(|| system[0]["text"].as_str())
+            .expect("system prompt text");
+        assert!(system.contains("仅当 kind 是 reply 时"));
+        assert!(system.contains(crate::prompts::system::REPLY_STYLE));
         assert!(request
             .get("tools")
             .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));

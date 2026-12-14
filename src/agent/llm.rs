@@ -702,8 +702,8 @@ pub(crate) async fn resolve_room_mention(
     images: &[Image],
     tools: &super::rig_rmcp::MentionTools,
 ) -> Result<RoomMentionRoute, String> {
-    let raw =
-        complete_session_once(data, crate::prompts::system::ROOM_MENTION, prompt, images).await?;
+    let system = crate::prompts::system::room_mention_prompt();
+    let raw = complete_session_once(data, &system, prompt, images).await?;
     match crate::parse_model_report(&raw) {
         Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
             Ok(RoomMentionRoute::Reply {
@@ -2610,7 +2610,13 @@ fn rule_runtime_config() -> ChatConfig {
 }
 
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
-    let prompt = crate::prompts::system::attach_rules(rules, &opts.prompt);
+    use crate::prompts::system::{attach_rules, for_chat_reply, REPLY_STYLE};
+    let prompt = if for_chat_reply(opts.kind) {
+        std::borrow::Cow::Owned(format!("回复口径：\n{REPLY_STYLE}\n\n{}", opts.prompt))
+    } else {
+        std::borrow::Cow::Borrowed(opts.prompt.as_str())
+    };
+    let prompt = attach_rules(rules, &prompt);
     let prompt = crate::prompts::duty::attach_duty(&opts.duty, &prompt);
     let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
@@ -3655,6 +3661,7 @@ mod tests {
     #[test]
     fn cli_send_params_include_the_selected_executor_duty() {
         let mut opts = Opts::for_test();
+        opts.kind = "task";
         opts.prompt = "继续核对交付".into();
         assert_eq!(send_params("existing", &opts, "")["prompt"], "继续核对交付");
         opts.duty = "只核对指定产物".into();
@@ -3664,6 +3671,11 @@ mod tests {
             payload["prompt"],
             "执行器职责：\n只核对指定产物\n\n继续核对交付"
         );
+        opts.kind = "chat";
+        let payload = send_params("existing", &opts, "");
+        let prompt = payload["prompt"].as_str().unwrap();
+        assert!(prompt.contains(crate::prompts::system::REPLY_STYLE));
+        assert!(prompt.ends_with("继续核对交付"));
     }
 
     #[test]
