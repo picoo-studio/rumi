@@ -382,27 +382,6 @@ pub(crate) fn save_checkpoint(dir: &Path, checkpoint: &Checkpoint) -> Result<(),
         .map_err(|error| format!("检查点落盘失败 {}：{error}", path.display()))
 }
 
-pub(crate) fn estimate_request(
-    preamble: &str,
-    tools: &str,
-    history: &[Message],
-    prompt: &str,
-) -> u64 {
-    let mut tokens = estimate_text(preamble).saturating_add(estimate_text(tools));
-    for message in history {
-        tokens = tokens.saturating_add(message_tokens(message));
-    }
-    tokens.saturating_add(estimate_text(prompt))
-}
-
-fn estimate_text(text: &str) -> u64 {
-    if text.is_empty() {
-        0
-    } else {
-        text_tokens(text)
-    }
-}
-
 /// 一张图片按 4800 字符、4 字符 1 token 折算。
 const IMAGE_TOKENS: u64 = 1_200;
 
@@ -413,6 +392,9 @@ const IMAGE_TOKENS: u64 = 1_200;
 /// 默认算法只算 250。低估会让 128K 窗口的会话在估算 30K 时就以为还有余量，
 /// 压缩几乎永不触发，历史一路涨到超窗。
 fn text_tokens(text: &str) -> u64 {
+    if text.is_ascii() {
+        return (text.len() as u64).div_ceil(4);
+    }
     let (mut wide, mut narrow) = (0u64, 0u64);
     for ch in text.chars() {
         if is_wide(ch) {
@@ -490,7 +472,10 @@ pub(crate) fn plan_context<'a>(
         .iter()
         .map(|turn| turn_message(turn, asker, runner))
         .collect();
-    let tokens_before = estimate_request(preamble, tools, &raw_messages, current_prompt);
+    let fixed_tokens = text_tokens(preamble)
+        .saturating_add(text_tokens(tools))
+        .saturating_add(text_tokens(current_prompt));
+    let tokens_before = fixed_tokens.saturating_add(estimate_tokens_of_history(&raw_messages));
     let under_budget = !overflowed && !settings.should_compact(tokens_before);
 
     if selected.is_empty() || under_budget {
@@ -519,7 +504,11 @@ pub(crate) fn plan_context<'a>(
     conversation.extend(raw_messages.into_iter().skip(after_start));
 
     let seeded_history = messages_of(&conversation);
-    let tokens_seeded = estimate_request(preamble, tools, &seeded_history, current_prompt);
+    let tokens_seeded = if checkpoint_hit {
+        fixed_tokens.saturating_add(estimate_tokens_of_history(&seeded_history))
+    } else {
+        tokens_before
+    };
     let seeded_fits = !overflowed && !settings.should_compact(tokens_seeded);
 
     if seeded_fits {
@@ -841,11 +830,11 @@ mod tests {
             updated_at_ms: 10,
         };
         let checkpoint_reads = std::cell::Cell::new(0);
-        let plan = |settings, overflowed| {
+        let plan = |settings, overflowed, checkpoint| {
             plan_context(
                 settings,
-                "",
-                "",
+                "规则A",
+                r#"["lookup"]"#,
                 &turns,
                 &turns[4].text,
                 "user",
@@ -853,12 +842,12 @@ mod tests {
                 "room",
                 || {
                     checkpoint_reads.set(checkpoint_reads.get() + 1);
-                    Some(&checkpoint)
+                    checkpoint
                 },
                 overflowed,
             )
         };
-        let raw = plan(settings, false);
+        let raw = plan(settings, false, Some(&checkpoint));
         assert!(!raw.needs_compaction());
         assert_eq!(
             raw.history,
@@ -869,12 +858,26 @@ mod tests {
                 Message::user("权限已经确认。"),
             ]
         );
+        let fixed_tokens = 6 + turns[4].text.chars().count() as u64;
+        assert_eq!(
+            raw.tokens_before,
+            fixed_tokens + estimate_tokens_of_history(&raw.history)
+        );
 
         assert_eq!(checkpoint_reads.get(), 0);
 
-        let retry = plan(settings, true);
+        let without_checkpoint = plan(settings, true, None);
+        assert_eq!(without_checkpoint.history, raw.history);
+        assert_eq!(without_checkpoint.tokens_after, raw.tokens_before);
+
+        let retry = plan(settings, true, Some(&checkpoint));
         assert!(retry.checkpoint_hit);
-        assert_eq!(checkpoint_reads.get(), 1);
+        assert_eq!(checkpoint_reads.get(), 2);
+        assert_eq!(retry.tokens_before, raw.tokens_before);
+        assert_eq!(
+            retry.tokens_after,
+            fixed_tokens + estimate_tokens_of_history(&retry.history)
+        );
 
         let mut compacted = plan(
             MemorySettings {
@@ -882,9 +885,10 @@ mod tests {
                 ..settings
             },
             false,
+            Some(&checkpoint),
         );
         assert!(compacted.checkpoint_hit);
-        assert_eq!(checkpoint_reads.get(), 2);
+        assert_eq!(checkpoint_reads.get(), 3);
         let dir = std::env::temp_dir().join(format!(
             "rumi-replay-checkpoint-{}",
             rumi_core::protocol::nid()
