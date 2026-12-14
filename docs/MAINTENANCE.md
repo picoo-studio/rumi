@@ -9,7 +9,7 @@
 | `log/t/` | `src/agent/archive.rs:180-247`（一轮一个文件） | 每轮追加；**有自动轮转**：活动目录超 `turn_log_active_max_bytes`（默认 50 MiB）就把最旧文件 gz 进 `t-archive`（`:512-517`） | 可删（丢历史全文） |
 | `log/t-archive/` | `archive.rs:500-524` | **有自动轮转**：超 `turn_log_archive_max_bytes`（默认 200 MiB）删最旧（`:519-524`） | 可删 |
 | `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | **无上限增长**，一个超长输出一个 `.txt` | 可删（日志里仍留头尾摘要） |
-| `log/chat` | `archive.rs:607-632`（一行一条） | 追加；**有自动轮转**：超 `CHAT_MAX_BYTES = 10 MiB` 截断只留尾部（`src/hub/prune.rs:10`、`:242-266`） | 需保留（房间回放数据源，`src/hub/history.rs:266`） |
+| `log/chat` | `src/agent/archive.rs` 的 `append_chat`、`read_room_chat_tail`（一行一条） | 追加；**有自动轮转**：超 10 MiB 截断只留尾部（`src/hub/prune.rs` 的 `truncate_chat`） | 需保留（房间回放数据源） |
 | `log/jobs` | `archive.rs:296-390`（TSV 一行一次状态变化） | 追加；**有自动轮转**：每日 `prune_jobs` 只留活跃任务行（`prune.rs:296-326`） | 需保留（派发留档） |
 | `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；**有自动轮转**：每日清非活跃卡的 `.log`／`.event` 等，`<id>.json` 快照保留（`prune.rs:329-395`） | 需保留（任务卡本体） |
 | `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
