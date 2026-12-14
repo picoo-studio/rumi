@@ -311,7 +311,6 @@ pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
     let mut room = disk.room;
     room.retain(settled_hist);
     trim(&mut room);
-    normalize_tags(dir, room.iter_mut());
     let mut dms = HashMap::new();
     for mut item in disk.dms {
         item.a = super::util::person_hint(&item.a).to_string();
@@ -327,15 +326,15 @@ pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
     }
     for log in dms.values_mut() {
         trim(log);
-        normalize_tags(dir, log.iter_mut());
     }
+    normalize_tags(dir, room.iter_mut().chain(dms.values_mut().flatten()));
     Ok((room, dms, disk.contexts, disk.legacy_review_receipts))
 }
 
 /// 修旧数据：`bot` 标记按当前 bot 名册重算（以前按 agent 席位判，人说的话被误标），
 /// `assign` 标记要求指向真卡：卡号不是真卡的（旧行为写的是 job 号）就去掉标记。
 fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
-    let bots = crate::agent::tools::bot::list_active_names(dir);
+    let mut bots = None;
     for item in items {
         let Hist::Msg {
             from, tag, task_id, ..
@@ -343,8 +342,15 @@ fn normalize_tags<'a>(dir: &Path, items: impl Iterator<Item = &'a mut Hist>) {
         else {
             continue;
         };
-        if tag == rumi_core::protocol::TAG_BOT && !bots.iter().any(|bot| bot == from) {
-            tag.clear();
+        if tag == rumi_core::protocol::TAG_BOT {
+            let active = bots.get_or_insert_with(|| {
+                crate::agent::tools::bot::list_active_names(dir)
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            });
+            if !active.contains(from.as_str()) {
+                tag.clear();
+            }
         }
         if tag == rumi_core::protocol::TAG_ASSIGN {
             let card = crate::ledger::task::load(dir, task_id);
@@ -603,6 +609,43 @@ mod tests {
         );
         hub.shutdown().await;
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn room_and_private_history_keep_only_active_bot_tags() {
+        let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
+        std::fs::create_dir_all(dir.join("log/bot")).unwrap();
+        std::fs::write(
+            dir.join("log/bot/bots.json"),
+            r#"[{"bot":"live"},{"bot":"retired","archived":true}]"#,
+        )
+        .unwrap();
+        let msgs = |scope: &str| {
+            ["live", "retired", "human"].map(|name| {
+                serde_json::json!({
+                    "t": "msg", "id": name, "scope": scope, "from": name,
+                    "text": "message", "ts": 1, "tag": rumi_core::protocol::TAG_BOT,
+                })
+            })
+        };
+        let history = serde_json::json!({
+            "room": msgs("room"),
+            "dms": [{"a":"owner", "b":"live", "log":msgs("dm")}],
+        });
+        std::fs::write(dir.join("hist.json"), history.to_string()).unwrap();
+
+        let (room, dms, _, _) = load_disk(&dir).unwrap();
+        for log in [&room, &dms[&pair("owner", "live")]] {
+            let tags: Vec<_> = log
+                .iter()
+                .map(|item| match item {
+                    Hist::Msg { tag, .. } => tag.as_str(),
+                    _ => panic!("expected a chat message"),
+                })
+                .collect();
+            assert_eq!(tags, [rumi_core::protocol::TAG_BOT, "", ""]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
