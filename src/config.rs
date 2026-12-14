@@ -27,6 +27,11 @@ pub(crate) const CONFIG_FILE: &str = "rumi.config.json";
 /// 合并后的密钥文件；权限建议 `0600`。
 pub(crate) const KEY_FILE: &str = "rumi.key";
 
+const LLM_KEY: (&str, &str) = ("llm", "llm.key");
+const HUB_TOKEN: (&str, &str) = ("hub_token", "hub.token");
+const GITHUB_TOKEN: (&str, &str) = ("github", "llm.token");
+pub(crate) const KEY_SOURCES: [(&str, &str); 3] = [LLM_KEY, HUB_TOKEN, GITHUB_TOKEN];
+
 /// 四个节与它们各自回落的旧文件。`rumi config migrate` 也按这张表读旧文件。
 pub(crate) const SECTIONS: [(&str, &str); 4] = [
     ("permissions", "permissions.json"),
@@ -257,32 +262,27 @@ pub(crate) fn secret(dir: &Path, key: &str) -> Option<String> {
 
 /// hub 口令：先 `rumi.key` 的 `hub_token`，再 `{dir}/hub.token` 文件（保留的回落）。
 pub(crate) fn hub_token(dir: &Path) -> Option<String> {
-    if let Some(token) = secret(dir, "hub_token") {
-        return Some(token);
-    }
-    let text = std::fs::read_to_string(dir.join("hub.token")).ok()?;
-    let token = text.trim();
-    (!token.is_empty()).then(|| token.to_string())
+    secret_or_legacy(dir, HUB_TOKEN)
 }
 
 /// LLM 密钥：先 `rumi.key` 的 `llm`，再 `key_file` 指的文件（默认 `~/.rumi/llm.key`）。
 pub(crate) fn llm_key(dir: &Path, key_file: &str) -> Option<String> {
-    if let Some(key) = secret(dir, "llm") {
-        return Some(key);
-    }
-    let text = std::fs::read_to_string(home_path(key_file)?).ok()?;
-    let key = text.trim();
-    (!key.is_empty()).then(|| key.to_string())
+    secret(dir, LLM_KEY.0).or_else(|| read_legacy_key(&home_path(key_file)?))
 }
 
 /// GitHub 令牌：先 `rumi.key` 的 `github`，再 `{dir}/llm.token`（原先唯一的来源）。
 pub(crate) fn github_token(dir: &Path) -> Option<String> {
-    if let Some(token) = secret(dir, "github") {
-        return Some(token);
-    }
-    let text = std::fs::read_to_string(dir.join("llm.token")).ok()?;
-    let token = text.trim();
-    (!token.is_empty()).then(|| token.to_string())
+    secret_or_legacy(dir, GITHUB_TOKEN)
+}
+
+fn secret_or_legacy(dir: &Path, (key, legacy): (&str, &str)) -> Option<String> {
+    secret(dir, key).or_else(|| read_legacy_key(&dir.join(legacy)))
+}
+
+pub(crate) fn read_legacy_key(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// `~/x` 展开成 `$HOME/x`，其余原样。
@@ -310,11 +310,7 @@ pub(crate) fn describe_sources(dir: &Path) -> Vec<String> {
         };
         lines.push(format!("{name} 节：{source}"));
     }
-    for (key, legacy) in [
-        ("llm", "llm.key"),
-        ("hub_token", "hub.token"),
-        ("github", "llm.token"),
-    ] {
+    for (key, legacy) in KEY_SOURCES {
         let source = if secret(dir, key).is_some() {
             KEY_FILE.to_string()
         } else if dir.join(legacy).exists() {
@@ -388,9 +384,9 @@ mod tests {
         let dir = temp_dir("secrets");
         std::fs::write(key_path(&dir), r#"{"hub_token":"new-token","llm":"  "}"#).expect("写密钥");
         std::fs::write(dir.join("hub.token"), "old-token").expect("写旧口令");
-        std::fs::write(dir.join("llm.key"), "old-key").expect("写旧密钥");
+        std::fs::write(dir.join("custom.key"), "old-key").expect("写旧密钥");
         assert_eq!(hub_token(&dir).as_deref(), Some("new-token"));
-        let llm_file = dir.join("llm.key").display().to_string();
+        let llm_file = dir.join("custom.key").display().to_string();
         assert_eq!(llm_key(&dir, &llm_file).as_deref(), Some("old-key"));
         assert_eq!(secret(&dir, "github"), None);
         let _ = std::fs::remove_dir_all(&dir);
