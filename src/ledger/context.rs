@@ -222,14 +222,7 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
     .to_string()
 }
 
-pub fn assemble(base: &str, state: &str) -> String {
-    let state: serde_json::Value = match serde_json::from_str(state) {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!("任务验收上下文解析失败：{error}");
-            return base.to_string();
-        }
-    };
+pub(crate) fn assemble(base: &str, state: &serde_json::Value) -> String {
     let (Some(id), Some(checks)) = (state["id"].as_str(), state["acceptance"].as_array()) else {
         eprintln!("任务验收上下文缺少任务 ID 或验收项");
         return base.to_string();
@@ -262,7 +255,8 @@ mod tests {
             result: "不要把旧结果误送给执行器".into(),
             ..Default::default()
         };
-        let prompt = assemble("只回复 hi", &task_state(&rec));
+        let state = serde_json::from_str(&task_state(&rec)).unwrap();
+        let prompt = assemble("只回复 hi", &state);
         assert!(prompt.starts_with("只回复 hi\n"));
         assert!(prompt.contains(&rec.id));
         assert!(prompt.contains(&rec.acceptance[0]));

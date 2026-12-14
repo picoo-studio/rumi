@@ -8,6 +8,7 @@ use super::mention::prompt_text;
 use super::run_log::*;
 use crate::agent::llm::{self, Ev, Opts};
 use rumi_core::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI};
+use serde_json::Value;
 
 #[derive(Clone)]
 pub(super) struct JobReq {
@@ -36,7 +37,7 @@ pub(super) struct JobReq {
     pub(super) cron: bool,
     /// 进本地队列的时刻（毫秒），0 表示没进过队列。
     pub(super) queued_ms: u64,
-    pub(super) context_state: Option<String>,
+    context_state: Option<Arc<Result<Value, serde_json::Error>>>,
     continue_payload: Option<String>,
     pub(super) execution_device: String,
     pub(super) execution_role: String,
@@ -82,7 +83,7 @@ impl JobReq {
         let context_state = transcript
             .iter()
             .find(|line| line.from == crate::ledger::context::STATE_FROM)
-            .map(|line| line.text.clone());
+            .map(|line| Arc::new(serde_json::from_str(&line.text)));
         let continue_payload = transcript
             .iter()
             .find(|line| line.from == crate::task_ops::CONTINUE_FROM)
@@ -130,10 +131,17 @@ impl JobReq {
         !self.chat
             && !self.foreground
             && self
-                .context_state
-                .as_deref()
-                .and_then(|state| serde_json::from_str::<serde_json::Value>(state).ok())
+                .task_context()
                 .is_some_and(|state| !state["dispatch"]["executor"].is_null())
+    }
+
+    fn task_context(&self) -> Option<&Value> {
+        self.context_state.as_deref()?.as_ref().ok()
+    }
+
+    pub(super) fn context_task_id(&self) -> Option<&str> {
+        let id = self.task_context()?["id"].as_str()?.trim();
+        (!id.is_empty()).then_some(id)
     }
 }
 
@@ -427,6 +435,27 @@ mod tests {
         .has_retired_adapter());
     }
 
+    #[test]
+    fn malformed_first_task_context_cannot_be_replaced_by_a_later_marker() {
+        let marker = crate::ledger::context::STATE_FROM;
+        let job = job(
+            "执行任务",
+            json!([
+                {"from": marker, "text": "not JSON"},
+                {"from": marker, "text": r#"{"id":"other","dispatch":{"executor":"retired"}}"#},
+                {"from": "requester", "text": "visible history"}
+            ]),
+        );
+        assert_eq!(job.context_task_id(), None);
+        assert!(!job.has_retired_adapter());
+        assert_eq!(job.transcript.len(), 1);
+        let mut opts = packed("worker".into(), ".".into(), job.text.clone(), "plain", None);
+        opts.prompt_log = Some("audit".into());
+        prepare_task_context(&mut opts, &job);
+        assert_eq!(opts.prompt, job.text);
+        assert_eq!(opts.prompt_log.as_deref(), Some("audit"));
+    }
+
     #[tokio::test]
     async fn configured_command_uses_its_own_worktree_before_any_tool_runs() {
         let root = std::env::temp_dir().join(format!(
@@ -660,7 +689,7 @@ fn job_task_id(job: &JobReq) -> Option<String> {
     {
         return Some(request.task_id);
     }
-    crate::repo_policy::task_id_from_state(job.context_state.as_deref()).or_else(|| {
+    job.context_task_id().map(str::to_owned).or_else(|| {
         crate::data_dir().and_then(|data| crate::ledger::task::owner(data, &job.job_id))
     })
 }
@@ -828,7 +857,7 @@ async fn start_artifact_receipt(opts: &Opts, job: &JobReq) -> Option<ArtifactRec
     if !opts.allow_tools || job.chat || job.foreground || job.cron || job.job_id.is_empty() {
         return None;
     }
-    ArtifactReceipt::start(&opts.cwd, job.context_state.as_deref()?).await
+    ArtifactReceipt::start(&opts.cwd, job.task_context()?).await
 }
 
 async fn send_artifact_receipt(
@@ -869,8 +898,10 @@ async fn prepare_execution_context(
     if !opts.allow_tools || !opts.command_only || !job.is_command_task() {
         return Ok(());
     }
-    let task_id = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
-        .ok_or("命令执行任务缺少卡号，未启动执行器")?;
+    let task_id = job
+        .context_task_id()
+        .ok_or("命令执行任务缺少卡号，未启动执行器")?
+        .to_owned();
     let cwd = opts.cwd.clone();
     let data = data.to_owned();
     opts.cwd = tokio::task::spawn_blocking(move || {
@@ -886,15 +917,20 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
     let Some(state) = job.context_state.as_deref() else {
         return;
     };
+    let state = match state {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("任务验收上下文解析失败：{error}");
+            return;
+        }
+    };
     if opts.task_id.is_none() {
-        opts.task_id = crate::repo_policy::task_id_from_state(Some(state));
+        opts.task_id = job.context_task_id().map(str::to_owned);
     }
     let base = std::mem::take(&mut opts.prompt);
-    opts.prompt = crate::prompts::task::assemble_with_task_state(&base, state);
+    opts.prompt = crate::ledger::context::assemble(&base, state);
     if let Some(logged) = opts.prompt_log.take() {
-        opts.prompt_log = Some(crate::prompts::task::assemble_with_task_state(
-            &logged, state,
-        ));
+        opts.prompt_log = Some(crate::ledger::context::assemble(&logged, state));
     }
 }
 

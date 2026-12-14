@@ -218,9 +218,8 @@ pub(super) fn initial_job_dir(
         if job.is_command_task() && job.local_command(data)?.is_some() {
             return Ok(base_dir.to_owned());
         }
-        if let Some(task_id) = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
-        {
-            return crate::repo_policy::prepare_task_worktree(base_dir, &task_id);
+        if let Some(task_id) = job.context_task_id() {
+            return crate::repo_policy::prepare_task_worktree(base_dir, task_id);
         }
     }
     Ok(base_dir.to_owned())

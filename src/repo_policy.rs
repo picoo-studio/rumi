@@ -5,12 +5,6 @@ pub(crate) fn task_branch(task_id: &str) -> String {
     format!("task/{task_id}")
 }
 
-pub(crate) fn task_id_from_state(state: Option<&str>) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(state?).ok()?;
-    let id = value["id"].as_str()?.trim();
-    (!id.is_empty()).then(|| id.to_string())
-}
-
 pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
     if task_id.is_empty()
         || !task_id
