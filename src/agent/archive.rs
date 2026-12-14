@@ -508,19 +508,15 @@ fn unescape_job_field(field: &str) -> String {
 
 fn clip_store(s: &str, n: usize) -> String {
     let mut out = String::new();
-    let mut truncated = false;
-    for ch in s.chars() {
-        if ch != '\n' && ch != '\t' && ch.is_control() {
-            continue;
-        }
-        if out.chars().count() >= n {
-            truncated = true;
+    let clean = s
+        .chars()
+        .filter(|&ch| matches!(ch, '\n' | '\t') || !ch.is_control());
+    for (index, ch) in clean.enumerate() {
+        if index == n {
+            out.push('…');
             break;
         }
         out.push(ch);
-    }
-    if truncated {
-        out.push('…');
     }
     out
 }
@@ -945,6 +941,13 @@ mod tests {
         assert_eq!(legacy.result, "ends\r\\");
         assert_eq!(legacy.parent, "");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn job_text_clipping_counts_only_retained_unicode_characters() {
+        assert_eq!(clip_store("中\u{0}\t文\r\n尾", 4), "中\t文\n…");
+        assert_eq!(clip_store("中\u{0}\t文\r\n\u{7f}", 4), "中\t文\n");
+        assert_eq!(clip_store("\r\u{0}", 0), "");
     }
 
     /// 落盘位置 `{data}/log/t/<file>` 往上三级就是限额端要用的 data 目录。
