@@ -68,7 +68,7 @@
 | 把配置配对（`permissions`／`rumi.key`／LLM／`prefer_hub`／`notify`／`runtime`／`aide`） | `docs/GETTING-STARTED.md` §三、配置示例 |
 | 跑不起来、报错对不上 | `docs/GETTING-STARTED.md` §二、§五 FAQ |
 | 弄清 `~/.rumi` 里都是什么、哪个能删、占了多大 | `docs/MAINTENANCE.md` |
-| 改代码 | 本文件 §开发 |
+| 改代码 | [开发入口](AGENTS.md) |
 
 ## 主要 CLI 子命令
 
@@ -86,17 +86,7 @@
 
 ## 开发
 
-源码按角色分区：`src/cli/`（子命令入口）、`src/hub/`（实时派发与执行协调）、`src/ledger/`（任务账本与执行批次记录）、`src/integrations/`（AIDE、Cron 等外围能力）、`src/client/`（TUI + runner）、`src/agent/`（agent、工具注册与权限）、`crates/rumi-core/`（线协议 + TCP 客户端）。
-
-明确的只读请求由 Hub 直达查询。Agent 提供模型和工具，不持有权威任务状态；Cron 定义、复盘与创建向导归集成层，到点仍交 Hub 调度。
-
-**从任务主线读代码**：`hub/dispatch.rs` 收请求（桌面与静默 CLI 的控制操作共用 `handle_workspace_request`）→ `hub/scheduler.rs` 恢复队列、选席与验收 → `hub/jobs.rs` 派单与收回执 → `ledger/task/record.rs` 定义卡与回执批次，`ledger/task/lifecycle.rs` 更新状态。批次以任务卡为准，不从 `log/jobs` 反推；队列只恢复待派单，已落盘的交付可继续验收，不重派。重启时若只有在途记录、没有可恢复的队列项，卡暂停等待人工核对。
-
-```sh
-cargo build             # 构建
-cargo test --workspace  # 全量测试
-cargo test --lib agent  # agent 模块测试
-```
+模块归属、状态权威和验证命令统一维护在 [AGENTS.md](AGENTS.md)。
 
 ## 版本
 

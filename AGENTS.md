@@ -1,0 +1,17 @@
+# Rumi 开发入口
+
+Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、帧编解码和 TCP 客户端。
+
+| 要改什么 | 从哪里读 |
+|---|---|
+| 客户端消息与派发路由 | `src/hub/dispatch.rs`；房间／静默 RPC 的工作区操作与本地工具请求看 `src/hub/dispatch/workspace.rs` |
+| 队列、执行、回执 | `src/hub/scheduler.rs`（队列与调度）→ `src/hub/jobs.rs`（执行与收口） |
+| 任务状态与持久化 | `src/ledger/task/record.rs`（模型）、`lifecycle.rs`（状态变更）、`store.rs`（读写）；人工验收和任务操作先看 Hub 调用链 |
+| 命令行、TUI、执行端 | `src/cli/`、`src/client/tui/`、`src/client/runner.rs` |
+| 模型、工具、提示词、外部能力 | `src/agent/`、`src/prompts/`、`src/integrations/` |
+
+**只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续验收，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；Cron 定义留在集成层，到点交由 Hub 调度普通任务。
+
+**验证从小到大。** `cargo test --locked --lib hub::dispatch::` 覆盖派发与工作区回归，测试在 `src/hub/dispatch/relay_record_tests.rs`。其他改动用相应模块过滤；跨模块或改协议时跑 `cargo test --locked --workspace`。CI 跑 `cargo build --locked` 和 `cargo check --locked --all-targets`。
+
+配置与使用见 [快速开始](docs/GETTING-STARTED.md)，持久数据与兼容边界见 [维护手册](docs/MAINTENANCE.md)。验证用临时数据目录，不碰真实 `~/.rumi`。
