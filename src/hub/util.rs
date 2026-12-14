@@ -136,12 +136,16 @@ pub(super) fn settled_hist(h: &Hist) -> bool {
 }
 
 pub(super) fn hist_line(h: &Hist) -> Option<Line> {
+    hist_line_with(h, str::to_owned)
+}
+
+pub(super) fn hist_line_with(h: &Hist, project: impl FnOnce(&str) -> String) -> Option<Line> {
     match h {
         Hist::Msg {
             from, text, tag, ..
         } if tag != rumi_core::protocol::TAG_SESSION_UPDATE => Some(Line {
             from: from.clone(),
-            text: text.clone(),
+            text: project(text),
         }),
         Hist::Prog {
             runner,
@@ -153,7 +157,7 @@ pub(super) fn hist_line(h: &Hist) -> Option<Line> {
             let text = turn.map_or(text.as_str(), |stats| stats.without_legacy_suffix(text));
             Some(Line {
                 from: format!("{runner}·assistant"),
-                text: text.to_string(),
+                text: project(text),
             })
         }
         _ => None,

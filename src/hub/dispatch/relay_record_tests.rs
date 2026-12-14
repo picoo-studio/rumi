@@ -475,7 +475,11 @@ async fn verify_room_mention_transport(rig: bool) {
                 };
                 *id = format!("chatter-{index}");
                 *from = "other".into();
-                *text = format!("无关房间消息 {index}");
+                *text = if index == 6 {
+                    "界".repeat(1_501)
+                } else {
+                    format!("无关房间消息 {index}")
+                };
                 hub.room.push_back(chatter);
             }
         }
@@ -499,7 +503,12 @@ async fn verify_room_mention_transport(rig: bool) {
             let recent = input["recent_room"].as_array().unwrap();
             assert_eq!(recent.len(), 6);
             assert_eq!(recent[0]["text"], "无关房间消息 2");
+            assert_eq!(recent[4]["text"], format!("{}…", "界".repeat(1_499)));
             assert_eq!(recent[5]["text"], "无关房间消息 7");
+            assert!(matches!(
+                hub.find_line("chatter-6"),
+                Some(Hist::Msg { text, .. }) if text == "界".repeat(1_501).as_str()
+            ));
         }
         assert_eq!(
             input["read_tools"],

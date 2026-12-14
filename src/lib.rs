@@ -144,17 +144,25 @@ fn prefix_clipping_keeps_the_full_character_budget_before_the_marker() {
 }
 
 pub(crate) fn clip_head(s: &str, max: usize) -> String {
-    if max == 0 || s.is_empty() {
+    if max == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max {
+    if s.len() <= max {
         return s.to_string();
     }
-    let keep = max - 1;
-    let mut out: String = s.chars().take(keep).collect();
-    out.push('…');
-    out
+    let mut chars = s.char_indices();
+    match chars.nth(max - 1) {
+        Some((end, _)) if chars.next().is_some() => format!("{}…", &s[..end]),
+        _ => s.to_owned(),
+    }
+}
+
+#[test]
+fn clip_head_counts_the_marker_only_when_truncating() {
+    assert_eq!(clip_head("界🙂", 2), "界🙂");
+    assert_eq!(clip_head("界🙂a", 2), "界…");
+    assert_eq!(clip_head("界🙂", 1), "…");
+    assert_eq!(clip_head("界🙂", 0), "");
 }
 
 pub(crate) fn clip_ends(s: &str, max: usize) -> String {

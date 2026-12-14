@@ -302,9 +302,7 @@ impl Inner {
 }
 
 fn context_line(item: &Hist) -> Option<Line> {
-    let mut line = hist_line(item)?;
-    line.text = crate::clip_head(&line.text, CONTEXT_LINE_CHARS);
-    Some(line)
+    hist_line_with(item, |text| crate::clip_head(text, CONTEXT_LINE_CHARS))
 }
 
 fn room_mention_outcome(
