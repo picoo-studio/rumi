@@ -36,6 +36,8 @@ use std::process::Command;
 use rumi_core::protocol::{sha_prefix_matches, ClientKind};
 use serde::{Deserialize, Serialize};
 
+use crate::device_state::source_head_sha;
+
 mod hub_config;
 pub(crate) use hub_config::{
     hub_candidates, is_loopback_host, load_preferred_hub, local_hub_token, rpc_target,
@@ -181,18 +183,6 @@ pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> boo
     let runtime = runtime_sha.trim();
     let target = target_sha.trim();
     !runtime.is_empty() && !target.is_empty() && sha_prefix_matches(runtime, target)
-}
-
-pub(crate) fn source_head_sha(cwd: &Path) -> Result<String, String> {
-    let output = run_capture(cwd, "git", &["rev-parse", "--verify", "HEAD"])?;
-    if !output.status.success() {
-        return Err(format!("读取源码提交失败：{}", output.status));
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if sha.is_empty() {
-        return Err("读取源码提交失败：HEAD 为空".into());
-    }
-    Ok(sha)
 }
 
 pub(crate) fn update_repo_candidate(cwd: &Path) -> PathBuf {

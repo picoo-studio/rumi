@@ -249,7 +249,7 @@ fn build_and_install(
     } else {
         let version = crate::device_state::release_version(&binary)?;
         let release_sha = crate::device_state::release_commit(&version)?;
-        let head = crate::client::device::source_head_sha(repo)?;
+        let head = crate::device_state::source_head_sha(repo)?;
         validate_install_commit(sha, &head, release_sha)?;
         (binary, None)
     };

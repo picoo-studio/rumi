@@ -242,6 +242,15 @@ pub(crate) fn registrations(data: &Path) -> Result<HashMap<u32, ProcessState>, S
     Ok(processes)
 }
 
+pub(crate) fn source_head_sha(repo: &Path) -> Result<String, String> {
+    let sha = capture(repo, "git", &["rev-parse", "--verify", "HEAD"])
+        .map_err(|error| format!("读取源码提交失败：{error}"))?;
+    if sha.is_empty() {
+        return Err("读取源码提交失败：HEAD 为空".into());
+    }
+    Ok(sha)
+}
+
 pub(crate) fn collect(data: &Path, cwd: &Path) -> DeploymentState {
     collect_at(data, &crate::client::device::resolved_update_repo(cwd))
 }
@@ -267,7 +276,7 @@ fn repository_head_and_dirty(
         }
     }
     // Keep reporting the two fields independently for unborn or unreadable worktrees.
-    let head = read_value(errors, capture(repo, "git", &["rev-parse", "HEAD"]));
+    let head = read_value(errors, source_head_sha(repo));
     let dirty = read_value(errors, capture(repo, "git", &["status", "--porcelain"]))
         .map(|text| !text.is_empty());
     (head, dirty)
@@ -434,11 +443,12 @@ mod tests {
         let repo = temp_dir("repo-status");
         capture(&repo, "git", &["init", "-q"]).unwrap();
         let mut errors = Vec::new();
+        let head_error = source_head_sha(&repo).unwrap_err();
         assert_eq!(
             repository_head_and_dirty(&repo, &mut errors),
             (None, Some(false))
         );
-        assert_eq!(errors.len(), 1);
+        assert_eq!(errors, [head_error]);
 
         capture(
             &repo,
@@ -456,6 +466,7 @@ mod tests {
         )
         .unwrap();
         let sha = capture(&repo, "git", &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(source_head_sha(&repo).unwrap(), sha);
         errors.clear();
         assert_eq!(
             repository_head_and_dirty(&repo, &mut errors),
