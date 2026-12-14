@@ -2,7 +2,6 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::process_util::is_executable_file;
@@ -103,19 +102,6 @@ fn run_checked_target(
     action(data, &repo, &sha, options)
 }
 
-fn git_common_dir(repo: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(repo)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!path.is_empty()).then_some(PathBuf::from(path))
-}
-
 fn cleanup_legacy_update_state(data: &Path, repo: &Path, common_dir: Option<PathBuf>) {
     let stale_files = [
         data.join("update-activate.json"),
@@ -132,7 +118,8 @@ fn cleanup_legacy_update_state(data: &Path, repo: &Path, common_dir: Option<Path
             )),
         }
     }
-    if let Some(storage) = common_dir.or_else(|| git_common_dir(repo)) {
+    let storage = common_dir.map_or_else(|| crate::repo_policy::absolute_common_dir(repo), Ok);
+    if let Ok(storage) = storage {
         for path in [
             storage.join("rumi-update.json"),
             storage.join("rumi-update.lock"),
@@ -146,6 +133,8 @@ fn cleanup_legacy_update_state(data: &Path, repo: &Path, common_dir: Option<Path
                 )),
             }
         }
+    } else if let Err(error) = storage {
+        crate::log_err_here(&format!("无法定位旧更新状态：{error}"));
     }
     let runtime = data.join("runtime");
     if let Ok(entries) = std::fs::read_dir(&runtime) {
@@ -295,6 +284,42 @@ fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_uses_the_exact_separate_git_metadata_path() {
+        use std::fs;
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-update-git-dir-{}",
+            rumi_core::protocol::nid()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let data = dir.join("data");
+        fs::create_dir(&data).unwrap();
+        let repo = dir.join("checkout");
+        let metadata = dir.join("admin ");
+        assert!(Command::new("git")
+            .args(["init", "-q", "--separate-git-dir"])
+            .arg(&metadata)
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let stale = metadata.join("rumi-update.json");
+        let sibling = dir.join("admin");
+        fs::create_dir(&sibling).unwrap();
+        let untouched = sibling.join("rumi-update.json");
+        fs::write(&stale, "old").unwrap();
+        fs::write(&untouched, "unrelated").unwrap();
+
+        super::cleanup_legacy_update_state(&data, &repo, None);
+
+        assert!(!stale.exists());
+        assert_eq!(fs::read_to_string(untouched).unwrap(), "unrelated");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn protected_deployment_rejects_update_and_worker_before_side_effects() {
         use std::fs;
