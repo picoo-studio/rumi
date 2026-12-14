@@ -273,18 +273,20 @@ pub(crate) fn sync_duties(data: &Path) {
 
 #[cfg(unix)]
 fn repository_root_for_duties() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok();
+    let has_duties = |repo: &PathBuf| {
+        repo.join(crate::prompts::duty::RUMI_DUTY_PATH).is_file()
+            && std::fs::read_to_string(repo.join("Cargo.toml"))
+                .is_ok_and(|manifest| manifest.lines().any(|line| line == "name = \"rumi\""))
+    };
     crate::client::device::primary_repo(Path::new(env!("CARGO_MANIFEST_DIR")))
         .ok()
-        .into_iter()
-        .chain(
-            cwd.as_deref()
-                .map(crate::client::device::resolved_update_repo),
-        )
-        .find(|repo| {
-            repo.join(crate::prompts::duty::RUMI_DUTY_PATH).is_file()
-                && std::fs::read_to_string(repo.join("Cargo.toml"))
-                    .is_ok_and(|manifest| manifest.lines().any(|line| line == "name = \"rumi\""))
+        .filter(has_duties)
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .as_deref()
+                .map(crate::client::device::resolved_update_repo)
+                .filter(has_duties)
         })
 }
 

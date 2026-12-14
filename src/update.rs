@@ -97,8 +97,8 @@ fn run_checked_target(
     {
         return Err("18787 本地 hub 受保护，已跳过".into());
     }
-    let repo = crate::client::device::primary_repo(cwd)?;
-    cleanup_legacy_update_state(data, &repo);
+    let (repo, common_dir) = crate::client::device::primary_repo_and_common_dir(cwd)?;
+    cleanup_legacy_update_state(data, &repo, common_dir);
     let sha = sha_query(&repo)?;
     if expected.is_some_and(|expected| expected != sha) {
         return Err("主线已变化".into());
@@ -119,7 +119,7 @@ fn git_common_dir(repo: &Path) -> Option<PathBuf> {
     (!path.is_empty()).then_some(PathBuf::from(path))
 }
 
-fn cleanup_legacy_update_state(data: &Path, repo: &Path) {
+fn cleanup_legacy_update_state(data: &Path, repo: &Path, common_dir: Option<PathBuf>) {
     let stale_files = [
         data.join("update-activate.json"),
         data.join("activation.lock"),
@@ -135,7 +135,7 @@ fn cleanup_legacy_update_state(data: &Path, repo: &Path) {
             )),
         }
     }
-    if let Some(storage) = git_common_dir(repo) {
+    if let Some(storage) = common_dir.or_else(|| git_common_dir(repo)) {
         for path in [
             storage.join("rumi-update.json"),
             storage.join("rumi-update.lock"),

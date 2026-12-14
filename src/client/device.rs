@@ -200,6 +200,38 @@ pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
 }
 
 pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
+    primary_repo_and_common_dir(cwd).map(|(repo, _)| repo)
+}
+
+pub(crate) fn primary_repo_and_common_dir(
+    cwd: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    // A standard common Git directory identifies the same root from any linked worktree.
+    if let Ok(output) = run_capture(
+        cwd,
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) {
+        if let Some(common) = output
+            .status
+            .success()
+            .then(|| std::str::from_utf8(&output.stdout).ok())
+            .flatten()
+            .and_then(|text| text.strip_suffix('\n'))
+            .map(Path::new)
+            .filter(|path| {
+                path.is_absolute() && path.file_name().is_some_and(|name| name == ".git")
+            })
+        {
+            if let Some(root) = common.parent() {
+                // Git directory overrides can resolve differently from the primary checkout.
+                let reusable = ["GIT_DIR", "GIT_COMMON_DIR"]
+                    .iter()
+                    .all(|name| std::env::var_os(name).is_none());
+                return Ok((root.to_path_buf(), reusable.then(|| common.to_path_buf())));
+            }
+        }
+    }
     let output = run_capture(cwd, "git", &["worktree", "list", "--porcelain"])?;
     if !output.status.success() {
         return Err("无法确定主仓目录".into());
@@ -209,7 +241,7 @@ pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
         .next()
         .and_then(|line| line.strip_prefix("worktree "))
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+        .map(|root| (PathBuf::from(root), None))
         .ok_or("无法确定主仓目录".into())
 }
 
@@ -1182,6 +1214,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    #[test]
+    fn primary_repo_matches_git_for_linked_and_relocated_worktrees() {
+        let dir = temp_dir("primary-root").canonicalize().unwrap();
+        let main = dir.join("main");
+        let linked = dir.join("linked");
+        let relocated = dir.join("relocated");
+        let metadata = dir.join("metadata");
+        let git = |cwd: &Path, args: &[&str]| {
+            let result = run_capture(cwd, "git", args).unwrap();
+            assert!(result.status.success(), "{:?}", result.stderr);
+            String::from_utf8(result.stdout).unwrap()
+        };
+        git(&dir, &["init", "-q", main.to_str().unwrap()]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            ],
+        );
+        git(&main, &["worktree", "add", "-qd", linked.to_str().unwrap()]);
+        assert_eq!(
+            primary_repo_and_common_dir(&linked).unwrap(),
+            (main.clone(), Some(main.join(".git")))
+        );
+
+        git(
+            &dir,
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                metadata.to_str().unwrap(),
+                relocated.to_str().unwrap(),
+            ],
+        );
+        let listing = git(&relocated, &["worktree", "list", "--porcelain"]);
+        let expected = listing
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("worktree ")
+            .unwrap();
+        assert_eq!(
+            primary_repo_and_common_dir(&relocated).unwrap(),
+            (PathBuf::from(expected), None)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
