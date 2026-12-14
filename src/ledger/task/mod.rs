@@ -24,6 +24,8 @@ mod dependency;
 pub(crate) use dependency::*;
 mod events;
 pub use events::*;
+mod ledger_receipt;
+pub(crate) use ledger_receipt::*;
 mod lifecycle;
 pub use lifecycle::*;
 mod projection;

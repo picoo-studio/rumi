@@ -264,7 +264,7 @@ impl Tool for Task {
                         "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
                             "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
                         "output":{"type":"object","additionalProperties":false,"required":["reference","subject"],
-                            "properties":{"reference":{"type":"string"},"subject":{"type":"string"}}}
+                            "properties":{"reference":{"type":"string","description":"目标卡状态交付用 ledger:卡号1,卡号2；验收写 ledger:卡号1=状态,卡号2=状态，覆盖每张目标卡。它们不是调度依赖。"},"subject":{"type":"string"}}}
                     }
                 },
                 "acceptance":{"type":"array","minItems":1,"items":{"type":"string"},"description":prompt::ACCEPTANCE},
@@ -1000,6 +1000,15 @@ fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
             "updated_ms": record.updated_ms
         }
     });
+    if let Some(targets) = record
+        .dispatch_spec
+        .as_ref()
+        .and_then(|spec| crate::ledger::task::ledger_targets(&spec.output.reference).ok().flatten())
+    {
+        let mut targets: Vec<_> = targets.into_iter().collect();
+        targets.sort_unstable();
+        reply["task"]["ledger_targets"] = json!(targets);
+    }
     let mut truncated = Vec::new();
     // Reserve space for the truncation metadata; prefer exact acceptance and gate fields.
     let mut remaining = (SHOW_MAX_BYTES - 256usize).saturating_sub(reply.to_string().len());
