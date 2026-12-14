@@ -129,8 +129,7 @@ impl PreparedContext {
 struct PendingCompact {
     conversation: Conversation,
     preparation: CompactionPreparation,
-    after_turns: Vec<HistoryTurn>,
-    after_offset: usize,
+    covered: Option<(String, u64)>,
     history_key: String,
 }
 
@@ -324,27 +323,21 @@ fn turns_from_hist(
         .collect()
 }
 
-pub(crate) fn turns_as_messages(
-    turns: &[HistoryTurn],
+fn prior_turns<'a>(
+    turns: &'a [HistoryTurn],
     asker: &str,
-    runner: &str,
     current_prompt: &str,
-) -> (Vec<HistoryTurn>, Vec<Message>) {
+) -> &'a [HistoryTurn] {
     let prompt = current_prompt.trim();
-    let mut selected: Vec<HistoryTurn> = turns.to_vec();
-    if let Some(last) = selected.last() {
-        if rumi_core::protocol::same_agent(&last.from, asker)
+    if let Some((last, prior)) = turns.split_last() {
+        if !prompt.is_empty()
+            && rumi_core::protocol::same_agent(&last.from, asker)
             && last.text.trim() == prompt
-            && !prompt.is_empty()
         {
-            selected.pop();
+            return prior;
         }
     }
-    let messages = selected
-        .iter()
-        .map(|turn| turn_message(turn, asker, runner))
-        .collect();
-    (selected, messages)
+    turns
 }
 
 fn turn_message(turn: &HistoryTurn, asker: &str, runner: &str) -> Message {
@@ -492,25 +485,15 @@ pub(crate) fn plan_context(
     overflowed: bool,
 ) -> PreparedContext {
     let started = Instant::now();
-    let (selected, raw_messages) = turns_as_messages(turns, asker, runner, current_prompt);
-    if selected.is_empty() {
-        let tokens = estimate_request(preamble, tools, &raw_messages, current_prompt);
-        return PreparedContext {
-            history: raw_messages,
-            pending: None,
-            history_messages: 0,
-            checkpoint_hit: false,
-            compacted: false,
-            checkpoint_updated: false,
-            tokens_before: tokens,
-            tokens_after: tokens,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        };
-    }
+    let selected = prior_turns(turns, asker, current_prompt);
+    let raw_messages: Vec<_> = selected
+        .iter()
+        .map(|turn| turn_message(turn, asker, runner))
+        .collect();
     let tokens_before = estimate_request(preamble, tools, &raw_messages, current_prompt);
     let under_budget = !overflowed && !settings.should_compact(tokens_before);
 
-    if under_budget {
+    if selected.is_empty() || under_budget {
         return PreparedContext {
             history: raw_messages,
             pending: None,
@@ -524,8 +507,8 @@ pub(crate) fn plan_context(
         };
     }
 
-    let (after_turns, after_messages, previous, checkpoint_hit) =
-        split_after_checkpoint(&selected, &raw_messages, checkpoint.as_ref());
+    let (after_start, previous) = checkpoint_prefix(selected, checkpoint.as_ref());
+    let checkpoint_hit = previous.is_some();
 
     let mut conversation = Conversation::new();
     if let Some(state) = previous.as_ref() {
@@ -533,8 +516,7 @@ pub(crate) fn plan_context(
             conversation.push(Entry::new(Message::user(text)).by(summary_author()));
         }
     }
-    let after_offset = conversation.messages().len();
-    conversation.extend(after_messages);
+    conversation.extend(raw_messages.into_iter().skip(after_start));
 
     let seeded_history = messages_of(&conversation);
     let tokens_seeded = estimate_request(preamble, tools, &seeded_history, current_prompt);
@@ -557,13 +539,18 @@ pub(crate) fn plan_context(
     if let Some(preparation) =
         prepare_compaction(&conversation, settings.keep_recent_tokens, overflowed)
     {
+        let covered = preparation
+            .to_summarize
+            .len()
+            .checked_sub(1)
+            .and_then(|index| selected[after_start..].get(index))
+            .map(|turn| (turn.id.clone(), turn.ts));
         return PreparedContext {
             history: seeded_history,
             pending: Some(PendingCompact {
                 conversation,
                 preparation,
-                after_turns,
-                after_offset,
+                covered,
                 history_key: history_key.to_string(),
             }),
             history_messages: selected.len(),
@@ -589,32 +576,25 @@ pub(crate) fn plan_context(
     }
 }
 
-fn split_after_checkpoint(
+fn checkpoint_prefix(
     turns: &[HistoryTurn],
-    messages: &[Message],
     checkpoint: Option<&Checkpoint>,
-) -> (Vec<HistoryTurn>, Vec<Message>, Option<SummaryState>, bool) {
+) -> (usize, Option<SummaryState>) {
     let Some(checkpoint) = checkpoint.filter(|item| !item.summary.trim().is_empty()) else {
-        return (turns.to_vec(), messages.to_vec(), None, false);
+        return (0, None);
     };
     if let Some(index) = turns
         .iter()
         .position(|turn| turn.id == checkpoint.covered_id)
     {
-        let next = index + 1;
         let state = SummaryState {
             summary: checkpoint.summary.clone(),
             read_files: Vec::new(),
             modified_files: Vec::new(),
         };
-        return (
-            turns[next..].to_vec(),
-            messages[next..].to_vec(),
-            Some(state),
-            true,
-        );
+        return (index + 1, Some(state));
     }
-    (turns.to_vec(), messages.to_vec(), None, false)
+    (0, None)
 }
 
 fn messages_of(conversation: &Conversation) -> Vec<Message> {
@@ -756,13 +736,13 @@ fn apply_compact(
     prepared.history = messages_of(&pending.conversation);
     prepared.compacted = true;
     prepared.tokens_after = estimate_tokens_of_history(&prepared.history);
-    if let Some(cursor) = covered_cursor(&pending) {
+    if let Some((covered_id, covered_ts)) = pending.covered {
         if let Some(dir) = checkpoint_dir {
             let checkpoint = Checkpoint {
                 version: CHECKPOINT_VERSION,
                 history_key: pending.history_key.clone(),
-                covered_id: cursor.id,
-                covered_ts: cursor.ts,
+                covered_id,
+                covered_ts,
                 summary: merged,
                 updated_at_ms: now_ms(),
             };
@@ -780,26 +760,6 @@ fn estimate_tokens_of_history(history: &[Message]) -> u64 {
         .iter()
         .map(message_tokens)
         .fold(0, u64::saturating_add)
-}
-
-fn covered_cursor(pending: &PendingCompact) -> Option<HistoryTurn> {
-    let last = pending.preparation.to_summarize.last()?;
-    let messages = pending.conversation.messages();
-    // After apply_summary the original Arcs in to_summarize may no longer be in the conversation.
-    // Map by position recorded before apply: to_summarize were the raw after-checkpoint messages
-    // following the optional summary prefix.
-    let start = pending.after_offset;
-    // Find last to_summarize among the pre-apply after messages by walking after_turns length.
-    // We stored after_turns aligned with messages after after_offset *before* apply; use the
-    // count of to_summarize items that originated there.
-    let count = pending.preparation.to_summarize.len();
-    if count == 0 {
-        return None;
-    }
-    pending.after_turns.get(count - 1).cloned().or_else(|| {
-        let _ = (last, messages, start);
-        None
-    })
 }
 
 pub(crate) fn is_context_overflow(error: &str) -> bool {
@@ -847,6 +807,87 @@ pub(crate) fn log_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_up_replay_preserves_history_and_checkpoint_boundary() {
+        let turns = [
+            ("old", "runner", "初步排查完了。"),
+            ("ask", "user", "这个，你跟进结束了么？"),
+            ("reply", "runner", "还要确认权限。"),
+            ("recent", "user", "权限已经确认。"),
+            ("current", "user", "那上一项还需要我拍板吗？"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, from, text))| HistoryTurn {
+            id: id.into(),
+            ts: index as u64,
+            from: from.into(),
+            text: text.into(),
+        })
+        .collect::<Vec<_>>();
+        let settings = MemorySettings {
+            context_window_tokens: 4096,
+            reserve_tokens: 512,
+            keep_recent_tokens: 1,
+            compact_at_tokens: 0,
+        };
+        let checkpoint = Checkpoint {
+            version: CHECKPOINT_VERSION,
+            history_key: "room".into(),
+            covered_id: "old".into(),
+            covered_ts: 0,
+            summary: "已完成初步排查。".into(),
+            updated_at_ms: 10,
+        };
+        let plan = |settings| {
+            plan_context(
+                settings,
+                "",
+                "",
+                &turns,
+                &turns[4].text,
+                "user",
+                "runner",
+                "room",
+                Some(checkpoint.clone()),
+                false,
+            )
+        };
+        let raw = plan(settings);
+        assert!(!raw.needs_compaction());
+        assert_eq!(
+            raw.history,
+            [
+                Message::assistant("初步排查完了。"),
+                Message::user("这个，你跟进结束了么？"),
+                Message::assistant("还要确认权限。"),
+                Message::user("权限已经确认。"),
+            ]
+        );
+
+        let mut compacted = plan(MemorySettings {
+            compact_at_tokens: 1,
+            ..settings
+        });
+        assert!(compacted.checkpoint_hit);
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-replay-checkpoint-{}",
+            rumi_core::protocol::nid()
+        ));
+        assert!(apply_compact(
+            &mut compacted,
+            "已跟进，仍待确认权限。".into(),
+            None,
+            Some(&dir),
+        ));
+        let saved = load_checkpoint(&dir, "room").unwrap();
+        std::fs::remove_file(checkpoint_path(&dir, "room")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!((saved.covered_id.as_str(), saved.covered_ts), ("reply", 2));
+        assert_eq!(compacted.history.len(), 2);
+        assert_eq!(message_text(&compacted.history[1]), "权限已经确认。");
+    }
 
     #[test]
     fn history_replay_decodes_only_the_selected_scope() {
