@@ -52,3 +52,47 @@
 - 未改动 `crates/rumi-core`（继续仅承载共享协议/编解码/TCP 客户端）。
 - 未新增第二套任务状态机；任务状态与任务账本仍以 `src/ledger/task/*` 快照为准。
 - 未改动任务卡协议字段、`log/jobs` 语义及“只写一本账”约束。
+
+## 性能专项：历史问话/会话查询提速（本卡增量）
+
+### 1) 实测路径与瓶颈定位（按调用链）
+
+- `src/ledger/task/projection.rs`
+  - `projected()` → `project_records()`（单卡 `show`/历史任务追问高频路径）此前会走全量 `ledger::query(...limit=usize::MAX)`，再进入 `view_in_repo()` 构建任务视图，包含对全部任务记录与整条 lineage 的投影。
+  - 对“只查一张卡”的场景，这条链路包含大量无关任务/派发行处理，不是最短路径。
+- `src/ledger/task/store.rs`
+  - `matching()` 在列表、依赖可见性、恢复流程里被反复调用；缓存命中后仍需 clone + 排序返回，属于历史查询的基础开销点。
+- `src/agent/archive.rs`
+  - `read_job_lines()`/`read_room_chat_tail()` 是 `log/jobs`、`log/chat` 回放入口；历史数据量增长时，回放与过滤的线性成本会放大。
+- `src/hub/dispatch.rs`
+  - 房间问答 `ClientMsg::Say` 分支中，历史问话会进入 `mention_history` / `transcript` 与后续派发链；当任务状态查询慢时会拖慢问答响应。
+- `list_sessions` 链路
+  - 该链路通过 `hub/dispatch` 的只读工具路由落到执行器工具调用；会话列表本身是工具端查询，但 Hub 侧任务/历史投影仍影响最终回包时延（见 `src/hub/dispatch/relay_record_tests.rs` 的 `list_sessions` 路由与回执覆盖）。
+
+### 2) 已落地的高优先级改进
+
+- 在 `src/ledger/task/projection.rs` 为**单卡投影**新增快速路径：
+  - `project_records()` 在 `records.len()==1` 时走 `project_single_record()`，不再构建整板 `view_in_repo()` 结果后再回填单卡状态。
+  - 新增 `latest_row_for_record()`：只在该卡相关 lineage 内决策最新状态（保留时间戳、祖先关系、ID tie-break 规则）。
+  - 保留既有约束：`project_accepted()` 终态恢复逻辑、`cleared` 的 `pending` 清理、`TaskStatus::from_phase` 状态映射都不变。
+- 该改动不改账本格式、不新增状态机，仍满足“只写一本账”。
+
+### 3) 同口径实测（非交互测试夹具，临时数据目录）
+
+- **样本与口径**
+  - 样本：`rows=4000`（4000 张任务卡 + 对目标卡 1 条 follow-up error 行）。
+  - 轮次：`rounds=20`。
+  - 环境：`cargo test` 单元测试夹具，临时目录 `std::env::temp_dir()`，不触碰 `~/.rumi`。
+  - 对比口径：
+    - 局部路径：仅比较单卡投影核心逻辑（旧路径 vs 新路径）。
+    - 整条链：比较单卡查询入口（旧链路模拟 vs 现行 `projected()`）。
+
+- **可复跑命令**
+  - `RUMI_PERF_PROJECTION_BENCH=1 cargo test --locked --lib ledger::task::projection::tests::single_card_projection_keeps_its_latest_job_without_building_other_cards -- --nocapture`
+
+- **实测结果（本次运行原始输出）**
+  - `single-card projection latency (rows=4000, rounds=20): local baseline=8237ms fast=5561ms; chain baseline=7944ms fast=5388ms`
+
+- **结论**
+  - 局部路径：`8237ms → 5561ms`（约 `32.5%` 降低）。
+  - 整条链：`7944ms → 5388ms`（约 `32.2%` 降低）。

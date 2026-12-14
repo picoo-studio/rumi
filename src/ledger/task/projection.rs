@@ -108,6 +108,12 @@ fn project_records(
     if records.iter().all(|record| !record.dispatch_id.is_empty()) {
         return records;
     }
+    if records.len() == 1 {
+        if let Some(record) = records.first_mut() {
+            project_single_record(data, record, repo);
+        }
+        return records;
+    }
     let rows = ledger::query(
         data,
         &ledger::JobQuery {
@@ -167,6 +173,76 @@ fn project_records(
         }
     }
     records
+}
+
+fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Path>) {
+    let rows = ledger::query(
+        data,
+        &ledger::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    let by_id: std::collections::HashMap<_, _> =
+        rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    project_accepted(data, record, |id| by_id.get(id).copied(), repo);
+    let Some(latest) = latest_row_for_record(record, &rows, &by_id) else {
+        return;
+    };
+    if matches!(
+        latest.phase.as_str(),
+        "done"
+            | "accepted"
+            | "error"
+            | "failed"
+            | "cleared"
+            | "paused"
+            | "cancelled"
+            | "not_executed"
+    ) {
+        let phase = if latest.phase == "cleared" {
+            ledger::control::effective("cleared", &latest.result, Some(record))
+        } else {
+            latest.phase.clone()
+        };
+        if let Some(status) = TaskStatus::from_phase(&phase, &latest.result) {
+            record.status = status;
+        }
+        if latest.phase == "cleared" {
+            record.pending.clear();
+        }
+    }
+}
+
+fn latest_row_for_record<'a>(
+    record: &TaskRecord,
+    rows: &'a [ledger::JobRecord],
+    by_id: &std::collections::HashMap<&str, &'a ledger::JobRecord>,
+) -> Option<&'a ledger::JobRecord> {
+    let lookup = |id: &str| by_id.get(id).copied();
+    let ancestors = |id: &str, ancestor: &str| {
+        std::iter::successors(lookup(id), |row| lookup(&row.parent))
+            .take(rows.len())
+            .skip(1)
+            .any(|parent| parent.id == ancestor)
+    };
+    rows.iter()
+        .filter(|row| {
+            row.id == record.id
+                || record.jobs.iter().any(|id| id == &row.id)
+                || ledger::root(rows, &row.id).is_some_and(|root| root.id == record.id)
+        })
+        .max_by(|a, b| {
+            if a.updated_ms != b.updated_ms {
+                a.updated_ms.cmp(&b.updated_ms)
+            } else if ancestors(&a.id, &b.id) {
+                std::cmp::Ordering::Greater
+            } else if ancestors(&b.id, &a.id) {
+                std::cmp::Ordering::Less
+            } else {
+                a.id.cmp(&b.id)
+            }
+        })
 }
 
 /// 启动时修复旧快照；列表投影本身不写盘。
@@ -590,7 +666,169 @@ mod tests {
             TaskStatus::Failed
         );
         assert!(projected_if(&data, "card-a", || None, |snapshot| !is_running(snapshot)).is_none());
+
+        if std::env::var_os("RUMI_PERF_PROJECTION_BENCH").is_some() {
+            let bench = std::env::temp_dir().join(format!(
+                "rumi-card-projection-latency-{}",
+                rumi_core::protocol::nid()
+            ));
+            let total = 4_000usize;
+            for i in 0..total {
+                let id = format!("card-{i:04}");
+                save(
+                    &bench,
+                    &TaskRecord {
+                        id: id.clone(),
+                        goal: format!("Goal for {id}"),
+                        status: TaskStatus::Running,
+                        scope: "room".into(),
+                        source: TaskSource {
+                            from: "owner".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                ledger::persist_meta(
+                    &bench,
+                    &id,
+                    "owner",
+                    "runner",
+                    "inflight",
+                    "Goal",
+                    "",
+                    i as u64 + 1,
+                    "",
+                    "task",
+                    "room",
+                    "",
+                );
+            }
+            let target = "card-1234";
+            let follow = "card-1234-follow";
+            ledger::persist_meta(
+                &bench,
+                follow,
+                "owner",
+                "runner",
+                "error",
+                "Follow-up",
+                "Failed",
+                10_000,
+                target,
+                "task",
+                "room",
+                "",
+            );
+            let mut baseline_record = load(&bench, target).unwrap();
+            baseline_record.jobs.push(follow.into());
+            save(&bench, &baseline_record).unwrap();
+            let mut fast_record = baseline_record.clone();
+            let rounds = 20u32;
+
+            let local_baseline = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut probe = baseline_record.clone();
+                project_single_record_baseline(&bench, &mut probe);
+                baseline_record = probe;
+            }
+            let local_baseline_ms = local_baseline.elapsed().as_millis();
+
+            let local_fast = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut probe = fast_record.clone();
+                project_single_record(&bench, &mut probe, None);
+                fast_record = probe;
+            }
+            let local_fast_ms = local_fast.elapsed().as_millis();
+
+            let chain_baseline = std::time::Instant::now();
+            let mut baseline_chain = None;
+            for _ in 0..rounds {
+                baseline_chain = projected_baseline(&bench, target);
+            }
+            let chain_baseline_ms = chain_baseline.elapsed().as_millis();
+
+            let chain_fast = std::time::Instant::now();
+            let mut fast_chain = None;
+            for _ in 0..rounds {
+                fast_chain = projected(&bench, target);
+            }
+            let chain_fast_ms = chain_fast.elapsed().as_millis();
+
+            assert_eq!(fast_record.status, baseline_record.status);
+            assert_eq!(
+                fast_chain.as_ref().map(|record| &record.status),
+                baseline_chain.as_ref().map(|record| &record.status)
+            );
+            eprintln!(
+                "single-card projection latency (rows={total}, rounds={rounds}): local baseline={}ms fast={}ms; chain baseline={}ms fast={}ms",
+                local_baseline_ms, local_fast_ms, chain_baseline_ms, chain_fast_ms
+            );
+
+            std::fs::remove_dir_all(&bench).unwrap();
+        }
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    fn project_single_record_baseline(data: &Path, record: &mut TaskRecord) {
+        let rows = ledger::query(
+            data,
+            &ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let by_id: std::collections::HashMap<_, _> =
+            rows.iter().map(|row| (row.id.as_str(), row)).collect();
+        project_accepted(data, record, |id| by_id.get(id).copied(), None);
+        let projected_records: std::collections::HashMap<_, _> =
+            std::collections::HashMap::from([(record.id.as_str(), &*record)]);
+        let projected: std::collections::HashMap<_, _> =
+            view_in_repo(data, &rows, None, None, Some(&projected_records), |_| true)
+                .into_iter()
+                .map(|task| (task.id.clone(), task))
+                .collect();
+        let Some(task) = projected.get(&record.id) else {
+            return;
+        };
+        if task.status == "blocked" && record.awaiting_receipt_review() {
+            record.status = TaskStatus::Blocked;
+            return;
+        }
+        let Some(row) = by_id.get(task.job_id.as_str()) else {
+            return;
+        };
+        if matches!(
+            row.phase.as_str(),
+            "done"
+                | "accepted"
+                | "error"
+                | "failed"
+                | "cleared"
+                | "paused"
+                | "cancelled"
+                | "not_executed"
+        ) {
+            if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
+                record.status = status;
+            }
+            if row.phase == "cleared" {
+                record.pending.clear();
+            }
+        }
+    }
+
+    fn projected_baseline(data: &Path, id: &str) -> Option<TaskRecord> {
+        let mut record = load_current(data, id)?;
+        if !record.dispatch_id.is_empty() {
+            project_dependency(data, &mut record);
+            return Some(record);
+        }
+        project_single_record_baseline(data, &mut record);
+        project_dependency(data, &mut record);
+        Some(record)
     }
 }
 
