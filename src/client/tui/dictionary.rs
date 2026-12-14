@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::presentation::glossary::{
     entry_from_note, eq_ignore_case, note_hint, parse_entries, starts_with_ignore_case,
-    strip_term_brackets, DictEntry, ENTRY_EXT,
+    strip_term_brackets, DictEntry, GlossaryIndex, ENTRY_EXT,
 };
 
 pub(super) use crate::presentation::glossary::ENTRY_PREFIX;
@@ -59,7 +59,7 @@ pub(super) const HASH_PREFIXES: &[&str] = &["R-", "P-", "A-"];
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Dictionary {
-    entries: Vec<DictEntry>,
+    glossary: GlossaryIndex,
     /// 表格缓存：路径、mtime、解析结果。
     table: Option<(PathBuf, Option<SystemTime>, Vec<DictEntry>)>,
     /// 词条篇缓存：目录签名与解析结果。
@@ -81,7 +81,7 @@ impl Dictionary {
     pub(super) fn fingerprint(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.entries.hash(&mut hasher);
+        self.glossary.entries().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -89,7 +89,8 @@ impl Dictionary {
     /// 顺序不在这里定——补全要按笔记 mtime 排，见 `completion::hash_hits`。
     /// 词条时间按 `R-<词条>.md` 从笔记签名回查；表行没有对应篇，一律 `None`。
     pub(super) fn entry_completions(&self, typed: &str) -> Vec<Completion<'_>> {
-        self.entries
+        self.glossary
+            .entries()
             .iter()
             .filter(|entry| {
                 !entry.term.is_empty()
@@ -136,7 +137,8 @@ impl Dictionary {
 
     pub(super) fn lookup(&self, name: &str) -> Option<&DictEntry> {
         let name = strip_term_brackets(name);
-        self.entries
+        self.glossary
+            .entries()
             .iter()
             .find(|entry| eq_ignore_case(&entry.term, name))
     }
@@ -185,7 +187,7 @@ impl Dictionary {
 
     /// 从 `at` 起最长匹配。纯 ASCII 词条要求前后是词边界。
     pub(super) fn match_at(&self, text: &str, at: usize) -> Option<(usize, &DictEntry)> {
-        crate::presentation::glossary::match_at(&self.entries, text, at)
+        self.glossary.match_at(text, at)
     }
 
     /// `note_names`：笔记内引用开关（`notes.inline_links`）开着才扫全量篇名——
@@ -286,30 +288,8 @@ impl Dictionary {
         if let Some((_, _, entries)) = &self.table {
             all.extend(entries.iter().cloned());
         }
-        self.entries = finish_entries(all);
+        self.glossary = GlossaryIndex::new(all);
     }
-}
-
-/// 排序：长词条优先（最长匹配靠它），同长度按名字；同名（忽略大小写）只留先到的那个，
-/// 词条篇排在表行前面，所以篇里的定义赢。
-fn finish_entries(mut entries: Vec<DictEntry>) -> Vec<DictEntry> {
-    entries.sort_by(|a, b| {
-        b.term
-            .chars()
-            .count()
-            .cmp(&a.term.chars().count())
-            .then_with(|| a.term.cmp(&b.term))
-    });
-    let mut seen: Vec<String> = Vec::new();
-    entries.retain(|entry| {
-        let key = entry.term.to_lowercase();
-        if seen.contains(&key) {
-            return false;
-        }
-        seen.push(key);
-        true
-    });
-    entries
 }
 
 fn scan_entry_files(dir: &Path) -> NoteSign {
@@ -494,8 +474,9 @@ mod tests {
             0,
         );
         let dict = refreshed(&dir);
-        assert_eq!(dict.entries.len(), 1, "只有 entry: true 的 R- 篇入典");
-        assert_eq!(dict.entries[0].term, "规则甲");
+        let entries = dict.glossary.entries();
+        assert_eq!(entries.len(), 1, "只有 entry: true 的 R- 篇入典");
+        assert_eq!(entries[0].term, "规则甲");
         assert!(dict.match_at("P-一件事", 0).is_none(), "P- 篇不进 match_at");
         assert!(
             dict.match_at("A-一次记录", 0).is_none(),

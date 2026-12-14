@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::links::{parse_link, DictLink};
@@ -301,26 +302,90 @@ pub(crate) fn hash_term_start(text: &str, at: usize) -> Option<usize> {
     Some(at + 1)
 }
 
-pub(crate) fn match_at<'a>(
-    entries: &'a [DictEntry],
-    text: &str,
-    at: usize,
-) -> Option<(usize, &'a DictEntry)> {
-    if at >= text.len() || !text.is_char_boundary(at) {
-        return None;
-    }
-    for entry in entries {
-        if entry.term.is_empty() {
-            continue;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GlossaryIndex {
+    entries: Vec<DictEntry>,
+    by_first: HashMap<char, Vec<usize>>,
+}
+
+impl GlossaryIndex {
+    pub(crate) fn new(mut entries: Vec<DictEntry>) -> Self {
+        entries.sort_by(|a, b| {
+            b.term
+                .chars()
+                .count()
+                .cmp(&a.term.chars().count())
+                .then_with(|| a.term.cmp(&b.term))
+        });
+        let mut seen = HashSet::new();
+        entries.retain(|entry| seen.insert(entry.term.to_lowercase()));
+        let mut by_first: HashMap<char, Vec<usize>> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(first) = folded_first(&entry.term) {
+                by_first.entry(first).or_default().push(index);
+            }
         }
-        let Some(consumed) = starts_with_ignore_case(&text[at..], &entry.term) else {
-            continue;
+        Self { entries, by_first }
+    }
+
+    pub(crate) fn entries(&self) -> &[DictEntry] {
+        &self.entries
+    }
+
+    pub(crate) fn match_at(&self, text: &str, at: usize) -> Option<(usize, &DictEntry)> {
+        let tail = text.get(at..)?;
+        for &index in self.by_first.get(&folded_first(tail)?)? {
+            let entry = &self.entries[index];
+            let Some(consumed) = starts_with_ignore_case(tail, &entry.term) else {
+                continue;
+            };
+            let end = at + consumed;
+            if is_ascii_term(&entry.term) && (!ascii_lead(text, at) || !ascii_trail(text, end)) {
+                continue;
+            }
+            return Some((end, entry));
+        }
+        None
+    }
+}
+
+fn folded_first(text: &str) -> Option<char> {
+    text.chars().next()?.to_lowercase().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_terms_keep_longest_match_and_existing_case_and_boundary_rules() {
+        let glossary = GlossaryIndex::new(
+            ["Rumi", "Rumi Tool", "工作", "工作区", "İş", "is", "k"]
+                .into_iter()
+                .map(|term| DictEntry {
+                    term: term.into(),
+                    definition: String::new(),
+                    source: String::new(),
+                    registered: String::new(),
+                    link: None,
+                })
+                .collect(),
+        );
+        let matched = |text, at| {
+            glossary
+                .match_at(text, at)
+                .map(|(end, entry)| (end, entry.term.as_str()))
         };
-        let end = at + consumed;
-        if is_ascii_term(&entry.term) && (!ascii_lead(text, at) || !ascii_trail(text, end)) {
-            continue;
-        }
-        return Some((end, entry));
+        assert_eq!(
+            matched("用 RUMI TOOL。", "用 ".len()),
+            Some((13, "Rumi Tool"))
+        );
+        assert_eq!(matched("新工作区", "新".len()), Some((12, "工作区")));
+        assert_eq!(matched("rumi_task", 0), None);
+        assert_eq!(matched("xRumi", 1), None);
+        assert_eq!(matched("İŞ。", 0), Some((4, "İş")));
+        assert_eq!(matched("iş。", 0), None);
+        assert_eq!(matched("K.", 0), Some((3, "k")));
+        assert_eq!(matched("工作区", 1), None);
     }
-    None
 }
