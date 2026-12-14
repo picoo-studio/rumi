@@ -324,6 +324,11 @@ impl AideCommand {
         };
         let result = action.run_in_session(data, workspace).await?;
         let id = || field(&result, "session_id");
+        let json_receipt = |title| {
+            let json = serde_json::to_string_pretty(&result)
+                .map_err(|error| format!("AIDE 回执无法显示：{error}"))?;
+            Ok(format!("**{title}**\n\n```json\n{json}\n```"))
+        };
         match self {
             Self::List => render_aide(&result),
             Self::Create => Ok(format!("AIDE 已创建会话 {}", id()?)),
@@ -333,8 +338,10 @@ impl AideCommand {
             )),
             Self::Answer => Ok(format!("AIDE {} 已受理回答。", id()?)),
             Self::Stop => Ok(format!("AIDE {} 已受理停止请求。", id()?)),
-            _ => serde_json::to_string_pretty(&result)
-                .map_err(|error| format!("AIDE 回执无法显示：{error}")),
+            Self::Get => json_receipt("AIDE 会话状态"),
+            Self::History => json_receipt("AIDE 会话历史"),
+            Self::Upload => json_receipt("AIDE 附件上传回执"),
+            Self::Help | Self::Invalid => unreachable!("帮助和无效命令不会执行 AIDE 操作"),
         }
     }
 }
@@ -752,6 +759,18 @@ mod tests {
                     .unwrap()
                     .unwrap_or_else(|error| panic!("{command}: {error}"));
             assert!(receipt.contains(expected), "{command}: {receipt}");
+            if let Some(title) = match command.split_whitespace().nth(2) {
+                Some("get") => Some("AIDE 会话状态"),
+                Some("history") => Some("AIDE 会话历史"),
+                Some("upload") => Some("AIDE 附件上传回执"),
+                _ => None,
+            } {
+                let json = receipt
+                    .strip_prefix(&format!("**{title}**\n\n```json\n"))
+                    .and_then(|body| body.strip_suffix("\n```"))
+                    .expect("回执使用有标题的 JSON 代码块");
+                assert!(serde_json::from_str::<Value>(json).unwrap().is_object());
+            }
         }
         let stop = "!rumi aide stop SES_123456";
         assert!(run(stop, owner).await.unwrap_err().contains("未确认送达"));

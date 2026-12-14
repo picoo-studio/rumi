@@ -2083,6 +2083,79 @@ mod tests {
     }
 
     #[test]
+    fn hub_command_renders_status_and_usage_in_the_transcript() {
+        let mut ui = ui();
+        super::super::commands::handle_cmd(&mut ui, "/hub", None, &mut None);
+        let transcript = layout(&ui, 100);
+        let lines = transcript.blocks.iter().flat_map(|block| &block.body.lines);
+        let headings = lines
+            .clone()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>();
+        assert!(headings.contains(&"Hub 状态"));
+        assert!(headings.contains(&"Hub 用法"));
+        let rendered = lines
+            .map(|line| super::super::markdown::line_plain(&line.spans))
+            .collect::<Vec<_>>();
+        for expected in [
+            "候选链：0 跳",
+            "尚无 Tailscale 快照",
+            "端口通不等于鉴权通过",
+        ] {
+            assert!(
+                rendered.iter().any(|row| row.contains(expected)),
+                "{rendered:?}"
+            );
+        }
+        let usage = rendered
+            .iter()
+            .position(|row| row.contains("Hub 用法"))
+            .unwrap();
+        let switches = rendered[usage + 1..]
+            .iter()
+            .filter(|row| row.contains("• ") && row.contains("/hub"))
+            .collect::<Vec<_>>();
+        assert_eq!(switches.len(), 2, "{rendered:?}");
+        assert!(switches[0].contains("查看当前 Hub"));
+        assert!(switches[1].contains("/hub <host[:port]>"));
+        assert!(rendered.iter().all(|row| !row.contains('`')));
+    }
+
+    #[test]
+    fn cron_new_renders_a_confirmation_with_separate_actions() {
+        let mut ui = ui();
+        for command in ["/cron new 每天 3 点 检查备份", "/cron 默认"] {
+            super::super::commands::handle_cmd(&mut ui, command, None, &mut None);
+        }
+        let rendered = layout(&ui, 100)
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.body))
+            .collect::<Vec<_>>();
+        let actions = rendered
+            .iter()
+            .position(|row| row.contains("下一步"))
+            .unwrap();
+        for (section, expected) in [
+            (&rendered[..actions], "• 计划："),
+            (&rendered[..actions], "• 验收："),
+            (&rendered[actions..], "确认"),
+            (&rendered[actions..], "改一下"),
+            (&rendered[actions..], "取消"),
+        ] {
+            assert!(
+                section
+                    .iter()
+                    .any(|row| row.contains("• ") && row.contains(expected)),
+                "{rendered:?}"
+            );
+        }
+        assert!(rendered.iter().all(|row| !row.contains('`')));
+    }
+
+    #[test]
     fn aide_chat_shows_readable_reply_and_receipt_without_showing_other_dms() {
         use super::super::{commands, net_apply};
         use rumi_core::protocol::{ClientMsg, TAG_AIDE_CHAT};
@@ -2134,7 +2207,7 @@ mod tests {
                 runner: RUMI.into(),
                 to: Some(RUMI.into()),
                 phase: Phase::Done,
-                text: "AIDE receipt probe".into(),
+                text: "**AIDE 会话历史**\n\n```json\n{\n  \"page\": 2,\n  \"text\": \"**原文**\"\n}\n```".into(),
                 ts: TS + 1,
                 gateway_diag: None,
                 details: None,
@@ -2151,7 +2224,10 @@ mod tests {
         assert!(rendered.contains("AIDE 回复 · SES_123456"));
         assert!(rendered.contains("@reviewer please check"));
         assert!(!rendered.contains("/aide send"));
-        assert!(rendered.contains("AIDE receipt probe"));
+        assert!(rendered.contains("AIDE 会话历史"));
+        assert!(rendered.lines().any(|row| row.contains("  \"page\": 2,")));
+        assert!(rendered.contains("\"text\": \"**原文**\""));
+        assert!(!rendered.contains("```"));
         assert!(!rendered.contains("hidden-dm"));
     }
 

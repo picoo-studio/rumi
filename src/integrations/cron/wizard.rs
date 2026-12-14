@@ -180,12 +180,25 @@ impl Wizard {
             &self.machine
         };
         format!(
-            "新建定时任务：{}\n计划：{}（Asia/Shanghai）  机器：{}\n做什么：{}\n失败：通知并标红，连续 3 次自动暂停{}\n验收：{}\n回「确认」创建 · 「改一下 …」修改 · 「取消」",
-            self.name(),
+            "**新建定时任务：{}**\n\n\
+             - 计划：{}（Asia/Shanghai）\n\
+             - 机器：{}\n\
+             - 做什么：{}\n\
+             - 失败：通知并标红，连续 3 次自动暂停{}\n\
+             - 验收：{}\n\n\
+             **下一步**\n\n\
+             - 回复 `确认`：创建\n\
+             - 回复 `改一下 …`：修改\n\
+             - 回复 `取消`：不创建",
+            self.name().replace('\n', " "),
             cron_expr::human(&self.expr),
             machine,
-            self.goal,
-            if self.dry_run { "  模式：试跑" } else { "" },
+            self.goal.replace('\n', "\n  "),
+            if self.dry_run {
+                "\n- 模式：试跑"
+            } else {
+                ""
+            },
             self.acceptance.join("；"),
         )
     }
