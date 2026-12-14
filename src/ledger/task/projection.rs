@@ -720,7 +720,7 @@ fn view_in_repo(
                     Some(if cleared_legacy && !recs[&task.id].pending.is_empty() {
                         ledger::context::measured_bytes(rec)
                     } else {
-                        ledger::cache::with(data, |state| state.bytes.get(&rec.id).copied())
+                        ledger::cache::with(data, |state| state.context_bytes(&rec.id))
                             .flatten()
                             .unwrap_or_else(|| ledger::context::measured_bytes(rec))
                     });

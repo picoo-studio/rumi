@@ -19,7 +19,7 @@ pub(super) fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Default)]
 pub(super) struct State {
     pub records: HashMap<String, TaskRecord>,
-    pub bytes: HashMap<String, u64>,
+    bytes: HashMap<String, u64>,
     pub owners: HashMap<String, String>,
     pub plans: HashMap<String, Vec<rumi_core::protocol::Todo>>,
     events: HashMap<String, Vec<Ev>>,
@@ -105,9 +105,17 @@ impl State {
     }
 
     fn record(&mut self, rec: TaskRecord) {
-        self.bytes
-            .insert(rec.id.clone(), super::context::measured_bytes(&rec));
+        self.bytes.remove(&rec.id);
         self.records.insert(rec.id.clone(), rec);
+    }
+
+    pub(super) fn context_bytes(&mut self, id: &str) -> Option<u64> {
+        if let Some(&bytes) = self.bytes.get(id) {
+            return Some(bytes);
+        }
+        let bytes = super::context::measured_bytes(self.records.get(id)?);
+        self.bytes.insert(id.into(), bytes);
+        Some(bytes)
     }
 
     fn fold(&mut self, id: &str) {
@@ -584,6 +592,24 @@ mod tests {
             fs::remove_dir(self.jobs.parent().unwrap()).unwrap();
             fs::remove_dir(&self.data).unwrap();
         }
+    }
+
+    #[test]
+    fn context_size_is_recomputed_after_a_record_is_replaced() {
+        let mut state = State::default();
+        let mut record = TaskRecord {
+            id: "task".into(),
+            goal: "initial goal".into(),
+            ..Default::default()
+        };
+        state.record(record.clone());
+        assert!(state.bytes.is_empty());
+        let before = state.context_bytes("task").unwrap();
+        record.goal.push_str(" with new details");
+        state.record(record.clone());
+        let after = state.context_bytes("task").unwrap();
+        assert_ne!(before, after);
+        assert_eq!(after, super::super::context::measured_bytes(&record));
     }
 
     #[test]
