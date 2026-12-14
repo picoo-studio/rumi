@@ -228,6 +228,9 @@ fn latest_row_for_record<'a>(
     };
     rows.iter()
         .filter(|row| {
+            if !matches!(row.kind.as_str(), "task" | "managed_task") {
+                return false;
+            }
             row.id == record.id
                 || record.jobs.iter().any(|id| id == &row.id)
                 || ledger::root(rows, &row.id).is_some_and(|root| root.id == record.id)
@@ -769,6 +772,67 @@ mod tests {
 
             std::fs::remove_dir_all(&bench).unwrap();
         }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn single_card_projection_ignores_review_rows_for_legacy_status() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-card-projection-review-{}",
+            rumi_core::protocol::nid()
+        ));
+        save(
+            &data,
+            &TaskRecord {
+                id: "legacy-card".into(),
+                goal: "Legacy card".into(),
+                status: TaskStatus::Running,
+                scope: "room".into(),
+                source: TaskSource {
+                    from: "owner".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ledger::persist_meta(
+            &data,
+            "legacy-card",
+            "owner",
+            "runner",
+            "inflight",
+            "Legacy card",
+            "",
+            1,
+            "",
+            "task",
+            "room",
+            "",
+        );
+        ledger::persist_meta(
+            &data,
+            "legacy-card-review",
+            "owner",
+            "runner",
+            "error",
+            "Review receipt",
+            "Review failed",
+            2,
+            "legacy-card",
+            "review",
+            "room",
+            "",
+        );
+
+        assert_eq!(
+            projected_baseline(&data, "legacy-card").unwrap().status,
+            TaskStatus::Running
+        );
+        assert_eq!(
+            projected(&data, "legacy-card").unwrap().status,
+            TaskStatus::Running
+        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 

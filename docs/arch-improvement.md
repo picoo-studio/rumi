@@ -85,14 +85,19 @@
   - 环境：`cargo test` 单元测试夹具，临时目录 `std::env::temp_dir()`，不触碰 `~/.rumi`。
   - 对比口径：
     - 局部路径：仅比较单卡投影核心逻辑（旧路径 vs 新路径）。
-    - 整条链：比较单卡查询入口（旧链路模拟 vs 现行 `projected()`）。
+    - 整条链：比较**单卡查询入口链**（旧链路模拟 vs 现行 `projected()`），不等于完整历史问话链。
 
 - **可复跑命令**
-  - `RUMI_PERF_PROJECTION_BENCH=1 cargo test --locked --lib ledger::task::projection::tests::single_card_projection_keeps_its_latest_job_without_building_other_cards -- --nocapture`
+  - `CARGO_TARGET_DIR=/tmp/rumi-target-1a275193ed9-61 RUMI_PERF_PROJECTION_BENCH=1 cargo test --locked --lib ledger::task::projection::tests::single_card_projection_keeps_its_latest_job_without_building_other_cards -- --nocapture`
 
 - **实测结果（本次运行原始输出）**
-  - `single-card projection latency (rows=4000, rounds=20): local baseline=8237ms fast=5561ms; chain baseline=7944ms fast=5388ms`
+  - `single-card projection latency (rows=4000, rounds=20): local baseline=7967ms fast=5575ms; chain baseline=8115ms fast=5438ms`
 
 - **结论**
-  - 局部路径：`8237ms → 5561ms`（约 `32.5%` 降低）。
-  - 整条链：`7944ms → 5388ms`（约 `32.2%` 降低）。
+  - 局部路径：`7967ms → 5575ms`（约 `30.0%` 降低）。
+  - 单卡查询入口链：`8115ms → 5438ms`（约 `33.0%` 降低）。
+
+- **未实测项（本卡如实保留）**
+  - `src/ledger/task/store.rs::matching()` 在大样本下的端到端占比尚未单独量化。
+  - `src/agent/archive.rs` 的 `log/chat` / `log/jobs` 回放链路尚未做同口径延迟对比。
+  - `list_sessions` 的完整往返链（Hub 路由 + 工具端会话查询）尚未做同口径延迟对比。
