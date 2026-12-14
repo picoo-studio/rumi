@@ -503,9 +503,10 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
     let wake = prior_dispatch
-        .is_none_or(|(status, dispatch)| status != rec.status || dispatch != rec.dispatch_id)
+        .as_ref()
+        .is_none_or(|(status, dispatch)| *status != rec.status || *dispatch != rec.dispatch_id)
         .then(|| rec.id.clone());
-    crate::notify::saved(data, &rec);
+    crate::notify::saved(data, &rec, prior_dispatch.map(|(status, _)| status));
     ledger::cache::saved(data, rec);
     if let Some(id) = wake {
         notify_watchers(data, &id);

@@ -355,24 +355,26 @@ printf '%s\n' '{"text":"服务正常"}'
 ```json
 "notify": {
   "hooks": [
-    { "name": "dingtalk", "url": "https://oapi.dingtalk.com/robot/send?access_token=...", "events": ["confirmation"] }
+    { "name": "bridge", "url": "https://notify.example.com/rumi", "events": ["confirmation", "task_status"] }
   ]
 }
 ```
 
 | 要点 | 说明 | 来源 |
 |---|---|---|
-| `events` 目前只认 `confirmation` | 即「任务在等你的确认」这一件事 | `src/notify.rs:50`、`:126-131` |
+| `confirmation` | 任务在等你的确认 | `src/notify.rs` |
+| `task_status` | 状态变为阻塞、暂停、失败、未执行或验收完成时推送；阻塞若在等确认，走 `confirmation`。同一状态反复保存不发，不补发历史状态 | `src/notify.rs` |
 | `name` 必须非空且唯一 | 重复会报错 | `notify.rs:72-76` |
 | URL 必须是无内嵌凭据的 HTTP(S) | 带用户名密码会被拒 | `notify.rs:85-90` |
 | 不配 | 不发通知 | `src/notify.rs:21`（`Default`） |
 
 ```bash
-rumi notify test --name dingtalk    # 发一条测试
-rumi notify status                  # 看最近投递结果
+rumi notify test --name bridge --event task_status  # 测试状态事件；默认测试 confirmation
+rumi notify status                                 # 看最近投递结果
 ```
 
-（命令来自 `src/cli/mod.rs:800-801`。）
+状态事件只发送任务号、状态、派单号、是否待补验、时间和 Hub 标识，不发送任务标题、正文或产物。接收端须接受 Rumi 的 JSON；若要发到聊天机器人，应由桥接端转换成机器人消息格式。
+失败投递会重试；接收端应按 Hub、任务号、派单号、状态和事件时间去重，并按 `created_ms` 判断新旧，不以 HTTP 到达顺序为准。
 
 ### 3.7 `runtime` —— 调参，不填就用默认
 

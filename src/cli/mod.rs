@@ -762,7 +762,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi send [选项] TEXT 派发任务，默认等待执行完成
 
 命令
-  rumi notify test [--name NAME]
+  rumi notify test [--name NAME] [--event confirmation|task_status]
                         测试本机出站 webhook；status 查看最近投递结果
   rumi config show      五个配置节与三个密钥各自由哪份文件在生效
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
