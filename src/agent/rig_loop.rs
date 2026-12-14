@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -228,19 +229,8 @@ pub(crate) async fn run(
     // 计划回执同口径：任何被委托的 job 都要收，否则模型永远不知道计划没落卡。
     let inbox = Arc::new(RigInbox::for_job(opts.source_job_id.clone()));
     let _inbox = TurnInboxGuard(opts.source_job_id.as_deref());
-    let checkpoint = data.and_then(|dir| {
-        if opts.history_key.is_empty() && opts.asker.is_empty() {
-            None
-        } else {
-            let key = if opts.history_key.is_empty() {
-                "room"
-            } else {
-                opts.history_key.as_str()
-            };
-            load_checkpoint(&checkpoint_dir(dir), key)
-        }
-    });
     let ckpt_dir = data.map(checkpoint_dir);
+    let checkpoint = OnceCell::new();
     let mut pending_feedback: Option<String> = None;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
@@ -293,7 +283,16 @@ pub(crate) async fn run(
             &opts.asker,
             &opts.runner,
             &history_key,
-            checkpoint.clone(),
+            || {
+                checkpoint
+                    .get_or_init(|| {
+                        ckpt_dir
+                            .as_deref()
+                            .filter(|_| !opts.history_key.is_empty() || !opts.asker.is_empty())
+                            .and_then(|dir| load_checkpoint(dir, &history_key))
+                    })
+                    .as_ref()
+            },
             overflowed,
         );
         if prepared.needs_compaction() {

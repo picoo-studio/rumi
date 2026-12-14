@@ -472,7 +472,7 @@ fn message_tokens(message: &Message) -> u64 {
     }
 }
 
-pub(crate) fn plan_context(
+pub(crate) fn plan_context<'a>(
     settings: MemorySettings,
     preamble: &str,
     tools: &str,
@@ -481,7 +481,7 @@ pub(crate) fn plan_context(
     asker: &str,
     runner: &str,
     history_key: &str,
-    checkpoint: Option<Checkpoint>,
+    checkpoint: impl FnOnce() -> Option<&'a Checkpoint>,
     overflowed: bool,
 ) -> PreparedContext {
     let started = Instant::now();
@@ -507,7 +507,7 @@ pub(crate) fn plan_context(
         };
     }
 
-    let (after_start, previous) = checkpoint_prefix(selected, checkpoint.as_ref());
+    let (after_start, previous) = checkpoint_prefix(selected, checkpoint());
     let checkpoint_hit = previous.is_some();
 
     let mut conversation = Conversation::new();
@@ -840,7 +840,8 @@ mod tests {
             summary: "已完成初步排查。".into(),
             updated_at_ms: 10,
         };
-        let plan = |settings| {
+        let checkpoint_reads = std::cell::Cell::new(0);
+        let plan = |settings, overflowed| {
             plan_context(
                 settings,
                 "",
@@ -850,11 +851,14 @@ mod tests {
                 "user",
                 "runner",
                 "room",
-                Some(checkpoint.clone()),
-                false,
+                || {
+                    checkpoint_reads.set(checkpoint_reads.get() + 1);
+                    Some(&checkpoint)
+                },
+                overflowed,
             )
         };
-        let raw = plan(settings);
+        let raw = plan(settings, false);
         assert!(!raw.needs_compaction());
         assert_eq!(
             raw.history,
@@ -866,11 +870,21 @@ mod tests {
             ]
         );
 
-        let mut compacted = plan(MemorySettings {
-            compact_at_tokens: 1,
-            ..settings
-        });
+        assert_eq!(checkpoint_reads.get(), 0);
+
+        let retry = plan(settings, true);
+        assert!(retry.checkpoint_hit);
+        assert_eq!(checkpoint_reads.get(), 1);
+
+        let mut compacted = plan(
+            MemorySettings {
+                compact_at_tokens: 1,
+                ..settings
+            },
+            false,
+        );
         assert!(compacted.checkpoint_hit);
+        assert_eq!(checkpoint_reads.get(), 2);
         let dir = std::env::temp_dir().join(format!(
             "rumi-replay-checkpoint-{}",
             rumi_core::protocol::nid()
