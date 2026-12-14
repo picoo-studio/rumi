@@ -97,6 +97,43 @@ async fn room_mention_uses_one_model_turn_for_replies_and_task_handoffs() {
     verify_room_mention_transport(true).await;
 }
 
+#[test]
+fn a_group_address_routes_once_through_rumi_without_implicitly_dispatching() {
+    let mut hub = scratch_inner("room-mention-group");
+    let requester = Outbox::new();
+    hub.clients.insert("smc".into(), requester.clone());
+    for runner in ["alpha", "beta", "gamma"] {
+        hub.clients.insert(runner.into(), Outbox::new());
+    }
+    let id = "chat-v1-test-epoch-group";
+    let text = "@alpha @beta、@gamma 各自说明分工，再决定是否执行。";
+    let send = || ClientMsg::Say {
+        id: id.into(),
+        text: text.into(),
+        ask: true,
+        runner: Some("alpha".into()),
+    };
+    hub.on_client("smc", send());
+    hub.on_client("smc", send());
+    let job = hub.jobs.values().next().unwrap();
+    assert_eq!(hub.jobs.len(), 1);
+    assert_eq!(job.runner, RUMI);
+    assert_eq!(job.text, text);
+    assert!(job.chat && !job.task);
+    assert!(hub.pending_room_mentions.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+
+    let invalid = "chat-v1-test-epoch-group-unknown";
+    hub.on_client("smc", room_ask(invalid, "@alpha @nobody 请查看"));
+    assert!(hub.find_line(invalid).is_none());
+    assert!(requester.inner.lock().unwrap().q.iter().any(|item| {
+        matches!(serde_json::from_slice(&item.frame[4..]),
+            Ok(ServerMsg::ChatRejected { id, message })
+            if id == invalid && message.contains("nobody"))
+    }));
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
 async fn verify_room_mention_transport(rig: bool) {
     let mut hub = scratch_inner(if rig { "rig-mention" } else { "http-mention" });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -308,6 +345,127 @@ async fn registered_executor_missing_adapter_reports_error_without_waiting_for_a
     let card = crate::ledger::task::load(&hub.data, &id).unwrap();
     assert_eq!(card.status, crate::ledger::task::TaskStatus::Paused);
     assert!(card.result.contains("未配置 adapter"), "{}", card.result);
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "runs the Python adapter subprocess; requires python3"]
+async fn stress_executor_adapters_keep_handoffs_and_failures_isolated() {
+    use crate::{agent::tools::task::TaskToolRequest, ledger::task};
+    use std::time::Duration;
+
+    let mut hub = scratch_inner("executor-adapter-stress");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let runner_dir = hub.data.join("executors/_runner");
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    std::fs::write(
+        runner_dir.join("executor.py"),
+        r#"import runpy
+class ExecutionError(Exception):
+    pass
+def decode_task(value):
+    assert len(value["transcript"]) == 1
+    return value
+def load_adapter(path):
+    return runpy.run_path(str(path))["execute"]
+def result_text(value):
+    return str(value)
+"#,
+    )
+    .unwrap();
+    for runner in ["alpha", "beta", "gamma"] {
+        let dir = hub.data.join("executors").join(runner);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("executor.json"),
+            json!({"id":runner,"adapter":"adapter.py"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("adapter.py"),
+            format!(
+                r#"from executor import ExecutionError
+async def execute(task, report):
+    await report("started-{runner}")
+    if task["text"].startswith("failure-"):
+        raise ExecutionError("failed-{runner}")
+    return task["text"].split()[0]
+"#
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        hub.data.join(crate::limits::CONFIG_FILE),
+        r#"{"default":8}"#,
+    )
+    .unwrap();
+    let mut make = |runner: &str, label: &str, depends_on: Vec<String>| {
+        let receipt = hub
+            .task_tool_local(TaskToolRequest::Create {
+                text: label.into(),
+                runner: runner.into(),
+                to: None,
+                priority: 0,
+                resources: vec![],
+                depends_on,
+                from: "smc".into(),
+                acceptance: vec![format!("执行器回执中包含字符串「{label}」")],
+                dispatch: test_dispatch(),
+            })
+            .unwrap();
+        receipt["task_id"].as_str().unwrap().to_owned()
+    };
+    let failed = make("beta", "failure-fixture", vec![]);
+    let blocked = make("gamma", "must-not-run", vec![failed.clone()]);
+    let mut pairs = Vec::new();
+    for index in 0..12 {
+        let parent = make("alpha", &format!("alpha-{index}"), vec![]);
+        let child = make("gamma", &format!("gamma-{index}"), vec![parent.clone()]);
+        pairs.push((parent, child));
+    }
+    hub.scheduling = false;
+    hub.schedule();
+    assert!(hub.jobs[&failed].life == Life::Inflight);
+    assert!(hub.jobs[&pairs[0].0].life == Life::Inflight);
+    assert!(hub.jobs[&pairs[0].1].life == Life::Queued);
+    let mut terminal = HashSet::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while terminal.len() < 25 {
+            let event = rx.recv().await.unwrap();
+            if let LocalJobEvent::Prog {
+                job_id,
+                phase: Phase::Done | Phase::Error,
+                ..
+            } = &event
+            {
+                assert!(
+                    terminal.insert(job_id.clone()),
+                    "duplicate terminal: {job_id}"
+                );
+            }
+            hub.on_local_job_event(event);
+        }
+    })
+    .await
+    .unwrap();
+    for (parent, child) in pairs {
+        assert!(terminal.contains(&parent) && terminal.contains(&child));
+        for id in [parent, child] {
+            assert_eq!(
+                task::load(&hub.data, &id).unwrap().status,
+                task::TaskStatus::Done
+            );
+        }
+    }
+    assert_ne!(
+        task::load(&hub.data, &failed).unwrap().status,
+        task::TaskStatus::Done
+    );
+    assert!(!terminal.contains(&blocked));
+    assert_eq!(hub.jobs.len(), 1);
+    assert!(hub.jobs[&blocked].life == Life::Queued);
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
@@ -1054,6 +1212,33 @@ async fn direct_reads_keep_running_when_the_unrelated_task_queue_cannot_be_saved
     }
     assert!(inner.jobs[card_id].life == Life::Queued);
     assert!(inner.save_queue().is_err());
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[tokio::test]
+async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
+    let mut inner = scratch_inner("cardless-without-queue-write");
+    let card = create(&mut inner, "不能写入队列的后台样本", None);
+    let card_id = card["task_id"].as_str().unwrap();
+    std::fs::create_dir(inner.data.join("log/queue.json.tmp")).unwrap();
+    inner.scheduling = false;
+
+    inner.on_client("smc", room_ask("plain-chat", "@rumi 简短问候"));
+    let job = inner
+        .jobs
+        .values()
+        .find(|job| job.submission_id == "plain-chat")
+        .unwrap();
+    assert!(job.chat && job.life == Life::Inflight);
+    let id = job.id.clone();
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "你好。".into(), None);
+    assert!(!inner.jobs.contains_key(&id));
+    assert!(inner.room.iter().any(|item| {
+        matches!(item, Hist::Prog { job_id, phase: Phase::Done, text, .. }
+            if job_id == &id && text == "你好。")
+    }));
+    assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
+    assert!(inner.jobs[card_id].life == Life::Queued);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -2282,16 +2467,17 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
     use crate::{agent::tools::task::TaskToolRequest, ledger::task};
 
     let mut inner = scratch_inner("fanout-dispatch");
-    let runner = super::super::outbox::Outbox::new();
     let board = super::super::outbox::Outbox::new();
-    inner.clients.insert("workerone".into(), runner.clone());
+    for runner in ["workerone", "workertwo", "workerthree"] {
+        inner.clients.insert(runner.into(), Outbox::new());
+        inner.agents.insert(runner.into());
+    }
     inner.clients.insert("smc".into(), board.clone());
-    inner.agents.insert("workerone".into());
-    let create = |inner: &mut Inner, label: &str, priority, resources, depends_on| {
+    let create = |inner: &mut Inner, runner: &str, label: &str, priority, resources, depends_on| {
         let receipt = inner
             .task_tool_local(TaskToolRequest::Create {
                 text: format!("生成并返回测试标记 {label}"),
-                runner: "workerone".into(),
+                runner: runner.into(),
                 to: None,
                 priority,
                 resources,
@@ -2309,14 +2495,16 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
     };
     let left = create(
         &mut inner,
+        "workerone",
         "left-marker",
         20,
         vec!["fixture".into()],
         vec![],
     );
-    let right = create(&mut inner, "right-marker", 10, vec![], vec![]);
+    let right = create(&mut inner, "workertwo", "right-marker", 10, vec![], vec![]);
     let exclusive = create(
         &mut inner,
+        "workertwo",
         "exclusive-marker",
         15,
         vec!["fixture".into()],
@@ -2324,15 +2512,24 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
     );
     let join = create(
         &mut inner,
+        "workerthree",
         "join-marker",
         30,
         vec![],
         vec![left.clone(), right.clone()],
     );
-    let tail = create(&mut inner, "tail-marker", 40, vec![], vec![join.clone()]);
-    let failed = create(&mut inner, "failed-marker", 0, vec![], vec![]);
+    let tail = create(
+        &mut inner,
+        "workerone",
+        "tail-marker",
+        40,
+        vec![],
+        vec![join.clone()],
+    );
+    let failed = create(&mut inner, "workerone", "failed-marker", 0, vec![], vec![]);
     let blocked = create(
         &mut inner,
+        "workerthree",
         "blocked-marker",
         50,
         vec![],
@@ -2343,7 +2540,7 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
     record.status = task::TaskStatus::Cancelled;
     task::save(&inner.data, &record).unwrap();
 
-    let dispatched = || {
+    let dispatched = |runner: &Outbox| {
         runner
             .inner
             .lock()
@@ -2359,9 +2556,13 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
             .collect::<Vec<_>>()
     };
     inner.task_subscribers.insert("smc".into());
+    let [one, two, three] =
+        ["workerone", "workertwo", "workerthree"].map(|runner| inner.clients[runner].clone());
     inner.scheduling = false;
     inner.schedule();
-    assert_eq!(dispatched(), [left.clone(), right.clone()]);
+    assert_eq!(dispatched(&one), [left.clone()]);
+    assert_eq!(dispatched(&two), [right.clone()]);
+    assert!(dispatched(&three).is_empty());
 
     let tasks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -2385,17 +2586,24 @@ async fn fanout_dispatch_publishes_final_state_and_joins_verified_branches() {
         task::load(&inner.data, &left).unwrap().status,
         task::TaskStatus::Done
     );
-    assert_eq!(dispatched(), [exclusive]);
+    assert_eq!(dispatched(&two), [exclusive]);
+    assert!(dispatched(&three).is_empty());
     inner.finish_inflight(
-        "workerone",
+        "workertwo",
         &right,
         Phase::Done,
         "right-marker".into(),
         None,
     );
-    assert_eq!(dispatched(), [join.clone()]);
-    inner.finish_inflight("workerone", &join, Phase::Done, "join-marker".into(), None);
-    assert_eq!(dispatched(), [tail]);
+    assert_eq!(dispatched(&three), [join.clone()]);
+    inner.finish_inflight(
+        "workerthree",
+        &join,
+        Phase::Done,
+        "join-marker".into(),
+        None,
+    );
+    assert_eq!(dispatched(&one), [tail]);
     assert!(inner.jobs[&blocked].life == Life::Queued);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }

@@ -9,6 +9,13 @@ pub(super) enum AgentRoute {
 }
 
 pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
+    if let Some((_, body)) = room_mention_group(text) {
+        return Some(if body.is_empty() {
+            AgentRoute::Bad("请在 @名单 后写上要聊或交办的内容".into())
+        } else {
+            AgentRoute::Rumi
+        });
+    }
     let hit = find_mention(ui, text)?;
     if rumi_core::protocol::is_rumi(&hit.token) {
         let body = mention_body(text, hit.start, hit.end);

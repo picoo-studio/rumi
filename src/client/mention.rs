@@ -1,6 +1,29 @@
 //! Stateless routing-token parsing shared by execution and the TUI.
 
-use rumi_core::protocol::{valid_name, RUMI};
+use rumi_core::protocol::{is_rumi, valid_name, RUMI};
+
+pub(crate) fn leading_room_mention(text: &str) -> Option<(&str, &str)> {
+    let address = text.trim_start().strip_prefix('@')?;
+    let separator = |c: char| c.is_whitespace() || "，。！？、,!?:：;；".contains(c);
+    let end = address.find(separator).unwrap_or(address.len());
+    Some((
+        &address[..end],
+        address[end..].trim_start_matches(separator),
+    ))
+}
+
+pub(crate) fn room_mention_group(text: &str) -> Option<(Vec<&str>, &str)> {
+    let mut body = text;
+    let mut names = Vec::new();
+    while let Some((target, remaining)) = leading_room_mention(body) {
+        let target = if is_rumi(target) { RUMI } else { target };
+        if !names.contains(&target) {
+            names.push(target);
+        }
+        body = remaining;
+    }
+    (names.len() > 1).then_some((names, body))
+}
 
 pub(crate) struct Mention {
     pub(crate) token: String,

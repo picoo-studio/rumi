@@ -20,9 +20,16 @@ pub(crate) fn dependency_status(data: &Path, id: &str) -> Option<(TaskStatus, bo
 }
 
 pub(crate) fn dependency_wait(data: &Path, depends_on: &[String]) -> Option<DependencyWait> {
+    dependency_wait_with(depends_on, |id| dependency_status(data, id))
+}
+
+pub(crate) fn dependency_wait_with(
+    depends_on: &[String],
+    mut status_of: impl FnMut(&str) -> Option<(TaskStatus, bool)>,
+) -> Option<DependencyWait> {
     let mut pending = None;
     for id in depends_on {
-        let Some((status, deleted)) = dependency_status(data, id) else {
+        let Some((status, deleted)) = status_of(id) else {
             continue;
         };
         if deleted || status == TaskStatus::Done {

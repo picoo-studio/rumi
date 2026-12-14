@@ -2,22 +2,13 @@
 //! 共享工作区请求由 `workspace` 处理。
 
 use super::*;
+use crate::client::mention::{leading_room_mention as room_mention, room_mention_group};
 pub(super) mod mention;
 mod workspace;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const VERIFICATION_REPAIR_TIMEOUT_MS_DEFAULT: u64 = 60_000;
-
-fn room_mention(text: &str) -> Option<(&str, &str)> {
-    let address = text.trim_start().strip_prefix('@')?;
-    let separator = |c: char| c.is_whitespace() || "，。！？、,!?:：;；".contains(c);
-    let end = address.find(separator).unwrap_or(address.len());
-    Some((
-        &address[..end],
-        address[end..].trim_start_matches(separator),
-    ))
-}
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {
@@ -1322,11 +1313,24 @@ impl Inner {
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let address = room_mention(&text);
-                let direct_request = ask
+                let group = ask.then(|| room_mention_group(&text)).flatten();
+                let direct_request = (ask && group.is_none())
                     .then(|| mention::request_body(&text, address, raw.as_ref()))
                     .flatten();
                 let (runner, fallback_reason) = if ask {
-                    if address.is_some() {
+                    if let Some((targets, body)) = group {
+                        if body.is_empty() && images.is_empty() {
+                            self.reject_chat(name, &id, "请在 @名单 后写上要聊或交办的内容".into());
+                            return name.to_string();
+                        }
+                        for target in targets {
+                            if let Err(message) = self.resolve_room_mention_target(target) {
+                                self.reject_chat(name, &id, message);
+                                return name.to_string();
+                            }
+                        }
+                        (RUMI.into(), None)
+                    } else if address.is_some() {
                         match self.explicit_runner_hint_from_text(&text) {
                             Ok(Some(runner)) => (runner, None),
                             Ok(None) => {
@@ -2108,19 +2112,17 @@ impl Inner {
         if token.is_empty() {
             return Ok(None);
         }
+        self.resolve_room_mention_target(token).map(Some)
+    }
+
+    fn resolve_room_mention_target(&self, token: &str) -> Result<String, String> {
         if token.contains('/') {
             return Err("@ 目标须使用执行器名，不支持设备/路径目标".into());
         }
         if !rumi_core::protocol::valid_runner(token) {
             return Err("@ 目标须为有效执行器名（1-24，不能含空白或 /）".into());
         }
-        let candidate = if rumi_core::protocol::is_rumi(token) {
-            RUMI.to_string()
-        } else {
-            token.to_string()
-        };
-        self.resolve_runner_for_resources(Some(&candidate), &[])
-            .map(Some)
+        self.resolve_runner_for_resources(Some(token), &[])
     }
 
     fn link_device_hint(&self, host: &str, text: &str) -> Option<String> {

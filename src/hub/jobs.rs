@@ -3560,7 +3560,7 @@ impl Inner {
         let acceptance = flags
             .create_acceptance
             .or_else(|| flags.require_new_card.then(Vec::new));
-        if acceptance.is_some() || !is_transient_direct_read(&self.data, &self.jobs[&job_id]) {
+        if acceptance.is_some() || !interactive(&self.data, &self.jobs[&job_id]) {
             if let Err(message) = self.save_queue() {
                 self.jobs.remove(&job_id);
                 self.send_person(
@@ -3635,7 +3635,7 @@ impl Inner {
             return LaunchResult::Handled;
         };
         let queued = job.life == Life::Queued;
-        let persist_dequeue = queued && !is_transient_direct_read(&self.data, job);
+        let persist_dequeue = queued && !interactive(&self.data, job);
         let asker = job.asker.clone();
         let (host, request) = match self.job_request(id) {
             Ok(Some(request)) => request,
@@ -3722,6 +3722,10 @@ impl Inner {
         LaunchResult::Handled
     }
 
+    fn uses_python_executor(&self, runner: &str) -> bool {
+        !rumi_core::protocol::is_rumi(runner) && !self.is_local_executor(runner)
+    }
+
     fn launch_local_job(&mut self, id: &str, request: ServerMsg) {
         let Some(job) = self.jobs.get(id) else {
             return;
@@ -3732,7 +3736,7 @@ impl Inner {
         let runner = job.runner.clone();
         let execution_device = job.execution_device.clone();
         let edit = job.edit;
-        if !rumi_core::protocol::is_rumi(&runner) && !self.is_local_executor(&runner) {
+        if self.uses_python_executor(&runner) {
             let adapter = crate::agent::tools::executor::python_adapter(&self.data, &runner)
                 .and_then(|adapter| {
                     adapter.ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
@@ -3825,14 +3829,15 @@ impl Inner {
         // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。后台 lane 的 job
         // （定时、任务执行、agent 派发）一律不带：它的上下文由派发文本自带。
         let background = !chat && !foreground;
-        let task_owned =
-            background && (task || crate::ledger::task::owner(&self.data, id).is_some());
-        let mut transcript = if background || task_owned {
+        let mut transcript = if background {
             Vec::new()
         } else {
             self.transcript(scope, &asker, &runner)
         };
-        if scope == Scope::Room && !chat {
+        if scope == Scope::Room
+            && !chat
+            && !(host == HUB_CHAT_HOST && self.uses_python_executor(&runner))
+        {
             let rows = crate::ledger::query(
                 &self.data,
                 &crate::ledger::JobQuery {
@@ -4425,7 +4430,7 @@ impl Inner {
                 gateway_archive_detail.as_deref(),
                 gateway_diag,
             );
-            if is_transient_direct_read(&self.data, &job) {
+            if interactive(&self.data, &job) {
                 self.schedule();
             } else {
                 self.promote(&job.runner);
@@ -4453,7 +4458,11 @@ impl Inner {
             if phase == Phase::Done {
                 self.retire_superseded_queued_jobs(&job);
             }
-            self.promote(&job.runner);
+            if interactive(&self.data, &job) {
+                self.schedule();
+            } else {
+                self.promote(&job.runner);
+            }
             return;
         }
         if phase == Phase::Error && full.starts_with(crate::agent::llm::STARTUP_FAILED) {

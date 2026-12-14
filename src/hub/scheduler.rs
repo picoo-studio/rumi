@@ -19,26 +19,45 @@ pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>,
     Ok(keys)
 }
 
-/// 依赖里已经失效的条目：记录缺失或已删除。失效不再拦启动，只留痕。
-///
-/// 用户口径：「已不存在的情况应该也可以启动」。这类依赖改不动也管不着，
-/// 拦着只会把卡钉死在「等待依赖」上。
-fn stale_dependencies(data: &Path, depends_on: &[String]) -> Vec<(String, &'static str)> {
-    use crate::ledger::task::dependency_status;
-
-    depends_on
-        .iter()
-        .filter_map(|id| match dependency_status(data, id) {
-            None => Some((id.clone(), "记录缺失")),
-            Some((_, true)) => Some((id.clone(), "已删除")),
-            _ => None,
-        })
-        .collect()
-}
+type DependencyStatus = Option<(crate::ledger::task::TaskStatus, bool)>;
 
 /// 依赖里第一个还该等的：存在、未删、未 Done。原文不变，防把真正的前置工序放过。
 fn blocking_dependency(data: &Path, depends_on: &[String]) -> Option<String> {
     crate::ledger::task::dependency_wait(data, depends_on).map(|wait| wait.reason())
+}
+
+#[derive(Default)]
+struct DependencyStatuses(HashMap<String, DependencyStatus>);
+
+impl DependencyStatuses {
+    fn get(&mut self, data: &Path, id: &str) -> DependencyStatus {
+        if let Some(&status) = self.0.get(id) {
+            return status;
+        }
+        let status = crate::ledger::task::dependency_status(data, id);
+        self.0.insert(id.to_owned(), status);
+        status
+    }
+
+    /// Missing or deleted dependencies don't block dispatch, but the card records why.
+    fn stale(&mut self, data: &Path, depends_on: &[String]) -> Vec<(String, &'static str)> {
+        depends_on
+            .iter()
+            .filter_map(|id| match self.get(data, id) {
+                None => Some((id.clone(), "记录缺失")),
+                Some((_, true)) => Some((id.clone(), "已删除")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wait(
+        &mut self,
+        data: &Path,
+        depends_on: &[String],
+    ) -> Option<crate::ledger::task::DependencyWait> {
+        crate::ledger::task::dependency_wait_with(depends_on, |id| self.get(data, id))
+    }
 }
 
 /// 未交付的计划/排队卡可直接更新验收项；已暂停的卡保留原来的补写入口。
@@ -734,10 +753,16 @@ impl Inner {
     }
 }
 
-fn rank_queue<'a>(pending: impl IntoIterator<Item = (&'a str, i32, u64)>) -> HashMap<&'a str, u64> {
+fn sorted_queue<'a>(
+    pending: impl IntoIterator<Item = (&'a str, i32, u64)>,
+) -> Vec<(&'a str, i32, u64)> {
     let mut pending: Vec<_> = pending.into_iter().collect();
     pending.sort_unstable_by_key(|&(id, priority, seq)| (std::cmp::Reverse(priority), seq, id));
     pending
+}
+
+fn rank_queue<'a>(pending: impl IntoIterator<Item = (&'a str, i32, u64)>) -> HashMap<&'a str, u64> {
+    sorted_queue(pending)
         .into_iter()
         .enumerate()
         .map(|(index, (id, _, _))| (id, index as u64 + 1))
@@ -1065,9 +1090,13 @@ impl Inner {
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
-        !job.held
-            && blocking_dependency(&self.data, &job.depends_on).is_none()
-            && self.waiting_reason_with_dependency(job, || None).is_none()
+        self.eligible_if_dependencies(job, || {
+            blocking_dependency(&self.data, &job.depends_on).is_none()
+        })
+    }
+
+    fn eligible_if_dependencies(&self, job: &Job, ready: impl FnOnce() -> bool) -> bool {
+        !job.held && ready() && self.waiting_reason_with_dependency(job, || None).is_none()
     }
 
     pub(super) fn blocked_dependency(&self, job: &Job) -> Option<String> {
@@ -1262,8 +1291,9 @@ impl Inner {
     /// 卡上 `depends_on` 保持原样，用户自己去清；同一行写过就不再重复。
     fn trace_stale_dependencies(&self) -> bool {
         let mut wrote = false;
+        let mut dependencies = DependencyStatuses::default();
         for job in self.jobs.values() {
-            let stale = stale_dependencies(&self.data, &job.depends_on);
+            let stale = dependencies.stale(&self.data, &job.depends_on);
             if stale.is_empty() {
                 continue;
             }
@@ -1305,7 +1335,7 @@ impl Inner {
     /// Re-evaluate every candidate, rather than blocking independent work behind
     /// a higher-priority job that currently conflicts.
     pub(super) fn schedule(&mut self) {
-        use super::jobs::{is_transient_direct_read, LaunchResult};
+        use super::jobs::LaunchResult;
 
         if self.scheduling {
             return;
@@ -1320,44 +1350,40 @@ impl Inner {
         self.expire_verification_repairs(now_ms(), self.verification_repair_timeout_ms());
         self.queue_planned_tasks();
         let mut queue_write_failed = false;
+        let mut ordered = self.queued_dispatch_order();
+        let mut sequence = self.seq;
         loop {
-            let next = self
-                .jobs
-                .values()
-                .filter(|job| job.life == Life::Queued)
-                .fold(None::<&Job>, |best, job| {
-                    let precedes = best.is_none_or(|best| {
-                        job.priority
-                            .cmp(&best.priority)
-                            .then_with(|| best.seq.cmp(&job.seq))
-                            .then_with(|| best.id.cmp(&job.id))
-                            .is_gt()
-                    });
-                    if precedes
-                        && (!queue_write_failed || is_transient_direct_read(&self.data, job))
-                        && self.eligible(job)
-                    {
-                        Some(job)
-                    } else {
-                        best
-                    }
+            let mut dependencies = DependencyStatuses::default();
+            let next = ordered.iter().find(|id| {
+                self.jobs.get(*id).is_some_and(|job| {
+                    job.life == Life::Queued
+                        && (!queue_write_failed || interactive(&self.data, job))
+                        && self.eligible_if_dependencies(job, || {
+                            dependencies.wait(&self.data, &job.depends_on).is_none()
+                        })
                 })
-                .map(|job| job.id.clone());
+            });
             let Some(id) = next else { break };
-            match self.launch_eligible(&id) {
+            match self.launch_eligible(id) {
                 LaunchResult::Handled => {}
                 LaunchResult::Blocked => break,
                 LaunchResult::QueueWriteFailed => queue_write_failed = true,
             }
+            // A synchronous startup failure can settle a job and submit a follow-up.
+            if self.seq != sequence {
+                ordered = self.queued_dispatch_order();
+                sequence = self.seq;
+            }
         }
+        let mut dependencies = DependencyStatuses::default();
         let waiting: Vec<_> = self
             .jobs
             .values()
             .filter(|job| job.life == Life::Queued && job.receipt_review.is_none())
             .map(|job| {
-                use crate::ledger::task::{dependency_wait, DependencyWait};
+                use crate::ledger::task::DependencyWait;
                 let dependency = match (!job.held)
-                    .then(|| dependency_wait(&self.data, &job.depends_on))
+                    .then(|| dependencies.wait(&self.data, &job.depends_on))
                     .flatten()
                 {
                     Some(DependencyWait::Blocked(reason)) => {
@@ -1389,6 +1415,18 @@ impl Inner {
         {
             self.publish_tasks();
         }
+    }
+
+    fn queued_dispatch_order(&self) -> Vec<String> {
+        sorted_queue(
+            self.jobs
+                .values()
+                .filter(|job| job.life == Life::Queued)
+                .map(|job| (job.id.as_str(), job.priority, job.seq)),
+        )
+        .into_iter()
+        .map(|(id, _, _)| id.to_owned())
+        .collect()
     }
 }
 
@@ -1453,7 +1491,7 @@ mod tests {
         let data = scratch("missing");
         let deps = vec!["aa000000001-dep".to_string()];
         assert_eq!(
-            stale_dependencies(&data, &deps),
+            DependencyStatuses::default().stale(&data, &deps),
             vec![("aa000000001-dep".to_string(), "记录缺失")]
         );
         assert!(blocking_dependency(&data, &deps).is_none());
@@ -1466,7 +1504,7 @@ mod tests {
         put(&data, "aa000000002-dep", TaskStatus::Paused, true);
         let deps = vec!["aa000000002-dep".to_string()];
         assert_eq!(
-            stale_dependencies(&data, &deps),
+            DependencyStatuses::default().stale(&data, &deps),
             vec![("aa000000002-dep".to_string(), "已删除")]
         );
         assert!(blocking_dependency(&data, &deps).is_none());
@@ -1478,7 +1516,7 @@ mod tests {
         let data = scratch("unfinished");
         put(&data, "aa000000003-dep", TaskStatus::Paused, false);
         let deps = vec!["aa000000003-dep".to_string()];
-        assert!(stale_dependencies(&data, &deps).is_empty());
+        assert!(DependencyStatuses::default().stale(&data, &deps).is_empty());
         assert_eq!(
             blocking_dependency(&data, &deps),
             Some("等待依赖 aa000000003-dep（paused）".into())
