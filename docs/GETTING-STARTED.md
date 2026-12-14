@@ -133,9 +133,18 @@ rumi runner
 |---|---|---|
 | Hub 起来了 | 桌面端能连上、顶部显示 `Rumi v<版本>.<7位提交ID>` | 版本与 git HEAD 对得上 |
 | 执行体可用 | 对话里发一句普通问题 | 有回复，说明 LLM 通道通 |
-| 任务卡能用 | `/task 试一下` 或让它建一张卡 | 卡出现在任务列表 |
+| 任务卡能用 | 在对话里明确要求建一张测试卡 | 卡出现在任务列表 |
 | 权限生效 | 看 `rumi config show` | 不是「内建默认」这一行 |
 | 会话遵守权限 | 未授权 `shell` 时要求跑命令 | 不执行；按需授权或派单 |
+
+### 创建外部执行器
+
+在 TUI 输入 `/executor new <id> [职责]`。它在本机数据目录（默认 `~/.rumi`）下创建
+`executors/<id>/`，生成 `executor.json`、`adapter.py` 和 `duty.md`，不覆盖现有实例，也不启动进程或接触服务。
+
+按 [Python 执行器规范](https://github.com/picoo-studio/rumi-executor-python) 实现 `execute`，
+先用合成输入验证；需要执行或交付时上线后用 `rumi send --to <id> …`。只读查询优先走实例同名的 MCP，
+不必建卡。Rumi 内置定时不是外部执行器：在对话里创建定时，到点由 Hub 派单。
 
 ### 2.4 从旧配置迁移
 

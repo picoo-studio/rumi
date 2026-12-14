@@ -1,4 +1,4 @@
-//! Ruminations 中的定时段，以及对话里的 `/cron` 命令。数据来自 hub 的 `ServerMsg::Crons`。
+//! Ruminations 中的定时段。数据来自 Hub 的 `ServerMsg::Crons`。
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -20,8 +20,6 @@ pub(super) const BOOKING_PREFIX: &str = "cron:";
 pub(super) struct State {
     pub(super) items: Vec<CronItem>,
     pub(super) selected: Option<String>,
-    /// 对话创建进行中（`/cron new`）。
-    pub(super) wizard: Option<crate::integrations::cron::wizard::Wizard>,
     pub(super) offset: usize,
     pub(super) list: Rect,
     pub(super) list_max: usize,
@@ -609,24 +607,10 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     st.detail_scroll = 0;
 }
 
-fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAction, target: &str) {
-    if target.is_empty() {
-        ui.toast = "用法：/cron pause|resume|run|dry|delete <名称或id>".into();
+pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(c) = ui.tasks.cron.current() else {
+        ui.toast = "没有选中的定时任务".into();
         return;
-    }
-    let c = if let Some(c) = ui.tasks.cron.items.iter().find(|c| c.id == target) {
-        c
-    } else {
-        let mut matches = ui.tasks.cron.items.iter().filter(|c| c.name == target);
-        let Some(c) = matches.next() else {
-            ui.toast = format!("找不到定时任务「{target}」");
-            return;
-        };
-        if matches.next().is_some() {
-            ui.toast = "定时任务重名，请用 id 指定".into();
-            return;
-        }
-        c
     };
     if c.owner != ui.name {
         ui.toast = "只能管理自己创建的定时任务".into();
@@ -634,27 +618,17 @@ fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAct
     }
     let msg = ClientMsg::CronControl {
         id: c.id.clone(),
-        action,
+        action: if c.enabled {
+            CronAction::Pause
+        } else {
+            CronAction::Resume
+        },
         from: None,
     };
     ui.toast = match net {
         Some(net) if net.try_send(msg).is_ok() => "已发送定时任务操作".into(),
         _ => "操作没发出去，请检查连接".into(),
     };
-}
-
-pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
-    let Some(c) = ui.tasks.cron.current() else {
-        ui.toast = "没有选中的定时任务".into();
-        return;
-    };
-    let action = if c.enabled {
-        CronAction::Pause
-    } else {
-        CronAction::Resume
-    };
-    let id = c.id.clone();
-    send(ui, net, action, &id);
 }
 
 /// 定时段按键（停用/继续、详情滚动）。返回 true = 已处理。
@@ -691,104 +665,6 @@ fn linked_task_ids(c: &CronItem) -> Vec<String> {
         ids.push(r.task_id.clone());
     }
     ids
-}
-
-/// `/cron` 打开 Ruminations 的定时段；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
-pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    use crate::integrations::cron::wizard::{Step, Wizard};
-    let arg = arg.trim();
-    if arg.is_empty() {
-        open(ui, None);
-        return;
-    }
-    let mut parts = arg.splitn(2, char::is_whitespace);
-    let verb = parts.next().unwrap_or("");
-    let rest = parts.next().unwrap_or("").trim();
-    let action = match verb {
-        "pause" => Some(CronAction::Pause),
-        "resume" => Some(CronAction::Resume),
-        "run" => Some(CronAction::Run),
-        "dry" => Some(CronAction::Dry),
-        "delete" => Some(CronAction::Delete),
-        _ => None,
-    };
-    if let Some(action) = action {
-        send(ui, net, action, rest);
-        return;
-    }
-    let text = if verb == "new" {
-        ui.tasks.cron.wizard = Some(Wizard::new());
-        rest
-    } else {
-        arg
-    };
-    let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
-        show_wizard_text(
-            ui,
-            "**定时任务命令**\n\n\
-             - `/cron`：查看定时任务\n\
-             - `/cron new 每天 3 点 做什么`：新建定时任务\n\
-             - `/cron pause <名称或 ID>`：暂停\n\
-             - `/cron resume <名称或 ID>`：恢复\n\
-             - `/cron run <名称或 ID>`：立即运行\n\
-             - `/cron dry <名称或 ID>`：试跑\n\
-             - `/cron delete <名称或 ID>`：删除"
-                .into(),
-        );
-        return;
-    };
-    // TUI 不传模型钩子，只走规则，抽不出就追问。
-    let step = if text.is_empty() {
-        wizard.feed("", None)
-    } else {
-        wizard.feed(text, None)
-    };
-    let say = match step {
-        Step::Ask(_, q) => {
-            prefill(ui);
-            q
-        }
-        Step::Card(card) => {
-            prefill(ui);
-            card
-        }
-        Step::Cancelled => {
-            ui.tasks.cron.wizard = None;
-            "已取消新建定时任务".into()
-        }
-        Step::Save(def) => {
-            ui.tasks.cron.wizard = None;
-            let def = serde_json::to_string(&*def).unwrap_or_default();
-            match net {
-                Some(net)
-                    if net
-                        .try_send(ClientMsg::CronSave { def, from: None })
-                        .is_ok() =>
-                {
-                    "正在创建…".into()
-                }
-                _ => "没连上 hub，定时任务没保存".into(),
-            }
-        }
-    };
-    show_wizard_text(ui, say);
-}
-
-fn show_wizard_text(ui: &mut UiState, text: String) {
-    super::apply_server(
-        ui,
-        rumi_core::protocol::ServerMsg::Sys {
-            text,
-            ts: rumi_core::protocol::now_ms(),
-            tag: String::new(),
-            task_id: String::new(),
-        },
-    );
-}
-
-fn prefill(ui: &mut UiState) {
-    ui.input = "/cron ".into();
-    ui.cursor = ui.input.len();
 }
 
 #[cfg(test)]

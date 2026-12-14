@@ -2063,25 +2063,6 @@ mod tests {
     }
 
     #[test]
-    fn cron_help_renders_commands_on_separate_lines() {
-        let mut ui = ui();
-        super::super::cron::command(&mut ui, None, "help");
-        let rendered = layout(&ui, 64)
-            .blocks
-            .iter()
-            .flat_map(|block| rows(&block.body))
-            .collect::<Vec<_>>();
-        assert!(rendered.iter().any(|row| row.contains("定时任务命令")));
-        assert!(rendered
-            .iter()
-            .any(|row| row.contains("/cron pause <名称或 ID>")));
-        assert!(rendered
-            .iter()
-            .any(|row| row.contains("/cron resume <名称或 ID>")));
-        assert!(rendered.iter().all(|row| !row.contains('`')));
-    }
-
-    #[test]
     fn hub_command_renders_status_and_usage_in_the_transcript() {
         let mut ui = ui();
         super::super::commands::handle_cmd(&mut ui, "/hub", None, &mut None);
@@ -2119,38 +2100,6 @@ mod tests {
         assert_eq!(switches.len(), 2, "{rendered:?}");
         assert!(switches[0].contains("查看当前 Hub"));
         assert!(switches[1].contains("/hub <host[:port]>"));
-        assert!(rendered.iter().all(|row| !row.contains('`')));
-    }
-
-    #[test]
-    fn cron_new_renders_a_confirmation_with_separate_actions() {
-        let mut ui = ui();
-        for command in ["/cron new 每天 3 点 检查备份", "/cron 默认"] {
-            super::super::commands::handle_cmd(&mut ui, command, None, &mut None);
-        }
-        let rendered = layout(&ui, 100)
-            .blocks
-            .iter()
-            .flat_map(|block| rows(&block.body))
-            .collect::<Vec<_>>();
-        let actions = rendered
-            .iter()
-            .position(|row| row.contains("下一步"))
-            .unwrap();
-        for (section, expected) in [
-            (&rendered[..actions], "• 计划："),
-            (&rendered[..actions], "• 验收："),
-            (&rendered[actions..], "确认"),
-            (&rendered[actions..], "改一下"),
-            (&rendered[actions..], "取消"),
-        ] {
-            assert!(
-                section
-                    .iter()
-                    .any(|row| row.contains("• ") && row.contains(expected)),
-                "{rendered:?}"
-            );
-        }
         assert!(rendered.iter().all(|row| !row.contains('`')));
     }
 

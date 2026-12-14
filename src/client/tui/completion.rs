@@ -488,14 +488,18 @@ mod tests {
     }
 
     #[test]
-    fn help_opens_the_same_menu_with_previously_omitted_commands() {
+    fn help_shows_executor_and_omits_retired_commands() {
         let mut ui = super::state::bare("tester");
         assert!(!super::commands::handle_cmd(
             &mut ui, "/help", None, &mut None
         ));
         let list = shows(&hits(&ui));
-        for command in ["/tasks", "/cron", "/reconnect", "/task"] {
+        for command in ["/executor", "/reconnect", "/chat"] {
             assert!(list.iter().any(|entry| entry == command), "{command}");
+        }
+        for command in ["tasks", "cron", "task"] {
+            assert!(super::commands::Command::parse(command).is_none());
+            assert!(!list.iter().any(|entry| entry == &format!("/{command}")));
         }
         ui.comp_i = list.iter().position(|entry| entry == "/reconnect").unwrap();
         let visible = super::suggest::lines(&ui, 80);
@@ -503,7 +507,6 @@ mod tests {
             .iter()
             .any(|line| line.to_string().contains("/reconnect")));
         assert!(visible.last().unwrap().to_string().contains("↑↓ 浏览"));
-        assert!(!list.iter().any(|entry| entry == "/chat"));
         ui.input = "/cha".into();
         ui.cursor = 4;
         complete_input(&mut ui);

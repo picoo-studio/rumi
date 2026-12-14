@@ -1,13 +1,14 @@
 //! commands responsibility extracted from the event loop.
 
+mod executor;
+
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
     Name,
     Hub,
-    Tasks,
-    Cron,
+    Executor,
     LegacyDraft,
     Reconnect,
     Stop,
@@ -24,8 +25,12 @@ type CommandEntry = (Command, &'static [&'static str], &'static str, bool);
 pub(super) const COMMANDS: &[CommandEntry] = &[
     (Command::Name, &["name", "名称"], "起名或改名", true),
     (Command::Hub, &["hub"], "列候选或切 hub", true),
-    (Command::Tasks, &["tasks"], "切换任务／笔记／定时页", false),
-    (Command::Cron, &["cron"], "查看或管理定时；new 新建", true),
+    (
+        Command::Executor,
+        &["executor"],
+        "new <id> [职责]：生成执行器实例",
+        true,
+    ),
     (
         Command::Stop,
         &["stop"],
@@ -54,7 +59,7 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
     ),
     (
         Command::LegacyDraft,
-        &["task", "chat"],
+        &["chat"],
         "兼容旧写法：将参数还原为普通对话草稿",
         true,
     ),
@@ -144,15 +149,6 @@ fn send_stop(
         },
     };
     tx.try_send(msg).map_err(|_| "中断请求没发出去")
-}
-
-fn request_task_pages(net_tx: Option<&mpsc::Sender<ClientMsg>>) -> bool {
-    let Some(tx) = net_tx else {
-        return false;
-    };
-    let tasks_ok = tx.try_send(ClientMsg::Tasks).is_ok();
-    let crons_ok = tx.try_send(ClientMsg::Crons).is_ok();
-    tasks_ok || crons_ok
 }
 
 pub(super) fn request_stop(
@@ -246,19 +242,14 @@ pub(super) fn handle_cmd(
             return false;
         };
         match command {
-            Command::Tasks => {
-                tasks::toggle(ui);
-                if !request_task_pages(net_tx) {
-                    ui.toast = "页面已切换，但任务/定时数据请求没发出去".into();
-                }
-            }
-            Command::Cron => {
-                let _ = request_task_pages(net_tx);
-                cron::command(ui, net_tx, arg);
+            Command::Executor => {
+                ui.toast = match executor::create(&crate::data_dir_or_default(), arg) {
+                    Ok(message) | Err(message) => message,
+                };
             }
             Command::LegacyDraft => {
                 if arg.is_empty() {
-                    ui.toast = "聊天里直接说需求即可；脚本/排查请用 `rumi task`".into();
+                    ui.toast = "聊天里直接说需求即可".into();
                 } else {
                     ui.input = arg.to_string();
                     ui.cursor = ui.input.chars().count();
