@@ -10,7 +10,7 @@ use super::{followup, inbox, llm::Ev, rig_hook::HandoffBatch};
 
 pub(super) struct RigInbox {
     job_id: Option<String>,
-    injected: Mutex<Vec<(usize, Message)>>,
+    injected: Mutex<Vec<(usize, Arc<Message>)>>,
 }
 
 impl RigInbox {
@@ -24,7 +24,7 @@ impl RigInbox {
     pub(super) fn take_messages(&self) -> Vec<Message> {
         std::mem::take(&mut *self.injected.lock().unwrap())
             .into_iter()
-            .map(|(_, message)| message)
+            .map(|(_, message)| Arc::unwrap_or_clone(message))
             .collect()
     }
 
@@ -32,7 +32,7 @@ impl RigInbox {
         self.injected
             .lock()
             .unwrap()
-            .extend(messages.map(|message| (anchor, message)));
+            .extend(messages.map(|message| (anchor, Arc::new(message))));
     }
 
     fn patched_history(&self, history: &[Arc<Message>]) -> Option<Vec<Arc<Message>>> {
@@ -49,7 +49,7 @@ impl RigInbox {
             while pos > 0 && has_tool_calls(&out[pos - 1]) {
                 pos -= 1;
             }
-            out.insert(pos, Arc::new(message.clone()));
+            out.insert(pos, Arc::clone(message));
         }
         Some(out)
     }
@@ -92,13 +92,13 @@ impl InboxHook {
             if let Some(handoff) = &self.handoff {
                 handoff.lock().unwrap().require_reply();
             }
+            self.inbox.remember(
+                anchor,
+                fresh
+                    .iter()
+                    .map(|item| Message::user(followup::message_text(&item.text))),
+            );
         }
-        self.inbox.remember(
-            anchor,
-            fresh
-                .iter()
-                .map(|item| Message::user(followup::message_text(&item.text))),
-        );
         for item in fresh {
             let _ = self
                 .tx
@@ -117,12 +117,14 @@ impl InboxHook {
                 .await;
         }
         let notices = inbox::take_plan_rejections(job_id);
-        self.inbox.remember(
-            anchor,
-            notices
-                .iter()
-                .map(|reason| Message::user(crate::prompts::task::plan_rejection(reason))),
-        );
+        if !notices.is_empty() {
+            self.inbox.remember(
+                anchor,
+                notices
+                    .iter()
+                    .map(|reason| Message::user(crate::prompts::task::plan_rejection(reason))),
+            );
+        }
         for reason in notices {
             let _ = self
                 .tx
@@ -186,12 +188,13 @@ mod tests {
             hook.at_model_boundary(&history).await,
             CompletionCallAction::Continue
         ));
-        followup::push(job, "question-1", "more details");
+        let question = "more details ".repeat(4096);
+        followup::push(job, "question-1", &question);
         inbox::push_plan_rejection(job, "plan rejected");
-        assert!(matches!(
-            hook.at_model_boundary(&history).await,
-            CompletionCallAction::Patch(_)
-        ));
+        let CompletionCallAction::Patch(first) = hook.at_model_boundary(&history).await else {
+            panic!("expected the new inputs to be inserted");
+        };
+        let first = first.history.unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
             Ev::ToolEvent { action, target, .. }
@@ -204,11 +207,13 @@ mod tests {
         };
         let patched = patch.history.unwrap();
         let inputs = vec![
-            Message::user(followup::message_text("more details")),
+            Message::user(followup::message_text(&question)),
             Message::user(crate::prompts::task::plan_rejection("plan rejected")),
         ];
         assert_eq!(patched.len(), 5);
         assert_eq!([&*patched[1], &*patched[2]], [&inputs[0], &inputs[1]]);
+        assert!(Arc::ptr_eq(&first[1], &patched[1]));
+        assert!(Arc::ptr_eq(&first[2], &patched[2]));
         assert_eq!(patched[3..], history[1..]);
         assert_eq!(inbox.take_messages(), inputs);
         assert!(matches!(
