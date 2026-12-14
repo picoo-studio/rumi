@@ -49,48 +49,6 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
-    fn submit_confirmed_aide_reply(
-        &mut self,
-        name: &str,
-        who: &str,
-        scope: Scope,
-        submission_id: String,
-    ) {
-        let command = if self.is_workspace_owner(who) {
-            let history = if scope == Scope::Room {
-                Some(&self.room)
-            } else {
-                self.dms.get(&pair(who, RUMI))
-            };
-            history
-                .and_then(|history| {
-                    super::session_route::confirmed_aide_command(
-                        history.iter(),
-                        who,
-                        &submission_id,
-                        now_ms(),
-                    )
-                })
-                .ok_or("当前对话没有刚展示给你的有效 AIDE 草稿，未发送")
-        } else {
-            Err("只有工作区主人可以确认发送 AIDE 草稿")
-        };
-        match command {
-            Ok(command) => {
-                let mut flags = AskFlags::task(None);
-                flags.chat = true;
-                flags.submission_id = submission_id;
-                self.assign(RUMI, Scope::Dm, who, Some(RUMI.into()), command, flags);
-            }
-            Err(message) => self.send_to(
-                name,
-                &ServerMsg::Err {
-                    message: message.into(),
-                },
-            ),
-        }
-    }
-
     pub(super) fn offline_queue_reroute_ms(&self) -> u64 {
         std::env::var(OFFLINE_QUEUE_REROUTE_ENV)
             .ok()
@@ -1780,10 +1738,7 @@ impl Inner {
                                 return name.to_string();
                             }
                         }
-                    } else if images.is_empty()
-                        && (super::session_route::direct(&text).is_some()
-                            || super::session_route::confirms_aide_draft(&text))
-                    {
+                    } else if images.is_empty() && super::session_route::direct(&text).is_some() {
                         (RUMI.into(), None)
                     } else {
                         match self.resolve_unqualified_room_runner(name, &text, &[], false) {
@@ -1857,14 +1812,6 @@ impl Inner {
                     None,
                 );
                 if ask
-                    && runner == RUMI
-                    && images.is_empty()
-                    && super::session_route::confirms_aide_draft(&text)
-                {
-                    self.submit_confirmed_aide_reply(name, &who, Scope::Room, id);
-                    return name.to_string();
-                }
-                if ask
                     && self
                         .duplicate_submission(
                             &runner,
@@ -1914,15 +1861,9 @@ impl Inner {
                     self.reject_chat(name, &id, "不能私信自己".into());
                     return name.to_string();
                 }
-                let confirm_aide = ask
-                    && to == RUMI
-                    && images.is_empty()
-                    && super::session_route::confirms_aide_draft(&text);
                 let local_aide = ask
                     && to == RUMI
-                    && (confirm_aide
-                        || super::session_route::direct(&text)
-                            .is_some_and(|route| route.private_chat()));
+                    && super::session_route::direct(&text).is_some_and(|route| route.private_chat());
                 if !local_aide && !self.live(&to) {
                     self.reject_chat(name, &id, format!("{to} 不在线"));
                     return name.to_string();
@@ -1962,10 +1903,6 @@ impl Inner {
                 };
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
-                if confirm_aide {
-                    self.submit_confirmed_aide_reply(name, &who, Scope::Dm, id);
-                    return name.to_string();
-                }
                 if ask
                     && self
                         .duplicate_submission(
@@ -3489,12 +3426,13 @@ mod relay_record_tests {
 
         let reply = "  先预览。\n通过后再确认。  ";
         let command = format!("!rumi aide-reply SES_100001 {reply}");
-        let draft_reply = "先预览。\n通过后我再确认。";
+        let delegated_reply = "请先预览，暂不要执行。";
         let server = tokio::spawn(async move {
             for (session, text, success) in [
                 ("SES_100001", reply, true),
                 ("SES_100003", "拒收样本", false),
-                ("SES_100004", draft_reply, true),
+                ("SES_100004", delegated_reply, true),
+                ("SES_100005", "先预览。\n先不执行。", true),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3610,32 +3548,85 @@ mod relay_record_tests {
                 )));
             }
         }
-        inner.on_client("smc", room_ask("aide-draft", "帮我回复 AIDE SES_100004"));
-        let draft_job_id = inner.jobs.keys().next().unwrap().clone();
-        let draft_job = inner.jobs.remove(&draft_job_id).unwrap();
-        inner.emit_terminal(
-            &draft_job,
-            Phase::Done,
-            format!("AIDE 回复草稿 SES_100004（回复「确认发送 AIDE」即可代发）：\n{draft_reply}"),
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            gateway.local_addr().unwrap()
         );
-        assert!(inner.jobs.is_empty(), "showing a draft must not send it");
-        let confirm = "确认发送 AIDE";
-        inner.on_client("smc", room_ask("send-aide-draft", confirm));
-        let send_job_id = inner.jobs.keys().next().unwrap().clone();
-        let send_job = &inner.jobs[&send_job_id];
-        assert_eq!(send_job.scope, Scope::Dm);
-        assert_eq!(
-            send_job.text,
-            format!("!rumi aide-reply SES_100004 {draft_reply}")
+        let key = inner.data.join("test-model.key");
+        std::fs::write(&key, "mock-model-key").unwrap();
+        std::fs::write(
+            inner.data.join("llm.json"),
+            json!({"url":url,"model":"mock","key_file":key}).to_string(),
+        )
+        .unwrap();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                assert!(body.get("tools").is_none());
+                let instruction = body["messages"][1]["content"].as_str().unwrap();
+                let reply = match instruction {
+                    "告诉它先预览" => Some(delegated_reply),
+                    "只起草，先别发" => None,
+                    _ => panic!("unexpected instruction: {instruction}"),
+                };
+                axum::Json(json!({"choices":[{"message":{
+                    "content":json!({"text":reply}).to_string()
+                }}]}))
+            }),
         );
-        inner.on_client("smc", room_ask("repeat-aide-confirmation", confirm));
-        assert_eq!(inner.jobs.len(), 1);
-        inner.launch(&send_job_id);
-        let (phase, text) =
-            direct_terminal_with_timeout(&mut inner, &mut rx, std::time::Duration::from_secs(8))
-                .await;
-        assert_eq!(phase, Phase::Done, "{text}");
-        assert!(text.contains("SES_100004 已受理原文"));
+        let gateway = tokio::spawn(async move { axum::serve(gateway, app).await.unwrap() });
+        for (request, person, phase, expected) in [
+            (
+                "帮我回复 AIDE SES_100004，告诉它先预览",
+                "other",
+                Phase::Error,
+                "工作区主人",
+            ),
+            (
+                "帮我回复 AIDE SES_100002，告诉它先预览",
+                "smc",
+                Phase::Error,
+                "请在 Ruminations",
+            ),
+            (
+                "帮我回复 AIDE SES_100006，只起草，先别发",
+                "smc",
+                Phase::Error,
+                "未发送",
+            ),
+            (
+                "帮我回复 AIDE SES_100004，告诉它先预览",
+                "smc",
+                Phase::Done,
+                "SES_100004 已受理代发",
+            ),
+            (
+                "帮我回复 AIDE SES_100005：先预览。\n先不执行。",
+                "smc",
+                Phase::Done,
+                "SES_100005 已受理代发",
+            ),
+        ] {
+            let room_before = inner.room.len();
+            let id = rumi_core::protocol::nid();
+            inner.on_client(person, room_ask(&id, request));
+            inner.on_client(person, room_ask(&id, request));
+            assert_eq!(inner.jobs.len(), 1);
+            let job_id = inner.jobs.keys().next().unwrap().clone();
+            assert_eq!(inner.jobs[&job_id].scope, Scope::Dm);
+            inner.launch(&job_id);
+            let result = direct_terminal_with_timeout(
+                &mut inner,
+                &mut rx,
+                std::time::Duration::from_secs(8),
+            )
+            .await;
+            assert_eq!(result.0, phase, "{}", result.1);
+            assert!(result.1.contains(expected), "{}", result.1);
+            assert_eq!(inner.room.len(), room_before);
+        }
+        gateway.abort();
         server.await.unwrap();
         assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
 

@@ -659,24 +659,38 @@ pub(crate) async fn infer_session_update(
     progress: &str,
 ) -> Result<Option<String>, String> {
     use crate::prompts::system::SESSION_UPDATE;
-    let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
-    if let Some(model) = config.model_routing.session.take() {
-        config.model = model;
-    }
     let prompt = json!({
         "question": crate::clip_head(question, 4_000),
         "public_progress": progress,
     })
     .to_string();
+    let text = complete_session_once(data, SESSION_UPDATE, &prompt).await?;
+    if text.trim() == "NO_UPDATE" {
+        return Ok(None);
+    }
+    session_summary(&text)
+        .map(Some)
+        .ok_or_else(|| "模型未返回可公开的阶段回复".into())
+}
+
+pub(crate) async fn complete_session_once(
+    data: &Path,
+    system: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
+    if let Some(model) = config.model_routing.session.take() {
+        config.model = model;
+    }
     let timeout = super::local_model::gateway_timeout(&config).map_err(gateway_error)?;
-    let text = tokio::time::timeout(timeout, async {
+    tokio::time::timeout(timeout, async {
         if config.enable_rig_loop {
-            super::rig_loop::complete_once(data, &config, SESSION_UPDATE, &prompt).await
+            super::rig_loop::complete_once(data, &config, system, prompt).await
         } else {
             super::local_model::chat_completion(
                 &config,
                 json!([
-                    {"role":"system","content":SESSION_UPDATE},
+                    {"role":"system","content":system},
                     {"role":"user","content":prompt}
                 ]),
             )
@@ -685,13 +699,7 @@ pub(crate) async fn infer_session_update(
         }
     })
     .await
-    .map_err(|_| "阶段回复模型请求超时")??;
-    if text.trim() == "NO_UPDATE" {
-        return Ok(None);
-    }
-    session_summary(&text)
-        .map(Some)
-        .ok_or_else(|| "模型未返回可公开的阶段回复".into())
+    .map_err(|_| "会话模型请求超时")?
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {

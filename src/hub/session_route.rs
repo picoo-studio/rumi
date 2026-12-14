@@ -5,7 +5,7 @@ use std::{
 
 use rig_core::tool::content_hash;
 use rig_tools::workspace::{Local, Workspace};
-use rumi_core::protocol::{Hist, Phase, Scope, RUMI};
+use rumi_core::protocol::Scope;
 use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
@@ -33,6 +33,16 @@ pub(super) struct Grants {
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     let text = text.trim_start();
+    for prefix in ["帮我回复", "替我回复", "帮我发给"] {
+        if let Some(args) = text.strip_prefix(prefix) {
+            let args = args.trim_start();
+            if let Some((name, args)) = args.split_once(char::is_whitespace) {
+                if name.eq_ignore_ascii_case("aide") {
+                    return Some(Direct::Aide(AideCommand::Delegate, args));
+                }
+            }
+        }
+    }
     if let Some(args) = text
         .strip_prefix("/aide ")
         .or_else(|| (text == "/aide").then_some(""))
@@ -63,65 +73,7 @@ fn parse_aide(args: &str) -> Direct<'_> {
 }
 
 pub(super) fn replayable_text(text: &str) -> Option<&str> {
-    rumi_core::protocol::replayed_text(text)
-        .filter(|body| direct(body).is_none() && !confirms_aide_draft(body))
-}
-
-pub(super) fn confirms_aide_draft(text: &str) -> bool {
-    text.trim() == "确认发送 AIDE"
-}
-
-pub(super) fn confirmed_aide_command<'a>(
-    history: impl DoubleEndedIterator<Item = &'a Hist>,
-    asker: &str,
-    submission_id: &str,
-    now: u64,
-) -> Option<String> {
-    let mut recent = history.rev().filter(|entry| {
-        matches!(
-            entry,
-            Hist::Msg { .. }
-                | Hist::Prog {
-                    phase: Phase::Done | Phase::Error,
-                    ..
-                }
-        )
-    });
-    match recent.next()? {
-        Hist::Msg { id, from, text, .. }
-            if id == submission_id && from == asker && confirms_aide_draft(text) => {}
-        _ => return None,
-    }
-    let Hist::Prog {
-        asker: recipient,
-        runner,
-        phase: Phase::Done,
-        text,
-        ts,
-        tag,
-        task_id,
-        ..
-    } = recent.next()?
-    else {
-        return None;
-    };
-    if recipient != asker
-        || runner != RUMI
-        || !tag.is_empty()
-        || !task_id.is_empty()
-        || now.checked_sub(*ts)? > 5 * 60_000
-    {
-        return None;
-    }
-    let (header, reply) = text.strip_prefix("AIDE 回复草稿 ")?.split_once('\n')?;
-    let id = header.strip_suffix("（回复「确认发送 AIDE」即可代发）：")?;
-    if !crate::integrations::aide::is_session_id(id)
-        || reply.trim().is_empty()
-        || reply.chars().count() > 2_000
-    {
-        return None;
-    }
-    Some(format!("!rumi aide-reply {id} {reply}"))
+    rumi_core::protocol::replayed_text(text).filter(|body| direct(body).is_none())
 }
 
 impl Direct<'_> {
@@ -228,6 +180,7 @@ pub(super) enum AideCommand {
     Create,
     Get,
     History,
+    Delegate,
     Send,
     SendJson,
     Answer,
@@ -264,6 +217,7 @@ impl AideCommand {
             Self::Create => "aide_create",
             Self::Get => "aide_get",
             Self::History => "aide_history",
+            Self::Delegate => "aide_delegate",
             Self::Send | Self::SendJson => "aide_reply",
             Self::Answer => "aide_answer",
             Self::Stop => "aide_stop",
@@ -274,7 +228,13 @@ impl AideCommand {
     fn is_write(self) -> bool {
         matches!(
             self,
-            Self::Create | Self::Send | Self::SendJson | Self::Answer | Self::Stop | Self::Upload
+            Self::Create
+                | Self::Delegate
+                | Self::Send
+                | Self::SendJson
+                | Self::Answer
+                | Self::Stop
+                | Self::Upload
         )
     }
 
@@ -349,6 +309,9 @@ impl AideCommand {
         if self == Self::Help && args.trim().is_empty() {
             return Ok(AIDE_HELP.into());
         }
+        if self == Self::Delegate {
+            return delegate_aide_reply(args, data, workspace).await;
+        }
         let result = self
             .arguments(args)?
             .run_in_session(data, workspace)
@@ -366,6 +329,59 @@ impl AideCommand {
                 .map_err(|error| format!("AIDE 回执无法显示：{error}")),
         }
     }
+}
+
+async fn delegate_aide_reply(args: &str, data: &Path, workspace: &Path) -> Result<String, String> {
+    use crate::integrations::aide::{channel, is_session_id};
+
+    let invalid = "AIDE 未发送。用法：帮我回复 AIDE SES_123456，告诉它先预览";
+    let args = args.trim_start();
+    let end = args
+        .find(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '：' | ':'))
+        .ok_or(invalid)?;
+    let (id, rest) = args.split_at(end);
+    let rest = rest.trim_start();
+    let verbatim = rest.strip_prefix(['：', ':']);
+    let instruction = verbatim
+        .unwrap_or_else(|| rest.strip_prefix(['，', ',']).unwrap_or(rest))
+        .trim();
+    if !is_session_id(id) || instruction.is_empty() || instruction.chars().count() > 2_000 {
+        return Err(invalid.into());
+    }
+    channel::refuse_interaction_if_bound(data, id, "代发").map_err(|error| error.to_string())?;
+    let text = if verbatim.is_some() {
+        instruction.to_owned()
+    } else {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            text: Option<String>,
+        }
+        let output = crate::agent::llm::complete_session_once(
+            data,
+            crate::prompts::system::AIDE_DELEGATE_REPLY,
+            instruction,
+        )
+        .await
+        .map_err(|error| format!("AIDE 未发送：{error}"))?;
+        serde_json::from_str::<Reply>(&output)
+            .map_err(|_| "AIDE 未发送：模型没有返回有效的代发正文")?
+            .text
+            .filter(|text| !text.trim().is_empty() && text.chars().count() <= 2_000)
+            .ok_or("AIDE 未发送：没有明确的回复正文")?
+    };
+    let result = AideAction::Send {
+        session_id: Some(id.into()),
+        magic_link: None,
+        text: text.clone(),
+        attachments: Vec::new(),
+    }
+    .run_in_session(data, workspace)
+    .await?;
+    Ok(format!(
+        "AIDE {} 已受理代发：\n{text}",
+        field(&result, "session_id")?
+    ))
 }
 
 fn replace_file(root: &Path, data: &Path, args: &str) -> Result<String, String> {
@@ -797,48 +813,22 @@ mod tests {
     #[test]
     fn quoted_commands_cannot_be_replayed_as_commands() {
         assert!(replayable_text("↩ owner：!rumi aide-reply SES_123456 原文").is_none());
-        assert!(replayable_text("↩ owner：确认发送 AIDE").is_none());
+        assert!(replayable_text("↩ owner：帮我回复 AIDE SES_123456：原文").is_none());
         assert!(replayable_text("↩ owner：!rumi replace `file` `before` `after`").is_none());
         assert_eq!(replayable_text("↩ owner：发吧"), Some("发吧"));
     }
 
     #[test]
-    fn aide_confirmation_requires_the_same_users_recent_draft() {
-        let draft = Hist::Prog {
-            job_id: "draft".into(),
-            scope: Scope::Dm,
-            asker: "owner".into(),
-            runner: RUMI.into(),
-            to: Some(RUMI.into()),
-            phase: Phase::Done,
-            text: "AIDE 回复草稿 SES_123456（回复「确认发送 AIDE」即可代发）：\n第一行。\n第二行。"
-                .into(),
-            ts: 1_000,
-            gateway_diag: None,
-            turn: None,
-            tool_actions: Vec::new(),
-            card_status: None,
-            tag: String::new(),
-            task_id: String::new(),
-        };
-        let confirm = |who: &str| Hist::Msg {
-            id: "confirmation".into(),
-            scope: Scope::Dm,
-            from: who.into(),
-            to: Some(RUMI.into()),
-            text: "确认发送 AIDE".into(),
-            ts: 1_001,
-            tag: String::new(),
-            task_id: String::new(),
-        };
-        let history = [draft.clone(), confirm("owner")];
+    fn aide_delegation_requires_an_explicit_send_request() {
         assert_eq!(
-            confirmed_aide_command(history.iter(), "owner", "confirmation", 1_001).as_deref(),
-            Some("!rumi aide-reply SES_123456 第一行。\n第二行。")
+            direct("帮我回复 AIDE SES_123456，告诉它先预览"),
+            Some(Direct::Aide(
+                AideCommand::Delegate,
+                "SES_123456，告诉它先预览"
+            ))
         );
-        assert!(confirmed_aide_command(history.iter(), "owner", "confirmation", 301_001).is_none());
-        let history = [draft, confirm("other")];
-        assert!(confirmed_aide_command(history.iter(), "other", "confirmation", 1_001).is_none());
+        assert!(direct("怎么帮我回复 AIDE SES_123456？").is_none());
+        assert!(direct("先别帮我回复 AIDE SES_123456").is_none());
     }
 
     #[test]
