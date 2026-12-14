@@ -344,10 +344,11 @@ pub(crate) fn append_job_submission(
         file.lock()?;
         let metadata = file.metadata()?;
         let version = (metadata.len(), metadata.modified().ok());
-        if stores
+        let stale = stores
             .get(&path)
-            .is_none_or(|store| store.version != version)
-        {
+            .is_none_or(|store| store.version != version);
+        // Only an inflight append needs earlier rows for duplicate detection.
+        if stale && phase == "inflight" {
             let mut latest = HashMap::new();
             for raw in BufReader::new(&file).split(b'\n') {
                 let raw = raw?;
@@ -358,17 +359,27 @@ pub(crate) fn append_job_submission(
                 }
             }
             stores.insert(path.clone(), JobSnapshots { version, latest });
+        } else if stale {
+            stores.remove(&path);
         }
-        let store = stores.get_mut(&path).unwrap();
-        let row = parse_job_line(line.trim_end_matches('\n')).unwrap();
-        if phase == "inflight" && store.latest.get(id) == Some(&row) {
+        let cached = stores.get_mut(&path).map(|store| {
+            let row = parse_job_line(line.trim_end_matches('\n')).unwrap();
+            (store, row)
+        });
+        if phase == "inflight"
+            && cached
+                .as_ref()
+                .is_some_and(|(store, row)| store.latest.get(id) == Some(row))
+        {
             return Ok(());
         }
         file.write_all(line.as_bytes())?;
         file.flush()?;
-        let metadata = file.metadata()?;
-        store.version = (metadata.len(), metadata.modified().ok());
-        store.latest.insert(id.into(), row);
+        if let Some((store, row)) = cached {
+            let metadata = file.metadata()?;
+            store.version = (metadata.len(), metadata.modified().ok());
+            store.latest.insert(id.into(), row);
+        }
         Ok(())
     };
     let _ = write();
@@ -889,6 +900,29 @@ mod tests {
             assert_eq!(row.scope, "dm");
             assert_eq!(row.submission_id, submission);
         }
+    }
+
+    #[test]
+    fn inflight_dedup_rebuilds_after_an_external_rewrite_and_a_regular_append() {
+        let dir = temp_dir("inflight-rewrite");
+        let append = |ts, id, phase| {
+            append_job_submission(
+                &dir, ts, id, "owner", "runner", phase, "Do it", "", "", "task", "room", "",
+            );
+        };
+        append(1, "old", "inflight");
+        let path = dir.join("log/jobs");
+        std::fs::write(
+            &path,
+            "2\tnewer\towner\trunner\tinflight\tDo it\t\t\ttask\troom\n",
+        )
+        .unwrap();
+        append(3, "done", "done");
+        append(2, "newer", "inflight");
+        append(1, "old", "inflight");
+        let ids: Vec<_> = read_job_lines(&dir).into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, ["newer", "done", "old"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
