@@ -427,7 +427,7 @@ rumi notify status                                 # 看最近投递结果
 | `mcp-configs.json` | hub 运行态按人分片 |
 | `hub.token` | 旧口令文件，`--token-file`／service／客户端候选链仍在读，保留回落 |
 
-`tailscale.json`（Peer → SSH 用户名映射）也独立，缺省不猜本机用户名（`src/agent/tools/tailscale.rs:54`、`:166`、`:219`）。
+Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找不到时读取旧根层 `tailscale.json`，缺省不猜本机用户名。笔记同步脚本同样首选 `~/.rumi/runtime/config/peer.json`，兼容旧根层 `peer.json`。
 
 `mcp.json` 覆盖顺序：`{data}/mcp.json` 已存在直接用；否则看 `RUMI_MCP_CONFIG`，命中即复制进来。所以 `RUMI_MCP_CONFIG` 只是**首次导入来源**，不是每次运行的覆盖。
 

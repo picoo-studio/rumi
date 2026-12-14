@@ -9,8 +9,8 @@
 合并仍走人看 hunk（R-跨设备 §4：默认松散耦合，探视即临时）。
 
 用法
-  scripts/note-sync-check.py                       # 对端取 ~/.rumi/peer.json
-  scripts/note-sync-check.py -p mac                # -p 名字：~/.rumi/peer.json 的键
+  scripts/note-sync-check.py                       # 对端取 runtime/config/peer.json
+  scripts/note-sync-check.py -p mac                # -p 名字：peer.json 的键
   scripts/note-sync-check.py --peer user@host      # 直接给 ssh 目标
   scripts/note-sync-check.py --all                 # 比全部 *.md（含 P-、Archive-）
   scripts/note-sync-check.py --json                # 给机器读
@@ -18,7 +18,7 @@
 对端配置（任一即可，优先级从高到低）
   --peer user@host    命令行
   RUMI_PEER=user@host 环境变量
-  ~/.rumi/peer.json   形如 {"mac": "briefguo@100.83.197.97"}
+  ~/.rumi/runtime/config/peer.json   形如 {"mac": "user@host"}，兼容旧根层 peer.json
 
 退出码：0 逐篇一致；1 有漂移；2 连不上对端或参数有问题。
 """
@@ -31,7 +31,8 @@ import sys
 
 HOME = os.path.expanduser("~")
 NOTES = os.path.join(HOME, ".rumi", "notes")
-PEER_FILE = os.path.join(HOME, ".rumi", "peer.json")
+PEER_FILE = os.path.join(HOME, ".rumi", "runtime", "config", "peer.json")
+LEGACY_PEER_FILE = os.path.join(HOME, ".rumi", "peer.json")
 SSH_TIMEOUT = 12
 
 
@@ -41,13 +42,19 @@ def die(msg, code=2):
 
 
 def peer_from_file(key):
-    try:
-        with open(PEER_FILE) as f:
-            table = json.load(f)
-    except OSError:
+    for path in (PEER_FILE, LEGACY_PEER_FILE):
+        try:
+            with open(path) as f:
+                table = json.load(f)
+            break
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            die("无法读取 %s：%s" % (path, error))
+        except ValueError:
+            die("%s 不是合法 JSON" % path)
+    else:
         return None
-    except ValueError:
-        die("%s 不是合法 JSON" % PEER_FILE)
     if isinstance(table, str):
         return table
     if key:
@@ -68,7 +75,7 @@ def resolve_peer(args):
     if "-p" in args:
         i = args.index("-p")
         if i + 1 >= len(args):
-            die("-p 后面要跟 ~/.rumi/peer.json 里的键名")
+            die("-p 后面要跟 peer.json 里的键名")
         key = args[i + 1]
     env = os.environ.get("RUMI_PEER")
     if env:

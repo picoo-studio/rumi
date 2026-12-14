@@ -53,10 +53,10 @@ pub(crate) fn resolve_destination(target: &str) -> Result<String, String> {
     let (explicit_user, host) = parse_target(target)?;
     let status = run_status()?;
     let peer = resolve_peer(&status, host)?;
-    let config_path = std::env::var_os("HOME")
+    let data = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".rumi/tailscale.json"));
-    let user = resolve_user(explicit_user, peer, config_path.as_deref())?;
+        .map(|home| PathBuf::from(home).join(".rumi"));
+    let user = resolve_user(explicit_user, peer, data.as_deref())?;
     Ok(format!("{user}@{}", peer_address(peer)?))
 }
 
@@ -170,26 +170,36 @@ struct SshConfig {
     ssh_users: BTreeMap<String, String>,
 }
 
-fn load_ssh_config(path: &Path) -> Result<SshConfig, String> {
-    let bytes = match std::fs::read(path) {
+fn load_ssh_config(data: &Path) -> Result<(SshConfig, PathBuf), String> {
+    let mut path = data.join("runtime/config/tailscale.json");
+    let bytes = std::fs::read(&path).or_else(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            path = data.join("tailscale.json");
+            std::fs::read(&path)
+        } else {
+            Err(error)
+        }
+    });
+    let bytes = match bytes {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SshConfig::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((SshConfig::default(), path)),
         Err(e) => return Err(format!("[config_error] 无法读取 {}: {e}", path.display())),
     };
-    serde_json::from_slice(&bytes)
-        .map_err(|e| format!("[config_error] {} 格式错误: {e}", path.display()))
+    let config = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("[config_error] {} 格式错误: {e}", path.display()))?;
+    Ok((config, path))
 }
 
 fn resolve_user(
     explicit: Option<&str>,
     peer: &Value,
-    config_path: Option<&Path>,
+    data: Option<&Path>,
 ) -> Result<String, String> {
     if let Some(user) = explicit {
         return Ok(user.to_string());
     }
-    if let Some(path) = config_path {
-        let config = load_ssh_config(path)?;
+    if let Some(data) = data {
+        let (config, path) = load_ssh_config(data)?;
         let mut users = Vec::new();
         for (host, user) in &config.ssh_users {
             let host_ip = host.parse::<IpAddr>().ok();
@@ -220,7 +230,7 @@ fn resolve_user(
             }
         }
     }
-    Err("[ssh_user_required] 未指定 SSH 用户；请使用 user@host、user@MagicDNS 或 user@IP，或在 ~/.rumi/tailscale.json 的 ssh_users 中配置该 Peer；不会尝试本机用户名".into())
+    Err("[ssh_user_required] 未指定 SSH 用户；请使用 user@host、user@MagicDNS 或 user@IP，或在 ~/.rumi/runtime/config/tailscale.json 的 ssh_users 中配置该 Peer；不会尝试本机用户名".into())
 }
 
 fn ssh_command(target: &str, command: &str) -> Command {
@@ -483,6 +493,31 @@ fn node_summary(node: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_config_prefers_relocated_file_without_masking_invalid_json() {
+        let data = std::env::temp_dir().join(format!("rumi-ssh-{}", rumi_core::protocol::nid()));
+        let dir = data.join("runtime/config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = data.join("tailscale.json");
+        let current = dir.join("tailscale.json");
+        assert!(load_ssh_config(&data).unwrap().0.ssh_users.is_empty());
+        std::fs::write(&legacy, r#"{"ssh_users":{"device":"olduser"}}"#).unwrap();
+        assert_eq!(
+            load_ssh_config(&data).unwrap().0.ssh_users["device"],
+            "olduser"
+        );
+        std::fs::write(&current, r#"{"ssh_users":{"device":"newuser"}}"#).unwrap();
+        assert_eq!(
+            load_ssh_config(&data).unwrap().0.ssh_users["device"],
+            "newuser"
+        );
+        std::fs::write(&current, b"{").unwrap();
+        assert!(load_ssh_config(&data)
+            .unwrap_err()
+            .contains(current.to_string_lossy().as_ref()));
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     fn peer(host: &str, dns: &str, online: bool, ips: &[&str]) -> PeerNode {
         let raw = json!({
