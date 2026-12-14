@@ -766,7 +766,15 @@ fn direct_session_messages<'a>(
 pub(crate) struct SessionCompletion {
     config: model_gateway::ChatConfig,
     timeout: Duration,
-    rig: Option<super::rig_loop::OneShotGateway>,
+    transport: SessionTransport,
+}
+
+enum SessionTransport {
+    Rig(super::rig_loop::OneShotGateway),
+    Direct {
+        endpoint: model_gateway::DirectEndpoint,
+        key: String,
+    },
 }
 
 impl SessionCompletion {
@@ -781,15 +789,23 @@ impl SessionCompletion {
         if let Some(model) = config.model_routing.session.take() {
             config.model = model;
         }
-        let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
-        let rig = config
-            .enable_rig_loop
-            .then(|| super::rig_loop::OneShotGateway::load(data, &config))
-            .transpose()?;
+        let (timeout, transport) = if config.enable_rig_loop {
+            let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
+            let gateway = super::rig_loop::OneShotGateway::load(data, &config)?;
+            (timeout, SessionTransport::Rig(gateway))
+        } else {
+            let endpoint = model_gateway::DirectEndpoint::load(&config).map_err(gateway_error)?;
+            let key = crate::config::llm_key(Some(data), &config.key_file)
+                .map_err(|_| "Hub 未配置可读的模型密钥")?;
+            (
+                endpoint.timeout(),
+                SessionTransport::Direct { endpoint, key },
+            )
+        };
         Ok(Some(Self {
             config,
             timeout,
-            rig,
+            transport,
         }))
     }
 
@@ -802,24 +818,27 @@ impl SessionCompletion {
         let Self {
             config,
             timeout,
-            rig,
+            transport,
         } = self;
         tokio::time::timeout(timeout, async {
-            if let Some(rig) = rig {
-                use rig_core::message::{ImageMediaType, Message, UserContent};
-                let mut content = vec![UserContent::text(prompt)];
-                content.extend(images.iter().map(|image| {
-                    UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
-                }));
-                rig.complete(&config, system, Message::User { content })
+            match transport {
+                SessionTransport::Rig(rig) => {
+                    use rig_core::message::{ImageMediaType, Message, UserContent};
+                    let mut content = vec![UserContent::text(prompt)];
+                    content.extend(images.iter().map(|image| {
+                        UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
+                    }));
+                    rig.complete(&config, system, Message::User { content })
+                        .await
+                }
+                SessionTransport::Direct { endpoint, key } => endpoint
+                    .complete(
+                        &config,
+                        &key,
+                        direct_session_messages(system, prompt, images),
+                    )
                     .await
-            } else {
-                model_gateway::chat_completion(
-                    &config,
-                    direct_session_messages(system, prompt, images),
-                )
-                .await
-                .map_err(gateway_error)
+                    .map_err(gateway_error),
             }
         })
         .await

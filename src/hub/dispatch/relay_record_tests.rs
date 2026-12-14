@@ -139,19 +139,19 @@ fn a_group_address_routes_once_through_rumi_without_implicitly_dispatching() {
 
 #[tokio::test]
 async fn room_mention_rejects_unusable_model_before_mcp_discovery() {
-    for (url, expected) in [
-        (None, "Hub 未配置会话模型网关"),
-        (Some("http://127.0.0.1:1/v1"), "llm.url 必须指向"),
-        (
-            Some("http://127.0.0.1:1/v1/chat/completions"),
-            "Hub 未配置可读的模型密钥",
-        ),
+    let usable_url = "http://127.0.0.1:1/v1/chat/completions";
+    for (url, rig, expected) in [
+        (None, false, "Hub 未配置会话模型网关"),
+        (Some("http://127.0.0.1:1/v1"), true, "llm.url 必须指向"),
+        (Some("invalid-url"), false, "llm.url 不是有效的网址"),
+        (Some(usable_url), true, "Hub 未配置可读的模型密钥"),
+        (Some(usable_url), false, "Hub 未配置可读的模型密钥"),
     ] {
-        verify_room_mention_model_preflight(url, expected).await;
+        verify_room_mention_model_preflight(url, rig, expected).await;
     }
 }
 
-async fn verify_room_mention_model_preflight(model_url: Option<&str>, expected: &str) {
+async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool, expected: &str) {
     let mut hub = scratch_inner("unusable-mention-model");
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.local_job_tx = tx;
@@ -166,7 +166,7 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, expected: 
     .unwrap();
     std::fs::write(
         hub.data.join("permissions.json"),
-        r#"{"allow":["mcp/reviewer/*"]}"#,
+        r#"{"allow":["mcp/reviewer/list_sessions"]}"#,
     )
     .unwrap();
     if let Some(model_url) = model_url {
@@ -175,7 +175,7 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, expected: 
             json!({
                 "url": model_url,
                 "key_file": hub.data.join("missing.key"),
-                "enable_rig_loop": true
+                "enable_rig_loop": rig
             })
             .to_string(),
         )
@@ -237,6 +237,9 @@ async fn verify_room_mention_transport(rig: bool) {
     );
     let key = hub.data.join("test.key");
     std::fs::write(&key, "mock-key").unwrap();
+    if !rig {
+        std::fs::write(hub.data.join("rumi.key"), r#"{"llm":"hub-scoped-key"}"#).unwrap();
+    }
     std::fs::write(
         hub.data.join("llm.json"),
         json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"session":"session-model"}}).to_string(),
@@ -246,7 +249,9 @@ async fn verify_room_mention_transport(rig: bool) {
     let (tool_calls, mut observed_tools) = mpsc::unbounded_channel();
     let app = axum::Router::new().route(
         "/v1/chat/completions",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let expected = if rig { "Bearer mock-key" } else { "Bearer hub-scoped-key" };
+            assert_eq!(headers[axum::http::header::AUTHORIZATION], expected);
             let requests = requests.clone();
             async move {
                 let (reply, response) = tokio::sync::oneshot::channel::<String>();

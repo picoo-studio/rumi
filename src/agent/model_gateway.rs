@@ -496,11 +496,35 @@ impl CompletionResponse {
     }
 }
 
-async fn request_completion(
-    config: &ChatConfig,
-    messages: impl Serialize,
-    audit_network: bool,
-) -> Result<(String, HttpRecord), GatewayHttpError> {
+pub(super) struct DirectEndpoint {
+    url: Url,
+    timeout: Duration,
+    http: HttpRecord,
+}
+
+impl DirectEndpoint {
+    pub(super) fn load(config: &ChatConfig) -> Result<Self, ModelError> {
+        prepare_direct_endpoint(config).map_err(|error| error.error)
+    }
+
+    pub(super) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub(super) async fn complete(
+        self,
+        config: &ChatConfig,
+        key: &str,
+        messages: impl Serialize,
+    ) -> Result<String, ModelError> {
+        send_completion(self, config, key, messages, false)
+            .await
+            .map(|(content, _)| content)
+            .map_err(|error| error.error)
+    }
+}
+
+fn prepare_direct_endpoint(config: &ChatConfig) -> Result<DirectEndpoint, GatewayHttpError> {
     let mut http = HttpRecord {
         host: "<unknown>".into(),
         path: "<unknown>".into(),
@@ -508,13 +532,12 @@ async fn request_completion(
         no_proxy: GATEWAY_NO_PROXY,
         ..HttpRecord::default()
     };
-    let gateway_timeout = gateway_timeout(config).map_err(|error| http.failure(error))?;
-    let url = reqwest::Url::parse(&config.url).map_err(|_| {
+    let timeout = gateway_timeout(config).map_err(|error| http.failure(error))?;
+    let url = Url::parse(&config.url).map_err(|_| {
         http.failure(ModelError::InvalidConfiguration(
             "llm.url 不是有效的网址".into(),
         ))
     })?;
-    let host = redact_host(url.host_str());
     http.host = url.host_str().unwrap_or("<unknown>").to_string();
     http.path = url.path().to_string();
     let loopback = url.host_str().is_some_and(|host| {
@@ -535,11 +558,36 @@ async fn request_completion(
     if let Some(reason) = invalid {
         return Err(http.failure(ModelError::InvalidConfiguration(reason.into())));
     }
+    Ok(DirectEndpoint { url, timeout, http })
+}
+
+async fn request_completion(
+    config: &ChatConfig,
+    messages: impl Serialize,
+    audit_network: bool,
+) -> Result<(String, HttpRecord), GatewayHttpError> {
+    let mut endpoint = prepare_direct_endpoint(config)?;
     if audit_network {
-        http.dns_ips = resolve_dns_ips(&url).await;
+        endpoint.http.dns_ips = resolve_dns_ips(&endpoint.url).await;
     }
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file)
-        .map_err(|_| http.failure(ModelError::InvalidResponse))?;
+        .map_err(|_| endpoint.http.failure(ModelError::InvalidResponse))?;
+    send_completion(endpoint, config, &key, messages, audit_network).await
+}
+
+async fn send_completion(
+    endpoint: DirectEndpoint,
+    config: &ChatConfig,
+    key: &str,
+    messages: impl Serialize,
+    audit_network: bool,
+) -> Result<(String, HttpRecord), GatewayHttpError> {
+    let DirectEndpoint {
+        url,
+        timeout: gateway_timeout,
+        mut http,
+    } = endpoint;
+    let host = redact_host(url.host_str());
     let mut payload = CompletionBody::default();
     serde_json::to_writer(
         &mut payload,
@@ -562,7 +610,7 @@ async fn request_completion(
         gateway_timeout,
         client
             .post(url)
-            .bearer_auth(&key)
+            .bearer_auth(key)
             .header(CONTENT_TYPE, "application/json")
             .body(payload.0)
             .send(),
