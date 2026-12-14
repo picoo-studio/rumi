@@ -378,34 +378,47 @@ pub(super) fn fallback_room_from_chat(dir: &Path, limit: usize) -> Vec<Hist> {
     let Ok(file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    let mut rows = std::collections::VecDeque::new();
-    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-        let mut parts = line.splitn(4, '\t');
-        let ts = parts
-            .next()
-            .and_then(|x| x.parse::<u64>().ok())
-            .unwrap_or_else(now_ms);
-        let scope = parts.next().unwrap_or_default();
-        let from = parts.next().unwrap_or_default();
-        let text = parts.next().unwrap_or_default();
-        if scope != "room" {
+    let mut reader = std::io::BufReader::new(file);
+    let mut rows = VecDeque::<(String, u64, usize)>::new();
+    let mut line = String::new();
+    while let Ok(1..) = reader.read_line(&mut line) {
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        let mut parts = line.splitn(3, '\t');
+        let timestamp = parts.next().unwrap_or_default();
+        if parts.next() != Some("room") {
+            line.clear();
             continue;
         }
-        rows.push_back(Hist::Msg {
-            id: format!("chat-{ts}-{}", rows.len()),
-            scope: Scope::Room,
-            from: from.to_string(),
-            to: None,
-            text: unescape_chat(text),
-            ts,
-            tag: String::new(),
-            task_id: String::new(),
-        });
-        while rows.len() > limit.max(1) {
-            rows.pop_front();
-        }
+        let ts = timestamp.parse().unwrap_or_else(|_| now_ms());
+        let slot = rows.len();
+        let recycled = if slot == limit.max(1) {
+            rows.pop_front().unwrap().0
+        } else {
+            String::new()
+        };
+        rows.push_back((std::mem::replace(&mut line, recycled), ts, slot));
+        line.clear();
     }
-    rows.into_iter().collect()
+    rows.into_iter()
+        .map(|(line, ts, slot)| {
+            let mut fields = line.splitn(4, '\t').skip(2);
+            Hist::Msg {
+                id: format!("chat-{ts}-{slot}"),
+                scope: Scope::Room,
+                from: fields.next().unwrap_or_default().to_string(),
+                to: None,
+                text: unescape_chat(fields.next().unwrap_or_default()),
+                ts,
+                tag: String::new(),
+                task_id: String::new(),
+            }
+        })
+        .collect()
 }
 
 fn unescape_chat(raw: &str) -> String {
@@ -686,6 +699,44 @@ mod tests {
                 .collect();
             assert_eq!(tags, [(TAG_ASSIGN, "card"), (TAG_ASSIGN, "card"), ("", "")]);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fallback_replays_only_the_room_tail_with_legacy_ids_and_escapes() {
+        let dir = std::env::temp_dir().join(format!("rumi-history-{}", nid()));
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let path = dir.join("log/chat");
+        std::fs::write(
+            &path,
+            b"1\troom\told\told\n2\tdm\tprivate\tignored\n3\troom\talice\ta\\tb\r\n4\troom\tbob\tlast",
+        )
+        .unwrap();
+        let rows = fallback_room_from_chat(&dir, 2);
+        let fields = |rows: Vec<Hist>| {
+            rows.into_iter()
+                .map(|row| match row {
+                    Hist::Msg { id, from, text, .. } => (id, from, text),
+                    _ => panic!("expected room message"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fields(rows),
+            [
+                ("chat-3-1".into(), "alice".into(), "a\tb".into()),
+                ("chat-4-2".into(), "bob".into(), "last".into()),
+            ]
+        );
+        std::fs::write(
+            &path,
+            b"1\troom\talice\tfirst\n\xff\n2\troom\tbob\tignored\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fields(fallback_room_from_chat(&dir, 0)),
+            [("chat-1-0".into(), "alice".into(), "first".into())]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
