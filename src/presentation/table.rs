@@ -1,3 +1,5 @@
+use std::fmt::{self, Write};
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,71 +23,89 @@ impl TableIntent {
         }
         let value: Value = serde_json::from_str(raw).ok()?;
         let rows = value.get(&self.rows)?.as_array()?;
-        let mut out = format!("**{}", literal(&self.title));
+        let mut out = TableOutput {
+            text: String::new(),
+            limit: max_bytes,
+        };
+        out.write_str("**").ok()?;
+        out.literal(&self.title).ok()?;
         if let Some(page) = value["page"].as_u64() {
-            out.push_str(&format!(" · 第 {page} 页 · 本页 {} 条", rows.len()));
+            write!(out, " · 第 {page} 页 · 本页 {} 条", rows.len()).ok()?;
         } else {
-            out.push_str(&format!(" · {} 条", rows.len()));
+            write!(out, " · {} 条", rows.len()).ok()?;
         }
         if let Some(total) = value["total"].as_u64() {
-            out.push_str(&format!(" · 共 {total} 条"));
+            write!(out, " · 共 {total} 条").ok()?;
         }
-        out.push_str("**\n\n");
+        out.write_str("**\n\n").ok()?;
         if rows.is_empty() {
-            out.push_str("本页没有记录。");
-            return (out.len() <= max_bytes).then_some(out);
+            out.write_str("本页没有记录。").ok()?;
+            return Some(out.text);
         }
-        let mut found = vec![false; self.columns.len()];
-        out.push('|');
+        let mut found = false;
+        out.write_str("|").ok()?;
         for column in &self.columns {
-            cell(&mut out, &literal(&column.label));
+            out.write_str(" ").ok()?;
+            out.literal(&column.label).ok()?;
+            out.write_str(" |").ok()?;
         }
-        out.push_str("\n|");
+        out.write_str("\n|").ok()?;
         for _ in &self.columns {
-            cell(&mut out, "---");
+            out.write_str(" --- |").ok()?;
         }
         for row in rows {
             let row = row.as_object()?;
-            out.push_str("\n|");
-            for (index, column) in self.columns.iter().enumerate() {
+            out.write_str("\n|").ok()?;
+            for column in &self.columns {
                 let field = row.get(&column.key);
-                found[index] |= field.is_some();
-                let text = match field {
-                    Some(Value::String(text)) if !text.trim().is_empty() => literal(text),
-                    Some(value @ (Value::Bool(_) | Value::Number(_))) => value.to_string(),
-                    None | Some(Value::Null | Value::String(_)) => "—".into(),
+                found |= field.is_some();
+                out.write_str(" ").ok()?;
+                match field {
+                    Some(Value::String(text)) if !text.trim().is_empty() => out.literal(text),
+                    Some(Value::Bool(value)) => write!(out, "{value}"),
+                    Some(Value::Number(value)) => write!(out, "{value}"),
+                    None | Some(Value::Null | Value::String(_)) => out.write_str("—"),
                     _ => return None,
-                };
-                cell(&mut out, &text);
-            }
-            if out.len() > max_bytes {
-                return None;
+                }
+                .ok()?;
+                out.write_str(" |").ok()?;
             }
         }
         // Optional columns can be absent, but an entirely unmatched layout is not a table.
-        found.into_iter().any(|matched| matched).then_some(out)
+        found.then_some(out.text)
     }
 }
 
-fn cell(out: &mut String, text: &str) {
-    out.push(' ');
-    out.push_str(text);
-    out.push_str(" |");
+struct TableOutput {
+    text: String,
+    limit: usize,
 }
 
-fn literal(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_control() {
-            out.push(' ');
-        } else {
-            if ch.is_ascii_punctuation() {
-                out.push('\\');
-            }
-            out.push(ch);
+impl Write for TableOutput {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > self.limit - self.text.len() {
+            return Err(fmt::Error);
         }
+        self.text.push_str(text);
+        Ok(())
     }
-    out
+}
+
+impl TableOutput {
+    fn literal(&mut self, text: &str) -> fmt::Result {
+        for ch in text.chars() {
+            let ch = if ch.is_control() { ' ' } else { ch };
+            let escape = ch.is_ascii_punctuation();
+            if ch.len_utf8() + usize::from(escape) > self.limit - self.text.len() {
+                return Err(fmt::Error);
+            }
+            if escape {
+                self.text.push('\\');
+            }
+            self.text.push(ch);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -118,5 +138,30 @@ mod tests {
         assert!(intent
             .markdown(r#"{"items":[{"other":"value"}]}"#, 4096)
             .is_none());
+    }
+
+    #[test]
+    fn table_limit_counts_escaped_markdown_bytes_and_keeps_fallback() {
+        let intent: TableIntent = serde_json::from_value(json!({
+            "title": "会话", "rows": "items", "columns": [
+                {"key":"name","label":"标题"}, {"key":"number","label":"页"},
+                {"key":"done","label":"结束"}, {"key":"missing","label":"备注"}
+            ]
+        }))
+        .unwrap();
+        let raw =
+            r#"{"page":2,"total":12,"items":[{"name":"中文|\u0085续行","number":2,"done":false}]}"#;
+        let expected = "**会话 · 第 2 页 · 本页 1 条 · 共 12 条**\n\n\
+                        | 标题 | 页 | 结束 | 备注 |\n\
+                        | --- | --- | --- | --- |\n\
+                        | 中文\\| 续行 | 2 | false | — |";
+        assert_eq!(
+            intent.markdown(raw, expected.len()).as_deref(),
+            Some(expected)
+        );
+        assert!(intent.markdown(raw, expected.len() - 1).is_none());
+
+        let oversized = json!({"items":[{"name":"界|".repeat(25_000)}]}).to_string();
+        assert!(intent.markdown(&oversized, 24 * 1024).is_none());
     }
 }
