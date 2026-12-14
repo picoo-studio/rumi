@@ -347,7 +347,7 @@ pub(super) fn handle_key(
             )
         }
         Event::Mouse(mouse) if ui.mull.open => {
-            super::mull::mouse(&mut ui.mull, mouse);
+            super::mull::mouse(&mut ui.mull, mouse, net_tx);
             false
         }
         Event::Mouse(_) if term_links::confirmation_pending(ui) => false,

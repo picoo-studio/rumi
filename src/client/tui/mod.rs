@@ -290,10 +290,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             let fetch_content = tasks::notes_detail_visible(&ui);
             notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
         }
-        let thinking = ui
-            .bubbles
-            .iter()
-            .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+        let thinking = ui.mull.animating()
+            || ui
+                .bubbles
+                .iter()
+                .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         // 两个到点就重绘的 deadline 取最近的一个：term_links 的待确认回复、
         // 空闲 Ctrl-C 的待确认退出。
         let confirmation_wait = [

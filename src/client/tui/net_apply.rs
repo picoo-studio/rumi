@@ -89,7 +89,7 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        ServerMsg::MullResult { .. } => {}
+        ServerMsg::MullResult { id, result } => ui.mull.finished(&id, result),
         ServerMsg::LoopIntents { result } => ui.mull.sync(result),
         ServerMsg::LoopIntentReviewed { id, result } => ui.mull.reviewed(&id, result),
         ServerMsg::TaskMerged {

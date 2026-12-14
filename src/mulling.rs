@@ -9,7 +9,6 @@ use serde_json::json;
 
 pub(crate) const TEMPLATE_MAX: usize = 2_000;
 pub(crate) const LABEL_MAX: usize = 48;
-#[cfg(test)]
 pub(crate) const REFLECTION: &str = "反思";
 const EXCERPT_MAX: usize = 320;
 
