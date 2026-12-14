@@ -62,11 +62,44 @@ pub(crate) enum Action {
 }
 
 pub(crate) fn is_session_command(text: &str) -> bool {
+    session_command(text).is_some()
+}
+
+pub(crate) fn session_command(text: &str) -> Option<(&str, &str)> {
+    let (prefix, rest) = command_word(text);
+    let args = match prefix {
+        "/aide" => rest,
+        "!rumi" => match command_word(rest) {
+            ("aide", args) => args,
+            ("aide-reply", args) => return Some(("send", args)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(command_word(args))
+}
+
+fn command_word(text: &str) -> (&str, &str) {
     let text = text.trim_start();
-    if let Some(command) = text.strip_prefix("!rumi ") {
-        matches!(command.split(' ').next(), Some("aide" | "aide-reply"))
-    } else {
-        text == "/aide" || text.starts_with("/aide ")
+    text.split_once(char::is_whitespace).unwrap_or((text, ""))
+}
+
+#[cfg(test)]
+mod session_command_tests {
+    use super::*;
+
+    #[test]
+    fn aide_aliases_share_command_boundaries_and_keep_raw_arguments() {
+        for prefix in ["/aide send", "!rumi  aide\tsend", "!rumi aide-reply"] {
+            let input = format!("{prefix}\tSES_123456  原文\n第二行 ");
+            assert_eq!(
+                session_command(&input),
+                Some(("send", "SES_123456  原文\n第二行 "))
+            );
+        }
+        assert_eq!(session_command("/aide"), Some(("", "")));
+        assert!(!is_session_command("/aide-other"));
+        assert!(!is_session_command("!rumi aide-sessions"));
     }
 }
 

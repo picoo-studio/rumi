@@ -2064,6 +2064,25 @@ mod tests {
     }
 
     #[test]
+    fn cron_help_renders_commands_on_separate_lines() {
+        let mut ui = ui();
+        super::super::cron::command(&mut ui, None, "help");
+        let rendered = layout(&ui, 64)
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.body))
+            .collect::<Vec<_>>();
+        assert!(rendered.iter().any(|row| row.contains("定时任务命令")));
+        assert!(rendered
+            .iter()
+            .any(|row| row.contains("/cron pause <名称或 ID>")));
+        assert!(rendered
+            .iter()
+            .any(|row| row.contains("/cron resume <名称或 ID>")));
+        assert!(rendered.iter().all(|row| !row.contains('`')));
+    }
+
+    #[test]
     fn aide_chat_shows_readable_reply_and_receipt_without_showing_other_dms() {
         use super::super::{commands, net_apply};
         use rumi_core::protocol::{ClientMsg, TAG_AIDE_CHAT};

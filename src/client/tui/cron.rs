@@ -723,7 +723,18 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         arg
     };
     let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
-        ui.toast = "用法：/cron 查看定时 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|delete <名称或id>".into();
+        show_wizard_text(
+            ui,
+            "**定时任务命令**\n\n\
+             - `/cron`：查看定时任务\n\
+             - `/cron new 每天 3 点 做什么`：新建定时任务\n\
+             - `/cron pause <名称或 ID>`：暂停\n\
+             - `/cron resume <名称或 ID>`：恢复\n\
+             - `/cron run <名称或 ID>`：立即运行\n\
+             - `/cron dry <名称或 ID>`：试跑\n\
+             - `/cron delete <名称或 ID>`：删除"
+                .into(),
+        );
         return;
     };
     // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
@@ -760,10 +771,14 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
             }
         }
     };
+    show_wizard_text(ui, say);
+}
+
+fn show_wizard_text(ui: &mut UiState, text: String) {
     super::apply_server(
         ui,
         rumi_core::protocol::ServerMsg::Sys {
-            text: say,
+            text,
             ts: rumi_core::protocol::now_ms(),
             tag: String::new(),
             task_id: String::new(),

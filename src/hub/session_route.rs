@@ -9,7 +9,7 @@ use rumi_core::protocol::Scope;
 use serde_json::{json, Value};
 
 use crate::agent::tools::executor_read::{self, CopilotList, ExecutorTask, TaskLookup};
-use crate::integrations::aide::channel::Action as AideAction;
+use crate::integrations::aide::channel::{session_command, Action as AideAction};
 use crate::ledger::task::TaskRecord;
 
 const COMMAND_PREFIX: &str = "!rumi ";
@@ -33,11 +33,8 @@ pub(super) struct Grants {
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
     let text = text.trim_start();
-    if let Some(args) = text
-        .strip_prefix("/aide ")
-        .or_else(|| (text == "/aide").then_some(""))
-    {
-        return Some(parse_aide(args));
+    if let Some((action, args)) = session_command(text) {
+        return Some(Direct::Aide(AideCommand::parse(action), args));
     }
     if text == "!rumi" {
         return Some(Direct::Invalid);
@@ -50,16 +47,8 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
         "task" if !args.is_empty() && !args.contains(char::is_whitespace) => Direct::Task(args),
         "run-read" => Direct::Script(args),
         "replace" => Direct::Replace(args),
-        "aide-reply" => Direct::Aide(AideCommand::Send, args),
-        "aide" => parse_aide(args),
         _ => Direct::Invalid,
     })
-}
-
-fn parse_aide(args: &str) -> Direct<'_> {
-    let args = args.trim_start();
-    let (action, args) = args.split_once(' ').unwrap_or((args, ""));
-    Direct::Aide(AideCommand::parse(action), args)
 }
 
 pub(super) fn replayable_text(text: &str) -> Option<&str> {
@@ -168,9 +157,15 @@ impl Direct<'_> {
                 executor_read::ensure_session_read_allowed(data)?;
                 crate::integrations::read_script::run(data, name).await
             }
-            Self::Invalid => Err(
-                "未知命令或参数格式错误。!rumi 支持 task、aide、aide-sessions、copilot-tasks、run-read、replace。".into(),
-            ),
+            Self::Invalid => Err("未知命令或参数格式错误。\n\n\
+                 **Rumi 会话命令**\n\n\
+                 - `!rumi task <任务 ID>`：查看任务\n\
+                 - `!rumi aide`：查看 AIDE 命令帮助\n\
+                 - `!rumi aide-sessions`：列出 AIDE 会话\n\
+                 - `!rumi copilot-tasks`：列出 Copilot 任务\n\
+                 - `!rumi run-read <名称>`：运行只读脚本\n\
+                 - ``!rumi replace `相对路径` `原文` `新文` ``：执行已授权的文本替换"
+                .into()),
         }
     }
 }
@@ -190,26 +185,52 @@ pub(super) enum AideCommand {
     Upload,
 }
 
-const AIDE_HELP: &str = "AIDE 会话命令（加前缀 /aide，也支持 !rumi aide）：\n\
-list [页 [条数]] · create <标题> · get <SES_ID> [since]\n\
-history <SES_ID> [页 [条数]] · send <SES_ID> <原文> · answer <SES_ID> <回答>\n\
-stop <SES_ID> · upload <Hub 工作区相对路径> · send-json <JSON 附件与文本>";
+const AIDE_COMMANDS: &[(AideCommand, &str, &str, &str)] = &[
+    (AideCommand::List, "list", " [页 [条数]]", "列出会话"),
+    (AideCommand::Create, "create", " <标题>", "创建会话"),
+    (AideCommand::Get, "get", " <SES_ID> [since]", "查看会话状态"),
+    (
+        AideCommand::History,
+        "history",
+        " <SES_ID> [页 [条数]]",
+        "查看历史消息",
+    ),
+    (AideCommand::Send, "send", " <SES_ID> <原文>", "发送原文"),
+    (
+        AideCommand::Answer,
+        "answer",
+        " <SES_ID> <回答>",
+        "回答会话提问",
+    ),
+    (AideCommand::Stop, "stop", " <SES_ID>", "停止会话执行"),
+    (
+        AideCommand::Upload,
+        "upload",
+        " <Hub 工作区相对路径>",
+        "上传附件",
+    ),
+    (AideCommand::SendJson, "send-json", " <JSON>", "发送附件和文本"),
+];
+
+fn aide_help() -> String {
+    use std::fmt::Write as _;
+
+    let mut help = String::from("**AIDE 会话命令**\n\n`!rumi aide` 也可作为命令前缀。\n");
+    for &(_, name, args, description) in AIDE_COMMANDS {
+        let _ = write!(help, "\n- `/aide {name}{args}`：{description}");
+    }
+    help
+}
 
 impl AideCommand {
     fn parse(name: &str) -> Self {
-        match name {
-            "" | "help" => Self::Help,
-            "list" => Self::List,
-            "create" => Self::Create,
-            "get" => Self::Get,
-            "history" => Self::History,
-            "send" => Self::Send,
-            "send-json" => Self::SendJson,
-            "answer" => Self::Answer,
-            "stop" => Self::Stop,
-            "upload" => Self::Upload,
-            _ => Self::Invalid,
+        if matches!(name, "" | "help") {
+            return Self::Help;
         }
+        AIDE_COMMANDS
+            .iter()
+            .find_map(|&(command, key, _, _)| (key == name).then_some(command))
+            .unwrap_or(Self::Invalid)
     }
 
     fn operation(self) -> &'static str {
@@ -236,7 +257,7 @@ impl AideCommand {
     fn arguments(self, args: &str) -> Result<AideAction, String> {
         use crate::integrations::aide::is_session_id;
 
-        let invalid = || format!("AIDE 参数格式错误。\n{AIDE_HELP}");
+        let invalid = || format!("AIDE 参数格式错误。\n\n{}", aide_help());
         let mut words = args.split_whitespace();
         let mut id = || {
             words
@@ -296,7 +317,7 @@ impl AideCommand {
 
     async fn run(self, args: &str, data: &Path, workspace: &Path) -> Result<String, String> {
         if self == Self::Help && args.trim().is_empty() {
-            return Ok(AIDE_HELP.into());
+            return Ok(aide_help());
         }
         let action = self.arguments(args)?;
         let body = match (self, &action) {
@@ -751,6 +772,32 @@ mod tests {
         assert!(replayable_text("↩ owner：!rumi aide-reply SES_123456 原文").is_none());
         assert!(replayable_text("↩ owner：!rumi replace `file` `before` `after`").is_none());
         assert_eq!(replayable_text("↩ owner：发吧"), Some("发吧"));
+    }
+
+    #[tokio::test]
+    async fn aide_help_and_usage_errors_share_the_markdown_command_list() {
+        async fn run(text: &str) -> Result<String, String> {
+            direct(text)
+                .unwrap()
+                .run(
+                    Path::new("."),
+                    Scope::Dm,
+                    "owner",
+                    None,
+                    Grants {
+                        workspace_owner: true,
+                        ..Grants::default()
+                    },
+                    Path::new("."),
+                )
+                .await
+        }
+        let help = run("/aide").await.unwrap();
+        assert_eq!(run("!rumi aide\thelp").await.unwrap(), help);
+        assert!(help.contains("\n- `/aide history <SES_ID> [页 [条数]]`"));
+        assert!(help.contains("\n- `/aide send <SES_ID> <原文>`"));
+        let error = run("/aide send SES_123456").await.unwrap_err();
+        assert!(error.ends_with(&format!("\n\n{help}")));
     }
 
     #[test]
