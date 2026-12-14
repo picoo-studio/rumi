@@ -2,7 +2,7 @@
 //! 不读房间聊天，也不读其他任务。执行与追问都从这里取历史。
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::agent::rig_memory::HistoryTurn;
@@ -87,17 +87,20 @@ fn build<'a>(
     };
     out.push(user, record.created_ms, prompt::card(record));
 
-    let covered: HashSet<&str> = logs
-        .iter()
-        .filter(|line| text(line, "event") == "continue_result")
-        .map(|line| text(line, "job_id"))
-        .collect();
-    let requeued: Vec<(usize, &str)> = logs
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| text(line, "event") == "followup_requeued")
-        .map(|(i, line)| (i, text(line, "note")))
-        .collect();
+    let mut covered = HashSet::new();
+    let mut requeued = HashMap::new();
+    for (index, line) in logs.iter().enumerate() {
+        let job = text(line, "job_id");
+        match text(line, "event") {
+            "continue_result" => {
+                covered.insert(job);
+            }
+            "followup_requeued" if !job.is_empty() => {
+                requeued.insert(job, index);
+            }
+            _ => {}
+        }
+    }
     let mut answered: HashSet<&str> = HashSet::new();
 
     for (index, line) in logs.iter().enumerate() {
@@ -118,9 +121,7 @@ fn build<'a>(
                 out.push(user, ts, note.to_string());
             }
             "followup_input" if !note.is_empty() => {
-                let later_requeued = requeued
-                    .iter()
-                    .any(|(at, text)| *at > index && *text == note);
+                let later_requeued = requeued.get(job).is_some_and(|&at| at > index);
                 if !later_requeued {
                     out.push(user, ts, prompt::followup(note));
                 }
@@ -221,6 +222,39 @@ fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
 mod tests {
     use super::*;
     use crate::ledger::{self, task};
+
+    #[test]
+    fn task_replay_does_not_drop_an_earlier_followup_with_the_same_text() {
+        let record = task::TaskRecord {
+            id: "card".into(),
+            ..task::TaskRecord::default()
+        };
+        let note = "还有要我拍板的吗？";
+        let logs = [
+            ("followup_input", "fu-first"),
+            ("progress", "run"),
+            ("followup_input", "fu-second"),
+            ("followup_requeued", "fu-second"),
+            ("continue_input", "resume"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (event, id))| {
+            serde_json::json!({
+                "event": event, "job_id": id, "ts": index + 1,
+                "note": if event == "progress" { "已确认上一项。" } else { note },
+            })
+        })
+        .collect::<Vec<_>>();
+
+        let turns = build(&record, &logs, |_| None, "owner", Some("resume"));
+        let replayed: Vec<_> = turns[1..]
+            .iter()
+            .map(|turn| (turn.ts, turn.text.as_str()))
+            .collect();
+        let first = prompt::followup(note);
+        assert_eq!(replayed, [(1, first.as_str()), (2, "已确认上一项。")]);
+    }
 
     #[test]
     fn task_replay_gets_only_its_results_with_or_without_the_hub_cache() {
