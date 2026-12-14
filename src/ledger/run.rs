@@ -102,7 +102,7 @@ pub fn persist_meta(
     scope: &str,
     submission_id: &str,
 ) {
-    super::cache::persisted(
+    if let Err(error) = super::cache::persisted(
         data,
         Ev {
             submission_id: submission_id.into(),
@@ -112,8 +112,8 @@ pub fn persist_meta(
             from: from.into(),
             runner: runner.into(),
             phase: phase.into(),
-            task: archive::normalize_job_text(task),
-            result: archive::normalize_job_text(result),
+            task: task.into(),
+            result: result.into(),
             parent: parent.into(),
             kind: kind.into(),
             scope: scope.into(),
@@ -134,7 +134,9 @@ pub fn persist_meta(
                 &event.submission_id,
             )
         },
-    );
+    ) {
+        crate::log_err(data, &format!("写入任务归档失败：{error}"));
+    }
 }
 
 /// 最近的在前。目录不存在就返回空，不创建。
@@ -502,18 +504,15 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     if kind.is_empty() && matches!(phase, "blocked" | "continue" | "handoff") {
         kind = "task";
     }
-    let mut result_text = crate::clip_prefix_with_ellipsis(result, archive::JOB_TEXT_CHARS);
-    if phase == "blocked" && !answer.is_empty() && answer != result {
-        let answer = crate::clip_prefix_with_ellipsis(answer, archive::JOB_TEXT_CHARS);
-        if answer.contains(&result_text) {
-            result_text = answer;
+    let result_text = if phase == "blocked" && !answer.is_empty() && answer != result {
+        if answer.contains(result) {
+            answer.to_owned()
         } else {
-            let reason =
-                crate::clip_head(&format!("卡点：{result_text}\n\n"), archive::JOB_TEXT_CHARS);
-            let budget = archive::JOB_TEXT_CHARS.saturating_sub(reason.chars().count());
-            result_text = reason + &crate::clip_ends(&answer, budget);
+            format!("卡点：{result}\n\n{answer}")
         }
-    }
+    } else {
+        result.to_owned()
+    };
     let snippet = snippet_of(task, &result_text);
     JobRecord {
         submission_id: submission_id.into(),
@@ -675,14 +674,12 @@ mod tests {
     }
 
     #[test]
-    fn job_archive_and_live_cache_keep_the_same_normalized_text() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-normalized-job-{}",
-            rumi_core::protocol::nid()
-        ));
+    fn job_archive_and_live_cache_keep_the_full_text() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-full-job-{}", rumi_core::protocol::nid()));
         std::fs::create_dir_all(&data).unwrap();
         crate::ledger::enable_cache(&data);
-        let body = format!("\0{}\r\n\tail", "界".repeat(archive::JOB_TEXT_CHARS));
+        let body = format!("\0{}\r\n\tail", "界".repeat(4_001));
         persist_meta(
             &data,
             "job",
@@ -707,11 +704,8 @@ mod tests {
         )
         .pop()
         .unwrap();
-        assert_eq!(disk.task, "原\t文\n");
-        assert_eq!(
-            disk.result,
-            format!("{}…", "界".repeat(archive::JOB_TEXT_CHARS))
-        );
+        assert_eq!(disk.task, "原\t文\r\n");
+        assert_eq!(disk.result, body);
         assert_eq!((live.task, live.result), (disk.task, disk.result));
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -773,21 +767,19 @@ mod tests {
     }
 
     #[test]
-    fn blocked_result_keeps_the_latest_answer_and_clips_on_character_boundaries() {
+    fn blocked_result_keeps_the_full_latest_answer_and_blocker() {
         let older = event(1, 1, "done", "older");
-        let answer = "界".repeat(archive::JOB_TEXT_CHARS + 1);
+        let answer = "界".repeat(4_001);
         let latest = event(2, 1, "done", &answer);
         let blocker = event(3, 1, "blocked", "waiting");
         let row = fold("job", &[older, latest.clone(), blocker]);
-        assert!(row.result.starts_with("卡点：waiting\n\n界"));
-        assert!(row.result.ends_with('…'));
-        assert_eq!(row.result.chars().count(), archive::JOB_TEXT_CHARS);
+        assert_eq!(row.result, format!("卡点：waiting\n\n{answer}"));
 
         let same_prefix = event(3, 1, "blocked", &format!("{answer}different suffix"));
         let row = fold("job", &[latest, same_prefix]);
         assert_eq!(
             row.result,
-            format!("{}…", "界".repeat(archive::JOB_TEXT_CHARS))
+            format!("卡点：{answer}different suffix\n\n{answer}")
         );
     }
 }

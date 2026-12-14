@@ -247,7 +247,8 @@ fn render_task(record: &TaskRecord) -> String {
         text.push_str(&format!("\n{title}"));
     }
     if !record.result.trim().is_empty() {
-        text.push_str(&format!("\n账本记录：{}", plain(&record.result, 240)));
+        text.push_str("\n账本记录：\n");
+        text.push_str(&record.result);
     }
     text
 }

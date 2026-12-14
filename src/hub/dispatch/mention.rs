@@ -120,6 +120,19 @@ impl Inner {
                         .unwrap_or(answer)
                 };
                 let ts = now_ms();
+                let display = match crate::hub::room_result::for_chat(&self.data, &answer) {
+                    Ok(display) => display.unwrap_or_else(|| answer.clone()),
+                    Err(error) => {
+                        crate::log_err(&self.data, &format!("保存房间长回复失败：{error}"));
+                        self.room_mention_failed(
+                            &asker,
+                            &runner,
+                            id,
+                            "完整回复未保存，请重新发送".into(),
+                        );
+                        return;
+                    }
+                };
                 let hist = Hist::Prog {
                     job_id: id.clone(),
                     scope: Scope::Room,
@@ -127,7 +140,7 @@ impl Inner {
                     runner: runner.clone(),
                     to: None,
                     phase: Phase::Done,
-                    text: answer.clone(),
+                    text: display.clone(),
                     ts,
                     gateway_diag: None,
                     turn: None,
@@ -152,7 +165,7 @@ impl Inner {
                         asker.clone(),
                         runner,
                         Phase::Done,
-                        answer.clone(),
+                        display,
                         ts,
                     ),
                     None,

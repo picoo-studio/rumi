@@ -125,7 +125,8 @@ impl MentionTools {
             .as_ref()
             .filter(|_| self.definitions.iter().any(|tool| tool.name == name))
             .ok_or("所选工具不在目标执行器已授权的只读清单中")?;
-        let summary = crate::clip_head(&Value::Object(arguments.clone()).to_string(), 300);
+        let summary =
+            crate::security::log_redaction::tool_log(&Value::Object(arguments.clone()).to_string());
         let mut params = rig_rmcp::rmcp::model::CallToolRequestParams::new(name.to_owned());
         params.arguments = Some(arguments);
         let result = tokio::time::timeout(
@@ -147,19 +148,12 @@ impl MentionTools {
         };
         let text = crate::security::log_redaction::tool_log(&text);
         if result.is_error == Some(true) {
-            return Err(format!(
-                "只读工具 {name} 查询失败：{}",
-                crate::clip_head(&text, 300)
-            ));
+            return Err(format!("只读工具 {name} 查询失败：{text}"));
         }
         if text.trim().is_empty() {
             return Err(format!("只读工具 {name} 没有返回可显示的回执"));
         }
-        let summary = crate::security::log_redaction::tool_log(&summary);
-        Ok(format!(
-            "只读查询 `{name}` {summary}：\n{}",
-            crate::clip_head(&text, 4_000)
-        ))
+        Ok(format!("只读查询 `{name}` {summary}：\n{text}"))
     }
 }
 

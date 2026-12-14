@@ -188,7 +188,8 @@ pub(super) fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind
                 .and_then(|text| text.rsplit_once('（'))
                 .and_then(|(_, suffix)| suffix.strip_suffix("ms"))
                 .is_some_and(|ms| {
-                    ms.strip_prefix("已截断，")
+                    ms.strip_prefix("已分页，")
+                        .or_else(|| ms.strip_prefix("已截断，"))
                         .unwrap_or(ms)
                         .parse::<u64>()
                         .is_ok()
@@ -403,10 +404,14 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         for (id, card) in created {
             let result = card.current_delivery_result();
             if !result.is_empty() {
+                let preview = crate::clip_head(result, 1_000);
                 report.push_str(&format!(
                     "\n\n{id} 的执行器回执（不等于验收）：\n{}",
-                    crate::clip_head(result, 1_000)
+                    preview
                 ));
+                if preview != result {
+                    report.push_str("\n（预览；全文可在任务卡的 delivery_result 续读。）");
+                }
             }
         }
         return Some(report);

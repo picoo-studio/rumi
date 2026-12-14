@@ -145,6 +145,7 @@ rumi runner
 按 [Python 执行器规范](https://github.com/picoo-studio/rumi-executor-python) 实现 `execute`，
 先用合成输入验证；上线后用 `@<id> 消息` 点名，用 `rumi send --to <id> …` 显式派单。
 房间里的一般问答直接回复；明确交办才建卡并派发。`@<id>` 的实时只读查询按目标的职责和对话上下文理解，直接调用实例同名的 MCP，不建卡。工具须标明 `readOnlyHint: true`，且 `permissions.session.allow` 精确放行 `mcp/<id>/<tool>`，通配权限不会把工具暴露给点名路由。
+房间回复超过 24 KiB 时显示预览并保存全文。按回执提示运行 `rumi result <id>`，可逐页取回全文，也可重定向到文件。普通 Rig 工具的超长文本可在当前轮次通过 `rumi_result_page` 续读。
 要让多个执行器配合，可在房间消息开头连续点名（如 `@alpha @beta 请分别负责……`）；由 Rumi 按分工协调，不会仅因点名就复制派单。
 Rumi 内置定时不是外部执行器：在对话里创建定时，到点由 Hub 派单。
 

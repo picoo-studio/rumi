@@ -16,6 +16,7 @@ use rumi_core::protocol::{now_ms, valid_name};
 mod channel;
 pub(crate) mod config;
 pub(crate) mod device;
+mod room_result;
 pub(crate) mod service;
 
 struct Args {
@@ -79,6 +80,7 @@ pub(crate) enum EntryCommand {
     Notify,
     Open,
     Send,
+    Result,
     Channel,
     Device,
     Service,
@@ -95,6 +97,7 @@ pub(crate) fn entry_command(name: &str) -> Option<EntryCommand> {
         "notify" => Notify,
         "open" => Open,
         "send" => Send,
+        "result" => Result,
         "channel" => Channel,
         "device" => Device,
         "service" => Service,
@@ -127,6 +130,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(Into::into),
             Send => std::process::exit(crate::client::send::entry(args).await),
+            Result => room_result::entry(args).await,
             Channel => channel::entry(args).await.map_err(Into::into),
             Device => std::process::exit(crate::cli::device::entry(args).await),
             Service => std::process::exit(crate::cli::service::entry(args)),
@@ -503,7 +507,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some("send") = raw.first().map(String::as_str) else {
+    let Some("send" | "result") = raw.first().map(String::as_str) else {
         return Ok(raw);
     };
     let mut data = None;
@@ -761,6 +765,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi config show      五个配置节与三个密钥各自由哪份文件在生效
   rumi config migrate   旧配置并进 rumi.config.json 与 rumi.key（原文件按批备份）
   rumi channel --help   定时和可达性的人工维护入口
+  rumi result <id>      读取房间长回复全文
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
   rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）

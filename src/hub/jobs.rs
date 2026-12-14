@@ -4308,7 +4308,7 @@ impl Inner {
                         "unverified_executor_report",
                         None,
                         job_id,
-                        &crate::clip_ends(&text, 8000),
+                        &text,
                     );
                 }
                 phase = Phase::Error;
@@ -4852,6 +4852,15 @@ impl Inner {
         // 各自走任务线/日志，只在任务页与关注该 job 的会话里展示。
         let hidden = self.report_hidden(job_id, lane);
         if !hidden {
+            if *scope == Scope::Room && matches!(phase, Phase::Done | Phase::Error) {
+                match super::room_result::for_chat(&self.data, text) {
+                    Ok(Some(reference)) => *text = reference,
+                    Ok(None) => {}
+                    Err(error) => {
+                        crate::log_err(&self.data, &format!("保存房间长回复失败：{error}"));
+                    }
+                }
+            }
             let tool_actions = if matches!(phase, Phase::Done | Phase::Error) {
                 crate::ledger::task::tool_history(&self.data, job_id)
             } else {

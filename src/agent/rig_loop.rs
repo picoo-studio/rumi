@@ -244,7 +244,12 @@ pub(crate) async fn run(
     let mut pending_feedback: Option<String> = None;
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
-    let core_tools = crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
+    let results = super::rig_results::TurnResults::default();
+    let mut core_tools =
+        crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
+    if !core_tools.is_empty() || !rmcp.tools.is_empty() {
+        core_tools.push(results.tool());
+    }
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools.clone());
 
     let mut overflowed = false;
@@ -274,6 +279,7 @@ pub(crate) async fn run(
                 !crate::agent::tools::is_session_lane(opts.kind),
                 opts.kind == super::llm::RECEIPT_REVIEW,
                 handoff_batch.clone(),
+                results.clone(),
             ))
             .build();
 
@@ -815,6 +821,7 @@ mod tests {
                 false,
                 false,
                 Some(batch.clone()),
+                Default::default(),
             ))
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;

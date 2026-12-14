@@ -802,12 +802,12 @@ fn note_priority(path: &Path) -> i64 {
     rule_notes::priority_of(&fields)
 }
 
-/// 列全部笔记文件（含非 .md），顺序见 [`order_notes`]；上限 200。
+/// 列全部笔记文件（含非 .md），顺序见 [`order_notes`]。
 pub(crate) fn list_notes(notes: &Path) -> Result<Vec<NoteEntry>, String> {
     Ok(list_notes_with_total(notes)?.0)
 }
 
-/// 同 `list_notes`，另给出截断前的总篇数，便于区分「只有这些」与「被截断」。
+/// 同 `list_notes`，另给出总篇数。
 pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usize), String> {
     list_notes_filtered(notes, true)
 }
@@ -861,19 +861,25 @@ fn list_notes_filtered(
             (stem(&a.name), a.priority, a.mtime),
             (stem(&b.name), b.priority, b.mtime),
         )
+        .then_with(|| a.name.cmp(&b.name))
     });
     let total = out.len();
-    out.truncate(MAX_LIST_ENTRIES);
     Ok((out, total))
 }
 
 /// `rumi_note list` 的返回体：默认过滤 `Archive-*`，归档仅在 TUI 笔记页分类视图查看。
-fn list_action_in(notes: &Path) -> Result<Value, String> {
+fn list_action_in(notes: &Path, offset: usize) -> Result<Value, String> {
     let (entries, total) = list_notes_filtered(notes, false)?;
-    let mut out = json!({
+    if offset > total {
+        return Err("笔记列表 offset 超出范围，请从第一页重查".into());
+    }
+    let end = offset.saturating_add(MAX_LIST_ENTRIES).min(total);
+    let entries = &entries[offset..end];
+    Ok(json!({
         "root": crate::short_path(notes),
         "count": entries.len(),
         "total": total,
+        "next_offset": (end < total).then_some(end),
         "notes": entries
             .iter()
             .map(|e| json!({
@@ -884,13 +890,7 @@ fn list_action_in(notes: &Path) -> Result<Value, String> {
                 "priority": e.priority,
             }))
             .collect::<Vec<_>>(),
-    });
-    if total > entries.len() {
-        out["warn"] = json!(format!(
-            "目录共 {total} 篇，只返回前 {MAX_LIST_ENTRIES} 篇（R- 按权重在前）；请归档或清理旧笔记"
-        ));
-    }
-    Ok(out)
+    }))
 }
 
 /// epoch 秒 → `"YYYY-MM-DD HH:MM"`（UTC，纯整数算法，不加时区依赖）。
@@ -1108,7 +1108,16 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 "content": content,
             }))
         }
-        "list" => list_action_in(notes),
+        "list" => {
+            let offset = match args.get("offset") {
+                None => 0,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or("笔记列表 offset 须为非负整数")?,
+            };
+            list_action_in(notes, offset)
+        }
         other => Err(format!(
             "未知 rumi_note action：{other}；支持 write|edit|rename|merge|delete|list|get"
         )),
@@ -1234,39 +1243,46 @@ pub(crate) fn list_notes_for_ui(remote: bool) -> Result<(Vec<NoteEntry>, usize),
     if !remote {
         return list_notes_with_total(&notes_dir());
     }
-    let out = execute_routed(&json!({"action":"list"}), true)?;
-    let notes = out
-        .get("notes")
-        .and_then(Value::as_array)
-        .ok_or("远端笔记列表缺少 notes")?;
-    let total = out
-        .get("total")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(notes.len());
-    let mut entries = Vec::with_capacity(notes.len());
-    for item in notes {
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or("远端笔记列表字段无效：name")?;
-        let bytes = item
-            .get("bytes")
+    let mut offset = 0;
+    let mut entries = Vec::new();
+    loop {
+        let out = execute_routed(&json!({"action":"list","offset":offset}), true)?;
+        let notes = out
+            .get("notes")
+            .and_then(Value::as_array)
+            .ok_or("远端笔记列表缺少 notes")?;
+        let total = out
+            .get("total")
             .and_then(Value::as_u64)
-            .ok_or("远端笔记列表字段无效：bytes")?;
-        let mtime = item
-            .get("mtime")
-            .and_then(Value::as_i64)
-            .ok_or("远端笔记列表字段无效：mtime")?;
-        let priority = item.get("priority").and_then(Value::as_i64).unwrap_or(0);
-        entries.push(NoteEntry {
-            name: name.to_string(),
-            bytes,
-            mtime,
-            priority,
-        });
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(notes.len());
+        for item in notes {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("远端笔记列表字段无效：name")?;
+            let bytes = item
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .ok_or("远端笔记列表字段无效：bytes")?;
+            let mtime = item
+                .get("mtime")
+                .and_then(Value::as_i64)
+                .ok_or("远端笔记列表字段无效：mtime")?;
+            let priority = item.get("priority").and_then(Value::as_i64).unwrap_or(0);
+            entries.push(NoteEntry {
+                name: name.to_string(),
+                bytes,
+                mtime,
+                priority,
+            });
+        }
+        match out["next_offset"].as_u64() {
+            Some(next) if next > offset => offset = next,
+            Some(_) => return Err("远端笔记列表的续读位置未前进".into()),
+            None => return Ok((entries, total)),
+        }
     }
-    Ok((entries, total))
 }
 
 pub(crate) fn read_note_for_ui(remote: bool, name: &str) -> Result<String, String> {
@@ -1301,6 +1317,11 @@ impl super::Tool for Note {
                 "name": {
                     "type": "string",
                     "description": prompt::NAME
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "仅 list；续读使用上次的 next_offset"
                 },
                 "new_name": {
                     "type": "string",
@@ -1379,7 +1400,7 @@ mod tests {
             std::fs::write(notes.join(name), "---\npriority: 7\n---\nBody\n").unwrap();
         }
 
-        let visible = list_action_in(&notes).unwrap();
+        let visible = list_action_in(&notes, 0).unwrap();
         assert_eq!(visible["total"], 2);
         assert_eq!(visible["notes"][0]["name"], "r-guide.md");
         assert_eq!(visible["notes"][0]["priority"], 7);
@@ -1389,6 +1410,25 @@ mod tests {
         let (all, total) = list_notes_with_total(&notes).unwrap();
         assert_eq!(total, 3);
         assert!(all.iter().any(|entry| entry.name == "aRchive-old.md"));
+        std::fs::remove_dir_all(&notes).unwrap();
+    }
+
+    #[test]
+    fn note_list_continues_past_the_first_page() {
+        let notes = temp_notes("list-pages");
+        for i in 0..=MAX_LIST_ENTRIES {
+            std::fs::write(notes.join(format!("P-{i:03}.md")), "").unwrap();
+        }
+        let first = execute_action_in(&notes, &json!({"action":"list"})).unwrap();
+        assert_eq!(first["count"], MAX_LIST_ENTRIES);
+        let second = execute_action_in(
+            &notes,
+            &json!({"action":"list","offset":first["next_offset"]}),
+        )
+        .unwrap();
+        assert_eq!(second["notes"][0]["name"], "P-200.md");
+        assert_eq!(second["count"], 1);
+        assert!(second["next_offset"].is_null());
         std::fs::remove_dir_all(&notes).unwrap();
     }
 

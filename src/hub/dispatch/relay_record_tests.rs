@@ -201,10 +201,10 @@ async fn verify_room_mention_transport(rig: bool) {
                 ]}),
                 "tools/call" => {
                     tool_calls.send(body["params"].clone()).unwrap();
-                    if body["params"]["arguments"]["page"] == 2 {
-                        json!({"content":[{"type":"text","text":"上游暂不可用"}],"isError":true})
-                    } else {
-                        json!({"content":[{"type":"text","text":"第 1 页：评审会话甲"}],"isError":false})
+                    match body["params"]["arguments"]["page"].as_u64() {
+                        Some(2) => json!({"content":[{"type":"text","text":format!("上游暂不可用{}错误尾", "界".repeat(301))}],"isError":true}),
+                        Some(3) => json!({"content":[{"type":"text","text":format!("{}尾", "界".repeat(12_000))}],"isError":false}),
+                        _ => json!({"content":[{"type":"text","text":format!("第 1 页：评审会话甲{}页尾", "界".repeat(4_001))}],"isError":false}),
                     }
                 }
                 _ => panic!("unexpected MCP method"),
@@ -394,7 +394,7 @@ async fn verify_room_mention_transport(rig: bool) {
             "下一页",
             "list_sessions",
             2,
-            Some("上游暂不可用"),
+            Some("错误尾"),
         ),
         (
             "chat-v1-test-epoch-read-3",
@@ -402,6 +402,13 @@ async fn verify_room_mention_transport(rig: bool) {
             "write_session",
             1,
             Some("不在目标执行器已授权的只读清单"),
+        ),
+        (
+            "chat-v1-test-epoch-read-4",
+            "第三页",
+            "list_sessions",
+            3,
+            None,
         ),
     ] {
         hub.on_client("smc", room_ask(id, &format!("@reviewer {text}")));
@@ -446,10 +453,60 @@ async fn verify_room_mention_transport(rig: bool) {
                 Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
                 if job_id == id && text.contains(expected_error)
             )));
-        } else {
+        } else if page == 1 {
             assert!(
                 matches!(hub.room.back(), Some(Hist::Prog { job_id, phase: Phase::Done, text, .. })
-                if job_id == id && text.contains("第 1 页：评审会话甲"))
+                if job_id == id && text.contains("第 1 页：评审会话甲") && text.ends_with("页尾"))
+            );
+        } else {
+            let Some(Hist::Prog {
+                job_id,
+                phase: Phase::Done,
+                text,
+                ..
+            }) = hub.room.back()
+            else {
+                panic!("missing completed room result");
+            };
+            assert_eq!(job_id, id);
+            let result_id = text
+                .split('`')
+                .nth(1)
+                .unwrap()
+                .strip_prefix("rumi result ")
+                .unwrap()
+                .to_owned();
+            let reader = Outbox::new();
+            hub.clients.insert("~result-reader".into(), reader.clone());
+            let mut assembled = String::new();
+            let mut offset = 0;
+            loop {
+                hub.on_dispatch(
+                    "~result-reader",
+                    ClientMsg::RoomResult {
+                        id: result_id.clone(),
+                        offset,
+                    },
+                );
+                let frame = reader.next_frame().await.unwrap();
+                let ServerMsg::RoomResult { id, result } =
+                    serde_json::from_slice(&frame[4..]).unwrap()
+                else {
+                    panic!("missing room result page");
+                };
+                assert_eq!(id, result_id);
+                let page = result.unwrap();
+                assembled.push_str(&page.content);
+                let Some(next) = page.next_offset else { break };
+                assert!(next > offset);
+                offset = next;
+            }
+            assert_eq!(
+                assembled,
+                format!(
+                    "只读查询 `list_sessions` {{\"page\":3}}：\n{}尾",
+                    "界".repeat(12_000)
+                )
             );
         }
         assert!(observed_tools.try_recv().is_err());

@@ -375,6 +375,10 @@ pub enum ClientMsg {
         deployment: Option<DeploymentState>,
     },
     Tasks,
+    RoomResult {
+        id: String,
+        offset: u64,
+    },
     LoopIntents,
     ReviewLoopIntent {
         id: String,
@@ -819,6 +823,10 @@ fn same_runner_address(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    RoomResult {
+        id: String,
+        result: Result<ResultPage, String>,
+    },
     ChatRejected {
         id: String,
         message: String,
@@ -1058,6 +1066,12 @@ pub enum ServerMsg {
     Crons {
         crons: Vec<CronItem>,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResultPage {
+    pub content: String,
+    pub next_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

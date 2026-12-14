@@ -1,4 +1,4 @@
-//! Rig 循环的可观测性：房间步骤、轮次日志，以及工具返回截断。
+//! Rig 循环的可观测性：房间步骤、轮次日志，以及工具结果分页。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,16 +22,6 @@ use rumi_core::protocol::{now_ms, ExecutionState};
 
 pub(super) const HANDOFF_STOP: &str = "rumi-session-handoff";
 
-/// 回给模型的单条工具输出上限（字符）。1M 口径：单张 30 万字节级 PNG 的 base64 就有
-/// 40 万字符，16K 会把它切成不可读；1M 容得下单图，只有真正畸形的超大输出才走到
-/// 下面的结构化瘦身。
-pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 1_000_000;
-/// 结构化裁剪时单个字符串字段的保留上限（字符）。
-const TOOL_RESULT_FIELD_MAX_CHARS: usize = 400;
-/// 留给「已裁剪」提示的字符数。
-const TOOL_RESULT_NOTICE_CHARS: usize = 200;
-/// 极端结构退化时的二次压缩上限。
-const TOOL_RESULT_FIELD_FLOOR_CHARS: usize = 80;
 /// 写进轮次日志的失败原因上限（字符）。正文已经过脱敏。
 const LOG_REASON_MAX_CHARS: usize = 240;
 /// 工具事件目标摘要上限（低于 ledger 的 96 字符校验上限）。
@@ -67,6 +57,7 @@ pub(super) struct ObservabilityHook {
     plan_to_hub: bool,
     receipt_review: bool,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
+    results: super::rig_results::TurnResults,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
@@ -78,6 +69,7 @@ impl ObservabilityHook {
         plan_to_hub: bool,
         receipt_review: bool,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
+        results: super::rig_results::TurnResults,
     ) -> Self {
         Self {
             tx,
@@ -85,6 +77,7 @@ impl ObservabilityHook {
             plan_to_hub,
             receipt_review,
             handoff,
+            results,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -257,22 +250,9 @@ impl AgentHook for ObservabilityHook {
                     }
                 }
                 let original_bytes = raw.len();
-                // 图片块不进文本渲染与裁剪：`render()` 会把图片化成 base64 文本，超过上限
-                // 再整条换成这段文本，模型就再也看不到图。含图片的返回整条放行，只有同一
-                // 结果里的文本／JSON 块照旧按上限裁剪。
                 let images = output.map(image_log).unwrap_or_default();
-                let (mut rewritten, truncated) = match output {
-                    Some(output) if !images.is_empty() => {
-                        match clip_text_blocks(output, TOOL_RESULT_MAX_CHARS) {
-                            Some(clipped) => (Some(clipped), true),
-                            None => (None, false),
-                        }
-                    }
-                    _ => {
-                        let (clipped, truncated) = clip_tool_result(&raw, TOOL_RESULT_MAX_CHARS);
-                        (truncated.then(|| ToolOutput::text(clipped)), truncated)
-                    }
-                };
+                let mut rewritten = output.and_then(|output| self.results.paginate(output));
+                let paginated = rewritten.is_some();
 
                 let mut entry = json!({
                     "type": "rig.tool",
@@ -282,7 +262,7 @@ impl AgentHook for ObservabilityHook {
                     "tool": name,
                     "arg_bytes": arg_bytes,
                     "output_bytes": original_bytes,
-                    "truncated": truncated,
+                    "paginated": paginated,
                     "elapsed_ms": elapsed_ms,
                     "success": !failed,
                 });
@@ -309,7 +289,7 @@ impl AgentHook for ObservabilityHook {
                 }
                 self.log_event(entry);
 
-                let result = tool_event_result(failed, truncated, elapsed_ms);
+                let result = tool_event_result(failed, paginated, elapsed_ms);
                 let action = tool_action_name(&name);
                 let target = if !failed
                     && super::tools::task::is_task_tool(&name)
@@ -328,7 +308,7 @@ impl AgentHook for ObservabilityHook {
                     result: result.clone(),
                 })
                 .await;
-                if self.receipt_review && !failed && !truncated && output.is_some() {
+                if self.receipt_review && !failed && !paginated && output.is_some() {
                     if let Some(receipt) = review_receipt(name, args, &raw) {
                         rewritten = Some(ToolOutput::text(
                             json!({
@@ -515,221 +495,10 @@ fn image_bytes(source: &DocumentSourceKind) -> usize {
     }
 }
 
-/// 含图片的返回：图片块原样保留，文本／JSON 块照旧按上限裁剪（共用一份字符预算）。
-/// 文本部分没超限时返回 `None`，整条结果直接放行，一个字都不动。
-fn clip_text_blocks(output: &ToolOutput, max_chars: usize) -> Option<ToolOutput> {
-    let text_chars: usize = output
-        .as_content()
-        .iter()
-        .map(|block| match block {
-            ToolResultContent::Text(text) => text.text.chars().count(),
-            ToolResultContent::Json { value } => value.to_string().chars().count(),
-            ToolResultContent::Image(_) => 0,
-        })
-        .sum();
-    if text_chars <= max_chars {
-        return None;
-    }
-    let mut budget = max_chars;
-    let mut blocks = Vec::with_capacity(output.as_content().len());
-    for block in output.as_content() {
-        match block {
-            ToolResultContent::Image(_) => blocks.push(block.clone()),
-            ToolResultContent::Text(text) => {
-                let (clipped, truncated) = clip_tool_result(&text.text, budget);
-                budget = budget.saturating_sub(clipped.chars().count());
-                if truncated {
-                    blocks.push(ToolResultContent::text(clipped));
-                } else {
-                    blocks.push(block.clone());
-                }
-            }
-            ToolResultContent::Json { value } => {
-                let (clipped, truncated) = clip_tool_result(&value.to_string(), budget);
-                budget = budget.saturating_sub(clipped.chars().count());
-                if truncated {
-                    blocks.push(ToolResultContent::text(clipped));
-                } else {
-                    blocks.push(block.clone());
-                }
-            }
-        }
-    }
-    ToolOutput::content(blocks).ok()
-}
-
-pub(crate) fn clip_tool_result(text: &str, max_chars: usize) -> (String, bool) {
-    if text.chars().count() <= max_chars {
-        return (text.to_string(), false);
-    }
-    // 先试结构化裁剪：输出仍是合法 JSON，模型能解析，不会因残缺 JSON 重试。
-    if let Some(clipped) = shrink_json(text, max_chars) {
-        return (clipped, true);
-    }
-    (shrink_text(text, max_chars), true)
-}
-
-fn encoded_chars(value: &Value) -> usize {
-    serde_json::to_string(value)
-        .map(|text| text.chars().count())
-        .unwrap_or(0)
-}
-
-/// 保持 JSON 合法：先把长字符串字段压短，再从最大的数组尾部丢元素，最后打标记。
-fn shrink_json(text: &str, max_chars: usize) -> Option<String> {
-    let mut value: Value = serde_json::from_str(text.trim()).ok()?;
-    let original_bytes = text.len();
-    clip_strings(&mut value, TOOL_RESULT_FIELD_MAX_CHARS);
-    let mut dropped = 0usize;
-    while encoded_chars(&value) + TOOL_RESULT_NOTICE_CHARS > max_chars {
-        if dropped >= 4096 || !drop_largest_array_tail(&mut value, 4) {
-            break;
-        }
-        dropped += 1;
-    }
-    if encoded_chars(&value) + TOOL_RESULT_NOTICE_CHARS > max_chars {
-        clip_strings(&mut value, TOOL_RESULT_FIELD_FLOOR_CHARS);
-    }
-    mark_clipped(&mut value, original_bytes, dropped);
-    let out = serde_json::to_string(&value).ok()?;
-    (out.chars().count() <= max_chars + TOOL_RESULT_NOTICE_CHARS).then_some(out)
-}
-
-fn clip_strings(value: &mut Value, max_chars: usize) {
-    match value {
-        Value::String(text) => {
-            let count = text.chars().count();
-            if count > max_chars {
-                let kept: String = text.chars().take(max_chars).collect();
-                *text = format!("{kept}…（+{} 字）", count - max_chars);
-            }
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| clip_strings(item, max_chars)),
-        // 图片 payload 整块跳过：base64 按字符切一刀就还原不出图，让它去顶整条返回上限。
-        Value::Object(map) if is_image_payload(map) => {}
-        Value::Object(map) => map
-            .values_mut()
-            .for_each(|item| clip_strings(item, max_chars)),
-        _ => {}
-    }
-}
-
-/// 图片 payload 判定：`{"type":"base64","value":…}` 的 base64 源，或带
-/// `media_type: image/*` 的图片对象（rig 的 `read` 读图就是这两种形状）。
-fn is_image_payload(map: &serde_json::Map<String, Value>) -> bool {
-    if map.get("type").and_then(Value::as_str) == Some("base64") {
-        return map.get("value").is_some_and(Value::is_string);
-    }
-    map.get("media_type")
-        .and_then(Value::as_str)
-        .is_some_and(|media| media.starts_with("image/"))
-}
-
-/// 从最大的数组头部丢一个元素；只在对象/数组里向下找，深度有限避免病态结构。
-/// 事件类数组按时间升序，丢头部等于丢最旧的一条。
-fn drop_largest_array_tail(value: &mut Value, depth: usize) -> bool {
-    match value {
-        Value::Array(items) => {
-            if items.len() <= 1 {
-                return false;
-            }
-            items.remove(0);
-            true
-        }
-        Value::Object(map) if depth > 0 => {
-            let direct = map
-                .iter()
-                .filter(|(_, value)| {
-                    value.is_array() && value.as_array().is_some_and(|a| a.len() > 1)
-                })
-                .max_by_key(|(_, value)| encoded_chars(value))
-                .map(|(key, _)| key.clone());
-            if let Some(key) = direct {
-                return drop_largest_array_tail(map.get_mut(&key).unwrap(), depth - 1);
-            }
-            let nested: Vec<String> = map
-                .iter()
-                .filter(|(_, value)| value.is_object())
-                .map(|(key, _)| key.clone())
-                .collect();
-            nested
-                .into_iter()
-                .any(|key| drop_largest_array_tail(map.get_mut(&key).unwrap(), depth - 1))
-        }
-        _ => false,
-    }
-}
-
-fn mark_clipped(value: &mut Value, original_bytes: usize, dropped: usize) {
-    let note = "结果已按结构裁剪，内容不完整；需要全文请缩小范围重查，或用 since/last_seq 续读。";
-    match value {
-        Value::Array(items) => {
-            let items = std::mem::take(items);
-            *value = json!({
-                "truncated": true,
-                "original_bytes": original_bytes,
-                "dropped_elements": dropped,
-                "truncated_note": note,
-                "items": items,
-            });
-        }
-        Value::Object(map) => {
-            map.insert("truncated".into(), json!(true));
-            map.insert("original_bytes".into(), json!(original_bytes));
-            if dropped > 0 {
-                map.insert("dropped_elements".into(), json!(dropped));
-            }
-            map.insert("truncated_note".into(), json!(note));
-        }
-        _ => {}
-    }
-}
-
-/// 非 JSON 文本的回退：保留首段与尾段、省略中间，两端都按行边界收，不切出半行。
-/// 尾部必须留：`cargo test` 的 `test result:` 汇总行、错误总数这类结论都在结尾。
-fn shrink_text(text: &str, max_chars: usize) -> String {
-    let budget = max_chars.saturating_sub(TOOL_RESULT_NOTICE_CHARS);
-    let tail_budget = budget / 3;
-    let head_budget = budget - tail_budget;
-    let head_end = floor_char_boundary(text, head_budget);
-    let head = match text[..head_end].rfind('\n') {
-        Some(pos) if pos > head_end / 2 => &text[..pos],
-        _ => &text[..head_end],
-    };
-    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
-    let tail = &text[tail_start..];
-    let tail = match tail.find('\n') {
-        Some(pos) if pos + 1 < tail.len() / 2 => &tail[pos + 1..],
-        _ => tail,
-    };
-    format!(
-        "{head}\n…（已裁剪：原始 {} 字节，非结构化文本保留首尾、中间省略。请缩小范围重查，或用 since/last_seq 续读。）\n{tail}",
-        text.len()
-    )
-}
-
-fn floor_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
-}
-
-pub(crate) fn tool_event_result(failed: bool, truncated: bool, elapsed_ms: u64) -> String {
-    match (failed, truncated) {
+pub(crate) fn tool_event_result(failed: bool, paginated: bool, elapsed_ms: u64) -> String {
+    match (failed, paginated) {
         (true, _) => format!("失败（{}ms）", elapsed_ms.max(1)),
-        (false, true) => format!("完成（已截断，{}ms）", elapsed_ms.max(1)),
+        (false, true) => format!("完成（已分页，{}ms）", elapsed_ms.max(1)),
         (false, false) => format!("完成（{}ms）", elapsed_ms.max(1)),
     }
 }
@@ -1038,46 +807,6 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::message::ImageMediaType;
-
-    /// 读 PNG 的真实形状：文本块 + 图片块，base64 落在 `data.value`。
-    fn image_result_json(base64_len: usize, sibling_len: usize) -> String {
-        json!([
-            {"type": "text", "text": "/tmp/a.png: a PNG image of 295 KB"},
-            {
-                "type": "image",
-                "data": {"type": "base64", "value": "A".repeat(base64_len)},
-                "media_type": "image/png",
-            },
-            {"type": "json", "value": {"echo": "B".repeat(sibling_len)}},
-        ])
-        .to_string()
-    }
-
-    /// 上限容得下图、容不下兄弟字段：结构化裁剪照跑，但图片 base64 一个字都不能少。
-    #[test]
-    fn image_base64_survives_structural_clip() {
-        let base64_len = 401_942;
-        let text = image_result_json(base64_len, 200_000);
-        let max_chars = 405_000;
-        assert!(text.chars().count() > max_chars);
-
-        let (clipped, truncated) = clip_tool_result(&text, max_chars);
-        assert!(truncated);
-        let value: Value = serde_json::from_str(&clipped).expect("裁剪后仍是合法 JSON");
-        let item = &value["items"][1];
-        let kept = item["data"]["value"].as_str().expect("base64 仍是字符串");
-        assert_eq!(kept.chars().count(), base64_len, "图片 base64 被切断了");
-        assert!(!kept.contains("…（+"), "图片 base64 带了截断标记");
-        assert_eq!(value["truncated"], json!(true));
-        assert!(
-            value["items"][2]["value"]["echo"]
-                .as_str()
-                .is_some_and(|echo| echo.contains("…（+")),
-            "兄弟长字段应照旧被压短"
-        );
-    }
-
     /// 任务 lane 的 `rumi_plan` 成功要变成一条计划事件；失败、别的工具、坏参数都不发。
     #[test]
     fn plan_call_becomes_plan_event() {
@@ -1107,75 +836,5 @@ mod tests {
             plan_update_for("rumi_plan", "{ not json", false).is_none(),
             "参数解析不出来不该发计划"
         );
-    }
-
-    /// 含图片的返回：图片块原样进上下文，只有同一结果里的文本部分按上限裁剪。
-    #[test]
-    fn image_block_passes_through_text_clip() {
-        // 301284 B 的 PNG 真实 base64 长度（= ceil(301284/3)*4），与 `read` 实测一致。
-        let base64 = "A".repeat(401_712);
-        let output = ToolOutput::content(vec![
-            ToolResultContent::text("/tmp/a.png: a PNG image of 295 KB"),
-            ToolResultContent::image_base64(base64.clone(), Some(ImageMediaType::PNG), None),
-            ToolResultContent::text("长".repeat(1_200_000)),
-        ])
-        .unwrap();
-
-        let clipped = clip_text_blocks(&output, TOOL_RESULT_MAX_CHARS).expect("文本部分超限要裁剪");
-        let blocks = clipped.as_content();
-        let image = blocks
-            .iter()
-            .find_map(|block| match block {
-                ToolResultContent::Image(image) => Some(image),
-                _ => None,
-            })
-            .expect("图片块必须还在");
-        assert_eq!(image.media_type, Some(ImageMediaType::PNG));
-        assert_eq!(
-            image.data,
-            DocumentSourceKind::Base64(base64),
-            "图片 base64 被切断了"
-        );
-        assert_eq!(image_log(&clipped)[0]["bytes"], json!(301_284));
-        let text: String = blocks
-            .iter()
-            .filter_map(|block| block.as_text().map(str::to_string))
-            .collect();
-        assert!(text.contains("…（已裁剪"), "文本部分应照旧裁剪并留提示");
-        assert!(!text.contains("…（+"), "base64 不该走字段裁剪");
-        assert!(text.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
-    }
-
-    /// 文本部分没超限的图片返回整条放行，一个字都不动。
-    #[test]
-    fn image_result_under_limit_proceeds() {
-        let output = ToolOutput::content(vec![
-            ToolResultContent::text("/tmp/a.png: a PNG image of 295 KB"),
-            ToolResultContent::image_base64("A".repeat(401_712), Some(ImageMediaType::PNG), None),
-        ])
-        .unwrap();
-        assert!(clip_text_blocks(&output, TOOL_RESULT_MAX_CHARS).is_none());
-        assert_eq!(
-            image_log(&output),
-            vec![json!({"media_type": "image/png", "bytes": 301_284})]
-        );
-    }
-
-    /// 超 1M 的普通大返回照旧结构化裁剪并打标记，不因放宽上限就整条放过。
-    #[test]
-    fn oversized_return_still_structured_clip() {
-        let text = json!({"output": "x".repeat(1_200_000), "total_lines": 2}).to_string();
-        assert!(text.chars().count() > TOOL_RESULT_MAX_CHARS);
-
-        let (clipped, truncated) = clip_tool_result(&text, TOOL_RESULT_MAX_CHARS);
-        assert!(truncated);
-        assert!(clipped.chars().count() <= TOOL_RESULT_MAX_CHARS + TOOL_RESULT_NOTICE_CHARS);
-        let value: Value = serde_json::from_str(&clipped).expect("裁剪后仍是合法 JSON");
-        assert_eq!(value["truncated"], json!(true));
-        assert!(
-            value.get("truncated_note").is_some(),
-            "超限返回应带裁剪提示"
-        );
-        assert_eq!(value["total_lines"], json!(2), "非字符串字段原样保留");
     }
 }

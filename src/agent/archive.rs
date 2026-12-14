@@ -280,14 +280,6 @@ fn turn_name(ts: u64, id: &str) -> String {
     format!("{ts:020}-{id}")
 }
 
-/// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
-pub(crate) const JOB_TEXT_CHARS: usize = 4000;
-
-pub(crate) fn normalize_job_text(text: &str) -> String {
-    clip_store(text, JOB_TEXT_CHARS)
-}
-
-/// `task` and `result` are already normalized for both the archive and the ledger cache.
 pub(crate) fn append_job_submission(
     dir: &Path,
     ts: u64,
@@ -301,14 +293,15 @@ pub(crate) fn append_job_submission(
     kind: &str,
     scope: &str,
     submission_id: &str,
-) {
+) -> std::io::Result<()> {
     if !safe_id(id) || phase.is_empty() {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "任务归档缺少有效的任务 ID 或状态",
+        ));
     }
     let root = dir.join("log");
-    if std::fs::create_dir_all(&root).is_err() {
-        return;
-    }
+    std::fs::create_dir_all(&root)?;
     let mut line = String::new();
     line.push_str(&ts.to_string());
     line.push('\t');
@@ -387,7 +380,7 @@ pub(crate) fn append_job_submission(
         }
         Ok(())
     };
-    let _ = write();
+    write()
 }
 
 /// 读 `log/jobs`。缺文件或坏行跳过，不改别的文件。
@@ -538,21 +531,6 @@ fn decode_log_field(field: &str) -> String {
         };
         out.push_str(plain);
         rest = tail;
-    }
-    out
-}
-
-fn clip_store(s: &str, n: usize) -> String {
-    let mut out = String::new();
-    let clean = s
-        .chars()
-        .filter(|&ch| matches!(ch, '\n' | '\t') || !ch.is_control());
-    for (index, ch) in clean.enumerate() {
-        if index == n {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
     }
     out
 }
@@ -978,7 +956,8 @@ mod tests {
             append_job_submission(
                 &dir, 42, id, "owner", "runner", "done", "Do it", "OK", "previous", kind, scope,
                 submission,
-            );
+            )
+            .unwrap();
         }
         let rows = read_job_lines(&dir);
         assert_eq!(
@@ -1019,7 +998,8 @@ mod tests {
         let append = |ts, id, phase| {
             append_job_submission(
                 &dir, ts, id, "owner", "runner", phase, "Do it", "", "", "task", "room", "",
-            );
+            )
+            .unwrap();
         };
         append(1, "old", "inflight");
         let path = dir.join("log/jobs");
@@ -1043,7 +1023,8 @@ mod tests {
         let result = "结果".repeat(512);
         append_job_submission(
             &dir, 42, "job", "owner", "runner", "done", task, &result, "", "task", "dm", "sub",
-        );
+        )
+        .unwrap();
         let row = read_job_lines(&dir).pop().unwrap();
         assert_eq!(
             (row.task.as_str(), row.result.as_str()),
@@ -1056,13 +1037,6 @@ mod tests {
         assert_eq!(legacy.result, "ends\r\\");
         assert_eq!(legacy.parent, "");
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn job_text_clipping_counts_only_retained_unicode_characters() {
-        assert_eq!(clip_store("中\u{0}\t文\r\n尾", 4), "中\t文\n…");
-        assert_eq!(clip_store("中\u{0}\t文\r\n\u{7f}", 4), "中\t文\n");
-        assert_eq!(clip_store("\r\u{0}", 0), "");
     }
 
     /// 落盘位置 `{data}/log/t/<file>` 往上三级就是限额端要用的 data 目录。

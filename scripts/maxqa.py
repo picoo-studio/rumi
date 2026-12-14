@@ -640,7 +640,7 @@ def cmd_demo(args):
                 failed += 1
                 continue
             print(f"{C_OK}✓ {name}{C_END}")
-            lines += [f"## {name}", "```", text_out.strip()[:4000], "```", ""]
+            lines += [f"## {name}", "```", text_out, "```", ""]
 
     body = "\n".join(lines)
     dest = out or os.path.join(TRACE_WORKDIR, "demo-report.md")

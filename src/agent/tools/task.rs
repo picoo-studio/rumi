@@ -216,12 +216,13 @@ pub(super) enum ShowDetail {
     DeliveryResult,
     Dispatch,
     VerificationReturn,
+    PendingConfirmation,
     Result,
 }
 
 pub(super) fn show_detail_schema() -> Value {
     json!({
-        "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","result"],
+        "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","pending_confirmation","result"],
         "description":prompt::DETAIL
     })
 }
@@ -1019,6 +1020,10 @@ impl ShowDetail {
             Self::VerificationReturn => {
                 ("verification_return", json!(record.verification_return()))
             }
+            Self::PendingConfirmation => (
+                "pending_confirmation",
+                json!(pending_confirmation(record).map(|confirmation| &confirmation.question)),
+            ),
             Self::Result => ("result", json!(record.result)),
         }
     }

@@ -284,6 +284,10 @@ impl Inner {
         let silent = connected.is_none();
         let mut refresh_on_error = false;
         let reply = match msg {
+            ClientMsg::RoomResult { id, offset } => {
+                let result = crate::hub::room_result::read(&self.data, &id, offset);
+                Ok(Some(ServerMsg::RoomResult { id, result }))
+            }
             ClientMsg::TaskAnswer { answer, from } => {
                 let who = request_actor(connected, from.as_deref()).unwrap_or_default();
                 self.submit_task_answer(name, who, answer);

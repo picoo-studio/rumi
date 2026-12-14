@@ -493,6 +493,7 @@ mod link_mcp;
 mod outbox;
 mod presence;
 mod prune;
+mod room_result;
 mod scheduler;
 mod session_route;
 mod task_pool;
