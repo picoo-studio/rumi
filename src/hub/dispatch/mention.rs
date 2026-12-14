@@ -136,7 +136,7 @@ async fn decide_room_mention(
         speaker: &mention.asker,
     })
     .map_err(|error| format!("编码会话请求失败：{error}"))?;
-    resolve_room_mention(session, data, &prompt, &mention.images, &tools).await
+    resolve_room_mention(session, &prompt, &mention.images, &tools).await
 }
 
 impl Inner {

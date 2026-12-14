@@ -667,13 +667,12 @@ enum RoomMentionDecision {
 
 pub(crate) async fn resolve_room_mention(
     session: SessionCompletion,
-    data: &Path,
     prompt: &str,
     images: &[Image],
     tools: &super::rig_rmcp::MentionTools,
 ) -> Result<RoomMentionRoute, String> {
     let system = crate::prompts::system::room_mention_prompt();
-    let raw = session.complete(data, &system, prompt, images).await?;
+    let raw = session.complete(&system, prompt, images).await?;
     match crate::parse_model_report(&raw) {
         Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
             Ok(RoomMentionRoute::Reply {
@@ -767,6 +766,7 @@ fn direct_session_messages<'a>(
 pub(crate) struct SessionCompletion {
     config: model_gateway::ChatConfig,
     timeout: Duration,
+    rig: Option<super::rig_loop::OneShotGateway>,
 }
 
 impl SessionCompletion {
@@ -782,31 +782,37 @@ impl SessionCompletion {
             config.model = model;
         }
         let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
-        Ok(Some(Self { config, timeout }))
+        let rig = config
+            .enable_rig_loop
+            .then(|| super::rig_loop::OneShotGateway::load(data, &config))
+            .transpose()?;
+        Ok(Some(Self {
+            config,
+            timeout,
+            rig,
+        }))
     }
 
     pub(crate) async fn complete(
         self,
-        data: &Path,
         system: &str,
         prompt: &str,
         images: &[Image],
     ) -> Result<String, String> {
-        let Self { config, timeout } = self;
+        let Self {
+            config,
+            timeout,
+            rig,
+        } = self;
         tokio::time::timeout(timeout, async {
-            if config.enable_rig_loop {
+            if let Some(rig) = rig {
                 use rig_core::message::{ImageMediaType, Message, UserContent};
                 let mut content = vec![UserContent::text(prompt)];
                 content.extend(images.iter().map(|image| {
                     UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
                 }));
-                super::rig_loop::complete_message_once(
-                    data,
-                    &config,
-                    system,
-                    Message::User { content },
-                )
-                .await
+                rig.complete(&config, system, Message::User { content })
+                    .await
             } else {
                 model_gateway::chat_completion(
                     &config,

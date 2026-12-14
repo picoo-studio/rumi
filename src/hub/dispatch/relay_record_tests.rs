@@ -138,8 +138,21 @@ fn a_group_address_routes_once_through_rumi_without_implicitly_dispatching() {
 }
 
 #[tokio::test]
-async fn room_mention_rejects_missing_model_before_mcp_discovery() {
-    let mut hub = scratch_inner("missing-mention-model");
+async fn room_mention_rejects_unusable_model_before_mcp_discovery() {
+    for (url, expected) in [
+        (None, "Hub 未配置会话模型网关"),
+        (Some("http://127.0.0.1:1/v1"), "llm.url 必须指向"),
+        (
+            Some("http://127.0.0.1:1/v1/chat/completions"),
+            "Hub 未配置可读的模型密钥",
+        ),
+    ] {
+        verify_room_mention_model_preflight(url, expected).await;
+    }
+}
+
+async fn verify_room_mention_model_preflight(model_url: Option<&str>, expected: &str) {
+    let mut hub = scratch_inner("unusable-mention-model");
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.local_job_tx = tx;
     let sender = Outbox::new();
@@ -156,6 +169,18 @@ async fn room_mention_rejects_missing_model_before_mcp_discovery() {
         r#"{"allow":["mcp/reviewer/*"]}"#,
     )
     .unwrap();
+    if let Some(model_url) = model_url {
+        std::fs::write(
+            hub.data.join("llm.json"),
+            json!({
+                "url": model_url,
+                "key_file": hub.data.join("missing.key"),
+                "enable_rig_loop": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     hub.mcp_configs.insert(
@@ -176,9 +201,10 @@ async fn room_mention_rejects_missing_model_before_mcp_discovery() {
     assert!(sender.inner.lock().unwrap().q.iter().any(|item| matches!(
         serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
         Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
-        if job_id == id && text.contains("Hub 未配置会话模型网关")
+        if job_id == id && text.contains(expected)
     )));
     assert!(hub.jobs.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 

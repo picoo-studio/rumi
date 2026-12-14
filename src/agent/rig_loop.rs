@@ -84,60 +84,69 @@ pub(crate) async fn complete_once(
     system: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    complete_message_once(
-        data,
-        config,
-        system,
-        rig_core::message::Message::user(prompt),
-    )
-    .await
+    OneShotGateway::load(data, config)?
+        .complete(config, system, rig_core::message::Message::user(prompt))
+        .await
 }
 
-pub(crate) async fn complete_message_once(
-    data: &std::path::Path,
-    config: &ChatConfig,
-    system: &str,
-    message: rig_core::message::Message,
-) -> Result<String, String> {
-    use rig_core::completion::CompletionRequest;
+pub(super) struct OneShotGateway {
+    base_url: String,
+    key: String,
+}
 
-    let base_url = base_url_from_chat_url(&config.url)?;
-    let key = crate::config::llm_key(Some(data), &config.key_file)
-        .map_err(|_| "Hub 未配置可读的模型密钥")?;
-    let client = OpenAIConfig::new(key).with_base_url(base_url).client();
-    let model = client.chat(config.model.clone());
-    let request = CompletionRequest::new(message)
-        .preamble(system)
-        .temperature(0.0)
-        .max_tokens(4096)
-        .additional_params(chat_additional_params(config));
-    let response = model.call(request).await.map_err(|error| {
-        let report = error.report();
-        match report.http_status {
-            Some(status) if status >= 400 => format!("模型请求失败（HTTP {status}）"),
-            _ => format!("模型请求失败（Rig：{}）", report.kind.code()),
+impl OneShotGateway {
+    pub(super) fn load(data: &std::path::Path, config: &ChatConfig) -> Result<Self, String> {
+        let base_url = base_url_from_chat_url(&config.url)?;
+        let key = crate::config::llm_key(Some(data), &config.key_file)
+            .map_err(|_| "Hub 未配置可读的模型密钥")?;
+        Ok(Self { base_url, key })
+    }
+
+    pub(super) async fn complete(
+        self,
+        config: &ChatConfig,
+        system: &str,
+        message: rig_core::message::Message,
+    ) -> Result<String, String> {
+        use rig_core::completion::CompletionRequest;
+
+        let client = OpenAIConfig::new(self.key)
+            .with_base_url(self.base_url)
+            .client();
+        let model = client.chat(config.model.clone());
+        let request = CompletionRequest::new(message)
+            .preamble(system)
+            .temperature(0.0)
+            .max_tokens(4096)
+            .additional_params(chat_additional_params(config));
+        let response = model.call(request).await.map_err(|error| {
+            let report = error.report();
+            match report.http_status {
+                Some(status) if status >= 400 => format!("模型请求失败（HTTP {status}）"),
+                _ => format!("模型请求失败（Rig：{}）", report.kind.code()),
+            }
+        })?;
+        if response.error.is_some() || response.aborted.is_some() {
+            return Err("模型未完成回复".into());
         }
-    })?;
-    if response.error.is_some() || response.aborted.is_some() {
-        return Err("模型未完成回复".into());
+        if response
+            .choice
+            .iter()
+            .any(|content| content.as_tool_call().is_some())
+        {
+            return Err("模型返回了工具调用，而不是正文".into());
+        }
+        let text: String = response
+            .choice
+            .iter()
+            .filter_map(|content| content.as_text())
+            .collect();
+        let text = final_text(text);
+        if text.is_empty() {
+            return Err("模型未返回正文".into());
+        }
+        Ok(text)
     }
-    if response
-        .choice
-        .iter()
-        .any(|content| content.as_tool_call().is_some())
-    {
-        return Err("模型返回了工具调用，而不是正文".into());
-    }
-    let text: String = response
-        .choice
-        .iter()
-        .filter_map(|content| content.as_text())
-        .collect();
-    let text = final_text(text);
-    if text.is_empty() {
-        return Err("模型未返回正文".into());
-    }
-    Ok(text)
 }
 
 pub(crate) async fn run(
