@@ -140,19 +140,35 @@ struct SummaryPrompts {
 }
 
 #[derive(Deserialize)]
-struct HistDisk {
+struct RoomHistory {
     #[serde(default)]
     room: Vec<Hist>,
-    #[serde(default)]
-    dms: Vec<HistDm>,
 }
 
 #[derive(Deserialize)]
-struct HistDm {
+struct DmHistory<'a> {
+    #[serde(default, borrow)]
+    dms: Vec<HistDm<'a>>,
+}
+
+#[derive(Deserialize)]
+struct HistDm<'a> {
     a: String,
     b: String,
-    #[serde(default)]
-    log: Vec<Hist>,
+    #[serde(borrow)]
+    log: Option<&'a serde_json::value::RawValue>,
+}
+
+fn decode_history(raw: &str, asker: &str, dm_peer: Option<&str>) -> serde_json::Result<Vec<Hist>> {
+    let Some(other) = dm_peer else {
+        return Ok(serde_json::from_str::<RoomHistory>(raw)?.room);
+    };
+    let disk = serde_json::from_str::<DmHistory<'_>>(raw)?;
+    disk.dms
+        .into_iter()
+        .find(|dm| same_pair(&dm.a, &dm.b, asker, other))
+        .and_then(|dm| dm.log)
+        .map_or_else(|| Ok(Vec::new()), |log| serde_json::from_str(log.get()))
 }
 
 pub(crate) fn history_key(scope: Scope, asker: &str, to: Option<&str>, runner: &str) -> String {
@@ -197,7 +213,7 @@ pub(crate) fn checkpoint_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{}.json", sanitize_key(key)))
 }
 
-/// Read-only load. Parse failures return an empty list and never rename `hist.json`.
+/// Read-only load of the selected chat scope. Errors never rename `hist.json`.
 pub(crate) fn load_turns(
     hist_path: &Path,
     history_key: &str,
@@ -205,27 +221,31 @@ pub(crate) fn load_turns(
     peer: &str,
     runner: &str,
 ) -> Vec<HistoryTurn> {
-    let Ok(raw) = std::fs::read_to_string(hist_path) else {
-        return Vec::new();
-    };
-    let Ok(disk) = serde_json::from_str::<HistDisk>(&raw) else {
-        return Vec::new();
-    };
-    let items = if history_key == "room" {
-        disk.room
+    let dm_peer = if history_key == "room" {
+        None
     } else if history_key.starts_with("bg-") || history_key.starts_with("task-") {
         // 后台 lane 的 job 级会话（bg-<job>）与任务线（task-<id>）：不读房间聊天，
         // 也不读任何私信。定时与任务执行的上下文由派发文本自带，从近乎空白开始。
         return Vec::new();
     } else if history_key == "dm" || history_key.starts_with("dm-") || !peer.is_empty() {
-        let other = if peer.is_empty() { runner } else { peer };
-        disk.dms
-            .into_iter()
-            .find(|dm| same_pair(&dm.a, &dm.b, asker, other))
-            .map(|dm| dm.log)
-            .unwrap_or_default()
+        Some(if peer.is_empty() { runner } else { peer })
     } else {
         return Vec::new();
+    };
+    let raw = match std::fs::read_to_string(hist_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            eprintln!("读聊天历史 {}：{error}", hist_path.display());
+            return Vec::new();
+        }
+    };
+    let items = match decode_history(&raw, asker, dm_peer) {
+        Ok(items) => items,
+        Err(error) => {
+            eprintln!("解析聊天历史 {}：{error}", hist_path.display());
+            return Vec::new();
+        }
     };
     let data = hist_path.parent();
     turns_from_hist(&items, runner, &|job_id, text| {
@@ -827,6 +847,46 @@ pub(crate) fn log_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_replay_decodes_only_the_selected_scope() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-rig-history-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir(&data).unwrap();
+        let hist = data.join("hist.json");
+        let turn = |scope, text: &str| Hist::Msg {
+            id: "previous".into(),
+            scope,
+            from: "smc".into(),
+            to: (scope == Scope::Dm).then(|| "rumi".into()),
+            text: text.into(),
+            ts: 1,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        let room = serde_json::json!({
+            "room": [turn(Scope::Room, "这个，你跟进结束了么？")],
+            "dms": [{"a":"someone","b":"stranger","log":[{"unrelated":"invalid"}]}]
+        });
+        std::fs::write(&hist, room.to_string()).unwrap();
+        let room_turns = load_turns(&hist, "room", "smc", "", "rumi");
+        let dm = serde_json::json!({
+            "room": [{"unrelated":"invalid"}],
+            "dms": [
+                {"a":"smc","b":"other","log":[{"unrelated":"invalid"}]},
+                {"a":"rumi","b":"smc","log":[turn(Scope::Dm, "那上一项还需要我拍板吗？")]}
+            ]
+        });
+        std::fs::write(&hist, dm.to_string()).unwrap();
+        let dm_turns = load_turns(&hist, "dm", "smc", "rumi", "rumi");
+        assert!(load_turns(&hist, "dm", "smc", "other", "rumi").is_empty());
+        std::fs::remove_file(hist).unwrap();
+        std::fs::remove_dir(data).unwrap();
+        assert_eq!(room_turns.len(), 1);
+        assert_eq!(room_turns[0].text, "这个，你跟进结束了么？");
+        assert_eq!(dm_turns.len(), 1);
+        assert_eq!(dm_turns[0].text, "那上一项还需要我拍板吗？");
+    }
 
     #[test]
     fn checkpoint_can_be_replaced_and_read_back() {
