@@ -228,8 +228,7 @@ fn read_board(
         return Err("board 需要 page >= 1、size 在 1 到 100 之间，statuses 不能是空数组".into());
     }
     let query = query.map(str::to_ascii_lowercase);
-    let mut records = task::list(data);
-    records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    let records = task::list(data);
     let mut counts = BTreeMap::new();
     let mut confirmation_count = 0;
     let mut total = 0;
@@ -408,6 +407,11 @@ mod tests {
         );
         assert_eq!(first["confirmation_count"], 1);
         assert_eq!(first["tasks"][0]["task_id"], "blocked");
+        let second = json!({"action":"board","page":2,"size":1});
+        let second = execute(&fixture.0, &Policy::AllowAll, &room, &second)
+            .await
+            .unwrap();
+        assert_eq!(second["tasks"][0]["task_id"], "failed");
 
         let filtered = json!({"action":"board","query":"订单","statuses":["blocked"],"needs_confirmation":true});
         let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)

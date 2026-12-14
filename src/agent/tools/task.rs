@@ -818,7 +818,6 @@ fn list_tasks(
             .collect(),
         None => crate::ledger::task::list_open(data),
     };
-    records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(limit) = limit {
         records.truncate(limit.max(1));
     }
