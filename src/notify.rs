@@ -232,8 +232,13 @@ struct Delivery {
     result: String,
 }
 
-fn outbox(data: &Path) -> PathBuf {
-    data.join("notify").join("outbox")
+pub(crate) fn outbox(data: &Path) -> PathBuf {
+    let path = data.join("runtime/notify/outbox");
+    let legacy = data.join("notify/outbox");
+    if !path.exists() && legacy.exists() {
+        return legacy;
+    }
+    path
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -776,6 +781,19 @@ mod tests {
     use axum::{extract::State, routing::post, Json, Router};
     use serde_json::{json, Value};
 
+    #[test]
+    fn upgrade_keeps_pending_legacy_notifications_visible() {
+        let data = std::env::temp_dir().join(format!("rumi-notify-{}", rumi_core::protocol::nid()));
+        let legacy = data.join("notify/outbox");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let pending = legacy.join("pending.json");
+        std::fs::write(&pending, b"{}").unwrap();
+
+        assert_eq!(paths(&data).unwrap(), vec![pending]);
+        assert!(!data.join("runtime").exists());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[tokio::test]
     async fn saved_task_pushes_block_and_verified_completion_once() {
         let data = std::env::temp_dir().join(format!("rumi-notify-{}", rumi_core::protocol::nid()));
@@ -871,6 +889,7 @@ mod tests {
         service.shutdown().await;
         let delivered = status(&data).unwrap();
         assert_eq!(delivered.len(), 2);
+        assert!(!data.join("notify").exists());
         assert!(delivered.iter().all(|row| row.state == "delivered"));
         assert!(received.try_recv().is_err());
         server.abort();

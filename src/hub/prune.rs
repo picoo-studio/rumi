@@ -191,7 +191,7 @@ fn cleanup_spawn_stderr(data: &Path, now_ms: u64) -> usize {
 }
 
 fn cleanup_outbox(data: &Path, now_ms: u64) -> (usize, usize) {
-    let outbox = data.join("notify/outbox");
+    let outbox = crate::notify::outbox(data);
     let Ok(entries) = std::fs::read_dir(&outbox) else {
         return (0, 0);
     };

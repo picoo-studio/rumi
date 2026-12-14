@@ -660,7 +660,7 @@ mod tests {
             assert!(load_disk(&dir).unwrap().0.is_empty());
             assert!(!history.exists());
         }
-        let mut copies: Vec<_> = std::fs::read_dir(dir.join("backups/history-corrupt"))
+        let mut copies: Vec<_> = std::fs::read_dir(dir.join("log/backups/history-corrupt"))
             .unwrap()
             .map(|entry| std::fs::read(entry.unwrap().path().join("hist.json")).unwrap())
             .collect();
@@ -676,7 +676,8 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let history = dir.join("hist.json");
         std::fs::write(&history, b"{bad").unwrap();
-        std::fs::write(dir.join("backups"), b"occupied").unwrap();
+        std::fs::create_dir(dir.join("log")).unwrap();
+        std::fs::write(dir.join("log/backups"), b"occupied").unwrap();
         assert!(matches!(load_disk(&dir), Err(error) if error.to_string().contains("备份失败")));
         assert_eq!(std::fs::read(history).unwrap(), b"{bad");
         std::fs::remove_dir_all(dir).unwrap();

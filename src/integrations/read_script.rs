@@ -22,8 +22,15 @@ pub(crate) async fn run(data: &Path, name: &str) -> Result<String, String> {
     {
         return Err("用法：!rumi run-read <名称>（只允许字母、数字、- 和 _）".into());
     }
-    let path = data.join("integrations").join("read").join(name);
-    let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+    let mut path = data.join("runtime/integrations/read").join(name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            path = data.join("integrations/read").join(name);
+            std::fs::symlink_metadata(&path)
+        }
+        result => result,
+    }
+    .map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             format!("未安装只读执行器：{name}")
         } else {

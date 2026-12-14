@@ -41,11 +41,19 @@ HOME = os.path.expanduser("~")
 RUMI = os.path.join(HOME, ".rumi")
 LOG_DIR = os.path.join(RUMI, "log")
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+MAXQA = os.path.join(RUMI, "runtime", "integrations", "maxqa")
+
+
+def installed_dir(current, legacy):
+    return legacy if not os.path.isdir(current) and os.path.isdir(legacy) else current
+
+
 TOOLS = os.path.abspath(os.path.expanduser(
-    os.environ.get("MAXQA_TOOLS_DIR") or os.path.join(RUMI, "integrations", "maxqa", "tools")
+    os.environ.get("MAXQA_TOOLS_DIR")
+    or installed_dir(os.path.join(MAXQA, "tools"), os.path.join(RUMI, "integrations", "maxqa", "tools"))
 ))
-TRACE_WORKDIR = os.path.join(RUMI, "app-trace")
-CODE_WORKDIR = os.path.join(RUMI, "biz-code")
+TRACE_WORKDIR = installed_dir(os.path.join(MAXQA, "app-trace"), os.path.join(RUMI, "app-trace"))
+CODE_WORKDIR = installed_dir(os.path.join(MAXQA, "biz-code"), os.path.join(RUMI, "biz-code"))
 DEFAULT_SECTIONS = ["mac", "永杰"]
 
 # 每个组件：怎么起、给哪些工具、为什么是这个默认值。

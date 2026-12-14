@@ -230,7 +230,7 @@ fn cargo_target_dir(home: &Path, common: &Path) -> PathBuf {
         "{:x}",
         Sha256::digest(common.as_os_str().as_encoded_bytes())
     );
-    home.join(".rumi/cargo-target").join(hash)
+    home.join(".rumi/runtime/cargo-target").join(hash)
 }
 
 pub(crate) fn llm_cargo_target(repo: &Path) -> Result<Option<PathBuf>, String> {

@@ -154,7 +154,7 @@ rumi runner
 rumi config migrate
 ```
 
-它把四个旧 JSON 并进 `rumi.config.json`，`llm.json` 里 rumi 自身参数并进 `runtime` 节，三个旧密钥文件的值复制进 `rumi.key`。修改前把原始字节按原名保存到 `backups/config-migrate/<批次>/`，包括 `--force` 覆盖的既有合并文件。合并文件已存在时默认拒绝覆盖。回退时参见[恢复副本](MAINTENANCE.md#恢复副本)。
+它把四个旧 JSON 并进 `rumi.config.json`，`llm.json` 里 rumi 自身参数并进 `runtime` 节，三个旧密钥文件的值复制进 `rumi.key`。修改前把原始字节按原名保存到 `log/backups/config-migrate/<批次>/`，包括 `--force` 覆盖的既有合并文件。合并文件已存在时默认拒绝覆盖。回退时参见[恢复副本](MAINTENANCE.md#恢复副本)。
 
 ---
 
@@ -285,11 +285,11 @@ chmod 600 ~/.rumi/rumi.key
 
 **推荐网关：magpie**：magpie 是聚合多供应商的 OpenAI 兼容网关，本地起一个端点即可被 rumi 当 `llm.json` 用；它对外暴露的模型名形如 `provider/model`、`group/fastest-first`。下载地址、默认端口、密钥获取方式本仓库**未核实**，以 magpie 界面显示为准：`url` 填界面里的 OpenAI 兼容端点，`model` 填界面里的模型名，`key_file` 照上面写。
 
-**可选 MaxQA MCP**：Rumi 不随仓库分发 MaxQA。把可信安装的 `tools` 目录放在 `~/.rumi/integrations/maxqa/tools`，或设 `MAXQA_TOOLS_DIR` 指向它（目录内如 `app-trace-mcp/app-trace-mcp`）。已有克隆若要从旧版恢复，可执行：
+**可选 MaxQA MCP**：Rumi 不随仓库分发 MaxQA。把可信安装的 `tools` 目录放在 `~/.rumi/runtime/integrations/maxqa/tools`，或设 `MAXQA_TOOLS_DIR` 指向它（目录内如 `app-trace-mcp/app-trace-mcp`）。已有克隆若要从旧版恢复，可执行：
 
 ```bash
-mkdir -p "$HOME/.rumi/integrations/maxqa"
-git archive 5216808:third_party/max-qa-agent tools | tar -xf - -C "$HOME/.rumi/integrations/maxqa"
+mkdir -p "$HOME/.rumi/runtime/integrations/maxqa"
+git archive 5216808:third_party/max-qa-agent tools | tar -xf - -C "$HOME/.rumi/runtime/integrations/maxqa"
 ```
 
 按平台选用对应二进制。
@@ -326,7 +326,7 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 有 Hub 编辑授权的用户可私信 Rumi：``!rumi replace `docs/example.md` `原文` `新文` ``。会话策略必须允许 `edit`，Hub 必须从目标 Git 工作区根目录启动。只替换已有普通文件中唯一匹配的单行文本，不经模型、不建卡；隐藏路径、软链接和 Rumi 数据目录不能编辑。失败直接返回原因，不自动派单。提交、推送、命令和外部写入不走这条路径。
 
-**接入只读脚本（macOS/Linux）**：把以下示例保存为 Hub 数据目录中的 `integrations/read/health`（默认 `~/.rumi/integrations/read/health`），设为可执行（`chmod +x`）。工作空间主人在 Rumi 私信发 `!rumi run-read health` 即可；不重启、不建卡、不调用模型。
+**接入只读脚本（macOS/Linux）**：把以下示例保存为 Hub 数据目录中的 `runtime/integrations/read/health`，设为可执行（`chmod +x`）。旧 `integrations/read/` 仍可读取。工作空间主人在 Rumi 私信发 `!rumi run-read health` 即可；不重启、不建卡、不调用模型。
 
 ```sh
 #!/bin/sh

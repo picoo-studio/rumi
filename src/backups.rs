@@ -11,7 +11,17 @@ pub(crate) struct Batch(PathBuf);
 
 impl Batch {
     pub(crate) fn new(data: &Path, kind: Kind) -> io::Result<Self> {
-        let root = data.join("backups");
+        let log = data.join("log");
+        match fs::create_dir(&log) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&log)?.is_dir() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let root = log.join("backups");
         let category = root.join(match kind {
             Kind::ConfigMigration => "config-migrate",
             Kind::CorruptHistory => "history-corrupt",

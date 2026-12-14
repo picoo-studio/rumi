@@ -312,10 +312,10 @@ async fn connect_stdio(
     handshake(transport, timeouts.connect, "stdio").await
 }
 
-/// stdio MCP 子进程的 stderr 去处：`{data}/logs/mcp-{server}.log` 追加写。
+/// stdio MCP 子进程的 stderr 去处：`{data}/log/mcp/mcp-{server}.log` 追加写。
 /// 打不开文件时降级为 null（宁可丢日志也不污染 TUI），并记一条 error.log。
 fn mcp_stderr_stdio(server: &str) -> std::process::Stdio {
-    let dir = crate::data_dir_or_default().join("logs");
+    let dir = crate::data_dir_or_default().join("log/mcp");
     let name = sanitize_log_name(server);
     let path = dir.join(format!("mcp-{name}.log"));
     let opened = std::fs::create_dir_all(&dir).and_then(|()| {

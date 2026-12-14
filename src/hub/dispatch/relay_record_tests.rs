@@ -694,7 +694,7 @@ async fn script_lookup_runs_without_agent_or_card_only_in_owner_dm() {
     let mut inner = scratch_inner("direct-script-reads");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     inner.local_job_tx = tx;
-    let scripts = inner.data.join("integrations/read");
+    let scripts = inner.data.join("runtime/integrations/read");
     std::fs::create_dir_all(&scripts).unwrap();
     let script = scripts.join("health");
     let payload = r#"{"kind":"guard","reason":"adapter ready"}"#;
@@ -704,9 +704,13 @@ async fn script_lookup_runs_without_agent_or_card_only_in_owner_dm() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let legacy = inner.data.join("integrations/read");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::copy(&script, legacy.join("old-health")).unwrap();
 
     for (scope, asker, suffix, expected, phase) in [
         (Scope::Dm, "smc", "health", payload, Phase::Done),
+        (Scope::Dm, "smc", "old-health", payload, Phase::Done),
         (Scope::Room, "smc", "health", "主人在私信", Phase::Error),
         (Scope::Dm, "other", "health", "主人在私信", Phase::Error),
         (Scope::Dm, "smc", "missing", "未安装", Phase::Error),

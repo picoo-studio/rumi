@@ -4,7 +4,7 @@
 //! `llm.json` 里 rumi 自身的参数搬进同一文件的 `runtime` 节（连接参数留在原地），
 //! `llm.key`／`hub.token`／`llm.token` 的值复制进 `rumi.key`。
 //!
-//! 修改前在 `backups/config-migrate/` 按批备份原始文件，保留原文件名；
+//! 修改前在 `log/backups/config-migrate/` 按批备份原始文件，保留原文件名；
 //! `llm.key`／`hub.token`／`llm.token` 原地不动（外部消费者与 `--token-file` 仍在读）。
 
 use std::{io::Write, path::Path};
@@ -28,7 +28,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       把 permissions.json／prefer-hub.json／notify.json 并进 rumi.config.json，
       llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
       llm.key／hub.token／llm.token 复制进 rumi.key（0600）。
-      修改前在 backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
+      修改前在 log/backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
       两个新文件已存在时拒绝覆盖，确认要重写再加 --force。";
 
 /// 迁移时整份搬走的文件（runtime 节由 llm.json 单独处理）。
@@ -303,7 +303,7 @@ mod tests {
     }
 
     fn backup_dir(data: &Path) -> PathBuf {
-        let mut batches = std::fs::read_dir(data.join("backups/config-migrate")).unwrap();
+        let mut batches = std::fs::read_dir(data.join("log/backups/config-migrate")).unwrap();
         let batch = batches.next().unwrap().unwrap().path();
         assert!(batches.next().is_none());
         batch
@@ -412,7 +412,8 @@ mod tests {
         let dir = temp_dir("blocked");
         let old = dir.join("permissions.json");
         std::fs::write(&old, r#"{"allow":[]}"#).unwrap();
-        std::fs::write(dir.join("backups"), "occupied").unwrap();
+        std::fs::create_dir(dir.join("log")).unwrap();
+        std::fs::write(dir.join("log/backups"), "occupied").unwrap();
         assert!(migrate(&dir, false).unwrap_err().contains("备份失败"));
         assert_eq!(std::fs::read_to_string(old).unwrap(), r#"{"allow":[]}"#);
         assert!(!config_path(&dir).exists());
