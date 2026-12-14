@@ -32,13 +32,14 @@ const HUB_TOKEN: (&str, &str) = ("hub_token", "hub.token");
 const GITHUB_TOKEN: (&str, &str) = ("github", "llm.token");
 pub(crate) const KEY_SOURCES: [(&str, &str); 3] = [LLM_KEY, HUB_TOKEN, GITHUB_TOKEN];
 
-/// 四个节与它们各自回落的旧文件。`rumi config migrate` 也按这张表读旧文件。
-pub(crate) const SECTIONS: [(&str, &str); 4] = [
-    ("permissions", "permissions.json"),
-    ("prefer_hub", "prefer-hub.json"),
-    ("notify", "notify.json"),
-    ("runtime", "llm.json"),
-];
+pub(crate) const PERMISSIONS: (&str, &str) = ("permissions", "permissions.json");
+pub(crate) const PREFER_HUB: (&str, &str) = ("prefer_hub", "prefer-hub.json");
+pub(crate) const NOTIFY: (&str, &str) = ("notify", "notify.json");
+pub(crate) const RUNTIME: (&str, &str) = ("runtime", "llm.json");
+pub(crate) const TOOL_ROOTS: (&str, &str) = ("tool_roots", PERMISSIONS.1);
+
+/// `rumi config show` 和 `migrate` 管理的顶层节；tool_roots 不作为独立节迁移。
+pub(crate) const SECTIONS: [(&str, &str); 4] = [PERMISSIONS, PREFER_HUB, NOTIFY, RUNTIME];
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
@@ -91,7 +92,7 @@ fn warn_once(key: &str, message: &str) {
 ///
 /// 返回 `None` 表示「新文件里没有这一节」或「整份文件读不了／格式不对」，调用方按旧文件回落。
 /// 整份坏了也只回落，不会连带别的节失败。
-pub(crate) fn section(dir: &Path, name: &str, legacy: &str) -> Option<Value> {
+pub(crate) fn section(dir: &Path, (name, legacy): (&str, &str)) -> Option<Value> {
     let path = config_path(dir);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -121,7 +122,7 @@ pub(crate) fn section(dir: &Path, name: &str, legacy: &str) -> Option<Value> {
     let Some(value) = doc.get(name).filter(|value| !value.is_null()) else {
         return None;
     };
-    if name != "runtime" && dir.join(legacy).exists() {
+    if name != RUNTIME.0 && dir.join(legacy).exists() {
         warn_once(
             &format!("both:{name}"),
             &format!("{name} 节：{CONFIG_FILE} 与 {legacy} 同时存在，以 {CONFIG_FILE} 为准"),
@@ -184,7 +185,7 @@ impl Runtime {
 
 /// 读 `runtime` 节。节坏了只提示一次并整节回落 `llm.json`，别的节不受影响。
 pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
-    let value = section(dir, "runtime", "llm.json")?;
+    let value = section(dir, RUNTIME)?;
     let runtime = match serde_json::from_value::<Runtime>(value.clone()) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -203,7 +204,7 @@ pub(crate) fn runtime(dir: &Path) -> Option<Runtime> {
 
 /// `runtime` 节与 `llm.json` 都写了的字段，顿号连成一句给提示用。
 fn runtime_overlap(dir: &Path, section: &Value) -> Option<String> {
-    let Ok(bytes) = std::fs::read(dir.join("llm.json")) else {
+    let Ok(bytes) = std::fs::read(dir.join(RUNTIME.1)) else {
         return None;
     };
     let Ok(llm) = serde_json::from_slice::<Value>(&bytes) else {
@@ -299,8 +300,8 @@ pub(crate) fn home_path(path: &str) -> Option<PathBuf> {
 /// 四个节与三个密钥各自由哪份文件在生效，`rumi config show` 用。
 pub(crate) fn describe_sources(dir: &Path) -> Vec<String> {
     let mut lines = Vec::new();
-    for (name, legacy) in SECTIONS {
-        let from_new = section(dir, name, legacy).is_some();
+    for source @ (name, legacy) in SECTIONS {
+        let from_new = section(dir, source).is_some();
         let legacy_existed = dir.join(legacy).exists();
         let source = match (from_new, legacy_existed) {
             (true, true) => format!("{CONFIG_FILE}（{legacy} 也在，新文件优先）"),
@@ -343,8 +344,8 @@ mod tests {
             r#"{"prefer_hub":{"host":"127.0.0.1"},"runtime":{"card_goal_max_chars":6000}}"#,
         )
         .expect("写配置");
-        assert!(section(&dir, "prefer_hub", "prefer-hub.json").is_some());
-        assert!(section(&dir, "notify", "notify.json").is_none());
+        assert!(section(&dir, PREFER_HUB).is_some());
+        assert!(section(&dir, NOTIFY).is_none());
         assert_eq!(
             runtime(&dir).and_then(|runtime| runtime.card_goal_max_chars),
             Some(6000)
@@ -357,7 +358,7 @@ mod tests {
     fn broken_file_falls_back() {
         let dir = temp_dir("broken");
         std::fs::write(config_path(&dir), "{ not json").expect("写坏配置");
-        assert!(section(&dir, "permissions", "permissions.json").is_none());
+        assert!(section(&dir, PERMISSIONS).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

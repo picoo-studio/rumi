@@ -14,7 +14,8 @@ use serde_json::{Map, Value};
 use crate::backups::{Batch, Kind};
 use crate::cli::data_dir;
 use crate::config::{
-    config_path, describe_sources, key_path, read_legacy_key, KEY_SOURCES, RUNTIME_FIELDS, SECTIONS,
+    config_path, describe_sources, key_path, read_legacy_key, KEY_SOURCES, RUNTIME, RUNTIME_FIELDS,
+    SECTIONS,
 };
 
 const USAGE: &str = "rumi config —— rumi 自有配置与密钥
@@ -32,10 +33,7 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
 
 /// 迁移时整份搬走的文件（runtime 节由 llm.json 单独处理）。
 fn moved_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SECTIONS
-        .iter()
-        .copied()
-        .filter(|(section, _)| *section != "runtime")
+    SECTIONS.iter().copied().filter(|source| *source != RUNTIME)
 }
 
 pub(crate) fn entry(args: &[String]) -> i32 {
@@ -134,7 +132,8 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
         originals.push((legacy, bytes));
     }
     // llm.json：只摘 rumi 自身的字段，LLM 连接参数留在原地。
-    let llm_path = data.join("llm.json");
+    let (runtime_section, llm_file) = RUNTIME;
+    let llm_path = data.join(llm_file);
     let mut runtime = Map::new();
     let mut stripped: Option<Value> = None;
     if let Some(bytes) = read_optional(&llm_path)? {
@@ -152,7 +151,7 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
                 }
             }
             if !runtime.is_empty() {
-                originals.push(("llm.json", bytes));
+                originals.push((llm_file, bytes));
                 stripped = Some(Value::Object(map));
             }
         }
@@ -162,7 +161,7 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
             "llm.json 的 {} 个 rumi 自身参数并进 runtime 节",
             runtime.len()
         ));
-        config.insert("runtime".to_string(), Value::Object(runtime));
+        config.insert(runtime_section.to_string(), Value::Object(runtime));
     }
     // 密钥：只复制值，旧文件原地保留。
     let mut keys = Map::new();
@@ -315,6 +314,7 @@ mod tests {
         let dir = temp_dir("full");
         let permissions_original = r#"{"allow":["read","shell"]}"#;
         std::fs::write(dir.join("permissions.json"), permissions_original).expect("写 permissions");
+        std::fs::write(dir.join("prefer-hub.json"), r#"{"host":"hub.example"}"#).unwrap();
         std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).expect("写 notify");
         let llm_original = r#"{"url":"http://gw","model":"m","card_goal_max_chars":6000,"turn_log_active_max_bytes":10}"#;
         std::fs::write(dir.join("llm.json"), llm_original).expect("写 llm.json");
@@ -331,6 +331,9 @@ mod tests {
         assert_eq!(config["runtime"]["card_goal_max_chars"], 6000);
         assert!(config["permissions"]["allow"].is_array());
         assert!(config["notify"]["hooks"].is_array());
+        let hub = crate::client::device::load_preferred_hub(&dir).unwrap();
+        assert_eq!(hub.host.as_deref(), Some("hub.example"));
+        assert!(!dir.join("prefer-hub.json").exists());
         let batch = backup_dir(&dir);
         assert_eq!(
             std::fs::read_to_string(batch.join("permissions.json")).unwrap(),

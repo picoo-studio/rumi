@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{self, PREFER_HUB};
+
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let normalized = host
         .trim()
@@ -148,16 +150,15 @@ fn fallback_token(
 
 pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
     // 合并文件的 prefer_hub 节优先；没有这一节才读单独的 prefer-hub.json。
-    let (label, mut hub): (_, PreferredHub) = if let Some(value) =
-        crate::config::section(data, "prefer_hub", "prefer-hub.json")
+    let (label, mut hub): (_, PreferredHub) = if let Some(value) = config::section(data, PREFER_HUB)
     {
-        let label = format!("{} 的 prefer_hub 节", crate::config::CONFIG_FILE);
+        let label = format!("{} 的 {} 节", config::CONFIG_FILE, PREFER_HUB.0);
         let hub = serde_json::from_value(value).map_err(|e| {
             format!("{label} 无效（{e}）：仅支持 host/token 字符串、port 整数（1-65535）、fallback 数组")
         })?;
         (label, hub)
     } else {
-        let path = data.join("prefer-hub.json");
+        let path = data.join(PREFER_HUB.1);
         let label = path.display().to_string();
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -235,7 +236,7 @@ pub(crate) fn save_preferred_hub(
     token: &str,
 ) -> Result<(), String> {
     std::fs::create_dir_all(data).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let path = data.join("prefer-hub.json");
+    let path = data.join(PREFER_HUB.1);
     let mut hub: PreferredHub = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} 现在不是合法 JSON（{e}），不覆盖", path.display()))?,
