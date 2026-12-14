@@ -1304,10 +1304,8 @@ impl Inner {
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
-        let reroute_ms = self.offline_queue_reroute_ms();
-        self.expire_verification_repairs(now_ms(), reroute_ms);
+        self.expire_verification_repairs(now_ms(), self.verification_repair_timeout_ms());
         self.queue_planned_tasks();
-        self.reroute_queued_jobs(now_ms(), reroute_ms);
         let mut queue_write_failed = false;
         loop {
             let next = self

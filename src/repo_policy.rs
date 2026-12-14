@@ -1,11 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) fn is_repository_card(text: &str) -> bool {
-    let _ = text;
-    false
-}
-
 pub(crate) fn task_branch(task_id: &str) -> String {
     format!("task/{task_id}")
 }

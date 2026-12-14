@@ -548,17 +548,6 @@ pub(super) async fn bot_turn(
             return;
         }
     };
-    if allow_tools && job.rumi && crate::repo_policy::is_repository_card(asked) {
-        let Some(task_id) = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
-        else {
-            finish(net, job, Err("缺少任务 id，无法校验独立 worktree".into())).await;
-            return;
-        };
-        if let Err(error) = crate::repo_policy::preflight(&cwd, &task_id) {
-            finish(net, job, Err(error)).await;
-            return;
-        }
-    }
     let mut opts = packed(
         bin,
         cwd,

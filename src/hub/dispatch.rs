@@ -6,8 +6,7 @@ mod workspace;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
-const OFFLINE_QUEUE_REROUTE_MS_DEFAULT: u64 = 60_000;
-const OFFLINE_QUEUE_REROUTE_ENV: &str = "RUMI_OFFLINE_QUEUE_REROUTE_MS";
+const VERIFICATION_REPAIR_TIMEOUT_MS_DEFAULT: u64 = 60_000;
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {
@@ -17,57 +16,12 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
-    pub(super) fn offline_queue_reroute_ms(&self) -> u64 {
-        std::env::var(OFFLINE_QUEUE_REROUTE_ENV)
+    pub(super) fn verification_repair_timeout_ms(&self) -> u64 {
+        std::env::var("RUMI_OFFLINE_QUEUE_REROUTE_MS")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .filter(|value| *value > 0)
-            .unwrap_or(OFFLINE_QUEUE_REROUTE_MS_DEFAULT)
-    }
-
-    fn format_wait_window(ms: u64) -> String {
-        if ms >= 3_600_000 {
-            format!("{} 小时", (ms + 3_599_999) / 3_600_000)
-        } else {
-            format!("{} 分钟", (ms + 59_999) / 60_000)
-        }
-    }
-
-    fn is_repository_card(text: &str) -> bool {
-        crate::repo_policy::is_repository_card(text)
-    }
-
-    fn identity_pin_reason(&self, job: &Job) -> Option<&'static str> {
-        for text in [&job.goal, &job.text] {
-            let body = rumi_core::protocol::unquoted(text);
-            if body
-                .split(|c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c))
-                .any(|token| {
-                    token
-                        .strip_prefix('@')
-                        .is_some_and(|target| valid_name(target))
-                })
-            {
-                return Some("显式 @ 指定 bot，不改派");
-            }
-            if self.identity_server_hint(text).is_some()
-                || super::link_mcp::detect(&self.data, text).is_some_and(|binding| {
-                    !super::link_mcp::devices_for_binding(&self.data, &binding).is_empty()
-                })
-            {
-                return Some("需要原设备的身份/登录态，不改派");
-            }
-        }
-        None
-    }
-
-    pub(super) fn offline_queue_pin_reason(&self, job: &Job) -> Option<&'static str> {
-        if job.submission_id.starts_with("manual-continue:") {
-            return Some("手动继续绑定原会话，不改派");
-        }
-        self.identity_pin_reason(job).or_else(|| {
-            (!Self::is_repository_card(&job.goal)).then_some("未声明为仅需仓库的卡，不改派")
-        })
+            .unwrap_or(VERIFICATION_REPAIR_TIMEOUT_MS_DEFAULT)
     }
 
     fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
@@ -109,56 +63,6 @@ impl Inner {
         }
         self.mark_blocked(&job, reason);
         self.publish_tasks();
-    }
-
-    pub(super) fn reroute_queued_jobs(&mut self, now: u64, reroute_ms: u64) {
-        let clocks: Vec<_> = self
-            .jobs
-            .values()
-            .map(|job| {
-                let offline = job.life == Life::Queued
-                    && !job.cron_only()
-                    && !interactive(&self.data, job)
-                    && !job.held
-                    && job.rumi
-                    && rumi_core::protocol::is_device_agent_target(&shown_runner(job))
-                    && self.runner_host(&shown_runner(job)).is_none()
-                    && self.offline_queue_pin_reason(job).is_none();
-                (
-                    job.id.clone(),
-                    offline.then_some(job.offline_since_ms.unwrap_or(now)),
-                )
-            })
-            .filter(|(id, since)| self.jobs[id].offline_since_ms != *since)
-            .collect();
-        if !clocks.is_empty() {
-            let originals: Vec<_> = clocks.iter().map(|(id, _)| self.jobs[id].clone()).collect();
-            for (id, since) in clocks {
-                self.jobs.get_mut(&id).unwrap().offline_since_ms = since;
-            }
-            if let Err(message) = self.save_queue() {
-                for job in originals {
-                    self.jobs.insert(job.id.clone(), job);
-                }
-                crate::log_err(&self.data, &message);
-                return;
-            }
-        }
-        let due: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| {
-                job.offline_since_ms
-                    .is_some_and(|since| now.saturating_sub(since) >= reroute_ms)
-            })
-            .map(|job| job.id.clone())
-            .collect();
-        for id in due {
-            let Some(job) = self.jobs.get(&id).cloned() else {
-                continue;
-            };
-            self.reroute_offline_repository_job(&job, reroute_ms);
-        }
     }
 
     pub(super) fn expire_verification_repairs(&mut self, now: u64, timeout_ms: u64) {
@@ -224,70 +128,6 @@ impl Inner {
         if changed {
             self.publish_tasks();
         }
-    }
-
-    fn reroute_offline_repository_job(&mut self, job: &Job, timeout_ms: u64) {
-        let Some((_, original_device, agent)) =
-            rumi_core::protocol::device_agent_parts(&job.runner)
-        else {
-            return;
-        };
-        let mut candidates: Vec<_> = self
-            .device_backends()
-            .into_iter()
-            .filter_map(|row| {
-                let (_, device, name) = rumi_core::protocol::device_agent_parts(&row.name)?;
-                if device == original_device
-                    || !(name == agent
-                        || rumi_core::protocol::is_rumi(&name)
-                            && rumi_core::protocol::is_rumi(&agent))
-                {
-                    return None;
-                }
-                let host = self.runner_host(&row.name)?;
-                if self.draining_runners.contains(&host)
-                    || self
-                        .preflight_issue_for_dispatch(&row.name, &job.goal)
-                        .is_some()
-                    || self
-                        .preflight_issue_for_dispatch(&row.name, &job.text)
-                        .is_some()
-                {
-                    return None;
-                }
-                Some((row.name, host))
-            })
-            .collect();
-        let Some(host) = self.idle_runner_host(
-            candidates.iter().map(|(_, host)| host.clone()).collect(),
-            job.rumi,
-        ) else {
-            return;
-        };
-        candidates.sort();
-        let Some((runner, _)) = candidates
-            .into_iter()
-            .find(|(_, candidate)| *candidate == host)
-        else {
-            return;
-        };
-        let reason = format!(
-            "原设备 {original_device} 离线超过 {}，仓库卡自动改派到 {runner}（预检通过）",
-            Self::format_wait_window(timeout_ms)
-        );
-        let current = self.jobs.get_mut(&job.id).unwrap();
-        current.runner = runner;
-        current.host.clear();
-        current.execution_device.clear();
-        current.offline_since_ms = None;
-        if let Err(message) = self.save_queue() {
-            self.jobs.insert(job.id.clone(), job.clone());
-            self.review_error(&job.asker, &message);
-            return;
-        }
-        self.remember_job(&job.id, "queued", &reason);
-        self.record_guard(job, &reason);
-        self.note_fallback_reason(&job.id, &reason);
     }
 
     pub(super) fn on_task_event(

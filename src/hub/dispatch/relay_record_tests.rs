@@ -124,10 +124,13 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
             flags,
         )
         .unwrap();
-    // Simulate a job already waiting for more than the old timeout.
-    inner.jobs.get_mut(&id).unwrap().offline_since_ms = Some(1);
-    inner.reroute_queued_jobs(24 * 60 * 60 * 1000, 60_000);
+    let path = inner.data.join("log/queue.json");
+    let mut queue: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    queue[0]["offline_since_ms"] = json!(1);
+    std::fs::write(&path, queue.to_string()).unwrap();
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+    inner.scheduling = false;
+    inner.schedule();
     let job = &inner.jobs[&id];
     assert_eq!(job.runner, runner);
     assert_eq!(

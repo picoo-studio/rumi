@@ -872,8 +872,7 @@ HTTP 派发
   {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
   rumi device role set --device NAME --roles ROLE[,ROLE...]
   可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。
-  仓库卡只改派给 rumi，rumi 随工作空间在各设备可用，不要求设备角色标签。
-  未声明仓库或身份约束的卡保留离线排队提醒，不自动改派。"
+  执行器离线时任务保留排队，不自动改派。"
     );
 }
 
