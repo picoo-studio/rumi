@@ -1,19 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(crate) fn is_repository_card(text: &str) -> bool {
-    let _ = text;
-    false
-}
-
 pub(crate) fn task_branch(task_id: &str) -> String {
     format!("task/{task_id}")
-}
-
-pub(crate) fn task_id_from_state(state: Option<&str>) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(state?).ok()?;
-    let id = value["id"].as_str()?.trim();
-    (!id.is_empty()).then(|| id.to_string())
 }
 
 pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
@@ -61,13 +50,34 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(text.trim().to_string())
 }
 
-fn is_linked_worktree(repo: &Path) -> Result<bool, String> {
-    let git_dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
-    let common = git(
+const ABS_COMMON_DIR: &[&str] = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
+
+fn linked_common_dir(repo: &Path) -> Result<Option<Vec<u8>>, String> {
+    let output = git(
         repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[
+            "rev-parse",
+            "--absolute-git-dir",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
     )?;
-    Ok(git_dir != common)
+    if let Some(lines) = output.strip_suffix(b"\n") {
+        let mut dirs = lines.split(|&byte| byte == b'\n');
+        if let (Some(local), Some(common), None) = (dirs.next(), dirs.next(), dirs.next()) {
+            if !local.is_empty() && !common.is_empty() {
+                return Ok((local != common).then(|| common.to_vec()));
+            }
+        }
+    }
+    // Paths may contain newlines; separate queries preserve the original byte comparison.
+    let git_dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
+    let common = git(repo, ABS_COMMON_DIR)?;
+    Ok((git_dir != common).then_some(common))
+}
+
+fn is_linked_worktree(repo: &Path) -> Result<bool, String> {
+    linked_common_dir(repo).map(|common| common.is_some())
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -206,28 +216,21 @@ fn ensure_task_worktree(
 }
 
 fn common_dir(repo: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(git_text(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?)
-    .map_err(|e| e.to_string())
+    canonical_common_dir(&git(repo, ABS_COMMON_DIR)?)
 }
 
-pub(crate) fn cargo_target_dir(
-    repo: &Path,
-    home: &Path,
-    explicit: Option<std::ffi::OsString>,
-) -> Result<PathBuf, String> {
-    if let Some(value) = explicit {
-        return Ok(value.into());
-    }
+fn canonical_common_dir(bytes: &[u8]) -> Result<PathBuf, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Git 输出不是 UTF-8".to_string())?;
+    std::fs::canonicalize(text.trim()).map_err(|error| error.to_string())
+}
+
+fn cargo_target_dir(home: &Path, common: &Path) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let common = common_dir(repo)?;
     let hash = format!(
         "{:x}",
         Sha256::digest(common.as_os_str().as_encoded_bytes())
     );
-    Ok(home.join(".rumi/cargo-target").join(hash))
+    home.join(".rumi/cargo-target").join(hash)
 }
 
 pub(crate) fn llm_cargo_target(repo: &Path) -> Result<Option<PathBuf>, String> {
@@ -235,14 +238,17 @@ pub(crate) fn llm_cargo_target(repo: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(Some(value.into()));
     }
     // Non-repository conversations retain their original environment.
-    if !is_linked_worktree(repo).unwrap_or(false)
-        || !git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .is_ok_and(|branch| branch.starts_with("task/"))
+    let Ok(Some(common)) = linked_common_dir(repo) else {
+        return Ok(None);
+    };
+    if !git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .is_ok_and(|branch| branch.starts_with("task/"))
     {
         return Ok(None);
     }
     let home = std::env::var_os("HOME").ok_or("缺少 HOME，无法解析共享编译目录")?;
-    cargo_target_dir(repo, Path::new(&home), None).map(Some)
+    let common = canonical_common_dir(&common)?;
+    Ok(Some(cargo_target_dir(Path::new(&home), &common)))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -342,11 +348,17 @@ mod output_tests {
 
     #[test]
     fn resolves_only_the_registered_worktree_output() {
+        assert_registered_worktree_output("repo");
+        #[cfg(unix)]
+        assert_registered_worktree_output("repo\nwith newline");
+    }
+
+    fn assert_registered_worktree_output(repo_name: &str) {
         let root = std::env::temp_dir().join(format!(
             "rumi-worktree-output-{}",
             rumi_core::protocol::nid()
         ));
-        let repo = root.join("repo");
+        let repo = root.join(repo_name);
         let data = root.join("data");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir(&data).unwrap();
@@ -368,6 +380,12 @@ mod output_tests {
         )
         .unwrap();
         let tree = prepare_local_task_worktree(&repo, "card-1", &data).unwrap();
+        assert!(linked_common_dir(&repo).unwrap().is_none());
+        let linked_common = linked_common_dir(&tree).unwrap().unwrap();
+        assert_eq!(
+            canonical_common_dir(&linked_common).unwrap(),
+            common_dir(&repo).unwrap()
+        );
         std::fs::write(repo.join("output.txt"), "unrelated primary output").unwrap();
         let locate = |data: &Path, card: &str, path: &str| {
             registered_worktree_output(&repo, data, card, Path::new(path))

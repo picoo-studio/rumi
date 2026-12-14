@@ -1539,6 +1539,10 @@ impl TaskConfirmation {
     pub fn is_pending(&self) -> bool {
         !self.withdrawn && self.answer.is_none()
     }
+
+    pub fn has_active_answer(&self) -> bool {
+        !self.withdrawn && self.answer.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

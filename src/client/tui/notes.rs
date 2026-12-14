@@ -9,6 +9,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
+use crate::note_name::{self, prefix_badge, stem, PREFIX_SEP};
 use crate::{agent::tools::note::notes_dir, ledger::local_day};
 
 use super::dictionary::{DictLink, LinkKind};
@@ -423,28 +424,8 @@ impl State {
     }
 }
 
-pub(super) fn stem(name: &str) -> &str {
-    name.strip_suffix(".md").unwrap_or(name)
-}
-
 pub(super) fn same_note(left: &str, right: &str) -> bool {
     stem(left) == stem(right)
-}
-
-/// 前缀与主题之间的分隔符，如 `P-主题`、`Archive-主题`。
-const PREFIX_SEP: char = '-';
-
-/// 文件名开头的类型标记：第一个分隔符之前全是 ASCII 字母，如 `P`、`R`、`Archive`。
-pub(super) fn prefix_badge(stem: &str) -> Option<&str> {
-    let (head, rest) = stem.split_once(PREFIX_SEP)?;
-    if rest.is_empty() {
-        return None;
-    }
-    if !head.is_empty() && head.chars().all(|c| c.is_ascii_alphabetic()) {
-        Some(head)
-    } else {
-        None
-    }
 }
 
 /// 二级筛选取的「第二个词」，也就是去掉类型标记（`P-`/`R-`/`Archive-`）之后的域词：
@@ -475,14 +456,17 @@ fn group_matches(group: &str, name: &str) -> bool {
 }
 
 fn note_group(entry: &Entry, today: Option<(i32, i32)>) -> Option<Filter> {
-    match prefix_badge(stem(&entry.name)) {
-        Some(badge) if badge.eq_ignore_ascii_case("R") => Some(Filter::Resources),
-        Some(badge) if badge.eq_ignore_ascii_case("Archive") => Some(Filter::Archive),
-        _ => match local_day(entry.mtime)?.cmp(&today?) {
+    let stem = stem(&entry.name);
+    if note_name::is_rule(stem) {
+        Some(Filter::Resources)
+    } else if note_name::is_archived(stem) {
+        Some(Filter::Archive)
+    } else {
+        match local_day(entry.mtime)?.cmp(&today?) {
             std::cmp::Ordering::Less => Some(Filter::Previous),
             std::cmp::Ordering::Equal => Some(Filter::Active),
             std::cmp::Ordering::Greater => None,
-        },
+        }
     }
 }
 
@@ -975,7 +959,7 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
         let display = stem(&entry.name);
         let badge = prefix_badge(display);
         // 规则列的排序键是权重，右侧就显示权重；改一个字不再让整列换位。
-        let time = if prefix_badge(display).is_some_and(|b| b.eq_ignore_ascii_case("R")) {
+        let time = if note_name::is_rule(display) {
             format!("#{}", entry.priority)
         } else {
             format_list_time(entry.mtime)
@@ -1067,7 +1051,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
         Line::from(Span::styled(
             format!(
                 "{}更新 {} · {}",
-                if prefix_badge(stem(&entry.name)).is_some_and(|b| b.eq_ignore_ascii_case("R")) {
+                if note_name::is_rule(stem(&entry.name)) {
                     format!("权重 #{} · ", entry.priority)
                 } else {
                     String::new()

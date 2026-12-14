@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use rumi_core::protocol::{RuminationKind as Kind, RuminationTerm, Task};
 
-use super::{dictionary::Dictionary, net_apply, notes, tasks, UiState};
+use super::{dictionary::Dictionary, net_apply, tasks, UiState};
 use crate::ruminations::{excerpt, LABEL_MAX, REFLECTION};
 
 const RECENT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -48,7 +48,7 @@ pub(super) fn collect(ui: &UiState, now: u64) -> Vec<RuminationTerm> {
         recent_notes.insert(0, entry);
     }
     let mut notes = recent_notes.into_iter().map(|entry| {
-        let name = notes::stem(&entry.name);
+        let name = crate::note_name::stem(&entry.name);
         let preview = ui.tasks.notes.cached_text(entry).unwrap_or_default();
         (
             object(Kind::Note, "笔记", name, name, preview),
@@ -323,12 +323,15 @@ mod tests {
             .push(bubble(Scope::Room, now, "试试「星图导航」"));
         ui.bubbles.push(bubble(Scope::Dm, now, "private_token"));
         ui.bubbles.push(bubble(Scope::Room, 1, "stale_token"));
-        ui.tasks.notes.entries.push(notes::Entry {
-            name: "星图导航.md".into(),
-            bytes: 42,
-            mtime: (now / 1000) as i64,
-            priority: 0,
-        });
+        ui.tasks
+            .notes
+            .entries
+            .push(crate::client::tui::notes::Entry {
+                name: "星图导航.md".into(),
+                bytes: 42,
+                mtime: (now / 1000) as i64,
+                priority: 0,
+            });
         ui.agents.push("runner".into());
         let terms = collect(&ui, now);
         for kind in [

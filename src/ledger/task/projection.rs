@@ -83,11 +83,20 @@ pub(crate) fn projected_if(
 }
 
 fn project_dependency(data: &Path, record: &mut TaskRecord) {
-    if record.status == TaskStatus::Queued {
-        if let Some(DependencyWait::Blocked(reason)) = dependency_wait(data, &record.depends_on) {
-            record.status = TaskStatus::Blocked;
-            record.result = reason;
-        }
+    if let Some(reason) = queued_dependency_block(data, record.status.as_str(), &record.depends_on)
+    {
+        record.status = TaskStatus::Blocked;
+        record.result = reason;
+    }
+}
+
+fn queued_dependency_block(data: &Path, status: &str, depends_on: &[String]) -> Option<String> {
+    if status != TaskStatus::Queued.as_str() {
+        return None;
+    }
+    match dependency_wait(data, depends_on) {
+        Some(DependencyWait::Blocked(reason)) => Some(reason),
+        _ => None,
     }
 }
 
@@ -800,13 +809,10 @@ fn view_in_repo(
             {
                 task.result = crate::clip_ends(&rec.result, 2000);
             }
-            if task.status == "queued" {
-                if let Some(DependencyWait::Blocked(reason)) =
-                    dependency_wait(data, &rec.depends_on)
-                {
-                    task.status = "blocked".into();
-                    task.result = reason;
-                }
+            // Legacy job rows establish their effective status before the dependency overlay.
+            if let Some(reason) = queued_dependency_block(data, &task.status, &rec.depends_on) {
+                task.status = TaskStatus::Blocked.as_str().into();
+                task.result = reason;
             }
         } else {
             let origin = ledger::root(&rows, &task.job_id).expect("task has an origin row");

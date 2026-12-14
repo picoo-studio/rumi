@@ -666,9 +666,10 @@ impl Inner {
                     record.status,
                     task::TaskStatus::Blocked | task::TaskStatus::Planned
                 ) || (record.status == task::TaskStatus::Queued && record.pending.is_empty()))
-                && record.confirmation.as_ref().is_some_and(|confirmation| {
-                    confirmation.answer.is_some() && !confirmation.withdrawn
-                })
+                && record
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(rumi_core::protocol::TaskConfirmation::has_active_answer)
         });
         records.retain(|record| {
             !self.jobs.values().any(|job| {
@@ -1316,10 +1317,8 @@ impl Inner {
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
-        let reroute_ms = self.offline_queue_reroute_ms();
-        self.expire_verification_repairs(now_ms(), reroute_ms);
+        self.expire_verification_repairs(now_ms(), self.verification_repair_timeout_ms());
         self.queue_planned_tasks();
-        self.reroute_queued_jobs(now_ms(), reroute_ms);
         let mut queue_write_failed = false;
         loop {
             let next = self
@@ -1500,7 +1499,9 @@ mod tests {
 
     #[test]
     fn unsuccessful_terminal_dependency_blocks_instead_of_waiting() {
-        use crate::ledger::task::{dependency_wait, projected, view, DependencyWait, TaskSource};
+        use crate::ledger::task::{
+            self, dependency_wait, projected, view, DependencyWait, TaskSource,
+        };
 
         let data = scratch("terminal");
         let active = "aa000000001-active";
@@ -1521,7 +1522,13 @@ mod tests {
             depends_on: vec![active.into(), dependency.into()],
             ..Default::default()
         };
-        crate::ledger::task::save(&data, &card).unwrap();
+        let legacy = TaskRecord {
+            id: "aa000000004-legacy".into(),
+            dispatch_id: String::new(),
+            ..card.clone()
+        };
+        task::save(&data, &card).unwrap();
+        task::save(&data, &legacy).unwrap();
         for status in [
             TaskStatus::NotExecuted,
             TaskStatus::Failed,
@@ -1533,24 +1540,32 @@ mod tests {
                 panic!("terminal prerequisite must take precedence over an active one");
             };
             assert!(reason.contains(dependency) && reason.contains(status.as_str()));
-            let shown = projected(&data, id).unwrap();
-            assert_eq!(shown.status, TaskStatus::Blocked);
-            assert_eq!(shown.result, reason);
+            let listed = task::list(&data);
             let board = view(&data, &[], "owner");
-            let row = board.iter().find(|row| row.id == id).unwrap();
-            assert_eq!(row.status, "blocked");
-            assert_eq!(row.result, reason);
-            assert_eq!(
-                crate::ledger::task::load(&data, id).unwrap().status,
-                TaskStatus::Queued
-            );
+            for id in [&card.id, &legacy.id] {
+                let shown = projected(&data, id).unwrap();
+                assert_eq!(shown.status, TaskStatus::Blocked);
+                assert_eq!(shown.result, reason);
+                let listed = listed.iter().find(|record| &record.id == id).unwrap();
+                assert_eq!(listed.status, shown.status);
+                assert_eq!(listed.result, shown.result);
+                let row = board.iter().find(|row| &row.id == id).unwrap();
+                assert_eq!(row.status, "blocked");
+                assert_eq!(row.result, reason);
+                assert_eq!(task::load(&data, id).unwrap().status, TaskStatus::Queued);
+            }
         }
         put(&data, dependency, TaskStatus::Done, false);
         assert!(matches!(
             dependency_wait(&data, &card.depends_on),
             Some(DependencyWait::Pending(_))
         ));
-        assert_eq!(projected(&data, id).unwrap().status, TaskStatus::Queued);
+        let board = view(&data, &[], "owner");
+        for id in [&card.id, &legacy.id] {
+            assert_eq!(projected(&data, id).unwrap().status, TaskStatus::Queued);
+            let row = board.iter().find(|row| &row.id == id).unwrap();
+            assert_eq!(row.status, "queued");
+        }
         std::fs::remove_dir_all(&data).unwrap();
     }
 

@@ -82,10 +82,6 @@ pub(crate) fn continue_request_prompt(previous: &str, text: &str) -> String {
     format!("上一轮结论：\n{previous}\n\n用户这句：\n{text}")
 }
 
-pub(crate) fn assemble_with_task_state(base: &str, state: &str) -> String {
-    crate::ledger::context::assemble(base, state)
-}
-
 pub(crate) fn handoff_chain_note() -> String {
     format!("\n{HANDOFF_CHAIN_CORE}不要从头重跑。")
 }

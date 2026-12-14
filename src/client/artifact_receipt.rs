@@ -23,8 +23,7 @@ enum Baseline {
 }
 
 impl ArtifactReceipt {
-    pub(super) async fn start(cwd: &Path, state: &str) -> Option<Self> {
-        let state: serde_json::Value = serde_json::from_str(state).ok()?;
+    pub(super) async fn start(cwd: &Path, state: &serde_json::Value) -> Option<Self> {
         state["delivery_state"]["dispatch_id"]
             .as_str()
             .filter(|id| !id.is_empty())?;
@@ -317,12 +316,11 @@ mod tests {
         root
     }
 
-    fn state(target: &str) -> String {
+    fn state(target: &str) -> serde_json::Value {
         json!({
             "delivery_state": {"dispatch_id": "dispatch-1"},
             "dispatch": {"output": {"reference": target}},
         })
-        .to_string()
     }
 
     #[tokio::test]

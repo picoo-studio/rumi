@@ -194,10 +194,13 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
             flags,
         )
         .unwrap();
-    // Simulate a job already waiting for more than the old timeout.
-    inner.jobs.get_mut(&id).unwrap().offline_since_ms = Some(1);
-    inner.reroute_queued_jobs(24 * 60 * 60 * 1000, 60_000);
+    let path = inner.data.join("log/queue.json");
+    let mut queue: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    queue[0]["offline_since_ms"] = json!(1);
+    std::fs::write(&path, queue.to_string()).unwrap();
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+    inner.scheduling = false;
+    inner.schedule();
     let job = &inner.jobs[&id];
     assert_eq!(job.runner, runner);
     assert_eq!(
@@ -290,6 +293,46 @@ fn retires_only_legacy_queue_confirmations_without_inventing_a_job() {
     }
     assert_eq!(inner.jobs.len(), 1);
     assert!(inner.jobs.contains_key(&queued));
+}
+
+#[test]
+fn recovery_leaves_withdrawn_answers_and_pauses_orphaned_active_answers() {
+    use crate::ledger::task::{self, TaskRecord, TaskStatus};
+    use rumi_core::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
+
+    let mut inner = scratch_inner("recover-active-confirmation");
+    let make_record = |id: &str, withdrawn| TaskRecord {
+        id: id.into(),
+        status: TaskStatus::Queued,
+        confirmation: Some(TaskConfirmation {
+            withdrawn,
+            step: 0,
+            question: TaskQuestion {
+                id: "question".into(),
+                ..Default::default()
+            },
+            answer: Some(TaskAnswer {
+                task_id: id.into(),
+                question_id: "question".into(),
+                submission_id: "submission".into(),
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    };
+    let active = make_record("active", false);
+    let withdrawn = make_record("withdrawn", true);
+    task::save(&inner.data, &active).unwrap();
+    task::save(&inner.data, &withdrawn).unwrap();
+
+    assert!(inner.settle_answered_confirmations());
+    let recovered = task::load(&inner.data, &active.id).unwrap();
+    assert_eq!(recovered.status, TaskStatus::Paused);
+    assert!(recovered.result.contains("执行链不完整"));
+    assert_eq!(recovered.confirmation, active.confirmation);
+    assert_eq!(task::load(&inner.data, &withdrawn.id), Some(withdrawn));
+    assert!(inner.jobs.is_empty());
+    assert!(!inner.settle_answered_confirmations());
 }
 
 fn active_chat(inner: &mut Inner) -> String {

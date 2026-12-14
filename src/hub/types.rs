@@ -154,8 +154,6 @@ pub(super) struct Job {
     #[serde(default)]
     pub(super) accepted_ms: u64,
     #[serde(default)]
-    pub(super) offline_since_ms: Option<u64>,
-    #[serde(default)]
     pub(super) heartbeat_ms: u64,
     /// 定时运行：占专用槽位，不与用户任务抢。
     #[serde(default)]
