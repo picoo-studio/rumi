@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -258,9 +259,18 @@ fn truncate_chat(data: &Path) -> Result<usize, String> {
     if meta.len() <= CHAT_MAX_BYTES {
         return Ok(0);
     }
-    let bytes = std::fs::read(&path).map_err(|error| format!("读取 log/chat 失败：{error}"))?;
+    let read_error = |error| format!("读取 log/chat 失败：{error}");
+    let mut file = std::fs::File::open(&path).map_err(read_error)?;
+    let len = file.metadata().map_err(read_error)?.len();
+    if len <= CHAT_MAX_BYTES {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(len - CHAT_MAX_BYTES))
+        .map_err(read_error)?;
     let keep = CHAT_MAX_BYTES as usize;
-    if bytes.len() <= keep {
+    let mut bytes = Vec::with_capacity(keep);
+    file.read_to_end(&mut bytes).map_err(read_error)?;
+    if bytes.len() < keep {
         return Ok(0);
     }
     let mut start = bytes.len().saturating_sub(keep);
@@ -441,6 +451,27 @@ mod tests {
     use super::*;
     use crate::ledger::task::{self, TaskRecord, AUTO_ARCHIVED};
     use std::fs;
+
+    #[test]
+    fn chat_pruning_keeps_the_same_tail_at_a_split_unicode_boundary() {
+        use std::io::Write;
+
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        let path = data.join("log/chat");
+        let mut tail = "2\troom\towner\tkeep\n".repeat((CHAT_MAX_BYTES as usize - 3) / 18);
+        tail.push_str(&"x".repeat(CHAT_MAX_BYTES as usize - 3 - tail.len()));
+        let mut file = fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(CHAT_MAX_BYTES)).unwrap();
+        file.write_all("旧\n".as_bytes()).unwrap();
+        file.write_all(tail.as_bytes()).unwrap();
+        drop(file);
+
+        assert_eq!(truncate_chat(&data).unwrap(), 1);
+        assert_eq!(fs::read(&path).unwrap(), tail.as_bytes());
+        assert_eq!(truncate_chat(&data).unwrap(), 0);
+        fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn job_pruning_requires_cards_or_queued_jobs() {
