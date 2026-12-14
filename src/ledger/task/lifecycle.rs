@@ -350,6 +350,13 @@ pub(crate) fn on_job_with_acceptance(
     let late_failure = rec.status == TaskStatus::Done
         && matches!(ev.phase, "error" | "failed")
         && completion_error(&rec).is_none();
+    if ev.phase == "inflight"
+        && !ev.review
+        && ev.kind != "review"
+        && super::is_dependency_wait_note(&rec.result, &rec.depends_on)
+    {
+        rec.result.clear();
+    }
     // 折写要并上一轮的「已做」，先留一份覆盖前的正文。
     let previous_result = rec.result.clone();
     // 完成校验必须看到本次终态携带的提交回执，不能先落 paused 再被投影锁住。

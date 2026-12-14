@@ -23,6 +23,20 @@ pub(crate) fn dependency_wait(data: &Path, depends_on: &[String]) -> Option<Depe
     dependency_wait_with(depends_on, |id| dependency_status(data, id))
 }
 
+pub(super) fn is_dependency_wait_note(result: &str, depends_on: &[String]) -> bool {
+    let Some((id, status)) = result
+        .strip_prefix("等待依赖 ")
+        .and_then(|note| note.split_once("（"))
+    else {
+        return false;
+    };
+    depends_on.iter().any(|dep| dep == id)
+        && status
+            .strip_suffix('）')
+            .and_then(TaskStatus::from_name)
+            .is_some()
+}
+
 pub(crate) fn dependency_wait_with(
     depends_on: &[String],
     mut status_of: impl FnMut(&str) -> Option<(TaskStatus, bool)>,

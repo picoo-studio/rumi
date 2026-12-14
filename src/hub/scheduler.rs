@@ -1606,10 +1606,32 @@ mod tests {
         ));
         let board = view(&data, &[], "owner");
         for id in [&card.id, &legacy.id] {
-            assert_eq!(projected(&data, id).unwrap().status, TaskStatus::Queued);
+            let shown = projected(&data, id).unwrap();
+            assert_eq!(shown.status, TaskStatus::Queued);
+            assert_eq!(shown.result, format!("等待依赖 {active}（running）"));
             let row = board.iter().find(|row| &row.id == id).unwrap();
             assert_eq!(row.status, "queued");
+            assert_eq!(row.result, shown.result);
         }
+        put(&data, active, TaskStatus::Done, false);
+        let mut waiting = task::load(&data, id).unwrap();
+        waiting.result = format!("等待依赖 {active}（running）");
+        task::save(&data, &waiting).unwrap();
+        let started = task::on_job(
+            &data,
+            &task::JobEvent {
+                id,
+                phase: "inflight",
+                kind: "task",
+                scope: "room",
+                from: "owner",
+                runner: "worker",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(started.status, TaskStatus::Running);
+        assert!(started.result.is_empty());
         std::fs::remove_dir_all(&data).unwrap();
     }
 

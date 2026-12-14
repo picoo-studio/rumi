@@ -3514,7 +3514,7 @@ fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
     use crate::ledger::task::{self, TaskStatus};
 
     for (case, expected) in [
-        ("execution", "剩余验收项需要独立运行回执"),
+        ("execution", "cargo test 通过 — 需要独立构建或测试回执"),
         ("missing-output", "Hub 找不到本地交付物"),
         ("no-permission", "会话权限未放行 read 或 search"),
         ("no-rig", "未配置或启用 Rig"),

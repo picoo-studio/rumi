@@ -444,7 +444,7 @@ fn git_zero_match_checks(record: &crate::ledger::task::TaskRecord) -> Vec<(Strin
     if !record
         .dispatch_spec
         .as_ref()
-        .is_some_and(|spec| spec.output.reference == "worktree:.")
+        .is_some_and(|spec| spec.output.reference.starts_with("worktree:"))
     {
         return Vec::new();
     }
@@ -513,6 +513,25 @@ async fn run_git_zero_match_checks(
 
 fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
     local_review_output_from(&crate::agent::llm::cwd(), data, record)
+}
+
+fn review_worktree(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
+    if !readable_receipt_checks(record)
+        .iter()
+        .any(|check| whole_repo_check(check))
+    {
+        return None;
+    }
+    record
+        .dispatch_spec
+        .as_ref()
+        .filter(|spec| spec.output.reference.starts_with("worktree:"))?;
+    crate::repo_policy::registered_worktree_output(
+        &crate::agent::llm::cwd(),
+        data,
+        &record.id,
+        Path::new("."),
+    )
 }
 
 fn ledger_review_targets(
@@ -1074,7 +1093,11 @@ impl Inner {
                     return;
                 };
                 let mut checks = readable_receipt_checks(&record);
-                if perm::load(Some(&data), Lane::Session).allow("search") {
+                let worktree = review_worktree(&data, &record);
+                if let Some(root) = worktree
+                    .as_deref()
+                    .filter(|_| perm::load(Some(&data), Lane::Session).allow("search"))
+                {
                     let git_checks = tokio::select! {
                         biased;
                         _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
@@ -1086,7 +1109,7 @@ impl Inner {
                             });
                             return;
                         },
-                        checked = run_git_zero_match_checks(&output, git_zero_match_checks(&record)) => checked,
+                        checked = run_git_zero_match_checks(root, git_zero_match_checks(&record)) => checked,
                     };
                     if !git_checks.is_empty() {
                         checks
@@ -1113,6 +1136,7 @@ impl Inner {
                 }
                 serde_json::json!({
                     "output": output,
+                    "worktree": worktree,
                     "acceptance": checks,
                     "receipt_excerpt": crate::clip_head(record.current_delivery_result(), 8_000),
                 })
@@ -4043,7 +4067,21 @@ impl Inner {
 
         let readable = readable_receipt_checks(record);
         if readable.is_empty() {
-            return Err("没有可自动只读复核的验收项；剩余验收项需要独立运行回执、变更基线或纠正证据，请由验收方补证。".into());
+            let manual: Vec<_> = record
+                .current_acceptance_checks()
+                .into_iter()
+                .filter(|item| item.result == "unverified")
+                .filter_map(|item| {
+                    independent_evidence_gap(&item.text)
+                        .map(|reason| format!("{} — {reason}", item.text))
+                })
+                .collect();
+            let notice = "没有可自动只读复核的验收项；请由独立验收方引用当前回执提交 rumi_task.verify，原执行不重跑。";
+            return Err(if manual.is_empty() {
+                notice.into()
+            } else {
+                format!("{notice}\n{}", manual.join("\n"))
+            });
         }
         if let Some(ids) = ledger_review_targets(record)? {
             if crate::ledger::task::ledger_checks(&ids, &record.acceptance)?
@@ -4068,7 +4106,10 @@ impl Inner {
         if !policy.allow("read") && !policy.allow("search") {
             return Err("会话权限未放行 read 或 search。".into());
         }
-        if policy.allow("search") && !git_zero_match_checks(record).is_empty() {
+        if policy.allow("search")
+            && !git_zero_match_checks(record).is_empty()
+            && review_worktree(&self.data, record).is_some()
+        {
             return Ok(());
         }
         if !crate::agent::model_gateway::config_from(&self.data)?
@@ -4544,11 +4585,13 @@ impl Inner {
                 }
             }
             let output = local_review_output(&self.data, &record);
+            let worktree = review_worktree(&self.data, &record);
             let mut results = review_results(
                 &record,
                 reported.as_deref().unwrap_or(&[]),
                 &review.evidence,
                 output.as_deref(),
+                worktree.as_deref(),
             );
             if output.is_some() {
                 for result in &mut results {
@@ -4916,6 +4959,7 @@ fn review_results(
     reported: &[ReviewResult],
     receipts: &[crate::agent::llm::ReviewReceipt],
     output: Option<&Path>,
+    worktree: Option<&Path>,
 ) -> Vec<rumi_core::protocol::AcceptanceResult> {
     use crate::agent::llm::ReviewTool;
     use rumi_core::protocol::validate_acceptance_results;
@@ -4952,18 +4996,20 @@ fn review_results(
                     ));
                 }
                 let output = output.ok_or("Hub 无法定位本地交付物；由验收方核对原产物")?;
+                let whole_repo = whole_repo_check(&check.text);
+                let scope = if whole_repo {
+                    worktree.unwrap_or(output)
+                } else {
+                    output
+                };
                 let receipt = receipts
                     .iter()
                     .find(|receipt| receipt.id == item.receipt_id)
                     .ok_or("缺少本轮成功的 read/search 回执；请重新复核此项")?;
-                if !receipt.path.starts_with(output) {
+                if !receipt.path.starts_with(scope) {
                     return Err("工具回执不属于指定交付物；请重新核对交付路径".into());
                 }
-                if ["全仓", "全库", "整个仓库"]
-                    .iter()
-                    .any(|hint| check.text.contains(hint))
-                    && (receipt.tool != ReviewTool::Search || receipt.path != output)
-                {
+                if whole_repo && (receipt.tool != ReviewTool::Search || receipt.path != scope) {
                     return Err("全仓验收需要覆盖交付根目录的 search 回执".into());
                 }
                 if zero_match_check(&check.text) {
@@ -4975,7 +5021,7 @@ fn review_results(
                         return Err("零匹配验收缺少与验收项指定词一致的 search 回执".into());
                     }
                     if result.result == "pass"
-                        && (!receipt.unfiltered_no_matches || receipt.path != output)
+                        && (!receipt.unfiltered_no_matches || receipt.path != scope)
                     {
                         return Err(
                             "零匹配验收需要交付根目录无过滤、无读取错误的 search 回执".into()
@@ -5007,6 +5053,12 @@ fn review_results(
             check
         })
         .collect()
+}
+
+fn whole_repo_check(check: &str) -> bool {
+    ["全仓", "全库", "整个仓库"]
+        .iter()
+        .any(|hint| check.contains(hint))
 }
 
 fn zero_match_check(check: &str) -> bool {
@@ -5051,7 +5103,20 @@ fn zero_match_literal(check: &str) -> Option<&str> {
 
 fn independent_evidence_gap(check: &str) -> Option<&'static str> {
     if requires_execution_evidence(check) {
-        return Some("需要同一份交付的独立构建或测试回执；由验收方补验");
+        return Some(
+            "需要独立构建或测试回执；请在本卡交付版本运行约定命令，记录版本、命令及退出结果后提交 verify",
+        );
+    }
+    if check.contains("worktree")
+        && check.contains("落地")
+        && check.contains("提交")
+        && ["哈希", "hash", "SHA", "改动文件清单"]
+            .iter()
+            .any(|hint| check.contains(hint))
+    {
+        return Some(
+            "请由独立验收方在本卡 worktree 核对 Git 提交和改动文件；仅回读方案或执行者自述不能证明",
+        );
     }
     if check.contains("未提交")
         && ["保持", "保留", "不动", "未动", "不改变", "未改"]
@@ -5342,13 +5407,58 @@ mod tests {
         );
         let missing = run_git_zero_match_checks(&repo.join("missing"), candidates).await;
         assert!(missing.iter().all(|row| row.result == "unverified"));
-        record.dispatch_spec.as_mut().unwrap().output.reference = "report.md".into();
+        record.dispatch_spec.as_mut().unwrap().output.reference = "worktree:report.md".into();
+        assert_eq!(git_zero_match_checks(&record).len(), 2);
         assert_eq!(
             local_review_output_from(&repo, &data, &record),
             Some(worktree.join("report.md"))
         );
         record.id = "different-card".into();
         assert_eq!(local_review_output_from(&repo, &data, &record), None);
+    }
+
+    #[test]
+    fn worktree_review_keeps_artifact_scope_and_separates_independent_git_evidence() {
+        use crate::agent::llm::{ReviewReceipt, ReviewTool};
+        let output = Path::new("/worktrees/card/docs/plan.md");
+        let root = Path::new("/worktrees/card");
+        let checks = [
+            "全仓搜索 old_api（含隐藏文件）零命中",
+            "方案文档列出改动范围",
+            "高优先级改进在 worktree 落地，回传实际提交哈希与改动文件清单",
+            "worktree 内 cargo test --locked --workspace 通过",
+        ];
+        let record = crate::ledger::task::TaskRecord {
+            acceptance: checks.map(str::to_string).to_vec(),
+            ..Default::default()
+        };
+        let reports = checks.map(|text| ReviewResult {
+            check: rumi_core::protocol::AcceptanceResult {
+                text: text.into(),
+                result: "pass".into(),
+                evidence: "独立核对".into(),
+                step: 0,
+            },
+            receipt_id: "root-search".into(),
+        });
+        let results = review_results(
+            &record,
+            &reports,
+            &[ReviewReceipt {
+                id: "root-search".into(),
+                tool: ReviewTool::Search,
+                path: root.to_owned(),
+                search_pattern: Some("old_api".into()),
+                unfiltered_no_matches: true,
+            }],
+            Some(output),
+            Some(root),
+        );
+        assert_eq!(results[0].result, "pass");
+        assert!(results[1].evidence.contains("指定交付物"));
+        assert!(results[2].evidence.contains("Git 提交和改动文件"));
+        assert!(results[3].evidence.contains("约定命令"));
+        assert!(results[1..].iter().all(|row| row.result == "unverified"));
     }
 
     #[test]

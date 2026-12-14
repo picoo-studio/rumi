@@ -83,21 +83,26 @@ pub(crate) fn projected_if(
 }
 
 fn project_dependency(data: &Path, record: &mut TaskRecord) {
-    if let Some(reason) = queued_dependency_block(data, record.status.as_str(), &record.depends_on)
+    if let Some((status, result)) =
+        queued_dependency_projection(data, record.status.as_str(), &record.depends_on)
     {
-        record.status = TaskStatus::Blocked;
-        record.result = reason;
+        record.status = status;
+        record.result = result;
     }
 }
 
-fn queued_dependency_block(data: &Path, status: &str, depends_on: &[String]) -> Option<String> {
-    if status != TaskStatus::Queued.as_str() {
+fn queued_dependency_projection(
+    data: &Path,
+    status: &str,
+    depends_on: &[String],
+) -> Option<(TaskStatus, String)> {
+    if status != TaskStatus::Queued.as_str() || depends_on.is_empty() {
         return None;
     }
-    match dependency_wait(data, depends_on) {
-        Some(DependencyWait::Blocked(reason)) => Some(reason),
-        _ => None,
-    }
+    Some(match dependency_wait(data, depends_on)? {
+        DependencyWait::Blocked(reason) => (TaskStatus::Blocked, reason),
+        DependencyWait::Pending(reason) => (TaskStatus::Queued, reason),
+    })
 }
 
 fn project_records(
@@ -889,8 +894,10 @@ fn view_in_repo(
                 task.result = crate::clip_ends(&rec.result, 2000);
             }
             // Legacy job rows establish their effective status before the dependency overlay.
-            if let Some(reason) = queued_dependency_block(data, &task.status, &rec.depends_on) {
-                task.status = TaskStatus::Blocked.as_str().into();
+            if let Some((status, reason)) =
+                queued_dependency_projection(data, &task.status, &rec.depends_on)
+            {
+                task.status = status.as_str().into();
                 task.result = reason;
             }
         } else {
