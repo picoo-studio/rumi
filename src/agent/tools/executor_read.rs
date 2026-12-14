@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, path::Path};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ledger::task::{self, TaskRecord, TaskStatus};
+use crate::ledger::{
+    control::pending_confirmation,
+    task::{self, TaskRecord, TaskStatus},
+};
 use crate::prompts::tools::executor_read as prompt;
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
@@ -322,7 +325,7 @@ fn read_board(
                     .any(|value| value.to_ascii_lowercase().contains(query))
             })
     }) {
-        let pending = super::task::pending_confirmation(record).is_some();
+        let pending = pending_confirmation(record).is_some();
         if needs_confirmation.is_some_and(|expected| expected != pending) {
             continue;
         }
@@ -544,12 +547,20 @@ mod tests {
             result["task"]["pending_confirmation"]["prompt"],
             "要换环境吗？"
         );
-        blocked.confirmation.as_mut().unwrap().withdrawn = true;
-        task::save(&fixture.0, &blocked).unwrap();
-        let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)
-            .await
-            .unwrap();
-        assert_eq!(result["total"], 0);
+        for withdrawn in [false, true] {
+            let confirmation = blocked.confirmation.as_mut().unwrap();
+            confirmation.withdrawn = withdrawn;
+            confirmation.answer = (!withdrawn).then(rumi_core::protocol::TaskAnswer::default);
+            task::save(&fixture.0, &blocked).unwrap();
+            let result = execute(&fixture.0, &Policy::AllowAll, &room, &filtered)
+                .await
+                .unwrap();
+            assert_eq!(result["total"], 0);
+            let result = execute(&fixture.0, &Policy::AllowAll, &room, &show)
+                .await
+                .unwrap();
+            assert_eq!(result["task"]["pending_confirmation"], Value::Null);
+        }
 
         let dm = Access::for_session(Scope::Dm, "bob").unwrap();
         let result = execute(&fixture.0, &Policy::AllowAll, &dm, &board)

@@ -59,14 +59,8 @@ const WARN_PROJECT_BYTES: usize = 5 * 1024;
 const WARN_DIR_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 进程数据目录；hub 未 set 时按 env/HOME 解析（与 task/cron/bot 工具一致）。
-fn data_dir() -> PathBuf {
-    crate::data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None))
-}
-
 pub(crate) fn notes_dir() -> PathBuf {
-    data_dir().join("notes")
+    crate::data_dir_or_default().join("notes")
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {

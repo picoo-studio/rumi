@@ -74,9 +74,7 @@ pub(super) async fn call(args: Value) -> Result<Value, String> {
     let args: Args =
         serde_json::from_value(args).map_err(|error| format!("cron 通道参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
-    let data = crate::data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None));
+    let data = crate::data_dir_or_default();
     let log = data.join("log");
     match action {
         Action::List => list(&log),

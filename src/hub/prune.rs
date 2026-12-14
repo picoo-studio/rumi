@@ -272,7 +272,7 @@ fn rotate_file(data: &Path, name: &str) -> usize {
 }
 
 fn truncate_chat(data: &Path) -> Result<usize, String> {
-    let path = data.join("log/chat");
+    let path = data.join(crate::agent::archive::CHAT_LOG_PATH);
     let Ok(meta) = std::fs::metadata(&path) else {
         return Ok(0);
     };

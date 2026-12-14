@@ -204,7 +204,7 @@ pub async fn start_hub(
     let ((mut room, dms, contexts, legacy_review_receipts), replay) =
         history::load_for_startup(&data)?;
     if room.is_empty() && std::fs::metadata(data.join("hist.json")).map_or(true, |m| m.len() == 0) {
-        room.extend(history::fallback_room_from_chat(&data, HISTORY));
+        room.extend(crate::agent::archive::read_room_chat_tail(&data, HISTORY));
     }
     crate::agent::tools::bot::sync_duties(&data);
     let (task_notice_tx, mut task_notice_rx) = mpsc::unbounded_channel();

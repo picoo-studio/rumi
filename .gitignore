@@ -9,3 +9,4 @@ skills/
 tmp/
 .chain**/
 design/
+.env

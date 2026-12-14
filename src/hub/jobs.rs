@@ -2168,38 +2168,50 @@ impl Inner {
         let task_id =
             crate::ledger::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
         if self.silent.contains(name) {
-            let mut payload = serde_json::json!({
-                "task_id": task_id,
-                "job_id": job_id,
-                "dispatch_id": dispatch_id,
-                "runner": runner,
-                "phase": "created",
-                "status": "queued",
-                "note": "已创建后台任务并开始排队/执行，尚未完成"
-            });
-            if let Some(warning) =
-                crate::ledger::task::create_split_warning(&self.data, &task_id)
-            {
-                payload["split_warning"] = serde_json::json!(warning);
-            }
-            self.send_to(
-                name,
-                &ServerMsg::Sys {
-                    text: format!(
-                        "{}{}",
-                        crate::agent::tools::task::CREATE_RECEIPT_PREFIX,
-                        payload
-                    ),
-                    ts: now_ms(),
-                    tag: String::new(),
-                    task_id: String::new(),
-                },
-            );
+            let mut receipt = self.created_task_receipt(&task_id, dispatch_id.as_deref(), runner);
+            receipt["job_id"] = serde_json::json!(job_id);
+            receipt["note"] = serde_json::json!("已创建后台任务并开始排队/执行，尚未完成");
+            self.send_silent_create_receipt(name, receipt);
         }
         Ok(StartIndependentOutcome::Created {
             task_id,
             dispatch_id,
         })
+    }
+
+    pub(super) fn created_task_receipt(
+        &self,
+        task_id: &str,
+        dispatch_id: Option<&str>,
+        runner: &str,
+    ) -> serde_json::Value {
+        let mut receipt = serde_json::json!({
+            "task_id": task_id,
+            "dispatch_id": dispatch_id,
+            "runner": runner,
+            "phase": "created",
+            "status": "queued"
+        });
+        if let Some(warning) = crate::ledger::task::create_split_warning(&self.data, task_id) {
+            receipt["split_warning"] = serde_json::json!(warning);
+        }
+        receipt
+    }
+
+    pub(super) fn send_silent_create_receipt(&mut self, name: &str, payload: serde_json::Value) {
+        self.send_to(
+            name,
+            &ServerMsg::Sys {
+                text: format!(
+                    "{}{}",
+                    crate::agent::tools::task::CREATE_RECEIPT_PREFIX,
+                    payload
+                ),
+                ts: now_ms(),
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
     }
 
     fn merge_similar_task(

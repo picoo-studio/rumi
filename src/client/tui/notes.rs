@@ -9,7 +9,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
-use crate::ledger::local_day;
+use crate::{agent::tools::note::notes_dir, ledger::local_day};
 
 use super::dictionary::{DictLink, LinkKind};
 use super::paint;
@@ -686,17 +686,6 @@ pub(super) fn note_label(link: &TaskExternalLink) -> String {
     stem(&link.r#ref).to_string()
 }
 
-/// 数据目录：点笔记里的链接要把关系写进任务卡，落盘位置和 CLI 同一条。
-pub(super) fn link_dir() -> std::path::PathBuf {
-    crate::data_dir()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None))
-}
-
-fn notes_dir() -> std::path::PathBuf {
-    link_dir().join("notes")
-}
-
 /// 详情里正开着的笔记：点链接时拿它当「从哪篇点进来的」。
 pub(super) fn active_note(ui: &UiState) -> Option<String> {
     ui.tasks.notes.selected.clone()
@@ -1322,10 +1311,7 @@ fn pending_options(
 ) -> Option<Vec<OptionRow>> {
     let id = link_task_id(records, link)?;
     let task = records.iter().find(|task| task.id == id)?;
-    let confirmation = task.confirmation.as_ref()?;
-    if confirmation.withdrawn || confirmation.answer.is_some() || task.status != "blocked" {
-        return None;
-    }
+    let confirmation = super::task_view::pending_confirmation(task)?;
     if task.from != ui.name {
         return None;
     }

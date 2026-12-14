@@ -125,9 +125,7 @@ impl Tool for Bot {
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
-        let data = crate::data_dir()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::cli::data_dir(None));
+        let data = crate::data_dir_or_default();
         execute(&data, args)
     }
 }

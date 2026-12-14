@@ -1,7 +1,7 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
 use crate::ledger::step_summary::outcome;
-use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep};
+use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskConfirmation, TaskStep};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
 pub(super) fn group(status: &str) -> usize {
@@ -53,10 +53,10 @@ pub(super) fn list_glyph(status: &str) -> char {
     }
 }
 
-pub(super) fn pending_confirmation(task: &Task) -> Option<&rumi_core::protocol::TaskConfirmation> {
-    task.confirmation.as_ref().filter(|confirmation| {
-        task.status == "blocked" && confirmation.answer.is_none() && !confirmation.withdrawn
-    })
+pub(super) fn pending_confirmation(task: &Task) -> Option<&TaskConfirmation> {
+    task.confirmation
+        .as_ref()
+        .filter(|confirmation| task.status == "blocked" && confirmation.is_pending())
 }
 
 /// 只影响列表归类；真实执行状态仍用于进度和控制动作。
@@ -1025,7 +1025,7 @@ pub(super) fn toggle_action(task: &Task) -> Result<TaskAction, (&'static str, &'
         && task
             .confirmation
             .as_ref()
-            .is_some_and(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
+            .is_some_and(TaskConfirmation::is_pending)
     {
         return Err(("先答待决策", "请先回答步骤中的待决策（i 编辑）"));
     }

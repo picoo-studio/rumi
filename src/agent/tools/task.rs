@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use super::Tool;
 use crate::client::device::{rpc_target, HubCandidate};
+use crate::ledger::control::pending_confirmation;
 use crate::prompts::tools::task as prompt;
 
 pub struct Task;
@@ -258,13 +259,12 @@ impl Tool for Task {
                 "depends_on":{"type":"array","items":{"type":"string"},"description":prompt::DEPENDS_ON},
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
-                    "description":prompt::DISPATCH,
                     "properties":{
-                        "executor":{"type":"string","enum":["aide"],"description":prompt::EXECUTOR},
+                        "executor":{"type":"string","enum":["aide"]},
                         "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
                             "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
                         "output":{"type":"object","additionalProperties":false,"required":["reference","subject"],
-                            "properties":{"reference":{"type":"string","description":"目标卡状态交付用 ledger:卡号1,卡号2；验收写 ledger:卡号1=状态,卡号2=状态，覆盖每张目标卡。它们不是调度依赖。"},"subject":{"type":"string"}}}
+                            "properties":{"reference":{"type":"string","description":prompt::OUTPUT_REFERENCE},"subject":{"type":"string"}}}
                     }
                 },
                 "acceptance":{"type":"array","minItems":1,"items":{"type":"string"},"description":prompt::ACCEPTANCE},
@@ -297,14 +297,8 @@ impl Tool for Task {
 
     fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
         // Only narrow the advertised schema; older sessions still send every action here.
-        execute(&tool_data_dir(), args, task_ctx)
+        execute(&crate::data_dir_or_default(), args, task_ctx)
     }
-}
-
-fn tool_data_dir() -> PathBuf {
-    crate::data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None))
 }
 
 pub(crate) fn created_id(result: &str) -> Option<String> {
@@ -341,7 +335,7 @@ pub(crate) fn handoff_candidate(args: &str, result: &str) -> Option<(String, boo
 }
 
 pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    execute_async(&tool_data_dir(), args, task_ctx).await
+    execute_async(&crate::data_dir_or_default(), args, task_ctx).await
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
@@ -966,16 +960,6 @@ pub(super) fn show_record(
     }
 }
 
-pub(super) fn pending_confirmation(
-    record: &crate::ledger::task::TaskRecord,
-) -> Option<&rumi_core::protocol::TaskQuestion> {
-    record
-        .confirmation
-        .as_ref()
-        .filter(|confirmation| !confirmation.withdrawn && confirmation.answer.is_none())
-        .map(|confirmation| &confirmation.question)
-}
-
 fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
     let mut reply = json!({
         "phase":"shown",
@@ -992,9 +976,9 @@ fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
             "cursor": record.cursor,
             "step_count": record.steps.len(),
             "event_count": record.events.len(),
-            "pending_confirmation": pending_confirmation(record).map(|question| json!({
-                "title":crate::clip_head(&question.title, 120),
-                "prompt":crate::clip_head(&question.prompt, 240)
+            "pending_confirmation": pending_confirmation(record).map(|confirmation| json!({
+                "title":crate::clip_head(&confirmation.question.title, 120),
+                "prompt":crate::clip_head(&confirmation.question.prompt, 240)
             })),
             "acceptance_stale": record.acceptance_stale,
             "updated_ms": record.updated_ms

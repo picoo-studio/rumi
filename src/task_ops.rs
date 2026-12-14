@@ -5,7 +5,10 @@
 
 use std::path::Path;
 
-use crate::ledger::task::{self, StepStatus};
+use crate::ledger::{
+    control::pending_confirmation,
+    task::{self, StepStatus},
+};
 use rumi_core::protocol::ClientMsg;
 
 fn execution_label(rec: &task::TaskRecord) -> String {
@@ -37,11 +40,7 @@ struct ProgressView {
 }
 
 fn progress_view(rec: &task::TaskRecord) -> ProgressView {
-    let waiting = rec
-        .confirmation
-        .as_ref()
-        .is_some_and(|confirmation| !confirmation.withdrawn && confirmation.answer.is_none());
-    let status = if waiting {
+    let status = if pending_confirmation(rec).is_some() {
         "等回答"
     } else {
         match rec.status {
@@ -162,11 +161,7 @@ pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
             continue;
         }
         let row = board_row(&rec);
-        if rec
-            .confirmation
-            .as_ref()
-            .is_some_and(|confirmation| !confirmation.withdrawn && confirmation.answer.is_none())
-        {
+        if pending_confirmation(&rec).is_some() {
             board.need_answer.push(row);
             continue;
         }

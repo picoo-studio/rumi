@@ -1547,6 +1547,12 @@ pub struct TaskConfirmation {
     pub answer: Option<TaskAnswer>,
 }
 
+impl TaskConfirmation {
+    pub fn is_pending(&self) -> bool {
+        !self.withdrawn && self.answer.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
