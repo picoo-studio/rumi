@@ -267,8 +267,14 @@ pub(crate) fn hub_token(dir: &Path) -> Option<String> {
 }
 
 /// LLM 密钥：先 `rumi.key` 的 `llm`，再 `key_file` 指的文件（默认 `~/.rumi/llm.key`）。
-pub(crate) fn llm_key(dir: &Path, key_file: &str) -> Option<String> {
-    secret(dir, LLM_KEY.0).or_else(|| read_legacy_key(&home_path(key_file)?))
+pub(crate) fn llm_key(dir: Option<&Path>, key_file: &str) -> Result<String, String> {
+    if let Some(key) = dir.and_then(|dir| secret(dir, LLM_KEY.0)) {
+        return Ok(key);
+    }
+    let path = home_path(key_file).ok_or("HOME 未设置")?;
+    load_legacy_key(&path)
+        .map_err(|error| format!("llm.key 读不了：{error}"))?
+        .ok_or_else(|| "llm.key 为空".into())
 }
 
 /// GitHub 令牌：先 `rumi.key` 的 `github`，再 `{dir}/llm.token`（原先唯一的来源）。
@@ -281,13 +287,17 @@ fn secret_or_legacy(dir: &Path, (key, legacy): (&str, &str)) -> Option<String> {
 }
 
 pub(crate) fn read_legacy_key(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    load_legacy_key(path).ok().flatten()
+}
+
+fn load_legacy_key(path: &Path) -> std::io::Result<Option<String>> {
+    let text = std::fs::read_to_string(path)?;
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    Ok((!text.is_empty()).then(|| text.to_string()))
 }
 
 /// `~/x` 展开成 `$HOME/x`，其余原样。
-pub(crate) fn home_path(path: &str) -> Option<PathBuf> {
+fn home_path(path: &str) -> Option<PathBuf> {
     match path.strip_prefix("~/") {
         Some(rest) => {
             let home = std::env::var_os("HOME")?;
@@ -385,11 +395,21 @@ mod tests {
         let dir = temp_dir("secrets");
         std::fs::write(key_path(&dir), r#"{"hub_token":"new-token","llm":"  "}"#).expect("写密钥");
         std::fs::write(dir.join("hub.token"), "old-token").expect("写旧口令");
-        std::fs::write(dir.join("custom.key"), "old-key").expect("写旧密钥");
+        std::fs::write(dir.join("custom.key"), " old-key\n").expect("写旧密钥");
         assert_eq!(hub_token(&dir).as_deref(), Some("new-token"));
         let llm_file = dir.join("custom.key").display().to_string();
-        assert_eq!(llm_key(&dir, &llm_file).as_deref(), Some("old-key"));
+        assert_eq!(llm_key(Some(&dir), &llm_file).unwrap(), "old-key");
+        assert_eq!(llm_key(None, &llm_file).unwrap(), "old-key");
         assert_eq!(secret(&dir, "github"), None);
+        std::fs::write(key_path(&dir), r#"{"llm":" new-key "}"#).expect("写新密钥");
+        assert_eq!(llm_key(Some(&dir), &llm_file).unwrap(), "new-key");
+        std::fs::write(&llm_file, " \n").expect("清空旧密钥");
+        assert_eq!(llm_key(None, &llm_file).unwrap_err(), "llm.key 为空");
+        std::fs::remove_file(&llm_file).unwrap();
+        assert!(llm_key(None, &llm_file)
+            .unwrap_err()
+            .starts_with("llm.key 读不了："));
+        assert_eq!(llm_key(Some(&dir), &llm_file).unwrap(), "new-key");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

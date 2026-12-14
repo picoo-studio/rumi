@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -109,7 +108,8 @@ pub(crate) async fn complete_once(
     use rig_core::completion::CompletionRequest;
 
     let base_url = base_url_from_chat_url(&config.url)?;
-    let key = crate::config::llm_key(data, &config.key_file).ok_or("Hub 未配置可读的模型密钥")?;
+    let key = crate::config::llm_key(Some(data), &config.key_file)
+        .map_err(|_| "Hub 未配置可读的模型密钥")?;
     let client = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = client.chat(config.model.clone());
     let request = CompletionRequest::new(rig_core::message::Message::user(prompt))
@@ -154,7 +154,7 @@ pub(crate) async fn run(
 ) -> Result<String, String> {
     let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
     let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
-    let key = load_key(&config.key_file)?;
+    let key = crate::config::llm_key(crate::data_dir(), &config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = openai.chat(config.model.clone());
@@ -502,29 +502,6 @@ fn handle_unknown_tool_call(
     Some(crate::prompts::runtime::unavailable_tool_feedback(
         tool_name,
     ))
-}
-
-fn load_key(key_file: &str) -> Result<String, String> {
-    // 先 rumi.key 的 llm 键，再 key_file 指的文件。
-    if let Some(key) = crate::data_dir().and_then(|data| crate::config::llm_key(data, key_file)) {
-        return Ok(key);
-    }
-    let path = resolve_home_path(key_file)?;
-    let key = std::fs::read_to_string(path).map_err(|error| format!("llm.key 读不了：{error}"))?;
-    let key = key.trim().to_string();
-    if key.is_empty() {
-        return Err("llm.key 为空".into());
-    }
-    Ok(key)
-}
-
-fn resolve_home_path(path: &str) -> Result<PathBuf, String> {
-    if let Some(home_relative) = path.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").ok_or("HOME 未设置")?;
-        Ok(PathBuf::from(home).join(home_relative))
-    } else {
-        Ok(PathBuf::from(path))
-    }
 }
 
 fn base_url_from_chat_url(url: &str) -> Result<String, String> {

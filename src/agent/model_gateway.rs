@@ -59,14 +59,6 @@ pub(crate) struct HttpRecord {
     pub public_ip: Option<String>,
 }
 
-/// 网关密钥：先 `rumi.key` 的 `llm` 键，再 `key_file` 指的文件（默认 `~/.rumi/llm.key`）。
-fn read_gateway_key(key_file: &str, key_path: std::path::PathBuf) -> std::io::Result<String> {
-    if let Some(key) = crate::data_dir().and_then(|data| crate::config::llm_key(data, key_file)) {
-        return Ok(key);
-    }
-    std::fs::read_to_string(key_path)
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct GatewayHttpError {
     pub error: ModelError,
@@ -462,8 +454,8 @@ pub(crate) async fn chat_completion_with_http(
         });
     }
     let dns_ips = resolve_dns_ips(&url).await;
-    let key_path = if let Some(home_relative) = config.key_file.strip_prefix("~/") {
-        std::path::PathBuf::from(std::env::var_os("HOME").ok_or_else(|| GatewayHttpError {
+    let key = crate::config::llm_key(crate::data_dir(), &config.key_file).map_err(|_| {
+        GatewayHttpError {
             error: ModelError::InvalidResponse,
             http: HttpRecord {
                 host: real_host.clone(),
@@ -480,49 +472,8 @@ pub(crate) async fn chat_completion_with_http(
                 no_proxy,
                 public_ip: None,
             },
-        })?)
-        .join(home_relative)
-    } else {
-        std::path::PathBuf::from(&config.key_file)
-    };
-    let key = read_gateway_key(&config.key_file, key_path).map_err(|_| GatewayHttpError {
-        error: ModelError::InvalidResponse,
-        http: HttpRecord {
-            host: real_host.clone(),
-            path: path.clone(),
-            model: model.clone(),
-            status: None,
-            request_id: None,
-            duration_ms: 0,
-            error_kind: None,
-            failure_body: None,
-            source_ip: None,
-            remote_addr: None,
-            dns_ips: dns_ips.clone(),
-            no_proxy,
-            public_ip: None,
-        },
+        }
     })?;
-    if key.trim().is_empty() {
-        return Err(GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: None,
-                request_id: None,
-                duration_ms: 0,
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: None,
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        });
-    }
     let payload = serde_json::json!({
         "model": config.model,
         "messages": messages,
@@ -596,11 +547,7 @@ pub(crate) async fn chat_completion_with_http(
     let started = tokio::time::Instant::now();
     let mut response = tokio::time::timeout(
         gateway_timeout,
-        client
-            .post(url)
-            .bearer_auth(key.trim())
-            .json(&payload)
-            .send(),
+        client.post(url).bearer_auth(&key).json(&payload).send(),
     )
     .await
     .map_err(|_| GatewayHttpError {
