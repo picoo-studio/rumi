@@ -381,7 +381,7 @@ pub(crate) async fn chat_completion(
     config: &ChatConfig,
     messages: Value,
 ) -> Result<String, ModelError> {
-    chat_completion_with_http(config, messages)
+    request_completion(config, messages, false)
         .await
         .map(|(content, _)| content)
         .map_err(|error| error.error)
@@ -391,6 +391,14 @@ pub(crate) async fn chat_completion(
 pub(crate) async fn chat_completion_with_http(
     config: &ChatConfig,
     messages: Value,
+) -> Result<(String, HttpRecord), GatewayHttpError> {
+    request_completion(config, messages, true).await
+}
+
+async fn request_completion(
+    config: &ChatConfig,
+    messages: Value,
+    audit_network: bool,
 ) -> Result<(String, HttpRecord), GatewayHttpError> {
     let no_proxy = GATEWAY_NO_PROXY;
     let gateway_timeout = gateway_timeout(config).map_err(|error| GatewayHttpError {
@@ -468,7 +476,11 @@ pub(crate) async fn chat_completion_with_http(
             },
         });
     }
-    let dns_ips = resolve_dns_ips(&url).await;
+    let dns_ips = if audit_network {
+        resolve_dns_ips(&url).await
+    } else {
+        Vec::new()
+    };
     let key = crate::config::llm_key(crate::data_dir(), &config.key_file).map_err(|_| {
         GatewayHttpError {
             error: ModelError::InvalidResponse,
@@ -606,10 +618,14 @@ pub(crate) async fn chat_completion_with_http(
     let connect_ms = started.elapsed().as_millis();
     let status = response.status().as_u16();
     let remote_addr = response.remote_addr().map(|addr| addr.to_string());
-    let source_ip = response
-        .remote_addr()
-        .and_then(resolve_source_ip_for_remote)
-        .map(|ip| ip.to_string());
+    let source_ip = if audit_network {
+        response
+            .remote_addr()
+            .and_then(resolve_source_ip_for_remote)
+            .map(|ip| ip.to_string())
+    } else {
+        None
+    };
     let request_id = response_request_id(response.headers());
     if !response.status().is_success() {
         let failure_body = read_failure_body_preview(
@@ -995,6 +1011,7 @@ fn redact_host(host: Option<&str>) -> String {
         let [a, b, c, _] = ipv4.octets();
         return format!("{a}.{b}.{c}.x");
     }
+
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         return "xxxx:xxxx::".into();
     }
@@ -1017,5 +1034,49 @@ fn redact_host(host: Option<&str>) -> String {
             format!("{prefix}***.{tld}")
         }
         [first, .., tld] => format!("{first}.***.{tld}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn short_completion_omits_network_probes_but_audited_turn_keeps_them() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://localhost:{}/v1/chat/completions",
+            listener.local_addr().unwrap().port()
+        );
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                axum::Json(json!({"choices":[{"message":{"content":"mock answer"}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let key = std::env::temp_dir().join(format!(
+            "rumi-gateway-diagnostics-{}.key",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::write(&key, "mock-key").unwrap();
+        let config = ChatConfig {
+            url,
+            key_file: key.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let messages = json!([{"role":"user","content":"现在到哪一步了？"}]);
+        let short = request_completion(&config, messages.clone(), false).await;
+        let audited = chat_completion_with_http(&config, messages).await;
+        server.abort();
+        std::fs::remove_file(key).unwrap();
+        let (short_answer, short_http) = short.unwrap();
+        let (audited_answer, audited_http) = audited.unwrap();
+        assert_eq!(short_answer, audited_answer);
+        assert!(short_http.dns_ips.is_empty());
+        assert!(short_http.source_ip.is_none());
+        assert!(audited_http.dns_ips.iter().any(|ip| ip == "127.0.0.1"));
+        assert_eq!(audited_http.source_ip.as_deref(), Some("127.0.0.1"));
     }
 }
