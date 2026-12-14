@@ -8,8 +8,6 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
 use crate::ledger::task::{TaskRecord, TaskStatus};
 use rumi_core::protocol::now_ms;
 
@@ -317,7 +315,7 @@ fn enqueue(
     let mut queued = Vec::new();
     for hook in hooks {
         let key = event.outbox_key(&hook.name)?;
-        let path = outbox(data).join(format!("{:x}.json", Sha256::digest(key)));
+        let path = outbox(data).join(format!("{}.json", crate::sha256_hex(&key)));
         let lock = open_private(&path.with_extension("lock"))?;
         lock.lock()?;
         if !path.exists() {

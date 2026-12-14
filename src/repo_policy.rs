@@ -236,11 +236,7 @@ fn canonical_common_dir(bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 fn cargo_target_dir(home: &Path, common: &Path) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    let hash = format!(
-        "{:x}",
-        Sha256::digest(common.as_os_str().as_encoded_bytes())
-    );
+    let hash = crate::sha256_hex(common.as_os_str().as_encoded_bytes());
     home.join(".rumi/runtime/cargo-target").join(hash)
 }
 

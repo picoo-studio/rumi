@@ -17,8 +17,6 @@ use std::{net::IpAddr, str::FromStr};
 use rumi_core::client::Client;
 use rumi_core::protocol::{ClientMsg, ServerMsg};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-
 use crate::agent::rule_notes;
 use crate::note_name::{self, stem};
 use crate::prompts::tools::note as prompt;
@@ -136,10 +134,6 @@ fn notes_lock(notes: &Path, shared: bool) -> std::io::Result<File> {
         lock.lock()?;
     }
     Ok(lock)
-}
-
-fn note_sha256(content: &str) -> String {
-    format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
 #[cfg(test)]
@@ -302,7 +296,7 @@ fn edit_note(
         return Err("rumi_note edit 需要非空 old_text，且必须从笔记里原样复制".into());
     }
     let (path, content) = read_note(notes, name)?;
-    let current_sha = note_sha256(&content);
+    let current_sha = crate::sha256_hex(content.as_bytes());
     let version = || format!("当前 bytes={}，sha256={current_sha}", content.len());
     if !expected_sha256.eq_ignore_ascii_case(&current_sha) {
         return Err(format!(
@@ -948,7 +942,7 @@ fn missing_expected_sha256_error(notes: &Path, name: &str) -> String {
         Ok((_, content)) => format!(
             "{base}：请先 get；当前 bytes={}，sha256={}；带上该 sha256 重发即可",
             content.len(),
-            note_sha256(&content)
+            crate::sha256_hex(content.as_bytes())
         ),
         Err(_) => format!("{base}：请先 get 并传回该次回执的 sha256"),
     }
@@ -1104,7 +1098,7 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 "name": file_name(name),
                 "path": crate::short_path(&path),
                 "bytes": content.len(),
-                "sha256": note_sha256(&content),
+                "sha256": crate::sha256_hex(content.as_bytes()),
                 "content": content,
             }))
         }
@@ -1367,12 +1361,32 @@ mod tests {
     use super::*;
     use rumi_core::client::Client;
     use rumi_core::protocol::{ClientMsg, ServerMsg};
+    use sha2::{Digest, Sha256};
 
     fn temp_notes(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-note-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    fn expected_sha256(data: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(data))
+    }
+
+    #[test]
+    fn sha256_hex_matches_direct_digest_format() {
+        let empty = b"";
+        assert_eq!(crate::sha256_hex(empty), expected_sha256(empty));
+
+        let utf8 = "你好, rumi 👋";
+        assert_eq!(
+            crate::sha256_hex(utf8.as_bytes()),
+            expected_sha256(utf8.as_bytes())
+        );
+
+        let bytes = [0_u8, 159, 146, 150, 255, 13, 10];
+        assert_eq!(crate::sha256_hex(&bytes), expected_sha256(&bytes));
     }
 
     /// 5KB 线：过线要在写入回执里就提示拆篇，等不到 8KB 才说话。
@@ -1447,7 +1461,7 @@ mod tests {
         let first = execute_action_in(&notes, &json!({"action":"get","name":"P-共享笔记"}))
             .expect("get before edit");
         assert_eq!(first["bytes"], "第一版".len());
-        assert_eq!(first["sha256"], note_sha256("第一版"));
+        assert_eq!(first["sha256"], crate::sha256_hex("第一版".as_bytes()));
 
         execute_action_in(
             &notes,
@@ -1679,7 +1693,7 @@ mod tests {
         let error = wait_note_result(&mut b, "b-edit").await.unwrap_err();
         let current = "跨端内容\nA 的追加";
         assert!(error.contains("版本冲突"), "{error}");
-        assert!(error.contains(&note_sha256(current)), "{error}");
+        assert!(error.contains(&crate::sha256_hex(current.as_bytes())), "{error}");
         assert!(
             error.contains(&format!("bytes={}", current.len())),
             "{error}"
