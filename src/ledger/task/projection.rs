@@ -115,11 +115,13 @@ fn project_records(
             limit: usize::MAX,
         },
     );
+    let by_id: std::collections::HashMap<_, _> =
+        rows.iter().map(|row| (row.id.as_str(), row)).collect();
     for record in records
         .iter_mut()
         .filter(|record| record.dispatch_id.is_empty())
     {
-        project_accepted(data, record, &rows, repo);
+        project_accepted(data, record, |id| by_id.get(id).copied(), repo);
     }
     let projected_records: std::collections::HashMap<_, _> = records
         .iter()
@@ -131,8 +133,6 @@ fn project_records(
             .into_iter()
             .map(|task| (task.id.clone(), task))
             .collect();
-    let by_id: std::collections::HashMap<_, _> =
-        rows.iter().map(|row| (row.id.as_str(), row)).collect();
     for record in records
         .iter_mut()
         .filter(|record| record.dispatch_id.is_empty())
@@ -198,10 +198,10 @@ fn reconcile_with_repo(
     Ok(())
 }
 
-fn project_accepted(
+fn project_accepted<'a>(
     data: &Path,
     record: &mut TaskRecord,
-    rows: &[ledger::JobRecord],
+    find_job: impl FnOnce(&str) -> Option<&'a ledger::JobRecord>,
     repo: Option<&Path>,
 ) {
     if record.status != TaskStatus::Paused || record.pause_req {
@@ -210,7 +210,7 @@ fn project_accepted(
     let Some(latest) = record
         .jobs
         .last()
-        .and_then(|id| rows.iter().find(|row| row.id == *id))
+        .and_then(|id| find_job(id))
         .filter(|row| row.phase == "accepted" && row.kind != "review")
     else {
         return;
@@ -359,6 +359,80 @@ pub fn view_with_deleted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_recovers_only_unheld_legacy_cards_with_accepted_jobs() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-legacy-receipt-{}",
+            rumi_core::protocol::nid()
+        ));
+        let repo = data.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let sha = crate::device_state::source_head_sha(&repo).unwrap();
+        for (id, pause_req) in [("recover", false), ("held", true)] {
+            let job = format!("{id}-job");
+            save(
+                &data,
+                &TaskRecord {
+                    id: id.into(),
+                    goal: "Recover legacy receipt".into(),
+                    scope: "room".into(),
+                    source: TaskSource {
+                        from: "owner".into(),
+                        ..Default::default()
+                    },
+                    status: TaskStatus::Paused,
+                    pause_req,
+                    commit_sha: sha.clone(),
+                    jobs: vec![job.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            ledger::persist_meta(
+                &data,
+                &job,
+                "owner",
+                "runner",
+                "accepted",
+                "Legacy job",
+                "Accepted receipt",
+                1,
+                id,
+                "task",
+                "room",
+                "",
+            );
+        }
+        reconcile_with_repo(&data, || Ok(repo)).unwrap();
+        let recovered = load(&data, "recover").unwrap();
+        assert_eq!(recovered.status, TaskStatus::Done);
+        assert_eq!(recovered.result, "Accepted receipt");
+        assert_eq!(load(&data, "held").unwrap().status, TaskStatus::Paused);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn dispatch_snapshot_survives_stale_job_rows_and_startup_reconciliation() {
@@ -725,7 +799,12 @@ fn view_in_repo(
                 && rec.status == TaskStatus::Paused
                 && !rec.pause_req
             {
-                project_accepted(data, current.to_mut(), &rows, repo);
+                project_accepted(
+                    data,
+                    current.to_mut(),
+                    |id| rows.iter().find(|row| row.id == id),
+                    repo,
+                );
             }
             let cleared_legacy = legacy && cleared.contains(task.job_id.as_str());
             if cleared_legacy && !current.pending.is_empty() {
