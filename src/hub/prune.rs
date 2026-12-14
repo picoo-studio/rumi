@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -333,7 +333,19 @@ fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, Strin
     if keep_ids.is_empty() {
         return Ok(0);
     }
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            crate::log_err(
+                data,
+                &format!("跳过任务日志清理：读取 log/jobs 失败：{error}"),
+            );
+            return Ok(0);
+        }
+    };
+    let Some(text) = crate::agent::archive::job_log_utf8(&bytes) else {
+        crate::log_err(data, "跳过任务日志清理：log/jobs 不是有效的 UTF-8");
         return Ok(0);
     };
     let mut removed = 0usize;
@@ -352,11 +364,17 @@ fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, Strin
     if removed == 0 {
         return Ok(0);
     }
-    let mut out = kept.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
+    let write_error = |error| format!("写回 log/jobs 失败：{error}");
+    let file = std::fs::File::create(path).map_err(write_error)?;
+    let mut out = BufWriter::with_capacity(64 * 1024, file);
+    // The old join wrote no bytes when a single empty line survived.
+    if kept.as_slice() != [""] {
+        for line in kept {
+            out.write_all(line.as_bytes()).map_err(write_error)?;
+            out.write_all(b"\n").map_err(write_error)?;
+        }
     }
-    std::fs::write(path, out).map_err(|error| format!("写回 log/jobs 失败：{error}"))?;
+    out.flush().map_err(write_error)?;
     Ok(removed)
 }
 
@@ -473,9 +491,41 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn chat_pruning_keeps_the_same_tail_at_a_split_unicode_boundary() {
-        use std::io::Write;
+    fn job_pruning_preserves_legacy_newline_normalization() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        let path = data.join("log/jobs");
+        for (input, expected) in [
+            ("\r\n1\told\tremove\r\n2\tlive\tkeep", "\n2\tlive\tkeep\n"),
+            ("\r\n1\told\tremove\r\n", ""),
+        ] {
+            fs::write(&path, input).unwrap();
+            assert_eq!(
+                prune_jobs(&data, HashSet::from(["live".into()])).unwrap(),
+                1
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+        fs::remove_dir_all(&data).unwrap();
+    }
 
+    #[test]
+    fn job_pruning_leaves_invalid_utf8_untouched() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        let path = data.join("log/jobs");
+        let bytes = b"1\tstale\tremove only from valid logs\n2\tlive\tbroken \xff\n";
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            prune_jobs(&data, HashSet::from(["live".into()])).unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn chat_pruning_keeps_the_same_tail_at_a_split_unicode_boundary() {
         let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
         fs::create_dir_all(data.join("log")).unwrap();
         let path = data.join("log/chat");

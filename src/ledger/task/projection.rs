@@ -42,16 +42,11 @@ pub(crate) fn project_list(data: &Path, records: Vec<TaskRecord>) -> Vec<TaskRec
     records
 }
 
-/// 已关闭：完成或取消。两者都不再需要出现在初始化上下文里。
-pub fn is_closed(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
-}
-
 /// 活跃任务（未删除、未归档、未关闭）。初始化与默认列表只该看到这些。
 pub fn list_open(data: &Path) -> Vec<TaskRecord> {
     let records: Vec<TaskRecord> = snapshots(data)
         .into_iter()
-        .filter(|record| record.archived.is_empty() && !is_closed(record.status))
+        .filter(|record| record.archived.is_empty() && !record.status.is_closed())
         .collect();
     project_list(data, records)
 }
@@ -123,7 +118,7 @@ fn project_records(
         .map(|record| (record.id.as_str(), record))
         .collect();
     let projected: std::collections::HashMap<_, _> =
-        view_in_repo(data, &rows, None, repo, Some(&projected_records))
+        view_in_repo(data, &rows, None, repo, Some(&projected_records), |_| true)
             .into_iter()
             .map(|task| (task.id.clone(), task))
             .collect();
@@ -168,15 +163,25 @@ fn project_records(
 /// 启动时修复旧快照；列表投影本身不写盘。
 /// 已验收的断线暂停仅在提交位于 origin/main 后收口。
 pub fn reconcile(data: &Path) -> std::io::Result<()> {
-    let repo = crate::client::device::resolved_update_repo(&std::env::current_dir()?);
-    reconcile_in_repo(data, &repo)
+    reconcile_with_repo(data, || {
+        Ok(crate::client::device::resolved_update_repo(
+            &std::env::current_dir()?,
+        ))
+    })
 }
 
-fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
+fn reconcile_with_repo(
+    data: &Path,
+    resolve_repo: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> std::io::Result<()> {
     let legacy = matching(data, |record| {
         !record.deleted && record.dispatch_id.is_empty()
     });
-    for record in project_records(data, legacy, Some(repo)) {
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    let repo = resolve_repo()?;
+    for record in project_records(data, legacy, Some(&repo)) {
         if inspect(data, &record.id, |current| current == &record) != Some(true) {
             save(data, &record)?;
         }
@@ -280,7 +285,15 @@ pub fn view(
     rows: &[ledger::JobRecord],
     person: &str,
 ) -> Vec<rumi_core::protocol::Task> {
-    view_in_repo(data, rows, Some(person), None, None)
+    view_in_repo(data, rows, Some(person), None, None, |_| true)
+}
+
+pub(crate) fn paused_recovery_views(
+    data: &Path,
+    rows: &[ledger::JobRecord],
+    selected: impl Fn(&str) -> bool,
+) -> Vec<rumi_core::protocol::Task> {
+    view_in_repo(data, rows, None, None, None, selected)
 }
 
 pub(crate) fn dependencies_visible(
@@ -358,6 +371,7 @@ mod tests {
             ..Default::default()
         };
         save(&data, &record).unwrap();
+        reconcile_with_repo(&data, || panic!("modern tasks must not resolve Git")).unwrap();
         save(
             &data,
             &TaskRecord {
@@ -401,7 +415,7 @@ mod tests {
             "room",
             "",
         );
-        reconcile_in_repo(&data, &data).unwrap();
+        reconcile_with_repo(&data, || Ok(data.clone())).unwrap();
         let rows = ledger::query(
             &data,
             &ledger::JobQuery {
@@ -472,7 +486,7 @@ mod tests {
 
         let record = load(&data, "card-a").unwrap();
         let selected = std::collections::HashMap::from([(record.id.as_str(), &record)]);
-        let views = view_in_repo(&data, &rows, None, None, Some(&selected));
+        let views = view_in_repo(&data, &rows, None, None, Some(&selected), |_| true);
         let [card] = views.as_slice() else {
             panic!("expected only card-a, built {} views", views.len());
         };
@@ -580,6 +594,7 @@ fn view_in_repo(
     person: Option<&str>,
     repo: Option<&Path>,
     projected_records: Option<&std::collections::HashMap<&str, &TaskRecord>>,
+    selected: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
@@ -664,8 +679,10 @@ fn view_in_repo(
         }
     }
     // Keep the full lineage and merge index, but only build views that the caller uses.
-    let includes = |id: &str| projected_records.is_none_or(|records| records.contains_key(id));
-    let mut tasks = ledger::task_list(&rows, person, includes);
+    let includes = |id: &str| {
+        selected(id) && projected_records.is_none_or(|records| records.contains_key(id))
+    };
+    let mut tasks = ledger::task_list(&rows, person, &includes);
     let deleted: HashSet<String> = recs
         .values()
         .filter(|rec| rec.deleted)

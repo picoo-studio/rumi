@@ -890,22 +890,36 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     if records.is_empty() {
         return;
     }
-    let mut views: HashMap<String, Vec<rumi_core::protocol::Task>> = HashMap::new();
+    let ids: HashSet<_> = records
+        .iter()
+        .filter(|record| !record.source.from.trim().is_empty())
+        .map(|record| record.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let views: HashMap<_, _> =
+        crate::ledger::task::paused_recovery_views(data, &rows, |id| ids.contains(id))
+            .into_iter()
+            .map(|task| (task.id.clone(), task))
+            .collect();
+    let mut jobs = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        jobs.entry(row.id.as_str()).or_insert(row);
+    }
     for record in records {
-        if record.status != crate::ledger::task::TaskStatus::Paused {
-            continue;
-        }
         let person = record.source.from.trim();
         if person.is_empty() {
             continue;
         }
-        let tasks = views
-            .entry(person.to_string())
-            .or_insert_with(|| crate::ledger::task::view(data, &rows, person));
-        let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
+        let Some(task) = views.get(&record.id) else {
             continue;
         };
-        let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
+        // The unscoped projection puts the original runner in `peer`.
+        if task.scope == Scope::Dm && task.from != person && task.peer.as_deref() != Some(person) {
+            continue;
+        }
+        let Some(row) = jobs.get(task.job_id.as_str()) else {
             continue;
         };
         if !matches!(
@@ -5224,6 +5238,54 @@ fn unsettled_card_report(record: &crate::ledger::task::TaskRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_pauses_live_rows_for_visible_cards_only() {
+        use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
+
+        let data = std::env::temp_dir().join(format!("rumi-paused-recovery-{}", nid()));
+        for (id, scope, owner) in [
+            ("room", "room", "alice"),
+            ("private", "dm", "bob"),
+            ("hidden", "dm", " outsider "),
+        ] {
+            task::save(
+                &data,
+                &TaskRecord {
+                    id: id.into(),
+                    dispatch_id: format!("{id}-dispatch"),
+                    source: TaskSource {
+                        from: owner.into(),
+                        ..Default::default()
+                    },
+                    scope: scope.into(),
+                    status: TaskStatus::Paused,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::ledger::persist_meta(
+                &data, id, owner, "runner", "running", "work", "", 100, "", "task", scope, "",
+            );
+        }
+
+        project_paused_task_jobs(&data);
+        for (id, expected) in [
+            ("room", "paused"),
+            ("private", "paused"),
+            ("hidden", "running"),
+        ] {
+            let rows = crate::ledger::query(
+                &data,
+                &crate::ledger::JobQuery {
+                    id: Some(id.into()),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].phase, expected, "{id}");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[tokio::test]
     async fn whole_worktree_zero_hit_checks_include_hidden_ignored_files_and_fail_closed() {

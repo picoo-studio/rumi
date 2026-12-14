@@ -590,14 +590,17 @@ pub(super) fn hist_events(dir: &Path) -> Vec<Ev> {
     let Ok(disk) = serde_json::from_str::<HistDisk>(&text) else {
         return Vec::new();
     };
+    history_events(
+        disk.room
+            .iter()
+            .chain(disk.dms.iter().flat_map(|dm| &dm.log)),
+    )
+}
+
+pub(super) fn history_events<'a>(items: impl IntoIterator<Item = &'a Hist>) -> Vec<Ev> {
     let mut out = Vec::new();
-    for item in &disk.room {
+    for item in items {
         push_hist(&mut out, item);
-    }
-    for dm in &disk.dms {
-        for item in &dm.log {
-            push_hist(&mut out, item);
-        }
     }
     out
 }

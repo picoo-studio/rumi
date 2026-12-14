@@ -120,23 +120,18 @@ pub(crate) struct RuntimeProcessInfo {
 }
 
 fn git_root_from_executable(executable: &Path) -> Option<PathBuf> {
-    let mut directory = executable.parent()?;
-    loop {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(directory)
-            .arg("rev-parse")
-            .arg("--show-toplevel")
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !root.is_empty() {
-                return Some(PathBuf::from(root));
-            }
-        }
-        directory = directory.parent()?;
+    // Git already searches the ancestors of the executable's directory.
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(executable.parent()?)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let root = String::from_utf8_lossy(&output.stdout);
+    let root = root.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
 fn resolve_update_repo(executable: Option<&Path>, cwd: &Path) -> PathBuf {
@@ -194,9 +189,13 @@ pub(crate) fn source_head_sha(cwd: &Path) -> Result<String, String> {
     Ok(sha)
 }
 
-pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
+pub(crate) fn update_repo_candidate(cwd: &Path) -> PathBuf {
     let executable = std::env::current_exe().ok();
-    let repo = resolve_update_repo(executable.as_deref(), cwd);
+    resolve_update_repo(executable.as_deref(), cwd)
+}
+
+pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
+    let repo = update_repo_candidate(cwd);
     primary_repo(&repo).unwrap_or(repo)
 }
 
@@ -409,9 +408,15 @@ pub(crate) fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<(), String> {
+pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<PathBuf, String> {
     let mut cargo = Command::new("cargo");
-    cargo.args(["build", "--release"]).current_dir(cwd);
+    cargo
+        .args([
+            "build",
+            "--release",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(cwd);
     if show_progress {
         cargo.stderr(std::process::Stdio::inherit());
     }
@@ -419,7 +424,64 @@ pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<(), Strin
     if !build.status.success() {
         return Err(format!("cargo build --release 失败：{}", build.status));
     }
-    Ok(())
+    built_release_path(&build.stdout)
+}
+
+fn built_release_path(output: &[u8]) -> Result<PathBuf, String> {
+    #[derive(Deserialize)]
+    #[serde(tag = "reason", rename_all = "kebab-case")]
+    enum Message {
+        CompilerArtifact {
+            target: Target,
+            executable: Option<PathBuf>,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(Deserialize)]
+    struct Target {
+        name: String,
+        kind: Vec<String>,
+    }
+
+    let mut path = None;
+    for line in output
+        .split(|&byte| byte == b'\n')
+        .filter(|line| line.starts_with(b"{"))
+    {
+        let msg = serde_json::from_slice::<Message>(line)
+            .map_err(|error| format!("读取 Cargo 构建结果失败：{error}"))?;
+        if let Message::CompilerArtifact {
+            target,
+            executable: Some(exe),
+        } = msg
+        {
+            if target.name == "rumi" && target.kind.iter().any(|kind| kind == "bin") {
+                if path.as_ref().is_some_and(|previous| previous != &exe) {
+                    return Err("Cargo 返回多个 Rumi 可执行产物".into());
+                }
+                path = Some(exe);
+            }
+        }
+    }
+    path.ok_or_else(|| "Cargo 未返回 Rumi 可执行产物".into())
+}
+
+#[cfg(test)]
+#[test]
+fn release_path_comes_from_the_rumi_executable_artifact() {
+    let output = br#"
+{"reason":"compiler-artifact","target":{"name":"helper","kind":["bin"]},"executable":"/target/release/helper"}
+{"reason":"compiler-artifact","target":{"name":"rumi","kind":["lib"]},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"rumi","kind":["bin"]},"executable":"/custom/target-triple/release/rumi","fresh":true}
+{"reason":"build-finished","success":true}
+"#;
+    assert_eq!(
+        built_release_path(output).unwrap(),
+        PathBuf::from("/custom/target-triple/release/rumi")
+    );
+    assert!(built_release_path(br#"{"reason":"build-finished","success":true}"#).is_err());
 }
 
 fn hostname_label() -> String {
@@ -1130,6 +1192,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    #[test]
+    fn repository_discovery_prefers_the_executable_and_falls_back_to_cwd() {
+        let dir = temp_dir("repo-discovery");
+        let repo = dir.join("repo");
+        let build = repo.join("target/release");
+        let installed = dir.join("installed/bin");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        assert_eq!(
+            resolve_update_repo(Some(&build.join("rumi")), &installed),
+            repo.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_update_repo(Some(&installed.join("rumi")), &repo),
+            repo
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

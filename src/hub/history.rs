@@ -224,7 +224,7 @@ pub(super) fn trim(log: &mut VecDeque<Hist>) {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 
 pub(super) struct Disk {
     #[serde(default)]
@@ -254,14 +254,33 @@ pub(super) type HistoryState = (
     LegacyReviewReceipts,
 );
 
+#[cfg(test)]
 pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
+    read_disk(dir).map(|disk| normalize_disk(dir, disk))
+}
+
+pub(super) fn load_for_startup(
+    dir: &Path,
+) -> std::io::Result<(HistoryState, crate::ledger::HistoryReplay)> {
+    let mut replay = crate::ledger::HistoryReplay::capture(dir);
+    let disk = read_disk(dir)?;
+    // The ledger replays raw progress, including entries trimmed from the welcome history.
+    replay.collect(
+        disk.room
+            .iter()
+            .chain(disk.dms.iter().flat_map(|dm| &dm.log)),
+    );
+    Ok((normalize_disk(dir, disk), replay))
+}
+
+fn read_disk(dir: &Path) -> std::io::Result<Disk> {
     use crate::backups::{Batch, Kind};
     use std::io::{Error, ErrorKind};
 
     let path = dir.join("hist.json");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HistoryState::default()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Disk::default()),
         Err(error) => {
             return Err(Error::new(
                 error.kind(),
@@ -270,10 +289,10 @@ pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
         }
     };
     if std::str::from_utf8(&bytes).is_ok_and(|text| text.trim().is_empty()) {
-        return Ok(HistoryState::default());
+        return Ok(Disk::default());
     }
-    let disk: Disk = match serde_json::from_slice(&bytes) {
-        Ok(disk) => disk,
+    match serde_json::from_slice(&bytes) {
+        Ok(disk) => Ok(disk),
         Err(parse_error) => {
             let batch = Batch::new(dir, Kind::CorruptHistory)
                 .and_then(|batch| {
@@ -304,9 +323,12 @@ pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
                     batch.path().display()
                 ),
             );
-            return Ok(HistoryState::default());
+            Ok(Disk::default())
         }
-    };
+    }
+}
+
+fn normalize_disk(dir: &Path, disk: Disk) -> HistoryState {
     let mut room = disk.room;
     room.retain(settled_hist);
     trim(&mut room);
@@ -327,7 +349,7 @@ pub(super) fn load_disk(dir: &Path) -> std::io::Result<HistoryState> {
         trim(log);
     }
     normalize_tags(dir, room.iter_mut().chain(dms.values_mut().flatten()));
-    Ok((room, dms, disk.contexts, disk.legacy_review_receipts))
+    (room, dms, disk.contexts, disk.legacy_review_receipts)
 }
 
 /// 修旧数据：`bot` 标记按当前 bot 名册重算（以前按 agent 席位判，人说的话被误标），

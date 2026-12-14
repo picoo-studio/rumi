@@ -60,6 +60,12 @@ impl TaskStatus {
         .find(|status| status.as_str() == name)
     }
 
+    /// 已结案，不再进默认任务视图。执行失败或未执行的卡仍需处理。
+    pub(crate) fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled)
+    }
+
+    /// 执行已结束，不等于任务已结案。
     pub(crate) fn is_execution_terminal(self) -> bool {
         matches!(
             self,

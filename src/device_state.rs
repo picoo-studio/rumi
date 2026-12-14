@@ -223,14 +223,44 @@ pub(crate) fn collect(data: &Path, cwd: &Path) -> DeploymentState {
     collect_at(data, &crate::client::device::resolved_update_repo(cwd))
 }
 
+fn repository_head_and_dirty(
+    repo: &Path,
+    errors: &mut Vec<String>,
+) -> (Option<String>, Option<bool>) {
+    if let Ok(status) = capture(
+        repo,
+        "git",
+        &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
+    ) {
+        if let Some(head) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("# branch.oid "))
+            .filter(|head| *head != "(initial)")
+        {
+            return (
+                Some(head.into()),
+                Some(status.lines().any(|line| !line.starts_with("# "))),
+            );
+        }
+    }
+    // Keep reporting the two fields independently for unborn or unreadable worktrees.
+    let head = read_value(errors, capture(repo, "git", &["rev-parse", "HEAD"]));
+    let dirty = read_value(errors, capture(repo, "git", &["status", "--porcelain"]))
+        .map(|text| !text.is_empty());
+    (head, dirty)
+}
+
 pub(crate) fn collect_at(data: &Path, repo: &Path) -> DeploymentState {
+    collect_with_release(data, repo, || release_path(repo))
+}
+
+pub(crate) fn collect_with_release(
+    data: &Path,
+    repo: &Path,
+    release_path: impl FnOnce() -> Result<PathBuf, String>,
+) -> DeploymentState {
     let mut errors = Vec::new();
-    let head = read_value(&mut errors, capture(repo, "git", &["rev-parse", "HEAD"]));
-    let dirty = read_value(
-        &mut errors,
-        capture(repo, "git", &["status", "--porcelain"]),
-    )
-    .map(|text| !text.is_empty());
+    let (head, dirty) = repository_head_and_dirty(repo, &mut errors);
     let origin_main = read_value(
         &mut errors,
         capture(
@@ -248,7 +278,7 @@ pub(crate) fn collect_at(data: &Path, repo: &Path) -> DeploymentState {
         )
         .and_then(|text| text.parse::<u64>().map_err(|_| "落后计数无效".into())),
     );
-    let release = read_value(&mut errors, release_path(repo))
+    let release = read_value(&mut errors, release_path())
         .map(|path| binary_state(&path, &mut errors))
         .unwrap_or_default();
     let registered = read_value(&mut errors, registrations(data));
@@ -358,6 +388,47 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         dir
+    }
+
+    #[test]
+    fn repository_status_reports_head_and_dirtiness_independently() {
+        let repo = temp_dir("repo-status");
+        capture(&repo, "git", &["init", "-q"]).unwrap();
+        let mut errors = Vec::new();
+        assert_eq!(
+            repository_head_and_dirty(&repo, &mut errors),
+            (None, Some(false))
+        );
+        assert_eq!(errors.len(), 1);
+
+        capture(
+            &repo,
+            "git",
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ],
+        )
+        .unwrap();
+        let sha = capture(&repo, "git", &["rev-parse", "HEAD"]).unwrap();
+        errors.clear();
+        assert_eq!(
+            repository_head_and_dirty(&repo, &mut errors),
+            (Some(sha.clone()), Some(false))
+        );
+        std::fs::write(repo.join("untracked"), "").unwrap();
+        assert_eq!(
+            repository_head_and_dirty(&repo, &mut errors),
+            (Some(sha), Some(true))
+        );
+        assert!(errors.is_empty());
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

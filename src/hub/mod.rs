@@ -201,7 +201,8 @@ pub async fn start_hub(
 ) -> std::io::Result<Hub> {
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
-    let (mut room, dms, contexts, legacy_review_receipts) = load_disk(&data)?;
+    let ((mut room, dms, contexts, legacy_review_receipts), replay) =
+        history::load_for_startup(&data)?;
     if room.is_empty() && std::fs::metadata(data.join("hist.json")).map_or(true, |m| m.len() == 0) {
         room.extend(crate::agent::archive::read_room_chat_tail(&data, HISTORY));
     }
@@ -257,7 +258,7 @@ pub async fn start_hub(
     }));
     {
         let mut state = inner.lock().await;
-        crate::ledger::enable_cache(&state.data);
+        crate::ledger::enable_with_history(&state.data, Some(replay));
         scheduler::retire_offline_confirmations(&state.data, &state.jobs)?;
         state.settle_answered_confirmations();
         crate::ledger::task::reconcile(&state.data)?;
