@@ -59,7 +59,7 @@ impl TuiJobsCache {
     }
 
     fn load(data: PathBuf) -> Self {
-        let state = State::load_archive(&data);
+        let state = State::load_archive(&data, None);
         tui_stores()
             .lock()
             .unwrap()
@@ -80,15 +80,41 @@ pub(super) fn with<T>(data: &Path, f: impl FnOnce(&mut State) -> T) -> Option<T>
     Some(f(&mut state))
 }
 
+pub(crate) struct HistoryReplay {
+    version: Option<Stamp>,
+    events: Vec<Ev>,
+}
+
+impl HistoryReplay {
+    pub(crate) fn capture(data: &Path) -> Self {
+        Self {
+            version: stamp(&data.join("hist.json")),
+            events: Vec::new(),
+        }
+    }
+
+    pub(crate) fn collect<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = &'a rumi_core::protocol::Hist>,
+    ) {
+        self.events = super::run::history_events(items);
+    }
+}
+
 impl State {
-    fn load_archive(data: &Path) -> Self {
+    fn load_archive(data: &Path, replay: Option<HistoryReplay>) -> Self {
         let mut state = Self::default();
         let jobs = data.join("log/jobs");
         let hist = data.join("hist.json");
         let jobs_version = stamp(&jobs);
         state.files.insert(jobs, jobs_version);
-        state.files.insert(hist.clone(), stamp(&hist));
-        for event in super::run::hist_events(data) {
+        let hist_version = stamp(&hist);
+        state.files.insert(hist, hist_version);
+        let events = match replay {
+            Some(replay) if replay.version == hist_version => replay.events,
+            _ => super::run::hist_events(data),
+        };
+        for event in events {
             super::run::push_ev(&mut state.events, event);
         }
         rebuild_jobs_full(data, &mut state, jobs_version);
@@ -133,11 +159,15 @@ impl State {
 }
 
 pub(crate) fn enable(data: &Path) {
+    enable_with_history(data, None);
+}
+
+pub(crate) fn enable_with_history(data: &Path, replay: Option<HistoryReplay>) {
     let mut registry = stores().lock().unwrap();
     if registry.contains_key(data) {
         return;
     }
-    let mut state = State::load_archive(data);
+    let mut state = State::load_archive(data, replay);
     for record in super::task::all_disk(data) {
         state.record(record);
     }
@@ -558,6 +588,37 @@ mod tests {
         let row = parse_line(b"100\tfirst\towner\trunner\tdone\tWork \xff\tOK\r").unwrap();
         assert_eq!(row.task, "Work \u{fffd}");
         assert_eq!(row.result, "OK");
+    }
+
+    #[test]
+    fn startup_history_replays_progress_but_rereads_if_the_file_changed() {
+        let fixture = Fixture::new("history-replay", "");
+        let path = fixture.data.join("hist.json");
+        let history = |id: &str| {
+            serde_json::json!({
+                "room": [{
+                    "t": "prog", "job_id": id, "asker": "owner", "runner": "runner",
+                    "phase": "done", "scope": "room", "text": "finished", "ts": 100,
+                }],
+            })
+        };
+        let initial = history("first");
+        fs::write(&path, initial.to_string()).unwrap();
+        let mut replay = HistoryReplay::capture(&fixture.data);
+        let items: Vec<rumi_core::protocol::Hist> =
+            serde_json::from_value(initial["room"].clone()).unwrap();
+        replay.collect(&items);
+        let mut seed = HistoryReplay::capture(&fixture.data);
+        seed.collect(&items);
+        seed.events[0].result = "in-memory replay".into();
+        let state = State::load_archive(&fixture.data, Some(seed));
+        assert_eq!(state.rows["first"].result, "in-memory replay");
+
+        fs::write(&path, history("replacement").to_string()).unwrap();
+        let state = State::load_archive(&fixture.data, Some(replay));
+        assert!(!state.rows.contains_key("first"));
+        assert_eq!(state.rows["replacement"].result, "finished");
+        fs::remove_file(path).unwrap();
     }
 
     struct Fixture {
