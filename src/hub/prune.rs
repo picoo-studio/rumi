@@ -303,13 +303,16 @@ fn job_line_id(line: &str) -> Option<&str> {
 
 fn prune_jobs(data: &Path, retained: &[crate::ledger::task::TaskRecord]) -> Result<usize, String> {
     let path = data.join("log/jobs");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    if !path.is_file() {
         return Ok(0);
-    };
+    }
     let keep_ids = active_job_ids(data, retained);
     if keep_ids.is_empty() {
         return Ok(0);
     }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(0);
+    };
     let mut removed = 0usize;
     let mut kept = Vec::new();
     for line in text.lines() {
@@ -445,6 +448,26 @@ mod tests {
     use super::*;
     use crate::ledger::task::{self, TaskRecord, AUTO_ARCHIVED};
     use std::fs;
+
+    #[test]
+    fn job_pruning_requires_cards_or_queued_jobs() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        let path = data.join("log/jobs");
+        let log = "1\told\tkeep without retention IDs\r\n2\tqueued\tkeep when queued";
+        fs::write(&path, log).unwrap();
+
+        assert_eq!(prune_jobs(&data, &[]).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), log);
+
+        fs::write(data.join("log/queue.json"), r#"[{"id":"queued"}]"#).unwrap();
+        assert_eq!(prune_jobs(&data, &[]).unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "2\tqueued\tkeep when queued\n"
+        );
+        fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn pruning_keeps_jobs_and_artifacts_for_cards_still_on_disk_and_queued_jobs() {
