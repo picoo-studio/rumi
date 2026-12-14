@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 
 use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, TaskStep, RUMI};
 
+use crate::presentation::links::{DictLink, LinkKind};
+
 use super::{paint, Kind, UiState};
 
 #[derive(Default)]
@@ -213,7 +215,7 @@ pub(super) enum Action {
     JumpTask(String),
     JumpCron(String),
     /// 笔记正文里的 AVG 式链接：按目标类型跳转或打开。
-    DictLink(super::dictionary::DictLink),
+    DictLink(DictLink),
     /// 笔记正文里跟着任务链接列出的待决选项：点了直接作答（危险项仍要 Enter 确认）。
     NoteAnswer(super::term_links::TermTarget),
     /// 定时详情 footer：停用/继续当前项。
@@ -1621,9 +1623,8 @@ pub(super) fn select_cron(ui: &mut UiState, id: &str) {
 pub(super) fn follow_dict_link(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
-    link: &super::dictionary::DictLink,
+    link: &DictLink,
 ) {
-    use super::dictionary::LinkKind;
     match &link.kind {
         LinkKind::Url => {
             ui.toast = match super::term_links::open_in_browser(&link.target) {
@@ -3100,14 +3101,14 @@ fn inline_link_hits(
     lines: &[Line<'static>],
     limit: usize,
     width: usize,
-) -> Vec<(usize, usize, u16, u16, super::dictionary::DictLink)> {
+) -> Vec<(usize, usize, u16, u16, DictLink)> {
     let mut hits = Vec::new();
     if !ui.note_links || width == 0 {
         return hits;
     }
     for (index, line) in lines.iter().take(limit).enumerate() {
         let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut links: Vec<Option<super::dictionary::DictLink>> = Vec::new();
+        let mut links: Vec<Option<DictLink>> = Vec::new();
         for span in &line.spans {
             let (parts, part_links) =
                 super::markdown::linked_plain_spans(ui, span.content.as_ref(), span.style);

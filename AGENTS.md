@@ -10,6 +10,7 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 | 任务账本 | `src/ledger/task/`：`record.rs`（状态）、`lifecycle.rs`（变更）、`store.rs`（读写及排序）、`projection.rs`（读侧视图） |
 | 聊天与执行归档 | `src/agent/archive.rs` 管 `log/chat`、`log/jobs` 的读写格式；Hub 负责何时回放和清理 |
 | 命令行、TUI、执行端 | `src/cli/`、`src/client/tui/`、`src/client/runner.rs` |
+| 回复口径、格式、Markdown 与词条／链接解析 | `src/presentation/`；终端布局、绘制和点击动作留在 `src/client/tui/` |
 | 数据目录 | 启动时由 `src/cli/mod.rs` 解析参数与环境；内部需默认目录时复用 `data_dir_or_default()`，必须已有目录时用 `data_dir()` |
 | 配置与密钥来源 | `src/config.rs` 定义读取优先级和旧文件映射；`src/cli/config.rs` 做备份和迁移 |
 | 客户端 Hub 地址与回落链 | `src/client/device/hub_config.rs` 负责配置校验、连接候选和口令选择 |

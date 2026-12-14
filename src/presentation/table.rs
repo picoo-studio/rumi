@@ -91,7 +91,8 @@ fn literal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulldown_cmark::{Event, Options, Parser, Tag};
+    use crate::presentation::markdown::DisplayMarkdown;
+    use pulldown_cmark::{Event, Tag};
     use serde_json::json;
 
     #[test]
@@ -102,7 +103,8 @@ mod tests {
         .unwrap();
         let raw = r#"{"items":[{"name":"[链接](https://example.test)|标题\n续行"}]}"#;
         let markdown = intent.markdown(raw, 4096).unwrap();
-        let events: Vec<_> = Parser::new_ext(&markdown, Options::ENABLE_TABLES).collect();
+        let document = DisplayMarkdown::new(&markdown);
+        let events: Vec<_> = document.events().collect();
         assert_eq!(
             events
                 .iter()

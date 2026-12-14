@@ -681,7 +681,7 @@ pub(crate) enum RoomMentionRoute {
     },
     ReadResult {
         receipt: super::rig_rmcp::MentionReadReceipt,
-        table: Option<super::mention_table::TableIntent>,
+        table: Option<crate::presentation::TableIntent>,
     },
     Task {
         context: Option<String>,
@@ -697,7 +697,7 @@ enum RoomMentionDecision {
     Read {
         tool: String,
         arguments: serde_json::Map<String, Value>,
-        table: Option<super::mention_table::TableIntent>,
+        table: Option<crate::presentation::TableIntent>,
     },
     Task {
         context: Option<String>,
@@ -2623,7 +2623,8 @@ fn rule_runtime_config() -> ChatConfig {
 }
 
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
-    use crate::prompts::system::{attach_rules, for_chat_reply, REPLY_STYLE};
+    use crate::presentation::REPLY_STYLE;
+    use crate::prompts::system::{attach_rules, for_chat_reply};
     let prompt = if for_chat_reply(opts.kind) {
         std::borrow::Cow::Owned(format!("回复口径：\n{REPLY_STYLE}\n\n{}", opts.prompt))
     } else {
@@ -3687,7 +3688,7 @@ mod tests {
         opts.kind = "chat";
         let payload = send_params("existing", &opts, "");
         let prompt = payload["prompt"].as_str().unwrap();
-        assert!(prompt.contains(crate::prompts::system::REPLY_STYLE));
+        assert!(prompt.contains(crate::presentation::REPLY_STYLE));
         assert!(prompt.ends_with("继续核对交付"));
     }
 

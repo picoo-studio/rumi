@@ -12,9 +12,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
 use crate::ledger::phase_name;
+use crate::presentation::links::{task_id_at, DictLink, LinkKind};
 use rumi_core::protocol::{hhmmss, same_agent, Phase, RUMI, STOPPED, TAG_RESULT};
 
-use super::dictionary::DictLink;
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::progress::TaskIndex;
 use super::{visible, Bubble, Kind, UiState};
@@ -1889,7 +1889,7 @@ impl<'a> RefCheck<'a> {
 
     fn missing_marker(&mut self, link: &DictLink) -> Option<(MissingKind, String, &'static str)> {
         match &link.kind {
-            super::dictionary::LinkKind::Task => {
+            LinkKind::Task => {
                 let id = link.target.trim();
                 if id.is_empty() || self.task_exists(id) {
                     None
@@ -1955,7 +1955,7 @@ fn annotate_missing_refs(
         let plain = super::markdown::line_plain(&row.spans);
         let mut at = 0usize;
         while at < plain.len() {
-            if let Some((end, id)) = super::markdown::task_id_at(&plain, at) {
+            if let Some((end, id)) = task_id_at(&plain, at) {
                 if !check.task_exists(id) && seen.insert((MissingKind::Task, id.to_string())) {
                     markers.push("（查无此卡）");
                 }

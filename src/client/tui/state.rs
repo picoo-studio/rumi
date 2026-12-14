@@ -249,7 +249,7 @@ pub(super) struct LinkHit {
     pub(super) x: u16,
     pub(super) y: u16,
     pub(super) w: u16,
-    pub(super) link: crate::client::tui::dictionary::DictLink,
+    pub(super) link: crate::presentation::links::DictLink,
 }
 
 /// 开关 `notes.inline_links`：任务详情与笔记详情的行内链接，默认开。

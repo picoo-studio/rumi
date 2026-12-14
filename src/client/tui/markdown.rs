@@ -1,13 +1,18 @@
 //! TUI Markdown 渲染：列表、表格、行内样式，并过滤 emoji。
 
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
 use rumi_core::protocol::{valid_name, RUMI};
 
-use super::dictionary::{DictLink, LinkKind};
+use crate::presentation::glossary::{hash_term_start, marked_term_at};
+use crate::presentation::links::{
+    bare_link_at, dict_link_from_dest, note_name_at, task_id_at, DictLink, LinkKind,
+};
+use crate::presentation::markdown::DisplayMarkdown;
+
 use super::paint::{span_width, wrap_spans};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
 
@@ -131,7 +136,7 @@ pub(super) fn paint_markdown_with_note_check(
     note_links: bool,
     mut missing_note: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Vec<MdLine> {
-    let text = &normalize_note_links(text);
+    let markdown = DisplayMarkdown::new(text);
     let mut lines: Vec<MdLine> = vec![MdLine::new(0)];
     let mut styles = vec![base];
     let mut list_stack: Vec<ListState> = Vec::new();
@@ -143,12 +148,7 @@ pub(super) fn paint_markdown_with_note_check(
     let mut at_line_start = true;
     let mut table: Option<TableBuild> = None;
     let mut first_unstyled_line = 0;
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_TASKLISTS);
-
-    for event in Parser::new_ext(text, options) {
+    for event in markdown.events() {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Strong => {
@@ -737,114 +737,7 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// 任务号形态（如 `1a23fc527d1-5b3`）：首段 6 位以上小写 hex 且含字母，`-` 后 1–6 位小写 hex。
-/// 两侧要求非词字符，`2026-12-04`、`SI261124-0076157` 一类不会误认。
-pub(super) fn task_id_at(text: &str, at: usize) -> Option<(usize, &str)> {
-    if at >= text.len() || !text.is_char_boundary(at) {
-        return None;
-    }
-    if text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-    {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
-    let mut i = at;
-    while i < bytes.len() && is_hex(bytes[i]) {
-        i += 1;
-    }
-    let head = &text[at..i];
-    if head.len() < 6 || !head.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    if i >= bytes.len() || bytes[i] != b'-' {
-        return None;
-    }
-    i += 1;
-    let tail = i;
-    while i < bytes.len() && is_hex(bytes[i]) {
-        i += 1;
-    }
-    if i == tail || i - tail > 6 {
-        return None;
-    }
-    if bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-')
-    {
-        return None;
-    }
-    Some((i, &text[at..i]))
-}
-
-fn is_ref_word(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-')
-}
-
-pub(super) fn note_name_at(text: &str, at: usize) -> Option<(usize, &str)> {
-    let rest = text.get(at..)?;
-    let prefix = ["R-", "P-", "A-", "Archive-"]
-        .into_iter()
-        .find(|prefix| rest.starts_with(prefix))?;
-    if text[..at].ends_with(is_ref_word) {
-        return None;
-    }
-    let name = &rest[prefix.len()..];
-    let len = name
-        .find(|ch: char| !ch.is_alphanumeric() && ch != '-')
-        .unwrap_or(name.len());
-    if len == 0 || name[len..].starts_with(is_ref_word) {
-        return None;
-    }
-    let end = at + prefix.len() + len;
-    let end = if text[end..].starts_with(".md") && !text[end + 3..].starts_with(is_ref_word) {
-        end + 3
-    } else {
-        end
-    };
-    Some((end, &text[at..end]))
-}
-
-/// 裸网址形态：以 http:// 或 https:// 起头，到空白或非 ASCII 字符止，尾部标点剪掉。
-fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
-    if at >= text.len() || !text.is_char_boundary(at) {
-        return None;
-    }
-    let rest = &text[at..];
-    if !(rest.starts_with("http://") || rest.starts_with("https://")) {
-        return None;
-    }
-    if text[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    let mut end = rest.len();
-    for (index, ch) in rest.char_indices() {
-        if ch.is_whitespace() || !ch.is_ascii() {
-            end = index;
-            break;
-        }
-    }
-    while let Some(ch) = rest[..end].chars().next_back() {
-        if ".,;:!?)]}".contains(ch) {
-            end -= ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end <= "https://".len() {
-        return None;
-    }
-    Some((at + end, &text[at..at + end]))
-}
-
-/// 任务详情正文用：只认笔记全名与任务号两类，其余文字原样保留（不高亮普通词条）。
+/// 任务详情正文用：链接已知笔记、任务号和网址，不高亮普通词条。
 pub(super) fn linked_plain_spans(
     ui: &UiState,
     text: &str,
@@ -873,28 +766,7 @@ pub(super) fn linked_plain_spans(
                     },
                 )
             })
-            .or_else(|| {
-                task_id_at(text, i).map(|(end, id)| {
-                    (
-                        end,
-                        DictLink {
-                            kind: LinkKind::Task,
-                            target: id.to_string(),
-                        },
-                    )
-                })
-            })
-            .or_else(|| {
-                url_at(text, i).map(|(end, href)| {
-                    (
-                        end,
-                        DictLink {
-                            kind: LinkKind::Url,
-                            target: href.to_string(),
-                        },
-                    )
-                })
-            });
+            .or_else(|| bare_link_at(text, i));
         let Some((end, link)) = hit else {
             i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
             continue;
@@ -945,23 +817,24 @@ fn paint_inline(
             }
         }
         if ch == '【' {
-            if let Some(close) = term_at(text, i) {
+            if let Some((end, name)) = marked_term_at(text, i) {
                 if plain < i {
                     spans.push((Span::styled(text[plain..i].to_string(), base), None));
                 }
-                let name = &text[i + '【'.len_utf8()..close];
                 let link = ui
                     .dictionary
                     .lookup(name)
                     .and_then(|entry| entry.link.clone());
                 spans.push((Span::styled(name.to_string(), term_style), link));
-                i = close + '】'.len_utf8();
+                i = end;
                 plain = i;
                 continue;
             }
         }
-        if ch == '#' {
-            if let Some((end, entry)) = hash_term_at(ui, text, i) {
+        if ch == '#' && lead_boundary(text, i) {
+            if let Some((end, entry)) = hash_term_start(text, i)
+                .and_then(|start| ui.dictionary.match_at(text, start))
+            {
                 if plain < i {
                     spans.push((Span::styled(text[plain..i].to_string(), base), None));
                 }
@@ -975,31 +848,13 @@ fn paint_inline(
             }
         }
         if autolink && note_links {
-            if let Some((end, id)) = task_id_at(text, i) {
+            if let Some((end, link)) = bare_link_at(text, i) {
                 if plain < i {
                     spans.push((Span::styled(text[plain..i].to_string(), base), None));
                 }
                 spans.push((
                     Span::styled(text[i..end].to_string(), term_style),
-                    Some(DictLink {
-                        kind: LinkKind::Task,
-                        target: id.to_string(),
-                    }),
-                ));
-                i = end;
-                plain = end;
-                continue;
-            }
-            if let Some((end, href)) = url_at(text, i) {
-                if plain < i {
-                    spans.push((Span::styled(text[plain..i].to_string(), base), None));
-                }
-                spans.push((
-                    Span::styled(text[i..end].to_string(), term_style),
-                    Some(DictLink {
-                        kind: LinkKind::Url,
-                        target: href.to_string(),
-                    }),
+                    Some(link),
                 ));
                 i = end;
                 plain = end;
@@ -1029,122 +884,6 @@ fn paint_inline(
         spans.push((Span::styled(String::new(), base), None));
     }
     spans
-}
-
-/// 正文 `#词条`：仅当 `#` 后能在词典里最长匹配到词条时识别。
-/// 行首 ATX 标题（`# ` / `## ` 等）与未入典的 `#123` 一类文本保持原样。
-fn hash_term_at<'a>(
-    ui: &'a UiState,
-    text: &'a str,
-    at: usize,
-) -> Option<(usize, &'a super::dictionary::DictEntry)> {
-    if !lead_boundary(text, at) || is_atx_heading_marker(text, at) {
-        return None;
-    }
-    ui.dictionary.match_at(text, at + '#'.len_utf8())
-}
-
-fn is_atx_heading_marker(text: &str, at: usize) -> bool {
-    if at > 0 && !text[..at].ends_with('\n') {
-        return false;
-    }
-    let rest = &text[at..];
-    let hashes = rest.chars().take_while(|&ch| ch == '#').count();
-    if hashes == 0 || hashes > 6 {
-        return false;
-    }
-    let after = rest[hashes..].chars().next();
-    after.is_none_or(|ch| ch == ' ' || ch == '\t')
-}
-
-/// AVG 式双链 `[[笔记名]]` 换成 markdown 链接，交给 pulldown-cmark 正常解析。
-/// 围栏代码块里的内容原样保留；名字为空或含括号时不当链接。
-fn normalize_note_links(text: &str) -> String {
-    if !text.contains("[[") {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut in_fence = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            out.push_str(line);
-            continue;
-        }
-        if in_fence {
-            out.push_str(line);
-            continue;
-        }
-        let mut rest = line;
-        while let Some(open) = rest.find("[[") {
-            let Some(close) = rest[open + 2..].find("]]") else {
-                break;
-            };
-            let raw = &rest[open + 2..open + 2 + close];
-            let name = raw.trim();
-            if name.is_empty() || name.contains(['[', ']', '\n', '\r']) {
-                out.push_str(&rest[..open + 2]);
-                rest = &rest[open + 2..];
-                continue;
-            }
-            out.push_str(&rest[..open]);
-            // 尖括号包住目标，名字里有空格也不会被 markdown 截断。
-            out.push('[');
-            out.push_str(name);
-            out.push_str("](<rumi-note:");
-            out.push_str(name);
-            out.push_str(">)");
-            rest = &rest[open + 2 + close + 2..];
-        }
-        out.push_str(rest);
-    }
-    out
-}
-
-/// markdown 链接目标转成可点链接：只认笔记、任务和网页三类。
-fn dict_link_from_dest(dest: &str) -> Option<DictLink> {
-    let value = dest.trim().trim_matches(|ch| ch == '<' || ch == '>');
-    if let Some(name) = value.strip_prefix("rumi-note:") {
-        let name = name.replace("%20", " ");
-        let name = name.trim();
-        if name.is_empty() {
-            return None;
-        }
-        return Some(DictLink {
-            kind: LinkKind::Note,
-            target: name.to_string(),
-        });
-    }
-    if let Some(id) = value.strip_prefix("rumi-task:") {
-        let id = id.replace("%20", " ");
-        let id = id.trim();
-        if id.is_empty() {
-            return None;
-        }
-        return Some(DictLink {
-            kind: LinkKind::Task,
-            target: id.to_string(),
-        });
-    }
-    if value.starts_with("http://") || value.starts_with("https://") {
-        return Some(DictLink {
-            kind: LinkKind::Url,
-            target: value.to_string(),
-        });
-    }
-    None
-}
-
-/// 词条 `【X】`：返回 `】` 的下标；无匹配或词体非法时不识别，原样显示。
-fn term_at(text: &str, at: usize) -> Option<usize> {
-    let body = &text[at + '【'.len_utf8()..];
-    let close = body.find('】')?;
-    let name = &body[..close];
-    if name.is_empty() || name.contains(['【', '】', '\n']) {
-        return None;
-    }
-    Some(at + '【'.len_utf8() + close)
 }
 
 fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {

@@ -4,17 +4,12 @@ use crate::agent::llm::Opts;
 use crate::agent::model_gateway::ChatConfig;
 use crate::agent::tools::note;
 use crate::executor;
+use crate::presentation::REPLY_STYLE;
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
 pub(crate) const RULE_NOTES_HEADER: &str = "## 规则笔记\n";
 pub(crate) const RULE_NOTES_HINT: &str =
     "每篇一节，条目取正文 `##` 章节；判据细节用 rumi_note 读全文。\n";
-
-pub(crate) const REPLY_STYLE: &str = "\
-面向用户的回复先给答案、结论或实际状态。没查实就直说；区分已发生的事实、推断和建议。\
-短答直接写成一段，不加标题、寒暄或复述。内容多时先分段，并列要点才用单层 `-` 列表，只有顺序有意义时才编号。\
-段落与列表之间留空行；只用少量加粗标重点。命令和标识符用行内反引号，多行代码用围栏；不要把整条回复套进围栏。\
-不默认加表格或多级标题，不重复总结；仅在确实需要时给下一步。用户明确指定格式时按其要求。";
 
 pub(crate) fn for_chat_reply(kind: &str) -> bool {
     matches!(kind, "chat" | "foreground")

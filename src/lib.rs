@@ -16,6 +16,7 @@ mod links;
 mod mulling;
 mod note_name;
 mod notify;
+mod presentation;
 mod process_util;
 mod prompts;
 mod repo_policy;

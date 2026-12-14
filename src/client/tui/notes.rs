@@ -10,9 +10,9 @@ use ratatui::Frame;
 use rumi_core::protocol::{Task, TaskExternalLink};
 
 use crate::note_name::{self, prefix_badge, stem, PREFIX_SEP};
+use crate::presentation::links::{dict_link_from_frontmatter, DictLink, LinkKind};
 use crate::{agent::tools::note::notes_dir, ledger::local_day};
 
-use super::dictionary::{DictLink, LinkKind};
 use super::paint;
 use super::tasks::Action;
 use super::UiState;
@@ -1060,7 +1060,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect, recor
     let mut front_hits: Vec<(usize, u16, u16, DictLink)> = Vec::new();
     let declared: Vec<DictLink> = crate::agent::tools::note::note_links(&content)
         .into_iter()
-        .filter_map(|(kind, target)| super::dictionary::dict_link_from_frontmatter(&kind, &target))
+        .filter_map(|(kind, target)| dict_link_from_frontmatter(&kind, &target))
         .collect();
     if !declared.is_empty() {
         lines.push(super::detail::section_header("链接", &ui.palette));

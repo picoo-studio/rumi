@@ -876,7 +876,7 @@ pub(super) fn click_link(
     // 网址只交给外部打开，不打断当前对话。
     if matches!(
         link.kind,
-        super::dictionary::LinkKind::Note | super::dictionary::LinkKind::Task
+        crate::presentation::links::LinkKind::Note | crate::presentation::links::LinkKind::Task
     ) {
         tasks::set_page(ui, tasks::Page::Tasks);
     }
