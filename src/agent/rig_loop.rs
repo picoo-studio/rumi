@@ -17,7 +17,7 @@ use crate::agent::llm::{Ev, Opts};
 use crate::agent::model_gateway::ChatConfig;
 use crate::agent::rig_memory::{
     checkpoint_dir, compact_with_gateway, is_context_overflow, load_checkpoint, load_turns,
-    log_memory, plan_context, MemorySettings,
+    log_memory, plan_context, text_tokens, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::presentation::final_text;
@@ -222,9 +222,9 @@ pub(crate) async fn run(
     let mut overflowed = false;
     loop {
         // 工具面每轮重建：按需装载的 MCP 工具下一轮就进 schema。
-        let (tools, deferred) = tool_face.split();
-        let tools_blob =
-            compose_tools_blob(&tools).map_err(|error| format!("工具预算编码失败：{error}"))?;
+        let (tools, deferred, tool_budget) = tool_face
+            .prepare()
+            .map_err(|error| format!("工具预算编码失败：{error}"))?;
         let tools_advertised = tools.len();
         let mut preamble = system_prompt(config, opts);
         preamble.push_str(&deferred_tools_block(&deferred));
@@ -256,7 +256,7 @@ pub(crate) async fn run(
         let mut prepared = plan_context(
             settings,
             &preamble,
-            &tools_blob,
+            tool_budget.tokens,
             &turns,
             &opts.prompt,
             &opts.asker,
@@ -297,7 +297,7 @@ pub(crate) async fn run(
             overflowed,
             tools_advertised,
             deferred.len(),
-            tools_blob.chars().count(),
+            tool_budget.chars,
         );
 
         let foreground = matches!(opts.kind, "foreground" | super::llm::RECEIPT_REVIEW);
@@ -441,6 +441,13 @@ struct ToolFace {
     core: Vec<DynamicTool>,
     mcp: Vec<DynamicTool>,
     active: BTreeSet<String>,
+    budget: Option<ToolBudget>,
+}
+
+#[derive(Clone, Copy)]
+struct ToolBudget {
+    tokens: u64,
+    chars: usize,
 }
 
 enum ToolCorrection {
@@ -456,7 +463,29 @@ impl ToolFace {
                 active.insert(tool.name().as_str().to_string());
             }
         }
-        Self { core, mcp, active }
+        Self {
+            core,
+            mcp,
+            active,
+            budget: None,
+        }
+    }
+
+    fn prepare(&mut self) -> serde_json::Result<(Vec<DynamicTool>, Vec<String>, ToolBudget)> {
+        let (tools, deferred) = self.split();
+        let budget = match self.budget {
+            Some(budget) => budget,
+            None => {
+                let blob = compose_tools_blob(&tools)?;
+                let budget = ToolBudget {
+                    tokens: text_tokens(&blob),
+                    chars: blob.chars().count(),
+                };
+                self.budget = Some(budget);
+                budget
+            }
+        };
+        Ok((tools, deferred, budget))
     }
 
     /// 这一轮下发的工具，以及被压成名字清单的 MCP 工具名。
@@ -488,6 +517,7 @@ impl ToolFace {
         if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
             if !self.active.contains(name) {
                 self.active.insert(name.to_owned());
+                self.budget = None;
                 return ToolCorrection::Activated(tool_activated_feedback(name));
             }
             return ToolCorrection::Feedback(unavailable_tool_feedback(name));
@@ -584,14 +614,22 @@ mod tests {
             })
             .collect();
         let mut face = ToolFace::new(Vec::new(), mcp);
-        assert!(face.split().0.is_empty());
+        let (initial, _, before) = face.prepare().unwrap();
+        assert!(initial.is_empty());
+        assert_eq!(before.chars, 2);
         assert!(matches!(
             face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
             ToolCorrection::Activated(_)
         ));
-        let (active, _) = face.split();
+        assert!(face.budget.is_none());
+        let (active, _, after) = face.prepare().unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].name().as_str(), "fixture_mcp_0");
+        let encoded = compose_tools_blob(&active).unwrap();
+        assert_eq!(
+            (after.tokens, after.chars),
+            (text_tokens(&encoded), encoded.chars().count())
+        );
         assert!(matches!(
             face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
             ToolCorrection::Feedback(text)
@@ -607,6 +645,7 @@ mod tests {
             ToolCorrection::Feedback(text)
                 if text == crate::prompts::runtime::denied_tool_feedback("read")
         ));
+        assert_eq!(face.budget.unwrap().tokens, after.tokens);
     }
 
     #[tokio::test]

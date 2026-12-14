@@ -391,7 +391,7 @@ const IMAGE_TOKENS: u64 = 1_200;
 /// 网关 usage 实测 1000 个中文字记 1057 prompt tokens（约 1 字 1 token），
 /// 默认算法只算 250。低估会让 128K 窗口的会话在估算 30K 时就以为还有余量，
 /// 压缩几乎永不触发，历史一路涨到超窗。
-fn text_tokens(text: &str) -> u64 {
+pub(super) fn text_tokens(text: &str) -> u64 {
     if text.is_ascii() {
         return (text.len() as u64).div_ceil(4);
     }
@@ -457,7 +457,7 @@ fn message_tokens(message: &Message) -> u64 {
 pub(crate) fn plan_context<'a>(
     settings: MemorySettings,
     preamble: &str,
-    tools: &str,
+    tool_tokens: u64,
     turns: &[HistoryTurn],
     current_prompt: &str,
     asker: &str,
@@ -473,7 +473,7 @@ pub(crate) fn plan_context<'a>(
         .map(|turn| turn_message(turn, asker, runner))
         .collect();
     let fixed_tokens = text_tokens(preamble)
-        .saturating_add(text_tokens(tools))
+        .saturating_add(tool_tokens)
         .saturating_add(text_tokens(current_prompt));
     let tokens_before = fixed_tokens.saturating_add(estimate_tokens_of_history(&raw_messages));
     let under_budget = !overflowed && !settings.should_compact(tokens_before);
@@ -834,7 +834,7 @@ mod tests {
             plan_context(
                 settings,
                 "规则A",
-                r#"["lookup"]"#,
+                text_tokens(r#"["lookup"]"#),
                 &turns,
                 &turns[4].text,
                 "user",
