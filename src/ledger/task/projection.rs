@@ -77,7 +77,7 @@ pub(crate) fn projected_if(
         project_dependency(data, &mut record);
         return Some(record);
     }
-    let mut record = project_records(data, vec![record], None).pop()?;
+    project_single_record(data, &mut record, None);
     project_dependency(data, &mut record);
     Some(record)
 }
@@ -183,14 +183,24 @@ fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Pat
             limit: usize::MAX,
         },
     );
-    let by_id: std::collections::HashMap<_, _> =
-        rows.iter().map(|row| (row.id.as_str(), row)).collect();
-    project_accepted(data, record, |id| by_id.get(id).copied(), repo);
-    let Some(latest) = latest_row_for_record(record, &rows, &by_id) else {
+    project_accepted(data, record, |id| rows.iter().find(|row| row.id == id), repo);
+    let projected_records: std::collections::HashMap<_, _> =
+        std::collections::HashMap::from([(record.id.as_str(), &*record)]);
+    let Some(task) = view_in_repo(data, &rows, None, repo, Some(&projected_records), |_| true)
+        .into_iter()
+        .find(|task| task.id == record.id)
+    else {
+        return;
+    };
+    if task.status == "blocked" && record.awaiting_receipt_review() {
+        record.status = TaskStatus::Blocked;
+        return;
+    }
+    let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
         return;
     };
     if matches!(
-        latest.phase.as_str(),
+        row.phase.as_str(),
         "done"
             | "accepted"
             | "error"
@@ -200,48 +210,13 @@ fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Pat
             | "cancelled"
             | "not_executed"
     ) {
-        let phase = ledger::control::effective(&latest.phase, &latest.result, Some(record));
-        if let Some(status) = TaskStatus::from_phase(&phase, &latest.result) {
+        if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
             record.status = status;
         }
-        if latest.phase == "cleared" {
+        if row.phase == "cleared" {
             record.pending.clear();
         }
     }
-}
-
-fn latest_row_for_record<'a>(
-    record: &TaskRecord,
-    rows: &'a [ledger::JobRecord],
-    by_id: &std::collections::HashMap<&str, &'a ledger::JobRecord>,
-) -> Option<&'a ledger::JobRecord> {
-    let lookup = |id: &str| by_id.get(id).copied();
-    let ancestors = |id: &str, ancestor: &str| {
-        std::iter::successors(lookup(id), |row| lookup(&row.parent))
-            .take(rows.len())
-            .skip(1)
-            .any(|parent| parent.id == ancestor)
-    };
-    rows.iter()
-        .filter(|row| {
-            if !matches!(row.kind.as_str(), "task" | "managed_task") {
-                return false;
-            }
-            row.id == record.id
-                || record.jobs.iter().any(|id| id == &row.id)
-                || ledger::root(rows, &row.id).is_some_and(|root| root.id == record.id)
-        })
-        .max_by(|a, b| {
-            if a.updated_ms != b.updated_ms {
-                a.updated_ms.cmp(&b.updated_ms)
-            } else if ancestors(&a.id, &b.id) {
-                std::cmp::Ordering::Greater
-            } else if ancestors(&b.id, &a.id) {
-                std::cmp::Ordering::Less
-            } else {
-                a.id.cmp(&b.id)
-            }
-        })
 }
 
 /// 启动时修复旧快照；列表投影本身不写盘。
@@ -876,6 +851,51 @@ mod tests {
             projected(&data, "legacy-paused").unwrap().status,
             TaskStatus::Paused
         );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn single_card_projection_ignores_cross_card_jobs_in_legacy_snapshot() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-card-projection-cross-card-{}",
+            rumi_core::protocol::nid()
+        ));
+        save(
+            &data,
+            &TaskRecord {
+                id: "legacy-a".into(),
+                goal: "Legacy A".into(),
+                status: TaskStatus::Running,
+                scope: "room".into(),
+                source: TaskSource {
+                    from: "owner".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ledger::persist_meta(
+            &data, "legacy-a", "owner", "runner", "inflight", "Legacy A", "", 1, "", "task",
+            "room", "",
+        );
+        ledger::persist_meta(
+            &data, "b-root", "owner", "runner", "inflight", "B root", "", 2, "", "task", "room",
+            "",
+        );
+        ledger::persist_meta(
+            &data, "b-job", "owner", "runner", "error", "B child", "B failed", 3, "b-root",
+            "task", "room", "",
+        );
+        let mut record = load(&data, "legacy-a").unwrap();
+        record.jobs.push("b-job".into());
+        save(&data, &record).unwrap();
+
+        assert_eq!(
+            projected_baseline(&data, "legacy-a").unwrap().status,
+            TaskStatus::Running
+        );
+        assert_eq!(projected(&data, "legacy-a").unwrap().status, TaskStatus::Running);
         std::fs::remove_dir_all(&data).unwrap();
     }
 

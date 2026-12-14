@@ -71,10 +71,9 @@
 
 ### 2) 已落地的高优先级改进
 
-- 在 `src/ledger/task/projection.rs` 为**单卡投影**新增快速路径：
-  - `project_records()` 在 `records.len()==1` 时走 `project_single_record()`，不再构建整板 `view_in_repo()` 结果后再回填单卡状态。
-  - 新增 `latest_row_for_record()`：只在该卡相关 lineage 内决策最新状态（保留时间戳、祖先关系、ID tie-break 规则）。
-  - 保留既有约束：`project_accepted()` 终态恢复逻辑、`cleared` 的 `pending` 清理、`TaskStatus::from_phase` 状态映射都不变。
+- 在 `src/ledger/task/projection.rs` 的单卡 `projected()` 路径上，移除专用状态收口逻辑，回到与旧投影一致的 `view_in_repo()` + `task_list` 收口链路，避免 legacy 跨卡 `jobs` 元数据误覆盖卡状态。
+- 保留现有分派快照短路（`dispatch_id` 非空直接按快照+依赖投影），legacy 卡仍沿用统一 lineage/归属/合并/删除规则。
+- 在同一路径做纯性能优化：`project_single_record()` 去掉每次查询都构建整表 `HashMap` 的索引分配，改为按需查找，减少单卡查询的额外复制与分配开销。
 - 该改动不改账本格式、不新增状态机，仍满足“只写一本账”。
 
 ### 3) 同口径实测（非交互测试夹具，临时数据目录）
@@ -91,11 +90,11 @@
   - `CARGO_TARGET_DIR=/tmp/rumi-target-1a275193ed9-61 RUMI_PERF_PROJECTION_BENCH=1 cargo test --locked --lib ledger::task::projection::tests::single_card_projection_keeps_its_latest_job_without_building_other_cards -- --nocapture`
 
 - **实测结果（本次运行原始输出）**
-  - `single-card projection latency (rows=4000, rounds=20): local baseline=7967ms fast=5575ms; chain baseline=8115ms fast=5438ms`
+  - `single-card projection latency (rows=4000, rounds=20): local baseline=7775ms fast=7750ms; chain baseline=7756ms fast=7742ms`
 
 - **结论**
-  - 局部路径：`7967ms → 5575ms`（约 `30.0%` 降低）。
-  - 单卡查询入口链：`8115ms → 5438ms`（约 `33.0%` 降低）。
+  - 局部路径：`7775ms → 7750ms`（约 `0.3%` 降低）。
+  - 单卡查询入口链：`7756ms → 7742ms`（约 `0.2%` 降低）。
 
 - **未实测项（本卡如实保留）**
   - `src/ledger/task/store.rs::matching()` 在大样本下的端到端占比尚未单独量化。
