@@ -18,7 +18,7 @@ mod notify;
 mod process_util;
 mod prompts;
 mod repo_policy;
-mod ruminations;
+mod mulling;
 mod security;
 mod task_ops;
 mod update;

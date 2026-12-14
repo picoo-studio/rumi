@@ -135,19 +135,19 @@ pub(crate) async fn complete_message_once(
     let response = model.call(request).await.map_err(|error| {
         let report = error.report();
         match report.http_status {
-            Some(status) if status >= 400 => format!("思考云模型请求失败（HTTP {status}）"),
-            _ => format!("思考云模型请求失败（Rig：{}）", report.kind.code()),
+            Some(status) if status >= 400 => format!("模型请求失败（HTTP {status}）"),
+            _ => format!("模型请求失败（Rig：{}）", report.kind.code()),
         }
     })?;
     if response.error.is_some() || response.aborted.is_some() {
-        return Err("思考云模型未完成回复".into());
+        return Err("模型未完成回复".into());
     }
     if response
         .choice
         .iter()
         .any(|content| content.as_tool_call().is_some())
     {
-        return Err("思考云模型返回了工具调用，而不是正文".into());
+        return Err("模型返回了工具调用，而不是正文".into());
     }
     let text: String = response
         .choice
@@ -156,7 +156,7 @@ pub(crate) async fn complete_message_once(
         .collect();
     let text = cleaned_answer_text(&text);
     if text.is_empty() {
-        return Err("思考云模型未返回正文".into());
+        return Err("模型未返回正文".into());
     }
     Ok(text)
 }

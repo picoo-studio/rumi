@@ -1,4 +1,4 @@
-//! Ruminations 中的定时段。数据来自 Hub 的 `ServerMsg::Crons`。
+//! Mulling 中的定时段。数据来自 Hub 的 `ServerMsg::Crons`。
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -147,7 +147,7 @@ pub(super) fn is_booking(id: &str) -> bool {
     id.starts_with(BOOKING_PREFIX)
 }
 
-/// 打开 Ruminations 并选中某条定时（空 = 只切到定时段）。
+/// 打开 Mulling 并选中某条定时（空 = 只切到定时段）。
 pub(super) fn open(ui: &mut UiState, id: Option<&str>) {
     set_page(ui, Page::Tasks);
     ui.tasks.focus = super::tasks::ListFocus::Cron;

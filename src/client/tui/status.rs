@@ -168,7 +168,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if link.is_none() {
         actions.extend([("tab", "切页"), ("/", "命令")]);
     }
-    actions.push(("Ctrl+R", "思考云"));
+    actions.push(("Ctrl+R", "词云"));
     shortcuts(ui, cols, &labels, &actions)
 }
 
@@ -250,7 +250,7 @@ mod tests {
 
         assert_eq!(
             hint(&ui, 80).to_string(),
-            " tab 切页 · / 命令 · Ctrl+R 思考云"
+            " tab 切页 · / 命令 · Ctrl+R 词云"
         );
     }
 }

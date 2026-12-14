@@ -73,8 +73,8 @@ impl State {
 }
 
 pub(super) fn toggle(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
-    ui.rumination.open = !ui.rumination.open;
-    request(&mut ui.rumination, net);
+    ui.mull.open = !ui.mull.open;
+    request(&mut ui.mull, net);
 }
 
 pub(super) fn request(state: &mut State, net: Option<&mpsc::Sender<ClientMsg>>) {
@@ -171,7 +171,7 @@ pub(super) fn draw(frame: &mut Frame, state: &mut State, palette: Palette) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(palette.rule))
-        .title(format!(" 思考云 · {} 条 Loop 待审批 ", state.pending.len()));
+        .title(format!(" 词云 · {} 条 Loop 待审批 ", state.pending.len()));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);

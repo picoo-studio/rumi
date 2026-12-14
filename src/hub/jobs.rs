@@ -1223,13 +1223,13 @@ impl Inner {
             LocalJobEvent::LoopReflection { turn, decision } => {
                 self.finish_loop_reflection(turn, decision);
             }
-            LocalJobEvent::Rumination { seat, run, reply } => {
+            LocalJobEvent::Mull { seat, run, reply } => {
                 if self
-                    .ruminations
+                    .mulling
                     .get(&seat)
                     .is_some_and(|(id, _)| id == &run)
                 {
-                    self.ruminations.remove(&seat);
+                    self.mulling.remove(&seat);
                     self.send_to(&seat, &reply);
                     self.schedule();
                 }

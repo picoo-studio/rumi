@@ -293,17 +293,17 @@ pub struct Device {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuminationTerm {
+pub struct MullTerm {
     pub label: String,
     pub source: String,
     pub excerpt: String,
-    #[serde(default, skip_serializing_if = "RuminationKind::is_keyword")]
-    pub kind: RuminationKind,
+    #[serde(default, skip_serializing_if = "MullKind::is_keyword")]
+    pub kind: MullKind,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RuminationKind {
+pub enum MullKind {
     #[default]
     Keyword,
     Conversation,
@@ -313,7 +313,7 @@ pub enum RuminationKind {
     Reflection,
 }
 
-impl RuminationKind {
+impl MullKind {
     fn is_keyword(&self) -> bool {
         *self == Self::Keyword
     }
@@ -327,7 +327,7 @@ impl RuminationKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuminationLink {
+pub struct MullLink {
     pub label: String,
     pub insight: String,
 }
@@ -380,11 +380,12 @@ pub enum ClientMsg {
         id: String,
         approve: bool,
     },
-    Ruminate {
+    #[serde(rename = "ruminate")]
+    Mull {
         id: String,
         #[serde(default)]
         prompt_template: String,
-        pair: Box<[RuminationTerm; 2]>,
+        pair: Box<[MullTerm; 2]>,
     },
     /// 笔记工具请求（list/get/write/edit/rename/merge/delete），由 hub 侧统一落盘。
     Note {
@@ -891,9 +892,10 @@ pub enum ServerMsg {
         id: String,
         result: Result<Vec<LoopIntent>, String>,
     },
-    RuminationResult {
+    #[serde(rename = "rumination_result")]
+    MullResult {
         id: String,
-        result: Result<RuminationLink, String>,
+        result: Result<MullLink, String>,
     },
     /// 只回给点开「最近删除」的那个客户端，不广播。
     DeletedTasks {
@@ -2310,5 +2312,37 @@ mod tests {
         );
         assert_eq!(legacy_tag(&format!("任务 {CARD} 有结果")), TAG_DISPATCH);
         assert_eq!(legacy_tag("已并入 1a24baaeb90-38"), TAG_DISPATCH);
+    }
+
+    #[test]
+    fn mull_round_trips_the_existing_wire_messages() {
+        let request = serde_json::json!({
+            "t": "ruminate",
+            "id": "request",
+            "prompt_template": "{{词A}} × {{词B}}",
+            "pair": [
+                {"label": "甲", "source": "词云", "excerpt": ""},
+                {"label": "乙", "source": "笔记", "excerpt": "正文", "kind": "note"}
+            ],
+        });
+        let message: ClientMsg = serde_json::from_value(request.clone()).unwrap();
+        assert!(matches!(
+            &message,
+            ClientMsg::Mull { pair, .. } if pair[0].kind == MullKind::Keyword
+                && pair[1].kind == MullKind::Note
+        ));
+        assert_eq!(serde_json::to_value(message).unwrap(), request);
+
+        let reply = serde_json::json!({
+            "t": "rumination_result",
+            "id": "request",
+            "result": {"Ok": {"label": "联结", "insight": "结果"}},
+        });
+        let message: ServerMsg = serde_json::from_value(reply.clone()).unwrap();
+        assert!(matches!(
+            &message,
+            ServerMsg::MullResult { result: Ok(link), .. } if link.label == "联结"
+        ));
+        assert_eq!(serde_json::to_value(message).unwrap(), reply);
     }
 }

@@ -143,7 +143,7 @@ fn chat_input_active(ui: &UiState) -> bool {
 }
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
-    if ui.rumination.open {
+    if ui.mull.open {
         return;
     }
     if term_links::confirmation_pending(ui) {
@@ -299,11 +299,11 @@ pub(super) fn handle_key(
                 && key.code == KeyCode::Char('r')
                 && key.modifiers == KeyModifiers::CONTROL
             {
-                super::rumination::toggle(ui, net_tx);
+                super::mull::toggle(ui, net_tx);
                 return false;
             }
-            if ui.rumination.open {
-                super::rumination::key(&mut ui.rumination, key, net_tx);
+            if ui.mull.open {
+                super::mull::key(&mut ui.mull, key, net_tx);
                 return false;
             }
             if is_ctrl_c(&key) {
@@ -346,8 +346,8 @@ pub(super) fn handle_key(
                 &mut hist.one_shot,
             )
         }
-        Event::Mouse(mouse) if ui.rumination.open => {
-            super::rumination::mouse(&mut ui.rumination, mouse);
+        Event::Mouse(mouse) if ui.mull.open => {
+            super::mull::mouse(&mut ui.mull, mouse);
             false
         }
         Event::Mouse(_) if term_links::confirmation_pending(ui) => false,
@@ -436,7 +436,7 @@ pub(super) fn handle_key(
         }
         Event::Resize(_, _) => false,
         Event::Paste(text)
-            if ui.rumination.open
+            if ui.mull.open
                 || term_links::confirmation_pending(ui)
                 || term_links::drawer_open(ui)
                 || super::progress::open(ui) =>
@@ -872,7 +872,7 @@ pub(super) fn click_link(
     else {
         return false;
     };
-    // 任务与笔记都住在 Ruminations 页：先切页再跳，点完直接看到落点。
+    // 任务与笔记都住在 Mulling 页：先切页再跳，点完直接看到落点。
     // 网址只交给外部打开，不打断当前对话。
     if matches!(
         link.kind,
@@ -1170,7 +1170,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rumination_shortcuts_toggle_without_taking_over_composer_letters() {
+    fn mull_shortcuts_toggle_without_taking_over_composer_letters() {
         let mut ui = bare("tester");
         let mut history = InputHist::default();
         let mut inflight = None;
@@ -1182,7 +1182,7 @@ mod tests {
                 None,
                 &mut inflight,
             );
-            (ui.rumination.open, ui.input.clone())
+            (ui.mull.open, ui.input.clone())
         };
         assert_eq!(
             press(KeyCode::Char('m'), KeyModifiers::NONE),

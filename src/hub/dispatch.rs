@@ -1046,12 +1046,12 @@ impl Inner {
                     },
                 );
             }
-            ClientMsg::Ruminate {
+            ClientMsg::Mull {
                 id,
                 prompt_template,
                 pair,
             } => {
-                self.ruminate(name, id, prompt_template, *pair);
+                self.mull(name, id, prompt_template, *pair);
             }
             ClientMsg::LoopIntents => {
                 self.loop_subscribers.insert(name.into());
@@ -1774,29 +1774,29 @@ impl Inner {
         who.to_string()
     }
 
-    fn ruminate(
+    fn mull(
         &mut self,
         name: &str,
         id: String,
         prompt_template: String,
-        pair: [rumi_core::protocol::RuminationTerm; 2],
+        pair: [rumi_core::protocol::MullTerm; 2],
     ) {
         if id.is_empty() || id.len() > 128 {
             self.send_to(
                 name,
                 &ServerMsg::Err {
-                    message: "无效的碰撞请求 id".into(),
+                    message: "无效的琢磨请求 ID".into(),
                 },
             );
             return;
         }
-        let accepted = crate::ruminations::prompt(&prompt_template, pair).and_then(|payload| {
-            if self.ruminations.contains_key(name) {
-                return Err("此连接已有一次碰撞在运行".into());
+        let accepted = crate::mulling::prompt(&prompt_template, pair).and_then(|payload| {
+            if self.mulling.contains_key(name) {
+                return Err("琢磨中…请等待当前结果".into());
             }
             let host = super::types::HUB_CHAT_HOST;
             if self.node_task_count(host) >= self.node_background_limit(host)? {
-                return Err("Hub 后台槽位已满，请稍后再碰撞".into());
+                return Err("Hub 后台槽位已满，请稍后再琢磨".into());
             }
             Ok(payload)
         });
@@ -1805,7 +1805,7 @@ impl Inner {
             Err(error) => {
                 self.send_to(
                     name,
-                    &ServerMsg::RuminationResult {
+                    &ServerMsg::MullResult {
                         id,
                         result: Err(error),
                     },
@@ -1819,19 +1819,19 @@ impl Inner {
         let events = self.local_job_tx.clone();
         let data = self.data.clone();
         let job = tokio::spawn(async move {
-            let result = crate::ruminations::collide(&data, &payload).await;
+            let result = crate::mulling::mull(&data, &payload).await;
             if events
-                .send(super::types::LocalJobEvent::Rumination {
+                .send(super::types::LocalJobEvent::Mull {
                     seat,
                     run: event_run,
-                    reply: ServerMsg::RuminationResult { id, result },
+                    reply: ServerMsg::MullResult { id, result },
                 })
                 .is_err()
             {
-                crate::log_err(&data, "思考云回复未送达：Hub 已退出");
+                crate::log_err(&data, "琢磨结果未送达：Hub 已退出");
             }
         });
-        self.ruminations.insert(name.to_string(), (run, job));
+        self.mulling.insert(name.to_string(), (run, job));
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {

@@ -498,11 +498,13 @@ mod tests {
     }
 
     #[test]
-    fn rumination_is_not_a_slash_command() {
+    fn mull_is_not_a_slash_command() {
         let mut ui = super::state::bare("tester");
-        ui.input = "/rum".into();
-        ui.cursor = 4;
-        assert!(hits(&ui).is_empty());
+        for prefix in ["/mull", "/rum"] {
+            ui.input = prefix.into();
+            ui.cursor = prefix.len();
+            assert!(hits(&ui).is_empty());
+        }
     }
 
     #[test]

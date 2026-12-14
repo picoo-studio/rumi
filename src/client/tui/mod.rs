@@ -48,7 +48,7 @@ mod markdown;
 mod notes;
 mod paint;
 mod progress;
-mod rumination;
+mod mull;
 mod status;
 mod suggest;
 mod task_followup;
@@ -180,7 +180,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
         progress: progress::State::default(),
-        rumination: rumination::State::default(),
+        mull: mull::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
@@ -620,7 +620,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = note;
                         }
                         commands::replay_pending_sends(&mut ui, net_tx.as_ref());
-                        rumination::request(&mut ui.rumination, net_tx.as_ref());
+                        mull::request(&mut ui.mull, net_tx.as_ref());
                         if let Some(net) = &net_tx {
                             if net.try_send(ClientMsg::Tasks).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
@@ -891,7 +891,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
                 ui.hub_connected_index = None;
-                ui.rumination.disconnected();
+                ui.mull.disconnected();
                 if !ui.want_restart {
                     let up_for = up_at.take().map(|t| t.elapsed());
                     if reset_fail_streak(up_for) {

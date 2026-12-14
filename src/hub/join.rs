@@ -351,7 +351,7 @@ impl Inner {
     }
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
-        if let Some((_, job)) = self.ruminations.remove(name) {
+        if let Some((_, job)) = self.mulling.remove(name) {
             job.abort();
         }
         self.draining_runners.remove(name);

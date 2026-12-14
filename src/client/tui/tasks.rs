@@ -1,4 +1,4 @@
-//! Ruminations 页（原 Tasks 页）：左栏任务 / 笔记 / 定时，右侧共用详情。
+//! Mulling 页（原 Tasks 页）：左栏任务 / 笔记 / 定时，右侧共用详情。
 //! - 列表筛选与导航；
 //! - 详情与抽屉渲染；
 //! - 操作提交与状态回写。
@@ -888,7 +888,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         height: areas[0].height.min(1),
         ..areas[0]
     };
-    let tab_titles = [" Current ", " Ruminations "];
+    let tab_titles = [" Current ", " Mulling "];
     let widths = tab_titles
         .iter()
         .map(|title| Line::from(*title).width() as u16)
@@ -1738,7 +1738,7 @@ fn pending_task_refs<'a>(ui: &UiState, records: &'a [&Task]) -> Vec<&'a Task> {
         .collect()
 }
 
-fn reconcile_ruminations(ui: &mut UiState, records: &[&Task]) {
+fn reconcile_mulling(ui: &mut UiState, records: &[&Task]) {
     let has_tasks = records.iter().any(|task| ui.tasks.matches_pending(task));
     let has_cron = !ui.tasks.cron.items.is_empty();
     let has_notes = !ui.tasks.notes.entries.is_empty();
@@ -2031,7 +2031,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     {
         ui.tasks.pending_filter = super::task_view::Filter::Active;
     }
-    reconcile_ruminations(ui, &records);
+    reconcile_mulling(ui, &records);
     if ui.tasks.focus == ListFocus::Notes
         && ui.tasks.notes.selected.is_none()
         && matches!(
@@ -3577,7 +3577,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     send_control(ui, net, id, TaskAction::Delete);
 }
 
-/// Ruminations 中任务段 Enter：预约行或定时来源的任务 → 跳到定时段。返回 true = 已处理。
+/// Mulling 中任务段 Enter：预约行或定时来源的任务 → 跳到定时段。返回 true = 已处理。
 pub(super) fn enter_key(ui: &mut UiState) -> bool {
     if let Some(link) = selected_task_link(ui) {
         open_task_link(ui, &link);
@@ -3631,7 +3631,7 @@ fn open_external_reference(ui: &mut UiState, value: &str) {
     }
 }
 
-/// 跳到 Ruminations 的任务段并选中任务（定时详情 Enter）。
+/// 跳到 Mulling 的任务段并选中任务（定时详情 Enter）。
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
     let task = ui.tasks.records.iter().find(|task| task.id == id);

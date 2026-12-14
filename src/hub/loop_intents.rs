@@ -53,10 +53,12 @@ struct ActiveIntent {
 }
 
 impl Intents {
+    fn directory(data: &Path) -> std::path::PathBuf {
+        crate::mulling::storage_dir(data).join("loop-intents")
+    }
+
     fn path(data: &Path, owner: &str) -> std::path::PathBuf {
-        data.join("ruminations")
-            .join("loop-intents")
-            .join(format!("{}.json", crate::sha256_hex(owner.as_bytes())))
+        Self::directory(data).join(format!("{}.json", crate::sha256_hex(owner.as_bytes())))
     }
 
     fn load(data: &Path, owner: &str) -> Result<Self, String> {
@@ -69,8 +71,7 @@ impl Intents {
 
     fn save(&self, data: &Path, owner: &str) -> Result<(), String> {
         let path = Self::path(data, owner);
-        fs::create_dir_all(data.join("ruminations").join("loop-intents"))
-            .map_err(|error| error.to_string())?;
+        fs::create_dir_all(Self::directory(data)).map_err(|error| error.to_string())?;
         let tmp = path.with_extension("tmp");
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         fs::write(&tmp, bytes)
@@ -156,7 +157,7 @@ fn intent_field(value: &str, limit: usize) -> Result<String, String> {
         || value.chars().any(|c| c.is_control() && c != '\n')
         || llm::secretish(value)
     {
-        return Err("反刍返回了无效的 Loop 意图字段".into());
+        return Err("模型返回了无效的 Loop 意图字段".into());
     }
     Ok(value.into())
 }
@@ -174,7 +175,10 @@ impl Inner {
             return;
         };
         let Ok(waiting) = self.loop_backlog.clone().try_acquire_owned() else {
-            crate::log_err(&self.data, &format!("Loop 反刍队列已满，未分析对话 {id}"));
+            crate::log_err(
+                &self.data,
+                &format!("Loop 意图分析队列已满，未分析对话 {id}"),
+            );
             return;
         };
         let turn = Turn {
@@ -189,7 +193,7 @@ impl Inner {
         let slots = self.loop_slots.clone();
         runtime.spawn(async move {
             let Ok(_active) = slots.acquire_owned().await else {
-                crate::log_err(&data, "Loop 反刍执行槽位已关闭");
+                crate::log_err(&data, "Loop 意图分析槽位已关闭");
                 return;
             };
             drop(waiting);
@@ -200,7 +204,7 @@ impl Inner {
                         .send(LocalJobEvent::LoopReflection { turn, decision })
                         .is_err()
                     {
-                        crate::log_err(&data, "Hub 已关闭，未提交 Loop 反刍结果");
+                        crate::log_err(&data, "Hub 已关闭，未提交 Loop 意图分析结果");
                     }
                 }
             }
@@ -230,7 +234,7 @@ impl Inner {
                     let item = intents
                         .active_for(&turn)
                         .find(|item| item.id == id)
-                        .ok_or("反刍匹配的 Loop 未获批准")?;
+                        .ok_or("匹配的 Loop 未获批准")?;
                     if save_draft(&self.data, &turn, item)? {
                         self.publish_tasks();
                     }
@@ -241,7 +245,7 @@ impl Inner {
         if let Err(error) = result {
             crate::log_err(
                 &self.data,
-                &format!("Loop 反刍失败（{}）：{error}", turn.id),
+                &format!("Loop 意图分析失败（{}）：{error}", turn.id),
             );
         }
     }
@@ -307,10 +311,10 @@ async fn reflect(data: &Path, turn: &Turn) -> Result<Decision, String> {
         "question": turn.question, "answer": turn.answer, "active_intents": active,
     });
     let raw = llm::complete_session_once(data, REFLECT, &prompt.to_string(), &[]).await?;
-    let decision = crate::parse_model_report(&raw).map_err(|_| "模型未返回有效的反刍决定")?;
+    let decision = crate::parse_model_report(&raw).map_err(|_| "模型未返回有效的 Loop 决定")?;
     if let Decision::Match { id } = &decision {
         if !intents.active_for(turn).any(|item| item.id == *id) {
-            return Err("反刍返回了未提供的 Loop ID".into());
+            return Err("模型返回了未提供的 Loop ID".into());
         }
     }
     Ok(decision)
@@ -357,6 +361,30 @@ fn save_draft(data: &Path, turn: &Turn, item: &LoopIntent) -> Result<bool, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_loop_intents_stay_at_the_same_disk_path() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-mull-storage-{}", rumi_core::protocol::nid()));
+        let dir = data.join("ruminations/loop-intents");
+        let owner = "owner";
+        let path = dir.join(format!("{}.json", crate::sha256_hex(owner.as_bytes())));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            br#"{"pending":[{"id":"proposal","title":"Check","trigger":"When stuck","goal":"Check status","source_id":"first","evidence":"Feedback"}],"active":[],"rejected":[]}"#,
+        )
+        .unwrap();
+
+        let mut intents = Intents::load(&data, owner).unwrap();
+        intents.review("proposal", true).unwrap();
+        intents.save(&data, owner).unwrap();
+
+        let saved: Intents = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(saved.pending.is_empty());
+        assert_eq!(saved.active[0].item.id, "proposal");
+        fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn approval_does_not_apply_to_a_turn_already_waiting_in_the_reflection_queue() {

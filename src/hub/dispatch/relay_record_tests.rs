@@ -39,7 +39,7 @@ fn scratch_inner(tag: &str) -> Inner {
         turn_chunk_seq: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
-        ruminations: HashMap::new(),
+        mulling: HashMap::new(),
         loop_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
         loop_backlog: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         loop_subscribers: HashSet::new(),
@@ -4284,22 +4284,22 @@ async fn task_completion_rejects_claim_without_current_receipt() {
 }
 
 #[tokio::test]
-async fn rumination_uses_a_background_slot_and_replies_only_to_the_requesting_socket() {
-    verify_rumination_transport(false).await;
+async fn mull_uses_a_background_slot_and_replies_only_to_the_requesting_socket() {
+    verify_mull_transport(false).await;
 }
 
 #[tokio::test]
-async fn rumination_uses_the_configured_rig_transport_without_tools_or_history() {
-    verify_rumination_transport(true).await;
+async fn mull_uses_the_configured_rig_transport_without_tools_or_history() {
+    verify_mull_transport(true).await;
 }
 
-async fn verify_rumination_transport(rig: bool) {
-    use rumi_core::protocol::{RuminationKind, RuminationTerm};
+async fn verify_mull_transport(rig: bool) {
+    use rumi_core::protocol::{MullKind, MullTerm};
 
     let mut inner = scratch_inner(if rig {
-        "rig-rumination"
+        "rig-mull"
     } else {
-        "direct-rumination"
+        "direct-mull"
     });
     let requester = super::super::outbox::Outbox::new();
     let outsider = super::super::outbox::Outbox::new();
@@ -4355,34 +4355,34 @@ async fn verify_rumination_transport(rig: bool) {
         (
             "用一句话概括{{描述B}}".into(),
             [
-                RuminationTerm {
+                MullTerm {
                     label: "反思".into(),
                     source: "常驻词".into(),
                     excerpt: String::new(),
-                    kind: RuminationKind::Reflection,
+                    kind: MullKind::Reflection,
                 },
-                RuminationTerm {
+                MullTerm {
                     label: "笔记 · 选中".into(),
                     source: "选中".into(),
                     excerpt: "只传所选笔记摘要".into(),
-                    kind: RuminationKind::Note,
+                    kind: MullKind::Note,
                 },
             ],
         )
     } else {
         (
             "比较{{词A}}和{{词B}}".into(),
-            ["甲", "乙"].map(|label| RuminationTerm {
+            ["甲", "乙"].map(|label| MullTerm {
                 label: label.into(),
                 source: "测试词典".into(),
                 excerpt: "只传所选词材料".into(),
-                kind: RuminationKind::Keyword,
+                kind: MullKind::Keyword,
             }),
         )
     };
     inner.on_client(
         "smc",
-        ClientMsg::Ruminate {
+        ClientMsg::Mull {
             id: "empty".into(),
             prompt_template: String::new(),
             pair: Box::new(pair.clone()),
@@ -4394,13 +4394,13 @@ async fn verify_rumination_transport(rig: bool) {
         let message: ServerMsg =
             serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap();
         assert!(
-            matches!(message, ServerMsg::RuminationResult { id, result: Err(error) }
+            matches!(message, ServerMsg::MullResult { id, result: Err(error) }
             if id == "empty" && error.contains("提示词为空"))
         );
     }
     inner.on_client(
         "smc",
-        ClientMsg::Ruminate {
+        ClientMsg::Mull {
             id: "request".into(),
             prompt_template,
             pair: Box::new(pair),
@@ -4417,7 +4417,7 @@ async fn verify_rumination_transport(rig: bool) {
         serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
     };
     assert!(
-        matches!(&message, ServerMsg::RuminationResult { id, result: Ok(link) } if id == "request" && link.label == "联结"),
+        matches!(&message, ServerMsg::MullResult { id, result: Ok(link) } if id == "request" && link.label == "联结"),
         "{message:?}"
     );
     assert!(outsider.inner.lock().unwrap().q.is_empty());

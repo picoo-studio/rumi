@@ -1,4 +1,4 @@
-//! Ruminations 页的笔记段：列表与只读详情。
+//! Mulling 页的笔记段：列表与只读详情。
 
 use std::time::{Duration, Instant};
 
@@ -1460,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn ruminations_ignores_note_results_from_the_previous_source() {
+    fn mulling_ignores_note_results_from_the_previous_source() {
         let mut st = state(vec![entry("P-demo.md", 10)]);
         st.selected = Some("P-demo".into());
         let list = request_id();
@@ -1490,7 +1490,7 @@ mod tests {
     }
 
     #[test]
-    fn ruminations_draws_while_note_content_is_pending() {
+    fn mulling_draws_while_note_content_is_pending() {
         use ratatui::backend::TestBackend;
 
         let mut ui = super::super::state::bare("tester");
