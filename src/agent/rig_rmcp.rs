@@ -172,11 +172,12 @@ impl MentionTools {
 pub(crate) async fn load_mention_tools(
     config: Option<&str>,
     server: &str,
-    policy: &Policy,
+    load_policy: impl FnOnce() -> Policy,
 ) -> Result<MentionTools, String> {
     let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
         return Ok(MentionTools::default());
     };
+    let policy = load_policy();
     if !policy.explicitly_allows_mcp_server(server) {
         return Ok(MentionTools::default());
     }
@@ -191,7 +192,7 @@ pub(crate) async fn load_mention_tools(
     let key = (server.to_owned(), cfg);
     let cache = CACHE.get_or_init(CatalogCache::default);
     let catalog = catalog(cache, &key, fetch_catalog).await?;
-    let definitions = mention_definitions(server, &key.1, policy, &catalog.tools);
+    let definitions = mention_definitions(server, &key.1, &policy, &catalog.tools);
     Ok(MentionTools {
         catalog: Some(catalog),
         definitions,
@@ -588,6 +589,26 @@ mod tests {
         service::{RequestContext, RoleServer},
         ServerHandler,
     };
+
+    #[tokio::test]
+    async fn mention_without_mcp_config_does_not_load_tool_policy() {
+        for config in [None, Some(" \n")] {
+            let tools = load_mention_tools(config, "reviewer", || panic!("unused policy loaded"))
+                .await
+                .unwrap();
+            assert!(tools.definitions().is_empty());
+        }
+
+        let mut policy_loads = 0;
+        let tools = load_mention_tools(Some("invalid config"), "reviewer", || {
+            policy_loads += 1;
+            Policy::AllowList { patterns: vec![] }
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy_loads, 1);
+        assert!(tools.definitions().is_empty());
+    }
 
     #[derive(Clone)]
     struct ToolServer;

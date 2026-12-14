@@ -106,27 +106,25 @@ async fn decide_room_mention(
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)
         .map(|body| crate::clip_head(&body, 4_000));
-    let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
-    let (tools, tools_unavailable) = match crate::agent::rig_rmcp::load_mention_tools(
-        mcp_config,
-        &mention.runner,
-        &policy,
-    )
-    .await
-    {
-        Ok(tools) => (tools, false),
-        Err(error) => {
-            crate::log_err(
-                data,
-                &format!(
-                    "@{} 只读工具不可用：{}",
-                    mention.runner,
-                    crate::security::log_redaction::tool_log(&error),
-                ),
-            );
-            (Default::default(), true)
-        }
-    };
+    let load_policy =
+        || crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
+    let (tools, tools_unavailable) =
+        match crate::agent::rig_rmcp::load_mention_tools(mcp_config, &mention.runner, load_policy)
+            .await
+        {
+            Ok(tools) => (tools, false),
+            Err(error) => {
+                crate::log_err(
+                    data,
+                    &format!(
+                        "@{} 只读工具不可用：{}",
+                        mention.runner,
+                        crate::security::log_redaction::tool_log(&error),
+                    ),
+                );
+                (Default::default(), true)
+            }
+        };
     let prompt = serde_json::to_string(&MentionPrompt {
         duty: duty.as_deref(),
         executor: &mention.runner,
