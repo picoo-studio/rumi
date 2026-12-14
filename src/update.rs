@@ -2,6 +2,7 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::process_util::is_executable_file;
@@ -210,7 +211,7 @@ fn build_and_install(
 ) -> Result<String, String> {
     crate::client::device::checkout_fetched_main(repo, sha)?;
     progress.stage(2, "编译 release");
-    let binary = crate::client::device::build_release(repo, options.progress)?;
+    let binary = build_release(repo, options.progress)?;
     progress.stage(3, "校验并安装");
     let (binary, deployment) = if options.restart {
         let deployment =
@@ -272,6 +273,66 @@ fn build_and_install(
     }
 }
 
+fn build_release(cwd: &Path, show_progress: bool) -> Result<PathBuf, String> {
+    let mut cargo = Command::new("cargo");
+    cargo
+        .args([
+            "build",
+            "--release",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(cwd);
+    if show_progress {
+        cargo.stderr(Stdio::inherit());
+    }
+    let build = cargo.output().map_err(|e| format!("cargo 执行失败：{e}"))?;
+    if !build.status.success() {
+        return Err(format!("cargo build --release 失败：{}", build.status));
+    }
+    built_release_path(&build.stdout)
+}
+
+fn built_release_path(output: &[u8]) -> Result<PathBuf, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "reason", rename_all = "kebab-case")]
+    enum Message {
+        CompilerArtifact {
+            target: Target,
+            executable: Option<PathBuf>,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Target {
+        name: String,
+        kind: Vec<String>,
+    }
+
+    let mut path = None;
+    for line in output
+        .split(|&byte| byte == b'\n')
+        .filter(|line| line.starts_with(b"{"))
+    {
+        let msg = serde_json::from_slice::<Message>(line)
+            .map_err(|error| format!("读取 Cargo 构建结果失败：{error}"))?;
+        if let Message::CompilerArtifact {
+            target,
+            executable: Some(exe),
+        } = msg
+        {
+            if target.name == RUMI_BIN_NAME && target.kind.iter().any(|kind| kind == "bin") {
+                if path.as_ref().is_some_and(|previous| previous != &exe) {
+                    return Err("Cargo 返回多个 Rumi 可执行产物".into());
+                }
+                path = Some(exe);
+            }
+        }
+    }
+    path.ok_or_else(|| "Cargo 未返回 Rumi 可执行产物".into())
+}
+
 fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Result<(), String> {
     if head != expected {
         return Err("构建期间源码 HEAD 已变化，未安装或重启".into());
@@ -284,6 +345,32 @@ fn validate_install_commit(expected: &str, head: &str, release_sha: &str) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_path_comes_from_the_rumi_executable_artifact() {
+        let output = br#"
+{"reason":"compiler-artifact","target":{"name":"helper","kind":["bin"]},"executable":"/target/release/helper"}
+{"reason":"compiler-artifact","target":{"name":"rumi","kind":["lib"]},"executable":null}
+{"reason":"compiler-artifact","target":{"name":"rumi","kind":["bin"]},"executable":"/custom/target-triple/release/rumi","fresh":true}
+{"reason":"build-finished","success":true}
+"#;
+        assert_eq!(
+            super::built_release_path(output).unwrap(),
+            std::path::PathBuf::from("/custom/target-triple/release/rumi")
+        );
+        assert!(
+            super::built_release_path(br#"{"reason":"build-finished","success":true}"#).is_err()
+        );
+
+        let mut ambiguous = output.to_vec();
+        ambiguous.extend_from_slice(
+            br#"{"reason":"compiler-artifact","target":{"name":"rumi","kind":["bin"]},"executable":"/other/rumi"}"#,
+        );
+        assert_eq!(
+            super::built_release_path(&ambiguous).unwrap_err(),
+            "Cargo 返回多个 Rumi 可执行产物"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_uses_the_exact_separate_git_metadata_path() {
