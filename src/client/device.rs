@@ -33,10 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rumi_core::protocol::{sha_prefix_matches, ClientKind};
+use rumi_core::protocol::ClientKind;
 use serde::{Deserialize, Serialize};
-
-use crate::device_state::source_head_sha;
 
 mod hub_config;
 pub(crate) use hub_config::{
@@ -177,12 +175,6 @@ fn run_capture(cwd: &Path, bin: &str, args: &[&str]) -> Result<std::process::Out
 
 fn short_sha(sha: &str) -> String {
     sha.chars().take(12).collect()
-}
-
-pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> bool {
-    let runtime = runtime_sha.trim();
-    let target = target_sha.trim();
-    !runtime.is_empty() && !target.is_empty() && sha_prefix_matches(runtime, target)
 }
 
 pub(crate) fn update_repo_candidate(cwd: &Path) -> PathBuf {
@@ -340,132 +332,6 @@ fn option_arg(tokens: &[&str], flag: &str) -> Option<String> {
         index += 1;
     }
     None
-}
-
-pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
-    let output = run_capture(cwd, "git", &["fetch", "origin", "main"])?;
-    if !output.status.success() {
-        return Err(format!("git fetch 失败：{}", output.status));
-    }
-    let output = run_capture(cwd, "git", &["rev-parse", "refs/remotes/origin/main"])?;
-    if !output.status.success() {
-        return Err(format!("读取 origin/main 失败：{}", output.status));
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if sha.is_empty() {
-        return Err("FETCH_HEAD 为空".into());
-    }
-    Ok(sha)
-}
-
-pub(crate) fn checkout_fetched_main(cwd: &Path, target_sha: &str) -> Result<(), String> {
-    if !matches!(target_sha.len(), 40 | 64) || !target_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("无效的目标提交 SHA".into());
-    }
-    let branch = run_capture(cwd, "git", &["symbolic-ref", "--short", "HEAD"])?;
-    if !branch.status.success() || String::from_utf8_lossy(&branch.stdout).trim() != "main" {
-        return Err("主仓目录不在 main，跳过更新".into());
-    }
-
-    let dirty = run_capture(cwd, "git", &["status", "--porcelain"])?;
-    if !dirty.status.success() {
-        return Err(format!("git status 失败：{}", dirty.status));
-    }
-    if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
-        return Err("工作区不干净，跳过更新".into());
-    }
-
-    if source_head_sha(cwd)? != target_sha {
-        let merge = run_capture(cwd, "git", &["merge", "--ff-only", target_sha])?;
-        if !merge.status.success() {
-            return Err(format!("git merge --ff-only 失败：{}", merge.status));
-        }
-
-        let source_after = source_head_sha(cwd)?;
-        if source_after != target_sha {
-            return Err(format!(
-                "更新后源码提交不匹配：期望 {target_sha}，实际 {}",
-                short_sha(&source_after)
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn build_release(cwd: &Path, show_progress: bool) -> Result<PathBuf, String> {
-    let mut cargo = Command::new("cargo");
-    cargo
-        .args([
-            "build",
-            "--release",
-            "--message-format=json-render-diagnostics",
-        ])
-        .current_dir(cwd);
-    if show_progress {
-        cargo.stderr(std::process::Stdio::inherit());
-    }
-    let build = cargo.output().map_err(|e| format!("cargo 执行失败：{e}"))?;
-    if !build.status.success() {
-        return Err(format!("cargo build --release 失败：{}", build.status));
-    }
-    built_release_path(&build.stdout)
-}
-
-fn built_release_path(output: &[u8]) -> Result<PathBuf, String> {
-    #[derive(Deserialize)]
-    #[serde(tag = "reason", rename_all = "kebab-case")]
-    enum Message {
-        CompilerArtifact {
-            target: Target,
-            executable: Option<PathBuf>,
-        },
-        #[serde(other)]
-        Other,
-    }
-
-    #[derive(Deserialize)]
-    struct Target {
-        name: String,
-        kind: Vec<String>,
-    }
-
-    let mut path = None;
-    for line in output
-        .split(|&byte| byte == b'\n')
-        .filter(|line| line.starts_with(b"{"))
-    {
-        let msg = serde_json::from_slice::<Message>(line)
-            .map_err(|error| format!("读取 Cargo 构建结果失败：{error}"))?;
-        if let Message::CompilerArtifact {
-            target,
-            executable: Some(exe),
-        } = msg
-        {
-            if target.name == "rumi" && target.kind.iter().any(|kind| kind == "bin") {
-                if path.as_ref().is_some_and(|previous| previous != &exe) {
-                    return Err("Cargo 返回多个 Rumi 可执行产物".into());
-                }
-                path = Some(exe);
-            }
-        }
-    }
-    path.ok_or_else(|| "Cargo 未返回 Rumi 可执行产物".into())
-}
-
-#[cfg(test)]
-#[test]
-fn release_path_comes_from_the_rumi_executable_artifact() {
-    let output = br#"
-{"reason":"compiler-artifact","target":{"name":"helper","kind":["bin"]},"executable":"/target/release/helper"}
-{"reason":"compiler-artifact","target":{"name":"rumi","kind":["lib"]},"executable":null}
-{"reason":"compiler-artifact","target":{"name":"rumi","kind":["bin"]},"executable":"/custom/target-triple/release/rumi","fresh":true}
-{"reason":"build-finished","success":true}
-"#;
-    assert_eq!(
-        built_release_path(output).unwrap(),
-        PathBuf::from("/custom/target-triple/release/rumi")
-    );
-    assert!(built_release_path(br#"{"reason":"build-finished","success":true}"#).is_err());
 }
 
 fn hostname_label() -> String {
@@ -1020,37 +886,6 @@ mod tests {
             repo
         );
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn update_fast_forwards_only_to_the_fetched_commit() {
-        let dir = temp_dir("pinned-update");
-        let git = |args: &[&str]| {
-            let output = run_capture(&dir, "git", args).unwrap();
-            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
-        };
-        git(&["init", "-b", "main"]);
-        git(&["config", "user.name", "Update Test"]);
-        git(&["config", "user.email", "test@example.invalid"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        git(&["commit", "--allow-empty", "-m", "base"]);
-        let base = source_head_sha(&dir).unwrap();
-        git(&["switch", "-c", "remote-history"]);
-        git(&["commit", "--allow-empty", "-m", "fetched"]);
-        let fetched = source_head_sha(&dir).unwrap();
-        git(&["commit", "--allow-empty", "-m", "newer"]);
-        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        assert!(checkout_fetched_main(&dir, &fetched).is_err());
-        git(&["switch", "main"]);
-
-        std::fs::write(dir.join("untracked"), "local change").unwrap();
-        assert!(checkout_fetched_main(&dir, &fetched).is_err());
-        assert_eq!(source_head_sha(&dir).unwrap(), base);
-        std::fs::remove_file(dir.join("untracked")).unwrap();
-
-        checkout_fetched_main(&dir, &fetched).unwrap();
-        assert_eq!(source_head_sha(&dir).unwrap(), fetched);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

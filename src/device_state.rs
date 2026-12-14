@@ -255,24 +255,40 @@ pub(crate) fn collect(data: &Path, cwd: &Path) -> DeploymentState {
     collect_at(data, &crate::client::device::resolved_update_repo(cwd))
 }
 
+pub(crate) struct WorktreeStatus {
+    pub(crate) branch: String,
+    pub(crate) head: Option<String>,
+    pub(crate) dirty: bool,
+}
+
+pub(crate) fn worktree_status(repo: &Path) -> Result<WorktreeStatus, String> {
+    let status = capture(
+        repo,
+        "git",
+        &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
+    )?;
+    let branch = status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.head "))
+        .ok_or("git status 缺少分支")?;
+    let head = status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.oid "))
+        .filter(|head| !head.is_empty() && *head != "(initial)");
+    Ok(WorktreeStatus {
+        branch: branch.into(),
+        head: head.map(str::to_owned),
+        dirty: status.lines().any(|line| !line.starts_with("# ")),
+    })
+}
+
 fn repository_head_and_dirty(
     repo: &Path,
     errors: &mut Vec<String>,
 ) -> (Option<String>, Option<bool>) {
-    if let Ok(status) = capture(
-        repo,
-        "git",
-        &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
-    ) {
-        if let Some(head) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("# branch.oid "))
-            .filter(|head| *head != "(initial)")
-        {
-            return (
-                Some(head.into()),
-                Some(status.lines().any(|line| !line.starts_with("# "))),
-            );
+    if let Ok(status) = worktree_status(repo) {
+        if status.head.is_some() {
+            return (status.head, Some(status.dirty));
         }
     }
     // Keep reporting the two fields independently for unborn or unreadable worktrees.

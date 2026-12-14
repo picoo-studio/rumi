@@ -200,18 +200,20 @@ pub struct DeploymentState {
     pub errors: Vec<String>,
 }
 
-/// Compare a full Git SHA with another full or abbreviated SHA.
+/// Compare a full Git SHA with another full or abbreviated SHA; blanks never match.
 pub fn sha_prefix_matches(a: &str, b: &str) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let (a, b) = (a.trim(), b.trim());
+    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
 }
 
 impl DeploymentState {
     pub fn needs_restart(&self, process: &ProcessState) -> Option<bool> {
-        let target = self.release.sha.as_deref().filter(|sha| !sha.is_empty())?;
-        if process.sha.is_empty() || process.sha == "unknown" {
+        let target = self.release.sha.as_deref()?.trim();
+        let running = process.sha.trim();
+        if target.is_empty() || running.is_empty() || running == "unknown" {
             return None;
         }
-        let same = sha_prefix_matches(&process.sha, target);
+        let same = sha_prefix_matches(running, target);
         Some(
             !same
                 || self.release.mtime_ms.is_some_and(|mtime| {
@@ -232,7 +234,12 @@ impl DeploymentState {
             None => parts.push("工作区未知".into()),
             _ => {}
         }
-        if let (Some(head), Some(binary)) = (&self.repository.head, &self.release.sha) {
+        let binary = self
+            .release
+            .sha
+            .as_deref()
+            .filter(|sha| !sha.trim().is_empty());
+        if let (Some(head), Some(binary)) = (&self.repository.head, binary) {
             if !sha_prefix_matches(head, binary) {
                 parts.push("待构建".into());
             }
@@ -249,7 +256,7 @@ impl DeploymentState {
             parts.push(format!("需重启 {}", restart.join("/")));
         }
         if !self.errors.is_empty()
-            || self.release.sha.is_none()
+            || binary.is_none()
             || self
                 .processes
                 .iter()
@@ -2172,6 +2179,37 @@ mod libc_tm {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deployment_does_not_treat_a_blank_release_commit_as_synced() {
+        let mut state = super::DeploymentState {
+            repository: super::RepositoryState {
+                head: Some("abcdef0123456789".into()),
+                behind: Some(0),
+                dirty: Some(false),
+                ..Default::default()
+            },
+            release: super::BinaryState {
+                sha: Some(" \t".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let process = super::ProcessState {
+            sha: "abcdef0".into(),
+            ..Default::default()
+        };
+        assert_eq!(state.summary(), "状态未知");
+        assert_eq!(state.needs_restart(&process), None);
+
+        state.release.sha = Some(" abcdef0 ".into());
+        assert_eq!(state.summary(), "已同步");
+        assert_eq!(state.needs_restart(&process), Some(false));
+
+        state.release.sha = Some("1234567".into());
+        assert_eq!(state.summary(), "待构建");
+        assert_eq!(state.needs_restart(&process), Some(true));
+    }
+
     use super::*;
 
     #[test]
