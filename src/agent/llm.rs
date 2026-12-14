@@ -3454,8 +3454,7 @@ fn remember_single_name_bin(name: &Path, path: &Path) {
 fn turn_log_data_dir(rec: &crate::agent::archive::Rec) -> PathBuf {
     crate::agent::archive::turn_log_dir(rec.turn_path())
         .map(Path::to_path_buf)
-        .or_else(|| crate::data_dir().map(Path::to_path_buf))
-        .unwrap_or_else(|| crate::cli::data_dir(None))
+        .unwrap_or_else(crate::data_dir_or_default)
 }
 
 pub fn cwd() -> PathBuf {

@@ -297,14 +297,8 @@ impl Tool for Task {
 
     fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
         // Only narrow the advertised schema; older sessions still send every action here.
-        execute(&tool_data_dir(), args, task_ctx)
+        execute(&crate::data_dir_or_default(), args, task_ctx)
     }
-}
-
-fn tool_data_dir() -> PathBuf {
-    crate::data_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::cli::data_dir(None))
 }
 
 pub(crate) fn created_id(result: &str) -> Option<String> {
@@ -341,7 +335,7 @@ pub(crate) fn handoff_candidate(args: &str, result: &str) -> Option<(String, boo
 }
 
 pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-    execute_async(&tool_data_dir(), args, task_ctx).await
+    execute_async(&crate::data_dir_or_default(), args, task_ctx).await
 }
 
 pub(crate) fn configure(host: &str, port: u16, token: &str) {

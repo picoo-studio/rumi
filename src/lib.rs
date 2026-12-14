@@ -50,6 +50,12 @@ pub(crate) fn data_dir() -> Option<&'static Path> {
     DATA.get().map(PathBuf::as_path)
 }
 
+pub(crate) fn data_dir_or_default() -> PathBuf {
+    data_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cli::data_dir(None))
+}
+
 /// Append one line to `{dir}/error.log`. Returns a short path for the room.
 pub(crate) fn log_err(dir: &Path, text: &str) -> String {
     let _ = std::fs::create_dir_all(dir);
