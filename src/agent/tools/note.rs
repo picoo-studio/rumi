@@ -772,7 +772,7 @@ pub(crate) fn order_notes(left: (&str, i64, i64), right: (&str, i64, i64)) -> st
 
 /// frontmatter `links:` 的跳转登记：`<kind> <ref>`，多组用分号或逗号隔开。
 ///
-/// kind 对齐任务外链的取值（note / task / url / aide）；认不出的整条丢掉，
+/// kind 对齐任务外链的取值（note / task / url）；认不出的整条丢掉，
 /// 不因为一行写坏就把整篇笔记的入口藏起来。
 pub(crate) fn note_links(content: &str) -> Vec<(String, String)> {
     let (fields, _body) = rule_notes::split_frontmatter(content);
@@ -1462,12 +1462,18 @@ mod tests {
             assert!(!error.contains("正文不应回显"));
         }
         let missing_sha = edit("正文", Value::Null);
-        assert!(missing_sha.contains("需要 expected_sha256"), "{missing_sha}");
+        assert!(
+            missing_sha.contains("需要 expected_sha256"),
+            "{missing_sha}"
+        );
         assert!(
             missing_sha.contains(&format!("bytes={}", content.len())),
             "{missing_sha}"
         );
-        assert!(missing_sha.contains("带上该 sha256 重发即可"), "{missing_sha}");
+        assert!(
+            missing_sha.contains("带上该 sha256 重发即可"),
+            "{missing_sha}"
+        );
         let sha = missing_sha
             .split("sha256=")
             .nth(1)

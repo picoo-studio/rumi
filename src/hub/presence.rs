@@ -22,7 +22,8 @@ impl Inner {
         {
             return None;
         }
-        let bots = crate::agent::tools::bot::list_executor_names(&self.data);
+        let mut bots = crate::agent::tools::bot::list_active_names(&self.data);
+        bots.sort_unstable();
         Some(format!(
             "无法指派给 {name}：未知执行器。可指派给 rumi、已定义的 bot（{}）或已知设备目标",
             bots.join("、")
@@ -263,9 +264,6 @@ impl Inner {
         }
         if self.clients.contains_key(runner) {
             return Some(runner.to_string());
-        }
-        if self.is_defined_bot(runner) {
-            return self.runner_host_unselected(RUMI);
         }
         None
     }

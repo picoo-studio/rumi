@@ -151,11 +151,9 @@ pub(crate) const DONE_HARD_MAX: usize = 20;
 
 /// `done_limit` 为 None 时不返回任何已完成任务；归档任务一律不上板。
 pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
-    let mut recs = task::list(data);
-    recs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     let done_limit = done_limit.unwrap_or(0).min(DONE_HARD_MAX);
     let mut board = Board::default();
-    for rec in recs {
+    for rec in task::list(data) {
         // 只有搬进归档目录的卡不上板；自动收口的卡仍按原分组给人看。
         if rec.archive_moved() {
             continue;
@@ -219,7 +217,6 @@ pub(crate) const CONTINUE_ACTION: &str = "task_continue";
 pub(crate) const CONTINUE_PREFIX: &str = "RUMI_TASK_CONTINUE ";
 pub(crate) const CONTINUE_FROM: &str = "[rumi continue request]";
 pub(crate) const CONTINUE_SUBMISSION_PREFIX: &str = "manual-continue:";
-pub(crate) const AIDE_SESSION_ACTION: &str = "aide_session";
 
 pub(crate) enum CardCommand<'a> {
     Reassign {
@@ -268,9 +265,11 @@ pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String
                 .trim()
         })
     {
-        if target.eq_ignore_ascii_case("copilot") || target.eq_ignore_ascii_case("copilot cli") {
+        if rumi_core::protocol::valid_runner(target)
+            || rumi_core::protocol::device_agent_parts(target).is_some()
+        {
             return Ok(Some(CardCommand::Reassign {
-                runner: "copilot",
+                runner: target,
                 note: None,
             }));
         }
@@ -323,7 +322,9 @@ pub(crate) fn continue_request(
     record: &task::TaskRecord,
     text: Option<&str>,
 ) -> Result<ContinueRequest, String> {
-    let aide = task::runs_on_aide(record);
+    if record.has_retired_adapter() {
+        return Err(task::RETIRED_ADAPTER.into());
+    }
     let link = record
         .external_links
         .iter()
@@ -332,25 +333,17 @@ pub(crate) fn continue_request(
             let id = link.r#ref.trim();
             !id.is_empty()
                 && !id.contains(char::is_whitespace)
-                && match link.kind.as_str() {
-                    "llm" => link.open == format!("llm --resume {id}"),
-                    "aide" => !id.contains("://"),
-                    _ => false,
-                }
+                && link.kind == "llm"
+                && link.open == format!("llm --resume {id}")
         })
         .cloned();
     let text = text.unwrap_or("继续").trim();
     if text.is_empty() {
         return Err("继续文本不能为空".into());
     }
-    let (kind, session_id, open) = match (aide, link) {
-        _ if aide || !record.aide_execution_session.is_empty() => (
-            "aide".into(),
-            record.aide_execution_session.clone(),
-            String::new(),
-        ),
-        (_, Some(link)) => (link.kind, link.r#ref, link.open),
-        (_, None) => (THREAD_KIND.into(), String::new(), String::new()),
+    let (kind, session_id, open) = match link {
+        Some(link) => (link.kind, link.r#ref, link.open),
+        None => (THREAD_KIND.into(), String::new(), String::new()),
     };
     let mut text = text.to_string();
     crate::ledger::control::append_return_reference(&mut text, record);

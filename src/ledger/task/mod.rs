@@ -9,7 +9,6 @@
 //! 损坏文件只记错误日志，当作没有，不崩。
 //!
 //! 依赖方向：`ledger::task`（模型/持久化） <- `task_ops`（读取投影/请求编码） <-
-//! `agent::tools::task`（工具调用）；`aide::task_session` 仅消费任务会话上下文。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

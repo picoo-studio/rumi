@@ -436,7 +436,7 @@ mod tests {
         let data = temp_dir("ignore-non-pid");
         let runtime = data.join("runtime");
         std::fs::create_dir_all(&runtime).expect("创建 runtime");
-        std::fs::write(runtime.join("figma-export.json"), "[[1,2],[3,4]]").expect("写坏文件");
+        std::fs::write(runtime.join("remote-export.json"), "[[1,2],[3,4]]").expect("写坏文件");
         let rows = registrations(&data).expect("读取进程状态");
         assert!(rows.is_empty(), "非 pid 文件应被忽略");
         let _ = std::fs::remove_dir_all(&data);

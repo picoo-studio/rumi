@@ -164,7 +164,7 @@ pub(super) fn hist_line(h: &Hist) -> Option<Line> {
         } if matches!(phase, Phase::Done | Phase::Error) && !text.trim().is_empty() => {
             let text = turn.map_or(text.as_str(), |stats| stats.without_legacy_suffix(text));
             Some(Line {
-                from: format!("{runner}·copilot"),
+                from: format!("{runner}·assistant"),
                 text: text.to_string(),
             })
         }

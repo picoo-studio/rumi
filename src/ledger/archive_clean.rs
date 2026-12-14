@@ -62,9 +62,8 @@ fn last_phases(data: &Path) -> HashMap<String, String> {
         return out;
     };
     for line in text.lines() {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() > 4 {
-            out.insert(cols[1].to_string(), cols[4].to_string());
+        if let Some((id, phase)) = crate::agent::archive::job_log_id_and_phase(line) {
+            out.insert(id.to_string(), phase.to_string());
         }
     }
     out
@@ -407,4 +406,39 @@ pub fn date_of(ms: i64, tz: &str) -> String {
     let days = (ms / 60_000 + off).div_euclid(1440);
     let (y, m, d) = crate::integrations::cron::expr::civil_from_days(days);
     format!("{y:04}{m:02}{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_selection_reads_the_actual_phase_after_an_escaped_tab() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-archive-phases-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(log(&data)).unwrap();
+        let path = log(&data).join("jobs");
+        let rec = TaskRecord {
+            id: "card".into(),
+            status: TaskStatus::Done,
+            acceptance: vec!["核对结果".into()],
+            ..Default::default()
+        };
+        std::fs::write(
+            &path,
+            "1\tcard\towner\\\talias\taccepted\terror\tgoal\tresult\n",
+        )
+        .unwrap();
+        assert_eq!(eligible(&rec, &last_phases(&data)), Err("未验收"));
+
+        std::fs::write(
+            &path,
+            "2\tcard\towner\\\talias\trunner\taccepted\tgoal\tresult\n",
+        )
+        .unwrap();
+        assert_eq!(eligible(&rec, &last_phases(&data)), Ok(()));
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

@@ -4,14 +4,15 @@
 //! 切换失败留在原 hub 并说清原因，不静默降级到链上的下一跳。
 
 use super::*;
-use crate::integrations::tailscale::{self, PeerNode};
 use crate::client::device::{HubCandidate, DEFAULT_HUB_PORT};
+use crate::integrations::tailscale::{self, PeerNode};
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const USAGE: &str = "用法 /hub（列候选）或 /hub <host[:port]>（切过去）";
+const NO_CURRENT_HUB: &str = "还没连上 hub，读不到候选";
 
 /// 一跳的 TCP connect 超时：只判端口通不通，300–500ms 之间。
 const PEEK_TIMEOUT: Duration = Duration::from_millis(400);
@@ -66,47 +67,53 @@ impl HubPeek {
     }
 }
 
-/// `/hub` 无参：当前（链首）→ 已配置（prefer-hub.json 的 fallback）→ 仅发现（Tailscale 在线且不在链上）。
+/// `/hub` 无参：当前连接与链首 → 已配置 fallback → Tailscale 发现。
 /// 可达性读的是上一轮后台探测的缓存；本次 `/hub` 之后再去刷新，主循环不等。
 pub(super) fn report(ui: &UiState) -> String {
-    let Some(current) = ui.hub_chain.first() else {
-        return "还没连上 hub，读不到候选".into();
-    };
     let peek = ui
         .hub_peek
         .lock()
         .map(|peek| peek.clone())
         .unwrap_or_default();
-    let mut pending = false;
-    let mut lines = Vec::new();
-    let current_status = chain_reach(&peek, current);
-    pending |= current_status.is_none();
+    let mut pending = peek.nodes.is_none();
+    let mut lines = vec!["## Hub 状态\n\n### 当前 Hub".to_string()];
+    let current = connected_candidate(ui);
+    if let Some(current) = current {
+        lines.push(format!("- 已连接：{}", candidate_status(&peek, current)));
+    } else if ui.hub_chain.is_empty() {
+        lines.push(format!("- {NO_CURRENT_HUB}"));
+    } else {
+        lines.push("- 尚未连接 Hub".into());
+    }
+    if let Some(head) = ui.hub_chain.first().filter(|head| Some(*head) != current) {
+        lines.push(format!("- 候选链首：{}", candidate_status(&peek, head)));
+    }
+    pending |= ui
+        .hub_chain
+        .iter()
+        .any(|candidate| chain_reach(&peek, candidate).is_none());
+    lines.push(format!("- 候选链：{} 跳", ui.hub_chain.len()));
+    if ui.hub_explicit {
+        lines.push("- 显式 `--host` 启动：不读写 `prefer-hub.json`".into());
+    }
     lines.push(format!(
-        "当前 hub {}{}· 候选链 {} 跳，/hub <host[:port]> 切过去",
-        current.label(),
-        paren(current_status, &current.token),
-        ui.hub_chain.len()
-    ));
-    lines.push(format!(
-        "已配置（prefer-hub.json 的 fallback {} 跳）：",
-        ui.hub_chain.len() - 1
+        "\n### 已配置 fallback（{} 跳）",
+        ui.hub_chain.len().saturating_sub(1)
     ));
     for (index, candidate) in ui.hub_chain.iter().enumerate().skip(1) {
-        let status = chain_reach(&peek, candidate);
-        pending |= status.is_none();
         lines.push(format!(
-            "· 候选 {index} {}{}",
-            candidate.label(),
-            paren(status, &candidate.token)
+            "- 候选 {index}：{}",
+            candidate_status(&peek, candidate)
         ));
     }
-    if ui.hub_chain.len() == 1 {
-        lines.push("· 没有 fallback：prefer-hub.json 里没有配置别的地址".into());
+    if ui.hub_chain.len() <= 1 {
+        lines.push("- 没有 fallback 候选".into());
     }
+    lines.push("\n### Tailscale 发现".into());
     match &peek.nodes {
         Some(Ok(nodes)) => {
             lines.push(format!(
-                "仅发现（Tailscale 在线、不在候选链，端口 {DEFAULT_HUB_PORT}）："
+                "仅列不在候选链的在线节点（探测端口 `{DEFAULT_HUB_PORT}`）。"
             ));
             let mut found = 0;
             for node in nodes
@@ -119,30 +126,46 @@ pub(super) fn report(ui: &UiState) -> String {
                 lines.push(line);
             }
             if found == 0 {
-                lines.push("· 没有发现未在候选链上的 Tailscale 在线节点".into());
+                lines.push("- 没有发现未在候选链上的 Tailscale 在线节点".into());
             }
         }
-        // tailscale 不可用：只剩两段，降级说明放末行。
-        Some(Err(_)) => {}
-        None => {
-            pending = true;
-            lines.push("仅发现（Tailscale 状态读取中，下一次 /hub 显示）：".into());
+        Some(Err(why)) => {
+            lines.push(format!("- Tailscale 不可用：{}", short(why)));
         }
+        None => lines.push("- 尚无 Tailscale 快照".into()),
     }
-    if ui.hub_explicit {
-        lines.push("· 显式 --host 启动：不读写 prefer-hub.json".into());
-    }
-    if pending {
-        lines.push("· 可达性探测在后台跑，下一次 /hub 显示结果".into());
-    }
+    lines.push("\n### 探测与状态口径".into());
     lines.push(
-        "· 状态只判端口：在线＝端口通，离线＝连不上或超时，口令未验＝链上无该跳口令；端口通不等于过鉴权"
+        match (peek.running, pending) {
+            (true, true) => "- 后台探测进行中，尚有结果未返回。",
+            (true, false) => "- 后台探测进行中，当前显示上次结果。",
+            (false, true) => "- 尚有探测结果未返回；本次查看会发起后台探测。",
+            (false, false) => "- 当前显示上次探测结果；本次查看会在后台刷新。",
+        }
+        .into(),
+    );
+    lines.push("- 再运行 `/hub` 查看更新；没有结果时不判在线或离线。".into());
+    lines.push("- **在线**：TCP 端口通。**离线**：端口连不上或超时。端口通不等于鉴权通过。".into());
+    lines.push("- **口令未验**：端口通，但该候选未配置口令。仅发现的节点未验证为 Hub。".into());
+    lines.push(
+        "\n## Hub 用法\n\n\
+         - `/hub`：查看当前 Hub、候选链及探测结果。\n\
+         - `/hub <host[:port]>`：切换 Hub；IPv6 指定端口时用 `[addr]:port`。"
             .into(),
     );
-    if let Some(Err(why)) = &peek.nodes {
-        lines.push(format!("· tailscale 不可用，仅列已配置：{}", short(why)));
-    }
     lines.join("\n")
+}
+
+fn candidate_status(peek: &HubPeek, candidate: &HubCandidate) -> String {
+    format!(
+        "`{}`{}",
+        candidate.label(),
+        paren(chain_reach(peek, candidate), &candidate.token)
+    )
+}
+
+fn connected_candidate(ui: &UiState) -> Option<&HubCandidate> {
+    ui.hub_connected_index.and_then(|i| ui.hub_chain.get(i))
 }
 
 /// 链上一跳的三档状态：连不上是事实先报离线；端口通但链上没口令只报「口令未验」。
@@ -179,15 +202,17 @@ fn discovered_line(node: &PeerNode, peek: &HubPeek) -> (String, bool) {
         .unwrap_or_else(|| name.clone());
     let port = DEFAULT_HUB_PORT;
     let label = if name == host {
-        format!("{host}:{port}")
+        format!("`{host}:{port}`")
     } else {
-        format!("{name} {host}:{port}")
+        format!("{name} `{host}:{port}`")
     };
-    match peek.reach_of(&host, port) {
-        Some(true) => (format!("· {label}（在线·未验证）"), true),
-        Some(false) => (format!("· {label}（离线·未验证）"), true),
-        None => (format!("· {label}（未验证）"), false),
-    }
+    let reach = peek.reach_of(&host, port);
+    let status = match reach {
+        Some(true) => "在线·未验证",
+        Some(false) => "离线·未验证",
+        None => "未验证",
+    };
+    (format!("- {label}（{status}）"), reach.is_some())
 }
 
 /// 降级说明只带首行与有限字数：tailscale 的报错带着整段 stderr，不能铺满屏幕。
@@ -298,13 +323,13 @@ fn has_token(token: &str) -> &'static str {
 pub(super) fn command(ui: &mut UiState, arg: &str) {
     if arg.trim().is_empty() {
         let text = report(ui);
-        ui.toast = match ui.hub_chain.first() {
+        ui.toast = match connected_candidate(ui).or_else(|| ui.hub_chain.first()) {
             Some(current) => format!(
                 "当前 {}，候选 {} 个（明细见上）",
                 current.label(),
                 ui.hub_chain.len()
             ),
-            None => text.clone(),
+            None => NO_CURRENT_HUB.into(),
         };
         say(ui, text);
         // 本次只显示上一轮的缓存：tailscale 拉取与端口探测都在后台，下一次 `/hub` 才看到新结果。
@@ -545,6 +570,7 @@ mod tests {
             candidate("mac", 8787, "secret-main"),
             candidate("10.0.0.9", 8788, ""),
         ];
+        ui.hub_connected_index = Some(0);
         ui.hub_peek = peek_cache(
             &[
                 ("mac", 8787, true),
@@ -558,33 +584,39 @@ mod tests {
             ])),
         );
         let text = report(&ui);
-        assert!(text.contains("当前 hub mac:8787（口令有·在线）"), "{text}");
         assert!(
-            text.contains("已配置（prefer-hub.json 的 fallback 1 跳）"),
+            text.contains("### 当前 Hub\n- 已连接：`mac:8787`（口令有·在线）"),
+            "{text}"
+        );
+        assert!(text.contains("### 已配置 fallback（1 跳）"), "{text}");
+        assert!(
+            text.contains("- 候选 1：`10.0.0.9:8788`（口令无·离线）"),
+            "{text}"
+        );
+        assert!(text.contains("### Tailscale 发现"), "{text}");
+        assert!(
+            text.contains("- mini `100.64.0.6:8787`（在线·未验证）"),
             "{text}"
         );
         assert!(
-            text.contains("· 候选 1 10.0.0.9:8788（口令无·离线）"),
-            "{text}"
-        );
-        assert!(
-            text.contains("仅发现（Tailscale 在线、不在候选链，端口 8787）"),
-            "{text}"
-        );
-        assert!(
-            text.contains("· mini 100.64.0.6:8787（在线·未验证）"),
-            "{text}"
-        );
-        assert!(
-            !text.lines().any(|line| line.starts_with("· mac")),
+            !text.lines().any(|line| line.starts_with("- mac")),
             "链上已有的节点不重复进仅发现：{text}"
         );
         assert!(
-            !text.lines().any(|line| line.starts_with("· off")),
+            !text.lines().any(|line| line.starts_with("- off")),
             "离线节点不进仅发现：{text}"
         );
         assert!(!text.contains("secret"), "不该回显口令：{text}");
         assert!(!text.contains("可用"), "端口通也不写「可用」：{text}");
+
+        ui.hub_connected_index = Some(1);
+        let text = report(&ui);
+        assert!(
+            text.contains(
+                "### 当前 Hub\n- 已连接：`10.0.0.9:8788`（口令无·离线）\n- 候选链首：`mac:8787`"
+            ),
+            "{text}"
+        );
     }
 
     /// 端口通但链上没该跳口令只报「口令未验」，不报在线。
@@ -594,7 +626,11 @@ mod tests {
         ui.hub_chain = vec![candidate("127.0.0.1", 8787, "")];
         ui.hub_peek = peek_cache(&[("127.0.0.1", 8787, true)], Some(Ok(Vec::new())));
         let text = report(&ui);
-        assert!(text.contains("127.0.0.1:8787（口令无·口令未验）"), "{text}");
+        assert!(
+            text.contains("`127.0.0.1:8787`（口令无·口令未验）"),
+            "{text}"
+        );
+        assert!(text.contains("没有发现未在候选链上的 Tailscale 在线节点"));
     }
 
     /// 节点名与设备名对不上时回退 DNSName（去结尾点）：不留空、不写「—」。
@@ -617,7 +653,7 @@ mod tests {
         assert!(!text.contains("仅发现 :"), "名字不留空：{text}");
     }
 
-    /// tailscale 不可用：当前与已配置照常，末行给降级说明。
+    /// Tailscale 不可用不影响候选链，原因留在发现区。
     #[test]
     fn report_degrades_when_tailscale_unavailable() {
         let mut ui = super::state::bare("tester");
@@ -629,16 +665,11 @@ mod tests {
             )),
         );
         let text = report(&ui);
-        assert!(
-            text.contains("当前 hub 10.0.0.1:8787（口令有·在线）"),
-            "{text}"
-        );
+        assert!(text.contains("`10.0.0.1:8787`（口令有·在线）"), "{text}");
         assert!(text.contains("已配置"), "{text}");
-        assert!(!text.contains("仅发现"), "降级时不列仅发现：{text}");
-        let last = text.lines().last().expect("至少一行");
         assert!(
-            last.contains("tailscale 不可用，仅列已配置"),
-            "末行是降级说明：{text}"
+            text.contains("### Tailscale 发现\n- Tailscale 不可用：执行 tailscale status 失败"),
+            "{text}"
         );
     }
 
@@ -656,7 +687,7 @@ mod tests {
             Some(Ok(Vec::new())),
         );
         let text = report(&ui);
-        assert!(text.contains("192.0.2.1:8787（口令有·离线）"), "{text}");
+        assert!(text.contains("`192.0.2.1:8787`（口令有·离线）"), "{text}");
     }
 
     /// 主循环口子只读缓存：200 台节点 + 3 跳的渲染不透支 50ms 预算。
@@ -719,9 +750,12 @@ mod tests {
         ui.hub_explicit = true;
         let text = report(&ui);
         assert!(text.contains("没有 fallback"), "{text}");
-        assert!(text.contains("显式 --host"), "{text}");
-        assert!(text.contains("仅发现"), "还没探过也留三段：{text}");
-        assert!(text.contains("状态读取中"), "{text}");
+        assert!(text.contains("显式 `--host`"), "{text}");
+        assert!(
+            text.contains("### Tailscale 发现\n- 尚无 Tailscale 快照"),
+            "{text}"
+        );
+        assert!(text.contains("尚有探测结果未返回"), "{text}");
     }
 
     /// 用法：host、host:port、[v6]:port 三种写法；别的就地报错。
@@ -839,6 +873,7 @@ mod tests {
         assert!(ui.hub_switch.is_none());
         assert_eq!(ui.bubbles.len(), 1, "回执落一条系统气泡");
         assert!(ui.bubbles[0].text.contains("10.0.0.1:8787"));
+        assert!(ui.bubbles[0].text.contains("后台探测进行中"));
         assert!(!ui.toast.contains("secret"));
     }
 

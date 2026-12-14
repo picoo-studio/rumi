@@ -1,4 +1,4 @@
-//! 工具权限。copilot 每次要跑工具都会来问（`permission.request` /
+//! 工具权限。执行端每次要跑工具都会来问（`permission.request` /
 //! `permission.requested`），这里决定放行还是拒绝。
 //!
 //! 白名单优先读 `{data}/rumi.config.json` 的 `permissions` 节，没有这一节才读
@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub const FILE_NAME: &str = "permissions.json";
 const TOOL_ROOTS_SECTION: &str = "tool_roots";
@@ -28,16 +28,6 @@ const MAX_BYTES: u64 = 64 * 1024;
 const MAX_RULES: usize = 64;
 const MAX_RULE_CHARS: usize = 128;
 const MAX_STARS: usize = 8;
-const LEGACY_AIDE_MCP_TOOLS: [&str; 8] = [
-    "list_aide_sessions",
-    "get_aide_session",
-    "create_aide_session",
-    "send_aide_message",
-    "answer_aide_question",
-    "stop_aide_session",
-    "watch_aide_session",
-    "unwatch_aide_session",
-];
 
 /// 判据随 lane 分档：任务 lane 与会话 lane 都先过黑名单（与本轮之前一字不差）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +56,7 @@ impl Lane {
     }
 }
 
-/// 某次工具调用是否放行。自定义工具可以只问名字；copilot 批准路径用 [`reply`]。
+/// 某次工具调用是否放行。自定义工具可以只问名字；执行端批准路径用 [`reply`]。
 pub trait PermissionPolicy {
     fn allow(&self, tool: &str) -> bool;
 }
@@ -141,9 +131,7 @@ fn default_for_lane(lane: Lane) -> Policy {
 /// 给人或日志看的当前策略，一行中文。
 pub fn describe(policy: &Policy) -> String {
     match policy {
-        Policy::AllowAll => {
-            "不限制工具名称；硬拒规则仍生效".into()
-        }
+        Policy::AllowAll => "不限制工具名称；硬拒规则仍生效".into(),
         Policy::AllowList { patterns, .. } if patterns.is_empty() => {
             "permissions.json 允许名单是空的，工具调用全部拒绝".into()
         }
@@ -295,7 +283,7 @@ fn load_file(path: &Path, lane: Lane) -> Policy {
     }
 }
 
-/// 一次批准答复。`result` 原样回给 copilot；`denial` 有字时房间和任务要报这句中文。
+/// 一次批准答复。`result` 原样回给执行端；`denial` 有字时房间和任务要报这句中文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub result: Value,
@@ -332,36 +320,12 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
 }
 
 fn hard_denial(request: &Value) -> Option<String> {
-    if let Some(message) = legacy_aide_mcp_denial(request) {
-        return Some(message);
-    }
     for command in shell_commands(request) {
         if let Some(message) = shell_denial(&command, 0) {
             return Some(message);
         }
     }
     None
-}
-
-pub(crate) fn legacy_aide_mcp_tool(name: &str) -> Option<&'static str> {
-    let normalized = normalize(name).replace("__", "-").replace('/', "-");
-    LEGACY_AIDE_MCP_TOOLS
-        .iter()
-        .copied()
-        .find(|tool| normalized == *tool || normalized.ends_with(&format!("-{tool}")))
-}
-
-fn legacy_aide_mcp_denial(request: &Value) -> Option<String> {
-    let legacy = request_objects(request).iter().find_map(|entry| {
-        let map = entry.as_object()?;
-        ["toolName", "tool", "mcpToolName"]
-            .iter()
-            .filter_map(|key| field(map, key))
-            .find_map(legacy_aide_mcp_tool)
-    })?;
-    Some(format!(
-        "已拒绝 MCP 工具 {legacy}：AIDE 会话由专用通道处理，请勿从模型侧直接操作"
-    ))
 }
 
 fn shell_denial(command: &str, depth: usize) -> Option<String> {
@@ -396,7 +360,10 @@ fn shell_denial(command: &str, depth: usize) -> Option<String> {
 fn command_denial(tokens: &[String]) -> Option<String> {
     use crate::cli::{entry_command, EntryCommand};
 
-    if tokens.first().is_some_and(|token| command_name(token) == "rumi") {
+    if tokens
+        .first()
+        .is_some_and(|token| command_name(token) == "rumi")
+    {
         if let Some(index) = first_rumi_subcommand(tokens) {
             match entry_command(&tokens[index]) {
                 Some(EntryCommand::Channel) => {
@@ -1006,13 +973,11 @@ mod tests {
     fn operator_channel_cannot_be_called_from_task_cli_or_model_shell() {
         let args = ["channel".to_string(), "cron".to_string()];
         assert!(task_cli_denial(&args).unwrap().contains("仅供人工"));
-        let request = json!({"toolName":"shell", "arguments":{"command":"rumi channel aide"}});
-        assert!(
-            reply(&Policy::AllowAll, &request)
-                .denial
-                .unwrap()
-                .contains("仅供人工")
-        );
+        let request = json!({"toolName":"shell", "arguments":{"command":"rumi channel cron"}});
+        assert!(reply(&Policy::AllowAll, &request)
+            .denial
+            .unwrap()
+            .contains("仅供人工"));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1145,16 +1110,23 @@ mod tests {
     #[test]
     fn cli_dispatch_and_permission_checks_share_command_classification() {
         for command in ["rumi prefs", "rumi worktree --help", "rumi service status"] {
-            assert!(reply(&Policy::AllowAll, &shell_request(command)).denial.is_none(), "{command}");
+            assert!(
+                reply(&Policy::AllowAll, &shell_request(command))
+                    .denial
+                    .is_none(),
+                "{command}"
+            );
         }
         for (command, reason) in [
             ("rumi --data /tmp", "不得拉起 TUI"),
-            ("rumi channel aide", "仅供人工通道维护"),
+            ("rumi channel cron", "仅供人工通道维护"),
             ("rumi config migrate", "仅供人工配置维护"),
             ("rumi notify test", "仅供人工通知维护"),
             ("rumi __reload-hub", "禁止本地 hub 重启"),
         ] {
-            let denial = reply(&Policy::AllowAll, &shell_request(command)).denial.unwrap();
+            let denial = reply(&Policy::AllowAll, &shell_request(command))
+                .denial
+                .unwrap();
             assert!(denial.contains(reason), "{command}: {denial}");
         }
     }

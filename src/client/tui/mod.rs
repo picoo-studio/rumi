@@ -159,6 +159,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_update: false,
         want_reconnect: false,
         hub_chain: Vec::new(),
+        hub_connected_index: None,
         hub_explicit: opts.host_explicit,
         hub_switch: None,
         hub_peek: Default::default(),
@@ -557,7 +558,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     );
                 }
                 match result {
-                    Ok((read, write, welcome)) => {
+                    Ok(((read, write, welcome), connected_index)) => {
                         let switch_toast = match switching {
                             Some(switch) => {
                                 // 断了旧连接（旧 net_loop 见 sender 关上即退出）、清了旧缓存，
@@ -569,6 +570,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             }
                             None => None,
                         };
+                        ui.hub_connected_index = Some(connected_index);
                         let again = recon_fails > 0;
                         ui.conn_error = None;
                         apply_server(&mut ui, welcome);
@@ -591,7 +593,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            CopilotLoc {
+                            RunnerLoc {
                                 bin: &bin,
                                 cwd: &cwd,
                             },
@@ -607,7 +609,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            CopilotLoc {
+                            RunnerLoc {
                                 bin: &bin,
                                 cwd: &cwd,
                             },
@@ -891,6 +893,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 });
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
+                ui.hub_connected_index = None;
                 ui.rumination.disconnected();
                 if !ui.want_restart {
                     let up_for = up_at.take().map(|t| t.elapsed());
@@ -948,7 +951,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         &mut queue,
                         net_tx.as_ref(),
                         &tx,
-                        CopilotLoc {
+                        RunnerLoc {
                             bin: &bin,
                             cwd: &cwd,
                         },
@@ -966,7 +969,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     &mut queue,
                     net_tx.as_ref(),
                     &tx,
-                    CopilotLoc {
+                    RunnerLoc {
                         bin: &bin,
                         cwd: &cwd,
                     },

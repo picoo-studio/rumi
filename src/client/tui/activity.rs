@@ -543,7 +543,7 @@ mod tests {
     use rumi_core::protocol::{ExecutionState, TaskPoolDevice, TaskPoolSlot};
 
     const SEATS: [(&str, &str); 3] = [
-        ("copilot", "briefguodeMac-Studio"),
+        ("archive-agent", "briefguodeMac-Studio"),
         ("mac", "briefguodeMac-Studio"),
         ("smc", "SMC20502"),
     ];
@@ -571,9 +571,9 @@ mod tests {
     /// 同机双 agent：名字各归各位，槽位占用跟着身份走。
     #[test]
     fn same_machine_agents_keep_their_own_name_and_slots() {
-        let copilot = device(
+        let archive_agent = device(
             "briefguodeMac-Studio",
-            "copilot/briefguodeMac-Studio",
+            "archive-agent/briefguodeMac-Studio",
             true,
             &[true, false],
         );
@@ -584,9 +584,9 @@ mod tests {
             &[false, false],
         );
         assert_eq!(
-            cells(&[copilot, mac]),
+            cells(&[archive_agent, mac]),
             vec![
-                ("copilot".to_string(), true, vec![true, false]),
+                ("archive-agent".to_string(), true, vec![true, false]),
                 ("mac".to_string(), true, vec![false, false]),
             ]
         );
@@ -598,7 +598,7 @@ mod tests {
         let base = vec![
             device(
                 "briefguodeMac-Studio",
-                "copilot/briefguodeMac-Studio",
+                "archive-agent/briefguodeMac-Studio",
                 true,
                 &[true, false],
             ),
@@ -611,7 +611,7 @@ mod tests {
             device("SMC20502", "smc/SMC20502", true, &[false]),
         ];
         let expected = vec![
-            ("copilot".to_string(), true, vec![true, false]),
+            ("archive-agent".to_string(), true, vec![true, false]),
             ("mac".to_string(), true, vec![false, true]),
             ("smc".to_string(), true, vec![false]),
         ];
@@ -637,7 +637,7 @@ mod tests {
         let legacy = device("briefguodeMac-Studio", "", true, &[true]);
         assert_eq!(
             pool_device_cells(&[legacy], SEATS.into_iter()),
-            vec![("copilot".to_string(), true, vec![true])]
+            vec![("archive-agent".to_string(), true, vec![true])]
         );
     }
 }

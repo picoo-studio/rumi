@@ -182,12 +182,6 @@ struct TaskArgs {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
-    document_paths: Option<Vec<String>>,
-    #[serde(default)]
     choice: Option<String>,
     #[serde(default)]
     question_id: Option<String>,
@@ -260,7 +254,6 @@ impl Tool for Task {
                 "dispatch":{
                     "type":"object","additionalProperties":false,"required":["input","output"],
                     "properties":{
-                        "executor":{"type":"string","enum":["aide"]},
                         "input":{"type":"object","additionalProperties":false,"required":["reference","version"],
                             "properties":{"reference":{"type":"string"},"version":{"type":"string"}}},
                         "output":{"type":"object","additionalProperties":false,"required":["reference","subject"],
@@ -405,14 +398,8 @@ enum PreparedTask {
 
 enum TaskReply {
     Forward,
-    Create {
-        executor_hint: Option<String>,
-        await_result: bool,
-    },
-    Reassign {
-        task_id: String,
-        runner: String,
-    },
+    Create { await_result: bool },
+    Reassign { task_id: String, runner: String },
 }
 
 impl TaskReply {
@@ -425,13 +412,9 @@ impl TaskReply {
         }
     }
 
-    fn finish(self, mut value: Value) -> Value {
+    fn finish(self, value: Value) -> Value {
         match self {
-            Self::Forward => value,
-            Self::Create { executor_hint, .. } => {
-                note_executor_prefix(&mut value, executor_hint);
-                value
-            }
+            Self::Forward | Self::Create { .. } => value,
             Self::Reassign { task_id, runner } => json!({
                 "task_id": task_id,
                 "phase": "reassign",
@@ -465,21 +448,13 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let acceptance = require_create_acceptance(&args)?;
             let dispatch = require_dispatch(&args)?;
             let runner = resolve_assignee_bot(&args)?;
-            if runner.eq_ignore_ascii_case("aide")
-                && dispatch.executor != Some(rumi_core::protocol::TaskExecutor::Aide)
-            {
-                return Err("新 AIDE 任务须设 dispatch.executor=aide；回复已有 AIDE 会话走人工原会话入口。本次未建卡".into());
-            }
-            let executor_hint = executor_prefix_hint(&text);
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
                     text,
                     runner,
                     to: args.to.filter(|to| !to.trim().is_empty()),
-                    priority: args
-                        .priority
-                        .unwrap_or(crate::ledger::task::AUTO_PRIORITY),
+                    priority: args.priority.unwrap_or(crate::ledger::task::AUTO_PRIORITY),
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
@@ -487,7 +462,6 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                     dispatch: Some(dispatch),
                 },
                 TaskReply::Create {
-                    executor_hint,
                     await_result: args.await_result,
                 },
             ))
@@ -630,50 +604,6 @@ fn require_task_id(args: &TaskArgs) -> Result<&str, String> {
     Ok(id)
 }
 
-/// 标题执行器前缀的七类取值，顺序与 `R-执行器职责` §二 表格一致，改这里就够。
-const EXECUTOR_PREFIXES: [&str; 7] = [
-    "用户",
-    "Rumi TUI",
-    "Rumi runner",
-    "AIDE",
-    "cron",
-    "Chrome 脚本",
-    "DWS",
-];
-
-/// 标题前缀只提示、不拦：缺前缀建议补 `[Rumi runner]`，前缀不在七类就说可选值。
-fn executor_prefix_hint(text: &str) -> Option<String> {
-    let title = crate::clip_head(crate::first_line(text), 200);
-    if title.is_empty() {
-        return None;
-    }
-    let missing = || prompt::missing_executor_prefix(&title);
-    let Some(rest) = title.strip_prefix('[') else {
-        return Some(missing());
-    };
-    let Some((name, _)) = rest.split_once(']') else {
-        return Some(missing());
-    };
-    let name = name.trim();
-    if name.is_empty() {
-        return Some(missing());
-    }
-    if EXECUTOR_PREFIXES
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(name))
-    {
-        return None;
-    }
-    Some(prompt::unknown_executor_prefix(name, &EXECUTOR_PREFIXES))
-}
-
-fn note_executor_prefix(out: &mut Value, hint: Option<String>) {
-    let (Some(hint), Some(map)) = (hint, out.as_object_mut()) else {
-        return;
-    };
-    map.insert("executor_hint".into(), json!(hint));
-}
-
 fn require_create_text(args: &TaskArgs) -> Result<String, String> {
     let text = args
         .text
@@ -716,8 +646,10 @@ fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
     if raw.is_empty() {
         return Err("create 缺 assignee_bot：请显式指定执行器；本次未建卡".into());
     }
-    if !rumi_core::protocol::valid_runner(&raw) {
-        return Err("assignee_bot 非法（需 1-24 字符，不能含空白或 /）".into());
+    if !(rumi_core::protocol::valid_runner(&raw)
+        || rumi_core::protocol::is_device_agent_target(&raw))
+    {
+        return Err("assignee_bot 非法（需执行器名称或 owner/device/agent 格式的设备目标）".into());
     }
     Ok(raw)
 }
@@ -886,7 +818,6 @@ fn list_tasks(
             .collect(),
         None => crate::ledger::task::list_open(data),
     };
-    records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(limit) = limit {
         records.truncate(limit.max(1));
     }
@@ -983,11 +914,11 @@ fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
             "updated_ms": record.updated_ms
         }
     });
-    if let Some(targets) = record
-        .dispatch_spec
-        .as_ref()
-        .and_then(|spec| crate::ledger::task::ledger_targets(&spec.output.reference).ok().flatten())
-    {
+    if let Some(targets) = record.dispatch_spec.as_ref().and_then(|spec| {
+        crate::ledger::task::ledger_targets(&spec.output.reference)
+            .ok()
+            .flatten()
+    }) {
         let mut targets: Vec<_> = targets.into_iter().collect();
         targets.sort_unstable();
         reply["task"]["ledger_targets"] = json!(targets);
@@ -1281,27 +1212,6 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("link 需要 kind")?;
-    if kind.eq_ignore_ascii_case("aide") {
-        let session_id = [args.session_id.as_deref(), args.reference.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|value| !value.is_empty())
-            .ok_or("link kind=aide 需要 session_id（或 reference）")?;
-        let session = crate::integrations::aide::AideSession {
-            session_id: session_id.to_string(),
-            conclusion: args.conclusion.clone().unwrap_or_default(),
-            document_paths: args.document_paths.clone().unwrap_or_default(),
-        };
-        crate::ledger::task::bind_aide(data, id, &[session])
-            .map_err(|error| error.to_string())?;
-        return Ok(json!({
-            "phase":"linked",
-            "task_id": id,
-            "kind":"aide",
-            "reference": session_id
-        }));
-    }
     let reference = args
         .reference
         .as_deref()
@@ -1376,9 +1286,7 @@ fn ensure_answer_owner(data: &Path, task_id: &str, from: &str) -> Result<(), Str
     let owner = crate::ledger::task::load(data, task_id)
         .map(|record| record.source.from)
         .unwrap_or_default();
-    if !owner.trim().is_empty()
-        && !crate::ledger::control::same_requester_identity(&owner, from)
-    {
+    if !owner.trim().is_empty() && !crate::ledger::control::same_requester_identity(&owner, from) {
         return Err("只能由原任务提出人回答".into());
     }
     Ok(())
@@ -1768,7 +1676,7 @@ mod tests {
         let mut create = json!({
             "action": "create",
             "text": "整理文件",
-            "assignee_bot": "copilot",
+            "assignee_bot": "workerone",
             "acceptance": ["reports/orders.csv 首行是 id,name"],
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
@@ -1812,7 +1720,7 @@ mod tests {
         let args = json!({
             "action": "create",
             "text": title,
-            "assignee_bot": "copilot",
+            "assignee_bot": "workerone",
             "acceptance": ["reports/orders.csv 首行是 id,name"],
             "dispatch": {
                 "input": {"reference": "fixtures/orders.csv", "version": "v2"},
@@ -1834,18 +1742,6 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
-    #[test]
-    fn executor_hint_uses_title_and_omits_known_prefixes() {
-        assert_eq!(
-            executor_prefix_hint("写一张卡\n[cron] 正文").as_deref(),
-            Some("建议标题加执行器前缀：[Rumi runner] 写一张卡")
-        );
-        assert!(executor_prefix_hint("[rumi tui] 写一张卡").is_none());
-        assert!(executor_prefix_hint("[unknown] 写一张卡")
-            .unwrap()
-            .starts_with("未知执行器 unknown"));
-    }
-
     fn temp_data(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-task-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1862,7 +1758,7 @@ mod tests {
         let history = "历史\n".repeat(6000);
         let record = TaskRecord {
             id: "show-summary".into(),
-            runner: "copilot".into(),
+            runner: "workerone".into(),
             jobs: vec!["job-summary".into()],
             last_reassign: Some(crate::ledger::task::ReassignReceipt {
                 runner: "mac".into(),
@@ -1891,7 +1787,7 @@ mod tests {
         let reply = execute(&data, &json!({"action":"show", "task_id":record.id}), None).unwrap();
         assert!(reply.to_string().len() <= SHOW_MAX_BYTES);
         assert_eq!(reply["phase"], "shown");
-        assert_eq!(reply["task"]["runner"], "copilot");
+        assert_eq!(reply["task"]["runner"], "workerone");
         assert_eq!(reply["task"]["latest_job_id"], "job-summary");
         assert_eq!(
             reply["task"]["last_reassign"]["error"],
@@ -2000,21 +1896,21 @@ mod tests {
             panic!("未显式指定执行器，不应建卡");
         };
         assert!(error.contains("缺 assignee_bot"));
-        args["assignee_bot"] = json!("copilot");
+        args["assignee_bot"] = json!("workerone");
         assert!(matches!(
             prepare(&data, &args, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _))
-                if runner == "copilot"
+                if runner == "workerone"
         ));
         std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
-    fn aide_assignment_does_not_fall_back_to_a_local_model() {
-        let data = temp_data("missing-aide-executor");
+    fn dispatch_adapter_does_not_depend_on_assignee_name() {
+        let data = temp_data("explicit-dispatch-adapter");
         let mut args = json!({
             "action": "create",
-            "assignee_bot": "aide",
+            "assignee_bot": "test-executor",
             "text": "生成任务书",
             "acceptance": ["task.md 包含交付物清单"],
             "dispatch": {
@@ -2022,17 +1918,16 @@ mod tests {
                 "output": {"reference": "task.md", "subject": "交付物清单"}
             }
         });
-        let Err(error) = prepare(&data, &args, None) else {
-            panic!("仅填 aide 名称不应派到本地模型");
-        };
-        assert!(error.contains("dispatch.executor=aide"));
-        assert!(crate::ledger::task::list(&data).is_empty());
-        args["dispatch"]["executor"] = json!("aide");
         assert!(matches!(
             prepare(&data, &args, None),
             Ok(PreparedTask::Mutate(TaskToolRequest::Create { dispatch: Some(spec), .. }, _))
-                if spec.executor == Some(rumi_core::protocol::TaskExecutor::Aide)
+                if spec.executor.is_none()
         ));
+        args["dispatch"]["executor"] = json!("retired-v1");
+        assert_eq!(
+            prepare(&data, &args, None).err().as_deref(),
+            Some(crate::ledger::task::RETIRED_ADAPTER)
+        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -2294,10 +2189,7 @@ mod tests {
             "legacy-initial"
         );
         assert!(created_dispatch_id(&json!({"task_id": id})).is_err());
-        let reply = TaskReply::Create {
-            executor_hint: None,
-            await_result: true,
-        };
+        let reply = TaskReply::Create { await_result: true };
         assert_eq!(reply.awaited_task_id(&created), Some(id));
         assert!(reply
             .awaited_task_id(&json!({"phase": "reused", "task_id": id}))
@@ -2441,7 +2333,7 @@ mod tests {
     #[test]
     fn control_from_prefers_agent_runner_from_task_ctx() {
         let data = temp_data("control-from-task-ctx");
-        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "t1", "smc", "workerone");
         write_task(&data, "ctx1", "smc", "rumi");
         let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 runner");
         assert_eq!(from, "rumi");
@@ -2450,7 +2342,7 @@ mod tests {
     #[test]
     fn control_from_unwraps_device_target_runner() {
         let data = temp_data("control-from-device-target");
-        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "t1", "smc", "workerone");
         write_task(&data, "ctx1", "smc", "smc/MBP/rumi");
         let from = resolve_control_from(&data, "t1", None, Some("ctx1")).expect("应取 agent 名");
         assert_eq!(from, "rumi");
@@ -2459,7 +2351,7 @@ mod tests {
     #[test]
     fn control_from_keeps_explicit_from() {
         let data = temp_data("control-from-explicit");
-        write_task(&data, "t1", "smc", "copilot");
+        write_task(&data, "t1", "smc", "workerone");
         write_task(&data, "ctx1", "smc", "rumi");
         let from = resolve_control_from(&data, "t1", Some("operator".into()), Some("ctx1"))
             .expect("显式 from 应优先");

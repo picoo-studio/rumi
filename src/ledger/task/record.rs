@@ -4,6 +4,9 @@ use super::*;
 use crate::ledger;
 
 /// Shown when a task's assignee is an archived / deleted bot and work cannot start.
+pub const RETIRED_ADAPTER: &str =
+    "旧版执行适配器已退出，未启动任务；请用独立执行器新建任务，原回执保留";
+
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
 pub(super) const VERIFY_MISSING_REASON: &str = "验收依据未逐条回报，不能标记完成";
 pub(super) const VERIFY_ESCALATE_THRESHOLD: u32 = 2;
@@ -183,45 +186,6 @@ pub fn infer_priority(text: &str) -> i32 {
     PriorityTier::P1.scheduler_value()
 }
 
-fn aide_session_ids_from_text(text: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for token in text.split_whitespace().map(|token| {
-        token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''))
-    }) {
-        if !token.starts_with("https://aide.maxiot.com/") {
-            continue;
-        }
-        let Some((_, query)) = token.split_once('?') else {
-            continue;
-        };
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if key == "sessionId" && !value.is_empty() && !ids.iter().any(|id| id == value) {
-                ids.push(value.to_string());
-            }
-        }
-    }
-    ids
-}
-
-pub(super) fn bind_aide_session_ids(rec: &mut TaskRecord) {
-    for session_id in aide_session_ids_from_text(&rec.goal) {
-        if rec
-            .aide_sessions
-            .iter()
-            .any(|session| session.session_id == session_id)
-        {
-            continue;
-        }
-        rec.aide_sessions
-            .push(crate::integrations::aide::AideSession {
-                session_id,
-                conclusion: String::new(),
-                document_paths: Vec::new(),
-            });
-    }
-}
-
 pub(super) fn maybe_push_external_link(
     links: &mut Vec<rumi_core::protocol::TaskExternalLink>,
     mut link: rumi_core::protocol::TaskExternalLink,
@@ -243,29 +207,6 @@ pub(super) fn maybe_push_external_link(
     }
 }
 
-fn aide_session_jump_links(text: &str) -> std::collections::HashMap<String, String> {
-    let mut links = std::collections::HashMap::new();
-    for token in text.split_whitespace().map(|token| {
-        token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''))
-    }) {
-        if !token.starts_with("https://aide.maxiot.com/") {
-            continue;
-        }
-        let Some((_, query)) = token.split_once('?') else {
-            continue;
-        };
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if key == "sessionId" && !value.is_empty() {
-                links
-                    .entry(value.to_string())
-                    .or_insert_with(|| token.to_string());
-            }
-        }
-    }
-    links
-}
-
 fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
     let mut links = Vec::new();
     for token in text.split_whitespace() {
@@ -279,13 +220,7 @@ fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
             continue;
         }
         let open = crate::links::without_sensitive_query(url).to_string();
-        let (kind, label, r#ref) = if open.starts_with("ws://") || open.starts_with("wss://") {
-            (
-                "aide".to_string(),
-                "AIDE magic-link".to_string(),
-                open.clone(),
-            )
-        } else if let Some((_, id)) = url.split_once("/pull/") {
+        let (kind, label, r#ref) = if let Some((_, id)) = url.split_once("/pull/") {
             (
                 "pr".to_string(),
                 "PR".to_string(),
@@ -302,7 +237,7 @@ fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
                 .to_string();
             ("branch".to_string(), "分支".to_string(), branch)
         } else {
-            ("other".to_string(), "外部链接".to_string(), url.to_string())
+            ("other".to_string(), "外部链接".to_string(), open.clone())
         };
         maybe_push_external_link(
             &mut links,
@@ -318,25 +253,6 @@ fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
 }
 
 pub(super) fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
-    // 不再为每个 job 自动注册「LLM 续看」外链：列表行只渲染 external_links.first()，
-    // 这条总是排第一，会长期挤占 AIDE 会话 / PR 链接的显示位。job 链接仍可由
-    // hub 侧按需注册（kind=llm、open=`llm --resume <session>`），那是续接执行器会话的依据。
-    let aide_jump = aide_session_jump_links(&rec.goal);
-    for session in &rec.aide_sessions {
-        let open = aide_jump
-            .get(&session.session_id)
-            .cloned()
-            .unwrap_or_else(|| format!("rumi aide show {} --since 0", session.session_id));
-        maybe_push_external_link(
-            &mut rec.external_links,
-            rumi_core::protocol::TaskExternalLink {
-                kind: "aide".into(),
-                r#ref: session.session_id.clone(),
-                open,
-                label: "AIDE 会话".into(),
-            },
-        );
-    }
     for link in detect_url_links(ev.text)
         .into_iter()
         .chain(detect_url_links(ev.result))
@@ -448,10 +364,8 @@ pub struct TaskRecord {
     pub confirmation: Option<rumi_core::protocol::TaskConfirmation>,
     #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: TaskCheckpoint,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub aide_sessions: Vec<crate::integrations::aide::AideSession>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) aide_execution_session: String,
+    #[serde(flatten)]
+    pub(crate) historical_fields: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_links: Vec<rumi_core::protocol::TaskExternalLink>,
     pub source: TaskSource,
@@ -546,6 +460,12 @@ pub(crate) struct ArtifactWrite {
 }
 
 impl TaskRecord {
+    pub(crate) fn has_retired_adapter(&self) -> bool {
+        self.dispatch_spec
+            .as_ref()
+            .is_some_and(|spec| spec.executor.is_some())
+    }
+
     pub(crate) fn begin_dispatch(&mut self, dispatch_id: String) {
         self.dispatch_id = dispatch_id;
         self.acceptance_result.clear();

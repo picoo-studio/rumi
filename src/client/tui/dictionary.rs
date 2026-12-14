@@ -37,7 +37,6 @@ pub(super) enum LinkKind {
     Url,
     Note,
     Task,
-    Session,
     Cmd,
     Other(String),
 }
@@ -48,7 +47,6 @@ impl LinkKind {
             "url" => Self::Url,
             "note" => Self::Note,
             "task" => Self::Task,
-            "session" => Self::Session,
             "cmd" => Self::Cmd,
             other => Self::Other(other.to_string()),
         }
@@ -63,7 +61,7 @@ pub(super) struct DictLink {
 
 /// 笔记 frontmatter `links:` 里的一种登记，转成可点的词条链接。
 ///
-/// 只认能落地的四类：note 跳篇、task 跳卡、url 开浏览器、aide 开会话页；
+/// 只认能落地的三类：note 跳篇、task 跳卡、url 开浏览器；
 /// 其余 kind（pr、branch、llm 一类只是标记）忽略，不报错也不画死链。
 pub(super) fn dict_link_from_frontmatter(kind: &str, target: &str) -> Option<DictLink> {
     let target = target.trim();
@@ -74,7 +72,6 @@ pub(super) fn dict_link_from_frontmatter(kind: &str, target: &str) -> Option<Dic
         "note" => LinkKind::Note,
         "task" => LinkKind::Task,
         "url" => LinkKind::Url,
-        "aide" | "session" => LinkKind::Session,
         _ => return None,
     };
     Some(DictLink {

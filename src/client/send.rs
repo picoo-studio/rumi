@@ -3,7 +3,6 @@
 //! 派发连接不进 peers，不写进入/离开。任务全文进 Job，通知过长会截断。
 
 use std::io::{self, Write};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rumi_core::client::Client;
@@ -34,7 +33,6 @@ pub(crate) fn exit_code(end: WaitEnd) -> i32 {
 #[derive(Debug)]
 struct SendOpts {
     from: String,
-    from_explicit: bool,
     runner: Option<String>,
     device: Option<String>,
     dm: Option<String>,
@@ -72,7 +70,6 @@ where
     S: AsRef<str>,
 {
     let mut from = DEFAULT_SOURCE.to_string();
-    let mut from_explicit = false;
     let mut runner = None;
     let mut device = None;
     let mut dm = None;
@@ -92,7 +89,6 @@ where
             "-h" | "--help" => help = true,
             "--from" => {
                 from = next_flag(&mut it, "--from")?;
-                from_explicit = true;
             }
             // Runner targets (including rumi aliases) are resolved by the hub, not seat validation.
             "--to" => runner = Some(next_flag(&mut it, "--to")?),
@@ -121,9 +117,7 @@ where
                 return Err(format!("{a} 已移除：修复卡产线已下线，请改用 rumi task"));
             }
             "--goal" | "--target" | "--output" => {
-                return Err(format!(
-                    "{a} 已移除：AIDE 卡包装已下线，请改用 rumi task + 原生 rumi aide"
-                ));
+                return Err(format!("{a} 已移除：旧卡包装已下线，请改用 rumi task"));
             }
             "--timeout" => {
                 let secs: u64 = next_flag(&mut it, "--timeout")?
@@ -167,7 +161,6 @@ where
     let priority = None;
     Ok(Parsed::Send(SendOpts {
         from,
-        from_explicit,
         runner,
         device,
         dm,
@@ -181,26 +174,6 @@ where
         resources,
         text,
     }))
-}
-
-fn aide_session_link(text: &str) -> Option<(String, String)> {
-    text.split_whitespace().find_map(|token| {
-        let link =
-            token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''));
-        let Some((base, query)) = link.split_once('?') else {
-            return None;
-        };
-        if !base.starts_with("https://aide.maxiot.com/") {
-            return None;
-        }
-        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            if key == "sessionId" && !value.is_empty() {
-                return Some((value.to_string(), link.to_string()));
-            }
-        }
-        None
-    })
 }
 
 fn next_flag<I, S>(it: &mut I, flag: &str) -> Result<String, String>
@@ -350,11 +323,10 @@ async fn execute(opts: SendOpts) -> i32 {
             Err(e) => return fail(e),
         }
     };
-    let from = reuse_from_for_aide_session(&data, &runner, &text, &opts.from, opts.from_explicit);
     if let Err(e) = client
         .assign_task_with(
             &text,
-            &from,
+            &opts.from,
             Some(runner.clone()),
             opts.dm.clone(),
             opts.priority,
@@ -366,8 +338,8 @@ async fn execute(opts: SendOpts) -> i32 {
         return fail(e);
     }
     let mut watch = Watch {
-        from: from.clone(),
-        prefix: received_prefix(&from),
+        from: opts.from.clone(),
+        prefix: received_prefix(&opts.from),
         runner,
         dm: opts.dm,
         job_id: None,
@@ -403,43 +375,6 @@ async fn execute(opts: SendOpts) -> i32 {
             Step::Reject(message) => return fail(message),
         }
     }
-}
-
-fn reuse_from_for_aide_session(
-    data: &Path,
-    runner: &str,
-    text: &str,
-    from: &str,
-    from_explicit: bool,
-) -> String {
-    use crate::ledger::task::TaskStatus;
-    if from_explicit || from != DEFAULT_SOURCE {
-        return from.to_string();
-    }
-    let Some((session_id, _)) = aide_session_link(text) else {
-        return from.to_string();
-    };
-    let mut records: Vec<_> = crate::ledger::task::list(data)
-        .into_iter()
-        .filter(|record| {
-            !record.deleted
-                && record.runner == runner
-                && matches!(
-                    record.status,
-                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
-                )
-                && record
-                    .aide_sessions
-                    .iter()
-                    .any(|session| session.session_id == session_id)
-        })
-        .collect();
-    records.sort_by_key(|record| record.updated_ms);
-    records
-        .pop()
-        .map(|record| record.source.from)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| from.to_string())
 }
 
 async fn hello(client: &mut Client) -> Result<Vec<String>, String> {

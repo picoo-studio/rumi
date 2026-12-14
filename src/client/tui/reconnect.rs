@@ -95,7 +95,7 @@ pub(super) async fn dial_chain(
     session: String,
     data: &std::path::Path,
     editor: bool,
-) -> Result<Conn, String> {
+) -> Result<(Conn, usize), String> {
     let mut failures: Vec<(String, String)> = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         match dial(candidate, name.clone(), session.clone(), data, editor).await {
@@ -106,7 +106,7 @@ pub(super) async fn dial_chain(
                         &format!("主 hub 不可达，已切到候选 {}", candidate.label()),
                     );
                 }
-                return Ok(conn);
+                return Ok((conn, index));
             }
             Err(fail) => {
                 let transient = fail.is_transient();
@@ -169,7 +169,6 @@ pub(super) async fn dial(
             device: crate::client::device::stable_device(data),
             client_kind: ClientKind::Desktop,
             session,
-            aide_execution: true,
         },
     )
     .await?;

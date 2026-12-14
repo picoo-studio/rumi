@@ -57,11 +57,10 @@ pub(super) fn literal_delivery_results(
     {
         return None;
     }
-    let runner = if runs_on_aide(rec) { "aide" } else { ev.runner };
     let checks = rec
         .acceptance
         .iter()
-        .map(|check| literal_delivery_check(check, runner, ev.id, ev.result, strict));
+        .map(|check| literal_delivery_check(check, ev.runner, ev.id, ev.result, strict));
     if strict {
         Some(checks.flatten().collect())
     } else {
@@ -111,11 +110,7 @@ fn reconcile_literal_checks(rec: &TaskRecord, results: &mut [AcceptanceResult]) 
     for check in &rec.acceptance {
         let Some(mut observed) = literal_delivery_check(
             check,
-            if runs_on_aide(rec) {
-                "aide"
-            } else {
-                &rec.runner
-            },
+            &rec.runner,
             &rec.delivery_job,
             &rec.delivery_result,
             true,
@@ -207,6 +202,9 @@ pub(crate) fn validate_observable_checks(checks: &[String]) -> Result<(), String
 pub(crate) fn validate_dispatch_spec(
     spec: &rumi_core::protocol::TaskDispatchSpec,
 ) -> Result<(), String> {
+    if spec.executor.is_some() {
+        return Err(RETIRED_ADAPTER.into());
+    }
     let fields = [
         ("input.reference", &spec.input.reference),
         ("input.version", &spec.input.version),
@@ -519,7 +517,6 @@ pub fn merge_requirement(
         ));
     }
     rec.goal.push_str(&addition);
-    bind_aide_session_ids(&mut rec);
     if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
         rec.acceptance.push(update.acceptance.clone());
     }

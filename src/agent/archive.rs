@@ -1,5 +1,5 @@
 //! 留档。追加写，不重写整文件，不走 JSON。
-//! 对话在 log/chat，一行一条。copilot 全文在 log/t/<毫秒时间戳>-<id>。
+//! 对话在 log/chat，一行一条。执行全文在 log/t/<毫秒时间戳>-<id>。
 //! 派发在 log/jobs，一行一条快照。不改 log/chat，不改 hist.json。
 //! 同一 id 复用首次时间戳和文件，index 只追加一次，历史重复行仍可读。
 //! 不归档流式 *_delta；prompt 事件只留哈希、字节数和头尾，全文留在 prompt 节。
@@ -434,7 +434,7 @@ pub(crate) fn job_log_utf8(raw: &[u8]) -> Option<&str> {
 }
 
 pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
-    let (fields, count) = job_fields(raw);
+    let (fields, count) = job_fields::<12>(raw);
     if count < 7 || fields[1].is_empty() {
         return None;
     }
@@ -461,8 +461,18 @@ pub(crate) fn parse_job_line(raw: &str) -> Option<JobLine> {
     })
 }
 
-fn job_fields(raw: &str) -> ([&str; 12], usize) {
-    let mut fields = [""; 12];
+pub(crate) fn job_log_id(raw: &str) -> Option<&str> {
+    let ([_, id], count) = job_fields::<2>(raw);
+    (count == 2).then_some(id)
+}
+
+pub(crate) fn job_log_id_and_phase(raw: &str) -> Option<(&str, &str)> {
+    let ([_, id, _, _, phase], count) = job_fields::<5>(raw);
+    (count == 5).then_some((id, phase))
+}
+
+fn job_fields<const N: usize>(raw: &str) -> ([&str; N], usize) {
+    let mut fields = [""; N];
     let (mut count, mut start) = (0, 0);
     for (tab, _) in raw.match_indices('\t') {
         let field = &raw[start..tab];

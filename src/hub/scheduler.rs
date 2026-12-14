@@ -145,17 +145,14 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             }
         }
         let owner = task::owner(data, &job.id);
-        let record = owner.as_deref().and_then(|id| task::load(data, id));
+        let record = task::load(data, owner.as_deref().unwrap_or(&job.id));
+        let parent_card = owner
+            .is_none()
+            .then(|| task::owner(data, &job.parent).and_then(|id| task::load(data, &id)))
+            .flatten();
+        let card = record.as_ref().or(parent_card.as_ref());
         if !job.dispatch_id.is_empty() {
-            let parent_card = owner
-                .is_none()
-                .then(|| task::owner(data, &job.parent).and_then(|id| task::load(data, &id)))
-                .flatten();
-            let Some(card) = record
-                .as_ref()
-                .or(parent_card.as_ref())
-                .filter(|card| card.dispatch_id == job.dispatch_id)
-            else {
+            let Some(card) = card.filter(|card| card.dispatch_id == job.dispatch_id) else {
                 crate::log_err(data, &format!("跳过未持久化或已失效的派单批次：{}", job.id));
                 continue;
             };
@@ -169,6 +166,23 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
                 crate::log_err(data, &format!("跳过任务卡已收口的排队记录：{}", job.id));
                 continue;
             }
+        }
+        if let Some(card) = card.filter(|card| card.has_retired_adapter()) {
+            if !card.deleted
+                && !card.has_current_delivery()
+                && matches!(card.status, TaskStatus::Queued | TaskStatus::Running)
+            {
+                let mut paused = card.clone();
+                paused.status = TaskStatus::Paused;
+                if !paused.result.is_empty() {
+                    paused.result.push_str("\n\n");
+                }
+                paused.result.push_str(task::RETIRED_ADAPTER);
+                paused.updated_ms = now_ms();
+                task::save(data, &paused)?;
+            }
+            crate::log_err(data, &format!("{}：{}", job.id, task::RETIRED_ADAPTER));
+            continue;
         }
         if record.is_some_and(|card| task::answer_withdrawn(&card, &job.submission_id)) {
             continue;
@@ -564,7 +578,10 @@ impl Inner {
     pub(super) fn queue_planned_tasks(&mut self) {
         use crate::ledger::task::{self, TaskStatus};
         let planned = task::matching(&self.data, |record| {
-            !record.deleted && record.status == TaskStatus::Planned && !record.pause_req
+            !record.deleted
+                && record.status == TaskStatus::Planned
+                && !record.pause_req
+                && !record.has_retired_adapter()
         });
         if planned.is_empty() {
             return;
@@ -620,8 +637,7 @@ impl Inner {
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();
             flags.edit = self.edit_granted(&asker, &runner);
-            let text =
-                crate::ledger::control::resume_prompt(&record.id, &record.goal, "", None);
+            let text = crate::ledger::control::resume_prompt(&record.id, &record.goal, "", None);
             if self
                 .assign(&runner, scope, &asker, peer, text, flags)
                 .is_none()
@@ -768,8 +784,7 @@ impl Inner {
             .into_iter()
             .find(|task| task.id == id || task.job_id == id)
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        let mut record =
-            crate::ledger::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
+        let mut record = crate::ledger::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
         // 软删卡与旧记录的 source.from 常为空串：不拦，否则这类卡永远改不动；
         // 有提出人的卡仍只允许本人改。
         if !record.source.from.trim().is_empty() && record.source.from != who {
@@ -863,14 +878,7 @@ impl Inner {
             Some(false) => "schedule:update+acceptance",
             None => "schedule:update",
         };
-        crate::ledger::task::append_log(
-            &self.data,
-            &task.id,
-            action,
-            None,
-            &task.job_id,
-            who,
-        );
+        crate::ledger::task::append_log(&self.data, &task.id, action, None, &task.job_id, who);
         self.schedule();
         self.publish_tasks();
         Ok(())
@@ -941,11 +949,7 @@ impl Inner {
         Ok(())
     }
 
-    fn may_write_acceptance(
-        &self,
-        who: &str,
-        record: &crate::ledger::task::TaskRecord,
-    ) -> bool {
+    fn may_write_acceptance(&self, who: &str, record: &crate::ledger::task::TaskRecord) -> bool {
         let who = who.trim();
         if who.is_empty() {
             return false;
@@ -1015,8 +1019,7 @@ impl Inner {
             return Ok(Some(id.into()));
         }
         let mut jobs = self.jobs.values().filter(|job| {
-            job.id == id
-                || crate::ledger::task::owner(&self.data, &job.id).as_deref() == Some(id)
+            job.id == id || crate::ledger::task::owner(&self.data, &job.id).as_deref() == Some(id)
         });
         let candidates: Vec<_> = jobs.by_ref().collect();
         let active: Vec<_> = candidates
@@ -1091,7 +1094,7 @@ impl Inner {
             return Some("已交付，等待独立验收；原执行不重跑".into());
         }
         // 让位交接卡：老 job 还在跑就不开跑。它手上那个工具调用会跑完，
-        // 这时候并行干同一件事会建出两份产物（实测：AIDE 里两个会话）。
+        // 这时候并行干同一件事会建出两份产物。
         if let Some(old) = super::lane_yield::yielded_job_of(&job.submission_id) {
             if self
                 .jobs
@@ -1274,8 +1277,7 @@ impl Inner {
             if notes.is_empty() {
                 continue;
             }
-            record.result =
-                crate::ledger::task_fold::with_note(&record.result, &notes.join("\n"));
+            record.result = crate::ledger::task_fold::with_note(&record.result, &notes.join("\n"));
             if let Err(error) = crate::ledger::task::save(&self.data, &record) {
                 let _ = crate::log_err(&self.data, &format!("失效依赖留痕写入失败：{error}"));
                 continue;

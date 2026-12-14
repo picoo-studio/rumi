@@ -10,14 +10,13 @@ pub(crate) mod bot {
 }
 
 pub(crate) mod executor_read {
-    pub(crate) const DESCRIPTION: &str = "只读查证：board 查当前会话可见的任务账本，包含待开始、待确认、阻塞等，不局限于在途执行；tasks 按执行器查在途任务；show 查卡的状态、历史或产物；AIDE 的 list/get/history 查执行会话。不建卡、不触发执行。";
+    pub(crate) const DESCRIPTION: &str = "只读查证：board 查当前会话可见的任务账本；tasks 按执行器查在途任务；show 查卡的状态、历史或产物。不建卡、不触发执行。";
     pub(crate) const QUERY: &str = "仅 board；按卡号、标题或目标中的字面片段查候选，勿传整句问话";
     pub(crate) const STATUSES: &str =
         "仅 board；按账本状态筛选。未指定 query/statuses 时不列已完成和已取消的卡";
     pub(crate) const NEEDS_CONFIRMATION: &str = "仅 board；按是否有未答且未撤回的确认项筛选";
-    pub(crate) const CHANNEL: &str = "tasks 按执行器名或 owner/device/agent 筛选，省略列所有执行器。list 默认 aide（查会话），传其他执行器则查在途任务。get/history 仅限 aide";
+    pub(crate) const CHANNEL: &str = "tasks/list 按执行器名或 owner/device/agent 筛选，省略列所有执行器";
     pub(crate) const TASK_ID: &str = "show 必填；其余动作可按任务卡限定查询";
-    pub(crate) const SESSION_ID: &str = "AIDE get/history 必填；先用 list 查登记的 ID";
 }
 
 pub(crate) mod note {
@@ -51,7 +50,7 @@ pub(crate) mod task {
         "create: text/assignee_bot/dispatch/acceptance; others: task_id";
     pub(crate) const HANDOFF: &str = "只回卡号时 true";
     pub(crate) const AWAIT_RESULT: &str = "create 后等一次；不与 handoff 同用";
-    pub(crate) const ASSIGNEE_BOT: &str = "copilot；新 AIDE: aide + executor=aide；旧会话不建卡";
+    pub(crate) const ASSIGNEE_BOT: &str = "已注册执行器或已知设备目标";
     pub(crate) const DEPENDS_ON: &str = "前置卡号";
     pub(crate) const OUTPUT_REFERENCE: &str =
         "worktree:相对路径；ledger:卡1,卡2 → 逐卡验收 ledger:卡1=状态,卡2=状态，非依赖";
@@ -61,13 +60,6 @@ pub(crate) mod task {
     pub(crate) const ACCEPTANCE_RESULT: &str =
         "原样复制验收项 text，evidence 填可回读证据；补验按 verification_return";
 
-    pub(crate) fn missing_executor_prefix(title: &str) -> String {
-        format!("建议标题加执行器前缀：[Rumi runner] {title}")
-    }
-
-    pub(crate) fn unknown_executor_prefix(name: &str, choices: &[&str]) -> String {
-        format!("未知执行器 {name}，可选：{}", choices.join("／"))
-    }
 }
 
 pub(crate) mod workspace {

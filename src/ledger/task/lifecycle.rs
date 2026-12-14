@@ -276,7 +276,6 @@ pub(crate) fn on_job_with_acceptance(
             return Some(rec);
         }
     }
-    bind_aide_session_ids(&mut rec);
     auto_register_external_links(&mut rec, ev);
     if !rec.jobs.iter().any(|j| j == ev.id) {
         rec.jobs.push(ev.id.to_string());
@@ -549,7 +548,6 @@ pub fn on_plan_update(
             if rec.requirement_updates.is_empty() {
                 rec.goal = meta.goal.trim().to_string();
             }
-            bind_aide_session_ids(&mut rec);
         }
         if !meta.scope.trim().is_empty() {
             rec.scope_note = meta.scope.trim().to_string();

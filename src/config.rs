@@ -1,7 +1,7 @@
 //! rumi 自有配置与密钥：`~/.rumi/rumi.config.json` 与 `~/.rumi/rumi.key`。
 //!
-//! 合并范围（与用户定，口径见 `docs/GETTING-STARTED.md`）：配置文件里五个节 ——
-//! `permissions`、`prefer_hub`、`notify`、`aide`，外加 `runtime`（原 `llm.json` 里
+//! 合并范围（与用户定，口径见 `docs/GETTING-STARTED.md`）：配置文件里四个节 ——
+//! `permissions`、`prefer_hub`、`notify`，外加 `runtime`（原 `llm.json` 里
 //! 属于 rumi 自身的参数，不是 LLM 连接参数）；密钥文件里三个 —— `llm`、`hub_token`、`github`。
 //! **不并**：`mcp.json`（整份当字符串转发给 hub 与 llm 二进制）、`linked-devices.json`
 //! （device sync 写）、`mcp-configs.json`（hub 运行态按人分片）、`hub.token` 文件本身
@@ -27,12 +27,11 @@ pub(crate) const CONFIG_FILE: &str = "rumi.config.json";
 /// 合并后的密钥文件；权限建议 `0600`。
 pub(crate) const KEY_FILE: &str = "rumi.key";
 
-/// 五个节与它们各自回落的旧文件。`rumi config migrate` 也按这张表读旧文件。
-pub(crate) const SECTIONS: [(&str, &str); 5] = [
+/// 四个节与它们各自回落的旧文件。`rumi config migrate` 也按这张表读旧文件。
+pub(crate) const SECTIONS: [(&str, &str); 4] = [
     ("permissions", "permissions.json"),
     ("prefer_hub", "prefer-hub.json"),
     ("notify", "notify.json"),
-    ("aide", "aide.json"),
     ("runtime", "llm.json"),
 ];
 
@@ -297,7 +296,7 @@ pub(crate) fn home_path(path: &str) -> Option<PathBuf> {
     }
 }
 
-/// 五个节与三个密钥各自由哪份文件在生效，`rumi config show` 用。
+/// 四个节与三个密钥各自由哪份文件在生效，`rumi config show` 用。
 pub(crate) fn describe_sources(dir: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     for (name, legacy) in SECTIONS {

@@ -90,9 +90,6 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
         ServerMsg::RuminationResult { id, result } => super::rumination::reply(ui, &id, result),
-        receipt @ ServerMsg::AideSessionReceipt { .. } => {
-            crate::client::execution::receive_aide_session_ack(&receipt);
-        }
         ServerMsg::TaskMerged {
             scope,
             asker,
@@ -704,5 +701,5 @@ pub(super) fn dm_peer(me: &str, scope: Scope, from: &str, to: Option<&str>) -> O
 }
 
 pub(super) fn visible(b: &Bubble) -> bool {
-    b.scope == Scope::Room || b.tag == rumi_core::protocol::TAG_AIDE_CHAT
+    b.scope == Scope::Room
 }

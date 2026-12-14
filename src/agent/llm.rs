@@ -297,6 +297,7 @@ fn technical_error(reason: &str) -> String {
 
 pub struct Opts {
     pub bin: PathBuf,
+    pub(crate) command_only: bool,
     pub cwd: PathBuf,
     pub prompt: String,
     pub images: Vec<Image>,
@@ -331,6 +332,7 @@ impl Opts {
     pub(crate) fn for_test() -> Self {
         Self {
             bin: PathBuf::from("rumi"),
+            command_only: false,
             cwd: PathBuf::from("."),
             prompt: String::new(),
             images: Vec::new(),
@@ -673,11 +675,7 @@ pub(crate) async fn infer_session_update(
         .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
-async fn complete_session_once(
-    data: &Path,
-    system: &str,
-    prompt: &str,
-) -> Result<String, String> {
+async fn complete_session_once(data: &Path, system: &str, prompt: &str) -> Result<String, String> {
     let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
     if let Some(model) = config.model_routing.session.take() {
         config.model = model;
@@ -1403,7 +1401,7 @@ pub fn finish(acc: &Acc) -> Result<String, String> {
 }
 
 pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
-    if gateway_config_for(&bin)?.is_some() {
+    if load_gateway_config_if_present()?.is_some() {
         return Ok(());
     }
     engine_for(&bin, full, None).await.map(|_| ())
@@ -1443,14 +1441,14 @@ fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
 pub(crate) const EXECUTION_TOOLS_REQUIRED: &str =
     "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力";
 
-fn copilot_tools_enabled(opts: &Opts) -> bool {
+fn headless_tools_enabled(opts: &Opts) -> bool {
     opts.allow_tools && !crate::agent::tools::is_session_lane(opts.kind)
 }
 
-fn copilot_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(), String> {
+fn headless_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(), String> {
     use crate::security::perm::{self, Lane, Policy};
 
-    if !copilot_tools_enabled(opts) {
+    if !headless_tools_enabled(opts) {
         return Ok(());
     }
     if let Policy::Broken { message } = perm::load(data, Lane::Task) {
@@ -1461,10 +1459,10 @@ fn copilot_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<(),
     Ok(())
 }
 
-fn copilot_mcp_config(opts: &Opts) -> Option<&str> {
+fn headless_mcp_config(opts: &Opts) -> Option<&str> {
     opts.mcp_config
         .as_deref()
-        .filter(|_| copilot_tools_enabled(opts))
+        .filter(|_| headless_tools_enabled(opts))
 }
 
 pub async fn run(
@@ -1524,13 +1522,13 @@ impl Entry<'_> {
             Self::Default | Self::Resume { voice: "", .. } => (
                 bin_key(
                     &opts.bin,
-                    copilot_tools_enabled(opts),
-                    copilot_mcp_config(opts),
+                    headless_tools_enabled(opts),
+                    headless_mcp_config(opts),
                 ),
                 None,
             ),
             Self::Voice(voice) | Self::Resume { voice, .. } => {
-                (copilot_voice_key(voice, opts), Some(&opts.cwd))
+                (headless_voice_key(voice, opts), Some(&opts.cwd))
             }
         }
     }
@@ -1550,15 +1548,13 @@ async fn drive_turn(
     if session.is_none() && *cancel.borrow() {
         return Err(STOPPED.into());
     }
-    match entry {
-        Entry::Voice(voice) | Entry::Resume { voice, .. } => apply_pinned_bin(&mut opts, voice),
-        Entry::Side => opts.allow_tools = false,
-        Entry::Default => {}
+    if matches!(entry, Entry::Side) {
+        opts.allow_tools = false;
     }
     if session.is_none() {
         let _ = tx.send(Ev::Status("正在接通中".into())).await;
     }
-    if let Some(config) = gateway_config_for(&opts.bin)? {
+    if let Some(config) = gateway_config_for(opts.command_only)? {
         if opts.kind == RECEIPT_REVIEW && !config.enable_rig_loop {
             return Err("自动复核需要启用 Rig 循环".into());
         }
@@ -1572,9 +1568,9 @@ async fn drive_turn(
     let engine = engine_for_key(
         &key,
         &opts.bin,
-        copilot_tools_enabled(&opts),
+        headless_tools_enabled(&opts),
         cwd,
-        copilot_mcp_config(&opts),
+        headless_mcp_config(&opts),
     )
     .await
     .map_err(|error| {
@@ -1585,13 +1581,20 @@ async fn drive_turn(
         }
     })?;
     engine
-        .turn_session(&opts, &tx, &mut cancel, TurnBudget::default(), started, session)
+        .turn_session(
+            &opts,
+            &tx,
+            &mut cancel,
+            TurnBudget::default(),
+            started,
+            session,
+        )
         .await
 }
 
-fn copilot_voice_key(voice: &str, opts: &Opts) -> String {
-    let key = voice_key(voice, &opts.bin, &opts.cwd, copilot_mcp_config(opts));
-    if copilot_tools_enabled(opts) {
+fn headless_voice_key(voice: &str, opts: &Opts) -> String {
+    let key = voice_key(voice, &opts.bin, &opts.cwd, headless_mcp_config(opts));
+    if headless_tools_enabled(opts) {
         key
     } else {
         format!("chat\0{key}")
@@ -2050,24 +2053,7 @@ fn validate_spawn_cwd(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 钉死路径不可用时的报错：必须带路径与 bot 名，并且明确不回退（否则会静默跑别的入口）。
-fn pinned_missing_error(bot: &str, bin: &Path) -> String {
-    format!(
-        "拉不起 {bot} CLI：钉死的可执行文件 `{}` 不存在或不可执行（{bot} 执行器只认这个路径，不回退到 PATH 里的其他入口）。请按实际安装位置改 `PINNED_CLI_BOTS`。",
-        bin.display()
-    )
-}
-
-/// 报错里的通道名：钉死的执行器点名 copilot CLI，其余仍叫 llm。
-fn spawn_label(bin: &Path) -> String {
-    match pinned_bot_for_bin(bin) {
-        Some(bot) => format!("{bot} CLI"),
-        None => "llm".to_string(),
-    }
-}
-
 fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -> String {
-    let label = spawn_label(bin);
     if error.kind() == std::io::ErrorKind::NotFound {
         if let Some(dir) = cwd {
             if let Err(reason) = validate_spawn_cwd(dir) {
@@ -2076,12 +2062,12 @@ fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -
         }
         if !is_executable_file(bin) {
             return format!(
-                "拉不起 {label}：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+                "找不到执行命令 `{}`。请检查路径是否存在且可执行。",
                 bin.display()
             );
         }
     }
-    format!("拉不起 {label}（{}）: {error}", bin.display())
+    format!("无法启动执行命令 `{}`：{error}", bin.display())
 }
 
 impl Engine {
@@ -2275,7 +2261,7 @@ impl Engine {
         started: Instant,
         resume: Option<&str>,
     ) -> Result<String, String> {
-        copilot_permissions_preflight(opts, crate::data_dir())
+        headless_permissions_preflight(opts, crate::data_dir())
             .map_err(|error| startup_error(opts, started, error))?;
         if let Some(rec) = &opts.rec {
             let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
@@ -2668,7 +2654,7 @@ fn turn_tool_params(
     if executor_read::Access::for_turn(opts).is_some() && policy.allow(executor_read::NAME) {
         tools.push(executor_read::definition());
     }
-    with_local_tools(sid, &opts.cwd, copilot_tools_enabled(opts), tools)
+    with_local_tools(sid, &opts.cwd, headless_tools_enabled(opts), tools)
 }
 
 fn worker_params(
@@ -2865,7 +2851,7 @@ impl Rpc {
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": {"code": -32601, "message": "Copilot CLI tool protocol v2 is no longer supported; upgrade to v3"},
+                    "error": {"code": -32601, "message": "Headless tool protocol v2 is no longer supported; use v3"},
                 })
             }
             "hooks.invoke" => {
@@ -3040,14 +3026,12 @@ impl Rpc {
                 use perm::PermissionPolicy;
                 let policy = perm::load(crate::data_dir(), perm::Lane::Session);
                 match perm::custom_tool_name(params) {
-                    Some(name) if policy.allow(name) => {
-                        perm::reply(&policy, params)
-                    }
+                    Some(name) if policy.allow(name) => perm::reply(&policy, params),
                     Some(name) => Reply::deny(&format!("工具未获授权: {name}")),
-                    None => Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED),
+                    None => Reply::deny(crate::agent::tools::HEADLESS_TOOLS_DISABLED),
                 }
             }
-            None => Reply::deny(crate::agent::tools::COPILOT_TOOLS_DISABLED),
+            None => Reply::deny(crate::agent::tools::HEADLESS_TOOLS_DISABLED),
         };
         if surface {
             if let Some(message) = &reply.denial {
@@ -3176,74 +3160,14 @@ pub fn which_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("llm"))
 }
 
-/// 钉死走 CLI 的执行器：bot 名 → 二进制裸名（启动时按 PATH 解析）。
-///
-/// 命中这里的 bot，实施只由这个 CLI 产出：不读 `llm.json` 网关，也就进不了 rig 循环；
-/// bin 取这里的裸名，不看 `RUMI_LLM_BIN`。用户口径（2026-12-10）：copilot 不再钉死
-/// 绝对路径，按 PATH 解析裸名 `copilot`。
-/// 其余执行器（rumi 自身、runner、AIDE 等）不受影响：仍走 [`which_bin`] 与网关。
-const PINNED_CLI_BOTS: &[(&str, &str)] = &[("copilot", "copilot")];
-
-/// 钉死的 CLI 路径；bot 名去空白、忽略大小写，没命中返回 `None`。
-pub fn pinned_bin(bot: &str) -> Option<PathBuf> {
-    let bot = bot.trim();
-    if bot.is_empty() {
-        return None;
-    }
-    let bot = bot.to_ascii_lowercase();
-    PINNED_CLI_BOTS
-        .iter()
-        .find(|(name, _)| *name == bot)
-        .map(|(_, bin)| PathBuf::from(bin))
-}
-
-/// 这枚 bin 是不是某个执行器钉死的 CLI；是则给出那个 bot 名。
-fn pinned_bot_for_bin(bin: &Path) -> Option<&'static str> {
-    PINNED_CLI_BOTS
-        .iter()
-        .find(|(_, path)| Path::new(path) == bin)
-        .map(|(bot, _)| *bot)
-}
-
-/// 按执行器取 bin：钉死的走绝对路径，其余沿用 [`which_bin`]。
-pub fn which_bin_for(bot: &str) -> PathBuf {
-    pinned_bin(bot).unwrap_or_else(which_bin)
-}
-
-/// 把钉死的 bin 盖到本轮 opts 上；执行器名空着或没钉死就保持调用方给的 bin。
-pub(crate) fn apply_pinned_bin(opts: &mut Opts, bot: &str) {
-    if let Some(bin) = pinned_bin(bot) {
-        opts.bin = bin;
-    }
-}
-
-/// 钉死的执行器不碰网关：`llm.json` 在也不读。rig 循环只活在网关路径里，
-/// 所以这一条同时把 copilot 名下的 rig 循环关掉，实施只能由 CLI 产出。
-fn gateway_config_for(bin: &Path) -> Result<Option<ChatConfig>, String> {
-    if pinned_bot_for_bin(bin).is_some() {
+fn gateway_config_for(command_only: bool) -> Result<Option<ChatConfig>, String> {
+    if command_only {
         return Ok(None);
     }
     load_gateway_config_if_present()
 }
 
 fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
-    if let Some(bot) = pinned_bot_for_bin(bin) {
-        // 裸名：按 PATH 解析（与 llm 同一套查找：PATH -> 登录 shell -> 常见安装位置）。
-        if is_single_name(bin) {
-            return resolve_single_name_with_fallback(bin).ok_or_else(|| {
-                format!(
-                    "拉不起 {bot} CLI：在 PATH、登录 shell 与常见安装位置中未找到 `{}`。已尝试：{}。",
-                    bin.display(),
-                    attempted_locations(bin).join("；")
-                )
-            });
-        }
-        return if is_executable_file(bin) {
-            Ok(bin.to_path_buf())
-        } else {
-            Err(pinned_missing_error(bot, bin))
-        };
-    }
     let configured = std::env::var_os("RUMI_LLM_BIN").map(PathBuf::from);
     if configured.as_deref() == Some(bin) {
         return resolve_configured_bin(bin);
@@ -3251,7 +3175,7 @@ fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
     if is_single_name(bin) {
         return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "拉不起 llm：在 PATH、登录 shell 与常见安装位置中未找到 `{}`。已尝试：{}。请检查 PATH，或设置 RUMI_LLM_BIN 指向可执行文件。",
+                "在 PATH、登录 shell 与常见安装位置中未找到执行命令 `{}`。已尝试：{}。请检查 PATH 或配置的可执行文件。",
                 bin.display(),
                 attempted_locations(bin).join("；")
             )
@@ -3261,7 +3185,7 @@ fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
         return Ok(bin.to_path_buf());
     }
     Err(format!(
-        "拉不起 llm：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+        "找不到执行命令 `{}`。请检查路径是否存在且可执行。",
         bin.display()
     ))
 }
@@ -3482,8 +3406,6 @@ pub fn session_id() -> String {
 mod tests {
     use super::*;
 
-    const COPILOT_BIN: &str = "copilot";
-
     #[test]
     fn delayed_session_update_ignores_reasoning_and_unconfirmed_text() {
         let mut acc = Acc::default();
@@ -3558,7 +3480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_exposes_only_configured_copilot_custom_tools() {
+    async fn conversation_exposes_only_configured_headless_custom_tools() {
         let mut opts = Opts::for_test();
         opts.allow_tools = true;
         opts.mcp_config = Some("configured MCP".into());
@@ -3569,9 +3491,7 @@ mod tests {
         opts.asker = "alice".into();
         opts.history_key = "room".into();
         let access = executor_read::Access::for_turn(&opts).unwrap();
-        let denied = crate::security::perm::Policy::AllowList {
-            patterns: vec![],
-        };
+        let denied = crate::security::perm::Policy::AllowList { patterns: vec![] };
         let allowed = crate::security::perm::Policy::AllowList {
             patterns: vec!["rumi_note".into(), "rumi_executor".into()],
         };
@@ -3587,7 +3507,7 @@ mod tests {
                 json!(["custom:rumi_note", "custom:rumi_executor"])
             );
             assert_eq!(params["tools"][1], executor_read::definition());
-            assert_eq!(copilot_mcp_config(&opts), None);
+            assert_eq!(headless_mcp_config(&opts), None);
         }
         for (kind, allowed) in [("custom-tool", true), ("mcp", false), ("shell", false)] {
             let request =
@@ -3605,19 +3525,19 @@ mod tests {
         assert_eq!(rejected["result"]["resultType"], "failure");
         assert_eq!(
             rejected["result"]["textResultForLlm"],
-            crate::agent::tools::COPILOT_TOOLS_DISABLED
+            crate::agent::tools::HEADLESS_TOOLS_DISABLED
         );
 
         opts.kind = "bot";
-        assert!(copilot_tools_enabled(&opts));
-        assert_eq!(copilot_mcp_config(&opts), Some("configured MCP"));
+        assert!(headless_tools_enabled(&opts));
+        assert_eq!(headless_mcp_config(&opts), Some("configured MCP"));
         assert!(turn_params("test", &opts).get("availableTools").is_none());
     }
 
     #[test]
-    fn copilot_preflight_reports_missing_task_allow_without_falling_back() {
+    fn headless_preflight_reports_missing_task_allow_without_falling_back() {
         let dir = std::env::temp_dir().join(format!(
-            "rumi-copilot-permissions-{}",
+            "rumi-workerone-permissions-{}",
             rumi_core::protocol::nid()
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -3628,49 +3548,27 @@ mod tests {
         let mut opts = Opts::for_test();
         opts.kind = "bot";
         opts.allow_tools = true;
-        let error = copilot_permissions_preflight(&opts, Some(&dir)).unwrap_err();
+        let error = headless_permissions_preflight(&opts, Some(&dir)).unwrap_err();
         assert!(error.contains(crate::config::CONFIG_FILE), "{error}");
         assert!(error.contains("task.allow"), "{error}");
 
         opts.kind = "chat";
-        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_ok());
+        assert!(headless_permissions_preflight(&opts, Some(&dir)).is_ok());
         opts.kind = "continue";
-        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_err());
+        assert!(headless_permissions_preflight(&opts, Some(&dir)).is_err());
 
         std::fs::write(
             config,
             r#"{"permissions":{"session":{"allow":["read"]},"task":{"allow":["read"]}}}"#,
         )
         .unwrap();
-        assert!(copilot_permissions_preflight(&opts, Some(&dir)).is_ok());
+        assert!(headless_permissions_preflight(&opts, Some(&dir)).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// copilot 的 bin 是裸名，启动时按 PATH 解析，不看大小写与空白。
     #[test]
-    fn copilot_bin_is_pinned_to_absolute_path() {
-        assert_eq!(pinned_bin("copilot"), Some(PathBuf::from(COPILOT_BIN)));
-        assert_eq!(pinned_bin(" COPILOT "), Some(PathBuf::from(COPILOT_BIN)));
-        assert_eq!(which_bin_for("copilot"), PathBuf::from(COPILOT_BIN));
-        // 其余执行器一律不改：没钉死就沿用 which_bin()。
-        assert_eq!(pinned_bin("rumi"), None);
-        assert_eq!(pinned_bin("aide"), None);
-        assert_eq!(pinned_bin(""), None);
-        assert_eq!(which_bin_for("rumi"), which_bin());
-    }
-
-    /// 钉死的 bin 不是 PATH 里叫 llm 的东西，网关闸门按 bin 就能认出来。
-    #[test]
-    fn pinned_bin_is_recognised_and_skips_gateway() {
-        let bin = pinned_bin("copilot").expect("copilot 钉死了");
-        assert_eq!(pinned_bot_for_bin(&bin), Some("copilot"));
-        assert_eq!(pinned_bot_for_bin(Path::new("llm")), None);
-        assert_eq!(spawn_label(&bin), "copilot CLI");
-        assert_eq!(spawn_label(Path::new("llm")), "llm");
-        // 网关不读：rig 循环只活在网关路径里，这里返回 None 就是 copilot 名下关掉 rig。
-        assert!(gateway_config_for(&bin)
-            .expect("钉死的 bin 不该报错")
-            .is_none());
+    fn configured_command_bypasses_the_gateway() {
+        assert!(gateway_config_for(true).unwrap().is_none());
     }
 
     #[test]
@@ -3693,7 +3591,7 @@ mod tests {
             std::env::temp_dir().join(format!("rumi-cli-rules-{}", rumi_core::protocol::nid()));
         std::fs::create_dir(&notes).unwrap();
         for (scope, rule) in [
-            ("copilot", "COPILOT_RULE"),
+            ("workerone", "CODE_WORKER_RULE"),
             ("rumi", "RUMI_RULE"),
             ("global", "GLOBAL_RULE"),
             ("", "UNSCOPED_RULE"),
@@ -3710,7 +3608,7 @@ mod tests {
             .unwrap();
         }
         let mut opts = Opts::for_test();
-        opts.runner = "*/test-device/copilot".into();
+        opts.runner = "*/test-device/workerone".into();
         opts.prompt = "fixture request".into();
         let rules = crate::prompts::system::rule_notes_block(
             &notes,
@@ -3720,7 +3618,7 @@ mod tests {
         );
         let payload = send_params("existing", &opts, &rules);
         let prompt = payload["prompt"].as_str().unwrap();
-        assert!(prompt.contains("COPILOT_RULE"));
+        assert!(prompt.contains("CODE_WORKER_RULE"));
         assert!(prompt.contains("GLOBAL_RULE"));
         assert!(!prompt.contains("RUMI_RULE"));
         assert!(!prompt.contains("UNSCOPED_RULE"));
@@ -3758,7 +3656,10 @@ mod tests {
         );
         let full_voice_key = voice.0;
         opts.allow_tools = false;
-        assert_ne!(Entry::Voice("example").engine_route(&opts).0, full_voice_key);
+        assert_ne!(
+            Entry::Voice("example").engine_route(&opts).0,
+            full_voice_key
+        );
     }
 
     #[tokio::test]
@@ -3881,28 +3782,5 @@ mod tests {
             json!({"model_routing": {"foreground": "fast"}})
         )
         .is_err());
-    }
-
-    /// apply_pinned_bin 会把执行器的钉死路径盖到 opts 上；没钉的保持调用方的 bin。
-    #[test]
-    fn apply_pinned_bin_overrides_only_pinned_executors() {
-        let mut copilot = Opts::for_test();
-        apply_pinned_bin(&mut copilot, "copilot");
-        assert_eq!(copilot.bin, PathBuf::from(COPILOT_BIN));
-
-        let mut rumi = Opts::for_test();
-        let before = rumi.bin.clone();
-        apply_pinned_bin(&mut rumi, "rumi");
-        assert_eq!(rumi.bin, before);
-    }
-
-    /// 钉死路径不可用时，报错必须带路径与 copilot 字样，且不暗示回退到别的入口。
-    #[test]
-    fn missing_pinned_bin_error_names_path_and_bot() {
-        let bin = Path::new(COPILOT_BIN);
-        let error = pinned_missing_error("copilot", bin);
-        assert!(error.contains(COPILOT_BIN), "报错要带路径：{error}");
-        assert!(error.contains("copilot"), "报错要带 copilot 字样：{error}");
-        assert!(error.contains("不回退"), "报错要说明不回退：{error}");
     }
 }

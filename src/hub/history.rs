@@ -418,7 +418,6 @@ mod tests {
                 device: "test-desktop".into(),
                 client_kind: ClientKind::Desktop,
                 session: String::new(),
-                aide_execution: false,
             },
         )
         .await
@@ -429,17 +428,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_removes_requesters_aide_dialogue_and_does_not_restore_room_archive() {
-        let data = std::env::temp_dir().join(format!("rumi-clear-aide-{}", nid()));
+    async fn clear_removes_requesters_dialogue_and_does_not_restore_room_archive() {
+        let data = std::env::temp_dir().join(format!("rumi-clear-dm-{}", nid()));
         std::fs::create_dir(&data).unwrap();
         let msg = |from: &str, id: &str| Hist::Msg {
             id: id.into(),
             scope: Scope::Dm,
             from: from.into(),
             to: Some(RUMI.into()),
-            text: "previous AIDE chat".into(),
+            text: "previous chat".into(),
             ts: 1,
-            tag: rumi_core::protocol::TAG_AIDE_CHAT.into(),
+            tag: String::new(),
             task_id: String::new(),
         };
         let disk = Disk {

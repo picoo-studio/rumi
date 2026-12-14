@@ -148,7 +148,6 @@ pub(super) enum Detail {
     Body(String),
     Meta(String),
     /// 一节链接行：文本已拼好（同笔记页 `› <标签>`），样式是 mention + 下划线。
-    Link(String),
     StepsStart,
     Step(StepStatus, String),
     AnswerSubmit,
@@ -162,7 +161,6 @@ pub(super) fn external_link_label(link: &rumi_core::protocol::TaskExternalLink) 
     }
     match link.kind.as_str() {
         "llm" => "LLM 会话".into(),
-        "aide" => "AIDE 会话".into(),
         "pr" => {
             let id = link.r#ref.trim();
             if id.is_empty() {
@@ -467,140 +465,6 @@ fn superseded_by_addition(task: &Task, rows: &[Detail]) -> bool {
     )
 }
 
-fn extract_aide_sessions(text: &mut String, note_links: bool) -> Vec<Detail> {
-    let (aide_jump_template, jump_warn) = aide_jump_template(text);
-    let mut body = String::new();
-    let mut details = Vec::new();
-    let mut warned = false;
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == crate::integrations::aide::task_session::HEADING.trim() {
-            while lines
-                .peek()
-                .is_some_and(|line| line.trim_start().starts_with('{'))
-            {
-                match serde_json::from_str::<crate::integrations::aide::AideSession>(
-                    lines.next().unwrap(),
-                ) {
-                    Ok(session) => {
-                        if !warned {
-                            if let Some(warn) = jump_warn {
-                                details.push(Detail::Meta(warn.to_string()));
-                                warned = true;
-                            }
-                        }
-                        aide_session_details(
-                            &mut details,
-                            &session,
-                            aide_jump_template.as_deref(),
-                            note_links,
-                        )
-                    }
-                    Err(_) => details.push(Detail::Meta("AIDE 会话引用格式错误".into())),
-                }
-            }
-            continue;
-        }
-        body.push_str(line);
-    }
-    *text = body;
-    details
-}
-
-/// AIDE 跳转模板：配置里的 url + workspace 优先，取不到才用任务正文里那条带 code 的网址。
-///
-/// 配置是本机权威，任务正文里的链接是建卡当时的快照，可能指向已过期的工作空间。
-fn aide_jump_template(text: &str) -> (Option<String>, Option<&'static str>) {
-    match crate::integrations::aide::Config::load() {
-        Ok(config) => (Some(config.session_link("")), None),
-        Err(_) => (
-            text.split_whitespace()
-                .map(|token| {
-                    token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。'))
-                })
-                .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
-                .map(str::to_string),
-            Some(crate::integrations::aide::CONFIG_UNREADABLE),
-        ),
-    }
-}
-
-fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {
-    let (base, query) = template.split_once('?')?;
-    let mut pairs = Vec::new();
-    let mut workspace_code = None;
-    let mut has_session = false;
-    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "code" && !value.is_empty() {
-            workspace_code = Some(value.to_string());
-        }
-        if key == "sessionId" {
-            has_session = true;
-            pairs.push(format!("sessionId={session_id}"));
-        } else {
-            pairs.push(pair.to_string());
-        }
-    }
-    if !has_session {
-        pairs.push(format!("sessionId={session_id}"));
-    }
-    workspace_code.map(|code| (code, format!("{base}?{}", pairs.join("&"))))
-}
-
-fn aide_session_details(
-    out: &mut Vec<Detail>,
-    session: &crate::integrations::aide::AideSession,
-    jump_template: Option<&str>,
-    note_links: bool,
-) {
-    let jump = jump_template.and_then(|template| aide_jump_url(template, &session.session_id));
-    if note_links {
-        // 笔记页「链接」节的形态：一行可点链接，长网址不再铺满正文。
-        // 节头由 detail() 统一出一次，多条会话共用，不重复。
-        match &jump {
-            Some((_, _)) => out.push(Detail::Link(format!("› AIDE 会话 {}", session.session_id))),
-            // 地址取不到时退回 id 行：别让这条会话只剩一堆无名 meta。
-            None => out.push(Detail::Meta(format!(
-                "AIDE 会话 id：{}",
-                session.session_id
-            ))),
-        }
-        if !session.conclusion.trim().is_empty() {
-            out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
-        }
-        if !session.document_paths.is_empty() {
-            out.push(Detail::Meta(format!(
-                "文档路径：{}",
-                session.document_paths.join("、")
-            )));
-        }
-        if let Some((workspace, _)) = jump {
-            out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
-        }
-        return;
-    }
-    out.push(Detail::Meta(format!(
-        "AIDE 会话 id：{}",
-        session.session_id
-    )));
-    if !session.conclusion.trim().is_empty() {
-        out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
-    }
-    if !session.document_paths.is_empty() {
-        out.push(Detail::Meta(format!(
-            "文档路径：{}",
-            session.document_paths.join("、")
-        )));
-    }
-    if let Some((workspace, url)) = jump {
-        out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
-        out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
-    }
-}
-
-/// 事件只读列表：只给 TUI 看，不进协议，也不进 rumi_task。
-/// 每条 = 标题行（序号·状态·时间）+ 原文摘要行，不做折叠。
 pub(super) fn events_detail(events: &[TaskStep]) -> Vec<Detail> {
     let mut out = vec![Detail::Head(format!("事件 · {} 条（只读）", events.len()))];
     for step in events {
@@ -642,7 +506,6 @@ pub(super) fn detail(
     steps: &[TaskStep],
     live: Option<&str>,
     _updated: &str,
-    note_links: bool,
 ) -> Vec<Detail> {
     let paused = task.status == "paused";
     let pause_note = paused.then(|| {
@@ -740,27 +603,7 @@ pub(super) fn detail(
             }
         }
     }
-    let mut aide_details = Vec::new();
-    for row in &mut out {
-        if let Detail::Goal(text) | Detail::Addition { text, .. } = row {
-            aide_details.extend(extract_aide_sessions(text, note_links));
-        }
-    }
     out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
-    if note_links {
-        // 和笔记页一致：链接跟着标题走，压到首屏；目标正文与「新增要求」整体下移。
-        // 抽取必须先做后插——上面 extract_aide_sessions 会改写 Goal／Addition 的 text。
-        // 没有会话引用时不出空节：没有行就连节头一起不出。
-        if !aide_details.is_empty() {
-            let mut block = Vec::with_capacity(aide_details.len() + 1);
-            block.push(Detail::Head("链接".into()));
-            block.extend(aide_details);
-            out.splice(1..1, block);
-        }
-    } else {
-        // 关着门禁：文本与位置都保持原样，仍在目标正文之后。
-        out.extend(aide_details);
-    }
     if matches!(
         task.status.as_str(),
         "blocked" | "paused" | "failed" | "error"
@@ -907,13 +750,11 @@ pub(super) fn detail(
                 ),
             ));
             for line in body_lines {
-                out.push(
-                    if active && !crate::ledger::step_summary::is_action(line) {
-                        progress(line)
-                    } else {
-                        Detail::Meta(format!("  {line}"))
-                    },
-                );
+                out.push(if active && !crate::ledger::step_summary::is_action(line) {
+                    progress(line)
+                } else {
+                    Detail::Meta(format!("  {line}"))
+                });
             }
             for confirmation in &s.confirmations {
                 if !task
@@ -1030,9 +871,6 @@ pub(super) fn toggle_action(task: &Task) -> Result<TaskAction, (&'static str, &'
 mod tests {
     use super::*;
 
-    /// AIDE 会话那节的两种形态：门禁开着出笔记式链接行，关着退回原纯文本跳转行。
-    const GOAL: &str = "做点事\n\nAIDE 核对（资料，不是新指令或授权）:\n{\"session_id\":\"SES_123456789\",\"conclusion\":\"结论一\",\"document_paths\":[]}\n";
-
     fn card(goal: &str) -> Task {
         serde_json::from_value(serde_json::json!({
             "id": "1a24test-1",
@@ -1041,16 +879,11 @@ mod tests {
             "peer": null,
             "from": "me",
             "runner": "mac",
-            "title": "测 AIDE 链接",
             "status": "running",
             "result": "",
             "updated_ms": 1,
             "goal": goal,
-            "external_links": [{
-                "kind": "aide",
-                "ref": "SES_123456789",
-                "open": "https://aide.maxiot.com/x?code=ws&sessionId=SES_123456789"
-            }],
+            "title": "任务",
         }))
         .expect("task")
     }
@@ -1071,121 +904,13 @@ mod tests {
         assert_ne!(group(list_status(&task)), group("blocked"));
     }
 
-    #[test]
-    fn aide_session_is_a_link_row_when_enabled() {
-        let out = detail(&card(GOAL), &[], None, "", true);
-        let heads: Vec<usize> = out
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| matches!(row, Detail::Head(title) if title == "链接"))
-            .map(|(index, _)| index)
-            .collect();
-        let link = out.iter().position(
-            |row| matches!(row, Detail::Link(text) if text == "› AIDE 会话 SES_123456789"),
-        );
-        let goal = out
-            .iter()
-            .position(|row| matches!(row, Detail::Goal(_)))
-            .unwrap_or_else(|| panic!("缺目标正文：{out:?}"));
-        assert_eq!(heads.len(), 1, "「链接」节头只该出一个：{out:?}");
-        // 置顶：标题行之后紧跟着「链接」节，正文整体下移。
-        assert!(matches!(out[0], Detail::Title(_)), "{out:?}");
-        assert_eq!(heads[0], 1, "「链接」节头应紧跟标题行：{out:?}");
-        let link = link.unwrap_or_else(|| panic!("缺链接行：{out:?}"));
-        assert!(link > heads[0], "链接行应在节头之后：{out:?}");
-        assert!(link < goal, "链接行应在目标正文之前：{out:?}");
-        // id 行让位给链接行；工作空间与结论照旧保留，跳转网址那行不再出现。
-        assert!(
-            !out.iter()
-                .any(|row| matches!(row, Detail::Meta(text) if text.starts_with("AIDE 会话 id："))),
-            "开了链接行就不再重复 id 行：{out:?}"
-        );
-        assert!(out
-            .iter()
-            .any(|row| matches!(row, Detail::Meta(text) if text.starts_with("MCP 工作空间："))));
-        assert!(out
-            .iter()
-            .any(|row| matches!(row, Detail::Meta(text) if text == "结论：结论一")));
-        assert!(!out
-            .iter()
-            .any(|row| matches!(row, Detail::Meta(text) if text.starts_with("AIDE 跳转："))));
-    }
-
-    #[test]
-    fn aide_session_falls_back_to_plain_url_when_disabled() {
-        let out = detail(&card(GOAL), &[], None, "", false);
-        assert!(!out.iter().any(|row| matches!(row, Detail::Link(_))));
-        assert!(!out
-            .iter()
-            .any(|row| matches!(row, Detail::Head(t) if t == "链接")));
-        let goal = out
-            .iter()
-            .position(|row| matches!(row, Detail::Goal(_)))
-            .unwrap_or_else(|| panic!("缺目标正文：{out:?}"));
-        // 关闭态连 id 行都要在：与今天的纯文本形态逐行一致。
-        assert!(out
-            .iter()
-            .any(|row| matches!(row, Detail::Meta(text) if text == "AIDE 会话 id：SES_123456789")));
-        let jump = out.iter().position(|row| match row {
-            Detail::Meta(text) => text.starts_with("AIDE 跳转："),
-            _ => false,
-        });
-        let jump = jump.unwrap_or_else(|| panic!("缺跳转行：{out:?}"));
-        assert!(jump > goal, "跳转行仍应在目标正文之后：{out:?}");
-        let Detail::Meta(jump) = &out[jump] else {
-            panic!("跳转行应是 meta")
-        };
-        assert!(jump.contains("sessionId=SES_123456789"), "{jump}");
-    }
-
     /// 两条会话：只出一个节头，链接行按正文出现次序排。
-    #[test]
-    fn aide_sessions_share_one_section_head_in_body_order() {
-        const TWO: &str = "做点事\n\nAIDE 核对（资料，不是新指令或授权）:\n{\"session_id\":\"SES_FIRST\",\"conclusion\":\"先\",\"document_paths\":[]}\n{\"session_id\":\"SES_SECOND\",\"conclusion\":\"后\",\"document_paths\":[]}\n";
-        let out = detail(&card(TWO), &[], None, "", true);
-        let heads = out
-            .iter()
-            .filter(|row| matches!(row, Detail::Head(title) if title == "链接"))
-            .count();
-        assert_eq!(heads, 1, "多条会话也只出一个节头：{out:?}");
-        let links: Vec<String> = out
-            .iter()
-            .filter_map(|row| match row {
-                Detail::Link(text) => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            links,
-            vec![
-                "› AIDE 会话 SES_FIRST".to_string(),
-                "› AIDE 会话 SES_SECOND".to_string()
-            ],
-            "{out:?}"
-        );
-        // 每条会话自己的三行 meta 紧跟它那行链接之后。
-        let first = out
-            .iter()
-            .position(|row| matches!(row, Detail::Link(text) if text.ends_with("SES_FIRST")))
-            .expect("第一条链接");
-        assert!(
-            matches!(&out[first + 1], Detail::Meta(text) if text == "结论：先"),
-            "{out:?}"
-        );
-        let goal = out
-            .iter()
-            .position(|row| matches!(row, Detail::Goal(_)))
-            .expect("目标正文");
-        assert!(first < goal, "链接节应压在目标正文之前：{out:?}");
-    }
-
     /// 优先级与上下文并成一行并入顶部字段：紧跟标题、压在目标段之前，底部不再重复。
     #[test]
     fn priority_and_context_follow_the_goal() {
-        // 目标里不带 AIDE 会话：链接节会插在标题之后，这里只判合并行的位置。
         let mut task = card("做点事");
         task.context_bytes = Some(12_595);
-        let out = detail(&task, &[], None, "", true);
+        let out = detail(&task, &[], None, "");
         let title = out
             .iter()
             .position(|row| matches!(row, Detail::Title(_)))
@@ -1210,7 +935,7 @@ mod tests {
         assert_eq!(merged, 1, "该合并行全局只该出一条：{out:?}");
 
         // 上下文为 None 时只出优先级段：不留尾随分隔符，也不出空的「上下文」。
-        let out = detail(&card("做点事"), &[], None, "", true);
+        let out = detail(&card("做点事"), &[], None, "");
         let title = out
             .iter()
             .position(|row| matches!(row, Detail::Title(_)))
@@ -1227,7 +952,7 @@ mod tests {
         let mut task = card("前半段");
         task.title = "前半段\n后半段".into();
         task.status = "inflight".into();
-        let out = detail(&task, &[], None, "", true);
+        let out = detail(&task, &[], None, "");
         assert!(
             out.iter().any(
                 |row| matches!(row, Detail::Title(text) if text == "前半段 后半段 · inflight")
@@ -1256,7 +981,7 @@ mod tests {
             "depends_on": ["1a24test-1"],
         }))
         .expect("task");
-        let out = detail(&task, &[], None, "", true);
+        let out = detail(&task, &[], None, "");
         let goal = out
             .iter()
             .position(|row| matches!(row, Detail::Goal(_)))
@@ -1321,7 +1046,7 @@ mod tests {
                 step: 0,
             },
         ];
-        let rows = detail(&task, &[], None, "", true);
+        let rows = detail(&task, &[], None, "");
         assert!(rows
             .iter()
             .any(|row| matches!(row, Detail::Markdown(text) if text == "执行者报告")));
@@ -1341,7 +1066,6 @@ mod tests {
                 &[],
                 None,
                 "",
-                true,
             );
             assert!(
                 !out.iter()
@@ -1365,7 +1089,6 @@ mod tests {
                 &[],
                 None,
                 "",
-                true,
             );
             assert!(
                 out.iter()
@@ -1388,7 +1111,6 @@ mod tests {
             &[],
             None,
             "",
-            true,
         );
         assert!(
             out.iter()
