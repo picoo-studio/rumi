@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use reqwest::Client;
 use reqwest::Url;
@@ -438,6 +439,7 @@ struct CompletionRequest<'a, M> {
 }
 
 const MAX_COMPLETION_REQUEST_BYTES: usize = 128 * 1024;
+const MAX_COMPLETION_RESPONSE_BYTES: usize = 16 * 1024;
 
 #[derive(Default)]
 struct CompletionBody(Vec<u8>);
@@ -452,6 +454,44 @@ impl io::Write for CompletionBody {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+enum CompletionResponse {
+    #[default]
+    Empty,
+    Single(Bytes),
+    Joined(Vec<u8>),
+}
+
+impl CompletionResponse {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(chunk) => chunk,
+            Self::Joined(bytes) => bytes,
+        }
+    }
+
+    fn push(&mut self, chunk: Bytes) -> Result<(), ModelError> {
+        if chunk.len() > MAX_COMPLETION_RESPONSE_BYTES - self.as_slice().len() {
+            return Err(ModelError::ResponseTooLarge);
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Empty => *self = Self::Single(chunk),
+            Self::Single(first) => {
+                let mut bytes = Vec::with_capacity(first.len() + chunk.len());
+                bytes.extend_from_slice(first);
+                bytes.extend_from_slice(&chunk);
+                *self = Self::Joined(bytes);
+            }
+            Self::Joined(bytes) => bytes.extend_from_slice(&chunk),
+        }
         Ok(())
     }
 }
@@ -576,7 +616,7 @@ async fn request_completion(
             started.elapsed().as_millis(),
         ));
     }
-    let mut body = Vec::new();
+    let mut body = CompletionResponse::default();
     let mut first_byte_ms = None;
     while let Some(chunk) = tokio::time::timeout(gateway_timeout, response.chunk())
         .await
@@ -609,22 +649,21 @@ async fn request_completion(
         if first_byte_ms.is_none() {
             first_byte_ms = Some(started.elapsed().as_millis());
         }
-        if chunk.len() > (16 * 1024usize).saturating_sub(body.len()) {
-            return Err(http.timed_failure(
-                ModelError::ResponseTooLarge,
-                None,
-                started.elapsed().as_millis(),
-            ));
-        }
-        body.extend_from_slice(&chunk);
+        body.push(chunk)
+            .map_err(|error| http.timed_failure(error, None, started.elapsed().as_millis()))?;
     }
     http.duration_ms = started.elapsed().as_millis();
-    let response: Value =
-        serde_json::from_slice(&body).map_err(|_| http.failure(ModelError::InvalidResponse))?;
-    let content = response["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| http.failure(ModelError::InvalidResponse))?;
+    let mut response: Value = serde_json::from_slice(body.as_slice())
+        .map_err(|_| http.failure(ModelError::InvalidResponse))?;
+    let Some(Value::String(content)) = response
+        .get_mut("choices")
+        .and_then(|choices| choices.get_mut(0))
+        .and_then(|choice| choice.get_mut("message"))
+        .and_then(|message| message.get_mut("content"))
+        .map(Value::take)
+    else {
+        return Err(http.failure(ModelError::InvalidResponse));
+    };
     http.duration_ms = started.elapsed().as_millis();
     http.source_ip = source_ip;
     Ok((content, http))
@@ -884,6 +923,24 @@ mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::json;
+
+    #[test]
+    fn gateway_response_reuses_single_chunk_and_checks_cumulative_bytes() {
+        let payload = br#"{"choices":[{"message":{"content":"mock answer"}}]}"#;
+        let mut body = CompletionResponse::default();
+        body.push(Bytes::from_static(payload)).unwrap();
+        assert_eq!(body.as_slice().as_ptr(), payload.as_ptr());
+
+        let remaining = MAX_COMPLETION_RESPONSE_BYTES - payload.len();
+        body.push(Bytes::from(vec![b' '; remaining])).unwrap();
+        assert_eq!(body.as_slice().len(), MAX_COMPLETION_RESPONSE_BYTES);
+        assert_eq!(&body.as_slice()[..payload.len()], payload);
+        assert_eq!(
+            body.push(Bytes::from_static(b" ")),
+            Err(ModelError::ResponseTooLarge)
+        );
+        assert_eq!(body.as_slice().len(), MAX_COMPLETION_RESPONSE_BYTES);
+    }
 
     #[tokio::test]
     async fn gateway_preserves_wire_messages_size_limit_and_error_diagnostics() {
