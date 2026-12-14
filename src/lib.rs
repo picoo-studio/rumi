@@ -12,6 +12,7 @@ mod integrations;
 mod ledger;
 mod limits;
 mod links;
+mod note_name;
 mod notify;
 mod process_util;
 mod prompts;

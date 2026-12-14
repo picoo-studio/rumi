@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::note_name;
+
 const HEADER: &str = crate::prompts::system::RULE_NOTES_HEADER;
 const HINT: &str = crate::prompts::system::RULE_NOTES_HINT;
 const SUMMARY_MAX_CHARS: usize = 80;
@@ -61,8 +63,8 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let stem = note_stem(&name).to_string();
-        if !is_rule_note(&stem) || is_archived_name(&stem) {
+        let stem = note_name::stem(&name);
+        if !note_name::is_rule(stem) {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(entry.path()) else {
@@ -72,7 +74,7 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
         if is_retired_status(fields.get("status").map(String::as_str)) {
             continue;
         }
-        if !scope_allows(&stem, &fields, opts.scope.as_str()) {
+        if !scope_allows(stem, &fields, opts.scope.as_str()) {
             continue;
         }
         out.push(RuleNote {
@@ -88,7 +90,7 @@ fn collect_rules(notes: &Path, opts: &RenderOpts) -> Option<Vec<RuleNote>> {
             } else {
                 String::new()
             },
-            name: stem,
+            name: stem.to_string(),
         });
     }
     Some(out)
@@ -243,31 +245,6 @@ fn clip_clause(text: &str, max_chars: usize) -> String {
     let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
     out.push('…');
     out
-}
-
-pub(crate) fn note_stem(name: &str) -> &str {
-    name.strip_suffix(".md").unwrap_or(name)
-}
-
-/// 与 Ruminations 列表同一套 PARA 前缀规则：第一个 `-` 前若全是 ASCII 字母，则作为前缀。
-fn prefix_badge(stem: &str) -> Option<&str> {
-    let (head, rest) = stem.split_once('-')?;
-    if rest.is_empty() {
-        return None;
-    }
-    if !head.is_empty() && head.chars().all(|c| c.is_ascii_alphabetic()) {
-        Some(head)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn is_rule_note(stem: &str) -> bool {
-    prefix_badge(stem).is_some_and(|badge| badge.eq_ignore_ascii_case("R"))
-}
-
-fn is_archived_name(stem: &str) -> bool {
-    prefix_badge(stem).is_some_and(|badge| badge.eq_ignore_ascii_case("Archive"))
 }
 
 fn is_retired_status(status: Option<&str>) -> bool {

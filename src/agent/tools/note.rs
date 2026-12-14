@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::agent::rule_notes;
+use crate::note_name::{self, stem};
 use crate::prompts::tools::note as prompt;
 
 pub struct Note;
@@ -352,10 +353,6 @@ fn find_starts(content: &str, old_text: &str) -> Vec<usize> {
         }
     }
     starts
-}
-
-fn stem(name: &str) -> &str {
-    name.strip_suffix(".md").unwrap_or(name)
 }
 
 fn same_note_name(left: &str, right: &str) -> bool {
@@ -756,8 +753,8 @@ pub(crate) struct NoteEntry {
 pub(crate) fn order_notes(left: (&str, i64, i64), right: (&str, i64, i64)) -> std::cmp::Ordering {
     let (left_stem, left_priority, left_mtime) = left;
     let (right_stem, right_priority, right_mtime) = right;
-    let left_rule = rule_notes::is_rule_note(left_stem);
-    let right_rule = rule_notes::is_rule_note(right_stem);
+    let left_rule = note_name::is_rule(left_stem);
+    let right_rule = note_name::is_rule(right_stem);
     right_rule
         .cmp(&left_rule)
         .then_with(|| {
@@ -809,14 +806,6 @@ pub(crate) fn list_notes(notes: &Path) -> Result<Vec<NoteEntry>, String> {
     Ok(list_notes_with_total(notes)?.0)
 }
 
-/// 是否为归档笔记（与 TUI `note_group` 口径一致：前缀 `Archive-`，大小写不敏感）。
-fn is_archived_name(name: &str) -> bool {
-    match stem(name).split_once('-') {
-        Some((head, rest)) => !rest.is_empty() && head.eq_ignore_ascii_case("Archive"),
-        None => false,
-    }
-}
-
 /// 同 `list_notes`，另给出截断前的总篇数，便于区分「只有这些」与「被截断」。
 pub(crate) fn list_notes_with_total(notes: &Path) -> Result<(Vec<NoteEntry>, usize), String> {
     list_notes_filtered(notes, true)
@@ -844,7 +833,8 @@ fn list_notes_filtered(
         if !meta.is_file() {
             continue;
         }
-        if !include_archived && is_archived_name(&name) {
+        let stem = stem(&name);
+        if !include_archived && note_name::is_archived(stem) {
             continue;
         }
         let mtime = meta
@@ -853,7 +843,7 @@ fn list_notes_filtered(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let priority = if rule_notes::is_rule_note(rule_notes::note_stem(&name)) {
+        let priority = if note_name::is_rule(stem) {
             note_priority(&entry.path())
         } else {
             0
@@ -867,8 +857,8 @@ fn list_notes_filtered(
     }
     out.sort_by(|a, b| {
         order_notes(
-            (rule_notes::note_stem(&a.name), a.priority, a.mtime),
-            (rule_notes::note_stem(&b.name), b.priority, b.mtime),
+            (stem(&a.name), a.priority, a.mtime),
+            (stem(&b.name), b.priority, b.mtime),
         )
     });
     let total = out.len();
@@ -1379,6 +1369,26 @@ mod tests {
             warns.iter().any(|warn| warn.contains("5KB")),
             "过 5KB 就该提示拆篇：{warns:?}"
         );
+    }
+
+    #[test]
+    fn note_lists_keep_archive_visibility_and_rule_priority() {
+        let notes = temp_notes("filename-prefixes");
+        for name in ["aRchive-old.md", "Archive-.md", "r-guide.md"] {
+            std::fs::write(notes.join(name), "---\npriority: 7\n---\nBody\n").unwrap();
+        }
+
+        let visible = list_action_in(&notes).unwrap();
+        assert_eq!(visible["total"], 2);
+        assert_eq!(visible["notes"][0]["name"], "r-guide.md");
+        assert_eq!(visible["notes"][0]["priority"], 7);
+        assert_eq!(visible["notes"][1]["name"], "Archive-.md");
+        assert_eq!(visible["notes"][1]["priority"], 0);
+
+        let (all, total) = list_notes_with_total(&notes).unwrap();
+        assert_eq!(total, 3);
+        assert!(all.iter().any(|entry| entry.name == "aRchive-old.md"));
+        std::fs::remove_dir_all(&notes).unwrap();
     }
 
     #[test]

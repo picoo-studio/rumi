@@ -1684,7 +1684,7 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
     let Some(note) = super::notes::active_note(ui) else {
         return;
     };
-    let note = super::notes::stem(&note).to_string();
+    let note = crate::note_name::stem(&note).to_string();
     if ui
         .tasks
         .records
