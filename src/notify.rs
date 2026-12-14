@@ -403,7 +403,16 @@ async fn deliver(
 
 struct Subscription {
     sender: mpsc::Sender<Event>,
+    desktop: Option<tokio::sync::mpsc::UnboundedSender<TaskNotice>>,
     stop: Arc<AtomicBool>,
+}
+
+pub(crate) struct TaskNotice {
+    pub(crate) owner: String,
+    pub(crate) task_id: String,
+    pub(crate) status: TaskStatus,
+    pub(crate) awaiting_verification: bool,
+    pub(crate) created_ms: u64,
 }
 
 static SUBSCRIBERS: OnceLock<Mutex<HashMap<PathBuf, Subscription>>> = OnceLock::new();
@@ -457,7 +466,29 @@ pub(crate) fn saved(data: &Path, rec: &TaskRecord, previous: Option<TaskStatus>)
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(sub) = subscribers.get(data) {
-        for event in [Event::confirmation(rec), Event::task_status(rec, previous)]
+        let status_event = Event::task_status(rec, previous);
+        if let (Some(desktop), Some(event)) = (&sub.desktop, &status_event) {
+            if let EventKind::TaskStatus {
+                status,
+                awaiting_verification,
+                ..
+            } = event.kind
+            {
+                if desktop
+                    .send(TaskNotice {
+                        owner: rec.source.from.clone(),
+                        task_id: event.task_id.clone(),
+                        status,
+                        awaiting_verification,
+                        created_ms: event.created_ms,
+                    })
+                    .is_err()
+                {
+                    crate::log_err(data, "任务状态未送达桌面通知队列");
+                }
+            }
+        }
+        for event in [Event::confirmation(rec), status_event]
             .into_iter()
             .flatten()
         {
@@ -468,7 +499,10 @@ pub(crate) fn saved(data: &Path, rec: &TaskRecord, previous: Option<TaskStatus>)
     }
 }
 
-pub(crate) fn start(data: PathBuf) -> io::Result<Service> {
+pub(crate) fn start(
+    data: PathBuf,
+    desktop: Option<tokio::sync::mpsc::UnboundedSender<TaskNotice>>,
+) -> io::Result<Service> {
     let (sender, receiver) = mpsc::channel::<Event>();
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
@@ -486,6 +520,7 @@ pub(crate) fn start(data: PathBuf) -> io::Result<Service> {
             data.clone(),
             Subscription {
                 sender,
+                desktop,
                 stop: stop.clone(),
             },
         );
@@ -766,7 +801,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let mut service = start(data.clone()).unwrap();
+        let mut service = start(data.clone(), None).unwrap();
 
         let mut record = TaskRecord {
             id: "card-1".into(),
@@ -803,7 +838,7 @@ mod tests {
         task::save(&data, &record).unwrap();
         assert!(task::load(&data, &record.id).unwrap().auto_archived());
         service.shutdown().await;
-        let mut service = start(data.clone()).unwrap();
+        let mut service = start(data.clone(), None).unwrap();
 
         let mut payloads = Vec::new();
         for _ in 0..2 {

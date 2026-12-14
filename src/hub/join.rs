@@ -298,12 +298,6 @@ impl Inner {
         }
         dm.sort_by_key(hist_ts);
         let mut room: Vec<_> = self.room.iter().cloned().collect();
-        if room.is_empty() {
-            room = super::history::fallback_room_from_chat(&self.data, HISTORY)
-                .into_iter()
-                .filter(settled_hist)
-                .collect();
-        }
         let mut jobs: Vec<_> = self.jobs.values().collect();
         jobs.sort_by_key(|job| job.seq);
         for job in jobs {
@@ -366,11 +360,7 @@ impl Inner {
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.dispatch_agents(),
-                room: if self.room.is_empty() {
-                    super::history::fallback_room_from_chat(&self.data, HISTORY)
-                } else {
-                    self.room.iter().cloned().collect()
-                },
+                room: self.room.iter().cloned().collect(),
                 dm: vec![],
                 devices: self.device_list(),
                 backends: self.backend_rows(),

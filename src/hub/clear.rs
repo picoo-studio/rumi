@@ -38,7 +38,25 @@ fn archive_session_checkpoint(data: &Path, history_key: &str) -> Result<Option<P
 }
 
 impl Inner {
-    /// 清空当前这列。不写终态，避免清完又留下一行。不改 log/chat。
+    fn clear_dm_history(&mut self, who: &str, peer: &str) {
+        let key = pair(who, peer);
+        let session_key = crate::agent::rig_memory::history_key(Scope::Dm, who, Some(peer), RUMI);
+        self.dms.remove(&key);
+        self.clear_context(&key);
+        self.drop_cleared_jobs(Scope::Dm, who, peer);
+        if let Err(error) = archive_session_checkpoint(&self.data, &session_key) {
+            crate::log_err(&self.data, &error);
+        }
+        for (_, receipt) in self.chat_receipts.values_mut() {
+            if matches!(receipt, Some(Hist::Msg { scope: Scope::Dm, from, to: Some(to), .. })
+                if (from == who && to == peer) || (from == peer && to == who))
+            {
+                *receipt = None;
+            }
+        }
+    }
+
+    /// 清空房间及发起人的 Rumi 私聊，或清空指定私聊。不改 log/chat。
     pub(super) fn clear(&mut self, name: &str, to: Option<String>) -> String {
         let who = self.person_of(name);
         if let Some(peer) = to {
@@ -52,14 +70,7 @@ impl Inner {
                 );
                 return name.to_string();
             }
-            let session_key =
-                crate::agent::rig_memory::history_key(Scope::Dm, &who, Some(&peer), RUMI);
-            self.dms.remove(&pair(&who, &peer));
-            self.clear_context(&pair(&who, &peer));
-            self.drop_cleared_jobs(Scope::Dm, &who, &peer);
-            if let Err(error) = archive_session_checkpoint(&self.data, &session_key) {
-                crate::log_err(&self.data, &error);
-            }
+            self.clear_dm_history(&who, &peer);
             self.save();
             self.fanout(
                 &ServerMsg::Cleared {
@@ -72,6 +83,18 @@ impl Inner {
             return name.to_string();
         }
         self.room.clear();
+        self.clear_dm_history(&who, RUMI);
+        for (_, receipt) in self.chat_receipts.values_mut() {
+            if matches!(
+                receipt,
+                Some(Hist::Msg {
+                    scope: Scope::Room,
+                    ..
+                })
+            ) {
+                *receipt = None;
+            }
+        }
         let managed: HashSet<_> = crate::ledger::query(
             &self.data,
             &crate::ledger::JobQuery {
@@ -91,6 +114,14 @@ impl Inner {
             crate::log_err(&self.data, &error);
         }
         self.save();
+        self.send_person(
+            &who,
+            &ServerMsg::Cleared {
+                scope: Scope::Dm,
+                a: who.clone(),
+                b: RUMI.into(),
+            },
+        );
         self.fanout(
             &ServerMsg::Cleared {
                 scope: Scope::Room,

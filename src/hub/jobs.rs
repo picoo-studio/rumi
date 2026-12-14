@@ -1621,9 +1621,14 @@ impl Inner {
             self.reject_chat(name, id, "Hub 已切换或重启，未重发消息；请核对历史".into());
             return true;
         }
+        let receipt = self.chat_receipts.get(id);
+        if matches!(receipt, Some((_, None))) {
+            self.reject_chat(name, id, "这条消息所属会话已清空，未重发".into());
+            return true;
+        }
         let stored = self
             .find_line(id)
-            .or_else(|| self.chat_receipts.get(id).map(|(_, item)| item.clone()));
+            .or_else(|| receipt.and_then(|(_, item)| item.clone()));
         if stored.as_ref().is_some_and(|item| {
             !matches!(item, Hist::Msg { from, scope: saved, to: peer, .. }
                 if from == who && *saved == scope && peer.as_deref() == to)

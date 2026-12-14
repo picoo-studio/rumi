@@ -70,7 +70,7 @@ pub(super) struct Inner {
     room: VecDeque<Hist>,
     dms: HashMap<String, VecDeque<Hist>>,
     chat_epoch: String,
-    chat_receipts: HashMap<String, (std::time::Instant, Hist)>,
+    chat_receipts: HashMap<String, (std::time::Instant, Option<Hist>)>,
     contexts: HashMap<String, Context>,
     legacy_review_receipts: LegacyReviewReceipts,
     jobs: HashMap<String, Job>,
@@ -201,9 +201,13 @@ pub async fn start_hub(
 ) -> std::io::Result<Hub> {
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
-    let (room, dms, contexts, legacy_review_receipts) = load_disk(&data)?;
+    let (mut room, dms, contexts, legacy_review_receipts) = load_disk(&data)?;
+    if room.is_empty() && std::fs::metadata(data.join("hist.json")).map_or(true, |m| m.len() == 0) {
+        room.extend(history::fallback_room_from_chat(&data, HISTORY));
+    }
     crate::agent::tools::bot::sync_duties(&data);
-    let notify = crate::notify::start(data.clone())?;
+    let (task_notice_tx, mut task_notice_rx) = mpsc::unbounded_channel();
+    let notify = crate::notify::start(data.clone(), Some(task_notice_tx))?;
     let editors = load_editors(&data);
     let jobs = scheduler::load_queue(&data)?;
     let mcp_configs = load_mcp_configs(&data);
@@ -310,6 +314,9 @@ pub async fn start_hub(
                         let mut hub = hub.lock().await;
                         hub.on_local_job_event(event);
                     }
+                }
+                Some(notice) = task_notice_rx.recv() => {
+                    hub.lock().await.send_task_notice(notice);
                 }
                 accepted = listener.accept() => {
                     let Ok((sock, _)) = accepted else { break };

@@ -6,6 +6,36 @@ use std::io::BufRead;
 pub(super) type LegacyReviewReceipts = HashMap<String, serde_json::Value>;
 
 impl Inner {
+    pub(super) fn send_task_notice(&mut self, notice: crate::notify::TaskNotice) {
+        use crate::ledger::task::TaskStatus;
+
+        let status = match notice.status {
+            TaskStatus::Blocked if notice.awaiting_verification => "已交付，待补验",
+            TaskStatus::Blocked => "遇到阻塞",
+            TaskStatus::Paused => "已暂停",
+            TaskStatus::Failed => "执行失败",
+            TaskStatus::NotExecuted => "未执行",
+            TaskStatus::Done => "已验收",
+            _ => return,
+        };
+        let owner = super::util::person_hint(&notice.owner);
+        let message = ServerMsg::Sys {
+            text: format!("任务 {} {status}", notice.task_id),
+            ts: notice.created_ms,
+            tag: rumi_core::protocol::TAG_TASK_STATUS.into(),
+            task_id: notice.task_id,
+        };
+        for key in self.keys_of(owner) {
+            if self
+                .seats
+                .get(&key)
+                .is_some_and(|seat| seat.kind == ClientKind::Desktop)
+            {
+                self.send_to(&key, &message);
+            }
+        }
+    }
+
     pub(super) fn reject_chat(&mut self, name: &str, id: &str, message: String) {
         let reply = if id.starts_with("chat-v1-") {
             ServerMsg::ChatRejected {
@@ -45,7 +75,7 @@ impl Inner {
             self.chat_receipts
                 .retain(|_, (at, _)| at.elapsed().as_secs() < 120);
             self.chat_receipts
-                .insert(id.clone(), (std::time::Instant::now(), item));
+                .insert(id.clone(), (std::time::Instant::now(), Some(item)));
         }
         Ok(())
     }
@@ -401,6 +431,179 @@ fn drop_peer_on_delivery_fail(msg: &ServerMsg) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn test_desktop(address: SocketAddr, name: &str) -> (TcpStream, ServerMsg) {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        rumi_core::wire::write_msg(
+            &mut socket,
+            &ClientMsg::Join {
+                name: name.into(),
+                token: "test-token".into(),
+                agent: false,
+                editor: false,
+                silent: false,
+                device: "test-desktop".into(),
+                client_kind: ClientKind::Desktop,
+                session: String::new(),
+                aide_execution: false,
+            },
+        )
+        .await
+        .unwrap();
+        let welcome = read_msg::<ServerMsg>(&mut socket).await.unwrap();
+        assert!(matches!(welcome, ServerMsg::Ok { .. }));
+        (socket, welcome)
+    }
+
+    #[tokio::test]
+    async fn clear_removes_requesters_aide_dialogue_and_does_not_restore_room_archive() {
+        let data = std::env::temp_dir().join(format!("rumi-clear-aide-{}", nid()));
+        std::fs::create_dir(&data).unwrap();
+        let msg = |from: &str, id: &str| Hist::Msg {
+            id: id.into(),
+            scope: Scope::Dm,
+            from: from.into(),
+            to: Some(RUMI.into()),
+            text: "previous AIDE chat".into(),
+            ts: 1,
+            tag: rumi_core::protocol::TAG_AIDE_CHAT.into(),
+            task_id: String::new(),
+        };
+        let disk = Disk {
+            room: VecDeque::new(),
+            dms: ["owner", "other"]
+                .into_iter()
+                .map(|from| DmLog {
+                    a: from.into(),
+                    b: RUMI.into(),
+                    log: VecDeque::from([msg(from, from)]),
+                })
+                .collect(),
+            contexts: HashMap::new(),
+            legacy_review_receipts: HashMap::new(),
+        };
+        std::fs::write(data.join("hist.json"), serde_json::to_vec(&disk).unwrap()).unwrap();
+        std::fs::create_dir(data.join("log")).unwrap();
+        std::fs::write(data.join("log/chat"), "1\troom\towner\tarchived room\n").unwrap();
+        let hub = start_hub("127.0.0.1", 0, "test-token".into(), data.clone())
+            .await
+            .unwrap();
+        let (mut owner, welcome) = test_desktop(hub.addr, "owner").await;
+        let ServerMsg::Ok { chat_epoch, .. } = welcome else {
+            unreachable!();
+        };
+        let id = format!("chat-v1-{chat_epoch}-before-clear");
+        let message = ClientMsg::Say {
+            text: "canonical room message".into(),
+            ask: false,
+            runner: None,
+            id: id.clone(),
+        };
+        rumi_core::wire::write_msg(&mut owner, &message)
+            .await
+            .unwrap();
+        rumi_core::wire::write_msg(&mut owner, &ClientMsg::Clear { to: None })
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    read_msg::<ServerMsg>(&mut owner).await.unwrap(),
+                    ServerMsg::Cleared { scope: Scope::Dm, a, b } if a == "owner" && b == RUMI
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (_, dms, _, _) = load_disk(&data).unwrap();
+        assert!(!dms.contains_key(&pair("owner", RUMI)));
+        assert!(dms.contains_key(&pair("other", RUMI)));
+        rumi_core::wire::write_msg(&mut owner, &message)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    read_msg::<ServerMsg>(&mut owner).await.unwrap(),
+                    ServerMsg::ChatRejected { id: rejected, .. } if rejected == id
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (_, welcome) = test_desktop(hub.addr, "owner").await;
+        assert!(
+            matches!(welcome, ServerMsg::Ok { room, dm, .. } if room.is_empty() && dm.is_empty())
+        );
+        assert!(std::fs::read_to_string(data.join("log/chat"))
+            .unwrap()
+            .contains("archived room"));
+        drop(owner);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_status_reaches_only_requesters_online_desktop_without_webhook() {
+        use crate::ledger::task::{self, TaskRecord, TaskSource, TaskStatus};
+        use std::time::Duration;
+
+        let data = std::env::temp_dir().join(format!("rumi-task-notice-{}", nid()));
+        std::fs::create_dir(&data).unwrap();
+        let hub = start_hub("127.0.0.1", 0, "test-token".into(), data.clone())
+            .await
+            .unwrap();
+        let (mut owner, _) = test_desktop(hub.addr, "owner").await;
+        let (other, _) = test_desktop(hub.addr, "other").await;
+        let mut card = TaskRecord {
+            id: nid(),
+            source: TaskSource {
+                from: "owner".into(),
+                ..TaskSource::default()
+            },
+            status: TaskStatus::Running,
+            ..TaskRecord::default()
+        };
+        task::save(&data, &card).unwrap();
+        card.status = TaskStatus::Blocked;
+        card.updated_ms = now_ms();
+        task::save(&data, &card).unwrap();
+        task::save(&data, &card).unwrap();
+        let id = &card.id;
+        let read_notice = move |mut socket: TcpStream| async move {
+            loop {
+                if let ServerMsg::Sys {
+                    text, task_id, tag, ..
+                } = read_msg::<ServerMsg>(&mut socket).await.unwrap()
+                {
+                    if tag == rumi_core::protocol::TAG_TASK_STATUS && task_id == *id {
+                        return (socket, text);
+                    }
+                }
+            }
+        };
+        let (socket, text) = tokio::time::timeout(Duration::from_secs(3), read_notice(owner))
+            .await
+            .unwrap();
+        owner = socket;
+        assert!(text.contains("遇到阻塞"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_notice(other))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read_notice(owner))
+                .await
+                .is_err()
+        );
+        hub.shutdown().await;
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn corrupt_history_is_saved_per_incident_without_overwriting_previous_copy() {
