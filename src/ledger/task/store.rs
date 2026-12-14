@@ -445,11 +445,15 @@ pub fn reject_plan(data: &Path, job_id: &str, host: &str, reason: &str) {
 
 /// 读过程记录原文行（测试和回溯用）。
 pub fn read_log(data: &Path, id: &str) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(dir(data).join(format!("{id}.log")))
+    read_log_text(data, id)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+pub(crate) fn read_log_text(data: &Path, id: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(dir(data).join(format!("{id}.log")))
 }
 
 pub fn owner(data: &Path, job_id: &str) -> Option<String> {

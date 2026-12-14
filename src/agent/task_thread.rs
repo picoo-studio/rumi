@@ -1,6 +1,7 @@
 //! 任务线：每个任务自己的一条上下文。只由任务卡、该任务的执行过程、结果和对它的追问组成，
 //! 不读房间聊天，也不读其他任务。执行与追问都从这里取历史。
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -8,6 +9,8 @@ use std::path::Path;
 use crate::agent::rig_memory::HistoryTurn;
 use crate::prompts::task_history as prompt;
 use rumi_core::protocol::RUMI;
+use serde::Deserialize;
+use serde_json::Value;
 
 const KEY_PREFIX: &str = "task-";
 /// 单条执行结果写进任务线时的上限，避免一条长输出挤掉整条线。
@@ -48,7 +51,28 @@ pub(crate) fn load_turns(
     let Some(record) = crate::ledger::task::load(data, task_id) else {
         return Vec::new();
     };
-    let logs = crate::ledger::task::read_log(data, task_id);
+    let log = match crate::ledger::task::read_log_text(data, task_id) {
+        Ok(log) => log,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            crate::log_err(data, &format!("任务线日志读取失败 {task_id}：{error}"));
+            String::new()
+        }
+    };
+    let logs: Vec<_> = log
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| match ReplayEvent::parse(line) {
+            Ok(event) => Some(event),
+            Err(error) => {
+                crate::log_err(
+                    data,
+                    &format!("任务线日志格式错误 {task_id}:{}：{error}", index + 1),
+                );
+                None
+            }
+        })
+        .collect();
     let results = OnceCell::new();
     let result = |job: &str| {
         results
@@ -67,9 +91,46 @@ pub(crate) fn load_turns(
     build(&record, &logs, result, asker, current_job)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayEvent<'a> {
+    #[serde(default, borrow)]
+    event: Cow<'a, str>,
+    #[serde(default, borrow)]
+    job_id: Cow<'a, str>,
+    #[serde(default, borrow)]
+    note: Cow<'a, str>,
+    ts: Option<u64>,
+    #[serde(rename = "step")]
+    _step: Option<u32>,
+}
+
+impl<'a> ReplayEvent<'a> {
+    fn parse(line: &'a str) -> serde_json::Result<Self> {
+        if line.trim_start().starts_with('{') {
+            if let Ok(event) = serde_json::from_str(line) {
+                return Ok(event);
+            }
+        }
+        // Older logs can contain extra fields or values that the old projection ignored.
+        let mut value: Value = serde_json::from_str(line)?;
+        let mut field = |key| match value.get_mut(key).map(Value::take) {
+            Some(Value::String(text)) => Cow::Owned(text),
+            _ => Cow::Borrowed(""),
+        };
+        Ok(Self {
+            event: field("event"),
+            job_id: field("job_id"),
+            note: field("note"),
+            ts: value["ts"].as_u64(),
+            _step: None,
+        })
+    }
+}
+
 fn build<'a>(
     record: &crate::ledger::task::TaskRecord,
-    logs: &[serde_json::Value],
+    logs: &[ReplayEvent<'_>],
     result: impl Fn(&str) -> Option<&'a str>,
     asker: &str,
     current_job: Option<&str>,
@@ -91,8 +152,8 @@ fn build<'a>(
     let mut covered = HashSet::new();
     let mut requeued = HashMap::new();
     for (index, line) in logs.iter().enumerate() {
-        let job = text(line, "job_id");
-        match text(line, "event") {
+        let job = line.job_id.as_ref();
+        match line.event.as_ref() {
             "continue_result" => {
                 covered.insert(job);
             }
@@ -105,10 +166,10 @@ fn build<'a>(
     let mut answered: HashSet<&str> = HashSet::new();
 
     for (index, line) in logs.iter().enumerate() {
-        let event = text(line, "event");
-        let note = text(line, "note").trim();
-        let job = text(line, "job_id");
-        let ts = line["ts"].as_u64().unwrap_or(out.last_ts);
+        let event = line.event.as_ref();
+        let note = line.note.trim();
+        let job = line.job_id.as_ref();
+        let ts = line.ts.unwrap_or(out.last_ts);
         match event {
             "tool_event" if !note.is_empty() => {
                 out.record_tool(ts, note);
@@ -222,14 +283,34 @@ impl<'a> Thread<'a> {
     }
 }
 
-fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
-    value[key].as_str().unwrap_or("")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ledger::{self, task};
+
+    #[test]
+    fn task_replay_borrows_current_logs_and_preserves_legacy_field_rules() {
+        let current = ReplayEvent::parse(
+            r#"{"ts":5,"event":"progress","step":null,"job_id":"run","note":"已完成"}"#,
+        )
+        .unwrap();
+        assert!(matches!(current.note, Cow::Borrowed("已完成")));
+        assert_eq!(current.ts, Some(5));
+
+        let legacy = ReplayEvent::parse(
+            r#"{"event":"progress","note":"旧内容","job_id":null,"ts":"6","note":"新\n内容","extra":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.note, "新\n内容");
+        assert_eq!(legacy.job_id, "");
+        assert_eq!(legacy.ts, None);
+        assert!(
+            ReplayEvent::parse(r#"["progress","run","不应回放",7,null]"#)
+                .unwrap()
+                .event
+                .is_empty()
+        );
+    }
 
     #[test]
     fn task_replay_preserves_tool_batch_order_count_and_boundaries() {
@@ -237,13 +318,18 @@ mod tests {
             id: "card".into(),
             ..task::TaskRecord::default()
         };
-        let mut logs: Vec<_> = (1..=15)
+        let mut lines: Vec<_> = (1..=15)
             .map(|index| {
                 serde_json::json!({"event":"tool_event","note":format!("tool-{index}"),"ts":index})
+                    .to_string()
             })
             .collect();
-        logs.push(serde_json::json!({"event":"progress","note":"已找到原因","ts":16}));
-        logs.push(serde_json::json!({"event":"tool_event","note":"复核","ts":17}));
+        lines.push(r#"{"event":"progress","note":"已找到原因","ts":16}"#.into());
+        lines.push(r#"{"event":"tool_event","note":"复核","ts":17}"#.into());
+        let logs: Vec<_> = lines
+            .iter()
+            .map(|line| ReplayEvent::parse(line).unwrap())
+            .collect();
 
         let turns = build(&record, &logs, |_| None, "owner", None);
         let expected = "执行记录：\n（前 3 条省略）\n- tool-4\n- tool-5\n- tool-6\n- tool-7\n\
@@ -262,7 +348,7 @@ mod tests {
             ..task::TaskRecord::default()
         };
         let note = "还有要我拍板的吗？";
-        let logs = [
+        let lines = [
             ("followup_input", "fu-first"),
             ("progress", "run"),
             ("followup_input", "fu-second"),
@@ -276,8 +362,13 @@ mod tests {
                 "event": event, "job_id": id, "ts": index + 1,
                 "note": if event == "progress" { "已确认上一项。" } else { note },
             })
+            .to_string()
         })
         .collect::<Vec<_>>();
+        let logs: Vec<_> = lines
+            .iter()
+            .map(|line| ReplayEvent::parse(line).unwrap())
+            .collect();
 
         let turns = build(&record, &logs, |_| None, "owner", Some("resume"));
         let replayed: Vec<_> = turns[1..]
