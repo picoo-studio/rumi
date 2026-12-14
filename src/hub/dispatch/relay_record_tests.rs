@@ -141,10 +141,7 @@ async fn verify_room_mention_transport(rig: bool) {
     };
 
     let cases = [
-        (
-            "能解释这个失败吗？",
-            r#"{"kind":"reply","text":"这是示例错误。"}"#,
-        ),
+        ("hey", r#"{"kind":"reply","text":"Hey!"}"#),
         (
             "照刚才的来",
             r#"{"kind":"reply","text":"只解释，还是要我修？"}"#,
@@ -161,16 +158,22 @@ async fn verify_room_mention_transport(rig: bool) {
     for (i, (text, answer)) in cases.into_iter().enumerate() {
         let id = format!("chat-v1-test-epoch-room-{i}");
         let inline = i == cases.len() - 1;
-        let send = || ClientMsg::Ask {
-            text: if inline {
-                format!("{text} @reviewer")
+        let send = || {
+            if i == 0 {
+                room_ask(&id, "@reviewer hey")
             } else {
-                format!("@reviewer {text}")
-            },
-            to: None,
-            runner: Some(if inline { "reviewer" } else { RUMI }.into()),
-            images: vec![image.clone()],
-            id: id.clone(),
+                ClientMsg::Ask {
+                    text: if inline {
+                        format!("{text} @reviewer")
+                    } else {
+                        format!("@reviewer {text}")
+                    },
+                    to: None,
+                    runner: Some(if inline { "reviewer" } else { RUMI }.into()),
+                    images: vec![image.clone()],
+                    id: id.clone(),
+                }
+            }
         };
         hub.on_client("smc", send());
         hub.on_client("smc", send());
@@ -183,16 +186,21 @@ async fn verify_room_mention_transport(rig: bool) {
         assert!(request
             .get("tools")
             .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
-        let content = request["messages"][1]["content"].as_array().unwrap();
-        assert_eq!(
-            content[1]["image_url"]["url"],
-            format!("data:image/png;base64,{}", image.data)
-        );
-        let input: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        let content = &request["messages"][1]["content"];
+        let input = if i == 0 {
+            content.as_str().unwrap()
+        } else {
+            assert_eq!(
+                content[1]["image_url"]["url"],
+                format!("data:image/png;base64,{}", image.data)
+            );
+            content[0]["text"].as_str().unwrap()
+        };
+        let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["executor"], "reviewer");
         assert_eq!(input["message"], text);
         if i == 1 {
-            assert!(input["recent_room"].to_string().contains("这是示例错误。"));
+            assert!(input["recent_room"].to_string().contains("Hey!"));
         }
         assert!(hub.jobs.is_empty());
         assert!(crate::ledger::task::list(&hub.data).is_empty());
@@ -222,13 +230,19 @@ async fn verify_room_mention_transport(rig: bool) {
             if i <= 1 {
                 let expected: Value = serde_json::from_str(answer).unwrap();
                 assert!(matches!(hub.room.back(),
-                    Some(Hist::Msg { from, text, task_id, .. })
-                    if from == "reviewer" && text == expected["text"].as_str().unwrap() && task_id.is_empty()));
+                    Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
+                    if job_id == &id && runner == "reviewer" && text == expected["text"].as_str().unwrap() && task_id.is_empty()));
+                assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
+                    matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+                        Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
+                        if job_id == id && text == expected["text"].as_str().unwrap() && task_id.is_empty())
+                }));
             }
             if i == 2 || i == 4 {
                 assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
                     matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
-                        Ok(ServerMsg::Err { message }) if message.contains(if i == 2 { "未派单" } else { "未派发" }))
+                        Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
+                        if job_id == id && text.contains(if i == 2 { "未派单" } else { "未派发" }))
                 }));
             }
             if i == 4 {

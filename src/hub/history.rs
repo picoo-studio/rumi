@@ -52,14 +52,29 @@ impl Inner {
             return Err(std::io::Error::other("收件回执需要聊天消息"));
         };
         let key = to.as_ref().map(|to| pair(from, to));
-        let log = match &key {
-            Some(key) => self.dms.entry(key.clone()).or_default(),
+        self.persist_chat_item(&item, key.as_deref())?;
+        if id.starts_with("chat-v1-") {
+            self.chat_receipts
+                .retain(|_, (at, _)| at.elapsed().as_secs() < 120);
+            self.chat_receipts
+                .insert(id.clone(), (std::time::Instant::now(), Some(item)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn persist_chat_item(
+        &mut self,
+        item: &Hist,
+        key: Option<&str>,
+    ) -> std::io::Result<()> {
+        let log = match key {
+            Some(key) => self.dms.entry(key.to_owned()).or_default(),
             None => &mut self.room,
         };
         let evicted = (log.len() >= HISTORY).then(|| log.pop_front()).flatten();
         log.push_back(item.clone());
         if let Err(error) = self.try_save() {
-            let log = match &key {
+            let log = match key {
                 Some(key) => self.dms.get_mut(key).expect("chat log just inserted"),
                 None => &mut self.room,
             };
@@ -69,13 +84,7 @@ impl Inner {
             }
             return Err(error);
         }
-        crate::agent::archive::keep(&self.data, &item);
-        if id.starts_with("chat-v1-") {
-            self.chat_receipts
-                .retain(|_, (at, _)| at.elapsed().as_secs() < 120);
-            self.chat_receipts
-                .insert(id.clone(), (std::time::Instant::now(), Some(item)));
-        }
+        crate::agent::archive::keep(&self.data, item);
         Ok(())
     }
 

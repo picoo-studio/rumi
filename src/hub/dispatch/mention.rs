@@ -80,44 +80,97 @@ impl Inner {
         } = mention;
         match route {
             Ok(RoomMentionRoute::Reply { text }) => {
-                let hist = Hist::Msg {
-                    id: nid(),
+                let ts = now_ms();
+                let hist = Hist::Prog {
+                    job_id: id.clone(),
                     scope: Scope::Room,
-                    from: runner,
+                    asker: asker.clone(),
+                    runner: runner.clone(),
                     to: None,
-                    text,
-                    ts: now_ms(),
+                    phase: Phase::Done,
+                    text: text.clone(),
+                    ts,
+                    gateway_diag: None,
+                    turn: None,
+                    tool_actions: Vec::new(),
+                    card_status: None,
                     tag: String::new(),
                     task_id: String::new(),
                 };
-                let msg = stored_msg(&hist).expect("room mention reply is a chat message");
-                if let Err(error) = self.accept_chat(hist) {
+                if let Err(error) = self.persist_chat_item(&hist, None) {
                     crate::log_err(&self.data, &format!("执行器回复保存失败：{error}"));
-                    self.review_error(&asker, "执行器回复未保存，请重新发送");
+                    self.room_mention_failed(
+                        &asker,
+                        &runner,
+                        id,
+                        "执行器回复未保存，请重新发送".into(),
+                    );
                     return;
                 }
-                self.fanout(&msg, None);
+                self.fanout(
+                    &room_mention_outcome(id, asker, runner, Phase::Done, text, ts),
+                    None,
+                );
             }
             Ok(RoomMentionRoute::Task { context }) => {
                 let mut flags = AskFlags::task(None);
                 flags.images = images;
-                flags.submission_id = id;
+                flags.submission_id = id.clone();
                 flags.task = true;
                 flags.require_new_card = true;
                 flags.defer_schedule = true;
                 flags.room_context = context.filter(|context| !context.trim().is_empty());
-                if let Ok(job_id) =
-                    self.assign_checked(&runner, Scope::Room, &asker, None, text, flags)
-                {
-                    self.tag_assign_for_job(&job_id);
-                    self.schedule();
+                match self.assign_checked(&runner, Scope::Room, &asker, None, text, flags) {
+                    Ok(job_id) => {
+                        self.tag_assign_for_job(&job_id);
+                        self.schedule();
+                    }
+                    Err(error) => self.room_mention_failed(&asker, &runner, id, error),
                 }
             }
             Err(error) => {
                 let message = format!("@{runner} 未处理，未派单：{error}");
                 crate::log_err(&self.data, &message);
-                self.review_error(&asker, &message);
+                self.room_mention_failed(&asker, &runner, id, message);
             }
         }
+    }
+
+    fn room_mention_failed(&mut self, asker: &str, runner: &str, id: String, text: String) {
+        self.send_person(
+            asker,
+            &room_mention_outcome(
+                id,
+                asker.into(),
+                runner.into(),
+                Phase::Error,
+                text,
+                now_ms(),
+            ),
+        );
+    }
+}
+
+fn room_mention_outcome(
+    id: String,
+    asker: String,
+    runner: String,
+    phase: Phase,
+    text: String,
+    ts: u64,
+) -> ServerMsg {
+    ServerMsg::Prog {
+        job_id: id,
+        scope: Scope::Room,
+        asker,
+        runner,
+        to: None,
+        phase,
+        text,
+        ts,
+        gateway_diag: None,
+        details: None,
+        tag: String::new(),
+        task_id: String::new(),
     }
 }
