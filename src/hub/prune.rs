@@ -312,12 +312,6 @@ fn include_queued_job_ids(data: &Path, ids: &mut HashSet<String>) {
     }
 }
 
-fn job_line_id(line: &str) -> Option<&str> {
-    let mut parts = line.splitn(3, '\t');
-    let _ts = parts.next()?;
-    parts.next()
-}
-
 fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, String> {
     let path = data.join("log/jobs");
     if !path.is_file() {
@@ -345,7 +339,7 @@ fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, Strin
     let mut removed = 0usize;
     let mut kept = Vec::new();
     for line in text.lines() {
-        if let Some(id) = job_line_id(line) {
+        if let Some(id) = crate::agent::archive::job_log_id(line) {
             if keep_ids.contains(id) {
                 kept.push(line);
             } else {
