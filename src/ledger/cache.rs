@@ -491,7 +491,10 @@ fn parse_line(raw: &[u8]) -> Option<crate::agent::archive::JobLine> {
     if raw.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(raw);
+    let text = match simdutf8::basic::from_utf8(raw) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(raw),
+    };
     crate::agent::archive::parse_job_line(text.trim_end_matches('\r'))
 }
 
@@ -549,6 +552,13 @@ mod tests {
     const INITIAL: &str = "100\tfirst\towner\trunner\tqueued\tDo work\t\t\t\ttask\troom\t\n";
     const DONE: &str = "200\tfirst\towner\trunner\tdone\tDo work\tOK\t\t\ttask\troom\t\n";
     const REPLACEMENT: &str = "100\tother\towner\trunner\tqueued\tDo work\t\t\t\ttask\troom\t\n";
+
+    #[test]
+    fn job_replay_preserves_invalid_utf8_replacement_and_crlf() {
+        let row = parse_line(b"100\tfirst\towner\trunner\tdone\tWork \xff\tOK\r").unwrap();
+        assert_eq!(row.task, "Work \u{fffd}");
+        assert_eq!(row.result, "OK");
+    }
 
     struct Fixture {
         data: PathBuf,
