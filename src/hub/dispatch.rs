@@ -1435,9 +1435,9 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                let mention_history = direct_request
+                let mention_context = direct_request
                     .as_ref()
-                    .map(|_| self.transcript(Scope::Room, &who, &runner));
+                    .map(|_| self.mention_context(&who, &runner));
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
                 let tag = self.source_tag(&who).to_string();
@@ -1485,7 +1485,7 @@ impl Inner {
                 {
                     return name.to_string();
                 }
-                if let (Some(body), Some(history)) = (direct_request, mention_history) {
+                if let (Some(body), Some(context)) = (direct_request, mention_context) {
                     self.route_room_mention(
                         mention::RoomMention {
                             id,
@@ -1494,7 +1494,7 @@ impl Inner {
                             text: body.into_owned(),
                             images,
                         },
-                        history,
+                        context,
                     );
                 } else if ask {
                     let mut flags = AskFlags::task(None);

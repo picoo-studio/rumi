@@ -296,7 +296,7 @@ async fn verify_room_mention_transport(rig: bool) {
         assert_eq!(input["read_tools"], json!([]));
         assert_eq!(input["message"], text);
         if i == 1 {
-            assert!(input["recent_room"].to_string().contains("Hey!"));
+            assert_eq!(input["previous_exchange"]["answer"], "Hey!");
         }
         assert!(hub.jobs.is_empty());
         assert!(crate::ledger::task::list(&hub.data).is_empty());
@@ -434,6 +434,51 @@ async fn verify_room_mention_transport(rig: bool) {
             None,
         ),
     ] {
+        if page == 2 {
+            let first = "chat-v1-test-epoch-read-1";
+            let first_question = hub.find_line(first).unwrap();
+            let first_answer = hub.room.back().unwrap().clone();
+            for (sender, target, key) in [
+                ("other", "reviewer", "other-speaker"),
+                ("smc", "other", "other-executor"),
+            ] {
+                let mut question = first_question.clone();
+                let Hist::Msg { id, from, text, .. } = &mut question else {
+                    panic!("expected query");
+                };
+                *id = key.into();
+                *from = sender.into();
+                *text = format!("@{target} list99");
+                hub.room.push_back(question);
+
+                let mut answer = first_answer.clone();
+                let Hist::Prog {
+                    job_id,
+                    asker,
+                    runner,
+                    text,
+                    ..
+                } = &mut answer
+                else {
+                    panic!("expected query receipt");
+                };
+                *job_id = key.into();
+                *asker = sender.into();
+                *runner = target.into();
+                *text = "第 99 页".into();
+                hub.room.push_back(answer);
+            }
+            for index in 0..8 {
+                let mut chatter = first_question.clone();
+                let Hist::Msg { id, from, text, .. } = &mut chatter else {
+                    panic!("expected room message");
+                };
+                *id = format!("chatter-{index}");
+                *from = "other".into();
+                *text = format!("无关房间消息 {index}");
+                hub.room.push_back(chatter);
+            }
+        }
         hub.on_client("smc", room_ask(id, &format!("@reviewer {text}")));
         let (request, reply) =
             tokio::time::timeout(std::time::Duration::from_secs(8), calls.recv())
@@ -445,9 +490,15 @@ async fn verify_room_mention_transport(rig: bool) {
         assert_eq!(input["duty"], "维护评审会话，按页查询。");
         assert_eq!(input["message"], text);
         if page == 2 {
-            assert!(input["recent_room"]
-                .to_string()
+            assert_eq!(input["previous_exchange"]["question"], "@reviewer list1");
+            assert!(input["previous_exchange"]["answer"]
+                .as_str()
+                .unwrap()
                 .contains("第 1 页：评审会话甲"));
+            let recent = input["recent_room"].as_array().unwrap();
+            assert_eq!(recent.len(), 6);
+            assert_eq!(recent[0]["text"], "无关房间消息 2");
+            assert_eq!(recent[5]["text"], "无关房间消息 7");
         }
         assert_eq!(
             input["read_tools"],

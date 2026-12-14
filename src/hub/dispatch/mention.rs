@@ -1,7 +1,11 @@
+use super::super::history::TRANSCRIPT_LINES;
 use super::*;
 use crate::agent::llm::{resolve_room_mention, RoomMentionRoute};
 use crate::client::mention::{locate_mention, mention_body};
+use serde::Serialize;
 use std::borrow::Cow;
+
+const CONTEXT_LINE_CHARS: usize = 1_500;
 
 pub(super) fn request_body<'a>(
     text: &'a str,
@@ -26,8 +30,85 @@ pub(in crate::hub) struct RoomMention {
     pub(super) images: Vec<Image>,
 }
 
+pub(super) struct MentionContext {
+    recent_room: Vec<Line>,
+    previous_exchange: Option<Exchange>,
+}
+
+#[derive(Serialize)]
+struct Exchange {
+    question: String,
+    answer: String,
+}
+
+fn previous_exchange(room: &VecDeque<Hist>, asker: &str, runner: &str) -> Option<(usize, usize)> {
+    // A settled mention uses the accepted message ID as its reply's job ID.
+    let mut replies = HashMap::new();
+    for (index, line) in room.iter().enumerate().rev() {
+        match line {
+            Hist::Prog {
+                job_id,
+                asker: owner,
+                runner: source,
+                phase: Phase::Done,
+                text,
+                tag,
+                task_id,
+                ..
+            } if owner == asker
+                && source == runner
+                && tag.is_empty()
+                && task_id.is_empty()
+                && !text.trim().is_empty() =>
+            {
+                replies.entry(job_id.as_str()).or_insert(index);
+            }
+            Hist::Msg {
+                id,
+                from,
+                tag,
+                task_id,
+                ..
+            } if from == asker
+                && tag != rumi_core::protocol::TAG_SESSION_UPDATE
+                && task_id.is_empty() =>
+            {
+                if let Some(&answer) = replies.get(id.as_str()) {
+                    return Some((index, answer));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Inner {
-    pub(super) fn route_room_mention(&mut self, mention: RoomMention, mut history: Vec<Line>) {
+    pub(super) fn mention_context(&self, asker: &str, runner: &str) -> MentionContext {
+        let pair = previous_exchange(&self.room, asker, runner);
+        let previous_exchange = pair.and_then(|(question, answer)| {
+            Some(Exchange {
+                question: context_line(&self.room[question])?.text,
+                answer: context_line(&self.room[answer])?.text,
+            })
+        });
+        let mut recent_room: Vec<_> = self
+            .room
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(index, _)| pair.is_none_or(|(q, a)| *index != q && *index != a))
+            .filter_map(|(_, line)| context_line(line))
+            .take(TRANSCRIPT_LINES - 2 * usize::from(previous_exchange.is_some()))
+            .collect();
+        recent_room.reverse();
+        MentionContext {
+            recent_room,
+            previous_exchange,
+        }
+    }
+
+    pub(super) fn route_room_mention(&mut self, mention: RoomMention, context: MentionContext) {
         let std::collections::hash_map::Entry::Vacant(pending) =
             self.pending_room_mentions.entry(mention.id.clone())
         else {
@@ -35,9 +116,6 @@ impl Inner {
         };
         let decision_id = nid();
         pending.insert(decision_id.clone());
-        for line in &mut history {
-            line.text = crate::clip_head(&line.text, 1_500);
-        }
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
         let config = self.mcp_configs.get(&mention.asker).cloned();
@@ -72,7 +150,8 @@ impl Inner {
                 "read_tools": tools.definitions(),
                 "read_tools_unavailable": tools_unavailable,
                 "speaker": mention.asker,
-                "recent_room": history,
+                "recent_room": context.recent_room,
+                "previous_exchange": context.previous_exchange,
                 "message": mention.text,
             });
             let route =
@@ -205,6 +284,12 @@ impl Inner {
             ),
         );
     }
+}
+
+fn context_line(item: &Hist) -> Option<Line> {
+    let mut line = hist_line(item)?;
+    line.text = crate::clip_head(&line.text, CONTEXT_LINE_CHARS);
+    Some(line)
 }
 
 fn room_mention_outcome(

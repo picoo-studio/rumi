@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) type LegacyReviewReceipts = HashMap<String, serde_json::Value>;
+pub(super) const TRANSCRIPT_LINES: usize = 8;
 
 impl Inner {
     pub(super) fn send_task_notice(&mut self, notice: crate::notify::TaskNotice) {
@@ -207,7 +208,7 @@ impl Inner {
         log.iter()
             .rev()
             .filter_map(hist_line)
-            .take(8)
+            .take(TRANSCRIPT_LINES)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
