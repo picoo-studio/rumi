@@ -248,10 +248,9 @@ fn build_and_install(
         (binary, Some(deployment))
     } else {
         let version = crate::device_state::release_version(&binary)?;
-        let release_sha =
-            crate::client::device::extract_build_commit(&version).ok_or("release 版本缺少 sha")?;
-        let head = crate::client::device::source_head_sha(repo)?;
-        validate_install_commit(sha, &head, &release_sha)?;
+        let release_sha = crate::device_state::release_commit(&version)?;
+        let head = crate::device_state::source_head_sha(repo)?;
+        validate_install_commit(sha, &head, release_sha)?;
         (binary, None)
     };
     let current = std::env::current_exe().map_err(|e| e.to_string())?;

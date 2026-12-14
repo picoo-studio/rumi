@@ -57,6 +57,16 @@ pub(crate) fn release_version(path: &Path) -> Result<String, String> {
     capture(path.parent().unwrap_or(Path::new(".")), exe, &["--version"])
 }
 
+pub(crate) fn release_commit(version: &str) -> Result<&str, String> {
+    for token in version.split_whitespace() {
+        let candidate = token.rsplit_once('.').map_or(token, |(_, tail)| tail);
+        if candidate.len() >= 7 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(&candidate[..candidate.len().min(12)]);
+        }
+    }
+    Err("release 版本缺少 sha".into())
+}
+
 fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
     let mtime_ms = read_value(
         errors,
@@ -70,13 +80,10 @@ fn binary_state(path: &Path, errors: &mut Vec<String>) -> BinaryState {
             }),
     );
     let version = mtime_ms.and_then(|_| read_value(errors, release_version(path)));
-    let sha = version.as_deref().and_then(|version| {
-        read_value(
-            errors,
-            crate::client::device::extract_build_commit(version)
-                .ok_or("release 版本缺少 sha".into()),
-        )
-    });
+    let sha = version
+        .as_deref()
+        .and_then(|version| read_value(errors, release_commit(version)))
+        .map(str::to_owned);
     BinaryState {
         path: path.display().to_string(),
         version,
@@ -235,6 +242,15 @@ pub(crate) fn registrations(data: &Path) -> Result<HashMap<u32, ProcessState>, S
     Ok(processes)
 }
 
+pub(crate) fn source_head_sha(repo: &Path) -> Result<String, String> {
+    let sha = capture(repo, "git", &["rev-parse", "--verify", "HEAD"])
+        .map_err(|error| format!("读取源码提交失败：{error}"))?;
+    if sha.is_empty() {
+        return Err("读取源码提交失败：HEAD 为空".into());
+    }
+    Ok(sha)
+}
+
 pub(crate) fn collect(data: &Path, cwd: &Path) -> DeploymentState {
     collect_at(data, &crate::client::device::resolved_update_repo(cwd))
 }
@@ -260,7 +276,7 @@ fn repository_head_and_dirty(
         }
     }
     // Keep reporting the two fields independently for unborn or unreadable worktrees.
-    let head = read_value(errors, capture(repo, "git", &["rev-parse", "HEAD"]));
+    let head = read_value(errors, source_head_sha(repo));
     let dirty = read_value(errors, capture(repo, "git", &["status", "--porcelain"]))
         .map(|text| !text.is_empty());
     (head, dirty)
@@ -393,6 +409,22 @@ pub(crate) fn report(
 mod tests {
     use super::*;
 
+    #[test]
+    fn release_commit_accepts_version_suffix_and_legacy_standalone_sha() {
+        assert_eq!(
+            release_commit("rumi 0.1.0+20261214.Abc1234").unwrap(),
+            "Abc1234"
+        );
+        assert_eq!(
+            release_commit("rumi 0.1.0 0123456789abcdef").unwrap(),
+            "0123456789ab"
+        );
+        assert_eq!(
+            release_commit("rumi 0.1.0.123456 (abcdef0)").unwrap_err(),
+            "release 版本缺少 sha"
+        );
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -411,11 +443,12 @@ mod tests {
         let repo = temp_dir("repo-status");
         capture(&repo, "git", &["init", "-q"]).unwrap();
         let mut errors = Vec::new();
+        let head_error = source_head_sha(&repo).unwrap_err();
         assert_eq!(
             repository_head_and_dirty(&repo, &mut errors),
             (None, Some(false))
         );
-        assert_eq!(errors.len(), 1);
+        assert_eq!(errors, [head_error]);
 
         capture(
             &repo,
@@ -433,6 +466,7 @@ mod tests {
         )
         .unwrap();
         let sha = capture(&repo, "git", &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(source_head_sha(&repo).unwrap(), sha);
         errors.clear();
         assert_eq!(
             repository_head_and_dirty(&repo, &mut errors),
