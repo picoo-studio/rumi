@@ -7,6 +7,7 @@ use super::artifact_receipt::ArtifactReceipt;
 use super::mention::prompt_text;
 use super::run_log::*;
 use crate::agent::llm::{self, Ev, Opts};
+use crate::task_ops::ContinueRequest;
 use rumi_core::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI};
 use serde_json::Value;
 
@@ -38,7 +39,7 @@ pub(super) struct JobReq {
     /// 进本地队列的时刻（毫秒），0 表示没进过队列。
     pub(super) queued_ms: u64,
     context_state: Option<Arc<Result<Value, serde_json::Error>>>,
-    continue_payload: Option<String>,
+    continue_request: Option<Result<ContinueRequest, String>>,
     pub(super) execution_device: String,
     pub(super) execution_role: String,
 }
@@ -84,10 +85,12 @@ impl JobReq {
             .iter()
             .find(|line| line.from == crate::ledger::context::STATE_FROM)
             .map(|line| Arc::new(serde_json::from_str(&line.text)));
-        let continue_payload = transcript
+        let continue_request = transcript
             .iter()
             .find(|line| line.from == crate::task_ops::CONTINUE_FROM)
-            .map(|line| line.text.clone());
+            .map(|line| {
+                ContinueRequest::decode(&line.text)?.ok_or_else(|| "缺少 Hub 续跑请求".to_string())
+            });
         transcript.retain(|line| {
             line.from != crate::ledger::context::STATE_FROM
                 && line.from != crate::task_ops::CONTINUE_FROM
@@ -121,7 +124,7 @@ impl JobReq {
             cron,
             queued_ms: 0,
             context_state,
-            continue_payload,
+            continue_request,
             execution_device: String::new(),
             execution_role: String::new(),
         })
@@ -317,17 +320,13 @@ async fn run_manual_continue(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-    let Some(payload) = job.continue_payload.as_deref() else {
+    let Some(request) = &job.continue_request else {
         return false;
     };
-    let request = match crate::task_ops::ContinueRequest::decode(payload) {
-        Ok(None) => {
-            finish(net, job, Err("缺少 Hub 续跑请求".into())).await;
-            return true;
-        }
-        Ok(Some(request)) => request,
+    let request = match request {
+        Ok(request) => request,
         Err(error) => {
-            finish(net, job, Err(error)).await;
+            finish(net, job, Err(error.clone())).await;
             return true;
         }
     };
@@ -454,6 +453,26 @@ mod tests {
         prepare_task_context(&mut opts, &job);
         assert_eq!(opts.prompt, job.text);
         assert_eq!(opts.prompt_log.as_deref(), Some("audit"));
+    }
+
+    #[tokio::test]
+    async fn invalid_hub_continuation_stops_instead_of_starting_a_new_turn() {
+        let marker = crate::task_ops::CONTINUE_FROM;
+        for (payload, expected) in [
+            ("not a continuation", "缺少 Hub 续跑请求"),
+            (crate::task_ops::CONTINUE_PREFIX, "手动继续请求损坏"),
+        ] {
+            let job = job("fixture", json!([{"from": marker, "text": payload}]));
+            let (net, mut events) = mpsc::channel(2);
+            let (_stop, cancel) = watch::channel(false);
+            let unused = std::path::Path::new("unused");
+            assert!(run_manual_continue(&job, &net, unused, unused, cancel, None).await);
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                ClientMsg::Prog { phase: Phase::Error, text, .. } if text.starts_with(expected)
+            ));
+            assert!(events.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -684,10 +703,8 @@ fn job_task_id(job: &JobReq) -> Option<String> {
     if job.chat || job.foreground {
         return None;
     }
-    if let Ok(Some(request)) =
-        crate::task_ops::ContinueRequest::decode(job.continue_payload.as_deref().unwrap_or(""))
-    {
-        return Some(request.task_id);
+    if let Some(Ok(request)) = &job.continue_request {
+        return Some(request.task_id.clone());
     }
     job.context_task_id().map(str::to_owned).or_else(|| {
         crate::data_dir().and_then(|data| crate::ledger::task::owner(data, &job.job_id))
