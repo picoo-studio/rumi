@@ -559,10 +559,15 @@ pub(in crate::ledger) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> 
     }
 }
 
+fn by_recent_update(a: &TaskRecord, b: &TaskRecord) -> std::cmp::Ordering {
+    b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id))
+}
+
 pub(in crate::ledger) fn snapshots(data: &Path) -> Vec<TaskRecord> {
     matching(data, |record| !record.deleted)
 }
 
+/// Newest updates first, with task IDs ascending for ties.
 /// The predicate runs under the ledger cache lock: inspect fields only, no ledger calls.
 pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> Vec<TaskRecord> {
     if let Some(mut records) = ledger::cache::with(data, |state| {
@@ -573,7 +578,7 @@ pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> 
             .cloned()
             .collect::<Vec<_>>()
     }) {
-        records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+        records.sort_by(by_recent_update);
         return records;
     }
     all_disk(data).into_iter().filter(predicate).collect()
@@ -612,7 +617,7 @@ pub(in crate::ledger) fn all_disk(data: &Path) -> Vec<TaskRecord> {
             safe(id).then(|| load_disk(data, id)).flatten()
         })
         .collect();
-    out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    out.sort_by(by_recent_update);
     out
 }
 

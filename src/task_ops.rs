@@ -151,11 +151,9 @@ pub(crate) const DONE_HARD_MAX: usize = 20;
 
 /// `done_limit` 为 None 时不返回任何已完成任务；归档任务一律不上板。
 pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
-    let mut recs = task::list(data);
-    recs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     let done_limit = done_limit.unwrap_or(0).min(DONE_HARD_MAX);
     let mut board = Board::default();
-    for rec in recs {
+    for rec in task::list(data) {
         // 只有搬进归档目录的卡不上板；自动收口的卡仍按原分组给人看。
         if rec.archive_moved() {
             continue;

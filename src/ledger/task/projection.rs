@@ -28,7 +28,7 @@ pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String>
     sources
 }
 
-/// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
+/// 全部可读的未删除任务记录，沿用快照顺序（更新时间倒序，同时间按 ID 升序）。
 /// 终态复用任务视图投影；读取不改写快照。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
     project_list(data, snapshots(data))
@@ -341,9 +341,7 @@ pub fn view_with_deleted(
     let mut tasks = view(data, rows, person);
     let known: std::collections::HashSet<String> =
         tasks.iter().map(|task| task.id.clone()).collect();
-    let mut deleted: Vec<TaskRecord> =
-        matching(data, |record| record.deleted && !known.contains(&record.id));
-    deleted.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    let deleted = matching(data, |record| record.deleted && !known.contains(&record.id));
     tasks.extend(deleted.into_iter().map(task_from_record));
     tasks
 }
@@ -515,7 +513,6 @@ pub fn view_deleted(data: &Path, person: &str, limit: usize) -> Vec<rumi_core::p
     let mut records: Vec<TaskRecord> = matching(data, |record| {
         record.deleted && (person.is_empty() || record.source.from == person)
     });
-    records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     records.truncate(limit);
     records.into_iter().map(task_from_record).collect()
 }
