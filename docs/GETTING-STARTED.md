@@ -550,10 +550,6 @@ macOS/Linux 上，Hub 启动时找到 Rumi 主仓库，会把运行目录 `bots/
 
 房间只能查房间卡；私信只能查本人发起的私信卡。若白名单 `permissions.session.allow` 仍使用旧名 `rumi_executor_read`，需改为 `rumi_executor`。人工 `rumi channel` 的权限、执行器内部轮询和写操作不变。
 
-**可选 Langfuse 查询工具。** 在实际执行查询的机器上安装 `@langfuse/cli`，让 runner 的 `PATH` 能找到 `langfuse`。在该进程的数据目录放置 `{data}/integrations/langfuse.env`（建议权限 `0600`），写入 `LANGFUSE_BASE_URL`、`LANGFUSE_PUBLIC_KEY` 和 `LANGFUSE_SECRET_KEY`。不读取任务工作区的 `.env`。将 `rumi_langfuse` 精确加入对应 lane 的 `allow`；默认放行和通配符都不会开启它。只在信任调用者和模型的运行环境启用；读取权限覆盖该 Langfuse 项目，不按 Rumi 房间隔离。
-
-`list_sessions` 按 `user_id` 和 `from_start_time` 查会话 ID，`get_session` 按 `session_id` 查观测。时间使用带时区的 ISO 8601。两者每页最多 20 条观测，有 `next_cursor` 就可用原筛选条件继续翻页；只有显式传 `include_io: true` 才读取输入输出。不提供写操作，也不新增派单执行器。
-
 本地模型的纯 HTTP 模式不调用工具；使用此能力需启用 Rig 循环。
 
 任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。

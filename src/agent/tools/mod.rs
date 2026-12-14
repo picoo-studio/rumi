@@ -10,7 +10,6 @@
 
 pub(crate) mod bot;
 pub(crate) mod executor_read;
-mod langfuse;
 pub(crate) mod list;
 pub(crate) mod note;
 pub(crate) mod plan;
@@ -114,9 +113,6 @@ fn core_builtin() -> Registry {
     reg.register(task::Task);
     reg.register(plan::Plan);
     reg.register(note::Note);
-    if let Some(tool) = langfuse::Langfuse::configured() {
-        reg.register(tool);
-    }
     reg
 }
 
@@ -127,7 +123,7 @@ fn current_policy(lane: Lane) -> crate::security::perm::Policy {
 const CODING_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "search", "list", "shell"];
 
 pub(crate) fn tool_exists_in_system(name: &str) -> bool {
-    if CODING_TOOL_NAMES.contains(&name) || [executor_read::NAME, langfuse::NAME].contains(&name) {
+    if CODING_TOOL_NAMES.contains(&name) || name == executor_read::NAME {
         return true;
     }
     let reg = core_builtin();
@@ -383,18 +379,10 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     assert_eq!(results.2, ["search", "shell"]);
 }
 
-fn tool_allowed(policy: &dyn PermissionPolicy, name: &str) -> bool {
-    if name == langfuse::NAME {
-        policy.allow_explicit(name)
-    } else {
-        policy.allow(name)
-    }
-}
-
 fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
     tools
         .iter()
-        .filter(|tool| cli_name_ok(tool.name()) && tool_allowed(policy, tool.name()))
+        .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
         .map(|tool| {
             let schema = match tool.parameters() {
                 Value::Object(map) => map,
@@ -413,7 +401,7 @@ fn rig_tools_for(
 ) -> Vec<DynamicTool> {
     tools
         .iter()
-        .filter(|tool| cli_name_ok(tool.name()) && tool_allowed(policy, tool.name()))
+        .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
         .filter_map(|tool| {
             let name = ToolName::new(tool.name()).ok()?;
             let description = tool.description().to_string();
@@ -956,7 +944,7 @@ pub fn invoke(
     args: &Value,
     task_ctx: Option<&str>,
 ) -> ToolReply {
-    if !tool_allowed(policy, name) {
+    if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
     let Some(tool) = reg.get(name) else {
@@ -984,14 +972,6 @@ async fn invoke_builtin_async(
     task_ctx: Option<&str>,
     lane: Lane,
 ) -> ToolReply {
-    if name == langfuse::NAME {
-        let args = args.clone();
-        return tokio::task::spawn_blocking(move || {
-            invoke_builtin(langfuse::NAME, &args, None, lane)
-        })
-        .await
-        .unwrap_or_else(|error| ToolReply::failure(format!("Langfuse tool failed: {error}")));
-    }
     let policy = current_policy(lane);
     if !task::is_task_tool(name) {
         return invoke(&core_builtin(), &policy, name, args, task_ctx);

@@ -69,10 +69,6 @@ impl Lane {
 /// 某次工具调用是否放行。自定义工具可以只问名字；copilot 批准路径用 [`reply`]。
 pub trait PermissionPolicy {
     fn allow(&self, tool: &str) -> bool;
-
-    fn allow_explicit(&self, _tool: &str) -> bool {
-        false
-    }
 }
 
 /// 脚手架默认策略：全部允许。没有配置文件时就是它。
@@ -97,12 +93,6 @@ impl PermissionPolicy for Policy {
                 !patterns.is_empty() && expand(tool).iter().any(|key| listed(patterns, key))
             }
         }
-    }
-
-    fn allow_explicit(&self, tool: &str) -> bool {
-        let tool = normalize(tool);
-        matches!(self, Self::AllowList { patterns }
-                if patterns.iter().any(|pattern| normalize(pattern) == tool))
     }
 }
 
