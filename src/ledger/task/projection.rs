@@ -168,15 +168,25 @@ fn project_records(
 /// 启动时修复旧快照；列表投影本身不写盘。
 /// 已验收的断线暂停仅在提交位于 origin/main 后收口。
 pub fn reconcile(data: &Path) -> std::io::Result<()> {
-    let repo = crate::client::device::resolved_update_repo(&std::env::current_dir()?);
-    reconcile_in_repo(data, &repo)
+    reconcile_with_repo(data, || {
+        Ok(crate::client::device::resolved_update_repo(
+            &std::env::current_dir()?,
+        ))
+    })
 }
 
-fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
+fn reconcile_with_repo(
+    data: &Path,
+    resolve_repo: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> std::io::Result<()> {
     let legacy = matching(data, |record| {
         !record.deleted && record.dispatch_id.is_empty()
     });
-    for record in project_records(data, legacy, Some(repo)) {
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    let repo = resolve_repo()?;
+    for record in project_records(data, legacy, Some(&repo)) {
         if inspect(data, &record.id, |current| current == &record) != Some(true) {
             save(data, &record)?;
         }
@@ -358,6 +368,7 @@ mod tests {
             ..Default::default()
         };
         save(&data, &record).unwrap();
+        reconcile_with_repo(&data, || panic!("modern tasks must not resolve Git")).unwrap();
         save(
             &data,
             &TaskRecord {
@@ -401,7 +412,7 @@ mod tests {
             "room",
             "",
         );
-        reconcile_in_repo(&data, &data).unwrap();
+        reconcile_with_repo(&data, || Ok(data.clone())).unwrap();
         let rows = ledger::query(
             &data,
             &ledger::JobQuery {
