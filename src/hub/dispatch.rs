@@ -577,7 +577,13 @@ impl Inner {
 
     /// 对话线：把新话插进同一 session 正在跑的那一轮，不另开 job。
     /// 气泡旁补一句房间提示，看得出这句是插进进行中的那一轮。
-    pub(super) fn attach_chat_followup(&mut self, job_id: &str, who: &str, text: &str) {
+    pub(super) fn attach_chat_followup(
+        &mut self,
+        job_id: &str,
+        who: &str,
+        text: &str,
+        submission_id: Option<&str>,
+    ) {
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
@@ -597,7 +603,7 @@ impl Inner {
                 chat: true,
                 runner: runner.clone(),
                 scope,
-                to,
+                to: to.clone(),
             });
         if host == HUB_CHAT_HOST {
             // 本进程自己跑的那轮：直接投进进程内收件箱。
@@ -613,11 +619,31 @@ impl Inner {
             );
         }
         let shown = if runner.trim().is_empty() {
-            job_id.to_string()
+            job_id
         } else {
-            runner
+            &runner
         };
         let note = format!("这条消息已排入 {shown} 的当前会话：等下一次推理；若本轮结束则接续");
+        // The reused job still belongs to the original submission.
+        if let Some(id) = submission_id.filter(|id| !id.is_empty()) {
+            self.send_person(
+                who,
+                &ServerMsg::Prog {
+                    job_id: id.into(),
+                    scope,
+                    asker: who.into(),
+                    runner,
+                    to,
+                    phase: Phase::Accepted,
+                    text: note.clone(),
+                    ts: now_ms(),
+                    gateway_diag: None,
+                    details: None,
+                    tag: String::new(),
+                    task_id: String::new(),
+                },
+            );
+        }
         if scope == Scope::Room {
             self.note(&note);
         } else {

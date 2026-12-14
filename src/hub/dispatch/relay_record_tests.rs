@@ -685,6 +685,45 @@ fn active_chat(inner: &mut Inner) -> String {
 }
 
 #[test]
+fn stacked_chat_acknowledges_the_new_submission_without_reassigning_the_job() {
+    let mut inner = scratch_inner("stacked-chat-receipt");
+    let job = active_chat(&mut inner);
+    let sender = Outbox::new();
+    inner.clients.insert("smc".into(), sender.clone());
+    let id = "chat-v1-test-epoch-followup";
+    let text = "补充：只看刚才那一份";
+
+    inner.on_client("smc", room_ask(id, text));
+    inner.on_client("smc", room_ask(id, text));
+
+    let frames = sender.inner.lock().unwrap();
+    let mut saved = false;
+    let mut receipts = 0;
+    for frame in &frames.q {
+        match serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap() {
+            ServerMsg::Msg { id: sent, .. } if sent == id => saved = true,
+            ServerMsg::Prog {
+                job_id,
+                phase: Phase::Accepted,
+                scope: Scope::Room,
+                ..
+            } if job_id == id => {
+                assert!(saved, "routing receipt must follow the saved message");
+                receipts += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(receipts, 1);
+    assert_eq!(inner.jobs.len(), 1);
+    assert_eq!(inner.jobs[&job].submission_id, "chat-start");
+    assert_eq!(inner.followups[&job].len(), 1);
+    assert_eq!(inner.followups[&job][0].text, text);
+    assert_eq!(crate::agent::followup::drain(&job).len(), 1);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn natural_design_worker_reply_is_an_ordinary_chat_followup() {
     let mut inner = scratch_inner("workertwo-as-ordinary-chat");
     let job = active_chat(&mut inner);

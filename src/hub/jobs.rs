@@ -2069,7 +2069,7 @@ impl Inner {
         if chat {
             // 正文点名了一张正在跑的卡：直接插进那一轮，不另起轮次。
             if let Some(job_id) = self.inflight_card_in(&text) {
-                self.attach_chat_followup(&job_id, who, &text);
+                self.attach_chat_followup(&job_id, who, &text, None);
                 return Ok(StartIndependentOutcome::Created {
                     task_id: job_id.clone(),
                     dispatch_id: None,
@@ -3482,7 +3482,7 @@ impl Inner {
                 })
                 .map(|job| job.id.clone())
             {
-                self.attach_chat_followup(&id, asker, &text);
+                self.attach_chat_followup(&id, asker, &text, Some(&flags.submission_id));
                 return Ok(id);
             }
         }

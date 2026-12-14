@@ -629,6 +629,47 @@ mod tests {
     }
 
     #[test]
+    fn accepted_followup_clears_the_receipt_indicator_for_its_message_only() {
+        let mut ui = super::super::state::bare("smc");
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(queue_chat(&mut ui, "补充", "补充", Some(&tx), Some(RUMI)));
+        let id = ui.pending_send[0].id.clone();
+        let apply = super::super::net_apply::apply_server;
+        apply(
+            &mut ui,
+            ServerMsg::Msg {
+                id: id.clone(),
+                scope: Scope::Room,
+                from: "smc".into(),
+                to: None,
+                text: "补充".into(),
+                ts: 1,
+                tag: String::new(),
+                task_id: String::new(),
+            },
+        );
+        let accepted = |job_id| ServerMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "smc".into(),
+            runner: RUMI.into(),
+            to: None,
+            phase: Phase::Accepted,
+            text: "已排入当前会话".into(),
+            ts: 2,
+            gateway_diag: None,
+            details: None,
+            tag: String::new(),
+            task_id: String::new(),
+        };
+        apply(&mut ui, accepted("original-job".into()));
+        assert!(ui.progress.submission.is_some());
+        apply(&mut ui, accepted(id));
+        assert!(ui.progress.submission.is_none());
+        assert_eq!(ui.bubbles.len(), 1);
+    }
+
+    #[test]
     fn compose_note_chat_payload_wraps_reference() {
         let payload = compose_note_chat_payload("请总结", "P-demo");
         assert_eq!(payload, "【笔记引用】note:P-demo\n\n【用户消息】\n请总结");
