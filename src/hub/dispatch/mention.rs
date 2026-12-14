@@ -40,14 +40,43 @@ impl Inner {
         }
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
+        let config = self.mcp_configs.get(&mention.asker).cloned();
         tokio::spawn(async move {
+            let duty = crate::executor::read_duty(&data, &mention.runner)
+                .map(|body| crate::clip_head(&body, 4_000));
+            let policy =
+                crate::security::perm::load(Some(&data), crate::security::perm::Lane::Session);
+            let (tools, tools_unavailable) = match crate::agent::rig_rmcp::load_mention_tools(
+                config.as_deref(),
+                &mention.runner,
+                &policy,
+            )
+            .await
+            {
+                Ok(tools) => (tools, false),
+                Err(error) => {
+                    crate::log_err(
+                        &data,
+                        &format!(
+                            "@{} 只读工具不可用：{}",
+                            mention.runner,
+                            crate::security::log_redaction::tool_log(&error),
+                        ),
+                    );
+                    (Default::default(), true)
+                }
+            };
             let prompt = serde_json::json!({
                 "executor": mention.runner,
+                "duty": duty,
+                "read_tools": tools.definitions(),
+                "read_tools_unavailable": tools_unavailable,
                 "speaker": mention.asker,
                 "recent_room": history,
                 "message": mention.text,
             });
-            let route = resolve_room_mention(&data, &prompt.to_string(), &mention.images).await;
+            let route =
+                resolve_room_mention(&data, &prompt.to_string(), &mention.images, &tools).await;
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
                 mention,
@@ -78,10 +107,18 @@ impl Inner {
             text,
             images,
         } = mention;
+        let is_read_result = matches!(&route, Ok(RoomMentionRoute::ReadResult { .. }));
         match route {
-            Ok(RoomMentionRoute::Reply { text: answer }) => {
-                let answer = crate::ledger::task::chat_task_report(&self.data, &id, &answer)
-                    .unwrap_or(answer);
+            Ok(
+                RoomMentionRoute::Reply { text: answer }
+                | RoomMentionRoute::ReadResult { text: answer },
+            ) => {
+                let answer = if is_read_result {
+                    answer
+                } else {
+                    crate::ledger::task::chat_task_report(&self.data, &id, &answer)
+                        .unwrap_or(answer)
+                };
                 let ts = now_ms();
                 let hist = Hist::Prog {
                     job_id: id.clone(),
@@ -120,7 +157,9 @@ impl Inner {
                     ),
                     None,
                 );
-                self.reflect_on_chat(&asker, &id, &text, &answer);
+                if !is_read_result {
+                    self.reflect_on_chat(&asker, &id, &text, &answer);
+                }
             }
             Ok(RoomMentionRoute::Task { context }) => {
                 let mut flags = AskFlags::task(None);

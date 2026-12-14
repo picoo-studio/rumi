@@ -87,6 +87,27 @@ impl PermissionPolicy for Policy {
 }
 
 impl Policy {
+    pub(crate) fn explicitly_allows(&self, key: &str) -> bool {
+        let Self::AllowList { patterns } = self else {
+            return false;
+        };
+        let key = normalize(key);
+        patterns.iter().any(|pattern| normalize(pattern) == key)
+    }
+
+    pub(crate) fn explicitly_allows_mcp_server(&self, server: &str) -> bool {
+        let Self::AllowList { patterns } = self else {
+            return false;
+        };
+        let namespace = normalize(&format!("mcp/{server}/"));
+        patterns.iter().any(|pattern| {
+            !pattern.contains('*')
+                && normalize(pattern)
+                    .strip_prefix(&namespace)
+                    .is_some_and(|tool| !tool.is_empty() && !tool.contains('/'))
+        })
+    }
+
     pub(crate) fn may_allow_mcp_server(&self, server: &str) -> bool {
         if self.allow("mcp") {
             return true;

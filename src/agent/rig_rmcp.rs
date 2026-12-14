@@ -11,7 +11,8 @@ use rig_rmcp::rmcp::transport::{
 };
 use rig_rmcp::rmcp::{RoleClient, ServiceExt};
 use rig_rmcp::{McpConnection, McpTool};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::security::perm::{PermissionPolicy, Policy};
 
@@ -94,6 +95,129 @@ struct ServerTimeouts {
 struct Catalog {
     connection: McpConnection,
     tools: Vec<McpTool>,
+}
+
+#[derive(Default)]
+pub(crate) struct MentionTools {
+    catalog: Option<Catalog>,
+    definitions: Vec<MentionTool>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct MentionTool {
+    name: String,
+    description: String,
+    input_schema: Map<String, Value>,
+}
+
+impl MentionTools {
+    pub(crate) fn definitions(&self) -> &[MentionTool] {
+        &self.definitions
+    }
+
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<String, String> {
+        let catalog = self
+            .catalog
+            .as_ref()
+            .filter(|_| self.definitions.iter().any(|tool| tool.name == name))
+            .ok_or("所选工具不在目标执行器已授权的只读清单中")?;
+        let summary = crate::clip_head(&Value::Object(arguments.clone()).to_string(), 300);
+        let mut params = rig_rmcp::rmcp::model::CallToolRequestParams::new(name.to_owned());
+        params.arguments = Some(arguments);
+        let result = tokio::time::timeout(
+            Duration::from_secs(40),
+            catalog.connection.peer().call_tool(params),
+        )
+        .await
+        .map_err(|_| format!("只读工具 {name} 查询超时"))?
+        .map_err(|_| format!("只读工具 {name} 未返回有效 MCP 回执"))?;
+        let text = if let Some(value) = result.structured_content {
+            value.to_string()
+        } else {
+            result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = crate::security::log_redaction::tool_log(&text);
+        if result.is_error == Some(true) {
+            return Err(format!(
+                "只读工具 {name} 查询失败：{}",
+                crate::clip_head(&text, 300)
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(format!("只读工具 {name} 没有返回可显示的回执"));
+        }
+        let summary = crate::security::log_redaction::tool_log(&summary);
+        Ok(format!(
+            "只读查询 `{name}` {summary}：\n{}",
+            crate::clip_head(&text, 4_000)
+        ))
+    }
+}
+
+pub(crate) async fn load_mention_tools(
+    config: Option<&str>,
+    server: &str,
+    policy: &Policy,
+) -> Result<MentionTools, String> {
+    let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
+        return Ok(MentionTools::default());
+    };
+    if !policy.explicitly_allows_mcp_server(server) {
+        return Ok(MentionTools::default());
+    }
+    let mut parsed: McpConfig = serde_json::from_str(config).map_err(|_| "MCP 配置无法解析")?;
+    let Some(cfg) = parsed
+        .servers
+        .remove(server)
+        .filter(|cfg| !cfg.is_disabled())
+    else {
+        return Ok(MentionTools::default());
+    };
+    let key = (server.to_owned(), cfg);
+    let cache = CACHE.get_or_init(CatalogCache::default);
+    let catalog = catalog(cache, &key, fetch_catalog).await?;
+    let definitions = mention_definitions(server, &key.1, policy, &catalog.tools);
+    Ok(MentionTools {
+        catalog: Some(catalog),
+        definitions,
+    })
+}
+
+fn mention_definitions(
+    server: &str,
+    cfg: &ServerConfig,
+    policy: &Policy,
+    tools: &[McpTool],
+) -> Vec<MentionTool> {
+    let patterns = cfg.tools.as_deref().unwrap_or_default();
+    tools
+        .iter()
+        .map(McpTool::definition)
+        .filter(|tool| {
+            tool.annotations
+                .as_ref()
+                .is_some_and(|a| a.read_only_hint == Some(true) && a.destructive_hint != Some(true))
+                && (patterns.is_empty()
+                    || patterns
+                        .iter()
+                        .any(|pattern| glob_match(pattern.trim(), &tool.name)))
+                && policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name))
+        })
+        .map(|tool| MentionTool {
+            name: tool.name.to_string(),
+            description: tool.description.as_deref().unwrap_or_default().into(),
+            input_schema: (*tool.input_schema).clone(),
+        })
+        .collect()
 }
 
 fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {

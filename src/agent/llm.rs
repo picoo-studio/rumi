@@ -675,28 +675,46 @@ pub(crate) async fn infer_session_update(
         .ok_or_else(|| "模型未返回可公开的阶段回复".into())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RoomMentionRoute {
     Reply { text: String },
+    ReadResult { text: String },
     Task { context: Option<String> },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RoomMentionDecision {
+    Reply {
+        text: String,
+    },
+    Read {
+        tool: String,
+        arguments: serde_json::Map<String, Value>,
+    },
+    Task {
+        context: Option<String>,
+    },
 }
 
 pub(crate) async fn resolve_room_mention(
     data: &Path,
     prompt: &str,
     images: &[Image],
+    tools: &super::rig_rmcp::MentionTools,
 ) -> Result<RoomMentionRoute, String> {
     let raw =
         complete_session_once(data, crate::prompts::system::ROOM_MENTION, prompt, images).await?;
     match crate::parse_model_report(&raw) {
-        Ok(RoomMentionRoute::Reply { text }) if !text.trim().is_empty() => {
+        Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
             Ok(RoomMentionRoute::Reply {
                 text: text.trim().to_owned(),
             })
         }
-        Ok(task @ RoomMentionRoute::Task { .. }) => Ok(task),
-        _ => Err("会话模型未返回有效的回复或派单决定".into()),
+        Ok(RoomMentionDecision::Read { tool, arguments }) => Ok(RoomMentionRoute::ReadResult {
+            text: tools.call(&tool, arguments).await?,
+        }),
+        Ok(RoomMentionDecision::Task { context }) => Ok(RoomMentionRoute::Task { context }),
+        _ => Err("会话模型未返回有效的回复、只读查询或派单决定".into()),
     }
 }
 

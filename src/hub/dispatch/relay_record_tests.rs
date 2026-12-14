@@ -150,6 +150,7 @@ async fn verify_room_mention_transport(rig: bool) {
         r#"{"id":"reviewer","local":true}"#,
     )
     .unwrap();
+    std::fs::write(dir.join("duty.md"), "维护评审会话，按页查询。").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://{}/v1/chat/completions",
@@ -163,6 +164,7 @@ async fn verify_room_mention_transport(rig: bool) {
     )
     .unwrap();
     let (requests, mut calls) = mpsc::unbounded_channel();
+    let (tool_calls, mut observed_tools) = mpsc::unbounded_channel();
     let app = axum::Router::new().route(
         "/v1/chat/completions",
         axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
@@ -177,7 +179,39 @@ async fn verify_room_mention_transport(rig: bool) {
                 }))
             }
         }),
-    );
+    ).route("/mcp", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let tool_calls = tool_calls.clone();
+        async move {
+            use axum::response::IntoResponse;
+            let result = match body["method"].as_str().unwrap_or_default() {
+                "initialize" => json!({
+                    "protocolVersion":body["params"]["protocolVersion"],
+                    "capabilities":{"tools":{}}, "serverInfo":{"name":"fixture","version":"1"}
+                }),
+                "notifications/initialized" => return axum::http::StatusCode::ACCEPTED.into_response(),
+                "tools/list" => json!({"tools":[
+                    {"name":"list_sessions","description":"按页查询评审会话",
+                     "annotations":{"readOnlyHint":true,"destructiveHint":false},
+                     "inputSchema":{"type":"object","properties":{"page":{"type":"integer"}}}},
+                    {"name":"write_session","description":"写评审会话",
+                     "inputSchema":{"type":"object"}},
+                    {"name":"other_read","description":"另一个只读工具",
+                     "annotations":{"readOnlyHint":true},
+                     "inputSchema":{"type":"object"}}
+                ]}),
+                "tools/call" => {
+                    tool_calls.send(body["params"].clone()).unwrap();
+                    if body["params"]["arguments"]["page"] == 2 {
+                        json!({"content":[{"type":"text","text":"上游暂不可用"}],"isError":true})
+                    } else {
+                        json!({"content":[{"type":"text","text":"第 1 页：评审会话甲"}],"isError":false})
+                    }
+                }
+                _ => panic!("unexpected MCP method"),
+            };
+            axum::Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+        }
+    }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let image = Image {
         mime_type: "image/png".into(),
@@ -242,6 +276,8 @@ async fn verify_room_mention_transport(rig: bool) {
         };
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["executor"], "reviewer");
+        assert_eq!(input["duty"], "维护评审会话，按页查询。");
+        assert_eq!(input["read_tools"], json!([]));
         assert_eq!(input["message"], text);
         if i == 1 {
             assert!(input["recent_room"].to_string().contains("Hey!"));
@@ -334,6 +370,90 @@ async fn verify_room_mention_transport(rig: bool) {
                 .any(|entry| matches!(entry, Hist::Msg { id: saved, task_id, .. }
                 if saved == &id && task_id == &card.id)));
         }
+    }
+    let mcp_url = url.replace("/v1/chat/completions", "/mcp");
+    hub.mcp_configs.insert(
+        "smc".into(),
+        json!({"mcpServers":{
+            "reviewer":{"url":mcp_url}, "other":{"url":mcp_url}
+        }})
+        .to_string(),
+    );
+    std::fs::write(hub.data.join("permissions.json"), r#"{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}"#).unwrap();
+    let count = crate::ledger::task::list(&hub.data).len();
+    for (id, text, tool, page, expected_error) in [
+        (
+            "chat-v1-test-epoch-read-1",
+            "list1",
+            "list_sessions",
+            1,
+            None,
+        ),
+        (
+            "chat-v1-test-epoch-read-2",
+            "下一页",
+            "list_sessions",
+            2,
+            Some("上游暂不可用"),
+        ),
+        (
+            "chat-v1-test-epoch-read-3",
+            "list1",
+            "write_session",
+            1,
+            Some("不在目标执行器已授权的只读清单"),
+        ),
+    ] {
+        hub.on_client("smc", room_ask(id, &format!("@reviewer {text}")));
+        let (request, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(8), calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let input: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(input["duty"], "维护评审会话，按页查询。");
+        assert_eq!(input["message"], text);
+        if page == 2 {
+            assert!(input["recent_room"]
+                .to_string()
+                .contains("第 1 页：评审会话甲"));
+        }
+        assert_eq!(
+            input["read_tools"],
+            json!([{
+                "name":"list_sessions","description":"按页查询评审会话",
+                "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}
+            }])
+        );
+        reply
+            .send(json!({"kind":"read","tool":tool,"arguments":{"page":page}}).to_string())
+            .unwrap();
+        hub.on_local_job_event(
+            tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if tool == "list_sessions" {
+            let call = observed_tools.try_recv().unwrap();
+            assert_eq!(call["name"], "list_sessions");
+            assert_eq!(call["arguments"], json!({"page":page}));
+        }
+        if let Some(expected_error) = expected_error {
+            assert!(sender.inner.lock().unwrap().q.iter().any(|item| matches!(
+                serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+                Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
+                if job_id == id && text.contains(expected_error)
+            )));
+        } else {
+            assert!(
+                matches!(hub.room.back(), Some(Hist::Prog { job_id, phase: Phase::Done, text, .. })
+                if job_id == id && text.contains("第 1 页：评审会话甲"))
+            );
+        }
+        assert!(observed_tools.try_recv().is_err());
+        assert_eq!(crate::ledger::task::list(&hub.data).len(), count);
     }
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(50), calls.recv())
@@ -4296,11 +4416,7 @@ async fn mull_uses_the_configured_rig_transport_without_tools_or_history() {
 async fn verify_mull_transport(rig: bool) {
     use rumi_core::protocol::{MullKind, MullTerm};
 
-    let mut inner = scratch_inner(if rig {
-        "rig-mull"
-    } else {
-        "direct-mull"
-    });
+    let mut inner = scratch_inner(if rig { "rig-mull" } else { "direct-mull" });
     let requester = super::super::outbox::Outbox::new();
     let outsider = super::super::outbox::Outbox::new();
     inner.clients.insert("smc".into(), requester.clone());
