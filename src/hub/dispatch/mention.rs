@@ -1,10 +1,11 @@
 use super::super::history::TRANSCRIPT_LINES;
 use super::*;
-use crate::agent::llm::{resolve_room_mention, RoomMentionRoute};
+use crate::agent::llm::{resolve_room_mention, RoomMentionRoute, SessionCompletion};
 use crate::agent::rig_rmcp::MentionTool;
 use crate::client::mention::{locate_mention, mention_body};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::path::Path;
 
 const CONTEXT_LINE_CHARS: usize = 1_500;
 
@@ -96,6 +97,50 @@ fn previous_exchange(room: &VecDeque<Hist>, asker: &str, runner: &str) -> Option
     None
 }
 
+async fn decide_room_mention(
+    data: &Path,
+    mention: &RoomMention,
+    context: MentionContext,
+    mcp_config: Option<&str>,
+) -> Result<RoomMentionRoute, String> {
+    let session = SessionCompletion::load(data)?;
+    let duty = crate::executor::read_duty(data, &mention.runner)
+        .map(|body| crate::clip_head(&body, 4_000));
+    let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
+    let (tools, tools_unavailable) = match crate::agent::rig_rmcp::load_mention_tools(
+        mcp_config,
+        &mention.runner,
+        &policy,
+    )
+    .await
+    {
+        Ok(tools) => (tools, false),
+        Err(error) => {
+            crate::log_err(
+                data,
+                &format!(
+                    "@{} 只读工具不可用：{}",
+                    mention.runner,
+                    crate::security::log_redaction::tool_log(&error),
+                ),
+            );
+            (Default::default(), true)
+        }
+    };
+    let prompt = serde_json::to_string(&MentionPrompt {
+        duty: duty.as_deref(),
+        executor: &mention.runner,
+        message: &mention.text,
+        previous_exchange: context.previous_exchange.as_ref(),
+        read_tools: tools.definitions(),
+        read_tools_unavailable: tools_unavailable,
+        recent_room: &context.recent_room,
+        speaker: &mention.asker,
+    })
+    .map_err(|error| format!("编码会话请求失败：{error}"))?;
+    resolve_room_mention(session, data, &prompt, &mention.images, &tools).await
+}
+
 impl Inner {
     pub(super) fn mention_context(&self, asker: &str, runner: &str) -> MentionContext {
         let pair = previous_exchange(&self.room, asker, runner);
@@ -133,44 +178,7 @@ impl Inner {
         let tx = self.local_job_tx.clone();
         let config = self.mcp_configs.get(&mention.asker).cloned();
         tokio::spawn(async move {
-            let duty = crate::executor::read_duty(&data, &mention.runner)
-                .map(|body| crate::clip_head(&body, 4_000));
-            let policy =
-                crate::security::perm::load(Some(&data), crate::security::perm::Lane::Session);
-            let (tools, tools_unavailable) = match crate::agent::rig_rmcp::load_mention_tools(
-                config.as_deref(),
-                &mention.runner,
-                &policy,
-            )
-            .await
-            {
-                Ok(tools) => (tools, false),
-                Err(error) => {
-                    crate::log_err(
-                        &data,
-                        &format!(
-                            "@{} 只读工具不可用：{}",
-                            mention.runner,
-                            crate::security::log_redaction::tool_log(&error),
-                        ),
-                    );
-                    (Default::default(), true)
-                }
-            };
-            let prompt = serde_json::to_string(&MentionPrompt {
-                duty: duty.as_deref(),
-                executor: &mention.runner,
-                message: &mention.text,
-                previous_exchange: context.previous_exchange.as_ref(),
-                read_tools: tools.definitions(),
-                read_tools_unavailable: tools_unavailable,
-                recent_room: &context.recent_room,
-                speaker: &mention.asker,
-            });
-            let route = match prompt {
-                Ok(prompt) => resolve_room_mention(&data, &prompt, &mention.images, &tools).await,
-                Err(error) => Err(format!("编码会话请求失败：{error}")),
-            };
+            let route = decide_room_mention(&data, &mention, context, config.as_deref()).await;
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
                 mention,

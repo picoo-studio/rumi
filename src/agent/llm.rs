@@ -666,13 +666,14 @@ enum RoomMentionDecision {
 }
 
 pub(crate) async fn resolve_room_mention(
+    session: SessionCompletion,
     data: &Path,
     prompt: &str,
     images: &[Image],
     tools: &super::rig_rmcp::MentionTools,
 ) -> Result<RoomMentionRoute, String> {
     let system = crate::prompts::system::room_mention_prompt();
-    let raw = complete_session_once(data, &system, prompt, images).await?;
+    let raw = session.complete(data, &system, prompt, images).await?;
     match crate::parse_model_report(&raw) {
         Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
             Ok(RoomMentionRoute::Reply {
@@ -769,28 +770,60 @@ pub(crate) async fn complete_session_once(
     prompt: &str,
     images: &[Image],
 ) -> Result<String, String> {
-    let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
-    if let Some(model) = config.model_routing.session.take() {
-        config.model = model;
+    SessionCompletion::load(data)?
+        .complete(data, system, prompt, images)
+        .await
+}
+
+pub(crate) struct SessionCompletion {
+    config: model_gateway::ChatConfig,
+    timeout: Duration,
+}
+
+impl SessionCompletion {
+    pub(crate) fn load(data: &Path) -> Result<Self, String> {
+        let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
+        if let Some(model) = config.model_routing.session.take() {
+            config.model = model;
+        }
+        let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
+        Ok(Self { config, timeout })
     }
-    let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
-    tokio::time::timeout(timeout, async {
-        if config.enable_rig_loop {
-            use rig_core::message::{ImageMediaType, Message, UserContent};
-            let mut content = vec![UserContent::text(prompt)];
-            content.extend(images.iter().map(|image| {
-                UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
-            }));
-            super::rig_loop::complete_message_once(data, &config, system, Message::User { content })
+
+    async fn complete(
+        self,
+        data: &Path,
+        system: &str,
+        prompt: &str,
+        images: &[Image],
+    ) -> Result<String, String> {
+        let Self { config, timeout } = self;
+        tokio::time::timeout(timeout, async {
+            if config.enable_rig_loop {
+                use rig_core::message::{ImageMediaType, Message, UserContent};
+                let mut content = vec![UserContent::text(prompt)];
+                content.extend(images.iter().map(|image| {
+                    UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
+                }));
+                super::rig_loop::complete_message_once(
+                    data,
+                    &config,
+                    system,
+                    Message::User { content },
+                )
                 .await
-        } else {
-            model_gateway::chat_completion(&config, direct_session_messages(system, prompt, images))
+            } else {
+                model_gateway::chat_completion(
+                    &config,
+                    direct_session_messages(system, prompt, images),
+                )
                 .await
                 .map_err(gateway_error)
-        }
-    })
-    .await
-    .map_err(|_| "会话模型请求超时")?
+            }
+        })
+        .await
+        .map_err(|_| "会话模型请求超时")?
+    }
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {

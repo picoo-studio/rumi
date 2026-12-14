@@ -137,6 +137,51 @@ fn a_group_address_routes_once_through_rumi_without_implicitly_dispatching() {
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
+#[tokio::test]
+async fn room_mention_rejects_missing_model_before_mcp_discovery() {
+    let mut hub = scratch_inner("missing-mention-model");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let sender = Outbox::new();
+    hub.clients.insert("smc".into(), sender.clone());
+    let dir = hub.data.join("executors/reviewer");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("executor.json"),
+        r#"{"id":"reviewer","local":true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        hub.data.join("permissions.json"),
+        r#"{"allow":["mcp/reviewer/*"]}"#,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    hub.mcp_configs.insert(
+        "smc".into(),
+        json!({"mcpServers":{"reviewer":{"url":url}}}).to_string(),
+    );
+
+    let id = "chat-v1-test-epoch-missing-model";
+    hub.on_client("smc", room_ask(id, "@reviewer list"));
+    let event = tokio::select! {
+        biased;
+        connection = listener.accept() => panic!("unexpected MCP connection: {connection:?}"),
+        event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()) => {
+            event.unwrap().unwrap()
+        }
+    };
+    hub.on_local_job_event(event);
+    assert!(sender.inner.lock().unwrap().q.iter().any(|item| matches!(
+        serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+        Ok(ServerMsg::Prog { job_id, phase: Phase::Error, text, .. })
+        if job_id == id && text.contains("Hub 未配置会话模型网关")
+    )));
+    assert!(hub.jobs.is_empty());
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
 async fn verify_room_mention_transport(rig: bool) {
     let table_result = || {
         json!({
