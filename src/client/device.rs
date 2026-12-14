@@ -203,28 +203,14 @@ pub(crate) fn primary_repo_and_common_dir(
     cwd: &Path,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     // A standard common Git directory identifies the same root from any linked worktree.
-    if let Ok(output) = run_capture(
-        cwd,
-        "git",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    ) {
-        if let Some(common) = output
-            .status
-            .success()
-            .then(|| std::str::from_utf8(&output.stdout).ok())
-            .flatten()
-            .and_then(|text| text.strip_suffix('\n'))
-            .map(Path::new)
-            .filter(|path| {
-                path.is_absolute() && path.file_name().is_some_and(|name| name == ".git")
-            })
-        {
+    if let Ok(common) = crate::repo_policy::absolute_common_dir(cwd) {
+        if common.file_name().is_some_and(|name| name == ".git") {
             if let Some(root) = common.parent() {
                 // Git directory overrides can resolve differently from the primary checkout.
                 let reusable = ["GIT_DIR", "GIT_COMMON_DIR"]
                     .iter()
                     .all(|name| std::env::var_os(name).is_none());
-                return Ok((root.to_path_buf(), reusable.then(|| common.to_path_buf())));
+                return Ok((root.to_path_buf(), reusable.then_some(common)));
             }
         }
     }

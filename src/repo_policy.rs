@@ -52,6 +52,17 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
 
 const ABS_COMMON_DIR: &[&str] = &["rev-parse", "--path-format=absolute", "--git-common-dir"];
 
+pub(crate) fn absolute_common_dir(repo: &Path) -> Result<PathBuf, String> {
+    let bytes = git(repo, ABS_COMMON_DIR)?;
+    let path = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or("Git 未返回有效的公共目录绝对路径")?;
+    Ok(path.to_path_buf())
+}
+
 fn linked_common_dir(repo: &Path) -> Result<Option<Vec<u8>>, String> {
     let output = git(
         repo,
