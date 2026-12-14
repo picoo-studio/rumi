@@ -105,7 +105,10 @@ mod card_goal_max_chars_tests {
 
 #[cfg(test)]
 mod requirement_merge_tests {
-    use super::{load, merge_requirement, save, RequirementUpdate, TaskRecord, TaskStatus};
+    use super::{
+        load, merge_requirement, record_requirement, save, RequirementUpdate, TaskRecord,
+        TaskStatus,
+    };
     use std::path::PathBuf;
 
     /// 临时数据目录：只放这一张卡，不碰 `~/.rumi`。
@@ -172,6 +175,33 @@ mod requirement_merge_tests {
         assert_eq!(once.goal, twice.goal);
         assert_eq!(twice.goal.matches("新增要求（来源 mac）").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supplements_and_goal_updates_deduplicate_the_same_text_across_sources() {
+        let dir = scratch("shared-dedup");
+        let before = card(&dir, TaskStatus::Paused);
+        let update = |source: &str, text: &str| RequirementUpdate {
+            source: source.into(),
+            text: text.into(),
+            acceptance: source.into(),
+        };
+
+        let recorded =
+            record_requirement(&dir, &before.id, update("mac", "检查\t README")).unwrap();
+        let repeat =
+            merge_requirement(&dir, &before.id, update("phone", "\n检查\u{3000}README ")).unwrap();
+        assert_eq!(repeat, recorded);
+        assert_eq!(repeat.goal, before.goal);
+        assert_eq!(repeat.acceptance, before.acceptance);
+
+        let merged = merge_requirement(&dir, &before.id, update("phone", "检查README")).unwrap();
+        assert!(merged.goal.contains("检查README"));
+        assert_eq!(merged.requirement_updates.len(), 2);
+        let repeat = record_requirement(&dir, &before.id, update("mac", "\n检查README ")).unwrap();
+        assert_eq!(repeat, merged);
+        assert_eq!(load(&dir, &before.id).unwrap(), merged);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

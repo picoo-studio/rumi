@@ -371,9 +371,10 @@ fn verification_missing_payload(rec: &TaskRecord, reason: &str) -> String {
 /// 任务目标的硬上限：种子每次都追加，不加闸会自己吃光任务线的上下文预算。
 pub const GOAL_MAX_BYTES: usize = 16 * ledger::context::BYTES_PER_KB as usize;
 
-/// 种子正文的归一化口径：只压缩空白，用于「同一条要求被重复塞入」的去重。
-fn normalized_requirement(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+fn has_requirement(rec: &TaskRecord, text: &str) -> bool {
+    rec.requirement_updates
+        .iter()
+        .any(|existing| existing.text.split_whitespace().eq(text.split_whitespace()))
 }
 
 /// 建卡尺寸门禁的判据（口径见 R-任务卡）：只回警告，不拒绝。
@@ -492,15 +493,7 @@ pub fn merge_requirement(
     if update.text.trim().is_empty() {
         return Err("续派新增要求不能为空".into());
     }
-    if rec.requirement_updates.contains(&update) {
-        return Ok(rec);
-    }
-    let normalized = normalized_requirement(&update.text);
-    if rec
-        .requirement_updates
-        .iter()
-        .any(|existing| normalized_requirement(&existing.text) == normalized)
-    {
+    if has_requirement(&rec, &update.text) {
         return Ok(rec);
     }
     if rec.original_request.is_empty() {
@@ -551,12 +544,7 @@ pub fn record_requirement(
     if update.text.trim().is_empty() {
         return Err("补充内容不能为空".into());
     }
-    let normalized = normalized_requirement(&update.text);
-    if rec
-        .requirement_updates
-        .iter()
-        .any(|existing| normalized_requirement(&existing.text) == normalized)
-    {
+    if has_requirement(&rec, &update.text) {
         return Ok(rec);
     }
     if !rec.acceptance_result.is_empty() {
