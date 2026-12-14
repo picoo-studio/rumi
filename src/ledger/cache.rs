@@ -521,9 +521,9 @@ fn parse_line(raw: &[u8]) -> Option<crate::agent::archive::JobLine> {
     if raw.is_empty() {
         return None;
     }
-    let text = match simdutf8::basic::from_utf8(raw) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => String::from_utf8_lossy(raw),
+    let text = match crate::agent::archive::job_log_utf8(raw) {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => String::from_utf8_lossy(raw),
     };
     crate::agent::archive::parse_job_line(text.trim_end_matches('\r'))
 }

@@ -344,13 +344,7 @@ fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, Strin
             return Ok(0);
         }
     };
-    // The SIMD loop is slower than std's validator without compiler optimization.
-    let text = if cfg!(debug_assertions) {
-        std::str::from_utf8(&bytes).ok()
-    } else {
-        simdutf8::basic::from_utf8(&bytes).ok()
-    };
-    let Some(text) = text else {
+    let Some(text) = crate::agent::archive::job_log_utf8(&bytes) else {
         crate::log_err(data, "跳过任务日志清理：log/jobs 不是有效的 UTF-8");
         return Ok(0);
     };
