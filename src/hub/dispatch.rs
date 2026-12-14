@@ -5473,6 +5473,118 @@ mod relay_record_tests {
         std::fs::remove_dir_all(&inner.data).unwrap();
     }
 
+    #[tokio::test]
+    async fn ledger_receipt_review_closes_only_when_every_target_is_corroborated() {
+        use crate::ledger::task::{self, TaskStatus};
+
+        for variant in ["complete", "missing", "different"] {
+            let mut inner = scratch_inner("ledger-receipt-review");
+            let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+            inner.local_job_tx = events;
+            let cancelled = create(&mut inner, "旧卡", None)["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let blocked = create(&mut inner, "保留卡", None)["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for (id, status) in [
+                (&cancelled, TaskStatus::Cancelled),
+                (&blocked, TaskStatus::Blocked),
+            ] {
+                let mut record = task::load(&inner.data, id).unwrap();
+                record.status = status;
+                task::save(&inner.data, &record).unwrap();
+                inner.jobs.remove(id);
+            }
+            inner
+                .clients
+                .insert("copilot".into(), super::super::outbox::Outbox::new());
+            inner.agents.insert("copilot".into());
+            let mut spec = test_dispatch().unwrap();
+            spec.output.reference = format!("ledger:{cancelled},{blocked}");
+            let check = format!("ledger:{cancelled}=cancelled,{blocked}=blocked");
+            let request = |acceptance| crate::agent::tools::task::TaskToolRequest::Create {
+                text: "批量任务状态处置".into(),
+                runner: "copilot".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+                from: "smc".into(),
+                acceptance,
+                dispatch: Some(spec.clone()),
+            };
+            assert!(inner
+                .task_tool_local(request(vec![format!("ledger:{cancelled}=cancelled")]))
+                .unwrap_err()
+                .contains("未覆盖"));
+            let created = inner.task_tool_local(request(vec![check])).unwrap();
+            let id = created["task_id"].as_str().unwrap();
+            let job = inner.jobs.get_mut(id).unwrap();
+            job.host = "copilot".into();
+            job.life = Life::Inflight;
+            let mut rows = vec![json!({"task_id": cancelled, "status": "cancelled"})];
+            if variant != "missing" {
+                rows.push(json!({"task_id": blocked, "status": "blocked"}));
+            }
+            inner.finish_inflight(
+                "copilot",
+                id,
+                Phase::Done,
+                json!({"task_statuses": rows}).to_string(),
+                None,
+            );
+            let before = task::load(&inner.data, id).unwrap();
+            assert_eq!(before.status, TaskStatus::Blocked);
+            assert!(before.depends_on.is_empty());
+            assert_eq!(inner.jobs.len(), 1);
+            if variant == "different" {
+                let mut record = task::load(&inner.data, &blocked).unwrap();
+                record.status = TaskStatus::Done;
+                task::save(&inner.data, &record).unwrap();
+            }
+            assert!(inner.continue_task("smc", id, "/verify").is_ok());
+            assert_eq!(inner.jobs.len(), 1);
+            let review = inner.jobs.values().next().unwrap();
+            let review_id = review.id.clone();
+            if review.life == Life::Queued {
+                inner.launch(&review_id);
+            }
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), incoming.recv())
+                .await
+                .expect("账本复核不依赖模型")
+                .unwrap();
+            assert!(matches!(&event, LocalJobEvent::Prog { job_id, phase: Phase::Done, .. }
+                if job_id == &review_id));
+            inner.on_local_job_event(event);
+            let after = task::load(&inner.data, id).unwrap();
+            let row = &after.acceptance_result[0];
+            match variant {
+                "complete" => {
+                    assert_eq!(after.status, TaskStatus::Done);
+                    assert_eq!(row.result, "pass");
+                    assert!(row.evidence.contains(&cancelled) && row.evidence.contains(&blocked));
+                }
+                "missing" => {
+                    assert_eq!(after.status, TaskStatus::Blocked);
+                    assert_eq!(row.result, "unverified");
+                    assert!(row.evidence.contains("未报告预期状态"));
+                }
+                _ => {
+                    assert_eq!(after.status, TaskStatus::Blocked);
+                    assert_eq!(row.result, "unverified");
+                    assert!(row.evidence.contains("账本状态为 done"));
+                }
+            }
+            assert!(inner.jobs.is_empty());
+            assert_eq!(after.jobs, before.jobs);
+            assert_eq!(after.receipt_ref(), before.receipt_ref());
+            std::fs::remove_dir_all(&inner.data).unwrap();
+        }
+    }
+
     fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool) {
         use crate::ledger::task::{self, TaskStatus};
         let mut inner = scratch_inner("card-receipt-recheck");

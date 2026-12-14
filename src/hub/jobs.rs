@@ -558,6 +558,15 @@ fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) ->
     local_review_output_from(&crate::agent::llm::cwd(), data, record)
 }
 
+fn ledger_review_targets(
+    record: &crate::ledger::task::TaskRecord,
+) -> Result<Option<std::collections::HashSet<String>>, String> {
+    match &record.dispatch_spec {
+        Some(spec) => crate::ledger::task::ledger_targets(&spec.output.reference),
+        None => Ok(None),
+    }
+}
+
 fn missing_review_output(record: &crate::ledger::task::TaskRecord) -> &'static str {
     if crate::ledger::task::runs_on_aide(record)
         && record
@@ -1108,6 +1117,15 @@ impl Inner {
                     });
                     return;
                 };
+                if matches!(ledger_review_targets(&record), Ok(Some(_))) {
+                    let _ = event_tx.send(LocalJobEvent::Prog {
+                        job_id: id,
+                        phase: Phase::Done,
+                        text: "[]".into(),
+                        gateway_diag: None,
+                    });
+                    return;
+                }
                 let Some(output) = local_review_output(&data, &record) else {
                     let _ = event_tx.send(LocalJobEvent::Prog {
                         job_id: id,
@@ -1951,6 +1969,16 @@ impl Inner {
             crate::ledger::task::validate_observable_checks(&checks)?;
             let dispatch = dispatch.ok_or("create 缺 dispatch：须指定唯一输入版本和产物坐标")?;
             crate::ledger::task::validate_dispatch_spec(&dispatch)?;
+            if let Some(targets) = crate::ledger::task::ledger_targets(&dispatch.output.reference)? {
+                crate::ledger::task::ledger_checks(&targets, &checks)?;
+                if targets
+                    .iter()
+                    .any(|id| crate::ledger::task::ledger_target(&self.data, id).is_none())
+                    || !crate::ledger::task::dependencies_visible(&self.data, who, &targets, true)
+                {
+                    return Err("账本交付须引用可见的房间任务完整 ID".into());
+                }
+            }
             (Some(checks), Some(dispatch))
         } else {
             (None, None)
@@ -4034,8 +4062,18 @@ impl Inner {
     ) -> Result<(), String> {
         use crate::security::perm::{self, Lane, PermissionPolicy};
 
-        if readable_receipt_checks(record).is_empty() {
+        let readable = readable_receipt_checks(record);
+        if readable.is_empty() {
             return Err("没有可自动只读复核的验收项；剩余验收项需要独立运行回执、变更基线或纠正证据，请由验收方补证。".into());
+        }
+        if let Some(ids) = ledger_review_targets(record)? {
+            if crate::ledger::task::ledger_checks(&ids, &record.acceptance)?
+                .iter()
+                .any(|(check, _)| readable.iter().any(|text| text == check))
+            {
+                return Ok(());
+            }
+            return Err("账本状态已核对；其余验收项请由独立验收方补证。".into());
         }
         if record
             .dispatch_spec
@@ -4495,6 +4533,19 @@ impl Inner {
             Err(crate::clip_head(text, 300))
         };
         let outcome = (|| -> Result<task::TaskRecord, String> {
+            if let Some(ids) = ledger_review_targets(&record)? {
+                reported.as_ref().map_err(Clone::clone)?;
+                let checks = task::ledger_checks(&ids, &record.acceptance)?;
+                let results = task::review_ledger_delivery(&self.data, &record, &ids, checks)?;
+                return self
+                    .apply_task_verification(
+                        &job.asker,
+                        &review.task_id,
+                        results,
+                        Some(review.receipt.clone()),
+                    )
+                    .map(|(record, _)| record);
+            }
             if review.checked.is_empty() {
                 if let Err(reason) = &reported {
                     return Err(reason.clone());

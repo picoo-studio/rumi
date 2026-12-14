@@ -44,6 +44,22 @@ pub fn audit_submission(submission_id: &str) -> bool {
 }
 
 impl TaskStatus {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Planned,
+            Self::Queued,
+            Self::Running,
+            Self::Paused,
+            Self::Blocked,
+            Self::Done,
+            Self::Failed,
+            Self::NotExecuted,
+            Self::Cancelled,
+        ]
+        .into_iter()
+        .find(|status| status.as_str() == name)
+    }
+
     pub(crate) fn is_execution_terminal(self) -> bool {
         matches!(
             self,

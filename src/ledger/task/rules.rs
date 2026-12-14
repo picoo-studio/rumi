@@ -226,6 +226,7 @@ pub(crate) fn validate_dispatch_spec(
             ));
         }
     }
+    super::ledger_targets(&spec.output.reference)?;
     Ok(())
 }
 
