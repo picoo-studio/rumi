@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::archive::Rec;
 use crate::agent::llm::{Ev, ReviewReceipt, ReviewTool};
+use crate::presentation::split_reasoning;
 use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
 
@@ -579,7 +580,7 @@ pub(crate) fn completion_thinking_note(
                 }
             }
             AssistantContent::Text(text) => {
-                let (thinks, prose) = extract_think_blocks(&text.text);
+                let (thinks, prose) = split_reasoning(&text.text);
                 reasoning_parts.extend(thinks);
                 if !prose.is_empty() {
                     prose_parts.push(prose);
@@ -629,33 +630,6 @@ pub(crate) fn completion_thinking_note(
         format!("第 {turn_label} 轮{kind}")
     };
     Some(format!("{header}\n{body}"))
-}
-
-fn extract_think_blocks(text: &str) -> (Vec<String>, String) {
-    let mut thinks = Vec::new();
-    let mut prose = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let Some(start) = rest.find("<think>") else {
-            prose.push_str(rest);
-            break;
-        };
-        prose.push_str(&rest[..start]);
-        let after = &rest[start + "<think>".len()..];
-        let Some(end) = after.find("</think>") else {
-            let trimmed = after.trim();
-            if !trimmed.is_empty() {
-                thinks.push(trimmed.to_string());
-            }
-            break;
-        };
-        let block = after[..end].trim();
-        if !block.is_empty() {
-            thinks.push(block.to_string());
-        }
-        rest = &after[end + "</think>".len()..];
-    }
-    (thinks, prose.trim().to_string())
 }
 
 fn format_thinking_body(raw: &str) -> String {

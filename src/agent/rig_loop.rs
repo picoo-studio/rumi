@@ -20,6 +20,7 @@ use crate::agent::rig_memory::{
     log_memory, plan_context, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
+use crate::presentation::final_text;
 use crate::prompts::system::system_prompt;
 use crate::security::perm::{Lane, PermissionPolicy};
 use rumi_core::protocol::{ExecutionState, STOPPED};
@@ -42,25 +43,6 @@ fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
             "enable_thinking": config.enable_thinking
         }
     })
-}
-
-fn strip_think_blocks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let Some(start) = rest.find("<think>") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let after_start = &rest[start + "<think>".len()..];
-        let Some(end) = after_start.find("</think>") else {
-            out.push_str(&rest[start..]);
-            break;
-        };
-        rest = &after_start[end + "</think>".len()..];
-    }
-    out
 }
 
 /// 失败回执：只有 5xx 追加私网/代理诊断，其余错误原样抛出。
@@ -94,10 +76,6 @@ fn is_gateway_5xx(message: &str) -> bool {
         }
         false
     })
-}
-
-fn cleaned_answer_text(raw: &str) -> String {
-    strip_think_blocks(raw).trim().to_string()
 }
 
 pub(crate) async fn complete_once(
@@ -155,7 +133,7 @@ pub(crate) async fn complete_message_once(
         .iter()
         .filter_map(|content| content.as_text())
         .collect();
-    let text = cleaned_answer_text(&text);
+    let text = final_text(text);
     if text.is_empty() {
         return Err("模型未返回正文".into());
     }
@@ -354,7 +332,7 @@ pub(crate) async fn run(
         };
         match result {
             Ok(response) => {
-                let answer = cleaned_answer_text(&response.output());
+                let answer = final_text(response.output());
                 if answer.is_empty() {
                     return Err("Rig loop 返回空回复".into());
                 }
