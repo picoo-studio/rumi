@@ -36,7 +36,7 @@ pub(crate) fn conclusion(result: &str) -> String {
     format!("当前结论：\n{result}")
 }
 
-pub(crate) fn tool_batch(skipped: usize, tools: &[String]) -> String {
+pub(crate) fn tool_batch<'a>(skipped: usize, tools: impl IntoIterator<Item = &'a str>) -> String {
     let mut body = String::from("执行记录：");
     if skipped > 0 {
         body.push_str(&format!("\n（前 {skipped} 条省略）"));

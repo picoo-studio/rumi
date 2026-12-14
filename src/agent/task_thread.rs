@@ -2,7 +2,7 @@
 //! 不读房间聊天，也不读其他任务。执行与追问都从这里取历史。
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use crate::agent::rig_memory::HistoryTurn;
@@ -82,7 +82,8 @@ fn build<'a>(
     let mut out = Thread {
         task_id: &record.id,
         turns: Vec::new(),
-        tools: Vec::new(),
+        tools: VecDeque::new(),
+        skipped_tools: 0,
         last_ts: record.created_ms,
     };
     out.push(user, record.created_ms, prompt::card(record));
@@ -110,8 +111,7 @@ fn build<'a>(
         let ts = line["ts"].as_u64().unwrap_or(out.last_ts);
         match event {
             "tool_event" if !note.is_empty() => {
-                out.tools.push(note.to_string());
-                out.last_ts = ts;
+                out.record_tool(ts, note);
             }
             "progress" if !note.is_empty() => out.push(RUMI, ts, note.to_string()),
             "continue_input" if !note.is_empty() => {
@@ -179,11 +179,21 @@ fn build<'a>(
 struct Thread<'a> {
     task_id: &'a str,
     turns: Vec<HistoryTurn>,
-    tools: Vec<String>,
+    tools: VecDeque<&'a str>,
+    skipped_tools: usize,
     last_ts: u64,
 }
 
-impl Thread<'_> {
+impl<'a> Thread<'a> {
+    fn record_tool(&mut self, ts: u64, note: &'a str) {
+        if self.tools.len() == TOOL_BATCH {
+            self.tools.pop_front();
+            self.skipped_tools += 1;
+        }
+        self.tools.push_back(note);
+        self.last_ts = ts;
+    }
+
     fn push(&mut self, from: &str, ts: u64, text: String) {
         self.flush_tools();
         self.raw_push(from, ts, text);
@@ -204,13 +214,11 @@ impl Thread<'_> {
         if self.tools.is_empty() {
             return;
         }
-        let tools = std::mem::take(&mut self.tools);
-        let skipped = tools.len().saturating_sub(TOOL_BATCH);
-        self.raw_push(
-            RUMI,
-            self.last_ts,
-            prompt::tool_batch(skipped, &tools[skipped..]),
+        let body = prompt::tool_batch(
+            std::mem::take(&mut self.skipped_tools),
+            self.tools.drain(..),
         );
+        self.raw_push(RUMI, self.last_ts, body);
     }
 }
 
@@ -222,6 +230,30 @@ fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
 mod tests {
     use super::*;
     use crate::ledger::{self, task};
+
+    #[test]
+    fn task_replay_preserves_tool_batch_order_count_and_boundaries() {
+        let record = task::TaskRecord {
+            id: "card".into(),
+            ..task::TaskRecord::default()
+        };
+        let mut logs: Vec<_> = (1..=15)
+            .map(|index| {
+                serde_json::json!({"event":"tool_event","note":format!("tool-{index}"),"ts":index})
+            })
+            .collect();
+        logs.push(serde_json::json!({"event":"progress","note":"已找到原因","ts":16}));
+        logs.push(serde_json::json!({"event":"tool_event","note":"复核","ts":17}));
+
+        let turns = build(&record, &logs, |_| None, "owner", None);
+        let expected = "执行记录：\n（前 3 条省略）\n- tool-4\n- tool-5\n- tool-6\n- tool-7\n\
+                        - tool-8\n- tool-9\n- tool-10\n- tool-11\n- tool-12\n- tool-13\n\
+                        - tool-14\n- tool-15";
+        assert_eq!(turns.len(), 4);
+        assert_eq!((turns[1].ts, turns[1].text.as_str()), (15, expected));
+        assert_eq!(turns[2].text, "已找到原因");
+        assert_eq!(turns[3].text, "执行记录：\n- 复核");
+    }
 
     #[test]
     fn task_replay_does_not_drop_an_earlier_followup_with_the_same_text() {
