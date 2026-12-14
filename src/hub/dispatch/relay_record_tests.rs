@@ -910,7 +910,7 @@ fn natural_approval_and_followup_stay_in_chat_with_the_preceding_choice() {
 
 #[tokio::test]
 async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
-    use crate::agent::{followup, llm, local_model::ChatConfig, rig_loop};
+    use crate::agent::{followup, llm, model_gateway::ChatConfig, rig_loop};
     use tokio::{sync::oneshot, time::timeout};
 
     let mut inner = scratch_inner("stacked-rig");

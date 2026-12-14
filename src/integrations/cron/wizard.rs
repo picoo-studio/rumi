@@ -1,13 +1,13 @@
 //! 对话创建定时任务的槽位机。
 //!
-//! 规则优先：计划、机器、试跑全靠规则抽取；本地模型（可缺省）只在规则
+//! 规则优先：计划、机器、试跑全靠规则抽取；可选的模型钩子只在规则
 //! 抽不出时填 goal/kind/计划，不决定是否落库。每轮只问一个缺失的必问槽位，
 //! 全部齐了出确认卡片，用户说「确认」才产出 `CronDef`。新建后按计划直接运行。
 
 use crate::integrations::cron::expr as cron_expr;
 use crate::integrations::cron::{CardStep, CardTemplate, CreatedBy, CronDef, Schedule};
 
-/// 本地模型的填槽结果；任何字段可空。
+/// 模型的填槽结果；任何字段可空。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelFill {
     pub goal: String,
@@ -15,7 +15,7 @@ pub struct ModelFill {
     pub expr: String,
 }
 
-/// 可选的本地模型钩子：输入用户原话，返回填槽结果。
+/// 可选的模型钩子：输入用户原话，返回填槽结果。
 pub type Model<'a> = Option<&'a dyn Fn(&str) -> Option<ModelFill>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

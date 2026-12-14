@@ -1,7 +1,8 @@
-//! Bounded OpenAI-compatible chat transport.
+//! Model gateway configuration, OpenAI-compatible HTTP transport, and diagnostics.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -336,6 +337,22 @@ impl Default for ChatConfig {
             card_goal_max_chars: default_card_goal_max_chars(),
         }
     }
+}
+
+pub(crate) fn config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
+    let path = data.join("llm.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
+    let mut config = serde_json::from_slice::<ChatConfig>(&bytes)
+        .map_err(|error| format!("llm.json 格式不对：{error}"))?;
+    config.model_routing.validate()?;
+    // The runtime section overrides legacy runtime fields in llm.json.
+    if let Some(runtime) = crate::config::runtime(data) {
+        runtime.apply(&mut config);
+    }
+    Ok(Some(config))
 }
 
 pub(crate) fn gateway_timeout(config: &ChatConfig) -> Result<Duration, ModelError> {

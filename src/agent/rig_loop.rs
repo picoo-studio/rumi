@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use super::inbox::TurnInboxGuard;
 use super::rig_inbox::{InboxHook, RigInbox};
 use crate::agent::llm::{Ev, Opts};
-use crate::agent::local_model::ChatConfig;
+use crate::agent::model_gateway::ChatConfig;
 use crate::agent::rig_memory::{
     checkpoint_dir, compact_with_gateway, is_context_overflow, load_checkpoint, load_turns,
     log_memory, plan_context, MemorySettings,
@@ -67,7 +67,7 @@ fn strip_think_blocks(text: &str) -> String {
 fn failure_message(error: &str, config: &ChatConfig) -> String {
     let mut message = format!("Rig loop 失败：{error}");
     if is_gateway_5xx(&message) {
-        if let Some(hint) = crate::agent::local_model::gateway_hint(config) {
+        if let Some(hint) = crate::agent::model_gateway::gateway_hint(config) {
             message.push('｜');
             message.push_str(&hint);
         }

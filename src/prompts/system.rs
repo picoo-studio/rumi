@@ -1,7 +1,7 @@
 use std::{borrow::Cow, path::Path};
 
 use crate::agent::llm::Opts;
-use crate::agent::local_model::ChatConfig;
+use crate::agent::model_gateway::ChatConfig;
 use crate::agent::tools::{bot, note};
 
 pub(crate) const PREAMBLE_LINE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";

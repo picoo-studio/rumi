@@ -397,7 +397,7 @@ pub fn card_goal_max_chars(data: &Path) -> usize {
         return DEFAULT_CARD_GOAL_MAX_CHARS;
     };
     // 整份配置读得通就用配置里的值（网关也读这份，口径一致）；读不通再宽松取这一个字段。
-    if let Ok(config) = serde_json::from_slice::<crate::agent::local_model::ChatConfig>(&bytes) {
+    if let Ok(config) = serde_json::from_slice::<crate::agent::model_gateway::ChatConfig>(&bytes) {
         return config.card_goal_max_chars();
     }
     match serde_json::from_slice::<serde_json::Value>(&bytes)

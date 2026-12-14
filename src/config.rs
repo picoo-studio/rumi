@@ -146,7 +146,7 @@ pub(crate) struct Runtime {
 
 impl Runtime {
     /// 把本节显式写了的字段盖到 `ChatConfig` 上；没写的保持 `llm.json` 或内建默认。
-    pub(crate) fn apply(&self, config: &mut crate::agent::local_model::ChatConfig) {
+    pub(crate) fn apply(&self, config: &mut crate::agent::model_gateway::ChatConfig) {
         if let Some(value) = self.turn_log_active_max_bytes {
             config.turn_log_active_max_bytes = value;
         }

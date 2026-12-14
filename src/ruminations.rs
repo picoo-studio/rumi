@@ -291,19 +291,19 @@ fn parse_link(raw: &str) -> Result<RuminationLink, String> {
 }
 
 pub(crate) async fn collide(data: &Path, payload: &str) -> Result<RuminationLink, String> {
-    use crate::agent::{llm, local_model, rig_loop};
+    use crate::agent::{llm, model_gateway, rig_loop};
     use crate::prompts::system::RUMINATION_LINK;
 
-    let mut config = llm::gateway_config_from(data)?.ok_or("Hub 未配置思考所需的模型网关")?;
+    let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置思考所需的模型网关")?;
     if let Some(model) = &config.model_routing.background {
         config.model = model.trim().into();
     }
-    let timeout = local_model::gateway_timeout(&config).map_err(llm::gateway_error)?;
+    let timeout = model_gateway::gateway_timeout(&config).map_err(llm::gateway_error)?;
     let content = tokio::time::timeout(timeout, async {
         if config.enable_rig_loop {
             rig_loop::complete_once(data, &config, RUMINATION_LINK, payload).await
         } else {
-            local_model::chat_completion(
+            model_gateway::chat_completion(
                 &config,
                 json!([
                     {"role": "system", "content": RUMINATION_LINK},
@@ -334,13 +334,13 @@ mod tests {
 
     #[tokio::test]
     async fn rumination_direct_gateway_reports_non_loopback_http_as_configuration_error() {
-        let config: crate::agent::local_model::ChatConfig =
+        let config: crate::agent::model_gateway::ChatConfig =
             serde_json::from_value(json!({"url":"http://192.0.2.1/v1/chat/completions"})).unwrap();
-        let error = crate::agent::local_model::chat_completion(&config, json!([]))
+        let error = crate::agent::model_gateway::chat_completion(&config, json!([]))
             .await
             .unwrap_err();
         assert!(
-            matches!(error, crate::agent::local_model::ModelError::InvalidConfiguration(reason)
+            matches!(error, crate::agent::model_gateway::ModelError::InvalidConfiguration(reason)
             if reason.contains("HTTPS 或本机 HTTP"))
         );
     }

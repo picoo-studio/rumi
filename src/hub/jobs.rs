@@ -4060,7 +4060,7 @@ impl Inner {
         if policy.allow("search") && !git_zero_match_checks(record).is_empty() {
             return Ok(());
         }
-        if !crate::agent::llm::gateway_config_from(&self.data)?
+        if !crate::agent::model_gateway::config_from(&self.data)?
             .is_some_and(|config| config.enable_rig_loop)
         {
             return Err("未配置或启用 Rig 只读复核。".into());

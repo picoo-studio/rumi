@@ -1,7 +1,5 @@
-//! LLM 执行层（按职责分段）：
-//! - 对话循环与事件流；
-//! - 消息构造与截断；
-//! - 重试与超时退避。
+//! Rumi agent 回合入口：选择模型网关或 headless JSON-RPC 命令，统一输出回合事件。
+//! Hub 任务派单不在此处；网关配置和 HTTP 请求由 `model_gateway` 管理。
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -18,9 +16,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
-use crate::agent::local_model::{
-    chat_completion_with_http, clip_reason, extract_failure_reason, probe_public_ip, ChatConfig,
-    GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
+use crate::agent::model_gateway::{
+    self, chat_completion_with_http, clip_reason, extract_failure_reason, probe_public_ip,
+    ChatConfig, GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
     GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
 use crate::agent::tools::executor_read;
@@ -676,16 +674,16 @@ pub(crate) async fn infer_session_update(
 }
 
 async fn complete_session_once(data: &Path, system: &str, prompt: &str) -> Result<String, String> {
-    let mut config = gateway_config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
+    let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置会话模型网关")?;
     if let Some(model) = config.model_routing.session.take() {
         config.model = model;
     }
-    let timeout = super::local_model::gateway_timeout(&config).map_err(gateway_error)?;
+    let timeout = model_gateway::gateway_timeout(&config).map_err(gateway_error)?;
     tokio::time::timeout(timeout, async {
         if config.enable_rig_loop {
             super::rig_loop::complete_once(data, &config, system, prompt).await
         } else {
-            super::local_model::chat_completion(
+            model_gateway::chat_completion(
                 &config,
                 json!([
                     {"role":"system","content":system},
@@ -1558,7 +1556,7 @@ async fn drive_turn(
         if opts.kind == RECEIPT_REVIEW && !config.enable_rig_loop {
             return Err("自动复核需要启用 Rig 循环".into());
         }
-        return run_gateway_turn(&opts, &tx, &mut cancel, config).await;
+        return run_gateway_turn(&opts, &tx, &mut cancel, config, session).await;
     }
     if opts.kind == RECEIPT_REVIEW {
         return Err("自动复核需要配置 Rig 网关".into());
@@ -1631,29 +1629,13 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
     let Some(data) = crate::data_dir() else {
         return Ok(None);
     };
-    gateway_config_from(data)
-}
-
-pub(crate) fn gateway_config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
-    let path = data.join("llm.json");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
-    let mut config = serde_json::from_slice::<ChatConfig>(&bytes)
-        .map_err(|error| format!("llm.json 格式不对：{error}"))?;
-    config.model_routing.validate()?;
-    // rumi 自身的参数以 rumi.config.json 的 runtime 节为准；那一节没写的保持 llm.json 的值。
-    if let Some(runtime) = crate::config::runtime(data) {
-        runtime.apply(&mut config);
-    }
-    Ok(Some(config))
+    model_gateway::config_from(data)
 }
 
 fn gateway_http_section(
     requested_at: &str,
     http: &HttpRecord,
-    failure: Option<&crate::agent::local_model::HttpFailureBody>,
+    failure: Option<&model_gateway::HttpFailureBody>,
     device: &str,
     role: &str,
     job_id: Option<&str>,
@@ -1733,7 +1715,11 @@ async fn run_gateway_turn(
     tx: &mpsc::Sender<Ev>,
     cancel: &mut watch::Receiver<bool>,
     mut config: ChatConfig,
+    session: Option<&str>,
 ) -> Result<String, String> {
+    if session.is_some() {
+        return Err("模型网关不支持续接 headless 会话；未新建会话".into());
+    }
     let started = Instant::now();
     let cancelled = *cancel.borrow();
     if let Some(rec) = &opts.rec {
@@ -3571,6 +3557,24 @@ mod tests {
         assert!(gateway_config_for(true).unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn gateway_does_not_replace_a_headless_resume_with_a_new_turn() {
+        let config = ChatConfig {
+            url: "not a URL".into(),
+            ..ChatConfig::default()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let error = run_gateway_turn(&Opts::for_test(), &tx, &mut cancel, config, Some("saved"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("未新建会话"), "{error}");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
     #[test]
     fn cli_send_params_include_the_selected_executor_duty() {
         let mut opts = Opts::for_test();
@@ -3759,7 +3763,7 @@ mod tests {
             .unwrap();
             let mut opts = Opts::for_test();
             opts.kind = kind;
-            results.push(run_gateway_turn(&opts, &tx, &mut cancel, config).await);
+            results.push(run_gateway_turn(&opts, &tx, &mut cancel, config, None).await);
         }
         std::fs::remove_file(key).unwrap();
         server.abort();

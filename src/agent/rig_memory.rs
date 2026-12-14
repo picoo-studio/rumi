@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::agent::archive::Rec;
-use crate::agent::local_model::{
+use crate::agent::model_gateway::{
     chat_completion, ChatConfig, ModelError, DEFAULT_COMPACT_AT_TOKENS,
     DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
 };
