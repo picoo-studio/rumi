@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 const HEADERS: &[&str] = &[
     "authorization:",
     "proxy-authorization:",
@@ -33,37 +35,56 @@ pub(crate) fn tool_log(text: &str) -> String {
 }
 
 fn redact(text: &str, kind: LogKind) -> String {
-    text.lines()
-        .map(|line| redact_line(line, kind))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index != 0 {
+            out.push('\n');
+        }
+        out.push_str(&redact_line(line, kind));
+    }
+    out
 }
 
-fn redact_line(line: &str, kind: LogKind) -> String {
-    let lower = line.trim_start().to_ascii_lowercase();
+fn redact_line(line: &str, kind: LogKind) -> Cow<'_, str> {
+    let trimmed = line.trim_start();
+    let starts_with = |prefix: &str| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
     let is_tool = matches!(kind, LogKind::Tool);
-    if HEADERS.iter().any(|prefix| lower.starts_with(prefix))
-        || (is_tool && (lower.starts_with("x-auth-secret:") || lower.starts_with("token:")))
+    if HEADERS.iter().any(|prefix| starts_with(prefix))
+        || (is_tool && (starts_with("x-auth-secret:") || starts_with("token:")))
     {
         let name = line.split(':').next().unwrap_or("header");
-        return format!("{name}: [REDACTED]");
+        return Cow::Owned(format!("{name}: [REDACTED]"));
     }
     let mut text = if is_tool {
         redact_urls(line)
     } else {
-        line.to_owned()
+        Cow::Borrowed(line)
     };
-    for key in KEYS.iter().copied().chain(is_tool.then_some("magic_link=")) {
-        text = if is_tool {
-            redact_value(&text, &text.to_ascii_lowercase(), key, |ch| {
-                ch == '&' || tool_prefix_end(ch)
-            })
-        } else {
-            redact_value(&text, &text, key, gateway_key_end)
+    if is_tool {
+        let mut lower = text.to_ascii_lowercase();
+        for key in KEYS.iter().copied().chain(["magic_link="]) {
+            if let Some(redacted) =
+                redact_value(&text, &lower, key, |ch| ch == '&' || tool_prefix_end(ch))
+            {
+                text = Cow::Owned(redacted);
+                lower.clear();
+                lower.push_str(&text);
+                lower.make_ascii_lowercase();
+            }
+        }
+    } else {
+        for key in KEYS {
+            if let Some(redacted) = redact_value(&text, &text, key, gateway_key_end) {
+                text = Cow::Owned(redacted);
+            }
         }
     }
     for prefix in PREFIXES {
-        text = redact_value(
+        if let Some(redacted) = redact_value(
             &text,
             &text,
             prefix,
@@ -72,7 +93,9 @@ fn redact_line(line: &str, kind: LogKind) -> String {
             } else {
                 gateway_prefix_end
             },
-        );
+        ) {
+            text = Cow::Owned(redacted);
+        }
     }
     text
 }
@@ -89,43 +112,65 @@ fn tool_prefix_end(ch: char) -> bool {
     ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | ',' | ';')
 }
 
-fn redact_value(text: &str, search: &str, marker: &str, ends_value: fn(char) -> bool) -> String {
+fn redact_value(
+    text: &str,
+    search: &str,
+    marker: &str,
+    ends_value: fn(char) -> bool,
+) -> Option<String> {
+    let mut offset = search.find(marker)?;
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while let Some(offset) = search[cursor..].find(marker) {
+    loop {
         let start = cursor + offset + marker.len();
         out.push_str(&text[cursor..start]);
         out.push_str("[REDACTED]");
         cursor = text[start..]
             .find(ends_value)
             .map_or(text.len(), |offset| start + offset);
+        let Some(next) = search[cursor..].find(marker) else {
+            break;
+        };
+        offset = next;
     }
     out.push_str(&text[cursor..]);
-    out
+    Some(out)
 }
 
-fn redact_urls(mut text: &str) -> String {
+fn redact_urls(text: &str) -> Cow<'_, str> {
     const SCHEMES: &[&str] = &["https://", "http://", "wss://", "ws://"];
-    let mut out = String::with_capacity(text.len());
-    while let Some(ch) = text.chars().next() {
+    let mut out = None;
+    let mut copied = 0;
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(['h', 'H', 'w', 'W']) {
+        cursor += offset;
+        let tail = &text[cursor..];
         if let Some(scheme) = SCHEMES.iter().find(|scheme| {
-            text.get(..scheme.len())
+            tail.get(..scheme.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
         }) {
+            let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            out.push_str(&text[copied..cursor]);
             out.push_str("[url]");
-            let url_tail = &text[scheme.len()..];
+            let url_tail = &tail[scheme.len()..];
             let end = url_tail
                 .find(|ch: char| {
                     ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '>')
                 })
                 .unwrap_or(url_tail.len());
-            text = &url_tail[end..];
+            cursor += scheme.len() + end;
+            copied = cursor;
         } else {
-            out.push(ch);
-            text = &text[ch.len_utf8()..];
+            cursor += 1;
         }
     }
-    out
+    match out {
+        Some(mut out) => {
+            out.push_str(&text[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +197,26 @@ mod tests {
         assert_eq!(
             tool_log(input),
             "网址（[url]) TOKEN=[REDACTED]; magic_link=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn unchanged_receipt_lines_are_borrowed() {
+        let line = r#"{"title":"订单 with 状态","status":"IDLE"}"#;
+        for kind in [LogKind::Tool, LogKind::Gateway] {
+            assert!(matches!(redact_line(line, kind), Cow::Borrowed(text) if text == line));
+        }
+    }
+
+    #[test]
+    fn tool_redaction_preserves_order_and_line_endings_after_replacements() {
+        assert_eq!(
+            tool_log(
+                "订单: HTTP://example.com/a) ws://example.com/b\r\n\r\n\
+                      API_KEY=first&TOKEN=password=value; TOKEN=next ghp_dummy"
+            ),
+            "订单: [url]) [url]\n\n\
+             API_KEY=[REDACTED]&TOKEN=[REDACTED]; TOKEN=[REDACTED] ghp_[REDACTED]"
         );
     }
 }
