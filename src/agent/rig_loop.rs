@@ -246,7 +246,9 @@ pub(crate) async fn run(
     loop {
         // 工具面每轮重建：按需装载的 MCP 工具下一轮就进 schema。
         let (tools, deferred) = tool_face.split();
-        let tools_blob = compose_tools_blob(&tools);
+        let tools_blob =
+            compose_tools_blob(&tools).map_err(|error| format!("工具预算编码失败：{error}"))?;
+        let tools_advertised = tools.len();
         let mut preamble = system_prompt(config, opts);
         preamble.push_str(&deferred_tools_block(&deferred));
         let handoff_batch = matches!(opts.kind, "chat" | "foreground").then(|| {
@@ -257,7 +259,7 @@ pub(crate) async fn run(
         let agent = AgentBuilder::new(model.clone())
             .preamble(&preamble)
             .additional_params(chat_additional_params(config))
-            .dynamic_tools(tools.clone())
+            .dynamic_tools(tools)
             .add_hook(InboxHook::new(
                 Arc::clone(&inbox),
                 tx.clone(),
@@ -316,7 +318,7 @@ pub(crate) async fn run(
             opts.rec.as_ref(),
             &prepared,
             overflowed,
-            tools.len(),
+            tools_advertised,
             deferred.len(),
             tools_blob.chars().count(),
         );
@@ -425,19 +427,26 @@ fn local_session_stop(error: &PromptError) -> Option<SessionStop<'_>> {
 ///
 /// 旧实现只序列化 rumi 核心工具、MCP 侧仅追加一行名字，少算约 100KB（≈27K token），
 /// 压缩阈值因此永远达不到，历史一路涨到超窗（实测 13.6% 请求超 128K）。
-fn compose_tools_blob(tools: &[DynamicTool]) -> String {
-    let definitions: Vec<serde_json::Value> = tools
+fn compose_tools_blob(tools: &[DynamicTool]) -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
+    struct BudgetTool {
+        description: String,
+        name: rig_core::message::ToolName,
+        parameters: serde_json::Value,
+    }
+
+    let definitions: Vec<_> = tools
         .iter()
         .map(|tool| {
             let definition = tool.definition();
-            json!({
-                "name": definition.name.as_str(),
-                "description": definition.description,
-                "parameters": definition.parameters,
-            })
+            BudgetTool {
+                name: definition.name,
+                description: definition.description,
+                parameters: definition.parameters,
+            }
         })
         .collect();
-    serde_json::to_string(&definitions).unwrap_or_default()
+    serde_json::to_string(&definitions)
 }
 
 /// MCP 工具数超过这个值才转两级加载：常驻 rumi 与编码工具，MCP 只列名字。
@@ -563,6 +572,30 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn tool_budget_encoding_preserves_the_model_schema_projection() {
+        let parameters = json!({
+            "type": "object",
+            "properties": {"page":{"type":"integer","description":"查询第几页"}},
+        });
+        let description = "只读查询\n\"下一页\"";
+        let tool = DynamicTool::new(
+            ToolName::new("list_sessions").unwrap(),
+            description,
+            parameters.clone(),
+            |_| Box::pin(async { unreachable!() }),
+        );
+        assert_eq!(
+            compose_tools_blob(&[tool]).unwrap(),
+            json!([{
+                "name": "list_sessions",
+                "description": description,
+                "parameters": parameters,
+            }])
+            .to_string()
+        );
+    }
 
     #[tokio::test]
     async fn conversation_dry_run_measures_the_rig_execution_path() {
