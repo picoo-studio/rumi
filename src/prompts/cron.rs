@@ -88,5 +88,6 @@ pub(crate) fn append_report(text: &mut String, run: &CronRun) {
             names.join("、")
         ));
     }
+    text.push_str("建卡成功时，在 JSON 顶层填写 `\"kind\":\"progress\",\"task_id\":\"实际新卡号\"`，不要只在 reason 或 evidence 中写卡号。\n");
     text.push_str("- 仅完成核对、未产生上述交付时，返回 `checked` 并把结论和证据留在 JSON；不要用例行账本凑交付。\n");
 }

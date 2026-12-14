@@ -219,6 +219,13 @@ impl ToolEvent {
         tool_event_succeeded(&self.result)
     }
 
+    fn created_task_id(&self) -> Option<&str> {
+        if self.action != "管理任务" || !self.succeeded() {
+            return None;
+        }
+        self.target.strip_prefix("create ")
+    }
+
     fn operation(&self) -> &str {
         self.target.split_whitespace().next().unwrap_or_default()
     }
@@ -288,30 +295,22 @@ pub(crate) fn check_not_executed(
     Ok(())
 }
 
-pub(crate) fn cron_write_receipt(
-    data: &Path,
-    job_id: &str,
-    task_id: Option<&str>,
-    note: Option<&str>,
-) -> bool {
+pub(crate) fn cron_created_tasks(data: &Path, job_id: &str) -> std::collections::BTreeSet<String> {
+    read_tool_events(data, job_id)
+        .iter()
+        .filter_map(|event| event.created_task_id().map(str::to_owned))
+        .collect()
+}
+
+pub(crate) fn cron_note_write_receipt(data: &Path, job_id: &str, note: &str) -> bool {
     read_tool_events(data, job_id).iter().any(|event| {
-        if !event.succeeded() {
-            return false;
-        }
-        match (task_id, note) {
-            (Some(id), None) => {
-                event.action == "管理任务" && event.target.strip_prefix("create ") == Some(id)
-            }
-            (None, Some(note)) => {
-                event.action == "管理笔记"
-                    && matches!(event.operation(), "write" | "edit")
-                    && event.target.split_once(' ').is_some_and(|(_, target)| {
-                        target.trim().strip_suffix(".md").unwrap_or(target.trim())
-                            == note.strip_suffix(".md").unwrap_or(note)
-                    })
-            }
-            _ => false,
-        }
+        event.succeeded()
+            && event.action == "管理笔记"
+            && matches!(event.operation(), "write" | "edit")
+            && event.target.split_once(' ').is_some_and(|(_, target)| {
+                target.trim().strip_suffix(".md").unwrap_or(target.trim())
+                    == note.strip_suffix(".md").unwrap_or(note)
+            })
     })
 }
 

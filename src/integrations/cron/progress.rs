@@ -138,6 +138,7 @@ struct Report {
 pub(crate) struct Settlement {
     pub(crate) status: RunStatus,
     pub(crate) reason: String,
+    pub(crate) task_id: Option<String>,
 }
 
 pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlement, String> {
@@ -157,6 +158,7 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
         return Err("定时结论缺少有效的结论、证据或下一步".into());
     }
     let mut receipt = String::new();
+    let mut task_id = None;
     let status = match (report.kind, report.task_id, report.note) {
         (Kind::Checked, None, None) => RunStatus::Checked,
         (Kind::NoChange, None, None) => RunStatus::NoChange,
@@ -164,15 +166,26 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
         (Kind::Progress, _, _) if run.trigger == Trigger::Dry => {
             return Err("试跑不能记为业务推进".into());
         }
-        (Kind::Progress, Some(id), None) => {
+        (Kind::Progress, id, None) => {
+            let recovered = id.is_none();
+            let created = task::cron_created_tasks(data, &run.job_id);
+            let id = match id {
+                Some(id) => id,
+                None if created.len() == 1 => created.first().unwrap().clone(),
+                None => return Err("推进缺少 task_id，且本轮没有唯一的成功建卡回执".into()),
+            };
             let record = task::cron_input(data, &id)?;
             if record.deleted
                 || record.created_ms < run.fired_at.max(0) as u64
-                || !task::cron_write_receipt(data, &run.job_id, Some(&id), None)
+                || !created.contains(&id)
             {
                 return Err("推进缺少本轮成功建卡回执及新卡快照".into());
             }
             receipt = format!("\n已核对：新任务 {id}（不代表任务验收通过）");
+            if recovered {
+                receipt.push_str("；报告缺少 task_id，已从本轮唯一成功建卡回执补全");
+            }
+            task_id = Some(id);
             RunStatus::Progress
         }
         (Kind::Progress, None, Some(name)) => {
@@ -181,7 +194,7 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
                 .get(note_name(&name))
                 .ok_or("推进所报笔记未配置为业务输出")?;
             let after = note_version(data, &name, true)?;
-            if before == &after || !task::cron_write_receipt(data, &run.job_id, None, Some(&name)) {
+            if before == &after || !task::cron_note_write_receipt(data, &run.job_id, &name) {
                 return Err("推进缺少本轮笔记写入回执或内容未变化".into());
             }
             receipt = format!("\n已核对：业务输出笔记 {name}");
@@ -194,7 +207,11 @@ pub(crate) fn settle(data: &Path, run: &CronRun, text: &str) -> Result<Settlemen
         reason.push_str(&format!("\n下一步：{next}"));
     }
     reason.push_str(&receipt);
-    Ok(Settlement { status, reason })
+    Ok(Settlement {
+        status,
+        reason,
+        task_id,
+    })
 }
 
 #[cfg(test)]
@@ -208,5 +225,59 @@ mod tests {
         let settled = settle(Path::new("."), &run, &format!("```json\n{report}\n```")).unwrap();
         assert_eq!(settled.status, RunStatus::Checked);
         assert!(settled.reason.contains("两次都在同一步失败"));
+    }
+
+    #[test]
+    fn missing_progress_task_id_requires_one_verified_creation_by_this_run() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-cron-create-receipt-{}",
+            rumi_core::protocol::nid()
+        ));
+        let mut run = CronRun {
+            job_id: "cron-job".into(),
+            fired_at: 10,
+            ..Default::default()
+        };
+        let mut report = json!({
+            "kind": "progress",
+            "reason": "派发任务",
+            "evidence": "核对派发",
+            "next_step": "等交付"
+        });
+        for id in ["new-card", "other-card"] {
+            task::save(
+                &data,
+                &task::TaskRecord {
+                    id: id.into(),
+                    created_ms: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let create = |job, target, result| {
+            task::record_tool_event(&data, job, "管理任务", target, result, "rumi").unwrap();
+        };
+        create("previous-job", "create new-card", "完成");
+        create("cron-job", "create other-card", "失败");
+        assert!(settle(&data, &run, &report.to_string()).is_err());
+        create("cron-job", "create new-card", "完成");
+        let result = settle(&data, &run, &report.to_string()).unwrap();
+        assert_eq!(result.status, RunStatus::Progress);
+        assert_eq!(result.task_id.as_deref(), Some("new-card"));
+        assert!(result.reason.contains("唯一成功建卡回执补全"));
+
+        report["task_id"] = json!("other-card");
+        assert!(settle(&data, &run, &report.to_string()).is_err());
+        report.as_object_mut().unwrap().remove("task_id");
+        run.trigger = Trigger::Dry;
+        assert!(settle(&data, &run, &report.to_string()).is_err());
+        run.trigger = Trigger::Schedule;
+        run.fired_at = 11;
+        assert!(settle(&data, &run, &report.to_string()).is_err());
+        run.fired_at = 10;
+        create("cron-job", "create other-card", "完成");
+        assert!(settle(&data, &run, &report.to_string()).is_err());
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

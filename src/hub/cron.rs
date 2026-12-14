@@ -521,7 +521,12 @@ impl Inner {
             (RunStatus::Failed, reason)
         } else if structured {
             match progress::settle(&self.data, &run, text) {
-                Ok(result) => (result.status, result.reason),
+                Ok(result) => {
+                    if let Some(task_id) = result.task_id {
+                        run.task_id = task_id;
+                    }
+                    (result.status, result.reason)
+                }
                 Err(error) => (RunStatus::Failed, error),
             }
         } else if let Some(claim) =
