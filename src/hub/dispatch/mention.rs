@@ -228,8 +228,8 @@ impl Inner {
                 (display, None)
             }
             Ok(RoomMentionRoute::Reply { text: answer }) => {
-                let answer = crate::ledger::task::chat_task_report(&self.data, &id, &answer)
-                    .unwrap_or(answer);
+                let answer =
+                    crate::ledger::task::chat_task_report_without_events(&answer).unwrap_or(answer);
                 let display = room_result::for_chat(&self.data, &answer)
                     .map(|display| display.unwrap_or_else(|| answer.clone()));
                 (display, Some(answer))

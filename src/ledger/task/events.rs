@@ -363,6 +363,11 @@ pub(crate) fn session_handoff_reply(ids: &str) -> String {
     format!("已建卡：{ids}。后续看任务通知。")
 }
 
+pub(crate) fn chat_task_report_without_events(text: &str) -> Option<String> {
+    claims_chat_task_action(text)
+        .then(|| "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。".into())
+}
+
 pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<String> {
     let events = read_tool_events(data, job_id);
     let mut created = std::collections::BTreeMap::new();
@@ -422,25 +427,26 @@ pub(crate) fn chat_task_report(data: &Path, job_id: &str, text: &str) -> Option<
         return Some(report);
     }
 
-    let claim = walk_completion_clauses(text, &['。', '；', '，', ';', ',', '—'], |clause| {
+    if checked.is_empty() {
+        return chat_task_report_without_events(text);
+    }
+    claims_chat_task_action(text).then(|| {
+        format!(
+            "任务回执：账本显示 {}；本轮未确认新建或重新派发。",
+            states(checked)
+        )
+    })
+}
+
+fn claims_chat_task_action(text: &str) -> bool {
+    walk_completion_clauses(text, &['。', '；', '，', ';', ',', '—'], |clause| {
         if chat_task_claim(clause) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     })
-    .is_break();
-    if !claim {
-        return None;
-    }
-    if checked.is_empty() {
-        Some("任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。".into())
-    } else {
-        Some(format!(
-            "任务回执：账本显示 {}；本轮未确认新建或重新派发。",
-            states(checked)
-        ))
-    }
+    .is_break()
 }
 
 fn normalize_claim_clause(clause: &str) -> Cow<'_, str> {

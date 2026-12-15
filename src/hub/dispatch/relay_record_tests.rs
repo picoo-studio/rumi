@@ -4657,6 +4657,52 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
 }
 
 #[test]
+fn direct_mention_reply_does_not_use_old_tool_events_as_evidence() {
+    let mut hub = scratch_inner("mention-reply-old-evidence");
+    let card = create(&mut hub, "核对常量原文", None);
+    let card_id = card["task_id"].as_str().unwrap();
+    let id = "chat-v1-test-epoch-room-stale";
+    crate::ledger::task::record_tool_event(
+        &hub.data,
+        id,
+        "管理任务",
+        &format!("create {card_id}"),
+        "完成",
+        "reviewer",
+    )
+    .unwrap();
+    hub.pending_room_mentions
+        .insert(id.into(), "decision".into());
+    hub.finish_room_mention(
+        "decision",
+        mention::RoomMention {
+            id: id.into(),
+            asker: "smc".into(),
+            runner: "reviewer".into(),
+            text: "照刚才的来".into(),
+            images: Vec::new(),
+        },
+        Ok(crate::agent::llm::RoomMentionRoute::Reply {
+            text: "已派给执行器，任务已开始执行。".into(),
+        }),
+    );
+    let result = hub.room.pop_back();
+    std::fs::remove_dir_all(&hub.data).unwrap();
+    let Some(Hist::Prog {
+        text,
+        phase: Phase::Done,
+        ..
+    }) = result
+    else {
+        panic!("missing direct reply");
+    };
+    assert_eq!(
+        text,
+        "任务回执：本轮没有可核对的建卡或查卡回执，无法确认所称派单或执行状态。"
+    );
+}
+
+#[test]
 fn chat_task_claim_publishes_only_verified_receipts() {
     let mut inner = scratch_inner("chat-task-claim");
     let created = create(&mut inner, "核对常量原文并汇报结论", None);
