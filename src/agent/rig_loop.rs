@@ -104,15 +104,15 @@ impl OneShotGateway {
     }
 
     pub(super) async fn complete(
-        self,
+        &self,
         config: &ChatConfig,
         system: &str,
         message: rig_core::message::Message,
     ) -> Result<String, String> {
         use rig_core::completion::CompletionRequest;
 
-        let client = OpenAIConfig::new(self.key)
-            .with_base_url(self.base_url)
+        let client = OpenAIConfig::new(self.key.clone())
+            .with_base_url(self.base_url.clone())
             .client();
         let model = client.chat(config.model.clone());
         let request = CompletionRequest::new(message)

@@ -496,6 +496,7 @@ impl CompletionResponse {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DirectEndpoint {
     url: Url,
     timeout: Duration,

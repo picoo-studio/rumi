@@ -655,13 +655,14 @@ pub(crate) async fn resolve_room_mention(
     table_max_bytes: usize,
 ) -> Result<RoomMentionRoute, String> {
     let system = crate::prompts::system::room_mention_prompt();
-    let raw = session.complete(&system, prompt, images).await?;
-    let decision = crate::parse_model_report(&raw).map_err(|error| {
-        format!(
-            "会话模型输出不是可解析的决定（{error}）；原文前 200 字符：{}",
-            crate::clip_prefix_with_ellipsis(raw.trim(), 200)
-        )
-    })?;
+    let retry_system = format!(
+        "{system}\n上次输出不符合协议。请重新判断原请求，只输出一个符合上述结构的 JSON 对象。"
+    );
+    let decision = request_room_mention_decision(|retry| {
+        let system = if retry { &retry_system } else { &system };
+        session.complete(system, prompt.clone(), images)
+    })
+    .await?;
     match decision {
         RoomMentionDecision::Send { session_id, text } => {
             Ok(RoomMentionRoute::Send { session_id, text })
@@ -669,10 +670,7 @@ pub(crate) async fn resolve_room_mention(
         RoomMentionDecision::Reply { text } => {
             let text = text.trim();
             if text.is_empty() {
-                return Err(format!(
-                    "会话模型返回了空的 reply；原文前 200 字符：{}",
-                    crate::clip_prefix_with_ellipsis(raw.trim(), 200)
-                ));
+                return Err("会话模型返回了空的答复".into());
             }
             Ok(RoomMentionRoute::Reply {
                 text: text.to_owned(),
@@ -691,6 +689,21 @@ pub(crate) async fn resolve_room_mention(
         }
         RoomMentionDecision::Task { context } => Ok(RoomMentionRoute::Task { context }),
     }
+}
+
+async fn request_room_mention_decision<F>(
+    mut request: impl FnMut(bool) -> F,
+) -> Result<RoomMentionDecision, String>
+where
+    F: std::future::Future<Output = Result<String, String>>,
+{
+    let raw = request(false).await?;
+    if let Ok(decision) = crate::parse_model_report(&raw) {
+        return Ok(decision);
+    }
+    let raw = request(true).await?;
+    crate::parse_model_report(&raw)
+        .map_err(|error| format!("会话模型两次未返回可解析的决定（{error}）；未执行"))
 }
 
 #[derive(serde::Serialize)]
@@ -811,18 +824,13 @@ impl SessionCompletion {
     }
 
     pub(crate) async fn complete(
-        self,
+        &self,
         system: &str,
         prompt: String,
         images: &[Image],
     ) -> Result<String, String> {
-        let Self {
-            config,
-            timeout,
-            transport,
-        } = self;
-        tokio::time::timeout(timeout, async {
-            match transport {
+        tokio::time::timeout(self.timeout, async {
+            match &self.transport {
                 SessionTransport::Rig(rig) => {
                     use rig_core::message::{ImageMediaType, Message, UserContent};
                     let mut content = Vec::with_capacity(images.len() + 1);
@@ -830,13 +838,14 @@ impl SessionCompletion {
                     content.extend(images.iter().map(|image| {
                         UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
                     }));
-                    rig.complete(&config, system, Message::User { content })
+                    rig.complete(&self.config, system, Message::User { content })
                         .await
                 }
                 SessionTransport::Direct { endpoint, key } => endpoint
+                    .clone()
                     .complete(
-                        &config,
-                        &key,
+                        &self.config,
+                        key,
                         direct_session_messages(system, &prompt, images),
                     )
                     .await
@@ -3516,6 +3525,40 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn room_mention_retries_plain_text_then_uses_the_structured_decision() {
+        let mut calls = Vec::new();
+        let decision = request_room_mention_decision(|retry| {
+            calls.push(retry);
+            std::future::ready(Ok(if retry {
+                r#"{"kind":"reply","text":"当前没有发送入口。"}"#.into()
+            } else {
+                "当前没有发送入口。".into()
+            }))
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(decision, RoomMentionDecision::Reply { text } if text == "当前没有发送入口。")
+        );
+        assert_eq!(calls, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn room_mention_does_not_retry_more_than_once_or_echo_raw_output() {
+        let mut calls = Vec::new();
+        let error = request_room_mention_decision(|retry| {
+            calls.push(retry);
+            std::future::ready(Ok("不应原样展示的正文".into()))
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(error.contains("未执行"));
+        assert!(!error.contains("不应原样展示的正文"));
+        assert_eq!(calls, [false, true]);
+    }
 
     #[test]
     fn direct_session_messages_keep_image_order_and_legacy_wire_bytes() {

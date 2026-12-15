@@ -606,6 +606,15 @@ async fn verify_room_mention_transport(rig: bool) {
             std::fs::write(&card_dir, "not a directory").unwrap();
         }
         reply.send(answer.to_owned()).unwrap();
+        if i == 2 {
+            let (retry, respond) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(retry["messages"][1], request["messages"][1]);
+            respond.send("仍不是 JSON".into()).unwrap();
+        }
         hub.on_local_job_event(
             tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
