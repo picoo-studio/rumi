@@ -31,14 +31,18 @@ pub(crate) fn gateway_log(text: &str) -> String {
 }
 
 pub(crate) fn tool_log(text: &str) -> String {
-    redact(text, LogKind::Tool).into_owned()
+    tool_log_view(text).into_owned()
 }
 
 pub(crate) fn tool_log_owned(text: String) -> String {
-    match redact(&text, LogKind::Tool) {
+    match tool_log_view(&text) {
         Cow::Borrowed(_) => text,
         Cow::Owned(redacted) => redacted,
     }
+}
+
+pub(crate) fn tool_log_view(text: &str) -> Cow<'_, str> {
+    redact(text, LogKind::Tool)
 }
 
 fn redact(text: &str, kind: LogKind) -> Cow<'_, str> {

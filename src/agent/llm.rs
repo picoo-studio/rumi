@@ -680,8 +680,10 @@ pub(crate) async fn resolve_room_mention(
             arguments,
             table,
         }) => {
-            let receipt = tools.call(&tool, arguments).await?;
-            let markdown = table.and_then(|table| table.markdown(&receipt.body, table_max_bytes));
+            let (receipt, unchanged_structure) = tools.call(&tool, arguments).await?;
+            let markdown = table.and_then(|table| {
+                table.markdown(&receipt.body, unchanged_structure.as_ref(), table_max_bytes)
+            });
             Ok(RoomMentionRoute::ReadResult { receipt, markdown })
         }
         Ok(RoomMentionDecision::Task { context }) => Ok(RoomMentionRoute::Task { context }),

@@ -182,7 +182,7 @@ impl MentionTools {
         &self,
         name: &str,
         arguments: Map<String, Value>,
-    ) -> Result<MentionReadReceipt, String> {
+    ) -> Result<(MentionReadReceipt, Option<Value>), String> {
         let catalog = self
             .selection
             .as_ref()
@@ -201,22 +201,33 @@ impl MentionTools {
         .await
         .map_err(|_| format!("只读工具 {name} 查询超时"))?
         .map_err(|_| format!("只读工具 {name} 未返回有效 MCP 回执"))?;
-        let text = if let Some(value) = result.structured_content {
-            value.to_string()
+        let (text, unchanged_structure) = if let Some(value) = result.structured_content {
+            structured_read_body(value)
         } else {
-            join_text_blocks(result.content)
+            let body = join_text_blocks(result.content);
+            (crate::security::log_redaction::tool_log_owned(body), None)
         };
-        let text = crate::security::log_redaction::tool_log_owned(text);
         if result.is_error == Some(true) {
             return Err(format!("只读工具 {name} 查询失败：{text}"));
         }
         if text.trim().is_empty() {
             return Err(format!("只读工具 {name} 没有返回可显示的回执"));
         }
-        Ok(MentionReadReceipt {
-            label: format!("只读查询 `{name}` {summary}："),
-            body: text,
-        })
+        Ok((
+            MentionReadReceipt {
+                label: format!("只读查询 `{name}` {summary}："),
+                body: text,
+            },
+            unchanged_structure,
+        ))
+    }
+}
+
+fn structured_read_body(value: Value) -> (String, Option<Value>) {
+    let body = value.to_string();
+    match crate::security::log_redaction::tool_log_view(&body) {
+        std::borrow::Cow::Borrowed(_) => (body, Some(value)),
+        std::borrow::Cow::Owned(redacted) => (redacted, None),
     }
 }
 
@@ -650,6 +661,33 @@ mod tests {
         service::{RequestContext, RoleServer},
         ServerHandler,
     };
+
+    #[test]
+    fn structured_receipts_only_reuse_json_when_redaction_leaves_it_unchanged() {
+        let intent: crate::presentation::TableIntent = serde_json::from_value(serde_json::json!({
+            "title": "会话", "rows": "items", "columns": [{"key":"name","label":"标题"}]
+        }))
+        .unwrap();
+        let clean = serde_json::json!({"items":[{"name":1.2345678901234567}]});
+        let (body, structured) = structured_read_body(clean.clone());
+        assert_eq!(body, clean.to_string());
+        assert_eq!(structured.as_ref(), Some(&clean));
+        let expected = intent.markdown(&body, None, 4096).unwrap();
+        assert_eq!(
+            intent.markdown(&body, structured.as_ref(), 4096),
+            Some(expected)
+        );
+
+        let (body, structured) = structured_read_body(serde_json::json!({
+            "items":[{"name":"https://example.test/fixture"}]
+        }));
+        assert!(structured.is_none());
+        assert_eq!(body, r#"{"items":[{"name":"[url]"}]}"#);
+        assert!(intent
+            .markdown(&body, structured.as_ref(), 4096)
+            .unwrap()
+            .ends_with(r"| \[url\] |"));
+    }
 
     #[test]
     fn mention_receipt_reuses_the_single_text_buffer() {
