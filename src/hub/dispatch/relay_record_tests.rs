@@ -901,6 +901,90 @@ async fn executor_process_session_lifecycle_uses_task_receipts() {
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn dws_room_request_previews_privately_and_owner_confirms_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut hub = scratch_inner("dws-private-send");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let dir = hub.data.join("executors/dws");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("executor.json"), r#"{"id":"dws"}"#).unwrap();
+    std::fs::write(
+        hub.data.join("rumi.config.json"),
+        r#"{"permissions":{"session":{"allow":["rumi_executor","rumi_executor/configure"]}}}"#,
+    )
+    .unwrap();
+    let program = dir.join("fixture");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+case "$*" in
+    'profile list --format json') printf '%s' '{"currentProfile":"fixture:001","profiles":[{"profile":"fixture:001","isOrgCurrent":true}]}';;
+    '--profile fixture:001 contact +me --format json') printf '%s' '{"ok":true,"data":{"userId":"001","name":"Fixture","org":"Fixture org"}}';;
+    *'--user 001 --text=test --uuid '*--dry-run) printf '%s' '{"dry_run":true,"executed":false,"failedCount":0,"actionCount":1}';;
+    *'--user 001 --text=test --uuid '*--yes) printf 'sent\n' >> sends; printf '%s' '{"ok":true,"outcome":"success","data":{"deliveryStatus":"delivered","messageId":"fixture-message"}}';;
+    *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    hub.scheduling = false;
+    hub.on_client(
+        "smc",
+        room_ask(
+            "dws-configure",
+            &format!(
+                "!rumi executor configure dws {}",
+                json!({"kind":"dws","program":program})
+            ),
+        ),
+    );
+    assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Done);
+    hub.pending_room_mentions
+        .insert("send-request".into(), "decision".into());
+    hub.finish_room_mention(
+        "decision",
+        super::mention::RoomMention {
+            id: "send-request".into(),
+            asker: "smc".into(),
+            runner: "dws".into(),
+            text: "给我发个钉钉消息，test".into(),
+            images: vec![],
+        },
+        Ok(crate::agent::llm::RoomMentionRoute::DwsSelfDm {
+            content: "test".into(),
+        }),
+    );
+    let (phase, preview) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Done, "{preview}");
+    let preview: Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(preview["status"], "pending_confirmation");
+    assert_eq!(preview["recipient"], "Fixture");
+    assert_eq!(preview["text"], "test");
+    assert!(hub.room.is_empty());
+    let sends = dir.join("sends");
+    assert!(!sends.exists());
+    let confirm = preview["confirm"].as_str().unwrap();
+    hub.on_client("guest", room_ask("guest-confirm", confirm));
+    assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Error);
+    assert!(!sends.exists());
+    hub.on_client("smc", room_ask("owner-confirm", confirm));
+    let (phase, receipt) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Done, "{receipt}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&receipt).unwrap()["delivery"]["messageId"],
+        "fixture-message"
+    );
+    hub.on_client("smc", room_ask("repeated-confirm", confirm));
+    assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Error);
+    assert_eq!(std::fs::read_to_string(sends).unwrap(), "sent\n");
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "runs the Python adapter subprocess; requires python3"]
 async fn stress_executor_adapters_keep_handoffs_and_failures_isolated() {

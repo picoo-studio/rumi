@@ -103,6 +103,7 @@ async fn decide_room_mention(
     mention: &RoomMention,
     context: MentionContext,
     mcp_config: Option<&str>,
+    dws_preview: bool,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)
@@ -143,6 +144,7 @@ async fn decide_room_mention(
         &mention.images,
         &tools,
         room_result::INLINE_BYTES,
+        dws_preview,
     )
     .await
 }
@@ -183,8 +185,13 @@ impl Inner {
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
         let config = self.mcp_configs.get(&mention.asker).cloned();
+        let dws_preview = mention.runner == "dws"
+            && mention.images.is_empty()
+            && self.is_workspace_owner(&mention.asker)
+            && crate::executor::dws::enabled(&self.data);
         tokio::spawn(async move {
-            let route = decide_room_mention(&data, &mention, context, config.as_deref()).await;
+            let route =
+                decide_room_mention(&data, &mention, context, config.as_deref(), dws_preview).await;
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
                 mention,
@@ -216,6 +223,32 @@ impl Inner {
             images,
         } = mention;
         let (display, reflection) = match route {
+            Ok(RoomMentionRoute::DwsSelfDm { content }) => {
+                if runner != "dws"
+                    || !self.is_workspace_owner(&asker)
+                    || !crate::executor::dws::enabled(&self.data)
+                    || !text.contains(&content)
+                {
+                    self.room_mention_failed(
+                        &asker,
+                        &runner,
+                        id,
+                        "未能从原消息确认完整正文；未准备发送".into(),
+                    );
+                    return;
+                }
+                let command = serde_json::json!({"action":"dws-preview","content":content});
+                self.on_client(
+                    &asker,
+                    ClientMsg::Dm {
+                        to: RUMI.into(),
+                        text: format!("!rumi executor {command}"),
+                        ask: true,
+                        id: nid(),
+                    },
+                );
+                return;
+            }
             Ok(RoomMentionRoute::ReadResult { receipt, markdown }) => {
                 let markdown =
                     markdown.and_then(|text| match room_result::save(&self.data, &receipt.body) {

@@ -642,6 +642,9 @@ pub(crate) enum RoomMentionRoute {
     Task {
         context: Option<String>,
     },
+    DwsSelfDm {
+        content: String,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -658,6 +661,9 @@ enum RoomMentionDecision {
     Task {
         context: Option<String>,
     },
+    DwsSelfDm {
+        content: String,
+    },
 }
 
 pub(crate) async fn resolve_room_mention(
@@ -666,8 +672,12 @@ pub(crate) async fn resolve_room_mention(
     images: &[Image],
     tools: &super::rig_rmcp::MentionTools,
     table_max_bytes: usize,
+    dws_preview: bool,
 ) -> Result<RoomMentionRoute, String> {
-    let system = crate::prompts::system::room_mention_prompt();
+    let mut system = crate::prompts::system::room_mention_prompt();
+    if dws_preview {
+        system.push_str("\n本执行器额外支持仅发给发言者本人、仅纯文本的钉钉私信预览。只有发言者明确要求发给自己且给出了正文时，返回 {\"kind\":\"dws_self_dm\",\"content\":\"用户给出的完整正文\"}。没有正文或对象不明确时用 reply 澄清，不能编造。该分支只预览，绝不表示已发送。");
+    }
     let raw = session.complete(&system, prompt, images).await?;
     match crate::parse_model_report(&raw) {
         Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
@@ -685,6 +695,11 @@ pub(crate) async fn resolve_room_mention(
             Ok(RoomMentionRoute::ReadResult { receipt, markdown })
         }
         Ok(RoomMentionDecision::Task { context }) => Ok(RoomMentionRoute::Task { context }),
+        Ok(RoomMentionDecision::DwsSelfDm { content })
+            if dws_preview && !content.trim().is_empty() =>
+        {
+            Ok(RoomMentionRoute::DwsSelfDm { content })
+        }
         _ => Err("会话模型未返回有效的回复、只读查询或派单决定".into()),
     }
 }

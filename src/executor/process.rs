@@ -19,6 +19,18 @@ pub(crate) struct Process {
 }
 
 impl Process {
+    pub(super) fn program(&self) -> &Path {
+        &self.program
+    }
+
+    pub(super) fn with_probe(program: PathBuf, probe: Vec<String>) -> Self {
+        Self {
+            program,
+            operations: BTreeMap::from([("health".into(), probe.clone())]),
+            probe: Some(probe),
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if !self.program.is_absolute() || !crate::process_util::is_executable_file(&self.program) {
             return Err("process.program 须为可执行文件的绝对路径".into());

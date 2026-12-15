@@ -113,7 +113,7 @@ impl Direct<'_> {
                 }
                 let args = crate::agent::tools::executor::session_args(input)?;
                 let result =
-                    crate::agent::tools::executor::owner_session(data, args, asker).await?;
+                    crate::agent::tools::executor::owner_session(data, args, asker, true).await?;
                 Ok(result.to_string())
             }
             Self::Invalid => Err("未知命令或参数格式错误。\n\n\

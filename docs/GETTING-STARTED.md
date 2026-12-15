@@ -533,6 +533,8 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 配置改动对之后启动的派单生效（包括仍在排队的任务）；切换后端前先清空该执行器的在途任务。
 
+**DWS 本人私信。** 主人用 `!rumi executor configure dws {"kind":"dws","program":"/绝对路径/dws"}` 为现有 `dws` 启用专用后端；它保留只读 `health`，不注册可直接派发的发送操作。主人在房间点名 `@dws 给我发个钉钉消息，test`，Rumi 只会在私信交回收件人、正文和确认命令。也可在 Rumi 会话直接发 `!rumi executor {"action":"dws-preview","content":"test"}`，不依赖模型。核对后由主人发送回执中的 `!rumi executor dws-confirm ID`，Rumi 才用同一账号和正文提交并等待 DWS 回执。预览十分钟有效、新预览取代旧预览、重启失效，同一确认只用一次。投递未知不要直接重发。此入口仅支持发给当前 DWS 账号本人的纯文本；不替用户确认，不解锁其他写操作。
+
 管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
 
 例如，支持 headless JSON-RPC 的 GitHub Copilot CLI 可使用 `{"id":"copilot","local":true,"command":"copilot","inherit_mcp":false}`，不需要 Python adapter。Hub 的运行账户须能找到并使用已登录的 CLI，工作目录须在 Git 仓库内；为 `permissions.task.allow` 配置任务实际需要的能力。`inherit_mcp:false` 不向该命令传递 Rumi 的 MCP 配置（包括派单人的配置），不改变 CLI 自己的 MCP 设置，也不影响其他执行器。默认保留继承行为。
