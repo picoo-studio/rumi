@@ -849,6 +849,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_does_not_treat_a_read_result_as_a_create_receipt() {
+        assert_handoff_batch(Some(("show", "read-card")), false).await;
+    }
+
+    #[tokio::test]
     async fn oversized_tool_output_reaches_the_model_without_pagination() {
         let text = format!("{}尾", "x".repeat(1_000_001));
         assert_handoff_batch(Some(("large", &text)), false).await;
@@ -885,7 +890,8 @@ mod tests {
                         if let Some((mode, _)) = &sibling {
                             tools.push(json!({"id":"other","type":"function",
                                 "function":{"name":"rumi_task","arguments":json!({
-                                    "action":"create","text":mode,"await_result":mode == "wait"
+                                    "action":if mode == "show" { "show" } else { "create" },
+                                    "text":mode,"await_result":mode == "wait"
                                 }).to_string()}}));
                         }
                         ("tool_calls", json!({"role":"assistant","tool_calls":tools}))
@@ -935,6 +941,7 @@ mod tests {
                     let result = match args["text"].as_str() {
                         Some("created") => r#"{"phase":"created","task_id":"card-2"}"#,
                         Some("duplicate") => r#"{"phase":"duplicate","task_id":"existing-card"}"#,
+                        Some("show") => r#"{"phase":"created","task_id":"read-card"}"#,
                         Some("wait") => {
                             r#"{"phase":"created","task_id":"card-2","observation":{"delivery_result":"actual-delivery"}}"#
                         }
@@ -980,17 +987,18 @@ mod tests {
             assert_eq!(batch.lock().unwrap().ids, expected);
             assert_eq!(calls.load(Ordering::Relaxed), 1);
         }
-        let events = std::iter::from_fn(|| rx.try_recv().ok());
-        assert!(
-            events.into_iter().any(|event| matches!(
-                event,
+        let created: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
                 Ev::ToolEvent { action, target, result }
-                    if action == "管理任务"
-                        && target == "create card-1"
-                        && result.starts_with("完成")
-            )),
-            "a successful handoff must carry the Hub's matching create evidence"
-        );
+                    if action == "管理任务" && result.starts_with("完成") =>
+                {
+                    target.strip_prefix("create ").map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(created.iter().any(|id| id == "card-1"));
+        assert!(!created.iter().any(|id| id == "read-card"));
     }
 
     #[test]

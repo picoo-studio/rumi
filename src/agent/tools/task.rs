@@ -317,13 +317,10 @@ fn created_dispatch_id(value: &Value) -> Result<&str, String> {
         .ok_or_else(|| "建卡回执没有可核对的派单 ID，未等待结果；请按原卡号查看".into())
 }
 
-pub(crate) fn handoff_candidate(args: &str, result: &str) -> Option<(String, bool)> {
+pub(crate) fn handoff_request(args: &str) -> Option<bool> {
     let args: TaskArgs = serde_json::from_str(args).ok()?;
-    if !args.await_result && Action::parse(&args.action).ok()? == Action::Create {
-        Some((created_id(result)?, args.handoff))
-    } else {
-        None
-    }
+    (!args.await_result && Action::parse(&args.action).ok()? == Action::Create)
+        .then_some(args.handoff)
 }
 
 pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
@@ -1624,23 +1621,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_handoff_candidate_distinguishes_plain_create_from_opt_in() {
-        let create = r#"{"action":"create","handoff":true}"#;
-        let created = r#"{"phase":"created","task_id":"card-1"}"#;
+    fn session_handoff_request_distinguishes_create_from_waiting_and_read_only() {
         assert_eq!(
-            handoff_candidate(create, created),
-            Some(("card-1".into(), true))
+            handoff_request(r#"{"action":" CREATE ","handoff":true}"#),
+            Some(true)
         );
         assert_eq!(
-            handoff_candidate(r#"{"action":"create"}"#, created),
-            Some(("card-1".into(), false))
+            handoff_request(r#"{"action":"create"}"#),
+            Some(false)
         );
         assert_eq!(
-            handoff_candidate(r#"{"action":"show","handoff":true}"#, created),
+            handoff_request(r#"{"action":"show","handoff":true}"#),
             None
         );
         assert_eq!(
-            handoff_candidate(create, r#"{"phase":"duplicate","task_id":"card-1"}"#),
+            handoff_request(r#"{"action":"create","await_result":true}"#),
             None
         );
     }

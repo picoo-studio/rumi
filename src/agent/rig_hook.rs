@@ -245,10 +245,19 @@ impl AgentHook for ObservabilityHook {
                         })
                         .as_ref()
                 };
+                let created_id = if !failed
+                    && super::tools::task::is_task_tool(name)
+                    && tool_arg_action(args).eq_ignore_ascii_case("create")
+                {
+                    super::tools::task::created_id(raw())
+                } else {
+                    None
+                };
+                let created_target = created_id.as_deref().map(|id| format!("create {id}"));
                 if let Some(handoff) = &self.handoff {
-                    let candidate = (!failed && super::tools::task::is_task_tool(name))
-                        .then(|| super::tools::task::handoff_candidate(args, raw()))
-                        .flatten();
+                    let candidate = created_id.and_then(|id| {
+                        super::tools::task::handoff_request(args).map(|requested| (id, requested))
+                    });
                     let mut batch = handoff.lock().unwrap();
                     match candidate {
                         Some((id, requested)) => {
@@ -303,17 +312,7 @@ impl AgentHook for ObservabilityHook {
                 } else {
                     tool_action_name(&name)
                 };
-                let target = if !failed
-                    && super::tools::task::is_task_tool(&name)
-                    && tool_arg_action(args).eq_ignore_ascii_case("create")
-                {
-                    super::tools::task::created_id(raw()).map_or_else(
-                        || tool_event_target(&name, args),
-                        |id| format!("create {id}"),
-                    )
-                } else {
-                    tool_event_target(&name, args)
-                };
+                let target = created_target.unwrap_or_else(|| tool_event_target(&name, args));
                 self.emit(Ev::ToolEvent {
                     action: action.clone(),
                     target,
