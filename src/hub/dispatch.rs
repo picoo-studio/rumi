@@ -1063,6 +1063,12 @@ impl Inner {
             }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
+                self.packed_task_subscribers.remove(name);
+                self.send_tasks(name);
+            }
+            ClientMsg::TasksPacked => {
+                self.task_subscribers.insert(name.to_string());
+                self.packed_task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
             }
             ClientMsg::DeletedTasks => self.send_deleted_tasks(name),

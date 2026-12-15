@@ -35,6 +35,7 @@ fn scratch_inner(tag: &str) -> Inner {
         scheduling: true,
         task_publication_pending: std::cell::Cell::new(false),
         task_subscribers: HashSet::new(),
+        packed_task_subscribers: HashSet::new(),
         cron_subscribers: HashSet::new(),
         turn_chunk_seq: HashMap::new(),
         local_job_tx,

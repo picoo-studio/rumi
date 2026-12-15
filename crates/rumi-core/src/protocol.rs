@@ -1,7 +1,9 @@
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -375,6 +377,7 @@ pub enum ClientMsg {
         deployment: Option<DeploymentState>,
     },
     Tasks,
+    TasksPacked,
     RoomResult {
         id: String,
         offset: u64,
@@ -885,6 +888,9 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<TaskPool>,
     },
+    TasksPacked {
+        payload: String,
+    },
     /// 笔记工具回执：按请求 id 对齐。
     NoteResult {
         id: String,
@@ -937,6 +943,9 @@ pub enum ServerMsg {
         /// online / ready for each peer agent or device target. Empty on older hubs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backends: Vec<Backend>,
+        /// The hub understands compressed task snapshots.
+        #[serde(default, skip_serializing_if = "is_false")]
+        packed_tasks: bool,
     },
     /// Configuration returned only to the client that requested its own login identity.
     McpConfig {
@@ -1293,6 +1302,10 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 pub fn validate_acceptance_results(results: &[AcceptanceResult]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for result in results {
@@ -1321,17 +1334,27 @@ pub enum StepStatus {
     Skipped,
 }
 
+fn is_pending_step(value: &StepStatus) -> bool {
+    *value == StepStatus::Pending
+}
+
 /// 任务的一个步骤。字段全有默认值，旧数据可读。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskStep {
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub n: u32,
     pub title: String,
+    #[serde(skip_serializing_if = "is_pending_step")]
     pub status: StepStatus,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub agent: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub started_ms: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
     pub ended_ms: u64,
     pub summary: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub job_id: String,
     /// 空数组是绝大多数事件的状态，落盘时省掉：卡片体积大头在事件流里。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1843,6 +1866,57 @@ impl TurnDetails {
             stats,
             tool_actions,
         })
+    }
+}
+
+pub fn pack_tasks(tasks: &[Task], pool: &Option<TaskPool>) -> Result<Option<String>, String> {
+    #[derive(Serialize)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum Snapshot<'a> {
+        Tasks {
+            tasks: &'a [Task],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pool: &'a Option<TaskPool>,
+        },
+    }
+
+    let bytes = serde_json::to_vec(&Snapshot::Tasks { tasks, pool })
+        .map_err(|error| format!("任务快照序列化失败：{error}"))?;
+    if bytes.len() > MAX_FRAME {
+        return Ok(None);
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(&bytes)
+        .map_err(|error| format!("任务快照压缩失败：{error}"))?;
+    let payload = STANDARD.encode(
+        encoder
+            .finish()
+            .map_err(|error| format!("任务快照压缩失败：{error}"))?,
+    );
+    let envelope_len = br#"{"t":"tasks_packed","payload":""#.len() + payload.len() + 2;
+    Ok((envelope_len <= MAX_FRAME).then_some(payload))
+}
+
+pub fn unpack_tasks(payload: &str) -> Result<ServerMsg, String> {
+    let compressed = STANDARD
+        .decode(payload)
+        .map_err(|error| format!("任务快照编码无效：{error}"))?;
+    let decoder = GzDecoder::new(compressed.as_slice());
+    let mut bytes = Vec::new();
+    decoder
+        .take((MAX_FRAME + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("任务快照解压失败：{error}"))?;
+    if bytes.len() > MAX_FRAME {
+        return Err("任务快照解压后超过帧上限".into());
+    }
+    let message: ServerMsg =
+        serde_json::from_slice(&bytes).map_err(|error| format!("任务快照格式无效：{error}"))?;
+    if matches!(message, ServerMsg::Tasks { .. }) {
+        Ok(message)
+    } else {
+        Err("压缩载荷不是任务快照".into())
     }
 }
 
@@ -2359,5 +2433,39 @@ mod tests {
             ServerMsg::MullResult { result: Ok(link), .. } if link.label == "联结"
         ));
         assert_eq!(serde_json::to_value(message).unwrap(), reply);
+    }
+
+    #[test]
+    fn task_steps_omit_default_metadata_and_still_deserialize() {
+        let value = serde_json::to_value(TaskStep {
+            n: 1,
+            title: "step".into(),
+            summary: "summary".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"n": 1, "title": "step", "summary": "summary"})
+        );
+        assert_eq!(
+            serde_json::from_value::<TaskStep>(value).unwrap(),
+            TaskStep {
+                n: 1,
+                title: "step".into(),
+                summary: "summary".into(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn packed_task_snapshots_round_trip() {
+        let payload = pack_tasks(&[], &None).unwrap().unwrap();
+        assert!(matches!(
+            unpack_tasks(&payload).unwrap(),
+            ServerMsg::Tasks { tasks, pool: None } if tasks.is_empty()
+        ));
+        assert!(unpack_tasks("!").is_err());
     }
 }

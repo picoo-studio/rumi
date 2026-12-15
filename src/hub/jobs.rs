@@ -57,13 +57,14 @@ struct TaskPublication {
     data: PathBuf,
     person: String,
     out: Outbox,
+    packed: bool,
     jobs: HashMap<String, TaskJobView>,
     active: HashMap<String, String>,
     pool: rumi_core::protocol::TaskPool,
 }
 
 impl TaskPublication {
-    fn message(&self) -> ServerMsg {
+    fn message(&self) -> Result<ServerMsg, String> {
         let mut archived = HashMap::new();
         let rows = crate::ledger::query(
             &self.data,
@@ -101,10 +102,13 @@ impl TaskPublication {
             crate::ledger::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
             apply_missing_assignee(&self.data, task, &mut archived);
         }
-        ServerMsg::Tasks {
-            tasks,
-            pool: Some(self.pool.clone()),
+        let pool = Some(self.pool.clone());
+        if self.packed {
+            if let Some(payload) = rumi_core::protocol::pack_tasks(&tasks, &pool)? {
+                return Ok(ServerMsg::TasksPacked { payload });
+            }
         }
+        Ok(ServerMsg::Tasks { tasks, pool })
     }
 }
 
@@ -197,9 +201,11 @@ fn queue_task_publication(snapshot: TaskPublication) {
         loop {
             let snapshot = { slot.lock().unwrap().take() };
             if let Some(snapshot) = snapshot {
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    let message = snapshot.message();
-                    deliver(&snapshot.out, &message);
+                if let Err(error) = tokio::task::spawn_blocking(move || match snapshot.message() {
+                    Ok(message) => {
+                        deliver(&snapshot.out, &message);
+                    }
+                    Err(error) => crate::log_err_here(&format!("任务列表编码失败：{error}")),
                 })
                 .await
                 {
@@ -1706,7 +1712,12 @@ impl Inner {
             if tokio::runtime::Handle::try_current().is_ok() {
                 queue_task_publication(snapshot);
             } else {
-                deliver(&snapshot.out, &snapshot.message());
+                match snapshot.message() {
+                    Ok(message) => {
+                        deliver(&snapshot.out, &message);
+                    }
+                    Err(error) => crate::log_err_here(&format!("任务列表编码失败：{error}")),
+                }
             }
         }
     }
@@ -1759,6 +1770,7 @@ impl Inner {
             pool: self.task_pool(&person),
             person,
             out,
+            packed: self.packed_task_subscribers.contains(name),
             jobs,
             active,
         })

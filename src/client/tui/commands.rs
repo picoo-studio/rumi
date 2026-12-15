@@ -566,6 +566,7 @@ mod tests {
                 dm: vec![],
                 devices: vec![],
                 backends: vec![],
+                packed_tasks: false,
             },
         );
         replay_pending_sends(&mut ui, Some(&tx));

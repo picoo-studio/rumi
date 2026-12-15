@@ -520,7 +520,7 @@ fn room_key_tracked(
             return;
         }
         if let Some(net) = net_tx {
-            if net.try_send(ClientMsg::Tasks).is_err() {
+            if net.try_send(super::net_apply::tasks_request(ui)).is_err() {
                 ui.toast = "任务页数据请求没发出去".into();
             }
             let _ = net.try_send(ClientMsg::Crons);
@@ -1247,6 +1247,20 @@ mod tests {
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn task_refresh_uses_compression_only_after_hub_negotiates_it() {
+        let mut ui = bare("tester");
+        assert!(matches!(
+            super::super::net_apply::tasks_request(&ui),
+            ClientMsg::Tasks
+        ));
+        ui.packed_tasks = true;
+        assert!(matches!(
+            super::super::net_apply::tasks_request(&ui),
+            ClientMsg::TasksPacked
         ));
     }
 
