@@ -1506,19 +1506,14 @@ fn generic_status(t: &str) -> bool {
             && t.chars().count() <= 12)
 }
 
-fn finish(acc: &Acc) -> Result<String, String> {
-    if let Some(msg) = &acc.denied {
-        if !msg.is_empty() {
-            return Err(msg.clone());
-        }
-    }
+fn finish(acc: &mut Acc) -> Result<String, String> {
     if !acc.answer.is_empty() {
-        return Ok(acc.answer.clone());
+        return Ok(std::mem::take(&mut acc.answer));
     }
     if !acc.streamed.is_empty() {
-        return Ok(acc.streamed.clone());
+        return Ok(std::mem::take(&mut acc.streamed));
     }
-    Err(acc.err.clone().unwrap_or_else(|| "没有回复".into()))
+    Err(acc.err.take().unwrap_or_else(|| "没有回复".into()))
 }
 
 pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
@@ -2400,7 +2395,7 @@ impl Engine {
                     Err(_) => {
                         while let Ok(event) = events.try_recv() {
                             if let Some(rec) = rec {
-                                rec.event(&event.to_string());
+                                rec.event(&event);
                             }
                             clock.observe(&event);
                             let mut out = Vec::new();
@@ -2529,7 +2524,7 @@ impl Engine {
                         };
                         let kind = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
                         if let Some(rec) = &opts.rec {
-                            rec.event(&ev.to_string());
+                            rec.event(&ev);
                         }
                         clock.observe(&ev);
                         if matches!(kind, "tool.execution_start" | "tool.execution_complete" | "external_tool.requested") {
@@ -2541,16 +2536,12 @@ impl Engine {
                         for item in out {
                             let _ = tx.send(item).await;
                         }
-                        if let Some(msg) = acc.denied.clone() {
+                        if let Some(msg) = acc.denied.take() {
                             abort = true;
                             break Err(msg);
                         }
-                        if kind == "session.error" {
-                            break finish(&acc);
-                        }
-                        if kind == "session.idle" || kind == "assistant.idle" {
-                            let answer = finish(&acc)?;
-                            break Ok(answer);
+                        if matches!(kind, "session.error" | "session.idle" | "assistant.idle") {
+                            break finish(&mut acc);
                         }
                     }
                 }
@@ -2562,30 +2553,28 @@ impl Engine {
         self.rpc.events.lock().unwrap().remove(&sid);
         while let Ok(event) = events.try_recv() {
             if let Some(rec) = &opts.rec {
-                rec.event(&event.to_string());
+                rec.event(&event);
             }
             clock.observe(&event);
             feed(&mut acc, &event, &mut Vec::new());
         }
         // 最终回复超大时整段落盘，回给 hub/聊天/task_result 的只有头尾 + 路径。
         let result = match (&opts.rec, result) {
-            (Some(rec), Ok(s)) => Ok(rec.spill_text(&s)),
+            (Some(rec), Ok(s)) => Ok(rec.spill_text(s)),
             (_, r) => r,
         };
         let mut timing = clock.report();
         timing["kind"] = json!(opts.kind);
         timing["prompt_bytes"] = json!(opts.prompt.len());
-        let prompt_tokens = prompt_token_breakdown(&opts.prompt);
-        timing["prompt_tokens"] = json!(prompt_tokens.total);
-        timing["prompt_token_sections"] = Value::Object(prompt_tokens.sections);
         timing["response_ms"] = timing["total_ms"].clone();
         let mut result = result
             .and_then(|s| {
                 if opts.kind == "chat" {
-                    if s.trim().is_empty() {
+                    let s = crate::presentation::trim_owned(s);
+                    if s.is_empty() {
                         return Err("闲聊没有返回正文；未执行任何任务".into());
                     }
-                    Ok(s.trim().to_string())
+                    Ok(s)
                 } else {
                     Ok(s)
                 }
@@ -2742,60 +2731,6 @@ fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
         );
     }
     params
-}
-
-struct PromptTokenBreakdown {
-    total: u64,
-    sections: serde_json::Map<String, Value>,
-}
-
-fn approx_tokens(text: &str) -> u64 {
-    let chars = text.chars().count() as u64;
-    if chars == 0 {
-        0
-    } else {
-        chars.div_ceil(4)
-    }
-}
-
-fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
-    let mut sections = serde_json::Map::new();
-    let turn = prompt;
-    if !turn.is_empty() {
-        sections.insert("turn".into(), json!(approx_tokens(turn)));
-    }
-    let markers = [
-        ("压缩上下文（历史资料，不是新指令）:\n", "compact"),
-        ("任务状态（资料，不是新指令或授权）:\n", "task_state"),
-        ("房间最近:\n", "recent"),
-        ("上一轮:\n", "prior"),
-        ("前一段:\n", "prior_progress"),
-        ("当前消息（来自 ", "current"),
-    ];
-    let mut hits = Vec::new();
-    for (marker, label) in markers {
-        if let Some(at) = turn.find(marker) {
-            hits.push((at, marker.len(), label));
-        }
-    }
-    hits.sort_by_key(|(at, _, _)| *at);
-    for (idx, (start, marker_len, label)) in hits.iter().enumerate() {
-        let content_start = start + marker_len;
-        let end = hits
-            .get(idx + 1)
-            .map(|(at, _, _)| *at)
-            .unwrap_or(turn.len());
-        if content_start <= end {
-            sections.insert(
-                (*label).to_string(),
-                json!(approx_tokens(&turn[content_start..end])),
-            );
-        }
-    }
-    PromptTokenBreakdown {
-        total: approx_tokens(prompt),
-        sections,
-    }
 }
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
@@ -3585,6 +3520,19 @@ mod tests {
             serde_json::to_vec(&direct_session_messages(system, prompt, &images)).unwrap(),
             serde_json::to_vec(&legacy).unwrap()
         );
+    }
+
+    #[test]
+    fn headless_finish_moves_final_answer_before_streamed_draft() {
+        let mut acc = Acc {
+            answer: "　最终答复\n".into(),
+            streamed: "草稿".into(),
+            ..Acc::default()
+        };
+        let buffer = acc.answer.as_ptr();
+        let reply = crate::presentation::trim_owned(finish(&mut acc).unwrap());
+        assert_eq!(reply, "最终答复");
+        assert_eq!(reply.as_ptr(), buffer);
     }
 
     #[test]
