@@ -26,6 +26,8 @@ struct Manifest {
     #[serde(skip_serializing_if = "String::is_empty")]
     description: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    usage: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     rules_scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<PathBuf>,
@@ -44,6 +46,8 @@ pub(crate) struct Identity {
     id: String,
     display_name: String,
     description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<String>,
     rules_scope: String,
     local: bool,
     archived: bool,
@@ -53,6 +57,7 @@ pub(crate) struct Identity {
 
 impl From<Manifest> for Identity {
     fn from(entry: Manifest) -> Self {
+        let usage = usage_hint(&entry.usage);
         let backend = if entry.local {
             if entry.command.is_some() {
                 "headless"
@@ -70,6 +75,7 @@ impl From<Manifest> for Identity {
             id: entry.id,
             display_name: entry.display_name,
             description: entry.description,
+            usage,
             rules_scope: entry.rules_scope,
             local: entry.local,
             archived: entry.archived,
@@ -134,6 +140,18 @@ pub(crate) fn identity_with_duty(
     let entry = managed_manifest(data, id)?;
     let duty = duty::load(data, &entry.id)?;
     Ok((entry.into(), duty))
+}
+
+fn usage_hint(usage: &str) -> Option<String> {
+    let usage = usage.trim();
+    (!usage.is_empty()).then(|| crate::clip_head(usage, 1_000))
+}
+
+pub(crate) fn read_usage(data: &Path, runner: &str) -> Option<String> {
+    let id = crate::prompts::duty::executor_name(false, "", runner);
+    logged(data, read_manifest(data, &id))
+        .filter(|entry| !entry.archived)
+        .and_then(|entry| usage_hint(&entry.usage))
 }
 
 pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<Identity, String> {
@@ -542,20 +560,25 @@ mod tests {
     fn list_uses_registered_identity_without_connection_state() {
         let data =
             std::env::temp_dir().join(format!("rumi-identities-{}", rumi_core::protocol::nid()));
+        let usage = "只查已授权的会话，不提交变更。";
         for id in ["offline", "connected"] {
             let dir = directory(&data, id);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(
-                dir.join("executor.json"),
-                json!({"id":id,"adapter":"adapter.py"}).to_string(),
-            )
-            .unwrap();
+            let mut manifest = json!({"id":id,"adapter":"adapter.py"});
+            if id == "connected" {
+                manifest["usage"] = json!(usage);
+            }
+            fs::write(dir.join("executor.json"), manifest.to_string()).unwrap();
         }
         let rows = identities(&data, false).unwrap();
         for id in ["connected", "offline"] {
             let row = serde_json::to_value(rows.iter().find(|row| row.id == id).unwrap()).unwrap();
             assert!(row.get("online").is_none());
             assert_eq!(row["local"], false);
+            assert_eq!(
+                row.get("usage").and_then(Value::as_str),
+                (id == "connected").then_some(usage)
+            );
         }
         change_identity(
             &data,
@@ -571,6 +594,12 @@ mod tests {
         assert_eq!(
             prompt_for(&data, "connected"),
             ("read only".into(), "connected".into())
+        );
+        let (identity, _) = identity_with_duty(&data, "connected").unwrap();
+        assert_eq!(serde_json::to_value(identity).unwrap()["usage"], usage);
+        assert_eq!(
+            read_usage(&data, "owner/device/connected").as_deref(),
+            Some(usage)
         );
         assert_eq!(
             fs::read_to_string(directory(&data, "connected").join("executor.json"))

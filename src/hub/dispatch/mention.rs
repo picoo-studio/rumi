@@ -54,6 +54,8 @@ struct MentionPrompt<'a> {
     read_tools_unavailable: bool,
     recent_room: &'a [Line],
     speaker: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<&'a str>,
 }
 
 fn room_context(room: &VecDeque<Hist>, asker: &str, runner: &str) -> MentionContext {
@@ -135,6 +137,7 @@ async fn decide_room_mention(
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)
         .map(|body| crate::clip_head(&body, 4_000));
+    let usage = crate::executor::read_usage(data, &mention.runner);
     let (tools, tools_unavailable) = if workspace_owner {
         let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
         match crate::agent::rig_rmcp::load_mention_tools(data, &mention.runner, &policy).await {
@@ -163,6 +166,7 @@ async fn decide_room_mention(
         read_tools_unavailable: tools_unavailable,
         recent_room: &context.recent_room,
         speaker: &mention.asker,
+        usage: usage.as_deref(),
     })
     .map_err(|error| format!("编码会话请求失败：{error}"))?;
     resolve_room_mention(

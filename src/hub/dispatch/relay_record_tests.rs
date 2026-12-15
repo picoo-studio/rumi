@@ -274,7 +274,7 @@ async fn verify_room_mention_transport(rig: bool) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("executor.json"),
-        r#"{"id":"reviewer","local":true}"#,
+        r#"{"id":"reviewer","local":true,"usage":"查询评审会话走已授权的工具，不发起评审。"}"#,
     )
     .unwrap();
     std::fs::write(dir.join("duty.md"), "维护评审会话，按页查询。").unwrap();
@@ -417,6 +417,7 @@ async fn verify_room_mention_transport(rig: bool) {
         let input: Value = serde_json::from_str(input).unwrap();
         assert_eq!(input["executor"], "reviewer");
         assert_eq!(input["duty"], "维护评审会话，按页查询。");
+        assert_eq!(input["usage"], "查询评审会话走已授权的工具，不发起评审。");
         assert_eq!(input["read_tools"], json!([]));
         assert_eq!(input["message"], text);
         if i == 1 {
