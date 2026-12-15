@@ -81,7 +81,7 @@ mod tests {
     fn scaffolds_each_requested_instance_without_running_or_overwriting_it() {
         let data =
             std::env::temp_dir().join(format!("rumi-executor-{}", rumi_core::protocol::nid()));
-        for id in ["aide", "copilot", "dws", "figma", "chrome", "cron"] {
+        for id in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"] {
             create(&data, &format!("new {id} 合成验证")).unwrap();
             let root = data.join("executors").join(id);
             let manifest: serde_json::Value =
