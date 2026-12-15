@@ -78,16 +78,14 @@ pub struct ReviewReceipt {
 }
 
 #[derive(Debug, Default)]
-pub struct Acc {
+struct Acc {
     streamed: String,
     answer: String,
-    plain: String,
     status: String,
     pending_note: Option<String>,
     err: Option<String>,
     /// 这一轮有工具被权限名单拒绝。有字时任务以这句中文失败。
     denied: Option<String>,
-    saw_json: bool,
     tools: HashMap<String, ToolRun>,
     saw_tools: bool,
     changes: Vec<String>,
@@ -388,21 +386,9 @@ pub fn prompt_for(scope: Scope, asker: &str, text: &str, transcript: &[Line]) ->
     crate::prompts::task::llm_prompt_for(scope, asker, text, transcript)
 }
 
-pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
-    let line = line.trim();
-    if line.is_empty() {
-        return;
-    }
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        if !acc.saw_json {
-            acc.plain.push_str(line);
-            acc.plain.push('\n');
-        }
-        return;
-    };
-    acc.saw_json = true;
-    let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-    let data = v.get("data");
+fn feed(acc: &mut Acc, event: &Value, out: &mut Vec<Ev>) {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let data = event.get("data");
     match kind {
         "rumi.task_created" => {
             let id = str_field(data, "taskId");
@@ -549,7 +535,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             };
             push_status(acc, out, phrase);
         }
-        "permission.requested" | "permission.denied" => on_permission(acc, out, &v),
+        "permission.requested" | "permission.denied" => on_permission(acc, out, event),
         "assistant.message_start" => leave_send(acc, out),
         "assistant.message_delta" => {
             if let Some(d) = data
@@ -601,7 +587,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             acc.err = Some(msg.to_string());
         }
         "result" => {
-            if let Some(code) = v.get("exitCode").and_then(|x| x.as_i64()) {
+            if let Some(code) = event.get("exitCode").and_then(Value::as_i64) {
                 if code != 0 && acc.err.is_none() {
                     acc.err = Some(format!("llm 退出 {code}"));
                 }
@@ -1525,7 +1511,7 @@ fn generic_status(t: &str) -> bool {
             && t.chars().count() <= 12)
 }
 
-pub fn finish(acc: &Acc) -> Result<String, String> {
+fn finish(acc: &Acc) -> Result<String, String> {
     if let Some(msg) = &acc.denied {
         if !msg.is_empty() {
             return Err(msg.clone());
@@ -1536,10 +1522,6 @@ pub fn finish(acc: &Acc) -> Result<String, String> {
     }
     if !acc.streamed.is_empty() {
         return Ok(acc.streamed.clone());
-    }
-    let plain = acc.plain.trim();
-    if !plain.is_empty() {
-        return Ok(plain.to_string());
     }
     Err(acc.err.clone().unwrap_or_else(|| "没有回复".into()))
 }
@@ -2372,13 +2354,12 @@ impl Engine {
                     Ok(result) => result.map_err(|error| self.annotate(error)),
                     Err(_) => {
                         while let Ok(event) = events.try_recv() {
-                            let line = serde_json::to_string(&event).unwrap_or_default();
                             if let Some(rec) = rec {
-                                rec.event(&line);
+                                rec.event(&event.to_string());
                             }
                             clock.observe(&event);
                             let mut out = Vec::new();
-                            feed(acc, &line, &mut out);
+                            feed(acc, &event, &mut out);
                         }
                         Err(budget_error(stage, budget, &acc.changes))
                     }
@@ -2502,9 +2483,8 @@ impl Engine {
                             break Err(self.annotate(self.rpc.cause()));
                         };
                         let kind = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        let line = serde_json::to_string(&ev).unwrap_or_default();
                         if let Some(rec) = &opts.rec {
-                            rec.event(&line);
+                            rec.event(&ev.to_string());
                         }
                         clock.observe(&ev);
                         if matches!(kind, "tool.execution_start" | "tool.execution_complete" | "external_tool.requested") {
@@ -2512,7 +2492,7 @@ impl Engine {
                             let _ = tx.send(Ev::Status(clock.status())).await;
                         }
                         let mut out = Vec::new();
-                        feed(&mut acc, &line, &mut out);
+                        feed(&mut acc, &ev, &mut out);
                         for item in out {
                             let _ = tx.send(item).await;
                         }
@@ -2536,12 +2516,11 @@ impl Engine {
         abort |= result.as_ref().is_err_and(|error| error == STOPPED);
         self.rpc.events.lock().unwrap().remove(&sid);
         while let Ok(event) = events.try_recv() {
-            let line = event.to_string();
             if let Some(rec) = &opts.rec {
-                rec.event(&line);
+                rec.event(&event.to_string());
             }
             clock.observe(&event);
-            feed(&mut acc, &line, &mut Vec::new());
+            feed(&mut acc, &event, &mut Vec::new());
         }
         // 最终回复超大时整段落盘，回给 hub/聊天/task_result 的只有头尾 + 路径。
         let result = match (&opts.rec, result) {
@@ -3591,7 +3570,7 @@ mod tests {
             }
             feed(
                 &mut acc,
-                &json!({"type": "tool.execution_complete", "data": data}).to_string(),
+                &json!({"type": "tool.execution_complete", "data": data}),
                 &mut events,
             );
             let result = events
