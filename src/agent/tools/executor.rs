@@ -93,11 +93,11 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 pub(crate) const SESSION_USAGE: &str =
     "executor help | executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
 
-pub(crate) const HEADLESS_HELP: &str = r#"rumi executor configure copilot '{"kind":"headless","command":"copilot","inherit_mcp":false}'
+pub(crate) const HEADLESS_HELP: &str = r#"rumi executor configure copilot '{"kind":"headless","command":["copilot","--headless","--stdio","--no-auto-update","--model","auto","--log-level","none"],"inherit_mcp":false}'
 rumi executor config copilot
 rumi executor test copilot
 
-headless 的 command 只填 PATH 裸名或绝对路径；Rumi 按 argv 添加参数，不使用 shell 或 Python adapter。headless 测试仅检查命令文件，不启动程序、不查询进程状态。"#;
+command 可填程序名或绝对路径（兼容旧启动参数），也可填 [程序, 参数...]（按 argv 原样传递，不经 shell，默认不注入 MCP）。程序仍须兼容 headless JSON-RPC。test 仅检查命令文件，不启动程序或验证协议。"#;
 
 pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     let input = input.trim();
@@ -339,11 +339,21 @@ mod tests {
         assert!(execute(&data, &policy, &config, false).is_err());
         assert_eq!(execute(&data, &policy, &config, true).unwrap(), response);
         let changed_command = session_args(
-            r#"configure draft {"kind":"headless","command":"/usr/local/bin/copilot"}"#,
+            r#"configure draft {"kind":"headless","command":["/usr/local/bin/copilot","--headless","--stdio"]}"#,
         )
         .unwrap();
         let changed = execute(&data, &policy, &changed_command, true).unwrap();
+        assert_eq!(
+            changed["runtime"]["command"],
+            changed_command["runtime"]["command"]
+        );
         assert_eq!(changed["runtime"]["inherit_mcp"], false);
+        for invalid in [json!([]), json!([""]), json!(["worker", "bad\0arg"])] {
+            let args = json!({"action":"configure","id":"draft",
+                "runtime":{"kind":"headless","command":invalid}});
+            assert!(execute(&data, &policy, &args, true).is_err());
+        }
+        assert_eq!(execute(&data, &policy, &config, true).unwrap(), changed);
         assert!(!response.to_string().contains("fixture-private"));
         let stored: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(stored["private_setting"], "fixture-private");

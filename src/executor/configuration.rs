@@ -5,14 +5,14 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{directory, managed_manifest, save, Identity, Manifest, Process};
+use super::{directory, managed_manifest, save, HeadlessCommand, Identity, Manifest, Process};
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Runtime {
     Turn,
     Headless {
-        command: PathBuf,
+        command: HeadlessCommand,
         #[serde(default)]
         inherit_mcp: Option<bool>,
     },
@@ -109,7 +109,7 @@ pub(crate) fn read(data: &Path, id: &str) -> Result<Value, String> {
     } else if let Some(command) = entry.command.clone() {
         Runtime::Headless {
             command,
-            inherit_mcp: Some(entry.inherit_mcp.unwrap_or(true)),
+            inherit_mcp: Some(entry.inherits_mcp()),
         }
     } else if let Some(adapter) = entry.extra.get("adapter") {
         let adapter = adapter
@@ -166,7 +166,7 @@ pub(crate) fn set(data: &Path, id: &str, runtime: Runtime) -> Result<Value, Stri
             command,
             inherit_mcp,
         } => {
-            super::validate_command(&entry.id, &command)?;
+            command.parts(&entry.id)?;
             entry.local = true;
             entry.command = Some(command);
             entry.inherit_mcp = inherit_mcp.or(previous_inherit);

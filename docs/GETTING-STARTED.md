@@ -511,9 +511,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 产品接入在 Rumi 外实现：[Python 执行器规范](https://github.com/picoo-studio/rumi-executor-python) 的 `execute(task, report)` 接收已派任务并回传进度和结果。需要业务确认的写操作，不得把派单当作确认；v1 不提供会话内确认接口。
 
-管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
+管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":["worker-bin","serve","--rpc-stdio"]` 可指定兼容 headless JSON-RPC 的程序与参数，且不回退到模型网关。数组首项为 PATH 裸名或绝对路径，其余逐项作为 argv，不经 shell，也不自动补 Copilot 参数。普通一次性 CLI 不实现该协议，仍应由适配器调用。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。
 
-例如，支持 headless JSON-RPC 的 GitHub Copilot CLI 可使用 `{"id":"copilot","local":true,"command":"copilot","inherit_mcp":false}`，不需要 Python adapter。Hub 的运行账户须能找到并使用已登录的 CLI，工作目录须在 Git 仓库内；为 `permissions.task.allow` 配置任务实际需要的能力。`inherit_mcp:false` 不向该命令传递 Rumi 的 MCP 配置（包括派单人的配置），不改变 CLI 自己的 MCP 设置，也不影响其他执行器。默认保留继承行为。
+例如 Copilot 可使用 `"command":["copilot","--headless","--stdio","--no-auto-update","--model","auto","--log-level","none"]`，不需要 Python adapter。旧 `"command":"copilot"` 仍沿用旧启动参数及 MCP 继承默认值；数组默认不注入 Rumi MCP，也不注入 Rumi 保存的 GitHub 登录令牌。只有兼容 `--additional-mcp-config` 的程序才显式设 `"inherit_mcp":true`。Hub 运行账户须能找到并使用已登录的 CLI，工作目录须在 Git 仓库内，并为 `permissions.task.allow` 配置任务所需能力。
 
 链接不再按品牌自动选执行设备。需要按链接绑定 MCP 能力时，在 Hub 的 `{data}/link-mcp-routes.json` 显式配置，例如 `{"routes":[{"domains":["docs.example"],"capabilities":["document-reader*"],"path_marker":"items","query_parameter":"id"}]}`。路径规则取 `/items/` 后一段，无匹配时才读 `id` 查询参数；两项至少填一项。能力名精确匹配，末尾 `*` 才表示前缀。旧规则须改为这两个字段，未配置则不做链接路由；工具仍可按既有权限调用。
 

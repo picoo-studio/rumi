@@ -291,6 +291,7 @@ fn technical_error(reason: &str) -> String {
 pub struct Opts {
     pub bin: PathBuf,
     pub(crate) command_only: bool,
+    pub(crate) command_args: Option<Vec<String>>,
     pub(crate) omit_rumi_mcp: bool,
     pub cwd: PathBuf,
     pub prompt: String,
@@ -328,6 +329,7 @@ impl Opts {
         Self {
             bin: PathBuf::from("rumi"),
             command_only: false,
+            command_args: None,
             omit_rumi_mcp: false,
             cwd: PathBuf::from("."),
             prompt: String::new(),
@@ -366,17 +368,6 @@ pub fn server_args(full: bool) -> Vec<String> {
         args.extend([
             "--no-custom-instructions".into(),
             "--disable-builtin-mcps".into(),
-        ]);
-    }
-    args
-}
-
-fn server_args_with_mcp(full: bool, mcp_path: Option<&Path>) -> Vec<String> {
-    let mut args = server_args(full);
-    if let Some(path) = mcp_path {
-        args.extend([
-            "--additional-mcp-config".into(),
-            format!("@{}", path.display()),
         ]);
     }
     args
@@ -1587,11 +1578,48 @@ fn headless_permissions_preflight(opts: &Opts, data: Option<&Path>) -> Result<()
 
 fn headless_mcp_config(opts: &Opts) -> Option<&str> {
     if opts.omit_rumi_mcp {
-        return Some(r#"{"mcpServers":{}}"#);
+        return opts
+            .command_args
+            .is_none()
+            .then_some(r#"{"mcpServers":{}}"#);
     }
     opts.mcp_config
         .as_deref()
         .filter(|_| headless_tools_enabled(opts))
+}
+
+#[derive(Default)]
+struct HeadlessLaunch<'a> {
+    full: bool,
+    args: Option<&'a [String]>,
+    mcp_config: Option<&'a str>,
+    skip_mcp: bool,
+}
+
+impl<'a> From<&'a Opts> for HeadlessLaunch<'a> {
+    fn from(opts: &'a Opts) -> Self {
+        Self {
+            full: headless_tools_enabled(opts),
+            args: opts.command_args.as_deref(),
+            mcp_config: headless_mcp_config(opts),
+            skip_mcp: opts.command_args.is_some() && opts.omit_rumi_mcp,
+        }
+    }
+}
+
+impl HeadlessLaunch<'_> {
+    fn spawn_args(&self, mcp_path: Option<&Path>) -> Vec<String> {
+        let mut args = self
+            .args
+            .map_or_else(|| server_args(self.full), <[String]>::to_vec);
+        if let Some(path) = mcp_path {
+            args.extend([
+                "--additional-mcp-config".into(),
+                format!("@{}", path.display()),
+            ]);
+        }
+        args
+    }
 }
 
 pub async fn run(
@@ -1646,7 +1674,7 @@ enum Entry<'a> {
 
 impl Entry<'_> {
     fn engine_route(self, opts: &Opts) -> (String, Option<&Path>) {
-        match self {
+        let (mut key, cwd) = match self {
             Self::Side => (format!("side\0{}", opts.bin.display()), None),
             Self::Default | Self::Resume { voice: "", .. } => (
                 bin_key(
@@ -1657,9 +1685,17 @@ impl Entry<'_> {
                 None,
             ),
             Self::Voice(voice) | Self::Resume { voice, .. } => {
-                (headless_voice_key(voice, opts), Some(&opts.cwd))
+                (headless_voice_key(voice, opts), Some(opts.cwd.as_path()))
             }
+        };
+        if let Some(args) = &opts.command_args {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            args.hash(&mut hasher);
+            opts.omit_rumi_mcp.hash(&mut hasher);
+            headless_mcp_config(opts).hash(&mut hasher);
+            key.push_str(&format!("\0argv:{:016x}", hasher.finish()));
         }
+        (key, cwd)
     }
 }
 
@@ -1694,21 +1730,15 @@ async fn drive_turn(
     }
     let started = Instant::now();
     let (key, cwd) = entry.engine_route(&opts);
-    let engine = engine_for_key(
-        &key,
-        &opts.bin,
-        headless_tools_enabled(&opts),
-        cwd,
-        headless_mcp_config(&opts),
-    )
-    .await
-    .map_err(|error| {
-        if session.is_some() {
-            error
-        } else {
-            startup_error(&opts, started, error)
-        }
-    })?;
+    let engine = engine_for_key(&key, &opts.bin, cwd, HeadlessLaunch::from(&opts))
+        .await
+        .map_err(|error| {
+            if session.is_some() {
+                error
+            } else {
+                startup_error(&opts, started, error)
+            }
+        })?;
     engine
         .turn_session(
             &opts,
@@ -2048,15 +2078,24 @@ async fn engine_for(
     full: bool,
     mcp_config: Option<&str>,
 ) -> Result<Arc<Engine>, String> {
-    engine_for_key(&bin_key(bin, full, mcp_config), bin, full, None, mcp_config).await
+    engine_for_key(
+        &bin_key(bin, full, mcp_config),
+        bin,
+        None,
+        HeadlessLaunch {
+            full,
+            mcp_config,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn engine_for_key(
     key: &str,
     bin: &Path,
-    full: bool,
     cwd: Option<&Path>,
-    mcp_config: Option<&str>,
+    launch: HeadlessLaunch<'_>,
 ) -> Result<Arc<Engine>, String> {
     let voice = voice_name(key);
     let gate = key_lock(key);
@@ -2069,7 +2108,7 @@ async fn engine_for_key(
         existing.kill();
     }
     let bin = resolve_spawn_bin(bin)?;
-    let engine = Engine::spawn(&bin, full, voice.clone(), cwd, mcp_config).await?;
+    let engine = Engine::spawn(&bin, voice.clone(), cwd, launch).await?;
     let healthy = engine.healthy();
     pool()
         .lock()
@@ -2190,18 +2229,17 @@ fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -
 impl Engine {
     async fn spawn(
         bin: &Path,
-        full: bool,
         voice: Option<String>,
         cwd: Option<&Path>,
-        mcp_config: Option<&str>,
+        launch: HeadlessLaunch<'_>,
     ) -> Result<Arc<Engine>, String> {
-        let mcp_path = match mcp_config {
+        let mcp_path = match launch.mcp_config {
             Some(config) => Some(write_spawn_mcp_config(config)?),
+            None if launch.skip_mcp => None,
             None => crate::client::device::managed_mcp_config_path(),
         };
         let mut cmd = Command::new(bin);
-        cmd.args(server_args_with_mcp(full, mcp_path.as_deref()))
-            .env("TOOL_SEARCH", "true")
+        cmd.args(launch.spawn_args(mcp_path.as_deref()))
             .env(crate::security::perm::TASK_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2217,8 +2255,11 @@ impl Engine {
         // SSH 等拿不到钥匙串的会话里，llm 读不到登录态。没设令牌变量时，
         // 用 rumi.key 的 github 键补上；旧位置是数据目录里的 llm.token（权限 600，
         // 只读不写日志），两者都没有就返回 None。
-        if let Some(tok) = fallback_token() {
-            cmd.env("RUMI_GITHUB_TOKEN", tok);
+        if launch.args.is_none() {
+            cmd.env("TOOL_SEARCH", "true");
+            if let Some(tok) = fallback_token() {
+                cmd.env("RUMI_GITHUB_TOKEN", tok);
+            }
         }
         #[cfg(unix)]
         {
@@ -3740,6 +3781,60 @@ mod tests {
             Entry::Voice("example").engine_route(&opts).0,
             full_voice_key
         );
+        opts.allow_tools = true;
+        opts.command_args = Some(vec!["serve".into()]);
+        let configured_key = Entry::Voice("example").engine_route(&opts).0;
+        assert_ne!(configured_key, full_voice_key);
+        opts.command_args = Some(vec!["other-mode".into()]);
+        assert_ne!(Entry::Voice("example").engine_route(&opts).0, configured_key);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_command_spawns_with_exact_argv_and_no_default_mcp() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-command-argv-{}",
+            rumi_core::protocol::nid()
+        ));
+        let dir = data.join("executors/worker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("worker.sh");
+        std::fs::write(
+            &script,
+            r#"[ "$#" -eq 3 ] && [ "$1" = serve ] && [ "$2" = 'literal ; value' ] && [ -z "$3" ] || exit 7
+IFS= read -r line || exit 8
+response='{"jsonrpc":"2.0","id":1,"result":{}}'
+printf 'Content-Length: %s\r\n\r\n%s' "${#response}" "$response"
+while IFS= read -r line; do :; done
+"#,
+        )
+        .unwrap();
+        let argv = json!(["/bin/sh", script, "serve", "literal ; value", ""]);
+        std::fs::write(
+            dir.join("executor.json"),
+            json!({"id":"worker","local":true,"command":argv}).to_string(),
+        )
+        .unwrap();
+        let probe = crate::executor::test_runtime(&data, "worker").await.unwrap();
+        assert_eq!(probe["executed"], false);
+        assert_eq!(probe["transport_argv"], argv);
+        let command = crate::executor::execution_command(&data, "worker")
+            .unwrap()
+            .unwrap();
+        let mut opts = Opts::for_test();
+        opts.bin = command.bin;
+        opts.command_args = command.args;
+        opts.omit_rumi_mcp = !command.inherit_mcp;
+        opts.allow_tools = true;
+        opts.kind = "task";
+        opts.mcp_config = Some("fixture-mcp-must-not-be-injected".into());
+        let engine = Engine::spawn(&opts.bin, None, Some(&dir), HeadlessLaunch::from(&opts))
+            .await;
+        if let Ok(engine) = &engine {
+            engine.kill();
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+        engine.unwrap();
     }
 
     #[tokio::test]

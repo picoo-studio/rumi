@@ -59,7 +59,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 管理员用 `rumi executor --help` 查看本机维护命令；配置运行方式需 `rumi_executor` 和 `rumi_executor/configure`，该授权不授予模型。切换前先清空在途任务；配置改动只影响之后启动的任务。`configure` 保留原身份、职责和归档状态，切换时清除旧后端字段；仅更换 Python 适配器时可省略 `env_files` 保留路径映射。不要把凭据放进命令参数。
 
-`executor test` 只有在 `check: probe` 且 `executed: true` 时才真正执行了管理员登记的 `process.probe`。headless/Python/本机回合只检查运行配置，不证明进程已启动、已登录或协议可用；外部执行端另查在线席位。旧 `process` 任务只接受已登记的操作名，参数按 argv 传递，不经 shell；需要理解自然语言的任务使用外部 Python 适配器或已有执行端。
+`executor test` 只有在 `check: probe` 且 `executed: true` 时才真正执行了管理员登记的 `process.probe`。headless/Python/本机回合只检查运行配置，不证明进程已启动、已登录或协议可用；headless 的 `transport_argv` 显示显式数组或旧格式的传输参数。外部执行端另查在线席位。旧 `process` 任务只接受已登记的操作名，参数按 argv 传递，不经 shell；需要理解自然语言的任务使用外部 Python 适配器或已有执行端。
 
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 
