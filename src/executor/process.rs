@@ -238,18 +238,18 @@ mod tests {
 
     #[test]
     fn argv_expands_rest_slot_for_passthrough_commands() {
-        let process = process(&[("dws", &["{@}"]), ("dm", &["chat", "+dm", "--to", "{0}", "{@}"])]);
+        let process = process(&[("app", &["{@}"]), ("send", &["--to", "{0}", "{@}"])]);
         assert_eq!(
-            process.argv("dws chat +dm --to 张三 --content hi").unwrap(),
-            ["chat", "+dm", "--to", "张三", "--content", "hi"]
+            process.argv("app run --flag value").unwrap(),
+            ["run", "--flag", "value"]
         );
-        assert_eq!(process.argv("dws").unwrap(), Vec::<String>::new());
-        assert!(process.argv("dm 张三 --yes").unwrap_err().contains("不允许自行确认"));
+        assert_eq!(process.argv("app").unwrap(), Vec::<String>::new());
+        assert!(process.argv("send 张三 --yes").unwrap_err().contains("不允许自行确认"));
         assert_eq!(
-            process.argv("dm 张三 补充说明").unwrap(),
-            ["chat", "+dm", "--to", "张三", "补充说明"]
+            process.argv("send 张三 补充说明").unwrap(),
+            ["--to", "张三", "补充说明"]
         );
-        assert!(process.argv("dm").unwrap_err().contains("缺少第 1 个参数"));
+        assert!(process.argv("send").unwrap_err().contains("缺少第 1 个参数"));
     }
 
     #[test]
