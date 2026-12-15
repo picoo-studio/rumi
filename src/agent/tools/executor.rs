@@ -93,9 +93,9 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 pub(crate) const SESSION_USAGE: &str =
     "executor help | executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
 
-pub(crate) const HEADLESS_HELP: &str = r#"rumi executor configure copilot '{"kind":"headless","command":["copilot","--headless","--stdio","--no-auto-update","--model","auto","--log-level","none"],"inherit_mcp":false}'
-rumi executor config copilot
-rumi executor test copilot
+pub(crate) const HEADLESS_HELP: &str = r#"rumi executor configure <ID> '{"kind":"headless","command":["<程序>","--stdio"],"inherit_mcp":false}'
+rumi executor config <ID>
+rumi executor test <ID>
 
 command 可填程序名或绝对路径（兼容旧启动参数），也可填 [程序, 参数...]（按 argv 原样传递，不经 shell，默认不注入 MCP）。程序仍须兼容 headless JSON-RPC。test 仅检查命令文件，不启动程序或验证协议。"#;
 
@@ -301,7 +301,7 @@ mod tests {
             patterns: vec![NAME.into(), CONFIGURE.into()],
         };
         let args = json!({"action":"configure","id":"draft",
-            "runtime":{"kind":"headless","command":"copilot","inherit_mcp":false}});
+            "runtime":{"kind":"headless","command":"worker","inherit_mcp":false}});
         assert!(execute(&data, &policy, &args, false).is_err());
         assert!(execute(
             &data,
@@ -317,7 +317,7 @@ mod tests {
         assert!(execute(&data, &policy, &config, false).is_err());
         assert_eq!(execute(&data, &policy, &config, true).unwrap(), response);
         let changed_command = session_args(
-            r#"configure draft {"kind":"headless","command":["/usr/local/bin/copilot","--headless","--stdio"]}"#,
+            r#"configure draft {"kind":"headless","command":["/usr/local/bin/worker","--headless","--stdio"]}"#,
         )
         .unwrap();
         let changed = execute(&data, &policy, &changed_command, true).unwrap();
