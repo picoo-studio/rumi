@@ -82,14 +82,6 @@ enum Action {
         detail: Option<super::task::ShowDetail>,
         offset: Option<usize>,
     },
-    List {
-        channel: Option<String>,
-        task_id: Option<String>,
-        #[serde(default = "first_page")]
-        page: u32,
-        #[serde(default = "default_list_size")]
-        size: u32,
-    },
     Tasks {
         channel: Option<String>,
         task_id: Option<String>,
@@ -137,7 +129,7 @@ pub(super) fn is_read(args: &Value) -> bool {
             .map(str::trim)
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("board" | "show" | "tasks" | "list")
+        Some("board" | "show" | "tasks")
     )
 }
 
@@ -205,12 +197,6 @@ async fn execute(
             super::task::show_record(&record, detail, offset)
         }
         Action::Tasks {
-            channel,
-            task_id,
-            page,
-            size,
-        }
-        | Action::List {
             channel,
             task_id,
             page,
@@ -547,8 +533,6 @@ mod tests {
         for args in [
             list,
             json!({"action":"tasks"}),
-            json!({"action":"list"}),
-            json!({"action":"list","channel":"custom-runner"}),
         ] {
             let result = execute(&fixture.0, &Policy::AllowAll, &access, &args)
                 .await
@@ -561,7 +545,7 @@ mod tests {
                 })
             );
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
