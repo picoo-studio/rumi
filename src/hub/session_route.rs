@@ -29,6 +29,9 @@ pub(super) struct Grants {
 }
 
 pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
+    if let Some(input) = crate::agent::tools::executor::session_input(text) {
+        return Some(Direct::Executor(input));
+    }
     let text = text.trim_start();
     if text == "!rumi" {
         return Some(Direct::Invalid);
@@ -39,7 +42,6 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
         "task" if !args.is_empty() && !args.contains(char::is_whitespace) => Direct::Task(args),
         "run-read" => Direct::Script(args),
         "replace" => Direct::Replace(args),
-        "executor" => Direct::Executor(args),
         _ => Direct::Invalid,
     })
 }

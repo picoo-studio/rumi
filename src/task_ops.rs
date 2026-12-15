@@ -226,7 +226,7 @@ pub(crate) enum CardCommand<'a> {
 
 pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String> {
     let text = text.trim();
-    if matches!(text, "/verify" | "验收" | "补验" | "复核验收") {
+    if text == "/verify" {
         return Ok(Some(CardCommand::Verify));
     }
     if let Some(args) = text
@@ -242,37 +242,15 @@ pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String
         }
         return Ok(Some(CardCommand::Reassign { runner, note }));
     }
-    let text = text.trim_end_matches(['。', '！', '!', ' ']);
-    let text = ["你应该把", "请把", "把"]
-        .iter()
-        .find_map(|prefix| text.strip_prefix(prefix))
-        .unwrap_or(text);
-    let text = ["这个卡", "这张卡"]
-        .iter()
-        .find_map(|prefix| text.strip_prefix(prefix));
-    if let Some(target) = text
-        .and_then(|text| {
-            text.trim_start_matches(['，', ',', ' '])
-                .strip_prefix("交给")
-        })
-        .map(|target| {
-            target
-                .trim()
-                .strip_suffix("来做")
-                .unwrap_or(target.trim())
-                .trim()
-        })
-    {
-        if rumi_core::protocol::valid_runner(target)
-            || rumi_core::protocol::device_agent_parts(target).is_some()
-        {
-            return Ok(Some(CardCommand::Reassign {
-                runner: target,
-                note: None,
-            }));
-        }
-    }
     Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_followups_are_not_task_commands() {
+    for text in ["验收", "补验", "复核验收", "请把这张卡交给worker来做"] {
+        assert!(card_command(text).unwrap().is_none(), "{text}");
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

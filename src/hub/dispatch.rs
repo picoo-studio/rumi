@@ -275,20 +275,6 @@ impl Inner {
             return Err("原操作未执行，任务已结束；前置条件变化后请新建任务".into());
         }
         let who = who.as_str();
-        if text
-            .trim_start()
-            .strip_prefix('@')
-            .and_then(|line| line.split_once(' '))
-            .and_then(|(_, rest)| rest.strip_prefix("请接手任务 "))
-            .is_some_and(|tail| {
-                tail == id
-                    || tail
-                        .strip_prefix(id)
-                        .is_some_and(|rest| rest.starts_with('：'))
-            })
-        {
-            return Err("文本交接已退役；请用 reassign 指定新执行者".into());
-        }
         let live_job = self.task_job(id)?;
         let running = live_job.as_ref().is_some_and(|job_id| {
             self.jobs
@@ -307,7 +293,7 @@ impl Inner {
         let merge_into_card = restart.is_some() || (live_job.is_some() && !running);
         // 补充线索/证据要能到模型：执行端只在 job 存活期间接追问，卡片一结一轮就暂停，
         // 下一轮的模型只看得到卡。所以先落进需求更新，后续每个 job 的任务线程都带得上。
-        if !text.trim().is_empty() && !is_continue_hint(text) {
+        if !text.trim().is_empty() {
             let update = crate::ledger::task::RequirementUpdate {
                 source: who.to_string(),
                 text: text.trim().to_string(),
@@ -991,7 +977,9 @@ impl Inner {
                 images,
                 id,
             } => {
-                let error = if images.is_empty() {
+                let error = if super::session_route::is_executor_command(&text) {
+                    Some("执行器管理命令只接受纯文本".to_string())
+                } else if images.is_empty() {
                     Some("没有图片".to_string())
                 } else if to.is_some() && runner.is_some() {
                     Some("私信图片不能指定其他执行者".to_string())
@@ -1024,14 +1012,17 @@ impl Inner {
                 };
                 (msg, images)
             }
-            ClientMsg::Say {
-                text,
-                ask: true,
-                runner,
-                id,
-            } if runner.as_deref().is_none_or(rumi_core::protocol::is_rumi)
-                && super::session_route::is_executor_command(&text) =>
+            ClientMsg::Say { text, ask, id, .. }
+                if super::session_route::is_executor_command(&text) =>
             {
+                if !ask {
+                    self.reject_chat(
+                        name,
+                        &accept_line_id(&id),
+                        "请以会话请求发送执行器命令".into(),
+                    );
+                    return name.to_string();
+                }
                 (
                     ClientMsg::Dm {
                         to: RUMI.into(),
@@ -2376,15 +2367,6 @@ impl Inner {
     }
 
     // Archive this dispatch without publishing room/history chat.
-}
-
-/// 只是让人「接着干」的空话，不当补充落卡：落进去会被后面每个 job 反复读。
-fn is_continue_hint(text: &str) -> bool {
-    let text = text.trim().trim_end_matches(['。', '！', '!', '.', ' ']);
-    matches!(
-        text,
-        "继续" | "继续吧" | "接着做" | "接着干" | "往下" | "go on" | "continue" | "继续执行"
-    )
 }
 
 /// 客户端上报的构建版本和本 Hub 不一致时的提示；版本未知时不提示。

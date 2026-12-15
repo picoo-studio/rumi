@@ -520,13 +520,6 @@ pub(super) fn confirm_option(
     else {
         return false;
     };
-    let cost = option.cost.to_ascii_lowercase();
-    if !["不可恢复", "会覆盖", "会 push", "会删除"]
-        .iter()
-        .any(|keyword| cost.contains(keyword))
-    {
-        return false;
-    }
     let pending = Confirmation {
         target: TermTarget {
             task_id: task.id.clone(),

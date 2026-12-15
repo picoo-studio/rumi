@@ -18,6 +18,10 @@ Rust 工作区：`rumi` 是应用，`crates/rumi-core` 只放共享线协议、�
 
 **只写一本账。** 任务卡快照是当前状态权威；队列只恢复待派单，`log/jobs` 是执行历史（兼容没有批次 ID 的旧卡）。已落盘的交付可继续验收，不重派；重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对。Agent、CLI、TUI 用现有 Hub 操作，不另做一套状态机；`TaskStatus` 区分执行结束与任务结案，失败或未执行的卡仍待处理。Cron 定义留在集成层，到点交由 Hub 调度普通任务。
 
+**话术不是协议。** 不用固定词句、前缀或关键词推断自然语言意图。自由文本走语义路由；执行、权限和状态以显式命令、结构化数据及真实回执为准。
+
+**执行器外部注入。** 内核不固化执行器 ID、业务逻辑或产品路由。外部执行器按 [rumi-executor-python](https://github.com/picoo-studio/rumi-executor-python) 的适配器契约接入。
+
 **验证从小到大。** `cargo test --locked --lib hub::dispatch::` 覆盖派发与工作区回归，测试在 `src/hub/dispatch/relay_record_tests.rs`。其他改动用相应模块过滤；跨模块或改协议时跑 `cargo test --locked --workspace`。CI 跑 `cargo build --locked` 和 `cargo check --locked --all-targets`。
 
 配置与使用见 [快速开始](docs/GETTING-STARTED.md)，持久数据与兼容边界见 [维护手册](docs/MAINTENANCE.md)。验证用临时数据目录，不碰真实 `~/.rumi`。

@@ -2382,12 +2382,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         live.as_deref(),
         &updated,
     );
-    // 其余字段压在完整标题下方：执行器／会话／缺指派／来自定时 与
-    // task_view 产出的「优先级 · 上下文」并成一段顶部字段区。
     let mut top_fields: Vec<super::task_view::Detail> = Vec::new();
-    if let Some(executor) = task_execution_label(ui, task) {
-        top_fields.push(super::task_view::Detail::Meta(format!("执行器：{executor}")));
-    }
     // 后台 lane 的条目用独立会话，不占聊天上下文，这里标出来。
     if background_lane(task) {
         top_fields.push(super::task_view::Detail::Meta(
@@ -2409,13 +2404,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .unwrap_or(&task.cron)
             .to_string();
         top_fields.push(super::task_view::Detail::Meta(format!("来自定时：{name}")));
-    }
-    // 「优先级 · 上下文」那行由 task_view 紧跟标题产出，这里摘出来接在字段块末尾：
-    // 链接节会插在标题下一行，不摘的话两半字段区会被链接节隔开。
-    if let Some(index) = detail.iter().position(
-        |row| matches!(row, super::task_view::Detail::Meta(text) if text.starts_with("优先级 ")),
-    ) {
-        top_fields.push(detail.remove(index));
     }
     if !top_fields.is_empty() {
         let at = detail
@@ -2982,11 +2970,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     ui.tasks.goal_toggle = goal_toggle;
     ui.tasks.thinking_toggle = thinking_toggle;
-    // 头部规范：标题（含状态）→ meta（来源 · 更新时间 · id）→ 字段区。
-    title_lines.push(Line::from(Span::styled(
-        format!("{} · 更新 {updated} · {}", task.from, task.id),
-        Style::default().fg(ui.palette.dim),
-    )));
+    let mut meta = if events_open {
+        format!("{} · 更新 {updated} · {}", task.from, task.id)
+    } else {
+        let priority = super::task_view::priority_meta(task.priority);
+        format!("{priority}· {} 更新 {updated} · {}", task.from, task.id)
+    };
+    let context = crate::ledger::context::label(task.context_bytes);
+    if !context.is_empty() {
+        meta.push(' ');
+        meta.push_str(&context);
+    }
+    let dim = Style::default().fg(ui.palette.dim);
+    title_lines.extend(
+        paint::wrap_spans(vec![Span::styled(meta, dim)], width)
+            .into_iter()
+            .map(Line::from),
+    );
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);
@@ -4350,39 +4350,47 @@ mod tests {
 
         let first = "修复标题折行后被任务元数据打断的问题";
         let last = "长标题的后半段和状态应当保持相邻";
-        let task: Task = serde_json::from_value(serde_json::json!({
-            "id": "card", "job_id": "card", "scope": "room", "from": "mac",
-            "runner": "mac", "title": format!("{first}\n{last}"), "status": "blocked",
-            "result": "", "updated_ms": 1
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "1a2742c67a5-18", "job_id": "card", "scope": "room", "from": "smc",
+            "runner": "mac/SMC20502/rumi", "title": format!("{first}\n{last}"),
+            "status": "blocked", "result": "", "updated_ms": 1797245396000_i64,
+            "priority": 0
         }))
         .unwrap();
         let mut ui = super::super::state::bare("tester");
         set_page(&mut ui, Page::Tasks);
         ui.tasks.pane_mode = PaneMode::DetailOnly;
         ui.tasks.selected = Some(task.id.clone());
-        ui.tasks.sync(vec![task]);
-        let mut terminal = Terminal::new(TestBackend::new(44, 24)).unwrap();
-        terminal
-            .draw(|frame| super::super::frame::draw(frame, &mut ui))
-            .unwrap();
+        for (width, bytes, badge, meta_rows) in [
+            (120, Some(3482), " [3.4KB]", 1),
+            (120, None, "", 1),
+            (65, Some(3482), " [3.4KB]", 2),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            task.context_bytes = bytes;
+            ui.tasks.sync(vec![task.clone()]);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
 
-        let rows = &ui.selectable_lines;
-        let meta = rows
-            .iter()
-            .position(|row| row.starts_with("mac · 更新 "))
-            .expect("update metadata should be visible");
-        assert!(
-            meta > 1,
-            "the whole title must wrap above metadata: {rows:?}"
-        );
-        let title: String = rows[..meta]
-            .iter()
-            .flat_map(|row| row.chars().filter(|ch| !ch.is_whitespace()))
-            .collect();
-        assert_eq!(title, format!("{first}{last}·blocked"));
-        assert!(rows[meta + 1..]
-            .iter()
-            .any(|row| row.starts_with("优先级 ")));
+            let rows = &ui.selectable_lines;
+            let updated = crate::ledger::format_ts(task.updated_ms);
+            let metadata = format!("P2（体验优化）· smc 更新 {updated} · 1a2742c67a5-18{badge}");
+            let meta = rows
+                .iter()
+                .position(|row| row.starts_with("P2（体验优化）· smc 更新 "))
+                .unwrap_or_else(|| panic!("missing {metadata:?}: {rows:?}"));
+            assert_eq!(rows[meta..meta + meta_rows].concat(), metadata);
+            if width == 65 {
+                assert!(meta > 1, "title must wrap above metadata: {rows:?}");
+            }
+            let title: String = rows[..meta]
+                .iter()
+                .flat_map(|row| row.chars().filter(|ch| !ch.is_whitespace()))
+                .collect();
+            assert_eq!(title, format!("{first}{last}·blocked"));
+            assert!(!rows.iter().any(|row| row.starts_with("执行器：")));
+        }
     }
 
     #[test]

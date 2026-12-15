@@ -516,16 +516,24 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 `rumi_executor list` 查登记名单；`create`、`update`、`archive` 须另有 `rumi_executor/manage`。工作空间主人也可在会话直接发 `!rumi executor list --all`、`!rumi executor get ID`，或 `!rumi executor <JSON 参数>`；请求和结果只给本人，不经模型。运维终端可用同样的 `rumi executor` 命令和会话权限；`--data DIR` 放在子命令前。
 
-普通 CLI 不必兼容 headless 或编写 Python adapter。主人在 `permissions.session.allow` 精确放行 `rumi_executor/configure` 后，可从同一个私信登记、维护和测试命令；这个授权不向模型开放运行方式的写权限：
+普通 CLI 不必兼容 headless 或编写 Python adapter。主人在 Hub 的 `permissions.session.allow` 保留 `rumi_executor` 并精确加入 `rumi_executor/configure` 后，可从 Rumi 对话输入框直接维护执行器（自动走私信）。用 `list --all` 查归档身份，再用 `!rumi executor restore ID` 恢复原身份，不会重建或自动运行。这个授权不向模型开放运行配置或恢复归档的权限：
 
 ```text
 !rumi executor {"action":"create","id":"cli-example","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"hello":["hello"]}}}
 !rumi executor {"action":"update","id":"cli-example","duty":"输出已登记的回执"}
 !rumi executor test cli-example
-!rumi executor {"action":"run","id":"cli-example","text":"hello","dispatch":{"input":{"reference":"hello","version":"v1"},"output":{"reference":"receipt:hello","subject":"命令回执"}},"acceptance":["执行器回执中包含字符串「hello」"]}
+!rumi executor {"action":"run","id":"cli-example","text":"hello","await_result":true,"dispatch":{"input":{"reference":"hello","version":"v1"},"output":{"reference":"receipt:hello","subject":"命令回执"}},"acceptance":["执行器回执中包含字符串「hello」"]}
 ```
 
-已有身份用 `configure` 登记或替换 `process`，不会覆盖 headless 或 Python 后端。`test` 仅执行管理员配置的 `probe`；测试 headless/Python 时只检查本机配置，不启动业务。`run` 使用 `rumi_task` 原有派单和回执，任务正文须是已登记的操作名。程序必须是绝对路径；任务不能附加参数或使用 shell。任何已登记操作都可能被正常派单，须只配置对该 Hub 调用方已授权的操作；不要在参数里存凭据，或绕过业务确认。
+`test` 只执行管理员预先配置的 `process.probe`；`check: probe` 且 `executed: true` 才表示探测程序实际执行并返回非空结果。headless/Python/本机回合仅返回 `check: configuration`、`executed: false`，不代表已验证可用；纯外部执行端需另查在线席位。`run` 另需会话权限 `rumi_task`，使用原有派单和回执，任务正文须是已登记的操作名。程序必须是绝对路径；任务不能附加参数或使用 shell。任何已登记操作都可能被正常派单，须只配置对该 Hub 调用方已授权的操作；不要在参数里存凭据，或绕过业务确认。
+
+主人可在同一会话 `!rumi executor files [相对目录]` 盘点整个 `executors/`（包括未登记目录），用 `!rumi executor config ID` 查看已登记实例的运行配置。目录命令只列文件名和类型，不读文件内容，不跟随符号链接。职责正文仍用 `get` / `update`。
+
+用 `!rumi executor configure copilot {"kind":"headless","command":"copilot","inherit_mcp":false}` 显式设置或切换运行方式。`kind` 可为 `turn`（本机回合）、`headless`、`python`（实例内 `adapter`，可选 `env_files` 路径映射）、`process`（含 `process` 配置）或 `external`（外部执行端）。切换时移除旧后端字段，保留身份、职责、归档状态与其它设置；只改 Python adapter 时省略 `env_files` 会保留原映射。`config` 不读取凭据文件或回显未知配置字段；不要把凭据放在命令参数里。
+
+配置改动对之后启动的派单生效（包括仍在排队的任务）；切换后端前先清空该执行器的在途任务。
+
+产品接入在 Rumi 外实现：[Python 执行器规范](https://github.com/picoo-studio/rumi-executor-python) 的 `execute(task, report)` 接收已派任务并回传进度和结果。需要业务确认的写操作，不得把派单当作确认；v1 不提供会话内确认接口。
 
 管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
 
@@ -558,7 +566,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 任务工具只向模型声明 `create`、`show`、`wait`、`verify`。旧会话的找卡、控制请求及 `from`、`to`、`priority`、`resources` 参数仍兼容；历史卡和回执无需迁移。
 
-普通会话仍会压缩上下文，不按时长自动转卡。房间 `@` 清单只显示 `@rumi` 和已登记执行器，不混入在线人员或设备。点名执行器后，会话模型结合上下文直接回答、澄清或建卡派发。换执行者在原卡发 `/reassign`。旧自动复审不再派发，历史回执保留；补验走原卡。无界面执行工具协议使用 v3，不再处理 v2 `tool.call`。
+普通会话仍会压缩上下文，不按时长自动转卡。房间 `@` 清单只显示 `@rumi` 和已登记执行器，不混入在线人员或设备。点名执行器后，会话模型结合上下文直接回答、澄清或建卡派发。原卡改派用 `/reassign <执行器>`，复核回执用 `/verify`；普通文字作为追问，不触发这些控制操作。旧自动复审不再派发，历史回执保留。无界面执行工具协议使用 v3，不再处理 v2 `tool.call`。
 
 同一发起人、同一房间或私信、同一执行者的文本追问，优先插入当前 Rig 会话的下一次推理，不另起并行轮次。当前轮结束前未确认注入的追问合并续接一次；带图消息保留原图，等同一会话空闲后再执行。
 

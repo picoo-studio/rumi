@@ -9,14 +9,12 @@ pub(super) enum Command {
     Name,
     Hub,
     Executor,
-    LegacyDraft,
     Reconnect,
     Stop,
     Clear,
     Restart,
     Reload,
     Update,
-    Help,
     Quit,
 }
 
@@ -57,13 +55,6 @@ pub(super) const COMMANDS: &[CommandEntry] = &[
         "拉取主线并原子安装新版本（默认不重启）",
         false,
     ),
-    (
-        Command::LegacyDraft,
-        &["chat"],
-        "兼容旧写法：将参数还原为普通对话草稿",
-        true,
-    ),
-    (Command::Help, &["help"], "打开命令窗口", false),
     (Command::Quit, &["quit", "q"], "退出客户端", false),
 ];
 
@@ -247,15 +238,6 @@ pub(super) fn handle_cmd(
                     Ok(message) | Err(message) => message,
                 };
             }
-            Command::LegacyDraft => {
-                if arg.is_empty() {
-                    ui.toast = "聊天里直接说需求即可".into();
-                } else {
-                    ui.input = arg.to_string();
-                    ui.cursor = ui.input.chars().count();
-                    ui.toast = "已去掉斜杠命令；正文已回填为普通草稿".into();
-                }
-            }
             Command::Quit => return true,
             Command::Update => ui.want_update = true,
             Command::Restart => {
@@ -292,10 +274,6 @@ pub(super) fn handle_cmd(
             Command::Reconnect => ui.want_reconnect = true,
             Command::Hub => super::hub::command(ui, arg),
             Command::Name => set_name(ui, net_tx, arg),
-            Command::Help => {
-                ui.input = "/".into();
-                ui.cursor = 1;
-            }
         }
         return false;
     }
@@ -308,6 +286,10 @@ pub(super) fn handle_cmd(
             "还没连上，发不出去".into()
         };
         restore_draft(ui, text);
+        return false;
+    }
+    if crate::agent::tools::executor::session_input(text).is_some() {
+        queue_chat(ui, text, text, net_tx, Some(RUMI));
         return false;
     }
     if let Some(route) = agent_route(ui, text) {
@@ -534,6 +516,14 @@ pub(super) fn send_ask(
 }
 
 fn chat_message(text: &str, runner: Option<&str>, id: &str) -> ClientMsg {
+    if runner == Some(RUMI) && crate::agent::tools::executor::session_input(text).is_some() {
+        return ClientMsg::Dm {
+            to: RUMI.into(),
+            text: text.into(),
+            ask: true,
+            id: id.into(),
+        };
+    }
     ClientMsg::Say {
         text: text.into(),
         ask: true,

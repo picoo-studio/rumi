@@ -816,66 +816,82 @@ async fn adapter_removed_after_enqueue_is_reported_without_running() {
 
 #[tokio::test]
 async fn executor_process_session_lifecycle_uses_task_receipts() {
-    use super::super::session_route::{direct, Grants};
-    use crate::agent::tools::{executor, task::TaskToolRequest};
+    use crate::agent::tools::task::TaskToolRequest;
 
     let mut hub = scratch_inner("executor-process-session");
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.local_job_tx = tx;
+    let dir = hub.data.join("executors/dws");
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        hub.data.join("rumi.config.json"),
+        dir.join("executor.json"),
+        r#"{"id":"dws","archived":true,"description":"原有执行器"}"#,
+    )
+    .unwrap();
+    let policy = hub.data.join("rumi.config.json");
+    std::fs::write(
+        &policy,
+        r#"{"permissions":{"session":{"allow":["rumi_executor"]}}}"#,
+    )
+    .unwrap();
+    hub.scheduling = false;
+    let restore = "!rumi executor restore dws";
+    hub.on_client("smc", room_ask("restore-denied", restore));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(error.contains("rumi_executor/configure"), "{error}");
+    std::fs::write(
+        &policy,
         r#"{"permissions":{"session":{"allow":["rumi_task","rumi_executor","rumi_executor/configure"]},"task":{"allow":[]}}}"#,
     )
     .unwrap();
-    let owner = Grants {
-        workspace_owner: true,
-        can_edit: false,
-    };
-    let configure = r#"!rumi executor {"action":"create","id":"fixture","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#;
-    let route = direct(configure).unwrap();
-    assert!(route
-        .run(&hub.data, Scope::Room, "smc", None, owner, &hub.data)
-        .await
-        .is_err());
-    assert!(route
-        .run(
-            &hub.data,
-            Scope::Dm,
-            "smc",
-            None,
-            Grants::default(),
-            &hub.data
-        )
-        .await
-        .is_err());
-    hub.editor = Some("smc".into());
-    hub.scheduling = false;
-    hub.on_client("smc", room_ask("executor-create", configure));
-    let (phase, registered) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Done, "{registered}");
+    hub.on_client("guest", room_ask("restore-guest", restore));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(error.contains("工作空间主人"), "{error}");
+    hub.on_client("smc", room_ask("test-archived", "!rumi executor test dws"));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(error.contains("已归档"), "{error}");
+    for (id, command, expected) in [
+        (
+            "executor-files",
+            "!rumi executor files dws",
+            json!({"entries":{"executor.json":"file"}}),
+        ),
+        (
+            "executor-config-before",
+            "!rumi executor config dws",
+            json!({"runtime":{"kind":"external"}}),
+        ),
+        (
+            "executor-restore",
+            restore,
+            json!({"id":"dws","archived":false,"description":"原有执行器"}),
+        ),
+        (
+            "executor-configure",
+            r#"!rumi executor configure dws {"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#,
+            json!({"runtime":{"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}}),
+        ),
+        (
+            "executor-test",
+            "!rumi executor test dws",
+            json!({"check":"probe","executed":true,"result":"ready"}),
+        ),
+    ] {
+        hub.on_client("smc", room_ask(id, command));
+        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+        assert_eq!(phase, Phase::Done, "{command}: {reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&reply[key], value, "{command}: {reply}");
+        }
+    }
     assert!(hub.room.is_empty(), "executor commands are private");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&registered).unwrap()["backend"],
-        "process"
-    );
-    assert!(route
-        .run(&hub.data, Scope::Dm, "smc", None, owner, &hub.data)
-        .await
-        .is_err());
-    let test = executor::owner_session(&hub.data, json!({"action":"test","id":"fixture"}), "smc")
-        .await
-        .unwrap();
-    assert_eq!(test["result"], "ready");
-    executor::owner_session(
-        &hub.data,
-        json!({"action":"update","id":"fixture","duty":"fixture duty"}),
-        "smc",
-    )
-    .await
-    .unwrap();
     let request = |text: &str| TaskToolRequest::Create {
         text: text.into(),
-        runner: "fixture".into(),
+        runner: "dws".into(),
         to: None,
         priority: 0,
         resources: vec![],
@@ -2998,7 +3014,7 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
             if voice == "worker-alpha" && duty == "本地执行职责"
     ));
     inner
-        .continue_task("smc", id, "请把这张卡交给worker-beta来做")
+        .continue_task("smc", id, "/reassign worker-beta")
         .unwrap();
     assert_eq!(task::load(&inner.data, id).unwrap().runner, "worker-beta");
     assert_eq!(job_host(inner.jobs.values().next().unwrap()), HUB_CHAT_HOST);
@@ -3029,7 +3045,7 @@ fn dispatch_recognizes_linked_devices_without_seats() {
     let result = create(&mut inner, "检查固定设备上的样本", None);
     let id = result["task_id"].as_str().unwrap();
     inner
-        .continue_task("smc", id, &format!("把这张卡交给{target}"))
+        .continue_task("smc", id, &format!("/reassign {target}"))
         .unwrap();
     let job = inner.jobs.values().next().unwrap();
     assert_eq!(job.runner, target);
@@ -3100,21 +3116,19 @@ fn retired_review_queue_is_not_replayed_or_projected_over_delivery() {
 }
 
 #[test]
-fn retired_text_handoff_requires_reassign_and_note_reaches_new_runner() {
+fn plain_handoff_text_does_not_reassign_and_explicit_note_reaches_new_runner() {
     use crate::ledger::task;
     let mut inner = scratch_inner("retired-handoff");
     let created = create(&mut inner, "交接样本", None);
     let id = created["task_id"].as_str().unwrap();
-    let before = task::load(&inner.data, id).unwrap();
-    assert!(inner
-        .continue_task(
-            "smc",
-            id,
-            &format!("@workerone 请接手任务 {id}：不要重复执行")
-        )
-        .unwrap_err()
-        .contains("reassign"));
+    let text = format!("@workerone 请接手任务 {id}：不要重复执行");
+    inner.continue_task("smc", id, &text).unwrap();
     assert_eq!(inner.jobs[id].runner, "rumi");
+    let before = task::load(&inner.data, id).unwrap();
+    assert!(before
+        .requirement_updates
+        .iter()
+        .any(|update| update.text == text));
     inner
         .clients
         .insert("workerone".into(), super::super::outbox::Outbox::new());
@@ -3155,7 +3169,7 @@ fn card_reassign_command_never_creates_an_original_runner_continuation() {
     inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
     assert_eq!(
         inner
-            .continue_task("smc", id, "你应该把这个卡，交给workerone来做")
+            .continue_task("smc", id, "/reassign workerone")
             .unwrap_err(),
         "请先停止任务再改派"
     );
@@ -3169,7 +3183,7 @@ fn card_reassign_command_never_creates_an_original_runner_continuation() {
 
     inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Error, STOPPED.into(), None);
     assert!(inner
-        .continue_task("smc", id, "你应该把这个卡，交给workerone来做")
+        .continue_task("smc", id, "/reassign workerone")
         .unwrap()
         .contains("未启动原执行的续跑轮"));
     assert_eq!(inner.jobs.len(), 1);
@@ -3573,7 +3587,7 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
             .unwrap();
         std::fs::write(inner.data.join("llm.json"), rig_config).unwrap();
     }
-    for text in ["/verify", "补验"] {
+    for text in ["/verify", "/verify"] {
         assert!(inner
             .continue_task("smc", &id, text)
             .unwrap()
