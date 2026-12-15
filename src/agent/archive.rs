@@ -119,17 +119,15 @@ impl Rec {
         spill(&self.out_dir, &self.id, n, text)
     }
 
-    pub fn event(&self, line: &str) {
-        let event = serde_json::from_str::<serde_json::Value>(line).ok();
+    pub fn event(&self, event: &serde_json::Value) {
         let kind = event
-            .as_ref()
-            .and_then(|v| v.get("type"))
-            .and_then(|t| t.as_str())
+            .get("type")
+            .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         if kind.ends_with("_delta") {
             return;
         }
-        let spilled;
+        let line = event.to_string();
         let line = if matches!(
             kind,
             "hook.start"
@@ -139,9 +137,9 @@ impl Rec {
                 | "messages_snapshot"
         ) || kind.ends_with(".messages_snapshot")
         {
-            let head_end = floor_char(line, line.len().min(SPILL_KEEP));
-            let tail_start = floor_char(line, line.len().saturating_sub(SPILL_KEEP)).max(head_end);
-            spilled = serde_json::json!({
+            let head_end = floor_char(&line, line.len().min(SPILL_KEEP));
+            let tail_start = floor_char(&line, line.len().saturating_sub(SPILL_KEEP)).max(head_end);
+            serde_json::json!({
                 "type": kind,
                 "rumi_prompt": {
                     "sha256": crate::sha256_hex(line.as_bytes()),
@@ -150,12 +148,9 @@ impl Rec {
                     "tail": &line[tail_start..],
                 }
             })
-            .to_string();
-            spilled.as_str()
+            .to_string()
         } else if line.len() > SPILL_BYTES {
-            spilled = serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(line)})
-                .to_string();
-            spilled.as_str()
+            serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(&line)}).to_string()
         } else {
             line
         };
@@ -167,7 +162,7 @@ impl Rec {
         }
         let _ = w.write_all(line.as_bytes());
         let _ = w.write_all(b"\n");
-        relayed.push_str(line);
+        relayed.push_str(&line);
         relayed.push('\n');
         if self.n.fetch_add(1, Ordering::Relaxed) % 32 == 31 {
             let _ = w.flush();
@@ -1121,6 +1116,38 @@ mod tests {
         );
         assert_eq!(turn_log_dir(rec.turn_path()), Some(dir.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoded_events_keep_archive_shape_and_skip_stream_deltas() {
+        let dir = temp_dir("decoded-events");
+        let rec = open_turn(&dir, "probe", "tester", "hi").unwrap();
+        let path = rec.turn_path().to_path_buf();
+        rec.event(&serde_json::json!({
+            "type": "assistant.message_delta", "data": {"deltaContent": "not-archived"}
+        }));
+        let message = serde_json::json!({"type": "assistant.message", "data": {"content": "结果"}});
+        rec.event(&message);
+        let prompt = serde_json::json!({"type": "user.message", "data": {"content": "输入"}});
+        rec.event(&prompt);
+        drop(rec);
+
+        let archive = std::fs::read_to_string(path).unwrap();
+        let mut events = archive.split_once("\n--- events\n").unwrap().1.lines();
+        assert_eq!(events.next(), Some(message.to_string().as_str()));
+        let summary: serde_json::Value = serde_json::from_str(events.next().unwrap()).unwrap();
+        let encoded = prompt.to_string();
+        assert_eq!(
+            summary,
+            serde_json::json!({"type": "user.message", "rumi_prompt": {
+                "sha256": crate::sha256_hex(encoded.as_bytes()),
+                "bytes": encoded.len(),
+                "head": encoded,
+                "tail": ""
+            }})
+        );
+        assert!(!archive.contains("not-archived"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 目录或 `log/t` 不存在：直接 Ok，不报错也不建空目录。

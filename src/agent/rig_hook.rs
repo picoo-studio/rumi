@@ -89,7 +89,7 @@ impl ObservabilityHook {
         let Some(rec) = &self.rec else {
             return;
         };
-        rec.event(&payload.to_string());
+        rec.event(&payload);
     }
 
     fn log_section(&self, name: &str, payload: &Value) {

@@ -2355,7 +2355,7 @@ impl Engine {
                     Err(_) => {
                         while let Ok(event) = events.try_recv() {
                             if let Some(rec) = rec {
-                                rec.event(&event.to_string());
+                                rec.event(&event);
                             }
                             clock.observe(&event);
                             let mut out = Vec::new();
@@ -2484,7 +2484,7 @@ impl Engine {
                         };
                         let kind = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
                         if let Some(rec) = &opts.rec {
-                            rec.event(&ev.to_string());
+                            rec.event(&ev);
                         }
                         clock.observe(&ev);
                         if matches!(kind, "tool.execution_start" | "tool.execution_complete" | "external_tool.requested") {
@@ -2517,7 +2517,7 @@ impl Engine {
         self.rpc.events.lock().unwrap().remove(&sid);
         while let Ok(event) = events.try_recv() {
             if let Some(rec) = &opts.rec {
-                rec.event(&event.to_string());
+                rec.event(&event);
             }
             clock.observe(&event);
             feed(&mut acc, &event, &mut Vec::new());

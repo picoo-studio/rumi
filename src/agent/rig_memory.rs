@@ -797,7 +797,7 @@ pub(crate) fn log_memory(
         "elapsed_ms": prepared.elapsed_ms,
         "overflow_retry": overflow_retry,
     });
-    rec.event(&body.to_string());
+    rec.event(&body);
 }
 
 #[cfg(test)]
