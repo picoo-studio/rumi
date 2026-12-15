@@ -265,8 +265,18 @@ async fn execute_session_action(
     .await
     .map_err(|_| "会话直达超时；先核对原会话，勿重发")?
     .map_err(|_| "会话直达回执读取失败；先核对原会话，勿重发")?;
-    if !status.success() || body.len() > 1024 * 1024 {
+    if body.len() > 1024 * 1024 {
         return Err("会话直达未取得成功回执；先核对原会话，勿重发".into());
+    }
+    if !status.success() {
+        let error = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        return Err(error
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| crate::security::log_redaction::tool_log(&crate::clip_head(text, 500)))
+            .unwrap_or_else(|| "会话直达未取得成功回执；先核对原会话，勿重发".into()));
     }
     let receipt: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&body).map_err(|_| "会话直达回执无效；先核对原会话，勿重发")?;

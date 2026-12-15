@@ -63,6 +63,8 @@ struct Manifest {
     process: Option<Process>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     session_commands: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_only: Option<bool>,
     #[serde(skip_serializing_if = "String::is_empty")]
     session_reply_prefix: String,
     local: bool,
@@ -72,6 +74,11 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn is_session_only(&self) -> bool {
+        self.session_only
+            .unwrap_or(!self.session_commands.is_empty())
+    }
+
     fn inherits_mcp(&self) -> bool {
         self.inherit_mcp
             .unwrap_or(matches!(self.command, Some(HeadlessCommand::Program(_))))
@@ -88,6 +95,7 @@ pub(crate) struct Identity {
     rules_scope: String,
     local: bool,
     archived: bool,
+    session_only: bool,
     backend: &'static str,
     operations: Vec<String>,
 }
@@ -95,7 +103,8 @@ pub(crate) struct Identity {
 impl From<Manifest> for Identity {
     fn from(entry: Manifest) -> Self {
         let usage = usage_hint(&entry.usage);
-        let backend = if !entry.session_commands.is_empty() {
+        let session_only = entry.is_session_only();
+        let backend = if session_only {
             "session"
         } else if entry.local {
             if entry.command.is_some() {
@@ -118,6 +127,7 @@ impl From<Manifest> for Identity {
             rules_scope: entry.rules_scope,
             local: entry.local,
             archived: entry.archived,
+            session_only,
             backend,
             operations: entry
                 .process
@@ -195,9 +205,7 @@ pub(crate) fn read_usage(data: &Path, runner: &str) -> Option<String> {
 
 pub(crate) fn require_task_executor(data: &Path, runner: &str) -> Result<(), String> {
     let id = crate::prompts::duty::executor_name(false, "", runner);
-    if safe_id(&id)
-        && read_manifest(data, &id)?.is_some_and(|entry| !entry.session_commands.is_empty())
-    {
+    if safe_id(&id) && read_manifest(data, &id)?.is_some_and(|entry| entry.is_session_only()) {
         return Err(format!("执行器 {id} 仅用于会话直达；未建卡或派单"));
     }
     Ok(())
@@ -669,6 +677,36 @@ fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn task_guard_preserves_legacy_session_commands_and_allows_explicit_mixed_mode() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-executor-mode-{}", rumi_core::protocol::nid()));
+        for (id, session_only, commands, expected_backend) in [
+            ("legacy", None, true, "session"),
+            ("mixed", Some(false), true, "headless"),
+            ("mcp-only", Some(true), false, "session"),
+        ] {
+            let mut manifest = json!({"id": id, "local": true, "command": ["fixture"]});
+            if let Some(value) = session_only {
+                manifest["session_only"] = json!(value);
+            }
+            if commands {
+                manifest["session_commands"] = json!({"sample": ["/usr/bin/true"]});
+            }
+            let dir = directory(&data, id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("executor.json"), manifest.to_string()).unwrap();
+
+            let row = Identity::from(read_manifest(&data, id).unwrap().unwrap());
+            assert_eq!(row.backend, expected_backend, "{id}");
+            assert_eq!(
+                require_task_executor(&data, id).is_err(),
+                expected_backend == "session"
+            );
+        }
+        fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn list_uses_registered_identity_without_connection_state() {
