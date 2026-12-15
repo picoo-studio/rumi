@@ -1,6 +1,7 @@
 //! Rig 循环的可观测性：房间步骤和轮次日志。
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,8 +35,14 @@ struct Pending {
 }
 
 enum PendingKind {
-    Completion { turn: usize, input_bytes: usize },
-    Tool { turn: usize, arg_bytes: usize },
+    Completion {
+        turn: usize,
+        input_bytes: Option<usize>,
+    },
+    Tool {
+        turn: usize,
+        arg_bytes: usize,
+    },
 }
 
 #[derive(Default)]
@@ -111,28 +118,30 @@ impl AgentHook for ObservabilityHook {
             }
             *batch = HandoffBatch::default();
         }
-        let prompt_bytes = encoded_len(&event.prompt);
-        let history_bytes: usize = event
-            .history
-            .iter()
-            .map(|message| encoded_len(message))
-            .sum();
-        self.log_event(json!({
-            "type": "rig.completion",
-            "phase": "prepare",
-            "turn": event.turn,
-            "history_messages": event.history.len(),
-            "prompt_bytes": prompt_bytes,
-            "history_bytes": history_bytes,
-            "input_bytes": prompt_bytes.saturating_add(history_bytes),
-        }));
+        if self.rec.is_some() {
+            let prompt_bytes = encoded_len(&event.prompt);
+            let history_bytes: usize = event
+                .history
+                .iter()
+                .map(|message| encoded_len(message))
+                .sum();
+            self.log_event(json!({
+                "type": "rig.completion",
+                "phase": "prepare",
+                "turn": event.turn,
+                "history_messages": event.history.len(),
+                "prompt_bytes": prompt_bytes,
+                "history_bytes": history_bytes,
+                "input_bytes": prompt_bytes.saturating_add(history_bytes),
+            }));
+        }
         CompletionCallAction::Continue
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         match event.kind {
             EffectKind::Completion { request, .. } => {
-                let input_bytes = encoded_len(request);
+                let input_bytes = self.rec.as_ref().map(|_| encoded_len(request));
                 self.pending.lock().unwrap().insert(
                     event.id.as_u64(),
                     Pending {
@@ -143,12 +152,14 @@ impl AgentHook for ObservabilityHook {
                         },
                     },
                 );
-                self.log_event(json!({
-                    "type": "rig.completion",
-                    "phase": "start",
-                    "turn": event.turn,
-                    "input_bytes": input_bytes,
-                }));
+                if let Some(input_bytes) = input_bytes {
+                    self.log_event(json!({
+                        "type": "rig.completion",
+                        "phase": "start",
+                        "turn": event.turn,
+                        "input_bytes": input_bytes,
+                    }));
+                }
                 self.emit(Ev::Status(completion_status_text(event.turn)))
                     .await;
                 self.emit(Ev::Execution(ExecutionState::Running)).await;
@@ -327,7 +338,7 @@ impl AgentHook for ObservabilityHook {
             }
             EffectKind::Completion { .. } => {
                 let input_bytes = pending.as_ref().and_then(|pending| match pending.kind {
-                    PendingKind::Completion { input_bytes, .. } => Some(input_bytes),
+                    PendingKind::Completion { input_bytes, .. } => input_bytes,
                     _ => None,
                 });
                 let turn = pending
@@ -388,10 +399,27 @@ impl AgentHook for ObservabilityHook {
     }
 }
 
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .unwrap_or(0)
+    let mut count = ByteCount::default();
+    if serde_json::to_writer(&mut count, value).is_err() {
+        crate::log_err_here("无法计算 Rig 轮次日志的 JSON 字节数");
+        return 0;
+    }
+    count.0
 }
 
 fn review_receipt(name: &str, args: &str, output: &str) -> Option<ReviewReceipt> {
@@ -726,6 +754,20 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rig_diagnostics_count_encoded_history_bytes_instead_of_text_bytes() {
+        use rig_core::message::Message;
+
+        let history = [
+            Message::user("追问\n\"订单\"\u{0001}"),
+            Message::user(format!("{}🙂", "a\\b".repeat(4096))),
+        ];
+        assert_eq!(
+            encoded_len(&history),
+            serde_json::to_vec(&history).unwrap().len()
+        );
+    }
 
     #[test]
     fn a_directory_tree_is_not_search_evidence_for_receipt_review() {
