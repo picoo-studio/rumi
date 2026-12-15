@@ -392,10 +392,14 @@ const IMAGE_TOKENS: u64 = 1_200;
 /// 默认算法只算 250。低估会让 128K 窗口的会话在估算 30K 时就以为还有余量，
 /// 压缩几乎永不触发，历史一路涨到超窗。
 pub(super) fn text_tokens(text: &str) -> u64 {
+    text_tokens_and_chars(text).0
+}
+
+pub(super) fn text_tokens_and_chars(text: &str) -> (u64, usize) {
     if text.is_ascii() {
-        return (text.len() as u64).div_ceil(4);
+        return ((text.len() as u64).div_ceil(4), text.len());
     }
-    let (mut wide, mut narrow) = (0u64, 0u64);
+    let (mut wide, mut narrow) = (0usize, 0usize);
     for ch in text.chars() {
         if is_wide(ch) {
             wide += 1;
@@ -403,7 +407,10 @@ pub(super) fn text_tokens(text: &str) -> u64 {
             narrow += 1;
         }
     }
-    wide.saturating_add(narrow.div_ceil(4))
+    (
+        (wide as u64).saturating_add((narrow as u64).div_ceil(4)),
+        wide + narrow,
+    )
 }
 
 fn is_wide(ch: char) -> bool {
@@ -796,6 +803,12 @@ pub(crate) fn log_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_budget_counts_unicode_characters_without_changing_token_weights() {
+        assert_eq!(text_tokens_and_chars(r#"{"v":"abc"}"#), (3, 11));
+        assert_eq!(text_tokens_and_chars("汉・𠀀🙂ab\\\""), (5, 8));
+    }
 
     #[test]
     fn follow_up_replay_preserves_history_and_checkpoint_boundary() {

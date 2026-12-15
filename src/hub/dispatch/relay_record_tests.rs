@@ -474,8 +474,18 @@ async fn verify_room_mention_transport(rig: bool) {
         .to_string(),
     )
     .unwrap();
-    hub.mcp_configs
-        .insert("smc".into(), "invalid client config".into());
+    let mcp_config = json!({"mcpServers":{
+        "reviewer":{"disabled":true}, "other":{"disabled":true}
+    }})
+    .to_string();
+    hub.sync_mcp_config("smc", Some(mcp_config.clone()));
+    let stored = std::fs::read(hub.data.join("mcp-configs.json")).unwrap();
+    let stored: HashMap<String, String> = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["smc"], mcp_config);
+    assert_eq!(
+        super::super::load_mcp_configs(&hub.data)["smc"].raw(),
+        mcp_config
+    );
     std::fs::write(hub.data.join("permissions.json"), r#"{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}"#).unwrap();
     assert!(matches!(
         hub.presence(), ServerMsg::Presence { agents, .. }
@@ -493,7 +503,7 @@ async fn verify_room_mention_transport(rig: bool) {
     let policy = crate::security::perm::load(Some(&hub.data), crate::security::perm::Lane::Session);
     let loaded = crate::agent::rig_rmcp::load(
         Some(&hub.data),
-        hub.mcp_configs.get("smc").map(String::as_str),
+        hub.mcp_configs.get("smc").map(|config| config.raw()),
         &policy,
         crate::security::perm::Lane::Session,
     )
@@ -554,6 +564,13 @@ async fn verify_room_mention_transport(rig: bool) {
             4,
             None,
         ),
+        (
+            "chat-v1-test-epoch-mcp-only",
+            "list1",
+            "list_sessions",
+            1,
+            None,
+        ),
     ] {
         if page == 2 {
             let first = "chat-v1-test-epoch-read-1";
@@ -604,7 +621,11 @@ async fn verify_room_mention_transport(rig: bool) {
                 hub.room.push_back(chatter);
             }
         }
-        let target = if page == 4 { "other" } else { "reviewer" };
+        let target = if id == "chat-v1-test-epoch-mcp-only" {
+            "other"
+        } else {
+            "reviewer"
+        };
         hub.on_client("smc", room_ask(id, &format!("@{target} {text}")));
         let (request, reply) =
             tokio::time::timeout(std::time::Duration::from_secs(8), calls.recv())
@@ -621,6 +642,9 @@ async fn verify_room_mention_transport(rig: bool) {
             assert!(input["duty"].is_null());
         }
         assert_eq!(input["message"], text);
+        if id == "chat-v1-test-epoch-read-1" {
+            assert!(input["previous_exchange"].is_null());
+        }
         if page == 2 {
             assert_eq!(input["previous_exchange"]["question"], "@reviewer list1");
             assert!(input["previous_exchange"]["answer"]
@@ -646,6 +670,17 @@ async fn verify_room_mention_transport(rig: bool) {
         );
         let mut decision = json!({"kind":"read","tool":tool,"arguments":{"page":page}});
         if page == 4 {
+            let previous = &input["previous_exchange"];
+            assert_eq!(previous["question"], "@reviewer 第三页");
+            assert!(previous["answer"]
+                .as_str()
+                .unwrap()
+                .starts_with("完整回复已保存"));
+            let recent = input["recent_room"].as_array().unwrap();
+            assert_eq!(recent.len(), 6);
+            assert!(recent.iter().all(|line| {
+                line["text"] != previous["question"] && line["text"] != previous["answer"]
+            }));
             decision["table"] = json!({"rows":"records","title":"会话清单","columns":[
                 {"key":"title","label":"标题"},{"key":"status","label":"状态"},{"key":"id","label":"会话 ID"}
             ]});
@@ -4948,6 +4983,18 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
                 },
             )
             .expect("queued chat");
+        if answer == snapshot {
+            assert!(inner
+                .transcript(Scope::Room, "smc", RUMI)
+                .iter()
+                .any(|line| line.text == with_receipts));
+            let (_, Some(ServerMsg::Job { transcript, .. })) =
+                inner.job_request(&id).unwrap().unwrap()
+            else {
+                panic!("missing local chat request");
+            };
+            assert!(transcript.is_empty());
+        }
         let job = inner.jobs.get_mut(&id).unwrap();
         job.host = HUB_CHAT_HOST.into();
         job.life = Life::Inflight;

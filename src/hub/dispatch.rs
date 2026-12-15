@@ -1642,15 +1642,12 @@ impl Inner {
         let mut changed = false;
         if let Some(config) = config {
             let valid = config.len() <= 1024 * 1024
-                && serde_json::from_str::<serde_json::Value>(&config)
-                    .ok()
-                    .and_then(|value| value.as_object().cloned())
-                    .is_some_and(|object| {
-                        object
-                            .get("mcpServers")
-                            .or_else(|| object.get("servers"))
-                            .is_some_and(serde_json::Value::is_object)
-                    });
+                && serde_json::from_str::<serde_json::Value>(&config).is_ok_and(|object| {
+                    object
+                        .get("mcpServers")
+                        .or_else(|| object.get("servers"))
+                        .is_some_and(serde_json::Value::is_object)
+                });
             if !valid {
                 self.send_to(
                     name,
@@ -1660,7 +1657,8 @@ impl Inner {
                 );
                 return;
             }
-            self.mcp_configs.insert(person.clone(), config);
+            self.mcp_configs
+                .insert(person.clone(), Arc::new(McpConfigSnapshot::new(config)));
             changed = true;
         } else if self.mcp_configs.remove(&person).is_some() {
             changed = true;
@@ -1677,7 +1675,10 @@ impl Inner {
                 return;
             }
         }
-        let config = self.mcp_configs.get(&person).cloned();
+        let config = self
+            .mcp_configs
+            .get(&person)
+            .map(|config| config.raw().to_owned());
         self.send_to(name, &ServerMsg::McpConfig { config });
     }
 

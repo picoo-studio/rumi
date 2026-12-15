@@ -81,19 +81,21 @@ impl JobReq {
         else {
             return None;
         };
-        let context_state = transcript
-            .iter()
-            .find(|line| line.from == crate::ledger::context::STATE_FROM)
-            .map(|line| Arc::new(serde_json::from_str(&line.text)));
-        let continue_request = transcript
-            .iter()
-            .find(|line| line.from == crate::task_ops::CONTINUE_FROM)
-            .map(|line| {
-                ContinueRequest::decode(&line.text)?.ok_or_else(|| "缺少 Hub 续跑请求".to_string())
-            });
-        transcript.retain(|line| {
-            line.from != crate::ledger::context::STATE_FROM
-                && line.from != crate::task_ops::CONTINUE_FROM
+        let mut context_state = None;
+        let mut continue_request = None;
+        transcript.retain(|line| match line.from.as_str() {
+            crate::ledger::context::STATE_FROM => {
+                context_state.get_or_insert_with(|| Arc::new(serde_json::from_str(&line.text)));
+                false
+            }
+            crate::task_ops::CONTINUE_FROM => {
+                continue_request.get_or_insert_with(|| {
+                    ContinueRequest::decode(&line.text)?
+                        .ok_or_else(|| "缺少 Hub 续跑请求".to_string())
+                });
+                false
+            }
+            _ => true,
         });
         Some(Self {
             job_id,
@@ -458,11 +460,23 @@ mod tests {
     #[tokio::test]
     async fn invalid_hub_continuation_stops_instead_of_starting_a_new_turn() {
         let marker = crate::task_ops::CONTINUE_FROM;
+        let later = ContinueRequest {
+            task_id: "card-1".into(),
+            kind: "llm".into(),
+            session_id: String::new(),
+            open: String::new(),
+            text: "后来一条续跑请求".into(),
+            previous: String::new(),
+        }
+        .encode();
         for (payload, expected) in [
             ("not a continuation", "缺少 Hub 续跑请求"),
             (crate::task_ops::CONTINUE_PREFIX, "手动继续请求损坏"),
         ] {
-            let job = job("fixture", json!([{"from": marker, "text": payload}]));
+            let job = job(
+                "fixture",
+                json!([{"from": marker, "text": payload}, {"from": marker, "text": later}]),
+            );
             let (net, mut events) = mpsc::channel(2);
             let (_stop, cancel) = watch::channel(false);
             let unused = std::path::Path::new("unused");

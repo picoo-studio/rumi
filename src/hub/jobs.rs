@@ -3810,9 +3810,13 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
-        let mcp_config = (!job.chat)
-            .then(|| self.mcp_configs.get(&asker).cloned())
-            .flatten();
+        let mcp_config = if job.chat {
+            None
+        } else {
+            self.mcp_configs
+                .get(&asker)
+                .map(|config| config.raw().to_owned())
+        };
         let runner_device = self
             .seats
             .get(&host)
@@ -3839,28 +3843,17 @@ impl Inner {
         let task =
             job.managed || job.cron_only() || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
-        // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。后台 lane 的 job
-        // （定时、任务执行、agent 派发）一律不带：它的上下文由派发文本自带。
-        let background = !chat && !foreground;
-        let mut transcript = if background {
-            Vec::new()
-        } else {
+        // 只给前台执行器带最近聊天；Hub 会话读自己的归档，后台任务读任务线。
+        let mut transcript = if foreground && !chat {
             self.transcript(scope, &asker, &runner)
+        } else {
+            Vec::new()
         };
         if scope == Scope::Room
             && !chat
             && !(host == HUB_CHAT_HOST && self.uses_external_executor(&runner))
         {
-            let rows = crate::ledger::query(
-                &self.data,
-                &crate::ledger::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            );
-            let owner = crate::ledger::root(&rows, id)
-                .map(|row| row.from.as_str())
-                .unwrap_or(&asker);
+            let owner = crate::ledger::job_root_sender(&self.data, id);
             let agents: Vec<_> = self
                 .backend_rows()
                 .into_iter()
@@ -3878,7 +3871,7 @@ impl Inner {
             transcript.push(Line {
                 from: crate::hub::TASK_FROM.into(),
                 text: serde_json::json!({
-                    "request_id": id, "from": owner,
+                    "request_id": id, "from": owner.as_deref().unwrap_or(&asker),
                     "related_task": job.parent, "goal": job.goal,
                     "agents": agents,
                 })
