@@ -415,8 +415,8 @@ async fn verify_room_mention_transport(rig: bool) {
     let table_result = || {
         json!({
             "page": 4, "total": 32, "records": [
-                {"title":"订单|桌台\n下一行","status":"IDLE","id":"SES_123"},
-                {"status":"RUNNING","id":"SES_456"}
+                {"title":"订单|桌台\n下一行","status":"IDLE","id":"REF_123"},
+                {"status":"RUNNING","id":"REF_456"}
             ],
         })
     };
@@ -954,8 +954,8 @@ async fn verify_room_mention_transport(rig: bool) {
             let result_id = if page == 4 {
                 assert!(text.starts_with("**会话清单 · 第 4 页 · 本页 2 条 · 共 32 条**"));
                 assert!(text.contains("| 标题 | 状态 | 会话 ID |"));
-                assert!(text.contains("| 订单\\|桌台 下一行 | IDLE | SES\\_123 |"));
-                assert!(text.ends_with("| — | RUNNING | SES\\_456 |"));
+                assert!(text.contains("| 订单\\|桌台 下一行 | IDLE | REF\\_123 |"));
+                assert!(text.ends_with("| — | RUNNING | REF\\_456 |"));
                 assert!(!text.contains("\"records\""));
                 let expected = table_result().to_string();
                 std::fs::read_dir(hub.data.join("log/room-results"))
@@ -1722,7 +1722,7 @@ fn stacked_chat_acknowledges_the_new_submission_without_reassigning_the_job() {
 fn natural_design_worker_reply_is_an_ordinary_chat_followup() {
     let mut inner = scratch_inner("workertwo-as-ordinary-chat");
     let job = active_chat(&mut inner);
-    let text = "回复 DESIGN_WORKER SES_100001：请先预览";
+    let text = "回复 DESIGN_WORKER REF_100001：请先预览";
 
     inner.on_client("smc", room_ask("workertwo-followup", text));
 

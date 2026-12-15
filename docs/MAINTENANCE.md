@@ -48,7 +48,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 ```json
 {
   "link_rules": [
-    {"match": "regex", "pattern": "SES_(\\d+)", "url_template": "custom://session/$1"}
+    {"match": "regex", "pattern": "REF_(\\d+)", "url_template": "custom://ref/$1"}
   ]
 }
 ```

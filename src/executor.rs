@@ -901,20 +901,20 @@ mod tests {
                 .unwrap();
         };
         let rule =
-            r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"custom://session/$1"}"#;
+            r#"{"match":"regex","pattern":"REF_(\\d+)","url_template":"custom://ref/$1"}"#;
         write_manifest(
             "aaa",
             2,
             &[
-                r#"{"match":"prefix","pattern":"SES_","url_template":"https://example.test/$1"}"#,
+                r#"{"match":"prefix","pattern":"REF_","url_template":"https://example.test/$1"}"#,
                 rule,
-                r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"javascript:$1"}"#,
+                r#"{"match":"regex","pattern":"REF_(\\d+)","url_template":"javascript:$1"}"#,
             ],
         );
         write_manifest(
             "zzz",
             1,
-            &[r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"custom://older/$1"}"#],
+            &[r#"{"match":"regex","pattern":"REF_(\\d+)","url_template":"custom://older/$1"}"#],
         );
         let resolver = load_link_resolver(&data);
         write_manifest("aaa", 3, &[]);
@@ -922,12 +922,12 @@ mod tests {
         fs::remove_dir_all(&data).unwrap();
         assert!(log.contains("aaa 的 link_rules[2]"));
 
-        let markdown = DisplayMarkdown::new("历史：SES_123， [会话](SES_456)");
+        let markdown = DisplayMarkdown::new("历史：REF_123， [会话](REF_456)");
         let links: Vec<_> = markdown
             .events()
             .filter_map(|event| match event {
                 Event::Text(text) => text
-                    .find("SES_")
+                    .find("REF_")
                     .and_then(|at| resolver.rule_at(&text, at))
                     .map(|(_, link)| link),
                 Event::Start(Tag::Link { dest_url, .. }) => resolver.dest(&dest_url),
@@ -936,7 +936,7 @@ mod tests {
             .collect();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].kind, LinkKind::External);
-        assert_eq!(links[0].target, "custom://session/123");
-        assert_eq!(links[1].target, "custom://session/456");
+        assert_eq!(links[0].target, "custom://ref/123");
+        assert_eq!(links[1].target, "custom://ref/456");
     }
 }

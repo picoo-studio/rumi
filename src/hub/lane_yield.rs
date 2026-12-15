@@ -43,7 +43,7 @@ pub(crate) fn landed_facts(lines: &[String]) -> Vec<String> {
 fn has_landing(line: &str) -> bool {
     line.split_whitespace().any(|raw| {
         // 括号后面多是附注（会话标题、备注），落点只认括号前那一段：
-        // `SES_2129490995644076032（自助餐卡点）` 的落点是会话号本身。
+        // `REF_123（某条附注）` 的落点是编号本身。
         let raw = raw
             .split(['（', '(', '【', '「', '《'])
             .next()
