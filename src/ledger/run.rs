@@ -203,6 +203,16 @@ pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord>
     find_root(id, |id| rows.iter().find(|row| row.id == id), None)
 }
 
+pub(crate) fn job_root_sender(data: &Path, id: &str) -> Option<String> {
+    if let Some(Some(sender)) = super::cache::read_rows(data, |rows| {
+        find_root(id, |id| rows.get(id), None).map(|row| row.from.clone())
+    }) {
+        return Some(sender);
+    }
+    // A chain with a missing archive row can still have a snapshot-only root.
+    root(&load_all(data), id).map(|row| row.from.clone())
+}
+
 fn find_root<'a>(
     id: &str,
     lookup: impl Fn(&str) -> Option<&'a JobRecord>,
@@ -767,6 +777,44 @@ mod tests {
         assert_eq!(disk.result, body);
         assert_eq!((live.task, live.result), (disk.task, disk.result));
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn job_root_sender_preserves_cached_and_snapshot_lineage() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-job-sender-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&data).unwrap();
+        crate::ledger::enable_cache(&data);
+        super::super::task::save(
+            &data,
+            &super::super::task::TaskRecord {
+                id: "card".into(),
+                scope: "room".into(),
+                source: super::super::task::TaskSource {
+                    from: "card-owner".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (id, from, parent, scope) in [
+            ("root", "original", "", "room"),
+            ("first", "delegate", "root", "room"),
+            ("second", "delegate", "card", "room"),
+            ("wrong-scope", "delegate", "root", "dm"),
+        ] {
+            persist_meta(
+                &data, id, from, "rumi", "queued", "", "", 1, parent, "task", scope, "",
+            );
+        }
+        let cached = job_root_sender(&data, "first");
+        let snapshot = job_root_sender(&data, "second");
+        let wrong_scope = job_root_sender(&data, "wrong-scope");
+        std::fs::remove_dir_all(&data).unwrap();
+        assert_eq!(cached.as_deref(), Some("original"));
+        assert_eq!(snapshot.as_deref(), Some("card-owner"));
+        assert_eq!(wrong_scope, None);
     }
 
     #[test]

@@ -3850,16 +3850,7 @@ impl Inner {
             && !chat
             && !(host == HUB_CHAT_HOST && self.uses_external_executor(&runner))
         {
-            let rows = crate::ledger::query(
-                &self.data,
-                &crate::ledger::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            );
-            let owner = crate::ledger::root(&rows, id)
-                .map(|row| row.from.as_str())
-                .unwrap_or(&asker);
+            let owner = crate::ledger::job_root_sender(&self.data, id);
             let agents: Vec<_> = self
                 .backend_rows()
                 .into_iter()
@@ -3877,7 +3868,7 @@ impl Inner {
             transcript.push(Line {
                 from: crate::hub::TASK_FROM.into(),
                 text: serde_json::json!({
-                    "request_id": id, "from": owner,
+                    "request_id": id, "from": owner.as_deref().unwrap_or(&asker),
                     "related_task": job.parent, "goal": job.goal,
                     "agents": agents,
                 })
