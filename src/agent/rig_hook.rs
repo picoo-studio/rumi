@@ -1,8 +1,9 @@
 //! Rig 循环的可观测性：房间步骤和轮次日志。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use rig_agent::agent::{
@@ -231,10 +232,22 @@ impl AgentHook for ObservabilityHook {
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
                 let output = event.tool_result().map(|result| result.output());
-                let raw = tool_output_text(event);
+                let rendered = OnceLock::new();
+                let raw = || {
+                    rendered
+                        .get_or_init(|| {
+                            let error = event
+                                .outcome
+                                .as_ref()
+                                .err()
+                                .map(|report| report.message.as_str());
+                            tool_output_text(output, error)
+                        })
+                        .as_ref()
+                };
                 if let Some(handoff) = &self.handoff {
                     let candidate = (!failed && super::tools::task::is_task_tool(name))
-                        .then(|| super::tools::task::handoff_candidate(args, &raw))
+                        .then(|| super::tools::task::handoff_candidate(args, raw()))
                         .flatten();
                     let mut batch = handoff.lock().unwrap();
                     match candidate {
@@ -245,42 +258,42 @@ impl AgentHook for ObservabilityHook {
                         None => batch.require_reply(),
                     }
                 }
-                let original_bytes = raw.len();
-                let images = output.map(image_log).unwrap_or_default();
-
-                let mut entry = json!({
-                    "type": "rig.tool",
-                    "phase": "end",
-                    "at_ms": rumi_core::protocol::now_ms(),
-                    "turn": turn,
-                    "tool": name,
-                    "arg_bytes": arg_bytes,
-                    "output_bytes": original_bytes,
-                    "elapsed_ms": elapsed_ms,
-                    "success": !failed,
-                });
-                if !images.is_empty() {
-                    // 日志只留 media_type 与字节数，base64 不进轮次日志。
-                    entry["images"] = json!(images);
-                }
-                if failed {
-                    // 失败时留下脱敏后的报错和参数字段名（不含参数值），事后能直接定位原因。
-                    entry["error"] = json!(clip_chars(
-                        sanitize_log_text(&raw).trim(),
-                        TOOL_FAILURE_LOG_MAX_CHARS
-                    ));
-                    entry["arg_keys"] = json!(tool_arg_keys(args));
-                    let action = tool_arg_action(args);
-                    entry["sig"] = json!(crate::health::failure_sig(
-                        &name,
-                        &action,
-                        entry["error"].as_str().unwrap_or_default(),
-                    ));
-                    if !action.is_empty() {
-                        entry["action"] = json!(action);
+                if self.rec.is_some() {
+                    let mut entry = json!({
+                        "type": "rig.tool",
+                        "phase": "end",
+                        "at_ms": rumi_core::protocol::now_ms(),
+                        "turn": turn,
+                        "tool": name,
+                        "arg_bytes": arg_bytes,
+                        "output_bytes": raw().len(),
+                        "elapsed_ms": elapsed_ms,
+                        "success": !failed,
+                    });
+                    let images = output.map(image_log).unwrap_or_default();
+                    if !images.is_empty() {
+                        // 日志只留 media_type 与字节数，base64 不进轮次日志。
+                        entry["images"] = json!(images);
                     }
+                    if failed {
+                        // 失败时留下脱敏后的报错和参数字段名（不含参数值），事后能直接定位原因。
+                        entry["error"] = json!(clip_chars(
+                            sanitize_log_text(raw()).trim(),
+                            TOOL_FAILURE_LOG_MAX_CHARS
+                        ));
+                        entry["arg_keys"] = json!(tool_arg_keys(args));
+                        let action = tool_arg_action(args);
+                        entry["sig"] = json!(crate::health::failure_sig(
+                            &name,
+                            &action,
+                            entry["error"].as_str().unwrap_or_default(),
+                        ));
+                        if !action.is_empty() {
+                            entry["action"] = json!(action);
+                        }
+                    }
+                    self.log_event(entry);
                 }
-                self.log_event(entry);
 
                 let result = tool_event_result(failed, elapsed_ms);
                 let action = if name == "search"
@@ -294,7 +307,7 @@ impl AgentHook for ObservabilityHook {
                     && super::tools::task::is_task_tool(&name)
                     && tool_arg_action(args).eq_ignore_ascii_case("create")
                 {
-                    super::tools::task::created_id(&raw).map_or_else(
+                    super::tools::task::created_id(raw()).map_or_else(
                         || tool_event_target(&name, args),
                         |id| format!("create {id}"),
                     )
@@ -309,13 +322,13 @@ impl AgentHook for ObservabilityHook {
                 .await;
                 let mut rewritten = None;
                 if self.receipt_review && !failed && output.is_some() {
-                    if let Some(receipt) = review_receipt(name, args, &raw) {
+                    if let Some(receipt) = review_receipt(name, args, raw) {
                         rewritten = Some(ToolOutput::text(
-                            json!({
-                                "receipt_id": &receipt.id,
-                                "output": raw,
+                            serde_json::to_string(&ReviewOutput {
+                                output: raw(),
+                                receipt_id: &receipt.id,
                             })
-                            .to_string(),
+                            .expect("review output contains only strings"),
                         ));
                         self.emit(Ev::ReviewReceipt(receipt)).await;
                     }
@@ -422,7 +435,17 @@ fn encoded_len<T: serde::Serialize>(value: &T) -> usize {
     count.0
 }
 
-fn review_receipt(name: &str, args: &str, output: &str) -> Option<ReviewReceipt> {
+#[derive(serde::Serialize)]
+struct ReviewOutput<'a> {
+    output: &'a str,
+    receipt_id: &'a str,
+}
+
+fn review_receipt<'a>(
+    name: &str,
+    args: &str,
+    output: impl FnOnce() -> &'a str,
+) -> Option<ReviewReceipt> {
     let tool = match name {
         "read" => ReviewTool::Read,
         "search" => ReviewTool::Search,
@@ -452,18 +475,18 @@ fn review_receipt(name: &str, args: &str, output: &str) -> Option<ReviewReceipt>
             && args["pattern"]
                 .as_str()
                 .is_some_and(|pattern| !pattern.is_empty())
-            && output.trim() == "No matches.",
+            && output().trim() == "No matches.",
     })
 }
 
-fn tool_output_text(event: OutcomeEvent<'_>) -> String {
-    if let Some(result) = event.tool_result() {
-        return result.output().render();
+fn tool_output_text<'a>(output: Option<&'a ToolOutput>, error: Option<&'a str>) -> Cow<'a, str> {
+    match output {
+        Some(output) => output
+            .as_text()
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(output.render())),
+        None => Cow::Borrowed(error.unwrap_or_default()),
     }
-    if let Err(report) = event.outcome {
-        return report.message.clone();
-    }
-    String::new()
 }
 
 /// 工具返回里的图片块摘要：日志只记 media_type 与字节数，base64 不进日志。
@@ -771,7 +794,35 @@ mod tests {
 
     #[test]
     fn a_directory_tree_is_not_search_evidence_for_receipt_review() {
-        assert!(review_receipt("search", r#"{"tree":true}"#, "src/\n").is_none());
-        assert!(review_receipt("search", r#"{"pattern":"needle"}"#, "No matches.").is_some());
+        assert!(review_receipt("search", r#"{"tree":true}"#, || panic!(
+            "unused tree output"
+        ))
+        .is_none());
+        assert!(review_receipt("search", r#"{"pattern":"needle"}"#, || "No matches.").is_some());
+    }
+
+    #[test]
+    fn rig_tool_receipts_borrow_plain_text_and_preserve_structured_rendering() {
+        let text = ToolOutput::text(format!("{}尾", "界".repeat(4096)));
+        assert!(matches!(
+            tool_output_text(Some(&text), None),
+            Cow::Borrowed(body) if std::ptr::eq(body, text.as_text().unwrap())
+        ));
+
+        let blocks = ToolOutput::content(vec![
+            ToolResultContent::text("第一行\n第二行"),
+            ToolResultContent::json(json!({"title":"订单"})),
+        ])
+        .unwrap();
+        let output = tool_output_text(Some(&blocks), None);
+        assert_eq!(output, blocks.render());
+        assert_eq!(
+            serde_json::to_string(&ReviewOutput {
+                output: &output,
+                receipt_id: "fixture",
+            })
+            .unwrap(),
+            json!({"receipt_id":"fixture","output":blocks.render()}).to_string()
+        );
     }
 }
