@@ -15,6 +15,8 @@ use serde_json::Value;
 pub(crate) use duty::{executor_prompt, prompt_for, read_duty, sync_duties};
 pub(crate) use process::Process;
 
+pub(crate) const HEADLESS_TRANSPORT_ARGS: [&str; 2] = ["--headless", "--stdio"];
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Manifest {
@@ -247,24 +249,33 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
         }));
     }
     if entry.local {
-        if let Some(command) = execution_command(data, id)? {
-            let found = if command.bin.is_absolute() {
-                crate::process_util::is_executable_file(&command.bin)
+        if let Some(bin) = &entry.command {
+            validate_command(id, bin)?;
+            let found = if bin.is_absolute() {
+                crate::process_util::is_executable_file(bin)
             } else {
                 std::env::var_os("PATH").is_some_and(|path| {
                     std::env::split_paths(&path)
-                        .any(|dir| crate::process_util::is_executable_file(&dir.join(&command.bin)))
+                        .any(|dir| crate::process_util::is_executable_file(&dir.join(bin)))
                 })
             };
             if !found {
-                return Err(format!("执行器 {id} 的 headless 命令不存在或不可执行"));
+                return Err(format!(
+                    "执行器 {id} 的 headless 命令不可用：`{}` 不存在或不可执行；请检查 Hub 运行账户的 PATH 或配置绝对路径",
+                    bin.display()
+                ));
             }
+            let [headless, stdio] = HEADLESS_TRANSPORT_ARGS;
+            return Ok(serde_json::json!({
+                "id":id,"check":"configuration","executed":false,"transport_argv":[bin,headless,stdio],
+                "note":"仅检查命令文件；未启动程序，未验证登录、协议或进程状态"
+            }));
         }
     } else if entry.extra.contains_key("adapter") {
         resolve_python_adapter(data, &entry)?;
     } else {
         return Err(format!(
-            "执行器 {id} 没有可探测的本机运行方式；外部席位需另查在线状态"
+            "执行器 {id} 未配置本机运行方式；用 `!rumi executor config {id}` 查看配置。外部席位需另查在线状态"
         ));
     }
     Ok(serde_json::json!({
@@ -510,8 +521,14 @@ pub(crate) fn execution_command(
 }
 
 fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
-    if !bin.is_absolute() && bin.file_name() != Some(bin.as_os_str()) {
-        return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
+    let text = bin.as_os_str().to_string_lossy();
+    if text.chars().any(char::is_control)
+        || (!bin.is_absolute()
+            && (bin.file_name() != Some(bin.as_os_str()) || text.chars().any(char::is_whitespace)))
+    {
+        return Err(format!(
+            "执行器 {name} 的 command 格式错误：只填 PATH 裸名或绝对路径，不附加命令行参数"
+        ));
     }
     Ok(())
 }

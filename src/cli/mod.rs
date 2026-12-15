@@ -220,7 +220,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn executor_entry(args: &[String]) -> Result<(), String> {
-    use crate::agent::tools::executor::{owner_session, session_args, SESSION_USAGE};
+    use crate::agent::tools::executor::{
+        owner_session, session_args, HEADLESS_HELP, SESSION_USAGE,
+    };
     let (data, args) = if let [flag, path, rest @ ..] = args {
         if flag == "--data" {
             (Some(path.as_str()), rest)
@@ -231,7 +233,7 @@ async fn executor_entry(args: &[String]) -> Result<(), String> {
         (None, args)
     };
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("rumi {SESSION_USAGE}\n可用 rumi executor --data DIR <操作> 指定数据目录");
+        println!("rumi {SESSION_USAGE}\n可用 rumi executor --data DIR <操作> 指定数据目录\n\n{HEADLESS_HELP}");
         return Ok(());
     }
     let data = data_dir(data);

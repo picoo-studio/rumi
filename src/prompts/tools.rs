@@ -4,7 +4,8 @@ pub(crate) mod task_read {
     pub(crate) const STATUSES: &str =
         "仅 board；按账本状态筛选。未指定 query/statuses 时不列已完成和已取消的卡";
     pub(crate) const NEEDS_CONFIRMATION: &str = "仅 board；按是否有未答且未撤回的确认项筛选";
-    pub(crate) const CHANNEL: &str = "tasks 按执行器名或 owner/device/agent 筛选，省略列全部可见在途任务";
+    pub(crate) const CHANNEL: &str =
+        "tasks 按执行器名或 owner/device/agent 筛选，省略列全部可见在途任务；不查询操作系统进程";
 }
 
 pub(crate) mod note {

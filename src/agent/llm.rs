@@ -357,15 +357,11 @@ impl Opts {
 /// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
 /// `--no-remote` was removed; passing it exits the process and closes stdout.
 pub fn server_args(full: bool) -> Vec<String> {
-    let mut args = vec![
-        "--headless".into(),
-        "--stdio".into(),
-        "--no-auto-update".into(),
-        "--model".into(),
-        "auto".into(), // LLM 路由
-        "--log-level".into(),
-        "none".into(),
-    ];
+    let mut args: Vec<_> = crate::executor::HEADLESS_TRANSPORT_ARGS
+        .into_iter()
+        .chain(["--no-auto-update", "--model", "auto", "--log-level", "none"])
+        .map(str::to_owned)
+        .collect();
     if !full {
         args.extend([
             "--no-custom-instructions".into(),
@@ -2688,9 +2684,12 @@ fn rule_runtime_config() -> ChatConfig {
 
 fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
     use crate::presentation::REPLY_STYLE;
-    use crate::prompts::system::{attach_rules, for_chat_reply};
+    use crate::prompts::system::{attach_rules, for_chat_reply, PROCESS_EVIDENCE};
     let prompt = if for_chat_reply(opts.kind) {
-        std::borrow::Cow::Owned(format!("回复口径：\n{REPLY_STYLE}\n\n{}", opts.prompt))
+        std::borrow::Cow::Owned(format!(
+            "{PROCESS_EVIDENCE}\n\n回复口径：\n{REPLY_STYLE}\n\n{}",
+            opts.prompt
+        ))
     } else {
         std::borrow::Cow::Borrowed(opts.prompt.as_str())
     };
@@ -3735,6 +3734,7 @@ mod tests {
         let payload = send_params("existing", &opts, "");
         let prompt = payload["prompt"].as_str().unwrap();
         assert!(prompt.contains(crate::presentation::REPLY_STYLE));
+        assert!(prompt.contains(crate::prompts::system::PROCESS_EVIDENCE));
         assert!(prompt.ends_with("继续核对交付"));
     }
 

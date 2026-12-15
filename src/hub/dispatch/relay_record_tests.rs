@@ -794,6 +794,144 @@ async fn adapter_removed_after_enqueue_is_reported_without_running() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn registered_copilot_headless_configuration_and_test_stay_in_owner_dm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TEST: &str = "!rumi executor test copilot";
+    const PASTED: &str = "!rumi                 │  executor test copilot";
+    let mut hub = scratch_inner("copilot-headless-session");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    hub.scheduling = false;
+    let owner = Outbox::new();
+    hub.clients.insert("smc".into(), owner.clone());
+    hub.clients.insert("peer".into(), Outbox::new());
+    for (id, to, ask) in [
+        ("chat-v1-copilot-wrong-dm-target", "peer", true),
+        ("chat-v1-copilot-non-request-dm", RUMI, false),
+    ] {
+        hub.on_client(
+            "smc",
+            ClientMsg::Dm {
+                to: to.into(),
+                text: PASTED.into(),
+                ask,
+                id: id.into(),
+            },
+        );
+        assert!(hub.find_line(id).is_none());
+        assert!(owner.inner.lock().unwrap().q.iter().any(|item| matches!(
+            serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+            Ok(ServerMsg::ChatRejected { id: rejected, message })
+                if rejected == id && message.contains("私信 Rumi")
+        )));
+    }
+    let dir = hub.data.join("executors/copilot");
+    let manifest = dir.join("executor.json");
+    let registered = r#"{"id":"copilot","description":"already registered"}"#;
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&manifest, registered).unwrap();
+    let policy = hub.data.join(crate::config::CONFIG_FILE);
+    std::fs::write(
+        &policy,
+        r#"{"permissions":{"session":{"allow":["rumi_executor"]}}}"#,
+    )
+    .unwrap();
+    for (id, command) in [
+        ("copilot-test-policy-denied", TEST),
+        (
+            "copilot-configure-policy-denied",
+            r#"!rumi executor configure copilot {"kind":"headless","command":"copilot"}"#,
+        ),
+    ] {
+        hub.on_client("smc", room_ask(id, command));
+        let (phase, text) = direct_terminal(&mut hub, &mut rx).await;
+        assert_eq!(phase, Phase::Error);
+        assert!(
+            text.contains("工具未获授权: rumi_executor/configure"),
+            "{text}"
+        );
+    }
+
+    std::fs::write(
+        &policy,
+        r#"{"permissions":{"session":{"allow":["rumi_executor","rumi_executor/configure"]}}}"#,
+    )
+    .unwrap();
+    for (id, asker, text, expected) in [
+        ("copilot-guest", "guest", TEST, "工作空间主人"),
+        ("copilot-paste-guest", "guest", PASTED, "工作空间主人"),
+        ("copilot-format", "smc", "!rumi executor test", TEST),
+        ("copilot-unconfigured", "smc", TEST, "未配置本机运行方式"),
+        (
+            "copilot-argv-format",
+            "smc",
+            r#"!rumi executor configure copilot {"kind":"headless","command":"copilot --headless --stdio"}"#,
+            "command 格式错误",
+        ),
+    ] {
+        hub.on_client(asker, room_ask(id, text));
+        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+        assert_eq!(phase, Phase::Error, "{text}: {reply}");
+        assert!(reply.contains(expected), "{text}: {reply}");
+    }
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), registered);
+    hub.on_client("smc", room_ask("copilot-help", "!rumi executor help"));
+    let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Done);
+    assert!(reply.contains(TEST) && reply.contains("!rumi executor configure copilot"));
+
+    let bin = dir.join("copilot fixture");
+    let runtime = json!({"kind":"headless","command":bin,"inherit_mcp":false});
+    let configure = format!("!rumi executor configure copilot {runtime}");
+    for (id, text) in [
+        ("copilot-configure", configure.as_str()),
+        ("copilot-config", "!rumi executor config copilot"),
+    ] {
+        hub.on_client(
+            "smc",
+            ClientMsg::Dm {
+                to: RUMI.into(),
+                text: text.into(),
+                ask: true,
+                id: id.into(),
+            },
+        );
+        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+        assert_eq!(phase, Phase::Done, "{reply}");
+        let receipt: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(receipt["runtime"], runtime);
+        assert_eq!(receipt["identity"]["description"], "already registered");
+        assert_eq!(receipt["identity"]["backend"], "headless");
+    }
+    std::fs::write(&bin, "not a runnable program").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o600)).unwrap();
+    hub.on_client("smc", room_ask("copilot-unavailable", TEST));
+    let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(reply.contains("headless 命令不可用"), "{reply}");
+
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (id, text) in [("copilot-test", TEST), ("copilot-test-paste", PASTED)] {
+        hub.on_client("smc", room_ask(id, text));
+        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+        assert_eq!(phase, Phase::Done, "{reply}");
+        let receipt: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(receipt["check"], "configuration");
+        assert_eq!(receipt["executed"], false);
+        assert_eq!(
+            receipt["transport_argv"],
+            json!([bin, "--headless", "--stdio"])
+        );
+    }
+    assert!(hub.room.is_empty(), "executor commands are private");
+    assert!(hub.jobs.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[tokio::test]
 async fn executor_process_session_lifecycle_uses_task_receipts() {
     use crate::agent::tools::task::TaskToolRequest;
 

@@ -512,7 +512,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 **执行器（executor）是谁接任务；执行端（runner）是任务在哪跑。** `rumi` 是内置执行器；其他执行器有自己的 ID、职责和规则范围。建卡或改派用 `assignee` 指定执行器；只有需要绑定具体设备时才写 `owner/device/agent`。Hub 负责选运行位置；登记名单不代表执行端已在线。协议和既有卡片里的 `runner` 字段是历史命名，记录指派目标，不代表实际运行设备。
 
-外部执行器由 `{data}/executors/<id>/executor.json` 登记。需要由本机启动外部执行器时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以 Hub 的本机账户权限运行。
+外部执行器由 `{data}/executors/<id>/executor.json` 登记。选择 Python 后端时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。headless 命令和已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以 Hub 的本机账户权限运行。
 
 `rumi_executor list` 查登记名单；`create`、`update`、`archive` 须另有 `rumi_executor/manage`。工作空间主人也可在会话直接发 `!rumi executor list --all`、`!rumi executor get ID`，或 `!rumi executor <JSON 参数>`；请求和结果只给本人，不经模型。运维终端可用同样的 `rumi executor` 命令和会话权限；`--data DIR` 放在子命令前。
 
@@ -530,6 +530,10 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 主人可在同一会话 `!rumi executor files [相对目录]` 盘点整个 `executors/`（包括未登记目录），用 `!rumi executor config ID` 查看已登记实例的运行配置。目录命令只列文件名和类型，不读文件内容，不跟随符号链接。职责正文仍用 `get` / `update`。
 
 用 `!rumi executor configure copilot {"kind":"headless","command":"copilot","inherit_mcp":false}` 显式设置或切换运行方式。`kind` 可为 `turn`（本机回合）、`headless`、`python`（实例内 `adapter`，可选 `env_files` 路径映射）、`process`（含 `process` 配置）或 `external`（外部执行端）。切换时移除旧后端字段，保留身份、职责、归档状态与其它设置；只改 Python adapter 时省略 `env_files` 会保留原映射。`config` 不读取凭据文件或回显未知配置字段；不要把凭据放在命令参数里。
+
+已登记的 Copilot 不必重建。用 `!rumi executor config copilot` 查看配置，再用 `!rumi executor test copilot` 检查 Hub 能否找到可执行文件。`command` 只写程序名或绝对路径，不附加选项；Rumi 按 argv 传递 `--headless`、`--stdio` 等参数，不经 shell。测试回执的 `transport_argv` 只显示程序和传输参数，不表示 CLI 已启动、已登录或协议可用。终端复制带入的 `│`（在 `!rumi` 与 `executor` 之间）也走同样的主人私信授权。命令示例见 `!rumi executor help`。
+
+任务账本、在线席位和 `executor test` 都不能证明 Copilot 进程正在运行或已退出。普通对话没有默认的系统进程查询能力；如已安装能提供实时进程证据的只读脚本，主人可在私信显式运行 `!rumi run-read <名称>`，否则应在目标设备上核对。
 
 配置改动对之后启动的派单生效（包括仍在排队的任务）；切换后端前先清空该执行器的在途任务。
 

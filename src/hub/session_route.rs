@@ -114,13 +114,16 @@ impl Direct<'_> {
                 let args = crate::agent::tools::executor::session_args(input)?;
                 let result =
                     crate::agent::tools::executor::owner_session(data, args, asker).await?;
-                Ok(result.to_string())
+                Ok(match result {
+                    serde_json::Value::String(text) => text,
+                    value => value.to_string(),
+                })
             }
             Self::Invalid => Err("未知命令或参数格式错误。\n\n\
                  **Rumi 会话命令**\n\n\
                  - `!rumi task <任务 ID>`：查看任务\n\
                  - `!rumi run-read <名称>`：运行只读脚本\n\
-                 - `!rumi executor list`：在主人私信中管理执行器\n\
+                 - `!rumi executor help`：在主人私信中查看执行器配置和测试命令\n\
                  - ``!rumi replace `相对路径` `原文` `新文` ``：执行已授权的文本替换"
                 .into()),
         }
@@ -280,7 +283,20 @@ mod tests {
     fn quoted_commands_cannot_be_replayed_as_commands() {
         assert!(replayable_text("↩ owner：!rumi task card-123").is_none());
         assert!(replayable_text("↩ owner：!rumi replace `file` `before` `after`").is_none());
+        assert!(
+            replayable_text("↩ owner：!rumi                 │  executor test copilot").is_none()
+        );
         assert_eq!(replayable_text("↩ owner：发吧"), Some("发吧"));
+    }
+
+    #[test]
+    fn process_questions_remain_natural_language() {
+        for text in [
+            "Copilot 进程还在运行吗？",
+            "Is the Copilot CLI running on this device?",
+        ] {
+            assert_eq!(direct(text), None);
+        }
     }
 
     #[tokio::test]

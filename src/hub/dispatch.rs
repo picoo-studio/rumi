@@ -1529,6 +1529,11 @@ impl Inner {
                     self.reject_chat(name, &id, "用法 /dm 名字 内容".into());
                     return name.to_string();
                 }
+                let local_executor = super::session_route::is_executor_command(&text);
+                if local_executor && (to != RUMI || !ask || !images.is_empty()) {
+                    self.reject_chat(name, &id, "请将执行器命令作为会话请求私信 Rumi".into());
+                    return name.to_string();
+                }
                 if self.replay_line(name, &who, &id, Scope::Dm, Some(&to)) {
                     return name.to_string();
                 }
@@ -1536,10 +1541,6 @@ impl Inner {
                     self.reject_chat(name, &id, "不能私信自己".into());
                     return name.to_string();
                 }
-                let local_executor = to == RUMI
-                    && ask
-                    && images.is_empty()
-                    && super::session_route::is_executor_command(&text);
                 if !local_executor && !self.live(&to) {
                     self.reject_chat(name, &id, format!("{to} 不在线"));
                     return name.to_string();

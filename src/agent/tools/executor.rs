@@ -91,11 +91,23 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 }
 
 pub(crate) const SESSION_USAGE: &str =
-    "executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
+    "executor help | executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
+
+pub(crate) const HEADLESS_HELP: &str = r#"!rumi executor configure copilot {"kind":"headless","command":"copilot","inherit_mcp":false}
+!rumi executor config copilot
+!rumi executor test copilot
+
+headless 的 command 只填 PATH 裸名或绝对路径；Rumi 按 argv 添加参数，不使用 shell 或 Python adapter。headless 测试仅检查命令文件，不启动程序、不查询进程状态。"#;
 
 pub(crate) fn session_input(text: &str) -> Option<&str> {
-    text.trim_start()
-        .strip_prefix("!rumi executor")
+    let tail = text.trim_start().strip_prefix("!rumi")?;
+    let tail = tail
+        .strip_prefix([' ', '\t'])?
+        .trim_start_matches([' ', '\t']);
+    let tail = tail
+        .strip_prefix('│')
+        .map_or(tail, |rest| rest.trim_start_matches([' ', '\t']));
+    tail.strip_prefix("executor")
         .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
         .map(str::trim_start)
 }
@@ -114,6 +126,7 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
         return Ok(json!({"action":"configure","id":id,"runtime":runtime}));
     }
     match input.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["help" | "--help" | "-h"] => Ok(json!({"action":"help"})),
         ["list"] => Ok(json!({"action":"list"})),
         ["list", "--all"] => Ok(json!({"action":"list","include_archived":true})),
         ["files"] => Ok(json!({"action":"files"})),
@@ -121,7 +134,9 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
         [action @ ("get" | "config" | "test" | "restore"), id] => {
             Ok(json!({"action":action,"id":id}))
         }
-        _ => Err(SESSION_USAGE.into()),
+        _ => Err(format!(
+            "执行器命令格式错误：{SESSION_USAGE}\n\n```\n{HEADLESS_HELP}\n```"
+        )),
     }
 }
 
@@ -156,7 +171,11 @@ pub(crate) async fn owner_session(
         require(&policy, NAME)?;
         require(&policy, CONFIGURE)?;
         let args = parse(&args)?;
-        return executor::test_runtime(data, args.id.as_deref().unwrap_or_default()).await;
+        let id = args
+            .id
+            .as_deref()
+            .ok_or("执行器命令格式错误：!rumi executor test ID")?;
+        return executor::test_runtime(data, id).await;
     }
     execute(data, &policy, &args, true)
 }
@@ -199,6 +218,9 @@ fn execute(
         }
     };
     match args.action.as_str() {
+        "help" if owner => Ok(json!(format!(
+            "`{SESSION_USAGE}`\n\n```text\n{HEADLESS_HELP}\n```"
+        ))),
         "list" => {
             let rows = executor::identities(data, args.include_archived)?;
             Ok(json!({"count":rows.len(),"items":rows}))
