@@ -1544,6 +1544,7 @@ impl Inner {
                         context,
                         explicit_action,
                         reply_target,
+                        legacy_replay.is_none(),
                     );
                 } else if ask {
                     let mut flags = AskFlags::task(None);

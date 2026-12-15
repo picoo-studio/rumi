@@ -6,13 +6,28 @@ use crate::client::mention::{locate_mention, mention_body};
 use crate::hub::room_result;
 use serde::Serialize;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 const DUTY_WARN_CHARS: usize = 4_000;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONTEXT_LINE_CHARS: usize = 1_500;
+const WRITE_CONFIRMATION_TTL: Duration = Duration::from_secs(300);
+const MAX_PENDING_WRITES: usize = 32;
+
+type JsonObject = serde_json::Map<String, serde_json::Value>;
+
+pub(in crate::hub) struct PendingWrite {
+    asker: String,
+    runner: String,
+    action: String,
+    command: Vec<String>,
+    draft: JsonObject,
+    expires: Instant,
+}
 
 pub(super) fn request_body<'a>(
     text: &'a str,
@@ -56,6 +71,8 @@ struct MentionPrompt<'a> {
     previous_exchange: Option<&'a Exchange>,
     read_tools: &'a MentionTools,
     read_tools_unavailable: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    write_actions: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_target: Option<&'a str>,
     recent_room: &'a [Line],
@@ -140,6 +157,7 @@ async fn decide_room_mention(
     context: MentionContext,
     workspace_owner: bool,
     reply_target: Option<&str>,
+    writes: &BTreeMap<String, crate::executor::SessionWrite>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner);
@@ -187,6 +205,10 @@ async fn decide_room_mention(
         previous_exchange: context.previous_exchange.as_ref(),
         read_tools: &tools,
         read_tools_unavailable: tools_unavailable,
+        write_actions: writes
+            .iter()
+            .map(|(name, action)| (name.clone(), action.description.clone()))
+            .collect(),
         reply_target,
         recent_room: &context.recent_room,
         speaker: &mention.asker,
@@ -251,6 +273,20 @@ async fn execute_session_action(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<RoomMentionRoute, String> {
     let argv = crate::executor::session_command(data, runner, action)?;
+    let receipt = session_process(&argv, args).await?;
+    Ok(action_receipt(action.into(), receipt))
+}
+
+fn action_receipt(action: String, receipt: JsonObject) -> RoomMentionRoute {
+    RoomMentionRoute::ActionResult {
+        action,
+        body: crate::security::log_redaction::tool_log_owned(
+            serde_json::Value::Object(receipt).to_string(),
+        ),
+    }
+}
+
+async fn session_process(argv: &[String], args: &JsonObject) -> Result<JsonObject, String> {
     let input = serde_json::to_vec(args).map_err(|_| "无法编码会话直达参数")?;
     if input.len() > 1024 * 1024 {
         return Err("会话直达参数超过 1 MiB；未发送".into());
@@ -296,17 +332,79 @@ async fn execute_session_action(
             .map(|text| crate::security::log_redaction::tool_log(&crate::clip_head(text, 500)))
             .unwrap_or_else(|| "会话直达未取得成功回执；先核对原会话，勿重发".into()));
     }
-    let receipt: serde_json::Map<String, serde_json::Value> =
+    let receipt: JsonObject =
         serde_json::from_slice(&body).map_err(|_| "会话直达回执无效；先核对原会话，勿重发")?;
     if receipt.is_empty() {
         return Err("会话直达没有回执；先核对原会话，勿重发".into());
     }
-    Ok(RoomMentionRoute::ActionResult {
-        action: action.to_owned(),
-        body: crate::security::log_redaction::tool_log_owned(
-            serde_json::Value::Object(receipt).to_string(),
-        ),
+    Ok(receipt)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedWrite {
+    preview: JsonObject,
+    draft: JsonObject,
+}
+
+async fn prepare_write(
+    writes: &BTreeMap<String, crate::executor::SessionWrite>,
+    action: String,
+    arguments: JsonObject,
+) -> Result<RoomMentionRoute, String> {
+    let entry = writes.get(&action).ok_or("会话写操作未获授权；未执行")?;
+    let payload = serde_json::Map::from_iter([
+        ("phase".into(), "prepare".into()),
+        ("arguments".into(), serde_json::Value::Object(arguments)),
+    ]);
+    let receipt = session_process(&entry.command, &payload)
+        .await
+        .map_err(|error| format!("准备会话写操作失败：{error}"))?;
+    let PreparedWrite { preview, draft } =
+        serde_json::from_value(serde_json::Value::Object(receipt))
+            .map_err(|_| "会话写操作草稿格式无效；未执行")?;
+    if preview.is_empty()
+        || draft.is_empty()
+        || serde_json::to_vec(&preview).map_or(true, |v| v.len() > 8192)
+    {
+        return Err("会话写操作草稿为空或预览过长；未执行".into());
+    }
+    Ok(RoomMentionRoute::PreparedWrite {
+        action,
+        command: entry.command.clone(),
+        preview,
+        draft,
     })
+}
+
+fn confirmation_code(text: &str) -> Option<&str> {
+    let code = text.trim().strip_prefix("confirm-")?;
+    (code.len() == 36 && code.bytes().all(|ch| ch.is_ascii_hexdigit() || ch == b'-'))
+        .then_some(code)
+}
+
+async fn commit_write(
+    data: &Path,
+    code: String,
+    pending: PendingWrite,
+) -> Result<RoomMentionRoute, String> {
+    let writes = crate::executor::session_writes(data, &pending.runner)?;
+    if writes.get(&pending.action).map(|entry| &entry.command) != Some(&pending.command) {
+        return Err("会话写操作权限或命令已变更；未执行".into());
+    }
+    let payload = serde_json::Map::from_iter([
+        ("phase".into(), "commit".into()),
+        ("draft".into(), serde_json::Value::Object(pending.draft)),
+        ("confirmation_id".into(), code.into()),
+    ]);
+    let receipt = session_process(&pending.command, &payload).await?;
+    if receipt.get("error").is_some_and(|error| !error.is_null())
+        || receipt.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        || receipt.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+    {
+        return Err("会话写操作未取得成功回执；先核对外部状态，勿重试".into());
+    }
+    Ok(action_receipt(pending.action, receipt))
 }
 
 impl Inner {
@@ -320,6 +418,7 @@ impl Inner {
         context: MentionContext,
         explicit_action: bool,
         reply_target: Option<String>,
+        original_message: bool,
     ) {
         let std::collections::hash_map::Entry::Vacant(pending) =
             self.pending_room_mentions.entry(mention.id.clone())
@@ -331,35 +430,73 @@ impl Inner {
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
         let workspace_owner = self.is_workspace_owner(&mention.asker);
+        let can_write = workspace_owner
+            && original_message
+            && mention.id.starts_with("chat-v1-")
+            && mention.images.is_empty();
+        let confirmation = confirmation_code(&mention.text).map(|code| {
+            let accepted = self
+                .pending_session_writes
+                .get(code)
+                .is_some_and(|pending| {
+                    can_write
+                        && pending.asker == mention.asker
+                        && pending.runner == mention.runner
+                        && pending.expires > Instant::now()
+                });
+            let pending = if accepted {
+                self.pending_session_writes.remove(code)
+            } else {
+                None
+            };
+            (code.to_owned(), pending)
+        });
         tokio::spawn(async move {
-            let route = if explicit_action {
+            let route = if let Some((code, pending)) = confirmation {
+                match pending {
+                    Some(pending) => commit_write(&data, code, pending).await,
+                    None => Err("没有匹配的待确认操作，或确认已过期；未执行".into()),
+                }
+            } else if explicit_action {
                 run_session_action(&data, &mention, workspace_owner).await
             } else {
-                match decide_room_mention(
-                    &data,
-                    &mention,
-                    context,
-                    workspace_owner,
-                    reply_target.as_deref(),
-                )
-                .await
-                {
-                    Ok(RoomMentionRoute::Send { session_id, text })
-                        if workspace_owner
-                            && reply_target.as_deref() == Some(session_id.as_str())
-                            && literal_reply_body(
-                                &rumi_core::protocol::unquoted(&mention.text),
-                                &session_id,
-                                &text,
-                            ) =>
+                async {
+                    let writes = if can_write {
+                        crate::executor::session_writes(&data, &mention.runner)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    match decide_room_mention(
+                        &data,
+                        &mention,
+                        context,
+                        workspace_owner,
+                        reply_target.as_deref(),
+                        &writes,
+                    )
+                    .await
                     {
                         Ok(RoomMentionRoute::Send { session_id, text })
+                            if workspace_owner
+                                && reply_target.as_deref() == Some(session_id.as_str())
+                                && literal_reply_body(
+                                    &rumi_core::protocol::unquoted(&mention.text),
+                                    &session_id,
+                                    &text,
+                                ) =>
+                        {
+                            Ok(RoomMentionRoute::Send { session_id, text })
+                        }
+                        Ok(RoomMentionRoute::Send { .. }) => {
+                            Err("不能从当前原文确认唯一会话或发送正文；未发送".into())
+                        }
+                        Ok(RoomMentionRoute::Write { action, arguments }) => {
+                            prepare_write(&writes, action, arguments).await
+                        }
+                        route => route,
                     }
-                    Ok(RoomMentionRoute::Send { .. }) => {
-                        Err("不能从当前原文确认唯一会话或发送正文；未发送".into())
-                    }
-                    route => route,
                 }
+                .await
             };
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
@@ -431,6 +568,64 @@ impl Inner {
             images,
         } = mention;
         let (display, reflection, action_receipt) = match route {
+            Ok(RoomMentionRoute::PreparedWrite {
+                action,
+                command,
+                preview,
+                draft,
+            }) => {
+                if !self.is_workspace_owner(&asker) {
+                    self.room_mention_failed(
+                        &asker,
+                        &runner,
+                        id,
+                        "会话写操作权限已变更；未执行".into(),
+                    );
+                    return;
+                }
+                let now = Instant::now();
+                self.pending_session_writes
+                    .retain(|_, pending| pending.expires > now);
+                if self.pending_session_writes.len() >= MAX_PENDING_WRITES {
+                    self.room_mention_failed(&asker, &runner, id, "待确认操作过多；未执行".into());
+                    return;
+                }
+                let code = crate::agent::llm::session_id();
+                let preview = serde_json::Value::Object(preview).to_string();
+                if matches!(
+                    crate::security::log_redaction::tool_log_view(&preview),
+                    Cow::Owned(_)
+                ) {
+                    self.room_mention_failed(
+                        &asker,
+                        &runner,
+                        id,
+                        "会话写操作的预览含敏感信息；未执行".into(),
+                    );
+                    return;
+                }
+                self.pending_session_writes.insert(
+                    code.clone(),
+                    PendingWrite {
+                        asker: asker.clone(),
+                        runner: runner.clone(),
+                        action,
+                        command,
+                        draft,
+                        expires: now + WRITE_CONFIRMATION_TTL,
+                    },
+                );
+                let text = format!("待确认，尚未执行：\n```json\n{preview}\n```\n确认后回复 `@{runner} confirm-{code}`（5 分钟内，仅一次）。");
+                self.send_person(
+                    &asker,
+                    &room_mention_outcome(id, asker.clone(), runner, Phase::Done, text, now_ms()),
+                );
+                return;
+            }
+            Ok(RoomMentionRoute::Write { .. }) => {
+                self.room_mention_failed(&asker, &runner, id, "会话写操作未准备；未执行".into());
+                return;
+            }
             Ok(RoomMentionRoute::Send { .. }) => {
                 self.room_mention_failed(&asker, &runner, id, "会话发送未执行".into());
                 return;

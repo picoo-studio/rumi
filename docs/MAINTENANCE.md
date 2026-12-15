@@ -43,6 +43,10 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 执行器清单与职责统一从 `executors/<id>/` 读取和写入。升级前若有只存在旧目录的执行器，按原 ID 登记 `executor.json` 并保存职责正文；Rumi 不会自动迁移或删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
 
+会话写操作在执行器清单的 `session_writes` 登记：键是操作名，值包含面向模型的 `description` 和固定绝对路径的 `command` argv。仅当 `permissions.session.allow` 精确放行 `session_write/<执行器>/<操作名>` 时，工作区主人才能提议该操作。不要把写操作登记为只读 MCP 工具。
+
+适配器从 stdin 读取 `{"phase":"prepare","arguments":{...}}`，只做预检，不产生写入，返回 `{"preview":{...},"draft":{...}}`。Hub 仅向发起人展示预览，绑定执行器、发起人和草稿；用户回复该次确认码后，Hub 重新检查授权并只调用一次 `{"phase":"commit","draft":{...},"confirmation_id":"UUID"}`。适配器须复验外部账号和目标，尽可能以 `confirmation_id` 作为幂等键，并返回真实 JSON 回执。确认五分钟内有效，清屏或重启后失效；状态不明不自动重发，不建任务卡。
+
 `executor.json` 可选 `usage` 字符串，和 `process` 同级，用简短自然语言描述适用场景、走什么入口、哪些事不做。例如 DWS：
 
 ```json

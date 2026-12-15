@@ -607,6 +607,16 @@ fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
 }
 
 pub(crate) enum RoomMentionRoute {
+    Write {
+        action: String,
+        arguments: serde_json::Map<String, Value>,
+    },
+    PreparedWrite {
+        action: String,
+        command: Vec<String>,
+        preview: serde_json::Map<String, Value>,
+        draft: serde_json::Map<String, Value>,
+    },
     Send {
         session_id: String,
         text: String,
@@ -630,6 +640,10 @@ pub(crate) enum RoomMentionRoute {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RoomMentionDecision {
+    Write {
+        action: String,
+        arguments: serde_json::Map<String, Value>,
+    },
     Send {
         session_id: String,
         text: String,
@@ -664,6 +678,9 @@ pub(crate) async fn resolve_room_mention(
     })
     .await?;
     match decision {
+        RoomMentionDecision::Write { action, arguments } => {
+            Ok(RoomMentionRoute::Write { action, arguments })
+        }
         RoomMentionDecision::Send { session_id, text } => {
             Ok(RoomMentionRoute::Send { session_id, text })
         }

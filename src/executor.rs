@@ -63,6 +63,8 @@ struct Manifest {
     process: Option<Process>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     session_commands: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    session_writes: BTreeMap<String, SessionWrite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_only: Option<bool>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -73,10 +75,17 @@ struct Manifest {
     extra: BTreeMap<String, Value>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionWrite {
+    pub(crate) description: String,
+    pub(crate) command: Vec<String>,
+}
+
 impl Manifest {
     fn is_session_only(&self) -> bool {
         self.session_only
-            .unwrap_or(!self.session_commands.is_empty())
+            .unwrap_or(!self.session_commands.is_empty() || !self.session_writes.is_empty())
     }
 
     fn inherits_mcp(&self) -> bool {
@@ -267,6 +276,31 @@ pub(crate) fn session_command(
         return Err("会话直达命令参数不能含 NUL".into());
     }
     Ok(argv.clone())
+}
+
+pub(crate) fn session_writes(
+    data: &Path,
+    id: &str,
+) -> Result<BTreeMap<String, SessionWrite>, String> {
+    use crate::security::perm::{self, Lane};
+
+    let Some(entry) = read_manifest(data, id)?.filter(|entry| !entry.archived) else {
+        return Ok(BTreeMap::new());
+    };
+    let policy = perm::load(Some(data), Lane::Session);
+    let mut allowed = BTreeMap::new();
+    for (name, action) in entry.session_writes {
+        if !safe_id(&name) || !policy.explicitly_allows(&format!("session_write/{id}/{name}")) {
+            continue;
+        }
+        let bin = action.command.first().ok_or("会话写操作缺少程序")?;
+        if !Path::new(bin).is_absolute() || action.command.iter().any(|arg| arg.contains('\0')) {
+            return Err("会话写操作须使用有效的绝对程序路径".into());
+        }
+        validate_command(id, Path::new(bin))?;
+        allowed.insert(name, action);
+    }
+    Ok(allowed)
 }
 
 pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<Identity, String> {

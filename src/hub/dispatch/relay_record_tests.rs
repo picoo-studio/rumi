@@ -13,6 +13,7 @@ fn scratch_inner(tag: &str) -> Inner {
         chat_epoch: "test-epoch".into(),
         chat_receipts: HashMap::new(),
         pending_room_mentions: HashMap::new(),
+        pending_session_writes: HashMap::new(),
         token: String::new(),
         clients: HashMap::new(),
         silent: HashSet::new(),
@@ -145,6 +146,129 @@ async fn room_session_action_calls_only_the_existing_session_and_never_queues() 
     assert!(matches!(task, Err(message) if message.contains("仅用于会话直达")));
     assert!(hub.jobs.is_empty());
     assert!(crate::ledger::task::list(&hub.data).is_empty());
+}
+
+#[tokio::test]
+async fn room_session_write_requires_the_owner_to_confirm_the_prepared_draft_once() {
+    let mut hub = scratch_inner("session-write");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let executor = hub.data.join("executors/bridge");
+    std::fs::create_dir_all(&executor).unwrap();
+    let calls = hub.data.join("calls");
+    let script = hub.data.join("adapter.sh");
+    std::fs::write(
+        &script,
+        r#"set -eu
+request=$(/bin/cat)
+case "$request" in
+  *'"phase":"prepare"'*) printf '%s' '{"preview":{"text":"hello"},"draft":{"text":"hello","target":"resolved"}}' ;;
+  *'"phase":"commit"'*) printf '%s' "$request" >> "$1"; printf '%s' '{"message_id":"fixture"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let argv = vec![
+        "/bin/sh".into(),
+        script.display().to_string(),
+        calls.display().to_string(),
+    ];
+    std::fs::write(
+        executor.join("executor.json"),
+        json!({"id":"bridge","session_writes":{"send":{"description":"Send a message","command":argv}}}).to_string(),
+    )
+    .unwrap();
+    let permissions = hub.data.join("permissions.json");
+    std::fs::write(&permissions, r#"{"allow":["session_write/bridge/send"]}"#).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let key = hub.data.join("test.key");
+    std::fs::write(&key, "mock-key").unwrap();
+    std::fs::write(
+        hub.data.join("llm.json"),
+        json!({"url":format!("http://{}/v1/chat/completions",listener.local_addr().unwrap()),"key_file":key,"enable_rig_loop":false}).to_string(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let prompt: Value =
+                    serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(prompt["write_actions"], json!({"send":"Send a message"}));
+                axum::Json(json!({"choices":[{"message":{"content":
+                    r#"{"kind":"write","action":"send","arguments":{"text":"hello"}}"#
+                }}]}))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    hub.on_client(
+        "smc",
+        room_ask("chat-v1-test-epoch-write", "@bridge please send hello"),
+    );
+    hub.on_local_job_event(next_local_event(&mut rx).await);
+    let code = hub.pending_session_writes.keys().next().unwrap().clone();
+    assert!(!calls.exists(), "preparing is not committing");
+    let confirmation = format!("@bridge confirm-{code}");
+    hub.on_client(
+        "guest",
+        room_ask("chat-v1-test-epoch-guest-confirm", &confirmation),
+    );
+    hub.on_local_job_event(next_local_event(&mut rx).await);
+    assert!(!calls.exists());
+    assert!(hub.pending_session_writes.contains_key(&code));
+
+    hub.on_client(
+        "smc",
+        room_ask("chat-v1-test-epoch-owner-confirm", &confirmation),
+    );
+    hub.on_local_job_event(next_local_event(&mut rx).await);
+    let sent = std::fs::read(&calls).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sent).unwrap(),
+        json!({"phase":"commit","confirmation_id":code,"draft":{"text":"hello","target":"resolved"}})
+    );
+    hub.on_client(
+        "smc",
+        room_ask("chat-v1-test-epoch-repeated-confirm", &confirmation),
+    );
+    hub.on_local_job_event(next_local_event(&mut rx).await);
+    assert_eq!(std::fs::read(&calls).unwrap(), sent);
+
+    hub.on_client(
+        "smc",
+        room_ask(
+            "chat-v1-test-epoch-write-again",
+            "@bridge please send hello",
+        ),
+    );
+    hub.on_local_job_event(next_local_event(&mut rx).await);
+    let revoked = hub.pending_session_writes.keys().next().unwrap().clone();
+    std::fs::write(&permissions, r#"{"allow":[]}"#).unwrap();
+    hub.on_client(
+        "smc",
+        room_ask(
+            "chat-v1-test-epoch-revoked-confirm",
+            &format!("@bridge confirm-{revoked}"),
+        ),
+    );
+    hub.on_local_job_event(next_local_event(&mut rx).await);
+    assert_eq!(std::fs::read(calls).unwrap(), sent);
+    assert!(hub.jobs.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    server.abort();
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+async fn next_local_event(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<LocalJobEvent>,
+) -> LocalJobEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[tokio::test]
