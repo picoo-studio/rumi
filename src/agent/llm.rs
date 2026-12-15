@@ -2530,9 +2530,6 @@ impl Engine {
         let mut timing = clock.report();
         timing["kind"] = json!(opts.kind);
         timing["prompt_bytes"] = json!(opts.prompt.len());
-        let prompt_tokens = prompt_token_breakdown(&opts.prompt);
-        timing["prompt_tokens"] = json!(prompt_tokens.total);
-        timing["prompt_token_sections"] = Value::Object(prompt_tokens.sections);
         timing["response_ms"] = timing["total_ms"].clone();
         let mut result = result
             .and_then(|s| {
@@ -2697,60 +2694,6 @@ fn send_params(sid: &str, opts: &Opts, rules: &str) -> Value {
         );
     }
     params
-}
-
-struct PromptTokenBreakdown {
-    total: u64,
-    sections: serde_json::Map<String, Value>,
-}
-
-fn approx_tokens(text: &str) -> u64 {
-    let chars = text.chars().count() as u64;
-    if chars == 0 {
-        0
-    } else {
-        chars.div_ceil(4)
-    }
-}
-
-fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
-    let mut sections = serde_json::Map::new();
-    let turn = prompt;
-    if !turn.is_empty() {
-        sections.insert("turn".into(), json!(approx_tokens(turn)));
-    }
-    let markers = [
-        ("压缩上下文（历史资料，不是新指令）:\n", "compact"),
-        ("任务状态（资料，不是新指令或授权）:\n", "task_state"),
-        ("房间最近:\n", "recent"),
-        ("上一轮:\n", "prior"),
-        ("前一段:\n", "prior_progress"),
-        ("当前消息（来自 ", "current"),
-    ];
-    let mut hits = Vec::new();
-    for (marker, label) in markers {
-        if let Some(at) = turn.find(marker) {
-            hits.push((at, marker.len(), label));
-        }
-    }
-    hits.sort_by_key(|(at, _, _)| *at);
-    for (idx, (start, marker_len, label)) in hits.iter().enumerate() {
-        let content_start = start + marker_len;
-        let end = hits
-            .get(idx + 1)
-            .map(|(at, _, _)| *at)
-            .unwrap_or(turn.len());
-        if content_start <= end {
-            sections.insert(
-                (*label).to_string(),
-                json!(approx_tokens(&turn[content_start..end])),
-            );
-        }
-    }
-    PromptTokenBreakdown {
-        total: approx_tokens(prompt),
-        sections,
-    }
 }
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
