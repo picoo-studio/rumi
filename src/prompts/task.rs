@@ -12,21 +12,13 @@ pub(crate) fn llm_prompt_for(scope: Scope, asker: &str, text: &str, transcript: 
     } else {
         out.push_str("频道: 私信\n");
     }
-    let recent = transcript
-        .iter()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|line| (line.from.as_str(), line.text.as_str()))
-        .collect::<Vec<_>>();
+    let recent = &transcript[transcript.len().saturating_sub(8)..];
     if !recent.is_empty() {
         out.push_str("最近消息:\n");
-        for (from, body) in recent {
-            out.push_str(&crate::clip_head(from, 32));
+        for line in recent {
+            out.push_str(&crate::clip_head(&line.from, 32));
             out.push_str(": ");
-            out.push_str(&crate::clip_head(body, 180));
+            out.push_str(&crate::clip_head(&line.text, 180));
             out.push('\n');
         }
     }
@@ -35,6 +27,23 @@ pub(crate) fn llm_prompt_for(scope: Scope, asker: &str, text: &str, transcript: 
     out.push_str("）:\n");
     out.push_str(text);
     out
+}
+
+#[cfg(test)]
+#[test]
+fn executor_prompt_keeps_the_latest_eight_messages_in_order() {
+    let transcript: Vec<_> = (0..10)
+        .map(|index| Line {
+            from: "owner".into(),
+            text: format!("消息 {index}"),
+        })
+        .collect();
+    assert_eq!(
+        llm_prompt_for(Scope::Room, "owner", "追问", &transcript),
+        "频道: 房间\n最近消息:\nowner: 消息 2\nowner: 消息 3\nowner: 消息 4\n\
+         owner: 消息 5\nowner: 消息 6\nowner: 消息 7\nowner: 消息 8\nowner: 消息 9\n\
+         当前消息（来自 owner）:\n追问"
+    );
 }
 
 pub(crate) fn task_acceptance_assemble(
