@@ -2970,20 +2970,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     ui.tasks.goal_toggle = goal_toggle;
     ui.tasks.thinking_toggle = thinking_toggle;
-    let mut meta = format!("{} · 更新 {updated} · {}", task.from, task.id);
+    let mut meta = if events_open {
+        format!("{} · 更新 {updated} · {}", task.from, task.id)
+    } else {
+        let priority = super::task_view::priority_meta(task.priority);
+        format!("{priority}· {} 更新 {updated} · {}", task.from, task.id)
+    };
     let context = crate::ledger::context::label(task.context_bytes);
     if !context.is_empty() {
         meta.push(' ');
         meta.push_str(&context);
     }
     let dim = Style::default().fg(ui.palette.dim);
-    title_lines.push(Line::from(Span::styled(meta, dim)));
-    if !events_open {
-        title_lines.push(Line::from(Span::styled(
-            super::task_view::priority_meta(task.priority),
-            dim,
-        )));
-    }
+    title_lines.extend(
+        paint::wrap_spans(vec![Span::styled(meta, dim)], width)
+            .into_iter()
+            .map(Line::from),
+    );
     ui.tasks.detail = detail_column;
     let note_line_start = lines.len();
     let linked = super::notes::linked_notes(task);
@@ -4348,7 +4351,7 @@ mod tests {
         let first = "修复标题折行后被任务元数据打断的问题";
         let last = "长标题的后半段和状态应当保持相邻";
         let mut task: Task = serde_json::from_value(serde_json::json!({
-            "id": "card", "job_id": "card", "scope": "room", "from": "mac",
+            "id": "1a2742c67a5-18", "job_id": "card", "scope": "room", "from": "smc",
             "runner": "mac/SMC20502/rumi", "title": format!("{first}\n{last}"),
             "status": "blocked", "result": "", "updated_ms": 1797245396000_i64,
             "priority": 0
@@ -4358,9 +4361,12 @@ mod tests {
         set_page(&mut ui, Page::Tasks);
         ui.tasks.pane_mode = PaneMode::DetailOnly;
         ui.tasks.selected = Some(task.id.clone());
-        let mut terminal = Terminal::new(TestBackend::new(52, 24)).unwrap();
-
-        for (bytes, badge) in [(Some(3482), " [3.4KB]"), (None, "")] {
+        for (width, bytes, badge, meta_rows) in [
+            (120, Some(3482), " [3.4KB]", 1),
+            (120, None, "", 1),
+            (65, Some(3482), " [3.4KB]", 2),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
             task.context_bytes = bytes;
             ui.tasks.sync(vec![task.clone()]);
             terminal
@@ -4369,18 +4375,20 @@ mod tests {
 
             let rows = &ui.selectable_lines;
             let updated = crate::ledger::format_ts(task.updated_ms);
-            let metadata = format!("mac · 更新 {updated} · card{badge}");
+            let metadata = format!("P2（体验优化）· smc 更新 {updated} · 1a2742c67a5-18{badge}");
             let meta = rows
                 .iter()
-                .position(|row| row == &metadata)
+                .position(|row| row.starts_with("P2（体验优化）· smc 更新 "))
                 .unwrap_or_else(|| panic!("missing {metadata:?}: {rows:?}"));
-            assert!(meta > 1, "title must wrap above metadata: {rows:?}");
+            assert_eq!(rows[meta..meta + meta_rows].concat(), metadata);
+            if width == 65 {
+                assert!(meta > 1, "title must wrap above metadata: {rows:?}");
+            }
             let title: String = rows[..meta]
                 .iter()
                 .flat_map(|row| row.chars().filter(|ch| !ch.is_whitespace()))
                 .collect();
             assert_eq!(title, format!("{first}{last}·blocked"));
-            assert_eq!(rows[meta + 1], "P2（体验优化）");
             assert!(!rows.iter().any(|row| row.starts_with("执行器：")));
         }
     }
