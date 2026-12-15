@@ -408,6 +408,58 @@ async fn commit_write(
 }
 
 impl Inner {
+    fn take_session_write(
+        &mut self,
+        asker: &str,
+        runner: Option<&str>,
+        code: &str,
+    ) -> Option<PendingWrite> {
+        if !self.is_workspace_owner(asker)
+            || !self
+                .pending_session_writes
+                .get(code)
+                .is_some_and(|pending| {
+                    pending.asker == asker
+                        && runner.is_none_or(|runner| pending.runner == runner)
+                        && pending.expires > Instant::now()
+                })
+        {
+            return None;
+        }
+        self.pending_session_writes.remove(code)
+    }
+
+    pub(super) fn confirm_session_write(
+        &mut self,
+        asker: &str,
+        code: String,
+    ) -> Result<(), String> {
+        let pending = self
+            .take_session_write(asker, None, &code)
+            .ok_or("没有匹配的待确认操作，或确认已过期；未执行")?;
+        let mention = RoomMention {
+            id: nid(),
+            asker: asker.into(),
+            runner: pending.runner.clone(),
+            text: String::new(),
+            images: Vec::new(),
+        };
+        let decision_id = nid();
+        self.pending_room_mentions
+            .insert(mention.id.clone(), decision_id.clone());
+        let data = self.data.clone();
+        let tx = self.local_job_tx.clone();
+        tokio::spawn(async move {
+            let route = commit_write(&data, code, pending).await;
+            let _ = tx.send(LocalJobEvent::RoomMention {
+                decision_id,
+                mention,
+                route,
+            });
+        });
+        Ok(())
+    }
+
     pub(super) fn mention_context(&self, asker: &str, runner: &str) -> MentionContext {
         room_context(&self.room, asker, runner)
     }
@@ -435,20 +487,9 @@ impl Inner {
             && mention.id.starts_with("chat-v1-")
             && mention.images.is_empty();
         let confirmation = confirmation_code(&mention.text).map(|code| {
-            let accepted = self
-                .pending_session_writes
-                .get(code)
-                .is_some_and(|pending| {
-                    can_write
-                        && pending.asker == mention.asker
-                        && pending.runner == mention.runner
-                        && pending.expires > Instant::now()
-                });
-            let pending = if accepted {
-                self.pending_session_writes.remove(code)
-            } else {
-                None
-            };
+            let pending = can_write
+                .then(|| self.take_session_write(&mention.asker, Some(&mention.runner), code))
+                .flatten();
             (code.to_owned(), pending)
         });
         tokio::spawn(async move {
@@ -616,10 +657,12 @@ impl Inner {
                     },
                 );
                 let text = format!("待确认，尚未执行：\n```json\n{preview}\n```\n确认后回复 `@{runner} confirm-{code}`（5 分钟内，仅一次）。");
-                self.send_person(
-                    &asker,
-                    &room_mention_outcome(id, asker.clone(), runner, Phase::Done, text, now_ms()),
-                );
+                let mut outcome =
+                    room_mention_outcome(id, asker.clone(), runner, Phase::Done, text, now_ms());
+                if let ServerMsg::Prog { tag, .. } = &mut outcome {
+                    *tag = format!("{}{code}", rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM);
+                }
+                self.send_person(&asker, &outcome);
                 return;
             }
             Ok(RoomMentionRoute::Write { .. }) => {

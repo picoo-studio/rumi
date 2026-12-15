@@ -4,6 +4,7 @@ pub(crate) enum LinkKind {
     Note,
     Task,
     Cmd,
+    SessionWriteConfirm,
     Other(String),
 }
 

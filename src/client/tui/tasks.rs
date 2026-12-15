@@ -1634,6 +1634,19 @@ pub(super) fn follow_dict_link(
         }
         LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, net, &link.target),
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
+        LinkKind::SessionWriteConfirm => {
+            let sent = net.is_some_and(|net| {
+                net.try_send(ClientMsg::SessionWriteConfirm {
+                    confirmation_id: link.target.clone(),
+                })
+                .is_ok()
+            });
+            ui.toast = if sent {
+                "已提交确认，等待执行回执".into()
+            } else {
+                "确认未提交（未连接或队列已满）".into()
+            };
+        }
         LinkKind::Other(kind) => ui.toast = format!("不支持的链接类型：{kind}"),
     }
 }

@@ -347,6 +347,9 @@ pub struct LoopIntent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    SessionWriteConfirm {
+        confirmation_id: String,
+    },
     RunnerDrain {
         id: String,
     },
@@ -1982,6 +1985,7 @@ pub enum Hist {
 /// 历史条目上的机器可识别标记。空串＝人类发言或旧记录。
 pub const TAG_EXECUTOR: &str = "executor";
 pub const TAG_EXECUTOR_SESSION: &str = "executor_session";
+pub const TAG_SESSION_WRITE_CONFIRM: &str = "session_write_confirm:";
 pub const TAG_SESSION_UPDATE: &str = "session_update";
 pub const TAG_TASK_STATUS: &str = "task_status";
 /// 任务派发与建卡回报。

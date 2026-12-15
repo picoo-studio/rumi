@@ -14,6 +14,10 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
+pub(super) fn mouse_enabled() -> bool {
+    std::env::var_os("RUMI_NO_MOUSE").as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
 pub(super) fn command_down() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -145,11 +149,7 @@ impl RawTerm {
             .then(|| keyboard_flags(term_program.as_deref()));
         // Native link handlers run in the emulator, not in our mouse event handler.
         // RUMI_NO_MOUSE=1 keeps all clicks/selection there; keyboard navigation is unchanged.
-        modes.enter(
-            &mut stdout,
-            keyboard_enhancement,
-            std::env::var_os("RUMI_NO_MOUSE").as_deref() != Some(std::ffi::OsStr::new("1")),
-        )?;
+        modes.enter(&mut stdout, keyboard_enhancement, mouse_enabled())?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,

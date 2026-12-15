@@ -212,18 +212,16 @@ esac
     let code = hub.pending_session_writes.keys().next().unwrap().clone();
     assert!(!calls.exists(), "preparing is not committing");
     let confirmation = format!("@bridge confirm-{code}");
-    hub.on_client(
-        "guest",
-        room_ask("chat-v1-test-epoch-guest-confirm", &confirmation),
-    );
-    hub.on_local_job_event(next_local_event(&mut rx).await);
+    let click = ClientMsg::SessionWriteConfirm {
+        confirmation_id: code.clone(),
+    };
+    hub.on_client("guest", click.clone());
+    assert!(rx.try_recv().is_err());
     assert!(!calls.exists());
     assert!(hub.pending_session_writes.contains_key(&code));
 
-    hub.on_client(
-        "smc",
-        room_ask("chat-v1-test-epoch-owner-confirm", &confirmation),
-    );
+    hub.on_client("smc", click.clone());
+    hub.on_client("smc", click);
     hub.on_local_job_event(next_local_event(&mut rx).await);
     let sent = std::fs::read(&calls).unwrap();
     assert_eq!(
@@ -249,10 +247,9 @@ esac
     std::fs::write(&permissions, r#"{"allow":[]}"#).unwrap();
     hub.on_client(
         "smc",
-        room_ask(
-            "chat-v1-test-epoch-revoked-confirm",
-            &format!("@bridge confirm-{revoked}"),
-        ),
+        ClientMsg::SessionWriteConfirm {
+            confirmation_id: revoked,
+        },
     );
     hub.on_local_job_event(next_local_event(&mut rx).await);
     assert_eq!(std::fs::read(calls).unwrap(), sent);
@@ -279,7 +276,10 @@ async fn natural_session_send_requires_the_current_target_and_literal_body() {
     let calls = session_send_fixture(&hub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (model_tx, mut model_rx) = mpsc::unbounded_channel();
-    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
     std::fs::write(hub.data.join("rumi.key"), r#"{"llm":"synthetic"}"#).unwrap();
     std::fs::write(
         hub.data.join("llm.json"),

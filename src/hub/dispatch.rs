@@ -1033,6 +1033,11 @@ impl Inner {
             | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
+            ClientMsg::SessionWriteConfirm { confirmation_id } => {
+                if let Err(message) = self.confirm_session_write(&who, confirmation_id) {
+                    self.send_to(name, &ServerMsg::Err { message });
+                }
+            }
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
             }

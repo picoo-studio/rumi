@@ -1291,7 +1291,33 @@ fn render_bubble(
         } else {
             Style::default().fg(ui.palette.body)
         };
-        let part = paint_body_with_check(ui, &body, style, wrap_w, check);
+        let confirmation = (b.kind == Kind::Llm && b.phase == Phase::Done)
+            .then(|| {
+                b.tag
+                    .strip_prefix(rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM)
+            })
+            .flatten()
+            .filter(|code| !code.is_empty());
+        let label = "确认执行（5 分钟内）";
+        let part = if let Some((code, (preview, _))) = confirmation
+            .zip(body.rsplit_once('\n'))
+            .filter(|_| super::terminal::mouse_enabled() && wrap_w >= UnicodeWidthStr::width(label))
+        {
+            let mut rows = paint_body_with_check(ui, preview, style, wrap_w, check);
+            rows.push(super::paint::LinkedRow {
+                spans: vec![Span::styled(
+                    label,
+                    style.add_modifier(ratatui::style::Modifier::UNDERLINED),
+                )],
+                links: vec![Some(DictLink {
+                    kind: LinkKind::SessionWriteConfirm,
+                    target: code.into(),
+                })],
+            });
+            rows
+        } else {
+            paint_body_with_check(ui, &body, style, wrap_w, check)
+        };
         // 折行后按这一条里最长的一行，不按最后一行。
         let width = part.iter().map(|r| span_width(&r.spans)).max().unwrap_or(0);
         let ask = ask_for(b);
@@ -2490,6 +2516,68 @@ mod tests {
             "秒只是接在分后面，HH:MM 一个字不变"
         );
         assert!(out[0].contains(&clock), "表头钟点带秒：{out:?}");
+    }
+
+    #[test]
+    fn session_write_preview_click_sends_only_the_hub_confirmation_id() {
+        if !super::super::terminal::mouse_enabled() {
+            return;
+        }
+        let mut ui = ui();
+        let code = "cb8fb404-b269-4240-ad14-b80d78fb9c9b";
+        super::super::net_apply::apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "draft".into(),
+                scope: Scope::Room,
+                asker: "mac".into(),
+                runner: "bridge".into(),
+                to: None,
+                phase: Phase::Done,
+                text: format!("预览：测试\n确认后回复 `@bridge confirm-{code}`"),
+                ts: TS,
+                gateway_diag: None,
+                details: None,
+                tag: format!("{}{code}", rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM),
+                task_id: String::new(),
+            },
+        );
+        let rendered = render_bubble(
+            &ui,
+            &TaskIndex::new(&ui),
+            &[ui.bubbles.last().unwrap()],
+            120,
+            false,
+            (false, false),
+            &mut RefCheck::new(&ui),
+        );
+        let text = rows(&rendered).join("\n");
+        assert!(text.contains("预览：测试"));
+        assert!(!text.contains(code));
+        assert!(text.contains("确认执行"));
+        let mark = rendered
+            .links
+            .iter()
+            .find(|mark| mark.link.kind == LinkKind::SessionWriteConfirm)
+            .unwrap();
+        ui.link_marks.push(super::super::state::LinkHit {
+            x: mark.col,
+            y: mark.line as u16,
+            w: mark.w,
+            link: mark.link.clone(),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(super::super::input::click_link(
+            &mut ui,
+            Some(&tx),
+            mark.col,
+            mark.line as u16
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            rumi_core::protocol::ClientMsg::SessionWriteConfirm { confirmation_id }
+                if confirmation_id == code
+        ));
     }
 
     fn body_text(rows: &[super::super::paint::LinkedRow<DictLink>]) -> String {
