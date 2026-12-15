@@ -1204,7 +1204,7 @@ impl Inner {
             .collect();
         if !job.chat
             && host.as_deref() == Some(HUB_CHAT_HOST)
-            && self.uses_python_executor(runner)
+            && self.uses_external_executor(runner)
         {
             if let Some(other) = active
                 .iter()

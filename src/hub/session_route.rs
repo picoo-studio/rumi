@@ -18,6 +18,7 @@ pub(super) enum Direct<'a> {
     Task(&'a str),
     Replace(&'a str),
     Script(&'a str),
+    Executor(&'a str),
     Invalid,
 }
 
@@ -38,6 +39,7 @@ pub(super) fn direct(text: &str) -> Option<Direct<'_>> {
         "task" if !args.is_empty() && !args.contains(char::is_whitespace) => Direct::Task(args),
         "run-read" => Direct::Script(args),
         "replace" => Direct::Replace(args),
+        "executor" => Direct::Executor(args),
         _ => Direct::Invalid,
     })
 }
@@ -46,18 +48,23 @@ pub(super) fn replayable_text(text: &str) -> Option<&str> {
     rumi_core::protocol::replayed_text(text).filter(|body| direct(body).is_none())
 }
 
+pub(super) fn is_executor_command(text: &str) -> bool {
+    matches!(direct(text), Some(Direct::Executor(_)))
+}
+
 impl Direct<'_> {
     pub(super) fn operation(&self) -> &'static str {
         match self {
             Self::Task(_) => "show",
             Self::Replace(_) => "edit",
             Self::Script(_) => "script",
+            Self::Executor(_) => "executor",
             Self::Invalid => "invalid_command",
         }
     }
 
     pub(super) fn is_write(&self) -> bool {
-        matches!(self, Self::Replace(_))
+        matches!(self, Self::Replace(_) | Self::Executor(_))
     }
 
     pub(super) async fn run(
@@ -98,10 +105,20 @@ impl Direct<'_> {
                 task_read::ensure_session_read_allowed(data)?;
                 crate::integrations::read_script::run(data, name).await
             }
+            Self::Executor(input) => {
+                if scope != Scope::Dm || !grants.workspace_owner {
+                    return Err("执行器管理命令仅接受工作空间主人的私信".into());
+                }
+                let args = crate::agent::tools::executor::session_args(input)?;
+                let result =
+                    crate::agent::tools::executor::owner_session(data, args, asker).await?;
+                Ok(result.to_string())
+            }
             Self::Invalid => Err("未知命令或参数格式错误。\n\n\
                  **Rumi 会话命令**\n\n\
                  - `!rumi task <任务 ID>`：查看任务\n\
                  - `!rumi run-read <名称>`：运行只读脚本\n\
+                 - `!rumi executor list`：在主人私信中管理执行器\n\
                  - ``!rumi replace `相对路径` `原文` `新文` ``：执行已授权的文本替换"
                 .into()),
         }

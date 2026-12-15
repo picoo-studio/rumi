@@ -368,7 +368,11 @@ pub(crate) fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Resu
     }
 }
 
-async fn execute_async(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+pub(crate) async fn execute_async(
+    data: &Path,
+    args: &Value,
+    task_ctx: Option<&str>,
+) -> Result<Value, String> {
     match prepare(data, args, task_ctx)? {
         PreparedTask::Ready(value) => Ok(value),
         PreparedTask::Wait(id) => wait_task(data, &id, WAIT, None).await,

@@ -7,7 +7,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
 
 use super::types::LocalJobEvent;
-use crate::executor::PythonAdapter;
+use crate::executor::{Process, PythonAdapter};
+
+pub(super) enum Backend {
+    Process(std::path::PathBuf, Process),
+    Python(PythonAdapter),
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "snake_case")]
@@ -19,7 +24,7 @@ enum Reply {
 
 pub(super) async fn run(
     job_id: String,
-    adapter: Result<PythonAdapter, String>,
+    backend: Result<Backend, String>,
     request: ServerMsg,
     mut cancel: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<LocalJobEvent>,
@@ -33,7 +38,7 @@ pub(super) async fn run(
         })
     };
     let work = async {
-        let adapter = adapter?;
+        let backend = backend?;
         let ServerMsg::Job {
             text,
             transcript,
@@ -50,6 +55,12 @@ pub(super) async fn run(
         if chat || foreground || review || !images.is_empty() {
             return Err("该执行器只接普通文本任务；未执行".into());
         }
+        let adapter = match backend {
+            Backend::Process(directory, process) => {
+                return process.run(&directory, process.operation(&text)?).await;
+            }
+            Backend::Python(adapter) => adapter,
+        };
         let transcript: Vec<_> = transcript
             .into_iter()
             .filter(|line| {
