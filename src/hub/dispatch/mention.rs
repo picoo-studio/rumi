@@ -8,6 +8,8 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::path::Path;
 use std::process::Stdio;
+
+const DUTY_WARN_CHARS: usize = 4_000;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONTEXT_LINE_CHARS: usize = 1_500;
@@ -140,8 +142,19 @@ async fn decide_room_mention(
     reply_target: Option<&str>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
-    let duty = crate::executor::read_duty(data, &mention.runner)
-        .map(|body| crate::clip_head(&body, 4_000));
+    let duty = crate::executor::read_duty(data, &mention.runner);
+    if let Some(body) = duty.as_deref() {
+        let chars = body.chars().count();
+        if chars > DUTY_WARN_CHARS {
+            crate::log_err(
+                data,
+                &format!(
+                    "执行器 {} 的 duty 有 {chars} 字符，建议不超过 {DUTY_WARN_CHARS}；超出部分仍会完整注入每轮提示",
+                    mention.runner
+                ),
+            );
+        }
+    }
     let usage = crate::executor::read_usage(data, &mention.runner);
     let (tools, tools_unavailable) = if workspace_owner {
         let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
