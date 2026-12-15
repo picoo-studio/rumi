@@ -183,10 +183,11 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    hub.mcp_configs.insert(
-        "smc".into(),
+    std::fs::write(
+        hub.data.join("mcp.json"),
         json!({"mcpServers":{"reviewer":{"url":url}}}).to_string(),
-    );
+    )
+    .unwrap();
 
     let id = "chat-v1-test-epoch-missing-model";
     hub.on_client("smc", room_ask(id, "@reviewer list"));
@@ -263,7 +264,7 @@ async fn verify_room_mention_transport(rig: bool) {
                 }))
             }
         }),
-    ).route("/mcp", axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+    ).route("/mcp/:server", axum::routing::post(move |axum::extract::Path(server): axum::extract::Path<String>, axum::Json(body): axum::Json<Value>| {
         let tool_calls = tool_calls.clone();
         async move {
             use axum::response::IntoResponse;
@@ -284,7 +285,7 @@ async fn verify_room_mention_transport(rig: bool) {
                      "inputSchema":{"type":"object"}}
                 ]}),
                 "tools/call" => {
-                    tool_calls.send(body["params"].clone()).unwrap();
+                    tool_calls.send((server, body["params"].clone())).unwrap();
                     match body["params"]["arguments"]["page"].as_u64() {
                         Some(2) => json!({"content":[{"type":"text","text":format!("上游暂不可用{}错误尾", "界".repeat(301))}],"isError":true}),
                         Some(3) => json!({"content":[{"type":"text","text":format!("{}尾", "界".repeat(12_000))}],"isError":false}),
@@ -464,14 +465,58 @@ async fn verify_room_mention_transport(rig: bool) {
         }
     }
     let mcp_url = url.replace("/v1/chat/completions", "/mcp");
-    hub.mcp_configs.insert(
-        "smc".into(),
+    std::fs::write(
+        hub.data.join("mcp.json"),
         json!({"mcpServers":{
-            "reviewer":{"url":mcp_url}, "other":{"url":mcp_url}
+            "reviewer":{"url":format!("{mcp_url}/reviewer")},
+            "other":{"url":format!("{mcp_url}/other")}
         }})
         .to_string(),
-    );
+    )
+    .unwrap();
+    hub.mcp_configs
+        .insert("smc".into(), "invalid client config".into());
     std::fs::write(hub.data.join("permissions.json"), r#"{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}"#).unwrap();
+    assert!(matches!(
+        hub.presence(), ServerMsg::Presence { agents, .. }
+            if agents.contains(&"other".to_string())
+    ));
+    let guest = Outbox::new();
+    hub.clients.insert("guest".into(), guest.clone());
+    let denied_id = "chat-v1-test-epoch-guest-mcp";
+    hub.on_client("guest", room_ask(denied_id, "@other 请查询"));
+    assert!(hub.find_line(denied_id).is_none());
+    assert!(guest.inner.lock().unwrap().q.iter().any(|item| matches!(
+        serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
+        Ok(ServerMsg::ChatRejected { id, message }) if id == denied_id && message.contains("主人")
+    )));
+    let policy = crate::security::perm::load(Some(&hub.data), crate::security::perm::Lane::Session);
+    let loaded = crate::agent::rig_rmcp::load(
+        Some(&hub.data),
+        hub.mcp_configs.get("smc").map(String::as_str),
+        &policy,
+        crate::security::perm::Lane::Session,
+    )
+    .await;
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(
+        loaded
+            .tools
+            .iter()
+            .map(|tool| tool.name().as_str())
+            .collect::<Vec<_>>(),
+        ["mcp_other_list_sessions", "mcp_reviewer_list_sessions"]
+    );
+    for (tool, expected) in loaded.tools.iter().zip(["other", "reviewer"]) {
+        let output = tool.run(json!({"page": 1})).await.unwrap();
+        assert!(output
+            .as_text()
+            .is_some_and(|text| text.contains("第 1 页：评审会话甲")));
+        let (server, call) = observed_tools.try_recv().unwrap();
+        assert_eq!(server, expected);
+        assert_eq!(call["name"], "list_sessions");
+        assert_eq!(call["arguments"], json!({"page": 1}));
+    }
     let count = crate::ledger::task::list(&hub.data).len();
     for (id, text, tool, page, expected_error) in [
         (
@@ -559,7 +604,8 @@ async fn verify_room_mention_transport(rig: bool) {
                 hub.room.push_back(chatter);
             }
         }
-        hub.on_client("smc", room_ask(id, &format!("@reviewer {text}")));
+        let target = if page == 4 { "other" } else { "reviewer" };
+        hub.on_client("smc", room_ask(id, &format!("@{target} {text}")));
         let (request, reply) =
             tokio::time::timeout(std::time::Duration::from_secs(8), calls.recv())
                 .await
@@ -568,7 +614,12 @@ async fn verify_room_mention_transport(rig: bool) {
         let prompt = request["messages"][1]["content"].as_str().unwrap();
         let input: Value = serde_json::from_str(prompt).unwrap();
         assert_eq!(prompt, input.to_string());
-        assert_eq!(input["duty"], "维护评审会话，按页查询。");
+        assert_eq!(input["executor"], target);
+        if target == "reviewer" {
+            assert_eq!(input["duty"], "维护评审会话，按页查询。");
+        } else {
+            assert!(input["duty"].is_null());
+        }
         assert_eq!(input["message"], text);
         if page == 2 {
             assert_eq!(input["previous_exchange"]["question"], "@reviewer list1");
@@ -624,7 +675,8 @@ async fn verify_room_mention_transport(rig: bool) {
         }
         hub.on_local_job_event(event);
         if tool == "list_sessions" {
-            let call = observed_tools.try_recv().unwrap();
+            let (server, call) = observed_tools.try_recv().unwrap();
+            assert_eq!(server, target);
             assert_eq!(call["name"], "list_sessions");
             assert_eq!(call["arguments"], json!({"page":page}));
         }

@@ -1373,26 +1373,27 @@ impl Inner {
                             return name.to_string();
                         }
                         for target in targets {
-                            if let Err(message) = self.resolve_room_mention_target(target) {
+                            if let Err(message) = self.resolve_chat_mention_target(&who, target) {
                                 self.reject_chat(name, &id, message);
                                 return name.to_string();
                             }
                         }
                         (RUMI.into(), None)
-                    } else if address.is_some() {
-                        match self.explicit_runner_hint_from_text(&text) {
-                            Ok(Some(runner)) => (runner, None),
-                            Ok(None) => {
-                                self.reject_chat(name, &id, "请写明 @执行器 名称".into());
-                                return name.to_string();
-                            }
+                    } else if let Some((target, _)) = address {
+                        match self.resolve_chat_mention_target(&who, target) {
+                            Ok(runner) => (runner, None),
                             Err(message) => {
                                 self.reject_chat(name, &id, message);
                                 return name.to_string();
                             }
                         }
                     } else if let Some(explicit) = raw.as_deref() {
-                        match self.resolve_runner_for_resources(Some(explicit), &[]) {
+                        let route = if direct_request.is_some() {
+                            self.resolve_chat_mention_target(&who, explicit)
+                        } else {
+                            self.resolve_runner_for_resources(Some(explicit), &[])
+                        };
+                        match route {
                             Ok(runner) => (runner, None),
                             Err(message) => {
                                 self.reject_chat(name, &id, message);
@@ -2182,6 +2183,20 @@ impl Inner {
             return Err("@ 目标须为有效执行器名（1-24，不能含空白或 /）".into());
         }
         self.resolve_runner_for_resources(Some(token), &[])
+    }
+
+    fn resolve_chat_mention_target(&self, who: &str, token: &str) -> Result<String, String> {
+        let target = self.resolve_room_mention_target(token);
+        if target.is_ok() || !valid_name(token) || self.assignee_missing(token) {
+            return target;
+        }
+        if self.session_mcp_names()?.iter().any(|name| name == token) {
+            if !self.is_workspace_owner(who) {
+                return Err("Hub 的会话 MCP 只接受工作空间主人调用".into());
+            }
+            return Ok(token.to_owned());
+        }
+        target
     }
 
     fn link_device_hint(&self, host: &str, text: &str) -> Option<String> {

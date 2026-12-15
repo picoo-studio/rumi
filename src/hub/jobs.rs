@@ -953,13 +953,7 @@ impl Inner {
         self.send_to(host, &ServerMsg::Cancel { job_id });
     }
 
-    fn launch_local_chat(
-        &mut self,
-        job_id: &str,
-        text: String,
-        mcp_config: Option<String>,
-        images: Vec<Image>,
-    ) {
+    fn launch_local_chat(&mut self, job_id: &str, text: String, images: Vec<Image>) {
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
@@ -1172,7 +1166,8 @@ impl Inner {
                     "chat"
                 },
                 allow_tools: true,
-                mcp_config,
+                mcp_config: None,
+                session_mcp_data: grants.workspace_owner.then(|| data.clone()),
                 rec,
                 source_device,
                 source_role: "hub".into(),
@@ -3710,20 +3705,14 @@ impl Inner {
             self.update_status(id, status);
         }
         let Some(request) = request else {
-            self.launch_local_chat(id, self.jobs[id].text.clone(), None, Vec::new());
+            self.launch_local_chat(id, self.jobs[id].text.clone(), Vec::new());
             return LaunchResult::Handled;
         };
         if self.jobs.get(id).is_some_and(|job| job.chat) {
-            let ServerMsg::Job {
-                text,
-                mcp_config,
-                images,
-                ..
-            } = request
-            else {
+            let ServerMsg::Job { text, images, .. } = request else {
                 return LaunchResult::Handled;
             };
-            self.launch_local_chat(id, text, mcp_config, images);
+            self.launch_local_chat(id, text, images);
             return LaunchResult::Handled;
         }
         if host == HUB_CHAT_HOST {
@@ -3821,7 +3810,9 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
-        let mcp_config = self.mcp_configs.get(&asker).cloned();
+        let mcp_config = (!job.chat)
+            .then(|| self.mcp_configs.get(&asker).cloned())
+            .flatten();
         let runner_device = self
             .seats
             .get(&host)

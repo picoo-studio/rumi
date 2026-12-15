@@ -41,6 +41,14 @@
 
 执行器清单与职责统一从 `executors/<id>/` 读取和写入。升级前若有只存在旧目录的执行器，按原 ID 登记 `executor.json` 并保存职责正文；Rumi 不会自动迁移或删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
 
+会话 MCP 只从 Hub 本机的 `mcp.json` 加载。若旧配置只存在设备上传的 `mcp-configs.json`，请由 Hub 管理者核对并把需要的服务器登记到 Hub 的 `mcp.json`，再精确授予 `permissions.session.allow`。不会自动把设备上的命令、环境变量或凭据搬到 Hub。任务执行位置和任务侧 MCP 配置不变。
+
+### 任务运行方式
+
+管理员用 `rumi executor --help` 查看本机维护命令；配置运行方式需 `rumi_executor` 和 `rumi_executor/configure`，该授权不授予模型。切换前先清空在途任务；配置改动只影响之后启动的任务。`configure` 保留原身份、职责和归档状态，切换时清除旧后端字段；仅更换 Python 适配器时可省略 `env_files` 保留路径映射。不要把凭据放进命令参数。
+
+`executor test` 只有在 `check: probe` 且 `executed: true` 时才真正执行了管理员登记的 `process.probe`。headless/Python/本机回合只检查运行配置，不证明进程已启动、已登录或协议可用；外部执行端另查在线席位。旧 `process` 任务只接受已登记的操作名，参数按 argv 传递，不经 shell；需要理解自然语言的任务使用外部 Python 适配器或已有执行端。
+
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 
 `tunnel-connect` 的 SSH 隧道状态写入 `runtime/hub-tunnel/`；旧根层 `hub-tunnel/` 的控制套接字仍受支持。`tunnel-status` 用 `stopped` 表示无状态、`starting` 表示正在连接、`stale` 表示有目录但没有控制路径；控制路径存在时，须通过 SSH 检查才报告 `running`。重连可回收新位置的残留状态，不自动移除控制路径或旧目录。

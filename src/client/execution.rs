@@ -731,6 +731,7 @@ pub(super) fn packed(
         kind,
         allow_tools: !matches!(kind, "steer"),
         mcp_config: None,
+        session_mcp_data: None,
         rec,
         source_device: String::new(),
         source_role: String::new(),

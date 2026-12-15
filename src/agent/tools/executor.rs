@@ -15,7 +15,7 @@ pub(crate) const NAME: &str = "rumi_executor";
 const MANAGE: &str = "rumi_executor/manage";
 const CONFIGURE: &str = "rumi_executor/configure";
 const DESCRIPTION: &str =
-    "登记、查看、维护执行器。派单用 rumi_task 的 assignee；进程操作名作为任务正文。配置或测试运行方式用主人私信的 !rumi executor。";
+    "登记、查看或维护任务执行身份。执行器的业务查询使用其 MCP 工具；明确交办使用 rumi_task 的 assignee。";
 
 pub struct Executor;
 

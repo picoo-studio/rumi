@@ -123,7 +123,6 @@ impl Direct<'_> {
                  **Rumi 会话命令**\n\n\
                  - `!rumi task <任务 ID>`：查看任务\n\
                  - `!rumi run-read <名称>`：运行只读脚本\n\
-                 - `!rumi executor help`：在主人私信中查看执行器配置和测试命令\n\
                  - ``!rumi replace `相对路径` `原文` `新文` ``：执行已授权的文本替换"
                 .into()),
         }
