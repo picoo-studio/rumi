@@ -49,19 +49,19 @@ fn floor_char(s: &str, mut i: usize) -> usize {
 
 /// 超阈值：完整写到 `out_dir/<id>-<n>.txt`，返回头尾摘要 + 路径提示（提示在中间，尾部原样保留）。
 /// 未超阈值或写盘失败：原样返回，不丢信息。
-pub fn spill(out_dir: &Path, id: &str, n: usize, text: &str) -> String {
-    if text.len() <= SPILL_BYTES || !safe_id(id) {
-        return text.to_string();
+fn spill(out_dir: &Path, id: &str, n: usize, text: String) -> String {
+    if !safe_id(id) {
+        return text;
     }
     let path = out_dir.join(format!("{id}-{n}.txt"));
     if std::fs::create_dir_all(out_dir)
-        .and_then(|_| std::fs::write(&path, text))
+        .and_then(|_| std::fs::write(&path, &text))
         .is_err()
     {
-        return text.to_string();
+        return text;
     }
-    let head = &text[..floor_char(text, SPILL_KEEP)];
-    let tail = &text[floor_char(text, text.len() - SPILL_KEEP)..];
+    let head = &text[..floor_char(&text, SPILL_KEEP)];
+    let tail = &text[floor_char(&text, text.len() - SPILL_KEEP)..];
     format!(
         "{head}\n…（省略 {} 字节）完整输出已存 {}，用 grep/head/tail 取需要的部分…\n{tail}",
         text.len() - head.len() - tail.len(),
@@ -111,9 +111,9 @@ impl Rec {
     }
 
     /// 大段文本落盘，返回摘要；小的原样。
-    pub fn spill_text(&self, text: &str) -> String {
+    pub fn spill_text(&self, text: String) -> String {
         if text.len() <= SPILL_BYTES {
-            return text.to_string();
+            return text;
         }
         let n = self.spills.fetch_add(1, Ordering::Relaxed) + 1;
         spill(&self.out_dir, &self.id, n, text)
@@ -150,7 +150,7 @@ impl Rec {
             })
             .to_string()
         } else if line.len() > SPILL_BYTES {
-            serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(&line)}).to_string()
+            serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(line)}).to_string()
         } else {
             line
         };
@@ -1116,6 +1116,26 @@ mod tests {
         );
         assert_eq!(turn_log_dir(rec.turn_path()), Some(dir.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_spill_keeps_short_buffer_and_archives_long_text() {
+        let dir = temp_dir("reply-spill");
+        let rec = open_turn(&dir, "probe", "tester", "hi").unwrap();
+        let short = "a".repeat(SPILL_BYTES);
+        let buffer = short.as_ptr();
+        let short = rec.spill_text(short);
+        assert_eq!(short.as_ptr(), buffer);
+        assert!(!rec.out_dir.exists());
+
+        let long = short + "界";
+        let preview = rec.spill_text(long.clone());
+        assert!(preview.len() < long.len());
+        let path = rec.out_dir.join(format!("{}-1.txt", rec.id));
+        assert!(preview.contains(path.to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), long);
+        drop(rec);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

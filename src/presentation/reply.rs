@@ -22,7 +22,7 @@ pub(crate) fn split_reasoning(raw: &str) -> (Vec<String>, String) {
     )
 }
 
-fn trim_owned(mut text: String) -> String {
+pub(crate) fn trim_owned(mut text: String) -> String {
     text.truncate(text.trim_end().len());
     let start = text.len() - text.trim_start().len();
     if start != 0 {

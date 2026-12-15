@@ -1502,19 +1502,14 @@ fn generic_status(t: &str) -> bool {
             && t.chars().count() <= 12)
 }
 
-fn finish(acc: &Acc) -> Result<String, String> {
-    if let Some(msg) = &acc.denied {
-        if !msg.is_empty() {
-            return Err(msg.clone());
-        }
-    }
+fn finish(acc: &mut Acc) -> Result<String, String> {
     if !acc.answer.is_empty() {
-        return Ok(acc.answer.clone());
+        return Ok(std::mem::take(&mut acc.answer));
     }
     if !acc.streamed.is_empty() {
-        return Ok(acc.streamed.clone());
+        return Ok(std::mem::take(&mut acc.streamed));
     }
-    Err(acc.err.clone().unwrap_or_else(|| "没有回复".into()))
+    Err(acc.err.take().unwrap_or_else(|| "没有回复".into()))
 }
 
 pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
@@ -2537,16 +2532,12 @@ impl Engine {
                         for item in out {
                             let _ = tx.send(item).await;
                         }
-                        if let Some(msg) = acc.denied.clone() {
+                        if let Some(msg) = acc.denied.take() {
                             abort = true;
                             break Err(msg);
                         }
-                        if kind == "session.error" {
-                            break finish(&acc);
-                        }
-                        if kind == "session.idle" || kind == "assistant.idle" {
-                            let answer = finish(&acc)?;
-                            break Ok(answer);
+                        if matches!(kind, "session.error" | "session.idle" | "assistant.idle") {
+                            break finish(&mut acc);
                         }
                     }
                 }
@@ -2565,7 +2556,7 @@ impl Engine {
         }
         // 最终回复超大时整段落盘，回给 hub/聊天/task_result 的只有头尾 + 路径。
         let result = match (&opts.rec, result) {
-            (Some(rec), Ok(s)) => Ok(rec.spill_text(&s)),
+            (Some(rec), Ok(s)) => Ok(rec.spill_text(s)),
             (_, r) => r,
         };
         let mut timing = clock.report();
@@ -2575,10 +2566,11 @@ impl Engine {
         let mut result = result
             .and_then(|s| {
                 if opts.kind == "chat" {
-                    if s.trim().is_empty() {
+                    let s = crate::presentation::trim_owned(s);
+                    if s.is_empty() {
                         return Err("闲聊没有返回正文；未执行任何任务".into());
                     }
-                    Ok(s.trim().to_string())
+                    Ok(s)
                 } else {
                     Ok(s)
                 }
@@ -3524,6 +3516,19 @@ mod tests {
             serde_json::to_vec(&direct_session_messages(system, prompt, &images)).unwrap(),
             serde_json::to_vec(&legacy).unwrap()
         );
+    }
+
+    #[test]
+    fn headless_finish_moves_final_answer_before_streamed_draft() {
+        let mut acc = Acc {
+            answer: "　最终答复\n".into(),
+            streamed: "草稿".into(),
+            ..Acc::default()
+        };
+        let buffer = acc.answer.as_ptr();
+        let reply = crate::presentation::trim_owned(finish(&mut acc).unwrap());
+        assert_eq!(reply, "最终答复");
+        assert_eq!(reply.as_ptr(), buffer);
     }
 
     #[test]
