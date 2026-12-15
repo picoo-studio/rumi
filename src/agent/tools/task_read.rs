@@ -126,20 +126,18 @@ pub(crate) fn definition() -> Value {
     super::headless_definition(NAME, prompt::DESCRIPTION, parameters())
 }
 
-pub(super) fn is_read(args: &Value) -> bool {
-    matches!(
-        args.get("action")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("board" | "show" | "tasks")
-    )
-}
-
-pub(crate) async fn call(access: &Access, args: &Value) -> Result<Value, String> {
-    let data = crate::data_dir().ok_or("执行器读取缺少数据目录")?;
-    call_from(data, access, args).await
+pub(super) async fn call_if_read(access: &Access, args: &Value) -> Option<Result<Value, String>> {
+    let action = args.get("action")?.as_str()?.trim();
+    if !["board", "show", "tasks"]
+        .iter()
+        .any(|read| action.eq_ignore_ascii_case(read))
+    {
+        return None;
+    }
+    let Some(data) = crate::data_dir() else {
+        return Some(Err("执行器读取缺少数据目录".into()));
+    };
+    Some(call_from(data, access, args).await)
 }
 
 pub(crate) async fn call_from(data: &Path, access: &Access, args: &Value) -> Result<Value, String> {
@@ -173,8 +171,7 @@ async fn execute(
     args: &Value,
 ) -> Result<Value, String> {
     ensure_allowed(policy)?;
-    let action: Action = serde_json::from_value(args.clone())
-        .map_err(|error| format!("{NAME} 参数无效：{error}"))?;
+    let action = Action::deserialize(args).map_err(|error| format!("{NAME} 参数无效：{error}"))?;
     let resolve = |id| resolve_task_record(data, access, id);
     match action {
         Action::Board {
@@ -317,20 +314,19 @@ pub(super) fn rig(access: Access, task_id: Option<String>) -> rig_core::tool::Dy
             let access = access.clone();
             let task_id = task_id.clone();
             Box::pin(async move {
-                if !is_read(&args) {
-                    let reply =
-                        super::invoke_builtin_async(NAME, &args, task_id.as_deref(), Lane::Session)
-                            .await;
-                    return if reply.result_type == "failure" {
-                        Err(ToolExecutionError::other(reply.text))
-                    } else {
-                        Ok(ToolOutput::text(reply.text))
-                    };
+                if let Some(result) = call_if_read(&access, &args).await {
+                    return result
+                        .map(|value| ToolOutput::text(value.to_string()))
+                        .map_err(ToolExecutionError::other);
                 }
-                call(&access, &args)
-                    .await
-                    .map(|value| ToolOutput::text(value.to_string()))
-                    .map_err(ToolExecutionError::other)
+                let reply =
+                    super::invoke_builtin_async(NAME, &args, task_id.as_deref(), Lane::Session)
+                        .await;
+                if reply.result_type == "failure" {
+                    Err(ToolExecutionError::other(reply.text))
+                } else {
+                    Ok(ToolOutput::text(reply.text))
+                }
             })
         },
     )

@@ -1144,13 +1144,13 @@ pub async fn handle_event(
         .filter(|name| !name.is_empty())
         .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-    let reply = if read_access.is_some() && name == executor::NAME {
-        match executor::call_session(&args) {
-            Ok(value) => ToolReply::success(text_of(value)),
-            Err(error) => ToolReply::failure(error),
-        }
-    } else if let Some(access) = read_access.filter(|_| name == task_read::NAME && task_read::is_read(&args)) {
-        match task_read::call(access, &args).await {
+    let session_result = match (read_access, name) {
+        (Some(_), executor::NAME) => Some(executor::call_session(&args)),
+        (Some(access), task_read::NAME) => task_read::call_if_read(access, &args).await,
+        _ => None,
+    };
+    let reply = if let Some(result) = session_result {
+        match result {
             Ok(value) => ToolReply::success(text_of(value)),
             Err(error) => ToolReply::failure(error),
         }
