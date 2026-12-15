@@ -101,7 +101,7 @@ mod tests {
             }
             fs::remove_dir(root).unwrap();
         }
-        for arg in ["new", "new ../aide", "new llm", "new AIDE", "new -bad"] {
+        for arg in ["new", "new ../alpha", "new llm", "new ALPHA", "new -bad"] {
             assert!(create(&data, arg).is_err(), "{arg}");
         }
         fs::remove_dir(data.join("executors")).unwrap();
