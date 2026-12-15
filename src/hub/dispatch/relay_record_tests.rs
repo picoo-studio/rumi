@@ -1110,11 +1110,11 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     let mut hub = scratch_inner("executor-process-session");
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.local_job_tx = tx;
-    let dir = hub.data.join("executors/dws");
+    let dir = hub.data.join("executors/alpha");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("executor.json"),
-        r#"{"id":"dws","archived":true,"description":"原有执行器"}"#,
+        r#"{"id":"alpha","archived":true,"description":"原有执行器"}"#,
     )
     .unwrap();
     let policy = hub.data.join("rumi.config.json");
@@ -1126,7 +1126,7 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     hub.scheduling = false;
     let data = hub.data.clone();
     let command = |input: &str| owner_session(&data, session_args(input).unwrap());
-    let restore = "restore dws";
+    let restore = "restore alpha";
     let error = command(restore).await.unwrap_err();
     assert!(error.contains("rumi_executor/configure"), "{error}");
     std::fs::write(
@@ -1134,21 +1134,21 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
         r#"{"permissions":{"session":{"allow":["rumi_task","rumi_executor","rumi_executor/configure"]},"task":{"allow":[]}}}"#,
     )
     .unwrap();
-    let error = command("test dws").await.unwrap_err();
+    let error = command("test alpha").await.unwrap_err();
     assert!(error.contains("已归档"), "{error}");
     for (input, expected) in [
-        ("files dws", json!({"entries":{"executor.json":"file"}})),
-        ("config dws", json!({"runtime":{"kind":"external"}})),
+        ("files alpha", json!({"entries":{"executor.json":"file"}})),
+        ("config alpha", json!({"runtime":{"kind":"external"}})),
         (
             restore,
-            json!({"id":"dws","archived":false,"description":"原有执行器"}),
+            json!({"id":"alpha","archived":false,"description":"原有执行器"}),
         ),
         (
-            r#"configure dws {"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#,
+            r#"configure alpha {"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#,
             json!({"runtime":{"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}}),
         ),
         (
-            "test dws",
+            "test alpha",
             json!({"check":"probe","executed":true,"result":"ready"}),
         ),
     ] {
@@ -1159,7 +1159,7 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     }
     let request = |text: &str| TaskToolRequest::Create {
         text: text.into(),
-        runner: "dws".into(),
+        runner: "alpha".into(),
         to: None,
         priority: 0,
         resources: vec![],
