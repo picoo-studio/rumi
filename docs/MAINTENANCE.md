@@ -57,7 +57,7 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便于阅读旧文档），不随执行器操作热更新。有效执行器规则优先于内置链接；同一清单中数组后项优先，跨清单以 `executor.json` 的修改时间为声明顺序，同时间以 ID 字典序靠后者优先。无效声明写入服务错误日志。
 
-会话写操作在执行器清单的 `session_writes` 登记：键是操作名，值包含面向模型的 `description` 和固定绝对路径的 `command` argv。仅当 `permissions.session.allow` 精确放行 `session_write/<执行器>/<操作名>` 时，工作区主人才能提议该操作。不要把写操作登记为只读 MCP 工具。
+会话写操作在执行器清单的 `session_writes` 登记：键是操作名，值包含面向模型的 `description` 和固定绝对路径的 `command` argv。仅当 `permissions.session.allow` 精确放行 `session_write/<执行器>/<操作名>` 时，工作区主人才能提议该操作。动作设置 `in_chat: true` 后，普通会话在只读工具定位唯一目标后也可提议该动作；模型只能生成草稿，不能确认或执行。不要把写操作登记为只读 MCP 工具。
 
 适配器从 stdin 读取 `{"phase":"prepare","arguments":{...}}`，只做预检，不产生写入，返回 `{"preview":{...},"draft":{...}}`。Hub 仅向发起人展示预览，绑定执行器、发起人和草稿；用户点击「确认执行」（终端没有鼠标时可回复该次确认码）后，Hub 重新检查授权并只调用一次 `{"phase":"commit","draft":{...},"confirmation_id":"UUID"}`。适配器须复验外部账号和目标，尽可能以 `confirmation_id` 作为幂等键，并返回真实 JSON 回执。确认五分钟内有效，清屏或重启后失效；状态不明不自动重发，不建任务卡。
 

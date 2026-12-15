@@ -84,6 +84,8 @@ struct Manifest {
 pub(crate) struct SessionWrite {
     pub(crate) description: String,
     pub(crate) command: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) in_chat: bool,
 }
 
 impl Manifest {
@@ -338,6 +340,26 @@ pub(crate) fn session_writes(
         }
         validate_command(id, Path::new(bin))?;
         allowed.insert(name, action);
+    }
+    Ok(allowed)
+}
+
+pub(crate) fn chat_session_writes(data: &Path) -> Result<BTreeMap<String, SessionWrite>, String> {
+    let mut allowed = BTreeMap::new();
+    for (id, manifest) in manifests(data)? {
+        if manifest.archived
+            || !manifest
+                .session_writes
+                .values()
+                .any(|action| action.in_chat)
+        {
+            continue;
+        }
+        for (action, entry) in session_writes(data, &id)? {
+            if entry.in_chat {
+                allowed.insert(format!("{id}/{action}"), entry);
+            }
+        }
     }
     Ok(allowed)
 }

@@ -26,6 +26,7 @@ pub(in crate::hub) struct PendingWrite {
     action: String,
     command: Vec<String>,
     draft: JsonObject,
+    in_chat_only: bool,
     expires: Instant,
 }
 
@@ -377,6 +378,97 @@ async fn prepare_write(
     })
 }
 
+pub(in crate::hub) fn chat_draft_tool(
+    data: &Path,
+    job_id: &str,
+    tx: &mpsc::UnboundedSender<LocalJobEvent>,
+) -> Result<Option<rig_core::tool::DynamicTool>, String> {
+    use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DraftRequest {
+        capability: String,
+        arguments: JsonObject,
+    }
+
+    let writes = crate::executor::chat_session_writes(data)?;
+    if writes.is_empty() {
+        return Ok(None);
+    }
+    let description = format!(
+        "为用户当前明确要求的外部操作准备一份草稿，不会执行。先用只读工具核对唯一目标；\
+         没有唯一匹配就向用户澄清，不猜、不群发。草稿由用户核对后确认。可用能力：{}",
+        writes
+            .iter()
+            .map(|(key, entry)| format!("{key}: {}", entry.description))
+            .collect::<Vec<_>>()
+            .join("；"),
+    );
+    let parameters = serde_json::json!({
+        "type":"object","properties":{
+            "capability":{"type":"string","enum":writes.keys().collect::<Vec<_>>()},
+            "arguments":{"type":"object"}
+        },"required":["capability","arguments"],"additionalProperties":false
+    });
+    let data = data.to_owned();
+    let job_id = job_id.to_owned();
+    let tx = tx.clone();
+    let advertised = std::sync::Arc::new(writes);
+    let published = std::sync::Arc::new(tokio::sync::Mutex::new(false));
+    Ok(Some(DynamicTool::new(
+        rig_core::message::ToolName::new("rumi_session_draft").expect("valid draft tool name"),
+        description,
+        parameters,
+        move |args| {
+            let advertised = advertised.clone();
+            let (data, job_id, tx, published) =
+                (data.clone(), job_id.clone(), tx.clone(), published.clone());
+            Box::pin(async move {
+                let DraftRequest {
+                    capability,
+                    arguments,
+                } = serde_json::from_value(args)
+                    .map_err(|error| ToolExecutionError::invalid_args(error.to_string()))?;
+                if !advertised.contains_key(&capability) {
+                    return Err(ToolExecutionError::invalid_args("会话写能力未开放；未发送"));
+                }
+                let (runner, action) = capability
+                    .split_once('/')
+                    .ok_or_else(|| ToolExecutionError::other("无效会话写能力；未发送"))?;
+                let mut published = published.lock().await;
+                if *published {
+                    return Err(ToolExecutionError::other(
+                        "本轮已展示一份待确认草稿；未发送",
+                    ));
+                }
+                let mut writes = crate::executor::session_writes(&data, runner)
+                    .map_err(ToolExecutionError::other)?;
+                writes.retain(|_, entry| entry.in_chat);
+                let draft = prepare_write(&writes, action.to_owned(), arguments)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                let (reply, result) = tokio::sync::oneshot::channel();
+                tx.send(LocalJobEvent::SessionDraft {
+                    job_id,
+                    runner: runner.to_owned(),
+                    draft,
+                    reply,
+                })
+                .map_err(|_| ToolExecutionError::other("Hub 无法接收草稿；未发送"))?;
+                result
+                    .await
+                    .map_err(|_| ToolExecutionError::other("Hub 未确认展示草稿；未发送"))?
+                    .map_err(ToolExecutionError::other)?;
+                *published = true;
+                Ok(ToolOutput::text(
+                    "已向发起人私下展示草稿，待确认；尚未发送。",
+                ))
+            })
+        },
+    )))
+}
+
 fn confirmation_code(text: &str) -> Option<&str> {
     let code = text.trim().strip_prefix("confirm-")?;
     (code.len() == 36 && code.bytes().all(|ch| ch.is_ascii_hexdigit() || ch == b'-'))
@@ -389,7 +481,12 @@ async fn commit_write(
     pending: PendingWrite,
 ) -> Result<RoomMentionRoute, String> {
     let writes = crate::executor::session_writes(data, &pending.runner)?;
-    if writes.get(&pending.action).map(|entry| &entry.command) != Some(&pending.command) {
+    if writes
+        .get(&pending.action)
+        .filter(|entry| !pending.in_chat_only || entry.in_chat)
+        .map(|entry| &entry.command)
+        != Some(&pending.command)
+    {
         return Err("会话写操作权限或命令已变更；未执行".into());
     }
     let payload = serde_json::Map::from_iter([
@@ -408,6 +505,68 @@ async fn commit_write(
 }
 
 impl Inner {
+    pub(in crate::hub) fn publish_write_draft(
+        &mut self,
+        id: String,
+        asker: String,
+        runner: String,
+        prepared: RoomMentionRoute,
+        in_chat_only: bool,
+    ) -> Result<(), String> {
+        let RoomMentionRoute::PreparedWrite {
+            action,
+            command,
+            preview,
+            draft,
+        } = prepared
+        else {
+            return Err("会话写操作未准备；未执行".into());
+        };
+        if !self.is_workspace_owner(&asker)
+            || crate::executor::session_writes(&self.data, &runner)?
+                .get(&action)
+                .filter(|entry| !in_chat_only || entry.in_chat)
+                .map(|entry| &entry.command)
+                != Some(&command)
+        {
+            return Err("会话写操作权限已变更；未执行".into());
+        }
+        let now = Instant::now();
+        self.pending_session_writes
+            .retain(|_, pending| pending.expires > now);
+        if self.pending_session_writes.len() >= MAX_PENDING_WRITES {
+            return Err("待确认操作过多；未执行".into());
+        }
+        let preview = serde_json::Value::Object(preview).to_string();
+        if matches!(
+            crate::security::log_redaction::tool_log_view(&preview),
+            Cow::Owned(_)
+        ) {
+            return Err("会话写操作的预览含敏感信息；未执行".into());
+        }
+        let code = crate::agent::llm::session_id();
+        self.pending_session_writes.insert(
+            code.clone(),
+            PendingWrite {
+                asker: asker.clone(),
+                runner: runner.clone(),
+                action,
+                command,
+                draft,
+                in_chat_only,
+                expires: now + WRITE_CONFIRMATION_TTL,
+            },
+        );
+        let text = format!("待确认，尚未执行：\n```json\n{preview}\n```\n确认后回复 `@{runner} confirm-{code}`（5 分钟内，仅一次）。");
+        let mut outcome =
+            room_mention_outcome(id, asker.clone(), runner, Phase::Done, text, now_ms());
+        if let ServerMsg::Prog { tag, .. } = &mut outcome {
+            *tag = format!("{}{code}", rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM);
+        }
+        self.send_person(&asker, &outcome);
+        Ok(())
+    }
+
     fn take_session_write(
         &mut self,
         asker: &str,
@@ -609,60 +768,16 @@ impl Inner {
             images,
         } = mention;
         let (display, reflection, action_receipt) = match route {
-            Ok(RoomMentionRoute::PreparedWrite {
-                action,
-                command,
-                preview,
-                draft,
-            }) => {
-                if !self.is_workspace_owner(&asker) {
-                    self.room_mention_failed(
-                        &asker,
-                        &runner,
-                        id,
-                        "会话写操作权限已变更；未执行".into(),
-                    );
-                    return;
-                }
-                let now = Instant::now();
-                self.pending_session_writes
-                    .retain(|_, pending| pending.expires > now);
-                if self.pending_session_writes.len() >= MAX_PENDING_WRITES {
-                    self.room_mention_failed(&asker, &runner, id, "待确认操作过多；未执行".into());
-                    return;
-                }
-                let code = crate::agent::llm::session_id();
-                let preview = serde_json::Value::Object(preview).to_string();
-                if matches!(
-                    crate::security::log_redaction::tool_log_view(&preview),
-                    Cow::Owned(_)
+            Ok(draft @ RoomMentionRoute::PreparedWrite { .. }) => {
+                if let Err(error) = self.publish_write_draft(
+                    id.clone(),
+                    asker.clone(),
+                    runner.clone(),
+                    draft,
+                    false,
                 ) {
-                    self.room_mention_failed(
-                        &asker,
-                        &runner,
-                        id,
-                        "会话写操作的预览含敏感信息；未执行".into(),
-                    );
-                    return;
+                    self.room_mention_failed(&asker, &runner, id, error);
                 }
-                self.pending_session_writes.insert(
-                    code.clone(),
-                    PendingWrite {
-                        asker: asker.clone(),
-                        runner: runner.clone(),
-                        action,
-                        command,
-                        draft,
-                        expires: now + WRITE_CONFIRMATION_TTL,
-                    },
-                );
-                let text = format!("待确认，尚未执行：\n```json\n{preview}\n```\n确认后回复 `@{runner} confirm-{code}`（5 分钟内，仅一次）。");
-                let mut outcome =
-                    room_mention_outcome(id, asker.clone(), runner, Phase::Done, text, now_ms());
-                if let ServerMsg::Prog { tag, .. } = &mut outcome {
-                    *tag = format!("{}{code}", rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM);
-                }
-                self.send_person(&asker, &outcome);
                 return;
             }
             Ok(RoomMentionRoute::Write { .. }) => {
