@@ -96,7 +96,9 @@ struct Acc {
 
 #[derive(Debug)]
 struct ToolRun {
-    label: &'static str,
+    label: String,
+    /// 标签来自适配器结构化展示字段，而非内核启发式。
+    custom: bool,
     receipt: Option<(String, String)>,
     name: Option<String>,
     keyword: Option<String>,
@@ -875,44 +877,51 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     let name = raw_name.to_ascii_lowercase();
     let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
     let command = arg_str(data, "command").unwrap_or_default();
-    let label = match name {
-        "sql" if arg_str(data, "query").is_some_and(|s| s.contains("todos")) => "待办同步",
-        "sql" => "数据操作",
-        "task" | "agent" => "子代理派发",
-        "read_agent" | "list_agents" => "子代理状态核对",
-        "write_agent" => "子代理协调",
-        _ if name.contains("network") => "网络取证",
-        _ if name.contains("computer-use") => "界面检查",
-        _ if name.contains("browser")
-            || name.contains("playwright")
-            || (matches!(name, "bash" | "shell")
-                && command.contains("osascript")
-                && command.contains("Google Chrome")
-                && command.contains("javascript")) =>
-        {
-            "浏览器检查"
+    let display = data.and_then(|d| d.get("display"));
+    let custom_label = display_label(display.and_then(|d| d.get("label")));
+    let custom = custom_label.is_some();
+    let label = match custom_label {
+        Some(label) => label,
+        None => match name {
+            "sql" => "数据操作",
+            "task" | "agent" => "子代理派发",
+            "read_agent" | "list_agents" => "子代理状态核对",
+            "write_agent" => "子代理协调",
+            _ if name.contains("network") => "网络取证",
+            _ if name.contains("computer-use") => "界面检查",
+            _ if name.contains("browser") || name.contains("playwright") => "浏览器检查",
+            "bash" | "shell" | "powershell" if is_check_command(&command) => "测试",
+            _ => match tool_step(data) {
+                "正在读文件中" => "读取文件",
+                "正在搜索中" => "检索",
+                "正在改文件中" => "修改",
+                "正在跑命令中" => "执行",
+                "正在查资料中" => "查询资料",
+                _ => "调用",
+            },
         }
-        "bash" | "shell" | "powershell" if is_check_command(&command) => "测试",
-        _ => match tool_step(data) {
-            "正在读文件中" => "读取文件",
-            "正在搜索中" => "检索",
-            "正在改文件中" => "修改",
-            "正在跑命令中" => "执行",
-            "正在查资料中" => "查询资料",
-            _ => "调用",
-        },
+        .to_string(),
     };
-    let path = if tool_step(data) == "正在改文件中" {
-        ["path", "file", "filePath"]
-            .iter()
-            .find_map(|key| arg_str(data, key))
-            .filter(|s| safe_report_path(s))
-    } else {
-        None
-    };
-    let keyword = tool_keyword(data, name, &command);
+    let path = display
+        .and_then(|d| d.get("path"))
+        .and_then(Value::as_str)
+        .filter(|s| safe_report_path(s))
+        .map(str::to_string)
+        .or_else(|| {
+            if tool_step(data) == "正在改文件中" {
+                ["path", "file", "filePath"]
+                    .iter()
+                    .find_map(|key| arg_str(data, key))
+                    .filter(|s| safe_report_path(s))
+            } else {
+                None
+            }
+        });
+    let keyword = display_keyword(display.and_then(|d| d.get("keyword")))
+        .or_else(|| tool_keyword(data, name, &command));
     ToolRun {
         label,
+        custom,
         receipt: (crate::agent::tools::task::is_task_tool(name)
             || matches!(name, "rumi_note" | "rumi_cron"))
         .then(|| {
@@ -934,11 +943,32 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     }
 }
 
+/// 适配器展示标签须直接可作工具回执动作名：字符口径与账本校验一致，超长硬截断。
+fn display_label(value: Option<&Value>) -> Option<String> {
+    let raw = value?.as_str()?;
+    let first = raw.lines().next().unwrap_or("").trim();
+    let label: String = first.chars().take(24).collect();
+    let label = label.trim_end().to_string();
+    (!label.is_empty()
+        && !secretish(&label)
+        && crate::ledger::task::tool_event_action_valid(&label))
+    .then_some(label)
+}
+
+fn display_keyword(value: Option<&Value>) -> Option<String> {
+    let text = one_line(value?.as_str()?);
+    (!text.is_empty() && !secretish(&text)).then(|| clip_width(&text, 32))
+}
+
 fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str) -> String {
-    let action = short_action(run.label, fallback);
+    let action = if run.custom {
+        run.label.as_str()
+    } else {
+        short_action(&run.label, fallback)
+    };
     let mut target = tool_target(run, fallback);
     if matches!(action, "检索" | "执行" | "调用") && (target.is_empty() || target == action) {
-        target = fallback_target(run.label, fallback);
+        target = fallback_target(&run.label, fallback);
     }
     let mut status = match &run.name {
         Some(name) => format!("{name}：{action}"),
@@ -956,14 +986,15 @@ fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str)
 }
 
 fn tool_target<'a>(run: &'a ToolRun, fallback: &str) -> &'a str {
-    run.keyword
-        .as_deref()
-        .unwrap_or(fallback_target(run.label, fallback))
+    match run.keyword.as_deref() {
+        Some(keyword) => keyword,
+        None if run.custom => "",
+        None => fallback_target(&run.label, fallback),
+    }
 }
 
 fn short_action(label: &str, fallback: &str) -> &'static str {
     match label {
-        "待办同步" => "待办",
         "数据操作" => "数据",
         "子代理派发" => "派发",
         "子代理状态核对" => "核对",
@@ -991,7 +1022,6 @@ fn short_action(label: &str, fallback: &str) -> &'static str {
 
 fn fallback_target(label: &str, fallback: &str) -> &'static str {
     match label {
-        "待办同步" => "待办",
         "数据操作" => "数据",
         "子代理派发" => "任务",
         "子代理状态核对" => "状态",
@@ -1218,8 +1248,6 @@ fn tool_keyword(data: Option<&Value>, name: &str, command: &str) -> Option<Strin
         ) {
             return Some(format!("{executable} {sub}"));
         }
-        return (executable == "osascript" && command.contains("Google Chrome"))
-            .then(|| "Chrome".to_string());
     }
     name.contains(['_', '-'])
         .then(|| name.rsplit('-').next().unwrap_or(name))
@@ -3678,6 +3706,59 @@ mod tests {
                 assert_eq!(result, expected);
             }
         }
+    }
+
+    #[test]
+    fn adapter_display_fields_override_progress_heuristics() {
+        let run = tool_run(Some(&json!({
+            "toolName": "bash",
+            "arguments": {"command": "figma export --frame 12"},
+            "display": {"label": "Figma 导出", "keyword": "组件库", "path": "out/frame.png"},
+        })));
+        assert!(run.custom);
+        assert_eq!(run.label, "Figma 导出");
+        assert_eq!(run.keyword.as_deref(), Some("组件库"));
+        assert_eq!(run.path.as_deref(), Some("out/frame.png"));
+        let status = tool_status(&run, None, "正在跑命令中");
+        assert!(status.contains("Figma 导出"), "{status}");
+        assert!(status.contains("组件库"), "{status}");
+    }
+
+    #[test]
+    fn invalid_display_falls_back_and_long_labels_truncate() {
+        let run = tool_run(Some(&json!({
+            "toolName": "view",
+            "arguments": {"path": "a.rs"},
+            "display": {"label": "token=abc", "keyword": 7},
+        })));
+        assert!(!run.custom);
+        assert_eq!(run.label, "读取文件");
+        let long = "很长的自定义动作名称".repeat(6);
+        let run = tool_run(Some(&json!({"toolName": "bash", "display": {"label": long}})));
+        assert!(run.custom);
+        assert_eq!(run.label.chars().count(), 24);
+        let absolute = tool_run(Some(&json!({
+            "toolName": "bash",
+            "display": {"label": "导出", "path": "/etc/passwd"},
+        })));
+        assert!(absolute.custom);
+        assert!(absolute.path.is_none());
+    }
+
+    #[test]
+    fn command_text_no_longer_infers_product_labels() {
+        let chrome = tool_run(Some(&json!({
+            "toolName": "bash",
+            "arguments": {"command": "osascript -e 'tell application \"Google Chrome\" to execute javascript \"1\"'"},
+        })));
+        assert!(!chrome.custom);
+        assert_eq!(chrome.label, "执行");
+        assert_ne!(chrome.keyword.as_deref(), Some("Chrome"));
+        let sql = tool_run(Some(&json!({
+            "toolName": "sql",
+            "arguments": {"query": "SELECT * FROM todos"},
+        })));
+        assert_eq!(sql.label, "数据操作");
     }
 
     #[tokio::test]

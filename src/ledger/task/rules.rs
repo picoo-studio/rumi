@@ -1164,7 +1164,9 @@ fn ensure_fresh_verification(
                                 | "界面检查"
                                 | "查询资料"
                                 | "子代理状态核对"
-                        ))
+                        )
+                        // 适配器自定义动作不在内核词表内，按真实成功回执采信。
+                        || !tool_event_action_known(event.action.as_str()))
             })
         });
     if !has_fresh_receipt {

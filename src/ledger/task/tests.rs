@@ -751,6 +751,48 @@ mod verification_repair_loop_tests {
     }
 
     #[test]
+    fn adapter_custom_actions_count_as_fresh_evidence_but_known_edits_do_not() {
+        for (tag, action, expect_ok) in [
+            ("custom", "Chrome 脚本", true),
+            ("known-edit", "修改", false),
+        ] {
+            let dir = scratch(tag);
+            let id = "1a25repair-custom";
+            let mut card = base_card(id);
+            card.acceptance_result = vec![AcceptanceResult {
+                result: "fail".into(),
+                ..result("甲项")
+            }];
+            save(&dir, &card).unwrap();
+            let rejected = on_job(
+                &dir,
+                &JobEvent {
+                    id,
+                    phase: "done",
+                    kind: "managed_task",
+                    result: "本轮完成",
+                    ts: 1,
+                    ..JobEvent::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rejected.status, TaskStatus::Paused, "{tag}");
+            super::record_tool_event(&dir, id, action, "sample", "完成", "rumi").unwrap();
+            let fresh = AcceptanceResult {
+                evidence: "sample 第二次核对通过".into(),
+                ..result("甲项")
+            };
+            let outcome = super::apply_acceptance_results(&dir, id, vec![fresh]);
+            if expect_ok {
+                assert_eq!(outcome.unwrap().status, TaskStatus::Done, "{tag}");
+            } else {
+                assert!(outcome.unwrap_err().contains("缺少补验成功"), "{tag}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn missing_verify_downgrade_once_per_job() {
         let dir = scratch("dup");
         let id = "1a25repair-dup";

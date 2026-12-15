@@ -136,11 +136,10 @@ pub(super) fn event_summary(event: &ToolEvent) -> String {
     event.result.clone()
 }
 
-fn tool_event_action_valid(action: &str) -> bool {
-    if action.is_empty() || action.chars().count() > 48 || action.chars().any(char::is_control) {
-        return false;
-    }
-    if matches!(
+/// 内核已知的动作词表（启发式进度标签 + 内核工具回执名）。词表外的合法动作
+/// 来自适配器结构化展示或工具名本身，补验证据按真实回执采信。
+pub(crate) fn tool_event_action_known(action: &str) -> bool {
+    matches!(
         action,
         "待办同步"
             | "数据操作"
@@ -161,7 +160,22 @@ fn tool_event_action_valid(action: &str) -> bool {
             | "查询资料"
             | "调用"
             | "工具执行"
-    ) {
+            | "执行器"
+            | "管理定时"
+            | "查询设备"
+            | "管理笔记"
+            | "到达设备"
+            | "管理任务"
+            | "写入文件"
+            | "检索代码"
+    )
+}
+
+pub(crate) fn tool_event_action_valid(action: &str) -> bool {
+    if action.is_empty() || action.chars().count() > 48 || action.chars().any(char::is_control) {
+        return false;
+    }
+    if tool_event_action_known(action) {
         return true;
     }
     action.chars().all(|ch| {
