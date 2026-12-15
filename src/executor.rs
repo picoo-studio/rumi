@@ -1,7 +1,6 @@
 //! Executor identity and configuration. The Hub owns dispatch and runtime placement.
 
 pub(crate) mod configuration;
-pub(crate) mod dws;
 mod duty;
 mod process;
 
@@ -190,7 +189,6 @@ fn set_process(entry: &mut Manifest, process: Process) -> Result<(), String> {
     }
     process.validate()?;
     entry.process = Some(process);
-    entry.extra.remove("dws_session");
     Ok(())
 }
 
@@ -243,9 +241,6 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
     }
     if let Some((dir, process)) = local_process(data, id)? {
         let result = process.probe(&dir).await?;
-        if dws::configured(&entry) {
-            dws::verify_probe(&result)?;
-        }
         return Ok(serde_json::json!({
             "id":id,"check":"probe","executed":true,"result":result,
             "note":"仅验证已登记的探测，未执行派单操作"

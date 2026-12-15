@@ -8,23 +8,6 @@ pub(crate) fn final_text(raw: String) -> String {
     trim_owned(remove_think_blocks(&raw, true, |_| {}).unwrap_or(raw))
 }
 
-pub(crate) fn dws_preview(
-    recipient: &str,
-    organization: &str,
-    content: &str,
-    confirm: &str,
-) -> String {
-    let body = content
-        .split('\n')
-        .map(|line| format!("    {line}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "钉钉消息待确认 · {recipient}（{organization}）\n\n{body}\n\n\
-         确认发送：把下面这行发到当前聊天。\n\n`{confirm}`"
-    )
-}
-
 pub(crate) fn split_reasoning(raw: &str) -> (Vec<String>, String) {
     let mut reasoning = Vec::new();
     let prose = remove_think_blocks(raw, false, |block| {

@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 
 const MAX_OUTPUT: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -19,18 +19,6 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    pub(super) fn program(&self) -> &Path {
-        &self.program
-    }
-
-    pub(super) fn with_probe(program: PathBuf, probe: Vec<String>) -> Self {
-        Self {
-            program,
-            operations: BTreeMap::from([("health".into(), probe.clone())]),
-            probe: Some(probe),
-        }
-    }
-
     pub(super) fn validate(&self) -> Result<(), String> {
         if !self.program.is_absolute() || !crate::process_util::is_executable_file(&self.program) {
             return Err("process.program 须为可执行文件的绝对路径".into());
@@ -83,35 +71,13 @@ impl Process {
     }
 
     pub(crate) async fn run(&self, directory: &Path, args: &[String]) -> Result<String, String> {
-        let (status, text) = self.run_output(directory, args, false).await?;
-        if !status.success() {
-            return Err(format!(
-                "进程退出失败（{status}）；如有外部副作用，先核对再重试"
-            ));
-        }
-        if text.is_empty() {
-            return Err("进程退出成功但没有回执".into());
-        }
-        Ok(text)
-    }
-
-    pub(super) async fn run_output(
-        &self,
-        directory: &Path,
-        args: &[String],
-        capture_error: bool,
-    ) -> Result<(std::process::ExitStatus, String), String> {
         let mut command = tokio::process::Command::new(&self.program);
         command
             .args(args)
             .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(if capture_error {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stderr(Stdio::null())
             .env(crate::security::perm::TASK_ENV, "1")
             .kill_on_drop(true);
         #[cfg(unix)]
@@ -120,41 +86,38 @@ impl Process {
             .spawn()
             .map_err(|error| format!("启动进程失败：{error}"))?;
         let _group = ProcessGroup(child.id());
-        let stdout = child.stdout.take().expect("piped process stdout");
-        let stderr = child.stderr.take();
+        let mut stdout = child
+            .stdout
+            .take()
+            .expect("piped process stdout")
+            .take(MAX_OUTPUT + 1);
         tokio::time::timeout(TIMEOUT, async {
-            let (mut output, error_output) = tokio::try_join!(read_output(stdout), async {
-                match stderr {
-                    Some(stream) => read_output(stream).await,
-                    None => Ok(Vec::new()),
-                }
-            })?;
+            let mut output = Vec::new();
+            stdout
+                .read_to_end(&mut output)
+                .await
+                .map_err(|error| format!("读取进程回执失败：{error}"))?;
+            if output.len() as u64 > MAX_OUTPUT {
+                return Err("进程回执超过 64 KiB".into());
+            }
             let status = child
                 .wait()
                 .await
                 .map_err(|error| format!("等待进程失败：{error}"))?;
-            if !status.success() && output.is_empty() {
-                output = error_output;
+            if !status.success() {
+                return Err(format!(
+                    "进程退出失败（{status}）；如有外部副作用，先核对再重试"
+                ));
             }
             let text = String::from_utf8(output).map_err(|_| "进程回执不是 UTF-8")?;
-            Ok((status, text.trim().to_owned()))
+            if text.trim().is_empty() {
+                return Err("进程退出成功但没有回执".into());
+            }
+            Ok(text.trim().to_owned())
         })
         .await
         .map_err(|_| "进程超时；如有外部副作用，先核对再重试")?
     }
-}
-
-async fn read_output(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, String> {
-    let mut output = Vec::new();
-    stream
-        .take(MAX_OUTPUT + 1)
-        .read_to_end(&mut output)
-        .await
-        .map_err(|error| format!("读取进程回执失败：{error}"))?;
-    if output.len() as u64 > MAX_OUTPUT {
-        return Err("进程回执超过 64 KiB".into());
-    }
-    Ok(output)
 }
 
 struct ProcessGroup(Option<u32>);

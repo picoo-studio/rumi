@@ -23,9 +23,6 @@ pub(crate) enum Runtime {
     Process {
         process: Process,
     },
-    Dws {
-        program: PathBuf,
-    },
     External,
 }
 
@@ -108,13 +105,7 @@ pub(super) fn checked_manifest(data: &Path, id: &str) -> Result<Manifest, String
 pub(crate) fn read(data: &Path, id: &str) -> Result<Value, String> {
     let entry = checked_manifest(data, id)?;
     let runtime = if let Some(process) = entry.process.clone() {
-        if super::dws::configured(&entry) {
-            Runtime::Dws {
-                program: process.program().to_owned(),
-            }
-        } else {
-            Runtime::Process { process }
-        }
+        Runtime::Process { process }
     } else if let Some(command) = entry.command.clone() {
         Runtime::Headless {
             command,
@@ -167,7 +158,6 @@ pub(crate) fn set(data: &Path, id: &str, runtime: Runtime) -> Result<Value, Stri
     entry.command = None;
     entry.inherit_mcp = None;
     entry.process = None;
-    entry.extra.remove("dws_session");
     let had_adapter = entry.extra.remove("adapter").is_some();
     let env_files_before = entry.extra.remove("env_files");
     match runtime {
@@ -199,15 +189,6 @@ pub(crate) fn set(data: &Path, id: &str, runtime: Runtime) -> Result<Value, Stri
         Runtime::Process { process } => {
             process.validate()?;
             entry.process = Some(process);
-        }
-        Runtime::Dws { program } => {
-            if entry.id != "dws" {
-                return Err("DWS 后端只用于 dws 执行器".into());
-            }
-            let process = super::dws::process(program);
-            process.validate()?;
-            entry.process = Some(process);
-            entry.extra.insert("dws_session".into(), json!(true));
         }
         Runtime::External => {}
     }

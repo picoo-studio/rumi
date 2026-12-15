@@ -91,7 +91,7 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 }
 
 pub(crate) const SESSION_USAGE: &str =
-    "executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor dws-confirm ID | executor <action JSON>";
+    "executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
 
 pub(crate) fn session_input(text: &str) -> Option<&str> {
     text.trim_start()
@@ -121,7 +121,6 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
         [action @ ("get" | "config" | "test" | "restore"), id] => {
             Ok(json!({"action":action,"id":id}))
         }
-        ["dws-confirm", id] => Ok(json!({"action":"dws-confirm","id":id})),
         _ => Err(SESSION_USAGE.into()),
     }
 }
@@ -130,33 +129,8 @@ pub(crate) async fn owner_session(
     data: &Path,
     mut args: Value,
     asker: &str,
-    private_chat: bool,
 ) -> Result<Value, String> {
     let policy = perm::load(Some(data), Lane::Session);
-    match args["action"].as_str() {
-        Some("dws-preview" | "dws-confirm") if !private_chat => {
-            return Err("DWS 发送预览和确认仅接受主人在 Rumi 会话中提交".into());
-        }
-        Some("dws-preview" | "dws-confirm") => {
-            require(&policy, NAME)?;
-            require(&policy, CONFIGURE)?;
-            #[derive(Deserialize)]
-            #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
-            enum DwsAction {
-                DwsPreview { content: String },
-                DwsConfirm { id: String },
-            }
-            let action =
-                serde_json::from_value(args).map_err(|error| format!("DWS 请求无效：{error}"))?;
-            return match action {
-                DwsAction::DwsPreview { content } => {
-                    executor::dws::preview(data, asker, &content).await
-                }
-                DwsAction::DwsConfirm { id } => executor::dws::confirm(data, asker, &id).await,
-            };
-        }
-        _ => {}
-    }
     if args["action"] == "run" {
         require(&policy, NAME)?;
         require(&policy, "rumi_task")?;

@@ -901,97 +901,6 @@ async fn executor_process_session_lifecycle_uses_task_receipts() {
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn dws_room_request_previews_privately_and_owner_confirms_once() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut hub = scratch_inner("dws-private-send");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    let dir = hub.data.join("executors/dws");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("executor.json"), r#"{"id":"dws"}"#).unwrap();
-    std::fs::write(
-        hub.data.join("rumi.config.json"),
-        r#"{"permissions":{"session":{"allow":["rumi_executor","rumi_executor/configure"]}}}"#,
-    )
-    .unwrap();
-    let program = dir.join("fixture");
-    std::fs::write(
-        &program,
-        r#"#!/bin/sh
-case "$*" in
-    'profile list --format json') printf '%s' '{"currentProfile":"fixture:001","profiles":[{"profile":"fixture:001","isOrgCurrent":true}]}';;
-    '--profile fixture:001 contact +me --format json') printf '%s' '{"ok":true,"data":{"userId":"001","name":"Fixture","org":"Fixture org"}}';;
-    *'--user 001 --text=test --uuid '*--dry-run) printf '%s' '{"dry_run":true,"executed":false,"failedCount":0,"actionCount":1}';;
-    *'--user 001 --text=test --uuid '*--yes)
-        if test -f sends; then
-            printf 'failed\n' >> sends
-            printf '%s' '{"error":{"reason":"business_error","server_error_code":"TASK_ID_DECODE_UNAVAILABLE","message":"private backend details"}}' >&2
-            exit 1
-        fi
-        printf 'sent\n' >> sends
-        printf '%s' '{"deliveryStatus":"delivered","messageId":"fixture-message"}';;
-    *) exit 2;;
-esac
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    hub.scheduling = false;
-    hub.on_client(
-        "smc",
-        room_ask(
-            "dws-configure",
-            &format!(
-                "!rumi executor configure dws {}",
-                json!({"kind":"dws","program":program})
-            ),
-        ),
-    );
-    assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Done);
-    hub.on_client("smc", room_ask("send-request", "@dws 给我发钉钉：test"));
-    let (phase, preview) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Done, "{preview}");
-    assert!(preview.contains("Fixture（Fixture org）\n\n    test\n"));
-    assert_eq!(hub.room.len(), 1);
-    let sends = dir.join("sends");
-    assert!(!sends.exists());
-    let confirm = preview.lines().last().unwrap().trim_matches('`');
-    assert!(confirm.starts_with("!rumi executor dws-confirm "));
-    hub.on_client("guest", room_ask("guest-confirm", confirm));
-    assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Error);
-    assert!(!sends.exists());
-    hub.on_client("smc", room_ask("owner-confirm", confirm));
-    let (phase, receipt) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Done, "{receipt}");
-    assert_eq!(
-        serde_json::from_str::<Value>(&receipt).unwrap()["delivery"]["messageId"],
-        "fixture-message"
-    );
-    hub.on_client("smc", room_ask("repeated-confirm", confirm));
-    assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Error);
-    assert_eq!(std::fs::read_to_string(&sends).unwrap(), "sent\n");
-    hub.on_client(
-        "smc",
-        room_ask(
-            "second-preview",
-            r#"!rumi executor {"action":"dws-preview","content":"test"}"#,
-        ),
-    );
-    let (phase, preview) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Done, "{preview}");
-    let confirm = preview.lines().last().unwrap().trim_matches('`');
-    hub.on_client("smc", room_ask("owner-confirm-failure", confirm));
-    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Error, "{error}");
-    assert!(error.contains("server_error_code=TASK_ID_DECODE_UNAVAILABLE"));
-    assert!(!error.contains("private backend details"));
-    assert_eq!(std::fs::read_to_string(sends).unwrap(), "sent\nfailed\n");
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
 #[tokio::test]
 #[ignore = "runs the Python adapter subprocess; requires python3"]
 async fn stress_executor_adapters_keep_handoffs_and_failures_isolated() {
@@ -3084,7 +2993,7 @@ fn registered_executors_share_the_same_dispatch_and_archive_rules() {
             if voice == "worker-alpha" && duty == "本地执行职责"
     ));
     inner
-        .continue_task("smc", id, "请把这张卡交给worker-beta来做")
+        .continue_task("smc", id, "/reassign worker-beta")
         .unwrap();
     assert_eq!(task::load(&inner.data, id).unwrap().runner, "worker-beta");
     assert_eq!(job_host(inner.jobs.values().next().unwrap()), HUB_CHAT_HOST);
@@ -3115,7 +3024,7 @@ fn dispatch_recognizes_linked_devices_without_seats() {
     let result = create(&mut inner, "检查固定设备上的样本", None);
     let id = result["task_id"].as_str().unwrap();
     inner
-        .continue_task("smc", id, &format!("把这张卡交给{target}"))
+        .continue_task("smc", id, &format!("/reassign {target}"))
         .unwrap();
     let job = inner.jobs.values().next().unwrap();
     assert_eq!(job.runner, target);
@@ -3186,21 +3095,19 @@ fn retired_review_queue_is_not_replayed_or_projected_over_delivery() {
 }
 
 #[test]
-fn retired_text_handoff_requires_reassign_and_note_reaches_new_runner() {
+fn plain_handoff_text_does_not_reassign_and_explicit_note_reaches_new_runner() {
     use crate::ledger::task;
     let mut inner = scratch_inner("retired-handoff");
     let created = create(&mut inner, "交接样本", None);
     let id = created["task_id"].as_str().unwrap();
-    let before = task::load(&inner.data, id).unwrap();
-    assert!(inner
-        .continue_task(
-            "smc",
-            id,
-            &format!("@workerone 请接手任务 {id}：不要重复执行")
-        )
-        .unwrap_err()
-        .contains("reassign"));
+    let text = format!("@workerone 请接手任务 {id}：不要重复执行");
+    inner.continue_task("smc", id, &text).unwrap();
     assert_eq!(inner.jobs[id].runner, "rumi");
+    let before = task::load(&inner.data, id).unwrap();
+    assert!(before
+        .requirement_updates
+        .iter()
+        .any(|update| update.text == text));
     inner
         .clients
         .insert("workerone".into(), super::super::outbox::Outbox::new());
@@ -3241,7 +3148,7 @@ fn card_reassign_command_never_creates_an_original_runner_continuation() {
     inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
     assert_eq!(
         inner
-            .continue_task("smc", id, "你应该把这个卡，交给workerone来做")
+            .continue_task("smc", id, "/reassign workerone")
             .unwrap_err(),
         "请先停止任务再改派"
     );
@@ -3255,7 +3162,7 @@ fn card_reassign_command_never_creates_an_original_runner_continuation() {
 
     inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Error, STOPPED.into(), None);
     assert!(inner
-        .continue_task("smc", id, "你应该把这个卡，交给workerone来做")
+        .continue_task("smc", id, "/reassign workerone")
         .unwrap()
         .contains("未启动原执行的续跑轮"));
     assert_eq!(inner.jobs.len(), 1);
@@ -3659,7 +3566,7 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
             .unwrap();
         std::fs::write(inner.data.join("llm.json"), rig_config).unwrap();
     }
-    for text in ["/verify", "补验"] {
+    for text in ["/verify", "/verify"] {
         assert!(inner
             .continue_task("smc", &id, text)
             .unwrap()

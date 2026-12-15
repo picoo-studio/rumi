@@ -113,21 +113,7 @@ impl Direct<'_> {
                 }
                 let args = crate::agent::tools::executor::session_args(input)?;
                 let result =
-                    crate::agent::tools::executor::owner_session(data, args, asker, true).await?;
-                if result["status"] == "pending_confirmation" {
-                    let [Some(recipient), Some(organization), Some(content), Some(confirm)] =
-                        ["recipient", "organization", "text", "confirm"]
-                            .map(|field| result[field].as_str())
-                    else {
-                        return Err("DWS 预览缺少收件人、正文或确认命令".into());
-                    };
-                    return Ok(crate::presentation::dws_preview(
-                        recipient,
-                        organization,
-                        content,
-                        confirm,
-                    ));
-                }
+                    crate::agent::tools::executor::owner_session(data, args, asker).await?;
                 Ok(result.to_string())
             }
             Self::Invalid => Err("未知命令或参数格式错误。\n\n\
