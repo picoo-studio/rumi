@@ -39,6 +39,8 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 联想（mulling）的线上形状已冻结：`ruminate` 请求携带 `prompt_template` 与一对词条（`label/source/excerpt/kind`；`kind` 缺省 `keyword`，取值 keyword/conversation/note/task/executor/reflection），回执 `rumination_result` 的 `result` 为 `Ok({label,insight})` 或 `Err(原因)`；模板占位符固定为 `{{词A}}`、`{{词B}}`、`{{描述A}}`、`{{描述B}}`。知识内容（词条、模板、Loop 意图、笔记）是数据，随执行器调优迭代；改 schema 属协议变更，须跑全工作区测试并保持旧形状可解析（见 rumi-core 的 mull 往返测试）。
 
+`src/prompts/` 按三层划界。**协议**：决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、独立验收的 JSON 数组（`text/result/receipt_id/evidence`）、`not_executed`、`task_statuses`、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`）、联想 `MULL_LINK`；这些冻结，改动须跑全工作区测试并保持解析兼容。**内核策略与口径**：工程交办路由判据、进程证据口径、会话追问、会话进展播报、工具装载/拒绝反馈、验收修复指令、回复口径（`presentation::REPLY_STYLE`）；由内核固定持有，是 Hub 的路由与验收职责，不随执行器调优。**数据**：执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、联想模板与词条、规则笔记、cron 卡内容；运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
+
 带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 仍保留执行历史，并为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
 
 ### 恢复副本
