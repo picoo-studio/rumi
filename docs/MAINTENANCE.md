@@ -37,6 +37,8 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 适配器契约的权威样例在 `src/agent/fixtures/adapter-contract.json`：工具事件与渲染期望、`session_options` 合并期望、actions 的 prepare/commit stdin/stdout 形状。内核测试直接消费该文件；rumi-executor-python 等适配器仓库应同步此文件互跑，契约变更先改样例再改两侧实现。
 
+联想（mulling）的线上形状已冻结：`ruminate` 请求携带 `prompt_template` 与一对词条（`label/source/excerpt/kind`；`kind` 缺省 `keyword`，取值 keyword/conversation/note/task/executor/reflection），回执 `rumination_result` 的 `result` 为 `Ok({label,insight})` 或 `Err(原因)`；模板占位符固定为 `{{词A}}`、`{{词B}}`、`{{描述A}}`、`{{描述B}}`。知识内容（词条、模板、Loop 意图、笔记）是数据，随执行器调优迭代；改 schema 属协议变更，须跑全工作区测试并保持旧形状可解析（见 rumi-core 的 mull 往返测试）。
+
 带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 仍保留执行历史，并为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
 
 ### 恢复副本

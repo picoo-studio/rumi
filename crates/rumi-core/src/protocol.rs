@@ -2460,6 +2460,30 @@ mod tests {
             ServerMsg::MullResult { result: Ok(link), .. } if link.label == "联结"
         ));
         assert_eq!(serde_json::to_value(message).unwrap(), reply);
+
+        // 当前 TUI 反思流与失败回执的冻结形状。
+        let reflection = serde_json::json!({
+            "t": "ruminate",
+            "id": "request",
+            "prompt_template": "给 {{词B}} 换个名字",
+            "pair": [
+                {"label": "反思", "source": "常驻词", "excerpt": "", "kind": "reflection"},
+                {"label": "意图：建立回归", "source": "对话提取的 Loop 意图", "excerpt": "触发：缺陷；目标：回归", "kind": "conversation"}
+            ]
+        });
+        let message: ClientMsg = serde_json::from_value(reflection.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), reflection);
+        let failed = serde_json::json!({
+            "t": "rumination_result",
+            "id": "request",
+            "result": {"Err": "模型未返回有效联结"},
+        });
+        let message: ServerMsg = serde_json::from_value(failed.clone()).unwrap();
+        assert!(matches!(
+            &message,
+            ServerMsg::MullResult { result: Err(reason), .. } if reason == "模型未返回有效联结"
+        ));
+        assert_eq!(serde_json::to_value(message).unwrap(), failed);
     }
 
     #[test]
