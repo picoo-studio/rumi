@@ -577,6 +577,9 @@ async fn verify_room_mention_transport(rig: bool) {
         assert_eq!(prompt, input.to_string());
         assert_eq!(input["duty"], "维护评审会话，按页查询。");
         assert_eq!(input["message"], text);
+        if id == "chat-v1-test-epoch-read-1" {
+            assert!(input["previous_exchange"].is_null());
+        }
         if page == 2 {
             assert_eq!(input["previous_exchange"]["question"], "@reviewer list1");
             assert!(input["previous_exchange"]["answer"]
@@ -602,6 +605,17 @@ async fn verify_room_mention_transport(rig: bool) {
         );
         let mut decision = json!({"kind":"read","tool":tool,"arguments":{"page":page}});
         if page == 4 {
+            let previous = &input["previous_exchange"];
+            assert_eq!(previous["question"], "@reviewer 第三页");
+            assert!(previous["answer"]
+                .as_str()
+                .unwrap()
+                .starts_with("完整回复已保存"));
+            let recent = input["recent_room"].as_array().unwrap();
+            assert_eq!(recent.len(), 6);
+            assert!(recent.iter().all(|line| {
+                line["text"] != previous["question"] && line["text"] != previous["answer"]
+            }));
             decision["table"] = json!({"rows":"records","title":"会话清单","columns":[
                 {"key":"title","label":"标题"},{"key":"status","label":"状态"},{"key":"id","label":"会话 ID"}
             ]});
