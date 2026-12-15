@@ -185,7 +185,9 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     hub.mcp_configs.insert(
         "smc".into(),
-        json!({"mcpServers":{"reviewer":{"url":url}}}).to_string(),
+        json!({"mcpServers":{"reviewer":{"url":url}}})
+            .to_string()
+            .into(),
     );
 
     let id = "chat-v1-test-epoch-missing-model";
@@ -464,12 +466,17 @@ async fn verify_room_mention_transport(rig: bool) {
         }
     }
     let mcp_url = url.replace("/v1/chat/completions", "/mcp");
-    hub.mcp_configs.insert(
-        "smc".into(),
-        json!({"mcpServers":{
-            "reviewer":{"url":mcp_url}, "other":{"url":mcp_url}
-        }})
-        .to_string(),
+    let mcp_config = json!({"mcpServers":{
+        "reviewer":{"url":mcp_url}, "other":{"url":mcp_url}
+    }})
+    .to_string();
+    hub.sync_mcp_config("smc", Some(mcp_config.clone()));
+    let stored = std::fs::read(hub.data.join("mcp-configs.json")).unwrap();
+    let stored: HashMap<String, String> = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored["smc"], mcp_config);
+    assert_eq!(
+        super::super::load_mcp_configs(&hub.data)["smc"].as_ref(),
+        mcp_config
     );
     std::fs::write(hub.data.join("permissions.json"), r#"{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}"#).unwrap();
     let count = crate::ledger::task::list(&hub.data).len();
