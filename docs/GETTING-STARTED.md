@@ -144,7 +144,7 @@ rumi runner
 
 按 [Python 执行器规范](https://github.com/picoo-studio/rumi-executor-python) 实现 `execute`，
 先用合成输入验证；上线后用 `@<id> 消息` 点名，用 `rumi send --to <id> …` 显式派单。
-房间里的一般问答直接回复；明确交办才建卡并派发。会话能力统一在 Hub 数据目录的 `mcp.json` 登记：工作空间主人的普通 Rig 对话和 `@<名称>` 都使用同一份工具清单，不读设备上传的 MCP 配置。直接说要查什么；工具须标明 `readOnlyHint: true`、未标为破坏性，并在 `permissions.session.allow` 精确放行 `mcp/<名称>/<tool>`。只提供会话查询时，无须另外登记 `executor.json`。只有需要接任务的身份才配置运行方式；给已有执行器接会话工具时，MCP 名称与执行器 ID 一致。
+房间里的一般问答直接回复；明确交办才建卡并派发。会话能力统一在 Hub 数据目录的 `mcp.json` 登记：工作空间主人的普通 Rig 对话和 `@<名称>` 都使用同一份工具清单，不读设备上传的 MCP 配置。直接说要查什么或要做什么；工具清单由 MCP 服务器自己发布（可含发送消息等写操作，能力以工具描述为准），Hub 只下发在 `permissions.session.allow` 精确放行 `mcp/<名称>/<tool>` 的工具，不再按 `readOnlyHint` 等注解过滤。只提供会话查询时，无须另外登记 `executor.json`。只有需要接任务的身份才配置运行方式；给已有执行器接会话工具时，MCP 名称与执行器 ID 一致。
 
 点名编码执行器并交办具体工程问题时，能从请求和上下文确定仓库与改动范围就建卡派发；卡面记录简要目标、仓库与范围，原始请求另行保留。会话查询工具缺失不等于后台不能执行。点名后若走直接回复，本轮不调用任务工具；不会用旧回执确认本轮已建卡、派单或开始执行。
 房间回复超过 24 KiB 时显示预览并保存全文。按回执提示运行 `rumi result <id>`，可逐页取回全文，也可重定向到文件。
@@ -574,8 +574,9 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | `rumi_task` | 建卡、查详情、查执行器在途任务、改派、等回执和验收 |
 | `rumi_executor` | 查登记身份、职责和规则范围；不查任务状态或在线席位 |
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
+| `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 
-会话和任务的工具边界见下表。旧 `rumi_cron`、`rumi_reach`、`rumi_plan` 不再注册；旧白名单可移除这些名字，存量任务或定时定义中的旧调用说明不会自动改写。历史步骤仍可查，外部执行端的计划上报协议仍兼容。
+会话和任务的工具边界见下表。`rumi_cron` 已恢复为对话工具（会话 lane 默认放行），调度权威仍在 Hub。旧 `rumi_reach`、`rumi_plan` 不再注册；旧白名单可移除这些名字，存量任务或定时定义中的旧调用说明不会自动改写。历史步骤仍可查，外部执行端的计划上报协议仍兼容。
 
 ### 4.5 两条 lane 与权限
 
@@ -601,7 +602,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | 要点 | 事实 |
 |---|---|
 | 到点做什么 | 先过观察门槛，再决定是否派执行；本轮只记 Cron，不为例行运行建任务卡 |
-| 改定义 | 人工用 `rumi channel cron` 提交 JSON，业务步骤写在 `card` 下，观察门槛写在顶层 `watch` |
+| 改定义 | 对话用 `rumi_cron`（create/update/delete 等，经 Hub 归属鉴权）；人工用 `rumi channel cron` 提交 JSON。业务步骤写在 `card` 下，观察门槛写在顶层 `watch` |
 | 生效范围 | 定义改动只影响后续派发；老定义不按名字自动改写 |
 | 排队 | 默认跳过，要补跑才开 `defer_when_busy`；带观察门槛的同一 Cron 不并跑 |
 | 清理 | 先归档再移除，导出到 `log` 并写索引 |
@@ -662,7 +663,7 @@ rumi service status     # 守护状态
 rumi config show/migrate
 ```
 
-**人工通道维护**：`rumi channel <cron|reach> [--data DIR]` 从标准输入接收一个 JSON 对象并输出 JSON，例如 `printf '%s\n' '{"action":"list"}' | rumi channel cron`。模型任务不能使用该入口。
+**人工通道维护**：`rumi channel <cron|reach> [--data DIR]` 从标准输入接收一个 JSON 对象并输出 JSON，例如 `printf '%s\n' '{"action":"list"}' | rumi channel cron`。模型任务不能使用该入口；对话里管理定时任务走 `rumi_cron`。归档维护（`builtin`/`clean_*`）仍只在此人工通道。
 
 ---
 

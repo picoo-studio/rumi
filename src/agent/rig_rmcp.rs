@@ -244,10 +244,10 @@ impl MentionTools {
             .as_ref()
             .filter(|selection| selection.definitions().any(|tool| tool.name == name))
             .map(|selection| &selection.catalog)
-            .ok_or("所选工具不在目标执行器已授权的只读清单中")?;
+            .ok_or("所选工具不在目标执行器已授权的会话清单中")?;
         let summary = serde_json::to_string(&arguments)
             .map(crate::security::log_redaction::tool_log_owned)
-            .map_err(|error| format!("编码只读工具查询参数失败：{error}"))?;
+            .map_err(|error| format!("编码工具调用参数失败：{error}"))?;
         let mut params = rig_rmcp::rmcp::model::CallToolRequestParams::new(name.to_owned());
         params.arguments = Some(arguments);
         let result = tokio::time::timeout(
@@ -255,8 +255,8 @@ impl MentionTools {
             catalog.connection.peer().call_tool(params),
         )
         .await
-        .map_err(|_| format!("只读工具 {name} 查询超时"))?
-        .map_err(|_| format!("只读工具 {name} 未返回有效 MCP 回执"))?;
+        .map_err(|_| format!("工具 {name} 调用超时"))?
+        .map_err(|_| format!("工具 {name} 未返回有效 MCP 回执"))?;
         let (text, unchanged_structure) = if let Some(value) = result.structured_content {
             structured_read_body(value)
         } else {
@@ -264,14 +264,14 @@ impl MentionTools {
             (crate::security::log_redaction::tool_log_owned(body), None)
         };
         if result.is_error == Some(true) {
-            return Err(format!("只读工具 {name} 查询失败：{text}"));
+            return Err(format!("工具 {name} 调用失败：{text}"));
         }
         if text.trim().is_empty() {
-            return Err(format!("只读工具 {name} 没有返回可显示的回执"));
+            return Err(format!("工具 {name} 没有返回可显示的回执"));
         }
         Ok((
             MentionReadReceipt {
-                label: format!("只读查询 `{name}` {summary}："),
+                label: format!("工具调用 `{name}` {summary}："),
                 body: text,
             },
             unchanged_structure,
@@ -354,9 +354,6 @@ fn select_mention_tools(
 
 fn session_tool_allowed(policy: &Policy, server: &str, tool: &Tool) -> bool {
     policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name))
-        && tool.annotations.as_ref().is_some_and(|annotations| {
-            annotations.read_only_hint == Some(true) && annotations.destructive_hint != Some(true)
-        })
 }
 
 fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {
@@ -881,8 +878,13 @@ mod tests {
                     .map(|name| {
                         let input =
                             Map::from_iter([("type".into(), Value::String("object".into()))]);
+                        let annotations = if name == "allowed" {
+                            ToolAnnotations::default().read_only(true)
+                        } else {
+                            ToolAnnotations::default().read_only(false).destructive(true)
+                        };
                         let mut tool = Tool::new(name, name, Arc::new(input))
-                            .with_annotations(ToolAnnotations::default().read_only(true));
+                            .with_annotations(annotations);
                         tool.output_schema = Some(Arc::new(Map::from_iter([(
                             "type".into(),
                             Value::String("object".into()),
@@ -1015,7 +1017,7 @@ mod tests {
         );
         assert_eq!(
             next.call("allowed", Map::new()).await.err().as_deref(),
-            Some("所选工具不在目标执行器已授权的只读清单中"),
+            Some("所选工具不在目标执行器已授权的会话清单中"),
         );
     }
 }

@@ -40,6 +40,15 @@ pub(crate) mod task {
 
 }
 
+pub(crate) mod cron {
+    pub(crate) const DESCRIPTION: &str = "管理定时任务：list/show 查询，create/update 建改，run/dry 运行试跑，pause/resume/delete 启停删除。仅发起人或工作区主人可改删；改动只影响后续派发。";
+    pub(crate) const ACTION: &str = "操作类型";
+    pub(crate) const ID: &str = "定时任务 ID；除 list/create 外必填";
+    pub(crate) const FROM: &str = "代操作人姓名；通常省略，默认本机身份";
+    pub(crate) const DEF: &str = "create 的完整定义（name/schedule/card 等）";
+    pub(crate) const PATCH: &str = "update 的改动；card 字段可写顶层或 card 下";
+}
+
 pub(crate) mod workspace {
     use std::path::PathBuf;
 

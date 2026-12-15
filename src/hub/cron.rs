@@ -726,6 +726,48 @@ impl Inner {
             def.schedule.human
         ))
     }
+
+    /// 对话工具 `rumi_cron` 的本地写入口：与人工通道共用 `cron_put`/`cron_control`
+    /// 的鉴权与落盘，归属仍由 `may_manage_cron` 判。
+    pub(in crate::hub) fn cron_tool_local(
+        &mut self,
+        request: crate::agent::tools::cron::CronToolRequest,
+    ) -> Result<serde_json::Value, String> {
+        use crate::agent::tools::cron::CronToolRequest;
+        use crate::integrations::cron::edit;
+        let log = self.cron_log();
+        match request {
+            CronToolRequest::Put { def, from } => {
+                let who = self.cron_actor(from.as_deref())?;
+                let note = self.cron_put(&who, &def)?;
+                Ok(serde_json::json!({"phase":"saved","status":"ok","note":note}))
+            }
+            CronToolRequest::Patch { id, patch, from } => {
+                let who = self.cron_actor(from.as_deref())?;
+                let (def, changed) = edit::update_def(&log, &id, patch)?;
+                let text = serde_json::to_string(&def).map_err(|error| error.to_string())?;
+                let note = self.cron_put(&who, &text)?;
+                Ok(edit::with_update_receipt(
+                    serde_json::json!({"phase":"updated","status":"ok","note":note}),
+                    changed,
+                ))
+            }
+            CronToolRequest::Control { id, action, from } => {
+                let who = self.cron_actor(from.as_deref())?;
+                let note = self.cron_control(&who, &id, action)?;
+                Ok(serde_json::json!({"phase":"controlled","status":"ok","note":note}))
+            }
+        }
+    }
+
+    /// 工具发起人：显式 from 优先，否则工作区主人；都没有就拒，不冒充创建人。
+    fn cron_actor(&self, from: Option<&str>) -> Result<String, String> {
+        from.map(str::trim)
+            .filter(|who| !who.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.editor.clone().filter(|who| !who.is_empty()))
+            .ok_or_else(|| "缺少发起人，且工作区没有主人".into())
+    }
 }
 
 fn cron_owner_refusal(creator: &str, who: &str) -> String {

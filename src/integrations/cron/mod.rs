@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod edit;
 pub(crate) mod expr;
 pub(crate) mod progress;
 pub(crate) const SELF_HEAL_RETIRED: &str =

@@ -10,6 +10,7 @@
 pub(crate) mod executor;
 pub(crate) mod task_read;
 pub(crate) mod note;
+pub(crate) mod cron;
 mod search;
 pub(crate) mod task;
 
@@ -116,6 +117,7 @@ fn core_builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(task::Task);
     reg.register(note::Note);
+    reg.register(cron::Cron);
     reg
 }
 
@@ -290,7 +292,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
         None,
     );
-    let common = ["rumi_task", "rumi_note"];
+    let common = ["rumi_task", "rumi_note", "rumi_cron"];
     assert_eq!(workerone.len(), common.len());
     for name in common {
         assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
@@ -303,7 +305,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     for name in [
         "list",
         "rumi_plan",
-        "rumi_cron",
         "rumi_reach",
         "rumi_task_find",
         "rumi_task_control",
@@ -1180,19 +1181,21 @@ mod tool_description_budget_tests {
     use super::*;
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
-    const BUDGET: [(&str, usize, usize); 3] = [
+    const BUDGET: [(&str, usize, usize); 4] = [
         ("rumi_task", 77, 88),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
+        ("rumi_cron", 193, 208),
     ];
 
-    const TOTAL_BUDGET: usize = 578;
+    const TOTAL_BUDGET: usize = 786;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
             ("rumi_task", task::Task.description().len()),
             ("rumi_note", note::Note.description().len()),
             ("rumi_executor", executor::Executor.description().len()),
+            ("rumi_cron", cron::Cron.description().len()),
         ]
     }
 

@@ -142,7 +142,7 @@ fn default_for_lane(lane: Lane) -> Policy {
     match lane {
         Lane::Task => default_policy(),
         Lane::Session => Policy::AllowList {
-            patterns: ["read", "search", "rumi_task", "rumi_executor"]
+            patterns: ["read", "search", "rumi_task", "rumi_executor", "rumi_cron"]
                 .map(str::to_owned)
                 .into(),
         },

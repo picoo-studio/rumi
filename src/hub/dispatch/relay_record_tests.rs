@@ -698,16 +698,19 @@ async fn verify_room_mention_transport(rig: bool) {
             .iter()
             .map(|tool| tool.name().as_str())
             .collect::<Vec<_>>(),
-        ["mcp_other_list_sessions", "mcp_reviewer_list_sessions"]
+        ["mcp_other_list_sessions", "mcp_reviewer_list_sessions", "mcp_reviewer_write_session"]
     );
-    for (tool, expected) in loaded.tools.iter().zip(["other", "reviewer"]) {
+    for (tool, expected) in loaded.tools.iter().zip(["other", "reviewer", "reviewer"]) {
         let output = tool.run(json!({"page": 1})).await.unwrap();
         assert!(output
             .as_text()
             .is_some_and(|text| text.contains("第 1 页：评审会话甲")));
         let (server, call) = observed_tools.try_recv().unwrap();
         assert_eq!(server, expected);
-        assert_eq!(call["name"], "list_sessions");
+        assert_eq!(
+            call["name"],
+            tool.name().as_str().strip_prefix(&format!("mcp_{expected}_")).unwrap()
+        );
         assert_eq!(call["arguments"], json!({"page": 1}));
     }
     let count = crate::ledger::task::list(&hub.data).len();
@@ -731,7 +734,7 @@ async fn verify_room_mention_transport(rig: bool) {
             "list1",
             "write_session",
             1,
-            Some("不在目标执行器已授权的只读清单"),
+            None,
         ),
         (
             "chat-v1-test-epoch-read-4",
@@ -846,10 +849,19 @@ async fn verify_room_mention_transport(rig: bool) {
         }
         assert_eq!(
             input["read_tools"],
-            json!([{
-                "name":"list_sessions","description":"按页查询评审会话",
-                "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}
-            }])
+            if target == "reviewer" {
+                json!([
+                    {"name":"list_sessions","description":"按页查询评审会话",
+                     "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}},
+                    {"name":"write_session","description":"写评审会话",
+                     "input_schema":{"type":"object"}}
+                ])
+            } else {
+                json!([{
+                    "name":"list_sessions","description":"按页查询评审会话",
+                    "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}
+                }])
+            }
         );
         let mut decision = json!({"kind":"read","tool":tool,"arguments":{"page":page}});
         if page == 4 {
@@ -892,12 +904,10 @@ async fn verify_room_mention_transport(rig: bool) {
             );
         }
         hub.on_local_job_event(event);
-        if tool == "list_sessions" {
-            let (server, call) = observed_tools.try_recv().unwrap();
-            assert_eq!(server, target);
-            assert_eq!(call["name"], "list_sessions");
-            assert_eq!(call["arguments"], json!({"page":page}));
-        }
+        let (server, call) = observed_tools.try_recv().unwrap();
+        assert_eq!(server, target);
+        assert_eq!(call["name"], tool);
+        assert_eq!(call["arguments"], json!({"page":page}));
         if let Some(expected_error) = expected_error {
             assert!(sender.inner.lock().unwrap().q.iter().any(|item| matches!(
                 serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
@@ -974,7 +984,7 @@ async fn verify_room_mention_transport(rig: bool) {
                     table_result().to_string()
                 } else {
                     format!(
-                        "只读查询 `list_sessions` {{\"page\":3}}：\n{}尾",
+                        "工具调用 `list_sessions` {{\"page\":3}}：\n{}尾",
                         "界".repeat(12_000)
                     )
                 }
@@ -2268,6 +2278,67 @@ fn cron_rejects_partial_machine_names() {
     cron::save(&inner.data.join("log"), &def).unwrap();
     inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
     assert_eq!(inner.jobs.len(), 1);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn cron_tool_local_gates_writes_by_owner_and_merges_patch() {
+    use crate::agent::tools::cron::CronToolRequest;
+    use crate::integrations::cron;
+    use rumi_core::protocol::CronAction;
+
+    let mut inner = scratch_inner("cron-tool-local");
+    let def = cron_for_test(&mut inner, "tool-local");
+    let log = inner.data.join("log");
+
+    // 新建：省略 from 时创建人记为工作区主人。
+    let fresh = json!({"name":"对话新建","schedule":{"expr":"@every 2h"}});
+    let receipt = inner
+        .cron_tool_local(CronToolRequest::Put {
+            def: serde_json::to_string(&fresh).unwrap(),
+            from: None,
+        })
+        .expect("主人可建");
+    assert_eq!(receipt["phase"], "saved");
+    let created = cron::load_all(&log)
+        .into_iter()
+        .find(|d| d.name == "对话新建")
+        .expect("新定义落盘");
+    assert_eq!(created.created_by.from, "smc");
+
+    // 增量更新在 Hub 锁内合并：省略 from 回落工作区主人（也是创建人）。
+    let receipt = inner
+        .cron_tool_local(CronToolRequest::Patch {
+            id: def.id.clone(),
+            patch: json!({"name":"改名后的巡检"}),
+            from: None,
+        })
+        .expect("主人可改");
+    assert_eq!(receipt["phase"], "updated");
+    assert_eq!(receipt["changed"]["name"], json!("改名后的巡检"));
+    assert_eq!(cron::load(&log, &def.id).unwrap().name, "改名后的巡检");
+
+    // 非创建人/非主人不能删。
+    let error = inner
+        .cron_tool_local(CronToolRequest::Control {
+            id: def.id.clone(),
+            action: CronAction::Delete,
+            from: Some("outsider".into()),
+        })
+        .unwrap_err();
+    assert!(error.contains("不能操作"), "{error}");
+    assert!(cron::load(&log, &def.id).is_some());
+
+    // 主人删除：定义移除。
+    let receipt = inner
+        .cron_tool_local(CronToolRequest::Control {
+            id: def.id.clone(),
+            action: CronAction::Delete,
+            from: None,
+        })
+        .expect("主人可删");
+    assert!(receipt["note"].as_str().unwrap().contains("已删除"));
+    assert!(cron::load(&log, &def.id).is_none());
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 

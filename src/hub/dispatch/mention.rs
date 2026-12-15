@@ -179,7 +179,7 @@ async fn decide_room_mention(
                 crate::log_err(
                     data,
                     &format!(
-                        "@{} 只读工具不可用：{}",
+                        "@{} 会话工具不可用：{}",
                         mention.runner,
                         crate::security::log_redaction::tool_log(&error),
                     ),
