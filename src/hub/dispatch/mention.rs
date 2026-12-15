@@ -700,14 +700,21 @@ impl Inner {
                     .map(|display| display.unwrap_or_else(|| answer.clone()));
                 (display, Some(answer), false)
             }
-            Ok(RoomMentionRoute::Task { context }) => {
+            Ok(RoomMentionRoute::Task { context, goal }) => {
                 let mut flags = AskFlags::task(None);
                 flags.images = images;
                 flags.submission_id = id.clone();
                 flags.task = true;
                 flags.require_new_card = true;
                 flags.defer_schedule = true;
-                flags.room_context = context.filter(|context| !context.trim().is_empty());
+                flags.goal = goal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| crate::clip_head(s, 500));
+                flags.room_context = context
+                    .filter(|context| !context.trim().is_empty())
+                    .or_else(|| flags.goal.clone());
                 match self.assign_checked(&runner, Scope::Room, &asker, None, text, flags) {
                     Ok(job_id) => {
                         self.tag_assign_for_job(&job_id);

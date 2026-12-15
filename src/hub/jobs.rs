@@ -1639,6 +1639,7 @@ impl Inner {
                         scope,
                         submission_id: &job.submission_id,
                         dispatch_id: &job.dispatch_id,
+                        goal: Some(&job.goal),
                         create_spec: job.create_spec.as_ref(),
                         review: false,
                         ts,

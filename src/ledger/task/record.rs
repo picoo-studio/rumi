@@ -811,6 +811,7 @@ pub struct JobEvent<'a> {
     pub execution_device: &'a str,
     pub phase: &'a str,
     pub text: &'a str,
+    pub goal: Option<&'a str>,
     pub result: &'a str,
     pub kind: &'a str,
     pub review: bool,

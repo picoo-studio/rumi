@@ -251,11 +251,12 @@ pub(crate) fn on_job_with_acceptance(
             parent_task = parent.to_string();
         }
     }
+    let goal = ev.goal.unwrap_or(ev.text);
     let mut rec = existing.unwrap_or_else(|| TaskRecord {
         id: id.clone(),
         parent_task,
-        title: crate::clip_head(crate::first_line(ev.text), 200),
-        goal: ev.text.to_string(),
+        title: crate::clip_head(crate::first_line(goal), 200),
+        goal: goal.to_string(),
         original_request: ev.text.to_string(),
         acceptance: acceptance.unwrap_or_default(),
         dispatch_id: ev.dispatch_id.to_string(),

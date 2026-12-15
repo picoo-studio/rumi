@@ -660,7 +660,7 @@ async fn verify_room_mention_transport(rig: bool) {
         ("模拟任务卡保存失败", r#"{"kind":"task"}"#),
         (
             "能修好这个失败吗？",
-            r#"{"kind":"task","context":"失败现象见用户图片。"}"#,
+            r#"{"kind":"task","context":"失败现象见用户图片。","goal":"修复示例仓库的评审派发失败，只改派发逻辑。"}"#,
         ),
     ];
     let card_dir = hub.data.join("log/task");
@@ -804,6 +804,8 @@ async fn verify_room_mention_transport(rig: bool) {
             assert_eq!(job.room_context.as_deref(), Some("失败现象见用户图片。"));
             let card = crate::ledger::task::load(&hub.data, &job.id).unwrap();
             assert_eq!(card.runner, "reviewer");
+            assert_eq!(card.goal, "修复示例仓库的评审派发失败，只改派发逻辑。");
+            assert_eq!(card.title, card.goal);
             assert_eq!(card.original_request, text);
             assert_eq!(card.dispatch_id, job.dispatch_id);
             assert_eq!(

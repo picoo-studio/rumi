@@ -636,6 +636,7 @@ pub(crate) enum RoomMentionRoute {
     },
     Task {
         context: Option<String>,
+        goal: Option<String>,
     },
 }
 
@@ -660,6 +661,7 @@ enum RoomMentionDecision {
     },
     Task {
         context: Option<String>,
+        goal: Option<String>,
     },
 }
 
@@ -706,7 +708,7 @@ pub(crate) async fn resolve_room_mention(
             });
             Ok(RoomMentionRoute::ReadResult { receipt, markdown })
         }
-        RoomMentionDecision::Task { context } => Ok(RoomMentionRoute::Task { context }),
+        RoomMentionDecision::Task { context, goal } => Ok(RoomMentionRoute::Task { context, goal }),
     }
 }
 
