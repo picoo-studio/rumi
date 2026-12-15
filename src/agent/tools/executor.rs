@@ -129,7 +129,7 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
 
 pub(crate) async fn owner_session(
     data: &Path,
-    mut args: Value,
+    args: Value,
 ) -> Result<Value, String> {
     let policy = perm::load(Some(data), Lane::Session);
     if args["action"] == "test" {
