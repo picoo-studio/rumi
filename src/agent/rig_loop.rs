@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use reqwest::Url;
 use rig_agent::completion::PromptError;
 use rig_agent::AgentBuilder;
+use rig_core::message::AssistantContent;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::tool::DynamicTool;
 use serde_json::json;
@@ -129,24 +130,25 @@ impl OneShotGateway {
         if response.error.is_some() || response.aborted.is_some() {
             return Err("模型未完成回复".into());
         }
-        if response
-            .choice
-            .iter()
-            .any(|content| content.as_tool_call().is_some())
-        {
-            return Err("模型返回了工具调用，而不是正文".into());
-        }
-        let text: String = response
-            .choice
-            .iter()
-            .filter_map(|content| content.as_text())
-            .collect();
-        let text = final_text(text);
-        if text.is_empty() {
-            return Err("模型未返回正文".into());
-        }
-        Ok(text)
+        one_shot_text(response.choice)
     }
+}
+
+fn one_shot_text(choice: Vec<AssistantContent>) -> Result<String, String> {
+    let mut text = String::new();
+    for block in choice {
+        match block {
+            AssistantContent::ToolCall(_) => return Err("模型返回了工具调用，而不是正文".into()),
+            AssistantContent::Text(block) if text.is_empty() => text = block.text,
+            AssistantContent::Text(block) => text.push_str(&block.text),
+            _ => {}
+        }
+    }
+    let text = final_text(text);
+    if text.is_empty() {
+        return Err("模型未返回正文".into());
+    }
+    Ok(text)
 }
 
 pub(crate) async fn run(
@@ -578,6 +580,37 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn one_shot_text_reuses_the_model_buffer() {
+        let text = "\u{3000}会话列表\n".to_owned();
+        let original = text.as_ptr();
+        let answer = one_shot_text(vec![
+            AssistantContent::reasoning("不展示"),
+            AssistantContent::text(text),
+        ])
+        .unwrap();
+        assert_eq!(answer, "会话列表");
+        assert_eq!(answer.as_ptr(), original);
+    }
+
+    #[test]
+    fn one_shot_text_joins_answer_blocks_but_rejects_embedded_tool_calls() {
+        let mut blocks = vec![
+            AssistantContent::text("第一段<think>"),
+            AssistantContent::text("不展示</think>第二段"),
+        ];
+        assert_eq!(one_shot_text(blocks.clone()).unwrap(), "第一段第二段");
+        blocks.push(AssistantContent::tool_call(
+            "fixture",
+            ToolName::new("read").unwrap(),
+            json!({}),
+        ));
+        assert_eq!(
+            one_shot_text(blocks).unwrap_err(),
+            "模型返回了工具调用，而不是正文"
+        );
+    }
 
     #[test]
     fn tool_budget_encoding_preserves_the_model_schema_projection() {
