@@ -235,11 +235,23 @@ impl Inner {
 
     pub(super) fn executor_names(&self) -> Vec<String> {
         let mut names = crate::executor::list_active_names(&self.data);
+        if let Ok(servers) = self.session_mcp_names() {
+            names.extend(servers);
+        }
         names.retain(|name| !rumi_core::protocol::is_rumi(name));
         names.push(RUMI.into());
         names.sort();
         names.dedup();
         names
+    }
+
+    pub(super) fn session_mcp_names(&self) -> Result<Vec<String>, String> {
+        use crate::security::perm::{self, Lane};
+
+        let policy = perm::load(Some(&self.data), Lane::Session);
+        let mut names = crate::agent::rig_rmcp::session_server_names(&self.data, &policy)?;
+        names.retain(|name| !self.assignee_missing(name));
+        Ok(names)
     }
 
     pub(super) fn backend_rows(&self) -> Vec<rumi_core::protocol::Backend> {

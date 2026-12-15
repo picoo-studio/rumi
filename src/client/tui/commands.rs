@@ -277,6 +277,10 @@ pub(super) fn handle_cmd(
         }
         return false;
     }
+    if crate::hub::retired_command(text) {
+        ui.toast = crate::hub::RETIRED_COMMAND.into();
+        return false;
+    }
     if ui.name.is_empty() {
         ui.toast = if ui.busy {
             "还在连接，发不出去".into()
@@ -286,10 +290,6 @@ pub(super) fn handle_cmd(
             "还没连上，发不出去".into()
         };
         restore_draft(ui, text);
-        return false;
-    }
-    if crate::agent::tools::executor::session_input(text).is_some() {
-        queue_chat(ui, text, text, net_tx, Some(RUMI));
         return false;
     }
     if let Some(route) = agent_route(ui, text) {
@@ -516,14 +516,6 @@ pub(super) fn send_ask(
 }
 
 fn chat_message(text: &str, runner: Option<&str>, id: &str) -> ClientMsg {
-    if runner == Some(RUMI) && crate::agent::tools::executor::session_input(text).is_some() {
-        return ClientMsg::Dm {
-            to: RUMI.into(),
-            text: text.into(),
-            ask: true,
-            id: id.into(),
-        };
-    }
     ClientMsg::Say {
         text: text.into(),
         ask: true,

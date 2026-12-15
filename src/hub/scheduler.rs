@@ -1214,17 +1214,14 @@ impl Inner {
             }
         }
         if foreground {
-            if !super::jobs::is_direct_session_read(job) {
-                if let Some(current) = self.running_session_job(
-                    &job.runner,
-                    job.scope,
-                    &job.asker,
-                    job.to.as_deref(),
-                    Some(&job.id),
-                    |other| !super::jobs::is_direct_session_read(other),
-                ) {
-                    return Some(format!("等待同一会话 {} 收口", current.id));
-                }
+            if let Some(current) = self.running_session_job(
+                &job.runner,
+                job.scope,
+                &job.asker,
+                job.to.as_deref(),
+                Some(&job.id),
+            ) {
+                return Some(format!("等待同一会话 {} 收口", current.id));
             }
             // 交互 lane 按执行宿主分池：一台设备各有一池，别人的问话不排在自己前面。
             // 池的容量跟任务 lane 一致（缺省 BACKGROUND_SLOTS），只有真占满才排队；

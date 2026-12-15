@@ -130,17 +130,14 @@ async fn decide_room_mention(
     data: &Path,
     mention: &RoomMention,
     context: MentionContext,
-    mcp_config: Option<&McpConfigSnapshot>,
+    workspace_owner: bool,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)
         .map(|body| crate::clip_head(&body, 4_000));
-    let load_policy =
-        || crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
-    let (tools, tools_unavailable) =
-        match crate::agent::rig_rmcp::load_mention_tools(mcp_config, &mention.runner, load_policy)
-            .await
-        {
+    let (tools, tools_unavailable) = if workspace_owner {
+        let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
+        match crate::agent::rig_rmcp::load_mention_tools(data, &mention.runner, &policy).await {
             Ok(tools) => (tools, false),
             Err(error) => {
                 crate::log_err(
@@ -153,7 +150,10 @@ async fn decide_room_mention(
                 );
                 (Default::default(), true)
             }
-        };
+        }
+    } else {
+        (MentionTools::default(), true)
+    };
     let prompt = serde_json::to_string(&MentionPrompt {
         duty: duty.as_deref(),
         executor: &mention.runner,
@@ -190,9 +190,9 @@ impl Inner {
         pending.insert(decision_id.clone());
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
-        let config = self.mcp_configs.get(&mention.asker).cloned();
+        let workspace_owner = self.is_workspace_owner(&mention.asker);
         tokio::spawn(async move {
-            let route = decide_room_mention(&data, &mention, context, config.as_deref()).await;
+            let route = decide_room_mention(&data, &mention, context, workspace_owner).await;
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
                 mention,

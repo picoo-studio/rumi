@@ -77,7 +77,7 @@ pub(super) struct Inner {
     contexts: HashMap<String, Context>,
     legacy_review_receipts: LegacyReviewReceipts,
     jobs: HashMap<String, Job>,
-    /// Per-login LLM MCP config. Never included in chat, task, or progress records.
+    /// Per-login task runtime MCP config. Session MCP comes from the Hub's mcp.json.
     mcp_configs: HashMap<String, Arc<McpConfigSnapshot>>,
     scheduling: bool,
     task_publication_pending: std::cell::Cell<bool>,
@@ -499,6 +499,7 @@ mod prune;
 mod room_result;
 mod scheduler;
 mod session_route;
+pub(crate) use session_route::{retired_command, RETIRED_COMMAND};
 mod task_pool;
 mod types;
 mod util;

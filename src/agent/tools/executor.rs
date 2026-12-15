@@ -15,7 +15,7 @@ pub(crate) const NAME: &str = "rumi_executor";
 const MANAGE: &str = "rumi_executor/manage";
 const CONFIGURE: &str = "rumi_executor/configure";
 const DESCRIPTION: &str =
-    "登记、查看、维护执行器。派单用 rumi_task 的 assignee；进程操作名作为任务正文。配置或测试运行方式用主人私信的 !rumi executor。";
+    "登记、查看或维护任务执行身份。执行器的业务查询使用其 MCP 工具；明确交办使用 rumi_task 的 assignee。";
 
 pub struct Executor;
 
@@ -93,24 +93,11 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 pub(crate) const SESSION_USAGE: &str =
     "executor help | executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
 
-pub(crate) const HEADLESS_HELP: &str = r#"!rumi executor configure copilot {"kind":"headless","command":"copilot","inherit_mcp":false}
-!rumi executor config copilot
-!rumi executor test copilot
+pub(crate) const HEADLESS_HELP: &str = r#"rumi executor configure copilot '{"kind":"headless","command":"copilot","inherit_mcp":false}'
+rumi executor config copilot
+rumi executor test copilot
 
 headless 的 command 只填 PATH 裸名或绝对路径；Rumi 按 argv 添加参数，不使用 shell 或 Python adapter。headless 测试仅检查命令文件，不启动程序、不查询进程状态。"#;
-
-pub(crate) fn session_input(text: &str) -> Option<&str> {
-    let tail = text.trim_start().strip_prefix("!rumi")?;
-    let tail = tail
-        .strip_prefix([' ', '\t'])?
-        .trim_start_matches([' ', '\t']);
-    let tail = tail
-        .strip_prefix('│')
-        .map_or(tail, |rest| rest.trim_start_matches([' ', '\t']));
-    tail.strip_prefix("executor")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        .map(str::trim_start)
-}
 
 pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     let input = input.trim();
@@ -174,7 +161,7 @@ pub(crate) async fn owner_session(
         let id = args
             .id
             .as_deref()
-            .ok_or("执行器命令格式错误：!rumi executor test ID")?;
+            .ok_or("执行器命令格式错误：rumi executor test ID")?;
         return executor::test_runtime(data, id).await;
     }
     execute(data, &policy, &args, true)
@@ -219,11 +206,11 @@ fn execute(
     };
     match args.action.as_str() {
         "help" if owner => Ok(json!(format!(
-            "**执行器管理 · 私信**\n\n\
-             - `!rumi executor list`：查看已登记的执行器\n\
-             - `!rumi executor config ID`：查看当前运行配置\n\
-             - `!rumi executor configure ID <runtime JSON>`：修改运行配置\n\
-             - `!rumi executor test ID`：执行已登记的探测，或检查配置\n\n\
+            "**执行器管理**\n\n\
+             - `rumi executor list`：查看已登记的执行器\n\
+             - `rumi executor config ID`：查看当前运行配置\n\
+             - `rumi executor configure ID '<runtime JSON>'`：修改运行配置\n\
+             - `rumi executor test ID`：执行已登记的探测，或检查配置\n\n\
              其他操作：`{SESSION_USAGE}`\n\n```text\n{HEADLESS_HELP}\n```"
         ))),
         "list" => {

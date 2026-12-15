@@ -1373,12 +1373,10 @@ mod tests {
     }
 
     #[test]
-    fn notes_chat_sends_executor_admin_command_verbatim_as_dm() {
+    fn notes_chat_does_not_wrap_or_send_retired_commands() {
         let mut ui = note_chat_ui();
-        let command = r#"!rumi executor {"action":"update","id":"dws","duty":"call @rev"}"#;
-        ui.input = command.into();
-        ui.cursor = command.find("@rev").unwrap() + "@rev".len();
-        ui.agents.push("reviewer".into());
+        ui.input = "!rumi executor list".into();
+        ui.cursor = ui.input.chars().count();
         let (tx, mut rx) = mpsc::channel(4);
         room_key_tracked(
             &mut ui,
@@ -1389,10 +1387,9 @@ mod tests {
             &mut None,
             &mut OneShotKeys::default(),
         );
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(ClientMsg::Dm { to, text, ask: true, .. }) if to == RUMI && text == command
-        ));
+        assert!(ui.toast.contains("会话命令已移除"));
+        assert!(ui.pending_send.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -50,11 +50,6 @@ impl Access {
         })
     }
 
-    pub(crate) fn with_task_lookup(mut self, lookup: Option<TaskLookup>) -> Self {
-        self.task_lookup = lookup;
-        self
-    }
-
     pub(crate) fn can_read(&self, record: &TaskRecord) -> bool {
         !record.deleted
             && if self.room {
@@ -142,19 +137,6 @@ pub(super) async fn call_if_read(access: &Access, args: &Value) -> Option<Result
 
 pub(crate) async fn call_from(data: &Path, access: &Access, args: &Value) -> Result<Value, String> {
     execute(data, &perm::load(Some(data), Lane::Session), access, args).await
-}
-
-pub(crate) fn ensure_session_read_allowed(data: &Path) -> Result<(), String> {
-    ensure_allowed(&perm::load(Some(data), Lane::Session))
-}
-
-pub(crate) fn read_session_task(
-    data: &Path,
-    access: &Access,
-    task_id: &str,
-) -> Result<TaskRecord, String> {
-    ensure_session_read_allowed(data)?;
-    resolve_task_record(data, access, task_id)
 }
 
 fn ensure_allowed(policy: &Policy) -> Result<(), String> {

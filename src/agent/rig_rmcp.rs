@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::security::perm::{PermissionPolicy, Policy};
+use crate::security::perm::{Lane, PermissionPolicy, Policy};
 
 type CatalogSlot = Arc<OnceCell<Result<Arc<Catalog>, String>>>;
 type CatalogCache = Mutex<HashMap<String, HashMap<ServerConfig, CatalogSlot>>>;
@@ -34,8 +36,62 @@ pub(crate) struct Loaded {
 
 #[derive(Debug, Default, Deserialize)]
 struct McpConfig {
-    #[serde(default, rename = "mcpServers", alias = "servers")]
+    #[serde(rename = "mcpServers", alias = "servers")]
     servers: BTreeMap<String, ServerConfig>,
+}
+
+fn session_config(data: &Path) -> Result<Option<Arc<McpConfigSnapshot>>, String> {
+    static SNAPSHOTS: OnceLock<StdMutex<HashMap<PathBuf, Arc<McpConfigSnapshot>>>> =
+        OnceLock::new();
+    let snapshots = SNAPSHOTS.get_or_init(StdMutex::default);
+    let path = crate::client::device::mcp_config_path(data);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            snapshots
+                .lock()
+                .map_err(|_| "MCP 配置缓存不可用")?
+                .remove(&path);
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("读取 Hub MCP 配置失败：{}", error.kind())),
+    };
+    const LIMIT: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("读取 Hub MCP 配置失败：{}", error.kind()))?;
+    if bytes.len() > LIMIT {
+        return Err("Hub MCP 配置超过 1 MiB".into());
+    }
+    let mut snapshots = snapshots.lock().map_err(|_| "MCP 配置缓存不可用")?;
+    if let Some(snapshot) = snapshots
+        .get(&path)
+        .filter(|snapshot| snapshot.raw().as_bytes() == bytes)
+    {
+        return Ok(Some(Arc::clone(snapshot)));
+    }
+    let raw = String::from_utf8(bytes).map_err(|_| "Hub MCP 配置不是 UTF-8")?;
+    let snapshot = Arc::new(McpConfigSnapshot::new(raw));
+    snapshots.insert(path, Arc::clone(&snapshot));
+    Ok(Some(snapshot))
+}
+
+pub(crate) fn session_server_names(data: &Path, policy: &Policy) -> Result<Vec<String>, String> {
+    let Some(config) = session_config(data)? else {
+        return Ok(Vec::new());
+    };
+    Ok(config
+        .decoded()?
+        .servers
+        .iter()
+        .filter(|(name, cfg)| {
+            rumi_core::protocol::valid_name(name)
+                && !cfg.is_disabled()
+                && policy.explicitly_allows_mcp_server(name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -247,17 +303,16 @@ fn join_text_blocks(blocks: Vec<ContentBlock>) -> String {
 }
 
 pub(crate) async fn load_mention_tools(
-    config: Option<&McpConfigSnapshot>,
+    data: &Path,
     server: &str,
-    load_policy: impl FnOnce() -> Policy,
+    policy: &Policy,
 ) -> Result<MentionTools, String> {
-    let Some(config) = config.filter(|config| !config.raw().trim().is_empty()) else {
-        return Ok(MentionTools::default());
-    };
-    let policy = load_policy();
     if !policy.explicitly_allows_mcp_server(server) {
         return Ok(MentionTools::default());
     }
+    let Some(config) = session_config(data)? else {
+        return Ok(MentionTools::default());
+    };
     let Some(cfg) = config
         .decoded()?
         .servers
@@ -268,7 +323,7 @@ pub(crate) async fn load_mention_tools(
     };
     let cache = CACHE.get_or_init(CatalogCache::default);
     let catalog = catalog(cache, server, cfg, fetch_catalog).await?;
-    Ok(select_mention_tools(server, cfg, &policy, catalog))
+    Ok(select_mention_tools(server, cfg, policy, catalog))
 }
 
 fn select_mention_tools(
@@ -284,19 +339,24 @@ fn select_mention_tools(
         .map(McpTool::definition)
         .enumerate()
         .filter_map(|(index, tool)| {
-            let allowed = tool.annotations.as_ref().is_some_and(|a| {
-                a.read_only_hint == Some(true) && a.destructive_hint != Some(true)
-            }) && (patterns.is_empty()
-                || patterns
-                    .iter()
-                    .any(|pattern| glob_match(pattern.trim(), &tool.name)))
-                && policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name));
+            let allowed = session_tool_allowed(policy, server, tool)
+                && (patterns.is_empty()
+                    || patterns
+                        .iter()
+                        .any(|pattern| glob_match(pattern.trim(), &tool.name)));
             allowed.then_some(index)
         })
         .collect();
     MentionTools {
         selection: Some(MentionSelection { catalog, allowed }),
     }
+}
+
+fn session_tool_allowed(policy: &Policy, server: &str, tool: &Tool) -> bool {
+    policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name))
+        && tool.annotations.as_ref().is_some_and(|annotations| {
+            annotations.read_only_hint == Some(true) && annotations.destructive_hint != Some(true)
+        })
 }
 
 fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {
@@ -307,28 +367,56 @@ fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Du
     }
 }
 
-pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
-    let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
-        return Loaded::default();
-    };
-    let cache = CACHE.get_or_init(CatalogCache::default);
+pub(crate) async fn load(
+    data: Option<&Path>,
+    config: Option<&str>,
+    policy: &Policy,
+    lane: Lane,
+) -> Loaded {
     let mut loaded = Loaded::default();
-    let parsed: McpConfig = match serde_json::from_str(config) {
+    let session;
+    let task;
+    let parsed = match lane {
+        Lane::Session => {
+            let Some(data) = data else {
+                return loaded;
+            };
+            match session_config(data) {
+                Ok(Some(snapshot)) => {
+                    session = snapshot;
+                    session.decoded().map_err(str::to_owned)
+                }
+                Ok(None) => return loaded,
+                Err(error) => Err(error),
+            }
+        }
+        Lane::Task => {
+            let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
+                return loaded;
+            };
+            task = serde_json::from_str(config);
+            task.as_ref().map_err(|_| "任务 MCP 配置无法解析".into())
+        }
+    };
+    let parsed = match parsed {
         Ok(value) => value,
         Err(error) => {
-            loaded
-                .warnings
-                .push(format!("rig-rmcp 解析 mcp 配置失败：{error}"));
+            loaded.warnings.push(error);
             return loaded;
         }
     };
+    let cache = CACHE.get_or_init(CatalogCache::default);
     let mut used_names = HashSet::new();
-    for (server, cfg) in parsed.servers {
-        if cfg.is_disabled() || !policy.may_allow_mcp_server(&server) {
+    for (server, cfg) in &parsed.servers {
+        let allowed = match lane {
+            Lane::Session => policy.explicitly_allows_mcp_server(server),
+            Lane::Task => policy.may_allow_mcp_server(server),
+        };
+        if cfg.is_disabled() || !allowed {
             continue;
         }
-        match catalog(cache, &server, &cfg, fetch_catalog).await {
-            Ok(catalog) => loaded.admit(&server, &cfg, policy, &mut used_names, &catalog.tools),
+        match catalog(cache, server, cfg, fetch_catalog).await {
+            Ok(catalog) => loaded.admit(server, cfg, policy, lane, &mut used_names, &catalog.tools),
             Err(error) => loaded
                 .warnings
                 .push(format!("rig-rmcp 连接 {server} 失败：{error}")),
@@ -412,7 +500,8 @@ impl Loaded {
         &mut self,
         server: &str,
         cfg: &ServerConfig,
-        policy: &dyn PermissionPolicy,
+        policy: &Policy,
+        lane: Lane,
         used_names: &mut HashSet<String>,
         tools: &[McpTool],
     ) {
@@ -428,12 +517,17 @@ impl Loaded {
             } else if !patterns.is_empty() {
                 continue;
             }
-            let key = format!("mcp/{server}/{mcp_name}");
-            if !policy.allow("mcp") && !policy.allow(&key) {
+            let allowed = match lane {
+                Lane::Session => session_tool_allowed(policy, server, tool.definition()),
+                Lane::Task => {
+                    policy.allow("mcp") || policy.allow(&format!("mcp/{server}/{mcp_name}"))
+                }
+            };
+            if !allowed {
                 continue;
             }
             let mut tool = tool.clone();
-            if ToolName::new(tool.name().to_string()).is_err() {
+            if lane == Lane::Session || ToolName::new(tool.name().to_string()).is_err() {
                 let name = unique_name(
                     used_names,
                     sanitize_name(server, mcp_name, false),
@@ -728,47 +822,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mention_without_mcp_config_does_not_load_tool_policy() {
-        let empty = McpConfigSnapshot::new(" \n".into());
-        for config in [None, Some(&empty)] {
-            let tools = load_mention_tools(config, "reviewer", || panic!("unused policy loaded"))
-                .await
-                .unwrap();
-            assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
-        }
-
-        let invalid = McpConfigSnapshot::new("invalid config".into());
-        let mut policy_loads = 0;
-        let tools = load_mention_tools(Some(&invalid), "reviewer", || {
-            policy_loads += 1;
-            Policy::AllowList { patterns: vec![] }
-        })
-        .await
-        .unwrap();
-        assert_eq!(policy_loads, 1);
-        assert!(invalid.decoded.get().is_none());
-        assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
-    }
-
-    #[tokio::test]
-    async fn mentions_reuse_decoding_but_reload_permission_for_each_query() {
-        let config = McpConfigSnapshot::new(r#"{"mcpServers":{}}"#.into());
-        let mut policy_loads = 0;
-        let mut load_policy = || {
-            policy_loads += 1;
-            Policy::AllowList {
-                patterns: vec!["mcp/reviewer/list_sessions".into()],
-            }
+    async fn session_does_not_fall_back_to_client_configuration() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-session-mcp-{}", rumi_core::protocol::nid()));
+        let policy = Policy::AllowList {
+            patterns: vec!["mcp/reviewer/allowed".into()],
         };
-        load_mention_tools(Some(&config), "reviewer", &mut load_policy)
+        let tools = load_mention_tools(&data, "reviewer", &policy)
             .await
             .unwrap();
-        let decoded = config.decoded.get().unwrap().as_ref().unwrap();
-        load_mention_tools(Some(&config), "reviewer", load_policy)
+        assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
+        let loaded = load(
+            Some(&data),
+            Some("invalid client config"),
+            &policy,
+            Lane::Session,
+        )
+        .await;
+        assert!(loaded.tools.is_empty() && loaded.warnings.is_empty());
+
+        std::fs::create_dir(&data).unwrap();
+        let file = data.join("mcp.json");
+        std::fs::write(&file, "{}").unwrap();
+        assert!(load_mention_tools(&data, "reviewer", &policy)
             .await
-            .unwrap();
-        assert!(std::ptr::eq(decoded, config.decoded().unwrap()));
-        assert_eq!(policy_loads, 2);
+            .is_err());
+        let loaded = load(Some(&data), None, &policy, Lane::Session).await;
+        assert!(loaded.tools.is_empty() && !loaded.warnings.is_empty());
+        let invalid = session_config(&data).unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &invalid,
+            &session_config(&data).unwrap().unwrap()
+        ));
+        std::fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+        let updated = session_config(&data).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&invalid, &updated));
+        assert!(updated.decoded().unwrap().servers.is_empty());
+        std::fs::remove_file(file).unwrap();
+        assert!(session_config(&data).unwrap().is_none());
+        std::fs::remove_dir(&data).unwrap();
     }
 
     #[derive(Clone)]
@@ -887,6 +979,7 @@ mod tests {
             "test",
             &cfg,
             &crate::security::perm::Policy::AllowAll,
+            Lane::Task,
             &mut HashSet::new(),
             &recovered.tools,
         );
@@ -896,7 +989,14 @@ mod tests {
             patterns: vec!["mcp/test/allowed".into()],
         };
         let mut restricted = Loaded::default();
-        restricted.admit("test", &cfg, &policy, &mut HashSet::new(), &cached.tools);
+        restricted.admit(
+            "test",
+            &cfg,
+            &policy,
+            Lane::Task,
+            &mut HashSet::new(),
+            &cached.tools,
+        );
         assert_eq!(restricted.tools.len(), 1);
         assert_eq!(restricted.tools[0].name().as_str(), "allowed");
 

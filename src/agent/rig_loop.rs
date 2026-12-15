@@ -169,9 +169,10 @@ pub(crate) async fn run(
         opts.history_key.clone()
     };
     let lane = Lane::for_turn(opts.kind);
-    let policy = crate::security::perm::load(crate::data_dir(), lane);
+    let mcp_data = opts.session_mcp_data.as_deref();
+    let policy = crate::security::perm::load(mcp_data.or(crate::data_dir()), lane);
     let rmcp = if opts.allow_tools && opts.kind != super::llm::RECEIPT_REVIEW {
-        crate::agent::rig_rmcp::load(opts.mcp_config.as_deref(), &policy).await
+        crate::agent::rig_rmcp::load(mcp_data, opts.mcp_config.as_deref(), &policy, lane).await
     } else {
         crate::agent::rig_rmcp::Loaded::default()
     };
