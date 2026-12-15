@@ -9,7 +9,8 @@ use rumi_core::protocol::{valid_name, RUMI};
 
 use crate::presentation::glossary::{hash_term_start, marked_term_at};
 use crate::presentation::links::{
-    bare_link_at, dict_link_from_dest, note_name_at, task_id_at, DictLink, LinkKind,
+    bare_link_at, builtin_bare_at, dict_link_from_dest, note_name_at, rule_code_link, rule_link_at,
+    task_id_at, DictLink, LinkKind,
 };
 use crate::presentation::markdown::DisplayMarkdown;
 
@@ -674,11 +675,12 @@ fn append_inline_code(
     // 名字只认整名，前缀与模糊一律不链；字色仍是代码底色，链接只加可点区域。
     let target = if note_links {
         let trimmed = text.trim();
-        ui.dictionary
-            .note_named(&text)
-            .map(|name| DictLink {
-                kind: LinkKind::Note,
-                target: name.to_string(),
+        rule_code_link(trimmed)
+            .or_else(|| {
+                ui.dictionary.note_named(&text).map(|name| DictLink {
+                    kind: LinkKind::Note,
+                    target: name.to_string(),
+                })
             })
             .or_else(|| {
                 task_id_at(trimmed, 0)
@@ -754,19 +756,19 @@ pub(super) fn linked_plain_spans(
     let mut plain = 0;
     let mut i = 0;
     while i < text.len() {
-        let hit = ui
-            .dictionary
-            .note_at(text, i)
-            .map(|(end, name)| {
-                (
-                    end,
-                    DictLink {
-                        kind: LinkKind::Note,
-                        target: name.to_string(),
-                    },
-                )
+        let hit = rule_link_at(text, i)
+            .or_else(|| {
+                ui.dictionary.note_at(text, i).map(|(end, name)| {
+                    (
+                        end,
+                        DictLink {
+                            kind: LinkKind::Note,
+                            target: name.to_string(),
+                        },
+                    )
+                })
             })
-            .or_else(|| bare_link_at(text, i));
+            .or_else(|| builtin_bare_at(text, i));
         let Some((end, link)) = hit else {
             i += text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
             continue;

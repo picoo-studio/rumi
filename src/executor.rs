@@ -12,6 +12,8 @@ use rumi_core::protocol::{is_rumi, valid_name, RUMI};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::presentation::links::{LinkResolver, LinkRule};
+
 pub(crate) use duty::{executor_prompt, prompt_for, read_duty, sync_duties};
 pub(crate) use process::Process;
 
@@ -69,6 +71,8 @@ struct Manifest {
     session_only: Option<bool>,
     #[serde(skip_serializing_if = "String::is_empty")]
     session_reply_prefix: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    link_rules: Vec<LinkRule>,
     local: bool,
     archived: bool,
     #[serde(flatten)]
@@ -176,6 +180,41 @@ pub(crate) fn identities(data: &Path, include_archived: bool) -> Result<Vec<Iden
         .filter(|entry| include_archived || !entry.archived)
         .map(Identity::from)
         .collect())
+}
+
+pub(crate) fn load_link_resolver(data: &Path) -> LinkResolver {
+    let mut declarations = Vec::new();
+    for id in logged(data, manifest_ids(data)) {
+        let Some(entry) = logged(data, read_manifest(data, &id)) else {
+            continue;
+        };
+        if entry.link_rules.is_empty() {
+            continue;
+        }
+        let path = directory(data, &id).join("executor.json");
+        match fs::metadata(&path).and_then(|meta| meta.modified()) {
+            Ok(modified) => declarations.push((modified, id, entry.link_rules)),
+            Err(error) => {
+                crate::log_err(
+                    data,
+                    &format!("读取 {} 的声明时间失败：{error}", path.display()),
+                );
+            }
+        }
+    }
+    declarations.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let mut resolver = LinkResolver::default();
+    for (_, id, rules) in declarations {
+        for (index, rule) in rules.into_iter().enumerate() {
+            if let Err(error) = resolver.add(rule) {
+                crate::log_err(
+                    data,
+                    &format!("执行器 {id} 的 link_rules[{index}] 无效：{error}"),
+                );
+            }
+        }
+    }
+    resolver
 }
 
 fn managed_manifest(data: &Path, id: &str) -> Result<Manifest, String> {
@@ -506,9 +545,19 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
 
 fn manifests(data: &Path) -> Result<BTreeMap<String, Manifest>, String> {
     let mut entries = BTreeMap::new();
+    for id in manifest_ids(data)? {
+        if let Some(entry) = read_manifest(data, &id)? {
+            entries.insert(id, entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn manifest_ids(data: &Path) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
     let dirs = match fs::read_dir(data.join("executors")) {
         Ok(dirs) => dirs,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
         Err(error) => return Err(format!("读取执行器目录失败：{error}")),
     };
     for dir in dirs {
@@ -517,12 +566,10 @@ fn manifests(data: &Path) -> Result<BTreeMap<String, Manifest>, String> {
             continue;
         }
         if let Ok(id) = dir.file_name().into_string() {
-            if let Some(entry) = read_manifest(data, &id)? {
-                entries.insert(id, entry);
-            }
+            ids.push(id);
         }
     }
-    Ok(entries)
+    Ok(ids)
 }
 
 fn save(data: &Path, entry: &Manifest) -> Result<(), String> {
@@ -842,5 +889,69 @@ mod tests {
         assert!(list_active_names(&data).is_empty());
         assert_eq!(execution_command(&data, id).unwrap(), None);
         fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn link_rules_load_from_existing_manifests_in_declaration_order() {
+        use crate::presentation::{links::LinkKind, markdown::DisplayMarkdown};
+        use pulldown_cmark::{Event, Tag};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let data =
+            std::env::temp_dir().join(format!("rumi-link-rules-{}", rumi_core::protocol::nid()));
+        let write_manifest = |id: &str, seconds, rules: &[&str]| {
+            let path = directory(&data, id);
+            fs::create_dir_all(&path).unwrap();
+            let file = path.join("executor.json");
+            fs::write(
+                &file,
+                format!(
+                    r#"{{"id":"{id}","archived":true,"link_rules":[{}]}}"#,
+                    rules.join(",")
+                ),
+            )
+            .unwrap();
+            fs::File::open(file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        };
+        let rule = r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"aide://session/$1"}"#;
+        write_manifest(
+            "aaa",
+            2,
+            &[
+                r#"{"match":"prefix","pattern":"SES_","url_template":"https://example.test/$1"}"#,
+                rule,
+                r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"javascript:$1"}"#,
+            ],
+        );
+        write_manifest(
+            "zzz",
+            1,
+            &[r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"aide://older/$1"}"#],
+        );
+        let resolver = load_link_resolver(&data);
+        write_manifest("aaa", 3, &[]);
+        let log = fs::read_to_string(crate::service_log_path(&data, "error.log")).unwrap();
+        fs::remove_dir_all(&data).unwrap();
+        assert!(log.contains("aaa 的 link_rules[2]"));
+
+        let markdown = DisplayMarkdown::new("历史：SES_123， [会话](SES_456)");
+        let links: Vec<_> = markdown
+            .events()
+            .filter_map(|event| match event {
+                Event::Text(text) => text
+                    .find("SES_")
+                    .and_then(|at| resolver.rule_at(&text, at))
+                    .map(|(_, link)| link),
+                Event::Start(Tag::Link { dest_url, .. }) => resolver.dest(&dest_url),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].kind, LinkKind::Aide);
+        assert_eq!(links[0].target, "aide://session/123");
+        assert_eq!(links[1].target, "aide://session/456");
     }
 }

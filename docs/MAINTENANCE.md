@@ -43,6 +43,20 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 执行器清单与职责统一从 `executors/<id>/` 读取和写入。升级前若有只存在旧目录的执行器，按原 ID 登记 `executor.json` 并保存职责正文；Rumi 不会自动迁移或删除旧文件。任务状态与实际运行位置分别归任务卡和 Hub，不写入执行器清单。
 
+`executor.json` 可选 `link_rules` 数组，用于把 Markdown 链接目标、裸引用和整段行内代码转换成可点链接。例如：
+
+```json
+{
+  "link_rules": [
+    {"match": "regex", "pattern": "SES_(\\d+)", "url_template": "aide://session/$1"}
+  ]
+}
+```
+
+`match` 为 `regex` 或 `prefix`。正则模板用 `$1` 等引用捕获组，前缀模板用 `$1` 引用前缀之后的内容（裸引用到空白为止）；`$0` 是完整匹配。显式 Markdown 目标和行内代码须整段命中，裸引用在词边界匹配。模板必须以固定的 `http:`、`https:`、`rumi-note:`、`rumi-task:` 或 `aide:` 开头，展开后还要通过 URL 校验；不会求值或运行命令。点击 Aide 链接需要本机注册 `aide:` 协议处理器。
+
+Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便于阅读旧文档），不随执行器操作热更新。有效执行器规则优先于内置链接；同一清单中数组后项优先，跨清单以 `executor.json` 的修改时间为声明顺序，同时间以 ID 字典序靠后者优先。无效声明写入服务错误日志。
+
 会话写操作在执行器清单的 `session_writes` 登记：键是操作名，值包含面向模型的 `description` 和固定绝对路径的 `command` argv。仅当 `permissions.session.allow` 精确放行 `session_write/<执行器>/<操作名>` 时，工作区主人才能提议该操作。不要把写操作登记为只读 MCP 工具。
 
 适配器从 stdin 读取 `{"phase":"prepare","arguments":{...}}`，只做预检，不产生写入，返回 `{"preview":{...},"draft":{...}}`。Hub 仅向发起人展示预览，绑定执行器、发起人和草稿；用户点击「确认执行」（终端没有鼠标时可回复该次确认码）后，Hub 重新检查授权并只调用一次 `{"phase":"commit","draft":{...},"confirmation_id":"UUID"}`。适配器须复验外部账号和目标，尽可能以 `confirmation_id` 作为幂等键，并返回真实 JSON 回执。确认五分钟内有效，清屏或重启后失效；状态不明不自动重发，不建任务卡。

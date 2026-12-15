@@ -1224,7 +1224,7 @@ fn dict_link_label(link: &DictLink) -> String {
     match &link.kind {
         LinkKind::Note => format!("笔记 {}", link.target),
         LinkKind::Task => format!("任务 {}", link.target),
-        LinkKind::Url => link.target.clone(),
+        LinkKind::Url | LinkKind::Aide => link.target.clone(),
         LinkKind::Cmd => format!("命令 {}", link.target),
         LinkKind::SessionWriteConfirm => "确认执行".into(),
         LinkKind::Other(kind) => format!("{kind} {}", link.target),

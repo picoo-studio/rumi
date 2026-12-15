@@ -26,6 +26,7 @@ png = "0.17"
 ratatui = "0.29"
 crossterm = "0.28"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+regex = "1"
 sha2 = "0.10"
 flate2 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -37,6 +38,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 axum = "0.7"
 unicode-width = "0.2"
 pulldown-cmark = "0.13"
+url = "2"
 rig-core = { version = "0.47.1", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "0.47.1", default-features = false }
 rig-memory = { version = "0.47.1", default-features = false }
@@ -46,6 +48,9 @@ rmcp = { version = "3.11", default-features = false, features = ["transport-chil
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "0.38", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 # Keep crate-local ThinLTO without reoptimizing dependencies at each link.

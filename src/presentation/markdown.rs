@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use pulldown_cmark::{Options, Parser};
+use pulldown_cmark::{Options, Parser, TextMergeStream};
 
 pub(crate) struct DisplayMarkdown<'a>(Cow<'a, str>);
 
@@ -9,11 +9,11 @@ impl<'a> DisplayMarkdown<'a> {
         Self(normalize_note_links(text))
     }
 
-    pub(crate) fn events(&self) -> Parser<'_> {
-        Parser::new_ext(
+    pub(crate) fn events(&self) -> impl Iterator<Item = pulldown_cmark::Event<'_>> {
+        TextMergeStream::new(Parser::new_ext(
             &self.0,
             Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-        )
+        ))
     }
 }
 

@@ -52,28 +52,61 @@ pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
     if !is_external_url(value) {
         return Err(format!("不是可打开的地址：{value}"));
     }
+    open_system_link(value)
+}
+
+pub(super) fn open_aide_link(value: &str) -> Result<(), String> {
+    if !value.starts_with("aide://") {
+        return Err(format!("不是可打开的 Aide 地址：{value}"));
+    }
+    open_system_link(value)
+}
+
+fn open_system_link(value: &str) -> Result<(), String> {
     if value.chars().any(char::is_control) {
         return Err("链接含无效控制字符".into());
     }
+    open_system_link_platform(value)
+}
+
+#[cfg(windows)]
+fn open_system_link_platform(value: &str) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let url: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    // Pass the URL to the registered handler without cmd.exe interpreting it.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        return Err(format!("打开链接失败：{result}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_system_link_platform(value: &str) -> Result<(), String> {
     let program = if cfg!(target_os = "macos") {
         "open"
-    } else if cfg!(target_os = "windows") {
-        "cmd"
     } else {
         "xdg-open"
     };
-    let mut command = Command::new(program);
-    if cfg!(target_os = "windows") {
-        command.args(["/C", "start", ""]);
-    }
-    command
+    Command::new(program)
         .arg(value)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("打开浏览器失败：{error}"))
+        .map_err(|error| format!("打开链接失败：{error}"))
 }
 
 pub(super) fn open_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {

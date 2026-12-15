@@ -1,8 +1,14 @@
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum LinkKind {
     Url,
     Note,
     Task,
+    Aide,
     Cmd,
     SessionWriteConfirm,
     Other(String),
@@ -24,6 +30,130 @@ impl LinkKind {
 pub(crate) struct DictLink {
     pub kind: LinkKind,
     pub target: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LinkRule {
+    #[serde(rename = "match")]
+    kind: MatchKind,
+    pattern: String,
+    url_template: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchKind {
+    Prefix,
+    Regex,
+}
+
+struct CompiledRule {
+    bare: Regex,
+    exact: Regex,
+    url_template: String,
+}
+
+#[derive(Default)]
+pub(crate) struct LinkResolver(Vec<CompiledRule>);
+
+static RESOLVER: OnceLock<LinkResolver> = OnceLock::new();
+
+pub(crate) fn install(resolver: LinkResolver) {
+    let _ = RESOLVER.set(resolver);
+}
+
+impl LinkResolver {
+    pub(crate) fn add(&mut self, rule: LinkRule) -> Result<(), String> {
+        if rule.pattern.is_empty() {
+            return Err("匹配模式不能为空".into());
+        }
+        if allowed_scheme(&rule.url_template).is_none() {
+            return Err("URL 模板必须以白名单内的固定 scheme 开头".into());
+        }
+        let pattern = match rule.kind {
+            MatchKind::Prefix => format!("{}(\\S*)", regex::escape(&rule.pattern)),
+            MatchKind::Regex => rule.pattern,
+        };
+        let bare = Regex::new(&format!(r"\A(?:{pattern})")).map_err(|e| e.to_string())?;
+        let exact = Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|e| e.to_string())?;
+        if bare.is_match("") {
+            return Err("匹配模式不能匹配空文本".into());
+        }
+        self.0.push(CompiledRule {
+            bare,
+            exact,
+            url_template: rule.url_template,
+        });
+        Ok(())
+    }
+
+    fn resolve(&self, value: &str, exact: bool) -> Option<(usize, DictLink)> {
+        self.0.iter().rev().find_map(|rule| {
+            let pattern = if exact { &rule.exact } else { &rule.bare };
+            let captures = pattern.captures(value)?;
+            let end = captures.get(0)?.end();
+            if end == 0 || (!exact && value[end..].starts_with(is_ascii_ref_word)) {
+                return None;
+            }
+            let mut url = String::new();
+            captures.expand(&rule.url_template, &mut url);
+            Some((end, link_from_rule_url(&url)?))
+        })
+    }
+
+    pub(crate) fn dest(&self, value: &str) -> Option<DictLink> {
+        let value = dest_value(value);
+        self.resolve(value, true)
+            .map(|(_, link)| link)
+            .or_else(|| builtin_dest(value))
+    }
+
+    pub(crate) fn rule_at(&self, text: &str, at: usize) -> Option<(usize, DictLink)> {
+        let value = text.get(at..)?;
+        if text[..at].ends_with(is_ascii_ref_word) {
+            return None;
+        }
+        self.resolve(value, false)
+            .map(|(len, link)| (at + len, link))
+    }
+}
+
+fn is_ascii_ref_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+fn allowed_scheme(value: &str) -> Option<&str> {
+    let (scheme, _) = value.split_once(':')?;
+    matches!(
+        scheme,
+        "http" | "https" | "rumi-note" | "rumi-task" | "aide"
+    )
+    .then_some(scheme)
+}
+
+fn link_from_rule_url(value: &str) -> Option<DictLink> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let scheme = allowed_scheme(value)?;
+    let parsed = url::Url::parse(value).ok()?;
+    match scheme {
+        "http" | "https" if value.split_once("://")?.0 == scheme => Some(DictLink {
+            kind: LinkKind::Url,
+            target: parsed.into(),
+        }),
+        "aide"
+            if value.starts_with("aide://") && parsed.host_str().is_some_and(|h| !h.is_empty()) =>
+        {
+            Some(DictLink {
+                kind: LinkKind::Aide,
+                target: parsed.into(),
+            })
+        }
+        "rumi-note" | "rumi-task" => builtin_dest(value),
+        _ => None,
+    }
 }
 
 /// 笔记 frontmatter `links:` 里的一种登记，转成可点的词条链接。
@@ -71,9 +201,19 @@ pub(super) fn parse_link(raw: &str) -> Option<DictLink> {
     })
 }
 
-/// markdown 链接目标转成可点链接：只认笔记、任务和网页三类。
+/// Markdown destinations use executor rules before built-in links.
 pub(crate) fn dict_link_from_dest(dest: &str) -> Option<DictLink> {
-    let value = dest.trim().trim_matches(|ch| ch == '<' || ch == '>');
+    match RESOLVER.get() {
+        Some(resolver) => resolver.dest(dest),
+        None => builtin_dest(dest_value(dest)),
+    }
+}
+
+fn dest_value(dest: &str) -> &str {
+    dest.trim().trim_matches(|ch| ch == '<' || ch == '>')
+}
+
+fn builtin_dest(value: &str) -> Option<DictLink> {
     if let Some(name) = value.strip_prefix("rumi-note:") {
         let name = name.replace("%20", " ");
         let name = name.trim();
@@ -213,6 +353,21 @@ pub(crate) fn url_at(text: &str, at: usize) -> Option<(usize, &str)> {
 }
 
 pub(crate) fn bare_link_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
+    rule_link_at(text, at).or_else(|| builtin_bare_at(text, at))
+}
+
+pub(crate) fn rule_link_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
+    RESOLVER.get()?.rule_at(text, at)
+}
+
+pub(crate) fn rule_code_link(value: &str) -> Option<DictLink> {
+    RESOLVER
+        .get()?
+        .resolve(value.trim(), true)
+        .map(|(_, link)| link)
+}
+
+pub(crate) fn builtin_bare_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
     let (end, target, kind) = if let Some((end, id)) = task_id_at(text, at) {
         (end, id, LinkKind::Task)
     } else {
@@ -226,4 +381,67 @@ pub(crate) fn bare_link_at(text: &str, at: usize) -> Option<(usize, DictLink)> {
             target: target.to_string(),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(kind: MatchKind, pattern: &str, url_template: &str) -> LinkRule {
+        LinkRule {
+            kind,
+            pattern: pattern.into(),
+            url_template: url_template.into(),
+        }
+    }
+
+    #[test]
+    fn executor_rule_takes_priority_over_builtin_destinations_and_bare_links() {
+        let mut resolver = LinkResolver::default();
+        let original = "https://example.test/123";
+        assert_eq!(resolver.dest(original).unwrap().kind, LinkKind::Url);
+        assert_eq!(builtin_bare_at(original, 0).unwrap().1.kind, LinkKind::Url);
+        resolver
+            .add(rule(
+                MatchKind::Prefix,
+                "https://example.test/",
+                "rumi-task:$1",
+            ))
+            .unwrap();
+        let expected = DictLink {
+            kind: LinkKind::Task,
+            target: "123".into(),
+        };
+        assert_eq!(resolver.dest(original), Some(expected.clone()));
+        assert_eq!(
+            resolver.rule_at(original, 0),
+            Some((original.len(), expected))
+        );
+        assert_eq!(
+            resolver.dest("rumi-note:old%20note").unwrap().target,
+            "old note"
+        );
+    }
+
+    #[test]
+    fn executor_rule_urls_are_restricted_before_and_after_expansion() {
+        let mut resolver = LinkResolver::default();
+        for template in ["$1", "file://$1", "javascript:$1", "cmd:$1"] {
+            assert!(resolver
+                .add(rule(MatchKind::Regex, "(.+)", template))
+                .is_err());
+        }
+        assert!(resolver
+            .add(rule(MatchKind::Regex, "(", "aide://session/$1"))
+            .is_err());
+        resolver
+            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "aide://$1"))
+            .unwrap();
+        assert!(resolver.dest("SESSION:/").is_none());
+        assert!(resolver.dest("SESSION:host/\u{1b}").is_none());
+        assert_eq!(
+            resolver.dest("SESSION:host/1").unwrap().target,
+            "aide://host/1"
+        );
+    }
 }
