@@ -2388,6 +2388,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crc32fast",
+ "flate2",
  "serde",
  "serde_json",
  "socket2 0.5.10",

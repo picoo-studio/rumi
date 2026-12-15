@@ -315,6 +315,7 @@ impl Inner {
                 dm,
                 devices: self.device_list(),
                 backends: self.backend_rows(),
+                packed_tasks: true,
             },
         );
     }
@@ -338,6 +339,7 @@ impl Inner {
                 dm: vec![],
                 devices: self.device_list(),
                 backends: self.backend_rows(),
+                packed_tasks: false,
             },
         );
         Ok((key, 0))
@@ -368,6 +370,7 @@ impl Inner {
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
         self.task_subscribers.remove(name);
+        self.packed_task_subscribers.remove(name);
         self.loop_subscribers.remove(name);
         self.cron_subscribers.remove(name);
         if silent {
@@ -474,6 +477,9 @@ impl Inner {
         if self.task_subscribers.remove(old) {
             self.task_subscribers.insert(new.to_string());
         }
+        if self.packed_task_subscribers.remove(old) {
+            self.packed_task_subscribers.insert(new.to_string());
+        }
         self.clients.insert(new.clone(), tx);
         if self.agents.remove(old) {
             self.agents.insert(new.clone());
@@ -574,6 +580,9 @@ impl Inner {
             }
             if self.task_subscribers.remove(&key) {
                 self.task_subscribers.insert(target.clone());
+            }
+            if self.packed_task_subscribers.remove(&key) {
+                self.packed_task_subscribers.insert(target.clone());
             }
             if self.cron_subscribers.remove(&key) {
                 self.cron_subscribers.insert(target.clone());

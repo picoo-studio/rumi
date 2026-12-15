@@ -127,6 +127,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         backends: Vec::new(),
         bubbles: Vec::new(),
         task_pool: None,
+        packed_tasks: false,
         input: String::new(),
         images: Vec::new(),
         cursor: 0,
@@ -623,7 +624,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         commands::replay_pending_sends(&mut ui, net_tx.as_ref());
                         mull::request(&mut ui.mull, net_tx.as_ref());
                         if let Some(net) = &net_tx {
-                            if net.try_send(ClientMsg::Tasks).is_err() {
+                            if net.try_send(tasks_request(&ui)).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
                             }
                             let _ = net.try_send(ClientMsg::Crons);

@@ -1696,7 +1696,7 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
         Ok(()) => {
             super::notes::attach_note_link(&mut ui.tasks.records, task_id, &note);
             if let Some(net) = net {
-                let _ = net.try_send(ClientMsg::Tasks);
+                let _ = net.try_send(super::net_apply::tasks_request(ui));
             }
         }
         Err(error) => ui.toast = format!("关联笔记未写入：{error}"),

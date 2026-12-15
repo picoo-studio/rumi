@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(super) fn tasks_request(ui: &UiState) -> ClientMsg {
+    if ui.packed_tasks {
+        ClientMsg::TasksPacked
+    } else {
+        ClientMsg::Tasks
+    }
+}
+
 pub(super) fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
     let other = dm_other(&ui.name, a, b);
     ui.bubbles
@@ -157,6 +165,10 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.tasks.sync(records);
             super::activity::sync_submission(ui);
         }
+        ServerMsg::TasksPacked { payload } => match rumi_core::protocol::unpack_tasks(&payload) {
+            Ok(message) => apply_server(ui, message),
+            Err(error) => ui.toast = format!("任务快照解压失败：{error}"),
+        },
         ServerMsg::DeletedTasks { tasks } => ui.tasks.set_deleted(tasks),
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
@@ -173,9 +185,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             dm,
             devices,
             backends,
+            packed_tasks,
             ..
         } => {
             ui.task_pool = None;
+            ui.packed_tasks = packed_tasks;
             ui.name = name;
             ui.chat_epoch = chat_epoch;
             crate::agent::tools::task::set_owner(&ui.name);
