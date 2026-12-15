@@ -225,6 +225,7 @@ pub(crate) async fn run(
     let core_tools =
         crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
+    let session_progress = opts.source_role == "hub" && opts.kind == "chat";
 
     let mut overflowed = false;
     loop {
@@ -233,6 +234,9 @@ pub(crate) async fn run(
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
         let tools_advertised = tools.len();
         let mut preamble = system_prompt(config, opts);
+        if session_progress {
+            preamble.push_str(crate::prompts::runtime::SESSION_PROGRESS);
+        }
         preamble.push_str(&prepared_tools.deferred_block);
         let handoff_batch = matches!(opts.kind, "chat" | "foreground").then(|| {
             Arc::new(std::sync::Mutex::new(
@@ -253,6 +257,7 @@ pub(crate) async fn run(
                 opts.rec.clone(),
                 opts.kind == super::llm::RECEIPT_REVIEW,
                 handoff_batch.clone(),
+                session_progress,
             ))
             .build();
 
@@ -710,6 +715,8 @@ mod tests {
 
     #[tokio::test]
     async fn conversation_dry_run_measures_the_rig_execution_path() {
+        const REPLAY_PROMPT: &str = "Check the task log fixture and explain what replay does.";
+        const ANCHOR: &str = "The log confirms replay. I’ll check what it restores.";
         let data =
             std::env::temp_dir().join(format!("rumi-path-replay-{}", rumi_core::protocol::nid()));
         std::fs::create_dir(&data).unwrap();
@@ -724,17 +731,25 @@ mod tests {
                 (1, 0, 0, 0),
             ),
             (
-                "Check the task log fixture and explain what replay does.",
-                vec![
-                    tool_call(
+                REPLAY_PROMPT,
+                {
+                    let mut first = tool_call(
                         "read",
                         json!({"path": "src/agent/fixtures/replay-task-log.txt"}),
-                    ),
-                    answer("Replay restores status without rerunning tasks."),
-                ],
+                    );
+                    first["message"]["content"] = json!("I am getting started.");
+                    let mut next = first.clone();
+                    next["message"]["content"] = json!(ANCHOR);
+                    next["message"]["tool_calls"][0]["id"] = json!("fixture-followup");
+                    vec![
+                        first,
+                        next,
+                        answer("Replay restores status without rerunning tasks."),
+                    ]
+                },
                 true,
                 Some("Replay restores status without rerunning tasks."),
-                (2, 1, 0, 1),
+                (3, 2, 0, 2),
             ),
             (
                 "Continue the previous scheduled job.",
@@ -823,6 +838,7 @@ mod tests {
             let mut opts = Opts::for_test();
             opts.prompt = prompt.into();
             opts.allow_tools = allow_tools;
+            opts.source_role = "hub".into();
             let (tx, mut events) = mpsc::channel(128);
             let (_stop, mut stop) = watch::channel(false);
             let outcome =
@@ -854,9 +870,23 @@ mod tests {
                         })
                 })
                 .count();
-            let completed_tools = std::iter::from_fn(|| events.try_recv().ok())
+            let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            let completed_tools = events
+                .iter()
                 .filter(|event| matches!(event, Ev::ToolEvent { result, .. } if result.starts_with("完成")))
                 .count();
+            let progress: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Ev::SessionProgress(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if prompt == REPLAY_PROMPT {
+                assert_eq!(progress, [ANCHOR]);
+            } else {
+                assert!(progress.is_empty(), "{progress:?}");
+            }
             assert_eq!(
                 (requests.len(), attempts, retries, completed_tools),
                 budget,
@@ -1025,6 +1055,7 @@ mod tests {
                 None,
                 false,
                 Some(batch.clone()),
+                false,
             ))
             .build();
         let result = agent.prompt("dispatch once").max_turns(2).await;

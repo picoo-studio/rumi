@@ -162,7 +162,7 @@ pub(super) fn hist_line_ref(h: &Hist) -> Option<HistoryLine<'_>> {
     match h {
         Hist::Msg {
             from, text, tag, ..
-        } if tag != rumi_core::protocol::TAG_SESSION_UPDATE => Some(HistoryLine {
+        } if !rumi_core::protocol::is_session_update_tag(tag) => Some(HistoryLine {
             from,
             text,
             assistant: false,

@@ -36,6 +36,8 @@ pub enum Ev {
     Replace(String),
     /// 已确认还会继续工作的公开说明；不是草稿、推理或工具日志。
     Milestone(String),
+    /// User-facing prose from a tool-calling completion, separate from reasoning and the final reply.
+    SessionProgress(String),
     /// 固定词表的公开工具状态；不携带参数、输出或推理。
     Activity(String),
     /// 这一轮的执行侧统计：工具调用数与耗时。会话 lane 的判据用它，不用秒数。

@@ -746,7 +746,10 @@ fn notice_cache_key(index: &TaskIndex<'_>, group: &[&Bubble], cols: usize, open:
 /// 标记过的通知：任务派发、建卡回报、任务结果回灌，默认收成一行。
 /// 点一下展开：同一张卡的回灌按时间追加在同一处，不再各起一条。
 pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool {
-    if b.tag == rumi_core::protocol::TAG_EXECUTOR_SESSION {
+    if matches!(
+        b.tag.as_str(),
+        rumi_core::protocol::TAG_EXECUTOR_SESSION | rumi_core::protocol::TAG_SESSION_PROGRESS
+    ) {
         return false;
     }
     // 任务结果回灌：卡上的结论进通知，不占对话气泡。聊天 lane 的原话不是通知。
@@ -2479,6 +2482,34 @@ mod tests {
     }
 
     /// 自己说的话不折：这条不受上面的标记影响。
+    #[test]
+    fn session_progress_is_speech_but_legacy_heartbeats_remain_folded() {
+        let mut ui = ui();
+        for (index, tag) in [
+            rumi_core::protocol::TAG_SESSION_PROGRESS,
+            rumi_core::protocol::TAG_SESSION_UPDATE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            super::super::net_apply::apply_server(
+                &mut ui,
+                ServerMsg::Msg {
+                    id: index.to_string(),
+                    scope: Scope::Room,
+                    from: "rumi".into(),
+                    to: None,
+                    text: "已定位任务书。".into(),
+                    ts: TS,
+                    tag: tag.into(),
+                    task_id: String::new(),
+                },
+            );
+            let bubble = ui.bubbles.last().unwrap();
+            assert_eq!(is_notice(&ui, &TaskIndex::new(&ui), bubble), index == 1);
+        }
+    }
+
     #[test]
     fn own_message_is_not_a_notice() {
         let mut ui = ui();

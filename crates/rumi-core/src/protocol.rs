@@ -1987,6 +1987,7 @@ pub const TAG_EXECUTOR: &str = "executor";
 pub const TAG_EXECUTOR_SESSION: &str = "executor_session";
 pub const TAG_SESSION_WRITE_CONFIRM: &str = "session_write_confirm:";
 pub const TAG_SESSION_UPDATE: &str = "session_update";
+pub const TAG_SESSION_PROGRESS: &str = "session_progress";
 pub const TAG_TASK_STATUS: &str = "task_status";
 /// 任务派发与建卡回报。
 pub const TAG_DISPATCH: &str = "dispatch";
@@ -2002,6 +2003,10 @@ pub const TASK_VERIFY_RECEIPT: &str = "task_verify:";
 /// 追问回执：卡收到追问后的那行回执（`任务 <卡号> 正在执行：追问会…`）。
 /// 写入端不改，显示端按正文特征认；折叠行的类别词是「追问」，与派发分开。
 pub const TAG_FOLLOWUP: &str = "followup";
+
+pub fn is_session_update_tag(tag: &str) -> bool {
+    matches!(tag, TAG_SESSION_UPDATE | TAG_SESSION_PROGRESS)
+}
 
 impl Hist {
     /// 标记；人类发言与旧记录为空串。

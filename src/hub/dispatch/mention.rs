@@ -123,7 +123,7 @@ fn room_context(room: &VecDeque<Hist>, asker: &str, runner: &str) -> MentionCont
                 task_id,
                 ..
             } if from == asker
-                && tag != rumi_core::protocol::TAG_SESSION_UPDATE
+                && !rumi_core::protocol::is_session_update_tag(tag)
                 && task_id.is_empty() =>
             {
                 pair = replies.get(id.as_str()).map(|&answer| (index, answer));

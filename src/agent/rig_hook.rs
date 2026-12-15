@@ -64,6 +64,7 @@ pub(super) struct ObservabilityHook {
     rec: Option<Arc<Rec>>,
     receipt_review: bool,
     handoff: Option<Arc<Mutex<HandoffBatch>>>,
+    session_progress: bool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
 }
@@ -74,12 +75,14 @@ impl ObservabilityHook {
         rec: Option<Arc<Rec>>,
         receipt_review: bool,
         handoff: Option<Arc<Mutex<HandoffBatch>>>,
+        session_progress: bool,
     ) -> Self {
         Self {
             tx,
             rec,
             receipt_review,
             handoff,
+            session_progress,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
         }
@@ -368,6 +371,13 @@ impl AgentHook for ObservabilityHook {
                 let (success, http_status, error, usage, thinking_note) = match event.outcome {
                     Ok(answered) => {
                         let response = event.completion();
+                        if self.session_progress && turn > 1 {
+                            if let Some(text) =
+                                response.and_then(|response| session_progress(&response.choice))
+                            {
+                                self.emit(Ev::SessionProgress(text)).await;
+                            }
+                        }
                         let usage = response.map(|response| {
                             json!({
                                 "input_tokens": response.usage.input_tokens,
@@ -585,6 +595,34 @@ pub(crate) fn tool_completion_status(action: &str, result: &str) -> String {
     format!("{action} · {result}")
 }
 
+fn session_progress<'a>(choice: impl IntoIterator<Item = &'a AssistantContent>) -> Option<String> {
+    let mut has_tools = false;
+    let mut text = String::new();
+    for item in choice {
+        match item {
+            AssistantContent::ToolCall(_) => has_tools = true,
+            AssistantContent::Text(part) => text.push_str(&part.text),
+            _ => {}
+        }
+    }
+    if !has_tools {
+        return None;
+    }
+    let (_, prose) = split_reasoning(&text);
+    let line = prose.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty()
+        || line.chars().count() > 160
+        || line.chars().any(char::is_control)
+        || matches!(
+            crate::security::log_redaction::tool_log_view(&line),
+            Cow::Owned(_)
+        )
+    {
+        return None;
+    }
+    Some(line)
+}
+
 /// 从单轮模型返回中提取脱敏后的推理/思路摘要，写入进行中任务的步骤明细。
 pub(crate) fn completion_thinking_note(
     turn: usize,
@@ -774,6 +812,28 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_progress_uses_only_short_public_text_with_tool_calls() {
+        let tool = AssistantContent::tool_call(
+            "fixture",
+            rig_core::message::ToolName::new("read").unwrap(),
+            json!({}),
+        );
+        let answer = AssistantContent::text("已定位任务书，继续核对验收结果。");
+        assert!(session_progress([&answer]).is_none());
+        assert!(session_progress([&tool]).is_none());
+        assert_eq!(
+            session_progress([
+                &AssistantContent::text("<think>不公开的草稿"),
+                &AssistantContent::text("</think>已定位任务书，继续核对验收结果。"),
+                &tool,
+            ]),
+            Some("已定位任务书，继续核对验收结果。".into())
+        );
+        assert!(session_progress([&AssistantContent::text("token=fixture-secret"), &tool]).is_none());
+        assert!(session_progress([&AssistantContent::text("界".repeat(161)), &tool]).is_none());
+    }
 
     #[test]
     fn rig_diagnostics_count_encoded_history_bytes_instead_of_text_bytes() {

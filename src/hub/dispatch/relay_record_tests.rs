@@ -1875,50 +1875,47 @@ fn natural_design_worker_reply_is_an_ordinary_chat_followup() {
 }
 
 #[tokio::test]
-async fn delayed_session_update_sends_once_even_without_model_prose() {
+async fn session_update_requires_public_prose_and_suppresses_rapid_repeats() {
     use super::super::{jobs::forward_local_chat, types::LocalJobEvent};
     use crate::agent::llm::Ev;
 
-    let (ev_tx, ev_rx) = mpsc::channel(1);
+    let (ev_tx, ev_rx) = mpsc::channel(5);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let forward = forward_local_chat(
-        "chat",
-        ev_rx,
-        &tx,
-        Some(tokio::time::Instant::now()),
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        tokio::join!(forward, async {
-            assert!(
-                matches!(rx.recv().await, Some(LocalJobEvent::SessionUpdate { job_id }) if job_id == "chat")
-            );
-            ev_tx
-                .send(Ev::Delta("unfinished draft".into()))
-                .await
-                .unwrap();
-            assert!(matches!(
-                rx.recv().await,
-                Some(LocalJobEvent::Prog {
-                    phase: Phase::Streaming,
-                    ..
-                })
-            ));
-            drop(ev_tx);
-        });
-    })
-    .await
-    .unwrap();
-    assert!(rx.try_recv().is_err());
-
-    let (ev_tx, ev_rx) = mpsc::channel(1);
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    for event in [
+        Ev::Status("正在查找".into()),
+        Ev::Milestone("内部明细".into()),
+        Ev::SessionProgress("已定位到任务书。".into()),
+        Ev::SessionProgress("已定位到任务书。".into()),
+        Ev::SessionProgress("已找到第二个位置。".into()),
+    ] {
+        ev_tx.send(event).await.unwrap();
+    }
     drop(ev_tx);
-    forward_local_chat("finished", ev_rx, &tx, Some(tokio::time::Instant::now())).await;
-    assert!(rx.try_recv().is_err());
+    forward_local_chat("chat", ev_rx, &tx).await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(LocalJobEvent::Prog {
+            phase: Phase::Thinking,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(LocalJobEvent::Prog {
+            phase: Phase::Note,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(LocalJobEvent::SessionUpdate { job_id, text })
+            if job_id == "chat" && text == "已定位到任务书。"
+    ));
+    assert!(rx.try_recv().is_err(), "rapid updates must not fill the chat");
 }
 
 #[test]
-fn delayed_session_update_is_private_and_preserves_the_final_reply() {
+fn session_update_is_private_and_preserves_the_final_reply() {
     use super::super::{outbox::Outbox, types::LocalJobEvent};
     let mut inner = scratch_inner("private-session-update");
     let id = active_chat(&mut inner);
@@ -1929,34 +1926,22 @@ fn delayed_session_update_is_private_and_preserves_the_final_reply() {
     let outsider = Outbox::new();
     inner.clients.insert("smc".into(), requester.clone());
     inner.clients.insert("other".into(), outsider.clone());
-    let update = || LocalJobEvent::SessionUpdate { job_id: id.clone() };
+    let update = || LocalJobEvent::SessionUpdate {
+        job_id: id.clone(),
+        text: "已定位到任务书，正在核对验收结果。".into(),
+    };
     inner.on_local_job_event(update());
     let to_requester: ServerMsg = {
         let queue = requester.inner.lock().unwrap();
         serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
     };
     assert!(
-        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "阶段进展：仍在处理，尚无最终答复。")
-    );
-    inner.on_job_prog(
-        HUB_CHAT_HOST,
-        id.clone(),
-        Phase::Pulse,
-        json!({"state":"tool_wait","tool":"private tool metadata","started_ms":1}).to_string(),
-        None,
-    );
-    inner.on_local_job_event(update());
-    let to_requester: ServerMsg = {
-        let queue = requester.inner.lock().unwrap();
-        serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
-    };
-    assert!(
-        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "阶段进展：正在等待工具返回，尚无最终答复。")
+        matches!(to_requester, ServerMsg::Msg { scope: Scope::Dm, text, .. } if text == "已定位到任务书，正在核对验收结果。")
     );
     assert!(outsider.inner.lock().unwrap().q.is_empty());
     let log = &inner.dms[&pair("smc", RUMI)];
     assert!(
-        matches!(log.back(), Some(Hist::Msg { tag, .. }) if tag == rumi_core::protocol::TAG_SESSION_UPDATE)
+        matches!(log.back(), Some(Hist::Msg { tag, .. }) if tag == rumi_core::protocol::TAG_SESSION_PROGRESS)
     );
     assert!(hist_line(log.back().unwrap()).is_none());
     assert!(inner.jobs[&id].life == Life::Inflight);
@@ -1964,7 +1949,7 @@ fn delayed_session_update_is_private_and_preserves_the_final_reply() {
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "已核对完毕。".into(), None);
     inner.on_local_job_event(update());
     let log = &inner.dms[&pair("smc", RUMI)];
-    assert_eq!(log.len(), 3);
+    assert_eq!(log.len(), 2);
     assert!(
         matches!(log.back(), Some(Hist::Prog { phase: Phase::Done, text, .. }) if text == "已核对完毕。")
     );

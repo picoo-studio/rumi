@@ -1,5 +1,9 @@
 pub(crate) const IMAGE_ONLY_REQUEST: &str = "请识别图片内容";
 
+pub(crate) const SESSION_PROGRESS: &str = "\n\n# 会话进展\n\
+调用工具继续工作时，只在已有新证据、遇到实质阻塞或下一步有重要变化时，在工具调用同一轮的公开正文里说一句，让用户知道关键进展。\
+没有新信息就只调用工具。不要发开工或等待提醒，不逐个播报工具，不暴露内部推理、工具参数或敏感信息；最终答复照常。";
+
 pub(crate) fn link_mcp_hint(domain: &str, capabilities: &[String], node_id: &str) -> String {
     format!(
         "执行提示：检测到 {} 链接，请使用 MCP 能力 {} 读取，资源 ID 为 {}，按工具参数填写；若读取失败，须回报 MCP 返回的错误。",

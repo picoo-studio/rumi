@@ -283,7 +283,7 @@ fn turns_from_hist(
                 ts,
                 tag,
                 ..
-            } if tag != rumi_core::protocol::TAG_SESSION_UPDATE && !text.trim().is_empty() => {
+            } if !rumi_core::protocol::is_session_update_tag(tag) && !text.trim().is_empty() => {
                 Some(HistoryTurn {
                     id: id.clone(),
                     ts: *ts,
