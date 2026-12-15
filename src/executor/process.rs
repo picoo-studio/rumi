@@ -8,6 +8,7 @@ use tokio::io::AsyncReadExt;
 
 const MAX_OUTPUT: u64 = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
+const REST_SLOT: &str = "{@}";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +57,7 @@ impl Process {
     }
 
     /// 任务文本取首个词为操作名，其余按空白切分为位置参数，替换模板里的 `{0}`、`{1}`。
+    /// 模板里的 `{@}` 吃掉它之后剩下的全部参数，用于不逐条登记子命令。
     /// 模板没有占位符却带了参数时报错，不静默丢弃。
     pub(crate) fn argv(&self, text: &str) -> Result<Vec<String>, String> {
         let text = text.trim();
@@ -68,15 +70,24 @@ impl Process {
             .get(name)
             .map(Vec::as_slice)
             .ok_or_else(|| format!("未登记的操作；可用：{}", self.names().join("、")))?;
+        if args.iter().any(|arg| *arg == "--yes") {
+            return Err("process 通道不允许自行确认（--yes）；确认由 Rumi 完成".into());
+        }
+        if template.iter().filter(|arg| *arg == REST_SLOT).count() > 1 {
+            return Err(format!("操作 {name} 只能登记一个 {REST_SLOT}"));
+        }
         let mut used = 0usize;
-        let argv = template
-            .iter()
-            .map(|arg| {
-                let (text, need) = expand_arg(arg, &args)?;
-                used = used.max(need);
-                Ok(text)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut argv = Vec::with_capacity(template.len());
+        for arg in template {
+            if arg == REST_SLOT {
+                argv.extend(args.iter().skip(used).map(|arg| (*arg).to_owned()));
+                used = args.len();
+                continue;
+            }
+            let (text, need) = expand_arg(arg, &args)?;
+            used = used.max(need);
+            argv.push(text);
+        }
         if args.len() > used {
             return Err(if used == 0 {
                 format!("操作 {name} 不接受参数")
@@ -223,6 +234,28 @@ mod tests {
         assert!(process.argv("dm").unwrap_err().contains("缺少第 1 个参数"));
         assert!(process.argv("dm 张三 李四").unwrap_err().contains("只接受 1 个参数"));
         assert!(process.argv("missing").unwrap_err().contains("未登记的操作"));
+    }
+
+    #[test]
+    fn argv_expands_rest_slot_for_passthrough_commands() {
+        let process = process(&[("dws", &["{@}"]), ("dm", &["chat", "+dm", "--to", "{0}", "{@}"])]);
+        assert_eq!(
+            process.argv("dws chat +dm --to 张三 --content hi").unwrap(),
+            ["chat", "+dm", "--to", "张三", "--content", "hi"]
+        );
+        assert_eq!(process.argv("dws").unwrap(), Vec::<String>::new());
+        assert!(process.argv("dm 张三 --yes").unwrap_err().contains("不允许自行确认"));
+        assert_eq!(
+            process.argv("dm 张三 补充说明").unwrap(),
+            ["chat", "+dm", "--to", "张三", "补充说明"]
+        );
+        assert!(process.argv("dm").unwrap_err().contains("缺少第 1 个参数"));
+    }
+
+    #[test]
+    fn argv_allows_only_one_rest_slot() {
+        let process = process(&[("dup", &["{@}", "{@}"])]);
+        assert!(process.argv("dup a b").unwrap_err().contains("只能登记一个"));
     }
 
     #[test]
