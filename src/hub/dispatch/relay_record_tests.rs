@@ -2378,6 +2378,108 @@ fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source
 }
 
 #[test]
+fn cron_follows_latest_verified_task_and_resumes_after_cancellation() {
+    use crate::integrations::cron::{self, RunStatus, Watch};
+    use crate::ledger::task::{self, TaskRecord, TaskStatus};
+
+    let mut inner = scratch_inner("cron-follow-latest");
+    let mut def = cron_for_test(&mut inner, "follow-latest");
+    let data = inner.data.clone();
+    let log = data.join("log");
+    def.watch = Some(Watch {
+        follow_latest_task: true,
+        ..Default::default()
+    });
+    def.next_run = def.created_by.at + 3_600_000;
+    cron::save(&log, &def).unwrap();
+    let tick = |inner: &mut Inner| {
+        inner.cron_tick(cron::load(&log, &def.id).unwrap().next_run);
+        cron::load(&log, &def.id).unwrap().last().unwrap().clone()
+    };
+    let finish = |inner: &mut Inner, run: &cron::CronRun, report: Value| {
+        assert_eq!(run.status, RunStatus::Started);
+        let job = inner.jobs.get_mut(&run.job_id).unwrap();
+        job.life = Life::Inflight;
+        job.host = "test-runner".into();
+        inner.finish_inflight(
+            "test-runner",
+            &run.job_id,
+            Phase::Done,
+            report.to_string(),
+            None,
+        );
+    };
+    let create = |inner: &mut Inner, run: &cron::CronRun, id: &str, status| {
+        task::save(
+            &data,
+            &TaskRecord {
+                id: id.into(),
+                status,
+                created_ms: run.fired_at as u64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        task::record_tool_event(
+            &data,
+            &run.job_id,
+            "管理任务",
+            &format!("create {id}"),
+            "完成",
+            "rumi",
+        )
+        .unwrap();
+        finish(
+            inner,
+            run,
+            json!({
+                "kind":"progress", "task_id":id, "reason":"派单",
+                "evidence":"建卡回执", "next_step":"等待交付"
+            }),
+        );
+    };
+    let checked = json!({"kind":"checked", "reason":"已检查", "evidence":"回读任务"});
+    let first = tick(&mut inner);
+    finish(&mut inner, &first, checked.clone());
+    let dispatch = tick(&mut inner);
+    create(&mut inner, &dispatch, "first-card", TaskStatus::Blocked);
+
+    let observed = tick(&mut inner);
+    assert!(inner.jobs[&observed.job_id]
+        .text
+        .contains("观察任务：first-card"));
+    finish(
+        &mut inner,
+        &observed,
+        json!({
+            "kind":"blocked", "reason":"独立验收失败", "evidence":"回读当前回执",
+            "next_step":"等待发起人决定"
+        }),
+    );
+    let skipped = tick(&mut inner);
+    assert_eq!(skipped.status, RunStatus::NoChange);
+    assert!(skipped.job_id.is_empty() && inner.jobs.is_empty());
+
+    let mut old = task::load(&data, "first-card").unwrap();
+    old.status = TaskStatus::Cancelled;
+    task::save(&data, &old).unwrap();
+    let resumed = tick(&mut inner);
+    create(&mut inner, &resumed, "second-card", TaskStatus::Queued);
+    let next = tick(&mut inner);
+    assert!(inner.jobs[&next.job_id]
+        .text
+        .contains("观察任务：second-card"));
+    assert!(!inner.jobs[&next.job_id].text.contains("first-card"));
+    finish(&mut inner, &next, checked);
+
+    old.result = "历史卡补记".into();
+    task::save(&data, &old).unwrap();
+    assert_eq!(tick(&mut inner).status, RunStatus::NoChange);
+    assert!(inner.jobs.is_empty());
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+#[test]
 fn cron_progress_requires_matching_write_receipt_and_output_change() {
     use crate::integrations::cron::{self, RunStatus, Watch};
     use rumi_core::protocol::CronAction;

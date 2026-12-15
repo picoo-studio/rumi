@@ -18,8 +18,12 @@ pub(crate) fn note_name(name: &str) -> &str {
 }
 
 pub(crate) fn validate(watch: &Watch) -> Result<(), String> {
-    if watch.task_ids.is_empty() && watch.notes.is_empty() && watch.recheck_minutes == 0 {
-        return Err("watch 需要至少一个输入，或设置 recheck_minutes".into());
+    if !watch.follow_latest_task
+        && watch.task_ids.is_empty()
+        && watch.notes.is_empty()
+        && watch.recheck_minutes == 0
+    {
+        return Err("watch 需要至少一个输入，或设置 follow_latest_task / recheck_minutes".into());
     }
     if watch.task_ids.len() > 256 || watch.notes.len() + watch.output_notes.len() > 128 {
         return Err("watch 最多允许 256 个任务和 128 篇输入/输出笔记".into());
@@ -53,10 +57,29 @@ fn note_version(data: &Path, name: &str, required: bool) -> Result<Option<String
     }
 }
 
-pub(crate) fn input_version(data: &Path, def: &CronDef, watch: &Watch) -> Result<String, String> {
-    validate(watch)?;
+pub(crate) fn watched_tasks<'a>(watch: &'a Watch, runs: &'a [CronRun]) -> BTreeSet<&'a str> {
+    let mut ids: BTreeSet<_> = watch.task_ids.iter().map(String::as_str).collect();
+    if watch.follow_latest_task {
+        if let Some(run) = runs.iter().rev().find(|run| {
+            run.status == RunStatus::Progress
+                && run.trigger != Trigger::Dry
+                && !run.job_id.is_empty()
+                && !run.task_id.is_empty()
+        }) {
+            ids.insert(&run.task_id);
+        }
+    }
+    ids
+}
+
+pub(crate) fn input_version(
+    data: &Path,
+    def: &CronDef,
+    watch: &Watch,
+    task_ids: &BTreeSet<&str>,
+) -> Result<String, String> {
     let mut inputs = BTreeMap::new();
-    for id in &watch.task_ids {
+    for &id in task_ids {
         let rec = task::cron_input(data, id)?;
         let status = control::effective(rec.status.as_str(), &rec.result, Some(&rec));
         inputs.insert(

@@ -754,6 +754,17 @@ mod tests {
         assert_eq!(changed["watch"]["task_ids"], json!(["task-a"]));
         assert_eq!(def.watch.as_ref().unwrap().recheck_minutes, 120);
         cron::save(&log, &def).unwrap();
+        let (def, changed) = update_def(
+            &log,
+            "c-probe",
+            json!({"watch":{"follow_latest_task":true}}),
+        )
+        .unwrap();
+        assert_eq!(changed["watch"]["follow_latest_task"], json!(true));
+        let watch = def.watch.as_ref().unwrap();
+        assert!(watch.follow_latest_task);
+        assert_eq!(watch.task_ids, ["task-a"]);
+        cron::save(&log, &def).unwrap();
         let (def, _) = update_def(&log, "c-probe", json!({"watch":null})).unwrap();
         assert!(def.watch.is_none());
     }

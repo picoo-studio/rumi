@@ -395,18 +395,31 @@ impl Inner {
             self.cron_record(def, run);
             return true;
         }
+        let mut watched_tasks = String::new();
         let inspection = (|| {
             let Some(watch) = &def.watch else {
                 return Ok::<_, String>(true);
             };
+            progress::validate(watch)?;
             let history = cron::read_runs(&self.cron_log(), &def.id)
                 .map_err(|error| format!("读取调度历史：{error}"))?;
-            run.input_version = progress::input_version(&self.data, def, watch)?;
-            let watch_due =
-                progress::should_review(&history, &run.input_version, now, watch.recheck_minutes);
+            let task_ids = progress::watched_tasks(watch, &history);
+            run.input_version = progress::input_version(&self.data, def, watch, &task_ids)?;
+            let waiting_for_first_task = watch.follow_latest_task
+                && task_ids.is_empty()
+                && watch.notes.is_empty()
+                && watch.recheck_minutes == 0;
+            let watch_due = waiting_for_first_task
+                || progress::should_review(
+                    &history,
+                    &run.input_version,
+                    now,
+                    watch.recheck_minutes,
+                );
             let forced = matches!(trigger, Trigger::Manual | Trigger::Dry);
             if watch_due || forced {
                 run.output_versions = progress::output_versions(&self.data, watch)?;
+                watched_tasks = task_ids.into_iter().collect::<Vec<_>>().join("、");
             }
             Ok(watch_due || forced)
         })();
@@ -456,7 +469,7 @@ impl Inner {
         let mut text = crate::prompts::cron::render_run(def, &run, dry);
         if let Some(watch) = &def.watch {
             text.push_str(&crate::prompts::cron::watch_triggered_notice(
-                &watch.task_ids.join("、"),
+                &watched_tasks,
                 &watch.notes.join("、"),
             ));
         }

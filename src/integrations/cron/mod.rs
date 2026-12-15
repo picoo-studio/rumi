@@ -153,6 +153,8 @@ impl RunStatus {
 #[serde(default, deny_unknown_fields)]
 pub struct Watch {
     pub task_ids: Vec<String>,
+    /// Also observe the latest business card this Cron verifiably created.
+    pub follow_latest_task: bool,
     pub notes: Vec<String>,
     pub output_notes: Vec<String>,
     /// Full inspection interval for sources Hub cannot observe (for example merge requests); 0 disables it.
