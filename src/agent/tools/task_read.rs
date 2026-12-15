@@ -100,7 +100,7 @@ fn default_list_size() -> u32 {
     20
 }
 
-pub(crate) fn definition() -> Value {
+fn parameters() -> Value {
     let mut parameters = super::task::Task.parameters();
     let properties = parameters["properties"]
         .as_object_mut()
@@ -119,7 +119,11 @@ pub(crate) fn definition() -> Value {
                 "size": {"type":"integer", "minimum":1, "maximum":100}
     });
     properties.extend(read.as_object().expect("read properties").clone());
-    json!({"name":NAME,"description":prompt::DESCRIPTION,"parameters":parameters})
+    parameters
+}
+
+pub(crate) fn definition() -> Value {
+    super::headless_definition(NAME, prompt::DESCRIPTION, parameters())
 }
 
 pub(super) fn is_read(args: &Value) -> bool {
@@ -308,7 +312,7 @@ pub(super) fn rig(access: Access, task_id: Option<String>) -> rig_core::tool::Dy
     DynamicTool::new_with_context(
         rig_core::message::ToolName::new(NAME).expect("valid executor read tool name"),
         prompt::DESCRIPTION,
-        definition()["parameters"].clone(),
+        parameters(),
         move |_, args| {
             let access = access.clone();
             let task_id = task_id.clone();
