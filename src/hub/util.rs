@@ -136,16 +136,36 @@ pub(super) fn settled_hist(h: &Hist) -> bool {
 }
 
 pub(super) fn hist_line(h: &Hist) -> Option<Line> {
-    hist_line_with(h, str::to_owned)
+    Some(hist_line_ref(h)?.project(str::to_owned))
 }
 
-pub(super) fn hist_line_with(h: &Hist, project: impl FnOnce(&str) -> String) -> Option<Line> {
+pub(super) struct HistoryLine<'a> {
+    from: &'a str,
+    pub(super) text: &'a str,
+    assistant: bool,
+}
+
+impl HistoryLine<'_> {
+    pub(super) fn project(self, project: impl FnOnce(&str) -> String) -> Line {
+        Line {
+            from: if self.assistant {
+                format!("{}·assistant", self.from)
+            } else {
+                self.from.to_owned()
+            },
+            text: project(self.text),
+        }
+    }
+}
+
+pub(super) fn hist_line_ref(h: &Hist) -> Option<HistoryLine<'_>> {
     match h {
         Hist::Msg {
             from, text, tag, ..
-        } if tag != rumi_core::protocol::TAG_SESSION_UPDATE => Some(Line {
-            from: from.clone(),
-            text: project(text),
+        } if tag != rumi_core::protocol::TAG_SESSION_UPDATE => Some(HistoryLine {
+            from,
+            text,
+            assistant: false,
         }),
         Hist::Prog {
             runner,
@@ -155,9 +175,10 @@ pub(super) fn hist_line_with(h: &Hist, project: impl FnOnce(&str) -> String) -> 
             ..
         } if matches!(phase, Phase::Done | Phase::Error) && !text.trim().is_empty() => {
             let text = turn.map_or(text.as_str(), |stats| stats.without_legacy_suffix(text));
-            Some(Line {
-                from: format!("{runner}·assistant"),
-                text: project(text),
+            Some(HistoryLine {
+                from: runner,
+                text,
+                assistant: true,
             })
         }
         _ => None,

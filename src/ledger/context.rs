@@ -54,16 +54,16 @@ fn events_hint(rec: &TaskRecord, included: usize) -> Option<String> {
 }
 
 /// 「管什么」：始终给全文，不退化成 task_id 指针。
-fn context_goal(rec: &TaskRecord) -> String {
+fn context_goal(rec: &TaskRecord) -> &str {
     let goal = rec.goal.trim();
     if !goal.is_empty() {
-        return goal.to_string();
+        return goal;
     }
     let original = rec.original_request.trim();
     if !original.is_empty() {
-        return original.to_string();
+        return original;
     }
-    rec.title.trim().to_string()
+    rec.title.trim()
 }
 
 /// 「现在到哪」与「下一步」：0 不再同时表示「没开工」和「已收工」。
@@ -75,7 +75,7 @@ fn progress_state(rec: &TaskRecord) -> serde_json::Value {
         "done": done,
         "total": rec.steps.len(),
         "next_n": next.map(|step| step.n),
-        "next_title": next.map(|step| step.title.trim().to_string()).unwrap_or_default(),
+        "next_title": next.map(|step| step.title.trim()).unwrap_or_default(),
     })
 }
 
@@ -87,25 +87,22 @@ fn context_requirement_updates(rec: &TaskRecord) -> Vec<serde_json::Value> {
         .iter()
         .map(|update| {
             let body = update.text.trim();
-            let mut text = body.to_string();
-            if !original.is_empty() && text.contains(original) {
-                text = text
-                    .rsplit(original)
-                    .next()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string();
+            let mut text = body;
+            if !original.is_empty() {
+                if let Some((_, rest)) = text.rsplit_once(original) {
+                    text = rest.trim();
+                }
             }
             if text.contains("新增要求（来源 ") {
                 if let Some((_, rest)) = text.rsplit_once("）：\n") {
-                    text = rest.trim().to_string();
+                    text = rest.trim();
                 }
             }
             let folded = !body.is_empty() && goal.contains(body);
             let text = if folded {
-                "（已并入 goal）".to_string()
+                "（已并入 goal）"
             } else if text.is_empty() {
-                "（与原任务重复，已省略）".to_string()
+                "（与原任务重复，已省略）"
             } else {
                 text
             };
@@ -136,10 +133,6 @@ pub fn label(bytes: Option<u64>) -> String {
 }
 
 pub fn measured_bytes(rec: &TaskRecord) -> u64 {
-    measured_bytes_with_event_limit(rec, event_limit_for(rec))
-}
-
-fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
     fn text_bytes(value: &serde_json::Value) -> u64 {
         match value {
             serde_json::Value::String(text) => text.len() as u64,
@@ -148,53 +141,15 @@ fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
             _ => 0,
         }
     }
-    let events = recent_events(rec, limit);
-    let goal = context_goal(rec);
-    let updates = context_requirement_updates(rec);
-    text_bytes(&serde_json::json!({
-        "goal": goal,
-        "original_request": rec.original_request,
-        "requirement_updates": updates,
-        "pending": rec.pending,
-        "scope": rec.scope_note,
-        "no_go": rec.no_go,
-        "resources": rec.resources,
-        "depends_on": rec.depends_on,
-        "steps": rec.steps,
-        "events": events,
-        "events_hint": events_hint(rec, events.len()),
-        "progress": progress_state(rec),
-        "confirmation": rec.confirmation,
-        "acceptance": rec.acceptance,
-        "acceptance_result": rec.acceptance_result,
-        "acceptance_stale": rec.acceptance_stale,
-        "dispatch": rec.dispatch_spec,
-        "delivery_state": rec.delivery_state(),
-        "verification_return": rec.verification_return(),
-        "verification_repair_attempted": rec.verification_repair_attempted,
-        "needs_orchestrator": rec.needs_orchestrator,
-        "result": rec.result,
-        "checkpoint": rec.checkpoint,
-        "refs": rec.refs,
-    }))
+    text_bytes(&context_fields(rec, event_limit_for(rec)))
 }
 
-/// Exclude display/measurement fields so a size never includes itself.
-/// `RUMI_TASK_CONTEXT_EVENT_LIMIT` sets the floor for recent nonblank-summary
-/// events (default 5); the window grows with the task's step count.
-pub fn task_state(rec: &TaskRecord) -> String {
-    task_state_with_event_limit(rec, event_limit_for(rec))
-}
-
-fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
+fn context_fields(rec: &TaskRecord, limit: usize) -> serde_json::Value {
     let events = recent_events(rec, limit);
-    let goal = context_goal(rec);
-    let updates = context_requirement_updates(rec);
     serde_json::json!({
-        "id": rec.id,
-        "goal": goal,
+        "goal": context_goal(rec),
         "original_request": rec.original_request,
-        "requirement_updates": updates,
+        "requirement_updates": context_requirement_updates(rec),
         "pending": rec.pending,
         "scope": rec.scope_note,
         "no_go": rec.no_go,
@@ -203,8 +158,6 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
         "steps": rec.steps,
         "events": events,
         "events_hint": events_hint(rec, events.len()),
-        // cursor 保留原义（兼容旧读方）；progress 是新字段，区分「没开工」与「已收工」。
-        "cursor": rec.cursor,
         "progress": progress_state(rec),
         "confirmation": rec.confirmation,
         "acceptance": rec.acceptance,
@@ -219,7 +172,17 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,
     })
-    .to_string()
+}
+
+/// Exclude display/measurement fields so a size never includes itself.
+/// `RUMI_TASK_CONTEXT_EVENT_LIMIT` sets the floor for recent nonblank-summary
+/// events (default 5); the window grows with the task's step count.
+pub fn task_state(rec: &TaskRecord) -> String {
+    let mut fields = context_fields(rec, event_limit_for(rec));
+    fields["id"] = serde_json::json!(rec.id);
+    // cursor 保留原义（兼容旧读方）；progress 区分「没开工」与「已收工」。
+    fields["cursor"] = serde_json::json!(rec.cursor);
+    fields.to_string()
 }
 
 pub(crate) fn assemble(base: &str, state: &serde_json::Value) -> String {
@@ -246,6 +209,48 @@ pub(crate) fn assemble(base: &str, state: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::task::RequirementUpdate;
+
+    #[test]
+    fn context_size_counts_prompt_fields_but_not_compatibility_metadata() {
+        let mut rec = TaskRecord {
+            id: "card-a".into(),
+            original_request: "检查回执".into(),
+            goal: "检查回执\n保留全文".into(),
+            requirement_updates: vec![
+                RequirementUpdate {
+                    text: "检查回执\n检查回执\n新增要求（来源 用户）：\n核对页码".into(),
+                    ..Default::default()
+                },
+                RequirementUpdate {
+                    text: "保留全文".into(),
+                    ..Default::default()
+                },
+                RequirementUpdate {
+                    text: "重复提醒：检查回执".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let bytes = measured_bytes(&rec);
+        rec.id = "card-with-longer-id".into();
+        rec.cursor = 3;
+        assert_eq!(measured_bytes(&rec), bytes);
+        rec.requirement_updates[0].acceptance = "页码".into();
+        assert_eq!(measured_bytes(&rec), bytes + "页码".len() as u64);
+
+        let state: serde_json::Value = serde_json::from_str(&task_state(&rec)).unwrap();
+        assert_eq!(state["id"], rec.id);
+        assert_eq!(state["cursor"], 3);
+        assert_eq!(state["requirement_updates"][0]["text"], "核对页码");
+        assert_eq!(state["requirement_updates"][0]["acceptance"], "页码");
+        assert_eq!(state["requirement_updates"][1]["text"], "（已并入 goal）");
+        assert_eq!(
+            state["requirement_updates"][2]["text"],
+            "（与原任务重复，已省略）"
+        );
+    }
 
     #[test]
     fn executor_prompt_keeps_request_and_card_acceptance() {

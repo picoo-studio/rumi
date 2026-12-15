@@ -9,7 +9,10 @@ use rig_rmcp::rmcp::transport::{
     which_command, ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport,
     TokioChildProcess,
 };
-use rig_rmcp::rmcp::{model::Tool, RoleClient, ServiceExt};
+use rig_rmcp::rmcp::{
+    model::{ContentBlock, Tool},
+    RoleClient, ServiceExt,
+};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -18,7 +21,7 @@ use tokio::sync::{Mutex, OnceCell};
 use crate::security::perm::{PermissionPolicy, Policy};
 
 type CatalogSlot = Arc<OnceCell<Result<Arc<Catalog>, String>>>;
-type CatalogCache = Mutex<HashMap<(String, ServerConfig), CatalogSlot>>;
+type CatalogCache = Mutex<HashMap<String, HashMap<ServerConfig, CatalogSlot>>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -33,6 +36,34 @@ pub(crate) struct Loaded {
 struct McpConfig {
     #[serde(default, rename = "mcpServers", alias = "servers")]
     servers: BTreeMap<String, ServerConfig>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct McpConfigSnapshot {
+    raw: String,
+    #[serde(skip)]
+    decoded: OnceLock<Result<McpConfig, &'static str>>,
+}
+
+impl McpConfigSnapshot {
+    pub(crate) fn new(raw: String) -> Self {
+        Self {
+            raw,
+            decoded: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    fn decoded(&self) -> Result<&McpConfig, &'static str> {
+        self.decoded
+            .get_or_init(|| serde_json::from_str(&self.raw).map_err(|_| "MCP 配置无法解析"))
+            .as_ref()
+            .map_err(|&error| error)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
@@ -151,7 +182,7 @@ impl MentionTools {
         &self,
         name: &str,
         arguments: Map<String, Value>,
-    ) -> Result<MentionReadReceipt, String> {
+    ) -> Result<(MentionReadReceipt, Option<Value>), String> {
         let catalog = self
             .selection
             .as_ref()
@@ -170,54 +201,74 @@ impl MentionTools {
         .await
         .map_err(|_| format!("只读工具 {name} 查询超时"))?
         .map_err(|_| format!("只读工具 {name} 未返回有效 MCP 回执"))?;
-        let text = if let Some(value) = result.structured_content {
-            value.to_string()
+        let (text, unchanged_structure) = if let Some(value) = result.structured_content {
+            structured_read_body(value)
         } else {
-            result
-                .content
-                .iter()
-                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n")
+            let body = join_text_blocks(result.content);
+            (crate::security::log_redaction::tool_log_owned(body), None)
         };
-        let text = crate::security::log_redaction::tool_log_owned(text);
         if result.is_error == Some(true) {
             return Err(format!("只读工具 {name} 查询失败：{text}"));
         }
         if text.trim().is_empty() {
             return Err(format!("只读工具 {name} 没有返回可显示的回执"));
         }
-        Ok(MentionReadReceipt {
-            label: format!("只读查询 `{name}` {summary}："),
-            body: text,
-        })
+        Ok((
+            MentionReadReceipt {
+                label: format!("只读查询 `{name}` {summary}："),
+                body: text,
+            },
+            unchanged_structure,
+        ))
     }
 }
 
+fn structured_read_body(value: Value) -> (String, Option<Value>) {
+    let body = value.to_string();
+    match crate::security::log_redaction::tool_log_view(&body) {
+        std::borrow::Cow::Borrowed(_) => (body, Some(value)),
+        std::borrow::Cow::Owned(redacted) => (redacted, None),
+    }
+}
+
+fn join_text_blocks(blocks: Vec<ContentBlock>) -> String {
+    let mut texts = blocks.into_iter().filter_map(|block| match block {
+        ContentBlock::Text(text) => Some(text.text),
+        _ => None,
+    });
+    let Some(mut body) = texts.next() else {
+        return String::new();
+    };
+    for text in texts {
+        body.push('\n');
+        body.push_str(&text);
+    }
+    body
+}
+
 pub(crate) async fn load_mention_tools(
-    config: Option<&str>,
+    config: Option<&McpConfigSnapshot>,
     server: &str,
     load_policy: impl FnOnce() -> Policy,
 ) -> Result<MentionTools, String> {
-    let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
+    let Some(config) = config.filter(|config| !config.raw().trim().is_empty()) else {
         return Ok(MentionTools::default());
     };
     let policy = load_policy();
     if !policy.explicitly_allows_mcp_server(server) {
         return Ok(MentionTools::default());
     }
-    let mut parsed: McpConfig = serde_json::from_str(config).map_err(|_| "MCP 配置无法解析")?;
-    let Some(cfg) = parsed
+    let Some(cfg) = config
+        .decoded()?
         .servers
-        .remove(server)
+        .get(server)
         .filter(|cfg| !cfg.is_disabled())
     else {
         return Ok(MentionTools::default());
     };
-    let key = (server.to_owned(), cfg);
     let cache = CACHE.get_or_init(CatalogCache::default);
-    let catalog = catalog(cache, &key, fetch_catalog).await?;
-    Ok(select_mention_tools(server, &key.1, &policy, catalog))
+    let catalog = catalog(cache, server, cfg, fetch_catalog).await?;
+    Ok(select_mention_tools(server, cfg, &policy, catalog))
 }
 
 fn select_mention_tools(
@@ -276,12 +327,11 @@ pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
         if cfg.is_disabled() || !policy.may_allow_mcp_server(&server) {
             continue;
         }
-        let key = (server, cfg);
-        match catalog(cache, &key, fetch_catalog).await {
-            Ok(catalog) => loaded.admit(&key.0, &key.1, policy, &mut used_names, &catalog.tools),
+        match catalog(cache, &server, &cfg, fetch_catalog).await {
+            Ok(catalog) => loaded.admit(&server, &cfg, policy, &mut used_names, &catalog.tools),
             Err(error) => loaded
                 .warnings
-                .push(format!("rig-rmcp 连接 {} 失败：{error}", key.0)),
+                .push(format!("rig-rmcp 连接 {server} 失败：{error}")),
         }
     }
     loaded
@@ -289,7 +339,8 @@ pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
 
 async fn catalog<'a, F>(
     cache: &CatalogCache,
-    key: &'a (String, ServerConfig),
+    server: &'a str,
+    cfg: &'a ServerConfig,
     fetch: impl FnOnce(&'a str, &'a ServerConfig) -> F,
 ) -> Result<Arc<Catalog>, String>
 where
@@ -297,26 +348,42 @@ where
 {
     let slot = {
         let mut cache = cache.lock().await;
-        let slot = cache.entry(key.clone()).or_default();
-        if slot.get().is_some_and(|result| {
-            result
-                .as_ref()
-                .is_ok_and(|cached| cached.connection.is_closed())
-        }) {
-            *slot = CatalogSlot::default();
+        if let Some(slot) = cache
+            .get_mut(server)
+            .and_then(|entries| entries.get_mut(cfg))
+        {
+            if slot.get().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .is_ok_and(|cached| cached.connection.is_closed())
+            }) {
+                *slot = CatalogSlot::default();
+            }
+            Arc::clone(slot)
+        } else {
+            let slot = CatalogSlot::default();
+            cache
+                .entry(server.to_owned())
+                .or_default()
+                .insert(cfg.clone(), Arc::clone(&slot));
+            slot
         }
-        Arc::clone(slot)
     };
     let result = slot
-        .get_or_init(|| async { fetch(&key.0, &key.1).await.map(Arc::new) })
+        .get_or_init(|| async { fetch(server, cfg).await.map(Arc::new) })
         .await;
     if result.is_err() {
         let mut cache = cache.lock().await;
-        if cache
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, &slot))
-        {
-            cache.remove(key);
+        if let Some(entries) = cache.get_mut(server) {
+            if entries
+                .get(cfg)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                entries.remove(cfg);
+            }
+            if entries.is_empty() {
+                cache.remove(server);
+            }
         }
     }
     result.clone()
@@ -610,24 +677,98 @@ mod tests {
         ServerHandler,
     };
 
+    #[test]
+    fn structured_receipts_only_reuse_json_when_redaction_leaves_it_unchanged() {
+        let intent: crate::presentation::TableIntent = serde_json::from_value(serde_json::json!({
+            "title": "会话", "rows": "items", "columns": [{"key":"name","label":"标题"}]
+        }))
+        .unwrap();
+        let clean = serde_json::json!({"items":[{"name":1.2345678901234567}]});
+        let (body, structured) = structured_read_body(clean.clone());
+        assert_eq!(body, clean.to_string());
+        assert_eq!(structured.as_ref(), Some(&clean));
+        let expected = intent.markdown(&body, None, 4096).unwrap();
+        assert_eq!(
+            intent.markdown(&body, structured.as_ref(), 4096),
+            Some(expected)
+        );
+
+        let (body, structured) = structured_read_body(serde_json::json!({
+            "items":[{"name":"https://example.test/fixture"}]
+        }));
+        assert!(structured.is_none());
+        assert_eq!(body, r#"{"items":[{"name":"[url]"}]}"#);
+        assert!(intent
+            .markdown(&body, structured.as_ref(), 4096)
+            .unwrap()
+            .ends_with(r"| \[url\] |"));
+    }
+
+    #[test]
+    fn mention_receipt_reuses_the_single_text_buffer() {
+        let text = "会话".repeat(8192);
+        let original = text.as_ptr();
+        let body = join_text_blocks(vec![
+            ContentBlock::image("", "image/png"),
+            ContentBlock::text(text),
+        ]);
+        assert_eq!(body.as_ptr(), original);
+    }
+
+    #[test]
+    fn mention_receipt_keeps_text_block_order_and_empty_separators() {
+        let body = join_text_blocks(vec![
+            ContentBlock::text(""),
+            ContentBlock::text("第一行"),
+            ContentBlock::image("", "image/png"),
+            ContentBlock::text("第二行"),
+            ContentBlock::text(""),
+        ]);
+        assert_eq!(body, "\n第一行\n第二行\n");
+    }
+
     #[tokio::test]
     async fn mention_without_mcp_config_does_not_load_tool_policy() {
-        for config in [None, Some(" \n")] {
+        let empty = McpConfigSnapshot::new(" \n".into());
+        for config in [None, Some(&empty)] {
             let tools = load_mention_tools(config, "reviewer", || panic!("unused policy loaded"))
                 .await
                 .unwrap();
             assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
         }
 
+        let invalid = McpConfigSnapshot::new("invalid config".into());
         let mut policy_loads = 0;
-        let tools = load_mention_tools(Some("invalid config"), "reviewer", || {
+        let tools = load_mention_tools(Some(&invalid), "reviewer", || {
             policy_loads += 1;
             Policy::AllowList { patterns: vec![] }
         })
         .await
         .unwrap();
         assert_eq!(policy_loads, 1);
+        assert!(invalid.decoded.get().is_none());
         assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
+    }
+
+    #[tokio::test]
+    async fn mentions_reuse_decoding_but_reload_permission_for_each_query() {
+        let config = McpConfigSnapshot::new(r#"{"mcpServers":{}}"#.into());
+        let mut policy_loads = 0;
+        let mut load_policy = || {
+            policy_loads += 1;
+            Policy::AllowList {
+                patterns: vec!["mcp/reviewer/list_sessions".into()],
+            }
+        };
+        load_mention_tools(Some(&config), "reviewer", &mut load_policy)
+            .await
+            .unwrap();
+        let decoded = config.decoded.get().unwrap().as_ref().unwrap();
+        load_mention_tools(Some(&config), "reviewer", load_policy)
+            .await
+            .unwrap();
+        assert!(std::ptr::eq(decoded, config.decoded().unwrap()));
+        assert_eq!(policy_loads, 2);
     }
 
     #[derive(Clone)]
@@ -666,7 +807,7 @@ mod tests {
         use std::cell::Cell;
 
         let cache = CatalogCache::default();
-        let key = ("test".to_owned(), ServerConfig::default());
+        let cfg = ServerConfig::default();
         let (client, server) = tokio::io::duplex(8192);
         let server = tokio::spawn(ToolServer.serve(server));
         let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试")
@@ -678,12 +819,12 @@ mod tests {
             connection,
         };
         let discoveries = Cell::new(0);
-        let first = catalog(&cache, &key, |_, _| async {
+        let first = catalog(&cache, "test", &cfg, |_, _| async {
             discoveries.set(discoveries.get() + 1);
             tokio::task::yield_now().await;
             Ok(shared)
         });
-        let second = catalog(&cache, &key, |_, _| async {
+        let second = catalog(&cache, "test", &cfg, |_, _| async {
             discoveries.set(discoveries.get() + 1);
             panic!("并发请求应共用这一次发现")
         });
@@ -698,12 +839,12 @@ mod tests {
     #[tokio::test]
     async fn failed_catalog_is_retried_and_cached_tools_are_filtered_again() {
         let cache = CatalogCache::default();
-        let key = ("test".to_owned(), ServerConfig::default());
-        let first = catalog(&cache, &key, |_, _| async {
+        let cfg = ServerConfig::default();
+        let first = catalog(&cache, "test", &cfg, |_, _| async {
             tokio::task::yield_now().await;
             Err("offline".into())
         });
-        let second = catalog(&cache, &key, |_, _| async {
+        let second = catalog(&cache, "test", &cfg, |_, _| async {
             panic!("并发请求应共用这一次失败，下一轮才重连")
         });
         let (first, second) = tokio::join!(first, second);
@@ -712,7 +853,7 @@ mod tests {
 
         let (client, server) = tokio::io::duplex(8192);
         let server = tokio::spawn(ToolServer.serve(server));
-        let recovered = catalog(&cache, &key, |_, _| async {
+        let recovered = catalog(&cache, "test", &cfg, |_, _| async {
             let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试").await?;
             let tools = connection
                 .tools()
@@ -723,7 +864,19 @@ mod tests {
         .await
         .unwrap();
         let _server = server.await.unwrap().unwrap();
-        let cached = catalog(&cache, &key, |_, _| async {
+        let changed = ServerConfig {
+            connect_timeout_ms: Some(1234),
+            ..ServerConfig::default()
+        };
+        let changed_result = catalog(&cache, "test", &changed, |_, _| async {
+            Err("changed configuration failed".into())
+        })
+        .await;
+        assert_eq!(
+            changed_result.err().as_deref(),
+            Some("changed configuration failed")
+        );
+        let cached = catalog(&cache, "test", &cfg, |_, _| async {
             panic!("健康连接不应重新发现")
         })
         .await
@@ -731,8 +884,8 @@ mod tests {
 
         let mut open = Loaded::default();
         open.admit(
-            &key.0,
-            &key.1,
+            "test",
+            &cfg,
             &crate::security::perm::Policy::AllowAll,
             &mut HashSet::new(),
             &recovered.tools,
@@ -743,11 +896,11 @@ mod tests {
             patterns: vec!["mcp/test/allowed".into()],
         };
         let mut restricted = Loaded::default();
-        restricted.admit(&key.0, &key.1, &policy, &mut HashSet::new(), &cached.tools);
+        restricted.admit("test", &cfg, &policy, &mut HashSet::new(), &cached.tools);
         assert_eq!(restricted.tools.len(), 1);
         assert_eq!(restricted.tools[0].name().as_str(), "allowed");
 
-        let mentions = select_mention_tools(&key.0, &key.1, &policy, Arc::clone(&cached));
+        let mentions = select_mention_tools("test", &cfg, &policy, Arc::clone(&cached));
         assert_eq!(
             serde_json::to_string(&mentions).unwrap(),
             r#"[{"description":"allowed","input_schema":{"type":"object"},"name":"allowed","output_schema":{"type":"object"}}]"#
@@ -755,7 +908,7 @@ mod tests {
         let next_policy = Policy::AllowList {
             patterns: vec!["mcp/test/other".into()],
         };
-        let next = select_mention_tools(&key.0, &key.1, &next_policy, cached);
+        let next = select_mention_tools("test", &cfg, &next_policy, cached);
         assert_eq!(
             serde_json::to_string(&next).unwrap(),
             r#"[{"description":"other","input_schema":{"type":"object"},"name":"other","output_schema":{"type":"object"}}]"#

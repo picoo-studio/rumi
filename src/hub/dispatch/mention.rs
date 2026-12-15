@@ -56,10 +56,23 @@ struct MentionPrompt<'a> {
     speaker: &'a str,
 }
 
-fn previous_exchange(room: &VecDeque<Hist>, asker: &str, runner: &str) -> Option<(usize, usize)> {
+fn room_context(room: &VecDeque<Hist>, asker: &str, runner: &str) -> MentionContext {
     // A settled mention uses the accepted message ID as its reply's job ID.
     let mut replies = HashMap::new();
+    let mut recent = Vec::with_capacity(TRANSCRIPT_LINES);
+    let mut pair = None;
     for (index, line) in room.iter().enumerate().rev() {
+        if recent.len() < TRANSCRIPT_LINES {
+            if let Some(line) = hist_line_ref(line) {
+                recent.push((index, line));
+            }
+        }
+        if pair.is_some() {
+            if recent.len() == TRANSCRIPT_LINES {
+                break;
+            }
+            continue;
+        }
         match line {
             Hist::Prog {
                 job_id,
@@ -88,21 +101,36 @@ fn previous_exchange(room: &VecDeque<Hist>, asker: &str, runner: &str) -> Option
                 && tag != rumi_core::protocol::TAG_SESSION_UPDATE
                 && task_id.is_empty() =>
             {
-                if let Some(&answer) = replies.get(id.as_str()) {
-                    return Some((index, answer));
-                }
+                pair = replies.get(id.as_str()).map(|&answer| (index, answer));
             }
             _ => {}
         }
     }
-    None
+    let clip = |text: &str| crate::clip_head(text, CONTEXT_LINE_CHARS);
+    let previous_exchange = pair.and_then(|(question, answer)| {
+        Some(Exchange {
+            question: clip(hist_line_ref(&room[question])?.text),
+            answer: clip(hist_line_ref(&room[answer])?.text),
+        })
+    });
+    let mut recent_room: Vec<_> = recent
+        .into_iter()
+        .filter(|(index, _)| pair.is_none_or(|(q, a)| *index != q && *index != a))
+        .take(TRANSCRIPT_LINES - 2 * usize::from(previous_exchange.is_some()))
+        .map(|(_, line)| line.project(clip))
+        .collect();
+    recent_room.reverse();
+    MentionContext {
+        recent_room,
+        previous_exchange,
+    }
 }
 
 async fn decide_room_mention(
     data: &Path,
     mention: &RoomMention,
     context: MentionContext,
-    mcp_config: Option<&str>,
+    mcp_config: Option<&McpConfigSnapshot>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)
@@ -139,7 +167,7 @@ async fn decide_room_mention(
     .map_err(|error| format!("编码会话请求失败：{error}"))?;
     resolve_room_mention(
         session,
-        &prompt,
+        prompt,
         &mention.images,
         &tools,
         room_result::INLINE_BYTES,
@@ -149,27 +177,7 @@ async fn decide_room_mention(
 
 impl Inner {
     pub(super) fn mention_context(&self, asker: &str, runner: &str) -> MentionContext {
-        let pair = previous_exchange(&self.room, asker, runner);
-        let previous_exchange = pair.and_then(|(question, answer)| {
-            Some(Exchange {
-                question: context_line(&self.room[question])?.text,
-                answer: context_line(&self.room[answer])?.text,
-            })
-        });
-        let mut recent_room: Vec<_> = self
-            .room
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(index, _)| pair.is_none_or(|(q, a)| *index != q && *index != a))
-            .filter_map(|(_, line)| context_line(line))
-            .take(TRANSCRIPT_LINES - 2 * usize::from(previous_exchange.is_some()))
-            .collect();
-        recent_room.reverse();
-        MentionContext {
-            recent_room,
-            previous_exchange,
-        }
+        room_context(&self.room, asker, runner)
     }
 
     pub(super) fn route_room_mention(&mut self, mention: RoomMention, context: MentionContext) {
@@ -314,10 +322,6 @@ impl Inner {
             ),
         );
     }
-}
-
-fn context_line(item: &Hist) -> Option<Line> {
-    hist_line_with(item, |text| crate::clip_head(text, CONTEXT_LINE_CHARS))
 }
 
 fn room_mention_outcome(

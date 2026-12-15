@@ -25,6 +25,8 @@ use rumi_core::protocol::{
 };
 use rumi_core::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
+use crate::agent::rig_rmcp::McpConfigSnapshot;
+
 mod runner_seats;
 
 pub(crate) const TASK_FROM: &str = "[rumi task state]";
@@ -76,7 +78,7 @@ pub(super) struct Inner {
     legacy_review_receipts: LegacyReviewReceipts,
     jobs: HashMap<String, Job>,
     /// Per-login LLM MCP config. Never included in chat, task, or progress records.
-    mcp_configs: HashMap<String, String>,
+    mcp_configs: HashMap<String, Arc<McpConfigSnapshot>>,
     scheduling: bool,
     task_publication_pending: std::cell::Cell<bool>,
     task_subscribers: HashSet<String>,
@@ -141,24 +143,25 @@ fn mcp_configs_path(data: &Path) -> PathBuf {
     data.join("mcp-configs.json")
 }
 
-fn load_mcp_configs(data: &Path) -> HashMap<String, String> {
+fn load_mcp_configs(data: &Path) -> HashMap<String, Arc<McpConfigSnapshot>> {
     let Ok(bytes) = std::fs::read(mcp_configs_path(data)) else {
         return HashMap::new();
     };
-    let Ok(values) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else {
+    let Ok(values) = serde_json::from_slice::<HashMap<String, Arc<McpConfigSnapshot>>>(&bytes)
+    else {
         return HashMap::new();
     };
     values
         .into_iter()
         .filter(|(name, config)| {
-            rumi_core::protocol::valid_name(name) && config.len() <= 1024 * 1024
+            rumi_core::protocol::valid_name(name) && config.raw().len() <= 1024 * 1024
         })
         .collect()
 }
 
 pub(super) fn save_mcp_configs(
     data: &Path,
-    configs: &HashMap<String, String>,
+    configs: &HashMap<String, Arc<McpConfigSnapshot>>,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(configs).map_err(|e| format!("序列化 MCP 配置失败: {e}"))?;
     std::fs::create_dir_all(data).map_err(|e| format!("创建 MCP 配置目录失败: {e}"))?;

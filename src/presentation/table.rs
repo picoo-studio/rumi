@@ -17,11 +17,23 @@ struct Column {
 }
 
 impl TableIntent {
-    pub(crate) fn markdown(&self, raw: &str, max_bytes: usize) -> Option<String> {
+    pub(crate) fn markdown(
+        &self,
+        raw: &str,
+        unchanged_structure: Option<&Value>,
+        max_bytes: usize,
+    ) -> Option<String> {
         if !(1..=8).contains(&self.columns.len()) {
             return None;
         }
+        if let Some(value) = unchanged_structure {
+            return self.render(value, max_bytes, true);
+        }
         let value: Value = serde_json::from_str(raw).ok()?;
+        self.render(&value, max_bytes, false)
+    }
+
+    fn render(&self, value: &Value, max_bytes: usize, from_structure: bool) -> Option<String> {
         let rows = value.get(&self.rows)?.as_array()?;
         let mut out = TableOutput {
             text: String::new(),
@@ -63,6 +75,11 @@ impl TableIntent {
                 match field {
                     Some(Value::String(text)) if !text.trim().is_empty() => out.literal(text),
                     Some(Value::Bool(value)) => write!(out, "{value}"),
+                    Some(Value::Number(value)) if from_structure && value.is_f64() => {
+                        // Keep the text path's JSON round trip for displayed floats.
+                        let number = value.to_string().parse::<serde_json::Number>().ok()?;
+                        write!(out, "{number}")
+                    }
                     Some(Value::Number(value)) => write!(out, "{value}"),
                     None | Some(Value::Null | Value::String(_)) => out.write_str("—"),
                     _ => return None,
@@ -122,7 +139,7 @@ mod tests {
         }))
         .unwrap();
         let raw = r#"{"items":[{"name":"[链接](https://example.test)|标题\n续行"}]}"#;
-        let markdown = intent.markdown(raw, 4096).unwrap();
+        let markdown = intent.markdown(raw, None, 4096).unwrap();
         let document = DisplayMarkdown::new(&markdown);
         let events: Vec<_> = document.events().collect();
         assert_eq!(
@@ -136,7 +153,7 @@ mod tests {
             .iter()
             .any(|event| matches!(event, Event::Start(Tag::Link { .. }))));
         assert!(intent
-            .markdown(r#"{"items":[{"other":"value"}]}"#, 4096)
+            .markdown(r#"{"items":[{"other":"value"}]}"#, None, 4096)
             .is_none());
     }
 
@@ -156,12 +173,12 @@ mod tests {
                         | --- | --- | --- | --- |\n\
                         | 中文\\| 续行 | 2 | false | — |";
         assert_eq!(
-            intent.markdown(raw, expected.len()).as_deref(),
+            intent.markdown(raw, None, expected.len()).as_deref(),
             Some(expected)
         );
-        assert!(intent.markdown(raw, expected.len() - 1).is_none());
+        assert!(intent.markdown(raw, None, expected.len() - 1).is_none());
 
         let oversized = json!({"items":[{"name":"界|".repeat(25_000)}]}).to_string();
-        assert!(intent.markdown(&oversized, 24 * 1024).is_none());
+        assert!(intent.markdown(&oversized, None, 24 * 1024).is_none());
     }
 }
