@@ -670,11 +670,13 @@ fn resolve_python_adapter(data: &Path, entry: &Manifest) -> Result<PythonAdapter
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct ExecutorCommand {
     pub(crate) bin: PathBuf,
     pub(crate) args: Option<Vec<String>>,
     pub(crate) inherit_mcp: bool,
+    /// 清单里原样透传给执行器会话的参数，内核不解释内容。
+    pub(crate) session_options: Option<Value>,
 }
 
 pub(crate) fn execution_command(
@@ -690,10 +692,16 @@ pub(crate) fn execution_command(
         return Ok(None);
     };
     let (bin, args) = command.parts(name)?;
+    let session_options = match entry.extra.get("session_options") {
+        None => None,
+        Some(Value::Object(fields)) => Some(Value::Object(fields.clone())),
+        Some(_) => return Err(format!("执行器 {name} 的 session_options 须为对象")),
+    };
     Ok(Some(ExecutorCommand {
         bin: bin.to_path_buf(),
         args: args.map(<[String]>::to_vec),
         inherit_mcp: entry.inherits_mcp(),
+        session_options,
     }))
 }
 
@@ -865,6 +873,7 @@ mod tests {
                 bin: PathBuf::from("worker-test"),
                 args: None,
                 inherit_mcp: false,
+                session_options: None,
             })
         );
         change_identity(&data, id, Change::Archive).unwrap();
@@ -872,6 +881,38 @@ mod tests {
         assert!(!is_registered_active(&data, id));
         assert!(list_active_names(&data).is_empty());
         assert_eq!(execution_command(&data, id).unwrap(), None);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn session_options_pass_through_verbatim() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-session-options-{}",
+            rumi_core::protocol::nid()
+        ));
+        let id = "local-worker";
+        let dir = directory(&data, id);
+        fs::create_dir_all(&dir).unwrap();
+        let options = json!({"model":"vendor/model-x","nested":{"list":[1,true]}});
+        fs::write(
+            dir.join("executor.json"),
+            json!({"id":id,"local":true,"command":"worker-test","session_options":options})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            execution_command(&data, id).unwrap().unwrap().session_options,
+            Some(options)
+        );
+        fs::write(
+            dir.join("executor.json"),
+            json!({"id":id,"local":true,"command":"worker-test","session_options":"model-x"})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(execution_command(&data, id)
+            .unwrap_err()
+            .contains("session_options"));
         fs::remove_dir_all(&data).unwrap();
     }
 

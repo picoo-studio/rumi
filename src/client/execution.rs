@@ -765,6 +765,7 @@ pub(super) fn packed(
         executor_task_lookup: None,
         duty: String::new(),
         rules_scope: String::new(),
+        session_options: None,
     }
 }
 
@@ -925,6 +926,7 @@ async fn prepare_execution_context(
         opts.command_only = true;
         opts.command_args = command.args;
         opts.omit_rumi_mcp = !command.inherit_mcp;
+        opts.session_options = command.session_options;
     }
     prepare_task_context(opts, job);
     if !opts.allow_tools || !opts.command_only || !job.is_command_task() {

@@ -1117,6 +1117,7 @@ impl Inner {
                 executor_task_lookup: review.is_none().then_some(executor_task_lookup),
                 duty,
                 rules_scope,
+                session_options: None,
             };
             let forward = forward_local_chat(&id, ev_rx, &event_tx);
             let work = crate::agent::llm::run(opts, ev_tx, cancel_rx);

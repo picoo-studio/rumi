@@ -323,6 +323,8 @@ pub struct Opts {
     pub duty: String,
     /// 执行器规则范围；空时用运行配置或当前执行器名。
     pub rules_scope: String,
+    /// 执行器清单声明的会话参数，原样并入会话创建/续接请求。
+    pub(crate) session_options: Option<Value>,
 }
 
 #[cfg(test)]
@@ -356,6 +358,7 @@ impl Opts {
             executor_task_lookup: None,
             duty: String::new(),
             rules_scope: String::new(),
+            session_options: None,
         }
     }
 }
@@ -2817,6 +2820,22 @@ fn worker_params(
     dir: Option<&Path>,
     voice: Option<&str>,
 ) -> Result<Value, String> {
+    let mut params = pinned_worker_params(sid, opts, dir, voice)?;
+    // 执行器清单声明的会话参数最后并入，覆盖同名默认（含钉死的模型）。
+    if let Some(Value::Object(fields)) = &opts.session_options {
+        for (key, value) in fields {
+            params[key.as_str()] = value.clone();
+        }
+    }
+    Ok(params)
+}
+
+fn pinned_worker_params(
+    sid: &str,
+    opts: &Opts,
+    dir: Option<&Path>,
+    voice: Option<&str>,
+) -> Result<Value, String> {
     let mut params = turn_params(sid, opts);
     // plain=具名 worker；workspace=rumi 工作区任务（hub 空 voice）。其余保留 CLI 默认。
     if !matches!(opts.kind, "plain" | "workspace") || !opts.allow_tools {
@@ -4004,6 +4023,29 @@ while IFS= read -r line; do :; done
         }
         assert!(observed.try_recv().is_err());
         assert_eq!(connections.len(), 1);
+    }
+
+    #[test]
+    fn session_options_override_pinned_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-session-params-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent-models.json"), r#"{"default":"pinned-model"}"#).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "workspace";
+        opts.allow_tools = true;
+        opts.session_options = Some(json!({"model":"vendor/model-x","extra":{"a":1}}));
+        let params = worker_params("sid", &opts, Some(&dir), None).unwrap();
+        assert_eq!(params["model"], json!("vendor/model-x"));
+        assert_eq!(params["extra"], json!({"a":1}));
+        opts.session_options = None;
+        assert_eq!(
+            worker_params("sid", &opts, Some(&dir), None).unwrap()["model"],
+            json!("pinned-model")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
