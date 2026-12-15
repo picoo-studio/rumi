@@ -227,13 +227,12 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
-        // 工具面每轮重建：按需装载的 MCP 工具下一轮就进 schema。
-        let (tools, deferred, tool_budget) = tool_face
+        let (tools, prepared_tools) = tool_face
             .prepare()
             .map_err(|error| format!("工具预算编码失败：{error}"))?;
         let tools_advertised = tools.len();
         let mut preamble = system_prompt(config, opts);
-        preamble.push_str(&deferred_tools_block(&deferred));
+        preamble.push_str(&prepared_tools.deferred_block);
         let handoff_batch = matches!(opts.kind, "chat" | "foreground").then(|| {
             Arc::new(std::sync::Mutex::new(
                 super::rig_hook::HandoffBatch::default(),
@@ -260,7 +259,7 @@ pub(crate) async fn run(
         let mut prepared = plan_context(
             settings,
             &preamble,
-            tool_budget.tokens,
+            prepared_tools.budget.tokens,
             &turns,
             &opts.prompt,
             &opts.asker,
@@ -300,8 +299,8 @@ pub(crate) async fn run(
             &prepared,
             overflowed,
             tools_advertised,
-            deferred.len(),
-            tool_budget.chars,
+            prepared_tools.deferred_count,
+            prepared_tools.budget.chars,
         );
 
         let foreground = matches!(opts.kind, "foreground" | super::llm::RECEIPT_REVIEW);
@@ -449,10 +448,16 @@ struct ToolFace {
     core: Vec<DynamicTool>,
     mcp: Vec<DynamicTool>,
     active: BTreeSet<String>,
-    budget: Option<ToolBudget>,
+    prepared: Option<PreparedToolFace>,
 }
 
-#[derive(Clone, Copy)]
+struct PreparedToolFace {
+    active_mcp: Vec<usize>,
+    deferred_block: String,
+    deferred_count: usize,
+    budget: ToolBudget,
+}
+
 struct ToolBudget {
     tokens: u64,
     chars: usize,
@@ -475,39 +480,45 @@ impl ToolFace {
             core,
             mcp,
             active,
-            budget: None,
+            prepared: None,
         }
     }
 
-    fn prepare(&mut self) -> serde_json::Result<(Vec<DynamicTool>, Vec<String>, ToolBudget)> {
-        let (tools, deferred) = self.split();
-        let budget = match self.budget {
-            Some(budget) => budget,
-            None => {
+    fn prepare(&mut self) -> serde_json::Result<(Vec<DynamicTool>, &PreparedToolFace)> {
+        let collect_tools = |active_mcp: &[usize]| {
+            let mut tools = Vec::with_capacity(self.core.len() + active_mcp.len());
+            tools.extend(self.core.iter().cloned());
+            tools.extend(active_mcp.iter().map(|&index| self.mcp[index].clone()));
+            tools
+        };
+        match &mut self.prepared {
+            Some(face) => Ok((collect_tools(&face.active_mcp), face)),
+            slot => {
+                let mut active_mcp = Vec::new();
+                let mut deferred = Vec::new();
+                for (index, tool) in self.mcp.iter().enumerate() {
+                    let name = tool.name().as_str();
+                    if self.active.contains(name) {
+                        active_mcp.push(index);
+                    } else {
+                        deferred.push(name.to_string());
+                    }
+                }
+                deferred.sort();
+                let tools = collect_tools(&active_mcp);
                 let blob = compose_tools_blob(&tools)?;
                 let (tokens, chars) = text_tokens_and_chars(&blob);
-                let budget = ToolBudget { tokens, chars };
-                self.budget = Some(budget);
-                budget
-            }
-        };
-        Ok((tools, deferred, budget))
-    }
-
-    /// 这一轮下发的工具，以及被压成名字清单的 MCP 工具名。
-    fn split(&self) -> (Vec<DynamicTool>, Vec<String>) {
-        let mut tools = self.core.clone();
-        let mut deferred = Vec::new();
-        for tool in &self.mcp {
-            let name = tool.name().as_str();
-            if self.active.contains(name) {
-                tools.push(tool.clone());
-            } else {
-                deferred.push(name.to_string());
+                Ok((
+                    tools,
+                    slot.insert(PreparedToolFace {
+                        active_mcp,
+                        deferred_block: crate::prompts::runtime::deferred_tools_block(&deferred),
+                        deferred_count: deferred.len(),
+                        budget: ToolBudget { tokens, chars },
+                    }),
+                ))
             }
         }
-        deferred.sort();
-        (tools, deferred)
     }
 
     fn correct_unknown(
@@ -523,7 +534,7 @@ impl ToolFace {
         if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
             if !self.active.contains(name) {
                 self.active.insert(name.to_owned());
-                self.budget = None;
+                self.prepared = None;
                 return ToolCorrection::Activated(tool_activated_feedback(name));
             }
             return ToolCorrection::Feedback(unavailable_tool_feedback(name));
@@ -537,14 +548,6 @@ impl ToolFace {
         };
         ToolCorrection::Feedback(feedback)
     }
-}
-
-/// 名字清单：告诉模型这些工具存在、可以按名调，但不下发 schema。
-fn deferred_tools_block(names: &[String]) -> String {
-    if names.is_empty() {
-        return String::new();
-    }
-    crate::prompts::runtime::deferred_tools_block(names)
 }
 
 fn base_url_from_chat_url(url: &str) -> Result<String, String> {
@@ -642,6 +645,7 @@ mod tests {
     #[test]
     fn tool_correction_checks_local_policy_only_for_known_local_tools() {
         let mcp = (0..DEFER_MCP_TOOLS_MIN)
+            .rev()
             .map(|index| {
                 DynamicTool::new(
                     ToolName::new(format!("fixture_mcp_{index}")).unwrap(),
@@ -652,20 +656,26 @@ mod tests {
             })
             .collect();
         let mut face = ToolFace::new(Vec::new(), mcp);
-        let (initial, _, before) = face.prepare().unwrap();
-        assert!(initial.is_empty());
-        assert_eq!(before.chars, 2);
+        let (tools, initial) = face.prepare().unwrap();
+        assert!(tools.is_empty());
+        assert_eq!(initial.budget.chars, 2);
+        assert_eq!(initial.deferred_count, DEFER_MCP_TOOLS_MIN);
+        assert!(initial
+            .deferred_block
+            .contains("fixture_mcp_0,fixture_mcp_1"));
         assert!(matches!(
             face.correct_unknown("fixture_mcp_0", |_| panic!("MCP policy already checked")),
             ToolCorrection::Activated(_)
         ));
-        assert!(face.budget.is_none());
-        let (active, _, after) = face.prepare().unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].name().as_str(), "fixture_mcp_0");
-        let encoded = compose_tools_blob(&active).unwrap();
+        assert!(face.prepared.is_none());
+        let (tools, active) = face.prepare().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name().as_str(), "fixture_mcp_0");
+        assert_eq!(active.deferred_count, DEFER_MCP_TOOLS_MIN - 1);
+        assert!(!active.deferred_block.contains("fixture_mcp_0"));
+        let encoded = compose_tools_blob(&tools).unwrap();
         assert_eq!(
-            (after.tokens, after.chars),
+            (active.budget.tokens, active.budget.chars),
             (text_tokens(&encoded), encoded.chars().count())
         );
         assert!(matches!(
@@ -683,7 +693,9 @@ mod tests {
             ToolCorrection::Feedback(text)
                 if text == crate::prompts::runtime::denied_tool_feedback("read")
         ));
-        assert_eq!(face.budget.unwrap().tokens, after.tokens);
+        let (retry_tools, retry) = face.prepare().unwrap();
+        assert_eq!(compose_tools_blob(&retry_tools).unwrap(), encoded);
+        assert!(!retry.deferred_block.contains("fixture_mcp_0"));
     }
 
     #[tokio::test]
