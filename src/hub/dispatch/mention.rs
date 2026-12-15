@@ -205,7 +205,12 @@ async fn run_session_action(
         .filter(|(action, input)| !action.is_empty() && input.len() <= 1024 * 1024)
         .ok_or("用法：@执行器 /动作 {JSON 参数}")?;
     let args: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_str(input.trim()).map_err(|_| "会话直达需要 JSON 对象参数")?;
+        serde_json::from_str(input.trim()).map_err(|error| {
+            format!(
+                "会话直达需要 JSON 对象参数（{error}）；原文前 200 字符：{}",
+                crate::clip_prefix_with_ellipsis(input.trim(), 200)
+            )
+        })?;
     execute_session_action(data, &mention.runner, action, &args).await
 }
 
