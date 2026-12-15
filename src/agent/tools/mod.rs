@@ -20,7 +20,7 @@ use std::{collections::HashMap, future::Future, thread};
 use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
-use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
+use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{json, Value};
 
 use crate::agent::shell_timeout::ShellTimeoutSettings;
@@ -92,17 +92,24 @@ impl Registry {
 
     /// 当前策略放行、且名字能过 CLI 校验的工具。形状与 `session.create` 的 `tools` 项一致。
     pub fn definitions(&self, policy: &dyn PermissionPolicy) -> Vec<Value> {
-        rmcp_tools_for(&self.tools, policy)
-            .into_iter()
-            .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description.unwrap_or_default(),
-                    "parameters": tool.input_schema,
-                })
-            })
+        self.tools
+            .iter()
+            .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
+            .map(|tool| headless_definition(tool.name(), tool.description(), tool.parameters()))
             .collect()
     }
+}
+
+fn headless_definition(name: &str, description: &str, parameters: Value) -> Value {
+    let parameters = match parameters {
+        Value::Object(_) => parameters,
+        _ => Value::Object(serde_json::Map::new()),
+    };
+    Value::Object(serde_json::Map::from_iter([
+        ("name".into(), name.into()),
+        ("description".into(), description.into()),
+        ("parameters".into(), parameters),
+    ]))
 }
 
 fn core_builtin() -> Registry {
@@ -386,20 +393,6 @@ fn rig_tool_lists_use_the_configured_lane_whitelist() {
     );
     assert_eq!(results.1, results.0);
     assert_eq!(results.2, ["search", "shell"]);
-}
-
-fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
-    tools
-        .iter()
-        .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
-        .map(|tool| {
-            let schema = match tool.parameters() {
-                Value::Object(map) => map,
-                _ => serde_json::Map::new(),
-            };
-            McpTool::new_with_raw(tool.name(), Some(tool.description().into()), schema)
-        })
-        .collect()
 }
 
 fn rig_tools_for(

@@ -66,7 +66,7 @@ impl Tool for Executor {
 }
 
 pub(crate) fn definition() -> Value {
-    json!({"name":NAME,"description":DESCRIPTION,"parameters":Executor.parameters()})
+    super::headless_definition(NAME, DESCRIPTION, Executor.parameters())
 }
 
 pub(super) fn call_session(args: &Value) -> Result<Value, String> {
