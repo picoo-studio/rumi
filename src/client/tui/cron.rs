@@ -77,16 +77,6 @@ fn due_in(next_run: i64, now: i64) -> String {
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim_start_matches('#')
-        .trim()
-        .to_string()
-}
-
 /// Tasks「待开始」里的只读预约行：启用中、24 小时内要跑的。
 pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
     items
@@ -369,9 +359,9 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
                 format!("{} ", super::task_view::list_glyph(list_status(c))),
                 style.patch(status_style(c, &ui.palette)),
             ),
-            Span::styled(first_line(&c.name), style),
+            Span::styled(crate::heading_line(&c.name), style),
             Span::styled(
-                format!(" · {}", first_line(&c.human)),
+                format!(" · {}", crate::heading_line(&c.human)),
                 if is_selected {
                     style
                 } else {
