@@ -656,28 +656,40 @@ pub(crate) async fn resolve_room_mention(
 ) -> Result<RoomMentionRoute, String> {
     let system = crate::prompts::system::room_mention_prompt();
     let raw = session.complete(&system, prompt, images).await?;
-    match crate::parse_model_report(&raw) {
-        Ok(RoomMentionDecision::Send { session_id, text }) => {
+    let decision = crate::parse_model_report(&raw).map_err(|error| {
+        format!(
+            "会话模型输出不是可解析的决定（{error}）；原文前 200 字符：{}",
+            crate::clip_prefix_with_ellipsis(raw.trim(), 200)
+        )
+    })?;
+    match decision {
+        RoomMentionDecision::Send { session_id, text } => {
             Ok(RoomMentionRoute::Send { session_id, text })
         }
-        Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
+        RoomMentionDecision::Reply { text } => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(format!(
+                    "会话模型返回了空的 reply；原文前 200 字符：{}",
+                    crate::clip_prefix_with_ellipsis(raw.trim(), 200)
+                ));
+            }
             Ok(RoomMentionRoute::Reply {
-                text: text.trim().to_owned(),
+                text: text.to_owned(),
             })
         }
-        Ok(RoomMentionDecision::Read {
+        RoomMentionDecision::Read {
             tool,
             arguments,
             table,
-        }) => {
+        } => {
             let (receipt, unchanged_structure) = tools.call(&tool, arguments).await?;
             let markdown = table.and_then(|table| {
                 table.markdown(&receipt.body, unchanged_structure.as_ref(), table_max_bytes)
             });
             Ok(RoomMentionRoute::ReadResult { receipt, markdown })
         }
-        Ok(RoomMentionDecision::Task { context }) => Ok(RoomMentionRoute::Task { context }),
-        _ => Err("会话模型未返回有效的回复、只读查询或派单决定".into()),
+        RoomMentionDecision::Task { context } => Ok(RoomMentionRoute::Task { context }),
     }
 }
 
