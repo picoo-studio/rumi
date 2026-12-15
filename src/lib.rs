@@ -124,7 +124,70 @@ pub(crate) fn parse_model_report<T: serde::de::DeserializeOwned>(
         .or_else(|| text.strip_prefix("```"))
         .and_then(|body| body.strip_suffix("```"))
         .unwrap_or(text);
-    serde_json::from_str(body)
+    match serde_json::from_str(body) {
+        Ok(value) => Ok(value),
+        Err(error) => serde_json::from_str(&escape_control_in_strings(body)).map_err(|_| error),
+    }
+}
+
+/// 模型常把多行正文直接写进 JSON 字符串，裸换行会让整条回执解析失败。
+/// 只转义字符串字面量内的控制字符，其余结构保持原样；裸换行本来就是非法
+/// JSON，放宽它不会让任何合法回执改变含义。
+fn escape_control_in_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                out.push(ch);
+                escaped = true;
+            }
+            '"' => {
+                out.push(ch);
+                in_string = false;
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[test]
+fn model_reports_tolerate_raw_control_characters_in_strings() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Decision {
+        kind: String,
+        text: String,
+    }
+    let raw = "{\"kind\":\"reply\",\"text\":\"第一行\n第二行\t带制表符\"}\n";
+    let decision: Decision = parse_model_report(raw).unwrap();
+    assert_eq!(decision.kind, "reply");
+    assert_eq!(decision.text, "第一行\n第二行\t带制表符");
+
+    // 已正确转义的照旧，不被二次转义。
+    let escaped = "{\"kind\":\"reply\",\"text\":\"a\\nb\"}";
+    let decision: Decision = parse_model_report(escaped).unwrap();
+    assert_eq!(decision.text, "a\nb");
+
+    // 结构本身坏掉时不假装成功。
+    assert!(parse_model_report::<Decision>("{\"kind\":\"reply\"").is_err());
 }
 
 /// Keep up to `max` characters before the truncation marker, not including it.
