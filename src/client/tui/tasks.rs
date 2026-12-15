@@ -2970,7 +2970,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     ui.tasks.goal_toggle = goal_toggle;
     ui.tasks.thinking_toggle = thinking_toggle;
-    let mut meta = format!("{} · 更新{updated} · {}", task.from, task.id);
+    let mut meta = format!("{} · 更新 {updated} · {}", task.from, task.id);
     let context = crate::ledger::context::label(task.context_bytes);
     if !context.is_empty() {
         meta.push(' ');
@@ -4369,7 +4369,7 @@ mod tests {
 
             let rows = &ui.selectable_lines;
             let updated = crate::ledger::format_ts(task.updated_ms);
-            let metadata = format!("mac · 更新{updated} · card{badge}");
+            let metadata = format!("mac · 更新 {updated} · card{badge}");
             let meta = rows
                 .iter()
                 .position(|row| row == &metadata)
