@@ -26,7 +26,6 @@ pub(in crate::hub) struct PendingAction {
     action: String,
     command: Vec<String>,
     draft: JsonObject,
-    chat_only: bool,
     expires: Instant,
 }
 
@@ -317,99 +316,6 @@ async fn prepare_action(
     })
 }
 
-pub(in crate::hub) fn executor_action_tool(
-    data: &Path,
-    job_id: &str,
-    tx: &mpsc::UnboundedSender<LocalJobEvent>,
-) -> Result<Option<rig_core::tool::DynamicTool>, String> {
-    use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct DraftRequest {
-        capability: String,
-        arguments: JsonObject,
-    }
-
-    let actions = crate::executor::chat_executor_actions(data)?;
-    if actions.is_empty() {
-        return Ok(None);
-    }
-    let description = format!(
-        "处理用户当前明确要求的外部操作：用上下文和只读工具核对目标，然后调用本工具准备草稿，\
-         不要让用户改写命令或手工中转。一个目标须唯一匹配；用户明确要求多个目标且动作支持时，\
-         核对完整名单后在一次调用中提交，不猜测、不扩张范围。保留用户给出的正文。\
-         草稿由用户核对后确认；草稿不是发送回执。可用能力：{}",
-        actions
-            .iter()
-            .map(|(key, entry)| format!("{key}: {}", entry.description))
-            .collect::<Vec<_>>()
-            .join("；"),
-    );
-    let parameters = serde_json::json!({
-        "type":"object","properties":{
-            "capability":{"type":"string","enum":actions.keys().collect::<Vec<_>>()},
-            "arguments":{"type":"object"}
-        },"required":["capability","arguments"],"additionalProperties":false
-    });
-    let data = data.to_owned();
-    let job_id = job_id.to_owned();
-    let tx = tx.clone();
-    let advertised = std::sync::Arc::new(actions);
-    let published = std::sync::Arc::new(tokio::sync::Mutex::new(false));
-    Ok(Some(DynamicTool::new(
-        rig_core::message::ToolName::new("rumi_executor_action").expect("valid executor tool name"),
-        description,
-        parameters,
-        move |args| {
-            let advertised = advertised.clone();
-            let (data, job_id, tx, published) =
-                (data.clone(), job_id.clone(), tx.clone(), published.clone());
-            Box::pin(async move {
-                let DraftRequest {
-                    capability,
-                    arguments,
-                } = serde_json::from_value(args)
-                    .map_err(|error| ToolExecutionError::invalid_args(error.to_string()))?;
-                if !advertised.contains_key(&capability) {
-                    return Err(ToolExecutionError::invalid_args("执行器动作未授权；未执行"));
-                }
-                let (runner, action) = capability
-                    .split_once('/')
-                    .ok_or_else(|| ToolExecutionError::other("无效执行器动作；未执行"))?;
-                let mut published = published.lock().await;
-                if *published {
-                    return Err(ToolExecutionError::other(
-                        "本轮已展示一份待确认草稿；未执行",
-                    ));
-                }
-                let mut actions = crate::executor::executor_actions(&data, runner)
-                    .map_err(ToolExecutionError::other)?;
-                actions.retain(|_, entry| entry.in_chat);
-                let draft = prepare_action(&actions, action.to_owned(), arguments)
-                    .await
-                    .map_err(ToolExecutionError::other)?;
-                let (reply, result) = tokio::sync::oneshot::channel();
-                tx.send(LocalJobEvent::ExecutorActionDraft {
-                    job_id,
-                    runner: runner.to_owned(),
-                    draft,
-                    reply,
-                })
-                .map_err(|_| ToolExecutionError::other("Hub 无法接收草稿；未执行"))?;
-                result
-                    .await
-                    .map_err(|_| ToolExecutionError::other("Hub 未确认展示草稿；未执行"))?
-                    .map_err(ToolExecutionError::other)?;
-                *published = true;
-                Ok(ToolOutput::text(
-                    "已向发起人私下展示草稿，待确认；尚未执行。",
-                ))
-            })
-        },
-    )))
-}
-
 fn confirmation_code(text: &str) -> Option<&str> {
     let code = text.trim().strip_prefix("confirm-")?;
     (code.len() == 36 && code.bytes().all(|ch| ch.is_ascii_hexdigit() || ch == b'-'))
@@ -424,7 +330,6 @@ async fn commit_action(
     let actions = crate::executor::executor_actions(data, &pending.runner)?;
     if actions
         .get(&pending.action)
-        .filter(|entry| !pending.chat_only || entry.in_chat)
         .map(|entry| &entry.command)
         != Some(&pending.command)
     {
@@ -452,7 +357,6 @@ impl Inner {
         asker: String,
         runner: String,
         prepared: RoomMentionRoute,
-        chat_only: bool,
     ) -> Result<(), String> {
         let RoomMentionRoute::PreparedAction {
             action,
@@ -466,7 +370,6 @@ impl Inner {
         if !self.is_workspace_owner(&asker)
             || crate::executor::executor_actions(&self.data, &runner)?
                 .get(&action)
-                .filter(|entry| !chat_only || entry.in_chat)
                 .map(|entry| &entry.command)
                 != Some(&command)
         {
@@ -494,7 +397,6 @@ impl Inner {
                 action,
                 command,
                 draft,
-                chat_only,
                 expires: now + ACTION_CONFIRMATION_TTL,
             },
         );
@@ -653,7 +555,6 @@ impl Inner {
                     asker.clone(),
                     runner.clone(),
                     draft,
-                    false,
                 ) {
                     self.room_mention_failed(&asker, &runner, id, error);
                 }

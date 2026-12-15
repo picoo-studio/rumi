@@ -80,8 +80,6 @@ struct Manifest {
 pub(crate) struct ExecutorAction {
     pub(crate) description: String,
     pub(crate) command: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) in_chat: bool,
 }
 
 impl Manifest {
@@ -278,23 +276,6 @@ pub(crate) fn executor_actions(
         }
         validate_command(id, Path::new(bin))?;
         allowed.insert(name, action);
-    }
-    Ok(allowed)
-}
-
-pub(crate) fn chat_executor_actions(
-    data: &Path,
-) -> Result<BTreeMap<String, ExecutorAction>, String> {
-    let mut allowed = BTreeMap::new();
-    for (id, manifest) in manifests(data)? {
-        if manifest.archived || !manifest.actions.values().any(|action| action.in_chat) {
-            continue;
-        }
-        for (action, entry) in executor_actions(data, &id)? {
-            if entry.in_chat {
-                allowed.insert(format!("{id}/{action}"), entry);
-            }
-        }
     }
     Ok(allowed)
 }
@@ -734,7 +715,7 @@ mod tests {
             &manifest,
             json!({
                 "id":"worker",
-                "actions":{"notify":{"description":"Notify","command":command.clone(),"in_chat":true}}
+                "actions":{"notify":{"description":"Notify","command":command.clone()}}
             })
             .to_string(),
         )
@@ -744,7 +725,10 @@ mod tests {
             r#"{"allow":["executor_action/worker/notify"]}"#,
         )
         .unwrap();
-        assert!(executor_actions(&data, "worker").unwrap()["notify"].in_chat);
+        assert_eq!(
+            executor_actions(&data, "worker").unwrap()["notify"].command,
+            command
+        );
         assert!(!read_manifest(&data, "worker")
             .unwrap()
             .unwrap()

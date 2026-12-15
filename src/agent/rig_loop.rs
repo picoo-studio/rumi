@@ -222,11 +222,8 @@ pub(crate) async fn run(
     let mut delivered_tool_feedback = HashSet::new();
     let shell_timeout = ShellTimeoutSettings::from_config(config);
 
-    let mut core_tools =
+    let core_tools =
         crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
-    if opts.allow_tools && lane == Lane::Session {
-        core_tools.extend(opts.executor_action_tool.iter().cloned());
-    }
     let mut tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
     let session_progress = opts.source_role == "hub" && opts.kind == "chat";
 

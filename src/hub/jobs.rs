@@ -947,11 +947,6 @@ impl Inner {
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
         let workspace_owner = self.is_workspace_owner(&asker);
-        let can_draft = workspace_owner
-            && job.submission_id.starts_with("chat-v1-")
-            && !job.cron
-            && images.is_empty()
-            && interactive(&self.data, job);
         let executor_task_lookup: crate::agent::tools::task_read::TaskLookup = {
             let event_tx = event_tx.clone();
             let job_id = id.clone();
@@ -1070,22 +1065,6 @@ impl Inner {
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (duty, rules_scope) = crate::executor::prompt_for(&data, RUMI);
-            let executor_action_tool = if can_draft {
-                match super::dispatch::mention::executor_action_tool(&data, &id, &event_tx) {
-                    Ok(tool) => tool,
-                    Err(error) => {
-                        crate::log_err(&data, &format!("executor 动作工具未加载：{error}"));
-                        let _ = ev_tx
-                            .send(crate::agent::llm::Ev::Milestone(format!(
-                                "executor 动作工具未加载：{error}"
-                            )))
-                            .await;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
             let opts = crate::agent::llm::Opts {
                 command_only: false,
                 command_args: None,
@@ -1103,7 +1082,6 @@ impl Inner {
                 allow_tools: true,
                 mcp_config: None,
                 session_mcp_data: workspace_owner.then(|| data.clone()),
-                executor_action_tool,
                 rec,
                 source_device,
                 source_role: "hub".into(),
@@ -1161,26 +1139,6 @@ impl Inner {
             }
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
-            }
-            LocalJobEvent::ExecutorActionDraft {
-                job_id,
-                runner,
-                draft,
-                reply,
-            } => {
-                let result = if let Some(job) = self.jobs.get(&job_id).filter(|job| {
-                    job_host(job) == HUB_CHAT_HOST
-                        && job.life == Life::Inflight
-                        && !job.isolated_stop
-                        && !job.cron
-                        && job.submission_id.starts_with("chat-v1-")
-                        && interactive(&self.data, job)
-                }) {
-                    self.publish_action_draft(nid(), job.asker.clone(), runner, draft, true)
-                } else {
-                    Err("当前对话不能生成执行器动作草稿；未执行".into())
-                };
-                let _ = reply.send(result);
             }
             LocalJobEvent::ExecutorTasks {
                 job_id,

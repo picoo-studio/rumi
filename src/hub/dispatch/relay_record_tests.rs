@@ -172,37 +172,6 @@ esac
     assert!(hub.jobs.is_empty());
     assert!(crate::ledger::task::list(&hub.data).is_empty());
 
-    std::fs::write(&permissions, r#"{"allow":["executor_action/bridge/send"]}"#).unwrap();
-    let job_id = active_chat(&mut hub);
-    hub.jobs.get_mut(&job_id).unwrap().submission_id = "chat-v1-test-epoch-draft".into();
-    let tool =
-        || super::mention::executor_action_tool(&hub.data, &job_id, &hub.local_job_tx).unwrap();
-    assert!(tool().is_none(), "ordinary chat requires executor opt-in");
-    let manifest = executor.join("executor.json");
-    let mut definition: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    definition["actions"]["send"]["in_chat"] = json!(true);
-    std::fs::write(&manifest, definition.to_string()).unwrap();
-    let tool = tool().unwrap();
-    let call = json!({"capability":"bridge/send", "arguments":{"text":"hello"}});
-    let (result, ()) = tokio::join!(tool.run(call.clone()), async {
-        hub.on_local_job_event(next_local_event(&mut rx).await);
-    });
-    assert!(result.unwrap().as_text().unwrap().contains("尚未执行"));
-    assert_eq!(std::fs::read(&calls).unwrap(), sent);
-    assert!(tool.run(call).await.is_err(), "only one draft per turn");
-    let code = hub.pending_executor_actions.keys().next().unwrap().clone();
-    hub.on_client(
-        "smc",
-        ClientMsg::ExecutorActionConfirm {
-            confirmation_id: code.clone(),
-        },
-    );
-    hub.on_local_job_event(next_local_event(&mut rx).await);
-    let actual = std::fs::read(&calls).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(actual.strip_prefix(sent.as_slice()).unwrap()).unwrap(),
-        json!({"phase":"commit", "confirmation_id":code, "draft":{"text":"hello","target":"resolved"}})
-    );
     server.abort();
     std::fs::remove_dir_all(&hub.data).unwrap();
 }

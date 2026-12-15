@@ -95,12 +95,6 @@ pub(super) enum LocalJobEvent {
         job_id: String,
         text: String,
     },
-    ExecutorActionDraft {
-        job_id: String,
-        runner: String,
-        draft: crate::agent::llm::RoomMentionRoute,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
-    },
     ExecutorTasks {
         job_id: String,
         channel: Option<String>,
