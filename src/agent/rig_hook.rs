@@ -231,6 +231,9 @@ impl AgentHook for ObservabilityHook {
 
                 let failed = event.outcome.is_err()
                     || event.tool_result().is_some_and(|result| result.is_error());
+                let parsed_args = serde_json::from_str::<Value>(args);
+                let parsed = parsed_args.as_ref();
+                let is_tree = name == "search" && parsed.is_ok_and(|args| args["tree"] == true);
                 let output = event.tool_result().map(|result| result.output());
                 let rendered = OnceLock::new();
                 let raw = || {
@@ -247,7 +250,7 @@ impl AgentHook for ObservabilityHook {
                 };
                 let created_id = if !failed
                     && super::tools::task::is_task_tool(name)
-                    && tool_arg_action(args).eq_ignore_ascii_case("create")
+                    && parsed.is_ok_and(|args| tool_arg_action(args).eq_ignore_ascii_case("create"))
                 {
                     super::tools::task::created_id(raw())
                 } else {
@@ -290,8 +293,8 @@ impl AgentHook for ObservabilityHook {
                             sanitize_log_text(raw()).trim(),
                             TOOL_FAILURE_LOG_MAX_CHARS
                         ));
-                        entry["arg_keys"] = json!(tool_arg_keys(args));
-                        let action = tool_arg_action(args);
+                        entry["arg_keys"] = json!(tool_arg_keys(parsed));
+                        let action = parsed.map(tool_arg_action).unwrap_or_default();
                         entry["sig"] = json!(crate::health::failure_sig(
                             &name,
                             &action,
@@ -305,14 +308,14 @@ impl AgentHook for ObservabilityHook {
                 }
 
                 let result = tool_event_result(failed, elapsed_ms);
-                let action = if name == "search"
-                    && serde_json::from_str::<Value>(args).is_ok_and(|args| args["tree"] == true)
-                {
+                let action = if is_tree {
                     "列出文件".into()
                 } else {
                     tool_action_name(&name)
                 };
-                let target = created_target.unwrap_or_else(|| tool_event_target(&name, args));
+                let target = created_target
+                    .or_else(|| parsed.ok().map(|args| tool_event_target(&name, args)))
+                    .unwrap_or_default();
                 self.emit(Ev::ToolEvent {
                     action: action.clone(),
                     target,
@@ -321,7 +324,9 @@ impl AgentHook for ObservabilityHook {
                 .await;
                 let mut rewritten = None;
                 if self.receipt_review && !failed && output.is_some() {
-                    if let Some(receipt) = review_receipt(name, args, raw) {
+                    if let Some(receipt) =
+                        parsed.ok().and_then(|args| review_receipt(name, args, raw))
+                    {
                         rewritten = Some(ToolOutput::text(
                             serde_json::to_string(&ReviewOutput {
                                 output: raw(),
@@ -442,7 +447,7 @@ struct ReviewOutput<'a> {
 
 fn review_receipt<'a>(
     name: &str,
-    args: &str,
+    args: &Value,
     output: impl FnOnce() -> &'a str,
 ) -> Option<ReviewReceipt> {
     let tool = match name {
@@ -450,7 +455,6 @@ fn review_receipt<'a>(
         "search" => ReviewTool::Search,
         _ => return None,
     };
-    let args: Value = serde_json::from_str(args).ok()?;
     if tool == ReviewTool::Search && args["tree"] == true {
         return None;
     }
@@ -663,8 +667,8 @@ fn format_thinking_body(raw: &str) -> String {
 const TOOL_FAILURE_LOG_MAX_CHARS: usize = 300;
 
 /// 工具入参的顶层字段名；不是 JSON 对象时标出类型，便于区分“参数缺失”和“JSON 坏了”。
-fn tool_arg_keys(args: &str) -> Vec<String> {
-    match serde_json::from_str::<Value>(args) {
+fn tool_arg_keys(args: Result<&Value, &serde_json::Error>) -> Vec<String> {
+    match args {
         Ok(Value::Object(map)) => map.keys().cloned().collect(),
         Ok(_) => vec!["<非对象>".into()],
         Err(_) => vec!["<不是合法 JSON>".into()],
@@ -672,22 +676,16 @@ fn tool_arg_keys(args: &str) -> Vec<String> {
 }
 
 /// 工具入参里的 action 字段（多动作工具的子命令），用于失败签名；没有则为空。
-fn tool_arg_action(args: &str) -> String {
-    serde_json::from_str::<Value>(args)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+fn tool_arg_action(args: &Value) -> String {
+    args.get("action")
+        .and_then(Value::as_str)
         .map(|action| clip_chars(action.trim(), 40))
         .unwrap_or_default()
 }
 
 /// 从工具入参 JSON 中提取脱敏后的短目标，写入任务事件标题以便追溯。
-pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args) else {
+pub(crate) fn tool_event_target(name: &str, args: &Value) -> String {
+    let Value::Object(map) = args else {
         return String::new();
     };
     let field = |keys: &[&str]| -> Option<String> {
@@ -793,11 +791,11 @@ mod tests {
 
     #[test]
     fn a_directory_tree_is_not_search_evidence_for_receipt_review() {
-        assert!(review_receipt("search", r#"{"tree":true}"#, || panic!(
+        assert!(review_receipt("search", &json!({"tree":true}), || panic!(
             "unused tree output"
         ))
         .is_none());
-        assert!(review_receipt("search", r#"{"pattern":"needle"}"#, || "No matches.").is_some());
+        assert!(review_receipt("search", &json!({"pattern":"needle"}), || "No matches.").is_some());
     }
 
     #[test]

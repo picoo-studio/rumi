@@ -895,7 +895,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
             });
             (
                 crate::agent::rig_hook::tool_action_name(name),
-                crate::agent::rig_hook::tool_event_target(name, &args.to_string()),
+                crate::agent::rig_hook::tool_event_target(name, &args),
             )
         }),
         name: safe_tool_name(&raw_name),
