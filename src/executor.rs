@@ -63,6 +63,8 @@ struct Manifest {
     process: Option<Process>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     session_commands: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    session_reply_prefix: String,
     local: bool,
     archived: bool,
     #[serde(flatten)]
@@ -199,6 +201,42 @@ pub(crate) fn require_task_executor(data: &Path, runner: &str) -> Result<(), Str
         return Err(format!("执行器 {id} 仅用于会话直达；未建卡或派单"));
     }
     Ok(())
+}
+
+pub(crate) fn session_reply_target(
+    data: &Path,
+    runner: Option<&str>,
+    message: &str,
+) -> Result<Option<(String, String)>, String> {
+    if !message.contains('_') {
+        return Ok(None);
+    }
+    let tokens = message.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+    let mut matched = None;
+    for (id, entry) in manifests(data)? {
+        let prefix = &entry.session_reply_prefix;
+        if entry.archived || runner.is_some_and(|runner| runner != id) || prefix.is_empty() {
+            continue;
+        }
+        if !prefix.ends_with('_')
+            || !prefix.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+            || !entry.session_commands.contains_key("send")
+        {
+            return Err(format!("执行器 {id} 的 session_reply_prefix 或 send 配置无效"));
+        }
+        for token in tokens.clone().filter(|token| {
+            token.strip_prefix(prefix).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|ch| ch.is_ascii_digit())
+            })
+        }) {
+            match &matched {
+                None => matched = Some((id.clone(), token.to_owned())),
+                Some((runner, target)) if runner == &id && target == token => {}
+                Some(_) => return Ok(None),
+            }
+        }
+    }
+    Ok(matched)
 }
 
 pub(crate) fn session_command(

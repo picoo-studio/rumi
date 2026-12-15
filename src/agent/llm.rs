@@ -607,6 +607,10 @@ fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
 }
 
 pub(crate) enum RoomMentionRoute {
+    Send {
+        session_id: String,
+        text: String,
+    },
     ActionResult {
         action: String,
         body: String,
@@ -626,6 +630,10 @@ pub(crate) enum RoomMentionRoute {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RoomMentionDecision {
+    Send {
+        session_id: String,
+        text: String,
+    },
     Reply {
         text: String,
     },
@@ -649,6 +657,9 @@ pub(crate) async fn resolve_room_mention(
     let system = crate::prompts::system::room_mention_prompt();
     let raw = session.complete(&system, prompt, images).await?;
     match crate::parse_model_report(&raw) {
+        Ok(RoomMentionDecision::Send { session_id, text }) => {
+            Ok(RoomMentionRoute::Send { session_id, text })
+        }
         Ok(RoomMentionDecision::Reply { text }) if !text.trim().is_empty() => {
             Ok(RoomMentionRoute::Reply {
                 text: text.trim().to_owned(),

@@ -61,11 +61,7 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
     }
 }
 
-#[tokio::test]
-async fn room_session_action_calls_only_the_existing_session_and_never_queues() {
-    let mut hub = scratch_inner("session-direct-action");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
+fn session_send_fixture(hub: &Inner) -> std::path::PathBuf {
     let executor = hub.data.join("executors/bridge");
     std::fs::create_dir_all(&executor).unwrap();
     let calls = hub.data.join("calls");
@@ -80,11 +76,21 @@ async fn room_session_action_calls_only_the_existing_session_and_never_queues() 
         json!({
             "id": "bridge",
             "adapter": "unused_task_adapter.py",
+            "session_reply_prefix": "SES_",
             "session_commands": {"send": ["/bin/sh", script, calls]},
         })
         .to_string(),
     )
     .unwrap();
+    calls
+}
+
+#[tokio::test]
+async fn room_session_action_calls_only_the_existing_session_and_never_queues() {
+    let mut hub = scratch_inner("session-direct-action");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let calls = session_send_fixture(&hub);
     let text = r#"@bridge /send {"session_id":"SES_123456","text":"test"}"#;
     let receive = |mut rx: tokio::sync::mpsc::UnboundedReceiver<LocalJobEvent>| async move {
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -138,6 +144,94 @@ async fn room_session_action_calls_only_the_existing_session_and_never_queues() 
     assert!(matches!(task, Err(message) if message.contains("仅用于会话直达")));
     assert!(hub.jobs.is_empty());
     assert!(crate::ledger::task::list(&hub.data).is_empty());
+}
+
+#[tokio::test]
+async fn natural_session_send_requires_the_current_target_and_literal_body() {
+    let mut hub = scratch_inner("natural-session-send");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let calls = session_send_fixture(&hub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (model_tx, mut model_rx) = mpsc::unbounded_channel();
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    std::fs::write(hub.data.join("rumi.key"), r#"{"llm":"synthetic"}"#).unwrap();
+    std::fs::write(
+        hub.data.join("llm.json"),
+        json!({"url":url,"enable_rig_loop":false,"model_routing":{"session":"session-model"}})
+            .to_string(),
+    )
+    .unwrap();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let model_tx = model_tx.clone();
+            async move {
+                let (reply, response) = tokio::sync::oneshot::channel::<String>();
+                model_tx.send((body, reply)).unwrap();
+                axum::Json(json!({
+                    "id":"completion","object":"chat.completion","created":1,"model":"session-model",
+                    "choices":[{"index":0,"finish_reason":"stop",
+                        "message":{"role":"assistant","content":response.await.unwrap()}}]
+                }))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let cases = [
+        ("smc", "给 SES_123456 发test", true, "SES_123456", "test", true),
+        ("smc", "给 SES_123456 发test", true, "SES_654321", "test", false),
+        ("smc", "给 SES_123456 发test", true, "SES_123456", "改写过", false),
+        ("smc", "给 SES_123456 发test", true, "SES_123456", "est", false),
+        ("guest", "@bridge 给 SES_123456 发test", false, "SES_123456", "test", false),
+        ("smc", "@bridge ↩ 其他人：给 SES_123456 发test\n只解释一下", false, "SES_123456", "test", false),
+        ("smc", "给 SES_123456 发cancelled", true, "SES_123456", "cancelled", true),
+    ];
+    for (i, (who, message, has_target, target, text, accepted)) in cases.into_iter().enumerate() {
+        let id = format!("chat-v1-test-epoch-natural-{i}");
+        hub.on_client(who, room_ask(&id, message));
+        hub.on_client(who, room_ask(&id, message));
+        let (request, reply) = tokio::time::timeout(std::time::Duration::from_secs(3), model_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let prompt: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(prompt["executor"], "bridge");
+        assert_eq!(prompt["reply_target"].as_str(), has_target.then_some("SES_123456"));
+        reply.send(json!({"kind":"send","session_id":target,"text":text}).to_string()).unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&event, LocalJobEvent::RoomMention { route, .. }
+            if matches!(route, Ok(crate::agent::llm::RoomMentionRoute::Send { .. })) == accepted));
+        let cancelled = text == "cancelled";
+        if cancelled {
+            hub.pending_room_mentions.remove(&id);
+        }
+        hub.on_local_job_event(event);
+        if accepted && !cancelled {
+            let receipt = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(&receipt, LocalJobEvent::RoomMention {
+                route: Ok(crate::agent::llm::RoomMentionRoute::ActionResult { .. }), ..
+            }));
+            hub.on_local_job_event(receipt);
+        }
+    }
+    assert!(model_rx.try_recv().is_err());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(calls).unwrap()).unwrap(),
+        json!({"session_id":"SES_123456","text":"test"})
+    );
+    assert!(hub.jobs.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    server.abort();
+    std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[test]

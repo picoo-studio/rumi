@@ -54,6 +54,8 @@ struct MentionPrompt<'a> {
     previous_exchange: Option<&'a Exchange>,
     read_tools: &'a MentionTools,
     read_tools_unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_target: Option<&'a str>,
     recent_room: &'a [Line],
     speaker: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +137,7 @@ async fn decide_room_mention(
     mention: &RoomMention,
     context: MentionContext,
     workspace_owner: bool,
+    reply_target: Option<&str>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)
@@ -159,13 +162,19 @@ async fn decide_room_mention(
     } else {
         (MentionTools::default(), true)
     };
+    let message = if reply_target.is_some() {
+        Cow::Owned(rumi_core::protocol::unquoted(&mention.text))
+    } else {
+        Cow::Borrowed(mention.text.as_str())
+    };
     let prompt = serde_json::to_string(&MentionPrompt {
         duty: duty.as_deref(),
         executor: &mention.runner,
-        message: &mention.text,
+        message: &message,
         previous_exchange: context.previous_exchange.as_ref(),
         read_tools: &tools,
         read_tools_unavailable: tools_unavailable,
+        reply_target,
         recent_room: &context.recent_room,
         speaker: &mention.asker,
         usage: usage.as_deref(),
@@ -197,8 +206,37 @@ async fn run_session_action(
         .ok_or("用法：@执行器 /动作 {JSON 参数}")?;
     let args: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(input.trim()).map_err(|_| "会话直达需要 JSON 对象参数")?;
-    let argv = crate::executor::session_command(data, &mention.runner, action)?;
-    let input = serde_json::to_vec(&args).map_err(|_| "无法编码会话直达参数")?;
+    execute_session_action(data, &mention.runner, action, &args).await
+}
+
+fn literal_reply_body(message: &str, session_id: &str, text: &str) -> bool {
+    let text_is_quoted = [("\"", "\""), ("“", "”"), ("「", "」"), ("`", "`")]
+        .iter()
+        .any(|(open, close)| message.contains(&format!("{open}{text}{close}")));
+    let message = message.trim();
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let at_edge = message
+        .strip_prefix(text)
+        .is_some_and(|after| !text.ends_with(word) || !after.starts_with(word))
+        || message
+            .strip_suffix(text)
+            .is_some_and(|before| !text.starts_with(word) || !before.ends_with(word));
+    !text.trim().is_empty()
+        && !text.contains(session_id)
+        && (at_edge || text_is_quoted)
+}
+
+async fn execute_session_action(
+    data: &Path,
+    runner: &str,
+    action: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Result<RoomMentionRoute, String> {
+    let argv = crate::executor::session_command(data, runner, action)?;
+    let input = serde_json::to_vec(args).map_err(|_| "无法编码会话直达参数")?;
+    if input.len() > 1024 * 1024 {
+        return Err("会话直达参数超过 1 MiB；未发送".into());
+    }
     let mut child = tokio::process::Command::new(&argv[0])
         .args(&argv[1..])
         .env_clear()
@@ -253,6 +291,7 @@ impl Inner {
         mention: RoomMention,
         context: MentionContext,
         explicit_action: bool,
+        reply_target: Option<String>,
     ) {
         let std::collections::hash_map::Entry::Vacant(pending) =
             self.pending_room_mentions.entry(mention.id.clone())
@@ -268,7 +307,31 @@ impl Inner {
             let route = if explicit_action {
                 run_session_action(&data, &mention, workspace_owner).await
             } else {
-                decide_room_mention(&data, &mention, context, workspace_owner).await
+                match decide_room_mention(
+                    &data,
+                    &mention,
+                    context,
+                    workspace_owner,
+                    reply_target.as_deref(),
+                )
+                .await
+                {
+                    Ok(RoomMentionRoute::Send { session_id, text })
+                        if workspace_owner
+                            && reply_target.as_deref() == Some(session_id.as_str())
+                            && literal_reply_body(
+                                &rumi_core::protocol::unquoted(&mention.text),
+                                &session_id,
+                                &text,
+                            ) =>
+                    {
+                        Ok(RoomMentionRoute::Send { session_id, text })
+                    }
+                    Ok(RoomMentionRoute::Send { .. }) => {
+                        Err("不能从当前原文确认唯一会话或发送正文；未发送".into())
+                    }
+                    route => route,
+                }
             };
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
@@ -292,6 +355,45 @@ impl Inner {
         {
             return;
         }
+        let route = match route {
+            Ok(RoomMentionRoute::Send { session_id, text }) => {
+                if self.is_workspace_owner(&mention.asker) {
+                    let decision_id = nid();
+                    self.pending_room_mentions
+                        .insert(mention.id.clone(), decision_id.clone());
+                    let data = self.data.clone();
+                    let tx = self.local_job_tx.clone();
+                    tokio::spawn(async move {
+                        let source = rumi_core::protocol::unquoted(&mention.text);
+                        let route = match crate::executor::session_reply_target(
+                            &data,
+                            Some(&mention.runner),
+                            &source,
+                        ) {
+                            Ok(Some((_, target))) if target == session_id => {
+                                let args = [
+                                    ("session_id".into(), serde_json::Value::String(session_id)),
+                                    ("text".into(), serde_json::Value::String(text)),
+                                ]
+                                .into_iter()
+                                .collect();
+                                execute_session_action(&data, &mention.runner, "send", &args).await
+                            }
+                            Ok(_) => Err("会话发送授权已变更；未发送".into()),
+                            Err(error) => Err(error),
+                        };
+                        let _ = tx.send(LocalJobEvent::RoomMention {
+                            decision_id,
+                            mention,
+                            route,
+                        });
+                    });
+                    return;
+                }
+                Err("会话发送仅接受工作区主人发出的原始消息；未发送".into())
+            }
+            route => route,
+        };
         self.pending_room_mentions.remove(&mention.id);
         let RoomMention {
             id,
@@ -301,6 +403,10 @@ impl Inner {
             images,
         } = mention;
         let (display, reflection, action_receipt) = match route {
+            Ok(RoomMentionRoute::Send { .. }) => {
+                self.room_mention_failed(&asker, &runner, id, "会话发送未执行".into());
+                return;
+            }
             Ok(RoomMentionRoute::ActionResult { action, body }) => (
                 room_result::for_query(&self.data, &format!("会话直达 `{action}` 回执："), &body),
                 None,

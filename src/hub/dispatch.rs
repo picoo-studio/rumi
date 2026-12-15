@@ -1358,6 +1358,42 @@ impl Inner {
                 let direct_request = (ask && group.is_none())
                     .then(|| mention::request_body(&text, address, raw.as_ref()))
                     .flatten();
+                let mut reply_target = None;
+                let mut reply_runner = None;
+                if ask
+                    && group.is_none()
+                    && legacy_replay.is_none()
+                    && id.starts_with("chat-v1-")
+                    && images.is_empty()
+                    && self.is_workspace_owner(&who)
+                {
+                    let body = direct_request.as_deref().unwrap_or(&text);
+                    let runner_hint = address.map(|(runner, _)| runner).or_else(|| {
+                        raw.as_deref()
+                            .filter(|runner| !rumi_core::protocol::is_rumi(runner))
+                    });
+                    if !body.starts_with('/') {
+                        match crate::executor::session_reply_target(
+                            &self.data,
+                            runner_hint,
+                            &rumi_core::protocol::unquoted(body),
+                        ) {
+                            Ok(Some((runner, target))) => {
+                                reply_runner = Some(runner);
+                                reply_target = Some(target);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                crate::log_err(&self.data, &error);
+                            }
+                        }
+                    }
+                }
+                let direct_request = direct_request.or_else(|| {
+                    reply_runner
+                        .as_ref()
+                        .map(|_| std::borrow::Cow::Borrowed(text.as_str()))
+                });
                 let (runner, fallback_reason) = if ask {
                     if let Some((targets, body)) = group {
                         if body.is_empty() && images.is_empty() {
@@ -1371,6 +1407,8 @@ impl Inner {
                             }
                         }
                         (RUMI.into(), None)
+                    } else if let Some(runner) = reply_runner {
+                        (runner, None)
                     } else if let Some((target, _)) = address {
                         match self.resolve_chat_mention_target(&who, target) {
                             Ok(runner) => (runner, None),
@@ -1499,6 +1537,7 @@ impl Inner {
                         },
                         context,
                         explicit_action,
+                        reply_target,
                     );
                 } else if ask {
                     let mut flags = AskFlags::task(None);
