@@ -704,3 +704,101 @@ fn room_mention_outcome(
         task_id: String::new(),
     }
 }
+
+#[cfg(test)]
+mod adapter_contract_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    /// 权威样例见 src/agent/fixtures/adapter-contract.json；适配器仓库同步互跑。
+    #[tokio::test]
+    async fn action_payloads_match_the_adapter_contract_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../agent/fixtures/adapter-contract.json"
+        ))
+        .unwrap();
+        let sample = &fixture["actions"];
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-adapter-action-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(dir.join("executors/bridge")).unwrap();
+        let script = dir.join("adapter.sh");
+        let capture = dir.join("capture.jsonl");
+        std::fs::write(
+            &script,
+            r#"set -eu
+request=$(/bin/cat)
+printf '%s\n' "$request" >> "$1"
+case "$request" in
+  *'"phase":"prepare"'*) printf '%s' "$2" ;;
+  *'"phase":"commit"'*) printf '%s' "$3" ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        let command: Vec<String> = vec![
+            "/bin/sh".into(),
+            script.display().to_string(),
+            capture.display().to_string(),
+            sample["prepare_receipt"].to_string(),
+            sample["commit_receipt"].to_string(),
+        ];
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "send".to_string(),
+            crate::executor::ExecutorAction {
+                description: "Send a message".into(),
+                command: command.clone(),
+            },
+        );
+        let arguments = sample["prepare_request"]["arguments"]
+            .as_object()
+            .unwrap()
+            .clone();
+        let route = prepare_action(&actions, "send".into(), arguments).await.unwrap();
+        let RoomMentionRoute::PreparedAction { draft, .. } = route else {
+            panic!("prepare 应返回私有草稿");
+        };
+        assert_eq!(
+            serde_json::Value::Object(draft.clone()),
+            sample["prepare_receipt"]["draft"]
+        );
+
+        std::fs::write(
+            dir.join("executors/bridge/executor.json"),
+            json!({"id":"bridge","actions":{"send":{"description":"Send a message","command":command}}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("permissions.json"),
+            r#"{"allow":["executor_action/bridge/send"]}"#,
+        )
+        .unwrap();
+        let code = sample["commit_request"]["confirmation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pending = PendingAction {
+            asker: "owner".into(),
+            runner: "bridge".into(),
+            action: "send".into(),
+            command,
+            draft,
+            expires: Instant::now() + Duration::from_secs(300),
+        };
+        let route = commit_action(&dir, code, pending).await.unwrap();
+        assert!(matches!(route, RoomMentionRoute::ActionResult { action, .. } if action == "send"));
+
+        let sent = std::fs::read_to_string(&capture).unwrap();
+        let mut lines = sent.lines();
+        let prepare: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let commit: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(prepare, sample["prepare_request"]);
+        assert_eq!(commit, sample["commit_request"]);
+        assert!(lines.next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -3761,6 +3761,47 @@ mod tests {
         assert_eq!(sql.label, "数据操作");
     }
 
+    #[test]
+    fn adapter_contract_fixture_locks_tool_events_and_session_options() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/adapter-contract.json")).unwrap();
+        for case in fixture["tool_events"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let data = case["event"].get("data");
+            let run = tool_run(data);
+            let expect = &case["expect"];
+            assert_eq!(run.custom, expect["custom"].as_bool().unwrap(), "{name}");
+            assert_eq!(run.label, expect["label"].as_str().unwrap(), "{name}");
+            assert_eq!(run.keyword.as_deref(), expect["keyword"].as_str(), "{name}");
+            assert_eq!(run.path.as_deref(), expect["path"].as_str(), "{name}");
+            assert_eq!(
+                tool_status(&run, None, tool_step(data)),
+                expect["status"].as_str().unwrap(),
+                "{name}"
+            );
+        }
+        let sample = &fixture["session_options"];
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-adapter-contract-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent-models.json"), sample["agent_models"].to_string()).unwrap();
+        let mut opts = Opts::for_test();
+        opts.kind = "workspace";
+        opts.allow_tools = true;
+        opts.session_options = Some(sample["session_options"].clone());
+        let params = worker_params("sid", &opts, Some(&dir), None).unwrap();
+        assert_eq!(params["model"], sample["expect_model"]);
+        assert_eq!(params["extra"], sample["expect_extra"]);
+        opts.session_options = None;
+        assert_eq!(
+            worker_params("sid", &opts, Some(&dir), None).unwrap()["model"],
+            sample["fallback_model"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn conversation_exposes_only_configured_headless_custom_tools() {
         let mut opts = Opts::for_test();

@@ -1,0 +1,99 @@
+{
+  "_comment": "rumi 执行器适配器契约权威样例。rumi-executor-python 等适配器仓库应同步本文件互跑：tool_events 是会话工具事件与内核渲染期望，session_options 是清单会话参数合并期望，actions 是 prepare/commit 的 stdin/stdout 形状。",
+  "tool_events": [
+    {
+      "name": "display_override",
+      "event": {
+        "type": "tool.execution_start",
+        "data": {
+          "toolName": "bash",
+          "arguments": {"command": "figma export --frame 12"},
+          "display": {"label": "Figma 导出", "keyword": "组件库", "path": "out/frame.png"}
+        }
+      },
+      "expect": {
+        "custom": true,
+        "label": "Figma 导出",
+        "keyword": "组件库",
+        "path": "out/frame.png",
+        "status": "bash：Figma 导出 组件库"
+      }
+    },
+    {
+      "name": "display_label_only",
+      "event": {
+        "type": "tool.execution_start",
+        "data": {"toolName": "calendar", "display": {"label": "日程查询"}}
+      },
+      "expect": {
+        "custom": true,
+        "label": "日程查询",
+        "keyword": null,
+        "path": null,
+        "status": "calendar：日程查询"
+      }
+    },
+    {
+      "name": "legacy_view_fallback",
+      "event": {
+        "type": "tool.execution_start",
+        "data": {"toolName": "view", "arguments": {"path": "src/main.rs"}}
+      },
+      "expect": {
+        "custom": false,
+        "label": "读取文件",
+        "keyword": "main.rs",
+        "path": null,
+        "status": "view：读取 main.rs"
+      }
+    },
+    {
+      "name": "chrome_command_generic",
+      "event": {
+        "type": "tool.execution_start",
+        "data": {
+          "toolName": "bash",
+          "arguments": {"command": "osascript -e 'tell application \"Google Chrome\" to execute javascript \"1\"'"}
+        }
+      },
+      "expect": {
+        "custom": false,
+        "label": "执行",
+        "keyword": null,
+        "path": null,
+        "status": "bash：执行 命令"
+      }
+    },
+    {
+      "name": "check_command",
+      "event": {
+        "type": "tool.execution_start",
+        "data": {"toolName": "bash", "arguments": {"command": "cargo test --locked"}}
+      },
+      "expect": {
+        "custom": false,
+        "label": "测试",
+        "keyword": "cargo test",
+        "path": null,
+        "status": "bash：测试 cargo test"
+      }
+    }
+  ],
+  "session_options": {
+    "agent_models": {"default": "pinned-model"},
+    "session_options": {"model": "vendor/model-x", "extra": {"a": 1}},
+    "expect_model": "vendor/model-x",
+    "expect_extra": {"a": 1},
+    "fallback_model": "pinned-model"
+  },
+  "actions": {
+    "prepare_request": {"phase": "prepare", "arguments": {"text": "hello"}},
+    "prepare_receipt": {"preview": {"text": "hello"}, "draft": {"text": "hello", "target": "resolved"}},
+    "commit_request": {
+      "phase": "commit",
+      "draft": {"text": "hello", "target": "resolved"},
+      "confirmation_id": "00000000-0000-0000-0000-000000000000"
+    },
+    "commit_receipt": {"message_id": "fixture"}
+  }
+}

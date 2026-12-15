@@ -35,6 +35,8 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 执行器会话的工具事件可携带结构化展示字段 `data.display`：`label` 是进度动作名（≤24 字符，仅限 ASCII 字母数字标点、常用汉字与空格，须通过工具事件回执校验），`keyword` 是目标词，`path` 是相对文件路径。内核原样渲染进度并把 `label` 写入工具回执，不再从命令文本推断产品语义（Chrome/osascript、sql+todos 特判已移除）；未提供 `display` 时沿用通用工具词表兜底。验收补验对内核词表外的合法动作按真实成功回执采信；已知非证据动作（修改、派发、调用等）仍排除。
 
+适配器契约的权威样例在 `src/agent/fixtures/adapter-contract.json`：工具事件与渲染期望、`session_options` 合并期望、actions 的 prepare/commit stdin/stdout 形状。内核测试直接消费该文件；rumi-executor-python 等适配器仓库应同步此文件互跑，契约变更先改样例再改两侧实现。
+
 带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 仍保留执行历史，并为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
 
 ### 恢复副本
