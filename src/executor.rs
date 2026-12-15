@@ -275,7 +275,7 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
         resolve_python_adapter(data, &entry)?;
     } else {
         return Err(format!(
-            "执行器 {id} 未配置本机运行方式；用 `!rumi executor config {id}` 查看配置。外部席位需另查在线状态"
+            "执行器 {id} 未配置本机运行方式；用 `rumi executor config {id}` 查看配置。外部席位需另查在线状态"
         ));
     }
     Ok(serde_json::json!({

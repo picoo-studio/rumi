@@ -62,6 +62,53 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
 }
 
 #[test]
+fn retired_session_commands_are_rejected_before_chat_or_job_creation() {
+    let mut hub = scratch_inner("retired-session-commands");
+    let sender = Outbox::new();
+    hub.clients.insert("smc".into(), sender.clone());
+    for (id, message) in [
+        (
+            "chat-v1-old-task",
+            room_ask("chat-v1-old-task", "!rumi task card-123"),
+        ),
+        (
+            "chat-v1-old-executor",
+            ClientMsg::Dm {
+                id: "chat-v1-old-executor".into(),
+                to: RUMI.into(),
+                text: "!rumi executor list".into(),
+                ask: true,
+            },
+        ),
+        (
+            "chat-v1-old-replace",
+            room_ask(
+                "chat-v1-old-replace",
+                "↩ smc：!rumi replace `file` `old` `new`",
+            ),
+        ),
+        (
+            "chat-v1-old-script",
+            room_ask("chat-v1-old-script", "@rumi !rumi run-read health"),
+        ),
+    ] {
+        hub.on_client("smc", message);
+        assert!(
+            sender.inner.lock().unwrap().q.iter().any(|item| {
+                matches!(serde_json::from_slice(&item.frame[4..]),
+                Ok(ServerMsg::ChatRejected { id: rejected, message })
+                if rejected == id && message.contains("会话命令已移除"))
+            }),
+            "{id}"
+        );
+        assert!(hub.find_line(id).is_none());
+    }
+    assert!(hub.jobs.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[test]
 fn room_mention_picker_lists_only_logical_executor_names() {
     let mut hub = scratch_inner("room-mention-picker");
     for name in ["smc", "llm", RUMI] {
@@ -881,172 +928,8 @@ async fn adapter_removed_after_enqueue_is_reported_without_running() {
 }
 
 #[tokio::test]
-#[cfg(unix)]
-async fn registered_copilot_headless_configuration_and_test_stay_in_owner_dm() {
-    use std::os::unix::fs::PermissionsExt;
-
-    const TEST: &str = "!rumi executor test copilot";
-    const PASTED: &str = "!rumi                 │  executor test copilot";
-    let mut hub = scratch_inner("copilot-headless-session");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    hub.scheduling = false;
-    let owner = Outbox::new();
-    hub.clients.insert("smc".into(), owner.clone());
-    hub.clients.insert("peer".into(), Outbox::new());
-    for (id, to, ask) in [
-        ("chat-v1-copilot-wrong-dm-target", "peer", true),
-        ("chat-v1-copilot-non-request-dm", RUMI, false),
-    ] {
-        hub.on_client(
-            "smc",
-            ClientMsg::Dm {
-                to: to.into(),
-                text: PASTED.into(),
-                ask,
-                id: id.into(),
-            },
-        );
-        assert!(hub.find_line(id).is_none());
-        assert!(owner.inner.lock().unwrap().q.iter().any(|item| matches!(
-            serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
-            Ok(ServerMsg::ChatRejected { id: rejected, message })
-                if rejected == id && message.contains("私信 Rumi")
-        )));
-    }
-    let dir = hub.data.join("executors/copilot");
-    let manifest = dir.join("executor.json");
-    let registered = r#"{"id":"copilot","description":"already registered"}"#;
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(&manifest, registered).unwrap();
-    let policy = hub.data.join(crate::config::CONFIG_FILE);
-    std::fs::write(
-        &policy,
-        r#"{"permissions":{"session":{"allow":["rumi_executor"]}}}"#,
-    )
-    .unwrap();
-    for (id, command) in [
-        ("copilot-test-policy-denied", TEST),
-        (
-            "copilot-configure-policy-denied",
-            r#"!rumi executor configure copilot {"kind":"headless","command":"copilot"}"#,
-        ),
-    ] {
-        hub.on_client("smc", room_ask(id, command));
-        let (phase, text) = direct_terminal(&mut hub, &mut rx).await;
-        assert_eq!(phase, Phase::Error);
-        assert!(
-            text.contains("工具未获授权: rumi_executor/configure"),
-            "{text}"
-        );
-    }
-
-    std::fs::write(
-        &policy,
-        r#"{"permissions":{"session":{"allow":["rumi_executor","rumi_executor/configure"]}}}"#,
-    )
-    .unwrap();
-    for (id, asker, text, expected) in [
-        ("copilot-guest", "guest", TEST, "工作空间主人"),
-        ("copilot-paste-guest", "guest", PASTED, "工作空间主人"),
-        ("copilot-format", "smc", "!rumi executor test", TEST),
-        ("copilot-unconfigured", "smc", TEST, "未配置本机运行方式"),
-        (
-            "copilot-argv-format",
-            "smc",
-            r#"!rumi executor configure copilot {"kind":"headless","command":"copilot --headless --stdio"}"#,
-            "command 格式错误",
-        ),
-    ] {
-        hub.on_client(asker, room_ask(id, text));
-        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
-        assert_eq!(phase, Phase::Error, "{text}: {reply}");
-        assert!(reply.contains(expected), "{text}: {reply}");
-    }
-    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), registered);
-    hub.on_client("smc", room_ask("copilot-help", "!rumi executor"));
-    let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Done);
-    assert!(reply.contains(TEST) && reply.contains("!rumi executor configure copilot"));
-
-    let bin = dir.join("copilot fixture");
-    let runtime = json!({"kind":"headless","command":bin,"inherit_mcp":false});
-    let configure = format!("!rumi executor configure copilot {runtime}");
-    for (id, text) in [
-        ("copilot-configure", configure.as_str()),
-        ("copilot-config", "!rumi executor config copilot"),
-    ] {
-        hub.on_client(
-            "smc",
-            ClientMsg::Dm {
-                to: RUMI.into(),
-                text: text.into(),
-                ask: true,
-                id: id.into(),
-            },
-        );
-        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
-        assert_eq!(phase, Phase::Done, "{reply}");
-        let receipt: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(receipt["runtime"], runtime);
-        assert_eq!(receipt["identity"]["description"], "already registered");
-        assert_eq!(receipt["identity"]["backend"], "headless");
-    }
-    std::fs::write(&bin, "not a runnable program").unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o600)).unwrap();
-    hub.on_client("smc", room_ask("copilot-unavailable", TEST));
-    let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Error);
-    assert!(reply.contains("headless 命令不可用"), "{reply}");
-
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for (id, text) in [("copilot-test", TEST), ("copilot-test-paste", PASTED)] {
-        hub.on_client("smc", room_ask(id, text));
-        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
-        assert_eq!(phase, Phase::Done, "{reply}");
-        let receipt: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(receipt["check"], "configuration");
-        assert_eq!(receipt["executed"], false);
-        assert_eq!(
-            receipt["transport_argv"],
-            json!([bin, "--headless", "--stdio"])
-        );
-    }
-    assert!(hub.room.is_empty(), "executor commands are private");
-    let tagged_phases = |person: &str| {
-        hub.clients[person]
-            .inner
-            .lock()
-            .unwrap()
-            .q
-            .iter()
-            .filter_map(|item| {
-                let (scope, tag, phase) = match serde_json::from_slice(&item.frame[4..]).ok()? {
-                    ServerMsg::Msg { scope, tag, .. } => (scope, tag, None),
-                    ServerMsg::Prog {
-                        scope, tag, phase, ..
-                    } => (scope, tag, Some(phase)),
-                    _ => return None,
-                };
-                (tag == rumi_core::protocol::TAG_EXECUTOR_SESSION).then(|| {
-                    assert_eq!(scope, Scope::Dm);
-                    phase
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    let owner_phases = tagged_phases("smc");
-    for phase in [None, Some(Phase::Done), Some(Phase::Error)] {
-        assert!(owner_phases.contains(&phase), "{owner_phases:?}");
-    }
-    assert!(tagged_phases("peer").is_empty());
-    assert!(hub.jobs.is_empty());
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
-    std::fs::remove_dir_all(&hub.data).unwrap();
-}
-
-#[tokio::test]
-async fn executor_process_session_lifecycle_uses_task_receipts() {
+async fn executor_process_cli_lifecycle_uses_task_receipts() {
+    use crate::agent::tools::executor::{owner_session, session_args};
     use crate::agent::tools::task::TaskToolRequest;
 
     let mut hub = scratch_inner("executor-process-session");
@@ -1066,60 +949,39 @@ async fn executor_process_session_lifecycle_uses_task_receipts() {
     )
     .unwrap();
     hub.scheduling = false;
-    let restore = "!rumi executor restore dws";
-    hub.on_client("smc", room_ask("restore-denied", restore));
-    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Error);
+    let data = hub.data.clone();
+    let command = |input: &str| owner_session(&data, session_args(input).unwrap(), "smc");
+    let restore = "restore dws";
+    let error = command(restore).await.unwrap_err();
     assert!(error.contains("rumi_executor/configure"), "{error}");
     std::fs::write(
         &policy,
         r#"{"permissions":{"session":{"allow":["rumi_task","rumi_executor","rumi_executor/configure"]},"task":{"allow":[]}}}"#,
     )
     .unwrap();
-    hub.on_client("guest", room_ask("restore-guest", restore));
-    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Error);
-    assert!(error.contains("工作空间主人"), "{error}");
-    hub.on_client("smc", room_ask("test-archived", "!rumi executor test dws"));
-    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Error);
+    let error = command("test dws").await.unwrap_err();
     assert!(error.contains("已归档"), "{error}");
-    for (id, command, expected) in [
+    for (input, expected) in [
+        ("files dws", json!({"entries":{"executor.json":"file"}})),
+        ("config dws", json!({"runtime":{"kind":"external"}})),
         (
-            "executor-files",
-            "!rumi executor files dws",
-            json!({"entries":{"executor.json":"file"}}),
-        ),
-        (
-            "executor-config-before",
-            "!rumi executor config dws",
-            json!({"runtime":{"kind":"external"}}),
-        ),
-        (
-            "executor-restore",
             restore,
             json!({"id":"dws","archived":false,"description":"原有执行器"}),
         ),
         (
-            "executor-configure",
-            r#"!rumi executor configure dws {"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#,
+            r#"configure dws {"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#,
             json!({"runtime":{"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}}),
         ),
         (
-            "executor-test",
-            "!rumi executor test dws",
+            "test dws",
             json!({"check":"probe","executed":true,"result":"ready"}),
         ),
     ] {
-        hub.on_client("smc", room_ask(id, command));
-        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
-        assert_eq!(phase, Phase::Done, "{command}: {reply}");
-        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let reply = command(input).await.unwrap();
         for (key, value) in expected.as_object().unwrap() {
-            assert_eq!(&reply[key], value, "{command}: {reply}");
+            assert_eq!(&reply[key], value, "{input}: {reply}");
         }
     }
-    assert!(hub.room.is_empty(), "executor commands are private");
     let request = |text: &str| TaskToolRequest::Create {
         text: text.into(),
         runner: "dws".into(),
@@ -1834,115 +1696,6 @@ async fn direct_terminal_with_timeout(
     .expect("direct action returned without a model")
 }
 
-#[tokio::test]
-async fn direct_session_actions_return_from_the_hub_without_creating_a_card() {
-    use crate::ledger::task::{self, TaskRecord, TaskSource};
-
-    let mut inner = scratch_inner("direct-session-reads");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = tx;
-    let task_id = rumi_core::protocol::nid();
-    task::save(
-        &inner.data,
-        &TaskRecord {
-            id: task_id.clone(),
-            title: "只给发起人看".into(),
-            goal: "g".repeat(1300),
-            acceptance: vec!["a".repeat(6000)],
-            result: format!("已核对当前配置，等人工确认\n{}", "其他记录".repeat(512)),
-            scope: "dm".into(),
-            source: TaskSource {
-                from: "smc".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let lookup = format!("!rumi task {task_id}");
-    for (scope, asker, text, expected, phase) in [
-        (
-            Scope::Dm,
-            "smc",
-            lookup.as_str(),
-            "已核对当前配置，等人工确认",
-            Phase::Done,
-        ),
-        (
-            Scope::Dm,
-            "smc",
-            lookup.as_str(),
-            "只给发起人看",
-            Phase::Done,
-        ),
-        (
-            Scope::Dm,
-            "other",
-            lookup.as_str(),
-            "无权读取",
-            Phase::Error,
-        ),
-        (
-            Scope::Room,
-            "smc",
-            lookup.as_str(),
-            "无权读取",
-            Phase::Error,
-        ),
-        (
-            Scope::Dm,
-            "other",
-            "!rumi replace `README.md` `原文` `新文`",
-            "只接受有编辑授权的私信",
-            Phase::Error,
-        ),
-    ] {
-        let id = inner
-            .assign_checked(
-                RUMI,
-                scope,
-                asker,
-                (scope == Scope::Dm).then(|| RUMI.into()),
-                text.into(),
-                AskFlags {
-                    chat: true,
-                    ..AskFlags::task(None)
-                },
-            )
-            .unwrap();
-        inner.launch(&id);
-        let terminal = direct_terminal(&mut inner, &mut rx).await;
-        assert_eq!(terminal.0, phase);
-        assert!(terminal.1.contains(expected), "{}", terminal.1);
-        assert!(inner.jobs.is_empty());
-        assert!(task::owner(&inner.data, &id).is_none());
-        assert!(task::load(&inner.data, &id).is_none());
-    }
-    std::fs::write(
-        inner.data.join(crate::config::CONFIG_FILE),
-        r#"{"permissions":{"session":{"allow":["rumi_executor"]}}}"#,
-    )
-    .unwrap();
-    let id = inner
-        .assign_checked(
-            RUMI,
-            Scope::Dm,
-            "smc",
-            Some(RUMI.into()),
-            lookup,
-            AskFlags {
-                chat: true,
-                ..AskFlags::task(None)
-            },
-        )
-        .unwrap();
-    inner.launch(&id);
-    let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
-    assert_eq!(phase, Phase::Error);
-    assert!(text.contains("工具未获授权: rumi_task"), "{text}");
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
 #[test]
 fn natural_progress_never_changes_the_explicit_task_lane() {
     use crate::ledger::task::{self, TaskRecord, TaskSource};
@@ -1984,193 +1737,6 @@ fn natural_progress_never_changes_the_explicit_task_lane() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn script_lookup_runs_without_agent_or_card_only_in_owner_dm() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut inner = scratch_inner("direct-script-reads");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = tx;
-    let scripts = inner.data.join("runtime/integrations/read");
-    std::fs::create_dir_all(&scripts).unwrap();
-    let script = scripts.join("health");
-    let payload = r#"{"kind":"guard","reason":"adapter ready"}"#;
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", json!({"text": payload})),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let legacy = inner.data.join("integrations/read");
-    std::fs::create_dir_all(&legacy).unwrap();
-    std::fs::copy(&script, legacy.join("old-health")).unwrap();
-
-    for (scope, asker, suffix, expected, phase) in [
-        (Scope::Dm, "smc", "health", payload, Phase::Done),
-        (Scope::Dm, "smc", "old-health", payload, Phase::Done),
-        (Scope::Room, "smc", "health", "主人在私信", Phase::Error),
-        (Scope::Dm, "other", "health", "主人在私信", Phase::Error),
-        (Scope::Dm, "smc", "missing", "未安装", Phase::Error),
-        (Scope::Dm, "smc", "../health", "用法", Phase::Error),
-        (Scope::Dm, "smc", "health\n继续", "用法", Phase::Error),
-    ] {
-        let id = inner
-            .assign_checked(
-                RUMI,
-                scope,
-                asker,
-                (scope == Scope::Dm).then(|| RUMI.into()),
-                format!("!rumi run-read {suffix}"),
-                AskFlags {
-                    chat: true,
-                    ..AskFlags::task(None)
-                },
-            )
-            .unwrap();
-        inner.launch(&id);
-        let (actual_phase, text) = direct_terminal(&mut inner, &mut rx).await;
-        assert_eq!(actual_phase, phase, "{text}");
-        assert!(text.contains(expected), "{text}");
-        assert!(inner.jobs.is_empty());
-        if phase == Phase::Done {
-            let rows = crate::ledger::query(
-                &inner.data,
-                &crate::ledger::JobQuery {
-                    id: Some(id),
-                    limit: 1,
-                },
-            );
-            assert_eq!(rows[0].phase, "done");
-            assert_eq!(rows[0].result, payload);
-        }
-        assert!(crate::ledger::task::list(&inner.data).is_empty());
-    }
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
-async fn direct_reads_do_not_wait_for_a_model_turn_in_the_same_session() {
-    use crate::ledger::task::{self, TaskRecord};
-
-    let mut inner = scratch_inner("direct-read-no-model-wait");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = tx;
-    let model_id = active_chat(&mut inner);
-    let task_id = rumi_core::protocol::nid();
-    task::save(
-        &inner.data,
-        &TaskRecord {
-            id: task_id.clone(),
-            scope: "room".into(),
-            title: "立即可查".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let direct = |inner: &mut Inner, text| {
-        inner
-            .assign_checked(
-                RUMI,
-                Scope::Room,
-                "smc",
-                inner.jobs[&model_id].to.clone(),
-                text,
-                AskFlags {
-                    chat: true,
-                    ..AskFlags::task(None)
-                },
-            )
-            .unwrap()
-    };
-    let read_id = direct(&mut inner, format!("!rumi task {task_id}"));
-    assert!(matches!(
-        inner.job_request(&read_id).unwrap(),
-        Some((host, None)) if host == HUB_CHAT_HOST
-    ));
-    let limits = inner.data.join(crate::limits::CONFIG_FILE);
-    std::fs::write(&limits, r#"{"session":1}"#).unwrap();
-    assert!(inner
-        .waiting_reason(&inner.jobs[&read_id])
-        .unwrap()
-        .contains("对话槽位 1/1"));
-    std::fs::remove_file(limits).unwrap();
-    assert_eq!(inner.waiting_reason(&inner.jobs[&read_id]), None);
-    inner.launch(&read_id);
-    let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
-    assert_eq!(phase, Phase::Done);
-    assert!(text.contains("立即可查"), "{text}");
-    assert!(inner.jobs[&model_id].life == Life::Inflight);
-    let write_id = direct(&mut inner, "!rumi replace `test` `old` `new`".into());
-    assert!(inner
-        .waiting_reason(&inner.jobs[&write_id])
-        .unwrap()
-        .contains("等待同一会话"));
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
-async fn direct_read_with_a_free_slot_skips_background_queue_maintenance() {
-    let mut inner = scratch_inner("direct-read-no-background-maintenance");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = tx;
-    let card = create(&mut inner, "暂停中的后台任务", None);
-    let card_id = card["task_id"].as_str().unwrap();
-    inner.jobs.get_mut(card_id).unwrap().held = true;
-    let status_before = inner.jobs[card_id].status.clone();
-    inner.scheduling = false;
-
-    inner.on_client(
-        "smc",
-        room_ask("direct-read", &format!("!rumi task {card_id}")),
-    );
-
-    assert_eq!(inner.jobs[card_id].status, status_before);
-    let (phase, _) = direct_terminal(&mut inner, &mut rx).await;
-    assert_eq!(phase, Phase::Done);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
-async fn direct_reads_keep_running_when_the_unrelated_task_queue_cannot_be_saved() {
-    let mut inner = scratch_inner("direct-read-without-queue-write");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = tx;
-    let card = create(&mut inner, "只读样本", None);
-    let card_id = card["task_id"].as_str().unwrap();
-    inner.jobs.get_mut(card_id).unwrap().held = true;
-    std::fs::create_dir(inner.data.join("log/queue.json.tmp")).unwrap();
-    std::fs::write(
-        inner.data.join(crate::limits::CONFIG_FILE),
-        r#"{"session":1}"#,
-    )
-    .unwrap();
-    inner.scheduling = false;
-
-    for (id, text) in [
-        ("read-first", format!("!rumi task {card_id}")),
-        ("read-second", format!(" !rumi task {card_id}")),
-    ] {
-        inner.on_client("smc", room_ask(id, &text));
-    }
-    let reads: Vec<_> = inner.jobs.values().filter(|job| job.chat).collect();
-    assert_eq!(reads.len(), 2);
-    assert!(matches!(
-        (reads[0].life, reads[1].life),
-        (Life::Inflight, Life::Queued) | (Life::Queued, Life::Inflight)
-    ));
-    inner.jobs.get_mut(card_id).unwrap().held = false;
-    assert!(inner.eligible(&inner.jobs[card_id]));
-    for _ in 0..2 {
-        let (phase, text) = direct_terminal(&mut inner, &mut rx).await;
-        assert_eq!(phase, Phase::Done);
-        assert!(text.contains("只读样本"), "{text}");
-    }
-    assert!(inner.jobs[card_id].life == Life::Queued);
-    assert!(inner.save_queue().is_err());
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
 #[tokio::test]
 async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
     let mut inner = scratch_inner("cardless-without-queue-write");
@@ -2195,40 +1761,6 @@ async fn cardless_turn_starts_and_settles_despite_task_queue_write_failure() {
     }));
     assert_eq!(crate::ledger::task::list(&inner.data).len(), 1);
     assert!(inner.jobs[card_id].life == Life::Queued);
-    std::fs::remove_dir_all(&inner.data).unwrap();
-}
-
-#[tokio::test]
-async fn older_direct_read_does_not_block_or_capture_chat_followups() {
-    let mut inner = scratch_inner("direct-read-not-chat-host");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = tx;
-    inner.on_client(
-        "smc",
-        room_ask(
-            "read-start",
-            &format!("!rumi task {}", rumi_core::protocol::nid()),
-        ),
-    );
-    let read_id = inner.jobs.keys().next().unwrap().clone();
-    inner.launch(&read_id);
-    assert!(inner.jobs[&read_id].life == Life::Inflight);
-
-    inner.on_client("smc", room_ask("model-start", "整理会话里的资料"));
-    let model_id = inner
-        .jobs
-        .keys()
-        .find(|id| **id != read_id)
-        .unwrap()
-        .clone();
-    assert_eq!(inner.waiting_reason(&inner.jobs[&model_id]), None);
-    inner.jobs.get_mut(&model_id).unwrap().life = Life::Inflight;
-    inner.on_client("smc", room_ask("model-followup", "也把背景补上"));
-
-    assert_eq!(inner.jobs.len(), 2);
-    assert!(inner.followups.contains_key(&model_id));
-    assert!(!inner.followups.contains_key(&read_id));
-    direct_terminal(&mut inner, &mut rx).await;
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -2335,7 +1867,6 @@ fn natural_approval_and_followup_stay_in_chat_with_the_preceding_choice() {
         let id = inner.jobs.keys().next().unwrap().clone();
         let next = inner.jobs.remove(&id).unwrap();
         assert!(next.chat && !next.task && !next.managed, "{text}");
-        assert!(!super::super::jobs::is_direct_session_read(&next), "{text}");
         let turns = crate::agent::rig_memory::load_turns(
             &inner.data.join("hist.json"),
             "room",

@@ -330,18 +330,7 @@ compact_at_tokens 1000000 · timeout_ms 120000
 
 `session` 用于聊天和前台对话，`background` 用于任务、续跑和后台派发。模型名须是同一网关提供的模型或模型组；没配的 lane 沿用顶层 `model`。选模型不加请求，不换执行器，也不在失败后自动换模型。两条 lane 共用网关连接和上下文预算，预算按所选模型中较小的窗口配置。轮次日志的 `model_route` 记录 lane 和发给网关的模型名。
 
-普通问话由 Rumi 结合会话理解，不根据措辞或单独一个卡号走固定路由。要跳过模型，可在 Rumi 会话明确发送 `!rumi task <卡号>`。这些命令使用现有会话权限，不建卡；失败直接报错。
-
-有 Hub 编辑授权的用户可私信 Rumi：``!rumi replace `docs/example.md` `原文` `新文` ``。会话策略必须允许 `edit`，Hub 必须从目标 Git 工作区根目录启动。只替换已有普通文件中唯一匹配的单行文本，不经模型、不建卡；隐藏路径、软链接和 Rumi 数据目录不能编辑。失败直接返回原因，不自动派单。提交、推送、命令和外部写入不走这条路径。
-
-**接入只读脚本（macOS/Linux）**：把以下示例保存为 Hub 数据目录中的 `runtime/integrations/read/health`，设为可执行（`chmod +x`）。旧 `integrations/read/` 仍可读取。工作空间主人在 Rumi 私信发 `!rumi run-read health` 即可；不重启、不建卡、不调用模型。
-
-```sh
-#!/bin/sh
-printf '%s\n' '{"text":"服务正常"}'
-```
-
-脚本不接收聊天内容、参数或 stdin；stdout 只返回一个含非空 `text` 的 JSON 对象，最多 16 KiB、限时 5 秒。沿用 `rumi_executor` 会话白名单。脚本由 Hub 用户执行，不是沙箱，只安装可信且确实只读的脚本；目前不支持接单或写操作。
+普通问话由 Rumi 结合会话理解，不根据措辞或单独一个卡号走固定路由。旧 `!rumi` 会话命令已移除，不会转给模型执行。
 
 旧配置 `model_routing.classifier_shadow` 已停用，可以删掉。
 
@@ -514,7 +503,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 外部执行器由 `{data}/executors/<id>/executor.json` 登记。选择 Python 后端时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。headless 命令和已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以 Hub 的本机账户权限运行。
 
-业务查询直接在会话里说，依照外部 MCP 发布的工具和回执，不需要执行器命令。维护任务执行身份时，`rumi_executor` 的 `create`、`update`、`archive` 仍需 `rumi_executor/manage`。维护本机任务运行配置用 `rumi executor --help`；原有主人私信命令作为兼容入口保留，不参与业务路由。
+业务查询直接在会话里说，依照外部 MCP 发布的工具和回执，不需要执行器命令。维护任务执行身份时，`rumi_executor` 的 `create`、`update`、`archive` 仍需 `rumi_executor/manage`。维护本机任务运行配置用 `rumi executor --help`。
 
 任务运行方式的兼容配置和探测口径见[维护手册](MAINTENANCE.md#任务运行方式)。
 

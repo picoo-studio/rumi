@@ -969,6 +969,21 @@ impl Inner {
             }
         }
         let who = self.person_of(name);
+        match &msg {
+            ClientMsg::Ask { text, id, .. }
+            | ClientMsg::Say { text, id, .. }
+            | ClientMsg::Dm { text, id, .. }
+                if super::session_route::retired_command(text) =>
+            {
+                self.reject_chat(
+                    name,
+                    &accept_line_id(id),
+                    super::session_route::RETIRED_COMMAND.into(),
+                );
+                return name.to_string();
+            }
+            _ => {}
+        }
         let (msg, images) = match msg {
             ClientMsg::Ask {
                 text,
@@ -977,9 +992,7 @@ impl Inner {
                 images,
                 id,
             } => {
-                let error = if super::session_route::is_executor_command(&text) {
-                    Some("执行器管理命令只接受纯文本".to_string())
-                } else if images.is_empty() {
+                let error = if images.is_empty() {
                     Some("没有图片".to_string())
                 } else if to.is_some() && runner.is_some() {
                     Some("私信图片不能指定其他执行者".to_string())
@@ -1011,27 +1024,6 @@ impl Inner {
                     }
                 };
                 (msg, images)
-            }
-            ClientMsg::Say { text, ask, id, .. }
-                if super::session_route::is_executor_command(&text) =>
-            {
-                if !ask {
-                    self.reject_chat(
-                        name,
-                        &accept_line_id(&id),
-                        "请以会话请求发送执行器命令".into(),
-                    );
-                    return name.to_string();
-                }
-                (
-                    ClientMsg::Dm {
-                        to: RUMI.into(),
-                        text,
-                        ask: true,
-                        id,
-                    },
-                    Vec::new(),
-                )
             }
             msg => (msg, Vec::new()),
         };
@@ -1348,7 +1340,7 @@ impl Inner {
                 runner,
                 id,
             } => {
-                let legacy_replay = super::session_route::replayable_text(&text);
+                let legacy_replay = rumi_core::protocol::replayed_text(&text);
                 let text = legacy_replay.unwrap_or(&text).to_string();
                 let id = accept_line_id(&id);
                 if text.trim().is_empty() {
@@ -1400,8 +1392,6 @@ impl Inner {
                                 return name.to_string();
                             }
                         }
-                    } else if images.is_empty() && super::session_route::direct(&text).is_some() {
-                        (RUMI.into(), None)
                     } else {
                         match self.resolve_unqualified_room_runner(name, &text, &[], false) {
                             Ok(resolved) => resolved,
@@ -1523,16 +1513,11 @@ impl Inner {
             }
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
-                let legacy_replay = super::session_route::replayable_text(&text);
+                let legacy_replay = rumi_core::protocol::replayed_text(&text);
                 let text = legacy_replay.unwrap_or(&text).to_string();
                 let id = accept_line_id(&id);
                 if to.is_empty() || text.trim().is_empty() {
                     self.reject_chat(name, &id, "用法 /dm 名字 内容".into());
-                    return name.to_string();
-                }
-                let local_executor = super::session_route::is_executor_command(&text);
-                if local_executor && (to != RUMI || !ask || !images.is_empty()) {
-                    self.reject_chat(name, &id, "请将执行器命令作为会话请求私信 Rumi".into());
                     return name.to_string();
                 }
                 if self.replay_line(name, &who, &id, Scope::Dm, Some(&to)) {
@@ -1542,18 +1527,13 @@ impl Inner {
                     self.reject_chat(name, &id, "不能私信自己".into());
                     return name.to_string();
                 }
-                if !local_executor && !self.live(&to) {
+                if !self.live(&to) {
                     self.reject_chat(name, &id, format!("{to} 不在线"));
                     return name.to_string();
                 }
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
-                let tag = if local_executor {
-                    rumi_core::protocol::TAG_EXECUTOR_SESSION
-                } else {
-                    self.source_tag(&who)
-                }
-                .to_string();
+                let tag = self.source_tag(&who).to_string();
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,
@@ -1704,6 +1684,9 @@ impl Inner {
         let origin = crate::ledger::root(&rows, id).ok_or("重连任务链缺失")?;
         if origin.from != who || source.kind == "managed_task" || source.kind == "review" {
             return Err("不能重放他人任务或独立任务".into());
+        }
+        if super::session_route::retired_command(&origin.task) {
+            return Err(super::session_route::RETIRED_COMMAND.into());
         }
         if let Some(live) = self.jobs.values().find(|job| {
             crate::ledger::root(&rows, &job.id).is_some_and(|root| root.id == origin.id)

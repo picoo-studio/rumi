@@ -280,44 +280,6 @@ fn interactive_turn(job: &Job) -> Option<rumi_core::protocol::TurnStats> {
     job.turn
 }
 
-fn direct_session_operation(job: &Job) -> Option<super::session_route::Direct<'_>> {
-    if job.runner == RUMI
-        && job.chat
-        && !job.background()
-        && !job.task
-        && !job.managed
-        && !job.cron
-        && job.parent.is_empty()
-        && job.watch.is_none()
-        && job.images.is_empty()
-        && job.receipt_review.is_none()
-    {
-        return super::session_route::direct(&job.text);
-    }
-    None
-}
-
-fn executor_session_tag(job: &Job) -> &'static str {
-    if job.scope == Scope::Dm
-        && matches!(
-            direct_session_operation(job),
-            Some(super::session_route::Direct::Executor(_))
-        )
-    {
-        rumi_core::protocol::TAG_EXECUTOR_SESSION
-    } else {
-        ""
-    }
-}
-
-pub(super) fn is_direct_session_read(job: &Job) -> bool {
-    direct_session_operation(job).is_some_and(|operation| !operation.is_write())
-}
-
-pub(super) fn is_transient_direct_read(data: &Path, job: &Job) -> bool {
-    is_direct_session_read(job) && interactive(data, job)
-}
-
 pub(super) enum LaunchResult {
     Handled,
     Blocked,
@@ -925,7 +887,7 @@ impl Inner {
             ts: now_ms(),
             gateway_diag: None,
             details: None,
-            tag: executor_session_tag(job).into(),
+            tag: String::new(),
             task_id: String::new(),
         }
     }
@@ -967,14 +929,9 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
-        let operation = direct_session_operation(job);
-        let direct = operation.is_some();
-        let update_at = (!direct && review.is_none() && !job.cron && interactive(&self.data, job))
+        let workspace_owner = self.is_workspace_owner(&asker);
+        let update_at = (review.is_none() && !job.cron && interactive(&self.data, job))
             .then(|| tokio::time::Instant::now() + SESSION_UPDATE_DELAY);
-        let grants = super::session_route::Grants {
-            can_edit: self.edit_granted(&asker, &runner),
-            workspace_owner: self.is_workspace_owner(&asker),
-        };
         let executor_task_lookup: crate::agent::tools::task_read::TaskLookup = {
             let event_tx = event_tx.clone();
             let job_id = id.clone();
@@ -996,7 +953,6 @@ impl Inner {
                 })
             })
         };
-        let request_text = job.text.clone();
         let session_key = if review.is_some() {
             format!("bg-receipt-review-{id}")
         } else {
@@ -1004,64 +960,6 @@ impl Inner {
         };
         let data = self.data.clone();
         tokio::spawn(async move {
-            if let Some(route) = super::session_route::direct(&request_text).filter(|_| direct) {
-                use crate::agent::llm::Ev;
-                let started = std::time::Instant::now();
-                let rec = crate::agent::archive::open_turn(&data, &id, &asker, &request_text);
-                let operation = route.operation();
-                let workspace = crate::agent::llm::cwd();
-                let (route_kind, action, failure) = match route {
-                    super::session_route::Direct::Replace(_) => {
-                        ("direct_write", "替换文件", "替换失败")
-                    }
-                    super::session_route::Direct::Executor(_) => {
-                        ("direct_write", "管理执行器", "执行器操作失败")
-                    }
-                    _ => ("direct_read", "查询执行器", "只读查询失败"),
-                };
-                if let Some(rec) = &rec {
-                    rec.section("session-route", &format!("{route_kind}:{operation}"));
-                }
-                let (phase, text) = tokio::select! {
-                    biased;
-                    _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                        (Phase::Error, STOPPED.into())
-                    }
-                    result = route.run(&data, scope, &asker, Some(executor_task_lookup), grants, &workspace) => match result {
-                        Ok(text) => (Phase::Done, text),
-                        Err(error) => (Phase::Error, format!("{failure}：{error}")),
-                    }
-                };
-                let elapsed_ms = started.elapsed().as_millis() as u64;
-                if let Some(rec) = &rec {
-                    rec.section("answer", &text);
-                }
-                for ev in [
-                    Ev::TurnStats(rumi_core::protocol::TurnStats {
-                        tool_calls: 1,
-                        elapsed_ms,
-                    }),
-                    Ev::ToolEvent {
-                        action: action.into(),
-                        target: operation.into(),
-                        result: crate::agent::rig_hook::tool_event_result(
-                            phase == Phase::Error,
-                            elapsed_ms,
-                        ),
-                    },
-                ] {
-                    if let Some(event) = local_chat_event(&id, ev) {
-                        let _ = event_tx.send(event);
-                    }
-                }
-                let _ = event_tx.send(LocalJobEvent::Prog {
-                    job_id: id,
-                    phase,
-                    text,
-                    gateway_diag: None,
-                });
-                return;
-            }
             let text = if let Some(review) = &review {
                 use crate::security::perm::{self, Lane, PermissionPolicy};
 
@@ -1167,7 +1065,7 @@ impl Inner {
                 },
                 allow_tools: true,
                 mcp_config: None,
-                session_mcp_data: grants.workspace_owner.then(|| data.clone()),
+                session_mcp_data: workspace_owner.then(|| data.clone()),
                 rec,
                 source_device,
                 source_role: "hub".into(),
@@ -1361,7 +1259,7 @@ impl Inner {
         if job_host(job) != host || job.life != Life::Inflight {
             return;
         }
-        if job.receipt_review.is_some() || direct_session_operation(job).is_some() {
+        if job.receipt_review.is_some() {
             if matches!(phase, Phase::Done | Phase::Error) {
                 self.finish_inflight(host, &job_id, phase, text, gateway_diag);
             }
@@ -1712,9 +1610,7 @@ impl Inner {
                 })
             });
         let requires_card = acceptance.is_some();
-        let record = (project_card
-            && (requires_card || !is_transient_direct_read(&self.data, job))
-            && !isolated_stop)
+        let record = (project_card && !isolated_stop)
             .then(|| {
                 crate::ledger::task::on_job_with_acceptance(
                     &self.data,
@@ -3316,7 +3212,6 @@ impl Inner {
         asker: &str,
         to: Option<&str>,
         exclude: Option<&str>,
-        matches: impl Fn(&Job) -> bool,
     ) -> Option<&Job> {
         self.jobs
             .values()
@@ -3328,7 +3223,6 @@ impl Inner {
                     && job.asker == asker
                     && job.to.as_deref() == to
                     && interactive(&self.data, job)
-                    && matches(job)
             })
             .min_by_key(|job| job.seq)
     }
@@ -3446,17 +3340,6 @@ impl Inner {
                 return Err(record.receipt_review_notice());
             }
         }
-        let plain_chat = rumi_core::protocol::device_agent_parts(runner).is_none()
-            && (flags.rumi || rumi_core::protocol::is_rumi(runner))
-            && flags.chat
-            && !flags.task
-            && !flags.managed
-            && !flags.cron
-            && flags.watch.is_none()
-            && flags.parent.is_empty()
-            && flags.images.is_empty()
-            && flags.receipt_review.is_none();
-        let direct_session = plain_chat && super::session_route::direct(&text).is_some();
         let runner = if let Some((_, _, agent)) = rumi_core::protocol::device_agent_parts(runner) {
             flags.rumi = rumi_core::protocol::is_rumi(&agent);
             runner.trim()
@@ -3466,8 +3349,7 @@ impl Inner {
         } else {
             runner.trim()
         };
-        if !direct_session
-            && flags.chat
+        if flags.chat
             && flags.receipt_review.is_none()
             && !flags.task
             && !flags.managed
@@ -3476,9 +3358,7 @@ impl Inner {
             && flags.images.is_empty()
         {
             if let Some(id) = self
-                .running_session_job(runner, scope, asker, to.as_deref(), None, |job| {
-                    direct_session_operation(job).is_none()
-                })
+                .running_session_job(runner, scope, asker, to.as_deref(), None)
                 .map(|job| job.id.clone())
             {
                 self.attach_chat_followup(&id, asker, &text, Some(&flags.submission_id));
@@ -3606,18 +3486,6 @@ impl Inner {
             }
         } else {
             self.remember_job(&job_id, "queued", "");
-        }
-        let job = &self.jobs[&job_id];
-        // Keep the normal queue order when another turn may need a session slot.
-        if !self.scheduling
-            && is_transient_direct_read(&self.data, job)
-            && !self.jobs.values().any(|other| {
-                other.id != job_id && other.life == Life::Queued && interactive(&self.data, other)
-            })
-            && self.eligible(job)
-        {
-            self.launch_eligible(&job_id);
-            return Ok(job_id);
         }
         if self.jobs[&job_id].receipt_review.is_none() {
             let runner = shown_runner(self.jobs.get(&job_id).unwrap());
@@ -3790,9 +3658,6 @@ impl Inner {
         let Some(host) = self.runner_host_for_job(job) else {
             return Ok(None);
         };
-        if direct_session_operation(job).is_some() {
-            return Ok(Some((host, None)));
-        }
         let runner = job.runner.clone();
         let local_voice = (host == HUB_CHAT_HOST)
             .then(|| self.local_turn_alias(&runner))
@@ -4140,7 +4005,7 @@ impl Inner {
     /// 卡号有就带上（通知行靠它取卡名）；没有卡的维护类 job 也照样标成结果行。
     fn result_marker(&self, job: &Job) -> (String, String) {
         if !(job.task || job.managed) {
-            return (executor_session_tag(job).into(), String::new());
+            return (String::new(), String::new());
         }
         let card = crate::ledger::task::owner(&self.data, &job.id).unwrap_or_default();
         (rumi_core::protocol::TAG_RESULT.to_string(), card)
@@ -4201,10 +4066,7 @@ impl Inner {
             phase = Phase::Error;
             text = STOPPED.into();
         }
-        if job.cron_only()
-            || job.receipt_review.is_some()
-            || direct_session_operation(job).is_some()
-        {
+        if job.cron_only() || job.receipt_review.is_some() {
             if phase == Phase::Done && text.is_empty() {
                 text = job.answer.clone();
             }
@@ -4442,22 +4304,6 @@ impl Inner {
                 }
             }
             self.promote(&job.runner);
-            return;
-        }
-        // Direct actions return display text, not an executor control report.
-        if direct_session_operation(&job).is_some() {
-            self.emit_terminal_with_archive_detail(
-                &job,
-                phase,
-                full,
-                gateway_archive_detail.as_deref(),
-                gateway_diag,
-            );
-            if interactive(&self.data, &job) {
-                self.schedule();
-            } else {
-                self.promote(&job.runner);
-            }
             return;
         }
         if let Some(reason) = execution_report::guard_reason(&full) {
