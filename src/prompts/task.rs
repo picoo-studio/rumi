@@ -1,7 +1,7 @@
 use rumi_core::protocol::{Line, Scope};
 
-pub(crate) const HANDOFF_CHAIN_CORE: &str =
-    "这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；";
+pub(crate) const HANDOFF_CONTINUATION: &str =
+    "\n\n按原目标、已有结果和本轮补充，把未完成的部分交给合适的执行器继续，不从头重跑。";
 
 pub(crate) const NOT_EXECUTED_INSTRUCTION: &str = r#"若实际核对确认任务前置条件不成立，或工具明确拒绝所需权限，且未开始修改，只返回一个 JSON 对象（不加代码围栏）：{"kind":"not_executed","reason":"不满足的条件或缺少的权限","evidence":"实际查询范围及结果，或工具返回的权限错误"}。这不是交付或验收通过。未核实原因或已经修改时不要使用。"#;
 
@@ -95,14 +95,6 @@ pub(crate) fn append_reopen_checks_reference(text: &mut String, reference: &serd
 
 pub(crate) fn continue_request_prompt(previous: &str, text: &str) -> String {
     format!("上一轮结论：\n{previous}\n\n用户这句：\n{text}")
-}
-
-pub(crate) fn handoff_chain_note() -> String {
-    format!("\n{HANDOFF_CHAIN_CORE}不要从头重跑。")
-}
-
-pub(crate) fn handoff_chain_resume_note() -> String {
-    format!("\n\n{HANDOFF_CHAIN_CORE}按上面的续跑信息接着做，不要从头重跑。")
 }
 
 pub(crate) fn confirmation_answer_header(

@@ -2318,7 +2318,7 @@ impl Inner {
             .find(|row| row.id == record.id)
             .is_some_and(|root| source.from != root.from);
         let runner = if reroute {
-            text.push_str(&crate::prompts::task::handoff_chain_note());
+            text.push_str(crate::prompts::task::HANDOFF_CONTINUATION);
             RUMI.to_string()
         } else {
             source.runner.clone()
@@ -2772,7 +2772,7 @@ impl Inner {
                 );
                 let mut text = text;
                 let runner = if reroute {
-                    text.push_str(&crate::prompts::task::handoff_chain_resume_note());
+                    text.push_str(crate::prompts::task::HANDOFF_CONTINUATION);
                     RUMI.to_string()
                 } else {
                     self.pinned_runner_for_resume(&task)
