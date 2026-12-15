@@ -232,14 +232,18 @@ pub(crate) fn local_process(data: &Path, id: &str) -> Result<Option<(PathBuf, Pr
 }
 
 pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String> {
-    let (entry, _) = identity_with_duty(data, id)?;
+    let entry = configuration::checked_manifest(data, id)?;
+    let id = entry.id.as_str();
     if entry.archived {
-        return Err(format!("执行器 {id} 已归档；未运行"));
+        return Err(format!(
+            "执行器 {id} 已归档；可用 executor restore {id} 恢复后再测试"
+        ));
     }
     if let Some((dir, process)) = local_process(data, id)? {
-        return Ok(
-            serde_json::json!({"id":id,"check":"probe","result":process.probe(&dir).await?}),
-        );
+        return Ok(serde_json::json!({
+            "id":id,"check":"probe","executed":true,"result":process.probe(&dir).await?,
+            "note":"仅验证已登记的探测，未执行派单操作"
+        }));
     }
     if entry.local {
         if let Some(command) = execution_command(data, id)? {
@@ -255,10 +259,16 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
                 return Err(format!("执行器 {id} 的 headless 命令不存在或不可执行"));
             }
         }
+    } else if entry.extra.contains_key("adapter") {
+        resolve_python_adapter(data, &entry)?;
     } else {
-        python_adapter(data, id)?.ok_or("没有可测试的本机适配器")?;
+        return Err(format!(
+            "执行器 {id} 没有可探测的本机运行方式；外部席位需另查在线状态"
+        ));
     }
-    Ok(serde_json::json!({"id":id,"check":"configuration","executed":false}))
+    Ok(serde_json::json!({
+        "id":id,"check":"configuration","executed":false,"note":"只验证本机配置，未验证实际可用性"
+    }))
 }
 
 fn short(value: String, max: usize, field: &str) -> Result<String, String> {

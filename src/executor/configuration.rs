@@ -74,7 +74,7 @@ pub(crate) fn files(data: &Path, relative: &Path) -> Result<Value, String> {
     Ok(json!({"path":relative,"entries":rows}))
 }
 
-fn checked_manifest(data: &Path, id: &str) -> Result<Manifest, String> {
+pub(super) fn checked_manifest(data: &Path, id: &str) -> Result<Manifest, String> {
     let id = id.trim();
     if !super::safe_id(id) {
         return Err("需要有效的执行器 ID".into());
@@ -131,6 +131,15 @@ pub(crate) fn read(data: &Path, id: &str) -> Result<Value, String> {
         Runtime::External
     };
     Ok(json!({"identity":Identity::from(entry),"runtime":runtime}))
+}
+
+pub(crate) fn restore(data: &Path, id: &str) -> Result<Identity, String> {
+    let mut entry = checked_manifest(data, id)?;
+    if entry.archived {
+        entry.archived = false;
+        save(data, &entry)?;
+    }
+    Ok(entry.into())
 }
 
 pub(crate) fn set(data: &Path, id: &str, runtime: Runtime) -> Result<Value, String> {

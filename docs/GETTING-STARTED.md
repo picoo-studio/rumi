@@ -516,16 +516,16 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 `rumi_executor list` 查登记名单；`create`、`update`、`archive` 须另有 `rumi_executor/manage`。工作空间主人也可在会话直接发 `!rumi executor list --all`、`!rumi executor get ID`，或 `!rumi executor <JSON 参数>`；请求和结果只给本人，不经模型。运维终端可用同样的 `rumi executor` 命令和会话权限；`--data DIR` 放在子命令前。
 
-普通 CLI 不必兼容 headless 或编写 Python adapter。主人在 `permissions.session.allow` 精确放行 `rumi_executor/configure` 后，可从同一个私信登记、维护和测试命令；这个授权不向模型开放运行方式的写权限：
+普通 CLI 不必兼容 headless 或编写 Python adapter。主人在 Hub 的 `permissions.session.allow` 保留 `rumi_executor` 并精确加入 `rumi_executor/configure` 后，可从 Rumi 对话输入框直接维护执行器（自动走私信）。用 `list --all` 查归档身份，再用 `!rumi executor restore ID` 恢复原身份，不会重建或自动运行。这个授权不向模型开放运行配置或恢复归档的权限：
 
 ```text
 !rumi executor {"action":"create","id":"cli-example","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"hello":["hello"]}}}
 !rumi executor {"action":"update","id":"cli-example","duty":"输出已登记的回执"}
 !rumi executor test cli-example
-!rumi executor {"action":"run","id":"cli-example","text":"hello","dispatch":{"input":{"reference":"hello","version":"v1"},"output":{"reference":"receipt:hello","subject":"命令回执"}},"acceptance":["执行器回执中包含字符串「hello」"]}
+!rumi executor {"action":"run","id":"cli-example","text":"hello","await_result":true,"dispatch":{"input":{"reference":"hello","version":"v1"},"output":{"reference":"receipt:hello","subject":"命令回执"}},"acceptance":["执行器回执中包含字符串「hello」"]}
 ```
 
-已有身份用 `configure` 登记或替换 `process`，不会覆盖 headless 或 Python 后端。`test` 仅执行管理员配置的 `probe`；测试 headless/Python 时只检查本机配置，不启动业务。`run` 使用 `rumi_task` 原有派单和回执，任务正文须是已登记的操作名。程序必须是绝对路径；任务不能附加参数或使用 shell。任何已登记操作都可能被正常派单，须只配置对该 Hub 调用方已授权的操作；不要在参数里存凭据，或绕过业务确认。
+`test` 只执行管理员预先配置的 `process.probe`；`check: probe` 且 `executed: true` 才表示探测程序实际执行并返回非空结果。headless/Python/本机回合仅返回 `check: configuration`、`executed: false`，不代表已验证可用；纯外部执行端需另查在线席位。`run` 另需会话权限 `rumi_task`，使用原有派单和回执，任务正文须是已登记的操作名。程序必须是绝对路径；任务不能附加参数或使用 shell。任何已登记操作都可能被正常派单，须只配置对该 Hub 调用方已授权的操作；不要在参数里存凭据，或绕过业务确认。
 
 主人可在同一会话 `!rumi executor files [相对目录]` 盘点整个 `executors/`（包括未登记目录），用 `!rumi executor config ID` 查看已登记实例的运行配置。目录命令只列文件名和类型，不读文件内容，不跟随符号链接。职责正文仍用 `get` / `update`。
 

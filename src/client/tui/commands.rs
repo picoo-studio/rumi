@@ -288,6 +288,10 @@ pub(super) fn handle_cmd(
         restore_draft(ui, text);
         return false;
     }
+    if crate::agent::tools::executor::session_input(text).is_some() {
+        queue_chat(ui, text, text, net_tx, Some(RUMI));
+        return false;
+    }
     if let Some(route) = agent_route(ui, text) {
         match route {
             AgentRoute::Bad(msg) => {
@@ -512,6 +516,14 @@ pub(super) fn send_ask(
 }
 
 fn chat_message(text: &str, runner: Option<&str>, id: &str) -> ClientMsg {
+    if runner == Some(RUMI) && crate::agent::tools::executor::session_input(text).is_some() {
+        return ClientMsg::Dm {
+            to: RUMI.into(),
+            text: text.into(),
+            ask: true,
+            id: id.into(),
+        };
+    }
     ClientMsg::Say {
         text: text.into(),
         ask: true,

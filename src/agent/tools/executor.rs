@@ -91,7 +91,14 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 }
 
 pub(crate) const SESSION_USAGE: &str =
-    "executor list [--all] | executor files [PATH] | executor get/config/test ID | executor configure ID <runtime JSON> | executor <action JSON>";
+    "executor list [--all] | executor files [PATH] | executor get/config/test/restore ID | executor configure ID <runtime JSON> | executor <action JSON>";
+
+pub(crate) fn session_input(text: &str) -> Option<&str> {
+    text.trim_start()
+        .strip_prefix("!rumi executor")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+}
 
 pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     let input = input.trim();
@@ -111,7 +118,9 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
         ["list", "--all"] => Ok(json!({"action":"list","include_archived":true})),
         ["files"] => Ok(json!({"action":"files"})),
         ["files", path] => Ok(json!({"action":"files","path":path})),
-        [action @ ("get" | "config" | "test"), id] => Ok(json!({"action":action,"id":id})),
+        [action @ ("get" | "config" | "test" | "restore"), id] => {
+            Ok(json!({"action":action,"id":id}))
+        }
         _ => Err(SESSION_USAGE.into()),
     }
 }
@@ -208,6 +217,10 @@ fn execute(
             require(policy, CONFIGURE)?;
             configuration::read(data, id)
         }
+        "restore" if owner => {
+            require(policy, CONFIGURE)?;
+            Ok(json!(configuration::restore(data, id)?))
+        }
         "create" => {
             manage()?;
             if args.duty.is_some()
@@ -298,6 +311,13 @@ mod tests {
         let args = json!({"action":"configure","id":"draft",
             "runtime":{"kind":"headless","command":"copilot","inherit_mcp":false}});
         assert!(execute(&data, &policy, &args, false).is_err());
+        assert!(execute(
+            &data,
+            &policy,
+            &json!({"action":"restore","id":"draft"}),
+            false
+        )
+        .is_err());
         let response = execute(&data, &policy, &args, true).unwrap();
         assert_eq!(response["identity"]["archived"], true);
         assert_eq!(response["runtime"], args["runtime"]);

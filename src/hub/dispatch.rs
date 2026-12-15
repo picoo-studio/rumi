@@ -991,7 +991,9 @@ impl Inner {
                 images,
                 id,
             } => {
-                let error = if images.is_empty() {
+                let error = if super::session_route::is_executor_command(&text) {
+                    Some("执行器管理命令只接受纯文本".to_string())
+                } else if images.is_empty() {
                     Some("没有图片".to_string())
                 } else if to.is_some() && runner.is_some() {
                     Some("私信图片不能指定其他执行者".to_string())
@@ -1024,14 +1026,17 @@ impl Inner {
                 };
                 (msg, images)
             }
-            ClientMsg::Say {
-                text,
-                ask: true,
-                runner,
-                id,
-            } if runner.as_deref().is_none_or(rumi_core::protocol::is_rumi)
-                && super::session_route::is_executor_command(&text) =>
+            ClientMsg::Say { text, ask, id, .. }
+                if super::session_route::is_executor_command(&text) =>
             {
+                if !ask {
+                    self.reject_chat(
+                        name,
+                        &accept_line_id(&id),
+                        "请以会话请求发送执行器命令".into(),
+                    );
+                    return name.to_string();
+                }
                 (
                     ClientMsg::Dm {
                         to: RUMI.into(),

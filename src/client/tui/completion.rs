@@ -332,6 +332,9 @@ pub(super) fn sync_comp(ui: &mut UiState) {
 }
 
 pub(super) fn slot(input: &str, cursor: usize) -> Option<Slot> {
+    if crate::agent::tools::executor::session_input(input).is_some() {
+        return None;
+    }
     let chars: Vec<char> = input.chars().collect();
     let cursor = cursor.min(chars.len());
     let (start, end) = word_bounds(&chars, cursor);

@@ -795,66 +795,82 @@ async fn adapter_removed_after_enqueue_is_reported_without_running() {
 
 #[tokio::test]
 async fn executor_process_session_lifecycle_uses_task_receipts() {
-    use super::super::session_route::{direct, Grants};
-    use crate::agent::tools::{executor, task::TaskToolRequest};
+    use crate::agent::tools::task::TaskToolRequest;
 
     let mut hub = scratch_inner("executor-process-session");
     let (tx, mut rx) = mpsc::unbounded_channel();
     hub.local_job_tx = tx;
+    let dir = hub.data.join("executors/dws");
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        hub.data.join("rumi.config.json"),
+        dir.join("executor.json"),
+        r#"{"id":"dws","archived":true,"description":"原有执行器"}"#,
+    )
+    .unwrap();
+    let policy = hub.data.join("rumi.config.json");
+    std::fs::write(
+        &policy,
+        r#"{"permissions":{"session":{"allow":["rumi_executor"]}}}"#,
+    )
+    .unwrap();
+    hub.scheduling = false;
+    let restore = "!rumi executor restore dws";
+    hub.on_client("smc", room_ask("restore-denied", restore));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(error.contains("rumi_executor/configure"), "{error}");
+    std::fs::write(
+        &policy,
         r#"{"permissions":{"session":{"allow":["rumi_task","rumi_executor","rumi_executor/configure"]},"task":{"allow":[]}}}"#,
     )
     .unwrap();
-    let owner = Grants {
-        workspace_owner: true,
-        can_edit: false,
-    };
-    let configure = r#"!rumi executor {"action":"create","id":"fixture","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#;
-    let route = direct(configure).unwrap();
-    assert!(route
-        .run(&hub.data, Scope::Room, "smc", None, owner, &hub.data)
-        .await
-        .is_err());
-    assert!(route
-        .run(
-            &hub.data,
-            Scope::Dm,
-            "smc",
-            None,
-            Grants::default(),
-            &hub.data
-        )
-        .await
-        .is_err());
-    hub.editor = Some("smc".into());
-    hub.scheduling = false;
-    hub.on_client("smc", room_ask("executor-create", configure));
-    let (phase, registered) = direct_terminal(&mut hub, &mut rx).await;
-    assert_eq!(phase, Phase::Done, "{registered}");
+    hub.on_client("guest", room_ask("restore-guest", restore));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(error.contains("工作空间主人"), "{error}");
+    hub.on_client("smc", room_ask("test-archived", "!rumi executor test dws"));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error);
+    assert!(error.contains("已归档"), "{error}");
+    for (id, command, expected) in [
+        (
+            "executor-files",
+            "!rumi executor files dws",
+            json!({"entries":{"executor.json":"file"}}),
+        ),
+        (
+            "executor-config-before",
+            "!rumi executor config dws",
+            json!({"runtime":{"kind":"external"}}),
+        ),
+        (
+            "executor-restore",
+            restore,
+            json!({"id":"dws","archived":false,"description":"原有执行器"}),
+        ),
+        (
+            "executor-configure",
+            r#"!rumi executor configure dws {"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#,
+            json!({"runtime":{"kind":"process","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}}),
+        ),
+        (
+            "executor-test",
+            "!rumi executor test dws",
+            json!({"check":"probe","executed":true,"result":"ready"}),
+        ),
+    ] {
+        hub.on_client("smc", room_ask(id, command));
+        let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
+        assert_eq!(phase, Phase::Done, "{command}: {reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&reply[key], value, "{command}: {reply}");
+        }
+    }
     assert!(hub.room.is_empty(), "executor commands are private");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&registered).unwrap()["backend"],
-        "process"
-    );
-    assert!(route
-        .run(&hub.data, Scope::Dm, "smc", None, owner, &hub.data)
-        .await
-        .is_err());
-    let test = executor::owner_session(&hub.data, json!({"action":"test","id":"fixture"}), "smc")
-        .await
-        .unwrap();
-    assert_eq!(test["result"], "ready");
-    executor::owner_session(
-        &hub.data,
-        json!({"action":"update","id":"fixture","duty":"fixture duty"}),
-        "smc",
-    )
-    .await
-    .unwrap();
     let request = |text: &str| TaskToolRequest::Create {
         text: text.into(),
-        runner: "fixture".into(),
+        runner: "dws".into(),
         to: None,
         priority: 0,
         resources: vec![],

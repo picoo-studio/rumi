@@ -1373,6 +1373,29 @@ mod tests {
     }
 
     #[test]
+    fn notes_chat_sends_executor_admin_command_verbatim_as_dm() {
+        let mut ui = note_chat_ui();
+        let command = r#"!rumi executor {"action":"update","id":"dws","duty":"call @rev"}"#;
+        ui.input = command.into();
+        ui.cursor = command.find("@rev").unwrap() + "@rev".len();
+        ui.agents.push("reviewer".into());
+        let (tx, mut rx) = mpsc::channel(4);
+        room_key_tracked(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut Vec::new(),
+            &mut None,
+            Some(&tx),
+            &mut None,
+            &mut OneShotKeys::default(),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::Dm { to, text, ask: true, .. }) if to == RUMI && text == command
+        ));
+    }
+
+    #[test]
     fn notes_chat_esc_leaves_fullscreen_chat() {
         let mut ui = note_chat_ui();
         let mut history = Vec::new();
