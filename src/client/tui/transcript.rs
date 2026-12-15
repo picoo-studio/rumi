@@ -2550,7 +2550,7 @@ mod tests {
     }
 
     #[test]
-    fn session_write_preview_click_sends_only_the_hub_confirmation_id() {
+    fn executor_action_preview_click_sends_only_the_hub_confirmation_id() {
         if !super::super::terminal::mouse_enabled() {
             return;
         }
