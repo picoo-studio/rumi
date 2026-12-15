@@ -4724,6 +4724,18 @@ fn chat_completion_preserves_original_text_and_tool_receipts() {
                 },
             )
             .expect("queued chat");
+        if answer == snapshot {
+            assert!(inner
+                .transcript(Scope::Room, "smc", RUMI)
+                .iter()
+                .any(|line| line.text == with_receipts));
+            let (_, Some(ServerMsg::Job { transcript, .. })) =
+                inner.job_request(&id).unwrap().unwrap()
+            else {
+                panic!("missing local chat request");
+            };
+            assert!(transcript.is_empty());
+        }
         let job = inner.jobs.get_mut(&id).unwrap();
         job.host = HUB_CHAT_HOST.into();
         job.life = Life::Inflight;

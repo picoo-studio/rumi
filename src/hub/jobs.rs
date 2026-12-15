@@ -3838,13 +3838,11 @@ impl Inner {
         let task =
             job.managed || job.cron_only() || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
-        // 任务（含追问续跑）只读自己的任务线，不带房间最近聊天。后台 lane 的 job
-        // （定时、任务执行、agent 派发）一律不带：它的上下文由派发文本自带。
-        let background = !chat && !foreground;
-        let mut transcript = if background {
-            Vec::new()
-        } else {
+        // 只给前台执行器带最近聊天；Hub 会话读自己的归档，后台任务读任务线。
+        let mut transcript = if foreground && !chat {
             self.transcript(scope, &asker, &runner)
+        } else {
+            Vec::new()
         };
         if scope == Scope::Room
             && !chat
