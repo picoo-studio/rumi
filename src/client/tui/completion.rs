@@ -508,16 +508,15 @@ mod tests {
     }
 
     #[test]
-    fn help_shows_executor_and_omits_retired_commands() {
+    fn slash_menu_shows_executor_and_omits_retired_commands() {
         let mut ui = super::state::bare("tester");
-        assert!(!super::commands::handle_cmd(
-            &mut ui, "/help", None, &mut None
-        ));
+        ui.input = "/".into();
+        ui.cursor = 1;
         let list = shows(&hits(&ui));
-        for command in ["/executor", "/reconnect", "/chat"] {
+        for command in ["/executor", "/reconnect"] {
             assert!(list.iter().any(|entry| entry == command), "{command}");
         }
-        for command in ["tasks", "cron", "task"] {
+        for command in ["tasks", "cron", "task", "help", "chat"] {
             assert!(super::commands::Command::parse(command).is_none());
             assert!(!list.iter().any(|entry| entry == &format!("/{command}")));
         }
@@ -527,10 +526,16 @@ mod tests {
             .iter()
             .any(|line| line.to_string().contains("/reconnect")));
         assert!(visible.last().unwrap().to_string().contains("↑↓ 浏览"));
-        ui.input = "/cha".into();
-        ui.cursor = 4;
-        complete_input(&mut ui);
-        assert_eq!(ui.input, "/chat ");
+    }
+
+    #[test]
+    fn retired_help_and_chat_are_unknown_commands() {
+        let mut ui = super::state::bare("tester");
+        for (text, command) in [("/help", "/help"), ("/chat hello", "/chat")] {
+            assert!(!super::commands::handle_cmd(&mut ui, text, None, &mut None));
+            assert_eq!(ui.toast, format!("未知命令 {command}"));
+            assert!(ui.input.is_empty());
+        }
     }
 
     /// `#P-` 收窄到 P- 篇，hint 是 summary 第一分句，插入仍是 `#篇名 `。
