@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, OnceCell};
 use crate::security::perm::{PermissionPolicy, Policy};
 
 type CatalogSlot = Arc<OnceCell<Result<Arc<Catalog>, String>>>;
-type CatalogCache = Mutex<HashMap<(String, ServerConfig), CatalogSlot>>;
+type CatalogCache = Mutex<HashMap<String, HashMap<ServerConfig, CatalogSlot>>>;
 static CACHE: OnceLock<CatalogCache> = OnceLock::new();
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(5000);
 const DEFAULT_LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -266,10 +266,9 @@ pub(crate) async fn load_mention_tools(
     else {
         return Ok(MentionTools::default());
     };
-    let key = (server.to_owned(), cfg.clone());
     let cache = CACHE.get_or_init(CatalogCache::default);
-    let catalog = catalog(cache, &key, fetch_catalog).await?;
-    Ok(select_mention_tools(server, &key.1, &policy, catalog))
+    let catalog = catalog(cache, server, cfg, fetch_catalog).await?;
+    Ok(select_mention_tools(server, cfg, &policy, catalog))
 }
 
 fn select_mention_tools(
@@ -328,12 +327,11 @@ pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
         if cfg.is_disabled() || !policy.may_allow_mcp_server(&server) {
             continue;
         }
-        let key = (server, cfg);
-        match catalog(cache, &key, fetch_catalog).await {
-            Ok(catalog) => loaded.admit(&key.0, &key.1, policy, &mut used_names, &catalog.tools),
+        match catalog(cache, &server, &cfg, fetch_catalog).await {
+            Ok(catalog) => loaded.admit(&server, &cfg, policy, &mut used_names, &catalog.tools),
             Err(error) => loaded
                 .warnings
-                .push(format!("rig-rmcp 连接 {} 失败：{error}", key.0)),
+                .push(format!("rig-rmcp 连接 {server} 失败：{error}")),
         }
     }
     loaded
@@ -341,7 +339,8 @@ pub(crate) async fn load(config: Option<&str>, policy: &Policy) -> Loaded {
 
 async fn catalog<'a, F>(
     cache: &CatalogCache,
-    key: &'a (String, ServerConfig),
+    server: &'a str,
+    cfg: &'a ServerConfig,
     fetch: impl FnOnce(&'a str, &'a ServerConfig) -> F,
 ) -> Result<Arc<Catalog>, String>
 where
@@ -349,26 +348,42 @@ where
 {
     let slot = {
         let mut cache = cache.lock().await;
-        let slot = cache.entry(key.clone()).or_default();
-        if slot.get().is_some_and(|result| {
-            result
-                .as_ref()
-                .is_ok_and(|cached| cached.connection.is_closed())
-        }) {
-            *slot = CatalogSlot::default();
+        if let Some(slot) = cache
+            .get_mut(server)
+            .and_then(|entries| entries.get_mut(cfg))
+        {
+            if slot.get().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .is_ok_and(|cached| cached.connection.is_closed())
+            }) {
+                *slot = CatalogSlot::default();
+            }
+            Arc::clone(slot)
+        } else {
+            let slot = CatalogSlot::default();
+            cache
+                .entry(server.to_owned())
+                .or_default()
+                .insert(cfg.clone(), Arc::clone(&slot));
+            slot
         }
-        Arc::clone(slot)
     };
     let result = slot
-        .get_or_init(|| async { fetch(&key.0, &key.1).await.map(Arc::new) })
+        .get_or_init(|| async { fetch(server, cfg).await.map(Arc::new) })
         .await;
     if result.is_err() {
         let mut cache = cache.lock().await;
-        if cache
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, &slot))
-        {
-            cache.remove(key);
+        if let Some(entries) = cache.get_mut(server) {
+            if entries
+                .get(cfg)
+                .is_some_and(|current| Arc::ptr_eq(current, &slot))
+            {
+                entries.remove(cfg);
+            }
+            if entries.is_empty() {
+                cache.remove(server);
+            }
         }
     }
     result.clone()
@@ -792,7 +807,7 @@ mod tests {
         use std::cell::Cell;
 
         let cache = CatalogCache::default();
-        let key = ("test".to_owned(), ServerConfig::default());
+        let cfg = ServerConfig::default();
         let (client, server) = tokio::io::duplex(8192);
         let server = tokio::spawn(ToolServer.serve(server));
         let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试")
@@ -804,12 +819,12 @@ mod tests {
             connection,
         };
         let discoveries = Cell::new(0);
-        let first = catalog(&cache, &key, |_, _| async {
+        let first = catalog(&cache, "test", &cfg, |_, _| async {
             discoveries.set(discoveries.get() + 1);
             tokio::task::yield_now().await;
             Ok(shared)
         });
-        let second = catalog(&cache, &key, |_, _| async {
+        let second = catalog(&cache, "test", &cfg, |_, _| async {
             discoveries.set(discoveries.get() + 1);
             panic!("并发请求应共用这一次发现")
         });
@@ -824,12 +839,12 @@ mod tests {
     #[tokio::test]
     async fn failed_catalog_is_retried_and_cached_tools_are_filtered_again() {
         let cache = CatalogCache::default();
-        let key = ("test".to_owned(), ServerConfig::default());
-        let first = catalog(&cache, &key, |_, _| async {
+        let cfg = ServerConfig::default();
+        let first = catalog(&cache, "test", &cfg, |_, _| async {
             tokio::task::yield_now().await;
             Err("offline".into())
         });
-        let second = catalog(&cache, &key, |_, _| async {
+        let second = catalog(&cache, "test", &cfg, |_, _| async {
             panic!("并发请求应共用这一次失败，下一轮才重连")
         });
         let (first, second) = tokio::join!(first, second);
@@ -838,7 +853,7 @@ mod tests {
 
         let (client, server) = tokio::io::duplex(8192);
         let server = tokio::spawn(ToolServer.serve(server));
-        let recovered = catalog(&cache, &key, |_, _| async {
+        let recovered = catalog(&cache, "test", &cfg, |_, _| async {
             let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试").await?;
             let tools = connection
                 .tools()
@@ -849,7 +864,19 @@ mod tests {
         .await
         .unwrap();
         let _server = server.await.unwrap().unwrap();
-        let cached = catalog(&cache, &key, |_, _| async {
+        let changed = ServerConfig {
+            connect_timeout_ms: Some(1234),
+            ..ServerConfig::default()
+        };
+        let changed_result = catalog(&cache, "test", &changed, |_, _| async {
+            Err("changed configuration failed".into())
+        })
+        .await;
+        assert_eq!(
+            changed_result.err().as_deref(),
+            Some("changed configuration failed")
+        );
+        let cached = catalog(&cache, "test", &cfg, |_, _| async {
             panic!("健康连接不应重新发现")
         })
         .await
@@ -857,8 +884,8 @@ mod tests {
 
         let mut open = Loaded::default();
         open.admit(
-            &key.0,
-            &key.1,
+            "test",
+            &cfg,
             &crate::security::perm::Policy::AllowAll,
             &mut HashSet::new(),
             &recovered.tools,
@@ -869,11 +896,11 @@ mod tests {
             patterns: vec!["mcp/test/allowed".into()],
         };
         let mut restricted = Loaded::default();
-        restricted.admit(&key.0, &key.1, &policy, &mut HashSet::new(), &cached.tools);
+        restricted.admit("test", &cfg, &policy, &mut HashSet::new(), &cached.tools);
         assert_eq!(restricted.tools.len(), 1);
         assert_eq!(restricted.tools[0].name().as_str(), "allowed");
 
-        let mentions = select_mention_tools(&key.0, &key.1, &policy, Arc::clone(&cached));
+        let mentions = select_mention_tools("test", &cfg, &policy, Arc::clone(&cached));
         assert_eq!(
             serde_json::to_string(&mentions).unwrap(),
             r#"[{"description":"allowed","input_schema":{"type":"object"},"name":"allowed","output_schema":{"type":"object"}}]"#
@@ -881,7 +908,7 @@ mod tests {
         let next_policy = Policy::AllowList {
             patterns: vec!["mcp/test/other".into()],
         };
-        let next = select_mention_tools(&key.0, &key.1, &next_policy, cached);
+        let next = select_mention_tools("test", &cfg, &next_policy, cached);
         assert_eq!(
             serde_json::to_string(&next).unwrap(),
             r#"[{"description":"other","input_schema":{"type":"object"},"name":"other","output_schema":{"type":"object"}}]"#
