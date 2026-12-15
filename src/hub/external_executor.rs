@@ -57,7 +57,7 @@ pub(super) async fn run(
         }
         let adapter = match backend {
             Backend::Process(directory, process) => {
-                return process.run(&directory, process.operation(&text)?).await;
+                return process.run(&directory, &process.argv(&text)?).await;
             }
             Backend::Python(adapter) => adapter,
         };

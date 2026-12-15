@@ -55,11 +55,36 @@ impl Process {
         self.operations.keys().cloned().collect()
     }
 
-    pub(crate) fn operation(&self, name: &str) -> Result<&[String], String> {
-        self.operations
-            .get(name.trim())
+    /// 任务文本取首个词为操作名，其余按空白切分为位置参数，替换模板里的 `{0}`、`{1}`。
+    /// 模板没有占位符却带了参数时报错，不静默丢弃。
+    pub(crate) fn argv(&self, text: &str) -> Result<Vec<String>, String> {
+        let text = text.trim();
+        let (name, args) = match text.split_once(char::is_whitespace) {
+            Some((name, rest)) => (name, rest.split_whitespace().collect::<Vec<_>>()),
+            None => (text, Vec::new()),
+        };
+        let template = self
+            .operations
+            .get(name)
             .map(Vec::as_slice)
-            .ok_or_else(|| format!("未登记的操作；可用：{}", self.names().join("、")))
+            .ok_or_else(|| format!("未登记的操作；可用：{}", self.names().join("、")))?;
+        let mut used = 0usize;
+        let argv = template
+            .iter()
+            .map(|arg| {
+                let (text, need) = expand_arg(arg, &args)?;
+                used = used.max(need);
+                Ok(text)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if args.len() > used {
+            return Err(if used == 0 {
+                format!("操作 {name} 不接受参数")
+            } else {
+                format!("操作 {name} 只接受 {used} 个参数")
+            });
+        }
+        Ok(argv)
     }
 
     pub(crate) async fn probe(&self, directory: &Path) -> Result<String, String> {
@@ -120,10 +145,90 @@ impl Process {
     }
 }
 
+fn expand_arg(template: &str, args: &[&str]) -> Result<(String, usize), String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut need = 0usize;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else {
+            return Err(format!("占位符缺少 }}：{template}"));
+        };
+        out.push_str(&rest[..open]);
+        let slot = &rest[open + 1..open + close];
+        let index: usize = slot
+            .parse()
+            .map_err(|_| format!("无效占位符 {{{slot}}}"))?;
+        let value = args
+            .get(index)
+            .ok_or_else(|| format!("缺少第 {} 个参数", index + 1))?;
+        out.push_str(value);
+        need = need.max(index + 1);
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    Ok((out, need))
+}
+
 struct ProcessGroup(Option<u32>);
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         crate::agent::llm::kill_pid(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(operations: &[(&str, &[&str])]) -> Process {
+        Process {
+            program: PathBuf::from("/bin/echo"),
+            probe: None,
+            operations: operations
+                .iter()
+                .map(|(name, args)| {
+                    (
+                        (*name).to_owned(),
+                        args.iter().map(|arg| (*arg).to_owned()).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn argv_keeps_registered_operations_unchanged() {
+        let process = process(&[("status", &["auth", "status"])]);
+        assert_eq!(process.argv("status").unwrap(), ["auth", "status"]);
+        assert_eq!(process.argv("  status  ").unwrap(), ["auth", "status"]);
+    }
+
+    #[test]
+    fn argv_fills_positional_slots() {
+        let process = process(&[("dm", &["chat", "+dm", "--to", "{0}", "--content", "hi {1}"])]);
+        assert_eq!(
+            process.argv("dm 张三 ping").unwrap(),
+            ["chat", "+dm", "--to", "张三", "--content", "hi ping"]
+        );
+    }
+
+    #[test]
+    fn argv_rejects_extra_or_missing_arguments() {
+        let process = process(&[
+            ("status", &["auth", "status"]),
+            ("dm", &["chat", "+dm", "{0}"]),
+        ]);
+        assert!(process.argv("status extra").unwrap_err().contains("不接受参数"));
+        assert!(process.argv("dm").unwrap_err().contains("缺少第 1 个参数"));
+        assert!(process.argv("dm 张三 李四").unwrap_err().contains("只接受 1 个参数"));
+        assert!(process.argv("missing").unwrap_err().contains("未登记的操作"));
+    }
+
+    #[test]
+    fn argv_rejects_malformed_slots() {
+        let process = process(&[("bad", &["{x}"]), ("open", &["{0"])]);
+        assert!(process.argv("bad").unwrap_err().contains("无效占位符"));
+        assert!(process.argv("open").unwrap_err().contains("占位符缺少"));
     }
 }

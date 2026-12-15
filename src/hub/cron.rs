@@ -151,6 +151,7 @@ impl Inner {
         if self.last_prune_ms > 0 && now.saturating_sub(self.last_prune_ms) < 24 * 3600 * 1000 {
             return;
         }
+        super::prune::mark_run(&self.data, now);
         match super::prune::run(&self.data, now as u64) {
             Ok(summary) => {
                 self.last_prune_ms = now;

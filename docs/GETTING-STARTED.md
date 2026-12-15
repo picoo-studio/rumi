@@ -224,6 +224,37 @@ rumi config show
 
 目录树用 `search` 的 `tree: true`，可传 `depth`、`limit` 和 `offset`，默认跳过噪声目录的子树。旧白名单中的 `list` 不再生效，也不会自动授予 `search`；需要该能力时显式启用 `search`。
 
+#### 任务通道的聚焦清单
+
+只让任务通道做「读写交付 + 记账 + 转交」时，按下面填：
+
+```json
+"permissions": {
+  "task": {
+    "allow": [
+      "read", "write", "edit",
+      "rumi_note", "rumi_task",
+      "rumi_executor", "rumi_executor/manage"
+    ]
+  }
+}
+```
+
+| 留下 | 理由 |
+|---|---|
+| `read` / `write` / `edit` | 交付物读写，任务里唯一的文件出口 |
+| `rumi_note` | 随手记录，不建卡 |
+| `rumi_task` | 建卡、续跑、结案 |
+| `rumi_executor` + `/manage` | 登记与派单；不给 `/configure`，改身份和 `test` 属管理动作 |
+
+| 不给 | 理由 |
+|---|---|
+| `shell` | 命令由执行器自带的终端承载；Hub 再维护一份命令放行规则，等于重造 shell 解析，且永远追不上执行器 |
+| `search` | 检索同理交给执行器；要摸目录用 `read` 配合 `tool_roots` |
+| `mcp/*` 通配 | 只写 `mcp/<server>/<tool>` 精确项，用到哪条加哪条 |
+
+任务通道仍有硬拒规则兜底，黑名单不随名单放行。
+
 #### 名字匹配规则
 
 - 大小写不敏感、自动 trim（`perm.rs:1025-1027`）。
@@ -515,7 +546,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 例如 Copilot 可使用 `"command":["copilot","--headless","--stdio","--no-auto-update","--model","auto","--log-level","none"]`，不需要 Python adapter。旧 `"command":"copilot"` 仍沿用旧启动参数及 MCP 继承默认值；数组默认不注入 Rumi MCP，也不注入 Rumi 保存的 GitHub 登录令牌。只有兼容 `--additional-mcp-config` 的程序才显式设 `"inherit_mcp":true`。Hub 运行账户须能找到并使用已登录的 CLI，工作目录须在 Git 仓库内，并为 `permissions.task.allow` 配置任务所需能力。
 
-链接不再按品牌自动选执行设备。需要按链接绑定 MCP 能力时，在 Hub 的 `{data}/link-mcp-routes.json` 显式配置，例如 `{"routes":[{"domains":["docs.example"],"capabilities":["document-reader*"],"path_marker":"items","query_parameter":"id"}]}`。路径规则取 `/items/` 后一段，无匹配时才读 `id` 查询参数；两项至少填一项。能力名精确匹配，末尾 `*` 才表示前缀。旧规则须改为这两个字段，未配置则不做链接路由；工具仍可按既有权限调用。
+链接不再按品牌自动选执行设备。需要按链接绑定 MCP 能力时，在 Hub 的 `{data}/link-mcp-routes.json` 显式配置，例如 `{"routes":[{"domains":["docs.example"],"capabilities":["document-reader*"],"path_marker":"items","query_parameter":"id"}]}`。路径规则取 `/items/` 后一段，无匹配时才读 `id` 查询参数；两项至少填一项。能力名精确匹配，末尾 `*` 才表示前缀；省略 `capabilities` 时按域名首段自动推断（`wiki.example` → `wiki*`），匹配设备自报的同名 MCP server，显式配置优先。旧规则须改为这两个字段，未配置则不做链接路由；工具仍可按既有权限调用。
 
 **升级旧安装**：旧内置身份不再自动可派单。升级前把实际使用的职责从旧仓库软链保存为普通文件，按需登记原 ID；已经升级可从上个版本取回原文，再替换失效软链。对原来依靠名字直启 CLI 的身份，应先配置 `command` 再重新派单。旧卡和回执不改写。
 

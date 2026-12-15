@@ -145,15 +145,114 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
         if let Some(row) = super::cache::with(data, |state| state.row_or_snapshot(id)) {
             return row.into_iter().collect();
         }
-        let mut rows = load_all(data);
-        rows.retain(|row| row.id == id);
-        return rows;
+        return query_ids(data, &HashSet::from([id]));
     }
     let mut rows = load_all(data);
     if rows.len() > q.limit {
         rows.truncate(q.limit);
     }
     rows
+}
+
+/// 只读指定 id 相关的行。命中缓存时与 `query` 一样复用 `row_or_snapshot`；
+/// 冷读时不扫全部快照，只按 id 过滤归档并为缺行的 id 补快照根。
+pub(crate) fn query_ids(data: &Path, ids: &HashSet<&str>) -> Vec<JobRecord> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    if let Some(mut rows) = super::cache::read_rows(data, |rows| {
+        ids.iter()
+            .filter_map(|id| rows.get(*id).cloned())
+            .collect::<Vec<_>>()
+    }) {
+        let known: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+        for id in ids {
+            if known.contains(*id) {
+                continue;
+            }
+            if let Some(record) = super::task::load_current(data, id).filter(|rec| !rec.deleted) {
+                rows.push(snapshot_root(record, |job| known.contains(job)));
+            }
+        }
+        rows.retain(|row| ids.contains(row.id.as_str()));
+        rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+        return rows;
+    }
+    let mut all_ids: HashSet<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+    let mut snapshots = Vec::new();
+    for id in ids {
+        if let Some(record) = super::task::load_current(data, id) {
+            all_ids.extend(record.jobs.iter().cloned());
+            snapshots.push(record);
+        }
+    }
+    let wanted: HashSet<&str> = all_ids.iter().map(String::as_str).collect();
+    let mut rows: Vec<JobRecord> = archive_events_for(data, Some(&wanted))
+        .into_iter()
+        .map(|(id, events)| fold_archive_row(&id, events))
+        .collect();
+    let known: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let present: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+    for record in snapshots {
+        if !present.contains(&record.id) && ids.contains(record.id.as_str()) {
+            rows.push(snapshot_root(record, |job| known.contains(job)));
+        }
+    }
+    rows.retain(|row| ids.contains(row.id.as_str()));
+    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    rows
+}
+
+/// 单卡投影需要的行：与任务自身及其 job 互相连通的祖先/派生行。
+/// 热路径走缓存；冷读只看归档，不为一张卡读全部任务快照。
+pub(crate) fn related_rows(data: &Path, record: &super::task::TaskRecord) -> Vec<JobRecord> {
+    if let Some(rows) = super::cache::read_rows(data, |rows| {
+        select_related(rows.values(), record)
+    }) {
+        return rows;
+    }
+    let rows: Vec<JobRecord> = archive_events_for(data, None)
+        .into_iter()
+        .map(|(id, events)| fold_archive_row(&id, events))
+        .collect();
+    select_related(rows.iter(), record)
+}
+
+fn select_related<'a>(
+    rows: impl Iterator<Item = &'a JobRecord>,
+    record: &super::task::TaskRecord,
+) -> Vec<JobRecord> {
+    let rows: Vec<&JobRecord> = rows.collect();
+    let by_id: HashMap<&str, &JobRecord> =
+        rows.iter().map(|row| (row.id.as_str(), *row)).collect();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for row in &rows {
+        if !row.parent.is_empty() {
+            children.entry(row.parent.as_str()).or_default().push(row.id.as_str());
+        }
+    }
+    let mut keep: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = record.jobs.clone();
+    queue.push(record.id.clone());
+    while let Some(id) = queue.pop() {
+        if !keep.insert(id.clone()) {
+            continue;
+        }
+        if let Some(row) = by_id.get(id.as_str()) {
+            if !row.parent.is_empty() {
+                queue.push(row.parent.clone());
+            }
+        }
+        if let Some(kids) = children.get(id.as_str()) {
+            for kid in kids {
+                queue.push((*kid).to_owned());
+            }
+        }
+    }
+    rows.into_iter()
+        .filter(|row| keep.contains(&row.id))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn job_results(data: &Path, ids: &HashSet<&str>) -> HashMap<String, String> {

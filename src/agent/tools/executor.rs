@@ -147,7 +147,7 @@ pub(crate) async fn owner_session(
             .get("text")
             .and_then(Value::as_str)
             .ok_or("run 需要操作名 text")?;
-        process.operation(text)?;
+        process.argv(text)?;
         payload.insert("action".into(), json!("create"));
         payload.insert("assignee".into(), json!(id));
         payload.insert("to".into(), json!(id));

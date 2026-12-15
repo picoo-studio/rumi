@@ -64,6 +64,7 @@ struct TaskPublication {
 
 impl TaskPublication {
     fn message(&self) -> ServerMsg {
+        let mut archived = HashMap::new();
         let rows = crate::ledger::query(
             &self.data,
             &crate::ledger::JobQuery {
@@ -98,7 +99,7 @@ impl TaskPublication {
             }
             task.todos = crate::ledger::load_plan(&self.data, &task.job_id);
             crate::ledger::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
-            apply_missing_assignee(&self.data, task);
+            apply_missing_assignee(&self.data, task, &mut archived);
         }
         ServerMsg::Tasks {
             tasks,
@@ -115,11 +116,18 @@ fn queued_waiting_from_status(status: &str) -> Option<String> {
     Some(rest.trim_end_matches('）').to_string())
 }
 
-fn apply_missing_assignee(data: &std::path::Path, task: &mut rumi_core::protocol::Task) {
+fn apply_missing_assignee(
+    data: &std::path::Path,
+    task: &mut rumi_core::protocol::Task,
+    archived: &mut HashMap<String, bool>,
+) {
     if matches!(task.status.as_str(), "done" | "accepted" | "cleared") {
         return;
     }
-    if !crate::executor::is_archived_name(data, &task.runner) {
+    let archived = *archived
+        .entry(task.runner.clone())
+        .or_insert_with(|| crate::executor::is_archived_name(data, &task.runner));
+    if !archived {
         return;
     }
     let marker = crate::ledger::task::MISSING_ASSIGNEE;
@@ -187,21 +195,26 @@ fn queue_task_publication(snapshot: TaskPublication) {
     tokio::spawn(async move {
         let _guard = guard;
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-            let snapshot = slot.lock().unwrap().take().unwrap();
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                let message = snapshot.message();
-                deliver(&snapshot.out, &message);
-            })
-            .await
-            {
-                crate::log_err_here(&format!("任务列表发布失败：{error}"));
+            let snapshot = { slot.lock().unwrap().take() };
+            if let Some(snapshot) = snapshot {
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let message = snapshot.message();
+                    deliver(&snapshot.out, &message);
+                })
+                .await
+                {
+                    crate::log_err_here(&format!("任务列表发布失败：{error}"));
+                }
             }
-            let mut entries = pending.lock().unwrap();
-            if slot.lock().unwrap().is_none() {
+            let entries = pending.lock().unwrap();
+            let more = { slot.lock().unwrap().is_some() };
+            if !more {
+                let mut entries = entries;
                 entries.remove(&key);
                 break;
             }
+            drop(entries);
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
         }
     });
 }
@@ -3387,7 +3400,7 @@ impl Inner {
                 .external_backend(runner)
                 .and_then(|backend| match backend {
                     super::external_executor::Backend::Process(_, process) => {
-                        process.operation(&text).map(|_| ())
+                        process.argv(&text).map(|_| ())
                     }
                     super::external_executor::Backend::Python(_) => Ok(()),
                 });

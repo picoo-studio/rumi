@@ -1170,7 +1170,7 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     let invalid = hub
         .task_tool_local(request("check --not-allowed"))
         .unwrap_err();
-    assert!(invalid.contains("未登记的操作"), "{invalid}");
+    assert!(invalid.contains("不接受参数"), "{invalid}");
     assert!(hub.jobs.is_empty());
     let created = hub.task_tool_local(request("check")).unwrap();
     let id = created["task_id"].as_str().unwrap();

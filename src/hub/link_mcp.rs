@@ -45,10 +45,18 @@ pub(super) fn detect(data: &Path, text: &str) -> Option<LinkMcpBinding> {
             .filter(|rule| rule.domains.iter().any(|domain| domain == host))
         {
             if let Some(node_id) = extract_id(&url, rule) {
+                let capabilities = if rule.capabilities.is_empty() {
+                    inferred_capabilities(host)
+                } else {
+                    rule.capabilities.clone()
+                };
+                if capabilities.is_empty() {
+                    continue;
+                }
                 return Some(LinkMcpBinding {
                     domain: host.into(),
                     node_id,
-                    capabilities: rule.capabilities.clone(),
+                    capabilities,
                 });
             }
         }
@@ -124,14 +132,13 @@ fn load_routes(data: &Path) -> std::io::Result<RouteTable> {
     }
     for (index, rule) in table.routes.iter().enumerate() {
         if rule.domains.is_empty()
-            || rule.capabilities.is_empty()
             || ![rule.path_marker.as_deref(), rule.query_parameter.as_deref()]
                 .into_iter()
                 .flatten()
                 .any(|key| !key.trim().is_empty())
         {
             return Err(std::io::Error::other(format!(
-                "{ROUTES_FILE}：第 {} 条缺少域名、能力或 ID 规则",
+                "{ROUTES_FILE}：第 {} 条缺少域名或 ID 规则",
                 index + 1
             )));
         }
@@ -159,6 +166,15 @@ fn extract_id(url: &Url, rule: &RouteRule) -> Option<String> {
     url.query_pairs().find_map(|(key, value)| {
         (key.eq_ignore_ascii_case(parameter) && usable(&value)).then(|| value.into_owned())
     })
+}
+
+fn inferred_capabilities(host: &str) -> Vec<String> {
+    let label = host.split('.').next().unwrap_or_default();
+    let capability = normalize_capability(&format!("{label}*"));
+    if capability.trim_end_matches('*').len() < 2 {
+        return Vec::new();
+    }
+    vec![capability]
 }
 
 fn normalize_capability(raw: &str) -> String {
@@ -214,6 +230,16 @@ mod tests {
         let binding = detect(&data, "https://table.example/view?id=table-1").unwrap();
         assert_eq!(binding.node_id, "table-1");
         assert!(supports("records-read", &binding.capabilities));
+        std::fs::write(
+            data.join(ROUTES_FILE),
+            r#"{"routes":[{"domains":["wiki.example"],"path_marker":"p"}]}"#,
+        )
+        .unwrap();
+        let binding = detect(&data, "https://wiki.example/p/node-9").unwrap();
+        assert_eq!(binding.node_id, "node-9");
+        assert_eq!(binding.capabilities, ["wiki*"]);
+        assert!(supports("wiki-reader", &binding.capabilities));
+        assert!(!supports("docs-reader", &binding.capabilities));
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

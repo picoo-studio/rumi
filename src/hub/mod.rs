@@ -226,6 +226,7 @@ pub async fn start_hub(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
+    let last_prune_ms = prune::last_run_ms(&data);
     let inner = Arc::new(Mutex::new(Inner {
         chat_epoch: crate::agent::llm::session_id(),
         chat_receipts: HashMap::new(),
@@ -264,7 +265,7 @@ pub async fn start_hub(
         data,
         seq,
         machine: cron::machine_names(),
-        last_prune_ms: 0,
+        last_prune_ms,
         cron_deferred: HashMap::new(),
     }));
     {

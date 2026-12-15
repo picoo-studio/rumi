@@ -13,6 +13,26 @@ pub fn display_steps(rec: &TaskRecord) -> &[TaskStep] {
     }
 }
 
+/// 列表/推送用的步骤：没有计划步骤时只回退事件窗口，并压掉长摘要。
+/// 卡片详情和事件面板仍读完整记录，列表不该为一段旧工具输出付整包体积。
+const LIST_STEP_SUMMARY_CHARS: usize = 240;
+const LIST_STEP_TITLE_CHARS: usize = 120;
+
+fn list_steps(rec: &TaskRecord) -> Vec<TaskStep> {
+    if !rec.steps.is_empty() || ledger::task_fold::has_done_section(&rec.result) {
+        return rec.steps.clone();
+    }
+    rec.events
+        .iter()
+        .map(|step| {
+            let mut step = step.clone();
+            step.title = crate::clip_head(&step.title, LIST_STEP_TITLE_CHARS);
+            step.summary = crate::clip_head(&step.summary, LIST_STEP_SUMMARY_CHARS);
+            step
+        })
+        .collect()
+}
+
 pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String> {
     let mut sources = std::collections::HashSet::new();
     let mut pending = vec![id.to_string()];
@@ -181,19 +201,25 @@ fn project_records(
 }
 
 fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Path>) {
-    let rows = ledger::query(
-        data,
-        &ledger::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    project_accepted(data, record, |id| rows.iter().find(|row| row.id == id), repo);
+    let rows = ledger::related_rows(data, record);
+    let by_id: std::collections::HashMap<_, _> =
+        rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    project_accepted(data, record, |id| by_id.get(id).copied(), repo);
     let projected_records: std::collections::HashMap<_, _> =
         std::collections::HashMap::from([(record.id.as_str(), &*record)]);
-    let Some(task) = view_in_repo(data, &rows, None, repo, Some(&projected_records), |_| true)
-        .into_iter()
-        .find(|task| task.id == record.id)
+    let scoped_records: std::collections::HashMap<_, _> =
+        std::collections::HashMap::from([(record.id.clone(), record.clone())]);
+    let Some(task) = view_in_repo_recs(
+        data,
+        &rows,
+        None,
+        repo,
+        Some(&projected_records),
+        |_| true,
+        Some(scoped_records),
+    )
+    .into_iter()
+    .find(|task| task.id == record.id)
     else {
         return;
     };
@@ -201,7 +227,7 @@ fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Pat
         record.status = TaskStatus::Blocked;
         return;
     }
-    let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
+    let Some(row) = by_id.get(task.job_id.as_str()).copied() else {
         return;
     };
     if matches!(
@@ -576,6 +602,26 @@ mod tests {
         assert_eq!(load(&data, "legacy").unwrap().status, TaskStatus::Done);
         assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Queued);
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn list_projection_clips_legacy_event_text() {
+        let record = TaskRecord {
+            id: "legacy-long".into(),
+            goal: "Goal".into(),
+            status: TaskStatus::Running,
+            events: vec![TaskStep {
+                n: 1,
+                title: "t".repeat(400),
+                summary: "s".repeat(2000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let task = task_from_record(record);
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].title.chars().count(), 120);
+        assert_eq!(task.steps[0].summary.chars().count(), 240);
     }
 
     #[test]
@@ -1021,7 +1067,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         kind: kind_str(record.kind).into(),
         source: record.source.kind.as_str().into(),
         cursor: record.cursor,
-        steps: display_steps(&record).to_vec(),
+        steps: list_steps(&record),
         goal: record.goal.clone(),
         scope_note: record.scope_note.clone(),
         no_go: record.no_go.clone(),
@@ -1052,11 +1098,25 @@ fn view_in_repo(
     projected_records: Option<&std::collections::HashMap<&str, &TaskRecord>>,
     selected: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
+    view_in_repo_recs(data, rows, person, repo, projected_records, selected, None)
+}
+
+fn view_in_repo_recs(
+    data: &Path,
+    rows: &[ledger::JobRecord],
+    person: Option<&str>,
+    repo: Option<&Path>,
+    projected_records: Option<&std::collections::HashMap<&str, &TaskRecord>>,
+    selected: impl Fn(&str) -> bool,
+    records_override: Option<std::collections::HashMap<String, TaskRecord>>,
+) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
-    let mut recs: HashMap<String, TaskRecord> =
-        all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
-    if ledger::cache::with(data, |_| ()).is_some() {
+    let overridden = records_override.is_some();
+    let mut recs: HashMap<String, TaskRecord> = records_override.unwrap_or_else(|| {
+        all(data).into_iter().map(|r| (r.id.clone(), r)).collect()
+    });
+    if !overridden && ledger::cache::with(data, |_| ()).is_some() {
         // `recs` 按任务 id 建键，job 行里只有 job id：先经 `log/task/job/{job}`
         // 的归属换成任务 id，再喂 `fresh_record`。直接拿 `row.id` 会让记录文件永远
         // 查不到（`log/task/{job_id}.json` 不存在），刷新循环整体空转。
@@ -1206,7 +1266,7 @@ fn view_in_repo(
                 .unwrap_or_default()
                 .to_string();
             task.cursor = rec.cursor;
-            task.steps = display_steps(rec).to_vec();
+            task.steps = list_steps(rec);
             task.goal = rec.goal.clone();
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();

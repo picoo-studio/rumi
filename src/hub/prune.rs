@@ -69,6 +69,24 @@ struct OutboxRecord {
     updated_ms: u64,
 }
 
+const LAST_RUN_FILE: &str = "log/prune-ms";
+
+/// 上次清理时间，跨进程保留；没有或损坏时按未清理处理。
+pub(super) fn last_run_ms(data: &Path) -> i64 {
+    std::fs::read_to_string(data.join(LAST_RUN_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+pub(super) fn mark_run(data: &Path, now_ms: i64) {
+    let path = data.join(LAST_RUN_FILE);
+    let tmp = data.join("log/prune-ms.tmp");
+    if std::fs::write(&tmp, format!("{now_ms}\n")).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
 pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     let mut summary = Summary::default();
     summary.runtime_dead += cleanup_runtime(data);
@@ -487,6 +505,18 @@ mod tests {
             0
         );
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn prune_run_timestamp_survives_restart() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        assert_eq!(last_run_ms(&data), 0);
+        mark_run(&data, 1_234);
+        assert_eq!(last_run_ms(&data), 1_234);
+        fs::write(data.join(LAST_RUN_FILE), "broken").unwrap();
+        assert_eq!(last_run_ms(&data), 0);
         fs::remove_dir_all(&data).unwrap();
     }
 
