@@ -9,7 +9,10 @@ use rig_rmcp::rmcp::transport::{
     which_command, ConfigureCommandExt, IntoTransport, StreamableHttpClientTransport,
     TokioChildProcess,
 };
-use rig_rmcp::rmcp::{model::Tool, RoleClient, ServiceExt};
+use rig_rmcp::rmcp::{
+    model::{ContentBlock, Tool},
+    RoleClient, ServiceExt,
+};
 use rig_rmcp::{McpConnection, McpTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -173,12 +176,7 @@ impl MentionTools {
         let text = if let Some(value) = result.structured_content {
             value.to_string()
         } else {
-            result
-                .content
-                .iter()
-                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n")
+            join_text_blocks(result.content)
         };
         let text = crate::security::log_redaction::tool_log_owned(text);
         if result.is_error == Some(true) {
@@ -192,6 +190,21 @@ impl MentionTools {
             body: text,
         })
     }
+}
+
+fn join_text_blocks(blocks: Vec<ContentBlock>) -> String {
+    let mut texts = blocks.into_iter().filter_map(|block| match block {
+        ContentBlock::Text(text) => Some(text.text),
+        _ => None,
+    });
+    let Some(mut body) = texts.next() else {
+        return String::new();
+    };
+    for text in texts {
+        body.push('\n');
+        body.push_str(&text);
+    }
+    body
 }
 
 pub(crate) async fn load_mention_tools(
@@ -609,6 +622,29 @@ mod tests {
         service::{RequestContext, RoleServer},
         ServerHandler,
     };
+
+    #[test]
+    fn mention_receipt_reuses_the_single_text_buffer() {
+        let text = "会话".repeat(8192);
+        let original = text.as_ptr();
+        let body = join_text_blocks(vec![
+            ContentBlock::image("", "image/png"),
+            ContentBlock::text(text),
+        ]);
+        assert_eq!(body.as_ptr(), original);
+    }
+
+    #[test]
+    fn mention_receipt_keeps_text_block_order_and_empty_separators() {
+        let body = join_text_blocks(vec![
+            ContentBlock::text(""),
+            ContentBlock::text("第一行"),
+            ContentBlock::image("", "image/png"),
+            ContentBlock::text("第二行"),
+            ContentBlock::text(""),
+        ]);
+        assert_eq!(body, "\n第一行\n第二行\n");
+    }
 
     #[tokio::test]
     async fn mention_without_mcp_config_does_not_load_tool_policy() {
