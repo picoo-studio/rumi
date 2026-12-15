@@ -61,6 +61,8 @@ struct Manifest {
     inherit_mcp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     process: Option<Process>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    session_commands: BTreeMap<String, Vec<String>>,
     local: bool,
     archived: bool,
     #[serde(flatten)]
@@ -91,7 +93,9 @@ pub(crate) struct Identity {
 impl From<Manifest> for Identity {
     fn from(entry: Manifest) -> Self {
         let usage = usage_hint(&entry.usage);
-        let backend = if entry.local {
+        let backend = if !entry.session_commands.is_empty() {
+            "session"
+        } else if entry.local {
             if entry.command.is_some() {
                 "headless"
             } else {
@@ -185,6 +189,38 @@ pub(crate) fn read_usage(data: &Path, runner: &str) -> Option<String> {
     logged(data, read_manifest(data, &id))
         .filter(|entry| !entry.archived)
         .and_then(|entry| usage_hint(&entry.usage))
+}
+
+pub(crate) fn require_task_executor(data: &Path, runner: &str) -> Result<(), String> {
+    let id = crate::prompts::duty::executor_name(false, "", runner);
+    if safe_id(&id)
+        && read_manifest(data, &id)?.is_some_and(|entry| !entry.session_commands.is_empty())
+    {
+        return Err(format!("执行器 {id} 仅用于会话直达；未建卡或派单"));
+    }
+    Ok(())
+}
+
+pub(crate) fn session_command(
+    data: &Path,
+    runner: &str,
+    action: &str,
+) -> Result<Vec<String>, String> {
+    let entry = managed_manifest(data, runner)?;
+    let argv = entry
+        .session_commands
+        .get(action)
+        .filter(|_| !entry.archived)
+        .ok_or("未登记该会话直达动作")?;
+    let program = argv.first().ok_or("会话直达动作缺少程序")?;
+    if !Path::new(program).is_absolute() {
+        return Err("会话直达程序须使用绝对路径".into());
+    }
+    validate_command(runner, Path::new(program))?;
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        return Err("会话直达命令参数不能含 NUL".into());
+    }
+    Ok(argv.clone())
 }
 
 pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<Identity, String> {

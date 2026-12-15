@@ -1869,7 +1869,9 @@ impl Inner {
         } else if !runner.contains('/') && !rumi_core::protocol::valid_runner(runner) {
             Some("执行者名称不合法".to_string())
         } else {
-            self.assignee_rejection(runner)
+            crate::executor::require_task_executor(&self.data, runner)
+                .err()
+                .or_else(|| self.assignee_rejection(runner))
         };
         if let Some(message) = error {
             self.send_to(
@@ -3350,6 +3352,9 @@ impl Inner {
         } else {
             runner.trim()
         };
+        if !flags.chat {
+            crate::executor::require_task_executor(&self.data, runner)?;
+        }
         if flags.chat
             && flags.receipt_review.is_none()
             && !flags.task
@@ -3656,6 +3661,9 @@ impl Inner {
         let Some(job) = self.jobs.get(id) else {
             return Ok(None);
         };
+        if !job.chat {
+            crate::executor::require_task_executor(&self.data, &job.runner)?;
+        }
         let Some(host) = self.runner_host_for_job(job) else {
             return Ok(None);
         };

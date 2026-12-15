@@ -61,6 +61,85 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
     }
 }
 
+#[tokio::test]
+async fn room_session_action_calls_only_the_existing_session_and_never_queues() {
+    let mut hub = scratch_inner("session-direct-action");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let executor = hub.data.join("executors/bridge");
+    std::fs::create_dir_all(&executor).unwrap();
+    let calls = hub.data.join("calls");
+    let script = hub.data.join("capture.sh");
+    std::fs::write(
+        &script,
+        "set -eu\n/bin/cat >> \"$1\"\nprintf '%s' '{\"session_id\":\"SES_123456\",\"stage\":\"sent\"}'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        executor.join("executor.json"),
+        json!({
+            "id": "bridge",
+            "adapter": "unused_task_adapter.py",
+            "session_commands": {"send": ["/bin/sh", script, calls]},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let text = r#"@bridge /send {"session_id":"SES_123456","text":"test"}"#;
+    let receive = |mut rx: tokio::sync::mpsc::UnboundedReceiver<LocalJobEvent>| async move {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        (rx, event)
+    };
+    hub.on_client("guest", room_ask("chat-v1-test-epoch-guest", text));
+    let (next_rx, denied) = receive(rx).await;
+    rx = next_rx;
+    assert!(matches!(denied, LocalJobEvent::RoomMention { route: Err(_), .. }));
+    assert!(!calls.exists());
+
+    let id = "chat-v1-test-epoch-manual";
+    hub.on_client("smc", room_ask(id, text));
+    let (_, event) = receive(rx).await;
+    let LocalJobEvent::RoomMention {
+        decision_id,
+        mention,
+        route,
+    } = event
+    else {
+        panic!("missing session action receipt");
+    };
+    assert!(matches!(&route, Ok(crate::agent::llm::RoomMentionRoute::ActionResult { .. })));
+    hub.finish_room_mention(&decision_id, mention, route);
+    hub.on_client("smc", room_ask(id, text));
+    assert!(!hub.pending_room_mentions.contains_key(id));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(calls).unwrap()).unwrap(),
+        json!({"session_id":"SES_123456","text":"test"})
+    );
+    assert!(hub.room.iter().any(|entry| matches!(entry, Hist::Prog {
+        job_id, text, task_id, .. } if job_id == id && task_id.is_empty() && text.contains("sent")
+    )));
+    let task = hub.start_independent(
+        "smc",
+        "smc",
+        "误派".into(),
+        "bridge".into(),
+        None,
+        false,
+        0,
+        vec![],
+        vec![],
+        None,
+        true,
+        None,
+    );
+    assert!(matches!(task, Err(message) if message.contains("仅用于会话直达")));
+    assert!(hub.jobs.is_empty());
+    assert!(crate::ledger::task::list(&hub.data).is_empty());
+}
+
 #[test]
 fn retired_session_commands_are_rejected_before_chat_or_job_creation() {
     let mut hub = scratch_inner("retired-session-commands");

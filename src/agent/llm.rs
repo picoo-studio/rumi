@@ -607,6 +607,10 @@ fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
 }
 
 pub(crate) enum RoomMentionRoute {
+    ActionResult {
+        action: String,
+        body: String,
+    },
     Reply {
         text: String,
     },

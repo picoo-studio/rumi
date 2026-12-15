@@ -1487,6 +1487,8 @@ impl Inner {
                     return name.to_string();
                 }
                 if let (Some(body), Some(context)) = (direct_request, mention_context) {
+                    let explicit_action = legacy_replay.is_none()
+                        && address.is_some_and(|(_, text)| text.starts_with('/'));
                     self.route_room_mention(
                         mention::RoomMention {
                             id,
@@ -1496,6 +1498,7 @@ impl Inner {
                             images,
                         },
                         context,
+                        explicit_action,
                     );
                 } else if ask {
                     let mut flags = AskFlags::task(None);

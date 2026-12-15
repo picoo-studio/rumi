@@ -7,6 +7,8 @@ use crate::hub::room_result;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::path::Path;
+use std::process::Stdio;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONTEXT_LINE_CHARS: usize = 1_500;
 
@@ -179,12 +181,79 @@ async fn decide_room_mention(
     .await
 }
 
+async fn run_session_action(
+    data: &Path,
+    mention: &RoomMention,
+    workspace_owner: bool,
+) -> Result<RoomMentionRoute, String> {
+    if !workspace_owner || !mention.id.starts_with("chat-v1-") || !mention.images.is_empty() {
+        return Err("会话直达动作仅接受工作区主人发出的无图片原始消息".into());
+    }
+    let (action, input) = mention
+        .text
+        .strip_prefix('/')
+        .and_then(|text| text.split_once(char::is_whitespace))
+        .filter(|(action, input)| !action.is_empty() && input.len() <= 1024 * 1024)
+        .ok_or("用法：@执行器 /动作 {JSON 参数}")?;
+    let args: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(input.trim()).map_err(|_| "会话直达需要 JSON 对象参数")?;
+    let argv = crate::executor::session_command(data, &mention.runner, action)?;
+    let input = serde_json::to_vec(&args).map_err(|_| "无法编码会话直达参数")?;
+    let mut child = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("会话直达未启动：{}", error.kind()))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(1024 * 1024 + 1);
+    let read = async {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).await?;
+        drop(stdout);
+        Ok::<_, std::io::Error>(bytes)
+    };
+    let write = async move { stdin.write_all(&input).await };
+    let ((), body, status) = tokio::time::timeout(std::time::Duration::from_secs(190), async {
+        tokio::try_join!(write, read, child.wait())
+    })
+    .await
+    .map_err(|_| "会话直达超时；先核对原会话，勿重发")?
+    .map_err(|_| "会话直达回执读取失败；先核对原会话，勿重发")?;
+    if !status.success() || body.len() > 1024 * 1024 {
+        return Err("会话直达未取得成功回执；先核对原会话，勿重发".into());
+    }
+    let receipt: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&body).map_err(|_| "会话直达回执无效；先核对原会话，勿重发")?;
+    if receipt.is_empty() {
+        return Err("会话直达没有回执；先核对原会话，勿重发".into());
+    }
+    Ok(RoomMentionRoute::ActionResult {
+        action: action.to_owned(),
+        body: crate::security::log_redaction::tool_log_owned(
+            serde_json::Value::Object(receipt).to_string(),
+        ),
+    })
+}
+
 impl Inner {
     pub(super) fn mention_context(&self, asker: &str, runner: &str) -> MentionContext {
         room_context(&self.room, asker, runner)
     }
 
-    pub(super) fn route_room_mention(&mut self, mention: RoomMention, context: MentionContext) {
+    pub(super) fn route_room_mention(
+        &mut self,
+        mention: RoomMention,
+        context: MentionContext,
+        explicit_action: bool,
+    ) {
         let std::collections::hash_map::Entry::Vacant(pending) =
             self.pending_room_mentions.entry(mention.id.clone())
         else {
@@ -196,7 +265,11 @@ impl Inner {
         let tx = self.local_job_tx.clone();
         let workspace_owner = self.is_workspace_owner(&mention.asker);
         tokio::spawn(async move {
-            let route = decide_room_mention(&data, &mention, context, workspace_owner).await;
+            let route = if explicit_action {
+                run_session_action(&data, &mention, workspace_owner).await
+            } else {
+                decide_room_mention(&data, &mention, context, workspace_owner).await
+            };
             let _ = tx.send(LocalJobEvent::RoomMention {
                 decision_id,
                 mention,
@@ -227,7 +300,12 @@ impl Inner {
             text,
             images,
         } = mention;
-        let (display, reflection) = match route {
+        let (display, reflection, action_receipt) = match route {
+            Ok(RoomMentionRoute::ActionResult { action, body }) => (
+                room_result::for_query(&self.data, &format!("会话直达 `{action}` 回执："), &body),
+                None,
+                true,
+            ),
             Ok(RoomMentionRoute::ReadResult { receipt, markdown }) => {
                 let markdown =
                     markdown.and_then(|text| match room_result::save(&self.data, &receipt.body) {
@@ -241,14 +319,14 @@ impl Inner {
                     Some(markdown) => Ok(markdown),
                     None => room_result::for_query(&self.data, &receipt.label, &receipt.body),
                 };
-                (display, None)
+                (display, None, false)
             }
             Ok(RoomMentionRoute::Reply { text: answer }) => {
                 let answer =
                     crate::ledger::task::chat_task_report_without_events(&answer).unwrap_or(answer);
                 let display = room_result::for_chat(&self.data, &answer)
                     .map(|display| display.unwrap_or_else(|| answer.clone()));
-                (display, Some(answer))
+                (display, Some(answer), false)
             }
             Ok(RoomMentionRoute::Task { context }) => {
                 let mut flags = AskFlags::task(None);
@@ -274,12 +352,17 @@ impl Inner {
                 return;
             }
         };
+        let save_error = if action_receipt {
+            "会话直达已有回执但保存失败；先核对原会话，勿重发"
+        } else {
+            "执行器回复未保存，请重新发送"
+        };
         let ts = now_ms();
         let display = match display {
             Ok(display) => display,
             Err(error) => {
                 crate::log_err(&self.data, &format!("保存房间长回复失败：{error}"));
-                self.room_mention_failed(&asker, &runner, id, "完整回复未保存，请重新发送".into());
+                self.room_mention_failed(&asker, &runner, id, save_error.into());
                 return;
             }
         };
@@ -301,7 +384,7 @@ impl Inner {
         };
         if let Err(error) = self.persist_chat_item(&hist, None) {
             crate::log_err(&self.data, &format!("执行器回复保存失败：{error}"));
-            self.room_mention_failed(&asker, &runner, id, "执行器回复未保存，请重新发送".into());
+            self.room_mention_failed(&asker, &runner, id, save_error.into());
             return;
         }
         self.fanout(
