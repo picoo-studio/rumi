@@ -102,7 +102,7 @@ async fn decide_room_mention(
     data: &Path,
     mention: &RoomMention,
     context: MentionContext,
-    mcp_config: Option<&str>,
+    mcp_config: Option<&McpConfigSnapshot>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
     let duty = crate::executor::read_duty(data, &mention.runner)

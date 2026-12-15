@@ -38,6 +38,34 @@ struct McpConfig {
     servers: BTreeMap<String, ServerConfig>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct McpConfigSnapshot {
+    raw: String,
+    #[serde(skip)]
+    decoded: OnceLock<Result<McpConfig, &'static str>>,
+}
+
+impl McpConfigSnapshot {
+    pub(crate) fn new(raw: String) -> Self {
+        Self {
+            raw,
+            decoded: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    fn decoded(&self) -> Result<&McpConfig, &'static str> {
+        self.decoded
+            .get_or_init(|| serde_json::from_str(&self.raw).map_err(|_| "MCP 配置无法解析"))
+            .as_ref()
+            .map_err(|&error| error)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 struct ServerConfig {
     command: Option<String>,
@@ -208,26 +236,26 @@ fn join_text_blocks(blocks: Vec<ContentBlock>) -> String {
 }
 
 pub(crate) async fn load_mention_tools(
-    config: Option<&str>,
+    config: Option<&McpConfigSnapshot>,
     server: &str,
     load_policy: impl FnOnce() -> Policy,
 ) -> Result<MentionTools, String> {
-    let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
+    let Some(config) = config.filter(|config| !config.raw().trim().is_empty()) else {
         return Ok(MentionTools::default());
     };
     let policy = load_policy();
     if !policy.explicitly_allows_mcp_server(server) {
         return Ok(MentionTools::default());
     }
-    let mut parsed: McpConfig = serde_json::from_str(config).map_err(|_| "MCP 配置无法解析")?;
-    let Some(cfg) = parsed
+    let Some(cfg) = config
+        .decoded()?
         .servers
-        .remove(server)
+        .get(server)
         .filter(|cfg| !cfg.is_disabled())
     else {
         return Ok(MentionTools::default());
     };
-    let key = (server.to_owned(), cfg);
+    let key = (server.to_owned(), cfg.clone());
     let cache = CACHE.get_or_init(CatalogCache::default);
     let catalog = catalog(cache, &key, fetch_catalog).await?;
     Ok(select_mention_tools(server, &key.1, &policy, catalog))
@@ -648,22 +676,46 @@ mod tests {
 
     #[tokio::test]
     async fn mention_without_mcp_config_does_not_load_tool_policy() {
-        for config in [None, Some(" \n")] {
+        let empty = McpConfigSnapshot::new(" \n".into());
+        for config in [None, Some(&empty)] {
             let tools = load_mention_tools(config, "reviewer", || panic!("unused policy loaded"))
                 .await
                 .unwrap();
             assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
         }
 
+        let invalid = McpConfigSnapshot::new("invalid config".into());
         let mut policy_loads = 0;
-        let tools = load_mention_tools(Some("invalid config"), "reviewer", || {
+        let tools = load_mention_tools(Some(&invalid), "reviewer", || {
             policy_loads += 1;
             Policy::AllowList { patterns: vec![] }
         })
         .await
         .unwrap();
         assert_eq!(policy_loads, 1);
+        assert!(invalid.decoded.get().is_none());
         assert_eq!(serde_json::to_string(&tools).unwrap(), "[]");
+    }
+
+    #[tokio::test]
+    async fn mentions_reuse_decoding_but_reload_permission_for_each_query() {
+        let config = McpConfigSnapshot::new(r#"{"mcpServers":{}}"#.into());
+        let mut policy_loads = 0;
+        let mut load_policy = || {
+            policy_loads += 1;
+            Policy::AllowList {
+                patterns: vec!["mcp/reviewer/list_sessions".into()],
+            }
+        };
+        load_mention_tools(Some(&config), "reviewer", &mut load_policy)
+            .await
+            .unwrap();
+        let decoded = config.decoded.get().unwrap().as_ref().unwrap();
+        load_mention_tools(Some(&config), "reviewer", load_policy)
+            .await
+            .unwrap();
+        assert!(std::ptr::eq(decoded, config.decoded().unwrap()));
+        assert_eq!(policy_loads, 2);
     }
 
     #[derive(Clone)]

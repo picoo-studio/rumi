@@ -3808,7 +3808,10 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
-        let mcp_config = self.mcp_configs.get(&asker).map(ToString::to_string);
+        let mcp_config = self
+            .mcp_configs
+            .get(&asker)
+            .map(|config| config.raw().to_owned());
         let runner_device = self
             .seats
             .get(&host)

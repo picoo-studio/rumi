@@ -185,9 +185,9 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     hub.mcp_configs.insert(
         "smc".into(),
-        json!({"mcpServers":{"reviewer":{"url":url}}})
-            .to_string()
-            .into(),
+        Arc::new(McpConfigSnapshot::new(
+            json!({"mcpServers":{"reviewer":{"url":url}}}).to_string(),
+        )),
     );
 
     let id = "chat-v1-test-epoch-missing-model";
@@ -475,7 +475,7 @@ async fn verify_room_mention_transport(rig: bool) {
     let stored: HashMap<String, String> = serde_json::from_slice(&stored).unwrap();
     assert_eq!(stored["smc"], mcp_config);
     assert_eq!(
-        super::super::load_mcp_configs(&hub.data)["smc"].as_ref(),
+        super::super::load_mcp_configs(&hub.data)["smc"].raw(),
         mcp_config
     );
     std::fs::write(hub.data.join("permissions.json"), r#"{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}"#).unwrap();

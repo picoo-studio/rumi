@@ -1659,7 +1659,8 @@ impl Inner {
                 );
                 return;
             }
-            self.mcp_configs.insert(person.clone(), config.into());
+            self.mcp_configs
+                .insert(person.clone(), Arc::new(McpConfigSnapshot::new(config)));
             changed = true;
         } else if self.mcp_configs.remove(&person).is_some() {
             changed = true;
@@ -1676,7 +1677,10 @@ impl Inner {
                 return;
             }
         }
-        let config = self.mcp_configs.get(&person).map(ToString::to_string);
+        let config = self
+            .mcp_configs
+            .get(&person)
+            .map(|config| config.raw().to_owned());
         self.send_to(name, &ServerMsg::McpConfig { config });
     }
 
