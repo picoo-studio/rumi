@@ -512,7 +512,18 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 外部执行器由 `{data}/executors/<id>/executor.json` 登记。需要由本机启动外部执行器时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以 Hub 的本机账户权限运行。
 
-`rumi_executor list` 查登记名单。日常只读与身份写入分权：`update`、`archive` 须另有 `rumi_executor/manage` 权限。
+`rumi_executor list` 查登记名单；`create`、`update`、`archive` 须另有 `rumi_executor/manage`。工作空间主人也可在 Rumi 私信使用 `!rumi executor list --all`、`!rumi executor get ID`，或 `!rumi executor <JSON 参数>`，不经模型。运维终端可用同样的 `rumi executor` 命令和会话权限；`--data DIR` 放在子命令前。
+
+普通 CLI 不必兼容 headless 或编写 Python adapter。主人在 `permissions.session.allow` 精确放行 `rumi_executor/configure` 后，可从同一个私信登记、维护和测试命令；这个授权不向模型开放运行方式的写权限：
+
+```text
+!rumi executor {"action":"create","id":"cli-example","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"hello":["hello"]}}}
+!rumi executor {"action":"update","id":"cli-example","duty":"输出已登记的回执"}
+!rumi executor test cli-example
+!rumi executor {"action":"run","id":"cli-example","text":"hello","dispatch":{"input":{"reference":"hello","version":"v1"},"output":{"reference":"receipt:hello","subject":"命令回执"}},"acceptance":["执行器回执中包含字符串「hello」"]}
+```
+
+已有身份用 `configure` 登记或替换 `process`，不会覆盖 headless 或 Python 后端。`test` 仅执行管理员配置的 `probe`；测试 headless/Python 时只检查本机配置，不启动业务。`run` 使用 `rumi_task` 原有派单和回执，任务正文须是已登记的操作名。程序必须是绝对路径；任务不能附加参数或使用 shell。任何已登记操作都可能被正常派单，须只配置对该 Hub 调用方已授权的操作；不要在参数里存凭据，或绕过业务确认。
 
 管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
 

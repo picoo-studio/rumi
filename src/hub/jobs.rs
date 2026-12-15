@@ -1007,6 +1007,9 @@ impl Inner {
                     super::session_route::Direct::Replace(_) => {
                         ("direct_write", "替换文件", "替换失败")
                     }
+                    super::session_route::Direct::Executor(_) => {
+                        ("direct_write", "管理执行器", "执行器操作失败")
+                    }
                     _ => ("direct_read", "查询执行器", "只读查询失败"),
                 };
                 if let Some(rec) = &rec {
@@ -3485,8 +3488,16 @@ impl Inner {
                 String::new()
             }
         };
-        if !flags.chat && host == HUB_CHAT_HOST && self.uses_python_executor(runner) {
-            if let Err(error) = self.require_python_adapter(runner) {
+        if !flags.chat && host == HUB_CHAT_HOST && self.uses_external_executor(runner) {
+            let check = self
+                .external_backend(runner)
+                .and_then(|backend| match backend {
+                    super::external_executor::Backend::Process(_, process) => {
+                        process.operation(&text).map(|_| ())
+                    }
+                    super::external_executor::Backend::Python(_) => Ok(()),
+                });
+            if let Err(error) = check {
                 self.review_error(asker, &error);
                 return Err(error);
             }
@@ -3710,17 +3721,18 @@ impl Inner {
         LaunchResult::Handled
     }
 
-    pub(super) fn uses_python_executor(&self, executor: &str) -> bool {
+    pub(super) fn uses_external_executor(&self, executor: &str) -> bool {
         !rumi_core::protocol::is_rumi(executor) && !self.has_local_turn_manifest(executor)
     }
 
-    fn require_python_adapter(
-        &self,
-        runner: &str,
-    ) -> Result<crate::executor::PythonAdapter, String> {
-        crate::executor::python_adapter(&self.data, runner).and_then(|adapter| {
-            adapter.ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
-        })
+    fn external_backend(&self, runner: &str) -> Result<super::external_executor::Backend, String> {
+        use super::external_executor::Backend;
+        if let Some((directory, process)) = crate::executor::local_process(&self.data, runner)? {
+            return Ok(Backend::Process(directory, process));
+        }
+        crate::executor::python_adapter(&self.data, runner)?
+            .map(Backend::Python)
+            .ok_or_else(|| format!("执行器 {runner} 未登记，任务未执行"))
     }
 
     fn launch_local_job(&mut self, id: &str, request: ServerMsg) {
@@ -3733,11 +3745,11 @@ impl Inner {
         let runner = job.runner.clone();
         let execution_device = job.execution_device.clone();
         let edit = job.edit;
-        if self.uses_python_executor(&runner) {
-            let adapter = self.require_python_adapter(&runner);
+        if self.uses_external_executor(&runner) {
+            let backend = self.external_backend(&runner);
             tokio::spawn(super::external_executor::run(
                 id.into(),
-                adapter,
+                backend,
                 request,
                 cancel_rx,
                 event_tx,
@@ -3833,7 +3845,7 @@ impl Inner {
         };
         if scope == Scope::Room
             && !chat
-            && !(host == HUB_CHAT_HOST && self.uses_python_executor(&runner))
+            && !(host == HUB_CHAT_HOST && self.uses_external_executor(&runner))
         {
             let rows = crate::ledger::query(
                 &self.data,

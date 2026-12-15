@@ -777,6 +777,96 @@ async fn adapter_removed_after_enqueue_is_reported_without_running() {
 }
 
 #[tokio::test]
+async fn executor_process_session_lifecycle_uses_task_receipts() {
+    use super::super::session_route::{direct, Grants};
+    use crate::agent::tools::{executor, task::TaskToolRequest};
+
+    let mut hub = scratch_inner("executor-process-session");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    std::fs::write(
+        hub.data.join("rumi.config.json"),
+        r#"{"permissions":{"session":{"allow":["rumi_task","rumi_executor","rumi_executor/configure"]},"task":{"allow":[]}}}"#,
+    )
+    .unwrap();
+    let owner = Grants {
+        workspace_owner: true,
+        can_edit: false,
+    };
+    let configure = r#"!rumi executor {"action":"create","id":"fixture","process":{"program":"/usr/bin/printf","probe":["ready"],"operations":{"check":["hello; not a shell"]}}}"#;
+    let route = direct(configure).unwrap();
+    assert!(route
+        .run(&hub.data, Scope::Room, "smc", None, owner, &hub.data)
+        .await
+        .is_err());
+    assert!(route
+        .run(
+            &hub.data,
+            Scope::Dm,
+            "smc",
+            None,
+            Grants::default(),
+            &hub.data
+        )
+        .await
+        .is_err());
+    let registered = route
+        .run(&hub.data, Scope::Dm, "smc", None, owner, &hub.data)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&registered).unwrap()["backend"],
+        "process"
+    );
+    assert!(route
+        .run(&hub.data, Scope::Dm, "smc", None, owner, &hub.data)
+        .await
+        .is_err());
+    let test = executor::owner_session(&hub.data, json!({"action":"test","id":"fixture"}), "smc")
+        .await
+        .unwrap();
+    assert_eq!(test["result"], "ready");
+    executor::owner_session(
+        &hub.data,
+        json!({"action":"update","id":"fixture","duty":"fixture duty"}),
+        "smc",
+    )
+    .await
+    .unwrap();
+    let request = |text: &str| TaskToolRequest::Create {
+        text: text.into(),
+        runner: "fixture".into(),
+        to: None,
+        priority: 0,
+        resources: vec![],
+        depends_on: vec![],
+        from: "smc".into(),
+        acceptance: vec!["执行器回执中包含字符串「hello; not a shell」".into()],
+        dispatch: test_dispatch(),
+    };
+    let invalid = hub
+        .task_tool_local(request("check --not-allowed"))
+        .unwrap_err();
+    assert!(invalid.contains("未登记的操作"), "{invalid}");
+    assert!(hub.jobs.is_empty());
+    let created = hub.task_tool_local(request("check")).unwrap();
+    let id = created["task_id"].as_str().unwrap();
+    hub.scheduling = false;
+    hub.schedule();
+    let (phase, message) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Done);
+    assert_eq!(message, "hello; not a shell");
+    let card = crate::ledger::task::load(&hub.data, id).unwrap();
+    assert_eq!(card.status, crate::ledger::task::TaskStatus::Done);
+    assert!(
+        card.result.contains("hello; not a shell"),
+        "{}",
+        card.result
+    );
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[tokio::test]
 #[ignore = "runs the Python adapter subprocess; requires python3"]
 async fn stress_executor_adapters_keep_handoffs_and_failures_isolated() {
     use crate::{agent::tools::task::TaskToolRequest, ledger::task};
@@ -2807,7 +2897,7 @@ fn resuming_a_pinned_local_command_uses_the_same_executor_without_a_remote_seat(
     assert!(hub.eligible(resumed));
     let (host, request) = hub.job_request(&resumed.id).unwrap().unwrap();
     assert_eq!(host, HUB_CHAT_HOST);
-    assert!(!hub.uses_python_executor(&resumed.runner));
+    assert!(!hub.uses_external_executor(&resumed.runner));
     assert!(matches!(request, Some(ServerMsg::Job { voice, .. }) if voice == "copilot"));
     assert!(hub.runner_host("*/other-mac/copilot").is_none());
     assert!(hub.runner_host("other/fixture-mac/copilot").is_none());

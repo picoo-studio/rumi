@@ -1,6 +1,7 @@
 //! Executor identity and configuration. The Hub owns dispatch and runtime placement.
 
 mod duty;
+mod process;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) use duty::{executor_prompt, prompt_for, read_duty, sync_duties};
+pub(crate) use process::Process;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -26,6 +28,8 @@ struct Manifest {
     command: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inherit_mcp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process: Option<Process>,
     local: bool,
     archived: bool,
     #[serde(flatten)]
@@ -40,10 +44,25 @@ pub(crate) struct Identity {
     rules_scope: String,
     local: bool,
     archived: bool,
+    backend: &'static str,
+    operations: Vec<String>,
 }
 
 impl From<Manifest> for Identity {
     fn from(entry: Manifest) -> Self {
+        let backend = if entry.local {
+            if entry.command.is_some() {
+                "headless"
+            } else {
+                "turn"
+            }
+        } else if entry.process.is_some() {
+            "process"
+        } else if entry.extra.contains_key("adapter") {
+            "adapter"
+        } else {
+            "external"
+        };
         Self {
             id: entry.id,
             display_name: entry.display_name,
@@ -51,6 +70,12 @@ impl From<Manifest> for Identity {
             rules_scope: entry.rules_scope,
             local: entry.local,
             archived: entry.archived,
+            backend,
+            operations: entry
+                .process
+                .as_ref()
+                .map(Process::names)
+                .unwrap_or_default(),
         }
     }
 }
@@ -64,6 +89,7 @@ pub(crate) struct Revision {
 
 pub(crate) enum Change {
     Update(Revision),
+    Process(Process),
     Archive,
 }
 
@@ -109,13 +135,16 @@ pub(crate) fn identity_with_duty(
 
 pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<Identity, String> {
     let mut entry = managed_manifest(data, id)?;
-    let id = entry.id.as_str();
     let new_duty = match change {
         Change::Archive => {
-            if id == RUMI {
+            if entry.id == RUMI {
                 return Err("不能归档 Rumi 内置执行器".into());
             }
             entry.archived = true;
+            None
+        }
+        Change::Process(process) => {
+            set_process(&mut entry, process)?;
             None
         }
         Change::Update(revision) => {
@@ -139,7 +168,7 @@ pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<I
         if value.trim().is_empty() {
             return Err("duty 不能为空".into());
         }
-        duty::write(data, id, &value)?;
+        duty::write(data, &entry.id, &value)?;
         entry
             .extra
             .entry("duty".into())
@@ -147,6 +176,88 @@ pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<I
     }
     save(data, &entry)?;
     Ok(entry.into())
+}
+
+fn set_process(entry: &mut Manifest, process: Process) -> Result<(), String> {
+    if entry.local
+        || entry.archived
+        || entry.command.is_some()
+        || entry.extra.contains_key("adapter")
+    {
+        return Err("不能覆盖本地回合、归档或 Python 适配器的执行方式".into());
+    }
+    process.validate()?;
+    entry.process = Some(process);
+    Ok(())
+}
+
+pub(crate) fn create_identity(
+    data: &Path,
+    id: &str,
+    process: Option<Process>,
+) -> Result<Identity, String> {
+    let id = id.trim();
+    if !safe_id(id) || !valid_name(id) || is_rumi(id) {
+        return Err("需要有效且非保留的执行器 ID".into());
+    }
+    let mut entry = Manifest {
+        id: id.into(),
+        ..Default::default()
+    };
+    if let Some(process) = process {
+        set_process(&mut entry, process)?;
+    }
+    write_manifest(data, &entry, false)?;
+    Ok(entry.into())
+}
+
+pub(crate) fn local_process(data: &Path, id: &str) -> Result<Option<(PathBuf, Process)>, String> {
+    let Some(entry) = read_manifest(data, id)?.filter(|entry| !entry.archived && !entry.local)
+    else {
+        return Ok(None);
+    };
+    let Some(process) = entry.process else {
+        return Ok(None);
+    };
+    if entry.command.is_some() || entry.extra.contains_key("adapter") {
+        return Err(format!("执行器 {id} 同时配置了多个执行方式"));
+    }
+    process.validate()?;
+    let dir = directory(data, id);
+    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return Err(format!("执行器 {id} 目录不是普通目录"));
+    }
+    Ok(Some((dir, process)))
+}
+
+pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String> {
+    let (entry, _) = identity_with_duty(data, id)?;
+    if entry.archived {
+        return Err(format!("执行器 {id} 已归档；未运行"));
+    }
+    if let Some((dir, process)) = local_process(data, id)? {
+        return Ok(
+            serde_json::json!({"id":id,"check":"probe","result":process.probe(&dir).await?}),
+        );
+    }
+    if entry.local {
+        if let Some(command) = execution_command(data, id)? {
+            let found = if command.bin.is_absolute() {
+                crate::process_util::is_executable_file(&command.bin)
+            } else {
+                std::env::var_os("PATH").is_some_and(|path| {
+                    std::env::split_paths(&path)
+                        .any(|dir| crate::process_util::is_executable_file(&dir.join(&command.bin)))
+                })
+            };
+            if !found {
+                return Err(format!("执行器 {id} 的 headless 命令不存在或不可执行"));
+            }
+        }
+    } else {
+        python_adapter(data, id)?.ok_or("没有可测试的本机适配器")?;
+    }
+    Ok(serde_json::json!({"id":id,"check":"configuration","executed":false}))
 }
 
 fn short(value: String, max: usize, field: &str) -> Result<String, String> {
@@ -221,6 +332,10 @@ fn manifests(data: &Path) -> Result<BTreeMap<String, Manifest>, String> {
 }
 
 fn save(data: &Path, entry: &Manifest) -> Result<(), String> {
+    write_manifest(data, entry, true)
+}
+
+fn write_manifest(data: &Path, entry: &Manifest, replace: bool) -> Result<(), String> {
     let directory = directory(data, &entry.id);
     duty::ensure_directory(&data.join("executors")).map_err(|error| error.to_string())?;
     duty::ensure_directory(&directory).map_err(|error| error.to_string())?;
@@ -231,8 +346,17 @@ fn save(data: &Path, entry: &Manifest) -> Result<(), String> {
     let tmp = directory.join(format!(".executor-{}.tmp", rumi_core::protocol::nid()));
     let bytes = serde_json::to_vec_pretty(entry).map_err(|error| error.to_string())?;
     fs::write(&tmp, bytes).map_err(|error| format!("写入 {} 失败：{error}", tmp.display()))?;
-    if let Err(error) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(tmp);
+    let result = if replace {
+        fs::rename(&tmp, &path)
+    } else {
+        fs::hard_link(&tmp, &path)
+    };
+    if !replace || result.is_err() {
+        if let Err(error) = fs::remove_file(tmp) {
+            crate::log_err(data, &format!("清理临时执行器清单失败：{error}"));
+        }
+    }
+    if let Err(error) = result {
         return Err(format!("更新 {} 失败：{error}", path.display()));
     }
     Ok(())
