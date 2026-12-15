@@ -18,7 +18,7 @@ use crate::agent::llm::{Ev, Opts};
 use crate::agent::model_gateway::ChatConfig;
 use crate::agent::rig_memory::{
     checkpoint_dir, compact_with_gateway, is_context_overflow, load_checkpoint, load_turns,
-    log_memory, plan_context, text_tokens, MemorySettings,
+    log_memory, plan_context, text_tokens_and_chars, MemorySettings,
 };
 use crate::agent::shell_timeout::ShellTimeoutSettings;
 use crate::presentation::final_text;
@@ -421,18 +421,22 @@ fn compose_tools_blob(tools: &[DynamicTool]) -> serde_json::Result<String> {
         parameters: serde_json::Value,
     }
 
-    let definitions: Vec<_> = tools
-        .iter()
-        .map(|tool| {
-            let definition = tool.definition();
-            BudgetTool {
-                name: definition.name,
-                description: definition.description,
-                parameters: definition.parameters,
-            }
-        })
-        .collect();
-    serde_json::to_string(&definitions)
+    struct BudgetTools<'a>(&'a [DynamicTool]);
+
+    impl serde::Serialize for BudgetTools<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(|tool| {
+                let definition = tool.definition();
+                BudgetTool {
+                    name: definition.name,
+                    description: definition.description,
+                    parameters: definition.parameters,
+                }
+            }))
+        }
+    }
+
+    serde_json::to_string(&BudgetTools(tools))
 }
 
 /// MCP 工具数超过这个值才转两级加载：常驻 rumi 与编码工具，MCP 只列名字。
@@ -481,10 +485,8 @@ impl ToolFace {
             Some(budget) => budget,
             None => {
                 let blob = compose_tools_blob(&tools)?;
-                let budget = ToolBudget {
-                    tokens: text_tokens(&blob),
-                    chars: blob.chars().count(),
-                };
+                let (tokens, chars) = text_tokens_and_chars(&blob);
+                let budget = ToolBudget { tokens, chars };
                 self.budget = Some(budget);
                 budget
             }
@@ -573,6 +575,7 @@ fn trim_trailing_slash(mut url: Url) -> Url {
 
 #[cfg(test)]
 mod tests {
+    use super::super::rig_memory::text_tokens;
     use super::*;
     use crate::prompts::system::{compose_prompt, duty_body_in, PREAMBLE_LINE};
     use rig_core::message::ToolName;
