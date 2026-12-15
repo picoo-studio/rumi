@@ -1,5 +1,6 @@
 //! Executor identity and configuration. The Hub owns dispatch and runtime placement.
 
+pub(crate) mod configuration;
 mod duty;
 mod process;
 
@@ -336,6 +337,7 @@ fn save(data: &Path, entry: &Manifest) -> Result<(), String> {
 }
 
 fn write_manifest(data: &Path, entry: &Manifest, replace: bool) -> Result<(), String> {
+    use std::io::Write;
     let directory = directory(data, &entry.id);
     duty::ensure_directory(&data.join("executors")).map_err(|error| error.to_string())?;
     duty::ensure_directory(&directory).map_err(|error| error.to_string())?;
@@ -345,12 +347,24 @@ fn write_manifest(data: &Path, entry: &Manifest, replace: bool) -> Result<(), St
     }
     let tmp = directory.join(format!(".executor-{}.tmp", rumi_core::protocol::nid()));
     let bytes = serde_json::to_vec_pretty(entry).map_err(|error| error.to_string())?;
-    fs::write(&tmp, bytes).map_err(|error| format!("写入 {} 失败：{error}", tmp.display()))?;
-    let result = if replace {
-        fs::rename(&tmp, &path)
-    } else {
-        fs::hard_link(&tmp, &path)
-    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| format!("创建 {} 失败：{error}", tmp.display()))?;
+    let result = file.write_all(&bytes).and_then(|()| {
+        drop(file);
+        if replace {
+            fs::rename(&tmp, &path)
+        } else {
+            fs::hard_link(&tmp, &path)
+        }
+    });
     if !replace || result.is_err() {
         if let Err(error) = fs::remove_file(tmp) {
             crate::log_err(data, &format!("清理临时执行器清单失败：{error}"));
@@ -401,6 +415,11 @@ pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapt
     else {
         return Ok(None);
     };
+    resolve_python_adapter(data, &entry).map(Some)
+}
+
+fn resolve_python_adapter(data: &Path, entry: &Manifest) -> Result<PythonAdapter, String> {
+    let id = &entry.id;
     let script = entry
         .extra
         .get("adapter")
@@ -446,12 +465,12 @@ pub(crate) fn python_adapter(data: &Path, id: &str) -> Result<Option<PythonAdapt
         .ok()
         .filter(|file| file.is_file())
         .ok_or("未安装通用 Python 执行端 executors/_runner/executor.py，任务未执行")?;
-    Ok(Some(PythonAdapter {
+    Ok(PythonAdapter {
         directory,
         script,
         runtime,
         env_files,
-    }))
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -472,13 +491,18 @@ pub(crate) fn execution_command(
     let Some(bin) = entry.command else {
         return Ok(None);
     };
-    if !bin.is_absolute() && bin.file_name() != Some(bin.as_os_str()) {
-        return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
-    }
+    validate_command(name, &bin)?;
     Ok(Some(ExecutorCommand {
         bin,
         inherit_mcp: entry.inherit_mcp.unwrap_or(true),
     }))
+}
+
+fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
+    if !bin.is_absolute() && bin.file_name() != Some(bin.as_os_str()) {
+        return Err(format!("执行器 {name} 的 command 须为 PATH 裸名或绝对路径"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
