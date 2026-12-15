@@ -305,7 +305,7 @@ pub struct Opts {
     pub allow_tools: bool,
     pub mcp_config: Option<String>,
     pub(crate) session_mcp_data: Option<PathBuf>,
-    pub(crate) session_draft_tool: Option<rig_core::tool::DynamicTool>,
+    pub(crate) executor_action_tool: Option<rig_core::tool::DynamicTool>,
     pub rec: Option<std::sync::Arc<crate::agent::archive::Rec>>,
     pub source_device: String,
     pub source_role: String,
@@ -342,7 +342,7 @@ impl Opts {
             allow_tools: false,
             mcp_config: None,
             session_mcp_data: None,
-            session_draft_tool: None,
+            executor_action_tool: None,
             rec: None,
             source_device: String::new(),
             source_role: String::new(),
@@ -615,15 +615,11 @@ pub(crate) enum RoomMentionRoute {
         action: String,
         arguments: serde_json::Map<String, Value>,
     },
-    PreparedWrite {
+    PreparedAction {
         action: String,
         command: Vec<String>,
         preview: serde_json::Map<String, Value>,
         draft: serde_json::Map<String, Value>,
-    },
-    Send {
-        session_id: String,
-        text: String,
     },
     ActionResult {
         action: String,
@@ -648,10 +644,6 @@ enum RoomMentionDecision {
     Write {
         action: String,
         arguments: serde_json::Map<String, Value>,
-    },
-    Send {
-        session_id: String,
-        text: String,
     },
     Reply {
         text: String,
@@ -686,9 +678,6 @@ pub(crate) async fn resolve_room_mention(
     match decision {
         RoomMentionDecision::Write { action, arguments } => {
             Ok(RoomMentionRoute::Write { action, arguments })
-        }
-        RoomMentionDecision::Send { session_id, text } => {
-            Ok(RoomMentionRoute::Send { session_id, text })
         }
         RoomMentionDecision::Reply { text } => {
             let text = text.trim();
@@ -3541,7 +3530,8 @@ pub fn session_id() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
     )
 }
 

@@ -84,7 +84,7 @@ impl Inner {
         }
         self.room.clear();
         self.pending_room_mentions.clear();
-        self.pending_session_writes.clear();
+        self.pending_executor_actions.clear();
         self.clear_dm_history(&who, RUMI);
         for (_, receipt) in self.chat_receipts.values_mut() {
             if matches!(

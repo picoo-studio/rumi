@@ -13,7 +13,7 @@ fn scratch_inner(tag: &str) -> Inner {
         chat_epoch: "test-epoch".into(),
         chat_receipts: HashMap::new(),
         pending_room_mentions: HashMap::new(),
-        pending_session_writes: HashMap::new(),
+        pending_executor_actions: HashMap::new(),
         token: String::new(),
         clients: HashMap::new(),
         silent: HashSet::new(),
@@ -63,94 +63,9 @@ fn room_ask(id: &str, text: &str) -> ClientMsg {
     }
 }
 
-fn session_send_fixture(hub: &Inner) -> std::path::PathBuf {
-    let executor = hub.data.join("executors/bridge");
-    std::fs::create_dir_all(&executor).unwrap();
-    let calls = hub.data.join("calls");
-    let script = hub.data.join("capture.sh");
-    std::fs::write(
-        &script,
-        "set -eu\n/bin/cat >> \"$1\"\nprintf '%s' '{\"session_id\":\"SES_123456\",\"stage\":\"sent\"}'\n",
-    )
-    .unwrap();
-    std::fs::write(
-        executor.join("executor.json"),
-        json!({
-            "id": "bridge",
-            "adapter": "unused_task_adapter.py",
-            "session_reply_prefix": "SES_",
-            "session_commands": {"send": ["/bin/sh", script, calls]},
-        })
-        .to_string(),
-    )
-    .unwrap();
-    calls
-}
-
 #[tokio::test]
-async fn room_session_action_calls_only_the_existing_session_and_never_queues() {
-    let mut hub = scratch_inner("session-direct-action");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    let calls = session_send_fixture(&hub);
-    let text = r#"@bridge /send {"session_id":"SES_123456","text":"test"}"#;
-    let receive = |mut rx: tokio::sync::mpsc::UnboundedReceiver<LocalJobEvent>| async move {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        (rx, event)
-    };
-    hub.on_client("guest", room_ask("chat-v1-test-epoch-guest", text));
-    let (next_rx, denied) = receive(rx).await;
-    rx = next_rx;
-    assert!(matches!(denied, LocalJobEvent::RoomMention { route: Err(_), .. }));
-    assert!(!calls.exists());
-
-    let id = "chat-v1-test-epoch-manual";
-    hub.on_client("smc", room_ask(id, text));
-    let (_, event) = receive(rx).await;
-    let LocalJobEvent::RoomMention {
-        decision_id,
-        mention,
-        route,
-    } = event
-    else {
-        panic!("missing session action receipt");
-    };
-    assert!(matches!(&route, Ok(crate::agent::llm::RoomMentionRoute::ActionResult { .. })));
-    hub.finish_room_mention(&decision_id, mention, route);
-    hub.on_client("smc", room_ask(id, text));
-    assert!(!hub.pending_room_mentions.contains_key(id));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(calls).unwrap()).unwrap(),
-        json!({"session_id":"SES_123456","text":"test"})
-    );
-    assert!(hub.room.iter().any(|entry| matches!(entry, Hist::Prog {
-        job_id, text, task_id, .. } if job_id == id && task_id.is_empty() && text.contains("sent")
-    )));
-    let task = hub.start_independent(
-        "smc",
-        "smc",
-        "误派".into(),
-        "bridge".into(),
-        None,
-        false,
-        0,
-        vec![],
-        vec![],
-        None,
-        true,
-        None,
-    );
-    assert!(matches!(task, Err(message) if message.contains("仅用于会话直达")));
-    assert!(hub.jobs.is_empty());
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
-}
-
-#[tokio::test]
-async fn room_session_write_requires_the_owner_to_confirm_the_prepared_draft_once() {
-    let mut hub = scratch_inner("session-write");
+async fn room_executor_action_requires_owner_confirmation_and_commits_once() {
+    let mut hub = scratch_inner("executor-action");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     hub.local_job_tx = tx;
     let executor = hub.data.join("executors/bridge");
@@ -176,11 +91,12 @@ esac
     ];
     std::fs::write(
         executor.join("executor.json"),
-        json!({"id":"bridge","session_writes":{"send":{"description":"Send a message","command":argv}}}).to_string(),
+        json!({"id":"bridge","actions":{"send":{"description":"Send a message","command":argv}}})
+            .to_string(),
     )
     .unwrap();
     let permissions = hub.data.join("permissions.json");
-    std::fs::write(&permissions, r#"{"allow":["session_write/bridge/send"]}"#).unwrap();
+    std::fs::write(&permissions, r#"{"allow":["executor_action/bridge/send"]}"#).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = hub.data.join("test.key");
     std::fs::write(&key, "mock-key").unwrap();
@@ -195,7 +111,7 @@ esac
             axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
                 let prompt: Value =
                     serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-                assert_eq!(prompt["write_actions"], json!({"send":"Send a message"}));
+                assert_eq!(prompt["executor_actions"], json!({"send":"Send a message"}));
                 axum::Json(json!({"choices":[{"message":{"content":
                     r#"{"kind":"write","action":"send","arguments":{"text":"hello"}}"#
                 }}]}))
@@ -209,16 +125,16 @@ esac
         room_ask("chat-v1-test-epoch-write", "@bridge please send hello"),
     );
     hub.on_local_job_event(next_local_event(&mut rx).await);
-    let code = hub.pending_session_writes.keys().next().unwrap().clone();
+    let code = hub.pending_executor_actions.keys().next().unwrap().clone();
     assert!(!calls.exists(), "preparing is not committing");
     let confirmation = format!("@bridge confirm-{code}");
-    let click = ClientMsg::SessionWriteConfirm {
+    let click = ClientMsg::ExecutorActionConfirm {
         confirmation_id: code.clone(),
     };
     hub.on_client("guest", click.clone());
     assert!(rx.try_recv().is_err());
     assert!(!calls.exists());
-    assert!(hub.pending_session_writes.contains_key(&code));
+    assert!(hub.pending_executor_actions.contains_key(&code));
 
     hub.on_client("smc", click.clone());
     hub.on_client("smc", click);
@@ -243,11 +159,11 @@ esac
         ),
     );
     hub.on_local_job_event(next_local_event(&mut rx).await);
-    let revoked = hub.pending_session_writes.keys().next().unwrap().clone();
+    let revoked = hub.pending_executor_actions.keys().next().unwrap().clone();
     std::fs::write(&permissions, r#"{"allow":[]}"#).unwrap();
     hub.on_client(
         "smc",
-        ClientMsg::SessionWriteConfirm {
+        ClientMsg::ExecutorActionConfirm {
             confirmation_id: revoked,
         },
     );
@@ -256,27 +172,28 @@ esac
     assert!(hub.jobs.is_empty());
     assert!(crate::ledger::task::list(&hub.data).is_empty());
 
-    std::fs::write(&permissions, r#"{"allow":["session_write/bridge/send"]}"#).unwrap();
+    std::fs::write(&permissions, r#"{"allow":["executor_action/bridge/send"]}"#).unwrap();
     let job_id = active_chat(&mut hub);
     hub.jobs.get_mut(&job_id).unwrap().submission_id = "chat-v1-test-epoch-draft".into();
-    let tool = || super::mention::chat_draft_tool(&hub.data, &job_id, &hub.local_job_tx).unwrap();
+    let tool =
+        || super::mention::executor_action_tool(&hub.data, &job_id, &hub.local_job_tx).unwrap();
     assert!(tool().is_none(), "ordinary chat requires executor opt-in");
     let manifest = executor.join("executor.json");
     let mut definition: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-    definition["session_writes"]["send"]["in_chat"] = json!(true);
+    definition["actions"]["send"]["in_chat"] = json!(true);
     std::fs::write(&manifest, definition.to_string()).unwrap();
     let tool = tool().unwrap();
     let call = json!({"capability":"bridge/send", "arguments":{"text":"hello"}});
     let (result, ()) = tokio::join!(tool.run(call.clone()), async {
         hub.on_local_job_event(next_local_event(&mut rx).await);
     });
-    assert!(result.unwrap().as_text().unwrap().contains("尚未发送"));
+    assert!(result.unwrap().as_text().unwrap().contains("尚未执行"));
     assert_eq!(std::fs::read(&calls).unwrap(), sent);
     assert!(tool.run(call).await.is_err(), "only one draft per turn");
-    let code = hub.pending_session_writes.keys().next().unwrap().clone();
+    let code = hub.pending_executor_actions.keys().next().unwrap().clone();
     hub.on_client(
         "smc",
-        ClientMsg::SessionWriteConfirm {
+        ClientMsg::ExecutorActionConfirm {
             confirmation_id: code.clone(),
         },
     );
@@ -297,97 +214,6 @@ async fn next_local_event(
         .await
         .unwrap()
         .unwrap()
-}
-
-#[tokio::test]
-async fn natural_session_send_requires_the_current_target_and_literal_body() {
-    let mut hub = scratch_inner("natural-session-send");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    hub.local_job_tx = tx;
-    let calls = session_send_fixture(&hub);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (model_tx, mut model_rx) = mpsc::unbounded_channel();
-    let url = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    std::fs::write(hub.data.join("rumi.key"), r#"{"llm":"synthetic"}"#).unwrap();
-    std::fs::write(
-        hub.data.join("llm.json"),
-        json!({"url":url,"enable_rig_loop":false,"model_routing":{"session":"session-model"}})
-            .to_string(),
-    )
-    .unwrap();
-    let app = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let model_tx = model_tx.clone();
-            async move {
-                let (reply, response) = tokio::sync::oneshot::channel::<String>();
-                model_tx.send((body, reply)).unwrap();
-                axum::Json(json!({
-                    "id":"completion","object":"chat.completion","created":1,"model":"session-model",
-                    "choices":[{"index":0,"finish_reason":"stop",
-                        "message":{"role":"assistant","content":response.await.unwrap()}}]
-                }))
-            }
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-    let cases = [
-        ("smc", "给 SES_123456 发test", true, "SES_123456", "test", true),
-        ("smc", "给 SES_123456 发test", true, "SES_654321", "test", false),
-        ("smc", "给 SES_123456 发test", true, "SES_123456", "改写过", false),
-        ("smc", "给 SES_123456 发test", true, "SES_123456", "est", false),
-        ("guest", "@bridge 给 SES_123456 发test", false, "SES_123456", "test", false),
-        ("smc", "@bridge ↩ 其他人：给 SES_123456 发test\n只解释一下", false, "SES_123456", "test", false),
-        ("smc", "给 SES_123456 发cancelled", true, "SES_123456", "cancelled", true),
-    ];
-    for (i, (who, message, has_target, target, text, accepted)) in cases.into_iter().enumerate() {
-        let id = format!("chat-v1-test-epoch-natural-{i}");
-        hub.on_client(who, room_ask(&id, message));
-        hub.on_client(who, room_ask(&id, message));
-        let (request, reply) = tokio::time::timeout(std::time::Duration::from_secs(3), model_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let prompt: Value =
-            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(prompt["executor"], "bridge");
-        assert_eq!(prompt["reply_target"].as_str(), has_target.then_some("SES_123456"));
-        reply.send(json!({"kind":"send","session_id":target,"text":text}).to_string()).unwrap();
-        let event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(&event, LocalJobEvent::RoomMention { route, .. }
-            if matches!(route, Ok(crate::agent::llm::RoomMentionRoute::Send { .. })) == accepted));
-        let cancelled = text == "cancelled";
-        if cancelled {
-            hub.pending_room_mentions.remove(&id);
-        }
-        hub.on_local_job_event(event);
-        if accepted && !cancelled {
-            let receipt = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(&receipt, LocalJobEvent::RoomMention {
-                route: Ok(crate::agent::llm::RoomMentionRoute::ActionResult { .. }), ..
-            }));
-            hub.on_local_job_event(receipt);
-        }
-    }
-    assert!(model_rx.try_recv().is_err());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(calls).unwrap()).unwrap(),
-        json!({"session_id":"SES_123456","text":"test"})
-    );
-    assert!(hub.jobs.is_empty());
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
-    server.abort();
-    std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
 #[test]
@@ -1944,7 +1770,10 @@ async fn session_update_requires_public_prose_and_suppresses_rapid_repeats() {
         Ok(LocalJobEvent::SessionUpdate { job_id, text })
             if job_id == "chat" && text == "已定位到任务书。"
     ));
-    assert!(rx.try_recv().is_err(), "rapid updates must not fill the chat");
+    assert!(
+        rx.try_recv().is_err(),
+        "rapid updates must not fill the chat"
+    );
 }
 
 #[test]
@@ -2285,7 +2114,12 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
     let answer = timeout(wait, run).await.unwrap().unwrap().unwrap();
     let mut listed = false;
     while let Ok(event) = events.try_recv() {
-        if let llm::Ev::ToolEvent { action, target, result } = event {
+        if let llm::Ev::ToolEvent {
+            action,
+            target,
+            result,
+        } = event
+        {
             listed |= action == "列出文件" && result.starts_with("完成");
             if action == followup::INJECTED_ACTION {
                 inner.on_task_event(HUB_CHAT_HOST, &id, &action, &target, &result);
@@ -4645,7 +4479,9 @@ fn rejected_receipt_can_return_to_same_executor_only_with_repair_instructions() 
     hub.finish_inflight("workerone", &job_id, Phase::Done, "旧交付".into(), None);
     let receipt = task::load(&hub.data, id).unwrap().receipt_ref().unwrap();
     let note = "修正产物，不要重复原操作";
-    assert!(hub.reassign_task("smc", id, "workerone", Some(note)).is_err());
+    assert!(hub
+        .reassign_task("smc", id, "workerone", Some(note))
+        .is_err());
     hub.verify_task(
         "smc",
         id,
@@ -4659,7 +4495,8 @@ fn rejected_receipt_can_return_to_same_executor_only_with_repair_instructions() 
     )
     .unwrap();
     assert!(hub.reassign_task("smc", id, "workerone", None).is_err());
-    hub.reassign_task("smc", id, "workerone", Some(note)).unwrap();
+    hub.reassign_task("smc", id, "workerone", Some(note))
+        .unwrap();
     let record = task::load(&hub.data, id).unwrap();
     assert_eq!(record.status, TaskStatus::Queued);
     assert_eq!(record.runner, "workerone");
@@ -4667,7 +4504,9 @@ fn rejected_receipt_can_return_to_same_executor_only_with_repair_instructions() 
     assert!(record.receipt_ref().is_none());
     assert_eq!(hub.jobs.len(), 1);
     assert!(hub.jobs.values().next().unwrap().text.contains(note));
-    assert!(hub.reassign_task("smc", id, "workerone", Some(note)).is_err());
+    assert!(hub
+        .reassign_task("smc", id, "workerone", Some(note))
+        .is_err());
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 

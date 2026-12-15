@@ -8,9 +8,9 @@ pub(crate) enum LinkKind {
     Url,
     Note,
     Task,
-    Aide,
+    External,
     Cmd,
-    SessionWriteConfirm,
+    ExecutorActionConfirm,
     Other(String),
 }
 
@@ -125,10 +125,13 @@ fn is_ascii_ref_word(ch: char) -> bool {
 
 fn allowed_scheme(value: &str) -> Option<&str> {
     let (scheme, _) = value.split_once(':')?;
-    matches!(
-        scheme,
-        "http" | "https" | "rumi-note" | "rumi-task" | "aide"
-    )
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    (first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        && !matches!(scheme, "javascript" | "data" | "file" | "vbscript")
+        && (matches!(scheme, "http" | "https" | "rumi-note" | "rumi-task")
+            || value.starts_with(&format!("{scheme}://"))))
     .then_some(scheme)
 }
 
@@ -143,15 +146,17 @@ fn link_from_rule_url(value: &str) -> Option<DictLink> {
             kind: LinkKind::Url,
             target: parsed.into(),
         }),
-        "aide"
-            if value.starts_with("aide://") && parsed.host_str().is_some_and(|h| !h.is_empty()) =>
+        "rumi-note" | "rumi-task" => builtin_dest(value),
+        _ if value.starts_with(&format!("{scheme}://"))
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
+            && parsed.username().is_empty()
+            && parsed.password().is_none() =>
         {
             Some(DictLink {
-                kind: LinkKind::Aide,
+                kind: LinkKind::External,
                 target: parsed.into(),
             })
         }
-        "rumi-note" | "rumi-task" => builtin_dest(value),
         _ => None,
     }
 }
@@ -432,16 +437,20 @@ mod tests {
                 .is_err());
         }
         assert!(resolver
-            .add(rule(MatchKind::Regex, "(", "aide://session/$1"))
+            .add(rule(MatchKind::Regex, "(", "custom://session/$1"))
             .is_err());
         resolver
-            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "aide://$1"))
+            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "custom://$1"))
             .unwrap();
         assert!(resolver.dest("SESSION:/").is_none());
         assert!(resolver.dest("SESSION:host/\u{1b}").is_none());
         assert_eq!(
             resolver.dest("SESSION:host/1").unwrap().target,
-            "aide://host/1"
+            "custom://host/1"
+        );
+        assert_eq!(
+            resolver.dest("SESSION:host/1").unwrap().kind,
+            LinkKind::External
         );
     }
 }

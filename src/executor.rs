@@ -64,13 +64,9 @@ struct Manifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     process: Option<Process>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    session_commands: BTreeMap<String, Vec<String>>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    session_writes: BTreeMap<String, SessionWrite>,
+    actions: BTreeMap<String, ExecutorAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_only: Option<bool>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    session_reply_prefix: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     link_rules: Vec<LinkRule>,
     local: bool,
@@ -81,7 +77,7 @@ struct Manifest {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SessionWrite {
+pub(crate) struct ExecutorAction {
     pub(crate) description: String,
     pub(crate) command: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -90,8 +86,7 @@ pub(crate) struct SessionWrite {
 
 impl Manifest {
     fn is_session_only(&self) -> bool {
-        self.session_only
-            .unwrap_or(!self.session_commands.is_empty() || !self.session_writes.is_empty())
+        self.session_only.unwrap_or(false)
     }
 
     fn inherits_mcp(&self) -> bool {
@@ -256,73 +251,15 @@ pub(crate) fn read_usage(data: &Path, runner: &str) -> Option<String> {
 pub(crate) fn require_task_executor(data: &Path, runner: &str) -> Result<(), String> {
     let id = crate::prompts::duty::executor_name(false, "", runner);
     if safe_id(&id) && read_manifest(data, &id)?.is_some_and(|entry| entry.is_session_only()) {
-        return Err(format!("执行器 {id} 仅用于会话直达；未建卡或派单"));
+        return Err(format!("执行器 {id} 仅用于会话操作；未建卡或派单"));
     }
     Ok(())
 }
 
-pub(crate) fn session_reply_target(
-    data: &Path,
-    runner: Option<&str>,
-    message: &str,
-) -> Result<Option<(String, String)>, String> {
-    if !message.contains('_') {
-        return Ok(None);
-    }
-    let tokens = message.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
-    let mut matched = None;
-    for (id, entry) in manifests(data)? {
-        let prefix = &entry.session_reply_prefix;
-        if entry.archived || runner.is_some_and(|runner| runner != id) || prefix.is_empty() {
-            continue;
-        }
-        if !prefix.ends_with('_')
-            || !prefix.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-            || !entry.session_commands.contains_key("send")
-        {
-            return Err(format!("执行器 {id} 的 session_reply_prefix 或 send 配置无效"));
-        }
-        for token in tokens.clone().filter(|token| {
-            token.strip_prefix(prefix).is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|ch| ch.is_ascii_digit())
-            })
-        }) {
-            match &matched {
-                None => matched = Some((id.clone(), token.to_owned())),
-                Some((runner, target)) if runner == &id && target == token => {}
-                Some(_) => return Ok(None),
-            }
-        }
-    }
-    Ok(matched)
-}
-
-pub(crate) fn session_command(
-    data: &Path,
-    runner: &str,
-    action: &str,
-) -> Result<Vec<String>, String> {
-    let entry = managed_manifest(data, runner)?;
-    let argv = entry
-        .session_commands
-        .get(action)
-        .filter(|_| !entry.archived)
-        .ok_or("未登记该会话直达动作")?;
-    let program = argv.first().ok_or("会话直达动作缺少程序")?;
-    if !Path::new(program).is_absolute() {
-        return Err("会话直达程序须使用绝对路径".into());
-    }
-    validate_command(runner, Path::new(program))?;
-    if argv.iter().any(|arg| arg.contains('\0')) {
-        return Err("会话直达命令参数不能含 NUL".into());
-    }
-    Ok(argv.clone())
-}
-
-pub(crate) fn session_writes(
+pub(crate) fn executor_actions(
     data: &Path,
     id: &str,
-) -> Result<BTreeMap<String, SessionWrite>, String> {
+) -> Result<BTreeMap<String, ExecutorAction>, String> {
     use crate::security::perm::{self, Lane};
 
     let Some(entry) = read_manifest(data, id)?.filter(|entry| !entry.archived) else {
@@ -330,13 +267,14 @@ pub(crate) fn session_writes(
     };
     let policy = perm::load(Some(data), Lane::Session);
     let mut allowed = BTreeMap::new();
-    for (name, action) in entry.session_writes {
-        if !safe_id(&name) || !policy.explicitly_allows(&format!("session_write/{id}/{name}")) {
+    for (name, action) in entry.actions {
+        let permission = format!("executor_action/{id}/{name}");
+        if !safe_id(&name) || !policy.explicitly_allows(&permission) {
             continue;
         }
-        let bin = action.command.first().ok_or("会话写操作缺少程序")?;
+        let bin = action.command.first().ok_or("执行器动作缺少程序")?;
         if !Path::new(bin).is_absolute() || action.command.iter().any(|arg| arg.contains('\0')) {
-            return Err("会话写操作须使用有效的绝对程序路径".into());
+            return Err("执行器动作须使用有效的绝对程序路径".into());
         }
         validate_command(id, Path::new(bin))?;
         allowed.insert(name, action);
@@ -344,18 +282,15 @@ pub(crate) fn session_writes(
     Ok(allowed)
 }
 
-pub(crate) fn chat_session_writes(data: &Path) -> Result<BTreeMap<String, SessionWrite>, String> {
+pub(crate) fn chat_executor_actions(
+    data: &Path,
+) -> Result<BTreeMap<String, ExecutorAction>, String> {
     let mut allowed = BTreeMap::new();
     for (id, manifest) in manifests(data)? {
-        if manifest.archived
-            || !manifest
-                .session_writes
-                .values()
-                .any(|action| action.in_chat)
-        {
+        if manifest.archived || !manifest.actions.values().any(|action| action.in_chat) {
             continue;
         }
-        for (action, entry) in session_writes(data, &id)? {
+        for (action, entry) in executor_actions(data, &id)? {
             if entry.in_chat {
                 allowed.insert(format!("{id}/{action}"), entry);
             }
@@ -779,23 +714,50 @@ fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_actions_are_authorized_by_exact_executor_action_permissions() {
+        let data = std::env::temp_dir()
+            .join(format!("rumi-executor-actions-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(&directory(&data, "worker")).unwrap();
+        let manifest = directory(&data, "worker").join("executor.json");
+        let command = vec!["/usr/bin/true"];
+        fs::write(
+            &manifest,
+            json!({
+                "id":"worker",
+                "actions":{"notify":{"description":"Notify","command":command.clone(),"in_chat":true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            data.join("permissions.json"),
+            r#"{"allow":["executor_action/worker/notify"]}"#,
+        )
+        .unwrap();
+        assert!(executor_actions(&data, "worker").unwrap()["notify"].in_chat);
+        assert!(!read_manifest(&data, "worker")
+            .unwrap()
+            .unwrap()
+            .is_session_only());
+
+        fs::remove_dir_all(data).unwrap();
+    }
     use serde_json::json;
 
     #[test]
-    fn task_guard_preserves_legacy_session_commands_and_allows_explicit_mixed_mode() {
+    fn task_guard_honors_explicit_session_only_mode() {
         let data =
             std::env::temp_dir().join(format!("rumi-executor-mode-{}", rumi_core::protocol::nid()));
-        for (id, session_only, commands, expected_backend) in [
-            ("legacy", None, true, "session"),
-            ("mixed", Some(false), true, "headless"),
-            ("mcp-only", Some(true), false, "session"),
+        for (id, session_only, expected_backend) in [
+            ("standard", None, "headless"),
+            ("mixed", Some(false), "headless"),
+            ("session-only", Some(true), "session"),
         ] {
             let mut manifest = json!({"id": id, "local": true, "command": ["fixture"]});
             if let Some(value) = session_only {
                 manifest["session_only"] = json!(value);
-            }
-            if commands {
-                manifest["session_commands"] = json!({"sample": ["/usr/bin/true"]});
             }
             let dir = directory(&data, id);
             fs::create_dir_all(&dir).unwrap();
@@ -938,7 +900,8 @@ mod tests {
                 .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
                 .unwrap();
         };
-        let rule = r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"aide://session/$1"}"#;
+        let rule =
+            r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"custom://session/$1"}"#;
         write_manifest(
             "aaa",
             2,
@@ -951,7 +914,7 @@ mod tests {
         write_manifest(
             "zzz",
             1,
-            &[r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"aide://older/$1"}"#],
+            &[r#"{"match":"regex","pattern":"SES_(\\d+)","url_template":"custom://older/$1"}"#],
         );
         let resolver = load_link_resolver(&data);
         write_manifest("aaa", 3, &[]);
@@ -972,8 +935,8 @@ mod tests {
             })
             .collect();
         assert_eq!(links.len(), 2);
-        assert_eq!(links[0].kind, LinkKind::Aide);
-        assert_eq!(links[0].target, "aide://session/123");
-        assert_eq!(links[1].target, "aide://session/456");
+        assert_eq!(links[0].kind, LinkKind::External);
+        assert_eq!(links[0].target, "custom://session/123");
+        assert_eq!(links[1].target, "custom://session/456");
     }
 }

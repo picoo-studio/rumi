@@ -1070,14 +1070,14 @@ impl Inner {
             let source_device = local_device;
             let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (duty, rules_scope) = crate::executor::prompt_for(&data, RUMI);
-            let session_draft_tool = if can_draft {
-                match super::dispatch::mention::chat_draft_tool(&data, &id, &event_tx) {
+            let executor_action_tool = if can_draft {
+                match super::dispatch::mention::executor_action_tool(&data, &id, &event_tx) {
                     Ok(tool) => tool,
                     Err(error) => {
-                        crate::log_err(&data, &format!("会话草稿工具未加载：{error}"));
+                        crate::log_err(&data, &format!("executor 动作工具未加载：{error}"));
                         let _ = ev_tx
                             .send(crate::agent::llm::Ev::Milestone(format!(
-                                "会话草稿工具未加载：{error}"
+                                "executor 动作工具未加载：{error}"
                             )))
                             .await;
                         None
@@ -1103,7 +1103,7 @@ impl Inner {
                 allow_tools: true,
                 mcp_config: None,
                 session_mcp_data: workspace_owner.then(|| data.clone()),
-                session_draft_tool,
+                executor_action_tool,
                 rec,
                 source_device,
                 source_role: "hub".into(),
@@ -1161,7 +1161,7 @@ impl Inner {
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
             }
-            LocalJobEvent::SessionDraft {
+            LocalJobEvent::ExecutorActionDraft {
                 job_id,
                 runner,
                 draft,
@@ -1175,9 +1175,9 @@ impl Inner {
                         && job.submission_id.starts_with("chat-v1-")
                         && interactive(&self.data, job)
                 }) {
-                    self.publish_write_draft(nid(), job.asker.clone(), runner, draft, true)
+                    self.publish_action_draft(nid(), job.asker.clone(), runner, draft, true)
                 } else {
-                    Err("当前会话不能生成写操作草稿；未发送".into())
+                    Err("当前对话不能生成执行器动作草稿；未执行".into())
                 };
                 let _ = reply.send(result);
             }

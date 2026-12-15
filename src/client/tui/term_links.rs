@@ -55,9 +55,16 @@ pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
     open_system_link(value)
 }
 
-pub(super) fn open_aide_link(value: &str) -> Result<(), String> {
-    if !value.starts_with("aide://") {
-        return Err(format!("不是可打开的 Aide 地址：{value}"));
+pub(super) fn open_registered_link(value: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(value).map_err(|_| "不是有效的外部协议链接")?;
+    if matches!(
+        parsed.scheme(),
+        "http" | "https" | "rumi-note" | "rumi-task" | "javascript" | "data" | "file" | "vbscript"
+    ) || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("不是允许打开的外部协议链接".into());
     }
     open_system_link(value)
 }

@@ -95,7 +95,7 @@ pub(super) enum LocalJobEvent {
         job_id: String,
         text: String,
     },
-    SessionDraft {
+    ExecutorActionDraft {
         job_id: String,
         runner: String,
         draft: crate::agent::llm::RoomMentionRoute,

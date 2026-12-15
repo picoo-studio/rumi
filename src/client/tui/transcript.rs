@@ -1297,7 +1297,7 @@ fn render_bubble(
         let confirmation = (b.kind == Kind::Llm && b.phase == Phase::Done)
             .then(|| {
                 b.tag
-                    .strip_prefix(rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM)
+                    .strip_prefix(rumi_core::protocol::TAG_EXECUTOR_ACTION_CONFIRM)
             })
             .flatten()
             .filter(|code| !code.is_empty());
@@ -1313,7 +1313,7 @@ fn render_bubble(
                     style.add_modifier(ratatui::style::Modifier::UNDERLINED),
                 )],
                 links: vec![Some(DictLink {
-                    kind: LinkKind::SessionWriteConfirm,
+                    kind: LinkKind::ExecutorActionConfirm,
                     target: code.into(),
                 })],
             });
@@ -2569,7 +2569,7 @@ mod tests {
                 ts: TS,
                 gateway_diag: None,
                 details: None,
-                tag: format!("{}{code}", rumi_core::protocol::TAG_SESSION_WRITE_CONFIRM),
+                tag: format!("{}{code}", rumi_core::protocol::TAG_EXECUTOR_ACTION_CONFIRM),
                 task_id: String::new(),
             },
         );
@@ -2589,7 +2589,7 @@ mod tests {
         let mark = rendered
             .links
             .iter()
-            .find(|mark| mark.link.kind == LinkKind::SessionWriteConfirm)
+            .find(|mark| mark.link.kind == LinkKind::ExecutorActionConfirm)
             .unwrap();
         ui.link_marks.push(super::super::state::LinkHit {
             x: mark.col,
@@ -2606,7 +2606,7 @@ mod tests {
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            rumi_core::protocol::ClientMsg::SessionWriteConfirm { confirmation_id }
+            rumi_core::protocol::ClientMsg::ExecutorActionConfirm { confirmation_id }
                 if confirmation_id == code
         ));
     }

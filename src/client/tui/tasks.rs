@@ -1632,17 +1632,17 @@ pub(super) fn follow_dict_link(
                 Err(error) => error,
             };
         }
-        LinkKind::Aide => {
-            ui.toast = match super::term_links::open_aide_link(&link.target) {
+        LinkKind::External => {
+            ui.toast = match super::term_links::open_registered_link(&link.target) {
                 Ok(()) => format!("已打开 {}", link.target),
                 Err(error) => error,
             };
         }
         LinkKind::Note | LinkKind::Task => follow_note_or_task(ui, net, &link.target),
         LinkKind::Cmd => ui.toast = format!("命令未执行：{}", link.target),
-        LinkKind::SessionWriteConfirm => {
+        LinkKind::ExecutorActionConfirm => {
             let sent = net.is_some_and(|net| {
-                net.try_send(ClientMsg::SessionWriteConfirm {
+                net.try_send(ClientMsg::ExecutorActionConfirm {
                     confirmation_id: link.target.clone(),
                 })
                 .is_ok()
