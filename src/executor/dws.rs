@@ -172,14 +172,60 @@ pub(crate) async fn confirm(data: &Path, asker: &str, id: &str) -> Result<Value,
         drafts.remove(id).expect("checked draft")
     };
     draft.args.push("--yes".into());
-    let receipt = run(&process, &dir, &draft.args)
+    let (exit, output) = process
+        .run_output(&dir, &draft.args, true)
         .await
         .map_err(|error| format!("{error}；确认已消耗，请先核对钉钉状态，不要直接重发"))?;
-    if receipt["ok"] != true {
-        return Err("DWS 未确认发送成功；请核对钉钉状态，不要直接重发".into());
+    let receipt: Value = serde_json::from_str(&output).map_err(|error| {
+        format!("DWS 投递状态未知：未返回有效 JSON（{exit}，{error}）；不要直接重发")
+    })?;
+    let delivery = receipt.get("data").unwrap_or(&receipt);
+    if !exit.success() || receipt["ok"] == false || receipt["error"].is_object() {
+        return Err(format!(
+            "DWS 未确认送达（{}）；请先核对钉钉，不要直接重发",
+            delivery_details(&receipt, delivery)
+        ));
+    }
+    if receipt["ok"] != true
+        && !["messageId", "openMessageId", "openTaskId", "deliveryStatus"]
+            .iter()
+            .any(|key| required(delivery, key).is_ok())
+    {
+        return Err(format!(
+            "DWS 投递状态未知（{}）；请先核对钉钉，不要直接重发",
+            delivery_details(&receipt, delivery)
+        ));
     }
     Ok(json!({
-        "status":"dws_receipt","outcome":receipt["outcome"],"delivery":receipt["data"],
+        "status":"dws_receipt","outcome":receipt["outcome"],"delivery":delivery,
         "note":"以回执的投递状态为准；未证实送达时请勿直接重发"
     }))
+}
+
+fn delivery_details(receipt: &Value, delivery: &Value) -> String {
+    let error = receipt.get("error").or_else(|| delivery.get("error"));
+    let mut details = Vec::new();
+    for (value, key) in [
+        (Some(receipt), "outcome"),
+        (Some(delivery), "deliveryStatus"),
+        (Some(delivery), "openTaskId"),
+        (error, "reason"),
+        (error, "server_error_code"),
+        (error, "trace_id"),
+    ] {
+        if let Some(value) = value.and_then(|value| value[key].as_str()).filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_:".contains(&byte))
+        }) {
+            details.push(format!("{key}={value}"));
+        }
+    }
+    if details.is_empty() {
+        "无投递状态或错误代码".into()
+    } else {
+        details.join("，")
+    }
 }

@@ -925,7 +925,14 @@ case "$*" in
     'profile list --format json') printf '%s' '{"currentProfile":"fixture:001","profiles":[{"profile":"fixture:001","isOrgCurrent":true}]}';;
     '--profile fixture:001 contact +me --format json') printf '%s' '{"ok":true,"data":{"userId":"001","name":"Fixture","org":"Fixture org"}}';;
     *'--user 001 --text=test --uuid '*--dry-run) printf '%s' '{"dry_run":true,"executed":false,"failedCount":0,"actionCount":1}';;
-    *'--user 001 --text=test --uuid '*--yes) printf 'sent\n' >> sends; printf '%s' '{"ok":true,"outcome":"success","data":{"deliveryStatus":"delivered","messageId":"fixture-message"}}';;
+    *'--user 001 --text=test --uuid '*--yes)
+        if test -f sends; then
+            printf 'failed\n' >> sends
+            printf '%s' '{"error":{"reason":"business_error","server_error_code":"TASK_ID_DECODE_UNAVAILABLE","message":"private backend details"}}' >&2
+            exit 1
+        fi
+        printf 'sent\n' >> sends
+        printf '%s' '{"deliveryStatus":"delivered","messageId":"fixture-message"}';;
     *) exit 2;;
 esac
 "#,
@@ -944,31 +951,15 @@ esac
         ),
     );
     assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Done);
-    hub.pending_room_mentions
-        .insert("send-request".into(), "decision".into());
-    hub.finish_room_mention(
-        "decision",
-        super::mention::RoomMention {
-            id: "send-request".into(),
-            asker: "smc".into(),
-            runner: "dws".into(),
-            text: "给我发个钉钉消息，test".into(),
-            images: vec![],
-        },
-        Ok(crate::agent::llm::RoomMentionRoute::DwsSelfDm {
-            content: "test".into(),
-        }),
-    );
+    hub.on_client("smc", room_ask("send-request", "@dws 给我发钉钉：test"));
     let (phase, preview) = direct_terminal(&mut hub, &mut rx).await;
     assert_eq!(phase, Phase::Done, "{preview}");
-    let preview: Value = serde_json::from_str(&preview).unwrap();
-    assert_eq!(preview["status"], "pending_confirmation");
-    assert_eq!(preview["recipient"], "Fixture");
-    assert_eq!(preview["text"], "test");
-    assert!(hub.room.is_empty());
+    assert!(preview.contains("Fixture（Fixture org）\n\n    test\n"));
+    assert_eq!(hub.room.len(), 1);
     let sends = dir.join("sends");
     assert!(!sends.exists());
-    let confirm = preview["confirm"].as_str().unwrap();
+    let confirm = preview.lines().last().unwrap().trim_matches('`');
+    assert!(confirm.starts_with("!rumi executor dws-confirm "));
     hub.on_client("guest", room_ask("guest-confirm", confirm));
     assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Error);
     assert!(!sends.exists());
@@ -981,7 +972,23 @@ esac
     );
     hub.on_client("smc", room_ask("repeated-confirm", confirm));
     assert_eq!(direct_terminal(&mut hub, &mut rx).await.0, Phase::Error);
-    assert_eq!(std::fs::read_to_string(sends).unwrap(), "sent\n");
+    assert_eq!(std::fs::read_to_string(&sends).unwrap(), "sent\n");
+    hub.on_client(
+        "smc",
+        room_ask(
+            "second-preview",
+            r#"!rumi executor {"action":"dws-preview","content":"test"}"#,
+        ),
+    );
+    let (phase, preview) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Done, "{preview}");
+    let confirm = preview.lines().last().unwrap().trim_matches('`');
+    hub.on_client("smc", room_ask("owner-confirm-failure", confirm));
+    let (phase, error) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Error, "{error}");
+    assert!(error.contains("server_error_code=TASK_ID_DECODE_UNAVAILABLE"));
+    assert!(!error.contains("private backend details"));
+    assert_eq!(std::fs::read_to_string(sends).unwrap(), "sent\nfailed\n");
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 

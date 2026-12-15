@@ -182,13 +182,22 @@ impl Inner {
         };
         let decision_id = nid();
         pending.insert(decision_id.clone());
-        let data = self.data.clone();
-        let tx = self.local_job_tx.clone();
-        let config = self.mcp_configs.get(&mention.asker).cloned();
         let dws_preview = mention.runner == "dws"
             && mention.images.is_empty()
             && self.is_workspace_owner(&mention.asker)
             && crate::executor::dws::enabled(&self.data);
+        if dws_preview {
+            if let Some(content) = mention.text.strip_prefix("给我发钉钉：") {
+                let route = RoomMentionRoute::DwsSelfDm {
+                    content: content.to_owned(),
+                };
+                self.finish_room_mention(&decision_id, mention, Ok(route));
+                return;
+            }
+        }
+        let data = self.data.clone();
+        let tx = self.local_job_tx.clone();
+        let config = self.mcp_configs.get(&mention.asker).cloned();
         tokio::spawn(async move {
             let route =
                 decide_room_mention(&data, &mention, context, config.as_deref(), dws_preview).await;

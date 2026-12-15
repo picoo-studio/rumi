@@ -6,5 +6,5 @@ pub(crate) mod markdown;
 mod reply;
 mod table;
 
-pub(crate) use reply::{final_text, split_reasoning, REPLY_STYLE};
+pub(crate) use reply::{dws_preview, final_text, split_reasoning, REPLY_STYLE};
 pub(crate) use table::TableIntent;
