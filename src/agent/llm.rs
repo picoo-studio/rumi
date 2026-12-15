@@ -637,7 +637,7 @@ pub(crate) enum RoomMentionRoute {
     },
     ReadResult {
         receipt: super::rig_rmcp::MentionReadReceipt,
-        table: Option<crate::presentation::TableIntent>,
+        markdown: Option<String>,
     },
     Task {
         context: Option<String>,
@@ -665,6 +665,7 @@ pub(crate) async fn resolve_room_mention(
     prompt: &str,
     images: &[Image],
     tools: &super::rig_rmcp::MentionTools,
+    table_max_bytes: usize,
 ) -> Result<RoomMentionRoute, String> {
     let system = crate::prompts::system::room_mention_prompt();
     let raw = session.complete(&system, prompt, images).await?;
@@ -678,10 +679,11 @@ pub(crate) async fn resolve_room_mention(
             tool,
             arguments,
             table,
-        }) => Ok(RoomMentionRoute::ReadResult {
-            receipt: tools.call(&tool, arguments).await?,
-            table,
-        }),
+        }) => {
+            let receipt = tools.call(&tool, arguments).await?;
+            let markdown = table.and_then(|table| table.markdown(&receipt.body, table_max_bytes));
+            Ok(RoomMentionRoute::ReadResult { receipt, markdown })
+        }
         Ok(RoomMentionDecision::Task { context }) => Ok(RoomMentionRoute::Task { context }),
         _ => Err("会话模型未返回有效的回复、只读查询或派单决定".into()),
     }

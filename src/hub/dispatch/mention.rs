@@ -3,6 +3,7 @@ use super::*;
 use crate::agent::llm::{resolve_room_mention, RoomMentionRoute, SessionCompletion};
 use crate::agent::rig_rmcp::MentionTools;
 use crate::client::mention::{locate_mention, mention_body};
+use crate::hub::room_result;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::path::Path;
@@ -136,7 +137,14 @@ async fn decide_room_mention(
         speaker: &mention.asker,
     })
     .map_err(|error| format!("编码会话请求失败：{error}"))?;
-    resolve_room_mention(session, &prompt, &mention.images, &tools).await
+    resolve_room_mention(
+        session,
+        &prompt,
+        &mention.images,
+        &tools,
+        room_result::INLINE_BYTES,
+    )
+    .await
 }
 
 impl Inner {
@@ -191,8 +199,6 @@ impl Inner {
         mention: RoomMention,
         route: Result<RoomMentionRoute, String>,
     ) {
-        use crate::hub::room_result;
-
         if self
             .pending_room_mentions
             .get(&mention.id)
@@ -210,17 +216,15 @@ impl Inner {
             images,
         } = mention;
         let (display, reflection) = match route {
-            Ok(RoomMentionRoute::ReadResult { receipt, table }) => {
-                let markdown = table.and_then(|table| {
-                    let text = table.markdown(&receipt.body, room_result::INLINE_BYTES)?;
-                    match room_result::save(&self.data, &receipt.body) {
+            Ok(RoomMentionRoute::ReadResult { receipt, markdown }) => {
+                let markdown =
+                    markdown.and_then(|text| match room_result::save(&self.data, &receipt.body) {
                         Ok(_) => Some(text),
                         Err(error) => {
                             crate::log_err(&self.data, &format!("保存查询原始回执失败：{error}"));
                             None
                         }
-                    }
-                });
+                    });
                 let display = match markdown {
                     Some(markdown) => Ok(markdown),
                     None => room_result::for_query(&self.data, &receipt.label, &receipt.body),

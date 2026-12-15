@@ -599,13 +599,30 @@ async fn verify_room_mention_transport(rig: bool) {
                 {"key":"title","label":"标题"},{"key":"status","label":"状态"},{"key":"id","label":"会话 ID"}
             ]});
         }
+        let archive_dir = hub.data.join("log/room-results");
+        let archived_before = (page == 4).then(|| std::fs::read_dir(&archive_dir).unwrap().count());
         reply.send(decision.to_string()).unwrap();
-        hub.on_local_job_event(
-            tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        let event = tokio::time::timeout(std::time::Duration::from_secs(8), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(archived_before) = archived_before {
+            assert!(matches!(
+                &event,
+                LocalJobEvent::RoomMention {
+                    route: Ok(crate::agent::llm::RoomMentionRoute::ReadResult {
+                        markdown: Some(markdown),
+                        ..
+                    }),
+                    ..
+                } if markdown.contains("| 标题 | 状态 | 会话 ID |")
+            ));
+            assert_eq!(
+                std::fs::read_dir(&archive_dir).unwrap().count(),
+                archived_before
+            );
+        }
+        hub.on_local_job_event(event);
         if tool == "list_sessions" {
             let call = observed_tools.try_recv().unwrap();
             assert_eq!(call["name"], "list_sessions");
