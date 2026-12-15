@@ -1024,6 +1024,24 @@ impl Inner {
                 };
                 (msg, images)
             }
+            ClientMsg::Say {
+                text,
+                ask: true,
+                runner,
+                id,
+            } if runner.as_deref().is_none_or(rumi_core::protocol::is_rumi)
+                && super::session_route::is_executor_command(&text) =>
+            {
+                (
+                    ClientMsg::Dm {
+                        to: RUMI.into(),
+                        text,
+                        ask: true,
+                        id,
+                    },
+                    Vec::new(),
+                )
+            }
             msg => (msg, Vec::new()),
         };
         match msg {
@@ -1527,7 +1545,11 @@ impl Inner {
                     self.reject_chat(name, &id, "不能私信自己".into());
                     return name.to_string();
                 }
-                if !self.live(&to) {
+                let local_executor = to == RUMI
+                    && ask
+                    && images.is_empty()
+                    && super::session_route::is_executor_command(&text);
+                if !local_executor && !self.live(&to) {
                     self.reject_chat(name, &id, format!("{to} 不在线"));
                     return name.to_string();
                 }

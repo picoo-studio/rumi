@@ -48,6 +48,10 @@ pub(super) fn replayable_text(text: &str) -> Option<&str> {
     rumi_core::protocol::replayed_text(text).filter(|body| direct(body).is_none())
 }
 
+pub(super) fn is_executor_command(text: &str) -> bool {
+    matches!(direct(text), Some(Direct::Executor(_)))
+}
+
 impl Direct<'_> {
     pub(super) fn operation(&self) -> &'static str {
         match self {

@@ -810,10 +810,12 @@ async fn executor_process_session_lifecycle_uses_task_receipts() {
         )
         .await
         .is_err());
-    let registered = route
-        .run(&hub.data, Scope::Dm, "smc", None, owner, &hub.data)
-        .await
-        .unwrap();
+    hub.editor = Some("smc".into());
+    hub.scheduling = false;
+    hub.on_client("smc", room_ask("executor-create", configure));
+    let (phase, registered) = direct_terminal(&mut hub, &mut rx).await;
+    assert_eq!(phase, Phase::Done, "{registered}");
+    assert!(hub.room.is_empty(), "executor commands are private");
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&registered).unwrap()["backend"],
         "process"
