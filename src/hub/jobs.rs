@@ -297,6 +297,19 @@ fn direct_session_operation(job: &Job) -> Option<super::session_route::Direct<'_
     None
 }
 
+fn executor_session_tag(job: &Job) -> &'static str {
+    if job.scope == Scope::Dm
+        && matches!(
+            direct_session_operation(job),
+            Some(super::session_route::Direct::Executor(_))
+        )
+    {
+        rumi_core::protocol::TAG_EXECUTOR_SESSION
+    } else {
+        ""
+    }
+}
+
 pub(super) fn is_direct_session_read(job: &Job) -> bool {
     direct_session_operation(job).is_some_and(|operation| !operation.is_write())
 }
@@ -912,7 +925,7 @@ impl Inner {
             ts: now_ms(),
             gateway_diag: None,
             details: None,
-            tag: String::new(),
+            tag: executor_session_tag(job).into(),
             task_id: String::new(),
         }
     }
@@ -4143,7 +4156,7 @@ impl Inner {
     /// 卡号有就带上（通知行靠它取卡名）；没有卡的维护类 job 也照样标成结果行。
     fn result_marker(&self, job: &Job) -> (String, String) {
         if !(job.task || job.managed) {
-            return (String::new(), String::new());
+            return (executor_session_tag(job).into(), String::new());
         }
         let card = crate::ledger::task::owner(&self.data, &job.id).unwrap_or_default();
         (rumi_core::protocol::TAG_RESULT.to_string(), card)

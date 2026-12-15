@@ -746,6 +746,9 @@ fn notice_cache_key(index: &TaskIndex<'_>, group: &[&Bubble], cols: usize, open:
 /// 标记过的通知：任务派发、建卡回报、任务结果回灌，默认收成一行。
 /// 点一下展开：同一张卡的回灌按时间追加在同一处，不再各起一条。
 pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool {
+    if b.tag == rumi_core::protocol::TAG_EXECUTOR_SESSION {
+        return false;
+    }
     // 任务结果回灌：卡上的结论进通知，不占对话气泡。聊天 lane 的原话不是通知。
     if b.kind == Kind::Llm {
         return task_result(index, b);
@@ -1232,6 +1235,14 @@ fn render_bubble(
             shown,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
+    }
+    if head.tag == rumi_core::protocol::TAG_EXECUTOR_SESSION {
+        let label = if meta.is_empty() {
+            "私信"
+        } else {
+            " · 私信"
+        };
+        meta.push(Span::styled(label, Style::default().fg(ui.palette.dim)));
     }
     if !beat.is_empty() {
         let beat = if meta.is_empty() {
@@ -2004,6 +2015,76 @@ mod tests {
     const TITLE: &str = "自助餐 全量待完成跟进（按 MVP 评审稿）";
     const TEXT: &str = "⏰ 定时任务「自助餐 全量待完成跟进（按 MVP 评审稿）」开始运行";
     const TS: u64 = 1_796_562_208_000;
+
+    #[test]
+    fn executor_private_replies_are_rendered_on_replay_without_showing_other_dms() {
+        use super::super::net_apply::apply_hist;
+        use rumi_core::protocol::{Hist, TAG_EXECUTOR_SESSION};
+
+        let mut ui = ui();
+        for (id, tag, body) in [
+            (
+                "executor-line",
+                TAG_EXECUTOR_SESSION,
+                "!rumi executor config example",
+            ),
+            ("ordinary-dm", "", "unexpected private message"),
+        ] {
+            apply_hist(
+                &mut ui,
+                Hist::Msg {
+                    id: id.into(),
+                    scope: Scope::Dm,
+                    from: "mac".into(),
+                    to: Some(RUMI.into()),
+                    text: body.into(),
+                    ts: TS,
+                    tag: tag.into(),
+                    task_id: String::new(),
+                },
+            );
+        }
+        for (job_id, phase, text) in [
+            ("configured", Phase::Done, "example configuration returned"),
+            ("probe", Phase::Error, "example probe unavailable"),
+        ] {
+            apply_hist(
+                &mut ui,
+                Hist::Prog {
+                    job_id: job_id.into(),
+                    scope: Scope::Dm,
+                    asker: "mac".into(),
+                    runner: RUMI.into(),
+                    to: Some(RUMI.into()),
+                    phase,
+                    text: text.into(),
+                    ts: TS + 1,
+                    gateway_diag: None,
+                    turn: None,
+                    tool_actions: Vec::new(),
+                    card_status: None,
+                    tag: TAG_EXECUTOR_SESSION.into(),
+                    task_id: String::new(),
+                },
+            );
+        }
+        let transcript = layout(&ui, 100);
+        let rendered = transcript
+            .blocks
+            .iter()
+            .flat_map(|block| rows(&block.body))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [
+            "私信",
+            "!rumi executor config example",
+            "example configuration returned",
+            "example probe unavailable",
+        ] {
+            assert!(rendered.contains(text), "{text}: {rendered}");
+        }
+        assert!(!rendered.contains("unexpected private message"));
+    }
 
     fn card() -> Task {
         serde_json::from_value(serde_json::json!({

@@ -514,7 +514,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 外部执行器由 `{data}/executors/<id>/executor.json` 登记。选择 Python 后端时，Hub 按需运行清单的 `adapter`，使用 Python 3 和 `{data}/executors/_runner/executor.py`，无需预先启动执行端。清单的 `adapter`、`duty` 和 `env_files` 均引用实例目录内的文件；未指定职责时读 `duty.md`。本机接入缺失会在建卡前拒绝，入队后配置变化或执行出错则记录到任务卡。headless 命令和已连接的兼容执行端不需要本机 adapter。只安装可信适配器，它以 Hub 的本机账户权限运行。
 
-`rumi_executor list` 查登记名单；`create`、`update`、`archive` 须另有 `rumi_executor/manage`。工作空间主人也可在会话直接发 `!rumi executor list --all`、`!rumi executor get ID`，或 `!rumi executor <JSON 参数>`；请求和结果只给本人，不经模型。运维终端可用同样的 `rumi executor` 命令和会话权限；`--data DIR` 放在子命令前。
+工作空间主人在同一个会话入口管理执行器：输入 `!rumi executor` 看用法，按需用 `list` 查看名单、`config ID` 查看配置、`configure ID <runtime JSON>` 改配置、`test ID` 验证。请求和回执在当前对话里标为私信，不广播、不经模型。后台运维仍可用同样的 `rumi executor` 命令和会话权限；`--data DIR` 放在子命令前。模型工具 `rumi_executor` 不取代该管理入口；其 `create`、`update`、`archive` 仍需 `rumi_executor/manage`。
 
 普通 CLI 不必兼容 headless 或编写 Python adapter。主人在 Hub 的 `permissions.session.allow` 保留 `rumi_executor` 并精确加入 `rumi_executor/configure` 后，可从 Rumi 对话输入框直接维护执行器（自动走私信）。用 `list --all` 查归档身份，再用 `!rumi executor restore ID` 恢复原身份，不会重建或自动运行。这个授权不向模型开放运行配置或恢复归档的权限：
 

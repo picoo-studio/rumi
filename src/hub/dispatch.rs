@@ -1547,7 +1547,12 @@ impl Inner {
                 }
                 let ts = now_ms();
                 let shown = image_caption(&text, &images);
-                let tag = self.source_tag(&who).to_string();
+                let tag = if local_executor {
+                    rumi_core::protocol::TAG_EXECUTOR_SESSION
+                } else {
+                    self.source_tag(&who)
+                }
+                .to_string();
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,

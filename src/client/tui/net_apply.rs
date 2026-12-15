@@ -704,4 +704,5 @@ pub(super) fn dm_peer(me: &str, scope: Scope, from: &str, to: Option<&str>) -> O
 
 pub(super) fn visible(b: &Bubble) -> bool {
     b.scope == Scope::Room
+        || (b.scope == Scope::Dm && b.tag == rumi_core::protocol::TAG_EXECUTOR_SESSION)
 }

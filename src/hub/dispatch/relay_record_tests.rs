@@ -877,7 +877,7 @@ async fn registered_copilot_headless_configuration_and_test_stay_in_owner_dm() {
         assert!(reply.contains(expected), "{text}: {reply}");
     }
     assert_eq!(std::fs::read_to_string(&manifest).unwrap(), registered);
-    hub.on_client("smc", room_ask("copilot-help", "!rumi executor help"));
+    hub.on_client("smc", room_ask("copilot-help", "!rumi executor"));
     let (phase, reply) = direct_terminal(&mut hub, &mut rx).await;
     assert_eq!(phase, Phase::Done);
     assert!(reply.contains(TEST) && reply.contains("!rumi executor configure copilot"));
@@ -926,6 +926,33 @@ async fn registered_copilot_headless_configuration_and_test_stay_in_owner_dm() {
         );
     }
     assert!(hub.room.is_empty(), "executor commands are private");
+    let tagged_phases = |person: &str| {
+        hub.clients[person]
+            .inner
+            .lock()
+            .unwrap()
+            .q
+            .iter()
+            .filter_map(|item| {
+                let (scope, tag, phase) = match serde_json::from_slice(&item.frame[4..]).ok()? {
+                    ServerMsg::Msg { scope, tag, .. } => (scope, tag, None),
+                    ServerMsg::Prog {
+                        scope, tag, phase, ..
+                    } => (scope, tag, Some(phase)),
+                    _ => return None,
+                };
+                (tag == rumi_core::protocol::TAG_EXECUTOR_SESSION).then(|| {
+                    assert_eq!(scope, Scope::Dm);
+                    phase
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let owner_phases = tagged_phases("smc");
+    for phase in [None, Some(Phase::Done), Some(Phase::Error)] {
+        assert!(owner_phases.contains(&phase), "{owner_phases:?}");
+    }
+    assert!(tagged_phases("peer").is_empty());
     assert!(hub.jobs.is_empty());
     assert!(crate::ledger::task::list(&hub.data).is_empty());
     std::fs::remove_dir_all(&hub.data).unwrap();

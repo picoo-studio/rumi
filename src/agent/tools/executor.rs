@@ -126,7 +126,7 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
         return Ok(json!({"action":"configure","id":id,"runtime":runtime}));
     }
     match input.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["help" | "--help" | "-h"] => Ok(json!({"action":"help"})),
+        [] | ["help" | "--help" | "-h"] => Ok(json!({"action":"help"})),
         ["list"] => Ok(json!({"action":"list"})),
         ["list", "--all"] => Ok(json!({"action":"list","include_archived":true})),
         ["files"] => Ok(json!({"action":"files"})),
@@ -219,7 +219,12 @@ fn execute(
     };
     match args.action.as_str() {
         "help" if owner => Ok(json!(format!(
-            "`{SESSION_USAGE}`\n\n```text\n{HEADLESS_HELP}\n```"
+            "**执行器管理 · 私信**\n\n\
+             - `!rumi executor list`：查看已登记的执行器\n\
+             - `!rumi executor config ID`：查看当前运行配置\n\
+             - `!rumi executor configure ID <runtime JSON>`：修改运行配置\n\
+             - `!rumi executor test ID`：执行已登记的探测，或检查配置\n\n\
+             其他操作：`{SESSION_USAGE}`\n\n```text\n{HEADLESS_HELP}\n```"
         ))),
         "list" => {
             let rows = executor::identities(data, args.include_archived)?;
