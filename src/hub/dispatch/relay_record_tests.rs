@@ -1124,7 +1124,7 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     .unwrap();
     hub.scheduling = false;
     let data = hub.data.clone();
-    let command = |input: &str| owner_session(&data, session_args(input).unwrap(), "smc");
+    let command = |input: &str| owner_session(&data, session_args(input).unwrap());
     let restore = "restore dws";
     let error = command(restore).await.unwrap_err();
     assert!(error.contains("rumi_executor/configure"), "{error}");

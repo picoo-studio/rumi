@@ -130,30 +130,8 @@ pub(crate) fn session_args(input: &str) -> Result<Value, String> {
 pub(crate) async fn owner_session(
     data: &Path,
     mut args: Value,
-    asker: &str,
 ) -> Result<Value, String> {
     let policy = perm::load(Some(data), Lane::Session);
-    if args["action"] == "run" {
-        require(&policy, NAME)?;
-        require(&policy, "rumi_task")?;
-        let payload = args.as_object_mut().ok_or("run 需要 JSON 对象")?;
-        let id = payload
-            .remove("id")
-            .and_then(|value| value.as_str().map(|id| id.trim().to_owned()))
-            .ok_or("run 需要执行器 id")?;
-        let (_, process) =
-            executor::local_process(data, &id)?.ok_or("run 需要已登记的 process 执行器")?;
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or("run 需要操作名 text")?;
-        process.argv(text)?;
-        payload.insert("action".into(), json!("create"));
-        payload.insert("assignee".into(), json!(id));
-        payload.insert("to".into(), json!(id));
-        payload.insert("from".into(), json!(asker));
-        return super::task::execute_async(data, &args, None).await;
-    }
     if args["action"] == "test" {
         require(&policy, NAME)?;
         require(&policy, CONFIGURE)?;

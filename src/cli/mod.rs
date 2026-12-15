@@ -238,8 +238,7 @@ async fn executor_entry(args: &[String]) -> Result<(), String> {
     }
     let data = data_dir(data);
     crate::set_data(data.clone());
-    let owner = crate::client::saved_name().unwrap_or_default();
-    let result = owner_session(&data, session_args(&args.join(" "))?, &owner).await?;
+    let result = owner_session(&data, session_args(&args.join(" "))?).await?;
     println!("{result}");
     Ok(())
 }
