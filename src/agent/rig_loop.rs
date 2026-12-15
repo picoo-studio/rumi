@@ -224,7 +224,7 @@ pub(crate) async fn run(
 
     let core_tools =
         crate::agent::tools::advertised_rig_for_session(opts, shell_timeout, &policy);
-    let mut tool_face = ToolFace::new(core_tools, rmcp.tools);
+    let mut tool_face = ToolFace::new(core_tools, rmcp.tools, lane);
 
     let mut overflowed = false;
     loop {
@@ -444,7 +444,7 @@ fn compose_tools_blob(tools: &[DynamicTool]) -> serde_json::Result<String> {
 /// 为省这点体积付出的首调往返不划算。
 const DEFER_MCP_TOOLS_MIN: usize = 8;
 
-/// 本轮的工具面：rumi 核心与编码工具常驻，MCP 工具按需装载。
+/// 本轮的工具面：会话 MCP 随核心工具一起提供；任务 MCP 可按需装载。
 struct ToolFace {
     core: Vec<DynamicTool>,
     mcp: Vec<DynamicTool>,
@@ -470,9 +470,9 @@ enum ToolCorrection {
 }
 
 impl ToolFace {
-    fn new(core: Vec<DynamicTool>, mcp: Vec<DynamicTool>) -> Self {
+    fn new(core: Vec<DynamicTool>, mcp: Vec<DynamicTool>, lane: Lane) -> Self {
         let mut active = BTreeSet::new();
-        if mcp.len() < DEFER_MCP_TOOLS_MIN {
+        if lane == Lane::Session || mcp.len() < DEFER_MCP_TOOLS_MIN {
             for tool in &mcp {
                 active.insert(tool.name().as_str().to_string());
             }
@@ -655,8 +655,17 @@ mod tests {
                     |_| Box::pin(async { unreachable!() }),
                 )
             })
-            .collect();
-        let mut face = ToolFace::new(Vec::new(), mcp);
+            .collect::<Vec<_>>();
+        let mut session = ToolFace::new(Vec::new(), mcp.clone(), Lane::Session);
+        let (tools, initial) = session.prepare().unwrap();
+        assert_eq!(tools.len(), DEFER_MCP_TOOLS_MIN);
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name().as_str() == "fixture_mcp_0"));
+        assert_eq!(initial.deferred_count, 0);
+        assert!(initial.deferred_block.is_empty());
+
+        let mut face = ToolFace::new(Vec::new(), mcp, Lane::Task);
         let (tools, initial) = face.prepare().unwrap();
         assert!(tools.is_empty());
         assert_eq!(initial.budget.chars, 2);
