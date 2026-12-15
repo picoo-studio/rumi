@@ -17,6 +17,32 @@ pub(crate) use process::Process;
 
 pub(crate) const HEADLESS_TRANSPORT_ARGS: [&str; 2] = ["--headless", "--stdio"];
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum HeadlessCommand {
+    Program(PathBuf),
+    Argv(Vec<String>),
+}
+
+impl HeadlessCommand {
+    fn parts(&self, name: &str) -> Result<(&Path, Option<&[String]>), String> {
+        let (bin, args) = match self {
+            Self::Program(bin) => (bin.as_path(), None),
+            Self::Argv(argv) => {
+                let (bin, args) = argv
+                    .split_first()
+                    .ok_or_else(|| format!("执行器 {name} 的 command 数组不能为空"))?;
+                if args.iter().any(|arg| arg.contains('\0')) {
+                    return Err(format!("执行器 {name} 的 command 参数不能含 NUL"));
+                }
+                (Path::new(bin), Some(args))
+            }
+        };
+        validate_command(name, bin)?;
+        Ok((bin, args))
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Manifest {
@@ -30,7 +56,7 @@ struct Manifest {
     #[serde(skip_serializing_if = "String::is_empty")]
     rules_scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<PathBuf>,
+    command: Option<HeadlessCommand>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inherit_mcp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,6 +65,13 @@ struct Manifest {
     archived: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
+}
+
+impl Manifest {
+    fn inherits_mcp(&self) -> bool {
+        self.inherit_mcp
+            .unwrap_or(matches!(self.command, Some(HeadlessCommand::Program(_))))
+    }
 }
 
 #[derive(Serialize)]
@@ -267,8 +300,8 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
         }));
     }
     if entry.local {
-        if let Some(bin) = &entry.command {
-            validate_command(id, bin)?;
+        if let Some(command) = &entry.command {
+            let (bin, args) = command.parts(id)?;
             let found = if bin.is_absolute() {
                 crate::process_util::is_executable_file(bin)
             } else {
@@ -283,9 +316,13 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
                     bin.display()
                 ));
             }
-            let [headless, stdio] = HEADLESS_TRANSPORT_ARGS;
+            let mut transport_argv = vec![bin.to_string_lossy().into_owned()];
+            match args {
+                Some(args) => transport_argv.extend_from_slice(args),
+                None => transport_argv.extend(HEADLESS_TRANSPORT_ARGS.map(str::to_owned)),
+            }
             return Ok(serde_json::json!({
-                "id":id,"check":"configuration","executed":false,"transport_argv":[bin,headless,stdio],
+                "id":id,"check":"configuration","executed":false,"transport_argv":transport_argv,
                 "note":"仅检查命令文件；未启动程序，未验证登录、协议或进程状态"
             }));
         }
@@ -516,6 +553,7 @@ fn resolve_python_adapter(data: &Path, entry: &Manifest) -> Result<PythonAdapter
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ExecutorCommand {
     pub(crate) bin: PathBuf,
+    pub(crate) args: Option<Vec<String>>,
     pub(crate) inherit_mcp: bool,
 }
 
@@ -528,24 +566,26 @@ pub(crate) fn execution_command(
     else {
         return Ok(None);
     };
-    let Some(bin) = entry.command else {
+    let Some(command) = &entry.command else {
         return Ok(None);
     };
-    validate_command(name, &bin)?;
+    let (bin, args) = command.parts(name)?;
     Ok(Some(ExecutorCommand {
-        bin,
-        inherit_mcp: entry.inherit_mcp.unwrap_or(true),
+        bin: bin.to_path_buf(),
+        args: args.map(<[String]>::to_vec),
+        inherit_mcp: entry.inherits_mcp(),
     }))
 }
 
 fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
     let text = bin.as_os_str().to_string_lossy();
-    if text.chars().any(char::is_control)
+    if text.is_empty()
+        || text.chars().any(char::is_control)
         || (!bin.is_absolute()
             && (bin.file_name() != Some(bin.as_os_str()) || text.chars().any(char::is_whitespace)))
     {
         return Err(format!(
-            "执行器 {name} 的 command 格式错误：只填 PATH 裸名或绝对路径，不附加命令行参数"
+            "执行器 {name} 的 command 程序须为 PATH 裸名或绝对路径；参数请用数组单独填写"
         ));
     }
     Ok(())
@@ -646,6 +686,7 @@ mod tests {
             execution_command(&data, id).unwrap(),
             Some(ExecutorCommand {
                 bin: PathBuf::from("worker-test"),
+                args: None,
                 inherit_mcp: false,
             })
         );

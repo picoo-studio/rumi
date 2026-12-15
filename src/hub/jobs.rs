@@ -1052,6 +1052,7 @@ impl Inner {
             let (duty, rules_scope) = crate::executor::prompt_for(&data, RUMI);
             let opts = crate::agent::llm::Opts {
                 command_only: false,
+                command_args: None,
                 omit_rumi_mcp: false,
                 bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),

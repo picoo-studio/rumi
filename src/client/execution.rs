@@ -503,7 +503,7 @@ mod tests {
         std::fs::create_dir_all(&registry).unwrap();
         std::fs::write(
             registry.join("executor.json"),
-            r#"{"id":"sample-worker","local":true,"command":"test-worker","inherit_mcp":false}"#,
+            r#"{"id":"sample-worker","local":true,"command":["test-worker","serve","--rpc-stdio"]}"#,
         )
         .unwrap();
         let git = |args: &[&str]| {
@@ -554,6 +554,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opts.bin, std::path::Path::new("test-worker"));
+        assert_eq!(
+            opts.command_args.as_deref(),
+            Some(["serve".into(), "--rpc-stdio".into()].as_slice())
+        );
         assert!(opts.command_only);
         assert!(opts.omit_rumi_mcp);
         assert_eq!(
@@ -737,6 +741,7 @@ pub(super) fn packed(
     Opts {
         bin,
         command_only: false,
+        command_args: None,
         omit_rumi_mcp: false,
         cwd,
         prompt,
@@ -917,6 +922,7 @@ async fn prepare_execution_context(
     if let Some(command) = job.local_command(data)? {
         opts.bin = command.bin;
         opts.command_only = true;
+        opts.command_args = command.args;
         opts.omit_rumi_mcp = !command.inherit_mcp;
     }
     prepare_task_context(opts, job);
