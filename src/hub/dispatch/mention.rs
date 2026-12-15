@@ -139,7 +139,7 @@ async fn decide_room_mention(
     .map_err(|error| format!("编码会话请求失败：{error}"))?;
     resolve_room_mention(
         session,
-        &prompt,
+        prompt,
         &mention.images,
         &tools,
         room_result::INLINE_BYTES,

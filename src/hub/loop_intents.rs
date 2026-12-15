@@ -333,7 +333,7 @@ async fn reflect(data: &Path, turn: &Turn) -> Result<Decision, String> {
     let prompt = ReflectionPrompt::new(turn, &intents);
     let input = serde_json::to_string(&prompt)
         .map_err(|error| format!("编码 Loop 复盘请求失败：{error}"))?;
-    let raw = session.complete(REFLECT, &input, &[]).await?;
+    let raw = session.complete(REFLECT, input, &[]).await?;
     let decision = crate::parse_model_report(&raw).map_err(|_| "模型未返回有效的 Loop 决定")?;
     if let Decision::Match { id } = &decision {
         if !prompt.active_intents.iter().any(|item| item.id == id) {

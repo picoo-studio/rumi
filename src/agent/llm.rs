@@ -662,7 +662,7 @@ enum RoomMentionDecision {
 
 pub(crate) async fn resolve_room_mention(
     session: SessionCompletion,
-    prompt: &str,
+    prompt: String,
     images: &[Image],
     tools: &super::rig_rmcp::MentionTools,
     table_max_bytes: usize,
@@ -809,7 +809,7 @@ impl SessionCompletion {
     pub(crate) async fn complete(
         self,
         system: &str,
-        prompt: &str,
+        prompt: String,
         images: &[Image],
     ) -> Result<String, String> {
         let Self {
@@ -821,7 +821,8 @@ impl SessionCompletion {
             match transport {
                 SessionTransport::Rig(rig) => {
                     use rig_core::message::{ImageMediaType, Message, UserContent};
-                    let mut content = vec![UserContent::text(prompt)];
+                    let mut content = Vec::with_capacity(images.len() + 1);
+                    content.push(UserContent::text(prompt));
                     content.extend(images.iter().map(|image| {
                         UserContent::image_base64(&image.data, Some(ImageMediaType::PNG), None)
                     }));
@@ -832,7 +833,7 @@ impl SessionCompletion {
                     .complete(
                         &config,
                         &key,
-                        direct_session_messages(system, prompt, images),
+                        direct_session_messages(system, &prompt, images),
                     )
                     .await
                     .map_err(gateway_error),
