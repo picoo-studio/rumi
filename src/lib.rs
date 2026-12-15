@@ -110,6 +110,10 @@ pub(crate) fn first_line(s: &str) -> &str {
         .unwrap_or_default()
 }
 
+pub(crate) fn one_line_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(data))
@@ -163,6 +167,26 @@ fn clip_head_counts_the_marker_only_when_truncating() {
     assert_eq!(clip_head("界🙂a", 2), "界…");
     assert_eq!(clip_head("界🙂", 1), "…");
     assert_eq!(clip_head("界🙂", 0), "");
+}
+
+#[test]
+fn one_line_ws_collapses_whitespace() {
+    assert_eq!(one_line_ws("a\t b\nc  d"), "a b c d");
+}
+
+#[test]
+fn one_line_ws_empty_string_stays_empty() {
+    assert_eq!(one_line_ws(""), "");
+}
+
+#[test]
+fn one_line_ws_whitespace_only_becomes_empty() {
+    assert_eq!(one_line_ws(" \t\n\r "), "");
+}
+
+#[test]
+fn one_line_ws_keeps_single_space_text() {
+    assert_eq!(one_line_ws("alpha beta gamma"), "alpha beta gamma");
 }
 
 pub(crate) fn clip_ends(s: &str, max: usize) -> String {

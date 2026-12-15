@@ -212,10 +212,7 @@ pub(crate) fn save(
 }
 
 pub(crate) fn excerpt(text: &str) -> String {
-    crate::clip_head(
-        &text.split_whitespace().collect::<Vec<_>>().join(" "),
-        EXCERPT_MAX,
-    )
+    crate::clip_head(&crate::one_line_ws(text), EXCERPT_MAX)
 }
 
 pub(crate) fn validate_pair(pair: &[MullTerm; 2]) -> Result<(), String> {
