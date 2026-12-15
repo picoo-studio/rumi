@@ -527,6 +527,12 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 已有身份用 `configure` 登记或替换 `process`，不会覆盖 headless 或 Python 后端。`test` 仅执行管理员配置的 `probe`；测试 headless/Python 时只检查本机配置，不启动业务。`run` 使用 `rumi_task` 原有派单和回执，任务正文须是已登记的操作名。程序必须是绝对路径；任务不能附加参数或使用 shell。任何已登记操作都可能被正常派单，须只配置对该 Hub 调用方已授权的操作；不要在参数里存凭据，或绕过业务确认。
 
+主人可在同一会话 `!rumi executor files [相对目录]` 盘点整个 `executors/`（包括未登记目录），用 `!rumi executor config ID` 查看已登记实例的运行配置。目录命令只列文件名和类型，不读文件内容，不跟随符号链接。职责正文仍用 `get` / `update`。
+
+用 `!rumi executor configure copilot {"kind":"headless","command":"copilot","inherit_mcp":false}` 显式设置或切换运行方式。`kind` 可为 `turn`（本机回合）、`headless`、`python`（实例内 `adapter`，可选 `env_files` 路径映射）、`process`（含 `process` 配置）或 `external`（外部执行端）。切换时移除旧后端字段，保留身份、职责、归档状态与其它设置；只改 Python adapter 时省略 `env_files` 会保留原映射。`config` 不读取凭据文件或回显未知配置字段；不要把凭据放在命令参数里。
+
+配置改动对之后启动的派单生效（包括仍在排队的任务）；切换后端前先清空该执行器的在途任务。
+
 管理员可在实例清单设置 `"local":true`，由 Hub 使用 §3.4 的回合后端执行；另设 `"command":"worker-bin"`（PATH 裸名或绝对路径）可指定兼容 headless JSON-RPC 的命令，且不回退到模型网关。身份管理工具不能修改该命令。命令任务在本卡独立 worktree 执行。接入其他 CLI 或脚本，在执行器中调用即可。
 
 例如，支持 headless JSON-RPC 的 GitHub Copilot CLI 可使用 `{"id":"copilot","local":true,"command":"copilot","inherit_mcp":false}`，不需要 Python adapter。Hub 的运行账户须能找到并使用已登录的 CLI，工作目录须在 Git 仓库内；为 `permissions.task.allow` 配置任务实际需要的能力。`inherit_mcp:false` 不向该命令传递 Rumi 的 MCP 配置（包括派单人的配置），不改变 CLI 自己的 MCP 设置，也不影响其他执行器。默认保留继承行为。

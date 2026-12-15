@@ -4,7 +4,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::Tool;
-use crate::executor::{self, Change, Process, Revision};
+use crate::executor::{
+    self,
+    configuration::{self, Runtime},
+    Change, Process, Revision,
+};
 use crate::security::perm::{self, Lane, PermissionPolicy};
 
 pub(crate) const NAME: &str = "rumi_executor";
@@ -25,6 +29,8 @@ struct Args {
     display_name: Option<String>,
     description: Option<String>,
     process: Option<Process>,
+    runtime: Option<Runtime>,
+    path: Option<String>,
     #[serde(default)]
     include_archived: bool,
 }
@@ -85,17 +91,27 @@ pub(super) fn rig() -> rig_core::tool::DynamicTool {
 }
 
 pub(crate) const SESSION_USAGE: &str =
-    "executor list [--all] | executor get/test ID | executor '{\"action\":\"create|configure|update|archive|run\",...}'";
+    "executor list [--all] | executor files [PATH] | executor get/config/test ID | executor configure ID <runtime JSON> | executor <action JSON>";
 
 pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     let input = input.trim();
     if input.starts_with('{') {
         return serde_json::from_str(input).map_err(|error| format!("执行器参数无效：{error}"));
     }
+    if let Some((id, runtime)) = input
+        .strip_prefix("configure ")
+        .and_then(|args| args.trim_start().split_once(char::is_whitespace))
+    {
+        let runtime: Value =
+            serde_json::from_str(runtime).map_err(|error| format!("运行配置无效：{error}"))?;
+        return Ok(json!({"action":"configure","id":id,"runtime":runtime}));
+    }
     match input.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["list"] => Ok(json!({"action":"list"})),
         ["list", "--all"] => Ok(json!({"action":"list","include_archived":true})),
-        [action @ ("get" | "test"), id] => Ok(json!({"action":action,"id":id})),
+        ["files"] => Ok(json!({"action":"files"})),
+        ["files", path] => Ok(json!({"action":"files","path":path})),
+        [action @ ("get" | "config" | "test"), id] => Ok(json!({"action":action,"id":id})),
         _ => Err(SESSION_USAGE.into()),
     }
 }
@@ -159,6 +175,12 @@ fn execute(
     {
         return Err("进程配置只接受主人的 create 或 configure".into());
     }
+    if args.runtime.is_some() && (!owner || args.action != "configure") {
+        return Err("runtime 只接受主人的 configure".into());
+    }
+    if args.path.is_some() && args.action != "files" {
+        return Err("path 只用于 files".into());
+    }
     let id = args.id.as_deref().unwrap_or_default();
     let manage = || {
         if owner && policy.allow(CONFIGURE) {
@@ -178,6 +200,14 @@ fn execute(
             row["duty"] = json!(duty);
             Ok(row)
         }
+        "files" if owner => {
+            require(policy, CONFIGURE)?;
+            configuration::files(data, Path::new(args.path.as_deref().unwrap_or_default()))
+        }
+        "config" if owner => {
+            require(policy, CONFIGURE)?;
+            configuration::read(data, id)
+        }
         "create" => {
             manage()?;
             if args.duty.is_some()
@@ -194,12 +224,15 @@ fn execute(
         }
         "configure" if owner => {
             require(policy, CONFIGURE)?;
-            let process = args.process.ok_or("configure 需要 process")?;
-            Ok(json!(executor::change_identity(
-                data,
-                id,
-                Change::Process(process)
-            )?))
+            match (args.runtime, args.process) {
+                (Some(runtime), None) => configuration::set(data, id, runtime),
+                (None, Some(process)) => Ok(json!(executor::change_identity(
+                    data,
+                    id,
+                    Change::Process(process)
+                )?)),
+                _ => Err("configure 须指定 runtime 或兼容参数 process，不能同时指定".into()),
+            }
         }
         "update" | "archive" => {
             manage()?;
@@ -247,5 +280,127 @@ mod tests {
             Err(format!("工具未获授权: {MANAGE}"))
         );
         assert!(!data.exists());
+    }
+
+    #[test]
+    fn configuration_round_trip_is_private_and_preserves_unmanaged_fields() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-config-session-{}",
+            rumi_core::protocol::nid()
+        ));
+        let dir = data.join("executors/draft");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("executor.json");
+        std::fs::write(&manifest, r#"{"id":"draft","archived":true,"duty":"duty.md","private_setting":"fixture-private"}"#).unwrap();
+        let policy = Policy::AllowList {
+            patterns: vec![NAME.into(), CONFIGURE.into()],
+        };
+        let args = json!({"action":"configure","id":"draft",
+            "runtime":{"kind":"headless","command":"copilot","inherit_mcp":false}});
+        assert!(execute(&data, &policy, &args, false).is_err());
+        let response = execute(&data, &policy, &args, true).unwrap();
+        assert_eq!(response["identity"]["archived"], true);
+        assert_eq!(response["runtime"], args["runtime"]);
+        let config = json!({"action":"config","id":"draft"});
+        assert!(execute(&data, &policy, &config, false).is_err());
+        assert_eq!(execute(&data, &policy, &config, true).unwrap(), response);
+        let changed_command = session_args(
+            r#"configure draft {"kind":"headless","command":"/usr/local/bin/copilot"}"#,
+        )
+        .unwrap();
+        let changed = execute(&data, &policy, &changed_command, true).unwrap();
+        assert_eq!(changed["runtime"]["inherit_mcp"], false);
+        assert!(!response.to_string().contains("fixture-private"));
+        let stored: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(stored["private_setting"], "fixture-private");
+        assert_eq!(stored["duty"], "duty.md");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&manifest).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inventory_lists_unregistered_folders_without_following_links() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-inventory-session-{}",
+            rumi_core::protocol::nid()
+        ));
+        let root = data.join("executors");
+        std::fs::create_dir_all(root.join("_runner")).unwrap();
+        std::fs::create_dir_all(root.join("assets/scripts")).unwrap();
+        std::fs::write(root.join("assets/scripts/setup.py"), "fixture").unwrap();
+        std::os::unix::fs::symlink(&data, root.join("escape")).unwrap();
+        let policy = Policy::AllowList {
+            patterns: vec![NAME.into(), CONFIGURE.into()],
+        };
+        let inventory = execute(&data, &policy, &json!({"action":"files"}), true).unwrap();
+        assert_eq!(
+            inventory["entries"],
+            json!({"_runner":"directory","assets":"directory","escape":"link"})
+        );
+        let subdir = execute(
+            &data,
+            &policy,
+            &session_args("files assets/scripts").unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(subdir["entries"], json!({"setup.py":"file"}));
+        for path in ["escape", "assets/../..", "/"] {
+            assert!(execute(&data, &policy, &json!({"action":"files","path":path}), true).is_err());
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn configuring_python_retains_references_and_rejects_escaping_adapters() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-config-adapter-{}",
+            rumi_core::protocol::nid()
+        ));
+        let dir = data.join("executors/draft");
+        let runner = data.join("executors/_runner");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&runner).unwrap();
+        std::fs::write(runner.join("executor.py"), "").unwrap();
+        std::fs::write(dir.join("new.py"), "").unwrap();
+        std::fs::write(dir.join("secret.json"), "fixture-content").unwrap();
+        let source =
+            r#"{"id":"draft","adapter":"old.py","env_files":{"APP_CONFIG":"secret.json"}}"#;
+        std::fs::write(dir.join("executor.json"), source).unwrap();
+        let policy = Policy::AllowList {
+            patterns: vec![NAME.into(), CONFIGURE.into()],
+        };
+        let change = |path| {
+            json!({"action":"configure","id":"draft",
+            "runtime":{"kind":"python","adapter":path}})
+        };
+        let invalid = execute(&data, &policy, &change("../_runner/executor.py"), true);
+        assert!(invalid.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("executor.json")).unwrap(),
+            source
+        );
+        let updated = execute(&data, &policy, &change("new.py"), true).unwrap();
+        assert_eq!(
+            updated["runtime"]["env_files"],
+            json!({"APP_CONFIG":"secret.json"})
+        );
+        assert!(!updated.to_string().contains("fixture-content"));
+        assert_eq!(
+            executor::python_adapter(&data, "draft")
+                .unwrap()
+                .unwrap()
+                .script,
+            dir.join("new.py").canonicalize().unwrap()
+        );
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }
