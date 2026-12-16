@@ -2402,6 +2402,79 @@ fn cron_machine_mismatch_records_visible_failure_not_silent_skip() {
 }
 
 #[test]
+fn cron_paused_task_closes_run_and_next_due_fires() {
+    use crate::integrations::cron::{self, CronRun, RunStatus};
+    use crate::ledger::task::{self, TaskRecord, TaskStatus};
+
+    let mut inner = scratch_inner("cron-paused-close");
+    let mut def = cron_for_test(&mut inner, "paused-close");
+    def.schedule.expr = "@every 15m".into();
+    let now = now_ms() as i64;
+    let anchor = now - 40 * 60_000;
+    let due1 = anchor + 15 * 60_000;
+    let due2 = anchor + 30 * 60_000;
+    def.created_by.at = anchor;
+    def.last_due = due1;
+    def.next_run = due2;
+    def.runs.push(CronRun {
+        run_id: "r-paused".into(),
+        cron_id: def.id.clone(),
+        due_at: due1,
+        fired_at: due1,
+        task_id: "paused-card".into(),
+        status: RunStatus::Started,
+        ..Default::default()
+    });
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+    task::save(
+        &inner.data,
+        &TaskRecord {
+            id: "paused-card".into(),
+            status: TaskStatus::Paused,
+            result: "重启后失联，暂停等待人工核对".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // paused 是可收口状态；收口前 busy 成立，下一到期轮按 skip 会被跳过（缺陷基线）。
+    let rec = task::load(&inner.data, "paused-card").unwrap();
+    assert_eq!(
+        crate::hub::cron::run_status(&rec),
+        Some(RunStatus::Stopped)
+    );
+    assert!(crate::hub::cron::busy(&def));
+    let (before, _) = crate::hub::cron::decide(&def, now);
+    assert!(matches!(
+        before,
+        crate::hub::cron::Decision::Skip { reason, .. } if reason == "上次运行未结束，本次跳过"
+    ));
+
+    inner.cron_tick(now);
+
+    let saved = cron::load(&log, &def.id).unwrap();
+    let closed = saved
+        .runs
+        .iter()
+        .find(|run| run.run_id == "r-paused")
+        .expect("paused 轮次的运行记录必须还在");
+    assert_eq!(closed.status, RunStatus::Stopped);
+    assert_eq!(closed.ended_at, now);
+    // paused 收口不算失败：不累计连续失败，也不触发自动暂停。
+    assert_eq!(saved.fail_streak, 0);
+    assert!(saved.enabled);
+    // 下一到期轮不再因「上次运行未结束」被跳过，正常派发。
+    let next = saved.last().expect("下一到期轮必须落运行记录");
+    assert_ne!(next.run_id, "r-paused");
+    assert_eq!(next.due_at, due2);
+    assert_eq!(next.status, RunStatus::Started);
+    assert!(inner.jobs.contains_key(&next.job_id));
+    assert_eq!(saved.last_due, due2);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn cron_machine_names_cover_short_hostname() {
     // 设备身份（client/device.rs）用 hostname -s；hub 认领 cron 的机器名必须包含它，
     // 否则全名带 .local 等后缀时精确比对永远不中。
