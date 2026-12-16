@@ -328,10 +328,32 @@ impl MullKind {
     }
 }
 
+/// 琢磨产物的可回读依据类别：账本卡、笔记、git 提交。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MullEvidenceKind {
+    Task,
+    Note,
+    Git,
+}
+
+/// 一条可回读依据。reference 是稳定标识（卡号／笔记名／提交 sha），excerpt 由 Hub
+/// 检索时读取填充，不取模型自述，保证「可回读」按真实落盘内容核对。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MullEvidence {
+    pub kind: MullEvidenceKind,
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub excerpt: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MullLink {
     pub label: String,
     pub insight: String,
+    /// 强制检索型：产物挂接的可回读依据。为空表示无依据，须按推断对待，不得当作已核实。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<MullEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

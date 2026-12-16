@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::{collections::BTreeSet, fs, io};
 
-use rumi_core::protocol::{MullKind, MullLink, MullTerm};
+use rumi_core::protocol::{MullEvidence, MullEvidenceKind, MullKind, MullLink, MullTerm};
 #[cfg(test)]
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -177,14 +177,33 @@ pub(crate) fn save(
     let key = cloud_key(id);
     // This name is also the persisted deduplication key for previously saved links.
     let note = format!("思考云-{subject}-{}", &key[..24]);
+    let basis = if link.evidence.is_empty() {
+        "模型联想，未核实（推断，无依据）".to_string()
+    } else {
+        let refs = link
+            .evidence
+            .iter()
+            .map(|item| {
+                let kind = match item.kind {
+                    MullEvidenceKind::Task => "账本卡",
+                    MullEvidenceKind::Note => "笔记",
+                    MullEvidenceKind::Git => "git",
+                };
+                format!("{kind}：{}", item.reference)
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        format!("已挂可回读依据：{refs}")
+    };
     let content = format!(
-        "# {}\n\n词云：{}\n\n材料：{}（{}） × {}（{}）\n\n模型联想，未核实：\n\n{}\n",
+        "# {}\n\n词云：{}\n\n材料：{}（{}） × {}（{}）\n\n{}：\n\n{}\n",
         link.label,
         cloud.name,
         pair[0].label,
         pair[0].source,
         pair[1].label,
         pair[1].source,
+        basis,
         link.insight
     );
     update(data, &cloud.name, |current| {
@@ -288,23 +307,188 @@ pub(crate) fn prompt(template: &str, mut pair: [MullTerm; 2]) -> Result<String, 
     Ok(json!({ "instruction": instruction, "terms": pair }).to_string())
 }
 
-fn parse_link(raw: &str) -> Result<MullLink, String> {
-    let mut link: MullLink =
-        crate::parse_model_report(raw).map_err(|_| "模型未返回有效联结 JSON")?;
-    link.label = one_line(&link.label, LABEL_MAX, "联结名称")?;
-    link.insight = link.insight.trim().to_owned();
-    if link.insight.is_empty()
-        || link.insight.chars().count() > 2_000
-        || link.insight.chars().any(|ch| ch != '\n' && ch.is_control())
+const EVIDENCE_MAX: usize = 12;
+const SEARCH_MAX: usize = 6;
+
+/// 检索核心词：剥掉一层「前缀：」或「前缀 · 」展示前缀，取小写核心词。
+fn search_key(label: &str) -> String {
+    let label = label.trim();
+    let core = label
+        .split_once('：')
+        .map(|(_, tail)| tail)
+        .or_else(|| label.split_once(" · ").map(|(_, tail)| tail))
+        .unwrap_or(label);
+    core.trim().to_lowercase()
+}
+
+/// 从来源／名称里拆出可能是卡号的 token（按账本卡号合法性过滤）。
+fn id_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .filter(|token| crate::ledger::task::safe(token))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// git 依据须能当场回读：在卡记录的仓库里核对该提交真实存在。
+fn git_commit_exists(repo: &str, sha: &str) -> bool {
+    if repo.is_empty()
+        || sha.len() < 7
+        || !sha.chars().all(|c| c.is_ascii_hexdigit())
+        || !Path::new(repo).is_dir()
+    {
+        return false;
+    }
+    std::process::Command::new("git")
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .current_dir(repo)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn push_unique(out: &mut Vec<MullEvidence>, evidence: MullEvidence) {
+    if out.len() >= EVIDENCE_MAX
+        || out
+            .iter()
+            .any(|item| item.kind == evidence.kind && item.reference == evidence.reference)
+    {
+        return;
+    }
+    out.push(evidence);
+}
+
+fn push_task(out: &mut Vec<MullEvidence>, record: &crate::ledger::task::TaskRecord) {
+    push_unique(
+        out,
+        MullEvidence {
+            kind: MullEvidenceKind::Task,
+            reference: record.id.clone(),
+            excerpt: excerpt(&format!("{}｜{}", record.title, record.goal)),
+        },
+    );
+    if git_commit_exists(&record.repository, &record.commit_sha) {
+        let summary = if record.commit_message.trim().is_empty() {
+            record.commit_sha.clone()
+        } else {
+            record.commit_message.clone()
+        };
+        push_unique(
+            out,
+            MullEvidence {
+                kind: MullEvidenceKind::Git,
+                reference: record.commit_sha.clone(),
+                excerpt: excerpt(&summary),
+            },
+        );
+    }
+}
+
+/// 强制检索：从账本、笔记和 git 回读与所选词相关的真实依据，只收当场读到的材料。
+/// 笔记按名精确回读（避免把名字相近的无关笔记正文带进上下文）；账本按核心词检索标题，
+/// 能引到任务卡就给出卡号，卡上已核验的交付提交再作为 git 依据。读不到就不产出依据。
+pub(crate) fn gather_evidence(data: &Path, pair: &[MullTerm; 2]) -> Vec<MullEvidence> {
+    use crate::agent::tools::note::{read_note, valid_name};
+    use crate::ledger::task::{load, matching};
+
+    let notes = data.join("notes");
+    let mut out: Vec<MullEvidence> = Vec::new();
+    for term in pair {
+        if out.len() >= EVIDENCE_MAX {
+            break;
+        }
+        // 笔记按名精确回读：来源、名称与剥前缀后的核心词各试一遍，只收当场读到的正文。
+        // 精确匹配避免把名字相近的无关笔记（如「未选中」之于「选中」）带进上下文。
+        let key = search_key(&term.label);
+        for name in [&term.source, &term.label, &key] {
+            if valid_name(name) {
+                if let Ok((_, content)) = read_note(&notes, name) {
+                    push_unique(
+                        &mut out,
+                        MullEvidence {
+                            kind: MullEvidenceKind::Note,
+                            reference: name.clone(),
+                            excerpt: excerpt(&content),
+                        },
+                    );
+                }
+            }
+        }
+        for text in [&term.source, &term.label] {
+            for id in id_tokens(text) {
+                if let Some(record) = load(data, &id) {
+                    if !record.deleted {
+                        push_task(&mut out, &record);
+                    }
+                }
+            }
+        }
+        if key.chars().count() >= 2 {
+            let mut hits = matching(data, |record| {
+                !record.deleted && record.title.to_lowercase().contains(&key)
+            });
+            hits.truncate(SEARCH_MAX);
+            for record in &hits {
+                push_task(&mut out, record);
+            }
+        }
+    }
+    out
+}
+
+/// 模型回执里的依据只允许是 reference 字符串；类别与摘要一律取 Hub 检索结果，
+/// 不取模型自述。引用了检索清单之外的 reference 即视为杜撰，整条拒收。
+#[derive(serde::Deserialize)]
+struct RawLink {
+    label: String,
+    insight: String,
+    #[serde(default)]
+    evidence: Vec<String>,
+}
+
+fn parse_link(raw: &str, candidates: &[MullEvidence]) -> Result<MullLink, String> {
+    let raw: RawLink = crate::parse_model_report(raw).map_err(|_| "模型未返回有效联结 JSON")?;
+    let label = one_line(&raw.label, LABEL_MAX, "联结名称")?;
+    let insight = raw.insight.trim().to_owned();
+    if insight.is_empty()
+        || insight.chars().count() > 2_000
+        || insight.chars().any(|ch| ch != '\n' && ch.is_control())
     {
         return Err("联结正文须为 1–2000 个字符，且不能包含控制字符".into());
     }
-    Ok(link)
+    let mut evidence: Vec<MullEvidence> = Vec::new();
+    for reference in &raw.evidence {
+        let reference = reference.trim();
+        let found = candidates
+            .iter()
+            .find(|item| item.reference == reference)
+            .ok_or_else(|| format!("依据引用「{reference}」不在检索结果中，拒绝未核实引用"))?;
+        push_unique(&mut evidence, found.clone());
+    }
+    Ok(MullLink {
+        label,
+        insight,
+        evidence,
+    })
 }
 
 pub(crate) async fn mull(data: &Path, payload: &str) -> Result<MullLink, String> {
     use crate::agent::{llm, model_gateway, rig_loop};
     use crate::prompts::system::MULL_LINK;
+
+    // 强制检索型：先回读真实依据，检索不到就不凭印象生成。
+    let mut value: serde_json::Value =
+        serde_json::from_str(payload).map_err(|_| "琢磨请求载荷无效")?;
+    let pair: [MullTerm; 2] = serde_json::from_value(value["terms"].clone())
+        .map_err(|_| "琢磨请求缺少所选词")?;
+    let data_owned = data.to_path_buf();
+    let candidates = tokio::task::spawn_blocking(move || gather_evidence(&data_owned, &pair))
+        .await
+        .map_err(|_| "琢磨依据检索失败")?;
+    if candidates.is_empty() {
+        return Err("未检索到可回读依据（账本卡／笔记／git），不凭印象生成联结".into());
+    }
+    value["evidence"] = json!(candidates);
+    let payload = value.to_string();
 
     let mut config = model_gateway::config_from(data)?.ok_or("Hub 未配置琢磨所需的模型网关")?;
     if let Some(model) = &config.model_routing.background {
@@ -313,7 +497,7 @@ pub(crate) async fn mull(data: &Path, payload: &str) -> Result<MullLink, String>
     let timeout = model_gateway::gateway_timeout(&config).map_err(llm::gateway_error)?;
     let content = tokio::time::timeout(timeout, async {
         if config.enable_rig_loop {
-            rig_loop::complete_once(data, &config, MULL_LINK, payload).await
+            rig_loop::complete_once(data, &config, MULL_LINK, &payload).await
         } else {
             model_gateway::chat_completion(
                 &config,
@@ -328,7 +512,7 @@ pub(crate) async fn mull(data: &Path, payload: &str) -> Result<MullLink, String>
     })
     .await
     .map_err(|_| "琢磨模型请求超时")??;
-    parse_link(&content)
+    parse_link(&content, &candidates)
 }
 
 #[cfg(test)]
@@ -370,6 +554,7 @@ mod tests {
             &MullLink {
                 label: "联结".into(),
                 insight: "应该保留的正文".into(),
+                evidence: Vec::new(),
             },
         )
         .unwrap();
@@ -393,6 +578,7 @@ mod tests {
         let link = MullLink {
             label: "联结".into(),
             insight: "新想法".into(),
+            evidence: Vec::new(),
         };
         assert!(!data.join("notes").exists());
         let saved = save(&data, &initial, "receipt", &pair, &link).unwrap();
@@ -426,8 +612,8 @@ mod tests {
             assert!(prompt(invalid, pair.clone()).is_err(), "{invalid}");
         }
         assert!(prompt("比较", [term("A", "one"), term("a", "two")]).is_err());
-        assert!(parse_link("```json\n{\"label\":\"联结\",\"insight\":\"具体想法\"}\n```").is_ok());
-        assert!(parse_link("{\"label\":\"联结\",\"insight\":\" \"}").is_err());
+        assert!(parse_link("```json\n{\"label\":\"联结\",\"insight\":\"具体想法\"}\n```", &[]).is_ok());
+        assert!(parse_link("{\"label\":\"联结\",\"insight\":\" \"}", &[]).is_err());
     }
 
     #[test]
@@ -458,5 +644,146 @@ mod tests {
         save_template(&data, "甲", "").unwrap();
         assert!(open(&data, "甲").unwrap().prompt_template.is_empty());
         fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn gather_evidence_reads_notes_and_ledger_cards_and_skips_unreadable() {
+        let data =
+            std::env::temp_dir().join(format!("mull-evidence-{}", rumi_core::protocol::nid()));
+        let notes = data.join("notes");
+        crate::agent::tools::note::create_note_once(&notes, "选中", "所选笔记当前正文").unwrap();
+        crate::agent::tools::note::create_note_once(&notes, "未选中", "未选中的笔记正文").unwrap();
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord {
+                id: "card-1".into(),
+                title: "回归测试卡".into(),
+                goal: "建立回归".into(),
+                created_ms: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut note_term = term("笔记 · 选中", "选中");
+        note_term.kind = MullKind::Note;
+        let evidence = gather_evidence(&data, &[term("反思", "常驻词"), note_term]);
+        assert!(evidence
+            .iter()
+            .any(|item| item.kind == MullEvidenceKind::Note && item.reference == "选中"));
+        assert!(!evidence.iter().any(|item| item.reference == "未选中"));
+
+        let evidence = gather_evidence(&data, &[term("反思", "常驻词"), term("回归测试", "词典")]);
+        assert!(evidence
+            .iter()
+            .any(|item| item.kind == MullEvidenceKind::Task && item.reference == "card-1"));
+
+        assert!(gather_evidence(&data, &[term("反思", "常驻词"), term("无关词", "词典")]).is_empty());
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn gather_evidence_surfaces_only_a_verified_git_commit_from_a_ledger_card() {
+        let data =
+            std::env::temp_dir().join(format!("mull-git-{}", rumi_core::protocol::nid()));
+        let repo = data.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "fixture",
+        ]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord {
+                id: "card-git".into(),
+                title: "交付卡".into(),
+                repository: repo.to_string_lossy().into_owned(),
+                commit_sha: sha.clone(),
+                commit_message: "fixture".into(),
+                created_ms: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let evidence = gather_evidence(&data, &[term("反思", "常驻词"), term("交付卡", "词典")]);
+        assert!(evidence
+            .iter()
+            .any(|item| item.kind == MullEvidenceKind::Git && item.reference == sha));
+
+        // 回读不到的提交不冒充依据：换成不存在的 sha 后只剩账本卡。
+        crate::ledger::task::save(
+            &data,
+            &crate::ledger::task::TaskRecord {
+                id: "card-git".into(),
+                title: "交付卡".into(),
+                repository: repo.to_string_lossy().into_owned(),
+                commit_sha: "0000000000000000000000000000000000000000".into(),
+                created_ms: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let evidence = gather_evidence(&data, &[term("反思", "常驻词"), term("交付卡", "词典")]);
+        assert!(evidence
+            .iter()
+            .any(|item| item.kind == MullEvidenceKind::Task && item.reference == "card-git"));
+        assert!(!evidence.iter().any(|item| item.kind == MullEvidenceKind::Git));
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn parse_link_only_accepts_retrieved_references_and_keeps_hub_excerpt() {
+        let candidates = vec![MullEvidence {
+            kind: MullEvidenceKind::Task,
+            reference: "card-1".into(),
+            excerpt: "Hub 检索摘要".into(),
+        }];
+        let link = parse_link(
+            "{\"label\":\"联结\",\"insight\":\"想法\",\"evidence\":[\"card-1\"]}",
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(link.evidence.len(), 1);
+        assert_eq!(link.evidence[0].kind, MullEvidenceKind::Task);
+        assert_eq!(link.evidence[0].excerpt, "Hub 检索摘要");
+
+        let inferred =
+            parse_link("{\"label\":\"联结\",\"insight\":\"找不到依据\"}", &candidates).unwrap();
+        assert!(inferred.evidence.is_empty());
+
+        assert!(parse_link(
+            "{\"label\":\"联结\",\"insight\":\"想法\",\"evidence\":[\"card-999\"]}",
+            &candidates
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn mull_refuses_to_generate_without_retrievable_evidence() {
+        let data =
+            std::env::temp_dir().join(format!("mull-refuse-{}", rumi_core::protocol::nid()));
+        let payload = prompt("比较", [term("甲", "词典"), term("乙", "词典")]).unwrap();
+        let error = mull(&data, &payload).await.unwrap_err();
+        assert!(error.contains("未检索到可回读依据"), "{error}");
+        assert!(!data.exists());
     }
 }

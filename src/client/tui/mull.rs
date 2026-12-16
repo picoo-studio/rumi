@@ -10,7 +10,9 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Padding, Paragraph},
     Frame,
 };
-use rumi_core::protocol::{ClientMsg, LoopIntent, MullKind, MullLink, MullTerm};
+use rumi_core::protocol::{
+    ClientMsg, LoopIntent, MullEvidenceKind, MullKind, MullLink, MullTerm,
+};
 use tokio::sync::mpsc;
 
 use super::{Palette, UiState};
@@ -119,9 +121,14 @@ impl State {
         }
         match result {
             Ok(link) => {
+                self.status = if link.evidence.is_empty() {
+                    "已形成联结 · 推断，未挂可回读依据"
+                } else {
+                    "已形成联结 · 已挂可回读依据"
+                }
+                .into();
                 self.result = Some(link);
                 self.scroll = 0;
-                self.status = "已形成联结 · 模型联想，未核实".into();
             }
             Err(error) => self.status = error,
         }
@@ -371,12 +378,22 @@ fn draw_details(frame: &mut Frame, state: &mut State, area: Rect, palette: Palet
     let lines = if let Some(item) = state.selected() {
         let mut lines = Vec::new();
         if let Some(link) = &state.result {
-            lines.extend([
-                Line::styled(link.label.as_str(), heading),
-                Line::styled("新联结 · 模型联想，未核实", hint),
-                Line::default(),
-                Line::raw(link.insight.as_str()),
-            ]);
+            lines.push(Line::styled(link.label.as_str(), heading));
+            if link.evidence.is_empty() {
+                lines.push(Line::styled("新联结 · 推断，未找到可回读依据", hint));
+            } else {
+                lines.push(Line::styled("新联结 · 已挂可回读依据", hint));
+                for item in &link.evidence {
+                    let kind = match item.kind {
+                        MullEvidenceKind::Task => "账本卡",
+                        MullEvidenceKind::Note => "笔记",
+                        MullEvidenceKind::Git => "git",
+                    };
+                    lines.push(Line::styled(format!("依据[{kind}] {}", item.reference), hint));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(Line::raw(link.insight.as_str()));
         }
         if state.details || state.result.is_none() {
             if !lines.is_empty() {
@@ -569,6 +586,7 @@ mod tests {
                 result: Ok(MullLink {
                     label: "联结".into(),
                     insight: "核对".into(),
+                    evidence: Vec::new(),
                 }),
             },
         );
@@ -669,6 +687,7 @@ mod tests {
             Ok(MullLink {
                 label: "联结".into(),
                 insight: "核对\n\n执行".into(),
+                evidence: Vec::new(),
             }),
         );
         terminal
@@ -715,5 +734,77 @@ mod tests {
         state.reviewed("proposal", Ok(vec![]));
         assert!(state.pending.is_empty());
         assert_eq!(state.status, "Loop 已启用");
+    }
+
+    #[test]
+    fn result_marks_grounded_links_and_labels_evidence_free_ones_as_inference() {
+        use rumi_core::protocol::{MullEvidence, MullEvidenceKind};
+
+        let palette = super::super::state::bare("tester").palette;
+        let mut state = State {
+            open: true,
+            details: true,
+            ..State::default()
+        };
+        state.sync(Ok(vec![intent("first", "回归测试")]));
+        state.run = Some(Run {
+            request: "req".into(),
+            intent: "first".into(),
+            started: Instant::now(),
+        });
+        state.finished(
+            "req",
+            Ok(MullLink {
+                label: "联结".into(),
+                insight: "想法".into(),
+                evidence: vec![MullEvidence {
+                    kind: MullEvidenceKind::Task,
+                    reference: "card-1".into(),
+                    excerpt: "摘要".into(),
+                }],
+            }),
+        );
+        assert!(state.status.contains("已挂可回读依据"), "{}", state.status);
+        let mut terminal = Terminal::new(TestBackend::new(160, 54)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .filter(|symbol| !symbol.trim().is_empty())
+            .collect();
+        assert!(text.contains("card-1"), "{text}");
+        assert!(text.contains("依据[账本卡]"), "{text}");
+
+        state.run = Some(Run {
+            request: "req2".into(),
+            intent: "first".into(),
+            started: Instant::now(),
+        });
+        state.finished(
+            "req2",
+            Ok(MullLink {
+                label: "联结".into(),
+                insight: "找不到依据".into(),
+                evidence: Vec::new(),
+            }),
+        );
+        assert!(state.status.contains("推断"), "{}", state.status);
+        terminal
+            .draw(|frame| draw(frame, &mut state, palette))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .filter(|symbol| !symbol.trim().is_empty())
+            .collect();
+        assert!(text.contains("未找到可回读依据"), "{text}");
     }
 }

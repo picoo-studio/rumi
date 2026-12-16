@@ -5232,6 +5232,7 @@ async fn verify_mull_transport(rig: bool) {
             assert_eq!(body["model"], "background-model");
             assert_eq!(body["max_tokens"].as_u64(), rig.then_some(4096));
             let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            assert!(input["evidence"].as_array().is_some_and(|items| !items.is_empty()));
             if rig {
                 assert_eq!(input["instruction"], "用一句话概括只传所选笔记摘要");
                 assert_eq!(input["terms"][1]["excerpt"], "只传所选笔记摘要");
@@ -5240,11 +5241,15 @@ async fn verify_mull_transport(rig: bool) {
                 assert_eq!(input["instruction"], "比较甲和乙");
                 assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
             }
+            let evidence_ref = if rig { "选中" } else { "甲" };
+            let content = format!(
+                "{{\"label\":\"联结\",\"insight\":\"新想法\",\"evidence\":[\"{evidence_ref}\"]}}"
+            );
             axum::Json(json!({
                 "id":"mock-completion", "object":"chat.completion", "model":"background-model",
                 "choices":[{
                     "index":0, "finish_reason":"stop",
-                    "message":{"role":"assistant","content":"{\"label\":\"联结\",\"insight\":\"新想法\"}"}
+                    "message":{"role":"assistant","content":content}
                 }]
             }))
         }),
@@ -5274,6 +5279,7 @@ async fn verify_mull_transport(rig: bool) {
             ],
         )
     } else {
+        crate::agent::tools::note::create_note_once(&notes, "甲", "甲的依据正文").unwrap();
         (
             "比较{{词A}}和{{词B}}".into(),
             ["甲", "乙"].map(|label| MullTerm {
@@ -5324,18 +5330,25 @@ async fn verify_mull_transport(rig: bool) {
         matches!(&message, ServerMsg::MullResult { id, result: Ok(link) } if id == "request" && link.label == "联结"),
         "{message:?}"
     );
+    if let ServerMsg::MullResult {
+        result: Ok(link), ..
+    } = &message
+    {
+        assert_eq!(link.evidence.len(), 1, "{message:?}");
+        assert_eq!(
+            link.evidence[0].kind,
+            rumi_core::protocol::MullEvidenceKind::Note
+        );
+        assert_eq!(link.evidence[0].reference, if rig { "选中" } else { "甲" });
+    }
     assert!(outsider.inner.lock().unwrap().q.is_empty());
     assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
-    if rig {
-        assert_eq!(
-            crate::agent::tools::note::list_notes_with_total(&notes)
-                .unwrap()
-                .1,
-            2
-        );
-    } else {
-        assert!(!notes.exists());
-    }
+    assert_eq!(
+        crate::agent::tools::note::list_notes_with_total(&notes)
+            .unwrap()
+            .1,
+        if rig { 2 } else { 1 }
+    );
     assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
     server.abort();
     std::fs::remove_dir_all(&inner.data).unwrap();
