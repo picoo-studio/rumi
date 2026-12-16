@@ -12,11 +12,11 @@ pub(crate) mod note {
 }
 
 pub(crate) mod cron {
-    pub(crate) const DESCRIPTION: &str = "管理定时任务：list/show 查询，create/update 建改，run/dry 运行试跑，pause/resume/delete 启停删除。仅发起人或工作区主人可改删；改动只影响后续派发。";
+    pub(crate) const DESCRIPTION: &str = "管理定时任务：list/show 查询，create/update 建改，run/dry 运行试跑，pause/resume/delete 启停删除。仅发起人或工作区主人可改删；改动只影响后续派发。run/dry 只在 machine 绑定本机时执行；dry 是试跑：只做标了 dry 的步骤，只出清单和分析，不改数据、不建分支、不开 PR。";
     pub(crate) const ACTION: &str = "操作类型";
     pub(crate) const ID: &str = "定时任务 ID；除 list/create 外必填";
     pub(crate) const FROM: &str = "代操作人姓名；通常省略，默认本机身份";
-    pub(crate) const DEF: &str = "create 的完整定义（name/schedule/card 等）";
+    pub(crate) const DEF: &str = "create 的完整定义（name/schedule/card 等）；machine 必填，填执行机器名，空值会被拒绝并列出本机可用机器名";
     pub(crate) const PATCH: &str = "update 的改动；card 字段可写顶层或 card 下";
 }
 
