@@ -4,11 +4,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-    HookContext, OutcomeAction, OutcomeEvent,
+    HookContext, ObservationAction, OutcomeAction, OutcomeEvent, ReasoningDelta,
 };
 use rig_core::completion::CompletionResponse;
 use rig_core::effect::EffectKind;
@@ -67,6 +67,8 @@ pub(super) struct ObservabilityHook {
     session_progress: bool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
+    /// 流式推理进度节流：最近一次往会话吐思考摘录的时刻。
+    reasoning_emit: Mutex<Option<Instant>>,
 }
 
 impl ObservabilityHook {
@@ -85,6 +87,7 @@ impl ObservabilityHook {
             session_progress,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
+            reasoning_emit: Mutex::new(None),
         }
     }
 
@@ -424,6 +427,36 @@ impl AgentHook for ObservabilityHook {
             _ => OutcomeAction::Proceed,
         }
     }
+
+    async fn on_reasoning_delta(
+        &self,
+        _ctx: &HookContext,
+        event: ReasoningDelta<'_>,
+    ) -> ObservationAction {
+        // 只给交互会话吐流式思考：后台任务与独立复核不往房间灌推理碎屑。
+        if !self.session_progress || self.receipt_review {
+            return ObservationAction::Continue;
+        }
+        let Some(excerpt) = reasoning_excerpt(event.aggregated) else {
+            return ObservationAction::Continue;
+        };
+        let now = Instant::now();
+        {
+            let mut last = self.reasoning_emit.lock().unwrap();
+            if last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(400)) {
+                return ObservationAction::Continue;
+            }
+            *last = Some(now);
+        }
+        self.emit(Ev::Status(format!("正在思考：{excerpt}"))).await;
+        ObservationAction::Continue
+    }
+}
+
+/// 流式思考摘录：取累计推理的最后一行（当前正在想的那句），裁到 60 字。
+fn reasoning_excerpt(aggregated: &str) -> Option<String> {
+    let line = aggregated.trim().lines().last().unwrap_or("").trim();
+    (!line.is_empty()).then(|| crate::clip_head(line, 60))
 }
 
 #[derive(Default)]
@@ -833,6 +866,20 @@ mod tests {
         );
         assert!(session_progress([&AssistantContent::text("token=fixture-secret"), &tool]).is_none());
         assert!(session_progress([&AssistantContent::text("界".repeat(161)), &tool]).is_none());
+    }
+
+    #[test]
+    fn reasoning_excerpt_takes_the_current_last_line_and_clips() {
+        assert_eq!(
+            reasoning_excerpt("先核对验收\n再决定要不要建卡  ").as_deref(),
+            Some("再决定要不要建卡")
+        );
+        assert!(reasoning_excerpt("   \n  ").is_none());
+        assert!(reasoning_excerpt("").is_none());
+        let long = "界".repeat(80);
+        let clipped = reasoning_excerpt(&long).unwrap();
+        assert!(clipped.ends_with('…'));
+        assert_eq!(clipped.chars().count(), 60);
     }
 
     #[test]
