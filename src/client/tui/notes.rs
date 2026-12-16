@@ -1528,9 +1528,9 @@ mod tests {
         ui
     }
 
-    /// 对话正文到笔记滚动条的留白，必须等于笔记正文到同一滚动条的留白（DETAIL_PAD_RIGHT）。
+    /// 对话正文两侧各留 3 列：左邻笔记滚动条，右邻对话滚动条（滚动条占最右列）。
     #[test]
-    fn notes_detail_chat_text_gap_matches_notes_scrollbar_gap() {
+    fn notes_detail_chat_text_gaps_are_three_columns() {
         use ratatui::backend::TestBackend;
 
         let mut ui = detail_chat_ui(&"笔记正文一行\n".repeat(800));
@@ -1540,14 +1540,22 @@ mod tests {
             .unwrap();
         // 207 列按 127/80 分栏：笔记滚动条贴第 126 列，对话列从 127 开始。
         let chat_x = 127u16;
-        let pad = paint::DETAIL_PAD_RIGHT;
+        let pad = paint::NOTES_CHAT_PAD_LEFT;
         assert_eq!(ui.transcript_origin, (chat_x + pad, 3));
-        assert_eq!(ui.transcript_size, (80 - pad - paint::SCROLLBAR_RESERVE, 41));
+        assert_eq!(
+            ui.transcript_size,
+            (80 - pad - paint::NOTES_CHAT_SCROLLBAR_RESERVE, 41)
+        );
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(chat_x - 1, 3)].symbol(), "│", "笔记滚动条应在场");
         for x in chat_x..(chat_x + pad) {
-            assert_eq!(buf[(x, 3)].symbol(), " ", "滚动条与对话正文之间应留白 {x}");
+            assert_eq!(buf[(x, 3)].symbol(), " ", "笔记滚动条与对话正文之间应留白 {x}");
         }
+        let text_right = chat_x + pad + ui.transcript_size.0;
+        for x in text_right..206 {
+            assert_eq!(buf[(x, 3)].symbol(), " ", "对话正文与右侧滚动条之间应留白 {x}");
+        }
+        assert_eq!(buf[(206, 3)].symbol(), "│", "对话滚动条应贴最右列");
     }
 
     /// 输入框贯穿整宽（同 current 页）：上下分割线通栏对齐，右缘正好落在对话滚动条列。

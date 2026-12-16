@@ -69,11 +69,11 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
 
 pub(super) fn draw_detail_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if tasks::notes_detail_chat(ui) {
-        // 输入框已在通栏底栏（同 current 页）。对话正文左边距取笔记正文的右边距
-        // （DETAIL_PAD_RIGHT），与笔记滚动条两侧对称；滚动条仍贴最右列，
-        // 右缘正好对齐底栏分割线的右端。窄列先压留白，保底 1 列正文。
-        let pad = super::paint::DETAIL_PAD_RIGHT
-            .min(area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE + 1));
+        // 输入框已在通栏底栏（同 current 页）。对话正文两侧各留 3 列：左邻笔记
+        // 滚动条，右邻对话滚动条；滚动条仍贴最右列，右缘正好对齐底栏分割线的
+        // 右端。窄列先压左留白，保底 1 列正文。
+        let pad = super::paint::NOTES_CHAT_PAD_LEFT
+            .min(area.width.saturating_sub(super::paint::NOTES_CHAT_SCROLLBAR_RESERVE + 1));
         draw_chat_body(
             frame,
             ui,
@@ -109,8 +109,14 @@ pub(super) fn draw_detail_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) 
 
 fn draw_panel(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let scrollbar_area = area;
+    // 笔记详情＋对话把对话正文的右留白放宽到 3 列；其余视图仍是 1 列内容间距。
+    let reserve = if tasks::notes_detail_chat(ui) {
+        super::paint::NOTES_CHAT_SCROLLBAR_RESERVE
+    } else {
+        super::paint::SCROLLBAR_RESERVE
+    };
     let transcript_area = Rect {
-        width: area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
+        width: area.width.saturating_sub(reserve),
         ..area
     };
     ui.term_links.clear_frame_marks();

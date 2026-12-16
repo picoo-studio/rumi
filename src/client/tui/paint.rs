@@ -18,6 +18,12 @@ pub(super) const DETAIL_PAD_LEFT: u16 = 10;
 pub(super) const DETAIL_PAD_RIGHT: u16 = 9;
 /// 详情正文的最小内容宽度（列）：窄终端先压留白，压到底仍不够才退化。
 pub(super) const DETAIL_MIN_CONTENT: u16 = 20;
+/// 笔记详情＋对话：对话正文到左侧笔记滚动条的距离（列）。
+pub(super) const NOTES_CHAT_PAD_LEFT: u16 = 3;
+/// 笔记详情＋对话：对话正文到右侧对话滚动条的距离（列），滚动条另占最右 1 列。
+pub(super) const NOTES_CHAT_PAD_RIGHT: u16 = 3;
+/// 笔记详情＋对话：对话正文右侧总预留（右留白 + 滚动条 1 列）。
+pub(super) const NOTES_CHAT_SCROLLBAR_RESERVE: u16 = NOTES_CHAT_PAD_RIGHT + 1;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
 pub(super) const SUGGEST_MAX_WIDTH: usize = 72;
 
