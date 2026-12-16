@@ -1561,6 +1561,14 @@ pub(super) fn notes_chat_mode(ui: &UiState) -> bool {
         && (ui.tasks.focus != ListFocus::Notes || ui.tasks.notes.selected.is_some())
 }
 
+/// Notes 段的「详情＋对话」：输入框像 current 页一样进通栏底栏，
+/// 对话列只留 conversation 正文，不再把输入框挤在对话列里。
+pub(super) fn notes_detail_chat(ui: &UiState) -> bool {
+    note_focused(ui)
+        && ui.tasks.pane_mode == PaneMode::DetailChat
+        && ui.tasks.notes.selected.is_some()
+}
+
 pub(super) fn detail_chat_input_active(ui: &UiState) -> bool {
     notes_chat_mode(ui)
         && ui.tasks.reassign.is_none()

@@ -68,6 +68,23 @@ fn draw_chat_body(frame: &mut Frame, ui: &mut UiState, work: Rect) {
 }
 
 pub(super) fn draw_detail_chat(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    if tasks::notes_detail_chat(ui) {
+        // 输入框已在通栏底栏（同 current 页）。对话正文左边距取笔记正文的右边距
+        // （DETAIL_PAD_RIGHT），与笔记滚动条两侧对称；滚动条仍贴最右列，
+        // 右缘正好对齐底栏分割线的右端。窄列先压留白，保底 1 列正文。
+        let pad = super::paint::DETAIL_PAD_RIGHT
+            .min(area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE + 1));
+        draw_chat_body(
+            frame,
+            ui,
+            Rect {
+                x: area.x.saturating_add(pad),
+                width: area.width.saturating_sub(pad),
+                ..area
+            },
+        );
+        return;
+    }
     let lines = composer_bar(ui, area.width);
     let visible = lines.len().min(area.height as usize);
     let hidden = lines.len() - visible;
@@ -316,7 +333,8 @@ pub(super) fn highlight_selection<'a>(
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
-    if ui.tasks.page != tasks::Page::Current {
+    // 笔记详情＋对话与 current 页共用通栏输入框；其余任务页底栏仍是一行提示。
+    if ui.tasks.page != tasks::Page::Current && !tasks::notes_detail_chat(ui) {
         let mut lines = Vec::new();
         if term_links::confirmation_pending(ui) {
             lines.extend(term_links::banner_line(ui, cols));
@@ -345,9 +363,9 @@ fn composer_bar(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         lines.extend(suggest);
     }
-    if let Some(banner) =
-        term_links::banner_line(ui, cols).filter(|_| ui.tasks.page == tasks::Page::Current)
-    {
+    if let Some(banner) = term_links::banner_line(ui, cols).filter(|_| {
+        ui.tasks.page == tasks::Page::Current || tasks::notes_detail_chat(ui)
+    }) {
         let mut spans = vec![Span::styled("─ ", Style::default().fg(ui.palette.rule))];
         spans.extend(banner.spans);
         let padding = cols.saturating_sub(super::paint::span_width(&spans));

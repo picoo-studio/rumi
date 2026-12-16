@@ -1514,6 +1514,66 @@ mod tests {
         assert!(rendered.contains("正在读取笔记…"), "{rendered}");
     }
 
+    /// 笔记详情＋对话的渲染夹具：选中一篇笔记并缓存正文，frozen 保证不读盘。
+    fn detail_chat_ui(body: &str) -> UiState {
+        let mut ui = super::super::state::bare("tester");
+        super::super::tasks::set_page(&mut ui, super::super::tasks::Page::Tasks);
+        ui.tasks.focus = super::super::tasks::ListFocus::Notes;
+        let mut st = state(vec![entry("P-demo.md", 10)]);
+        st.frozen = true;
+        st.selected = Some("P-demo".into());
+        st.content_cache = Some(("P-demo.md".into(), 10, Ok(body.to_string())));
+        ui.tasks.notes = st;
+        super::super::tasks::horizontal_pane_key(&mut ui, false);
+        ui
+    }
+
+    /// 对话正文到笔记滚动条的留白，必须等于笔记正文到同一滚动条的留白（DETAIL_PAD_RIGHT）。
+    #[test]
+    fn notes_detail_chat_text_gap_matches_notes_scrollbar_gap() {
+        use ratatui::backend::TestBackend;
+
+        let mut ui = detail_chat_ui(&"笔记正文一行\n".repeat(800));
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(207, 50)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        // 207 列按 127/80 分栏：笔记滚动条贴第 126 列，对话列从 127 开始。
+        let chat_x = 127u16;
+        let pad = paint::DETAIL_PAD_RIGHT;
+        assert_eq!(ui.transcript_origin, (chat_x + pad, 3));
+        assert_eq!(ui.transcript_size, (80 - pad - paint::SCROLLBAR_RESERVE, 41));
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(chat_x - 1, 3)].symbol(), "│", "笔记滚动条应在场");
+        for x in chat_x..(chat_x + pad) {
+            assert_eq!(buf[(x, 3)].symbol(), " ", "滚动条与对话正文之间应留白 {x}");
+        }
+    }
+
+    /// 输入框贯穿整宽（同 current 页）：上下分割线通栏对齐，右缘正好落在对话滚动条列。
+    #[test]
+    fn notes_detail_chat_composer_spans_full_width_like_current() {
+        use ratatui::backend::TestBackend;
+
+        let mut ui = detail_chat_ui("笔记正文");
+        ui.input = "hello".into();
+        ui.cursor = 5;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(207, 50)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // 底栏 4 行：分割线 / 输入 / 分割线 / 提示。两条分割线都铺满 207 列。
+        for x in 0..207u16 {
+            assert_eq!(buf[(x, 46)].symbol(), "─", "上分割线 {x}");
+            assert_eq!(buf[(x, 48)].symbol(), "─", "下分割线 {x}");
+        }
+        assert_eq!(buf[(0, 47)].symbol(), "❯", "输入框应从左缘开始");
+        assert_eq!(buf[(206, 3)].symbol(), "│", "对话滚动条应贴最右列");
+        // 对话列里不再画私有分割线：原输入框底栏位置现在是空白。
+        assert_eq!(buf[(127, 45)].symbol(), " ");
+    }
+
     /// 关键字只在正文里，文件名不含它，也必须列出来。
     #[test]
     fn search_matches_body_not_only_name() {
