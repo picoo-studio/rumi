@@ -261,7 +261,7 @@ struct TaskArgs {
     #[serde(default)]
     acceptance_result: Option<Vec<rumi_core::protocol::AcceptanceResult>>,
     /// create 时的验收项清单。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_acceptance")]
     acceptance: Option<Vec<String>>,
     /// list 的状态筛选；不传只看活跃任务。
     #[serde(default)]
@@ -269,6 +269,50 @@ struct TaskArgs {
     /// list 是否连软删卡（deleted=true）一起列出。
     #[serde(default)]
     include_deleted: Option<bool>,
+}
+
+/// 兼容网关/模型把数组序列化成数字键对象（`{"0":"…","1":"…"}`）的情况：
+/// 数组原样收，数字键对象按键排序还原，单条字符串包成单元素数组。
+fn deserialize_acceptance<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) => {
+            let strings: Vec<String> = items
+                .into_iter()
+                .map(|item| match item {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .collect();
+            Ok(Some(strings))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(usize, String)> = map
+                .into_iter()
+                .filter_map(|(key, val)| {
+                    let idx = key.parse::<usize>().ok()?;
+                    let text = match val {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    Some((idx, text))
+                })
+                .collect();
+            entries.sort_by_key(|(idx, _)| *idx);
+            Ok(Some(entries.into_iter().map(|(_, text)| text).collect()))
+        }
+        Value::String(s) => Ok(Some(vec![s])),
+        _ => Err(serde::de::Error::custom(
+            "acceptance 需要字符串数组或数字键对象",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
