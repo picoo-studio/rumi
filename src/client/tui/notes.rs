@@ -1677,4 +1677,52 @@ mod tests {
         assert_eq!(st.header_rows(), 3); // 再压一行截断提示
         assert!(st.truncated());
     }
+
+    /// 有真实对话内容（含折行）时，每一行正文到右侧滚动条都留足 3 列。
+    #[test]
+    fn notes_detail_chat_wrapped_text_keeps_right_gap() {
+        use ratatui::backend::TestBackend;
+        use super::super::state::{Bubble, Kind};
+        use super::super::{Phase, Scope};
+        let mut ui = detail_chat_ui(&"笔记正文一行\n".repeat(800));
+        for i in 0..30u64 {
+            ui.bubbles.push(Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: if i % 2 == 0 { Kind::Human } else { Kind::Llm },
+                from: if i % 2 == 0 { "tester".into() } else { "copilot".into() },
+                text: format!(
+                    "第{i}条消息：这是一段足够长的对话内容，用来触发折行，检查右侧留白。\
+                     abcdefghijklmnopqrstuvwxyz0123456789"
+                ),
+                details: None,
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1000 + i,
+                tag: String::new(),
+                task_id: String::new(),
+            });
+        }
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(207, 50)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let (ox, oy) = ui.transcript_origin;
+        let (w, h) = ui.transcript_size;
+        assert!(w > 0 && h > 0);
+        let scrollbar_x = 206u16;
+        let text_right = ox + w;
+        assert_eq!(
+            scrollbar_x - text_right,
+            paint::NOTES_CHAT_PAD_RIGHT,
+            "正文右缘到滚动条应留 3 列"
+        );
+        for y in oy..oy + h {
+            for x in text_right..scrollbar_x {
+                assert_eq!(buf[(x, y)].symbol(), " ", "第 {y} 行右留白被正文占用（x={x}）");
+            }
+        }
+    }
 }
