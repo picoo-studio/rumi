@@ -61,7 +61,7 @@ pub(super) fn update_step_checks(rec: &mut TaskRecord, now: u64) {
     if rec.acceptance_result.is_empty() {
         return;
     }
-    let complete = !rec.acceptance.is_empty() && completion_error(rec).is_none();
+    let complete = !rec.acceptance.is_empty() && completion_gate_error(rec).is_none();
     let last = rec.steps.last().map(|step| step.n);
     for step in &mut rec.steps {
         let checks: Vec<_> = rec
@@ -393,7 +393,7 @@ pub(crate) fn on_job_with_acceptance(
                     auto_verified = results.len();
                     rec.acceptance_result = results;
                 }
-                if !rec.verification_repair_attempted {
+                if !keep_verification_repair_context(&rec) {
                     let mut results = std::mem::take(&mut rec.acceptance_result);
                     auto_verified += fill_delivery_checks(&rec, &mut results).len();
                     fill_readonly_checks(data, &rec, &mut results);
@@ -419,10 +419,11 @@ pub(crate) fn on_job_with_acceptance(
             TaskStatus::Done if !rec.pending.is_empty() => TaskStatus::Queued,
             TaskStatus::Done if completion_error(&rec).is_some() => match completion_error(&rec) {
                 Some(reason)
-                    if rec.verification_repair_attempted
+                    if keep_verification_repair_context(&rec)
                         || (!rec.dispatch_id.is_empty() && !rec.has_current_delivery())
-                        || (rec.acceptance_stale && !rec.acceptance.is_empty())
-                        || acceptance_error(&rec.acceptance, &rec.acceptance_result).is_some() =>
+                        || (rec.acceptance_outdated() && !rec.acceptance.is_empty())
+                        || acceptance_error(&rec.acceptance, &rec.completion_evidence())
+                            .is_some() =>
                 {
                     if rec.verification_repair_job == ev.id {
                         rec.status

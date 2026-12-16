@@ -493,7 +493,7 @@ impl TaskRecord {
     }
 
     pub(crate) fn awaiting_receipt_review(&self) -> bool {
-        self.verification_repair_attempted
+        keep_verification_repair_context(self)
             && !self.dispatch_id.is_empty()
             && self.has_current_delivery()
     }
@@ -502,8 +502,32 @@ impl TaskRecord {
         crate::prompts::review::receipt_review_notice(&self.id)
     }
 
+    /// 单一完成判据里「结论过期」的唯一定义：塞种子/续派把旧结论标 stale，
+    /// 但已结案（Done）卡以快照为权威，残留 stale 不再推翻结案（见 completion_error）。
+    pub(crate) fn acceptance_outdated(&self) -> bool {
+        self.acceptance_stale && self.status != TaskStatus::Done
+    }
+
+    /// 完成判据的证据视图：未结案卡的过期结论按未核验计（保留原文以便检出未约定项），
+    /// 其余原样保留。门禁只认这一份证据，不再各自读 stale/repair 标记。
+    pub(crate) fn completion_evidence(&self) -> Vec<AcceptanceResult> {
+        if self.acceptance_outdated() {
+            self.acceptance_result
+                .iter()
+                .map(|result| AcceptanceResult {
+                    text: result.text.clone(),
+                    result: "unverified".into(),
+                    evidence: String::new(),
+                    step: result.step,
+                })
+                .collect()
+        } else {
+            self.acceptance_result.clone()
+        }
+    }
+
     pub(crate) fn has_verified_failure(&self) -> bool {
-        !self.acceptance_stale
+        !self.acceptance_outdated()
             && self
                 .acceptance_result
                 .iter()
@@ -511,7 +535,7 @@ impl TaskRecord {
     }
 
     pub(crate) fn current_acceptance_checks(&self) -> Vec<AcceptanceResult> {
-        let results = if self.acceptance_stale {
+        let results = if self.acceptance_outdated() {
             &[][..]
         } else {
             &self.acceptance_result
@@ -551,10 +575,11 @@ impl TaskRecord {
             "execution_delivered": (self.has_current_delivery()
                 || self.dispatch_id.is_empty() && !self.delivery_job.is_empty())
                 .then_some(&self.delivery_job),
-            "acceptance_passed": !self.acceptance_stale
-                && (self.dispatch_id.is_empty() || self.has_current_delivery())
-                && self.acceptance.iter().any(|check| !normalize_check(check).is_empty())
-                && acceptance_error(&self.acceptance, &self.acceptance_result).is_none(),
+            "acceptance_passed": self
+                .acceptance
+                .iter()
+                .any(|check| !normalize_check(check).is_empty())
+                && completion_error(self).is_none(),
             "gate_released": self.status == TaskStatus::Done && completion_error(self).is_none(),
         })
     }
@@ -741,15 +766,16 @@ impl TaskRecord {
 
 /// 「确实没活干」：完成、步骤全 done/skipped、验收为空或逐条通过。
 ///
-/// 完成口径复用 [`completion_error`]：待决问题、逐条验收依据与证据都由它判，
-/// 这里不另立一套。判据是完成情况，不看时长。
+/// 完成口径复用单一判据的前瞻视图 [`completion_gate_error`]：待决问题、逐条验收
+/// 依据与证据都由它判，这里不另立一套。收口看的是「证据是否真的齐了」，不是快照
+/// 是否已 Done——否则残留补验标记/缺证据的 Done 卡会被误收口。判据是完成情况，不看时长。
 fn done_no_work_left(rec: &TaskRecord) -> bool {
     rec.status == TaskStatus::Done
         && !rec
             .steps
             .iter()
             .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
-        && completion_error(rec).is_none()
+        && completion_gate_error(rec).is_none()
 }
 
 /// 该写哪个收口标记；`None` 表示还有活要跟，不收口。

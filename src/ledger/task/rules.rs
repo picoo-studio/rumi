@@ -48,8 +48,8 @@ pub(super) fn literal_delivery_results(
     let strict = !rec.dispatch_id.is_empty();
     if rec.acceptance.is_empty()
         || !rec.acceptance_result.is_empty()
-        || rec.acceptance_stale
-        || rec.verification_repair_attempted
+        || rec.acceptance_outdated()
+        || keep_verification_repair_context(rec)
         || ev.result.trim().is_empty()
         || if strict {
             !rec.has_current_delivery()
@@ -130,7 +130,7 @@ pub(super) fn fill_delivery_checks(
     rec: &TaskRecord,
     results: &mut Vec<AcceptanceResult>,
 ) -> Vec<String> {
-    if rec.acceptance_stale || !rec.has_current_delivery() {
+    if rec.acceptance_outdated() || !rec.has_current_delivery() {
         return Vec::new();
     }
     let mut checked = Vec::new();
@@ -230,7 +230,9 @@ pub(crate) fn validate_dispatch_spec(
     Ok(())
 }
 
-pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
+/// 前瞻完成判据：只按当前证据判「能否结案」，不看快照是否已 Done。
+/// 补验/重开（save_verification）与步骤核对判的是新证据而非旧结案，用这一份。
+pub(crate) fn completion_gate_error(rec: &TaskRecord) -> Option<&'static str> {
     if rec.status == TaskStatus::NotExecuted {
         return Some("前置条件不成立，原操作未执行，不计为验收通过");
     }
@@ -244,14 +246,20 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
         return Some("缺少当前派单批次的有效回执，不能标记完成");
     }
-    // 建卡时就没有验收项的派单：有效回执本身即收口依据，不再退回暂停等人工补写。
-    if rec.verification_repair_attempted {
-        return Some("验收已退回，必须补验并提交新证据");
+    // 建卡时就没有验收项的派单：有效回执本身即收口依据。未结案卡的过期结论由
+    // completion_evidence 折成未核验；补验回环靠「退回时结论必不通过」的不变量挡住，
+    // 这里不再独立读 acceptance_stale / verification_repair_* 标记。
+    acceptance_error(&rec.acceptance, &rec.completion_evidence())
+}
+
+/// 单一完成判据（权威读侧）：已结案（Done）卡以快照状态为权威——残留的
+/// acceptance_stale / verification_repair_* 标记与旧协议缺项不 retroactively 推翻
+/// 已成立的结案；其余状态走前瞻判据。全账本只有这一处决定「卡是否完成」。
+pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
+    if rec.status == TaskStatus::Done {
+        return None;
     }
-    if rec.acceptance_stale && !rec.acceptance.is_empty() {
-        return Some("验收结论已过期，必须重新核验");
-    }
-    acceptance_error(&rec.acceptance, &rec.acceptance_result)
+    completion_gate_error(rec)
 }
 
 pub(super) fn acceptance_error(
@@ -351,7 +359,7 @@ pub(super) fn mark_verification_return(rec: &mut TaskRecord, job_id: &str) {
         .iter()
         .filter(|check| {
             (!rec.dispatch_id.is_empty() && !rec.has_current_delivery())
-                || rec.acceptance_stale
+                || rec.acceptance_outdated()
                 || acceptance_item_error(&normalize_check(check), &rec.acceptance_result).is_some()
         })
         .cloned()
@@ -911,14 +919,14 @@ pub(crate) fn apply_verified_results(
         return apply_receipt_verification(data, rec, results, receipt, hub_rechecker);
     }
     map_verification_results(&rec, &mut results)?;
-    let receipt_checks = if !results.is_empty() || rec.verification_repair_attempted {
+    let receipt_checks = if !results.is_empty() || keep_verification_repair_context(&rec) {
         fill_delivery_checks(&rec, &mut results)
     } else {
         Vec::new()
     };
     fill_readonly_checks(data, &rec, &mut results);
-    let rechecker = hub_rechecker.filter(|_| rec.verification_repair_attempted);
-    if rec.verification_repair_attempted {
+    let rechecker = hub_rechecker.filter(|_| keep_verification_repair_context(&rec));
+    if keep_verification_repair_context(&rec) {
         ensure_fresh_verification(data, &rec, &results, &receipt_checks, rechecker.is_some())?;
     }
     save_verification(data, rec, results, rechecker)
@@ -1022,7 +1030,7 @@ fn apply_receipt_verification(
     fill_delivery_checks(&rec, &mut results);
     fill_readonly_checks(data, &rec, &mut results);
     reconcile_literal_checks(&rec, &mut results);
-    if results == rec.acceptance_result && !rec.acceptance_stale {
+    if results == rec.acceptance_result && !rec.acceptance_outdated() {
         return Ok(rec);
     }
     save_verification(data, rec, results, None)
@@ -1067,7 +1075,7 @@ pub(crate) fn fill_readonly_checks(
     rec: &TaskRecord,
     results: &mut Vec<AcceptanceResult>,
 ) {
-    if rec.acceptance_stale {
+    if rec.acceptance_outdated() {
         return;
     }
     let readonly: Vec<&String> = rec
@@ -1149,7 +1157,7 @@ fn save_verification(
     let returned = if rec.status == TaskStatus::Done
         || (!rec.dispatch_id.is_empty() && !rec.acceptance.is_empty())
     {
-        completion_error(&rec).map(|reason| {
+        completion_gate_error(&rec).map(|reason| {
             if !matches!(rec.status, TaskStatus::Running | TaskStatus::Queued) {
                 rec.status = TaskStatus::Paused;
             }

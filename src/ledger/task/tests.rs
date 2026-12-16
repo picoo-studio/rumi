@@ -1098,6 +1098,189 @@ mod delivery_closure_tests {
 }
 
 #[cfg(test)]
+mod single_completion_criterion_tests {
+    use super::{
+        apply_acceptance_results, completion_error, completion_gate_error, load, save,
+        AcceptanceResult, TaskRecord, TaskStatus,
+    };
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-single-criterion-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn pass(text: &str) -> AcceptanceResult {
+        AcceptanceResult {
+            text: text.into(),
+            result: "pass".into(),
+            evidence: "已核对通过".into(),
+            step: 0,
+        }
+    }
+
+    /// 已结案、已交付的派单卡（新数据形态基线）。
+    fn done_delivered_card(id: &str, acceptance: Vec<String>) -> TaskRecord {
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "单一完成判据".into(),
+            goal: "收口".into(),
+            status: TaskStatus::Done,
+            acceptance,
+            ..Default::default()
+        };
+        card.begin_dispatch(id.into());
+        card.delivery_job = id.into();
+        card.delivery_dispatch_id = id.into();
+        card.delivery_result = "执行回执：产物已生成".into();
+        card
+    }
+
+    /// 旧形态：Done 卡残留 acceptance_stale / verification_repair_* 标记，但证据逐条通过。
+    /// 对应账本里 1a24b8f3433-5c / 1a25fbcff27-f2 / 1a1b0b112a5-a：结案结论不得被残留标记推翻。
+    #[test]
+    fn done_card_with_residual_flags_stays_closed() {
+        let dir = scratch("residual-flags");
+        let id = "1a280ad6e0a-r1";
+        let mut card = done_delivered_card(id, vec!["甲项".into(), "乙项".into()]);
+        card.acceptance_result = vec![pass("甲项"), pass("乙项")];
+        card.acceptance_stale = true;
+        card.verification_repair_attempted = true;
+        card.verification_repair_failures = 2;
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, id).unwrap();
+        assert!(completion_error(&loaded).is_none());
+        assert!(completion_gate_error(&loaded).is_none());
+        let state = loaded.delivery_state();
+        assert_eq!(state["gate_released"], true);
+        assert_eq!(state["acceptance_passed"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧形态：旧协议 Done 卡有验收项却没有结构化结论（对应 1a1a9270877-4）。
+    /// 快照权威保住结案（gate_released），但证据不齐所以不自动收口归档。
+    #[test]
+    fn legacy_done_card_without_structured_results_stays_closed() {
+        let dir = scratch("legacy-missing");
+        let id = "1a280ad6e0a-r2";
+        let mut card = done_delivered_card(id, vec!["甲项".into()]);
+        card.acceptance_stale = true;
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, id).unwrap();
+        assert!(completion_error(&loaded).is_none());
+        assert!(completion_gate_error(&loaded).is_some());
+        assert_eq!(loaded.delivery_state()["gate_released"], true);
+        assert!(!loaded.auto_archived());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 新形态：干净的 Done 卡，结论不变且自动收口。
+    #[test]
+    fn clean_done_card_is_unchanged_and_auto_archived() {
+        let dir = scratch("clean-done");
+        let id = "1a280ad6e0a-r3";
+        let mut card = done_delivered_card(id, vec!["甲项".into()]);
+        card.acceptance_result = vec![pass("甲项")];
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, id).unwrap();
+        assert!(completion_error(&loaded).is_none());
+        assert_eq!(loaded.delivery_state()["gate_released"], true);
+        assert_eq!(loaded.delivery_state()["acceptance_passed"], true);
+        assert!(loaded.auto_archived());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未结案卡：过期结论被折成未核验，门禁仍然挡住（stale 只在未结案时生效）。
+    #[test]
+    fn non_done_stale_card_still_blocked() {
+        let dir = scratch("stale-open");
+        let id = "1a280ad6e0a-r4";
+        let mut card = done_delivered_card(id, vec!["甲项".into()]);
+        card.status = TaskStatus::Paused;
+        card.acceptance_result = vec![pass("甲项")];
+        card.acceptance_stale = true;
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, id).unwrap();
+        assert!(completion_error(&loaded).is_some());
+        assert_eq!(loaded.delivery_state()["gate_released"], false);
+        assert_eq!(loaded.delivery_state()["acceptance_passed"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未结案补验卡：结论未通过，门禁仍然挡住（补验不变量）。
+    #[test]
+    fn non_done_repair_card_still_blocked() {
+        let dir = scratch("repair-open");
+        let id = "1a280ad6e0a-r5";
+        let mut card = done_delivered_card(id, vec!["甲项".into()]);
+        card.status = TaskStatus::Blocked;
+        card.acceptance_result = vec![AcceptanceResult {
+            result: "unverified".into(),
+            evidence: "待补验".into(),
+            ..pass("甲项")
+        }];
+        card.verification_repair_attempted = true;
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, id).unwrap();
+        assert!(completion_error(&loaded).is_some());
+        assert_eq!(loaded.delivery_state()["gate_released"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 收敛到 completion_evidence 后，「未约定依据」检查仍在（非 Done 卡）。
+    #[test]
+    fn undeclared_result_still_rejected_for_open_card() {
+        let dir = scratch("undeclared");
+        let id = "1a280ad6e0a-r6";
+        let mut card = done_delivered_card(id, vec!["甲项".into()]);
+        card.status = TaskStatus::Paused;
+        card.acceptance_result = vec![pass("甲项"), pass("丙项")];
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, id).unwrap();
+        assert!(completion_error(&loaded).unwrap().contains("未约定依据"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 已结案卡补验交回 fail 结论时仍要重开（前瞻判据，不被快照权威短路）。
+    #[test]
+    fn done_card_reopens_on_failed_reverification() {
+        let dir = scratch("reopen-fail");
+        let id = "1a280ad6e0a-r7";
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "重开核对".into(),
+            goal: "补验".into(),
+            status: TaskStatus::Done,
+            acceptance: vec!["甲项".into(), "乙项".into()],
+            ..Default::default()
+        };
+        card.acceptance_result = vec![pass("甲项"), pass("乙项")];
+        save(&dir, &card).unwrap();
+        let returned = apply_acceptance_results(
+            &dir,
+            id,
+            vec![
+                pass("甲项"),
+                AcceptanceResult {
+                    result: "fail".into(),
+                    evidence: "复核发现缺陷".into(),
+                    ..pass("乙项")
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned.status, TaskStatus::Paused);
+        assert!(returned.verification_repair_attempted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod plan_lands_steps_tests {
     use super::{on_plan_update, save, TaskKind, TaskRecord, TaskStatus};
     use rumi_core::protocol::{Todo, TodoStatus};
