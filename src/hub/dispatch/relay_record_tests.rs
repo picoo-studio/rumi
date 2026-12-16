@@ -2019,6 +2019,46 @@ fn natural_approval_and_followup_stay_in_chat_with_the_preceding_choice() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 把一条完整 chat.completion 拆成 OpenAI 流式 chunk（SSE）：
+/// rig 循环现在走流式驱动，干跑 mock 必须回 text/event-stream。
+fn completion_sse(completion: &Value) -> String {
+    let choice = &completion["choices"][0];
+    let msg = &choice["message"];
+    let mut out = String::new();
+    let mut push = |delta: Value, finish: Value| {
+        out.push_str(&format!(
+            "data: {}\n\n",
+            json!({
+                "id":"test","object":"chat.completion.chunk","created":1,"model":"mock",
+                "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+            })
+        ));
+    };
+    let mut first = json!({"role":"assistant"});
+    if let Some(content) = msg["content"].as_str() {
+        first["content"] = json!(content);
+    }
+    if let Some(calls) = msg["tool_calls"].as_array() {
+        first["tool_calls"] = json!(calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| json!({
+                "index": i,
+                "id": call["id"],
+                "type": "function",
+                "function": {
+                    "name": call["function"]["name"],
+                    "arguments": call["function"]["arguments"],
+                }
+            }))
+            .collect::<Vec<_>>());
+    }
+    push(first, json!(null));
+    push(json!({}), choice["finish_reason"].clone());
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
 #[tokio::test]
 async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
     use crate::agent::{followup, llm, model_gateway::ChatConfig, rig_loop};
@@ -2048,7 +2088,12 @@ async fn stacked_chat_is_sent_in_the_running_rig_jobs_next_completion() {
                 async move {
                     let (reply, response) = oneshot::channel();
                     calls_tx.send((body, reply)).await.unwrap();
-                    axum::Json(response.await.unwrap())
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(completion_sse(
+                            &response.await.unwrap(),
+                        )))
+                        .unwrap()
                 }
             }),
         );

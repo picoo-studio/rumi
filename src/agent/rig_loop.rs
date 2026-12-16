@@ -318,12 +318,17 @@ pub(crate) async fn run(
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
+        // 走流式驱动：终态回执与阻塞驱动完全一致，但推理 delta 会经 hook 实时吐给会话，
+        // 用户不必等整轮模型调用结束才看到思考内容。事件 feed 丢掉，跑动不被背压拖住。
+        let (drive, events) = run.run_channel();
+        drop(events);
+        let drive = Box::pin(drive);
         let result = if foreground {
             tokio::select! {
                 _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
                     return Err(STOPPED.into());
                 }
-                result = tokio::time::timeout(Duration::from_secs(FOREGROUND_MAX_SECS), run) => {
+                result = tokio::time::timeout(Duration::from_secs(FOREGROUND_MAX_SECS), drive) => {
                     match result {
                         Ok(result) => result,
                         Err(_) => return Err(FOREGROUND_BUDGET_HINT.into()),
@@ -335,7 +340,7 @@ pub(crate) async fn run(
                 _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
                     return Err(STOPPED.into());
                 }
-                result = run => result,
+                result = drive => result,
             }
         };
         match result {
@@ -822,13 +827,20 @@ mod tests {
                         .send((request, reply.as_ref().is_some_and(|r| r["finish_reason"] == "tool_calls")))
                         .unwrap();
                     async move {
-                        axum::Json(match reply {
-                            Some(choice) => json!({
-                                "id":"fixture","object":"chat.completion","created":1,"model":"mock",
-                                "choices":[choice]
-                            }),
-                            None => json!({"error":{"message":"fixture script exhausted"}}),
-                        })
+                        match reply {
+                            Some(choice) => axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from(sse_reply(&choice)))
+                                .unwrap(),
+                            None => axum::response::Response::builder()
+                                .status(500)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(
+                                    json!({"error":{"message":"fixture script exhausted"}})
+                                        .to_string(),
+                                ))
+                                .unwrap(),
+                        }
                     }
                 }),
             );
@@ -913,6 +925,109 @@ mod tests {
         json!({"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[
             {"id":"fixture-call","type":"function","function":{"name":name,"arguments":args.to_string()}}
         ]}})
+    }
+
+    /// 把脚本里的一条完整 choice 拆成 OpenAI 流式 chunk（SSE），
+    /// 让干跑测试走与生产一致的流式驱动。
+    fn sse_reply(choice: &serde_json::Value) -> String {
+        let mut out = String::new();
+        let mut push = |delta: serde_json::Value, finish: serde_json::Value| {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                json!({
+                    "id":"fixture","object":"chat.completion.chunk","created":1,"model":"mock",
+                    "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+                })
+            ));
+        };
+        let msg = &choice["message"];
+        let mut first = json!({"role":"assistant"});
+        if let Some(content) = msg["content"].as_str() {
+            first["content"] = json!(content);
+        }
+        if let Some(calls) = msg["tool_calls"].as_array() {
+            first["tool_calls"] = json!(calls
+                .iter()
+                .enumerate()
+                .map(|(i, call)| json!({
+                    "index": i,
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    }
+                }))
+                .collect::<Vec<_>>());
+        }
+        push(first, json!(null));
+        push(json!({}), choice["finish_reason"].clone());
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    /// 流式驱动把推理 delta 实时吐成「正在思考：…」状态，不必等整轮模型调用结束。
+    #[tokio::test]
+    async fn streaming_reasoning_reaches_the_session_before_the_final_answer() {
+        let data = std::env::temp_dir().join(format!(
+            "rumi-stream-reasoning-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir(&data).unwrap();
+        let key = data.join("llm.key");
+        std::fs::write(&key, "fixture-key").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+                    format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id":"fixture","object":"chat.completion.chunk","created":1,"model":"mock",
+                            "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+                        })
+                    )
+                };
+                let body = format!(
+                    "{}{}{}{}data: [DONE]\n\n",
+                    chunk(json!({"role":"assistant","reasoning_content":"先核对任务书"}), json!(null)),
+                    chunk(json!({"reasoning_content":"，再决定要不要建卡"}), json!(null)),
+                    chunk(json!({"content":"完成"}), json!(null)),
+                    chunk(json!({}), json!("stop")),
+                );
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config: ChatConfig =
+            serde_json::from_value(json!({"url":url,"model":"mock","key_file":key})).unwrap();
+        let mut opts = Opts::for_test();
+        opts.prompt = "看看这份任务书".into();
+        opts.source_role = "hub".into();
+        opts.allow_tools = false;
+        let (tx, mut events) = mpsc::channel(128);
+        let (_stop, mut stop) = watch::channel(false);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run(&opts, &tx, &mut stop, &config))
+            .await
+            .expect("stream timed out");
+        server.abort();
+        assert_eq!(outcome.as_deref().ok(), Some("完成"));
+        let thinking: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Ev::Status(text) if text.starts_with("正在思考：") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(!thinking.is_empty(), "推理 delta 应实时吐成思考状态");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

@@ -277,7 +277,9 @@ fn submission_status(ui: &UiState) -> Option<&str> {
                 Some(bubble.status.as_str())
             }
         } else if submission.id.is_some() {
-            Some("Hub 已收件")
+            // 已收件但还没关联到执行气泡：@执行器的语义路由、派单排队都落在这段。
+            // 给一个活动态文案，免得转圈旁一直停在「已收件」像卡住。
+            Some("正在理解请求")
         } else {
             Some("等待 Hub 收件")
         }
@@ -639,5 +641,16 @@ mod tests {
             pool_device_cells(&[legacy], SEATS.into_iter()),
             vec![("archive-agent".to_string(), true, vec![true])]
         );
+    }
+
+    /// 已收件但还没关联到执行气泡（@执行器路由、派单排队）：显示活动态，
+    /// 不再停在静止的「已收件」让用户以为卡住。
+    #[test]
+    fn acknowledged_submission_without_job_shows_active_understanding() {
+        let mut ui = super::super::state::bare("smc");
+        sending(&mut ui, "@copilot 你好", "chat-v1-x");
+        assert_eq!(submission_status(&ui), Some("等待 Hub 收件"));
+        acknowledged(&mut ui, "chat-v1-x", Scope::Room, None);
+        assert_eq!(submission_status(&ui), Some("正在理解请求"));
     }
 }
