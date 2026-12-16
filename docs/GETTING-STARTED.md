@@ -222,6 +222,22 @@ rumi config show
 
 普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
+#### task 动作能力面（`task_actions`）
+
+`rumi_task` 展示哪些 action、运行时允许哪些 action，由 `permissions` 节的 `task_actions` 键决定（旧 `permissions.json` 写在顶层同名键；合并文件的 `permissions` 节存在时优先，不再回落旧文件）：
+
+```json
+"permissions": {
+  "task_actions": ["create", "show", "wait", "verify", "cancel"]
+}
+```
+
+- **不写**：schema 只展示 `create/show/wait/verify`（与旧版一致）；运行时仍接受全部动作，兼容旧会话。
+- **`"all"`**：整个动作目录都展示（`create/list/board/show/wait/reassign/update/link/answer/stop/pause/cancel/delete/resume/start/verify`）。
+- **显式数组**：展示面与运行时允许面都以它为准；未列出的动作会被工具明确拒绝（报错指向 `permissions.task_actions`）。动作名以工具 schema 的 action enum 为准，写未知名字、空数组或非法形状会告警并回落默认面。要整个关闭工具，用 `allow` 名单，不要用空数组。
+
+动作目录的唯一定义在 `src/agent/tools/task.rs` 的 `ACTION_CATALOG`；配置读取在 `src/security/perm.rs` 的 `task_actions_setting`。每次工具调用现读配置，修改在下一轮生效，无需重启。回读核对：人工用 `rumi config show` 看生效文件，或直接读 `~/.rumi/rumi.config.json` 的 `permissions.task_actions`；程序化核对跑 `cargo test --locked --lib security::perm::tests::task_actions` 与 `agent::tools::task::tests::config_opens_cancel`。此键不影响 shell 硬拒黑名单（`rumi channel` 等人工专用通道仍然拒绝）。
+
 目录树用 `search` 的 `tree: true`，可传 `depth`、`limit` 和 `offset`，默认跳过噪声目录的子树。旧白名单中的 `list` 不再生效，也不会自动授予 `search`；需要该能力时显式启用 `search`。
 
 #### 任务通道的聚焦清单

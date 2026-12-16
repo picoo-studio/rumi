@@ -10,7 +10,7 @@ use crate::ledger::{
     control::pending_confirmation,
     task::{self, TaskRecord, TaskStatus},
 };
-use crate::prompts::tools::task_read as prompt;
+use crate::prompts::task::task_read as prompt;
 use crate::security::perm::{self, Lane, PermissionPolicy, Policy};
 
 pub(crate) use tasks::{ExecutorTask, TaskLookup};
@@ -104,7 +104,11 @@ fn parameters() -> Value {
         .get_mut("action")
         .and_then(|action| action["enum"].as_array_mut())
         .expect("task actions");
-    enum_values.extend(["board", "tasks"].map(|action| json!(action)));
+    for action in ["board", "tasks"] {
+        if !enum_values.iter().any(|value| value == action) {
+            enum_values.push(json!(action));
+        }
+    }
     let read = json!({
                 "query": {"type":"string", "description":prompt::QUERY},
                 "statuses": {"type":"array", "items":{"enum":["planned","queued","running","paused","blocked","done","failed","not_executed","cancelled"]}, "description":prompt::STATUSES},

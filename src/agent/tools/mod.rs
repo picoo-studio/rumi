@@ -32,7 +32,7 @@ use crate::security::perm::{Lane, PermissionPolicy};
 /// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
-    fn description(&self) -> &'static str;
+    fn description(&self) -> String;
     /// JSON Schema。CLI 把它交给模型。
     fn parameters(&self) -> Value;
     fn call(&self, args: &Value) -> Result<Value, String>;
@@ -96,7 +96,7 @@ impl Registry {
         self.tools
             .iter()
             .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
-            .map(|tool| headless_definition(tool.name(), tool.description(), tool.parameters()))
+            .map(|tool| headless_definition(tool.name(), &tool.description(), tool.parameters()))
             .collect()
     }
 }
@@ -338,9 +338,10 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
             .is_none()
     );
     let fields = &schema["properties"];
+    // 名单唯一来源是 task.rs 的 ACTION_CATALOG 默认展示面，这里只核对派生一致。
     assert_eq!(
         fields["action"]["enum"],
-        json!(["create", "show", "wait", "verify"])
+        json!(task::default_advertised_names())
     );
     assert!(fields["dispatch"]["properties"]["output"]["properties"]
         .get("store_session")
@@ -349,7 +350,9 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
         assert!(fields.get(field).is_none(), "{field} is legacy-only");
     }
     let bytes = schema.to_string().len();
-    assert!(bytes <= 2_300, "task schema exceeds 2300 bytes: {bytes}");
+    // action 说明改由 ACTION_CATALOG 派生（逐动作参数提示）后比旧手写文案略增；
+    // 预算从 2300 放宽到 2400，仍守住默认 schema 的量级。
+    assert!(bytes <= 2_400, "task schema exceeds 2400 bytes: {bytes}");
 }
 
 #[cfg(test)]
@@ -407,7 +410,7 @@ fn rig_tools_for(
         .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
         .filter_map(|tool| {
             let name = ToolName::new(tool.name()).ok()?;
-            let description = tool.description().to_string();
+            let description = tool.description();
             let parameters = tool.parameters();
             let tool_name = tool.name().to_string();
             let task_id = task_id.map(str::to_string);

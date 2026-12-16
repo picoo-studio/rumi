@@ -40,8 +40,8 @@ impl Tool for Executor {
         NAME
     }
 
-    fn description(&self) -> &'static str {
-        DESCRIPTION
+    fn description(&self) -> String {
+        DESCRIPTION.into()
     }
 
     fn parameters(&self) -> Value {

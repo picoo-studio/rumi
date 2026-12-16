@@ -105,8 +105,8 @@ impl Tool for Cron {
         "rumi_cron"
     }
 
-    fn description(&self) -> &'static str {
-        prompt::DESCRIPTION
+    fn description(&self) -> String {
+        prompt::DESCRIPTION.into()
     }
 
     fn parameters(&self) -> Value {

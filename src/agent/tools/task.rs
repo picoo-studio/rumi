@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use super::Tool;
 use crate::client::device::{rpc_target, HubCandidate};
 use crate::ledger::control::pending_confirmation;
-use crate::prompts::tools::task as prompt;
+use crate::prompts::task as prompt;
+use crate::security::perm::TaskActionsSetting;
 
 pub struct Task;
 
@@ -108,28 +109,124 @@ enum Action {
     Verify,
 }
 
+/// action 的单一入口：名字、默认展示面、描述标签与参数提示只在这张表里定义。
+/// parse、schema enum、报错文案和工具描述全部从这里派生，别处不再复制名单。
+struct ActionSpec {
+    action: Action,
+    name: &'static str,
+    default_advertised: bool,
+    label: &'static str,
+    usage: &'static str,
+}
+
+const ACTION_CATALOG: &[ActionSpec] = &[
+    ActionSpec { action: Action::Create, name: "create", default_advertised: true, label: "建卡", usage: "text/assignee/dispatch/acceptance" },
+    ActionSpec { action: Action::List, name: "list", default_advertised: false, label: "列卡", usage: "可选 status/limit" },
+    ActionSpec { action: Action::Board, name: "board", default_advertised: false, label: "看板", usage: "可选 done_limit" },
+    ActionSpec { action: Action::Show, name: "show", default_advertised: true, label: "查卡", usage: "task_id" },
+    ActionSpec { action: Action::Wait, name: "wait", default_advertised: true, label: "等结果", usage: "task_id" },
+    ActionSpec { action: Action::Reassign, name: "reassign", default_advertised: false, label: "改派", usage: "task_id/assignee" },
+    ActionSpec { action: Action::Update, name: "update", default_advertised: false, label: "改卡", usage: "task_id+要改字段" },
+    ActionSpec { action: Action::Link, name: "link", default_advertised: false, label: "挂链接", usage: "task_id/kind/reference" },
+    ActionSpec { action: Action::Answer, name: "answer", default_advertised: false, label: "答确认", usage: "task_id/text" },
+    ActionSpec { action: Action::Stop, name: "stop", default_advertised: false, label: "停他卡", usage: "task_id（他卡）" },
+    ActionSpec { action: Action::Pause, name: "pause", default_advertised: false, label: "暂停", usage: "task_id" },
+    ActionSpec { action: Action::Cancel, name: "cancel", default_advertised: false, label: "取消他卡", usage: "task_id（他卡）" },
+    ActionSpec { action: Action::Delete, name: "delete", default_advertised: false, label: "删卡", usage: "task_id" },
+    ActionSpec { action: Action::Resume, name: "resume", default_advertised: false, label: "恢复", usage: "task_id" },
+    ActionSpec { action: Action::Start, name: "start", default_advertised: false, label: "启动", usage: "task_id" },
+    ActionSpec { action: Action::Verify, name: "verify", default_advertised: true, label: "验收", usage: "task_id/acceptance_result" },
+];
+
 impl Action {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "create" => Ok(Self::Create),
-            "list" => Ok(Self::List),
-            "board" => Ok(Self::Board),
-            "show" => Ok(Self::Show),
-            "wait" => Ok(Self::Wait),
-            "reassign" => Ok(Self::Reassign),
-            "update" => Ok(Self::Update),
-            "link" => Ok(Self::Link),
-            "answer" => Ok(Self::Answer),
-            "stop" => Ok(Self::Stop),
-            "pause" => Ok(Self::Pause),
-            "cancel" => Ok(Self::Cancel),
-            "delete" => Ok(Self::Delete),
-            "resume" => Ok(Self::Resume),
-            "start" => Ok(Self::Start),
-            "verify" => Ok(Self::Verify),
-            other => Err(format!(
-                "未知 action: {other}；请使用 create/show/wait/verify"
-            )),
+        let normalized = raw.trim().to_ascii_lowercase();
+        ACTION_CATALOG
+            .iter()
+            .find(|spec| spec.name == normalized)
+            .map(|spec| spec.action)
+            .ok_or_else(|| {
+                format!("未知 action: {normalized}；可用动作以工具 schema 的 action enum 为准")
+            })
+    }
+
+    fn spec(self) -> &'static ActionSpec {
+        ACTION_CATALOG
+            .iter()
+            .find(|spec| spec.action == self)
+            .expect("ACTION_CATALOG 覆盖全部 action")
+    }
+}
+
+/// 当前生效的动作面：展示哪些动作、运行时是否只允许这些动作。
+pub(crate) struct ActionSurface {
+    specs: Vec<&'static ActionSpec>,
+    enforced: bool,
+}
+
+impl ActionSurface {
+    fn names(&self) -> Vec<&'static str> {
+        self.specs.iter().map(|spec| spec.name).collect()
+    }
+
+    fn labels(&self) -> Vec<&'static str> {
+        self.specs.iter().map(|spec| spec.label).collect()
+    }
+
+    fn usage_entries(&self) -> Vec<(&'static str, &'static str)> {
+        self.specs.iter().map(|spec| (spec.name, spec.usage)).collect()
+    }
+
+    fn advertises(&self, action: Action) -> bool {
+        self.specs.iter().any(|spec| spec.action == action)
+    }
+
+    fn allows(&self, action: Action) -> bool {
+        !self.enforced || self.advertises(action)
+    }
+}
+
+fn default_surface() -> ActionSurface {
+    ActionSurface {
+        specs: ACTION_CATALOG
+            .iter()
+            .filter(|spec| spec.default_advertised)
+            .collect(),
+        enforced: false,
+    }
+}
+
+/// 默认展示面（未配置 task_actions 时）。测试用它核对两桥派生一致。
+#[cfg(test)]
+pub(crate) fn default_advertised_names() -> Vec<&'static str> {
+    default_surface().names()
+}
+
+/// 按外层配置解析动作面。未配置＝默认展示面＋运行时全量兼容（旧会话仍发全部动作）；
+/// 显式配置＝展示面与运行时允许面都以配置为准。非法配置告警回落默认。
+pub(crate) fn action_surface(dir: Option<&Path>) -> ActionSurface {
+    match crate::security::perm::task_actions_setting(dir) {
+        TaskActionsSetting::Unset => default_surface(),
+        TaskActionsSetting::All => ActionSurface {
+            specs: ACTION_CATALOG.iter().collect(),
+            enforced: false,
+        },
+        TaskActionsSetting::Only(names) => {
+            let specs: Vec<&'static ActionSpec> = ACTION_CATALOG
+                .iter()
+                .filter(|spec| names.iter().any(|name| name == spec.name))
+                .collect();
+            if specs.len() != names.len() {
+                crate::config::warn_section_error(
+                    "permissions.task_actions",
+                    "含未知动作名；回落默认动作面",
+                );
+                return default_surface();
+            }
+            ActionSurface {
+                specs,
+                enforced: true,
+            }
         }
     }
 }
@@ -227,22 +324,16 @@ pub(super) fn show_detail_schema() -> Value {
     })
 }
 
-impl Tool for Task {
-    fn name(&self) -> &'static str {
-        "rumi_task"
-    }
-
-    fn description(&self) -> &'static str {
-        prompt::DESCRIPTION
-    }
-
-    fn parameters(&self) -> Value {
+impl Task {
+    /// schema 的动作面从 action 目录派生，随外层配置变化；dir=None 用默认面。
+    pub(crate) fn parameters_for(dir: Option<&Path>) -> Value {
+        let surface = action_surface(dir);
         json!({
             "type":"object","additionalProperties":false,"required":["action"],
             "properties":{
                 "action":{
-                    "type":"string","enum":["create","show","wait","verify"],
-                    "description":prompt::ACTION
+                    "type":"string","enum":surface.names(),
+                    "description":prompt::action_description(&surface.usage_entries())
                 },
                 "task_id":{"type":"string"},
                 "handoff":{"type":"boolean","description":prompt::HANDOFF},
@@ -282,13 +373,28 @@ impl Tool for Task {
             }
         })
     }
+}
+
+impl Tool for Task {
+    fn name(&self) -> &'static str {
+        "rumi_task"
+    }
+
+    fn description(&self) -> String {
+        let surface = action_surface(crate::data_dir());
+        prompt::tool_description(&surface.labels(), surface.advertises(Action::Wait))
+    }
+
+    fn parameters(&self) -> Value {
+        Self::parameters_for(crate::data_dir())
+    }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
         self.call_task(args, None)
     }
 
     fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
-        // Only narrow the advertised schema; older sessions still send every action here.
+        // 展示面随外层配置；未显式配置时运行时保持全量兼容，旧会话仍发全部动作。
         execute(&crate::data_dir_or_default(), args, task_ctx)
     }
 }
@@ -429,6 +535,14 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
     let args: TaskArgs = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
+    let surface = action_surface(Some(data));
+    if !surface.allows(action) {
+        return Err(format!(
+            "action {} 未在 permissions.task_actions 开放；当前允许：{}",
+            action.spec().name,
+            surface.names().join("/")
+        ));
+    }
     if args.await_result && (action != Action::Create || args.handoff) {
         return Err("await_result 只能用于 create，不能和 handoff 同用".into());
     }
@@ -1623,6 +1737,94 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_surface_matches_legacy_advertised_actions() {
+        let surface = action_surface(None);
+        assert_eq!(surface.names(), vec!["create", "show", "wait", "verify"]);
+        assert_eq!(default_advertised_names(), surface.names());
+        // 未配置时运行时保持全量兼容：旧会话仍发全部动作。
+        for spec in ACTION_CATALOG {
+            assert!(surface.allows(spec.action), "{}", spec.name);
+        }
+        assert_eq!(Action::parse(" Cancel ").unwrap(), Action::Cancel);
+        assert!(Action::parse("nope").unwrap_err().contains("action enum"));
+    }
+
+    #[test]
+    fn config_opens_cancel_in_schema_and_runtime() {
+        let data = temp_data("surface-open-cancel");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task_actions":["create","show","wait","verify","cancel"]}}"#,
+        )
+        .unwrap();
+        let schema = Task::parameters_for(Some(&data));
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "cancel"));
+        let surface = action_surface(Some(&data));
+        assert!(surface.allows(Action::Cancel));
+        assert!(!surface.allows(Action::Delete));
+        // cancel 过了动作面；不存在的卡在查找阶段报错，而不是动作面拒绝。
+        let error = prepare(
+            &data,
+            &json!({"action":"cancel","task_id":"no-such-card","from":"tester"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(!error.contains("task_actions"), "{error}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn explicit_surface_rejects_unlisted_actions_before_any_hub_call() {
+        let data = temp_data("surface-only-show");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task_actions":["show"]}}"#,
+        )
+        .unwrap();
+        let schema = Task::parameters_for(Some(&data));
+        assert_eq!(schema["properties"]["action"]["enum"], json!(["show"]));
+        let error = prepare(&data, &json!({"action":"create","text":"x"}), None)
+            .err()
+            .unwrap();
+        assert!(error.contains("permissions.task_actions"), "{error}");
+        assert!(error.contains("当前允许：show"), "{error}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn invalid_task_actions_config_falls_back_to_default_surface() {
+        let data = temp_data("surface-invalid");
+        for bad in [
+            r#"{"permissions":{"task_actions":["show","nope"]}}"#,
+            r#"{"permissions":{"task_actions":[]}}"#,
+            r#"{"permissions":{"task_actions":42}}"#,
+        ] {
+            std::fs::write(data.join(crate::config::CONFIG_FILE), bad).unwrap();
+            let surface = action_surface(Some(&data));
+            assert_eq!(surface.names(), vec!["create", "show", "wait", "verify"], "{bad}");
+            assert!(surface.allows(Action::Cancel), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn all_setting_advertises_the_whole_catalog() {
+        let data = temp_data("surface-all");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task_actions":"all"}}"#,
+        )
+        .unwrap();
+        let surface = action_surface(Some(&data));
+        assert_eq!(surface.names().len(), ACTION_CATALOG.len());
+        assert!(surface.advertises(Action::Stop));
+        assert!(surface.allows(Action::Delete));
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn session_handoff_request_distinguishes_create_from_waiting_and_read_only() {

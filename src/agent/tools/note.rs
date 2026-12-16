@@ -1295,8 +1295,8 @@ impl super::Tool for Note {
         "rumi_note"
     }
 
-    fn description(&self) -> &'static str {
-        prompt::DESCRIPTION
+    fn description(&self) -> String {
+        prompt::DESCRIPTION.into()
     }
 
     fn parameters(&self) -> Value {
