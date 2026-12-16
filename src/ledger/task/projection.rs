@@ -171,33 +171,42 @@ fn project_records(
         let Some(task) = projected.get(&record.id) else {
             continue;
         };
-        if task.status == "blocked" && record.awaiting_receipt_review() {
-            record.status = TaskStatus::Blocked;
-            continue;
-        }
-        let Some(row) = by_id.get(task.job_id.as_str()) else {
-            continue;
-        };
-        if matches!(
-            row.phase.as_str(),
-            "done"
-                | "accepted"
-                | "error"
-                | "failed"
-                | "cleared"
-                | "paused"
-                | "cancelled"
-                | "not_executed"
-        ) {
-            if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
-                record.status = status;
-            }
-            if row.phase == "cleared" {
-                record.pending.clear();
-            }
-        }
+        apply_projected_task(record, task, by_id.get(task.job_id.as_str()).copied());
     }
     records
+}
+
+/// 把投影出的任务视图和它对应的 job 行落回快照；列表投影与单卡投影共用这一套判定。
+fn apply_projected_task(
+    record: &mut TaskRecord,
+    task: &rumi_core::protocol::Task,
+    row: Option<&ledger::JobRecord>,
+) {
+    if task.status == "blocked" && record.awaiting_receipt_review() {
+        record.status = TaskStatus::Blocked;
+        return;
+    }
+    let Some(row) = row else {
+        return;
+    };
+    if matches!(
+        row.phase.as_str(),
+        "done"
+            | "accepted"
+            | "error"
+            | "failed"
+            | "cleared"
+            | "paused"
+            | "cancelled"
+            | "not_executed"
+    ) {
+        if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
+            record.status = status;
+        }
+        if row.phase == "cleared" {
+            record.pending.clear();
+        }
+    }
 }
 
 fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Path>) {
@@ -223,31 +232,7 @@ fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Pat
     else {
         return;
     };
-    if task.status == "blocked" && record.awaiting_receipt_review() {
-        record.status = TaskStatus::Blocked;
-        return;
-    }
-    let Some(row) = by_id.get(task.job_id.as_str()).copied() else {
-        return;
-    };
-    if matches!(
-        row.phase.as_str(),
-        "done"
-            | "accepted"
-            | "error"
-            | "failed"
-            | "cleared"
-            | "paused"
-            | "cancelled"
-            | "not_executed"
-    ) {
-        if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
-            record.status = status;
-        }
-        if row.phase == "cleared" {
-            record.pending.clear();
-        }
-    }
+    apply_projected_task(record, &task, by_id.get(task.job_id.as_str()).copied());
 }
 
 /// 启动时修复旧快照；列表投影本身不写盘。
