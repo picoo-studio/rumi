@@ -285,19 +285,21 @@ pub(crate) fn read_note(notes: &Path, name: &str) -> Result<(PathBuf, String), S
 }
 
 /// 在已有笔记中把恰好出现一次的 `old_text` 换成 `new_text`。找不到或多于一次都报错，不改文件。
+/// 返回落盘路径、新正文字节数与新正文 sha256；失败回执一律带当前字节数、sha256 与目标区首行。
 fn edit_note(
     notes: &Path,
     name: &str,
     old_text: &str,
     new_text: &str,
     expected_sha256: &str,
-) -> Result<(PathBuf, usize), String> {
+) -> Result<(PathBuf, usize, String), String> {
     if old_text.is_empty() {
         return Err("rumi_note edit 需要非空 old_text，且必须从笔记里原样复制".into());
     }
-    let (path, content) = read_note(notes, name)?;
+    let (path, content) =
+        read_note(notes, name).map_err(|error| with_archive_hint(notes, name, error))?;
     let current_sha = crate::sha256_hex(content.as_bytes());
-    let version = || format!("当前 bytes={}，sha256={current_sha}", content.len());
+    let version = || edit_diagnostics(&content, &current_sha, old_text);
     if !expected_sha256.eq_ignore_ascii_case(&current_sha) {
         return Err(format!(
             "笔记版本冲突，未改动。{}。请先 get，再按新版重新编辑。",
@@ -307,10 +309,245 @@ fn edit_note(
     let next = replace_unique(&content, old_text, new_text)
         .map_err(|error| format!("{error} {}", version()))?;
     if next.is_empty() {
-        return Err("rumi_note edit 不能把笔记改成空文；删除笔记请用 delete".into());
+        return Err(format!(
+            "rumi_note edit 不能把笔记改成空文；删除笔记请用 delete。{}",
+            version()
+        ));
     }
     write_note(notes, name, &next)?;
-    Ok((path, next.len()))
+    let sha256 = crate::sha256_hex(next.as_bytes());
+    Ok((path, next.len(), sha256))
+}
+
+/// 失败回执的诊断：当前字节数、sha256、目标区首行。
+/// 目标区首行＝`old_text` 命中处所在行（多处在行号后各列一行，最多 3 处）；
+/// 未命中时取与 `old_text` 公共子串最长的一行，用来区分「被别人改掉」与「自己抄错原文」。
+fn edit_diagnostics(content: &str, sha256: &str, old_text: &str) -> String {
+    let mut out = format!("当前 bytes={}，sha256={sha256}", content.len());
+    match target_area_first_lines(content, old_text) {
+        Some(lines) => out.push_str(&format!("；目标区首行：{lines}")),
+        None => out.push_str("；目标区首行：原文未命中，笔记内无相近行"),
+    }
+    out
+}
+
+fn target_area_first_lines(content: &str, old_text: &str) -> Option<String> {
+    let starts = find_starts(content, old_text);
+    if !starts.is_empty() {
+        let mut parts: Vec<String> = starts
+            .iter()
+            .take(3)
+            .map(|at| {
+                let (line_no, line) = line_at(content, *at);
+                format!("第{line_no}行「{}」", clip_line(line))
+            })
+            .collect();
+        if starts.len() > 3 {
+            parts.push(format!("…共 {} 处", starts.len()));
+        }
+        return Some(parts.join("；"));
+    }
+    nearest_line(content, old_text).map(|(line_no, line)| {
+        format!(
+            "第{line_no}行「{}」（原文未命中，取最相近行）",
+            clip_line(line)
+        )
+    })
+}
+
+/// 字节位置所在的行号（从 1 起）与该行原文。
+fn line_at(content: &str, at: usize) -> (usize, &str) {
+    let at = at.min(content.len());
+    let head = &content[..at];
+    let line_no = head.matches('\n').count() + 1;
+    let start = head.rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let end = content[at..]
+        .find('\n')
+        .map(|index| at + index)
+        .unwrap_or(content.len());
+    (line_no, &content[start..end])
+}
+
+/// 与 `old_text` 公共子串最长的一行；公共不足 3 字视为没有相近行，避免报错里塞无关正文。
+fn nearest_line<'a>(content: &'a str, old_text: &str) -> Option<(usize, &'a str)> {
+    let needle: Vec<char> = old_text.chars().take(120).collect();
+    let need = 3.min(needle.len().max(1));
+    let mut best: Option<(usize, usize, &'a str)> = None;
+    for (index, line) in content.lines().enumerate() {
+        let hay: Vec<char> = line.chars().take(120).collect();
+        let score = longest_common_substring(&hay, &needle);
+        if score < need {
+            continue;
+        }
+        if best.as_ref().is_none_or(|current| score > current.0) {
+            best = Some((score, index + 1, line));
+        }
+    }
+    best.map(|(_, line_no, line)| (line_no, line))
+}
+
+fn longest_common_substring(left: &[char], right: &[char]) -> usize {
+    if left.is_empty() || right.is_empty() {
+        return 0;
+    }
+    let mut previous = vec![0usize; right.len() + 1];
+    let mut best = 0;
+    for left_char in left {
+        let mut current = vec![0usize; right.len() + 1];
+        for (index, right_char) in right.iter().enumerate() {
+            if left_char == right_char {
+                current[index + 1] = previous[index] + 1;
+                best = best.max(current[index + 1]);
+            }
+        }
+        previous = current;
+    }
+    best
+}
+
+/// 回执里的行文本：去首尾空白，超长截断，免得失败回执比笔记还长。
+fn clip_line(line: &str) -> String {
+    const LIMIT: usize = 80;
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= LIMIT {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(LIMIT).collect();
+        format!("{head}…")
+    }
+}
+
+/// 归档目录：`notes/` 下的 `Archive-*` 子目录，整篇搬进去后根目录就查不到。
+fn is_archive_dir_name(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("Archive-"))
+}
+
+/// 归档目录里与 `name` 同篇的文件（最多下探 3 层），按路径排序去重。
+fn archived_note_paths(notes: &Path, name: &str) -> Vec<PathBuf> {
+    if !valid_name(name) {
+        return Vec::new();
+    }
+    let want = file_name(name);
+    let want_stem = stem(&want).to_string();
+    let archived_stem = format!("Archive-{want_stem}");
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(notes) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.file_name().to_string_lossy().into_owned();
+        if !is_archive_dir_name(&dir) || !entry.path().is_dir() {
+            continue;
+        }
+        collect_archived(
+            &entry.path(),
+            &want,
+            &want_stem,
+            &archived_stem,
+            0,
+            &mut found,
+        );
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn collect_archived(
+    dir: &Path,
+    want: &str,
+    want_stem: &str,
+    archived_stem: &str,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if is_junk_file(&file) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_archived(
+                &entry.path(),
+                want,
+                want_stem,
+                archived_stem,
+                depth + 1,
+                out,
+            );
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let file_stem = stem(&file);
+        if file == want || file_stem == want_stem || file_stem.eq_ignore_ascii_case(archived_stem) {
+            out.push(entry.path());
+        }
+    }
+}
+
+/// 根目录读不到时点明归档位置，别把「已归档」误报成「不存在」。
+fn with_archive_hint(notes: &Path, name: &str, error: String) -> String {
+    let found = archived_note_paths(notes, name);
+    if found.is_empty() {
+        return error;
+    }
+    let listed = found
+        .iter()
+        .map(|path| crate::short_path(path))
+        .collect::<Vec<_>>()
+        .join("、");
+    format!("{error}；该篇已归档于 {listed}（归档只读，edit/rename/delete 不动归档目录）")
+}
+
+/// `get` 在根目录查不到时的归档回退：唯一命中就返回正文，多份同名只报位置，不替调用方猜。
+fn archived_note_receipt(notes: &Path, name: &str, root_error: String) -> Result<Value, String> {
+    let found = archived_note_paths(notes, name);
+    let [path] = found.as_slice() else {
+        if found.is_empty() {
+            return Err(root_error);
+        }
+        let listed = found
+            .iter()
+            .map(|path| crate::short_path(path))
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(format!(
+            "笔记不在 notes 根目录，已归档于 {listed}（同名 {} 份）；请确认要取哪一篇，必要时直接按归档路径读取",
+            found.len()
+        ));
+    };
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取归档笔记失败：{e}"))?;
+    if meta.len() > MAX_READ_BYTES as u64 {
+        return Err(format!(
+            "归档笔记超过 {MAX_READ_BYTES} 字节；写入上限是 {MAX_CONTENT_BYTES} 字节，正常写入不会到这个大小，请检查是否被外部工具写入"
+        ));
+    }
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("读取归档笔记失败：{e}"))?;
+    let path_text = crate::short_path(path);
+    let hint = format!("已归档于 {path_text}");
+    Ok(json!({
+        "name": file_name(name),
+        "path": path_text.clone(),
+        "bytes": content.len(),
+        "sha256": crate::sha256_hex(content.as_bytes()),
+        "content": content,
+        "archived": true,
+        "archived_in": path_text,
+        "hint": hint,
+    }))
 }
 
 /// 按字节位置查找所有出现处（含重叠）；必须恰好一次。
@@ -936,15 +1173,21 @@ fn sync_task_links(old: &str, new: &str) -> usize {
     crate::ledger::task::rewrite_note_links(data, old, new)
 }
 
-fn missing_expected_sha256_error(notes: &Path, name: &str) -> String {
+fn missing_expected_sha256_error(notes: &Path, name: &str, old_text: &str) -> String {
     let base = "rumi_note edit 需要 expected_sha256";
     match read_note(notes, name) {
         Ok((_, content)) => format!(
-            "{base}：请先 get；当前 bytes={}，sha256={}；带上该 sha256 重发即可",
-            content.len(),
-            crate::sha256_hex(content.as_bytes())
+            "{base}：请先 get；{}；带上该 sha256 重发即可",
+            edit_diagnostics(
+                &content,
+                &crate::sha256_hex(content.as_bytes()),
+                old_text
+            )
         ),
-        Err(_) => format!("{base}：请先 get 并传回该次回执的 sha256"),
+        Err(error) => format!(
+            "{base}：请先 get 并传回该次回执的 sha256（{}）",
+            with_archive_hint(notes, name, error)
+        ),
     }
 }
 
@@ -1007,12 +1250,14 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 .get("expected_sha256")
                 .and_then(Value::as_str)
                 .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| missing_expected_sha256_error(notes, name))?;
-            let (path, bytes) = edit_note(notes, name, old_text, new_text, expected_sha256)?;
+                .ok_or_else(|| missing_expected_sha256_error(notes, name, old_text))?;
+            let (path, bytes, sha256) =
+                edit_note(notes, name, old_text, new_text, expected_sha256)?;
             let mut out = json!({
                 "ok": true,
                 "path": crate::short_path(&path),
                 "bytes": bytes,
+                "sha256": sha256,
                 "created": false,
             });
             attach_warnings(&mut out, notes, name, bytes);
@@ -1093,14 +1338,39 @@ fn execute_action_in(notes: &Path, args: &Value) -> Result<Value, String> {
                 std::io::ErrorKind::NotFound => format!("笔记不存在：{}", file_name(name)),
                 _ => format!("获取笔记读锁失败：{error}"),
             })?;
-            let (path, content) = read_note(notes, name)?;
-            Ok(json!({
-                "name": file_name(name),
-                "path": crate::short_path(&path),
-                "bytes": content.len(),
-                "sha256": crate::sha256_hex(content.as_bytes()),
-                "content": content,
-            }))
+            if !valid_name(name) {
+                return Err(name_error(name));
+            }
+            // 归档目录本身不是笔记：别把「目录读不了」报成读失败。
+            let root = [notes.join(file_name(name)), notes.join(name)]
+                .into_iter()
+                .find(|path| path.is_dir());
+            if let Some(root) = root {
+                return Err(if is_archive_dir_name(&file_name(name)) {
+                    format!(
+                        "笔记不存在：{} 不是单篇笔记，而是归档目录；已归档于 {}，请用目录内的篇名 get",
+                        file_name(name),
+                        crate::short_path(&root)
+                    )
+                } else {
+                    format!(
+                        "笔记不存在：{} 是目录，不是单篇笔记：{}",
+                        file_name(name),
+                        crate::short_path(&root)
+                    )
+                });
+            }
+            match read_note(notes, name) {
+                Ok((path, content)) => Ok(json!({
+                    "name": file_name(name),
+                    "path": crate::short_path(&path),
+                    "bytes": content.len(),
+                    "sha256": crate::sha256_hex(content.as_bytes()),
+                    "content": content,
+                })),
+                // 根目录查不到先查归档目录：搬进 `Archive-*` 的笔记不再被误判成不存在。
+                Err(error) => archived_note_receipt(notes, name, error),
+            }
         }
         "list" => {
             let offset = match args.get("offset") {
@@ -1590,6 +1860,143 @@ mod tests {
             }
             other => panic!("同一版本只许提交一次：{other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    /// 成功回执要能自证「改没改、改成什么」：字节数与 sha256 都在回执里。
+    #[test]
+    fn edit_success_receipt_reports_bytes_and_sha256() {
+        let notes = temp_notes("edit-receipt");
+        execute_action_in(
+            &notes,
+            &json!({"action":"write","name":"P-回执","content":"第一版\n第二行"}),
+        )
+        .unwrap();
+        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-回执"})).unwrap();
+        let edited = execute_action_in(
+            &notes,
+            &json!({
+                "action":"edit","name":"P-回执","old_text":"第一版","new_text":"第二版",
+                "expected_sha256": got["sha256"],
+            }),
+        )
+        .expect("edit");
+        let expected = "第二版\n第二行";
+        assert_eq!(edited["bytes"], expected.len());
+        assert_eq!(edited["sha256"], crate::sha256_hex(expected.as_bytes()));
+        let after = execute_action_in(&notes, &json!({"action":"get","name":"P-回执"})).unwrap();
+        assert_eq!(after["sha256"], edited["sha256"], "回执 sha 要与盘上一致");
+        assert_eq!(after["bytes"], edited["bytes"]);
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    /// 失败回执带字节数、sha256 与目标区首行：分得清「被别的执行器改掉」和「自己抄错原文」。
+    #[test]
+    fn edit_failure_receipts_carry_target_area_first_line() {
+        let notes = temp_notes("edit-target-area");
+        let content = "# 标题\n目标行 原文\n另一行 原文";
+        execute_action_in(
+            &notes,
+            &json!({"action":"write","name":"P-诊断","content":content}),
+        )
+        .unwrap();
+        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-诊断"})).unwrap();
+        let sha = got["sha256"].as_str().unwrap().to_string();
+        let edit = |old_text: &str, expected: &str| {
+            execute_action_in(
+                &notes,
+                &json!({"action":"edit","name":"P-诊断","old_text":old_text,
+                       "new_text":"改写","expected_sha256":expected}),
+            )
+            .unwrap_err()
+        };
+
+        // 多处命中：目标区首行给命中处所在行，调用方能据此把原文加长到唯一。
+        let multi = edit("原文", &sha);
+        assert!(multi.contains("目标区首行"), "{multi}");
+        assert!(multi.contains("第2行「目标行 原文」"), "{multi}");
+        assert!(multi.contains("第3行「另一行 原文」"), "{multi}");
+        assert!(multi.contains(&format!("bytes={}", content.len())), "{multi}");
+        assert!(multi.contains(&sha), "{multi}");
+
+        // 未命中：取最相近的一行，看得出是别人改过还是自己抄错。
+        let missing = edit("目标行 原文中", &sha);
+        assert!(missing.contains("目标区首行"), "{missing}");
+        assert!(missing.contains("第2行「目标行 原文」"), "{missing}");
+        assert!(missing.contains(&sha), "{missing}");
+
+        // 版本冲突：同样带目标区首行。
+        let stale = "0".repeat(64);
+        let conflict = edit("目标行", &stale);
+        assert!(conflict.contains("版本冲突"), "{conflict}");
+        assert!(conflict.contains("目标区首行"), "{conflict}");
+        assert!(conflict.contains("第2行「目标行 原文」"), "{conflict}");
+
+        // 缺 expected_sha256 的回执也带诊断。
+        let no_sha = execute_action_in(
+            &notes,
+            &json!({"action":"edit","name":"P-诊断","old_text":"目标行","new_text":"改写"}),
+        )
+        .unwrap_err();
+        assert!(no_sha.contains("目标区首行"), "{no_sha}");
+        assert!(no_sha.contains("第2行「目标行 原文」"), "{no_sha}");
+
+        // 全部失败路径都不落盘。
+        assert_eq!(
+            std::fs::read_to_string(notes.join("P-诊断.md")).unwrap(),
+            content
+        );
+        let _ = std::fs::remove_dir_all(&notes);
+    }
+
+    /// get 对搬进 `Archive-*` 目录的笔记返回正文与归档位置，不再只报「笔记不存在」。
+    #[test]
+    fn get_falls_back_to_archive_directory() {
+        let notes = temp_notes("archive-get");
+        let archive = notes.join("Archive-2026-12-17");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(archive.join("P-已归档.md"), "归档正文").unwrap();
+        std::fs::write(notes.join("P-在根.md"), "根正文").unwrap();
+
+        let got = execute_action_in(&notes, &json!({"action":"get","name":"P-已归档"})).unwrap();
+        assert_eq!(got["content"], "归档正文");
+        assert_eq!(got["archived"], true);
+        assert_eq!(got["bytes"], "归档正文".len());
+        assert_eq!(got["sha256"], crate::sha256_hex("归档正文".as_bytes()));
+        let archived_in = got["archived_in"].as_str().unwrap();
+        assert!(archived_in.contains("Archive-2026-12-17"), "{archived_in}");
+        assert!(got["hint"].as_str().unwrap().contains("已归档于"));
+
+        // 根目录的笔记不受影响，也不带归档标记。
+        let root = execute_action_in(&notes, &json!({"action":"get","name":"P-在根"})).unwrap();
+        assert_eq!(root["content"], "根正文");
+        assert!(root["archived"].is_null());
+
+        // 归档目录本身不是单篇笔记，但要说清它在哪。
+        let dir = execute_action_in(&notes, &json!({"action":"get","name":"Archive-2026-12-17"}))
+            .unwrap_err();
+        assert!(dir.contains("已归档于"), "{dir}");
+        assert!(dir.contains("Archive-2026-12-17"), "{dir}");
+
+        // 真不存在的仍报不存在。
+        let none = execute_action_in(&notes, &json!({"action":"get","name":"P-没有"})).unwrap_err();
+        assert!(none.contains("笔记不存在"), "{none}");
+
+        // 多份同名只报位置，不替调用方猜。
+        let other = notes.join("Archive-2026-12-18");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("P-已归档.md"), "另一份").unwrap();
+        let many = execute_action_in(&notes, &json!({"action":"get","name":"P-已归档"}))
+            .unwrap_err();
+        assert!(many.contains("已归档于"), "{many}");
+        assert!(many.contains("Archive-2026-12-17"), "{many}");
+        assert!(many.contains("Archive-2026-12-18"), "{many}");
+
+        // 归档目录里的笔记只读回退，不改写、不删除任何文件。
+        assert_eq!(
+            std::fs::read_to_string(archive.join("P-已归档.md")).unwrap(),
+            "归档正文"
+        );
         let _ = std::fs::remove_dir_all(&notes);
     }
 
