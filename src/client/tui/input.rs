@@ -203,21 +203,20 @@ pub(super) fn submit_images(
         ui.toast = "还没连上，图片未发送".into();
         return false;
     };
-    let raw = ui.input.trim();
-    if raw.starts_with('/') && !attachments::starts_with_image(raw) {
+    let raw = ui.input.trim().to_string();
+    if raw.starts_with('/') && !attachments::starts_with_image(&raw) {
         ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
         return false;
     }
-    let mut text = if raw.is_empty() {
-        crate::prompts::runtime::IMAGE_ONLY_REQUEST.to_string()
-    } else {
-        raw.to_string()
-    };
-    if find_mention(ui, &text).is_some_and(|hit| mention_body(&text, hit.start, hit.end).is_empty())
-    {
-        text.push(' ');
-        text.push_str(crate::prompts::runtime::IMAGE_ONLY_REQUEST);
+    let mention_empty =
+        find_mention(ui, &raw).is_some_and(|hit| mention_body(&raw, hit.start, hit.end).is_empty());
+    let segments = super::outbound::ask_segments(&raw, mention_empty);
+    let payload = super::outbound::Payload::from_segments(segments.clone());
+    if let Err(receipt) = payload.check(&segments) {
+        super::outbound::reject(ui, &raw, &receipt);
+        return false;
     }
+    let text = payload.wire;
     let runner = match agent_route(ui, &text) {
         Some(AgentRoute::Bad(e)) => {
             ui.toast = e;
@@ -244,7 +243,7 @@ pub(super) fn submit_images(
     }
     history.push(text.clone());
     *hist_pos = None;
-    super::commands::track_chat(ui, &text, id, msg);
+    super::commands::track_chat(ui, &text, id, msg, segments, None);
     ui.input.clear();
     ui.images.clear();
     ui.cursor = 0;

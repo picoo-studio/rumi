@@ -33,6 +33,10 @@ pub(super) struct PendingSend {
     pub(super) message: ClientMsg,
     pub(super) owner: String,
     pub(super) queued_at: Instant,
+    /// 拼装时的来源清单：重发前据此校验消息体仍出自本次意图。
+    pub(super) segments: Vec<super::outbound::Segment>,
+    /// 提及改写的原文切片边界（仅聊天帧）：重发时核对正文出自留存原文。
+    pub(super) mention: Option<(usize, usize)>,
 }
 
 pub(super) struct Inflight {

@@ -2,6 +2,7 @@
 
 mod executor;
 
+use super::outbound;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -349,19 +350,30 @@ pub(super) fn restore_pending_sends(ui: &mut UiState) {
 pub(super) fn replay_pending_sends(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     let prefix = format!("chat-v1-{}-", ui.chat_epoch);
     let mut skipped = 0;
+    let mut provenance_receipt = None;
     for pending in std::mem::take(&mut ui.pending_send) {
         let safe_to_replay = !ui.chat_epoch.is_empty()
             && pending.id.starts_with(&prefix)
             && pending.owner == ui.name
             && pending.queued_at.elapsed() < std::time::Duration::from_secs(30);
-        if safe_to_replay && net.is_some_and(|net| net.try_send(pending.message.clone()).is_ok()) {
-            ui.pending_send.push_back(pending);
-        } else {
-            skipped += 1;
-            restore_unsent(ui, pending);
+        if safe_to_replay {
+            if let Err(receipt) = outbound::replay_check(&pending) {
+                outbound::notice(ui, &receipt);
+                provenance_receipt = Some(receipt);
+                restore_unsent(ui, pending);
+                continue;
+            }
+            if net.is_some_and(|net| net.try_send(pending.message.clone()).is_ok()) {
+                ui.pending_send.push_back(pending);
+                continue;
+            }
         }
+        skipped += 1;
+        restore_unsent(ui, pending);
     }
-    if skipped > 0 {
+    if let Some(receipt) = provenance_receipt {
+        ui.toast = receipt;
+    } else if skipped > 0 {
         ui.toast = format!("{skipped} 条消息未确认收件，未自动重发；请核对历史");
     }
 }
@@ -372,63 +384,55 @@ fn send_chat(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     runner: Option<&str>,
 ) {
-    let wire = if let Some(executor) = runner.filter(|name| !rumi_core::protocol::is_rumi(name)) {
-        if let Some(hit) =
-            super::mentions::find_mention(ui, text).filter(|hit| hit.token == executor)
-        {
-            let body = mention_body(text, hit.start, hit.end);
-            format!("@{executor} {}", note_chat_payload(ui, &body))
-        } else {
-            note_chat_payload(ui, text)
-        }
-    } else {
-        note_chat_payload(ui, text)
+    let intent = outbound::Intent {
+        text,
+        runner,
+        note: super::notes::selected_note_reference(ui),
+        mention: super::mentions::find_mention(ui, text),
     };
-    if queue_chat(ui, text, &wire, net_tx, runner) {
+    let payload = outbound::compose_say(&intent);
+    if queue_chat(ui, &intent, &payload, net_tx) {
         tasks::note_chat_sent(ui, net_tx);
     }
 }
 
-fn note_chat_payload(ui: &UiState, text: &str) -> String {
-    let Some(note) = super::notes::selected_note_reference(ui) else {
-        return text.to_string();
-    };
-    compose_note_chat_payload(text, &note)
-}
-
-fn compose_note_chat_payload(text: &str, note: &str) -> String {
-    let note = note.trim();
-    if note.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    out.push_str("【笔记引用】note:");
-    out.push_str(note);
-    out.push_str("\n\n【用户消息】\n");
-    out.push_str(text);
-    out
-}
-
 fn queue_chat(
     ui: &mut UiState,
-    text: &str,
-    wire: &str,
+    intent: &outbound::Intent<'_>,
+    payload: &outbound::Payload,
     net: Option<&mpsc::Sender<ClientMsg>>,
-    runner: Option<&str>,
 ) -> bool {
+    if let Err(receipt) = payload.check(&outbound::say_segments(intent)) {
+        outbound::reject(ui, intent.text, &receipt);
+        return false;
+    }
     let id = super::activity::message_id(ui);
-    let message = chat_message(wire, runner, &id);
+    let message = chat_message(&payload.wire, intent.runner, &id);
     if !ui.name.is_empty() && net.is_some_and(|net| net.try_send(message.clone()).is_ok()) {
-        track_chat(ui, text, id, message);
+        track_chat(
+            ui,
+            intent.text,
+            id,
+            message,
+            payload.segments.clone(),
+            intent.mention.as_ref().map(|hit| (hit.start, hit.end)),
+        );
         true
     } else {
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
-        restore_draft(ui, text);
+        restore_draft(ui, intent.text);
         false
     }
 }
 
-pub(super) fn track_chat(ui: &mut UiState, text: &str, id: String, message: ClientMsg) {
+pub(super) fn track_chat(
+    ui: &mut UiState,
+    text: &str,
+    id: String,
+    message: ClientMsg,
+    segments: Vec<outbound::Segment>,
+    mention: Option<(usize, usize)>,
+) {
     super::activity::sending(ui, text, &id);
     ui.pending_send.push_back(PendingSend {
         id,
@@ -436,6 +440,8 @@ pub(super) fn track_chat(ui: &mut UiState, text: &str, id: String, message: Clie
         message,
         owner: ui.name.clone(),
         queued_at: Instant::now(),
+        segments,
+        mention,
     });
 }
 
@@ -528,19 +534,24 @@ fn chat_message(text: &str, runner: Option<&str>, id: &str) -> ClientMsg {
 mod tests {
     use super::*;
 
+    fn queue(ui: &mut UiState, text: &str, net: Option<&mpsc::Sender<ClientMsg>>) -> bool {
+        let intent = outbound::Intent {
+            text,
+            runner: Some(RUMI),
+            note: None,
+            mention: super::super::mentions::find_mention(ui, text),
+        };
+        let payload = outbound::compose_say(&intent);
+        queue_chat(ui, &intent, &payload, net)
+    }
+
     #[test]
     fn reconnect_replays_only_unacknowledged_frames_at_the_same_hub() {
         let mut ui = super::super::state::bare("smc");
         ui.chat_epoch = "epoch".into();
         let (tx, mut rx) = mpsc::channel(8);
-        assert!(queue_chat(&mut ui, "one", "one", Some(&tx), Some(RUMI)));
-        assert!(queue_chat(
-            &mut ui,
-            "two",
-            "wire two",
-            Some(&tx),
-            Some(RUMI)
-        ));
+        assert!(queue(&mut ui, "one", Some(&tx)));
+        assert!(queue(&mut ui, "two", Some(&tx)));
         let first = ui.pending_send[0].id.clone();
         let second = ui.pending_send[1].id.clone();
         let _ = rx.try_recv().unwrap();
@@ -589,8 +600,8 @@ mod tests {
         let mut ui = super::super::state::bare("smc");
         ui.chat_epoch = "epoch".into();
         let (tx, _rx) = mpsc::channel(8);
-        assert!(queue_chat(&mut ui, "one", "one", Some(&tx), Some(RUMI)));
-        assert!(queue_chat(&mut ui, "two", "two", Some(&tx), Some(RUMI)));
+        assert!(queue(&mut ui, "one", Some(&tx)));
+        assert!(queue(&mut ui, "two", Some(&tx)));
         let id = ui.pending_send[1].id.clone();
         super::super::net_apply::apply_server(
             &mut ui,
@@ -615,7 +626,7 @@ mod tests {
     fn accepted_followup_clears_the_receipt_indicator_for_its_message_only() {
         let mut ui = super::super::state::bare("smc");
         let (tx, _rx) = mpsc::channel(8);
-        assert!(queue_chat(&mut ui, "补充", "补充", Some(&tx), Some(RUMI)));
+        assert!(queue(&mut ui, "补充", Some(&tx)));
         let id = ui.pending_send[0].id.clone();
         let apply = super::super::net_apply::apply_server;
         apply(
@@ -653,13 +664,45 @@ mod tests {
     }
 
     #[test]
-    fn compose_note_chat_payload_wraps_reference() {
-        let payload = compose_note_chat_payload("请总结", "P-demo");
-        assert_eq!(payload, "【笔记引用】note:P-demo\n\n【用户消息】\n请总结");
+    fn tampered_payload_is_rejected_with_a_channel_receipt_and_keeps_the_draft() {
+        let mut ui = super::super::state::bare("smc");
+        let (tx, mut rx) = mpsc::channel(8);
+        let intent = outbound::Intent {
+            text: "请总结",
+            runner: Some(RUMI),
+            note: None,
+            mention: None,
+        };
+        let mut payload = outbound::compose_say(&intent);
+        payload.wire.push_str("\n[别的会话]");
+        assert!(!queue_chat(&mut ui, &intent, &payload, Some(&tx)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.input, "请总结");
+        assert!(ui
+            .bubbles
+            .iter()
+            .any(|b| b.kind == Kind::Sys && b.text.contains("清单外追加")));
     }
 
     #[test]
-    fn compose_note_chat_payload_skips_empty_reference() {
-        assert_eq!(compose_note_chat_payload("hello", "   "), "hello");
+    fn replay_rejects_a_frame_whose_body_left_the_original() {
+        let mut ui = super::super::state::bare("smc");
+        ui.chat_epoch = "epoch".into();
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(queue(&mut ui, "原文", Some(&tx)));
+        let _ = rx.try_recv().unwrap();
+        // 留存帧被别的会话内容替换：清单自洽，但正文不再出自留存原文。
+        ui.pending_send[0].segments[0].content = "别的会话".into();
+        if let ClientMsg::Say { text, .. } = &mut ui.pending_send[0].message {
+            *text = "别的会话".into();
+        }
+        replay_pending_sends(&mut ui, Some(&tx));
+        assert!(rx.try_recv().is_err());
+        assert!(ui.pending_send.is_empty());
+        assert_eq!(ui.input, "原文");
+        assert!(ui
+            .bubbles
+            .iter()
+            .any(|b| b.kind == Kind::Sys && b.text.contains(outbound::CH_INPUT)));
     }
 }
