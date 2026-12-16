@@ -65,6 +65,10 @@ pub(super) struct State {
     pub(super) followup: Option<super::task_followup::Draft>,
     /// 卡上没有运行体时攒着的追问：静默窗口到了合一次带上输入重启。
     pub(super) restart: Option<super::task_followup::Restart>,
+    /// 详情按需拉回来的完整记录：已结束的卡在列表快照里只有摘要。
+    details: HashMap<String, Task>,
+    /// 已经按哪一版（updated_ms）请求过详情，免得每一帧都重发。
+    detail_requests: HashMap<String, u64>,
     detail_cache: Option<DetailLayoutCache>,
     detail_cache_hits: u64,
     detail_cache_full_builds: u64,
@@ -383,10 +387,56 @@ impl State {
 
     pub(super) fn selected_task(&self) -> Option<&Task> {
         let id = self.selected.as_deref()?;
-        self.records
+        let record = self
+            .records
             .iter()
             .chain(&self.bookings)
-            .find(|task| task.id == id)
+            .find(|task| task.id == id);
+        match (record, self.details.get(id)) {
+            (Some(task), Some(detail))
+                if task.steps.is_empty() && detail.updated_ms >= task.updated_ms =>
+            {
+                Some(detail)
+            }
+            _ => record,
+        }
+    }
+
+    /// 选中卡按需拉回来的详情（没有就是 None）。渲染侧要自己持有，别让它借用着 `ui`。
+    pub(super) fn selected_detail(&self) -> Option<Task> {
+        self.details.get(self.selected.as_deref()?).cloned()
+    }
+
+    pub(super) fn apply_detail(&mut self, task: Task) {
+        self.detail_requests.remove(&task.id);
+        self.details.insert(task.id.clone(), task);
+    }
+
+    /// 详情按需：列表快照对已结束的卡只带摘要，选中时补一次完整记录。
+    pub(super) fn request_detail(&mut self, net: &mpsc::Sender<ClientMsg>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(task) = self.records.iter().find(|task| task.id == id) else {
+            return;
+        };
+        let updated = task.updated_ms;
+        if !task.steps.is_empty() || self.detail_requests.get(&id) == Some(&updated) {
+            return;
+        }
+        if self
+            .details
+            .get(&id)
+            .is_some_and(|detail| detail.updated_ms >= updated)
+        {
+            return;
+        }
+        if net
+            .try_send(ClientMsg::TaskDetail { id: id.clone() })
+            .is_ok()
+        {
+            self.detail_requests.insert(id, updated);
+        }
     }
 
     pub fn sync_crons(&mut self, items: Vec<rumi_core::protocol::CronItem>) {
@@ -2336,10 +2386,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ListFocus::Tasks => {}
         }
     }
-    let Some(task) = records
+    let selected = records
         .iter()
         .find(|task| Some(&task.id) == ui.tasks.selected.as_ref())
-    else {
+        .copied();
+    let cached = ui.tasks.selected_detail();
+    let Some(task) = selected.map(|task| match &cached {
+        Some(detail) if task.steps.is_empty() && detail.updated_ms >= task.updated_ms => detail,
+        _ => task,
+    }) else {
         ui.tasks.detail = detail_column;
         ui.tasks.detail_max = 0;
         ui.tasks.goal_toggle = false;
@@ -4369,6 +4424,74 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(id: &str, status: &str, steps: Vec<TaskStep>) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "job_id": id, "scope": "room", "from": "alice", "runner": "mac/rumi",
+            "title": "标题", "status": status, "result": "", "updated_ms": 1,
+            "steps": steps
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn detail_request_fills_in_what_the_slim_snapshot_dropped() {
+        let mut state = State::default();
+        state.sync(vec![card("done-card", "done", Vec::new())]);
+        state.selected = Some("done-card".into());
+        assert_eq!(state.selected_task().unwrap().steps.len(), 0);
+
+        let mut full = card(
+            "done-card",
+            "done",
+            vec![TaskStep {
+                n: 1,
+                title: "第一步".into(),
+                ..Default::default()
+            }],
+        );
+        full.updated_ms = 2;
+        state.apply_detail(full);
+        assert_eq!(state.selected_task().unwrap().steps.len(), 1);
+
+        // 新快照比详情新时不拿旧详情顶替。
+        state.sync(vec![{
+            let mut newer = card("done-card", "done", Vec::new());
+            newer.updated_ms = 3;
+            newer
+        }]);
+        assert_eq!(state.selected_task().unwrap().steps.len(), 0);
+    }
+
+    #[test]
+    fn detail_is_requested_once_per_version() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut state = State::default();
+        state.sync(vec![card("done-card", "done", Vec::new())]);
+        state.selected = Some("done-card".into());
+
+        state.request_detail(&tx);
+        state.request_detail(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::TaskDetail { ref id }) if id == "done-card"
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // 没结案的卡详情本来就在快照里，不该再发请求。
+        state.sync(vec![card(
+            "running-card",
+            "inflight",
+            vec![TaskStep {
+                n: 1,
+                title: "跑着".into(),
+                ..Default::default()
+            }],
+        )]);
+        state.selected = Some("running-card".into());
+        state.request_detail(&tx);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn wrapped_task_title_stays_above_update_metadata() {

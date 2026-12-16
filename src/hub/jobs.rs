@@ -7,6 +7,9 @@
 const DISCONNECTED: &str = "断线取消";
 const MAX_SESSION_UPDATES: usize = 2;
 const SESSION_UPDATE_GAP: std::time::Duration = std::time::Duration::from_secs(12);
+/// 整表任务快照的最小推送间隔。快照即便瘦身过也有几百 KB，逐条进度都推一次会把
+/// 广域上行占满，对话只能排在后面。期间只保留最新一份，最终态必发。
+const TASK_SNAPSHOT_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 /// 终态回报里的失败摘要限长：一行看完，不把执行日志搬进聊天历史。
 const REPORT_REASON_CHARS: usize = 80;
 /// 判死租约。心跳通道没有发送方，活性只能靠进度行与受理时间，所以按同一个租约判。
@@ -103,6 +106,9 @@ impl TaskPublication {
             crate::ledger::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
             apply_missing_assignee(&self.data, task, &mut archived);
         }
+        if self.packed {
+            slim_ended_detail(&mut tasks);
+        }
         let pool = Some(self.pool.clone());
         if self.packed {
             if let Some(payload) = rumi_core::protocol::pack_tasks(&tasks, &pool)? {
@@ -114,6 +120,24 @@ impl TaskPublication {
 }
 
 type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
+
+/// 已结案的卡：列表里只要摘要，详情按需再拉。
+fn ended_status(status: &str) -> bool {
+    matches!(status, "done" | "cancelled" | "failed" | "not_executed")
+}
+
+/// 压缩订阅的是新客户端：列表快照只带摘要。结案卡的详情字段（`steps` 一项就占历史卡的
+/// 七成体积）不跟着每条进度重发，打开详情时再按需取 [`ClientMsg::TaskDetail`]。
+fn slim_ended_detail(tasks: &mut [rumi_core::protocol::Task]) {
+    for task in tasks.iter_mut().filter(|task| ended_status(&task.status)) {
+        task.steps = Vec::new();
+        task.goal.clear();
+        task.scope_note.clear();
+        task.no_go.clear();
+        task.acceptance.clear();
+        task.acceptance_result.clear();
+    }
+}
 
 fn queued_waiting_from_status(status: &str) -> Option<String> {
     let marker = "（排队中：";
@@ -202,15 +226,24 @@ fn queue_task_publication(snapshot: TaskPublication) {
         loop {
             let snapshot = { slot.lock().unwrap().take() };
             if let Some(snapshot) = snapshot {
-                if let Err(error) = tokio::task::spawn_blocking(move || match snapshot.message() {
-                    Ok(message) => {
-                        deliver(&snapshot.out, &message);
+                let sent = tokio::task::spawn_blocking(move || match snapshot.message() {
+                    Ok(message) => match deliver_if_changed(&snapshot.out, &message) {
+                        Ok(sent) => sent,
+                        Err(error) => {
+                            crate::log_err_here(&format!("任务列表发布失败：{error}"));
+                            false
+                        }
+                    },
+                    Err(error) => {
+                        crate::log_err_here(&format!("任务列表编码失败：{error}"));
+                        false
                     }
-                    Err(error) => crate::log_err_here(&format!("任务列表编码失败：{error}")),
                 })
                 .await
-                {
-                    crate::log_err_here(&format!("任务列表发布失败：{error}"));
+                .unwrap_or(false);
+                // 没变化的那份不占带宽，也就不必等；真发出去一份再按间隔歇。
+                if sent {
+                    tokio::time::sleep(TASK_SNAPSHOT_GAP).await;
                 }
             }
             let entries = pending.lock().unwrap();
@@ -1720,6 +1753,21 @@ impl Inner {
         // 普通对话进行中也列在 tasks 里，结束时要撤下，所以每次都推。
         self.publish_tasks();
         record
+    }
+
+    /// 详情按需：列表快照对已结束的卡只带摘要，打开时补一次完整记录。
+    pub(super) fn send_task_detail(&mut self, name: &str, id: &str) {
+        let person = self.person_of(name);
+        let rows = crate::ledger::query(
+            &self.data,
+            &crate::ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if let Some(task) = crate::ledger::task::view_one(&self.data, &rows, &person, id) {
+            self.send_to(name, &ServerMsg::TaskDetail { task });
+        }
     }
 
     /// 最近删除只回给点开这一档的客户端：软删卡上百条，进常规快照会把推送撑大一个量级。
@@ -5202,6 +5250,33 @@ fn unsettled_card_report(record: &crate::ledger::task::TaskRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_snapshot_keeps_detail_only_for_open_cards() {
+        let task = |id: &str, status: &str| -> rumi_core::protocol::Task {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "job_id": id, "scope": "room", "from": "alice", "runner": "mac/rumi",
+                "title": "标题", "status": status, "result": "", "updated_ms": 1,
+                "goal": "目标全文", "scope_note": "范围", "no_go": ["不要动线上"],
+                "acceptance": ["构建通过"],
+                "steps": [{"n": 1, "title": "第一步"}]
+            }))
+            .unwrap()
+        };
+        let mut tasks = vec![
+            task("done-card", "done"),
+            task("cancelled-card", "cancelled"),
+            task("running-card", "inflight"),
+        ];
+        slim_ended_detail(&mut tasks);
+
+        for ended in &tasks[..2] {
+            assert!(ended.steps.is_empty(), "{} 不该带 steps", ended.id);
+            assert!(ended.goal.is_empty() && ended.acceptance.is_empty());
+        }
+        assert_eq!(tasks[2].steps.len(), 1);
+        assert_eq!(tasks[2].goal, "目标全文");
+    }
 
     #[test]
     fn startup_pauses_live_rows_for_visible_cards_only() {

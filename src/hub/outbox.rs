@@ -8,16 +8,23 @@ pub(super) struct Outbox {
     wake: Arc<Notify>,
 }
 
+/// 整表任务快照的队列槽：同一客户端只留最新一份。
+const SNAPSHOT_SLOT: &str = "tasks";
+
 pub(super) struct OutInner {
     pub(super) q: VecDeque<OutItem>,
     dead: Option<String>,
     closed: bool,
+    /// 最近一次发出（或排队）的整表快照指纹，同内容不再重发。
+    snapshot: Option<u64>,
 }
 
 pub(super) struct OutItem {
     pub(super) frame: Bytes,
     pub(super) job: Option<String>,
     pub(super) droppable: bool,
+    /// 整表快照这类大帧：排在对话与进度之后写出。
+    bulk: bool,
     slot: Option<&'static str>,
 }
 
@@ -28,6 +35,7 @@ impl Outbox {
                 q: VecDeque::new(),
                 dead: None,
                 closed: false,
+                snapshot: None,
             })),
             wake: Arc::new(Notify::new()),
         }
@@ -37,19 +45,29 @@ impl Outbox {
     /// by dropping the oldest. Sys/Msg/Ok/Err/Presence/Job/终态 are not droppable
     /// and are never a reason to drop the peer. Presence and DevicePing keep
     /// only the latest queued frame (`slot`) and do not consume `PROG_KEEP`.
+    /// The task snapshot keeps only the newest queued one and is skipped when it
+    /// repeats the last sent one. `Ok(false)` means nothing was queued.
     pub(super) fn push(
         &self,
         frame: Bytes,
         job: Option<String>,
         droppable: bool,
         slot: Option<&'static str>,
-    ) -> Result<(), String> {
+        bulk: bool,
+    ) -> Result<bool, String> {
         let mut g = self.inner.lock().unwrap();
         if let Some(why) = &g.dead {
             return Err(why.clone());
         }
         if g.closed {
             return Err("连接已关".into());
+        }
+        if slot == Some(SNAPSHOT_SLOT) {
+            let digest = digest_of(&frame);
+            if g.snapshot == Some(digest) {
+                return Ok(false);
+            }
+            g.snapshot = Some(digest);
         }
         if let Some(slot) = slot {
             g.q.retain(|item| item.slot != Some(slot));
@@ -70,6 +88,7 @@ impl Outbox {
             frame,
             job,
             droppable,
+            bulk,
             slot,
         });
         while g.q.iter().filter(|item| item.droppable).count() > OUT_SOFT {
@@ -80,7 +99,7 @@ impl Outbox {
         }
         drop(g);
         self.wake.notify_one();
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn close(&self) {
@@ -102,6 +121,11 @@ impl Outbox {
         loop {
             {
                 let mut g = self.inner.lock().unwrap();
+                if let Some(index) = g.q.iter().position(|item| !item.bulk) {
+                    if let Some(item) = g.q.remove(index) {
+                        return Some(item.frame);
+                    }
+                }
                 if let Some(item) = g.q.pop_front() {
                     return Some(item.frame);
                 }
@@ -150,21 +174,32 @@ pub(super) fn write_transient(e: &std::io::Error) -> bool {
     )
 }
 
-pub(super) fn classify(msg: &ServerMsg) -> (Option<String>, bool, Option<&'static str>) {
+pub(super) fn classify(msg: &ServerMsg) -> (Option<String>, bool, Option<&'static str>, bool) {
     match msg {
         ServerMsg::Prog {
             phase: Phase::Note | Phase::Pulse,
             ..
-        } => (None, true, None),
+        } => (None, true, None, false),
         ServerMsg::Prog {
             phase: Phase::Thinking | Phase::Streaming | Phase::Replace,
             job_id,
             ..
-        } => (Some(job_id.clone()), true, None),
-        ServerMsg::Presence { .. } => (None, false, Some("presence")),
-        ServerMsg::DevicePing { .. } => (None, true, Some("ping")),
-        _ => (None, false, None),
+        } => (Some(job_id.clone()), true, None, false),
+        ServerMsg::Presence { .. } => (None, false, Some("presence"), false),
+        ServerMsg::DevicePing { .. } => (None, true, Some("ping"), false),
+        // 整表快照按 KB 计，走广域链路要写好几秒：只留最新一份，且让对话先走。
+        ServerMsg::Tasks { .. } | ServerMsg::TasksPacked { .. } => {
+            (None, false, Some(SNAPSHOT_SLOT), true)
+        }
+        _ => (None, false, None, false),
     }
+}
+
+fn digest_of(frame: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    frame.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn delivery_frame(msg: &ServerMsg) -> std::io::Result<(Bytes, Option<String>)> {
@@ -211,21 +246,91 @@ fn delivery_frame(msg: &ServerMsg) -> std::io::Result<(Bytes, Option<String>)> {
 fn delivery_notice(out: &Outbox, message: String) -> Option<String> {
     crate::log_err_here(&message);
     match frame_of(&ServerMsg::Err { message }) {
-        Ok(frame) => out.push(frame, None, false, None).err(),
+        Ok(frame) => out.push(frame, None, false, None, false).err(),
         Err(error) => Some(format!("发送错误通知失败：{error}")),
     }
 }
 
 pub(super) fn deliver(out: &Outbox, msg: &ServerMsg) -> Option<String> {
+    deliver_if_changed(out, msg).err()
+}
+
+/// 同 [`deliver`]，另外回答「这次是否真的排进了队列」：整表快照与上一份相同时回 `Ok(false)`，
+/// 发布侧据此不再为没变化的快照等待。
+pub(super) fn deliver_if_changed(out: &Outbox, msg: &ServerMsg) -> Result<bool, String> {
     let (frame, notice) = match delivery_frame(msg) {
         Ok(framed) => framed,
-        Err(error) => return delivery_notice(out, format!("发送载荷被拒绝：{error}")),
+        Err(error) => {
+            let error = format!("发送载荷被拒绝：{error}");
+            if let Some(failed) = delivery_notice(out, error.clone()) {
+                return Err(failed);
+            }
+            return Err(error);
+        }
     };
     if let Some(notice) = notice {
         if let Some(error) = delivery_notice(out, notice) {
-            return Some(error);
+            return Err(error);
         }
     }
-    let (job, droppable, slot) = classify(msg);
-    out.push(frame, job, droppable, slot).err()
+    let (job, droppable, slot, bulk) = classify(msg);
+    out.push(frame, job, droppable, slot, bulk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(text: &str) -> Bytes {
+        Bytes::from(text.as_bytes().to_vec())
+    }
+
+    fn snapshot(text: &str) -> Bytes {
+        frame(text)
+    }
+
+    #[tokio::test]
+    async fn chat_frames_leave_before_queued_snapshots() {
+        let out = Outbox::new();
+        out.push(snapshot("snapshot"), None, false, Some(SNAPSHOT_SLOT), true)
+            .unwrap();
+        out.push(frame("chat"), None, false, None, false).unwrap();
+        out.close();
+        assert_eq!(out.next_frame().await.as_deref(), Some(&b"chat"[..]));
+        assert_eq!(out.next_frame().await.as_deref(), Some(&b"snapshot"[..]));
+        assert!(out.next_frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_snapshot_waits_in_the_queue() {
+        let out = Outbox::new();
+        out.push(snapshot("old"), None, false, Some(SNAPSHOT_SLOT), true)
+            .unwrap();
+        out.push(snapshot("new"), None, false, Some(SNAPSHOT_SLOT), true)
+            .unwrap();
+        out.close();
+        assert_eq!(out.next_frame().await.as_deref(), Some(&b"new"[..]));
+        assert!(out.next_frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_snapshot_is_not_queued_again() {
+        let out = Outbox::new();
+        let first = out.push(snapshot("same"), None, false, Some(SNAPSHOT_SLOT), true);
+        let again = out.push(snapshot("same"), None, false, Some(SNAPSHOT_SLOT), true);
+        assert!(first.unwrap());
+        assert!(!again.unwrap());
+        out.close();
+        assert_eq!(out.next_frame().await.as_deref(), Some(&b"same"[..]));
+        assert!(out.next_frame().await.is_none());
+    }
+
+    #[test]
+    fn task_snapshots_are_bulk_and_coalesce() {
+        let msg = ServerMsg::Tasks {
+            tasks: Vec::new(),
+            pool: None,
+        };
+        assert_eq!(classify(&msg), (None, false, Some(SNAPSHOT_SLOT), true));
+    }
 }

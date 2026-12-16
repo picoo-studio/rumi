@@ -382,6 +382,10 @@ pub enum ClientMsg {
     },
     Tasks,
     TasksPacked,
+    /// 单张卡的完整记录。列表快照对已结束的卡只带摘要，打开详情时再取一次。
+    TaskDetail {
+        id: String,
+    },
     RoomResult {
         id: String,
         offset: u64,
@@ -894,6 +898,10 @@ pub enum ServerMsg {
     },
     TasksPacked {
         payload: String,
+    },
+    /// [`ClientMsg::TaskDetail`] 的应答：完整记录（含 steps、goal、验收）。
+    TaskDetail {
+        task: Task,
     },
     /// 笔记工具回执：按请求 id 对齐。
     NoteResult {

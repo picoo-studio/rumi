@@ -170,6 +170,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             Err(error) => ui.toast = format!("任务快照解压失败：{error}"),
         },
         ServerMsg::DeletedTasks { tasks } => ui.tasks.set_deleted(tasks),
+        ServerMsg::TaskDetail { task } => ui.tasks.apply_detail(task),
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
         }
