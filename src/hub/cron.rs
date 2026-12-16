@@ -136,7 +136,8 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
     (decision, next)
 }
 
-/// 任务终态 → 运行状态；未结束返回 None。手动终止（cancelled / 已删）记 Stopped，不计失败。
+/// 任务终态 → 运行状态；未结束返回 None。手动终止（cancelled / 已删）与
+/// 暂停待人工核对（paused）记 Stopped：不计失败，运行记录收口，不挡下一轮。
 pub(super) fn run_status(rec: &crate::ledger::task::TaskRecord) -> Option<RunStatus> {
     if rec.deleted {
         return Some(RunStatus::Stopped);
@@ -144,7 +145,7 @@ pub(super) fn run_status(rec: &crate::ledger::task::TaskRecord) -> Option<RunSta
     match rec.status {
         TaskStatus::Done => Some(RunStatus::Ok),
         TaskStatus::Failed => Some(RunStatus::Failed),
-        TaskStatus::Cancelled => Some(RunStatus::Stopped),
+        TaskStatus::Cancelled | TaskStatus::Paused => Some(RunStatus::Stopped),
         TaskStatus::NotExecuted => Some(RunStatus::Skipped),
         _ => None,
     }
