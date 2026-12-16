@@ -94,16 +94,37 @@ impl Policy {
     }
 
     /// 会话 MCP 的服务器门：服务器名必须被字面点名，工具段可以是 `*` 通配
-    /// （`mcp/aide/**`、`mcp/aide/read_*`）。`mcp`、`mcp/*` 这类没点名服务器的条目不开门。
+    /// （`mcp/aide/**`、`mcp/aide/read_*`）。服务器段也可以用非空字面前缀加 `*`
+    /// 点名（`mcp/mind_**` 放行 `mind_<任意后缀>`，工具段规则不变、可省略）。
+    /// `mcp`、`mcp/*`、`mcp/**` 这类没点名服务器的条目不开门。
     pub(crate) fn explicitly_allows_mcp_server(&self, server: &str) -> bool {
         let Self::AllowList { patterns } = self else {
             return false;
         };
-        let namespace = normalize(&format!("mcp/{server}/"));
+        let server = normalize(server);
+        let namespace = format!("mcp/{server}/");
         patterns.iter().any(|pattern| {
-            normalize(pattern)
+            let pattern = normalize(pattern);
+            if pattern
                 .strip_prefix(&namespace)
                 .is_some_and(|tool| !tool.is_empty() && !tool.contains('/'))
+            {
+                return true;
+            }
+            let Some(rest) = pattern.strip_prefix("mcp/") else {
+                return false;
+            };
+            let (server_pattern, tool) = match rest.split_once('/') {
+                Some((server_pattern, tool)) => (server_pattern, Some(tool)),
+                None => (rest, None),
+            };
+            let Some(prefix) = server_pattern.strip_suffix('*') else {
+                return false;
+            };
+            let prefix = prefix.trim_end_matches('*');
+            !prefix.is_empty()
+                && server.starts_with(prefix)
+                && tool.map_or(true, |tool| !tool.is_empty() && !tool.contains('/'))
         })
     }
 
@@ -1102,6 +1123,41 @@ mod tests {
             message: "写坏了".into()
         }
         .allows_mcp_tool("aide", "read_doc"));
+    }
+
+    #[test]
+    fn session_mcp_server_prefix_wildcard_admits_matching_servers() {
+        let server = "mind_7e561e46-6470-4744-b425-cfc165da49cd";
+        let session =
+            resolve_lane_policy(&json!({"session":{"allow":["mcp/mind_**"]}}), Lane::Session);
+        assert!(session.explicitly_allows_mcp_server(server));
+        assert!(session.may_allow_mcp_server(server));
+        assert!(session.allows_mcp_tool(server, "search_knowledge"));
+        // 透出与执行期判定共用同一份名单。
+        assert!(session.allow(&format!("mcp/{server}/search_knowledge")));
+        for other in ["mind", "aide", "other_7e561e46"] {
+            assert!(!session.explicitly_allows_mcp_server(other), "{other}");
+            assert!(!session.allows_mcp_tool(other, "search_knowledge"), "{other}");
+        }
+
+        // 前缀通配加通配工具段：工具段规则保持不变。
+        let session = resolve_lane_policy(
+            &json!({"session":{"allow":[" mcp/MIND_*/read_* "]}}),
+            Lane::Session,
+        );
+        assert!(session.explicitly_allows_mcp_server(server));
+        assert!(session.may_allow_mcp_server(server));
+        assert!(session.allows_mcp_tool(server, "read_doc"));
+        assert!(!session.allows_mcp_tool(server, "write_doc"));
+        assert!(!session.explicitly_allows_mcp_server("mind"));
+
+        // 空前缀（未点名服务器）仍不开门，前缀通配不豁免这条边界。
+        for entry in ["mcp", "mcp/*", "mcp/**"] {
+            let session =
+                resolve_lane_policy(&json!({"session":{"allow":[entry]}}), Lane::Session);
+            assert!(!session.explicitly_allows_mcp_server(server), "{entry}");
+            assert!(!session.allows_mcp_tool(server, "search_knowledge"), "{entry}");
+        }
     }
 
     #[test]
