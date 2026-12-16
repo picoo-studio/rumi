@@ -403,6 +403,9 @@ pub struct TaskRecord {
     pub(crate) last_reassign: Option<ReassignReceipt>,
     pub execution_device: String,
     pub priority: i32,
+    /// 旧自由整数优先级的原值。迁移到合法档位后留底备查，不再静默塌成 P0。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_priority: Option<i32>,
     pub resources: Vec<String>,
     pub depends_on: Vec<String>,
     pub result: String,
@@ -469,10 +472,14 @@ pub struct TaskRecord {
     pub jobs: Vec<String>,
     /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
     pub pause_req: bool,
-    /// 用户删除了：tasks 页 / 列表不再显示。
+    /// 用户删除了：tasks 页 / 列表不再显示。只决定可见性，与归档/收口正交。
     pub deleted: bool,
-    /// 归档清理后指向归档目录；空 = 未归档。
+    /// 归档清理后指向归档目录；空 = 记录仍在原处。只存路径，不再塞自动收口标记。
     pub archived: String,
+    /// 自动收口（完成且没活干 / 已取消）：记录仍在原处，只是不用再跟。
+    /// 旧数据塞在 `archived` 里的 auto/* 标记由 [`migrate_legacy`] 搬到这里。
+    #[serde(default)]
+    pub auto_closed: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
 }
@@ -812,26 +819,36 @@ pub fn archive_confirmation(rec: &mut TaskRecord) {
     }
 }
 
-/// 自动收口写进 `archived` 的标记：完成且确实没活干，不再等人 stop + 软删。
+/// 旧自动收口标记：完成且确实没活干。历史上塞在 `archived` 里，现在仅用于
+/// [`migrate_legacy`] 识别存量卡并搬进独立的 `auto_closed` 布尔；新代码不再写它。
 ///
 /// 与 [`archive_clean`](ledger::archive_clean) 写的归档目录路径区分：那种值代表
 /// 文件已搬走，这个标记只代表「不用再跟」，记录与日志仍在原处，按 id 照常可读。
 pub const AUTO_ARCHIVED: &str = "auto/done";
 
-/// 已取消的卡同样没活干：取消即「不再做」，不需要等人 stop + 软删后再收。
-///
-/// 与 [`AUTO_ARCHIVED`] 分开取值只为看清标记从哪条路径来；两者都算自动收口。
+/// 旧自动收口标记：已取消的卡同样没活干。同 [`AUTO_ARCHIVED`]，仅供迁移识别。
 pub const AUTO_CANCELLED: &str = "auto/cancelled";
 
+/// `archived` 是否仍是旧自动收口标记（而非归档目录路径）。
+fn is_auto_marker(archived: &str) -> bool {
+    archived == AUTO_ARCHIVED || archived == AUTO_CANCELLED
+}
+
 impl TaskRecord {
-    /// 自动收口：记录还在原处。
-    pub fn auto_archived(&self) -> bool {
-        self.archived == AUTO_ARCHIVED || self.archived == AUTO_CANCELLED
+    /// 自动收口：记录还在原处，只是不用再跟。兼容尚未迁移的旧标记。
+    pub fn auto_closed(&self) -> bool {
+        self.auto_closed || is_auto_marker(&self.archived)
     }
 
-    /// 文件已搬进归档目录。
+    /// 文件已搬进归档目录（`archived` 现在只存路径）。
     pub fn archive_moved(&self) -> bool {
-        !self.archived.is_empty() && !self.auto_archived()
+        !self.archived.is_empty() && !is_auto_marker(&self.archived)
+    }
+
+    /// 已收口（自动收口或归档搬走）：不再跟进、不上待验收板、不发收口通知。
+    /// 统一替代旧代码里散落的 `archived.is_empty()` 判断。
+    pub fn closed_off(&self) -> bool {
+        self.auto_closed() || self.archive_moved()
     }
 }
 
@@ -849,32 +866,70 @@ fn done_no_work_left(rec: &TaskRecord) -> bool {
         && completion_gate_error(rec).is_none()
 }
 
-/// 该写哪个收口标记；`None` 表示还有活要跟，不收口。
+/// 是否该自动收口：完成且确实没活干，或已取消。
 ///
 /// 取消的卡不看步骤与验收：剩下的步骤永远不会做，没验收完的事项也不会再有结论。
 /// failed / blocked 仍要人看，一律不收口。
-fn archive_marker_for(rec: &TaskRecord) -> Option<&'static str> {
+fn should_auto_close(rec: &TaskRecord) -> bool {
     match rec.status {
-        TaskStatus::Done if done_no_work_left(rec) => Some(AUTO_ARCHIVED),
-        TaskStatus::Cancelled => Some(AUTO_CANCELLED),
-        _ => None,
+        TaskStatus::Done => done_no_work_left(rec),
+        TaskStatus::Cancelled => true,
+        _ => false,
     }
 }
 
-/// 保存路径上按完成情况收口：满足条件写标记，条件消失（续跑、追加要求、换终态）就撤标记。
+/// 保存路径上按完成情况收口：满足条件置 `auto_closed`，条件消失（续跑、追加要求、换终态）就撤。
 ///
-/// 只碰自己写的标记；已删除的卡、archive_clean 写的归档路径一律不动。
+/// 只碰自动收口布尔；已删除的卡、archive_clean 写的归档路径一律不动。
 /// 存量卡不批量迁移：下一次保存自然收口。
 pub(super) fn sync_auto_archive(rec: &mut TaskRecord) {
     if rec.deleted || rec.archive_moved() {
         return;
     }
-    if let Some(marker) = archive_marker_for(rec) {
-        if rec.archived.is_empty() {
-            rec.archived = marker.into();
-        }
-    } else if rec.auto_archived() {
+    rec.auto_closed = should_auto_close(rec);
+}
+
+/// 上一轮字段清理 retired 的只写内核键：读盘/落盘时清掉，不再随保存原样保留。
+/// 执行器注入的业务键（aide_sessions、workflow_id、iteration、aide_execution_session 等）
+/// 不在此列——内核不固化也不删除执行器业务字段，一律原样保留。
+const RETIRED_KERNEL_FIELDS: [&str; 4] = [
+    "queue_seq",
+    "empty_continue_streak",
+    "technical_continue_streak",
+    "technical_continue_error",
+];
+
+/// 旧自由整数 `priority` 是否已经「不再排期」：已删除、已收口/归档搬走，或执行已终态。
+///
+/// 只有这种卡才做归一：调度器按原始整数值排序，活跃卡（planned/queued/running/paused）
+/// 的自由整数仍是有意义的排队权重，改写会动到真实调度顺序。
+fn priority_at_rest(rec: &TaskRecord) -> bool {
+    rec.deleted || rec.closed_off() || rec.status.is_execution_terminal()
+}
+
+/// 读盘/落盘边界的一次性收口迁移（幂等）。存量卡不批量改写，下一次读写自然收口：
+///
+/// 1. `archived` 里的自动收口标记（auto/done、auto/cancelled）搬进独立的 `auto_closed`
+///    布尔，`archived` 从此只存归档目录路径。`deleted` 与终态一律不动，可见状态不变。
+/// 2. 已不再排期的卡（[`priority_at_rest`]）若 `priority` 是不在 {0,1,2} 且非
+///    [`AUTO_PRIORITY`] 哨兵的旧自由整数，显式归一到 P1，原值存 `legacy_priority` 备查，
+///    不再静默塌成 P0。活跃卡的自由整数照旧保留，调度顺序不受影响。
+/// 3. 清掉 [`RETIRED_KERNEL_FIELDS`] 这 4 个只写内核键。
+pub(crate) fn migrate_legacy(rec: &mut TaskRecord) {
+    if is_auto_marker(&rec.archived) {
+        rec.auto_closed = true;
         rec.archived.clear();
+    }
+    if priority_at_rest(rec)
+        && rec.priority != AUTO_PRIORITY
+        && !matches!(rec.priority, 0 | 1 | 2)
+    {
+        // 幂等：已归一过的卡 priority 已合法，不会再进来覆盖原值。
+        rec.legacy_priority.get_or_insert(rec.priority);
+        rec.priority = PriorityTier::P1.scheduler_value();
+    }
+    for key in RETIRED_KERNEL_FIELDS {
+        rec.historical_fields.remove(key);
     }
 }
 

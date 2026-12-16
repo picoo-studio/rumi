@@ -438,7 +438,7 @@ fn current_receipt_review(
     use crate::ledger::task::{self, TaskStatus};
     task::load(data, &review.task_id).filter(|record| {
         !record.deleted
-            && record.archived.is_empty()
+            && !record.closed_off()
             && record.status == TaskStatus::Paused
             && record.confirmation.is_none()
             && record.awaiting_receipt_review()

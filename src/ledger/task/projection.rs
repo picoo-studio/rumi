@@ -65,7 +65,7 @@ pub(crate) fn project_list(data: &Path, mut records: Vec<TaskRecord>) -> Vec<Tas
 pub fn list_open(data: &Path) -> Vec<TaskRecord> {
     let records: Vec<TaskRecord> = snapshots(data)
         .into_iter()
-        .filter(|record| record.archived.is_empty() && !record.status.is_closed())
+        .filter(|record| !record.closed_off() && !record.status.is_closed())
         .collect();
     project_list(data, records)
 }

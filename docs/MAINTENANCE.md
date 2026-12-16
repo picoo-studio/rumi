@@ -11,8 +11,8 @@
 | `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | **无上限增长**，一个超长输出一个 `.txt` | 可删（日志里仍留头尾摘要） |
 | `log/chat` | `src/agent/archive.rs` 的 `append_chat`、`read_room_chat_tail`（一行一条） | 追加；**有自动轮转**：超 10 MiB 截断只留尾部（`src/hub/prune.rs` 的 `truncate_chat`） | 需保留（房间回放数据源） |
 | `log/room-results/` | 房间长回复全文，聊天预览引用 ID | 独立于 `log/chat`，不随该日志轮转；按 ID 分页读取 | 备份聊天时一并保留 |
-| `log/jobs` | `archive.rs:296-390`（TSV 一行一次状态变化） | 追加；**有自动轮转**：每日 `prune_jobs` 只留活跃任务行（`prune.rs:296-326`） | 需保留（派发留档） |
-| `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；**有自动轮转**：每日清非活跃卡的 `.log`／`.event` 等，`<id>.json` 快照保留（`prune.rs:329-395`） | 需保留（任务卡本体） |
+| `log/jobs` | `archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收（`prune.rs` 的 `prune_jobs`、`ledger::task::retention_ids`） | 需保留（派发留档与执行历史） |
+| `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；每日清**已归档搬走**卡的 `.log`／`.event` 等，快照仍在原处（含软删除、自动收口）的卡产物保留，`<id>.json` 快照保留（`prune.rs` 的 `cleanup_task_artifacts`） | 需保留（任务卡本体） |
 | `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
 | `log/plan/` | `src/ledger/plan.rs` | **无上限增长**，一 job 一文件 | 可删，但丢步骤进度 |
 | `log/queue.json` | `src/hub/scheduler.rs:471-489`（tmp+rename） | 有界 | 需保留（队列快照） |
@@ -41,7 +41,24 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 `src/prompts/` 按三层划界。**协议**：决策 JSON 结构与机器标记——房间点名的 `read/write/reply/task` 决定、独立验收的 JSON 数组（`text/result/receipt_id/evidence`）、`not_executed`、`task_statuses`、`RUMI_COMMIT`、cron 巡检 `REPORT`（`checked/no_change/progress/blocked`）、联想 `MULL_LINK`；这些冻结，改动须跑全工作区测试并保持解析兼容。**内核策略与口径**：工程交办路由判据、进程证据口径、会话追问、会话进展播报、工具装载/拒绝反馈、验收修复指令、回复口径（`presentation::REPLY_STYLE`）；由内核固定持有，是 Hub 的路由与验收职责，不随执行器调优。**数据**：执行器 `duty/usage/actions`、`link_rules`、`session_options`、`agent-models.json`、联想模板与词条、规则笔记、cron 卡内容；运行期可调，改进执行器只改这一层，不改 Rust。duty 是参考数据不是指令，不把内核路由策略搬进 duty。
 
-带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 仍保留执行历史，并为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
+带派单批次 ID 的任务以 `log/task/<id>.json` 为状态权威；看板读取该快照，不用 `log/jobs` 的旧批次回执反推终态。`log/jobs` 的身份是**执行历史**（不是活跃索引）：只要卡片快照仍在原处，它的 job 行就保留，软删除与自动收口都不触发回收；唯一的自动回收路径是归档清理把文件搬走并校验摘录（`archive_moved`）。它同时为未带批次 ID 的旧卡提供兼容投影。`log/queue.json` 只恢复待执行请求，恢复时核对其批次是否仍匹配卡片；它不是第二份任务状态。
+
+### 卡片可见性、收口与归档语义（定案）
+
+三个字段各管一件事，不再混用：
+
+- `deleted`（布尔）＝**可见性**。用户软删除后列表/看板不再显示，与是否收口、是否归档正交。
+- `auto_closed`（布尔）＝**自动收口**。完成且确实没活干，或已取消；记录仍在原处，只是不用再跟。取代历史上塞进 `archived` 的 `auto/done`、`auto/cancelled` 标记。
+- `archived`（字符串）＝**归档目录路径**。空＝记录仍在原处；非空＝`archive_clean` 已把文件搬走并校验摘录。不再承载任何收口标记。
+
+判断「已收口、不再跟进」统一用 `TaskRecord::closed_off()`（＝`auto_closed() || archive_moved()`），替代旧代码散落的 `archived.is_empty()`。
+
+**旧数据迁移**（`ledger::task::migrate_legacy`，在读盘 `load_disk`/`cron_input` 与落盘 `save_snapshot` 边界幂等执行，存量卡不批量改写，下一次读写自然收口）：`archived` 里的 `auto/done`、`auto/cancelled` 搬进 `auto_closed=true` 并清空 `archived`。`deleted` 与终态一律不动，**不静默改变任何既有卡的可见状态**；收口判定（`closed_off`）对迁移前后的卡给出相同结果。
+
+### 旧数值优先级与历史遗留字段
+
+- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 `docs/LEDGER-IDENTITY-20261217.md`。
+- **`historical_fields`**：上一轮字段清理 retired 的 4 个只写内核键 `queue_seq`、`empty_continue_streak`、`technical_continue_streak`、`technical_continue_error` 由 `migrate_legacy` 清除，不再随保存原样保留。执行器注入的业务键（`aide_sessions`、`workflow_id`、`iteration`、`aide_execution_session` 等）**保留**：内核不固化也不删除执行器业务字段（见「执行器外部注入」原则）。
 
 ### 恢复副本
 

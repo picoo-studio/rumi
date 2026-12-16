@@ -135,7 +135,7 @@ enum EventKind {
 
 impl Event {
     fn confirmation(rec: &TaskRecord) -> Option<Self> {
-        if rec.deleted || !rec.archived.is_empty() {
+        if rec.deleted || rec.closed_off() {
             return None;
         }
         let confirmation = crate::ledger::control::pending_confirmation(rec)?;
@@ -173,7 +173,7 @@ impl Event {
             return None;
         }
         match rec.status {
-            TaskStatus::Done if rec.auto_archived() => {}
+            TaskStatus::Done if rec.auto_closed() => {}
             TaskStatus::Paused if crate::ledger::control::pending_confirmation(rec).is_some() => {
                 return None;
             }
@@ -862,7 +862,7 @@ mod tests {
             step: 0,
         }];
         task::save(&data, &record).unwrap();
-        assert!(task::load(&data, &record.id).unwrap().auto_archived());
+        assert!(task::load(&data, &record.id).unwrap().auto_closed());
         service.shutdown().await;
         let mut service = start(data.clone(), None).unwrap();
 

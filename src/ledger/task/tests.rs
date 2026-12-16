@@ -44,13 +44,15 @@ fn saved_task_with_retired_dispatch_field_still_deserializes() {
 }
 
 #[test]
-fn retired_write_only_fields_survive_a_save_without_being_rewritten() {
+fn retired_kernel_fields_are_cleaned_but_executor_fields_survive() {
     let legacy = serde_json::json!({
         "id": "legacy",
         "queue_seq": 42,
         "empty_continue_streak": 3,
         "technical_continue_streak": 2,
-        "technical_continue_error": "旧技术错误"
+        "technical_continue_error": "旧技术错误",
+        "aide_sessions": [{"id": "SES_1"}],
+        "workflow_id": "wf-1"
     });
     let mut record: TaskRecord = serde_json::from_value(legacy.clone()).unwrap();
     let dir = std::env::temp_dir().join(format!("rumi-retired-fields-{}", std::process::id()));
@@ -65,12 +67,136 @@ fn retired_write_only_fields_survive_a_save_without_being_rewritten() {
         "technical_continue_streak",
         "technical_continue_error",
     ] {
-        assert_eq!(saved[key], legacy[key], "{key} 应原样保留");
+        assert!(saved.get(key).is_none(), "{key} 应被清理");
     }
+    // 执行器注入的业务键内核不删，原样保留。
+    assert_eq!(saved["aide_sessions"], legacy["aide_sessions"]);
+    assert_eq!(saved["workflow_id"], legacy["workflow_id"]);
     let fresh: TaskRecord = serde_json::from_value(serde_json::json!({"id": "fresh"})).unwrap();
     let fresh = serde_json::to_value(fresh).unwrap();
     assert!(fresh.get("queue_seq").is_none());
     assert!(fresh.get("empty_continue_streak").is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 旧自动收口标记迁移到 auto_closed：archived 清空、可见状态（deleted/终态）不变，
+/// 收口判定 closed_off 迁移前后一致。
+#[test]
+fn legacy_auto_archive_marker_migrates_without_changing_visibility() {
+    for (marker, status) in [
+        ("auto/done", TaskStatus::Done),
+        ("auto/cancelled", TaskStatus::Cancelled),
+    ] {
+        let dir = std::env::temp_dir().join(format!("rumi-migrate-arch-{}", rumi_core::protocol::nid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let card = TaskRecord {
+            id: "legacy".into(),
+            status,
+            deleted: true,
+            archived: marker.into(),
+            ..Default::default()
+        };
+        // 迁移前：旧标记也算收口。
+        assert!(card.closed_off());
+        save(&dir, &card).unwrap();
+        let loaded = load(&dir, "legacy").unwrap();
+        assert!(loaded.auto_closed());
+        assert!(loaded.archived.is_empty());
+        assert!(!loaded.archive_moved());
+        assert!(loaded.closed_off());
+        assert!(loaded.deleted, "deleted 不被迁移改动");
+        assert_eq!(loaded.status, status, "终态不被迁移改动");
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert!(saved.get("archived").is_none() || saved["archived"] == "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// 归档目录路径不被迁移误判为收口标记：archive_moved 保持，auto_closed 不置位。
+#[test]
+fn archive_path_is_not_touched_by_migration() {
+    let dir = std::env::temp_dir().join(format!("rumi-migrate-path-{}", rumi_core::protocol::nid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let card = TaskRecord {
+        id: "moved".into(),
+        status: TaskStatus::Done,
+        deleted: true,
+        archived: "log/archive/20261210/moved".into(),
+        ..Default::default()
+    };
+    save(&dir, &card).unwrap();
+    let loaded = load(&dir, "moved").unwrap();
+    assert!(loaded.archive_moved());
+    assert!(!loaded.auto_closed());
+    assert!(loaded.closed_off());
+    assert_eq!(loaded.archived, "log/archive/20261210/moved");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 旧自由整数优先级：不再排期的卡显式归一到 P1 并留底；合法档位、AUTO 哨兵与
+/// 仍会排期的活跃卡一律不动（调度按原始整数排序，改写会动到真实排队顺序）。
+#[test]
+fn legacy_numeric_priority_is_normalized_and_preserved() {
+    let dir = std::env::temp_dir().join(format!("rumi-migrate-pri-{}", rumi_core::protocol::nid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at_rest = |id: &str, priority: i32, mutate: &dyn Fn(&mut TaskRecord)| {
+        let mut card = TaskRecord {
+            id: id.into(),
+            priority,
+            ..Default::default()
+        };
+        mutate(&mut card);
+        save(&dir, &card).unwrap();
+        load(&dir, id).unwrap()
+    };
+    // 已删除 / 执行终态 / 已收口 / 已归档搬走：都算不再排期。
+    for (id, priority, mutate) in [
+        ("deleted", 50, (&|rec: &mut TaskRecord| rec.deleted = true) as &dyn Fn(&mut TaskRecord)),
+        ("done", 99, &|rec: &mut TaskRecord| rec.status = TaskStatus::Done),
+        ("cancelled", 3, &|rec: &mut TaskRecord| rec.status = TaskStatus::Cancelled),
+        ("failed", 7, &|rec: &mut TaskRecord| rec.status = TaskStatus::Failed),
+        (
+            "moved",
+            60,
+            &|rec: &mut TaskRecord| rec.archived = "log/archive/20261210/moved".into(),
+        ),
+    ] {
+        let loaded = at_rest(id, priority, mutate);
+        assert_eq!(loaded.priority, 1, "{id} 应归一到 P1");
+        assert_eq!(loaded.legacy_priority, Some(priority), "{id} 原值留底");
+        assert_eq!(
+            crate::ledger::task::tier_from_priority(loaded.priority),
+            crate::ledger::task::PriorityTier::P1,
+            "{id} 不再静默塌成 P0"
+        );
+        // 幂等：再存一次不覆盖留底。
+        save(&dir, &loaded).unwrap();
+        let again = load(&dir, id).unwrap();
+        assert_eq!(again.legacy_priority, Some(priority), "{id}");
+        assert_eq!(again.priority, 1, "{id}");
+    }
+    // 活跃卡：自由整数照旧，调度顺序不动。
+    for (id, status) in [
+        ("planned", TaskStatus::Planned),
+        ("paused", TaskStatus::Paused),
+        ("running", TaskStatus::Running),
+    ] {
+        let loaded = at_rest(id, 42, &|rec: &mut TaskRecord| rec.status = status);
+        assert_eq!(loaded.priority, 42, "{id} 活跃卡不改写");
+        assert_eq!(loaded.legacy_priority, None, "{id}");
+    }
+    // 合法档位与 AUTO 哨兵不动。
+    for (input, expect) in [
+        (2, 2),
+        (1, 1),
+        (0, 0),
+        (crate::ledger::task::AUTO_PRIORITY, crate::ledger::task::AUTO_PRIORITY),
+    ] {
+        let id = format!("pri-{input}");
+        let loaded = at_rest(&id, input, &|rec: &mut TaskRecord| rec.deleted = true);
+        assert_eq!(loaded.priority, expect, "input={input}");
+        assert_eq!(loaded.legacy_priority, None, "input={input}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1176,7 +1302,7 @@ mod single_completion_criterion_tests {
         assert!(completion_error(&loaded).is_none());
         assert!(completion_gate_error(&loaded).is_some());
         assert_eq!(loaded.delivery_state()["gate_released"], true);
-        assert!(!loaded.auto_archived());
+        assert!(!loaded.auto_closed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1192,7 +1318,7 @@ mod single_completion_criterion_tests {
         assert!(completion_error(&loaded).is_none());
         assert_eq!(loaded.delivery_state()["gate_released"], true);
         assert_eq!(loaded.delivery_state()["acceptance_passed"], true);
-        assert!(loaded.auto_archived());
+        assert!(loaded.auto_closed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

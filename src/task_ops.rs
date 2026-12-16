@@ -173,7 +173,7 @@ pub(crate) fn board_data(data: &Path, done_limit: Option<usize>) -> Board {
             // 待验收区只收真有验收门槛、且还没收口的卡：acceptance 为空即无门禁，
             // 没有可验的项；已取消/已收口的卡不会再有验收结论，落进来只会一直挂着。
             _ => {
-                if rec.archived.is_empty() && !rec.acceptance.is_empty() {
+                if !rec.closed_off() && !rec.acceptance.is_empty() {
                     board.pending_acceptance.push(row);
                 }
             }

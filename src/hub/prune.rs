@@ -341,6 +341,9 @@ fn include_queued_job_ids(data: &Path, ids: &mut HashSet<String>) {
     }
 }
 
+/// 按保留集裁剪 `log/jobs`。身份是执行历史而非活跃索引：保留集来自仍在原处的卡片
+/// 快照（含软删除、自动收口，见 `ledger::task::retention_ids`），外加排队中的 job。
+/// 只有归档清理把文件搬走并校验摘录后，对应行才离开保留集、在此被回收。
 fn prune_jobs(data: &Path, mut keep_ids: HashSet<String>) -> Result<usize, String> {
     let path = data.join("log/jobs");
     if !path.is_file() {
@@ -421,7 +424,8 @@ fn cleanup_task_artifacts(data: &Path, active: &HashSet<String>) -> usize {
             removed += 1;
         }
     }
-    // 事件侧车跟着卡片走：卡片已删/已归档，早期事件也没有保留意义。
+    // 事件侧车跟着卡片走：log/jobs 是执行历史，只要快照仍在原处（含软删除、自动收口）
+    // 就保留；只有归档搬走（archive_moved，摘录已校验）后才回收。
     // 新布局 sidecar/ 与旧平铺位置都要扫。
     for sidecar_dir in [dir.join("event").join("sidecar"), dir.join("event")] {
         if let Ok(entries) = std::fs::read_dir(&sidecar_dir) {
@@ -755,6 +759,8 @@ mod tests {
     fn pruning_keeps_jobs_and_artifacts_for_cards_still_on_disk_and_queued_jobs() {
         let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
         let task_dir = data.join("log/task");
+        // log/jobs 是执行历史：软删除（deleted）与自动收口（closed）的卡快照仍在原处，
+        // job 行与产物都保留；只有归档搬走（moved）的卡才回收。
         for (id, archived, deleted) in [
             ("live", "", false),
             ("closed", AUTO_ARCHIVED, false),
@@ -777,7 +783,7 @@ mod tests {
         let jobs = data.join("log/jobs");
         fs::write(
             &jobs,
-            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n3\tmoved-job\tdrop\n4\tdeleted-job\tdrop\n5\tqueued-job\tkeep\n6\tlive\tkeep root\n",
+            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n3\tmoved-job\tdrop\n4\tdeleted-job\tkeep\n5\tqueued-job\tkeep\n6\tlive\tkeep root\n",
         )
         .unwrap();
         fs::write(data.join("log/queue.json"), r#"[{"id":"queued-job"}]"#).unwrap();
@@ -787,16 +793,16 @@ mod tests {
         assert_eq!(task::retention_ids(&data), on_disk_ids);
         let summary = run(&data, rumi_core::protocol::now_ms()).unwrap();
 
-        assert_eq!(summary.jobs_pruned_lines, 2);
+        assert_eq!(summary.jobs_pruned_lines, 1);
         assert_eq!(
             fs::read_to_string(jobs).unwrap(),
-            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n5\tqueued-job\tkeep\n6\tlive\tkeep root\n"
+            "1\tlive-job\tkeep\n2\tclosed-job\tkeep\n4\tdeleted-job\tkeep\n5\tqueued-job\tkeep\n6\tlive\tkeep root\n"
         );
         for (id, kept) in [
             ("live", true),
             ("closed", true),
             ("moved", false),
-            ("deleted", false),
+            ("deleted", true),
         ] {
             assert_eq!(task_dir.join(format!("{id}.log")).exists(), kept, "{id}");
         }
@@ -883,8 +889,10 @@ mod tests {
             ("live-card", "job-live", TaskStatus::Running, false, ""),
             // 未结案卡（失败仍待处理）的事件不许收。
             ("failed-card", "job-failed", TaskStatus::Failed, false, ""),
-            ("dead-card", "job-dead", TaskStatus::Done, true, ""),
-            // 已移档（archive_moved）的卡不再留存引用。
+            // 软删除但快照仍在原处：执行历史保留，事件不收（dead-card 已归档搬走才收）。
+            ("soft-deleted-card", "job-soft", TaskStatus::Done, true, ""),
+            // 已移档（archive_moved）的卡不再留存引用，即使已软删除也回收。
+            ("dead-card", "job-dead", TaskStatus::Done, true, "archive/dead"),
             ("moved-card", "job-closed", TaskStatus::Done, false, "archive/old"),
         ] {
             let record = TaskRecord {
@@ -898,7 +906,7 @@ mod tests {
             task::save(&data, &record).unwrap();
         }
         let mut contents = std::collections::HashMap::new();
-        for job in ["job-live", "job-dead", "job-closed", "job-orphan", "job-owned"] {
+        for job in ["job-live", "job-dead", "job-closed", "job-orphan", "job-owned", "job-soft"] {
             contents.insert(job, write_tool_event(&data, job, job));
         }
         // 首行 job_id 与存储键不符：不猜，只搬迁不回收。
@@ -910,15 +918,15 @@ mod tests {
 
         let summary = run(&data, 1_000_000).unwrap();
         assert_eq!(summary.events_reclaimed, 3);
-        assert_eq!(summary.events_migrated, 3);
+        assert_eq!(summary.events_migrated, 4);
 
         // 回执可回读：前后数量、逐文件指纹与引用核对结果。
         let receipt_text = fs::read_to_string(data.join("log/event-reclaim.jsonl")).unwrap();
         assert_eq!(receipt_text.lines().count(), 1);
         let receipt: serde_json::Value =
             serde_json::from_str(receipt_text.lines().last().unwrap()).unwrap();
-        assert_eq!(receipt["before"], 7);
-        assert_eq!(receipt["after"], 4);
+        assert_eq!(receipt["before"], 8);
+        assert_eq!(receipt["after"], 5);
         assert_eq!(receipt["removed"], 3);
         let entries = receipt["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 3);
@@ -941,8 +949,8 @@ mod tests {
             .find(|e| e["job_id"] == "job-dead")
             .unwrap();
         assert_eq!(dead_entry["owner"], "dead-card");
-        // 活跃引用与首行不符的文件都还在，且已搬进 tool/。
-        for job in ["job-live", "job-failed", "job-owned", "job-mismatch"] {
+        // 活跃引用、软删除仍在原处的卡与首行不符的文件都还在，且已搬进 tool/。
+        for job in ["job-live", "job-failed", "job-owned", "job-mismatch", "job-soft"] {
             assert!(task::tool_event_path(&data, job).exists(), "{job} 应保留");
             assert!(!task::legacy_tool_event_path(&data, job).exists());
         }
@@ -979,3 +987,4 @@ mod tests {
         fs::remove_dir_all(&data).unwrap();
     }
 }
+

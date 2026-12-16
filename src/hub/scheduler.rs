@@ -184,7 +184,7 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
             };
             // A stale queue can still name the current batch after its receipt was saved.
             if card.deleted
-                || !card.archived.is_empty()
+                || card.closed_off()
                 || card.status == TaskStatus::Cancelled
                 || (card.status.is_execution_terminal() && card.jobs.last() == Some(&job.id))
                 || (card.has_current_delivery() && card.delivery_job == job.id)
@@ -288,7 +288,7 @@ pub(super) fn retire_offline_confirmations(
 
     for mut record in task::matching(data, |record| {
         !record.deleted
-            && record.archived.is_empty()
+            && !record.closed_off()
             && record.status == TaskStatus::Paused
             && control::pending_confirmation(record).is_some_and(legacy_queue_confirmation)
     }) {

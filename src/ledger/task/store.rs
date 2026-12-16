@@ -30,6 +30,8 @@ pub(crate) fn cron_input(data: &Path, id: &str) -> Result<TaskRecord, String> {
     if record.id != id {
         return Err(format!("任务快照编号与 {id} 不一致"));
     }
+    let mut record = record;
+    migrate_legacy(&mut record);
     Ok(record)
 }
 
@@ -62,6 +64,10 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
         // A stale hub snapshot must not undo a CLI correction or completed model filing.
         rec.filing = previous.filing;
         rec.historical_fields = previous.historical_fields;
+        // 旧优先级留底是历史事实，新快照没带就沿用盘上的，不因为一次保存丢掉。
+        if rec.legacy_priority.is_none() {
+            rec.legacy_priority = previous.legacy_priority;
+        }
         let incoming_links = std::mem::take(&mut rec.external_links);
         rec.external_links = previous.external_links;
         for link in incoming_links {
@@ -141,7 +147,7 @@ pub(crate) fn note_receipt_review(
     };
     if record.status != TaskStatus::Paused
         || record.deleted
-        || !record.archived.is_empty()
+        || record.closed_off()
         || record.confirmation.is_some()
         || !record.awaiting_receipt_review()
         || record.receipt_ref().as_ref() != Some(receipt)
@@ -367,6 +373,7 @@ fn note_stem(name: &str) -> &str {
 }
 
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
+    migrate_legacy(&mut rec);
     let (prior_filing, prior_dispatch) = ledger::cache::fresh_record(data, &rec.id)
         .unwrap_or_else(|| load_disk(data, &rec.id))
         .map_or((None, None), |prior| {
@@ -435,6 +442,7 @@ pub(in crate::ledger) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> 
     match serde_json::from_slice::<TaskRecord>(&bytes) {
         Ok(mut rec) => {
             ledger::step_summary::normalize_steps(&mut rec.steps);
+            migrate_legacy(&mut rec);
             Some(rec)
         }
         Err(error) => {
@@ -470,11 +478,15 @@ pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> 
 }
 
 /// Card IDs for artifact cleanup and job-log IDs (including the card roots).
+///
+/// `log/jobs` 的身份是执行历史，不是活跃索引：只要卡片快照仍在原处（含软删除、
+/// 自动收口），它的 job 行与产物就保留。唯一的自动回收路径是归档清理把文件搬走
+/// （`archive_moved`，摘录已校验落盘），此后才允许 prune 丢弃对应行。
 pub(crate) fn retention_ids(data: &Path) -> (HashSet<String>, HashSet<String>) {
     let mut tasks = HashSet::new();
     let mut jobs = HashSet::new();
     let mut retain = |record: &TaskRecord| {
-        if !record.deleted && !record.archive_moved() {
+        if !record.archive_moved() {
             tasks.insert(record.id.clone());
             jobs.insert(record.id.clone());
             jobs.extend(record.jobs.iter().cloned());
