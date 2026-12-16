@@ -60,7 +60,7 @@ pub(super) struct State {
     deleted: Vec<Task>,
     last_answer: Option<rumi_core::protocol::TaskAnswer>,
     withdrawing: bool,
-    answer_focus: Option<(String, String, usize)>,
+    pub(super) answer_focus: Option<(String, String, usize)>,
     /// 详情页底部追问行的草稿：只在这一页用，常驻且默认聚焦。
     pub(super) followup: Option<super::task_followup::Draft>,
     /// 卡上没有运行体时攒着的追问：静默窗口到了合一次带上输入重启。
@@ -3500,6 +3500,26 @@ pub(super) fn answer_paste(ui: &mut UiState, text: &str) {
     draft.error.clear();
 }
 
+/// 确认回答的自由输入行聚焦时，给出草稿文本供复制；焦点在选项行则没有可复制的输入。
+pub(super) fn answer_copy_text(ui: &UiState) -> Option<String> {
+    let (id, question_id, index) = ui.tasks.answer_focus.clone()?;
+    let confirmation = ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.confirmation.as_ref())
+        .filter(|confirmation| confirmation.question.id == question_id)?;
+    if !confirmation.question.allow_input || index != confirmation.question.options.len() {
+        return None;
+    }
+    Some(
+        ui.tasks
+            .answers
+            .get(&(id, question_id))
+            .map(|draft| draft.text.clone())
+            .unwrap_or_default(),
+    )
+}
+
 /// 确认区有独立键盘焦点和草稿，不复用聊天输入。
 pub(super) fn answer_key_event(
     ui: &mut UiState,
@@ -4432,6 +4452,39 @@ mod tests {
             "steps": steps
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn answer_copy_text_only_copies_the_free_input_draft() {
+        let mut ui = super::super::state::bare("tester");
+        let mut task = card("t1", "running", Vec::new());
+        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 0,
+            question: rumi_core::protocol::TaskQuestion {
+                id: "q1".into(),
+                options: vec![rumi_core::protocol::TaskOption {
+                    id: "a".into(),
+                    label: "选项A".into(),
+                    ..Default::default()
+                }],
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: None,
+        });
+        ui.tasks.sync(vec![task]);
+        ui.tasks.selected = Some("t1".into());
+        ui.tasks.answer_focus = Some(("t1".into(), "q1".into(), 1));
+        ui.tasks
+            .answers
+            .entry(("t1".into(), "q1".into()))
+            .or_default()
+            .text = "回答草稿".into();
+        assert_eq!(answer_copy_text(&ui).as_deref(), Some("回答草稿"));
+        // 焦点在选项行上时没有可复制的输入。
+        ui.tasks.answer_focus = Some(("t1".into(), "q1".into(), 0));
+        assert!(answer_copy_text(&ui).is_none());
     }
 
     #[test]

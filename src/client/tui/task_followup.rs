@@ -28,11 +28,11 @@ pub(super) const RESTART_DEBOUNCE_MS: u64 = 3_000;
 
 /// 追问草稿：跟着选中的卡走，换卡即作废。
 pub(super) struct Draft {
-    task_id: String,
-    text: String,
-    cursor: usize,
+    pub(super) task_id: String,
+    pub(super) text: String,
+    pub(super) cursor: usize,
     /// 焦点在输入行：键都进文本。Esc 只退焦点，不清空已经打的字。
-    focused: bool,
+    pub(super) focused: bool,
 }
 
 /// 攒着等重启的追问：卡上没有运行体时先收在这里，静默窗口到了再一次性发。
@@ -210,10 +210,47 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
             }
             ui.toast = "已退出输入（内容还在）：j／k 翻卡，i 或回车回到输入".into();
         }
+        // 与对话页一致：Shift+Enter 换行，Enter 才是提交。
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                super::input::insert_at(&mut draft.text, &mut draft.cursor, '\n');
+            }
+        }
         KeyCode::Enter => submit(ui, net),
         KeyCode::Backspace => erase(ui, false),
         KeyCode::Delete => erase(ui, true),
         KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => move_cursor(ui, key.code),
+        // 聚焦时上下不翻卡：对话页的上下是历史／补全，追问行没有这两样，
+        // 吞掉按键，免得换卡把没提交的草稿作废。
+        KeyCode::Up | KeyCode::Down => {}
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                let bytes = super::input::byte_at(&draft.text, draft.cursor);
+                draft.text.replace_range(..bytes, "");
+                draft.cursor = 0;
+            }
+        }
+        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                delete_word(&mut draft.text, &mut draft.cursor);
+            }
+        }
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                let bytes = super::input::byte_at(&draft.text, draft.cursor);
+                draft.text.truncate(bytes);
+            }
+        }
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                draft.cursor = 0;
+            }
+        }
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                draft.cursor = draft.text.chars().count();
+            }
+        }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             if let Some(draft) = ui.tasks.followup.as_mut() {
                 super::input::insert_at(&mut draft.text, &mut draft.cursor, c);
@@ -222,6 +259,44 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent, net: Option<&mpsc::Sender<Cli
         _ => return false,
     }
     true
+}
+
+/// 粘贴进追问草稿：只收文本（投递协议不带图片），换行符归一后插在光标处。
+pub(super) fn paste(ui: &mut UiState, content: Result<super::clipboard::Content, String>) {
+    match content {
+        Ok(super::clipboard::Content::Text(text)) => {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if let Some(draft) = ui.tasks.followup.as_mut() {
+                let at = super::input::byte_at(&draft.text, draft.cursor);
+                draft.text.insert_str(at, &text);
+                draft.cursor += text.chars().count();
+                ui.toast.clear();
+            }
+        }
+        Ok(super::clipboard::Content::Image(_)) => {
+            ui.toast = "追问只接受文本，图片未粘贴".into();
+        }
+        Err(error) => ui.toast = error,
+    }
+}
+
+/// Ctrl-W：删光标前一个词，先跳过空白再吃非空白，与对话页同口径。
+fn delete_word(text: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = *cursor;
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    let start = super::input::byte_at(text, i);
+    let end = super::input::byte_at(text, *cursor);
+    text.replace_range(start..end, "");
+    *cursor = i;
 }
 
 /// 画追问输入这几行：聚焦时走 composer 的光标行（多行向上撑开），
@@ -404,6 +479,97 @@ fn clear_text(ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draft_ui(text: &str, cursor: usize) -> UiState {
+        let mut ui = super::super::state::bare("tester");
+        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "job_id": "t1", "scope": "room", "from": "alice", "runner": "mac/rumi",
+            "title": "标题", "status": "running", "result": "", "updated_ms": 1, "steps": []
+        }))
+        .unwrap();
+        ui.tasks.sync(vec![task]);
+        super::super::tasks::open_task(&mut ui, "t1");
+        assert!(focus(&mut ui));
+        let draft = ui.tasks.followup.as_mut().unwrap();
+        draft.text = text.into();
+        draft.cursor = cursor;
+        ui
+    }
+
+    fn press(ui: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        key(ui, KeyEvent::new(code, modifiers), None)
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_without_submitting() {
+        let mut ui = draft_ui("在吗", 2);
+        assert!(press(&mut ui, KeyCode::Enter, KeyModifiers::SHIFT));
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "在吗\n");
+        assert_eq!(draft.cursor, 3);
+        assert!(draft.focused);
+    }
+
+    #[test]
+    fn ctrl_word_and_line_editing_match_the_chat_composer() {
+        let mut ui = draft_ui("hello world", 11);
+        assert!(press(&mut ui, KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "hello ");
+        assert_eq!(draft.cursor, 6);
+        assert!(press(&mut ui, KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "");
+        assert_eq!(draft.cursor, 0);
+
+        let mut ui = draft_ui("中文 草稿", 5);
+        assert!(press(&mut ui, KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "中文 ");
+        assert_eq!(draft.cursor, 3);
+        assert!(press(&mut ui, KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(ui.tasks.followup.as_ref().unwrap().text, "中文 ");
+        assert!(press(&mut ui, KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(ui.tasks.followup.as_ref().unwrap().cursor, 0);
+        assert!(press(&mut ui, KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(ui.tasks.followup.as_ref().unwrap().cursor, 3);
+    }
+
+    #[test]
+    fn paste_inserts_normalized_text_at_cursor_and_rejects_images() {
+        let mut ui = draft_ui("ab", 1);
+        paste(
+            &mut ui,
+            Ok(super::super::clipboard::Content::Text("x\r\ny\rz".into())),
+        );
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "ax\ny\nzb");
+        assert_eq!(draft.cursor, 6);
+        paste(
+            &mut ui,
+            Ok(super::super::clipboard::Content::Image(
+                rumi_core::protocol::Image {
+                    data: String::new(),
+                    mime_type: "image/png".into(),
+                },
+            )),
+        );
+        assert_eq!(ui.tasks.followup.as_ref().unwrap().text, "ax\ny\nzb");
+        assert_eq!(ui.toast, "追问只接受文本，图片未粘贴");
+        paste(&mut ui, Err("剪贴板没有内容".into()));
+        assert_eq!(ui.toast, "剪贴板没有内容");
+    }
+
+    #[test]
+    fn up_down_stay_on_the_card_while_typing() {
+        let mut ui = draft_ui("草稿", 2);
+        assert!(press(&mut ui, KeyCode::Up, KeyModifiers::NONE));
+        assert!(press(&mut ui, KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(ui.tasks.selected_id(), Some("t1"));
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "草稿");
+        assert!(draft.focused);
+    }
 
     #[test]
     fn bar_is_two_rules_around_the_input() {

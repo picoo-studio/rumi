@@ -357,6 +357,18 @@ pub(super) fn slot(input: &str, cursor: usize) -> Option<Slot> {
             bare,
         });
     }
+    // '@' 紧贴中文等非名字字符也要唤起清单：取词内光标前最后一个 '@'，
+    // 边界与发送侧 locate_mention 一致（ASCII 名字字符紧贴不触发，避开邮箱）。
+    if let Some(at) = (start..cursor).rev().find(|&i| chars[i] == '@') {
+        if at == start || !crate::client::mention::name_cont(chars[at - 1]) {
+            return Some(Slot::At {
+                typed: chars[at + 1..end].iter().collect(),
+                start: at,
+                end,
+                bare,
+            });
+        }
+    }
     if let Some(typed) = word.strip_prefix('#') {
         return Some(Slot::Hash {
             typed: typed.to_string(),
@@ -495,6 +507,44 @@ mod tests {
             state: rumi_core::protocol::Backend::READY.into(),
         });
         assert_eq!(shows(&hits(&ui)), ["@rumi", "@reviewer"]);
+    }
+
+    #[test]
+    fn at_after_cjk_opens_mention_list_and_replaces_only_the_at_word() {
+        let mut ui = super::state::bare("tester");
+        ui.agents = vec!["smc".into()];
+        ui.input = "中文@".into();
+        ui.cursor = 3;
+        assert_eq!(shows(&hits(&ui)), ["@rumi", "@smc"]);
+        ui.input = "中文@s".into();
+        ui.cursor = 4;
+        assert_eq!(shows(&hits(&ui)), ["@smc"]);
+        let hit = selected(&ui).expect("候选");
+        apply_hit(&mut ui, &hit);
+        assert_eq!(ui.input, "中文@smc ");
+        assert_eq!(ui.cursor, 7);
+        // 发送侧同一条边界：中文紧贴的 @ 也能路由。
+        let names = executor_names(&ui);
+        let found = locate_mention(&ui.input, &names).expect("mention");
+        assert_eq!(found.token, "smc");
+        assert_eq!(mention_body(&ui.input, found.start, found.end), "中文");
+    }
+
+    #[test]
+    fn at_inside_ascii_word_or_before_cursor_does_not_open_list() {
+        let mut ui = super::state::bare("tester");
+        ui.agents = vec!["smc".into()];
+        // 邮箱形态：ASCII 名字字符紧贴 '@' 不触发。
+        ui.input = "bob@".into();
+        ui.cursor = 4;
+        assert!(hits(&ui).is_empty());
+        // 光标还在 '@' 前面：不触发。
+        ui.input = "中文@sm".into();
+        ui.cursor = 2;
+        assert!(hits(&ui).is_empty());
+        // 光标在 '@' 后一个字：照常触发。
+        ui.cursor = 3;
+        assert_eq!(shows(&hits(&ui)), ["@smc"]);
     }
 
     #[test]

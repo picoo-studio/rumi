@@ -158,6 +158,10 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
         return;
     }
     if !chat_input_active(ui) {
+        if ui.tasks.answer_focus.is_none() && super::task_followup::focused(ui) {
+            super::task_followup::paste(ui, content);
+            return;
+        }
         if tasks::task_focused(ui) {
             match content {
                 Ok(clipboard::Content::Text(text)) => tasks::answer_paste(ui, &text),
@@ -445,7 +449,11 @@ pub(super) fn handle_key(
             false
         }
         Event::Paste(text) if !chat_input_active(ui) => {
-            tasks::answer_paste(ui, &text);
+            if ui.tasks.answer_focus.is_none() && super::task_followup::focused(ui) {
+                super::task_followup::paste(ui, Ok(clipboard::Content::Text(text)));
+            } else {
+                tasks::answer_paste(ui, &text);
+            }
             false
         }
         Event::Paste(text) => {
@@ -491,6 +499,25 @@ fn copy_chat(ui: &mut UiState, copy: impl FnOnce(&mut UiState, String, &str)) ->
         return true;
     }
     if !chat_input_active(ui) {
+        // 详情页的两个草稿输入也要能复制：确认回答优先（模态在上），其次追问草稿。
+        if let Some(text) = tasks::answer_copy_text(ui) {
+            if !text.is_empty() {
+                copy(ui, text, "已复制回答内容");
+            }
+            return true;
+        }
+        if super::task_followup::focused(ui) {
+            let text = ui
+                .tasks
+                .followup
+                .as_ref()
+                .map(|draft| draft.text.clone())
+                .unwrap_or_default();
+            if !text.is_empty() {
+                copy(ui, text, "已复制追问内容");
+            }
+            return true;
+        }
         return false;
     }
     if !ui.input.is_empty() {
@@ -1336,6 +1363,36 @@ mod tests {
         ));
         assert_eq!(ui.input, "/name ");
         assert!(tasks::notes_chat_mode(&ui));
+    }
+
+    #[test]
+    fn followup_focus_routes_paste_and_copy_to_the_draft() {
+        let mut ui = bare("tester");
+        let task: rumi_core::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "job_id": "t1", "scope": "room", "from": "alice", "runner": "mac/rumi",
+            "title": "标题", "status": "running", "result": "", "updated_ms": 1, "steps": []
+        }))
+        .unwrap();
+        ui.tasks.sync(vec![task]);
+        tasks::open_task(&mut ui, "t1");
+        assert!(super::super::task_followup::focus(&mut ui));
+        ui.input = "主输入不动".into();
+        assert!(!handle_key(
+            &mut ui,
+            Event::Paste("x\r\ny".into()),
+            &mut InputHist::default(),
+            None,
+            &mut None,
+        ));
+        let draft = ui.tasks.followup.as_ref().unwrap();
+        assert_eq!(draft.text, "x\ny");
+        assert_eq!(draft.cursor, 3);
+        assert_eq!(ui.input, "主输入不动");
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("z".into())));
+        assert_eq!(ui.tasks.followup.as_ref().unwrap().text, "x\nyz");
+        let mut copied = String::new();
+        assert!(copy_chat(&mut ui, |_, text, _| copied = text));
+        assert_eq!(copied, "x\nyz");
     }
 
     #[test]
