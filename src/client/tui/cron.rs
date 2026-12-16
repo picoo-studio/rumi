@@ -77,16 +77,6 @@ fn due_in(next_run: i64, now: i64) -> String {
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim_start_matches('#')
-        .trim()
-        .to_string()
-}
-
 /// Tasks「待开始」里的只读预约行：启用中、24 小时内要跑的。
 pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
     items
@@ -176,7 +166,7 @@ fn status_text(c: &CronItem) -> String {
 /// 启用但最近一次运行失败或仍有连续失败：必须显示为有问题并带原因，不许绿色。
 fn problem_reason(c: &CronItem) -> Option<String> {
     let reason = if let Some(run) = c.runs.last().filter(|r| r.status == "failed") {
-        let reason = first_line(&run.reason);
+        let reason = crate::first_line(&run.reason).to_string();
         if reason.is_empty() {
             "最近一次运行失败".to_string()
         } else {
@@ -401,9 +391,9 @@ pub(super) fn draw_list(frame: &mut Frame, ui: &mut UiState, area: Rect, focused
                 format!("{} ", super::task_view::list_glyph(list_status(c))),
                 style.patch(status_style(c, &ui.palette)),
             ),
-            Span::styled(first_line(&c.name), style),
+            Span::styled(crate::heading_line(&c.name), style),
             Span::styled(
-                format!(" · {}", first_line(&c.human)),
+                format!(" · {}", crate::heading_line(&c.human)),
                 if is_selected {
                     style
                 } else {

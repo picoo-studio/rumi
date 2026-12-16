@@ -114,6 +114,10 @@ pub(crate) fn one_line_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(crate) fn heading_line(s: &str) -> String {
+    first_line(s).trim_start_matches('#').trim().to_string()
+}
+
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(data))
@@ -208,6 +212,15 @@ fn prefix_clipping_keeps_the_full_character_budget_before_the_marker() {
     assert_eq!(clip_prefix_with_ellipsis("a界🙂", 2), "a界…");
     assert_eq!(clip_prefix_with_ellipsis("界", 0), "…");
     assert_eq!(clip_prefix_with_ellipsis("", 0), "");
+}
+
+#[test]
+fn heading_line_normalizes_first_non_empty_line() {
+    assert_eq!(heading_line(""), "");
+    assert_eq!(heading_line("   \n\t  "), "");
+    assert_eq!(heading_line("  #  hello  \nnext"), "hello");
+    assert_eq!(heading_line("\n\n  ##  world  \n#ignored"), "world");
+    assert_eq!(heading_line("  plain text  \n#ignored"), "plain text");
 }
 
 pub(crate) fn clip_head(s: &str, max: usize) -> String {

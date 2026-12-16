@@ -1154,16 +1154,6 @@ fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
     Some(format!("{owner}({device})"))
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim_start_matches('#')
-        .trim()
-        .to_string()
-}
-
 pub(super) fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
     let mut start = 0;
     let mut width = titles[..=selected]
@@ -2301,9 +2291,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 suffix.push(super::task_view::external_link_label(link));
             }
             let row_body = if suffix.is_empty() {
-                first_line(&task.title)
+                crate::heading_line(&task.title)
             } else {
-                format!("{} · {}", first_line(&task.title), suffix.join(" · "))
+                format!(
+                    "{} · {}",
+                    crate::heading_line(&task.title),
+                    suffix.join(" · ")
+                )
             };
             let style = row_style(&ui.palette, selected, &task.status);
             let glyph_style = glyph_style(&ui.palette, &task.status, selected);
