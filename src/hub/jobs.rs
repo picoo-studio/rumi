@@ -804,9 +804,6 @@ impl Inner {
             // 「卡片还在跑、却没有活着的 job」，又把它按回 paused。
             rec.status = TaskStatus::Queued;
             rec.pause_req = false;
-            rec.empty_continue_streak = 0;
-            rec.technical_continue_streak = 0;
-            rec.technical_continue_error.clear();
             rec.result = task_fold::with_note(&rec.result, REQUEUE_LOST_NOTE);
             rec.updated_ms = now_ms();
             if task::save(&self.data, &rec).is_err() {
@@ -1728,7 +1725,6 @@ impl Inner {
                         record.priority = job.priority;
                         record.resources.clone_from(&job.resources);
                         record.depends_on.clone_from(&job.depends_on);
-                        record.queue_seq = job.seq;
                     },
                 )
             })
@@ -3065,9 +3061,6 @@ impl Inner {
             record.begin_dispatch(nid());
             record.pause_req = false;
             record.needs_orchestrator = false;
-            record.empty_continue_streak = 0;
-            record.technical_continue_streak = 0;
-            record.technical_continue_error.clear();
             if record.status != crate::ledger::task::TaskStatus::Running {
                 record.status = crate::ledger::task::TaskStatus::Queued;
             }

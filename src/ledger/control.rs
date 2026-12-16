@@ -85,7 +85,6 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
             TaskStatus::Done if matches!(status, "" | "blocked" | "planned") => {
                 return "done".into();
             }
-            TaskStatus::Cancelled => return "cancelled".into(),
             TaskStatus::Planned if status.is_empty() => return "planned".into(),
             _ => {}
         }
@@ -452,18 +451,12 @@ pub fn record(
         match action {
             TaskAction::Pause => {
                 rec.pause_req = true;
-                rec.empty_continue_streak = 0;
-                rec.technical_continue_streak = 0;
-                rec.technical_continue_error.clear();
                 rec.status = TaskStatus::Paused;
                 rec.result =
                     super::task_fold::with_note(&rec.result, &format!("{who} 手动暂停，可续跑"));
             }
             TaskAction::Stop => {
                 rec.pause_req = false;
-                rec.empty_continue_streak = 0;
-                rec.technical_continue_streak = 0;
-                rec.technical_continue_error.clear();
                 rec.status = TaskStatus::Cancelled;
                 rec.pending.clear();
                 if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
@@ -472,9 +465,6 @@ pub fn record(
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
-                rec.empty_continue_streak = 0;
-                rec.technical_continue_streak = 0;
-                rec.technical_continue_error.clear();
                 if !task::keep_verification_repair_context(rec) {
                     rec.acceptance_result.clear();
                     task::reset_verification_repair(rec);
@@ -486,9 +476,6 @@ pub fn record(
             }
             TaskAction::Delete => {
                 rec.pause_req = false;
-                rec.empty_continue_streak = 0;
-                rec.technical_continue_streak = 0;
-                rec.technical_continue_error.clear();
                 rec.deleted = true;
                 rec.pending.clear();
             }

@@ -43,6 +43,37 @@ fn saved_task_with_retired_dispatch_field_still_deserializes() {
     );
 }
 
+#[test]
+fn retired_write_only_fields_survive_a_save_without_being_rewritten() {
+    let legacy = serde_json::json!({
+        "id": "legacy",
+        "queue_seq": 42,
+        "empty_continue_streak": 3,
+        "technical_continue_streak": 2,
+        "technical_continue_error": "旧技术错误"
+    });
+    let mut record: TaskRecord = serde_json::from_value(legacy.clone()).unwrap();
+    let dir = std::env::temp_dir().join(format!("rumi-retired-fields-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    save(&dir, &record).unwrap();
+    record = load(&dir, "legacy").expect("读回卡片");
+    let saved = serde_json::to_value(&record).unwrap();
+    for key in [
+        "queue_seq",
+        "empty_continue_streak",
+        "technical_continue_streak",
+        "technical_continue_error",
+    ] {
+        assert_eq!(saved[key], legacy[key], "{key} 应原样保留");
+    }
+    let fresh: TaskRecord = serde_json::from_value(serde_json::json!({"id": "fresh"})).unwrap();
+    let fresh = serde_json::to_value(fresh).unwrap();
+    assert!(fresh.get("queue_seq").is_none());
+    assert!(fresh.get("empty_continue_streak").is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(test)]
 mod card_goal_max_chars_tests {
     use super::{card_goal_max_chars, split_suggestion, DEFAULT_CARD_GOAL_MAX_CHARS};

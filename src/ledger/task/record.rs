@@ -382,7 +382,6 @@ pub struct TaskRecord {
     pub priority: i32,
     pub resources: Vec<String>,
     pub depends_on: Vec<String>,
-    pub queue_seq: u64,
     pub result: String,
     /// 范围与落点（计划元数据）。`scope` 字段是 room/dm。
     pub scope_note: String,
@@ -443,12 +442,6 @@ pub struct TaskRecord {
     pub jobs: Vec<String>,
     /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
     pub pause_req: bool,
-    /// 续跑链路连续空返回（无正文且无工具事件）计数，用于阻断空转。
-    pub empty_continue_streak: u32,
-    /// 续跑链路连续技术错误（同错误且无新证据）计数，用于阻断重复空转。
-    pub technical_continue_streak: u32,
-    /// 上一轮技术错误原文（去首尾空白）。
-    pub technical_continue_error: String,
     /// 用户删除了：tasks 页 / 列表不再显示。
     pub deleted: bool,
     /// 归档清理后指向归档目录；空 = 未归档。

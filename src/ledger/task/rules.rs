@@ -1009,14 +1009,13 @@ fn apply_receipt_verification(
             .iter_mut()
             .find(|item| item.text == update.text)
             .ok_or_else(|| format!("验收项已变更：{}", update.text))?;
-        if update.result == "pass" {
-            let evidence = normalize_check(&update.evidence);
-            if evidence.is_empty()
-                || evidence == normalize_check(&update.text)
-                || (item.result != "pass" && evidence == normalize_check(&item.evidence))
-            {
-                return Err(format!("验收项「{}」缺少新的核对证据", update.text));
-            }
+        if update.result == "pass"
+            && reuses_prior_evidence(
+                &update,
+                std::iter::once(&*item).filter(|old| old.result != "pass"),
+            )
+        {
+            return Err(format!("验收项「{}」缺少新的核对证据", update.text));
         }
         *item = update;
     }
@@ -1200,6 +1199,20 @@ fn save_verification(
     Ok(rec)
 }
 
+/// 「新证据」口径：证据不能为空、不能照抄验收项原文、不能与既有结论的证据逐字相同。
+/// 回执验收写入与退回后的补验门禁共用这一处，避免两套实现各判各的。
+fn reuses_prior_evidence<'a>(
+    result: &AcceptanceResult,
+    prior: impl IntoIterator<Item = &'a AcceptanceResult>,
+) -> bool {
+    let evidence = normalize_check(&result.evidence);
+    evidence.is_empty()
+        || evidence == normalize_check(&result.text)
+        || prior
+            .into_iter()
+            .any(|old| normalize_check(&old.evidence) == evidence)
+}
+
 fn ensure_fresh_verification(
     data: &Path,
     rec: &TaskRecord,
@@ -1210,15 +1223,8 @@ fn ensure_fresh_verification(
     if let Some(error) = acceptance_error(&rec.acceptance, results) {
         return Err(format!("验收退回后须提交完整的通过结论：{error}"));
     }
-    let prior_evidence = |result: &AcceptanceResult| {
-        let evidence = normalize_check(&result.evidence);
-        evidence.is_empty()
-            || evidence == normalize_check(&result.text)
-            || rec
-                .acceptance_result
-                .iter()
-                .any(|old| normalize_check(&old.evidence) == evidence)
-    };
+    let prior_evidence =
+        |result: &AcceptanceResult| reuses_prior_evidence(result, rec.acceptance_result.iter());
     let was_passed = |result: &AcceptanceResult| {
         if rec
             .verification_rejected_checks
