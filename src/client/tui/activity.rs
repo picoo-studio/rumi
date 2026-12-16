@@ -369,15 +369,10 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let mut spans = vec![Span::raw(" ".repeat(indent))];
     let submission = submission_status(ui);
     let active = ui.task_pool.as_ref().is_some_and(pool_active);
-    let reserve = if submission.is_some() || active {
-        14
-    } else {
-        0
-    };
-    spans.extend(pool_spans_for_width(
-        ui,
-        cols.saturating_sub(indent + reserve),
-    ));
+    // 对话页的设备情况已挪到版本号下方竖排；笔记详情＋对话没有版本号行，仍留在原位。
+    if ui.tasks.page != super::tasks::Page::Current {
+        spans.extend(pool_spans(ui));
+    }
     if submission.is_some() || active {
         let bubble = pool_bubble(ui);
         spans.push(Span::raw(" "));
@@ -401,10 +396,6 @@ pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
         return device_pool_spans(ui);
     }
     legacy_pool_spans(ui)
-}
-
-fn pool_spans_for_width(ui: &UiState, _max_width: usize) -> Vec<Span<'static>> {
-    pool_spans(ui)
 }
 
 fn legacy_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
@@ -486,6 +477,39 @@ fn pool_device_cells<'a>(
         .collect()
 }
 
+fn device_cell_spans(
+    ui: &UiState,
+    name: String,
+    online: bool,
+    occupied: Vec<bool>,
+) -> Vec<Span<'static>> {
+    let name_color = if online {
+        ui.palette.self_corner
+    } else {
+        ui.palette.dim
+    };
+    let mut spans = vec![
+        Span::styled(name, Style::default().fg(name_color)),
+        Span::raw(" "),
+    ];
+    for occupied_slot in occupied {
+        let (symbol, color) = if occupied_slot {
+            (
+                "●",
+                if online {
+                    ui.palette.accent
+                } else {
+                    ui.palette.dim
+                },
+            )
+        } else {
+            ("○", ui.palette.dim)
+        };
+        spans.push(Span::styled(symbol, Style::default().fg(color)));
+    }
+    spans
+}
+
 fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let Some(pool) = &ui.task_pool else {
@@ -509,34 +533,47 @@ fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
         if !spans.is_empty() {
             spans.push(Span::raw("  "));
         }
-        let name_color = if online {
-            ui.palette.self_corner
-        } else {
-            ui.palette.dim
-        };
-        spans.push(Span::styled(name, Style::default().fg(name_color)));
-        spans.push(Span::raw(" "));
-        for occupied_slot in occupied {
-            let (symbol, color) = if occupied_slot {
-                (
-                    "●",
-                    if online {
-                        ui.palette.accent
-                    } else {
-                        ui.palette.dim
-                    },
-                )
-            } else {
-                ("○", ui.palette.dim)
-            };
-            spans.push(Span::styled(symbol, Style::default().fg(color)));
-        }
+        spans.extend(device_cell_spans(ui, name, online, occupied));
     }
     if spans.is_empty() {
         legacy_pool_spans(ui)
     } else {
         spans
     }
+}
+
+/// 设备运行情况竖排：一台设备一行（名字 + 执行池），右对齐挂在版本号下方。
+/// 没有设备快照的旧 hub 退回单行槽位，位置不变。
+pub(super) fn pool_device_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
+    let cols = width as usize;
+    if cols == 0 {
+        return Vec::new();
+    }
+    let Some(pool) = &ui.task_pool else {
+        return Vec::new();
+    };
+    let cells = pool_device_cells(
+        &pool.devices,
+        ui.devices
+            .iter()
+            .map(|seat| (seat.name.as_str(), seat.device.as_str())),
+    );
+    let mut lines = Vec::new();
+    if cells.iter().all(|(_, _, occupied)| occupied.is_empty()) {
+        let spans = legacy_pool_spans(ui);
+        if spans.is_empty() {
+            return Vec::new();
+        }
+        return vec![Line::from(paint::clip_spans(spans, cols)).right_aligned()];
+    }
+    for (name, online, occupied) in cells {
+        if name.is_empty() && occupied.is_empty() {
+            continue;
+        }
+        let spans = device_cell_spans(ui, name, online, occupied);
+        lines.push(Line::from(paint::clip_spans(spans, cols)).right_aligned());
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -652,5 +689,72 @@ mod tests {
         assert_eq!(submission_status(&ui), Some("等待 Hub 收件"));
         acknowledged(&mut ui, "chat-v1-x", Scope::Room, None);
         assert_eq!(submission_status(&ui), Some("正在理解请求"));
+    }
+
+    /// 设备运行情况竖排在版本号下方：一台设备一行、右对齐，不再压在输入框上方。
+    #[test]
+    fn device_pool_stacks_under_the_version_right_aligned() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use rumi_core::protocol::{Device, TaskPool};
+
+        let mut ui = super::super::state::bare("tester");
+        ui.devices = SEATS
+            .iter()
+            .map(|(name, machine)| Device {
+                name: (*name).to_string(),
+                device: (*machine).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        ui.task_pool = Some(TaskPool {
+            slots: vec![None, None, None],
+            devices: vec![
+                device(
+                    "briefguodeMac-Studio",
+                    "mac/briefguodeMac-Studio",
+                    true,
+                    &[true, false, false],
+                ),
+                device("SMC20502", "smc/SMC20502", true, &[false]),
+            ],
+            queued: 0,
+            turns: Vec::new(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let version = rows
+            .iter()
+            .position(|row| row.contains("Rumi v"))
+            .expect("版本号行");
+        let first = rows[version + 1].trim_end();
+        let second = rows[version + 2].trim_end();
+        assert!(first.contains("mac") && first.ends_with("●○○"), "{first:?}");
+        assert!(second.contains("smc") && second.ends_with('○'), "{second:?}");
+        assert_eq!(
+            first.chars().count(),
+            second.chars().count(),
+            "两行应右对齐到同一列"
+        );
+        assert_eq!(
+            ui.transcript_origin.1,
+            (version + 3) as u16,
+            "对话正文应让出设备行"
+        );
+        let composer = rows
+            .iter()
+            .position(|row| row.contains(paint::PROMPT.trim()))
+            .expect("输入框行");
+        assert!(
+            !rows[composer - 1].contains("mac") && !rows[composer - 1].contains("smc"),
+            "输入框上方不应再出现设备名：{:?}",
+            rows[composer - 1]
+        );
     }
 }

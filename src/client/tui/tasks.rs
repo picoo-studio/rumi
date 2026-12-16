@@ -1003,7 +1003,32 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         }
         return None;
     }
-    Some(areas[2])
+    // 设备运行情况不再压在输入框上方：版本号下方竖排，一台设备一行，右对齐。
+    // 首行占用原来的空行，多出来的行从对话正文里让出来。
+    // 设备行在对话正文之上，滚动条不会盖到，右缘与版本号对齐。
+    let device_width = areas[2].width;
+    let device_lines = super::activity::pool_device_lines(ui, device_width);
+    let top = areas[1].y;
+    let rows = (device_lines.len() as u16).min(areas[2].bottom().saturating_sub(top));
+    if rows == 0 {
+        return Some(areas[2]);
+    }
+    frame.render_widget(
+        Paragraph::new(device_lines),
+        Rect {
+            y: top,
+            height: rows,
+            width: device_width,
+            ..areas[2]
+        },
+    );
+    let work = Rect {
+        y: top + rows,
+        height: areas[2].bottom().saturating_sub(top + rows),
+        ..areas[2]
+    };
+    ui.tasks.page_area = work;
+    Some(work)
 }
 
 /// 后台 lane：定时、任务执行、agent 派发、执行器派单。这些条目单独排在任务页，
