@@ -947,7 +947,7 @@ mod verification_repair_loop_tests {
         };
         on_job(&dir, &done).expect("二次 done");
         let upgraded = load(&dir, id).expect("读升级后卡");
-        assert_eq!(upgraded.status, TaskStatus::Blocked);
+        assert_eq!(upgraded.status, TaskStatus::Paused);
         assert!(upgraded.needs_orchestrator);
         assert_eq!(upgraded.verification_repair_failures, 2);
         assert!(
@@ -1004,7 +1004,7 @@ mod delivery_closure_tests {
             id: id.into(),
             title: "交付收尾".into(),
             goal: "做完并回报".into(),
-            status: TaskStatus::Blocked,
+            status: TaskStatus::Paused,
             acceptance,
             ..Default::default()
         };
@@ -1219,7 +1219,7 @@ mod single_completion_criterion_tests {
         let dir = scratch("repair-open");
         let id = "1a280ad6e0a-r5";
         let mut card = done_delivered_card(id, vec!["甲项".into()]);
-        card.status = TaskStatus::Blocked;
+        card.status = TaskStatus::Paused;
         card.acceptance_result = vec![AcceptanceResult {
             result: "unverified".into(),
             evidence: "待补验".into(),
@@ -1472,4 +1472,81 @@ fn rewrite_note_links_updates_only_matching_note_links() {
     assert_eq!(loaded.external_links[1].r#ref, "https://example.com/R-old");
     assert_eq!(rewrite_note_links(&dir, "R-old", "R-new"), 0);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 状态收敛迁移：旧账本 `"blocked"` 经 serde alias 读成 `Paused`，原文字段不丢；
+/// 新写入只落收敛后的 `paused`；旧状态名仍可作筛选别名；规范状态收敛为 8 个。
+#[test]
+fn legacy_blocked_status_migrates_to_paused_and_stays_readable() {
+    let legacy = serde_json::json!({
+        "id": "legacy-blocked",
+        "status": "blocked",
+        "title": "旧阻塞卡",
+        "result": "等待外部条件"
+    });
+    let card: TaskRecord = serde_json::from_value(legacy).unwrap();
+    assert_eq!(card.status, TaskStatus::Paused);
+    assert_eq!(card.title, "旧阻塞卡");
+    assert_eq!(card.result, "等待外部条件");
+    assert_eq!(serde_json::to_value(&card).unwrap()["status"], "paused");
+    assert_eq!(TaskStatus::from_name("blocked"), Some(TaskStatus::Paused));
+    assert_eq!(TaskStatus::from_name("paused"), Some(TaskStatus::Paused));
+    assert_eq!(TaskStatus::all().len(), 8);
+    assert!(TaskStatus::all().iter().all(|status| status.as_str() != "blocked"));
+}
+
+/// 完成定论：对「目标是否达成」给出完成／未完成＋原因，未完成时附终止条件。
+/// 完成判据满足→完成且终态；编排升级／未执行→未完成但自动流程已终止；
+/// 依赖终态失败→未完成并给出解除依赖的终止条件。
+#[test]
+fn completion_verdict_gives_definite_conclusion_and_termination() {
+    use rumi_core::protocol::AcceptanceResult;
+
+    let done = TaskRecord {
+        id: "done".into(),
+        status: TaskStatus::Done,
+        acceptance: vec!["check".into()],
+        acceptance_result: vec![AcceptanceResult {
+            text: "check".into(),
+            result: "pass".into(),
+            evidence: "回读一致".into(),
+            step: 0,
+        }],
+        ..Default::default()
+    };
+    let verdict = done.completion_verdict();
+    assert!(verdict.complete && verdict.terminal);
+    assert!(verdict.termination.is_none());
+
+    let escalated = TaskRecord {
+        id: "escalated".into(),
+        status: TaskStatus::Paused,
+        needs_orchestrator: true,
+        acceptance: vec!["check".into()],
+        ..Default::default()
+    };
+    let verdict = escalated.completion_verdict();
+    assert!(!verdict.complete && verdict.terminal);
+    assert!(verdict.termination.unwrap().contains("熔断"));
+
+    let skipped = TaskRecord {
+        id: "skipped".into(),
+        status: TaskStatus::NotExecuted,
+        ..Default::default()
+    };
+    let verdict = skipped.completion_verdict();
+    assert!(!verdict.complete && verdict.terminal);
+
+    let mut dep = TaskRecord {
+        id: "dep".into(),
+        status: TaskStatus::Paused,
+        dispatch_id: "d1".into(),
+        acceptance: vec!["check".into()],
+        ..Default::default()
+    };
+    dep.dependency_blocked = true;
+    let verdict = dep.completion_verdict();
+    assert!(!verdict.complete);
+    assert!(verdict.termination.unwrap().contains("依赖"));
+    assert_eq!(dep.display_status(), "blocked");
 }

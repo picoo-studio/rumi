@@ -289,7 +289,7 @@ pub(super) fn retire_offline_confirmations(
     for mut record in task::matching(data, |record| {
         !record.deleted
             && record.archived.is_empty()
-            && record.status == TaskStatus::Blocked
+            && record.status == TaskStatus::Paused
             && control::pending_confirmation(record).is_some_and(legacy_queue_confirmation)
     }) {
         let job_id = &record.confirmation.as_ref().unwrap().question.id;
@@ -520,10 +520,8 @@ impl Inner {
                 }
                 continue;
             }
-            if matches!(
-                record.status,
-                crate::ledger::task::TaskStatus::Paused | crate::ledger::task::TaskStatus::Blocked
-            ) || self.jobs.values().any(|job| {
+            if matches!(record.status, crate::ledger::task::TaskStatus::Paused)
+                || self.jobs.values().any(|job| {
                 !interactive(&self.data, job)
                     && crate::ledger::task::owner(&self.data, &job.id).as_deref()
                         == Some(&record.id)
@@ -688,10 +686,8 @@ impl Inner {
         crate::ledger::enable_cache(&self.data);
         let mut records = task::matching(&self.data, |record| {
             !record.deleted
-                && (matches!(
-                    record.status,
-                    task::TaskStatus::Blocked | task::TaskStatus::Planned
-                ) || (record.status == task::TaskStatus::Queued && record.pending.is_empty()))
+                && (matches!(record.status, task::TaskStatus::Paused | task::TaskStatus::Planned)
+                    || (record.status == task::TaskStatus::Queued && record.pending.is_empty()))
                 && record
                     .confirmation
                     .as_ref()
@@ -718,7 +714,7 @@ impl Inner {
             // An answered queued snapshot without a job or todo lost its continuation.
             let orphaned = record.status == task::TaskStatus::Queued;
             if orphaned {
-                record.status = task::TaskStatus::Blocked;
+                record.status = task::TaskStatus::Paused;
             }
             let result = control::settle_answered_confirmation(&mut record, &rows)
                 .and_then(|_| task::save(&self.data, &record).map_err(|error| error.to_string()));
@@ -1640,7 +1636,7 @@ mod tests {
             let board = view(&data, &[], "owner");
             for id in [&card.id, &legacy.id] {
                 let shown = projected(&data, id).unwrap();
-                assert_eq!(shown.status, TaskStatus::Blocked);
+                assert_eq!(shown.status, TaskStatus::Paused);
                 assert_eq!(shown.result, reason);
                 let listed = listed.iter().find(|record| &record.id == id).unwrap();
                 assert_eq!(listed.status, shown.status);

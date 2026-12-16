@@ -139,7 +139,7 @@ pub(crate) fn note_receipt_review(
     else {
         return Ok(());
     };
-    if record.status != TaskStatus::Blocked
+    if record.status != TaskStatus::Paused
         || record.deleted
         || !record.archived.is_empty()
         || record.confirmation.is_some()

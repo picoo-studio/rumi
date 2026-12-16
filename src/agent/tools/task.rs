@@ -286,12 +286,13 @@ pub(super) enum ShowDetail {
     Dispatch,
     VerificationReturn,
     PendingConfirmation,
+    Completion,
     Result,
 }
 
 pub(super) fn show_detail_schema() -> Value {
     json!({
-        "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","pending_confirmation","result"],
+        "type":"string","enum":["title","goal","steps","events","links","acceptance","acceptance_result","delivery_state","delivery_result","dispatch","verification_return","pending_confirmation","completion","result"],
         "description":prompt::DETAIL
     })
 }
@@ -911,7 +912,7 @@ fn list_tasks(
         .map(|record| {
             let mut row = json!({
                 "id": record.id,
-                "status": record.status.as_str(),
+                "status": record.display_status(),
                 "title": record.title,
                 "headline": list_headline(&record),
                 "updated_ms": record.updated_ms,
@@ -979,12 +980,12 @@ fn show_summary(record: &crate::ledger::task::TaskRecord) -> Value {
     let mut reply = json!({
         "phase":"shown",
         "task_id": record.id,
-        "status": record.status.as_str(),
+        "status": record.display_status(),
         "truncated_fields": [],
         "detail_hint": "长字段或历史事件用 show + detail 按字段读；续读传 next_offset。",
         "task": {
             "id": record.id,
-            "status": record.status.as_str(),
+            "status": record.display_status(),
             "runner": record.runner,
             "latest_job_id": record.jobs.last(),
             "last_reassign": record.last_reassign,
@@ -1111,6 +1112,7 @@ impl ShowDetail {
                 "pending_confirmation",
                 json!(pending_confirmation(record).map(|confirmation| &confirmation.question)),
             ),
+            Self::Completion => ("completion", record.completion_verdict().to_json()),
             Self::Result => ("result", json!(record.result)),
         }
     }
@@ -1211,7 +1213,6 @@ async fn wait_task_with_poll(
                 | TaskStatus::Cancelled
                 | TaskStatus::NotExecuted
                 | TaskStatus::Paused
-                | TaskStatus::Blocked
         ) {
             return Ok(observed_task(&record));
         }
@@ -1246,7 +1247,7 @@ async fn wait_task_with_poll(
 fn observed_task(record: &crate::ledger::task::TaskRecord) -> Value {
     const PREVIEW_CHARS: usize = 512;
     let mut reply = json!({
-        "phase": "observed", "task_id": record.id, "status": record.status.as_str(),
+        "phase": "observed", "task_id": record.id, "status": record.display_status(),
         "delivery_state": record.delivery_state(), "verification_return": record.verification_return(),
     });
     let delivery = record.current_delivery_result();
@@ -2218,14 +2219,14 @@ mod tests {
             _ = std::future::ready(()) => {}
         }
         let mut settled = record.clone();
-        settled.status = TaskStatus::Blocked;
+        settled.status = TaskStatus::Paused;
         settled.result = "已交付，待验收".into();
         save(&data, &settled).unwrap();
         let (first, second) = tokio::time::timeout(Duration::from_secs(1), wait)
             .await
             .expect("local save should wake both observers before polling");
         for reply in [first.unwrap(), second.unwrap()] {
-            assert_eq!(reply["status"], "blocked");
+            assert_eq!(reply["status"], "paused");
             assert_eq!(reply["result"], settled.result);
             assert_eq!(reply["delivery_state"]["acceptance_passed"], false);
         }
@@ -2344,7 +2345,7 @@ mod tests {
         assert_eq!(reply["task_id"], id);
         assert_eq!(reply["dispatch_id"], "original");
 
-        replacement.status = TaskStatus::Blocked;
+        replacement.status = TaskStatus::Paused;
         replacement.delivery_dispatch_id = "replacement".into();
         replacement.delivery_job = "replacement-job".into();
         replacement.delivery_result = "新派单的结果".into();
@@ -2435,7 +2436,7 @@ mod tests {
         let data = temp_data("wait-delivery-preview");
         let mut record = TaskRecord {
             id: "wait-card".into(),
-            status: TaskStatus::Blocked,
+            status: TaskStatus::Paused,
             result: "已交付，等待独立验收".into(),
             dispatch_id: "current".into(),
             delivery_dispatch_id: "current".into(),
@@ -2447,7 +2448,7 @@ mod tests {
         let reply = wait_task(&data, &record.id, Duration::ZERO, None)
             .await
             .unwrap();
-        assert_eq!(reply["status"], "blocked");
+        assert_eq!(reply["status"], "paused");
         assert_eq!(reply["result"], record.result);
         let delivery = reply["delivery_result"].as_str().unwrap();
         assert!(delivery.starts_with("report.csv"));

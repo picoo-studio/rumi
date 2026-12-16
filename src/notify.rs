@@ -128,6 +128,8 @@ enum EventKind {
         status: TaskStatus,
         dispatch_id: String,
         awaiting_verification: bool,
+        #[serde(default)]
+        needs_orchestrator: bool,
     },
 }
 
@@ -172,7 +174,9 @@ impl Event {
         }
         match rec.status {
             TaskStatus::Done if rec.auto_archived() => {}
-            TaskStatus::Blocked if crate::ledger::control::pending_confirmation(rec).is_none() => {}
+            TaskStatus::Paused if crate::ledger::control::pending_confirmation(rec).is_some() => {
+                return None;
+            }
             TaskStatus::Paused | TaskStatus::Failed | TaskStatus::NotExecuted => {}
             _ => return None,
         }
@@ -184,6 +188,7 @@ impl Event {
                 status: rec.status,
                 dispatch_id: rec.dispatch_id.clone(),
                 awaiting_verification: rec.awaiting_receipt_review(),
+                needs_orchestrator: rec.needs_orchestrator,
             },
         })
     }
@@ -416,6 +421,7 @@ pub(crate) struct TaskNotice {
     pub(crate) task_id: String,
     pub(crate) status: TaskStatus,
     pub(crate) awaiting_verification: bool,
+    pub(crate) needs_orchestrator: bool,
     pub(crate) created_ms: u64,
 }
 
@@ -475,6 +481,7 @@ pub(crate) fn saved(data: &Path, rec: &TaskRecord, previous: Option<TaskStatus>)
             if let EventKind::TaskStatus {
                 status,
                 awaiting_verification,
+                needs_orchestrator,
                 ..
             } = event.kind
             {
@@ -484,6 +491,7 @@ pub(crate) fn saved(data: &Path, rec: &TaskRecord, previous: Option<TaskStatus>)
                         task_id: event.task_id.clone(),
                         status,
                         awaiting_verification,
+                        needs_orchestrator,
                         created_ms: event.created_ms,
                     })
                     .is_err()
@@ -713,9 +721,10 @@ pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Err
             let id = rumi_core::protocol::nid();
             let kind = if topic == Some("task_status") {
                 EventKind::TaskStatus {
-                    status: TaskStatus::Blocked,
+                    status: TaskStatus::Paused,
                     dispatch_id: id.clone(),
                     awaiting_verification: true,
+                    needs_orchestrator: false,
                 }
             } else {
                 EventKind::Confirmation {
@@ -830,7 +839,7 @@ mod tests {
             ..TaskRecord::default()
         };
         task::save(&data, &record).unwrap();
-        record.status = TaskStatus::Blocked;
+        record.status = TaskStatus::Paused;
         record.delivery_dispatch_id = record.dispatch_id.clone();
         record.delivery_job = "receipt-1".into();
         record.delivery_result = "not sent to webhook".into();
@@ -869,7 +878,7 @@ mod tests {
         payloads.sort_by_key(|payload| payload["created_ms"].as_u64().unwrap());
         for (payload, (status, at, awaiting)) in payloads
             .iter()
-            .zip([("blocked", 2, true), ("done", 5, false)])
+            .zip([("paused", 2, true), ("done", 5, false)])
         {
             assert_eq!(
                 *payload,
@@ -879,6 +888,7 @@ mod tests {
                     "status": status,
                     "dispatch_id": "dispatch-1",
                     "awaiting_verification": awaiting,
+                    "needs_orchestrator": false,
                     "created_ms": at,
                     "hub": payload["hub"],
                 })

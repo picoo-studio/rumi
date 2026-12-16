@@ -1411,13 +1411,13 @@ fn retires_only_legacy_queue_confirmations_without_inventing_a_job() {
     for (id, legacy, expected) in [
         (queued.as_str(), true, TaskStatus::Queued),
         ("missing", true, TaskStatus::Paused),
-        ("permission", false, TaskStatus::Blocked),
+        ("permission", false, TaskStatus::Paused),
     ] {
         let mut record = task::load(&inner.data, id).unwrap_or_else(|| TaskRecord {
             id: id.into(),
             ..Default::default()
         });
-        record.status = TaskStatus::Blocked;
+        record.status = TaskStatus::Paused;
         record.result = "阻塞原因\n\n已保留的进度".into();
         record.confirmation = Some(TaskConfirmation {
             answer: None,
@@ -2688,7 +2688,7 @@ fn cron_follows_latest_verified_task_and_resumes_after_cancellation() {
     let first = tick(&mut inner);
     finish(&mut inner, &first, checked.clone());
     let dispatch = tick(&mut inner);
-    create(&mut inner, &dispatch, "first-card", TaskStatus::Blocked);
+    create(&mut inner, &dispatch, "first-card", TaskStatus::Paused);
 
     let observed = tick(&mut inner);
     assert!(inner.jobs[&observed.job_id]
@@ -2959,7 +2959,7 @@ fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     delivered.dispatch_spec.as_mut().unwrap().executor = Some("retired-v1".into());
     task::save(&inner.data, &delivered).unwrap();
     let receipt = delivered.receipt_ref().unwrap();
-    assert_eq!(delivered.status, TaskStatus::Blocked);
+    assert_eq!(delivered.status, TaskStatus::Paused);
 
     std::fs::write(&queue_path, stale_queue).unwrap();
     inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
@@ -3463,7 +3463,7 @@ fn manual_verification_dispatches_downstream_without_another_event() {
     inner.jobs.get_mut(parent).unwrap().life = Life::Inflight;
     inner.finish_inflight(HUB_CHAT_HOST, parent, Phase::Done, "执行回执".into(), None);
     let delivered = task::load(&inner.data, parent).unwrap();
-    assert_eq!(delivered.status, task::TaskStatus::Blocked);
+    assert_eq!(delivered.status, task::TaskStatus::Paused);
 
     let child = inner
         .task_tool_local(TaskToolRequest::Create {
@@ -3515,7 +3515,7 @@ fn owner_close_card_command_settles_a_delivered_card() {
     inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "执行回执".into(), None);
     assert_eq!(
         task::load(&inner.data, &id).unwrap().status,
-        task::TaskStatus::Blocked
+        task::TaskStatus::Paused
     );
     inner.continue_task("smc", &id, "/close").unwrap();
     let closed = task::load(&inner.data, &id).unwrap();
@@ -3587,7 +3587,7 @@ async fn ledger_receipt_review_closes_only_when_every_target_is_corroborated() {
             .to_owned();
         for (id, status) in [
             (&cancelled, TaskStatus::Cancelled),
-            (&blocked, TaskStatus::Blocked),
+            (&blocked, TaskStatus::Paused),
         ] {
             let mut record = task::load(&inner.data, id).unwrap();
             record.status = status;
@@ -3633,7 +3633,7 @@ async fn ledger_receipt_review_closes_only_when_every_target_is_corroborated() {
             None,
         );
         let before = task::load(&inner.data, id).unwrap();
-        assert_eq!(before.status, TaskStatus::Blocked);
+        assert_eq!(before.status, TaskStatus::Paused);
         assert!(before.depends_on.is_empty());
         assert_eq!(inner.jobs.len(), 1);
         if variant == "different" {
@@ -3666,12 +3666,12 @@ async fn ledger_receipt_review_closes_only_when_every_target_is_corroborated() {
                 assert!(row.evidence.contains(&cancelled) && row.evidence.contains(&blocked));
             }
             "missing" => {
-                assert_eq!(after.status, TaskStatus::Blocked);
+                assert_eq!(after.status, TaskStatus::Paused);
                 assert_eq!(row.result, "unverified");
                 assert!(row.evidence.contains("未报告预期状态"));
             }
             _ => {
-                assert_eq!(after.status, TaskStatus::Blocked);
+                assert_eq!(after.status, TaskStatus::Paused);
                 assert_eq!(row.result, "unverified");
                 assert!(row.evidence.contains("账本状态为 done"));
             }
@@ -3731,7 +3731,7 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
         None,
     );
     let before = task::load(&inner.data, &id).unwrap();
-    assert_eq!(before.status, TaskStatus::Blocked);
+    assert_eq!(before.status, TaskStatus::Paused);
     assert_eq!(inner.jobs.len(), usize::from(automatic));
     assert!(inner.continue_task("guest", &id, "/verify").is_err());
     if !automatic {
@@ -3770,7 +3770,7 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
     let after = task::load(&inner.data, &id).unwrap();
     assert_eq!(after.receipt_ref(), before.receipt_ref());
     assert_eq!(after.jobs, before.jobs);
-    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.status, TaskStatus::Paused);
     let review_id = review.id.clone();
     let review = inner.jobs.get_mut(&review_id).unwrap();
     review.host = HUB_CHAT_HOST.into();
@@ -3843,7 +3843,7 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
     assert_eq!(
         settled.status,
         if partial {
-            TaskStatus::Blocked
+            TaskStatus::Paused
         } else {
             TaskStatus::Done
         }
@@ -3912,7 +3912,7 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
                 receipt.clone(),
             )
             .unwrap();
-        assert_eq!(still_blocked.status, TaskStatus::Blocked);
+        assert_eq!(still_blocked.status, TaskStatus::Paused);
         assert_eq!(
             still_blocked.acceptance_result[0],
             settled.acceptance_result[0]
@@ -4005,7 +4005,7 @@ fn receipt_review_cannot_pass_without_readback_or_on_changed_checks() {
             None,
         );
         let record = task::load(&inner.data, &id).unwrap();
-        assert_eq!(record.status, TaskStatus::Blocked);
+        assert_eq!(record.status, TaskStatus::Paused);
         assert!(record
             .acceptance_result
             .iter()
@@ -4077,7 +4077,7 @@ fn code_worker_receipt_keeps_independent_checks_when_the_reviewer_is_unavailable
         None,
     );
     let card = task::load(&inner.data, &id).unwrap();
-    assert_eq!(card.status, TaskStatus::Blocked);
+    assert_eq!(card.status, TaskStatus::Paused);
     assert_eq!(card.receipt_ref(), delivered.receipt_ref());
     assert_eq!(card.jobs, delivered.jobs);
     assert_eq!(card.delivery_result, delivered.delivery_result);
@@ -4147,7 +4147,7 @@ fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
         let card = task::load(&inner.data, &id).unwrap();
         assert_eq!(card.delivery_job, delivered);
         assert_eq!(card.delivery_result, "原执行回执");
-        assert_eq!(card.status, TaskStatus::Blocked);
+        assert_eq!(card.status, TaskStatus::Paused);
         assert!(card.result.contains(expected), "{case}: {}", card.result);
         assert!(inner.jobs.is_empty(), "{case}");
         assert!(
@@ -4189,7 +4189,7 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
     let before = crate::ledger::task::load(&inner.data, id).unwrap();
     assert_eq!(before.delivery_result, output);
-    assert_eq!(before.status.as_str(), "blocked");
+    assert_eq!(before.status.as_str(), "paused");
 
     let history_path = inner.data.join("hist.json");
     let mut snapshot: Value =
@@ -4482,7 +4482,7 @@ fn checked_unmet_precondition_ends_without_delivery_or_verification() {
         ("checked", Some("执行"), true, TaskStatus::NotExecuted),
         ("unproven", None, true, TaskStatus::Failed),
         ("edited", Some("修改"), true, TaskStatus::Failed),
-        ("plain-report", Some("检索"), false, TaskStatus::Blocked),
+        ("plain-report", Some("检索"), false, TaskStatus::Paused),
     ] {
         let mut inner = scratch_inner(case);
         let created = create(&mut inner, "先确认唯一命中，否则不覆盖", None);
@@ -4673,7 +4673,7 @@ fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
         None,
     );
     let pending = task::load(&inner.data, id).unwrap();
-    assert_eq!(pending.status, TaskStatus::Blocked);
+    assert_eq!(pending.status, TaskStatus::Paused);
     let current = pending.receipt_ref().unwrap();
     assert_eq!(current.receipt_id, new_job);
     assert!(inner
@@ -4688,7 +4688,7 @@ fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
     let returned = inner
         .verify_task("smc", id, failed, Some(current.clone()))
         .unwrap();
-    assert_eq!(returned.status, TaskStatus::Blocked);
+    assert_eq!(returned.status, TaskStatus::Paused);
     assert_eq!(
         returned.verification_return().unwrap()["checks"],
         json!([check])
@@ -4794,7 +4794,7 @@ fn verification_cannot_override_a_failed_literal_receipt_check() {
             Some(receipt),
         )
         .unwrap();
-    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_eq!(after.status, TaskStatus::Paused);
     assert_eq!(after.acceptance_result[0].result, "fail");
     assert_eq!(
         after.verification_return().unwrap()["checks"],
@@ -4870,7 +4870,7 @@ fn code_worker_receipts_never_dispatch_another_execution_job() {
                 "Hub 找不到本地交付物"
             }
             (false, Phase::Done) => {
-                assert_eq!(card.status.as_str(), "blocked");
+                assert_eq!(card.status.as_str(), "paused");
                 "Hub 找不到本地交付物"
             }
             (false, _) => {
@@ -5426,7 +5426,7 @@ async fn rejected_card_accepts_hub_readback_in_cli_verify_receipt() {
         None,
     );
     let mut record = crate::ledger::task::load(&inner.data, task_id).unwrap();
-    assert_eq!(record.status.as_str(), "blocked");
+    assert_eq!(record.status.as_str(), "paused");
     assert!(matches!(crate::ledger::find(&inner.data, &id),
         crate::ledger::Found::One(row) if row.phase == "blocked"));
     assert!(
@@ -5508,7 +5508,7 @@ fn returned_paused_and_queued_tasks_stop_waiting_at_deadline() {
     assert!(!inner.jobs.contains_key(queued));
     for id in [paused, queued] {
         let card = task::projected(&inner.data, id).unwrap();
-        assert_eq!(card.status, TaskStatus::Blocked);
+        assert_eq!(card.status, TaskStatus::Paused);
         assert!(card.needs_orchestrator && card.result.contains("可重新指派"));
     }
     inner
@@ -5527,6 +5527,36 @@ fn returned_paused_and_queued_tasks_stop_waiting_at_deadline() {
         .values()
         .any(|job| job.runner == "workerone"
             && card_owner(&inner.data, job).as_deref() == Some(queued)));
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 补验熔断升级后不再被超时循环反复升级：needs_orchestrator 卡跳过 expire，
+/// 结果与更新时间保持不变，不做无限 blocked 循环。
+#[test]
+fn escalated_repair_card_is_not_re_escalated_by_timeout_loop() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("verify-no-loop");
+    let created = create(&mut inner, "已熔断补验", None);
+    let id = created["task_id"].as_str().unwrap();
+    inner.jobs.remove(id);
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.status = TaskStatus::Paused;
+    card.verification_repair_attempted = true;
+    card.needs_orchestrator = true;
+    card.verification_rejected_ms = 100;
+    card.updated_ms = 125;
+    card.result = "已升级编排席".into();
+    task::save(&inner.data, &card).unwrap();
+    let before = task::load(&inner.data, id).unwrap();
+    for now in [200, 400, 800] {
+        inner.expire_verification_repairs(now, 50);
+        let after = task::load(&inner.data, id).unwrap();
+        assert_eq!(after.status, TaskStatus::Paused);
+        assert!(after.needs_orchestrator);
+        assert_eq!(after.result, before.result);
+        assert_eq!(after.updated_ms, before.updated_ms);
+    }
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 

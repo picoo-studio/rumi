@@ -262,6 +262,126 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     completion_gate_error(rec)
 }
 
+/// 机器完成定论：对「目标是否达成」给出明确结论（完成／未完成＋原因），
+/// 未完成时附终止条件。复用单一完成判据 [`completion_error`]，不另立标准。
+///
+/// `terminal` 表示自动流程已终止（不再自动补验／续跑）：升级编排（补验熔断）、
+/// 未执行、用户停止都属于此类——机器据此给出定论，而不是让卡无限 blocked 循环。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionVerdict {
+    pub complete: bool,
+    pub reason: String,
+    pub terminal: bool,
+    pub termination: Option<String>,
+}
+
+impl CompletionVerdict {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "complete": self.complete,
+            "reason": self.reason,
+            "terminal": self.terminal,
+            "termination": self.termination,
+        })
+    }
+}
+
+/// 计算完成定论。只读，不改快照。
+pub(crate) fn completion_verdict(rec: &TaskRecord) -> CompletionVerdict {
+    if completion_error(rec).is_none() {
+        let reason = if rec.owner_closed {
+            "提出人人工确认结案，完成判据满足"
+        } else if rec.status == TaskStatus::Done {
+            "任务已结案，完成判据满足"
+        } else {
+            "完成判据满足，可结案"
+        };
+        return CompletionVerdict {
+            complete: true,
+            reason: reason.into(),
+            terminal: true,
+            termination: None,
+        };
+    }
+    let reason = rec.verification_gap_summary();
+    let (terminal, termination) = if rec.needs_orchestrator {
+        (
+            true,
+            format!(
+                "自动补验已熔断（连续补验失败达上限 {VERIFY_ESCALATE_THRESHOLD} 次或补验超时），\
+                 不再自动续跑；需人工 start/reassign 重启，或新建任务"
+            ),
+        )
+    } else if rec.status == TaskStatus::NotExecuted {
+        (
+            true,
+            "原操作未执行，任务已结束；前置条件变化后请新建任务（不支持 start/续跑）".into(),
+        )
+    } else if rec.status == TaskStatus::Cancelled {
+        (
+            true,
+            "用户已停止，不再自动续跑；可用 start 显式重启".into(),
+        )
+    } else if rec.awaiting_receipt_review() {
+        (
+            false,
+            "等待回执补验（rumi_task verify）；补验超时将自动熔断并升级编排席".into(),
+        )
+    } else if crate::ledger::control::pending_confirmation(rec).is_some() {
+        (
+            false,
+            "等待提出人回答待决问题；回答后自动续跑或结案".into(),
+        )
+    } else if keep_verification_repair_context(rec) {
+        let left = VERIFY_ESCALATE_THRESHOLD.saturating_sub(rec.verification_repair_failures);
+        (
+            false,
+            format!("等待执行器补验；剩余 {left} 次自动补验机会后熔断升级"),
+        )
+    } else if rec.status == TaskStatus::Failed {
+        (
+            false,
+            "执行失败，可 start 重启；前置条件不成立时请新建任务".into(),
+        )
+    } else if rec.dependency_blocked {
+        (
+            false,
+            "前置任务终态失败，本卡停止等待；需重新指派或新建任务解除依赖".into(),
+        )
+    } else {
+        (
+            false,
+            "任务尚未结案：续跑并逐条回报验收证据后用 verify 结案".into(),
+        )
+    };
+    CompletionVerdict {
+        complete: false,
+        reason,
+        terminal,
+        termination: Some(termination),
+    }
+}
+
+/// 验收结果枚举（只读筛选口径）：none=无验收项 / passed=逐条通过 /
+/// failed=有明确失败项 / unverified=有验收项但未全部通过（缺项／未核验／过期）。
+pub(crate) fn acceptance_label(rec: &TaskRecord) -> &'static str {
+    if rec
+        .acceptance
+        .iter()
+        .all(|check| normalize_check(check).is_empty())
+    {
+        return "none";
+    }
+    let evidence = rec.completion_evidence();
+    if evidence.iter().any(|result| result.result == "fail") {
+        return "failed";
+    }
+    if acceptance_error(&rec.acceptance, &evidence).is_none() {
+        return "passed";
+    }
+    "unverified"
+}
+
 pub(super) fn acceptance_error(
     checks: &[String],
     results: &[AcceptanceResult],
@@ -571,10 +691,11 @@ pub fn seed_requirement(
     update: RequirementUpdate,
 ) -> Result<TaskRecord, String> {
     let rec = load(data, task_id).ok_or("目标任务记录不存在")?;
-    match rec.status {
-        TaskStatus::Blocked => return Err("任务在等回答，塞种子会盖掉待确认问题".into()),
-        TaskStatus::Failed => return Err("任务已失败，先看失败原因再另开任务".into()),
-        _ => {}
+    if rec.is_blocked() {
+        return Err("任务在等回答，塞种子会盖掉待确认问题".into());
+    }
+    if rec.status == TaskStatus::Failed {
+        return Err("任务已失败，先看失败原因再另开任务".into());
     }
     merge_requirement(data, task_id, update)
 }
@@ -1170,7 +1291,7 @@ fn save_verification(
             if rec.awaiting_receipt_review()
                 && !matches!(rec.status, TaskStatus::Running | TaskStatus::Queued)
             {
-                rec.status = TaskStatus::Blocked;
+                rec.status = TaskStatus::Paused;
             }
             let note = verification_repair_note(&rec, reason);
             rec.result = ledger::task_fold::with_note(&rec.result, &note);
@@ -1323,10 +1444,7 @@ pub(crate) fn verification_return_ms(data: &Path, rec: &TaskRecord) -> u64 {
 /// 之后紧接着的 queued 事件会把 done 改回去。没有验收清单的卡片也不自动结案，
 /// 否则任何「步骤都点完了」的暂停卡都会被当成完成。
 fn settle_after_verify(rec: &mut TaskRecord) -> Option<&'static str> {
-    if !matches!(
-        rec.status,
-        TaskStatus::Paused | TaskStatus::Blocked | TaskStatus::Planned
-    ) {
+    if !matches!(rec.status, TaskStatus::Paused | TaskStatus::Planned) {
         return None;
     }
     if rec.acceptance.is_empty() || rec.acceptance_result.is_empty() {

@@ -67,6 +67,9 @@ enum Action {
         query: Option<String>,
         statuses: Option<Vec<TaskStatus>>,
         needs_confirmation: Option<bool>,
+        acceptance: Option<String>,
+        delivery: Option<String>,
+        completion: Option<bool>,
         #[serde(default = "first_page")]
         page: u32,
         #[serde(default = "default_list_size")]
@@ -109,10 +112,19 @@ fn parameters() -> Value {
             enum_values.push(json!(action));
         }
     }
+    let mut status_enum: Vec<Value> = TaskStatus::all()
+        .iter()
+        .map(|status| json!(status.as_str()))
+        .collect();
+    // blocked 已并入 paused，保留为兼容筛选别名。
+    status_enum.push(json!("blocked"));
     let read = json!({
                 "query": {"type":"string", "description":prompt::QUERY},
-                "statuses": {"type":"array", "items":{"enum":["planned","queued","running","paused","blocked","done","failed","not_executed","cancelled"]}, "description":prompt::STATUSES},
+                "statuses": {"type":"array", "items":{"enum":status_enum}, "description":prompt::STATUSES},
                 "needs_confirmation": {"type":"boolean", "description":prompt::NEEDS_CONFIRMATION},
+                "acceptance": {"type":"string", "enum":["passed","failed","unverified","none"], "description":prompt::ACCEPTANCE},
+                "delivery": {"type":"string", "enum":["delivered","awaiting","none"], "description":prompt::DELIVERY},
+                "completion": {"type":"boolean", "description":prompt::COMPLETION},
                 "channel": {"type":"string", "description":prompt::CHANNEL},
                 "page": {"type":"integer", "minimum":1},
                 "size": {"type":"integer", "minimum":1, "maximum":100}
@@ -164,6 +176,9 @@ async fn execute(
             query,
             statuses,
             needs_confirmation,
+            acceptance,
+            delivery,
+            completion,
             page,
             size,
         } => read_board(
@@ -172,6 +187,9 @@ async fn execute(
             query.as_deref(),
             statuses.as_deref(),
             needs_confirmation,
+            acceptance.as_deref(),
+            delivery.as_deref(),
+            completion,
             page,
             size,
         ),
@@ -202,6 +220,9 @@ fn read_board(
     query: Option<&str>,
     statuses: Option<&[TaskStatus]>,
     needs_confirmation: Option<bool>,
+    acceptance: Option<&str>,
+    delivery: Option<&str>,
+    completion: Option<bool>,
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
@@ -211,6 +232,16 @@ fn read_board(
     }
     if page == 0 || !(1..=100).contains(&size) || statuses.is_some_and(<[_]>::is_empty) {
         return Err("board 需要 page >= 1、size 在 1 到 100 之间，statuses 不能是空数组".into());
+    }
+    if let Some(value) = acceptance {
+        if !matches!(value, "passed" | "failed" | "unverified" | "none") {
+            return Err("board 的 acceptance 须为 passed/failed/unverified/none".into());
+        }
+    }
+    if let Some(value) = delivery {
+        if !matches!(value, "delivered" | "awaiting" | "none") {
+            return Err("board 的 delivery 须为 delivered/awaiting/none".into());
+        }
     }
     let query = query.map(str::to_ascii_lowercase);
     let records = task::list(data);
@@ -236,13 +267,28 @@ fn read_board(
         if needs_confirmation.is_some_and(|expected| expected != pending) {
             continue;
         }
-        *counts.entry(record.status.as_str()).or_insert(0) += 1;
+        let acceptance_label = task::acceptance_label(record);
+        if acceptance.is_some_and(|expected| expected != acceptance_label) {
+            continue;
+        }
+        let delivery_label = record.delivery_label();
+        if delivery.is_some_and(|expected| expected != delivery_label) {
+            continue;
+        }
+        let verdict = record.completion_verdict();
+        if completion.is_some_and(|expected| expected != verdict.complete) {
+            continue;
+        }
+        *counts.entry(record.display_status()).or_insert(0) += 1;
         confirmation_count += usize::from(pending);
         if total >= offset && rows.len() < size as usize {
             rows.push(json!({
                 "task_id":record.id, "title":crate::clip_head(&record.title, 120),
-                "status":record.status, "runner":record.runner,
+                "status":record.status, "display_status":record.display_status(),
+                "runner":record.runner,
                 "needs_confirmation":pending, "updated_ms":record.updated_ms,
+                "acceptance":acceptance_label, "delivery":delivery_label,
+                "complete":verdict.complete,
             }));
         }
         total += 1;
@@ -352,7 +398,7 @@ mod tests {
             id: "blocked".into(),
             title: "订单预览".into(),
             scope: "room".into(),
-            status: TaskStatus::Blocked,
+            status: TaskStatus::Paused,
             updated_ms: 20,
             confirmation: Some(TaskConfirmation {
                 withdrawn: false,
@@ -368,7 +414,7 @@ mod tests {
         task::save(&fixture.0, &blocked).unwrap();
         for (id, scope, status) in [
             ("waiting", "room", TaskStatus::Planned),
-            ("private", "dm", TaskStatus::Blocked),
+            ("private", "dm", TaskStatus::Paused),
             ("done", "room", TaskStatus::Done),
             ("cancelled", "room", TaskStatus::Cancelled),
             ("failed", "room", TaskStatus::Failed),
@@ -445,6 +491,81 @@ mod tests {
         let denied = Policy::AllowList { patterns: vec![] };
         assert!(execute(&fixture.0, &denied, &dm, &board).await.is_err());
         assert_eq!(task::list(&fixture.0).len(), 7);
+    }
+
+    #[tokio::test]
+    async fn board_filters_by_acceptance_delivery_and_completion() {
+        use rumi_core::protocol::{AcceptanceResult, Scope};
+
+        let fixture = Fixture::new();
+        let pass = AcceptanceResult {
+            text: "check".into(),
+            result: "pass".into(),
+            evidence: "回读一致".into(),
+            step: 0,
+        };
+        let fail = AcceptanceResult {
+            text: "check".into(),
+            result: "fail".into(),
+            evidence: "回读不一致".into(),
+            step: 0,
+        };
+        for (id, status, acceptance, results, dispatch) in [
+            ("pass-done", TaskStatus::Done, vec!["check".into()], vec![pass.clone()], ""),
+            ("fail-card", TaskStatus::Failed, vec!["check".into()], vec![fail.clone()], ""),
+            ("await-card", TaskStatus::Queued, vec!["check".into()], vec![], "d1"),
+            ("noacc", TaskStatus::Planned, vec![], vec![], "d2"),
+        ] {
+            task::save(
+                &fixture.0,
+                &TaskRecord {
+                    id: id.into(),
+                    title: "筛选".into(),
+                    scope: "room".into(),
+                    status,
+                    acceptance,
+                    acceptance_result: results,
+                    dispatch_id: dispatch.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let room = Access::for_session(Scope::Room, "alice").unwrap();
+        let ids = |value: &Value| -> Vec<String> {
+            value["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["task_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let run = |filter: Value| {
+            let fixture = &fixture;
+            let room = &room;
+            async move {
+                let mut req = json!({
+                    "action":"board","size":100,
+                    "statuses":["planned","queued","running","paused","done","failed","not_executed","cancelled"]
+                });
+                req.as_object_mut().unwrap().extend(
+                    filter.as_object().unwrap().clone(),
+                );
+                execute(&fixture.0, &Policy::AllowAll, room, &req).await.unwrap()
+            }
+        };
+        assert_eq!(ids(&run(json!({"acceptance":"passed"})).await), ["pass-done"]);
+        assert_eq!(ids(&run(json!({"acceptance":"failed"})).await), ["fail-card"]);
+        assert_eq!(ids(&run(json!({"acceptance":"none"})).await), ["noacc"]);
+        assert_eq!(ids(&run(json!({"acceptance":"unverified"})).await), ["await-card"]);
+        assert_eq!(ids(&run(json!({"delivery":"awaiting"})).await).len(), 2);
+        assert_eq!(ids(&run(json!({"delivery":"none"})).await).len(), 2);
+        assert_eq!(ids(&run(json!({"completion":true})).await), ["pass-done"]);
+        assert_eq!(ids(&run(json!({"completion":false})).await).len(), 3);
+        let bad = json!({"action":"board","acceptance":"bogus"});
+        assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad).await.is_err());
+        let bad = json!({"action":"board","delivery":"bogus"});
+        assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad).await.is_err());
     }
 
     #[tokio::test]

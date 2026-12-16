@@ -77,7 +77,6 @@ pub fn eligible(rec: &TaskRecord, phases: &HashMap<String, String>) -> Result<()
     match rec.status {
         TaskStatus::Running | TaskStatus::Queued | TaskStatus::Planned => return Err("进行中"),
         TaskStatus::Paused => return Err("已暂停"),
-        TaskStatus::Blocked => return Err("卡住"),
         TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::NotExecuted => {
         }
     }

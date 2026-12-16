@@ -55,7 +55,7 @@ pub fn check_answer(
             })
         };
     }
-    if rec.status != TaskStatus::Blocked {
+    if pending_confirmation(rec).is_none() {
         return Err("任务不处于待决状态".into());
     }
     validate_answer_payload(confirmation, answer)?;
@@ -185,7 +185,7 @@ pub(crate) fn settle_answered_confirmation(
     rows: &[super::JobRecord],
 ) -> Result<bool, String> {
     if rec.deleted
-        || !matches!(rec.status, TaskStatus::Blocked | TaskStatus::Planned)
+        || !matches!(rec.status, TaskStatus::Paused | TaskStatus::Planned)
         || !rec
             .confirmation
             .as_ref()

@@ -10,8 +10,8 @@ impl Inner {
         use crate::ledger::task::TaskStatus;
 
         let status = match notice.status {
-            TaskStatus::Blocked if notice.awaiting_verification => "已交付，待补验",
-            TaskStatus::Blocked => "遇到阻塞",
+            TaskStatus::Paused if notice.awaiting_verification => "已交付，待补验",
+            TaskStatus::Paused if notice.needs_orchestrator => "遇到阻塞",
             TaskStatus::Paused => "已暂停",
             TaskStatus::Failed => "执行失败",
             TaskStatus::NotExecuted => "未执行",
@@ -533,7 +533,8 @@ mod tests {
             ..TaskRecord::default()
         };
         task::save(&data, &card).unwrap();
-        card.status = TaskStatus::Blocked;
+        card.status = TaskStatus::Paused;
+        card.needs_orchestrator = true;
         card.updated_ms = now_ms();
         task::save(&data, &card).unwrap();
         task::save(&data, &card).unwrap();

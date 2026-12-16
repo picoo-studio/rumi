@@ -100,6 +100,7 @@ fn project_dependency(data: &Path, record: &mut TaskRecord) {
     if let Some((status, result)) =
         queued_dependency_projection(data, record.status.as_str(), &record.depends_on)
     {
+        record.dependency_blocked = status == TaskStatus::Paused;
         record.status = status;
         record.result = result;
     }
@@ -114,7 +115,8 @@ fn queued_dependency_projection(
         return None;
     }
     Some(match dependency_wait(data, depends_on)? {
-        DependencyWait::Blocked(reason) => (TaskStatus::Blocked, reason),
+        // 前置终态失败：卡停止等待外部条件，归入 paused（阻塞细分由 result 说明）。
+        DependencyWait::Blocked(reason) => (TaskStatus::Paused, reason),
         DependencyWait::Pending(reason) => (TaskStatus::Queued, reason),
     })
 }
@@ -635,7 +637,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
         runner: record.runner.clone(),
         execution_device: record.execution_device.clone(),
         context_bytes: None,
-        status: record.status.as_str().into(),
+        status: record.display_status().into(),
         result: crate::clip_ends(&record.result, 2000),
         delivery_result: delivery_preview(&record),
         created_ms: record.created_ms,
@@ -664,7 +666,7 @@ fn task_from_record(record: TaskRecord) -> rumi_core::protocol::Task {
 
 fn delivery_preview(record: &TaskRecord) -> String {
     match record.status {
-        TaskStatus::Blocked | TaskStatus::Paused | TaskStatus::Failed => {
+        TaskStatus::Paused | TaskStatus::Failed => {
             crate::clip_ends(record.current_delivery_result(), 4000)
         }
         _ => String::new(),
@@ -736,7 +738,7 @@ fn view_in_repo_recs(
             id: rec.id.clone(),
             from: rec.source.from.clone(),
             runner: rec.runner.clone(),
-            phase: rec.status.as_str().into(),
+            phase: rec.display_status().into(),
             task: rec.goal.clone(),
             result: rec.result.clone(),
             snippet: String::new(),
@@ -863,6 +865,7 @@ fn view_in_repo_recs(
             // 快照即写侧投影：旧链卡与续派卡都直接回读落盘状态。
             task.status = rec.status.as_str().into();
             if !legacy {
+                task.status = rec.display_status().into();
                 task.runner.clone_from(&rec.runner);
                 task.result = crate::clip_ends(&rec.result, 2000);
                 if let Some(job) = rec
@@ -884,7 +887,11 @@ fn view_in_repo_recs(
             if let Some((status, reason)) =
                 queued_dependency_projection(data, &task.status, &rec.depends_on)
             {
-                task.status = status.as_str().into();
+                task.status = if status == TaskStatus::Paused {
+                    "blocked".into()
+                } else {
+                    status.as_str().into()
+                };
                 task.result = reason;
             }
         } else {

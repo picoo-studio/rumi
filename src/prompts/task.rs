@@ -53,8 +53,14 @@ pub(crate) mod task_read {
     pub(crate) const DESCRIPTION: &str = "管理任务卡。board 查当前会话可见的账本；tasks 按执行器查在途任务；show 查单卡；create 派单；wait 等待；verify 验收。";
     pub(crate) const QUERY: &str = "仅 board；按卡号、标题或目标中的字面片段查候选，勿传整句问话";
     pub(crate) const STATUSES: &str =
-        "仅 board；按账本状态筛选。未指定 query/statuses 时不列已完成和已取消的卡";
+        "仅 board；按账本状态筛选（planned/queued/running/paused/done/failed/not_executed/cancelled；blocked 是 paused 的兼容别名）。未指定 query/statuses 时不列已完成和已取消的卡。行内 display_status 把待决/补验/升级派生显示为 blocked";
     pub(crate) const NEEDS_CONFIRMATION: &str = "仅 board；按是否有未答且未撤回的确认项筛选";
+    pub(crate) const ACCEPTANCE: &str =
+        "仅 board；按验收结果筛选：passed 逐条通过 / failed 有明确失败项 / unverified 有验收项但未全部通过 / none 无验收项";
+    pub(crate) const DELIVERY: &str =
+        "仅 board；按交付状态筛选：delivered 已有当前回执 / awaiting 已派单待回执 / none 未派单";
+    pub(crate) const COMPLETION: &str =
+        "仅 board；按机器完成定论筛选：true 完成判据满足 / false 未完成（原因与终止条件见 show detail=completion）";
     pub(crate) const CHANNEL: &str =
         "tasks 按执行器名或 owner/device/agent 筛选，省略列全部可见在途任务；不查询操作系统进程";
 }

@@ -25,6 +25,12 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+/// 任务生命周期状态。
+///
+/// 状态收敛：旧 `blocked` 与 `paused` 语义重复（都是「已停止、可续跑、等待外部条件」），
+/// 合并为 `Paused`。阻塞细分（待决问题／回执补验／编排升级）不再各占一个状态，
+/// 改由上下文字段派生（见 [`TaskRecord::is_blocked`]／[`TaskRecord::display_status`]）。
+/// 旧账本里的 `"blocked"` 经 serde alias 迁移读成 `Paused`，原文不丢、可读不变。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -32,9 +38,9 @@ pub enum TaskStatus {
     Planned,
     Queued,
     Running,
-    /// 可续跑（含 hub 重启后失联）。
+    /// 可续跑（含 hub 重启后失联、验收补验、旧 blocked 迁移）。
+    #[serde(alias = "blocked")]
     Paused,
-    Blocked,
     Done,
     Failed,
     NotExecuted,
@@ -48,12 +54,15 @@ pub fn audit_submission(submission_id: &str) -> bool {
 
 impl TaskStatus {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
+        // 旧状态名 blocked 作为 paused 的别名仍可筛选，便于既有调用方平滑迁移。
+        if name == "blocked" {
+            return Some(Self::Paused);
+        }
         [
             Self::Planned,
             Self::Queued,
             Self::Running,
             Self::Paused,
-            Self::Blocked,
             Self::Done,
             Self::Failed,
             Self::NotExecuted,
@@ -61,6 +70,20 @@ impl TaskStatus {
         ]
         .into_iter()
         .find(|status| status.as_str() == name)
+    }
+
+    /// 全部规范状态名（收敛后 8 个），供只读枚举与 schema 使用。
+    pub fn all() -> [Self; 8] {
+        [
+            Self::Planned,
+            Self::Queued,
+            Self::Running,
+            Self::Paused,
+            Self::Done,
+            Self::Failed,
+            Self::NotExecuted,
+            Self::Cancelled,
+        ]
     }
 
     /// 已结案，不再进默认任务视图。执行失败或未执行的卡仍需处理。
@@ -82,7 +105,6 @@ impl TaskStatus {
             Self::Queued => "queued",
             Self::Running => "running",
             Self::Paused => "paused",
-            Self::Blocked => "blocked",
             Self::Done => "done",
             Self::Failed => "failed",
             Self::NotExecuted => "not_executed",
@@ -95,7 +117,8 @@ impl TaskStatus {
         Some(match phase {
             "queued" => Self::Queued,
             "inflight" | "running" | "continue" | "handoff" => Self::Running,
-            "blocked" => Self::Blocked,
+            // 旧 blocked 阶段并入 paused；阻塞细分由上下文派生。
+            "blocked" => Self::Paused,
             "done" | "accepted" => Self::Done,
             "error" if result == rumi_core::protocol::STOPPED => Self::Cancelled,
             "error" if result == "断线取消" => Self::Paused,
@@ -424,6 +447,10 @@ pub struct TaskRecord {
     pub verification_repair_failures: u32,
     /// Escalated to orchestrator after repeated missing verification.
     pub needs_orchestrator: bool,
+    /// 只读投影标记：前置任务终态失败导致本卡停止等待。不落盘，仅由
+    /// [`crate::ledger::task::projection`] 在投影视图上置位，使派生显示归入 blocked。
+    #[serde(skip)]
+    pub(crate) dependency_blocked: bool,
     /// 提出人人工确认结案：交付已收到，验收由人工拍板，不再卡在逐项证据门禁。
     #[serde(default)]
     pub owner_closed: bool,
@@ -502,6 +529,32 @@ impl TaskRecord {
         crate::prompts::review::receipt_review_notice(&self.id)
     }
 
+    /// 派生「阻塞」判定：账本状态收敛后只存 `Paused`，阻塞细分由上下文字段推导——
+    /// 待决问题、回执补验、编排升级、前置终态失败四者任一成立即为阻塞。终态卡不派生阻塞。
+    pub(crate) fn is_blocked(&self) -> bool {
+        !self.status.is_execution_terminal()
+            && (crate::ledger::control::pending_confirmation(self).is_some()
+                || self.awaiting_receipt_review()
+                || self.needs_orchestrator
+                || self.dependency_blocked)
+    }
+
+    /// 展示／线协议状态：阻塞上下文派生为 `blocked` 标签（TUI 分组、通知沿用），
+    /// 其余直接用账本状态。账本落盘仍是收敛后的 8 态，不写 `blocked`。
+    pub(crate) fn display_status(&self) -> &'static str {
+        if self.is_blocked() {
+            "blocked"
+        } else {
+            self.status.as_str()
+        }
+    }
+
+    /// 机器完成定论：复用单一完成判据 [`completion_error`]，给出「完成／未完成＋原因」，
+    /// 未完成时附终止条件，不做无限 blocked 循环。只读，不改快照。
+    pub(crate) fn completion_verdict(&self) -> CompletionVerdict {
+        completion_verdict(self)
+    }
+
     /// 单一完成判据里「结论过期」的唯一定义：塞种子/续派把旧结论标 stale，
     /// 但已结案（Done）卡以快照为权威，残留 stale 不再推翻结案（见 completion_error）。
     pub(crate) fn acceptance_outdated(&self) -> bool {
@@ -568,6 +621,7 @@ impl TaskRecord {
     }
 
     pub(crate) fn delivery_state(&self) -> serde_json::Value {
+        let verdict = self.completion_verdict();
         serde_json::json!({
             "artifact_written": self.artifact_write,
             "dispatch_id": (!self.dispatch_id.is_empty()).then_some(&self.dispatch_id),
@@ -575,13 +629,30 @@ impl TaskRecord {
             "execution_delivered": (self.has_current_delivery()
                 || self.dispatch_id.is_empty() && !self.delivery_job.is_empty())
                 .then_some(&self.delivery_job),
+            // 交付状态枚举（只读筛选口径）：none=未派单 / awaiting=已派单待回执 / delivered=已有当前回执。
+            "delivery": self.delivery_label(),
+            // 权威完成定论（完成／未完成＋原因＋终止条件）。下面两个布尔是它的兼容投影。
+            "completion": verdict.to_json(),
             "acceptance_passed": self
                 .acceptance
                 .iter()
                 .any(|check| !normalize_check(check).is_empty())
-                && completion_error(self).is_none(),
-            "gate_released": self.status == TaskStatus::Done && completion_error(self).is_none(),
+                && verdict.complete,
+            "gate_released": self.status == TaskStatus::Done && verdict.complete,
         })
+    }
+
+    /// 交付状态三态枚举，供只读枚举按交付状态筛任务。
+    pub(crate) fn delivery_label(&self) -> &'static str {
+        if self.has_current_delivery()
+            || (self.dispatch_id.is_empty() && !self.delivery_job.is_empty())
+        {
+            "delivered"
+        } else if !self.dispatch_id.is_empty() {
+            "awaiting"
+        } else {
+            "none"
+        }
     }
 
     pub(crate) fn verification_return(&self) -> Option<serde_json::Value> {

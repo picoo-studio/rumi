@@ -194,7 +194,7 @@ fn written_status(phase: &str, result: &str, rec: &TaskRecord) -> String {
     if rec.needs_orchestrator {
         return "blocked".into();
     }
-    if rec.status == TaskStatus::Paused {
+    if rec.status == TaskStatus::Paused && !phase.is_empty() {
         return "paused".into();
     }
     if ledger::control::pending_confirmation(rec).is_some() {
@@ -213,7 +213,7 @@ fn written_status(phase: &str, result: &str, rec: &TaskRecord) -> String {
         .into();
     }
     match rec.status {
-        TaskStatus::Blocked if phase.is_empty() => {
+        TaskStatus::Paused if phase.is_empty() => {
             return if verified {
                 "done"
             } else if !rec.pending.is_empty() {
@@ -508,7 +508,7 @@ pub(crate) fn on_job_with_acceptance(
                             let note = verification_repair_note(&rec, reason);
                             rec.result = ledger::task_fold::with_note(&rec.result, &note);
                             append_log(data, &rec.id, "verify", None, ev.id, &note);
-                            TaskStatus::Blocked
+                            TaskStatus::Paused
                         } else if rec.verification_repair_failures < VERIFY_ESCALATE_THRESHOLD {
                             rec.needs_orchestrator = false;
                             let note = verification_repair_note(&rec, reason);
@@ -520,7 +520,7 @@ pub(crate) fn on_job_with_acceptance(
                             let note = verification_escalation_note(&rec, reason);
                             rec.result = ledger::task_fold::with_note(&rec.result, &note);
                             append_log(data, &rec.id, "verify_escalated", None, ev.id, &note);
-                            TaskStatus::Blocked
+                            TaskStatus::Paused
                         }
                     }
                 }
@@ -539,9 +539,10 @@ pub(crate) fn on_job_with_acceptance(
             },
             other => other,
         };
+        let blocking = ev.phase == "blocked";
         if rec.confirmation.as_ref().is_some_and(|confirmation| {
-            (status == TaskStatus::Blocked && confirmation.question.id != ev.id)
-                || (status != TaskStatus::Blocked && confirmation.answer.is_none())
+            (blocking && confirmation.question.id != ev.id)
+                || (!blocking && confirmation.answer.is_none())
         }) {
             archive_confirmation(&mut rec);
             rec.confirmation = None;

@@ -41,13 +41,14 @@ struct ProgressView {
 fn progress_view(rec: &task::TaskRecord) -> ProgressView {
     let status = if pending_confirmation(rec).is_some() {
         "等回答"
+    } else if rec.is_blocked() {
+        "阻塞"
     } else {
         match rec.status {
             task::TaskStatus::Planned => "待开始",
             task::TaskStatus::Queued => "排队",
             task::TaskStatus::Running => "在跑",
             task::TaskStatus::Paused => "暂停",
-            task::TaskStatus::Blocked => "阻塞",
             task::TaskStatus::Done => "完成",
             task::TaskStatus::Failed => "失败",
             task::TaskStatus::Cancelled => "已取消",

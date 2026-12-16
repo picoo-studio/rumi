@@ -50,7 +50,7 @@ impl Inner {
                     answer: None,
                 });
                 crate::ledger::task::bind_confirmation(&mut record);
-                record.status = crate::ledger::task::TaskStatus::Blocked;
+                record.status = crate::ledger::task::TaskStatus::Paused;
                 record.result = reason.to_string();
                 record.updated_ms = now_ms();
                 if let Err(error) = crate::ledger::task::save(&self.data, &record) {
@@ -74,6 +74,7 @@ impl Inner {
             !record.deleted
                 && record.verification_repair_attempted
                 && !record.awaiting_receipt_review()
+                && !record.needs_orchestrator
                 && !record.pause_req
                 && matches!(record.status, TaskStatus::Paused | TaskStatus::Queued)
         });
@@ -105,7 +106,7 @@ impl Inner {
                 }
             }
             let note = "验收退回后等待执行器补验超时，已停止排队，可重新指派或由 Hub 补验";
-            record.status = TaskStatus::Blocked;
+            record.status = TaskStatus::Paused;
             record.needs_orchestrator = true;
             record.result = crate::ledger::task_fold::with_note(&record.result, note);
             record.updated_ms = now;

@@ -439,7 +439,7 @@ fn current_receipt_review(
     task::load(data, &review.task_id).filter(|record| {
         !record.deleted
             && record.archived.is_empty()
-            && record.status == TaskStatus::Blocked
+            && record.status == TaskStatus::Paused
             && record.confirmation.is_none()
             && record.awaiting_receipt_review()
             && record.receipt_ref().as_ref() == Some(&review.receipt)
@@ -1781,7 +1781,7 @@ impl Inner {
                 && record.status != crate::ledger::task::TaskStatus::Done
         });
         let failure = rejected.map(unsettled_card_report);
-        let phase = rejected.map_or(phase, |record| record.status.as_str());
+        let phase = rejected.map_or(phase, |record| record.display_status());
         crate::ledger::persist_meta(
             &self.data,
             &job.id,
@@ -4040,7 +4040,7 @@ impl Inner {
                     Err(reason) => {
                         text = format!(
                             "任务 {} 本轮未结案（{}）：已收到回执，原执行不重跑；自动只读复核未派发：{reason}",
-                            record.id, record.status.as_str(),
+                            record.id, record.display_status(),
                         );
                         if let Some(receipt) = record.receipt_ref() {
                             self.note_receipt_review(&record.id, &receipt, &text);
@@ -4050,7 +4050,7 @@ impl Inner {
             }
         }
         if card_phase.is_some()
-            && record.as_ref().map(|record| record.status.as_str()) != card_phase
+            && record.as_ref().map(|record| record.display_status()) != card_phase
         {
             text = format!("结案状态未确认，请核对任务卡：{text}");
         }
@@ -4076,8 +4076,8 @@ impl Inner {
             watch.as_deref(),
             lane,
             interactive_turn(job),
-            rejected.map(|record| record.status.as_str()).or_else(|| {
-                card_phase.and_then(|_| record.as_ref().map(|record| record.status.as_str()))
+            rejected.map(|record| record.display_status()).or_else(|| {
+                card_phase.and_then(|_| record.as_ref().map(|record| record.display_status()))
             }),
         );
         phase
@@ -5275,7 +5275,7 @@ fn matching_json_array_end(text: &str, start: usize) -> Option<usize> {
 }
 
 fn unsettled_card_report(record: &crate::ledger::task::TaskRecord) -> String {
-    let status = record.status.as_str();
+    let status = record.display_status();
     if record.awaiting_receipt_review() {
         return format!("本轮未结案（{status}）：{}", record.receipt_review_notice());
     }
