@@ -3344,7 +3344,8 @@ fn manual_verification_dispatches_downstream_without_another_event() {
     inner.scheduling = false;
     inner.schedule();
     assert!(inner.jobs[child].life == Life::Queued);
-    assert!(inner.verify_task("smc", parent, vec![], None).is_err());
+    // 空结论对提出人是确认结案；对原执行器仍被自验禁令拦下，不会释放依赖。
+    assert!(inner.verify_task("rumi", parent, vec![], None).is_err());
     assert!(inner.jobs[child].life == Life::Queued);
     let accepted = inner
         .verify_task(
@@ -3361,6 +3362,72 @@ fn manual_verification_dispatches_downstream_without_another_event() {
         .unwrap();
     assert_eq!(accepted.status, task::TaskStatus::Done);
     assert!(inner.jobs[child].life == Life::Inflight);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn owner_close_card_command_settles_a_delivered_card() {
+    use crate::ledger::task;
+    let mut inner = scratch_inner("owner-close-card");
+    let id = create(&mut inner, "核对前置文档", None)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    inner.jobs.get_mut(&id).unwrap().life = Life::Inflight;
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "执行回执".into(), None);
+    assert_eq!(
+        task::load(&inner.data, &id).unwrap().status,
+        task::TaskStatus::Blocked
+    );
+    inner.continue_task("smc", &id, "/close").unwrap();
+    let closed = task::load(&inner.data, &id).unwrap();
+    assert_eq!(closed.status, task::TaskStatus::Done);
+    assert!(closed.owner_closed);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn designated_receipt_reviewer_may_write_acceptance() {
+    use crate::ledger::task;
+    use rumi_core::protocol::AcceptanceResult;
+    let mut inner = scratch_inner("reviewer-write");
+    let id = create(&mut inner, "核对前置文档", None)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut review_job = inner.jobs[&id].clone();
+    inner.jobs.get_mut(&id).unwrap().life = Life::Inflight;
+    inner.finish_inflight(HUB_CHAT_HOST, &id, Phase::Done, "执行回执".into(), None);
+    let delivered = task::load(&inner.data, &id).unwrap();
+    // 挂一个本卡回执复核 job，发起人既不是主人也不是原执行器。
+    review_job.id = format!("{id}-review");
+    review_job.asker = "outsider".into();
+    review_job.receipt_review = Some(super::super::types::ReceiptReview {
+        task_id: id.clone(),
+        receipt: delivered.receipt_ref().unwrap(),
+        checks: delivered.acceptance.clone(),
+        evidence: Vec::new(),
+        checked: Vec::new(),
+    });
+    inner.jobs.insert(review_job.id.clone(), review_job);
+    // 指定复核方有权写验收，不再被「无权写入本卡验收结论」拦下。
+    assert!(inner
+        .ensure_independent_verify_allowed("outsider", &delivered)
+        .is_ok());
+    let verified = inner
+        .verify_task(
+            "outsider",
+            &id,
+            vec![AcceptanceResult {
+                text: "回读常量原文".into(),
+                result: "pass".into(),
+                evidence: "独立回读夹具，原文一致".into(),
+                step: 0,
+            }],
+            delivered.receipt_ref(),
+        )
+        .unwrap();
+    assert_eq!(verified.status, task::TaskStatus::Done);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -3683,8 +3750,9 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
             evidence: evidence.into(),
             step: 0,
         };
+        // 空结论对提出人是确认结案；原执行器自验仍被拦下。
         assert!(inner
-            .verify_task("smc", &id, Vec::new(), receipt.clone())
+            .verify_task("workerone", &id, Vec::new(), receipt.clone())
             .is_err());
         assert!(inner
             .verify_task(

@@ -550,6 +550,34 @@ fn local_review_output_from(
     (meta.is_file() || meta.is_dir()).then_some(output)
 }
 
+/// 诊断→修复等交接：把 dispatch.input.reference 指向的本地产物正文带进任务上下文，
+/// 不只给一个路径，免得下一棒还要自己回读。仅读文件，截断到 8000 字。
+fn dispatch_input_excerpt(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<String> {
+    let reference = record.dispatch_spec.as_ref()?.input.reference.trim();
+    if reference.is_empty()
+        || reference.starts_with("ledger:")
+        || reference.starts_with("inline:")
+    {
+        return None;
+    }
+    let cwd = crate::agent::llm::cwd();
+    let path = Path::new(reference);
+    let resolved = if let Some(relative) = reference.strip_prefix("worktree:") {
+        crate::repo_policy::registered_worktree_output(&cwd, data, &record.id, Path::new(relative))?
+    } else if path.is_relative() {
+        crate::repo_policy::registered_worktree_output(&cwd, data, &record.id, path)
+            .or_else(|| cwd.join(path).canonicalize().ok())?
+    } else {
+        path.canonicalize().ok()?
+    };
+    if !resolved.is_file() {
+        return None;
+    }
+    let body = std::fs::read_to_string(&resolved).ok()?;
+    let body = body.trim();
+    (!body.is_empty()).then(|| crate::clip_head(body, 8_000))
+}
+
 fn same_submission_contract(
     record: &crate::ledger::task::TaskRecord,
     flags: Option<&AskFlags>,
@@ -2060,6 +2088,9 @@ impl Inner {
         });
         if let Some(warning) = crate::ledger::task::create_split_warning(&self.data, task_id) {
             receipt["split_warning"] = serde_json::json!(warning);
+        }
+        if let Some(usage) = crate::executor::read_usage(&self.data, runner) {
+            receipt["assignee_usage"] = serde_json::json!(usage);
         }
         receipt
     }
@@ -3797,9 +3828,16 @@ impl Inner {
                 });
             }
             if let Some(record) = record {
+                let mut state = crate::ledger::context::task_state(&record);
+                if let Some(body) = dispatch_input_excerpt(&self.data, &record) {
+                    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&state) {
+                        value["input_body"] = serde_json::json!(body);
+                        state = value.to_string();
+                    }
+                }
                 transcript.push(Line {
                     from: crate::ledger::context::STATE_FROM.into(),
-                    text: crate::ledger::context::task_state(&record),
+                    text: state,
                 });
             }
         }

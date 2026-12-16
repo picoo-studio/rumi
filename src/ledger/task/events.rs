@@ -252,6 +252,14 @@ impl ToolEvent {
             ("管理笔记", "get") | ("管理任务" | "管理定时", "show")
         ) || self.action == "读取文件"
     }
+
+    /// 系统记下的写入类动作：文件写入/修改与笔记写入/编辑。
+    /// 「全程只读」这类否定性验收据此核对，不要求复核方证明看不到的事。
+    pub(super) fn is_write_action(&self) -> bool {
+        matches!(self.action.as_str(), "写入文件" | "修改文件")
+            || (self.action == "管理笔记"
+                && matches!(self.target.split_once(' '), Some(("write" | "edit", name)) if !name.is_empty()))
+    }
 }
 
 pub(crate) fn tool_history(data: &Path, job_id: &str) -> Vec<String> {

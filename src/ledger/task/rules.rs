@@ -237,6 +237,10 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.pending.is_empty() || ledger::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
+    // 提出人人工确认结案：交付已收到即可收口，不再要求逐项证据或补验。
+    if rec.owner_closed && (rec.dispatch_id.is_empty() || rec.has_current_delivery()) {
+        return None;
+    }
     if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
         return Some("缺少当前派单批次的有效回执，不能标记完成");
     }
@@ -911,7 +915,7 @@ pub(crate) fn apply_verified_results(
         return Err("原操作未执行，无交付可验收".into());
     }
     if !rec.dispatch_id.is_empty() {
-        return apply_receipt_verification(data, rec, results, receipt);
+        return apply_receipt_verification(data, rec, results, receipt, hub_rechecker);
     }
     map_verification_results(&rec, &mut results)?;
     let receipt_checks = if !results.is_empty() || rec.verification_repair_attempted {
@@ -919,6 +923,7 @@ pub(crate) fn apply_verified_results(
     } else {
         Vec::new()
     };
+    fill_readonly_checks(data, &rec, &mut results);
     let rechecker = hub_rechecker.filter(|_| rec.verification_repair_attempted);
     if rec.verification_repair_attempted {
         ensure_fresh_verification(data, &rec, &results, &receipt_checks, rechecker.is_some())?;
@@ -974,7 +979,15 @@ fn apply_receipt_verification(
     rec: TaskRecord,
     mut updates: Vec<AcceptanceResult>,
     receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
+    hub_rechecker: Option<&str>,
 ) -> Result<TaskRecord, String> {
+    // 提出人提交空结论＝人工确认结案：交付已收到即可收口，不要求逐项证据。
+    if updates.is_empty() {
+        if let Some(who) = hub_rechecker {
+            return confirm_owner_closure(data, &rec.id, who);
+        }
+        return Err("请至少提交一项验收结论；空列表不会清除本轮证据".into());
+    }
     let current = rec.receipt_ref().ok_or_else(|| {
         format!(
             "缺少当前派单批次的有效回执，不能验收；待核验原文：{}",
@@ -994,10 +1007,7 @@ fn apply_receipt_verification(
     }
     validate_observable_checks(&rec.acceptance)?;
     if rec.acceptance.is_empty() {
-        return Err("任务没有可核对的验收项".into());
-    }
-    if updates.is_empty() {
-        return Err("请至少提交一项验收结论；空列表不会清除本轮证据".into());
+        return Err("任务没有可核对的验收项；请提出人确认结案（verify 提交空结论）".into());
     }
     map_verification_results(&rec, &mut updates)?;
     let mut results = rec.current_acceptance_checks();
@@ -1018,11 +1028,119 @@ fn apply_receipt_verification(
         *item = update;
     }
     fill_delivery_checks(&rec, &mut results);
+    fill_readonly_checks(data, &rec, &mut results);
     reconcile_literal_checks(&rec, &mut results);
     if results == rec.acceptance_result && !rec.acceptance_stale {
         return Ok(rec);
     }
     save_verification(data, rec, results, None)
+}
+
+/// 提出人人工确认结案：交付已收到即可收口。用于验收写不进、无人能独立复核，
+/// 或派单本就没有验收项的卡——不再退回暂停/阻塞，由人拍板。
+pub(crate) fn confirm_owner_closure(
+    data: &Path,
+    task_id: &str,
+    who: &str,
+) -> Result<TaskRecord, String> {
+    let mut rec = load(data, task_id).ok_or("找不到任务记录")?;
+    if rec.deleted || rec.archive_moved() || rec.status == TaskStatus::Cancelled {
+        return Err("任务已停止、删除或归档，不能结案".into());
+    }
+    if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
+        return Err("当前任务仍在排队或执行；请等本轮回执后再结案".into());
+    }
+    if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
+        return Err("缺少当前派单批次的有效回执，不能确认结案".into());
+    }
+    rec.owner_closed = true;
+    rec.acceptance_stale = false;
+    reset_verification_repair(&mut rec);
+    rec.pending.clear();
+    rec.status = TaskStatus::Done;
+    rec.cursor = 0;
+    let note = format!("提出人 {who} 确认结案：交付已收到，验收由人工确认。");
+    rec.result = ledger::task_fold::with_note(&rec.result, &note);
+    rec.updated_ms = rumi_core::protocol::now_ms();
+    save(data, &rec).map_err(|error| format!("结案保存失败：{error}"))?;
+    append_log(data, &rec.id, "control:close", None, &rec.id, &note);
+    Ok(rec)
+}
+
+/// 「全程只读」这类否定性验收：核对系统自己记下的工具事件，不要求复核方
+/// 证明一件它看不到的事。有写入记录判 fail，无写入判 pass；完全没有事件
+/// 记录时不臆断，留待人工。只补 unverified/缺项，不覆盖已有明确结论。
+pub(crate) fn fill_readonly_checks(
+    data: &Path,
+    rec: &TaskRecord,
+    results: &mut Vec<AcceptanceResult>,
+) {
+    if rec.acceptance_stale {
+        return;
+    }
+    let readonly: Vec<&String> = rec
+        .acceptance
+        .iter()
+        .filter(|check| check.contains("只读"))
+        .collect();
+    if readonly.is_empty() {
+        return;
+    }
+    let mut events = Vec::new();
+    for job in rec.jobs.iter().map(String::as_str).chain([rec.id.as_str(), rec.delivery_job.as_str()]) {
+        if !job.is_empty() {
+            events.extend(read_tool_events(data, job));
+        }
+    }
+    if events.is_empty() {
+        return;
+    }
+    let writes: Vec<&ToolEvent> = events.iter().filter(|event| event.is_write_action()).collect();
+    for check in readonly {
+        let normalized = normalize_check(check);
+        let existing = results
+            .iter_mut()
+            .find(|result| normalize_check(&result.text) == normalized);
+        if existing
+            .as_ref()
+            .is_some_and(|result| result.result != "unverified")
+        {
+            continue;
+        }
+        let (result, evidence) = if writes.is_empty() {
+            (
+                "pass",
+                format!(
+                    "Hub 核对系统工具事件记录（{} 条）：无写入类动作（写入文件/修改文件/笔记写入）。",
+                    events.len()
+                ),
+            )
+        } else {
+            let sample = writes
+                .iter()
+                .take(3)
+                .map(|event| format!("{} {}", event.action, event.target))
+                .collect::<Vec<_>>()
+                .join("；");
+            (
+                "fail",
+                format!(
+                    "Hub 核对系统工具事件记录：发现 {} 处写入动作，如 {sample}。",
+                    writes.len()
+                ),
+            )
+        };
+        let row = AcceptanceResult {
+            text: check.clone(),
+            result: result.into(),
+            evidence,
+            step: existing.as_ref().map_or(0, |result| result.step),
+        };
+        match existing {
+            Some(existing) => *existing = row,
+            None => results.push(row),
+        }
+    }
 }
 
 fn save_verification(

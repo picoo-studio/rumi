@@ -916,6 +916,122 @@ mod verification_repair_loop_tests {
 }
 
 #[cfg(test)]
+mod delivery_closure_tests {
+    use super::{
+        completion_error, confirm_owner_closure, fill_readonly_checks, load, record_tool_event,
+        save, AcceptanceResult, TaskRecord, TaskStatus,
+    };
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-delivery-closure-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    /// 已交付、验收还没通过的派单卡。
+    fn delivered_card(id: &str, acceptance: Vec<String>) -> TaskRecord {
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "交付收尾".into(),
+            goal: "做完并回报".into(),
+            status: TaskStatus::Blocked,
+            acceptance,
+            ..Default::default()
+        };
+        card.begin_dispatch(id.into());
+        card.delivery_job = id.into();
+        card.delivery_dispatch_id = id.into();
+        card.delivery_result = "执行回执：产物已生成".into();
+        card
+    }
+
+    #[test]
+    fn owner_empty_verify_closes_delivered_card_without_evidence() {
+        let dir = scratch("owner-close");
+        let id = "1a27c36e4c1-2b5";
+        let mut card = delivered_card(id, vec!["甲项".into()]);
+        card.acceptance_result = vec![AcceptanceResult {
+            text: "甲项".into(),
+            result: "unverified".into(),
+            evidence: "待核对".into(),
+            step: 0,
+        }];
+        save(&dir, &card).unwrap();
+        let closed = confirm_owner_closure(&dir, id, "owner").unwrap();
+        assert_eq!(closed.status, TaskStatus::Done);
+        assert!(closed.owner_closed);
+        assert!(completion_error(&closed).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_closes_dispatched_card_that_has_no_acceptance_items() {
+        let dir = scratch("no-acceptance");
+        let id = "1a27a34317f-d";
+        let card = delivered_card(id, vec![]);
+        save(&dir, &card).unwrap();
+        let closed = confirm_owner_closure(&dir, id, "owner").unwrap();
+        assert_eq!(closed.status, TaskStatus::Done);
+        assert!(completion_error(&closed).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closure_requires_a_current_delivery() {
+        let dir = scratch("no-delivery");
+        let id = "1a27a30c38e-201";
+        let mut card = delivered_card(id, vec!["甲项".into()]);
+        card.delivery_result.clear();
+        save(&dir, &card).unwrap();
+        assert!(confirm_owner_closure(&dir, id, "owner")
+            .unwrap_err()
+            .contains("有效回执"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_check_is_decided_from_recorded_write_events() {
+        for (tag, write, expected) in [
+            ("clean", false, "pass"),
+            ("dirty", true, "fail"),
+        ] {
+            let dir = scratch(tag);
+            let id = "1a27c20c80d-194";
+            let mut card = delivered_card(id, vec!["全程只读".into()]);
+            card.jobs = vec![id.into()];
+            save(&dir, &card).unwrap();
+            record_tool_event(&dir, id, "读取文件", "sample", "完成", "rumi").unwrap();
+            if write {
+                record_tool_event(&dir, id, "写入文件", "sample", "完成", "rumi").unwrap();
+            }
+            let card = load(&dir, id).unwrap();
+            let mut results = card.current_acceptance_checks();
+            fill_readonly_checks(&dir, &card, &mut results);
+            assert_eq!(results[0].result, expected, "{tag}");
+            assert!(results[0].evidence.contains("系统工具事件记录"), "{tag}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn readonly_check_stays_unverified_without_any_event_record() {
+        let dir = scratch("no-events");
+        let id = "1a27c20c80d-195";
+        let mut card = delivered_card(id, vec!["全程只读".into()]);
+        card.jobs = vec![id.into()];
+        save(&dir, &card).unwrap();
+        let card = load(&dir, id).unwrap();
+        let mut results = card.current_acceptance_checks();
+        fill_readonly_checks(&dir, &card, &mut results);
+        assert_eq!(results[0].result, "unverified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod plan_lands_steps_tests {
     use super::{on_plan_update, save, TaskKind, TaskRecord, TaskStatus};
     use rumi_core::protocol::{Todo, TodoStatus};

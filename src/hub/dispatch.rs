@@ -266,6 +266,13 @@ impl Inner {
             Some(crate::task_ops::CardCommand::Verify) => {
                 return self.start_receipt_recheck(&who, &record);
             }
+            Some(crate::task_ops::CardCommand::Close) => {
+                let closed = self.close_task_by_owner(&who, id)?;
+                return Ok(format!(
+                    "任务 {id} 已由提出人确认结案（{}）",
+                    closed.status.as_str()
+                ));
+            }
             None => {}
         }
         if record.awaiting_receipt_review() {
@@ -417,7 +424,7 @@ impl Inner {
             || rumi_core::protocol::device_agent_parts(&record.runner)
                 .is_some_and(|(_, _, agent)| rumi_core::protocol::is_rumi(&agent))
         {
-            return Err("Rumi 是原执行器；请由独立验收方只读核对后提交 rumi_task.verify".into());
+            return Err("Rumi 是原执行器，不能自验；请提出人核对交付后确认结案（卡片 /close 或 verify 空结论），或改派独立执行器复核".into());
         }
         let submission_id = format!(
             "receipt-recheck:{id}:{}:{}",

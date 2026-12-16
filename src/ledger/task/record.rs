@@ -425,6 +425,9 @@ pub struct TaskRecord {
     pub verification_repair_failures: u32,
     /// Escalated to orchestrator after repeated missing verification.
     pub needs_orchestrator: bool,
+    /// 提出人人工确认结案：交付已收到，验收由人工拍板，不再卡在逐项证据门禁。
+    #[serde(default)]
+    pub owner_closed: bool,
     pub refs: Vec<String>,
     /// Sources stay executable and readable; only their list projection is superseded.
     pub merged_from: Vec<String>,
@@ -477,6 +480,7 @@ impl TaskRecord {
         self.commit_files.clear();
         self.commit_message.clear();
         self.artifact_write = None;
+        self.owner_closed = false;
         reset_verification_repair(self);
     }
 
@@ -578,9 +582,7 @@ impl TaskRecord {
     }
 
     pub(super) fn observe_artifact_write(&mut self, event: &ToolEvent) {
-        let writes_artifact = matches!(event.action.as_str(), "写入文件" | "修改文件")
-            || (event.action == "管理笔记"
-                && matches!(event.target.split_once(' '), Some(("write" | "edit", name)) if !name.is_empty()));
+        let writes_artifact = event.is_write_action();
         if writes_artifact
             && event.succeeded()
             && !event.target.is_empty()

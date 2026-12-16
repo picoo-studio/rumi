@@ -973,6 +973,11 @@ impl Inner {
                 "权限拒绝：无权写入本卡验收结论。重发 verify 无效；请由有权者写入。".into(),
             );
         }
+        // 指定的独立复核方（本卡回执复核 job 的执行人/发起人）有权写验收；
+        // 它由 queue_receipt_recheck 保证独立于原执行器，不受「须独立验收方」一条拦截。
+        if self.is_designated_receipt_reviewer(who, record) {
+            return Ok(());
+        }
         if !record.dispatch_id.is_empty()
             && (self.is_task_assignee(who, &record.runner)
                 || self
@@ -994,6 +999,46 @@ impl Inner {
         self.is_workspace_owner(who)
             || self.is_task_assignee(who, &record.runner)
             || self.acts_for_owner(who, &record.source.from)
+            || self.is_designated_receipt_reviewer(who, record)
+    }
+
+    /// 本卡是否有在途/排队的回执复核 job，且 `who` 是其执行人或发起人。
+    /// 原执行器不算独立复核方，排除自验。
+    fn is_designated_receipt_reviewer(
+        &self,
+        who: &str,
+        record: &crate::ledger::task::TaskRecord,
+    ) -> bool {
+        if self.is_task_assignee(who, &record.runner) {
+            return false;
+        }
+        self.jobs.values().any(|job| {
+            job.receipt_review
+                .as_ref()
+                .is_some_and(|review| review.task_id == record.id)
+                && (self.same_identity(&job.runner, who) || self.same_identity(&job.asker, who))
+        })
+    }
+
+    /// 提出人人工确认结案（/close）：交付已收到即可收口，绕过逐项证据门禁。
+    pub(super) fn close_task_by_owner(
+        &mut self,
+        who: &str,
+        id: &str,
+    ) -> Result<crate::ledger::task::TaskRecord, String> {
+        let task_id = crate::task_ops::resolve_task_id(&self.data, id)
+            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
+        let record = crate::ledger::task::load(&self.data, &task_id)
+            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
+        if !(self.is_workspace_owner(who)
+            || self.acts_for_owner(who, &record.source.from)
+            || crate::ledger::control::same_requester_identity(&record.source.from, who))
+        {
+            return Err("只有工作区主人或任务提出人可以确认结案".into());
+        }
+        let closed = crate::ledger::task::confirm_owner_closure(&self.data, &task_id, who)?;
+        self.publish_tasks();
+        Ok(closed)
     }
 
     /// 工作区主人的人名，或主人在线 seat 的设备名（同一人用设备名登录时的创建人），

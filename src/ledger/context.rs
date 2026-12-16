@@ -186,24 +186,35 @@ pub fn task_state(rec: &TaskRecord) -> String {
 }
 
 pub(crate) fn assemble(base: &str, state: &serde_json::Value) -> String {
+    let input_body = state["input_body"].as_str().unwrap_or("");
     let (Some(id), Some(checks)) = (state["id"].as_str(), state["acceptance"].as_array()) else {
         eprintln!("任务验收上下文缺少任务 ID 或验收项");
-        return base.to_string();
+        return with_input_body(base, input_body);
     };
     if checks.is_empty() {
-        return base.to_string();
+        return with_input_body(base, input_body);
     }
     let brief = serde_json::json!({
         "task_id": id,
         "dispatch": state["dispatch"],
         "acceptance": checks,
         "verification_return": state["verification_return"],
+        "input_body": input_body,
     });
     crate::prompts::task::task_acceptance_assemble(
         base,
         &brief,
         state["delivery_state"]["dispatch_id"].is_string(),
     )
+}
+
+/// 交接输入正文（dispatch.input.reference 的实际内容）：诊断→修复时直接带正文，
+/// 不只给路径。无正文时原样返回。
+fn with_input_body(base: &str, input_body: &str) -> String {
+    if input_body.trim().is_empty() {
+        return base.to_string();
+    }
+    format!("{base}\n\n输入正文（dispatch.input.reference 的实际内容）：\n{input_body}")
 }
 
 #[cfg(test)]

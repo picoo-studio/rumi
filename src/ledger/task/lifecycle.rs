@@ -396,6 +396,7 @@ pub(crate) fn on_job_with_acceptance(
                 if !rec.verification_repair_attempted {
                     let mut results = std::mem::take(&mut rec.acceptance_result);
                     auto_verified += fill_delivery_checks(&rec, &mut results).len();
+                    fill_readonly_checks(data, &rec, &mut results);
                     rec.acceptance_result = results;
                 }
             }

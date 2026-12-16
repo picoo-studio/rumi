@@ -222,12 +222,16 @@ pub(crate) enum CardCommand<'a> {
         note: Option<&'a str>,
     },
     Verify,
+    Close,
 }
 
 pub(crate) fn card_command(text: &str) -> Result<Option<CardCommand<'_>>, String> {
     let text = text.trim();
     if text == "/verify" {
         return Ok(Some(CardCommand::Verify));
+    }
+    if text == "/close" || text == "/结案" {
+        return Ok(Some(CardCommand::Close));
     }
     if let Some(args) = text
         .strip_prefix("/reassign")
