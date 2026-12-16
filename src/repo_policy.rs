@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub(crate) fn task_branch(task_id: &str) -> String {
     format!("task/{task_id}")
@@ -306,14 +307,39 @@ struct ManagedWorktree {
     data: PathBuf,
 }
 
+#[derive(Debug)]
 struct WorktreeGuard(PathBuf);
 
 impl WorktreeGuard {
     fn acquire(repo: &Path) -> Result<Self, String> {
         let path = common_dir(repo)?.join("rumi-worktree-lock");
-        std::fs::create_dir(&path)
-            .map_err(|e| format!("worktree 管理锁不可用（不自动移除已有锁）：{e}"))?;
-        Ok(Self(path))
+        Self::acquire_at(&path, Duration::from_secs(60), Duration::from_millis(250))
+    }
+
+    // 撞锁多是并发的建卡/清理短暂持锁：短间隔重试等它释放，总等待到上限仍撞锁才显式失败。
+    // 非撞锁错误（权限、路径等）重试无意义，立即失败；任何情况下都不自动移除已有锁。
+    fn acquire_at(path: &Path, timeout: Duration, interval: Duration) -> Result<Self, String> {
+        let start = Instant::now();
+        loop {
+            match std::fs::create_dir(path) {
+                Ok(()) => return Ok(Self(path.to_path_buf())),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let waited = start.elapsed();
+                    if waited >= timeout {
+                        return Err(format!(
+                            "worktree 管理锁不可用（不自动移除已有锁）：等待 {:.1}s 后仍被占用：{error}",
+                            waited.as_secs_f64()
+                        ));
+                    }
+                    std::thread::sleep(interval.min(timeout - waited));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "worktree 管理锁不可用（不自动移除已有锁）：{error}"
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -600,6 +626,83 @@ mod output_tests {
             }
             other => panic!("未登记卡应报回落根不可用：{other:?}"),
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod worktree_guard_tests {
+    use super::*;
+
+    #[test]
+    fn acquire_waits_for_release_instead_of_failing_on_collision() {
+        let root =
+            std::env::temp_dir().join(format!("rumi-worktree-lock-{}", rumi_core::protocol::nid()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        let lock = common_dir(&repo).unwrap().join("rumi-worktree-lock");
+        std::fs::create_dir(&lock).unwrap();
+        // 缺陷基线对照：旧实现只做一次 create_dir，撞锁立即得到 AlreadyExists 而失败。
+        let baseline = std::fs::create_dir(&lock).unwrap_err();
+        assert_eq!(baseline.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let releaser = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                std::fs::remove_dir(&lock).unwrap();
+            })
+        };
+        let start = Instant::now();
+        let guard = WorktreeGuard::acquire(&repo).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        releaser.join().unwrap();
+        assert!(lock.exists());
+        drop(guard);
+        assert!(!lock.exists());
+        // 锁释放后可再次取得。
+        let guard = WorktreeGuard::acquire(&repo).unwrap();
+        assert!(lock.exists());
+        drop(guard);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acquire_times_out_explicitly_and_keeps_existing_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-worktree-lock-timeout-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("rumi-worktree-lock");
+        std::fs::create_dir(&lock).unwrap();
+        let start = Instant::now();
+        let error =
+            WorktreeGuard::acquire_at(&lock, Duration::from_millis(200), Duration::from_millis(20))
+                .unwrap_err();
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert!(error.contains("不自动移除已有锁"), "{error}");
+        assert!(error.contains("仍被占用"), "{error}");
+        // 负对照：超时也不移除他方持有的锁。
+        assert!(lock.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acquire_fails_fast_when_error_is_not_a_collision() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-worktree-lock-fast-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("missing-parent").join("rumi-worktree-lock");
+        let start = Instant::now();
+        let error =
+            WorktreeGuard::acquire_at(&lock, Duration::from_secs(10), Duration::from_millis(20))
+                .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(error.contains("不自动移除已有锁"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }
