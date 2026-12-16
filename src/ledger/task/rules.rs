@@ -244,14 +244,7 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
         return Some("缺少当前派单批次的有效回执，不能标记完成");
     }
-    if !rec.dispatch_id.is_empty()
-        && rec
-            .acceptance
-            .iter()
-            .all(|check| normalize_check(check).is_empty())
-    {
-        return Some("当前派单没有可核对的验收项，不能标记完成");
-    }
+    // 建卡时就没有验收项的派单：有效回执本身即收口依据，不再退回暂停等人工补写。
     if rec.verification_repair_attempted {
         return Some("验收已退回，必须补验并提交新证据");
     }

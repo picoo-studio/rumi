@@ -502,6 +502,41 @@ mod verification_repair_loop_tests {
     }
 
     #[test]
+    fn delivered_dispatch_without_acceptance_items_closes_instead_of_pausing() {
+        let dir = scratch("no-acceptance-delivery");
+        for (id, output, expected) in [
+            (
+                "1a27cf1dde7-687",
+                "执行回执：改动已提交并落到 main",
+                TaskStatus::Done,
+            ),
+            ("1a27cf1dde7-688", "", TaskStatus::Paused),
+        ] {
+            let mut card = base_card(id);
+            card.acceptance.clear();
+            card.begin_dispatch(id.into());
+            save(&dir, &card).unwrap();
+            let finished = on_job(
+                &dir,
+                &JobEvent {
+                    id,
+                    dispatch_id: id,
+                    phase: "done",
+                    kind: "managed_task",
+                    result: output,
+                    ..JobEvent::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(finished.status, expected, "{id}");
+            if expected == TaskStatus::Done {
+                assert_eq!(finished.delivery_state()["gate_released"], true);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn delivery_keeps_original_output_without_bypassing_other_checks() {
         for (tag, runner, output, extra, expected) in [
             ("mismatch", "workerone", "bye", None, "fail"),
