@@ -22,17 +22,20 @@ use tokio::sync::watch;
 use crate::agent::archive::Rec;
 use crate::agent::model_gateway::{
     chat_completion, ChatConfig, ModelError, DEFAULT_COMPACT_AT_TOKENS,
-    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
+    DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_HEAD_TOKENS, DEFAULT_KEEP_RECENT_TOKENS,
+    DEFAULT_RESERVE_TOKENS,
 };
 use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI, STOPPED};
 
-const CHECKPOINT_VERSION: u32 = 1;
+const CHECKPOINT_VERSION: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub(crate) struct MemorySettings {
     pub context_window_tokens: u64,
     pub reserve_tokens: u64,
     pub keep_recent_tokens: u64,
+    /// 首部原文保留预算（方案 B）：开头的轮次逐字保留，摘要只盖中间段。
+    pub keep_head_tokens: u64,
     /// 软触发线：输入涨过它就压一轮，不等窗口塞满。0 表示只按窗口判。
     pub compact_at_tokens: u64,
 }
@@ -67,6 +70,7 @@ impl MemorySettings {
             context_window_tokens,
             reserve_tokens,
             keep_recent_tokens,
+            keep_head_tokens: DEFAULT_KEEP_HEAD_TOKENS,
             compact_at_tokens,
         }
     }
@@ -102,6 +106,10 @@ pub(crate) struct HistoryTurn {
 pub(crate) struct Checkpoint {
     pub version: u32,
     pub history_key: String,
+    /// 首部原文的最后一条轮次 ID；摘要只盖它之后到 covered_id 的中间段。
+    /// 旧版（v1）检查点没有这个键，读回为空，按旧语义回放并在下次压缩时迁移。
+    #[serde(default)]
+    pub head_id: String,
     pub covered_id: String,
     pub covered_ts: u64,
     pub summary: String,
@@ -127,6 +135,10 @@ impl PreparedContext {
 }
 
 struct PendingCompact {
+    /// 首部原文，压缩后原样放回历史最前。
+    head: Vec<Message>,
+    head_id: Option<String>,
+    /// 可压区：旧摘要（若有）＋其后原文；首部不在其中，不会被摘要。
     conversation: Conversation,
     preparation: CompactionPreparation,
     covered: Option<(String, u64)>,
@@ -499,18 +511,19 @@ pub(crate) fn plan_context<'a>(
         };
     }
 
-    let (after_start, previous) = checkpoint_prefix(selected, checkpoint());
+    let (head_end, after_start, previous) = checkpoint_prefix(selected, checkpoint());
     let checkpoint_hit = previous.is_some();
 
-    let mut conversation = Conversation::new();
+    // 回放视图：首部原文＋旧摘要＋其后原文。旧版（v1）检查点没有首部边界，
+    // 摘要已盖住开头，head_end 为 0，按旧语义回放。
+    let mut seeded_history = raw_messages[..head_end].to_vec();
     if let Some(state) = previous.as_ref() {
         if let Some(text) = state.message() {
-            conversation.push(Entry::new(Message::user(text)).by(summary_author()));
+            seeded_history.push(Message::user(text));
         }
     }
-    conversation.extend(raw_messages.into_iter().skip(after_start));
+    seeded_history.extend(raw_messages[after_start..].iter().cloned());
 
-    let seeded_history = messages_of(&conversation);
     let tokens_seeded = if checkpoint_hit {
         fixed_tokens.saturating_add(estimate_tokens_of_history(&seeded_history))
     } else {
@@ -532,6 +545,24 @@ pub(crate) fn plan_context<'a>(
         };
     }
 
+    // 方案 B：只对中间段做摘要，首尾保留原文。v2 检查点沿用既有首部边界，
+    // 原文段跨压缩保持稳定；无检查点或旧版检查点按预算重定首部。旧版摘要
+    // 盖住过首部，而 hist.json 从不裁剪、原文齐全，弃旧摘要从原文重压一次
+    // 即完成迁移，不丢内容。
+    let (compact_head, compact_after, compact_previous) = if head_end > 0 {
+        (head_end, after_start, previous.as_ref())
+    } else {
+        let head = head_len(selected, asker, runner, settings.keep_head_tokens);
+        (head, head, None)
+    };
+    let mut conversation = Conversation::new();
+    if let Some(state) = compact_previous {
+        if let Some(text) = state.message() {
+            conversation.push(Entry::new(Message::user(text)).by(summary_author()));
+        }
+    }
+    conversation.extend(raw_messages[compact_after..].iter().cloned());
+
     if let Some(preparation) =
         prepare_compaction(&conversation, settings.keep_recent_tokens, overflowed)
     {
@@ -539,11 +570,13 @@ pub(crate) fn plan_context<'a>(
             .to_summarize
             .len()
             .checked_sub(1)
-            .and_then(|index| selected[after_start..].get(index))
+            .and_then(|index| selected[compact_after..].get(index))
             .map(|turn| (turn.id.clone(), turn.ts));
         return PreparedContext {
             history: seeded_history,
             pending: Some(PendingCompact {
+                head: raw_messages[..compact_head].to_vec(),
+                head_id: (compact_head > 0).then(|| selected[compact_head - 1].id.clone()),
                 conversation,
                 preparation,
                 covered,
@@ -572,25 +605,50 @@ pub(crate) fn plan_context<'a>(
     }
 }
 
+/// 返回（首部原文轮数，摘要后原文起点，旧摘要状态）。
+/// v2 检查点的首部边界按 head_id 定位；v1 没有该键，首部记 0，按旧语义回放。
 fn checkpoint_prefix(
     turns: &[HistoryTurn],
     checkpoint: Option<&Checkpoint>,
-) -> (usize, Option<SummaryState>) {
+) -> (usize, usize, Option<SummaryState>) {
     let Some(checkpoint) = checkpoint.filter(|item| !item.summary.trim().is_empty()) else {
-        return (0, None);
+        return (0, 0, None);
     };
-    if let Some(index) = turns
+    let Some(index) = turns
         .iter()
         .position(|turn| turn.id == checkpoint.covered_id)
-    {
-        let state = SummaryState {
-            summary: checkpoint.summary.clone(),
-            read_files: Vec::new(),
-            modified_files: Vec::new(),
-        };
-        return (index + 1, Some(state));
+    else {
+        return (0, 0, None);
+    };
+    let head_end = if checkpoint.head_id.is_empty() {
+        0
+    } else {
+        turns
+            .iter()
+            .position(|turn| turn.id == checkpoint.head_id)
+            .filter(|&head| head <= index)
+            .map_or(0, |head| head + 1)
+    };
+    let state = SummaryState {
+        summary: checkpoint.summary.clone(),
+        read_files: Vec::new(),
+        modified_files: Vec::new(),
+    };
+    (head_end, index + 1, Some(state))
+}
+
+/// 首部原文保留的边界：至少留第一轮（会话的原始目标），其后逐轮累加到预算为止。
+/// 首部与近期尾部一样不进摘要，关键结论不随反复重述漂移。
+fn head_len(turns: &[HistoryTurn], asker: &str, runner: &str, budget: u64) -> usize {
+    let mut tokens = 0u64;
+    for (index, turn) in turns.iter().enumerate() {
+        let turn_tokens = message_tokens(&turn_message(turn, asker, runner));
+        if index > 0 && tokens.saturating_add(turn_tokens) > budget {
+            return index;
+        }
+        tokens = tokens.saturating_add(turn_tokens);
     }
-    (0, None)
+    turns.len()
 }
 
 fn messages_of(conversation: &Conversation) -> Vec<Message> {
@@ -729,7 +787,9 @@ fn apply_compact(
     {
         return false;
     }
-    prepared.history = messages_of(&pending.conversation);
+    let mut history = pending.head;
+    history.extend(messages_of(&pending.conversation));
+    prepared.history = history;
     prepared.compacted = true;
     prepared.tokens_after = estimate_tokens_of_history(&prepared.history);
     if let Some((covered_id, covered_ts)) = pending.covered {
@@ -737,6 +797,7 @@ fn apply_compact(
             let checkpoint = Checkpoint {
                 version: CHECKPOINT_VERSION,
                 history_key: pending.history_key.clone(),
+                head_id: pending.head_id.unwrap_or_default(),
                 covered_id,
                 covered_ts,
                 summary: merged,
@@ -832,11 +893,13 @@ mod tests {
             context_window_tokens: 4096,
             reserve_tokens: 512,
             keep_recent_tokens: 1,
+            keep_head_tokens: 0,
             compact_at_tokens: 0,
         };
         let checkpoint = Checkpoint {
-            version: CHECKPOINT_VERSION,
+            version: 1,
             history_key: "room".into(),
+            head_id: String::new(),
             covered_id: "old".into(),
             covered_ts: 0,
             summary: "已完成初步排查。".into(),
@@ -916,8 +979,161 @@ mod tests {
         std::fs::remove_file(checkpoint_path(&dir, "room")).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert_eq!((saved.covered_id.as_str(), saved.covered_ts), ("reply", 2));
-        assert_eq!(compacted.history.len(), 2);
-        assert_eq!(message_text(&compacted.history[1]), "权限已经确认。");
+        // 旧版检查点迁移：首部按预算重定（预算 0 也至少留第一轮），摘要只盖中间段。
+        assert_eq!(saved.version, CHECKPOINT_VERSION);
+        assert_eq!(saved.head_id, "old");
+        assert_eq!(compacted.history.len(), 3);
+        assert_eq!(compacted.history[0], Message::assistant("初步排查完了。"));
+        assert!(message_text(&compacted.history[1]).contains("已跟进，仍待确认权限。"));
+        assert_eq!(message_text(&compacted.history[2]), "权限已经确认。");
+    }
+
+    #[test]
+    fn middle_only_summary_keeps_head_and_tail_verbatim() {
+        let turns = [
+            ("goal", "user", "目标：把压缩改成方案 B。"),
+            ("decision", "runner", "结论：首尾保留原文。"),
+            ("mid1", "user", "中间讨论一：这里是一段足够长的过程性讨论，用来占据中间段的篇幅。"),
+            ("mid2", "runner", "中间讨论二：又一段足够长的过程性讨论，继续占据中间段的篇幅。"),
+            ("tail", "user", "最近的问题。"),
+            ("current", "user", "现在怎么办？"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, from, text))| HistoryTurn {
+            id: id.into(),
+            ts: index as u64,
+            from: from.into(),
+            text: text.into(),
+        })
+        .collect::<Vec<_>>();
+        let head_budget = message_tokens(&turn_message(&turns[0], "user", "runner"))
+            + message_tokens(&turn_message(&turns[1], "user", "runner"));
+        let settings = MemorySettings {
+            context_window_tokens: 4096,
+            reserve_tokens: 512,
+            keep_recent_tokens: 1,
+            keep_head_tokens: head_budget,
+            compact_at_tokens: 1,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-plan-b-checkpoint-{}",
+            rumi_core::protocol::nid()
+        ));
+        let mut compacted = plan_context(
+            settings,
+            "规则A",
+            0,
+            &turns,
+            &turns[5].text,
+            "user",
+            "runner",
+            "room",
+            || None,
+            false,
+        );
+        assert!(compacted.needs_compaction());
+        assert!(apply_compact(
+            &mut compacted,
+            "中间段摘要。".into(),
+            None,
+            Some(&dir),
+        ));
+        assert_eq!(compacted.history.len(), 4);
+        assert_eq!(
+            compacted.history[0],
+            Message::user("目标：把压缩改成方案 B。")
+        );
+        assert_eq!(
+            compacted.history[1],
+            Message::assistant("结论：首尾保留原文。")
+        );
+        assert!(message_text(&compacted.history[2]).contains("中间段摘要。"));
+        assert_eq!(compacted.history[3], Message::user("最近的问题。"));
+        let saved = load_checkpoint(&dir, "room").unwrap();
+        assert_eq!(saved.version, CHECKPOINT_VERSION);
+        assert_eq!(saved.head_id, "decision");
+        assert_eq!((saved.covered_id.as_str(), saved.covered_ts), ("mid2", 3));
+
+        // 回放：首部原文＋摘要＋尾部原文，命中检查点且不再触发压缩。
+        let fixed = text_tokens("规则A") + text_tokens(&turns[5].text);
+        let replay_settings = MemorySettings {
+            compact_at_tokens: fixed + estimate_tokens_of_history(&compacted.history),
+            ..settings
+        };
+        let replay = plan_context(
+            replay_settings,
+            "规则A",
+            0,
+            &turns,
+            &turns[5].text,
+            "user",
+            "runner",
+            "room",
+            || Some(&saved),
+            false,
+        );
+        assert!(replay.checkpoint_hit);
+        assert!(!replay.needs_compaction());
+        assert_eq!(replay.history, compacted.history);
+
+        // 再压一轮：首部边界沿用检查点，原文段跨压缩保持稳定。
+        let mut more = turns[..5].to_vec();
+        more.push(HistoryTurn {
+            id: "tail2".into(),
+            ts: 6,
+            from: "user".into(),
+            text: "最近的追问。".into(),
+        });
+        more.push(HistoryTurn {
+            id: "current2".into(),
+            ts: 7,
+            from: "user".into(),
+            text: "继续推进。".into(),
+        });
+        let mut again = plan_context(
+            settings,
+            "规则A",
+            0,
+            &more,
+            &more[6].text,
+            "user",
+            "runner",
+            "room",
+            || Some(&saved),
+            false,
+        );
+        assert!(again.checkpoint_hit);
+        assert!(apply_compact(
+            &mut again,
+            "中间段摘要二。".into(),
+            None,
+            Some(&dir),
+        ));
+        assert_eq!(again.history.len(), 4);
+        assert_eq!(again.history[0], compacted.history[0]);
+        assert_eq!(again.history[1], compacted.history[1]);
+        assert!(message_text(&again.history[2]).contains("中间段摘要二。"));
+        assert_eq!(again.history[3], Message::user("最近的追问。"));
+        let saved2 = load_checkpoint(&dir, "room").unwrap();
+        assert_eq!(saved2.head_id, "decision");
+        assert_eq!(saved2.covered_id, "tail");
+        std::fs::remove_file(checkpoint_path(&dir, "room")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_checkpoint_without_head_id_loads_with_empty_head() {
+        let raw = serde_json::json!({
+            "version": 1,
+            "history_key": "room",
+            "covered_id": "old",
+            "covered_ts": 0,
+            "summary": "旧摘要。",
+            "updated_at_ms": 1
+        });
+        let checkpoint: Checkpoint = serde_json::from_value(raw).unwrap();
+        assert_eq!(checkpoint.head_id, "");
     }
 
     #[test]
@@ -970,6 +1186,7 @@ mod tests {
         let mut checkpoint = Checkpoint {
             version: 1,
             history_key: "test".into(),
+            head_id: String::new(),
             covered_id: "first".into(),
             covered_ts: 1,
             summary: "first summary".into(),

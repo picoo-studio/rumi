@@ -178,6 +178,9 @@ const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
 pub(crate) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 pub(crate) const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub(crate) const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+/// 压缩时首部保留原文的预算（方案 B）：会话开头的原始目标与早期结论
+/// 逐字保留，不进摘要，避免关键结论随反复重述漂移。
+pub(crate) const DEFAULT_KEEP_HEAD_TOKENS: u64 = 4_000;
 /// 输入涨过这个数就先压一轮；远大于任何窗口即等于关闭软线，只按窗口余量压。
 /// 旧值 48_000 的依据「只压最长 6%」已被 410 次实测推翻：压缩前 p50 58.6K、p90 96.1K，
 /// 压缩后仍高于 48K 的占 40.5%，且窗口线命中 0 次——软线成了唯一触发源，长会话逐边界重复压。
