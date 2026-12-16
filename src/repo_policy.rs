@@ -34,12 +34,25 @@ fn legacy_task_worktree_path(repo_root: &Path, task_id: &str) -> Option<PathBuf>
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
         .arg("--no-pager")
+        // 诊断信息要可核对：固定英文 stderr，避免本机 locale 把报错翻成别的语言。
+        .env("LC_ALL", "C")
         .current_dir(repo)
         .args(args)
         .output()
         .map_err(|error| format!("仓库校验无法执行 Git：{error}"))?;
     if !output.status.success() {
-        return Err(format!("仓库校验未通过：git {}", args.join(" ")));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let detail = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!("：{stderr}")
+        };
+        return Err(format!(
+            "仓库校验未通过：git {}（cwd={}）{detail}",
+            args.join(" "),
+            repo.display()
+        ));
     }
     Ok(output.stdout)
 }
@@ -96,6 +109,33 @@ fn same_path(left: &Path, right: &Path) -> bool {
     canon(left) == canon(right)
 }
 
+/// 进程 cwd 不在任何 Git 工作树里（或目录已被删除）时，回落到可执行文件所在仓库，
+/// 与更新检查的取仓口径一致；cwd 本身在仓库里时始终以 cwd 为准。
+fn resolve_repo_root(cwd: &Path) -> Result<PathBuf, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    repo_root_with_fallback(cwd, exe_dir.as_deref())
+}
+
+fn repo_root_with_fallback(cwd: &Path, exe_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let error = match git_text(cwd, &["rev-parse", "--show-toplevel"]) {
+        Ok(root) => return Ok(PathBuf::from(root)),
+        Err(error) => error,
+    };
+    if let Some(root) = exe_dir
+        .and_then(|dir| git_text(dir, &["rev-parse", "--show-toplevel"]).ok())
+        .filter(|root| !root.is_empty())
+    {
+        eprintln!(
+            "worktree 准备：cwd {} 不在 Git 工作树，回落可执行文件所在仓库 {root}",
+            cwd.display()
+        );
+        return Ok(PathBuf::from(root));
+    }
+    Err(error)
+}
+
 pub(crate) fn preflight(repo: &Path, task_id: &str) -> Result<(), String> {
     let expected = task_branch(task_id);
     let branch = git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
@@ -120,7 +160,7 @@ pub(crate) fn prepare_local_task_worktree(
     task_id: &str,
     data: &Path,
 ) -> Result<PathBuf, String> {
-    let repo_root = PathBuf::from(git_text(cwd, &["rev-parse", "--show-toplevel"])?);
+    let repo_root = resolve_repo_root(cwd)?;
     if is_linked_worktree(&repo_root)? {
         preflight(&repo_root, task_id)?;
         return Ok(repo_root);
@@ -132,7 +172,7 @@ pub(crate) fn prepare_local_task_worktree(
 }
 
 fn prepare_with_data(repo_root: &Path, task_id: &str, data: &Path) -> Result<PathBuf, String> {
-    let repo_root = PathBuf::from(git_text(repo_root, &["rev-parse", "--show-toplevel"])?);
+    let repo_root = resolve_repo_root(repo_root)?;
     if is_linked_worktree(&repo_root)? {
         return Err("接仓库卡须从主仓目录建立独立 worktree，不能以已有 worktree 当主仓".into());
     }
@@ -347,6 +387,42 @@ pub(crate) fn registered_worktree_output(
     }
     let output = record.path.join(relative).canonicalize().ok()?;
     output.starts_with(&record.path).then_some(output)
+}
+
+#[cfg(test)]
+mod repo_root_tests {
+    use super::*;
+
+    #[test]
+    fn repo_root_falls_back_to_executable_repo_only_outside_a_repo() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-repo-root-{}",
+            rumi_core::protocol::nid()
+        ));
+        let outside = root.join("outside");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+
+        // cwd 不在仓库里：报错须带上 cwd 与 git 的真实原因。
+        let error = repo_root_with_fallback(&outside, None).unwrap_err();
+        assert!(error.contains(&outside.display().to_string()), "{error}");
+        assert!(error.contains("not a git repository"), "{error}");
+
+        // 可执行文件在仓库里时回落到该仓库。
+        let resolved = repo_root_with_fallback(&outside, Some(&repo)).unwrap();
+        assert_eq!(resolved, repo.canonicalize().unwrap());
+
+        // cwd 本身在仓库里时不受可执行文件位置影响。
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-b", "main"]).unwrap();
+        let resolved = repo_root_with_fallback(&other, Some(&repo)).unwrap();
+        assert_eq!(resolved, other.canonicalize().unwrap());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
