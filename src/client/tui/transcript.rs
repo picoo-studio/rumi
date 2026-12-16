@@ -19,8 +19,6 @@ use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::progress::TaskIndex;
 use super::{visible, Bubble, Kind, UiState};
 
-pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
-
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
 /// 普通连发在五分钟内算一段；rumi 按任务归属连接，不限轮次和时间。
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
@@ -2014,7 +2012,7 @@ fn annotate_missing_refs(
     }
 }
 
-pub(super) fn working_line(ui: &UiState, status: &str) -> String {
+pub(super) fn working_line(_ui: &UiState, status: &str) -> String {
     let current = status
         .lines()
         .map(str::trim)
@@ -2026,13 +2024,158 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
         .unwrap_or("")
         .trim()
         .trim_start_matches("当前：");
-    let current = if current.is_empty() {
-        "正在思考中"
-    } else {
-        current
+    readable_line(quiet_progress(current))
+}
+
+/// 加载行整行显示宽度上限：约 24 个汉字（汉字算 2，英文算 1）。
+const READABLE_WIDTH: usize = 48;
+
+/// 长句收到一眼能读完的长度：超出上限就截断并补「…」。
+/// 尽量截在空格或标点处；落在英文单词中间时退到这个单词之前，不把单词拦腰切断。
+/// 只按宽度和空格、标点截，不按词表判断内容。
+fn readable_line(line: String) -> String {
+    if UnicodeWidthStr::width(line.as_str()) <= READABLE_WIDTH {
+        return line;
+    }
+    let budget = READABLE_WIDTH - 1;
+    let mut used = 0;
+    let mut hard = 0;
+    for (i, c) in line.char_indices() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        hard = i + c.len_utf8();
+    }
+    let is_break = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | '，' | '、' | ';' | '；' | ':' | '：' | '.' | '。' | '!' | '！' | '?' | '？'
+                    | '(' | '（' | ')' | '）' | '「' | '」' | '“' | '”' | '/' | '—'
+            )
     };
-    let spin = SPIN[ui.spin % SPIN.len()];
-    format!("{spin} {current}")
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    let mut cut = hard;
+    // 截断点落在英文单词中间：退到这个单词之前。
+    if let (Some(prev), Some(next)) = (line[..hard].chars().last(), line[hard..].chars().next()) {
+        if word(prev) && word(next) {
+            let start = line[..hard]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !word(*c))
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            if start > 0 {
+                cut = start;
+            }
+        }
+    }
+    // 在截断点之前找最近的空格或标点。
+    if let Some((i, c)) = line[..cut].char_indices().rev().find(|(_, c)| is_break(*c)) {
+        let end = if c.is_whitespace() { i } else { i + c.len_utf8() };
+        if end > "正在".len() {
+            cut = end;
+        }
+    }
+    let head = line[..cut].trim_end();
+    if head.is_empty() || head == "正在" {
+        format!("{}…", line[..hard].trim_end())
+    } else {
+        format!("{head}…")
+    }
+}
+
+/// 加载行去掉转圈；「正在思考：」后的摘录取出其中的动作原句，显示成「正在…」并随摘录更新；只去掉轮次和工具英文名。
+fn quiet_progress(current: &str) -> String {
+    let text = current.trim();
+    if text.is_empty() {
+        return "正在思考中".into();
+    }
+    if let Some(excerpt) = text.strip_prefix("正在思考：") {
+        let excerpt = excerpt.trim();
+        return thinking_action(excerpt);
+    }
+    // 「第 N 轮推理 → 读取文件、检索代码」只取已有的动作名。
+    let text = if let Some(rest) = text.strip_prefix("第 ") {
+        match rest.split_once(' ') {
+            Some((n, tail))
+                if !n.is_empty()
+                    && n.chars().all(|c| c.is_ascii_digit())
+                    && (tail.starts_with("轮推理") || tail.starts_with("轮思路")) =>
+            {
+                let action = tail
+                    .split_once('→')
+                    .map(|(_, a)| a.trim())
+                    .unwrap_or("")
+                    .split('、')
+                    .next()
+                    .unwrap_or("")
+                    .split(" 等 ")
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if action.is_empty() {
+                    return "正在思考中".into();
+                }
+                action
+            }
+            _ => text,
+        }
+    } else {
+        text
+    };
+    // 「正在读取文件（read）」去掉括号里的工具英文名。
+    let text = match text.split_once('（') {
+        Some((head, tail)) if tail.trim_end_matches('）').chars().all(|c| c.is_ascii()) => head.trim(),
+        _ => text,
+    };
+    with_zhengzai(text)
+}
+
+/// 思考摘录按标点收成第一句，保留摘录原句，前面加「正在」；英文原句照留，不翻译。
+/// 不按词表判断、截取或替换摘录。摘录变了，这句也跟着变。
+fn thinking_action(excerpt: &str) -> String {
+    let raw = excerpt.trim();
+    // 只留第一句；文件名里的点（projection.rs）不算句末。
+    let mut end = raw.len();
+    for (i, c) in raw.char_indices() {
+        if matches!(c, '。' | '！' | '？' | ';' | '；') {
+            end = i;
+            break;
+        }
+        if matches!(c, '.' | '!' | '?') {
+            let rest = &raw[i + c.len_utf8()..];
+            if rest.is_empty() || rest.starts_with(' ') {
+                end = i;
+                break;
+            }
+        }
+    }
+    let phrase = raw[..end]
+        .trim()
+        .trim_end_matches([',', '，', ':', '：'])
+        .trim();
+    let phrase = if phrase.is_empty() {
+        raw.trim_end_matches(['.', '。']).trim()
+    } else {
+        phrase
+    };
+    with_zhengzai(phrase)
+}
+
+/// 前面加「正在」；英文开头的原文前留一个空格，形成中英混搭。
+fn with_zhengzai(phrase: &str) -> String {
+    if phrase.is_empty() {
+        "正在思考中".into()
+    } else if phrase.starts_with("正在") {
+        phrase.to_string()
+    } else if phrase.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        format!("正在 {phrase}")
+    } else {
+        format!("正在{phrase}")
+    }
 }
 
 #[cfg(test)]
