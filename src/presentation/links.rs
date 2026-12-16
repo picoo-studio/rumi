@@ -68,8 +68,16 @@ impl LinkResolver {
         if rule.pattern.is_empty() {
             return Err("匹配模式不能为空".into());
         }
-        if allowed_scheme(&rule.url_template).is_none() {
-            return Err("URL 模板必须以白名单内的固定 scheme 开头".into());
+        let Some(scheme) = allowed_scheme(&rule.url_template) else {
+            return Err(format!(
+                "URL 模板必须以白名单内的固定 scheme 开头：{}",
+                ALLOWED_SCHEMES.join(" / ")
+            ));
+        };
+        if matches!(scheme, "http" | "https" | "aide")
+            && !rule.url_template.starts_with(&format!("{scheme}://"))
+        {
+            return Err(format!("URL 模板的 {scheme} 产物必须写成 {scheme}://…"));
         }
         let pattern = match rule.kind {
             MatchKind::Prefix => format!("{}(\\S*)", regex::escape(&rule.pattern)),
@@ -123,41 +131,42 @@ fn is_ascii_ref_word(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
 }
 
+/// 规则产物只允许这五种 schema：白名单之外的协议一律不产出链接。
+const ALLOWED_SCHEMES: [&str; 5] = ["http", "https", "rumi-note", "rumi-task", "aide"];
+
 fn allowed_scheme(value: &str) -> Option<&str> {
     let (scheme, _) = value.split_once(':')?;
-    let mut chars = scheme.chars();
-    let first = chars.next()?;
-    (first.is_ascii_alphabetic()
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
-        && !matches!(scheme, "javascript" | "data" | "file" | "vbscript")
-        && (matches!(scheme, "http" | "https" | "rumi-note" | "rumi-task")
-            || value.starts_with(&format!("{scheme}://"))))
-    .then_some(scheme)
+    ALLOWED_SCHEMES
+        .into_iter()
+        .find(|allowed| scheme == *allowed)
 }
 
 fn link_from_rule_url(value: &str) -> Option<DictLink> {
-    if value.chars().any(char::is_control) {
+    if value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return None;
     }
     let scheme = allowed_scheme(value)?;
-    let parsed = url::Url::parse(value).ok()?;
     match scheme {
-        "http" | "https" if value.split_once("://")?.0 == scheme => Some(DictLink {
-            kind: LinkKind::Url,
-            target: parsed.into(),
-        }),
         "rumi-note" | "rumi-task" => builtin_dest(value),
-        _ if value.starts_with(&format!("{scheme}://"))
-            && parsed.host_str().is_some_and(|h| !h.is_empty())
-            && parsed.username().is_empty()
-            && parsed.password().is_none() =>
-        {
+        _ => {
+            let parsed = url::Url::parse(value).ok()?;
+            if !value.starts_with(&format!("{scheme}://"))
+                || parsed.scheme() != scheme
+                || !parsed.host_str().is_some_and(|host| !host.is_empty())
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return None;
+            }
             Some(DictLink {
-                kind: LinkKind::External,
+                kind: if matches!(scheme, "http" | "https") {
+                    LinkKind::Url
+                } else {
+                    LinkKind::External
+                },
                 target: parsed.into(),
             })
         }
-        _ => None,
     }
 }
 
@@ -431,26 +440,134 @@ mod tests {
     #[test]
     fn executor_rule_urls_are_restricted_before_and_after_expansion() {
         let mut resolver = LinkResolver::default();
-        for template in ["$1", "file://$1", "javascript:$1", "cmd:$1"] {
-            assert!(resolver
-                .add(rule(MatchKind::Regex, "(.+)", template))
-                .is_err());
+        for template in [
+            "$1",
+            "custom://session/$1",
+            "file://$1",
+            "javascript:$1",
+            "data:$1",
+            "vbscript:$1",
+            "cmd:$1",
+            "AIDE://session/$1",
+            "aide:session/$1",
+        ] {
+            assert!(
+                resolver
+                    .add(rule(MatchKind::Regex, "(.+)", template))
+                    .is_err(),
+                "{template} 不该被接受"
+            );
         }
         assert!(resolver
-            .add(rule(MatchKind::Regex, "(", "custom://session/$1"))
+            .add(rule(MatchKind::Regex, "(", "aide://session/$1"))
             .is_err());
         resolver
-            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "custom://$1"))
+            .add(rule(MatchKind::Regex, r"SESSION:(.+)", "aide://$1"))
             .unwrap();
         assert!(resolver.dest("SESSION:/").is_none());
         assert!(resolver.dest("SESSION:host/\u{1b}").is_none());
+        assert!(resolver.dest("SESSION:host/1 2").is_none());
         assert_eq!(
             resolver.dest("SESSION:host/1").unwrap().target,
-            "custom://host/1"
+            "aide://host/1"
         );
         assert_eq!(
             resolver.dest("SESSION:host/1").unwrap().kind,
             LinkKind::External
+        );
+    }
+
+    /// 负对照：白名单（http/https/rumi-note/rumi-task/aide）之外的 schema 一律不产出链接。
+    #[test]
+    fn schemes_outside_the_whitelist_never_produce_links() {
+        for value in [
+            "custom://ref/1",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+            "cmd:ls",
+            "AIDE://session/1",
+            "aide:session/1",
+        ] {
+            assert!(link_from_rule_url(value).is_none(), "{value} 不该产出链接");
+        }
+        for (value, kind) in [
+            ("http://example.test/1", LinkKind::Url),
+            ("https://example.test/1", LinkKind::Url),
+            ("aide://session/1", LinkKind::External),
+        ] {
+            let link = link_from_rule_url(value).unwrap_or_else(|| panic!("{value} 应产出链接"));
+            assert_eq!(link.kind, kind);
+        }
+        assert_eq!(
+            link_from_rule_url("rumi-task:1a23fc527d1-5b3").unwrap(),
+            DictLink {
+                kind: LinkKind::Task,
+                target: "1a23fc527d1-5b3".into(),
+            }
+        );
+        assert!(link_from_rule_url("aide://user:pw@session/1").is_none());
+        assert!(link_from_rule_url("aide:///1").is_none());
+    }
+
+    /// 运行时规则把 `SES_<数字>` 转成 `aide://session/<数字>`，历史文档任意时刻都能命中。
+    #[test]
+    fn runtime_rule_resolves_session_ids_into_aide_links() {
+        let mut resolver = LinkResolver::default();
+        resolver
+            .add(rule(
+                MatchKind::Regex,
+                r"SES_(\d+)",
+                "aide://session/$1",
+            ))
+            .unwrap();
+        assert_eq!(
+            resolver.dest("SES_123456"),
+            Some(DictLink {
+                kind: LinkKind::External,
+                target: "aide://session/123456".into(),
+            })
+        );
+        let text = "历史文档：见 SES_987654 的记录。";
+        let at = text.find("SES_").unwrap();
+        assert_eq!(
+            resolver.rule_at(text, at),
+            Some((
+                at + "SES_987654".len(),
+                DictLink {
+                    kind: LinkKind::External,
+                    target: "aide://session/987654".into(),
+                }
+            ))
+        );
+        // 内置解析仍在：执行器规则只覆盖自己命中的文本。
+        assert_eq!(
+            resolver.dest("rumi-note:P-旧笔记").unwrap().kind,
+            LinkKind::Note
+        );
+        assert_eq!(
+            resolver.dest("https://example.test/x").unwrap().kind,
+            LinkKind::Url
+        );
+        assert!(resolver.dest("rumi-task:1a23fc527d1-5b3").is_some());
+        assert!(resolver.dest("SES_").is_none());
+        assert!(resolver.dest("SES_abc").is_none());
+    }
+
+    /// 同一文本命中多条执行器规则时，以最晚声明的为准。
+    #[test]
+    fn latest_declared_rule_wins_for_the_same_text() {
+        let mut resolver = LinkResolver::default();
+        resolver
+            .add(rule(MatchKind::Regex, r"SES_(\d+)", "aide://older/$1"))
+            .unwrap();
+        resolver
+            .add(rule(MatchKind::Regex, r"SES_(\d+)", "aide://newer/$1"))
+            .unwrap();
+        assert_eq!(
+            resolver.dest("SES_42").unwrap().target,
+            "aide://newer/42"
         );
     }
 }
