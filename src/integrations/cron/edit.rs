@@ -90,7 +90,7 @@ fn merge_update(target: &mut Value, patch: Value) -> Result<(), String> {
 }
 
 /// 写在顶层也照收的 card 字段：路由进 card 后再走同一套 merge，不开第二套合并逻辑。
-const CARD_ALIASES: [&str; 5] = ["steps", "acceptance", "no_go", "scope_note", "goal"];
+const CARD_ALIASES: [&str; 6] = ["steps", "acceptance", "no_go", "scope_note", "goal", "text"];
 
 /// card 内字段但本轮不做顶层别名：错误文案里点明归属，别让人以为是拼错了。
 const CARD_ONLY: [&str; 3] = ["title", "kind", "decisions"];
@@ -225,6 +225,11 @@ fn inspect_card_patch(card: &serde_json::Map<String, Value>) -> Result<Value, St
             }
             seen.insert(key.into(), json!(text));
         }
+    }
+    // text 是可选正文：空串合法，表示清掉正文。
+    if let Some(value) = card.get("text") {
+        let text = value.as_str().ok_or("text 应是字符串")?;
+        seen.insert("text".into(), json!(text));
     }
     Ok(json!({"card":Value::Object(seen)}))
 }
@@ -410,6 +415,53 @@ mod tests {
             json!({"steps":[step(1, vec![])], "card":{"steps":[step(1, vec![])]}}),
         );
         assert!(both.unwrap_err().contains("只写一处"));
+    }
+
+    #[test]
+    fn create_keeps_card_text_and_legacy_defs_default_empty() {
+        let log = temp_log("card-text-create");
+        let body = "执行说明：先核对盘上基线，再动手改。";
+        let def = parse_def(json!({
+            "id":"c-text","name":"正文透传",
+            "card":{"title":"探针卡","goal":"验证 text","text":body}
+        }))
+        .expect("create 收 text");
+        assert_eq!(def.card.text, body);
+        save(&log, &def).expect("写定义");
+        assert_eq!(load(&log, "c-text").unwrap().card.text, body);
+        // 旧定义盘上没有 text：读盘缺省为空，其余字段照旧。
+        let mut legacy = serde_json::to_value(&def).unwrap();
+        legacy["card"].as_object_mut().unwrap().remove("text");
+        std::fs::write(
+            log.join("cron").join("c-text.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let old = load(&log, "c-text").unwrap();
+        assert!(old.card.text.is_empty());
+        assert_eq!(old.card.goal, "验证 text");
+        let _ = std::fs::remove_dir_all(&log);
+    }
+
+    #[test]
+    fn update_card_text_flat_and_nested_agree() {
+        let log = temp_log("card-text-update");
+        probe(&log);
+        let (flat, changed) =
+            update_def(&log, "c-probe", json!({"text":"新正文"})).expect("顶层 text 可改");
+        assert_eq!(flat.card.text, "新正文");
+        assert_eq!(changed["card"]["text"], json!("新正文"));
+        save(&log, &flat).unwrap();
+        let (nested, _) = update_def(&log, "c-probe", json!({"card":{"text":"新正文"}}))
+            .expect("嵌套 text 可改");
+        assert_eq!(flat.card, nested.card);
+        // 空串合法：清掉正文。
+        let (cleared, _) =
+            update_def(&log, "c-probe", json!({"card":{"text":""}})).expect("空串清正文");
+        assert!(cleared.card.text.is_empty());
+        let error = update_def(&log, "c-probe", json!({"card":{"text":123}})).unwrap_err();
+        assert!(error.contains("text 应是字符串"), "{error}");
+        let _ = std::fs::remove_dir_all(&log);
     }
 
     #[test]

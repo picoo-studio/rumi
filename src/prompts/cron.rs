@@ -16,6 +16,10 @@ pub(crate) fn render_run(def: &CronDef, run: &CronRun, dry: bool) -> String {
     if !card.goal.is_empty() {
         out.push_str(&format!("目标：{}\n", card.goal));
     }
+    if !card.text.trim().is_empty() {
+        out.push_str(card.text.trim());
+        out.push('\n');
+    }
     out.push_str(&format!(
         "来源：定时任务「{}」（{}，{}），运行 {}。\n",
         def.name, def.id, def.schedule.human, run.run_id
@@ -90,4 +94,40 @@ pub(crate) fn append_report(text: &mut String, run: &CronRun) {
     }
     text.push_str("建卡成功时，在 JSON 顶层填写 `\"kind\":\"progress\",\"task_id\":\"实际新卡号\"`，不要只在 reason 或 evidence 中写卡号。\n");
     text.push_str("- 仅完成核对、未产生上述交付时，返回 `checked` 并把结论和证据留在 JSON；不要用例行账本凑交付。\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrations::cron::{CardTemplate, CronDef};
+
+    fn def_with_text(text: &str) -> CronDef {
+        let mut def = CronDef {
+            id: "c-text".into(),
+            name: "正文".into(),
+            ..Default::default()
+        };
+        def.card = CardTemplate {
+            title: "探针".into(),
+            goal: "验证正文".into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        def
+    }
+
+    #[test]
+    fn render_run_includes_card_text() {
+        let body = "执行说明：先核对盘上基线，再动手改。";
+        let out = render_run(&def_with_text(body), &CronRun::default(), false);
+        assert!(out.contains(body), "{out}");
+    }
+
+    #[test]
+    fn render_run_without_text_unchanged() {
+        let empty = render_run(&def_with_text(""), &CronRun::default(), false);
+        let blank = render_run(&def_with_text("   "), &CronRun::default(), false);
+        assert_eq!(empty, blank);
+        assert!(empty.contains("目标：验证正文"));
+    }
 }

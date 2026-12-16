@@ -95,6 +95,8 @@ pub struct CardStep {
 pub struct CardTemplate {
     pub title: String,
     pub goal: String,
+    /// 执行说明正文，原样透传到轮次卡卡面；空 = 无正文（旧定义缺省即空）。
+    pub text: String,
     pub kind: String,
     pub scope_note: String,
     pub no_go: Vec<String>,

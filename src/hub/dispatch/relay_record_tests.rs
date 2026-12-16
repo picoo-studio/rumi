@@ -2366,6 +2366,37 @@ fn cron_put_defaults_to_local_machine_and_tick_claims_it() {
 }
 
 #[test]
+fn cron_card_text_reaches_round_job_face() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-card-text");
+    inner.machine.push("test-machine".into());
+    let body = "执行说明：先核对盘上基线，再动手改代码；不碰真实数据目录。";
+    let input = json!({
+        "name":"正文透传","schedule":{"expr":"@every 1h"},"tz":"UTC",
+        "card":{"title":"探针卡","goal":"验证 text 透传","text":body}
+    });
+    inner.cron_put("smc", &input.to_string()).unwrap();
+    let log = inner.data.join("log");
+    let def = cron::load_all(&log)
+        .into_iter()
+        .find(|d| d.name == "正文透传")
+        .unwrap();
+    // create 不再丢 text：定义里原样保留，show 回读同样可见。
+    assert_eq!(def.card.text, body);
+    let shown = crate::integrations::cron::edit::show(&log, &def.id).unwrap();
+    assert_eq!(shown["cron"]["card"]["text"], json!(body));
+    inner.cron_tick(def.next_run);
+    let saved = cron::load(&log, &def.id).unwrap();
+    let run = saved.last().expect("到点必须落运行记录");
+    assert_eq!(run.status, RunStatus::Started);
+    // 轮次卡卡面（派给执行器的 job 正文）必须带上执行说明。
+    let job = &inner.jobs[&run.job_id];
+    assert!(job.text.contains(body), "{}", job.text);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn cron_machine_mismatch_records_visible_failure_not_silent_skip() {
     use crate::integrations::cron::{self, RunStatus};
 
