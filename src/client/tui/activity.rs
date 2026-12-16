@@ -370,7 +370,8 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let submission = submission_status(ui);
     let active = ui.task_pool.as_ref().is_some_and(pool_active);
     // 对话页的设备情况已挪到版本号下方竖排；笔记详情＋对话没有版本号行，仍留在原位。
-    if ui.tasks.page != super::tasks::Page::Current {
+    // 两边都只在有任务在跑时显示设备。
+    if ui.tasks.page != super::tasks::Page::Current && active {
         spans.extend(pool_spans(ui));
     }
     if submission.is_some() || active {
@@ -543,6 +544,7 @@ fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
 }
 
 /// 设备运行情况竖排：一台设备一行（名字 + 执行池），右对齐挂在版本号下方。
+/// 只在有任务在跑时出现，空闲时整块不画，把行还给对话正文。
 /// 没有设备快照的旧 hub 退回单行槽位，位置不变。
 pub(super) fn pool_device_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
@@ -552,6 +554,9 @@ pub(super) fn pool_device_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> 
     let Some(pool) = &ui.task_pool else {
         return Vec::new();
     };
+    if !pool_active(pool) {
+        return Vec::new();
+    }
     let cells = pool_device_cells(
         &pool.devices,
         ui.devices
@@ -696,31 +701,8 @@ mod tests {
     fn device_pool_stacks_under_the_version_right_aligned() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
-        use rumi_core::protocol::{Device, TaskPool};
 
-        let mut ui = super::super::state::bare("tester");
-        ui.devices = SEATS
-            .iter()
-            .map(|(name, machine)| Device {
-                name: (*name).to_string(),
-                device: (*machine).to_string(),
-                ..Default::default()
-            })
-            .collect();
-        ui.task_pool = Some(TaskPool {
-            slots: vec![None, None, None],
-            devices: vec![
-                device(
-                    "briefguodeMac-Studio",
-                    "mac/briefguodeMac-Studio",
-                    true,
-                    &[true, false, false],
-                ),
-                device("SMC20502", "smc/SMC20502", true, &[false]),
-            ],
-            queued: 0,
-            turns: Vec::new(),
-        });
+        let mut ui = pool_ui(true);
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
@@ -755,6 +737,66 @@ mod tests {
             !rows[composer - 1].contains("mac") && !rows[composer - 1].contains("smc"),
             "输入框上方不应再出现设备名：{:?}",
             rows[composer - 1]
+        );
+    }
+
+    fn pool_ui(running: bool) -> UiState {
+        use rumi_core::protocol::{Device, TaskPool};
+
+        let mut ui = super::super::state::bare("tester");
+        ui.devices = SEATS
+            .iter()
+            .map(|(name, machine)| Device {
+                name: (*name).to_string(),
+                device: (*machine).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        ui.task_pool = Some(TaskPool {
+            slots: vec![None, None, None],
+            devices: vec![
+                device(
+                    "briefguodeMac-Studio",
+                    "mac/briefguodeMac-Studio",
+                    true,
+                    &[running, false, false],
+                ),
+                device("SMC20502", "smc/SMC20502", true, &[false]),
+            ],
+            queued: 0,
+            turns: Vec::new(),
+        });
+        ui
+    }
+
+    /// 没有任务在跑时整块不画：版本号下方不留设备行，正文回到原位。
+    #[test]
+    fn idle_pool_hides_the_device_block() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut ui = pool_ui(false);
+        assert!(pool_device_lines(&ui, 80).is_empty());
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let version = rows
+            .iter()
+            .position(|row| row.contains("Rumi v"))
+            .expect("版本号行");
+        assert!(
+            !rows.iter().any(|row| row.contains("smc")),
+            "空闲时不应出现设备名：{rows:?}"
+        );
+        assert_eq!(
+            ui.transcript_origin.1,
+            (version + 2) as u16,
+            "空闲时正文应回到原位"
         );
     }
 }
