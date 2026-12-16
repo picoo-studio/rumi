@@ -320,7 +320,7 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
 
 #[cfg(test)]
 #[test]
-fn task_actions_are_the_only_definitions_on_both_bridges() {
+fn task_action_catalog_is_the_only_definition_on_both_bridges() {
     let policy = crate::security::perm::Policy::AllowList {
         patterns: vec!["rumi_task".to_owned()],
     };
@@ -338,7 +338,7 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
             .is_none()
     );
     let fields = &schema["properties"];
-    // 名单唯一来源是 task.rs 的 ACTION_CATALOG 默认展示面，这里只核对派生一致。
+    // 名单唯一来源是 task.rs 的 ACTION_CATALOG，动作面由 task.allow 派生；这里只核对派生一致。
     assert_eq!(
         fields["action"]["enum"],
         json!(task::default_advertised_names())
@@ -350,9 +350,9 @@ fn task_actions_are_the_only_definitions_on_both_bridges() {
         assert!(fields.get(field).is_none(), "{field} is legacy-only");
     }
     let bytes = schema.to_string().len();
-    // action 说明改由 ACTION_CATALOG 派生（逐动作参数提示）后比旧手写文案略增；
-    // 预算从 2300 放宽到 2400，仍守住默认 schema 的量级。
-    assert!(bytes <= 2_400, "task schema exceeds 2400 bytes: {bytes}");
+    // 动作面默认全开（整个 ACTION_CATALOG 都广告），schema 比旧的最小展示面大；
+    // 预算放宽到 2800，仍守住默认 schema 的量级。
+    assert!(bytes <= 2_800, "task schema exceeds 2800 bytes: {bytes}");
 }
 
 #[cfg(test)]
@@ -1184,14 +1184,15 @@ mod tool_description_budget_tests {
     use super::*;
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
+    /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
     const BUDGET: [(&str, usize, usize); 4] = [
-        ("rumi_task", 77, 88),
+        ("rumi_task", 200, 216),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
         ("rumi_cron", 193, 208),
     ];
 
-    const TOTAL_BUDGET: usize = 786;
+    const TOTAL_BUDGET: usize = 820;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![

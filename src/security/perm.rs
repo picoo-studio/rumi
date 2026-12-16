@@ -213,78 +213,6 @@ fn parse_tool_roots_section(value: &Value) -> Vec<String> {
     }
 }
 
-/// task 动作能力面配置键：permissions 节（或旧 permissions.json 顶层）的 `task_actions`。
-pub(crate) const TASK_ACTIONS_SECTION: &str = "task_actions";
-
-/// `task_actions` 的三种取值。动作名是否合法由工具层按 action 目录校验。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TaskActionsSetting {
-    /// 未配置：默认展示面，运行时保持全量兼容。
-    Unset,
-    /// `"all"`：整个动作目录都展示。
-    All,
-    /// 显式名单：展示面与运行时允许面都以它为准。
-    Only(Vec<String>),
-}
-
-/// 读 task 动作能力面配置。与 lane allow 判定解耦：写坏只告警并回落默认，
-/// 不影响工具名单策略（沿用 tool_roots 的先例）。
-pub(crate) fn task_actions_setting(dir: Option<&Path>) -> TaskActionsSetting {
-    let Some(dir) = dir else {
-        return TaskActionsSetting::Unset;
-    };
-    // 合并文件的 permissions 节优先；有这一节时不再回落旧文件。
-    if let Some(value) = crate::config::section(dir, crate::config::PERMISSIONS) {
-        return match value.get(TASK_ACTIONS_SECTION) {
-            Some(setting) => parse_task_actions(setting),
-            None => TaskActionsSetting::Unset,
-        };
-    }
-    let Ok(text) = std::fs::read_to_string(dir.join(FILE_NAME)) else {
-        return TaskActionsSetting::Unset;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return TaskActionsSetting::Unset;
-    };
-    match doc.get(TASK_ACTIONS_SECTION) {
-        Some(setting) => parse_task_actions(setting),
-        None => TaskActionsSetting::Unset,
-    }
-}
-
-fn parse_task_actions(value: &Value) -> TaskActionsSetting {
-    if value.as_str() == Some("all") {
-        return TaskActionsSetting::All;
-    }
-    let invalid = |detail: &str| {
-        crate::config::warn_section_error(
-            "permissions.task_actions",
-            &format!("{detail}；回落默认动作面"),
-        );
-        TaskActionsSetting::Unset
-    };
-    let Some(items) = value.as_array() else {
-        return invalid("需为动作名数组或 \"all\"");
-    };
-    if items.is_empty() {
-        return invalid("不能为空数组；要关闭工具请用 allow 名单");
-    }
-    let mut names = Vec::new();
-    for item in items {
-        let Some(name) = item.as_str() else {
-            return invalid("数组里只能写动作名字符串");
-        };
-        let name = name.trim().to_ascii_lowercase();
-        if name.is_empty() {
-            return invalid("动作名不能为空");
-        }
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    TaskActionsSetting::Only(names)
-}
-
 fn parse_tool_roots_value(value: &Value) -> Result<Vec<String>, String> {
     let Some(values) = value.as_array() else {
         return Err("需为字符串数组".into());
@@ -325,10 +253,7 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
         return parse_value(value);
     };
     if let Some(key) = root.keys().find(|key| {
-        !matches!(
-            key.as_str(),
-            "allow" | "session" | "task" | TASK_ACTIONS_SECTION
-        )
+        !matches!(key.as_str(), "allow" | "session" | "task")
     }) {
         return Policy::Broken {
             message: format!("未知字段 {key}"),
@@ -337,10 +262,6 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
     let key = lane.config_key();
     let Some(config) = root.get(key) else {
         if !root.contains_key("allow") {
-            // 只写 task_actions 时工具名单保持各 lane 默认，动作面另行生效。
-            if root.contains_key(TASK_ACTIONS_SECTION) {
-                return default_for_lane(lane);
-            }
             return Policy::Broken {
                 message: format!("缺少 {key}.allow 或共享 allow 字符串数组"),
             };
@@ -377,7 +298,7 @@ fn load_file(path: &Path, lane: Lane) -> Policy {
             Err(e) => Policy::Broken {
                 message: format!("打不开：{e}"),
             },
-            Ok(text) => parse_config(&text, lane),
+            Ok(text) => parse_config(&text),
         },
     }
 }
@@ -815,7 +736,7 @@ fn broken_line(detail: &str, label: Option<&str>) -> String {
     }
 }
 
-fn parse_config(text: &str, lane: Lane) -> Policy {
+fn parse_config(text: &str) -> Policy {
     let text = text.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
         return Policy::Broken {
@@ -823,15 +744,7 @@ fn parse_config(text: &str, lane: Lane) -> Policy {
         };
     }
     match serde_json::from_str::<Value>(text) {
-        Ok(value) => {
-            // 只写 task_actions 的旧文件：工具名单保持 lane 默认，动作面另行生效。
-            if value.as_object().is_some_and(|root| {
-                root.contains_key(TASK_ACTIONS_SECTION) && !root.contains_key("allow")
-            }) {
-                return default_for_lane(lane);
-            }
-            parse_value(&value)
-        }
+        Ok(value) => parse_value(&value),
         Err(_) => Policy::Broken {
             message: "不是合法的 JSON".into(),
         },
@@ -1095,74 +1008,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
-    }
-
-    #[test]
-    fn task_actions_setting_reads_merged_section_then_legacy_file() {
-        let dir = temp_dir("task-actions");
-        assert_eq!(task_actions_setting(Some(&dir)), TaskActionsSetting::Unset);
-        assert_eq!(task_actions_setting(None), TaskActionsSetting::Unset);
-        // 旧文件顶层；trim/小写/去重。
-        std::fs::write(
-            dir.join(FILE_NAME),
-            r#"{"task_actions":[" Show ","show","cancel"]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            task_actions_setting(Some(&dir)),
-            TaskActionsSetting::Only(vec!["show".into(), "cancel".into()])
-        );
-        // 合并文件的 permissions 节优先；有这一节时不再回落旧文件。
-        std::fs::write(
-            dir.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"task_actions":"all"}}"#,
-        )
-        .unwrap();
-        assert_eq!(task_actions_setting(Some(&dir)), TaskActionsSetting::All);
-        std::fs::write(
-            dir.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"allow":["read"]}}"#,
-        )
-        .unwrap();
-        assert_eq!(task_actions_setting(Some(&dir)), TaskActionsSetting::Unset);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn invalid_task_actions_values_fall_back_without_breaking_lane_policy() {
-        let dir = temp_dir("task-actions-bad");
-        for bad in [
-            r#"{"permissions":{"task_actions":[]}}"#,
-            r#"{"permissions":{"task_actions":"sometimes"}}"#,
-            r#"{"permissions":{"task_actions":[1]}}"#,
-            r#"{"permissions":{"task_actions":[""]}}"#,
-        ] {
-            std::fs::write(dir.join(crate::config::CONFIG_FILE), bad).unwrap();
-            assert_eq!(task_actions_setting(Some(&dir)), TaskActionsSetting::Unset, "{bad}");
-            // 工具名单策略不受影响：task lane 默认全放行。
-            assert_eq!(load(Some(&dir), Lane::Task), Policy::AllowAll, "{bad}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn task_actions_only_config_keeps_lane_defaults() {
-        let dir = temp_dir("task-actions-only");
-        std::fs::write(
-            dir.join(crate::config::CONFIG_FILE),
-            r#"{"permissions":{"task_actions":["show"]}}"#,
-        )
-        .unwrap();
-        assert_eq!(load(Some(&dir), Lane::Task), Policy::AllowAll);
-        let session = load(Some(&dir), Lane::Session);
-        assert!(session.allow("read") && session.allow("rumi_task"));
-        assert!(!session.allow("shell"));
-        // 旧文件同样形状。
-        let legacy = temp_dir("task-actions-only-legacy");
-        std::fs::write(legacy.join(FILE_NAME), r#"{"task_actions":["show"]}"#).unwrap();
-        assert_eq!(load(Some(&legacy), Lane::Task), Policy::AllowAll);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&legacy);
     }
 
     /// 合并文件的 permissions 节优先；两处都未配置时使用各 lane 的默认值。
