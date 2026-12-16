@@ -1080,6 +1080,13 @@ impl Inner {
             .is_some_and(|editor| self.same_identity(editor, who))
     }
 
+    /// 会话 MCP 授权：工作空间主人（含设备坐席与本机登录别名），或 `/grant` 授权过的编辑者。
+    /// 主人在重启后由最先连上的编辑者重新认领，会随重启漂移；编辑者集合持久在
+    /// `editors.json`，不随重启变化。执行器动作与写权仍只认主人。
+    pub(super) fn session_mcp_granted(&self, who: &str) -> bool {
+        self.is_workspace_owner_identity(who) || self.editors.contains(who.trim())
+    }
+
     pub(super) fn is_task_assignee(&self, who: &str, runner: &str) -> bool {
         let runner = runner.trim();
         !runner.is_empty() && self.same_identity(runner, who)

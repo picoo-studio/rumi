@@ -2195,8 +2195,8 @@ impl Inner {
             return target;
         }
         if self.session_mcp_names()?.iter().any(|name| name == token) {
-            if !self.is_workspace_owner(who) {
-                return Err("Hub 的会话 MCP 只接受工作空间主人调用".into());
+            if !self.session_mcp_granted(who) {
+                return Err("Hub 的会话 MCP 只接受工作空间主人或授权编辑者调用".into());
             }
             return Ok(token.to_owned());
         }

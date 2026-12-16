@@ -153,7 +153,7 @@ async fn decide_room_mention(
     data: &Path,
     mention: &RoomMention,
     context: MentionContext,
-    workspace_owner: bool,
+    session_tools_granted: bool,
     actions: &BTreeMap<String, crate::executor::ExecutorAction>,
 ) -> Result<RoomMentionRoute, String> {
     let session = SessionCompletion::load(data)?;
@@ -171,7 +171,7 @@ async fn decide_room_mention(
         }
     }
     let usage = crate::executor::read_usage(data, &mention.runner);
-    let (tools, tools_unavailable) = if workspace_owner {
+    let (tools, tools_unavailable) = if session_tools_granted {
         let policy = crate::security::perm::load(Some(data), crate::security::perm::Lane::Session);
         match crate::agent::rig_rmcp::load_mention_tools(data, &mention.runner, &policy).await {
             Ok(tools) => (tools, false),
@@ -484,6 +484,7 @@ impl Inner {
         let data = self.data.clone();
         let tx = self.local_job_tx.clone();
         let workspace_owner = self.is_workspace_owner(&mention.asker);
+        let session_tools_granted = self.session_mcp_granted(&mention.asker);
         let can_write = workspace_owner
             && original_message
             && mention.id.starts_with("chat-v1-")
@@ -507,8 +508,14 @@ impl Inner {
                     } else {
                         BTreeMap::new()
                     };
-                    match decide_room_mention(&data, &mention, context, workspace_owner, &actions)
-                        .await
+                    match decide_room_mention(
+                        &data,
+                        &mention,
+                        context,
+                        session_tools_granted,
+                        &actions,
+                    )
+                    .await
                     {
                         Ok(RoomMentionRoute::Write { action, arguments }) => {
                             prepare_action(&actions, action, arguments).await

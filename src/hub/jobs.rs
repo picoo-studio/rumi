@@ -1007,7 +1007,13 @@ impl Inner {
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let review = job.receipt_review.clone();
-        let workspace_owner = self.is_workspace_owner(&asker);
+        let session_mcp = self.session_mcp_granted(&asker);
+        if !session_mcp {
+            crate::log_err(
+                &self.data,
+                &format!("会话 MCP 未挂载：asker {asker} 既不是工作空间主人，也不是授权编辑者"),
+            );
+        }
         let executor_task_lookup: crate::agent::tools::task_read::TaskLookup = {
             let event_tx = event_tx.clone();
             let job_id = id.clone();
@@ -1142,7 +1148,7 @@ impl Inner {
                 },
                 allow_tools: true,
                 mcp_config: None,
-                session_mcp_data: workspace_owner.then(|| data.clone()),
+                session_mcp_data: session_mcp.then(|| data.clone()),
                 rec,
                 source_device,
                 source_role: "hub".into(),

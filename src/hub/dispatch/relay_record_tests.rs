@@ -5768,3 +5768,63 @@ fn manual_talk_still_records_line() {
         other => panic!("手打消息应是 Hist::Msg，实际 {other:?}"),
     }
 }
+
+#[test]
+fn session_mcp_grant_covers_owner_aliases_and_authorized_editors() {
+    let mut hub = scratch_inner("session-mcp-grant");
+    // scratch_inner 的主人固定是 smc；编辑者集合初始为空。
+    assert!(hub.session_mcp_granted("smc"));
+    assert!(!hub.session_mcp_granted("mac"));
+    hub.editors.insert("mac".into());
+    assert!(hub.session_mcp_granted("mac"));
+    assert!(!hub.session_mcp_granted("stranger"));
+    // 主人的设备坐席别名仍按主人放行。
+    hub.seats.insert(
+        "/smc/smc-studio".into(),
+        super::super::types::Seat {
+            person: "smc".into(),
+            device: "smc-studio".into(),
+            kind: rumi_core::protocol::ClientKind::Desktop,
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
+            deployment: None,
+            agent: false,
+            editor: true,
+            gen: 1,
+            session: String::new(),
+        },
+    );
+    assert!(hub.session_mcp_granted("smc-studio"));
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
+
+#[test]
+fn chat_mention_mcp_target_accepts_editors_not_strangers() {
+    let mut hub = scratch_inner("chat-mcp-target");
+    std::fs::write(
+        hub.data.join("mcp.json"),
+        r#"{"mcpServers":{"office":{"command":"echo","tools":["read"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        hub.data.join("rumi.config.json"),
+        r#"{"permissions":{"session":{"allow":["mcp/office/read"]}}}"#,
+    )
+    .unwrap();
+    hub.editors.insert("mac".into());
+    assert_eq!(
+        hub.resolve_chat_mention_target("smc", "office").unwrap(),
+        "office"
+    );
+    assert_eq!(
+        hub.resolve_chat_mention_target("mac", "office").unwrap(),
+        "office"
+    );
+    let err = hub
+        .resolve_chat_mention_target("stranger", "office")
+        .unwrap_err();
+    assert!(err.contains("授权编辑者"), "拒绝话术应说明主人或授权编辑者：{err}");
+    assert!(hub.resolve_chat_mention_target("mac", "not-a-server").is_err());
+    std::fs::remove_dir_all(&hub.data).unwrap();
+}
