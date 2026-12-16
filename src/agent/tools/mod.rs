@@ -1189,7 +1189,7 @@ mod tool_description_budget_tests {
         ("rumi_task", 200, 216),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
-        ("rumi_cron", 193, 208),
+        ("rumi_cron", 202, 208),
     ];
 
     const TOTAL_BUDGET: usize = 820;

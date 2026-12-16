@@ -7,10 +7,11 @@
 //! 不要求其以在线设备连着；一时派不出去不记 skipped，等能跑时再补。
 //! 失败不重试，连续失败到 `on_fail.pause_after` 次自动暂停；用户手动终止不计入。
 //!
-//! 机器归属：`machine` 与本机机器名精确比对（忽略首尾空白和大小写），本机机器名取
-//! 环境变量 `RUMI_MACHINE`、macOS 电脑名（`scutil --get ComputerName`）、`hostname`
-//! 及其短名 `hostname -s`（设备身份用的就是短名）。
-//! `machine` 为空或本机名都取不到时不执行。
+//! 机器归属：`machine` 缺省（空）即本机，不需要用户填名字；显式填写时与本机机器名
+//! 精确比对（忽略首尾空白和大小写），本机机器名取环境变量 `RUMI_MACHINE`、
+//! macOS 电脑名（`scutil --get ComputerName`）、`hostname` 及其短名 `hostname -s`
+//! （设备身份用的就是短名）。名字对不上时到点记一条 failed 运行并按 `on_fail`
+//! 通知／自动暂停，不静默跳过。
 
 use std::sync::Weak;
 
@@ -47,9 +48,10 @@ pub(super) fn machine_names() -> Vec<String> {
         .collect()
 }
 
+/// `machine` 缺省（空）= 本机；显式名字与本机名精确比对（忽略大小写与首尾空白）。
 pub(super) fn machine_ok(names: &[String], want: &str) -> bool {
     let want = want.trim().to_lowercase();
-    !want.is_empty() && names.iter().any(|name| name.trim().to_lowercase() == want)
+    want.is_empty() || names.iter().any(|name| name.trim().to_lowercase() == want)
 }
 
 pub(super) async fn run_ticks(hub: Weak<Mutex<Inner>>) {
@@ -257,7 +259,16 @@ impl Inner {
         let mut touched = false;
         for mut def in cron::load_all(&self.cron_log()) {
             let mut changed = self.cron_refresh(&mut def, now);
-            if def.retired() || !machine_ok(&self.machine, &def.machine) {
+            if def.retired() {
+                if changed {
+                    self.cron_save(&def);
+                    touched = true;
+                }
+                continue;
+            }
+            if !machine_ok(&self.machine, &def.machine) {
+                // 机器对不上不许静默跳过：到点记失败并按 on_fail 通知／自动暂停。
+                changed |= self.cron_machine_mismatch(&mut def, now);
                 if changed {
                     self.cron_save(&def);
                     touched = true;
@@ -345,6 +356,30 @@ impl Inner {
             self.publish_crons();
         }
         self.schedule();
+    }
+
+    /// 机器名对不上：排期照常推进，到点落一条 failed 运行并带原因，
+    /// 走 `cron_record` 的连续失败计数、on_fail 通知与自动暂停，界面可见「有问题」。
+    fn cron_machine_mismatch(&mut self, def: &mut CronDef, now: i64) -> bool {
+        let (decision, next) = decide(def, now);
+        let mut changed = false;
+        if next != def.next_run {
+            def.next_run = next;
+            changed = true;
+        }
+        let (due, trigger) = match decision {
+            Decision::Fire { due, trigger } | Decision::Skip { due, trigger, .. } => (due, trigger),
+            Decision::Idle => return changed,
+        };
+        def.last_due = due;
+        let reason = format!(
+            "到点未执行：定义要求机器「{}」，本机是「{}」，名字对不上",
+            def.machine,
+            self.machine.join("、")
+        );
+        let run = self.cron_run(def, due, trigger, now, RunStatus::Failed, &reason);
+        self.cron_record(def, run);
+        true
     }
 
     pub(super) fn cron_run(
@@ -677,12 +712,7 @@ impl Inner {
         if def.name.trim().is_empty() {
             return Err("定时任务缺少名称".into());
         }
-        if def.machine.trim().is_empty() {
-            return Err(format!(
-                "定时任务缺少执行机器名（machine），空机器名任何机器都不执行；本机机器名：{}",
-                self.machine.join("、")
-            ));
-        }
+        // machine 缺省即本机（machine_ok 对空值放行）；跨机才需要显式填名字。
         if let Some(watch) = &def.watch {
             progress::validate(watch)?;
         }

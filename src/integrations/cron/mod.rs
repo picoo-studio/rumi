@@ -225,7 +225,7 @@ pub struct CronDef {
     pub name: String,
     pub schedule: Schedule,
     pub tz: String,
-    /// 执行机器名（见 hub/cron.rs `machine_ok`）；空 = 任何机器都不执行。
+    /// 执行机器名（见 hub/cron.rs `machine_ok`）；空 = 缺省本机，不需要填名字。
     pub machine: String,
     /// 交给哪个 agent 跑；空按 rumi。
     pub runner: String,

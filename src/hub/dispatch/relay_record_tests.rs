@@ -2333,15 +2333,67 @@ fn cron_rejects_partial_machine_names() {
 }
 
 #[test]
-fn cron_put_requires_machine_and_lists_local_names() {
-    let mut inner = scratch_inner("cron-machine-required");
+fn cron_put_defaults_to_local_machine_and_tick_claims_it() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-machine-default");
     inner.machine.push("test-machine".into());
-    let missing = json!({"name":"无机器名","schedule":{"expr":"@every 2h"}});
-    let error = inner.cron_put("smc", &missing.to_string()).unwrap_err();
-    assert!(error.contains("machine"), "{error}");
-    assert!(error.contains("test-machine"), "{error}");
-    let named = json!({"name":"有机器名","schedule":{"expr":"@every 2h"},"machine":"test-machine"});
-    inner.cron_put("smc", &named.to_string()).unwrap();
+    // 缺省 machine：不再拒绝，空值即本机，连本机名都取不到时也认领。
+    let input = json!({"name":"默认本机","schedule":{"expr":"@every 1h"},"tz":"UTC"});
+    inner.cron_put("smc", &input.to_string()).unwrap();
+    let log = inner.data.join("log");
+    let def = cron::load_all(&log)
+        .into_iter()
+        .find(|d| d.name == "默认本机")
+        .unwrap();
+    assert!(def.machine.trim().is_empty());
+    assert!(crate::hub::cron::machine_ok(&inner.machine, &def.machine));
+    assert!(crate::hub::cron::machine_ok(&[], &def.machine));
+    // 拨到应运行时刻：缺省 machine 的定义必须被本机调度器认领执行。
+    let due = def.next_run;
+    assert!(due > 0);
+    inner.cron_tick(due);
+    let saved = cron::load(&log, &def.id).unwrap();
+    let run = saved.last().expect("到点必须落运行记录");
+    assert_eq!(run.status, RunStatus::Started);
+    assert!(inner.jobs.contains_key(&run.job_id));
+    assert_eq!(saved.last_due, due);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn cron_machine_mismatch_records_visible_failure_not_silent_skip() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-machine-mismatch");
+    let mut def = cron_for_test(&mut inner, "mismatch");
+    def.machine = "other-machine".into();
+    let now = now_ms() as i64;
+    let due = now - 500;
+    def.created_by.at = due - 3_600_000;
+    def.next_run = due;
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+
+    inner.cron_tick(now);
+
+    // 到点没跑必须落一条 failed 运行并带原因，不许静默 continue。
+    let saved = cron::load(&log, &def.id).unwrap();
+    let run = saved.last().expect("机器对不上也要落记录");
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.reason.contains("other-machine"), "{}", run.reason);
+    assert!(run.reason.contains("test-machine"), "{}", run.reason);
+    assert!(run.reason.contains("到点未执行"), "{}", run.reason);
+    assert!(inner.jobs.is_empty());
+    assert_eq!(saved.last_due, run.due_at);
+    assert!(saved.fail_streak >= 1);
+    // cron_for_test 的 pause_after=1：连续失败自动暂停，状态不再是绿色启用。
+    assert!(!saved.enabled);
+    assert!(saved.paused_reason.contains("失败"));
+    assert_eq!(cron::load_runs(&log, &def.id).len(), 1);
+    // 同一应运行时刻不重复记失败。
+    inner.cron_tick(now + 1_000);
+    assert_eq!(cron::load_runs(&log, &def.id).len(), 1);
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 

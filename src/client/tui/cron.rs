@@ -166,14 +166,44 @@ fn status_text(c: &CronItem) -> String {
         }
     } else if c.runs.last().is_some_and(|r| r.status == "started") {
         "运行中".into()
+    } else if let Some(reason) = problem_reason(c) {
+        format!("有问题（{reason}）")
     } else {
         "启用".into()
     }
 }
 
+/// 启用但最近一次运行失败或仍有连续失败：必须显示为有问题并带原因，不许绿色。
+fn problem_reason(c: &CronItem) -> Option<String> {
+    let reason = if let Some(run) = c.runs.last().filter(|r| r.status == "failed") {
+        let reason = first_line(&run.reason);
+        if reason.is_empty() {
+            "最近一次运行失败".to_string()
+        } else {
+            reason
+        }
+    } else if c.fail_streak > 0 {
+        format!("连续失败 {} 次", c.fail_streak)
+    } else {
+        return None;
+    };
+    let short: String = reason.chars().take(60).collect();
+    Some(if short.chars().count() < reason.chars().count() {
+        format!("{short}…")
+    } else {
+        short
+    })
+}
+
 fn status_style(c: &CronItem, palette: &crate::client::theme::Palette) -> Style {
     Style::default().fg(if !c.enabled {
-        palette.gold
+        if c.fail_streak > 0 {
+            palette.err
+        } else {
+            palette.gold
+        }
+    } else if problem_reason(c).is_some() {
+        palette.err
     } else {
         match c.runs.last().map(|r| r.status.as_str()) {
             Some("await_confirm") => palette.gold,
@@ -186,6 +216,8 @@ fn status_style(c: &CronItem, palette: &crate::client::theme::Palette) -> Style 
 fn list_status(c: &CronItem) -> &'static str {
     if !c.enabled {
         "paused"
+    } else if problem_reason(c).is_some() {
+        "blocked"
     } else {
         match c.runs.last().map(|r| r.status.as_str()) {
             Some("await_confirm") => "blocked",
