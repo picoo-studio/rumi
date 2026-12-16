@@ -7,6 +7,7 @@
 //! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
 //! 坏帧丢掉，不断线。未知阶段也一样。
 //! 队列满只丢旧进度，Sys / Msg / 终态必留，不因此踢人。
+//! 整表任务快照排在对话与进度之后写出：只留最新一份，内容没变就不重发。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;

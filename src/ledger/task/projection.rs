@@ -378,6 +378,26 @@ pub fn view(
     view_in_repo(data, rows, Some(person), None, None, |_| true)
 }
 
+/// 单张卡的完整投影：列表快照对已结束的卡只带摘要，详情按需取这一份。
+/// 软删卡也在内（`view` 会剔掉它们），最近删除里点开还能看全。
+pub fn view_one(
+    data: &Path,
+    rows: &[ledger::JobRecord],
+    person: &str,
+    id: &str,
+) -> Option<rumi_core::protocol::Task> {
+    view_in_repo(data, rows, Some(person), None, None, |candidate| {
+        candidate == id
+    })
+    .into_iter()
+    .find(|task| task.id == id)
+    .or_else(|| {
+        view_with_deleted(data, rows, person)
+            .into_iter()
+            .find(|task| task.id == id)
+    })
+}
+
 pub(crate) fn paused_recovery_views(
     data: &Path,
     rows: &[ledger::JobRecord],

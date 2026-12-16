@@ -290,6 +290,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         if ui.tasks.page == tasks::Page::Tasks {
             let fetch_content = tasks::notes_detail_visible(&ui);
             notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
+            if let Some(net) = net_tx.as_ref() {
+                ui.tasks.request_detail(net);
+            }
         }
         let thinking = ui.mull.animating()
             || ui
