@@ -54,8 +54,7 @@ pub fn list(data: &Path) -> Vec<TaskRecord> {
     project_list(data, snapshots(data))
 }
 
-pub(crate) fn project_list(data: &Path, records: Vec<TaskRecord>) -> Vec<TaskRecord> {
-    let mut records = project_records(data, records, None);
+pub(crate) fn project_list(data: &Path, mut records: Vec<TaskRecord>) -> Vec<TaskRecord> {
     for record in &mut records {
         project_dependency(data, record);
     }
@@ -92,12 +91,7 @@ pub(crate) fn projected_if(
     if !include(&record) {
         return None;
     }
-    // Dispatch-bound cards only accept state changes at ledger write time.
-    if !record.dispatch_id.is_empty() {
-        project_dependency(data, &mut record);
-        return Some(record);
-    }
-    project_single_record(data, &mut record, None);
+    // 快照即写侧投影：单卡读取直接回读落盘状态，不再按 job 行重算。
     project_dependency(data, &mut record);
     Some(record)
 }
@@ -125,224 +119,13 @@ fn queued_dependency_projection(
     })
 }
 
-fn project_records(
-    data: &Path,
-    mut records: Vec<TaskRecord>,
-    repo: Option<&Path>,
-) -> Vec<TaskRecord> {
-    if records.iter().all(|record| !record.dispatch_id.is_empty()) {
-        return records;
-    }
-    if records.len() == 1 {
-        if let Some(record) = records.first_mut() {
-            project_single_record(data, record, repo);
-        }
-        return records;
-    }
-    let rows = ledger::query(
-        data,
-        &ledger::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    let by_id: std::collections::HashMap<_, _> =
-        rows.iter().map(|row| (row.id.as_str(), row)).collect();
-    for record in records
-        .iter_mut()
-        .filter(|record| record.dispatch_id.is_empty())
-    {
-        project_accepted(data, record, |id| by_id.get(id).copied(), repo);
-    }
-    let projected_records: std::collections::HashMap<_, _> = records
-        .iter()
-        .filter(|record| record.dispatch_id.is_empty())
-        .map(|record| (record.id.as_str(), record))
-        .collect();
-    let projected: std::collections::HashMap<_, _> =
-        view_in_repo(data, &rows, None, repo, Some(&projected_records), |_| true)
-            .into_iter()
-            .map(|task| (task.id.clone(), task))
-            .collect();
-    for record in records
-        .iter_mut()
-        .filter(|record| record.dispatch_id.is_empty())
-    {
-        let Some(task) = projected.get(&record.id) else {
-            continue;
-        };
-        apply_projected_task(record, task, by_id.get(task.job_id.as_str()).copied());
-    }
-    records
-}
-
-/// 把投影出的任务视图和它对应的 job 行落回快照；列表投影与单卡投影共用这一套判定。
-fn apply_projected_task(
-    record: &mut TaskRecord,
-    task: &rumi_core::protocol::Task,
-    row: Option<&ledger::JobRecord>,
-) {
-    if task.status == "blocked" && record.awaiting_receipt_review() {
-        record.status = TaskStatus::Blocked;
-        return;
-    }
-    let Some(row) = row else {
-        return;
-    };
-    if matches!(
-        row.phase.as_str(),
-        "done"
-            | "accepted"
-            | "error"
-            | "failed"
-            | "cleared"
-            | "paused"
-            | "cancelled"
-            | "not_executed"
-    ) {
-        if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
-            record.status = status;
-        }
-        if row.phase == "cleared" {
-            record.pending.clear();
-        }
-    }
-}
-
-fn project_single_record(data: &Path, record: &mut TaskRecord, repo: Option<&Path>) {
-    let rows = ledger::related_rows(data, record);
-    let by_id: std::collections::HashMap<_, _> =
-        rows.iter().map(|row| (row.id.as_str(), row)).collect();
-    project_accepted(data, record, |id| by_id.get(id).copied(), repo);
-    let projected_records: std::collections::HashMap<_, _> =
-        std::collections::HashMap::from([(record.id.as_str(), &*record)]);
-    let scoped_records: std::collections::HashMap<_, _> =
-        std::collections::HashMap::from([(record.id.clone(), record.clone())]);
-    let Some(task) = view_in_repo_recs(
-        data,
-        &rows,
-        None,
-        repo,
-        Some(&projected_records),
-        |_| true,
-        Some(scoped_records),
-    )
-    .into_iter()
-    .find(|task| task.id == record.id)
-    else {
-        return;
-    };
-    apply_projected_task(record, &task, by_id.get(task.job_id.as_str()).copied());
-}
-
-/// 启动时修复旧快照；列表投影本身不写盘。
-/// 已验收的断线暂停仅在提交位于 origin/main 后收口。
-pub fn reconcile(data: &Path) -> std::io::Result<()> {
-    reconcile_with_repo(data, || {
-        Ok(crate::client::device::resolved_update_repo(
-            &std::env::current_dir()?,
-        ))
-    })
-}
-
-fn reconcile_with_repo(
-    data: &Path,
-    resolve_repo: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
-) -> std::io::Result<()> {
-    let legacy = matching(data, |record| {
-        !record.deleted && record.dispatch_id.is_empty()
-    });
-    if legacy.is_empty() {
-        return Ok(());
-    }
-    let repo = resolve_repo()?;
-    for record in project_records(data, legacy, Some(&repo)) {
-        if inspect(data, &record.id, |current| current == &record) != Some(true) {
-            save(data, &record)?;
-        }
-    }
-    Ok(())
-}
-
-fn project_accepted<'a>(
-    data: &Path,
-    record: &mut TaskRecord,
-    find_job: impl FnOnce(&str) -> Option<&'a ledger::JobRecord>,
-    repo: Option<&Path>,
-) {
-    if record.status != TaskStatus::Paused || record.pause_req {
-        return;
-    }
-    let Some(latest) = record
-        .jobs
-        .last()
-        .and_then(|id| find_job(id))
-        .filter(|row| row.phase == "accepted" && row.kind != "review")
-    else {
-        return;
-    };
-    let mut completed = record.clone();
-    completed.pending.clear();
-    if completion_error(&completed).is_some()
-        || !(7..=64).contains(&completed.commit_sha.len())
-        || !completed
-            .commit_sha
-            .bytes()
-            .all(|ch| ch.is_ascii_hexdigit())
-    {
-        return;
-    }
-    let resolved;
-    let repo = match repo {
-        Some(repo) => repo,
-        None => match std::env::current_dir() {
-            Ok(cwd) => {
-                resolved = crate::client::device::resolved_update_repo(&cwd);
-                &resolved
-            }
-            Err(error) => {
-                crate::log_err(
-                    data,
-                    &format!("暂停任务终态核验未通过 {}：{error}", record.id),
-                );
-                return;
-            }
-        },
-    };
-    // 只核对交付分支，不要求本机 HEAD 已追上远端。
-    match std::process::Command::new("git")
-        .args([
-            "merge-base",
-            "--is-ancestor",
-            &completed.commit_sha,
-            "refs/remotes/origin/main",
-        ])
-        .current_dir(repo)
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            completed.status = TaskStatus::Done;
-            if !latest.result.is_empty() {
-                completed.result = latest.result.clone();
-            }
-            *record = completed;
-        }
-        Ok(output) if output.status.code() == Some(1) => {}
-        Ok(output) => {
-            crate::log_err(
-                data,
-                &format!(
-                    "暂停任务终态核验未通过 {}：git {}",
-                    record.id, output.status
-                ),
-            );
-        }
-        Err(error) => {
-            crate::log_err(
-                data,
-                &format!("暂停任务终态核验未通过 {}：{error}", record.id),
-            );
-        }
+/// 无任务记录的旧对话行：没有快照可读，按链 phase 归一显示状态。
+/// 有记录的卡一律读快照（写侧投影），不走这里。
+fn legacy_row_status(status: &str, result: &str) -> String {
+    match (status, result) {
+        ("error", rumi_core::protocol::STOPPED) => "cancelled".into(),
+        ("cleared" | "blocked" | "continue" | "handoff", _) => "paused".into(),
+        _ => status.to_string(),
     }
 }
 
@@ -353,14 +136,14 @@ fn kind_str(k: TaskKind) -> &'static str {
     }
 }
 
-/// tasks 页数据：旧链推导为底，叠上 `log/task` 记录的步骤等字段；
+/// tasks 页数据：有记录的卡读快照（写侧投影），叠上步骤等字段；
 /// 再补上 kind 为空、仍在排队或执行的普通派发，让进行中的任务可见。
 pub fn view(
     data: &Path,
     rows: &[ledger::JobRecord],
     person: &str,
 ) -> Vec<rumi_core::protocol::Task> {
-    view_in_repo(data, rows, Some(person), None, None, |_| true)
+    view_in_repo(data, rows, Some(person), None, |_| true)
 }
 
 /// 单张卡的完整投影：列表快照对已结束的卡只带摘要，详情按需取这一份。
@@ -371,7 +154,7 @@ pub fn view_one(
     person: &str,
     id: &str,
 ) -> Option<rumi_core::protocol::Task> {
-    view_in_repo(data, rows, Some(person), None, None, |candidate| {
+    view_in_repo(data, rows, Some(person), None, |candidate| {
         candidate == id
     })
     .into_iter()
@@ -388,7 +171,7 @@ pub(crate) fn paused_recovery_views(
     rows: &[ledger::JobRecord],
     selected: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
-    view_in_repo(data, rows, None, None, None, selected)
+    view_in_repo(data, rows, None, None, selected)
 }
 
 pub(crate) fn dependencies_visible(
@@ -447,81 +230,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_recovers_only_unheld_legacy_cards_with_accepted_jobs() {
-        let data = std::env::temp_dir().join(format!(
-            "rumi-legacy-receipt-{}",
-            rumi_core::protocol::nid()
-        ));
-        let repo = data.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
-        };
-        git(&["init", "-q"]);
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "fixture",
-        ]);
-        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        let sha = crate::device_state::source_head_sha(&repo).unwrap();
-        for (id, pause_req) in [("recover", false), ("held", true)] {
-            let job = format!("{id}-job");
-            save(
-                &data,
-                &TaskRecord {
-                    id: id.into(),
-                    goal: "Recover legacy receipt".into(),
-                    scope: "room".into(),
-                    source: TaskSource {
-                        from: "owner".into(),
-                        ..Default::default()
-                    },
-                    status: TaskStatus::Paused,
-                    pause_req,
-                    commit_sha: sha.clone(),
-                    jobs: vec![job.clone()],
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            ledger::persist_meta(
-                &data,
-                &job,
-                "owner",
-                "runner",
-                "accepted",
-                "Legacy job",
-                "Accepted receipt",
-                1,
-                id,
-                "task",
-                "room",
-                "",
-            );
-        }
-        reconcile_with_repo(&data, || Ok(repo)).unwrap();
-        let recovered = load(&data, "recover").unwrap();
-        assert_eq!(recovered.status, TaskStatus::Done);
-        assert_eq!(recovered.result, "Accepted receipt");
-        assert_eq!(load(&data, "held").unwrap().status, TaskStatus::Paused);
-        std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    #[test]
-    fn dispatch_snapshot_survives_stale_job_rows_and_startup_reconciliation() {
+    fn dispatch_snapshot_survives_stale_job_rows() {
         let data =
             std::env::temp_dir().join(format!("rumi-card-dispatch-{}", rumi_core::protocol::nid()));
         let record = TaskRecord {
@@ -539,14 +248,13 @@ mod tests {
             ..Default::default()
         };
         save(&data, &record).unwrap();
-        reconcile_with_repo(&data, || panic!("modern tasks must not resolve Git")).unwrap();
         save(
             &data,
             &TaskRecord {
                 id: "legacy".into(),
                 jobs: vec!["legacy".into()],
                 dispatch_id: String::new(),
-                status: TaskStatus::Running,
+                status: TaskStatus::Done,
                 ..record.clone()
             },
         )
@@ -583,7 +291,6 @@ mod tests {
             "room",
             "",
         );
-        reconcile_with_repo(&data, || Ok(data.clone())).unwrap();
         let rows = ledger::query(
             &data,
             &ledger::JobQuery {
@@ -606,6 +313,46 @@ mod tests {
         assert_eq!(load(&data, "card").unwrap().status, TaskStatus::Queued);
         assert_eq!(load(&data, "legacy").unwrap().status, TaskStatus::Done);
         assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Queued);
+        assert_eq!(projected(&data, "legacy").unwrap().status, TaskStatus::Done);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn list_and_single_card_read_snapshot_without_folding_job_rows() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-card-noscan-{}", rumi_core::protocol::nid()));
+        // 旧链卡：快照已收口为 done，但 log/jobs 末行是 error。
+        // 读时重算会按末行把状态翻成 failed；统一读投影后必须仍是 done。
+        let record = TaskRecord {
+            id: "card".into(),
+            goal: "Settled".into(),
+            scope: "room".into(),
+            source: TaskSource {
+                from: "owner".into(),
+                ..Default::default()
+            },
+            jobs: vec!["job-x".into()],
+            dispatch_id: String::new(),
+            status: TaskStatus::Done,
+            result: "已结案".into(),
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        ledger::persist_meta(
+            &data, "job-x", "owner", "runner", "error", "Goal", "执行失败", 1, "", "task",
+            "room", "",
+        );
+        let rows = ledger::query(
+            &data,
+            &ledger::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        assert_eq!(rows.iter().find(|r| r.id == "job-x").unwrap().phase, "error");
+        let listed = list(&data).into_iter().find(|r| r.id == "card").unwrap();
+        assert_eq!(listed.status, TaskStatus::Done);
+        assert_eq!(projected(&data, "card").unwrap().status, TaskStatus::Done);
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -675,130 +422,30 @@ mod tests {
 
         let record = load(&data, "card-a").unwrap();
         let selected = std::collections::HashMap::from([(record.id.as_str(), &record)]);
-        let views = view_in_repo(&data, &rows, None, None, Some(&selected), |_| true);
+        let views = view_in_repo(&data, &rows, None, Some(&selected), |_| true);
         let [card] = views.as_slice() else {
             panic!("expected only card-a, built {} views", views.len());
         };
+        // 单卡视图只建卡-a，job_id 取最新一行；状态读快照（写侧投影），
+        // 不再因 follow-up 的 error 行在读时把 Running 翻成 Failed。
         assert_eq!(card.job_id, "follow-up");
+        assert_eq!(card.status, "running");
         assert_eq!(
             card.status,
             board.iter().find(|row| row.id == card.id).unwrap().status
         );
         assert_eq!(
             projected(&data, "card-a").unwrap().status,
-            TaskStatus::Failed
+            TaskStatus::Running
         );
         let is_running = |snapshot: &TaskRecord| snapshot.status == TaskStatus::Running;
         assert_eq!(
             projected_if(&data, "card-a", || None, is_running)
                 .unwrap()
                 .status,
-            TaskStatus::Failed
+            TaskStatus::Running
         );
         assert!(projected_if(&data, "card-a", || None, |snapshot| !is_running(snapshot)).is_none());
-
-        if std::env::var_os("RUMI_PERF_PROJECTION_BENCH").is_some() {
-            let bench = std::env::temp_dir().join(format!(
-                "rumi-card-projection-latency-{}",
-                rumi_core::protocol::nid()
-            ));
-            let total = 4_000usize;
-            for i in 0..total {
-                let id = format!("card-{i:04}");
-                save(
-                    &bench,
-                    &TaskRecord {
-                        id: id.clone(),
-                        goal: format!("Goal for {id}"),
-                        status: TaskStatus::Running,
-                        scope: "room".into(),
-                        source: TaskSource {
-                            from: "owner".into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                ledger::persist_meta(
-                    &bench,
-                    &id,
-                    "owner",
-                    "runner",
-                    "inflight",
-                    "Goal",
-                    "",
-                    i as u64 + 1,
-                    "",
-                    "task",
-                    "room",
-                    "",
-                );
-            }
-            let target = "card-1234";
-            let follow = "card-1234-follow";
-            ledger::persist_meta(
-                &bench,
-                follow,
-                "owner",
-                "runner",
-                "error",
-                "Follow-up",
-                "Failed",
-                10_000,
-                target,
-                "task",
-                "room",
-                "",
-            );
-            let mut baseline_record = load(&bench, target).unwrap();
-            baseline_record.jobs.push(follow.into());
-            save(&bench, &baseline_record).unwrap();
-            let mut fast_record = baseline_record.clone();
-            let rounds = 20u32;
-
-            let local_baseline = std::time::Instant::now();
-            for _ in 0..rounds {
-                let mut probe = baseline_record.clone();
-                project_single_record_baseline(&bench, &mut probe);
-                baseline_record = probe;
-            }
-            let local_baseline_ms = local_baseline.elapsed().as_millis();
-
-            let local_fast = std::time::Instant::now();
-            for _ in 0..rounds {
-                let mut probe = fast_record.clone();
-                project_single_record(&bench, &mut probe, None);
-                fast_record = probe;
-            }
-            let local_fast_ms = local_fast.elapsed().as_millis();
-
-            let chain_baseline = std::time::Instant::now();
-            let mut baseline_chain = None;
-            for _ in 0..rounds {
-                baseline_chain = projected_baseline(&bench, target);
-            }
-            let chain_baseline_ms = chain_baseline.elapsed().as_millis();
-
-            let chain_fast = std::time::Instant::now();
-            let mut fast_chain = None;
-            for _ in 0..rounds {
-                fast_chain = projected(&bench, target);
-            }
-            let chain_fast_ms = chain_fast.elapsed().as_millis();
-
-            assert_eq!(fast_record.status, baseline_record.status);
-            assert_eq!(
-                fast_chain.as_ref().map(|record| &record.status),
-                baseline_chain.as_ref().map(|record| &record.status)
-            );
-            eprintln!(
-                "single-card projection latency (rows={total}, rounds={rounds}): local baseline={}ms fast={}ms; chain baseline={}ms fast={}ms",
-                local_baseline_ms, local_fast_ms, chain_baseline_ms, chain_fast_ms
-            );
-
-            std::fs::remove_dir_all(&bench).unwrap();
-        }
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -853,10 +500,6 @@ mod tests {
         );
 
         assert_eq!(
-            projected_baseline(&data, "legacy-card").unwrap().status,
-            TaskStatus::Running
-        );
-        assert_eq!(
             projected(&data, "legacy-card").unwrap().status,
             TaskStatus::Running
         );
@@ -899,10 +542,6 @@ mod tests {
             "",
         );
 
-        assert_eq!(
-            projected_baseline(&data, "legacy-paused").unwrap().status,
-            TaskStatus::Paused
-        );
         assert_eq!(
             projected(&data, "legacy-paused").unwrap().status,
             TaskStatus::Paused
@@ -947,71 +586,8 @@ mod tests {
         record.jobs.push("b-job".into());
         save(&data, &record).unwrap();
 
-        assert_eq!(
-            projected_baseline(&data, "legacy-a").unwrap().status,
-            TaskStatus::Running
-        );
         assert_eq!(projected(&data, "legacy-a").unwrap().status, TaskStatus::Running);
         std::fs::remove_dir_all(&data).unwrap();
-    }
-
-    fn project_single_record_baseline(data: &Path, record: &mut TaskRecord) {
-        let rows = ledger::query(
-            data,
-            &ledger::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let by_id: std::collections::HashMap<_, _> =
-            rows.iter().map(|row| (row.id.as_str(), row)).collect();
-        project_accepted(data, record, |id| by_id.get(id).copied(), None);
-        let projected_records: std::collections::HashMap<_, _> =
-            std::collections::HashMap::from([(record.id.as_str(), &*record)]);
-        let projected: std::collections::HashMap<_, _> =
-            view_in_repo(data, &rows, None, None, Some(&projected_records), |_| true)
-                .into_iter()
-                .map(|task| (task.id.clone(), task))
-                .collect();
-        let Some(task) = projected.get(&record.id) else {
-            return;
-        };
-        if task.status == "blocked" && record.awaiting_receipt_review() {
-            record.status = TaskStatus::Blocked;
-            return;
-        }
-        let Some(row) = by_id.get(task.job_id.as_str()) else {
-            return;
-        };
-        if matches!(
-            row.phase.as_str(),
-            "done"
-                | "accepted"
-                | "error"
-                | "failed"
-                | "cleared"
-                | "paused"
-                | "cancelled"
-                | "not_executed"
-        ) {
-            if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
-                record.status = status;
-            }
-            if row.phase == "cleared" {
-                record.pending.clear();
-            }
-        }
-    }
-
-    fn projected_baseline(data: &Path, id: &str) -> Option<TaskRecord> {
-        let mut record = load_current(data, id)?;
-        if !record.dispatch_id.is_empty() {
-            project_dependency(data, &mut record);
-            return Some(record);
-        }
-        project_single_record_baseline(data, &mut record);
-        project_dependency(data, &mut record);
-        Some(record)
     }
 }
 
@@ -1099,29 +675,24 @@ fn view_in_repo(
     data: &Path,
     rows: &[ledger::JobRecord],
     person: Option<&str>,
-    repo: Option<&Path>,
     projected_records: Option<&std::collections::HashMap<&str, &TaskRecord>>,
     selected: impl Fn(&str) -> bool,
 ) -> Vec<rumi_core::protocol::Task> {
-    view_in_repo_recs(data, rows, person, repo, projected_records, selected, None)
+    view_in_repo_recs(data, rows, person, projected_records, selected)
 }
 
 fn view_in_repo_recs(
     data: &Path,
     rows: &[ledger::JobRecord],
     person: Option<&str>,
-    repo: Option<&Path>,
     projected_records: Option<&std::collections::HashMap<&str, &TaskRecord>>,
     selected: impl Fn(&str) -> bool,
-    records_override: Option<std::collections::HashMap<String, TaskRecord>>,
 ) -> Vec<rumi_core::protocol::Task> {
     use rumi_core::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
-    let overridden = records_override.is_some();
-    let mut recs: HashMap<String, TaskRecord> = records_override.unwrap_or_else(|| {
-        all(data).into_iter().map(|r| (r.id.clone(), r)).collect()
-    });
-    if !overridden && ledger::cache::with(data, |_| ()).is_some() {
+    let mut recs: HashMap<String, TaskRecord> =
+        all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    if ledger::cache::with(data, |_| ()).is_some() {
         // `recs` 按任务 id 建键，job 行里只有 job id：先经 `log/task/job/{job}`
         // 的归属换成任务 id，再喂 `fresh_record`。直接拿 `row.id` 会让记录文件永远
         // 查不到（`log/task/{job_id}.json` 不存在），刷新循环整体空转。
@@ -1189,13 +760,12 @@ fn view_in_repo_recs(
             }
         }
         // cleared 只隐藏无任务记录的旧对话；有记录的任务仍可查看和续跑。
+        // 状态以快照（写侧投影）为准，不再按 cleared 链重算。
         if row.phase == "cleared" {
             if let Some(rec) = recs.values().find(|rec| {
                 rec.dispatch_id.is_empty() && (rec.id == row.id || rec.jobs.contains(&row.id))
             }) {
-                let mut rec = rec.clone();
-                rec.pending.clear();
-                row.phase = ledger::control::effective("cleared", &row.result, Some(&rec));
+                row.phase = rec.status.as_str().into();
             }
         }
     }
@@ -1229,18 +799,6 @@ fn view_in_repo_recs(
                 projected_records.and_then(|records| records.get(task.id.as_str()).copied());
             let mut current = std::borrow::Cow::Borrowed(projected.unwrap_or(rec));
             let legacy = rec.dispatch_id.is_empty();
-            if legacy
-                && projected_records.is_none()
-                && rec.status == TaskStatus::Paused
-                && !rec.pause_req
-            {
-                project_accepted(
-                    data,
-                    current.to_mut(),
-                    |id| rows.iter().find(|row| row.id == id),
-                    repo,
-                );
-            }
             let cleared_legacy = legacy && cleared.contains(task.job_id.as_str());
             if cleared_legacy && !current.pending.is_empty() {
                 current.to_mut().pending.clear();
@@ -1302,8 +860,9 @@ fn view_in_repo_recs(
             task.created_ms = rec.created_ms;
             task.resources = rec.resources.clone();
             task.depends_on = rec.depends_on.clone();
+            // 快照即写侧投影：旧链卡与续派卡都直接回读落盘状态。
+            task.status = rec.status.as_str().into();
             if !legacy {
-                task.status = rec.status.as_str().into();
                 task.runner.clone_from(&rec.runner);
                 task.result = crate::clip_ends(&rec.result, 2000);
                 if let Some(job) = rec
@@ -1314,8 +873,6 @@ fn view_in_repo_recs(
                 {
                     task.job_id.clone_from(job);
                 }
-            } else {
-                task.status = ledger::control::effective(&task.status, &task.result, Some(rec));
             }
             if legacy
                 && task.status == "paused"
@@ -1323,7 +880,7 @@ fn view_in_repo_recs(
             {
                 task.result = crate::clip_ends(&rec.result, 2000);
             }
-            // Legacy job rows establish their effective status before the dependency overlay.
+            // 依赖等待叠在快照状态之上。
             if let Some((status, reason)) =
                 queued_dependency_projection(data, &task.status, &rec.depends_on)
             {
@@ -1338,7 +895,7 @@ fn view_in_repo_recs(
                 result: latest.result.clone(),
                 ..Default::default()
             }));
-            task.status = ledger::control::effective(&task.status, &task.result, None);
+            task.status = legacy_row_status(&task.status, &task.result);
         }
     }
     let known: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();

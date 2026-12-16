@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::agent::tools::note;
 use crate::integrations::cron::{CronDef, CronRun, RunStatus, Trigger, Watch};
-use crate::ledger::{control, task};
+use crate::ledger::task;
 use crate::sha256_hex;
 
 pub(crate) fn append_report(text: &mut String, run: &CronRun) {
@@ -81,7 +81,7 @@ pub(crate) fn input_version(
     let mut inputs = BTreeMap::new();
     for &id in task_ids {
         let rec = task::cron_input(data, id)?;
-        let status = control::effective(rec.status.as_str(), &rec.result, Some(&rec));
+        let status = rec.status.as_str().to_string();
         inputs.insert(
             id,
             json!({
