@@ -1442,6 +1442,8 @@ fn retires_only_legacy_queue_confirmations_without_inventing_a_job() {
             },
         });
         task::save(&inner.data, &record).unwrap();
+        // save() 补齐创建时间；以落盘快照为基线比较。
+        let record = task::load(&inner.data, id).unwrap();
         super::super::scheduler::retire_offline_confirmations(&inner.data, &inner.jobs).unwrap();
         let updated = task::load(&inner.data, id).unwrap();
         assert_eq!(updated.status, expected);
@@ -1485,6 +1487,8 @@ fn recovery_leaves_withdrawn_answers_and_pauses_orphaned_active_answers() {
     let withdrawn = make_record("withdrawn", true);
     task::save(&inner.data, &active).unwrap();
     task::save(&inner.data, &withdrawn).unwrap();
+    // save() 补齐创建时间；以落盘快照为基线比较。
+    let withdrawn = task::load(&inner.data, &withdrawn.id).unwrap();
 
     assert!(inner.settle_answered_confirmations());
     let recovered = task::load(&inner.data, &active.id).unwrap();

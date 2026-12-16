@@ -3,7 +3,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const OUTBOX_TTL_MS: u64 = 7 * DAY_MS;
@@ -25,6 +25,8 @@ pub(super) struct Summary {
     pub chat_truncated: usize,
     pub jobs_pruned_lines: usize,
     pub task_cleaned: usize,
+    pub events_migrated: usize,
+    pub events_reclaimed: usize,
     pub legacy_files: usize,
     pub lane_checkpoints: usize,
 }
@@ -39,6 +41,8 @@ impl Summary {
             + self.chat_truncated
             + self.jobs_pruned_lines
             + self.task_cleaned
+            + self.events_migrated
+            + self.events_reclaimed
             + self.legacy_files
             + self.lane_checkpoints
             > 0
@@ -46,7 +50,7 @@ impl Summary {
 
     pub(super) fn describe(&self) -> String {
         format!(
-            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} legacy={} lane={}",
+            "runtime={} spawn={} outbox={} lock={} rotate={} chat={} jobs={} task={} event-move={} event-reclaim={} legacy={} lane={}",
             self.runtime_dead,
             self.spawn_stderr,
             self.outbox,
@@ -55,6 +59,8 @@ impl Summary {
             self.chat_truncated,
             self.jobs_pruned_lines,
             self.task_cleaned,
+            self.events_migrated,
+            self.events_reclaimed,
             self.legacy_files,
             self.lane_checkpoints
         )
@@ -102,8 +108,11 @@ pub(super) fn run(data: &Path, now_ms: u64) -> Result<Summary, String> {
     // Retention depends on persisted card IDs, not the projected task status.
     // Share the same card selection across both cleanup passes.
     let (task_ids, job_ids) = crate::ledger::task::retention_ids(data);
-    summary.jobs_pruned_lines += prune_jobs(data, job_ids)?;
+    summary.jobs_pruned_lines += prune_jobs(data, job_ids.clone())?;
     summary.task_cleaned += cleanup_task_artifacts(data, &task_ids);
+    let (migrated, reclaimed) = cleanup_tool_events(data, now_ms, &job_ids, &task_ids);
+    summary.events_migrated += migrated;
+    summary.events_reclaimed += reclaimed;
     summary.lane_checkpoints += cleanup_lane_checkpoints(data, now_ms);
     summary.legacy_files += cleanup_legacy_files(data);
     Ok(summary)
@@ -413,26 +422,209 @@ fn cleanup_task_artifacts(data: &Path, active: &HashSet<String>) -> usize {
         }
     }
     // 事件侧车跟着卡片走：卡片已删/已归档，早期事件也没有保留意义。
-    let sidecar_dir = dir.join("event");
-    if let Ok(entries) = std::fs::read_dir(&sidecar_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(task_id) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            if task_id.is_empty() || active.contains(task_id) {
-                continue;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
+    // 新布局 sidecar/ 与旧平铺位置都要扫。
+    for sidecar_dir in [dir.join("event").join("sidecar"), dir.join("event")] {
+        if let Ok(entries) = std::fs::read_dir(&sidecar_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(task_id) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if task_id.is_empty() || active.contains(task_id) {
+                    continue;
+                }
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
             }
         }
     }
     removed
+}
+
+/// 事件目录按类型分家：`event/tool/<job>.jsonl` 与 `event/sidecar/<id>.json`。
+/// 只搬不删；读路径兼容旧平铺位置，写路径也会自行搬迁，这里负责存量。
+pub(super) fn migrate_event_layout(data: &Path) -> usize {
+    let event = data.join("log/task/event");
+    let Ok(entries) = std::fs::read_dir(&event) else {
+        return 0;
+    };
+    let mut moved = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let ok = if let Some(id) = name.strip_suffix(".json") {
+            crate::ledger::task::safe(id)
+                && crate::ledger::task::migrate_legacy_sidecar(data, id).unwrap_or(false)
+        } else if let Some(job) = name.strip_suffix(".jsonl") {
+            crate::ledger::task::safe(job)
+                && crate::ledger::task::migrate_legacy_tool_event(data, job).unwrap_or(false)
+        } else {
+            false
+        };
+        if ok {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// 回收一条无引用工具事件前留下的证据：逐项引用核对结果 + 内容指纹。
+#[derive(Serialize)]
+struct ReclaimEvidence {
+    job_id: String,
+    /// 相对 data 的路径。
+    path: String,
+    bytes: u64,
+    sha256: String,
+    /// 文件首行里的 job_id，与存储键交叉核对；None = 空文件或首行不可解析。
+    first_line_job_id: Option<String>,
+    in_retention: bool,
+    in_queue: bool,
+    in_job_log: bool,
+    /// 归属卡号；None = 无归属索引。回收时归属卡必不在活跃卡集。
+    owner: Option<String>,
+    deleted: bool,
+}
+
+fn jsonl_files(dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let job = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .filter(|job| crate::ledger::task::safe(job))
+            .map(str::to_owned);
+        if let Some(job) = job {
+            out.push((path, job));
+        }
+    }
+    out
+}
+
+/// 回收无活跃引用的工具事件 `.jsonl`（旧平铺 + `tool/` 都扫）。
+///
+/// 引用判定不靠文件名猜：文件名只是存储键（job 号），逐项核对
+/// ① 留存卡 job 集（含未结案卡）② 排队 job ③ 清理后 log/jobs 仍存在的行
+/// ④ job→task 归属索引指向活跃卡，并用文件首行 job_id 交叉验证。
+/// 任一引用成立或首行与存储键不符就保留（后者只搬迁不回收）。
+/// 回收前后数量与逐文件证据追加到 `log/event-reclaim.jsonl`，可回读。
+fn cleanup_tool_events(
+    data: &Path,
+    now_ms: u64,
+    keep_jobs: &HashSet<String>,
+    active_tasks: &HashSet<String>,
+) -> (usize, usize) {
+    use crate::ledger::task;
+    let mut queued = HashSet::new();
+    include_queued_job_ids(data, &mut queued);
+    let mut job_log = HashSet::new();
+    if let Ok(bytes) = std::fs::read(data.join("log/jobs")) {
+        if let Some(text) = crate::agent::archive::job_log_utf8(&bytes) {
+            for line in text.lines() {
+                if let Some(id) = crate::agent::archive::job_log_id(line) {
+                    job_log.insert(id.to_string());
+                }
+            }
+        }
+    }
+    let flat = data.join("log/task/event");
+    let mut candidates = jsonl_files(&flat);
+    candidates.extend(jsonl_files(&task::tool_event_dir(data)));
+    let before = candidates.len();
+    let mut migrated = 0;
+    let mut reclaim: Vec<(std::path::PathBuf, ReclaimEvidence)> = Vec::new();
+    for (path, job_id) in &candidates {
+        let first_line_job_id = std::fs::File::open(path).ok().and_then(|file| {
+            use std::io::BufRead;
+            let mut line = String::new();
+            std::io::BufReader::new(file).read_line(&mut line).ok()?;
+            serde_json::from_str::<serde_json::Value>(line.trim())
+                .ok()?
+                .get("job_id")?
+                .as_str()
+                .map(str::to_owned)
+        });
+        let owner = task::owner(data, job_id);
+        let referenced = keep_jobs.contains(job_id)
+            || queued.contains(job_id)
+            || job_log.contains(job_id)
+            || owner.as_deref().is_some_and(|card| active_tasks.contains(card));
+        let mismatch = first_line_job_id
+            .as_deref()
+            .is_some_and(|first| first != job_id);
+        if referenced || mismatch {
+            if path.parent() == Some(flat.as_path())
+                && task::migrate_legacy_tool_event(data, job_id).unwrap_or(false)
+            {
+                migrated += 1;
+            }
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        reclaim.push((
+            path.clone(),
+            ReclaimEvidence {
+                job_id: job_id.clone(),
+                path: path
+                    .strip_prefix(data)
+                    .unwrap_or(path.as_path())
+                    .to_string_lossy()
+                    .into_owned(),
+                bytes: bytes.len() as u64,
+                sha256: crate::sha256_hex(&bytes),
+                first_line_job_id,
+                in_retention: false,
+                in_queue: false,
+                in_job_log: false,
+                owner,
+                deleted: false,
+            },
+        ));
+    }
+    let mut removed = 0;
+    for (path, evidence) in &mut reclaim {
+        if std::fs::remove_file(path).is_ok() {
+            evidence.deleted = true;
+            removed += 1;
+        }
+    }
+    let after = jsonl_files(&flat).len() + jsonl_files(&task::tool_event_dir(data)).len();
+    if !reclaim.is_empty() {
+        let receipt = serde_json::json!({
+            "ts": now_ms,
+            "before": before,
+            "after": after,
+            "migrated": migrated,
+            "removed": removed,
+            "entries": reclaim.iter().map(|(_, evidence)| evidence).collect::<Vec<_>>(),
+        });
+        let line = format!("{receipt}\n");
+        let path = data.join("log/event-reclaim.jsonl");
+        let write = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = write {
+            // 回执写不进也要留证据：整条进错误日志，不静默。
+            crate::log_err(data, &format!("事件回收回执写入失败：{error}；{line}"));
+        }
+    }
+    (migrated, removed)
 }
 
 fn cleanup_lane_checkpoints(data: &Path, now_ms: u64) -> usize {
@@ -471,7 +663,7 @@ fn cleanup_legacy_files(data: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::task::{self, TaskRecord, AUTO_ARCHIVED};
+    use crate::ledger::task::{self, TaskRecord, TaskStatus, AUTO_ARCHIVED};
     use std::fs;
 
     #[test]
@@ -649,6 +841,141 @@ mod tests {
         fs::write(&live, format!(r#"{{"pid":{pid},"started_at":"stale"}}"#)).unwrap();
         assert_eq!(cleanup_runtime(&data), 1);
         assert!(!live.exists());
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    fn write_tool_event(data: &Path, job: &str, first_line_job: &str) -> String {
+        let content = format!(
+            "{{\"job_id\":\"{first_line_job}\",\"action\":\"执行\",\"target\":\"t\",\"result\":\"完成\",\"ts\":1}}\n"
+        );
+        let path = task::legacy_tool_event_path(data, job);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &content).unwrap();
+        content
+    }
+
+    #[test]
+    fn startup_migration_splits_legacy_event_dir_by_type() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        let event = data.join("log/task/event");
+        fs::create_dir_all(&event).unwrap();
+        fs::write(event.join("job-a.jsonl"), "{\"job_id\":\"job-a\"}\n").unwrap();
+        fs::write(event.join("card-b.json"), "[]").unwrap();
+        fs::write(event.join("not-an-event.txt"), "x").unwrap();
+        assert_eq!(migrate_event_layout(&data), 2);
+        assert!(task::tool_event_path(&data, "job-a").exists());
+        assert!(task::sidecar_dir(&data).join("card-b.json").exists());
+        assert!(event.join("not-an-event.txt").exists());
+        assert_eq!(migrate_event_layout(&data), 0);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn tool_event_reclaim_keeps_active_references_and_receipts_removals() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        // 归属索引指向活跃卡的 job：即使不在任何卡的 jobs 列表里也保留。
+        // 先写索引再落卡，缓存初始化时一并载入。
+        fs::create_dir_all(data.join("log/task/job")).unwrap();
+        fs::write(data.join("log/task/job/job-owned"), "live-card").unwrap();
+        fs::write(data.join("log/task/job/job-dead"), "dead-card").unwrap();
+        for (id, job, status, deleted, archived) in [
+            ("live-card", "job-live", TaskStatus::Running, false, ""),
+            // 未结案卡（失败仍待处理）的事件不许收。
+            ("failed-card", "job-failed", TaskStatus::Failed, false, ""),
+            ("dead-card", "job-dead", TaskStatus::Done, true, ""),
+            // 已移档（archive_moved）的卡不再留存引用。
+            ("moved-card", "job-closed", TaskStatus::Done, false, "archive/old"),
+        ] {
+            let record = TaskRecord {
+                id: id.into(),
+                jobs: vec![job.into()],
+                status,
+                deleted,
+                archived: archived.into(),
+                ..Default::default()
+            };
+            task::save(&data, &record).unwrap();
+        }
+        let mut contents = std::collections::HashMap::new();
+        for job in ["job-live", "job-dead", "job-closed", "job-orphan", "job-owned"] {
+            contents.insert(job, write_tool_event(&data, job, job));
+        }
+        // 首行 job_id 与存储键不符：不猜，只搬迁不回收。
+        contents.insert("job-mismatch", write_tool_event(&data, "job-mismatch", "other-job"));
+        // 已在 tool/ 的未结案卡事件原地保留。
+        let failed_path = task::tool_event_path(&data, "job-failed");
+        fs::create_dir_all(failed_path.parent().unwrap()).unwrap();
+        fs::write(&failed_path, "{\"job_id\":\"job-failed\"}\n").unwrap();
+
+        let summary = run(&data, 1_000_000).unwrap();
+        assert_eq!(summary.events_reclaimed, 3);
+        assert_eq!(summary.events_migrated, 3);
+
+        // 回执可回读：前后数量、逐文件指纹与引用核对结果。
+        let receipt_text = fs::read_to_string(data.join("log/event-reclaim.jsonl")).unwrap();
+        assert_eq!(receipt_text.lines().count(), 1);
+        let receipt: serde_json::Value =
+            serde_json::from_str(receipt_text.lines().last().unwrap()).unwrap();
+        assert_eq!(receipt["before"], 7);
+        assert_eq!(receipt["after"], 4);
+        assert_eq!(receipt["removed"], 3);
+        let entries = receipt["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            let job = entry["job_id"].as_str().unwrap();
+            assert!(matches!(job, "job-dead" | "job-closed" | "job-orphan"));
+            assert_eq!(entry["first_line_job_id"], job);
+            assert_eq!(entry["in_retention"], false);
+            assert_eq!(entry["in_queue"], false);
+            assert_eq!(entry["in_job_log"], false);
+            assert_eq!(entry["deleted"], true);
+            assert_eq!(
+                entry["sha256"].as_str().unwrap(),
+                crate::sha256_hex(contents[job].as_bytes())
+            );
+            assert!(!data.join(entry["path"].as_str().unwrap()).exists());
+        }
+        let dead_entry = entries
+            .iter()
+            .find(|e| e["job_id"] == "job-dead")
+            .unwrap();
+        assert_eq!(dead_entry["owner"], "dead-card");
+        // 活跃引用与首行不符的文件都还在，且已搬进 tool/。
+        for job in ["job-live", "job-failed", "job-owned", "job-mismatch"] {
+            assert!(task::tool_event_path(&data, job).exists(), "{job} 应保留");
+            assert!(!task::legacy_tool_event_path(&data, job).exists());
+        }
+        // 第二轮无可回收：不再删、也不追加空回执。
+        let summary = run(&data, 2_000_000).unwrap();
+        assert_eq!(summary.events_reclaimed, 0);
+        assert_eq!(
+            fs::read_to_string(data.join("log/event-reclaim.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn tool_event_reclaim_honors_queue_and_job_log_references() {
+        let data = std::env::temp_dir().join(format!("rumi-prune-{}", rumi_core::protocol::nid()));
+        fs::create_dir_all(data.join("log")).unwrap();
+        fs::write(data.join("log/queue.json"), r#"[{"id":"job-queued"}]"#).unwrap();
+        fs::write(data.join("log/jobs"), "1\tjob-log\ta\tb\tdone\n").unwrap();
+        for job in ["job-queued", "job-log", "job-free"] {
+            write_tool_event(&data, job, job);
+        }
+        let (migrated, removed) =
+            cleanup_tool_events(&data, 5, &HashSet::new(), &HashSet::new());
+        assert_eq!(removed, 1);
+        assert_eq!(migrated, 2);
+        assert!(task::tool_event_path(&data, "job-queued").exists());
+        assert!(task::tool_event_path(&data, "job-log").exists());
+        assert!(!task::legacy_tool_event_path(&data, "job-free").exists());
+        assert!(!task::tool_event_path(&data, "job-free").exists());
         fs::remove_dir_all(&data).unwrap();
     }
 }

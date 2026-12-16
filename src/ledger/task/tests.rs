@@ -1332,3 +1332,143 @@ mod plan_lands_steps_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn save_backfills_creation_time_and_rejects_invalid_ids() {
+    let dir = std::env::temp_dir().join(format!("rumi-save-invariants-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let record = TaskRecord {
+        id: "inv-card".into(),
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    assert!(load(&dir, "inv-card").unwrap().created_ms > 0);
+    for bad in ["", "../evil", "a/b"] {
+        let record = TaskRecord {
+            id: bad.into(),
+            ..Default::default()
+        };
+        assert!(save(&dir, &record).is_err(), "id {bad:?} 应被拒绝");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn save_rejects_cards_contradicting_a_delivered_job_phase() {
+    let dir = std::env::temp_dir().join(format!("rumi-save-phase-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("log")).unwrap();
+    let mut record = TaskRecord {
+        id: "card-x".into(),
+        jobs: vec!["job-x".into()],
+        ..Default::default()
+    };
+    // 末行已交付，卡却声称未执行/仍在计划：矛盾，拒绝落盘。
+    std::fs::write(dir.join("log/jobs"), "1\tjob-x\ta\tb\tdone\n").unwrap();
+    for status in [TaskStatus::NotExecuted, TaskStatus::Planned] {
+        record.status = status;
+        let error = save(&dir, &record).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("矛盾"));
+    }
+    // 写序是先落卡后补行：终态卡配活跃末行、未执行卡配活跃末行都是合法过渡。
+    record.status = TaskStatus::Done;
+    save(&dir, &record).unwrap();
+    std::fs::write(dir.join("log/jobs"), "1\tjob-x\ta\tb\tinflight\n").unwrap();
+    record.status = TaskStatus::NotExecuted;
+    save(&dir, &record).unwrap();
+    // 没有 job 行时不做矛盾判断。
+    std::fs::remove_file(dir.join("log/jobs")).unwrap();
+    save(&dir, &record).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tool_events_move_to_typed_dir_and_merge_legacy_leftovers() {
+    let dir = std::env::temp_dir().join(format!("rumi-tool-mig-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let legacy = legacy_tool_event_path(&dir, "job-mig");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let line = |target: &str, ts: u64| {
+        format!("{{\"job_id\":\"job-mig\",\"action\":\"执行\",\"target\":\"{target}\",\"result\":\"完成\",\"ts\":{ts}}}\n")
+    };
+    std::fs::write(&legacy, line("t1", 1)).unwrap();
+    // 读路径兼容旧平铺位置。
+    assert_eq!(tool_event_lines(&dir, "job-mig").len(), 1);
+    // 写路径自动搬迁并追加。
+    record_tool_event(&dir, "job-mig", "执行", "t2", "完成", "runner").unwrap();
+    assert!(!legacy.exists());
+    assert!(tool_event_path(&dir, "job-mig").exists());
+    assert_eq!(tool_event_lines(&dir, "job-mig").len(), 2);
+    // 两者并存（混版窗口）：旧内容并到新文件前面，旧文件移除。
+    std::fs::write(&legacy, line("t0", 0)).unwrap();
+    assert!(migrate_legacy_tool_event(&dir, "job-mig").unwrap());
+    assert!(!legacy.exists());
+    let contents = std::fs::read_to_string(tool_event_path(&dir, "job-mig")).unwrap();
+    let targets: Vec<String> = contents
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["target"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(targets, ["t0", "t1", "t2"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sidecars_move_to_typed_dir_and_merge_legacy_leftovers() {
+    let dir = std::env::temp_dir().join(format!("rumi-sidecar-mig-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let legacy = legacy_sidecar_path(&dir, "card-mig");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let step = |title: &str| TaskStep {
+        title: title.into(),
+        ..Default::default()
+    };
+    std::fs::write(&legacy, serde_json::to_vec(&vec![step("old")]).unwrap()).unwrap();
+    // 读路径兼容旧平铺位置。
+    assert_eq!(archived_events(&dir, "card-mig").len(), 1);
+    assert!(migrate_legacy_sidecar(&dir, "card-mig").unwrap());
+    assert!(!legacy.exists());
+    assert!(sidecar_dir(&dir).join("card-mig.json").exists());
+    assert_eq!(archived_events(&dir, "card-mig")[0].title, "old");
+    // 两者并存：旧内容并到新文件前面，旧文件移除。
+    std::fs::write(&legacy, serde_json::to_vec(&vec![step("new")]).unwrap()).unwrap();
+    assert!(migrate_legacy_sidecar(&dir, "card-mig").unwrap());
+    assert!(!legacy.exists());
+    let all = archived_events(&dir, "card-mig");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].title, "new");
+    assert_eq!(all[1].title, "old");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn rewrite_note_links_updates_only_matching_note_links() {
+    let dir = std::env::temp_dir().join(format!("rumi-note-rewrite-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let record = TaskRecord {
+        id: "note-card".into(),
+        external_links: vec![
+            rumi_core::protocol::TaskExternalLink {
+                kind: "note".into(),
+                r#ref: "R-old.md".into(),
+                label: "R-old 笔记".into(),
+                ..Default::default()
+            },
+            rumi_core::protocol::TaskExternalLink {
+                kind: "url".into(),
+                r#ref: "https://example.com/R-old".into(),
+                label: "R-old".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    save(&dir, &record).unwrap();
+    assert_eq!(rewrite_note_links(&dir, "R-old", "R-new"), 1);
+    let loaded = load(&dir, "note-card").unwrap();
+    assert_eq!(loaded.external_links[0].r#ref, "R-new.md");
+    assert_eq!(loaded.external_links[0].label, "R-new 笔记");
+    assert_eq!(loaded.external_links[1].r#ref, "https://example.com/R-old");
+    assert_eq!(rewrite_note_links(&dir, "R-old", "R-new"), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -33,6 +33,11 @@ pub(crate) fn cron_input(data: &Path, id: &str) -> Result<TaskRecord, String> {
     Ok(record)
 }
 
+/// 每张卡一把文件锁（flock），是状态写路径的最外层锁。
+///
+/// 锁序：卡锁 →（短暂、叶级）缓存锁 / SUBSCRIBERS / WAITERS。
+/// 持缓存锁时不得取卡锁；同一线程不得嵌套两把卡锁（flock 按打开描述符互斥，
+/// 同进程二次打开再锁会死锁），持锁内核走 `save_locked`，不再调 `save()`。
 fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::File> {
     if !safe(id) {
         return Err(std::io::Error::other("任务 id 不合法"));
@@ -63,7 +68,63 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
             maybe_push_external_link(&mut rec.external_links, link);
         }
     }
+    save_locked(data, rec)
+}
+
+/// `save()` 的持锁内核。调用方必须已持有该卡的快照锁、并在同一把锁下读过当前快照，
+/// 所以这里不再做旧快照合并。所有状态落盘都经这里校验不变量后写盘；
+/// 不得在持有缓存锁或其他卡锁时进入，锁序见 `snapshot_lock` 注释。
+fn save_locked(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
+    if rec.created_ms == 0 {
+        // 旧卡/夹具可能没带创建时间；落盘前补齐，保证盘上必有创建时间。
+        rec.created_ms = rec.updated_ms.max(rumi_core::protocol::now_ms());
+    }
+    check_invariants(data, &rec)?;
     save_snapshot(data, rec)
+}
+
+/// 落盘前不变量：卡号合法、创建时间非零、卡状态与最新 job 的末行 phase 不矛盾。
+fn check_invariants(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if !safe(&rec.id) {
+        return Err(invalid(format!("任务卡缺少合法卡号：{:?}", rec.id)));
+    }
+    if rec.created_ms == 0 {
+        return Err(invalid(format!("任务 {} 缺少创建时间", rec.id)));
+    }
+    if let Some((job, phase)) = last_job_phase(data, rec) {
+        // 写序是「先落卡、后补 job 行」（archive_card → on_job → persist_meta），
+        // 卡状态合法地领先末行一个事件，终态卡配活跃 phase 是正常过渡，不判矛盾。
+        // 真正不可能的是：最新 job 已交付/已失败（末行终态），卡却声称未执行或仍在计划——
+        // 没有任何事件或人工操作能把已执行的卡改回这两种状态。
+        let delivered = matches!(
+            phase.as_str(),
+            "done" | "accepted" | "error" | "failed" | "cancelled"
+        );
+        if delivered && matches!(rec.status, TaskStatus::NotExecuted | TaskStatus::Planned) {
+            return Err(invalid(format!(
+                "任务 {} 状态 {} 与最新 job {job} 的末行 phase {phase} 矛盾",
+                rec.id,
+                rec.status.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 最新 job 在 `log/jobs` 里的末行 phase；没有记录返回 None，不做矛盾判断。
+fn last_job_phase(data: &Path, rec: &TaskRecord) -> Option<(String, String)> {
+    let job = rec.jobs.last().map(String::as_str).unwrap_or(&rec.id);
+    let bytes = std::fs::read(data.join("log/jobs")).ok()?;
+    let text = crate::agent::archive::job_log_utf8(&bytes)?;
+    for line in text.lines().rev() {
+        if let Some((id, phase)) = crate::agent::archive::job_log_id_and_phase(line) {
+            if id == job {
+                return Some((job.to_string(), phase.to_string()));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn note_receipt_review(
@@ -90,7 +151,7 @@ pub(crate) fn note_receipt_review(
     let details = format!("{note}\n{}", record.verification_gap_summary());
     record.result = ledger::task_fold::with_note(&record.result, &details);
     record.updated_ms = rumi_core::protocol::now_ms();
-    save_snapshot(data, record)
+    save_locked(data, record)
 }
 
 pub(crate) fn add_external_link(
@@ -107,7 +168,7 @@ pub(crate) fn add_external_link(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "任务链接缺少有效字段")
         })?
         .clone();
-    save_snapshot(data, rec)?;
+    save_locked(data, rec)?;
     Ok(link)
 }
 
@@ -120,7 +181,24 @@ pub(crate) fn rewrite_note_links(data: &Path, old: &str, new: &str) -> usize {
         return 0;
     }
     let mut touched = 0;
-    for mut rec in all_disk(data) {
+    // 先无锁扫出候选，再逐卡持锁重读改写；一次只持一把卡锁，不拿旧快照覆盖并发更新。
+    for candidate in all_disk(data) {
+        let hits = |links: &[rumi_core::protocol::TaskExternalLink]| {
+            links
+                .iter()
+                .any(|link| link.kind == "note" && note_stem(&link.r#ref) == old)
+        };
+        if !hits(&candidate.external_links) {
+            continue;
+        }
+        let Ok(_lock) = snapshot_lock(data, &candidate.id) else {
+            continue;
+        };
+        let Some(mut rec) =
+            ledger::cache::fresh_record(data, &candidate.id).unwrap_or_else(|| load_disk(data, &candidate.id))
+        else {
+            continue;
+        };
         let mut changed = false;
         for link in &mut rec.external_links {
             if link.kind != "note" || note_stem(&link.r#ref) != old {
@@ -141,7 +219,7 @@ pub(crate) fn rewrite_note_links(data: &Path, old: &str, new: &str) -> usize {
             continue;
         }
         rec.updated_ms = rumi_core::protocol::now_ms();
-        if save_snapshot(data, rec).is_ok() {
+        if save_locked(data, rec).is_ok() {
             touched += 1;
         }
     }
@@ -153,7 +231,16 @@ const CARD_LIMIT_BYTES: usize = 48 * 1024;
 /// 窗口里至少留这么多条，避免一条超长事件把窗口清空、看不出最近在干什么。
 const EVENTS_MIN_KEEP: usize = 3;
 
+/// 事件侧车（卡内窗口移出的早期事件）按类型住在 `event/sidecar/`。
 fn event_sidecar(data: &Path, id: &str) -> PathBuf {
+    sidecar_dir(data).join(format!("{id}.json"))
+}
+
+pub(crate) fn sidecar_dir(data: &Path) -> PathBuf {
+    dir(data).join("event").join("sidecar")
+}
+
+pub(crate) fn legacy_sidecar_path(data: &Path, id: &str) -> PathBuf {
     dir(data).join("event").join(format!("{id}.json"))
 }
 
@@ -214,18 +301,50 @@ fn spill_events(data: &Path, rec: &mut TaskRecord) {
     rec.events_archived = rec.events_archived.saturating_add(count);
 }
 
-fn read_sidecar(data: &Path, id: &str) -> Vec<TaskStep> {
-    std::fs::read(event_sidecar(data, id))
+fn parse_sidecar(path: &Path) -> Vec<TaskStep> {
+    std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<TaskStep>>(&bytes).ok())
         .unwrap_or_default()
 }
 
-fn write_sidecar(data: &Path, id: &str, fresh: &[TaskStep]) -> std::io::Result<()> {
+fn read_sidecar(data: &Path, id: &str) -> Vec<TaskStep> {
     let path = event_sidecar(data, id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if path.exists() {
+        return parse_sidecar(&path);
     }
+    parse_sidecar(&legacy_sidecar_path(data, id))
+}
+
+/// 旧平铺侧车搬进 `sidecar/`：目标不存在就原子改名；两者并存（混版窗口）
+/// 就把旧内容并到新文件前面再移除旧文件。返回是否发生了搬迁。
+pub(crate) fn migrate_legacy_sidecar(data: &Path, id: &str) -> std::io::Result<bool> {
+    let legacy = legacy_sidecar_path(data, id);
+    if !legacy.exists() {
+        return Ok(false);
+    }
+    let path = event_sidecar(data, id);
+    std::fs::create_dir_all(sidecar_dir(data))?;
+    if !path.exists() {
+        std::fs::rename(&legacy, &path)?;
+        return Ok(true);
+    }
+    let mut merged = parse_sidecar(&legacy);
+    merged.extend(parse_sidecar(&path));
+    let bytes = serde_json::to_vec(&merged).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    if let Err(error) = std::fs::remove_file(&legacy) {
+        crate::log_err(data, &format!("旧事件侧车移除失败 {id}: {error}"));
+    }
+    Ok(true)
+}
+
+fn write_sidecar(data: &Path, id: &str, fresh: &[TaskStep]) -> std::io::Result<()> {
+    std::fs::create_dir_all(sidecar_dir(data))?;
+    migrate_legacy_sidecar(data, id)?;
+    let path = event_sidecar(data, id);
     let mut all = read_sidecar(data, id);
     all.extend(fresh.iter().cloned());
     let bytes = serde_json::to_vec(&all).map_err(std::io::Error::other)?;

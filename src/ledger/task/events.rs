@@ -21,6 +21,43 @@ fn event_dir(data: &Path) -> PathBuf {
     dir(data).join("event")
 }
 
+/// 工具事件（按 job）住在 `event/tool/`，与事件侧车 `event/sidecar/` 分家。
+pub(crate) fn tool_event_dir(data: &Path) -> PathBuf {
+    event_dir(data).join("tool")
+}
+
+pub(crate) fn tool_event_path(data: &Path, job_id: &str) -> PathBuf {
+    tool_event_dir(data).join(format!("{job_id}.jsonl"))
+}
+
+pub(crate) fn legacy_tool_event_path(data: &Path, job_id: &str) -> PathBuf {
+    event_dir(data).join(format!("{job_id}.jsonl"))
+}
+
+/// 旧平铺工具事件搬进 `tool/`：目标不存在就原子改名；两者并存（混版窗口）
+/// 就把旧内容并到新文件前面再移除旧文件。返回是否发生了搬迁。
+pub(crate) fn migrate_legacy_tool_event(data: &Path, job_id: &str) -> std::io::Result<bool> {
+    let legacy = legacy_tool_event_path(data, job_id);
+    if !legacy.exists() {
+        return Ok(false);
+    }
+    let path = tool_event_path(data, job_id);
+    std::fs::create_dir_all(tool_event_dir(data))?;
+    if !path.exists() {
+        std::fs::rename(&legacy, &path)?;
+        return Ok(true);
+    }
+    let mut merged = std::fs::read(&legacy)?;
+    merged.extend_from_slice(&std::fs::read(&path)?);
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, merged)?;
+    std::fs::rename(&tmp, &path)?;
+    if let Err(error) = std::fs::remove_file(&legacy) {
+        crate::log_err(data, &format!("旧工具事件移除失败 {job_id}: {error}"));
+    }
+    Ok(true)
+}
+
 pub(super) fn next_event_ts() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = rumi_core::protocol::now_ms();
@@ -60,13 +97,14 @@ pub fn record_tool_event(
         result: result.to_string(),
         ts: next_event_ts(),
     };
-    let path = event_dir(data).join(format!("{job_id}.jsonl"));
+    let path = tool_event_path(data, job_id);
     let write = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
+        migrate_legacy_tool_event(data, job_id)?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)?;
+            .open(&path)?;
         serde_json::to_writer(&mut file, &event).map_err(std::io::Error::other)?;
         file.write_all(b"\n")
     })();
@@ -743,10 +781,20 @@ pub(super) fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
     if !safe(job_id) {
         return Vec::new();
     }
-    let path = event_dir(data).join(format!("{job_id}.jsonl"));
+    let path = tool_event_path(data, job_id);
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // 兼容尚未搬迁的旧平铺位置。
+            match std::fs::read_to_string(legacy_tool_event_path(data, job_id)) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+                Err(error) => {
+                    crate::log_err(data, &format!("任务工具事件读取失败 {job_id}: {error}"));
+                    return Vec::new();
+                }
+            }
+        }
         Err(error) => {
             crate::log_err(data, &format!("任务工具事件读取失败 {job_id}: {error}"));
             return Vec::new();

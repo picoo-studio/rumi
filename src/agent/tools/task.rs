@@ -2160,6 +2160,8 @@ mod tests {
             ..Default::default()
         };
         save(&data, &card).unwrap();
+        // save() 会补齐创建时间；以落盘快照为基线，验证 wait 不改卡。
+        let card = load(&data, id).unwrap();
         let receipt = wait_task(&data, id, Duration::ZERO, None).await.unwrap();
         assert_eq!(receipt["status"], "unknown");
         assert_eq!(receipt["task_id"], id);

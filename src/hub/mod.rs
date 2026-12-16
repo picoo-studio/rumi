@@ -230,6 +230,11 @@ pub async fn start_hub(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
+    // 事件目录按类型分家：启动即搬迁存量旧平铺文件；读路径仍兼容旧位置。
+    let moved = prune::migrate_event_layout(&data);
+    if moved > 0 {
+        let _ = crate::log_err(&data, &format!("事件目录已按类型分家：搬迁 {moved} 个文件"));
+    }
     let last_prune_ms = prune::last_run_ms(&data);
     let inner = Arc::new(Mutex::new(Inner {
         chat_epoch: crate::agent::llm::session_id(),
