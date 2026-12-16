@@ -74,11 +74,8 @@ pub(crate) fn run_target_with_options(
         data,
         cwd,
         expected,
-        |repo| {
-            progress.stage(1, "拉取并快进到主线");
-            origin_main_sha(repo)
-        },
-        |data, repo, sha, options| build_and_install(data, repo, sha, options, &progress),
+        |repo| crate::device_state::source_head_sha(repo),
+        |data, repo, head, options| build_and_install(data, repo, &head, options, &progress),
         options,
     )
 }
@@ -259,13 +256,36 @@ fn restart_outdated_hub(data: &Path, binary: &Path) -> Result<String, String> {
 fn build_and_install(
     data: &Path,
     repo: &Path,
-    sha: &str,
+    head: &str,
     options: UpdateOptions,
     progress: &UpdateProgress,
 ) -> Result<String, String> {
-    checkout_fetched_main(repo, sha)?;
+    // 先做分支/脏检查，脏工作区立即拒绝，不浪费编译。
+    let status = crate::device_state::worktree_status(repo)?;
+    if status.branch != "main" {
+        return Err("主仓目录不在 main，跳过更新".into());
+    }
+    if status.dirty {
+        return Err("工作区不干净，跳过更新".into());
+    }
+    // fetch 走网络（约数秒），与当前 HEAD 的预编译并行，把网络等待藏进编译里；
+    // 预编译同时预热增量缓存，快进后只需增量重编改动部分。
+    progress.stage(1, "拉取主线（与预编译并行）");
+    let fetch_repo = repo.to_path_buf();
+    let fetch = std::thread::spawn(move || origin_main_sha(&fetch_repo));
+    let prebuilt = build_release(repo, options.progress);
+    let sha = fetch
+        .join()
+        .map_err(|_| "git fetch 线程异常退出".to_string())??;
+    checkout_fetched_main(repo, &sha)?;
+    let head_after = crate::device_state::source_head_sha(repo)?;
+    let sha = sha.as_str();
     progress.stage(2, "编译 release");
-    let binary = build_release(repo, options.progress)?;
+    let binary = if head_after != head {
+        build_release(repo, options.progress)?
+    } else {
+        prebuilt?
+    };
     progress.stage(3, "校验并安装");
     let (binary, deployment) = if options.restart {
         let deployment =
