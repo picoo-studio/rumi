@@ -1717,7 +1717,7 @@ fn reply_quote(group: &[&Bubble]) -> Option<String> {
         if !speech_settled(b.phase) {
             continue;
         }
-        let line = b.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = crate::one_line_ws(&b.text);
         if line.is_empty() || line.starts_with(STOPPED) {
             continue;
         }

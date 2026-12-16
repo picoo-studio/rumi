@@ -114,7 +114,7 @@ fn query_process_start(pid: u32) -> Result<String, String> {
         "ps",
         &["-p", &pid.to_string(), "-o", "lstart="],
     )
-    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+    .map(|text| crate::one_line_ws(&text))
     .and_then(|text| {
         if text.is_empty() {
             Err("进程已退出".into())

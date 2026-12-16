@@ -288,7 +288,7 @@ fn push_left(lefts: &mut Vec<String>, keys: &mut HashSet<String>, text: &str) ->
 }
 
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    crate::one_line_ws(text)
 }
 
 fn clip_chars(text: &str, max: usize) -> String {

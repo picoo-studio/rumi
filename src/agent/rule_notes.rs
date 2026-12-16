@@ -228,7 +228,7 @@ fn lead_of(line: &str, lead_max: usize) -> String {
 /// 比「三类按动作分：不做、问、自…」有用。停顿标点太靠前（不足半宽）或根本没有，
 /// 才退回硬切加省略号——宁可短，不留半句。
 fn clip_clause(text: &str, max_chars: usize) -> String {
-    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = crate::one_line_ws(text);
     if max_chars == 0 || trimmed.is_empty() {
         return String::new();
     }
@@ -335,7 +335,7 @@ fn rule_summary(fields: &BTreeMap<String, String>) -> String {
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
-    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = crate::one_line_ws(text);
     if max_chars == 0 || trimmed.is_empty() {
         return String::new();
     }

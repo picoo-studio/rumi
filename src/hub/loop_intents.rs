@@ -107,7 +107,7 @@ impl Intents {
         trigger: &str,
         goal: &str,
     ) -> Result<bool, String> {
-        let title = intent_field(&title.split_whitespace().collect::<Vec<_>>().join(" "), 48)?;
+        let title = intent_field(&crate::one_line_ws(title), 48)?;
         let trigger = intent_field(trigger, 240)?;
         let goal = intent_field(goal, 500)?;
         let key = title_key(&title);
@@ -129,14 +129,7 @@ impl Intents {
             trigger,
             goal,
             source_id: turn.id.clone(),
-            evidence: crate::clip_head(
-                &turn
-                    .question
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                320,
-            ),
+            evidence: crate::clip_head(&crate::one_line_ws(&turn.question), 320),
         });
         Ok(true)
     }
