@@ -262,7 +262,7 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
     let mut parsed = UpdateArgs::default();
     for arg in args {
         match arg.as_str() {
-            "--restart" | "--restart-runner" => parsed.restart = true,
+            "--restart" => parsed.restart = true,
             "-h" | "--help" => parsed.help = true,
             other if other.starts_with('-') => {
                 return Err(format!("update 不支持参数 {other}"));
@@ -279,9 +279,50 @@ fn print_update_help() {
          \n\
          在本机 rumi 仓库执行：fetch origin main、快进合并、cargo build --release。\n\
          原子安装新二进制，默认仅提示“重启后生效”，不自动重启后台服务。\n\
-         --restart（别名 --restart-runner）才会立即重启本机过期 runner 和本机 hub。\n\
+         --restart 才会立即重启本机过期 runner 和本机 hub。\n\
          永不重启 18787 hub，不代开/不强杀当前 TUI。"
     );
+}
+
+#[cfg(test)]
+mod parse_update_args_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn update_restart_sets_restart_true() {
+        let parsed = parse_update_args(&args(&["--restart"])).unwrap();
+        assert!(parsed.restart);
+        assert!(!parsed.help);
+    }
+
+    #[test]
+    fn update_restart_runner_is_rejected() {
+        let err = match parse_update_args(&args(&["--restart-runner"])) {
+            Ok(_) => panic!("legacy alias should be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("update 不支持参数"));
+    }
+
+    #[test]
+    fn update_no_args_keeps_defaults() {
+        let parsed = parse_update_args(&args(&[])).unwrap();
+        assert!(!parsed.restart);
+        assert!(!parsed.help);
+    }
+
+    #[test]
+    fn update_help_flags_set_help_true() {
+        for flag in ["-h", "--help"] {
+            let parsed = parse_update_args(&args(&[flag])).unwrap();
+            assert!(parsed.help);
+            assert!(!parsed.restart);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -863,7 +904,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
 
   注意：重启 hub 会中断执行中的任务，其他客户端会断线重连。
   /update 完成后需手动执行 /reload（hub+TUI）或 /restart（仅 TUI）使新版本生效。
-  CLI 可用 rumi update --restart（兼容 --restart-runner）立即重启本机后台服务。
+  CLI 可用 rumi update --restart 立即重启本机后台服务。
   本机连不上 hub 时自动后台拉起；发现旧版 hub 仅提示，不自动替换或重启。
 
 派发选项（rumi send）
