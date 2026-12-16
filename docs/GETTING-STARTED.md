@@ -30,7 +30,7 @@
 
 优先级：`--data DIR` > `RUMI_DATA` > `$HOME/.rumi` > `./data`（`src/cli/mod.rs:911-928`）。
 
-它同时决定 `rumi.config.json`、`rumi.key`、`hub.token`、`llm.json`、`permissions.json`、`notes/`、`log/` 的位置。**多套环境靠它隔离**。
+它同时决定 `rumi.config.json`、`rumi.key`、`hub.token`、`llm.json`、`notes/`、`log/` 的位置。**多套环境靠它隔离**。
 
 ```bash
 rumi serve --data /path/to/data --token secret
@@ -154,13 +154,15 @@ Rumi 内置定时不是外部执行器：在对话里创建定时，到点由 Hu
 
 ### 2.4 从旧配置迁移
 
-已有 `permissions.json`／`prefer-hub.json`／`notify.json` 的人：
+已有 `prefer-hub.json`／`notify.json` 的人：
 
 ```bash
 rumi config migrate
 ```
 
-它把四个旧 JSON 并进 `rumi.config.json`，`llm.json` 里 rumi 自身参数并进 `runtime` 节，三个旧密钥文件的值复制进 `rumi.key`。修改前把原始字节按原名保存到 `log/backups/config-migrate/<批次>/`，包括 `--force` 覆盖的既有合并文件。合并文件已存在时默认拒绝覆盖。回退时参见[恢复副本](MAINTENANCE.md#恢复副本)。
+它把两个旧 JSON 并进 `rumi.config.json`，`llm.json` 里 rumi 自身参数并进 `runtime` 节，三个旧密钥文件的值复制进 `rumi.key`。修改前把原始字节按原名保存到 `log/backups/config-migrate/<批次>/`，包括 `--force` 覆盖的既有合并文件。合并文件已存在时默认拒绝覆盖。回退时参见[恢复副本](MAINTENANCE.md#恢复副本)。
+
+`permissions.json` 已彻底移除：不再读取、也不再迁移。还在用它的人，请把内容手工搬进 `rumi.config.json` 的 `permissions` 节（形如 `{"permissions":{"allow":[…]}}`），然后删掉旧文件。
 
 ---
 
@@ -195,7 +197,7 @@ rumi config show
 
 | 写法 | 结果 | 来源 |
 |---|---|---|
-| 整节不写（也没有 `permissions.json`） | `Policy::AllowAll`：**工具调用全部放行** | `src/security/perm.rs:97`、`:112` |
+| 整节不写 | `Policy::AllowAll`：**工具调用全部放行** | `src/security/perm.rs` 的 `load`／`default_for_lane` |
 | 写了且能解析 | 只放行 `allow` 里的名字或 `*` 模式 | `perm.rs:99-106` |
 | 写了但解析失败 | `Policy::Broken`：**全部拒绝**，不退回全放行 | `perm.rs:105-118` |
 
@@ -220,7 +222,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。旧 `permissions.json` 仍只支持共享名单。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### task 动作能力面（复用 `task.allow`）
 
@@ -293,7 +295,7 @@ rumi config show
 
 #### 执行命令
 
-Rig 会话能否用 shell 由 `permissions.session.allow` 决定；命令仍受硬拒规则限制。升级前请删除 `rumi.config.json` 的 `permissions.shell`（或旧 `permissions.json` 的顶层 `shell`），否则该权限配置会被拒绝。仅在确实需要时，才在对应 `allow` 数组里加入 `"shell"`。
+Rig 会话能否用 shell 由 `permissions.session.allow` 决定；命令仍受硬拒规则限制。升级前请删除 `rumi.config.json` 的 `permissions.shell`，否则该权限配置会被拒绝。仅在确实需要时，才在对应 `allow` 数组里加入 `"shell"`。
 
 ### 3.3 `rumi.key` —— 三个密钥
 
@@ -740,7 +742,7 @@ Rumi agent 没找到回合后端：若没有 `llm.json`，确认 `RUMI_LLM_BIN` 
 | `rumi.config.json 的 X 节无效（…），X 节回落 …` | 这一节坏了，**别的节正常** | 按提示修这一节，别动别的节 |
 | `rumi.config.json 整份格式不对（第 N 行第 M 列）` | JSON 语法错 | 按行列改，通常是多了逗号 |
 | `X 节：rumi.config.json 与 X.json 同时存在，以 rumi.config.json 为准` | 新旧都在 | 想用旧的就删掉新文件里这一节 |
-| `已拒绝工具调用：permissions.json 读不了（…）` | 配置读不了 → 全拒 | 修文件；**缺文件反而不会这样**（缺＝全放行） |
+| `已拒绝工具调用：permissions 配置无效（…）` | permissions 节写错 → 全拒 | 修 `rumi.config.json` 的 permissions 节；**整节不写反而不会这样**（缺＝按 lane 默认） |
 | `allow 超过 64 条`／`单条规则超过 128 个字符` | 超上限 | 拆成更宽的 `*` 模式 |
 | `缺少 allow 数组` | 对象里没有 `allow` | 要么 `{"allow":[…]}`，要么裸数组 |
 | `shell 必须是对象，形如 {"commands": [...], "scripts": [...]}` | `shell` 写错类型 | 改回对象 |

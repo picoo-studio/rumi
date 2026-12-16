@@ -721,8 +721,8 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            data.join("permissions.json"),
-            r#"{"allow":["executor_action/worker/notify"]}"#,
+            data.join("rumi.config.json"),
+            r#"{"permissions":{"allow":["executor_action/worker/notify"]}}"#,
         )
         .unwrap();
         assert_eq!(

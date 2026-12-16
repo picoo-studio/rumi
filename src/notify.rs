@@ -55,7 +55,7 @@ impl Hook {
 
 fn config(data: &Path) -> Result<Config, String> {
     // 合并文件的 notify 节优先；没有这一节才读单独的 notify.json。
-    let legacy = crate::config::NOTIFY.1;
+    let legacy = crate::config::NOTIFY.1.expect("notify 保留 notify.json 回落");
     let (config, source): (Config, &str) = if let Some(value) =
         crate::config::section(data, crate::config::NOTIFY)
     {

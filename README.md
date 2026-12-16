@@ -65,13 +65,13 @@ Rumi 看重的不是「生成一次」，而是回看同一件事、逐条核对
 
 ## 权限模型
 
-工具白名单由 `rumi.config.json` 的 `permissions` 节控制：`session.allow`、`task.allow` 可各自覆盖共享 `allow`；没有这一节才读旧 `permissions.json`。两处都不配时，没有配置层白名单，工具仍受 lane 和硬拒规则限制。工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
+工具白名单由 `rumi.config.json` 的 `permissions` 节控制：`session.allow`、`task.allow` 可各自覆盖共享 `allow`。不配时，没有配置层白名单，工具仍受 lane 和硬拒规则限制。工具名 `rumi_*` 前缀避免与 rig 内置工具冲突。
 
 ## 数据目录
 
 默认 `~/.rumi/`：合并配置 `rumi.config.json` 装 `permissions`／`prefer_hub`／`notify`／`runtime` 四节（`src/config.rs:31-38`），口令与密钥在 `rumi.key`，另有 `mcp.json`（**刻意不并**，整份当字符串转发给 hub 与 llm 二进制，`src/config.rs:6`）、`hub.token`、`notes/`（笔记与长期规则）、`log/`（任务、聊天、轮次日志）。
 
-早期的 `notify.json`／`permissions.json` 已并入 `rumi.config.json`，旧文件只在缺对应节时兜底；`rumi config migrate` 一次性搬迁，旧文件改名 `.bak` 保留。每个目录能不能删、本机实测占多少，见 `docs/MAINTENANCE.md`。
+早期的 `prefer-hub.json`／`notify.json` 已并入 `rumi.config.json`，旧文件只在缺对应节时兜底；`rumi config migrate` 一次性搬迁，原文件备份后移除。`permissions.json` 概念已移除，权限只认 `rumi.config.json` 的 `permissions` 节。每个目录能不能删、本机实测占多少，见 `docs/MAINTENANCE.md`。
 
 ## 开发
 

@@ -2905,7 +2905,7 @@ fn with_local_tools(sid: &str, cwd: &Path, native_tools: bool, tools: Vec<Value>
         "sessionId": sid,
         "clientName": "rumi",
         "streaming": true,
-        // 每次工具调用都来问。放行名单是数据目录里的 permissions.json。
+        // 每次工具调用都来问。放行名单是 rumi.config.json 的 permissions 节。
         "requestPermission": true,
         "requestUserInput": false,
         "requestElicitation": false,
@@ -3865,7 +3865,6 @@ mod tests {
         ));
         std::fs::create_dir(&dir).unwrap();
         let config = dir.join(crate::config::CONFIG_FILE);
-        std::fs::write(dir.join(crate::security::perm::FILE_NAME), r#"["read"]"#).unwrap();
         std::fs::write(&config, r#"{"permissions":{"session":{"allow":["read"]}}}"#).unwrap();
 
         let mut opts = Opts::for_test();

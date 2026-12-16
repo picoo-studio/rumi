@@ -11,8 +11,9 @@
 //!
 //! 1. **逐节独立解析**：某节写错只影响这一节，其它节照旧生效。
 //! 2. **按需重读**：每次读都重新开文件，不在启动时缓存，改完下一轮就生效。
-//! 3. **新文件优先、旧文件保留**：新文件没有该节就回落旧文件；旧文件也没有用内建默认。
-//!    新旧都写了同一项时以新文件为准，并只提示一次「哪份在生效」。
+//! 3. **新文件优先、旧文件保留**：有旧文件映射的节，新文件没有该节就回落旧文件；
+//!    旧文件也没有用内建默认。新旧都写了同一项时以新文件为准，并只提示一次「哪份在生效」。
+//!    `permissions`／`tool_roots` 没有旧文件映射，只认 `rumi.config.json`。
 //!
 //! 密钥内容一律不外泄：报错只说键名与行列号，不带任何值。
 
@@ -22,7 +23,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::Deserialize;
 use serde_json::Value;
 
-/// 合并后的配置文件，与 `permissions.json` 等同级放在数据目录下。
+/// 合并后的配置文件，放在数据目录下。
 pub(crate) const CONFIG_FILE: &str = "rumi.config.json";
 /// 合并后的密钥文件；权限建议 `0600`。
 pub(crate) const KEY_FILE: &str = "rumi.key";
@@ -32,14 +33,14 @@ const HUB_TOKEN: (&str, &str) = ("hub_token", "hub.token");
 const GITHUB_TOKEN: (&str, &str) = ("github", "llm.token");
 pub(crate) const KEY_SOURCES: [(&str, &str); 3] = [LLM_KEY, HUB_TOKEN, GITHUB_TOKEN];
 
-pub(crate) const PERMISSIONS: (&str, &str) = ("permissions", "permissions.json");
-pub(crate) const PREFER_HUB: (&str, &str) = ("prefer_hub", "prefer-hub.json");
-pub(crate) const NOTIFY: (&str, &str) = ("notify", "notify.json");
-pub(crate) const RUNTIME: (&str, &str) = ("runtime", "llm.json");
-pub(crate) const TOOL_ROOTS: (&str, &str) = ("tool_roots", PERMISSIONS.1);
+pub(crate) const PERMISSIONS: (&str, Option<&str>) = ("permissions", None);
+pub(crate) const PREFER_HUB: (&str, Option<&str>) = ("prefer_hub", Some("prefer-hub.json"));
+pub(crate) const NOTIFY: (&str, Option<&str>) = ("notify", Some("notify.json"));
+pub(crate) const RUNTIME: (&str, Option<&str>) = ("runtime", Some("llm.json"));
+pub(crate) const TOOL_ROOTS: (&str, Option<&str>) = ("tool_roots", None);
 
 /// `rumi config show` 和 `migrate` 管理的顶层节；tool_roots 不作为独立节迁移。
-pub(crate) const SECTIONS: [(&str, &str); 4] = [PERMISSIONS, PREFER_HUB, NOTIFY, RUNTIME];
+pub(crate) const SECTIONS: [(&str, Option<&str>); 4] = [PERMISSIONS, PREFER_HUB, NOTIFY, RUNTIME];
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
@@ -90,9 +91,14 @@ fn warn_once(key: &str, message: &str) {
 
 /// 读 `{dir}/rumi.config.json` 里的一个节。
 ///
-/// 返回 `None` 表示「新文件里没有这一节」或「整份文件读不了／格式不对」，调用方按旧文件回落。
+/// 返回 `None` 表示「新文件里没有这一节」或「整份文件读不了／格式不对」，
+/// 有旧文件映射的节由调用方回落旧文件，没有映射的节用内建默认。
 /// 整份坏了也只回落，不会连带别的节失败。
-pub(crate) fn section(dir: &Path, (name, legacy): (&str, &str)) -> Option<Value> {
+pub(crate) fn section(dir: &Path, (name, legacy): (&str, Option<&str>)) -> Option<Value> {
+    let fallback = match legacy {
+        Some(legacy) => format!("回落 {legacy}"),
+        None => "该节不生效".to_string(),
+    };
     let path = config_path(dir);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -100,7 +106,7 @@ pub(crate) fn section(dir: &Path, (name, legacy): (&str, &str)) -> Option<Value>
         Err(error) => {
             warn_once(
                 &format!("read:{name}"),
-                &format!("{CONFIG_FILE} 读不了（{error}），{name} 节回落 {legacy}"),
+                &format!("{CONFIG_FILE} 读不了（{error}），{name} 节{fallback}"),
             );
             return None;
         }
@@ -111,7 +117,7 @@ pub(crate) fn section(dir: &Path, (name, legacy): (&str, &str)) -> Option<Value>
             warn_once(
                 &format!("parse:{name}"),
                 &format!(
-                    "{CONFIG_FILE} 整份格式不对（第 {} 行第 {} 列），{name} 节回落 {legacy}",
+                    "{CONFIG_FILE} 整份格式不对（第 {} 行第 {} 列），{name} 节{fallback}",
                     error.line(),
                     error.column()
                 ),
@@ -122,11 +128,13 @@ pub(crate) fn section(dir: &Path, (name, legacy): (&str, &str)) -> Option<Value>
     let Some(value) = doc.get(name).filter(|value| !value.is_null()) else {
         return None;
     };
-    if name != RUNTIME.0 && dir.join(legacy).exists() {
-        warn_once(
-            &format!("both:{name}"),
-            &format!("{name} 节：{CONFIG_FILE} 与 {legacy} 同时存在，以 {CONFIG_FILE} 为准"),
-        );
+    if name != RUNTIME.0 {
+        if let Some(legacy) = legacy.filter(|legacy| dir.join(legacy).exists()) {
+            warn_once(
+                &format!("both:{name}"),
+                &format!("{name} 节：{CONFIG_FILE} 与 {legacy} 同时存在，以 {CONFIG_FILE} 为准"),
+            );
+        }
     }
     Some(value.clone())
 }
@@ -201,7 +209,8 @@ pub(crate) fn runtime_with_legacy(dir: &Path, legacy_bytes: Option<&[u8]>) -> Op
     let legacy_bytes = match legacy_bytes {
         Some(bytes) => Some(bytes),
         None => {
-            read_legacy = std::fs::read(dir.join(RUNTIME.1)).ok();
+            read_legacy = std::fs::read(dir.join(RUNTIME.1.expect("runtime 保留 llm.json 回落")))
+                .ok();
             read_legacy.as_deref()
         }
     };
@@ -319,12 +328,12 @@ pub(crate) fn describe_sources(dir: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     for source @ (name, legacy) in SECTIONS {
         let from_new = section(dir, source).is_some();
-        let legacy_existed = dir.join(legacy).exists();
+        let legacy_existed = legacy.filter(|legacy| dir.join(legacy).exists());
         let source = match (from_new, legacy_existed) {
-            (true, true) => format!("{CONFIG_FILE}（{legacy} 也在，新文件优先）"),
-            (true, false) => CONFIG_FILE.to_string(),
-            (false, true) => legacy.to_string(),
-            (false, false) => "内建默认".to_string(),
+            (true, Some(legacy)) => format!("{CONFIG_FILE}（{legacy} 也在，新文件优先）"),
+            (true, None) => CONFIG_FILE.to_string(),
+            (false, Some(legacy)) => legacy.to_string(),
+            (false, None) => "内建默认".to_string(),
         };
         lines.push(format!("{name} 节：{source}"));
     }

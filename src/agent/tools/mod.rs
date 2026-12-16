@@ -4,8 +4,8 @@
 //! 时在这里执行，再由 无界面执行协议回
 //! `session.tools.handlePendingToolCall`。
 //!
-//! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
-//! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
+//! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（`rumi.config.json` 的 `permissions` 节）。
+//! 未配置时按 lane 默认策略放行。名单里没有的工具不进 `session.create`，也不执行。
 
 pub(crate) mod executor;
 pub(crate) mod task_read;

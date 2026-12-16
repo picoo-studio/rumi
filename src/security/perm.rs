@@ -1,15 +1,14 @@
 //! 工具权限。执行端每次要跑工具都会来问（`permission.request` /
 //! `permission.requested`），这里决定放行还是拒绝。
 //!
-//! 白名单优先读 `{data}/rumi.config.json` 的 `permissions` 节，没有这一节才读
-//! `{data}/permissions.json`。没有配置时会话使用安全默认名单，任务不加名单限制。
+//! 白名单只读 `{data}/rumi.config.json` 的 `permissions` 节。
+//! 没有配置时会话使用安全默认名单，任务不加名单限制。
 //! 有配置时使用对应 lane 的 `allow`，未覆盖时沿用共享 `allow`。无效配置拒绝授权。
 
 use std::path::Path;
 
 use serde_json::{json, Value};
 
-pub const FILE_NAME: &str = crate::config::PERMISSIONS.1;
 const TOOL_ROOTS_SECTION: &str = crate::config::TOOL_ROOTS.0;
 pub(crate) const TASK_ENV: &str = "RUMI_TASK_EXECUTION";
 
@@ -24,7 +23,6 @@ pub(crate) fn task_cli_denial(args: &[String]) -> Option<String> {
     command_denial(&tokens).map(|message| message.replace(" shell", "命令"))
 }
 
-const MAX_BYTES: u64 = 64 * 1024;
 const MAX_RULES: usize = 64;
 const MAX_RULE_CHARS: usize = 128;
 const MAX_STARS: usize = 8;
@@ -154,50 +152,37 @@ pub fn describe(policy: &Policy) -> String {
     match policy {
         Policy::AllowAll => "不限制工具名称；硬拒规则仍生效".into(),
         Policy::AllowList { patterns, .. } if patterns.is_empty() => {
-            "permissions.json 允许名单是空的，工具调用全部拒绝".into()
+            "permissions 允许名单是空的，工具调用全部拒绝".into()
         }
         Policy::AllowList { patterns } => {
             format!("工具允许名单：{}", patterns.join("、"))
         }
         Policy::Broken { message } => {
-            format!("permissions.json 无效，工具调用全部拒绝：{message}")
+            format!("permissions 配置无效，工具调用全部拒绝：{message}")
         }
     }
 }
 
-/// 合并配置优先，再读独立文件。缺省保留任务能力，会话使用安全默认名单。
+/// 只读合并配置的 permissions 节。缺省保留任务能力，会话使用安全默认名单。
 pub fn load(dir: Option<&Path>, lane: Lane) -> Policy {
     let Some(dir) = dir else {
         return default_for_lane(lane);
     };
-    // 合并文件里的 permissions 节优先；没有这一节才读单独的 permissions.json。
-    if let Some(value) = crate::config::section(dir, crate::config::PERMISSIONS) {
-        return section_policy(&value, lane);
+    match crate::config::section(dir, crate::config::PERMISSIONS) {
+        Some(value) => section_policy(&value, lane),
+        None => default_for_lane(lane),
     }
-    load_file(&dir.join(FILE_NAME), lane)
 }
 
-/// 读路径工具（read/search）的额外根目录配置。
-///
-/// 优先读合并配置里的 `tool_roots` 节；没有再看 `permissions.json` 顶层同名键。
+/// 读路径工具（read/search）的额外根目录配置，只读合并配置里的 `tool_roots` 节。
 /// 这个配置与 lane allow 判定解耦：写坏只忽略这项，不影响权限策略本身。
 pub fn coding_tool_extra_roots(dir: Option<&Path>) -> Vec<String> {
     let Some(dir) = dir else {
         return Vec::new();
     };
-    if let Some(value) = crate::config::section(dir, crate::config::TOOL_ROOTS) {
-        return parse_tool_roots_section(&value);
-    }
-    let Ok(text) = std::fs::read_to_string(dir.join(FILE_NAME)) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    let Some(value) = doc.as_object().and_then(|map| map.get(TOOL_ROOTS_SECTION)) else {
-        return Vec::new();
-    };
-    parse_tool_roots_value(value).unwrap_or_default()
+    crate::config::section(dir, crate::config::TOOL_ROOTS)
+        .map(|value| parse_tool_roots_section(&value))
+        .unwrap_or_default()
 }
 
 fn parse_tool_roots_section(value: &Value) -> Vec<String> {
@@ -230,8 +215,8 @@ fn parse_tool_roots_value(value: &Value) -> Result<Vec<String>, String> {
     Ok(roots)
 }
 
-/// 合并文件里的 `permissions` 节：形状与 `permissions.json` 一样，坏了的待遇也一样 ——
-/// 全部拒绝，避免写错配置变成全放行。报错带上节名，指明是哪一份写错了。
+/// 合并文件里的 `permissions` 节：写坏了全部拒绝，避免写错配置变成全放行。
+/// 报错带上节名，指明是哪一份写错了。
 fn section_policy(value: &Value, lane: Lane) -> Policy {
     match resolve_lane_policy(value, lane) {
         Policy::Broken { message } => Policy::Broken {
@@ -281,28 +266,6 @@ fn resolve_lane_policy(value: &Value, lane: Lane) -> Policy {
     parse_allow(allow)
 }
 
-fn load_file(path: &Path, lane: Lane) -> Policy {
-    match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_for_lane(lane),
-        Err(e) => Policy::Broken {
-            message: format!("打不开：{e}"),
-        },
-        Ok(meta) if meta.is_dir() => Policy::Broken {
-            message: "permissions.json 是目录".into(),
-        },
-        Ok(meta) if meta.len() > MAX_BYTES => Policy::Broken {
-            message: "文件超过 64 KiB".into(),
-        },
-        Ok(_) => match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_for_lane(lane),
-            Err(e) => Policy::Broken {
-                message: format!("打不开：{e}"),
-            },
-            Ok(text) => parse_config(&text),
-        },
-    }
-}
-
 /// 一次批准答复。`result` 原样回给执行端；`denial` 有字时房间和任务要报这句中文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
@@ -329,7 +292,7 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
         Policy::AllowList { .. } => {
             let seen = inspect(request);
             if seen.keys.is_empty() {
-                return Reply::deny("已拒绝未识别的工具调用：不在 permissions.json 允许名单里");
+                return Reply::deny("已拒绝未识别的工具调用：不在 permissions 允许名单里");
             }
             if seen.keys.iter().any(|key| policy.allow(key)) {
                 return Reply::allow();
@@ -719,35 +682,20 @@ impl Reply {
 }
 
 fn not_listed(label: &str) -> String {
-    format!("已拒绝 {label}：不在 permissions.json 允许名单里")
+    format!("已拒绝 {label}：不在 permissions 允许名单里")
 }
 
 fn empty_line(label: Option<&str>) -> String {
     format!(
-        "已拒绝 {}：permissions.json 允许名单是空的",
+        "已拒绝 {}：permissions 允许名单是空的",
         label.unwrap_or("工具调用")
     )
 }
 
 fn broken_line(detail: &str, label: Option<&str>) -> String {
     match label {
-        Some(label) => format!("已拒绝 {label}：permissions.json 读不了（{detail}）"),
-        None => format!("已拒绝工具调用：permissions.json 读不了（{detail}）"),
-    }
-}
-
-fn parse_config(text: &str) -> Policy {
-    let text = text.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
-        return Policy::Broken {
-            message: "文件是空的".into(),
-        };
-    }
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) => parse_value(&value),
-        Err(_) => Policy::Broken {
-            message: "不是合法的 JSON".into(),
-        },
+        Some(label) => format!("已拒绝 {label}：permissions 配置无效（{detail}）"),
+        None => format!("已拒绝工具调用：permissions 配置无效（{detail}）"),
     }
 }
 
@@ -1031,6 +979,10 @@ mod tests {
         assert!(session.allow("read") && session.allow("rumi_task"));
         assert!(!session.allow("edit") && !session.allow("shell") && !session.allow("rumi_note"));
         assert_eq!(load(Some(&empty), Lane::Task), Policy::AllowAll);
+        // 独立的 permissions.json 已不再是配置来源，写了也不生效。
+        std::fs::write(empty.join("permissions.json"), r#"{"allow":["shell"]}"#).unwrap();
+        assert!(!load(Some(&empty), Lane::Session).allow("shell"));
+        assert_eq!(load(Some(&empty), Lane::Task), Policy::AllowAll);
         std::fs::write(
             dir.join("rumi.config.json"),
             r#"{"permissions":{"allow":"不是数组"}}"#,
@@ -1048,7 +1000,7 @@ mod tests {
     fn lane_permissions_override_shared_rules_without_granting_missing_lanes() {
         let dir = temp_dir("lanes");
         let path = dir.join(crate::config::CONFIG_FILE);
-        std::fs::write(dir.join(FILE_NAME), r#"["shell"]"#).unwrap();
+        std::fs::write(&path, r#"{"permissions":{"allow":["shell"]}}"#).unwrap();
         let read = |lane| load(Some(&dir), lane);
         for lane in [Lane::Session, Lane::Task] {
             assert!(read(lane).allow("shell"));
@@ -1091,15 +1043,15 @@ mod tests {
     }
 
     #[test]
-    fn coding_tool_roots_reads_config_section_or_permissions_file() {
+    fn coding_tool_roots_reads_config_section_only() {
         let dir = temp_dir("tool-roots");
+        // 独立 permissions.json 里的 tool_roots 不再生效。
         std::fs::write(
-            dir.join(FILE_NAME),
+            dir.join("permissions.json"),
             r#"{"allow":["read"],"tool_roots":["~/Desktop","../shared"]}"#,
         )
         .unwrap();
-        let from_file = coding_tool_extra_roots(Some(&dir));
-        assert_eq!(from_file, vec!["~/Desktop", "../shared"]);
+        assert!(coding_tool_extra_roots(Some(&dir)).is_empty());
 
         std::fs::write(
             dir.join(crate::config::CONFIG_FILE),
@@ -1287,8 +1239,8 @@ mod tests {
     fn obsolete_shell_config_fails_closed_with_migration_guidance() {
         let dir = temp_dir("obsolete-shell");
         std::fs::write(
-            dir.join(FILE_NAME),
-            r#"{"allow":["shell"],"shell":{"commands":["git status"]}}"#,
+            dir.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"allow":["shell"],"shell":{"commands":["git status"]}}}"#,
         )
         .unwrap();
         let check = || {

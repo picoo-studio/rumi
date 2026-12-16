@@ -370,7 +370,9 @@ impl Default for ChatConfig {
 }
 
 pub(crate) fn config_from(data: &Path) -> Result<Option<ChatConfig>, String> {
-    let bytes = match std::fs::read(data.join(crate::config::RUNTIME.1)) {
+    let bytes = match std::fs::read(
+        data.join(crate::config::RUNTIME.1.expect("runtime 保留 llm.json 回落")),
+    ) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("llm.json 读不了：{error}")),
@@ -980,7 +982,7 @@ mod tests {
         std::fs::create_dir(&data).unwrap();
         assert!(config_from(&data).unwrap().is_none());
         std::fs::write(
-            data.join(crate::config::RUNTIME.1),
+            data.join(crate::config::RUNTIME.1.unwrap()),
             r#"{"model":"first","card_goal_max_chars":800,"shell_timeout_secs":42}"#,
         )
         .unwrap();
@@ -995,7 +997,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            data.join(crate::config::RUNTIME.1),
+            data.join(crate::config::RUNTIME.1.unwrap()),
             r#"{"model":"second","card_goal_max_chars":700,"shell_timeout_secs":43}"#,
         )
         .unwrap();

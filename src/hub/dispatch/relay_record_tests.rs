@@ -95,8 +95,12 @@ esac
             .to_string(),
     )
     .unwrap();
-    let permissions = hub.data.join("permissions.json");
-    std::fs::write(&permissions, r#"{"allow":["executor_action/bridge/send"]}"#).unwrap();
+    let permissions = hub.data.join("rumi.config.json");
+    std::fs::write(
+        &permissions,
+        r#"{"permissions":{"allow":["executor_action/bridge/send"]}}"#,
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = hub.data.join("test.key");
     std::fs::write(&key, "mock-key").unwrap();
@@ -336,8 +340,8 @@ async fn verify_room_mention_model_preflight(model_url: Option<&str>, rig: bool,
     )
     .unwrap();
     std::fs::write(
-        hub.data.join("permissions.json"),
-        r#"{"allow":["mcp/reviewer/list_sessions"]}"#,
+        hub.data.join("rumi.config.json"),
+        r#"{"permissions":{"allow":["mcp/reviewer/list_sessions"]}}"#,
     )
     .unwrap();
     if let Some(model_url) = model_url {
@@ -669,7 +673,7 @@ async fn verify_room_mention_transport(rig: bool) {
         super::super::load_mcp_configs(&hub.data)["smc"].raw(),
         mcp_config
     );
-    std::fs::write(hub.data.join("permissions.json"), r#"{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}"#).unwrap();
+    std::fs::write(hub.data.join("rumi.config.json"), r#"{"permissions":{"allow":["mcp/reviewer/list_sessions","mcp/reviewer/write_session","mcp/reviewer/*","mcp/other/list_sessions"]}}"#).unwrap();
     assert!(matches!(
         hub.presence(), ServerMsg::Presence { agents, .. }
             if agents.contains(&"other".to_string())

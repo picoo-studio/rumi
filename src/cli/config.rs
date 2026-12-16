@@ -1,8 +1,9 @@
 //! `rumi config`：rumi 自有配置与密钥的落点查询，以及一次性迁移。
 //!
-//! 迁移只搬 rumi 自己的东西：三个独立配置文件整份搬进 `rumi.config.json`，
+//! 迁移只搬 rumi 自己的东西：`prefer-hub.json`／`notify.json` 整份搬进 `rumi.config.json`，
 //! `llm.json` 里 rumi 自身的参数搬进同一文件的 `runtime` 节（连接参数留在原地），
 //! `llm.key`／`hub.token`／`llm.token` 的值复制进 `rumi.key`。
+//! `permissions` 节只认 `rumi.config.json`，没有旧文件迁移。
 //!
 //! 修改前在 `log/backups/config-migrate/` 按批备份原始文件，保留原文件名；
 //! `llm.key`／`hub.token`／`llm.token` 原地不动（外部消费者与 `--token-file` 仍在读）。
@@ -25,15 +26,19 @@ const USAGE: &str = "rumi config —— rumi 自有配置与密钥
       打印四个节（permissions／prefer_hub／notify／runtime）与三个密钥
       （llm／hub_token／github）各自由哪份文件在生效。
   rumi config migrate [--data DIR] [--force]
-      把 permissions.json／prefer-hub.json／notify.json 并进 rumi.config.json，
+      把 prefer-hub.json／notify.json 并进 rumi.config.json，
       llm.json 里 rumi 自身的参数并进同一文件的 runtime 节（连接参数留在 llm.json），
       llm.key／hub.token／llm.token 复制进 rumi.key（0600）。
       修改前在 log/backups/config-migrate/ 按批备份原始文件；密钥旧文件原地不动。
       两个新文件已存在时拒绝覆盖，确认要重写再加 --force。";
 
-/// 迁移时整份搬走的文件（runtime 节由 llm.json 单独处理）。
+/// 迁移时整份搬走的文件（runtime 节由 llm.json 单独处理；permissions 没有旧文件）。
 fn moved_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SECTIONS.iter().copied().filter(|source| *source != RUNTIME)
+    SECTIONS
+        .iter()
+        .copied()
+        .filter(|source| *source != RUNTIME)
+        .filter_map(|(section, legacy)| legacy.map(|legacy| (section, legacy)))
 }
 
 pub(crate) fn entry(args: &[String]) -> i32 {
@@ -133,6 +138,7 @@ fn migrate(data: &Path, force: bool) -> Result<Vec<String>, String> {
     }
     // llm.json：只摘 rumi 自身的字段，LLM 连接参数留在原地。
     let (runtime_section, llm_file) = RUNTIME;
+    let llm_file = llm_file.expect("runtime 保留 llm.json 回落");
     let llm_path = data.join(llm_file);
     let mut runtime = Map::new();
     let mut stripped: Option<Value> = None;
@@ -312,8 +318,6 @@ mod tests {
     #[test]
     fn migrate_moves_config_and_keeps_llm_connection() {
         let dir = temp_dir("full");
-        let permissions_original = r#"{"allow":["read","shell"]}"#;
-        std::fs::write(dir.join("permissions.json"), permissions_original).expect("写 permissions");
         std::fs::write(dir.join("prefer-hub.json"), r#"{"host":"hub.example"}"#).unwrap();
         std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).expect("写 notify");
         let llm_original = r#"{"url":"http://gw","model":"m","card_goal_max_chars":6000,"turn_log_active_max_bytes":10}"#;
@@ -329,18 +333,12 @@ mod tests {
             serde_json::from_slice(&std::fs::read(config_path(&dir)).expect("读新配置"))
                 .expect("新配置是 JSON");
         assert_eq!(config["runtime"]["card_goal_max_chars"], 6000);
-        assert!(config["permissions"]["allow"].is_array());
         assert!(config["notify"]["hooks"].is_array());
         let hub = crate::client::device::load_preferred_hub(&dir).unwrap();
         assert_eq!(hub.host.as_deref(), Some("hub.example"));
         assert!(!dir.join("prefer-hub.json").exists());
         let batch = backup_dir(&dir);
-        assert_eq!(
-            std::fs::read_to_string(batch.join("permissions.json")).unwrap(),
-            permissions_original
-        );
-        assert!(!dir.join("permissions.json.bak").exists());
-        assert!(!dir.join("permissions.json").exists());
+        assert!(!dir.join("notify.json").exists());
 
         let llm: Value = serde_json::from_slice(&std::fs::read(dir.join("llm.json")).expect("读"))
             .expect("llm.json 是 JSON");
@@ -380,7 +378,7 @@ mod tests {
         let dir = temp_dir("force");
         std::fs::write(config_path(&dir), r#"{"old":true}"#).unwrap();
         std::fs::write(key_path(&dir), r#"{"llm":"old"}"#).unwrap();
-        std::fs::write(dir.join("permissions.json"), r#"{"allow":["read"]}"#).unwrap();
+        std::fs::write(dir.join("notify.json"), r#"{"hooks":[]}"#).unwrap();
         std::fs::write(dir.join("llm.key"), "new").unwrap();
         migrate(&dir, true).unwrap();
         let batch = backup_dir(&dir);
@@ -410,12 +408,12 @@ mod tests {
     #[test]
     fn migration_keeps_originals_when_backup_is_unavailable() {
         let dir = temp_dir("blocked");
-        let old = dir.join("permissions.json");
-        std::fs::write(&old, r#"{"allow":[]}"#).unwrap();
+        let old = dir.join("notify.json");
+        std::fs::write(&old, r#"{"hooks":[]}"#).unwrap();
         std::fs::create_dir(dir.join("log")).unwrap();
         std::fs::write(dir.join("log/backups"), "occupied").unwrap();
         assert!(migrate(&dir, false).unwrap_err().contains("备份失败"));
-        assert_eq!(std::fs::read_to_string(old).unwrap(), r#"{"allow":[]}"#);
+        assert_eq!(std::fs::read_to_string(old).unwrap(), r#"{"hooks":[]}"#);
         assert!(!config_path(&dir).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }

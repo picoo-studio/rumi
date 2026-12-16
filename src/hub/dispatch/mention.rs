@@ -773,8 +773,8 @@ esac
         )
         .unwrap();
         std::fs::write(
-            dir.join("permissions.json"),
-            r#"{"allow":["executor_action/bridge/send"]}"#,
+            dir.join("rumi.config.json"),
+            r#"{"permissions":{"allow":["executor_action/bridge/send"]}}"#,
         )
         .unwrap();
         let code = sample["commit_request"]["confirmation_id"]

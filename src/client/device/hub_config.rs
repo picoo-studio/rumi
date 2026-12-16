@@ -158,7 +158,7 @@ pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
         })?;
         (label, hub)
     } else {
-        let path = data.join(PREFER_HUB.1);
+        let path = data.join(PREFER_HUB.1.expect("prefer_hub 保留 prefer-hub.json 回落"));
         let label = path.display().to_string();
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -236,7 +236,7 @@ pub(crate) fn save_preferred_hub(
     token: &str,
 ) -> Result<(), String> {
     std::fs::create_dir_all(data).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    let path = data.join(PREFER_HUB.1);
+    let path = data.join(PREFER_HUB.1.expect("prefer_hub 保留 prefer-hub.json 回落"));
     let mut hub: PreferredHub = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} 现在不是合法 JSON（{e}），不覆盖", path.display()))?,
