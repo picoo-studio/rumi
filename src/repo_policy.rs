@@ -404,6 +404,59 @@ fn registered_worktree_output_from(
     output.starts_with(&record.path).then_some(output)
 }
 
+/// 交付坐标读侧的两类失败：坐标写法不对（已回落到登记根但根不可用），
+/// 与路径写法正确但产物缺失。调用方据此给出可区分的报错文案。
+#[derive(Debug)]
+pub(crate) enum WorktreeOutputError {
+    FallbackRootUnavailable { root: Option<PathBuf> },
+    MissingOutput,
+}
+
+/// 坐标写法校验（不是自然语言意图推断）：只有不含空白、不含「仓库」「分支」
+/// 这类描述词的相对路径才按精确路径校验；绝对路径、含空格或中文描述的写法
+/// 视为非路径坐标，读侧回落到登记 worktree 根，交付物按整棵树算。
+fn worktree_reference_is_path(reference: &str) -> bool {
+    !reference.is_empty()
+        && !Path::new(reference).is_absolute()
+        && !reference.chars().any(char::is_whitespace)
+        && !reference.contains("仓库")
+        && !reference.contains("分支")
+}
+
+fn expected_worktree_root(cwd: &Path, exe_dir: Option<&Path>, task: &str) -> Option<PathBuf> {
+    let resolved = repo_root_with_fallback(cwd, exe_dir).ok()?;
+    let common = common_dir(&resolved).ok()?;
+    task_worktree_path(common.parent()?, task).ok()
+}
+
+/// 读侧容错入口：纯相对路径与 "." 保持 registered_worktree_output 的精确校验
+/// （写对了但产物不存在仍报 MissingOutput）；非路径写法回落到登记根。
+pub(crate) fn registered_worktree_output_lenient(
+    cwd: &Path,
+    data: &Path,
+    task: &str,
+    reference: &str,
+) -> Result<PathBuf, WorktreeOutputError> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if worktree_reference_is_path(reference) {
+        return registered_worktree_output_from(
+            cwd,
+            exe_dir.as_deref(),
+            data,
+            task,
+            Path::new(reference),
+        )
+        .ok_or(WorktreeOutputError::MissingOutput);
+    }
+    registered_worktree_output_from(cwd, exe_dir.as_deref(), data, task, Path::new(".")).ok_or_else(
+        || WorktreeOutputError::FallbackRootUnavailable {
+            root: expected_worktree_root(cwd, exe_dir.as_deref(), task),
+        },
+    )
+}
+
 #[cfg(test)]
 mod repo_root_tests {
     use super::*;
@@ -514,6 +567,38 @@ mod output_tests {
         {
             std::os::unix::fs::symlink(repo.join("output.txt"), tree.join("outside.txt")).unwrap();
             assert_eq!(locate(&data, "card-1", "outside.txt"), None);
+        }
+        // 读侧容错：非路径写法回落到登记根；纯相对路径写对了但产物缺失仍精确报错。
+        let lenient = |card: &str, reference: &str| {
+            registered_worktree_output_lenient(&repo, &data, card, reference)
+        };
+        assert_eq!(lenient("card-1", ".").unwrap(), tree.clone());
+        assert_eq!(
+            lenient("card-1", "output.txt").unwrap(),
+            tree.join("output.txt")
+        );
+        assert_eq!(
+            lenient("card-1", "rumi 仓库 main 分支").unwrap(),
+            tree.clone()
+        );
+        assert_eq!(
+            lenient("card-1", &repo.join("output.txt").display().to_string()).unwrap(),
+            tree
+        );
+        assert!(matches!(
+            lenient("card-1", "missing.txt"),
+            Err(WorktreeOutputError::MissingOutput)
+        ));
+        assert!(matches!(
+            lenient("card-1", "../output.txt"),
+            Err(WorktreeOutputError::MissingOutput)
+        ));
+        let expected_root = task_worktree_path(&repo.canonicalize().unwrap(), "card-2").unwrap();
+        match lenient("card-2", "rumi 仓库 main 分支") {
+            Err(WorktreeOutputError::FallbackRootUnavailable { root }) => {
+                assert_eq!(root, Some(expected_root));
+            }
+            other => panic!("未登记卡应报回落根不可用：{other:?}"),
         }
         std::fs::remove_dir_all(root).unwrap();
     }

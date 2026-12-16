@@ -527,7 +527,10 @@ async fn run_git_zero_match_checks(
     results
 }
 
-fn local_review_output(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
+fn local_review_output(
+    data: &Path,
+    record: &crate::ledger::task::TaskRecord,
+) -> Result<PathBuf, String> {
     local_review_output_from(&crate::agent::llm::cwd(), data, record)
 }
 
@@ -562,25 +565,63 @@ fn ledger_review_targets(
 const MISSING_REVIEW_OUTPUT: &str =
     "Hub 找不到本地交付物，请核对交付位置，或补交可独立回读的产物坐标；不必重跑。";
 
+/// 两类读侧失败给可区分的文案：坐标写法不对要列出回落后的登记根；
+/// 路径写法正确但产物缺失则明说缺失，不引导去改坐标写法。
+fn review_output_error(error: crate::repo_policy::WorktreeOutputError) -> String {
+    use crate::repo_policy::WorktreeOutputError;
+    match error {
+        WorktreeOutputError::MissingOutput => format!(
+            "Hub 找不到本地交付物：交付路径写法正确，但产物缺失或越出本卡 worktree；\
+             请核对交付位置，或补交可独立回读的产物坐标；不必重跑。"
+        ),
+        WorktreeOutputError::FallbackRootUnavailable { root } => {
+            let root = root
+                .map(|root| format!(" {}", root.display()))
+                .unwrap_or_else(|| "（未能定位登记根）".into());
+            format!(
+                "Hub 找不到本地交付物：交付坐标不是可用路径写法，已回落到本卡登记 worktree 根{root}，\
+                 但该根当前不可读；请核对 worktree 登记是否仍在，或补交可独立回读的产物坐标；不必重跑。"
+            )
+        }
+    }
+}
+
 fn local_review_output_from(
     cwd: &Path,
     data: &Path,
     record: &crate::ledger::task::TaskRecord,
-) -> Option<PathBuf> {
-    let reference = &record.dispatch_spec.as_ref()?.output.reference;
+) -> Result<PathBuf, String> {
+    let reference = &record
+        .dispatch_spec
+        .as_ref()
+        .ok_or(MISSING_REVIEW_OUTPUT)?
+        .output
+        .reference;
     if reference.trim().is_empty() {
-        return None;
+        return Err(MISSING_REVIEW_OUTPUT.into());
     }
-    let path = Path::new(reference);
-    let output = if let Some(relative) = reference.strip_prefix("worktree:") {
-        crate::repo_policy::registered_worktree_output(cwd, data, &record.id, Path::new(relative))?
-    } else if path.is_relative() {
-        crate::repo_policy::registered_worktree_output(cwd, data, &record.id, path)?
-    } else {
-        path.canonicalize().ok()?
+    let lenient = || {
+        crate::repo_policy::registered_worktree_output_lenient(cwd, data, &record.id, reference)
+            .map_err(review_output_error)
     };
-    let meta = output.metadata().ok()?;
-    (meta.is_file() || meta.is_dir()).then_some(output)
+    let output = if let Some(relative) = reference.strip_prefix("worktree:") {
+        crate::repo_policy::registered_worktree_output_lenient(cwd, data, &record.id, relative)
+            .map_err(review_output_error)?
+    } else if Path::new(reference).is_absolute() {
+        // 绝对路径产物真实存在时仍按原坐标读；不存在则视为不可用写法，回落到登记根。
+        match Path::new(reference).canonicalize() {
+            Ok(path) => path,
+            Err(_) => lenient()?,
+        }
+    } else {
+        lenient()?
+    };
+    let meta = output.metadata().map_err(|_| MISSING_REVIEW_OUTPUT)?;
+    if meta.is_file() || meta.is_dir() {
+        Ok(output)
+    } else {
+        Err(MISSING_REVIEW_OUTPUT.into())
+    }
 }
 
 /// 诊断→修复等交接：把 dispatch.input.reference 指向的本地产物正文带进任务上下文，
@@ -1060,14 +1101,17 @@ impl Inner {
                     });
                     return;
                 }
-                let Some(output) = local_review_output(&data, &record) else {
-                    let _ = event_tx.send(LocalJobEvent::Prog {
-                        job_id: id,
-                        phase: Phase::Error,
-                        text: MISSING_REVIEW_OUTPUT.into(),
-                        gateway_diag: None,
-                    });
-                    return;
+                let output = match local_review_output(&data, &record) {
+                    Ok(output) => output,
+                    Err(reason) => {
+                        let _ = event_tx.send(LocalJobEvent::Prog {
+                            job_id: id,
+                            phase: Phase::Error,
+                            text: reason,
+                            gateway_diag: None,
+                        });
+                        return;
+                    }
                 };
                 let mut checks = readable_receipt_checks(&record);
                 let worktree = review_worktree(&data, &record);
@@ -4079,8 +4123,8 @@ impl Inner {
         {
             return Err("内联交付没有本地文件；请独立核对当前回执或绑定会话后补验。".into());
         }
-        if local_review_output(&self.data, record).is_none() {
-            return Err(MISSING_REVIEW_OUTPUT.into());
+        if let Err(reason) = local_review_output(&self.data, record) {
+            return Err(reason);
         }
         let policy = perm::load(Some(&self.data), Lane::Session);
         if !policy.allow("read") && !policy.allow("search") {
@@ -4545,7 +4589,7 @@ impl Inner {
                     return Err(reason.clone());
                 }
             }
-            let output = local_review_output(&self.data, &record);
+            let output = local_review_output(&self.data, &record).ok();
             let worktree = review_worktree(&self.data, &record);
             let mut results = review_results(
                 &record,
@@ -5409,10 +5453,46 @@ mod tests {
         assert_eq!(git_zero_match_checks(&record).len(), 2);
         assert_eq!(
             local_review_output_from(&repo, &data, &record),
-            Some(worktree.join("report.md"))
+            Ok(worktree.join("report.md"))
         );
+        // 非路径写法（描述、绝对路径不存在）回落到登记根，交付物按整棵树算。
+        for reference in [
+            "rumi 仓库 main 分支".to_string(),
+            "worktree:rumi 仓库 main 分支".to_string(),
+            repo.join("absent.md").display().to_string(),
+        ] {
+            record.dispatch_spec.as_mut().unwrap().output.reference = reference.clone();
+            assert_eq!(
+                local_review_output_from(&repo, &data, &record),
+                Ok(worktree.clone()),
+                "{reference}"
+            );
+        }
+        // 绝对路径产物真实存在时仍按原坐标精确读。
+        record.dispatch_spec.as_mut().unwrap().output.reference =
+            repo.join("report.md").display().to_string();
+        assert_eq!(
+            local_review_output_from(&repo, &data, &record),
+            Ok(repo.join("report.md").canonicalize().unwrap())
+        );
+        // 相对路径写法正确但产物缺失：报错明说缺失，与「坐标写法不对」区分。
+        record.dispatch_spec.as_mut().unwrap().output.reference = "missing.txt".into();
+        let missing = local_review_output_from(&repo, &data, &record).unwrap_err();
+        assert!(missing.contains("产物缺失"), "{missing}");
+        assert!(!missing.contains("回落"), "{missing}");
+        // 坐标写法不对且登记根不可用：报错列出回落后的根路径。
         record.id = "different-card".into();
-        assert_eq!(local_review_output_from(&repo, &data, &record), None);
+        record.dispatch_spec.as_mut().unwrap().output.reference = "rumi 仓库 main 分支".into();
+        let fallback = local_review_output_from(&repo, &data, &record).unwrap_err();
+        assert!(fallback.contains("坐标不是可用路径写法"), "{fallback}");
+        assert!(fallback.contains("回落"), "{fallback}");
+        let expected_root = worktree.parent().unwrap().join("different-card");
+        assert!(
+            fallback.contains(&expected_root.display().to_string()),
+            "{fallback}"
+        );
+        record.dispatch_spec.as_mut().unwrap().output.reference = "worktree:report.md".into();
+        assert!(local_review_output_from(&repo, &data, &record).is_err());
     }
 
     #[test]
