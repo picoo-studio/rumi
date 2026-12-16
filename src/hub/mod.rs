@@ -279,7 +279,6 @@ pub async fn start_hub(
         crate::ledger::enable_with_history(&state.data, Some(replay));
         scheduler::retire_offline_confirmations(&state.data, &state.jobs)?;
         state.settle_answered_confirmations();
-        crate::ledger::task::reconcile(&state.data)?;
         state.reconcile_running_task_liveness(None, now_ms());
         state.run_data_prune(now_ms() as i64);
     }

@@ -203,58 +203,6 @@ pub(crate) fn query_ids(data: &Path, ids: &HashSet<&str>) -> Vec<JobRecord> {
     rows
 }
 
-/// 单卡投影需要的行：与任务自身及其 job 互相连通的祖先/派生行。
-/// 热路径走缓存；冷读只看归档，不为一张卡读全部任务快照。
-pub(crate) fn related_rows(data: &Path, record: &super::task::TaskRecord) -> Vec<JobRecord> {
-    if let Some(rows) = super::cache::read_rows(data, |rows| {
-        select_related(rows.values(), record)
-    }) {
-        return rows;
-    }
-    let rows: Vec<JobRecord> = archive_events_for(data, None)
-        .into_iter()
-        .map(|(id, events)| fold_archive_row(&id, events))
-        .collect();
-    select_related(rows.iter(), record)
-}
-
-fn select_related<'a>(
-    rows: impl Iterator<Item = &'a JobRecord>,
-    record: &super::task::TaskRecord,
-) -> Vec<JobRecord> {
-    let rows: Vec<&JobRecord> = rows.collect();
-    let by_id: HashMap<&str, &JobRecord> =
-        rows.iter().map(|row| (row.id.as_str(), *row)).collect();
-    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-    for row in &rows {
-        if !row.parent.is_empty() {
-            children.entry(row.parent.as_str()).or_default().push(row.id.as_str());
-        }
-    }
-    let mut keep: HashSet<String> = HashSet::new();
-    let mut queue: Vec<String> = record.jobs.clone();
-    queue.push(record.id.clone());
-    while let Some(id) = queue.pop() {
-        if !keep.insert(id.clone()) {
-            continue;
-        }
-        if let Some(row) = by_id.get(id.as_str()) {
-            if !row.parent.is_empty() {
-                queue.push(row.parent.clone());
-            }
-        }
-        if let Some(kids) = children.get(id.as_str()) {
-            for kid in kids {
-                queue.push((*kid).to_owned());
-            }
-        }
-    }
-    rows.into_iter()
-        .filter(|row| keep.contains(&row.id))
-        .cloned()
-        .collect()
-}
-
 pub(crate) fn job_results(data: &Path, ids: &HashSet<&str>) -> HashMap<String, String> {
     if ids.is_empty() {
         return HashMap::new();

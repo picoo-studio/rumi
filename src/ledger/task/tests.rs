@@ -417,9 +417,10 @@ mod verify_without_steps_tests {
         assert_eq!(after.acceptance_result.len(), 2);
         assert!(after.acceptance_result.iter().all(|item| item.step == 0));
         assert_eq!(after.status, TaskStatus::Done);
+        // 读侧统一读快照：已收口的卡即便旧链是 failed，投影仍是 done。
         assert_eq!(
-            crate::ledger::control::effective("failed", "旧执行失败", Some(&after)),
-            "done"
+            crate::ledger::task::projected(&dir, &after.id).unwrap().status,
+            TaskStatus::Done
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

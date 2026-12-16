@@ -167,6 +167,80 @@ fn source_of(ev: &JobEvent) -> SourceKind {
     }
 }
 
+/// 写侧投影归一：把本次 job phase 与卡上控制字段合并成落盘状态。
+/// 读侧统一读快照、不再重算；这里只在 on_job 落盘前用一次，是投影的写侧本体。
+fn written_status(phase: &str, result: &str, rec: &TaskRecord) -> String {
+    let completed = completion_error(rec).is_none();
+    if rec.status == TaskStatus::Done && completed && !ledger::is_unfinished_task_phase(phase) {
+        return "done".into();
+    }
+    let verified = completed
+        && (rec.status == TaskStatus::Done
+            || rec.acceptance.iter().any(|check| !check.trim().is_empty()));
+    if (phase == "cleared" || (phase == "error" && result == rumi_core::protocol::STOPPED))
+        && verified
+    {
+        return "done".into();
+    }
+    if rec.status == TaskStatus::Cancelled {
+        return "cancelled".into();
+    }
+    if rec.status == TaskStatus::NotExecuted {
+        return "not_executed".into();
+    }
+    if rec.awaiting_receipt_review() {
+        return "blocked".into();
+    }
+    if rec.needs_orchestrator {
+        return "blocked".into();
+    }
+    if rec.status == TaskStatus::Paused {
+        return "paused".into();
+    }
+    if ledger::control::pending_confirmation(rec).is_some() {
+        return "blocked".into();
+    }
+    if matches!(phase, "cleared" | "blocked")
+        || (matches!(phase, "done" | "accepted") && !completed)
+    {
+        return if !rec.pending.is_empty() {
+            "queued"
+        } else if verified {
+            "done"
+        } else {
+            "paused"
+        }
+        .into();
+    }
+    match rec.status {
+        TaskStatus::Blocked if phase.is_empty() => {
+            return if verified {
+                "done"
+            } else if !rec.pending.is_empty() {
+                "queued"
+            } else {
+                "paused"
+            }
+            .into();
+        }
+        TaskStatus::Queued
+            if !rec.pending.is_empty() || matches!(phase, "" | "blocked" | "planned") =>
+        {
+            return "queued".into();
+        }
+        TaskStatus::Done if matches!(phase, "" | "blocked" | "planned") => {
+            return "done".into();
+        }
+        TaskStatus::Planned if phase.is_empty() => return "planned".into(),
+        _ => {}
+    }
+    match (phase, result) {
+        ("error", rumi_core::protocol::STOPPED) => "cancelled".into(),
+        ("cleared" | "blocked" | "continue" | "handoff", _) => "paused".into(),
+        _ => phase.to_string(),
+    }
+}
+
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
 pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     on_job_with_acceptance(data, ev, None, |_| {})
@@ -480,7 +554,7 @@ pub(crate) fn on_job_with_acceptance(
         rec.pending.clear();
     }
     if !confirmation_review {
-        let status = ledger::control::effective(ev.phase, ev.result, Some(&rec));
+        let status = written_status(ev.phase, ev.result, &rec);
         if let Some(status) = TaskStatus::from_phase(&status, ev.result) {
             rec.status = status;
         }
