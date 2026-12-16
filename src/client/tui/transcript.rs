@@ -2087,7 +2087,7 @@ fn readable_line(line: String) -> String {
     }
 }
 
-/// 加载行去掉转圈；「正在思考：」后的摘录取出其中的动作原句，显示成「正在…」并随摘录更新；只去掉轮次和工具英文名。
+/// 加载行去掉转圈；「正在思考：」后的摘录用词性标注只留动词或动宾，显示成「正在…」并随摘录更新；只去掉轮次和工具英文名。
 fn quiet_progress(current: &str) -> String {
     let text = current.trim();
     if text.is_empty() {
@@ -2134,35 +2134,104 @@ fn quiet_progress(current: &str) -> String {
     with_zhengzai(text)
 }
 
-/// 思考摘录按标点收成第一句，保留摘录原句，前面加「正在」；英文原句照留，不翻译。
-/// 不按词表判断、截取或替换摘录。摘录变了，这句也跟着变。
-fn thinking_action(excerpt: &str) -> String {
-    let raw = excerpt.trim();
-    // 只留第一句；文件名里的点（projection.rs）不算句末。
-    let mut end = raw.len();
-    for (i, c) in raw.char_indices() {
-        if matches!(c, '。' | '！' | '？' | ';' | '；') {
-            end = i;
-            break;
-        }
-        if matches!(c, '.' | '!' | '?') {
-            let rest = &raw[i + c.len_utf8()..];
-            if rest.is_empty() || rest.starts_with(' ') {
-                end = i;
-                break;
+/// 摘录里的一个词，以及两个词性标注库给出的角色。
+struct PosWord {
+    text: String,
+    verb: bool,
+    noun: bool,
+    /// 动词和宾语之间可以跳过的词：限定词、形容词、介词、副词、助词、数词、标点等。
+    skippable: bool,
+    latin: bool,
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// 中文用 jieba-rs 的词性标注，英文用 english-pos-tagger。按汉字与非汉字把摘录分成几段，各段交给对应的库，
+/// 再按原文顺序合起来。标点只当作可跳过的词，不拿来断句。
+fn pos_words(excerpt: &str) -> Vec<PosWord> {
+    static JIEBA: std::sync::OnceLock<jieba_rs::Jieba> = std::sync::OnceLock::new();
+    static ENGLISH: std::sync::OnceLock<english_pos_tagger::Tagger> = std::sync::OnceLock::new();
+    let mut out = Vec::new();
+    let mut rest = excerpt;
+    while !rest.is_empty() {
+        let cjk = rest.chars().next().is_some_and(is_cjk_char);
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| is_cjk_char(*c) != cjk)
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        if cjk {
+            let jieba = JIEBA.get_or_init(jieba_rs::Jieba::new);
+            for t in jieba.tag(run, true) {
+                let tag = t.tag;
+                out.push(PosWord {
+                    text: t.word.to_string(),
+                    verb: tag.starts_with('v'),
+                    noun: tag.starts_with('n') || tag == "vn",
+                    skippable: tag.starts_with(|c| matches!(c, 'u' | 'd' | 'p' | 'a' | 'm' | 'w' | 'y' | 'k'))
+                        || t.word.chars().all(|c| !c.is_alphanumeric()),
+                    latin: false,
+                });
+            }
+        } else if run.chars().any(|c| c.is_ascii_alphabetic()) {
+            let english = ENGLISH.get_or_init(english_pos_tagger::Tagger::new);
+            for t in english.tag_sentence(run) {
+                let pos = t.pos.as_deref().unwrap_or("");
+                out.push(PosWord {
+                    verb: pos.starts_with("VB"),
+                    noun: matches!(pos, "NN" | "NNS" | "NNP" | "NNPS"),
+                    skippable: matches!(
+                        pos,
+                        "DT" | "PDT" | "PRP$" | "JJ" | "JJR" | "JJS" | "IN" | "TO" | "RB" | "RP" | "POS" | "CD"
+                    ) || t.value.chars().all(|c| !c.is_alphanumeric()),
+                    latin: t.value.chars().any(|c| c.is_ascii_alphanumeric()),
+                    text: t.value,
+                });
             }
         }
     }
-    let phrase = raw[..end]
-        .trim()
-        .trim_end_matches([',', '，', ':', '：'])
-        .trim();
-    let phrase = if phrase.is_empty() {
-        raw.trim_end_matches(['.', '。']).trim()
-    } else {
-        phrase
-    };
-    with_zhengzai(phrase)
+    out
+}
+
+/// 思考摘录里用词性标注库找动词或动宾：「正在」后面只留第一个带动词宾语的动词加它的宾语；
+/// 没有宾语时留最后一个动词；整段摘录都参与，不按标点断句。找不到动词才显示「正在思考中」。
+/// 摘录变了，这个动词或动宾也跟着变。
+fn thinking_action(excerpt: &str) -> String {
+    let words = pos_words(excerpt.trim());
+    let mut fallback: Option<usize> = None;
+    for (i, w) in words.iter().enumerate() {
+        if !w.verb {
+            continue;
+        }
+        fallback = Some(i);
+        // 动词之后跳过限定词、介词等，找宾语名词；中途遇到另一个动词就说明这个动词没有宾语。
+        let mut j = i + 1;
+        while j < words.len() && !words[j].noun && !words[j].verb && words[j].skippable {
+            j += 1;
+        }
+        if j < words.len() && words[j].noun {
+            let mut phrase = w.text.clone();
+            let mut prev_latin = w.latin;
+            let mut k = j;
+            let mut taken = 0;
+            while k < words.len() && words[k].noun && taken < 2 {
+                phrase.push_str(if prev_latin || words[k].latin { " " } else { "" });
+                phrase.push_str(&words[k].text);
+                prev_latin = words[k].latin;
+                taken += 1;
+                k += 1;
+            }
+            return with_zhengzai(&phrase);
+        }
+    }
+    match fallback {
+        Some(i) => with_zhengzai(&words[i].text),
+        None => "正在思考中".into(),
+    }
 }
 
 /// 前面加「正在」；英文开头的原文前留一个空格，形成中英混搭。
