@@ -104,6 +104,7 @@ pub(super) fn checked_manifest(data: &Path, id: &str) -> Result<Manifest, String
 
 pub(crate) fn read(data: &Path, id: &str) -> Result<Value, String> {
     let entry = checked_manifest(data, id)?;
+    let version = entry.version.clone();
     let runtime = if let Some(process) = entry.process.clone() {
         Runtime::Process { process }
     } else if let Some(command) = entry.command.clone() {
@@ -130,7 +131,7 @@ pub(crate) fn read(data: &Path, id: &str) -> Result<Value, String> {
     } else {
         Runtime::External
     };
-    Ok(json!({"identity":Identity::from(entry),"runtime":runtime}))
+    Ok(json!({"identity":Identity::from(entry),"runtime":runtime,"version":version}))
 }
 
 pub(crate) fn restore(data: &Path, id: &str) -> Result<Identity, String> {

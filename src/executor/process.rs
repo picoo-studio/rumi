@@ -107,53 +107,62 @@ impl Process {
     }
 
     pub(crate) async fn run(&self, directory: &Path, args: &[String]) -> Result<String, String> {
-        let mut command = tokio::process::Command::new(&self.program);
-        command
-            .args(args)
-            .current_dir(directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env(crate::security::perm::TASK_ENV, "1")
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("启动进程失败：{error}"))?;
-        let _group = ProcessGroup(child.id());
-        let mut stdout = child
-            .stdout
-            .take()
-            .expect("piped process stdout")
-            .take(MAX_OUTPUT + 1);
-        tokio::time::timeout(TIMEOUT, async {
-            let mut output = Vec::new();
-            stdout
-                .read_to_end(&mut output)
-                .await
-                .map_err(|error| format!("读取进程回执失败：{error}"))?;
-            if output.len() as u64 > MAX_OUTPUT {
-                return Err("进程回执超过 64 KiB".into());
-            }
-            let status = child
-                .wait()
-                .await
-                .map_err(|error| format!("等待进程失败：{error}"))?;
-            if !status.success() {
-                return Err(format!(
-                    "进程退出失败（{status}）；如有外部副作用，先核对再重试"
-                ));
-            }
-            let text = String::from_utf8(output).map_err(|_| "进程回执不是 UTF-8")?;
-            if text.trim().is_empty() {
-                return Err("进程退出成功但没有回执".into());
-            }
-            Ok(text.trim().to_owned())
-        })
-        .await
-        .map_err(|_| "进程超时；如有外部副作用，先核对再重试")?
+        run_command(&self.program, directory, args).await
     }
+}
+
+/// 以 argv 原样运行程序并收集回执；不经 shell，超时或失败直接报错。
+pub(crate) async fn run_command(
+    program: &Path,
+    directory: &Path,
+    args: &[String],
+) -> Result<String, String> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env(crate::security::perm::TASK_ENV, "1")
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("启动进程失败：{error}"))?;
+    let _group = ProcessGroup(child.id());
+    let mut stdout = child
+        .stdout
+        .take()
+        .expect("piped process stdout")
+        .take(MAX_OUTPUT + 1);
+    tokio::time::timeout(TIMEOUT, async {
+        let mut output = Vec::new();
+        stdout
+            .read_to_end(&mut output)
+            .await
+            .map_err(|error| format!("读取进程回执失败：{error}"))?;
+        if output.len() as u64 > MAX_OUTPUT {
+            return Err("进程回执超过 64 KiB".into());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("等待进程失败：{error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "进程退出失败（{status}）；如有外部副作用，先核对再重试"
+            ));
+        }
+        let text = String::from_utf8(output).map_err(|_| "进程回执不是 UTF-8")?;
+        if text.trim().is_empty() {
+            return Err("进程退出成功但没有回执".into());
+        }
+        Ok(text.trim().to_owned())
+    })
+    .await
+    .map_err(|_| "进程超时；如有外部副作用，先核对再重试")?
 }
 
 fn expand_arg(template: &str, args: &[&str]) -> Result<(String, usize), String> {

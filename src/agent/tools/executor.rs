@@ -30,6 +30,7 @@ struct Args {
     description: Option<String>,
     process: Option<Process>,
     runtime: Option<Runtime>,
+    version: Option<Vec<String>>,
     path: Option<String>,
     #[serde(default)]
     include_archived: bool,
@@ -54,6 +55,7 @@ impl Tool for Executor {
                 "rules_scope":{"type":"string"},
                 "display_name":{"type":"string"},
                 "description":{"type":"string"},
+                "version":{"type":"array","items":{"type":"string"},"description":"update：version 探活命令 argv，如 [\"/usr/local/bin/copilot\",\"--version\"]；传 [] 清除"},
                 "include_archived":{"type":"boolean"}
             }
         })
@@ -96,8 +98,9 @@ pub(crate) const SESSION_USAGE: &str =
 pub(crate) const HEADLESS_HELP: &str = r#"rumi executor configure <ID> '{"kind":"headless","command":["<程序>","--stdio"],"inherit_mcp":false}'
 rumi executor config <ID>
 rumi executor test <ID>
+rumi executor {"action":"update","id":"<ID>","version":["<程序>","--version"]}
 
-command 可填程序名或绝对路径（兼容旧启动参数），也可填 [程序, 参数...]（按 argv 原样传递，不经 shell，默认不注入 MCP）。程序仍须兼容 headless JSON-RPC。test 仅检查命令文件，不启动程序或验证协议。"#;
+command 可填程序名或绝对路径（兼容旧启动参数），也可填 [程序, 参数...]（按 argv 原样传递，不经 shell，默认不注入 MCP）。程序仍须兼容 headless JSON-RPC。version 是任何后端都可登记的探活命令 argv，test 优先执行它并回传输出；传 [] 清除。未登记 version 时 test 仅检查命令文件，不启动程序或验证协议。"#;
 
 pub(crate) fn session_args(input: &str) -> Result<Value, String> {
     let input = input.trim();
@@ -174,6 +177,9 @@ fn execute(
     if args.path.is_some() && args.action != "files" {
         return Err("path 只用于 files".into());
     }
+    if args.version.is_some() && args.action != "update" {
+        return Err("version 只用于 update".into());
+    }
     let id = args.id.as_deref().unwrap_or_default();
     let manage = || {
         if owner && policy.allow(CONFIGURE) {
@@ -188,7 +194,7 @@ fn execute(
              - `rumi executor list`：查看已登记的执行器\n\
              - `rumi executor config ID`：查看当前运行配置\n\
              - `rumi executor configure ID '<runtime JSON>'`：修改运行配置\n\
-             - `rumi executor test ID`：执行已登记的探测，或检查配置\n\n\
+             - `rumi executor test ID`：执行已登记的 version/probe 探活，或检查配置\n\n\
              其他操作：`{SESSION_USAGE}`\n\n```text\n{HEADLESS_HELP}\n```"
         ))),
         "list" => {
@@ -219,6 +225,7 @@ fn execute(
                 || args.rules_scope.is_some()
                 || args.display_name.is_some()
                 || args.description.is_some()
+                || args.version.is_some()
             {
                 return Err("create 只登记身份和运行方式；用 update 设置职责和显示信息".into());
             }
@@ -249,6 +256,7 @@ fn execute(
                     rules_scope: args.rules_scope,
                     display_name: args.display_name,
                     description: args.description,
+                    version: args.version,
                 })
             };
             Ok(json!(executor::change_identity(data, id, change)?))
@@ -332,6 +340,27 @@ mod tests {
             assert!(execute(&data, &policy, &args, true).is_err());
         }
         assert_eq!(execute(&data, &policy, &config, true).unwrap(), changed);
+        let version = json!(["/bin/echo", "1.0"]);
+        execute(
+            &data,
+            &policy,
+            &json!({"action":"update","id":"draft","version":version}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            execute(&data, &policy, &config, true).unwrap()["version"],
+            version
+        );
+        let reconfigured = execute(&data, &policy, &args, true).unwrap();
+        assert_eq!(reconfigured["version"], version);
+        assert!(execute(
+            &data,
+            &policy,
+            &json!({"action":"configure","id":"draft","runtime":{"kind":"turn"},"version":version}),
+            true
+        )
+        .is_err());
         assert!(!response.to_string().contains("fixture-private"));
         let stored: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(stored["private_setting"], "fixture-private");

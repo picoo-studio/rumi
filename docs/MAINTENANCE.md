@@ -85,7 +85,7 @@ Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便
 
 管理员用 `rumi executor --help` 查看本机维护命令；配置运行方式需 `rumi_executor` 和 `rumi_executor/configure`，该授权不授予模型。切换前先清空在途任务；配置改动只影响之后启动的任务。`configure` 保留原身份、职责和归档状态，切换时清除旧后端字段；仅更换 Python 适配器时可省略 `env_files` 保留路径映射。不要把凭据放进命令参数。
 
-`executor test` 只有在 `check: probe` 且 `executed: true` 时才真正执行了管理员登记的 `process.probe`。headless/Python/本机回合只检查运行配置，不证明进程已启动、已登录或协议可用；headless 的 `transport_argv` 显示显式数组或旧格式的传输参数。外部执行端另查在线席位。旧 `process` 任务只接受已登记的操作名，参数按 argv 传递，不经 shell；需要理解自然语言的任务使用外部 Python 适配器或已有执行端。任务文本写成「操作名 参数…」时按空白切分为位置参数，替换 `operations` 模板里的 `{0}`、`{1}`；模板没有占位符却带参数、或用到的槽位多于实参，都直接拒绝，不做模糊匹配。模板里写 `{@}` 表示吃掉该位置之后的全部参数，用于 `["{@}"]` 这类整条指令透传，一个模板最多一处。参数中不允许出现 `--yes`：process 通道不能自行确认，确认由 Rumi 完成。
+`executor test` 优先执行清单顶层可选的 `version` argv（如 `["/usr/local/bin/copilot","--version"]`），任何后端都可登记，真正运行程序并回传 `check: version`、`executed: true` 与程序输出，作为探活依据；用 `executor {"action":"update","id":"<ID>","version":[...]}` 登记，传 `[]` 清除，`configure` 切换后端时保留。未登记 version 时，只有在 `check: probe` 且 `executed: true` 时才真正执行了管理员登记的 `process.probe`。headless/Python/本机回合只检查运行配置，不证明进程已启动、已登录或协议可用；headless 的 `transport_argv` 显示显式数组或旧格式的传输参数。外部执行端另查在线席位。旧 `process` 任务只接受已登记的操作名，参数按 argv 传递，不经 shell；需要理解自然语言的任务使用外部 Python 适配器或已有执行端。任务文本写成「操作名 参数…」时按空白切分为位置参数，替换 `operations` 模板里的 `{0}`、`{1}`；模板没有占位符却带参数、或用到的槽位多于实参，都直接拒绝，不做模糊匹配。模板里写 `{@}` 表示吃掉该位置之后的全部参数，用于 `["{@}"]` 这类整条指令透传，一个模板最多一处。参数中不允许出现 `--yes`：process 通道不能自行确认，确认由 Rumi 完成。
 
 Hub 和 runner 的服务日志新写入 `log/service/`。节点配额首选 `runtime/config/execution-nodes.json`，未找到时仍读取旧根层文件。
 

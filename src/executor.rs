@@ -63,6 +63,9 @@ struct Manifest {
     inherit_mcp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     process: Option<Process>,
+    /// 探活命令 argv（[程序, 参数...]），任何后端都可用；test 优先执行它。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<Vec<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     actions: BTreeMap<String, ExecutorAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,6 +154,8 @@ pub(crate) struct Revision {
     pub(crate) rules_scope: Option<String>,
     pub(crate) display_name: Option<String>,
     pub(crate) description: Option<String>,
+    /// Some([]) 清除已登记的 version 探活命令。
+    pub(crate) version: Option<Vec<String>>,
 }
 
 pub(crate) enum Change {
@@ -308,6 +313,14 @@ pub(crate) fn change_identity(data: &Path, id: &str, change: Change) -> Result<I
                 }
                 entry.rules_scope = value;
             }
+            if let Some(argv) = revision.version {
+                entry.version = if argv.is_empty() {
+                    None
+                } else {
+                    validate_version(&entry.id, &argv)?;
+                    Some(argv)
+                };
+            }
             revision.duty
         }
     };
@@ -385,6 +398,18 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
             "执行器 {id} 已归档；可用 executor restore {id} 恢复后再测试"
         ));
     }
+    if let Some(argv) = &entry.version {
+        validate_version(id, argv)?;
+        let (bin, args) = argv.split_first().expect("version argv 已校验非空");
+        let program = resolve_program(Path::new(bin)).ok_or_else(|| {
+            format!("执行器 {id} 的 version 命令不可用：`{bin}` 不存在或不可执行")
+        })?;
+        let result = process::run_command(&program, &directory(data, id), args).await?;
+        return Ok(serde_json::json!({
+            "id":id,"check":"version","executed":true,"result":result,
+            "note":"仅执行已登记的 version 探活，未执行派单操作"
+        }));
+    }
     if let Some((dir, process)) = local_process(data, id)? {
         let result = process.probe(&dir).await?;
         return Ok(serde_json::json!({
@@ -395,15 +420,7 @@ pub(crate) async fn test_runtime(data: &Path, id: &str) -> Result<Value, String>
     if entry.local {
         if let Some(command) = &entry.command {
             let (bin, args) = command.parts(id)?;
-            let found = if bin.is_absolute() {
-                crate::process_util::is_executable_file(bin)
-            } else {
-                std::env::var_os("PATH").is_some_and(|path| {
-                    std::env::split_paths(&path)
-                        .any(|dir| crate::process_util::is_executable_file(&dir.join(bin)))
-                })
-            };
-            if !found {
+            if resolve_program(bin).is_none() {
                 return Err(format!(
                     "执行器 {id} 的 headless 命令不可用：`{}` 不存在或不可执行；请检查 Hub 运行账户的 PATH 或配置绝对路径",
                     bin.display()
@@ -700,6 +717,31 @@ fn validate_command(name: &str, bin: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_version(name: &str, argv: &[String]) -> Result<(), String> {
+    let (bin, args) = argv
+        .split_first()
+        .ok_or_else(|| format!("执行器 {name} 的 version 须为 [程序, 参数...]"))?;
+    if argv.len() > 32
+        || args
+            .iter()
+            .any(|arg| arg.len() > 2048 || arg.contains('\0'))
+    {
+        return Err(format!("执行器 {name} 的 version 参数过长或含 NUL"));
+    }
+    validate_command(name, Path::new(bin))
+}
+
+fn resolve_program(bin: &Path) -> Option<PathBuf> {
+    if bin.is_absolute() {
+        return crate::process_util::is_executable_file(bin).then(|| bin.to_path_buf());
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(bin))
+            .find(|path| crate::process_util::is_executable_file(path))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,6 +839,7 @@ mod tests {
                 rules_scope: Some("connected".into()),
                 display_name: None,
                 description: None,
+                version: None,
             }),
         )
         .unwrap();
@@ -844,6 +887,7 @@ mod tests {
                 rules_scope: Some("after".into()),
                 display_name: None,
                 description: None,
+                version: None,
             }),
         )
         .unwrap();
@@ -865,6 +909,86 @@ mod tests {
         assert!(!is_registered_active(&data, id));
         assert!(list_active_names(&data).is_empty());
         assert_eq!(execution_command(&data, id).unwrap(), None);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_runs_for_any_backend_and_update_clears_it() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-version-probe-{}", rumi_core::protocol::nid()));
+        for (id, mut manifest) in [
+            (
+                "headless-worker",
+                json!({"id":"headless-worker","local":true,"command":"missing-worker-binary"}),
+            ),
+            ("turn-worker", json!({"id":"turn-worker","local":true})),
+            (
+                "external-worker",
+                json!({"id":"external-worker","adapter":"adapter.py"}),
+            ),
+        ] {
+            manifest["version"] = json!(["/bin/echo", "worker 1.2.3"]);
+            let dir = directory(&data, id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("executor.json"), manifest.to_string()).unwrap();
+            let probe = test_runtime(&data, id).await.unwrap();
+            assert_eq!(probe["check"], "version", "{id}");
+            assert_eq!(probe["executed"], true, "{id}");
+            assert_eq!(probe["result"], "worker 1.2.3", "{id}");
+        }
+        let id = "turn-worker";
+        change_identity(
+            &data,
+            id,
+            Change::Update(Revision {
+                duty: None,
+                rules_scope: None,
+                display_name: None,
+                description: None,
+                version: Some(vec!["/bin/echo".into(), "2.0".into()]),
+            }),
+        )
+        .unwrap();
+        assert_eq!(test_runtime(&data, id).await.unwrap()["result"], "2.0");
+        for invalid in [
+            vec!["/bin/echo".into(), "bad\0arg".to_owned()],
+            vec!["bad name".into()],
+            vec!["relative/path".into()],
+        ] {
+            assert!(change_identity(
+                &data,
+                id,
+                Change::Update(Revision {
+                    duty: None,
+                    rules_scope: None,
+                    display_name: None,
+                    description: None,
+                    version: Some(invalid),
+                }),
+            )
+            .is_err());
+        }
+        change_identity(
+            &data,
+            id,
+            Change::Update(Revision {
+                duty: None,
+                rules_scope: None,
+                display_name: None,
+                description: None,
+                version: Some(vec![]),
+            }),
+        )
+        .unwrap();
+        let stored: Value = serde_json::from_str(
+            &fs::read_to_string(directory(&data, id).join("executor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(stored.get("version").is_none());
+        let probe = test_runtime(&data, id).await.unwrap();
+        assert_eq!(probe["check"], "configuration");
+        assert_eq!(probe["executed"], false);
         fs::remove_dir_all(&data).unwrap();
     }
 
