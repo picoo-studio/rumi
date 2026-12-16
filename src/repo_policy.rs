@@ -128,7 +128,7 @@ fn repo_root_with_fallback(cwd: &Path, exe_dir: Option<&Path>) -> Result<PathBuf
         .filter(|root| !root.is_empty())
     {
         eprintln!(
-            "worktree 准备：cwd {} 不在 Git 工作树，回落可执行文件所在仓库 {root}",
+            "cwd {} 不在 Git 工作树，回落可执行文件所在仓库 {root}",
             cwd.display()
         );
         return Ok(PathBuf::from(root));
@@ -359,6 +359,19 @@ pub(crate) fn registered_worktree_output(
     task: &str,
     relative: &Path,
 ) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    registered_worktree_output_from(cwd, exe_dir.as_deref(), data, task, relative)
+}
+
+fn registered_worktree_output_from(
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+    data: &Path,
+    task: &str,
+    relative: &Path,
+) -> Option<PathBuf> {
     use std::path::Component;
     if relative != Path::new(".")
         && (relative.as_os_str().is_empty()
@@ -368,7 +381,9 @@ pub(crate) fn registered_worktree_output(
     {
         return None;
     }
-    let common = common_dir(cwd).ok()?;
+    // 读侧与写侧 prepare_local_task_worktree 用同一套回落：cwd 不在仓库时认可执行文件所在仓库。
+    let resolved = repo_root_with_fallback(cwd, exe_dir).ok()?;
+    let common = common_dir(&resolved).ok()?;
     let repo = common.parent()?;
     let expected = task_worktree_path(repo, task).ok()?;
     let record: ManagedWorktree = serde_json::from_slice(
@@ -484,6 +499,17 @@ mod output_tests {
         assert_eq!(locate(&data, "card-2", "output.txt"), None);
         assert_eq!(locate(&repo, "card-1", "output.txt"), None);
         assert_eq!(locate(&data, "card-1", "../output.txt"), None);
+        // cwd 不在任何仓库时，与写侧一样回落到可执行文件所在仓库。
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        assert_eq!(
+            registered_worktree_output_from(&outside, Some(&repo), &data, "card-1", Path::new(".")),
+            Some(tree.clone())
+        );
+        assert_eq!(
+            registered_worktree_output_from(&outside, None, &data, "card-1", Path::new(".")),
+            None
+        );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(repo.join("output.txt"), tree.join("outside.txt")).unwrap();

@@ -2333,6 +2333,37 @@ fn cron_rejects_partial_machine_names() {
 }
 
 #[test]
+fn cron_put_requires_machine_and_lists_local_names() {
+    let mut inner = scratch_inner("cron-machine-required");
+    inner.machine.push("test-machine".into());
+    let missing = json!({"name":"无机器名","schedule":{"expr":"@every 2h"}});
+    let error = inner.cron_put("smc", &missing.to_string()).unwrap_err();
+    assert!(error.contains("machine"), "{error}");
+    assert!(error.contains("test-machine"), "{error}");
+    let named = json!({"name":"有机器名","schedule":{"expr":"@every 2h"},"machine":"test-machine"});
+    inner.cron_put("smc", &named.to_string()).unwrap();
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
+fn cron_machine_names_cover_short_hostname() {
+    // 设备身份（client/device.rs）用 hostname -s；hub 认领 cron 的机器名必须包含它，
+    // 否则全名带 .local 等后缀时精确比对永远不中。
+    let Ok(out) = std::process::Command::new("hostname").arg("-s").output() else {
+        return;
+    };
+    let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || short.is_empty() {
+        return;
+    }
+    let names = crate::hub::cron::machine_names();
+    assert!(
+        crate::hub::cron::machine_ok(&names, &short),
+        "本机短名 {short} 不在 {names:?}"
+    );
+}
+
+#[test]
 fn cron_tool_local_gates_writes_by_owner_and_merges_patch() {
     use crate::agent::tools::cron::CronToolRequest;
     use crate::integrations::cron;
@@ -2343,7 +2374,7 @@ fn cron_tool_local_gates_writes_by_owner_and_merges_patch() {
     let log = inner.data.join("log");
 
     // 新建：省略 from 时创建人记为工作区主人。
-    let fresh = json!({"name":"对话新建","schedule":{"expr":"@every 2h"}});
+    let fresh = json!({"name":"对话新建","schedule":{"expr":"@every 2h"},"machine":"test-machine"});
     let receipt = inner
         .cron_tool_local(CronToolRequest::Put {
             def: serde_json::to_string(&fresh).unwrap(),

@@ -8,7 +8,8 @@
 //! 失败不重试，连续失败到 `on_fail.pause_after` 次自动暂停；用户手动终止不计入。
 //!
 //! 机器归属：`machine` 与本机机器名精确比对（忽略首尾空白和大小写），本机机器名取
-//! 环境变量 `RUMI_MACHINE`、macOS 电脑名（`scutil --get ComputerName`）、`hostname`。
+//! 环境变量 `RUMI_MACHINE`、macOS 电脑名（`scutil --get ComputerName`）、`hostname`
+//! 及其短名 `hostname -s`（设备身份用的就是短名）。
 //! `machine` 为空或本机名都取不到时不执行。
 
 use std::sync::Weak;
@@ -32,6 +33,7 @@ pub(super) fn machine_names() -> Vec<String> {
     for (cmd, args) in [
         ("scutil", &["--get", "ComputerName"][..]),
         ("hostname", &[][..]),
+        ("hostname", &["-s"][..]),
     ] {
         if let Ok(o) = std::process::Command::new(cmd).args(args).output() {
             if o.status.success() {
@@ -674,6 +676,12 @@ impl Inner {
         cron_expr::tz_offset(&def.tz)?;
         if def.name.trim().is_empty() {
             return Err("定时任务缺少名称".into());
+        }
+        if def.machine.trim().is_empty() {
+            return Err(format!(
+                "定时任务缺少执行机器名（machine），空机器名任何机器都不执行；本机机器名：{}",
+                self.machine.join("、")
+            ));
         }
         if let Some(watch) = &def.watch {
             progress::validate(watch)?;
