@@ -79,7 +79,7 @@ Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便
 
 把这段字段合并进现有清单，不替换 `process`。房间点名时，Hub 把 `usage` 交给模型理解意图；`rumi_executor` 的 `list` / `get` 也返回它（最多 1,000 字）。它不是指令，不注册操作、不改写 argv、不授予权限。不要写凭据、命令参数或私有数据。
 
-会话 MCP 只从 Hub 本机的 `mcp.json` 加载。若旧配置只存在设备上传的 `mcp-configs.json`，请由 Hub 管理者核对并把需要的服务器登记到 Hub 的 `mcp.json`，再精确授予 `permissions.session.allow`。不会自动把设备上的命令、环境变量或凭据搬到 Hub。任务执行位置和任务侧 MCP 配置不变。
+会话 MCP 只从 Hub 本机的 `mcp.json` 加载。若旧配置只存在设备上传的 `mcp-configs.json`，请由 Hub 管理者核对并把需要的服务器登记到 Hub 的 `mcp.json`，再在 `permissions.session.allow` 授予 `mcp/<名称>/<tool>` 精确项或 `mcp/<名称>/**` 整组通配。不会自动把设备上的命令、环境变量或凭据搬到 Hub。任务执行位置和任务侧 MCP 配置不变。
 
 ### 任务运行方式
 

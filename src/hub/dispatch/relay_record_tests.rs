@@ -702,9 +702,9 @@ async fn verify_room_mention_transport(rig: bool) {
             .iter()
             .map(|tool| tool.name().as_str())
             .collect::<Vec<_>>(),
-        ["mcp_other_list_sessions", "mcp_reviewer_list_sessions", "mcp_reviewer_write_session"]
+        ["mcp_other_list_sessions", "mcp_reviewer_list_sessions", "mcp_reviewer_write_session", "mcp_reviewer_other_read"]
     );
-    for (tool, expected) in loaded.tools.iter().zip(["other", "reviewer", "reviewer"]) {
+    for (tool, expected) in loaded.tools.iter().zip(["other", "reviewer", "reviewer", "reviewer"]) {
         let output = tool.run(json!({"page": 1})).await.unwrap();
         assert!(output
             .as_text()
@@ -858,6 +858,8 @@ async fn verify_room_mention_transport(rig: bool) {
                     {"name":"list_sessions","description":"按页查询评审会话",
                      "input_schema":{"type":"object","properties":{"page":{"type":"integer"}}}},
                     {"name":"write_session","description":"写评审会话",
+                     "input_schema":{"type":"object"}},
+                    {"name":"other_read","description":"另一个只读工具",
                      "input_schema":{"type":"object"}}
                 ])
             } else {

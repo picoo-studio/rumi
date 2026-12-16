@@ -93,17 +93,28 @@ impl Policy {
         patterns.iter().any(|pattern| normalize(pattern) == key)
     }
 
+    /// 会话 MCP 的服务器门：服务器名必须被字面点名，工具段可以是 `*` 通配
+    /// （`mcp/aide/**`、`mcp/aide/read_*`）。`mcp`、`mcp/*` 这类没点名服务器的条目不开门。
     pub(crate) fn explicitly_allows_mcp_server(&self, server: &str) -> bool {
         let Self::AllowList { patterns } = self else {
             return false;
         };
         let namespace = normalize(&format!("mcp/{server}/"));
         patterns.iter().any(|pattern| {
-            !pattern.contains('*')
-                && normalize(pattern)
-                    .strip_prefix(&namespace)
-                    .is_some_and(|tool| !tool.is_empty() && !tool.contains('/'))
+            normalize(pattern)
+                .strip_prefix(&namespace)
+                .is_some_and(|tool| !tool.is_empty() && !tool.contains('/'))
         })
+    }
+
+    /// 会话 MCP 的工具透出：服务器先过 [`Self::explicitly_allows_mcp_server`]，
+    /// 再按 `mcp/<服务器>/<工具>` 匹配 allow 名单，`*` 通配与精确条目都可用。
+    pub(crate) fn allows_mcp_tool(&self, server: &str, tool: &str) -> bool {
+        let Self::AllowList { patterns } = self else {
+            return false;
+        };
+        self.explicitly_allows_mcp_server(server)
+            && listed(patterns, &format!("mcp/{server}/{tool}"))
     }
 
     pub(crate) fn may_allow_mcp_server(&self, server: &str) -> bool {
@@ -1040,6 +1051,57 @@ mod tests {
         assert!(session.allow("mcp/office/read_doc"));
         assert!(!session.allow("mcp/office/write_doc"));
         assert!(!default_for_lane(Lane::Session).may_allow_mcp_server("office"));
+    }
+
+    #[test]
+    fn session_mcp_allow_accepts_server_wildcards_and_keeps_exact_entries() {
+        let session = resolve_lane_policy(
+            &json!({"session":{"allow":[
+                "mcp/aide/**",
+                "mcp/copilot/**",
+                "mcp/chrome-script/active_tab",
+                "mcp/dws/**",
+            ]}}),
+            Lane::Session,
+        );
+        for server in ["aide", "copilot", "chrome-script", "dws"] {
+            assert!(session.explicitly_allows_mcp_server(server), "{server}");
+            assert!(session.may_allow_mcp_server(server), "{server}");
+        }
+        assert!(session.allows_mcp_tool("aide", "list_sessions"));
+        assert!(session.allows_mcp_tool("copilot", "ask"));
+        assert!(session.allows_mcp_tool("dws", "send_message"));
+        assert!(session.allows_mcp_tool("chrome-script", "active_tab"));
+        assert!(!session.allows_mcp_tool("chrome-script", "evaluate"));
+        assert!(!session.explicitly_allows_mcp_server("mind"));
+        assert!(!session.allows_mcp_tool("mind", "search_knowledge"));
+        // 透出与执行期判定共用同一份名单。
+        assert!(session.allow("mcp/aide/list_sessions"));
+        assert!(!session.allow("mcp/chrome-script/evaluate"));
+    }
+
+    #[test]
+    fn session_mcp_wildcards_still_require_a_named_server() {
+        for entry in ["mcp", "mcp/*", "mcp/**", "mcp/*/read_doc"] {
+            let session =
+                resolve_lane_policy(&json!({"session":{"allow":[entry]}}), Lane::Session);
+            assert!(!session.explicitly_allows_mcp_server("aide"), "{entry}");
+            assert!(!session.allows_mcp_tool("aide", "read_doc"), "{entry}");
+        }
+        let session = resolve_lane_policy(
+            &json!({"session":{"allow":[" mcp/AIDE/read_* "]}}),
+            Lane::Session,
+        );
+        assert!(session.explicitly_allows_mcp_server("aide"));
+        assert!(session.allows_mcp_tool("aide", "read_doc"));
+        assert!(!session.allows_mcp_tool("aide", "write_doc"));
+        assert!(!session.allows_mcp_tool("other", "read_doc"));
+        assert!(!default_for_lane(Lane::Session).allows_mcp_tool("aide", "read_doc"));
+        assert!(!Policy::AllowAll.allows_mcp_tool("aide", "read_doc"));
+        assert!(!Policy::Broken {
+            message: "写坏了".into()
+        }
+        .allows_mcp_tool("aide", "read_doc"));
     }
 
     #[test]

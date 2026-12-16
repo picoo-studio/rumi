@@ -353,7 +353,7 @@ fn select_mention_tools(
 }
 
 fn session_tool_allowed(policy: &Policy, server: &str, tool: &Tool) -> bool {
-    policy.explicitly_allows(&format!("mcp/{server}/{}", tool.name))
+    policy.allows_mcp_tool(server, tool.name.as_ref())
 }
 
 fn timeout_from_ms(ms: Option<u64>, default: Duration, field: &str) -> Result<Duration, String> {
@@ -1018,6 +1018,85 @@ mod tests {
         assert_eq!(
             next.call("allowed", Map::new()).await.err().as_deref(),
             Some("所选工具不在目标执行器已授权的会话清单中"),
+        );
+    }
+
+    #[tokio::test]
+    async fn session_lane_exposes_mcp_tools_by_wildcard_and_exact_entries() {
+        let (client, server) = tokio::io::duplex(8192);
+        let server = tokio::spawn(ToolServer.serve(server));
+        let connection = handshake(client, DEFAULT_CONNECT_TIMEOUT, "本地测试")
+            .await
+            .unwrap();
+        let tools = connection
+            .tools()
+            .await
+            .map_err(|error| error.to_string())
+            .unwrap();
+        let catalog = Arc::new(Catalog { connection, tools });
+        let _server = server.await.unwrap().unwrap();
+        let cfg = ServerConfig::default();
+
+        let wildcard = Policy::AllowList {
+            patterns: vec!["mcp/test/**".into()],
+        };
+        let mut loaded = Loaded::default();
+        loaded.admit(
+            "test",
+            &cfg,
+            &wildcard,
+            Lane::Session,
+            &mut HashSet::new(),
+            &catalog.tools,
+        );
+        let names: Vec<_> = loaded
+            .tools
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert_eq!(names, ["mcp_test_allowed", "mcp_test_other"]);
+        assert_eq!(
+            serde_json::to_string(&select_mention_tools(
+                "test",
+                &cfg,
+                &wildcard,
+                Arc::clone(&catalog)
+            ))
+            .unwrap(),
+            r#"[{"description":"allowed","input_schema":{"type":"object"},"name":"allowed","output_schema":{"type":"object"}},{"description":"other","input_schema":{"type":"object"},"name":"other","output_schema":{"type":"object"}}]"#
+        );
+
+        let exact = Policy::AllowList {
+            patterns: vec!["mcp/test/allowed".into()],
+        };
+        let mut loaded = Loaded::default();
+        loaded.admit(
+            "test",
+            &cfg,
+            &exact,
+            Lane::Session,
+            &mut HashSet::new(),
+            &catalog.tools,
+        );
+        assert_eq!(loaded.tools.len(), 1);
+        assert_eq!(loaded.tools[0].name().as_str(), "mcp_test_allowed");
+
+        let unnamed = Policy::AllowList {
+            patterns: vec!["mcp/**".into()],
+        };
+        let mut loaded = Loaded::default();
+        loaded.admit(
+            "test",
+            &cfg,
+            &unnamed,
+            Lane::Session,
+            &mut HashSet::new(),
+            &catalog.tools,
+        );
+        assert!(loaded.tools.is_empty());
+        assert_eq!(
+            serde_json::to_string(&select_mention_tools("test", &cfg, &unnamed, catalog)).unwrap(),
+            "[]"
         );
     }
 }
