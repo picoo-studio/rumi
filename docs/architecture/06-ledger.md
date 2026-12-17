@@ -243,7 +243,7 @@
 - 职责：任务快照与索引的持久化——每卡 flock、落盘不变量校验、原子写（tmp+rename）、缓存/通知联动、job 归属索引与卡变更 watch。侧车压缩/裁剪与链接维护策略已移入 `spill.rs`（P1），本文件只保留存储原语，落盘前回调 `spill::spill_events`/`spill::merge_external_links`。
 - 关键类型/函数/常量（按功能块）：
   - **路径与锁**：`dir`（L12）＝`log/task`；`safe`（L16）id 非空 ≤128 字节、ASCII 字母数字加 `-_.`、不以 `.` 开头；`cron_input`（L25）定时侧严格读（损坏即报错，不静默）；`snapshot_lock`（L46，pub(super)，spill 亦用）每卡 `<id>.lock` flock，注释规定锁序：卡锁→（短暂叶级）缓存锁/SUBSCRIBERS/WAITERS，同线程不得嵌套两把卡锁，持锁内核走 `save_locked`。
-  - **写路径**：`save`（L61）取卡锁后与盘上/缓存旧快照合并（filing、historical_fields；外链经 `spill::merge_external_links` 并入）——过期 Hub 快照不得撤销 CLI 修正；`save_locked`（L82，pub(super)，spill 亦用）补 created_ms、`check_invariants`（L92）：卡号合法、创建时间非零、最新 job 末行已终态（done/accepted/error/failed/cancelled）时卡不得声称 NotExecuted/Planned（`last_job_phase` L121 读 `log/jobs` 末行；写序「先落卡后补 job 行」的合法领先不判矛盾）；`save_snapshot`（L162）filing prepare/append、normalize steps、`spill::spill_events`、`sync_auto_archive`、pretty JSON tmp+rename、`crate::notify::saved`、`ledger::cache::saved`，状态或 dispatch_id 变化时 `notify_watchers`。
+  - **写路径**：`save`（L59）取卡锁后与盘上/缓存旧快照合并（filing、historical_fields；外链经 `spill::merge_external_links` 并入）——过期 Hub 快照不得撤销 CLI 修正；`save_locked`（L76，pub(super)，spill 亦用）补 created_ms、`check_invariants`（L94）：卡号合法、创建时间非零、`no_change` 步骤必须带依据充分的登记（理由＋依据均非空，与计划/回执入口降级口径一致）；任一不满足拒绝写入并返回 `InvalidInput` 结构化错误，不静默改写数据。三态取值由 `TaskStatus` 枚举保证；三态下 todo/doing/done 都可由已交付 job 合法到达，旧「已交付末行 vs NotExecuted/Planned」矛盾校验随极简化移除（`last_job_phase_scan` L124 仅测试用尾部倒扫）；`save_snapshot`（L196）filing prepare/append、normalize steps、`spill::spill_events`、`sync_auto_archive`、pretty JSON tmp+rename、`crate::notify::saved`、`ledger::cache::saved`，状态或 dispatch_id 变化时 `notify_watchers`。
   - **读路径与排序**：`load`（L204）→`inspect`（L209，缓存锁内投影，不得再调账本）；`load_current`（L219）按盘上时间戳取新鲜快照；`load_disk`（L227）损坏记 `log_err` 当没有；`by_recent_update`（L242）updated_ms 倒序、同时间 id 升序；`snapshots`（L246）/`matching`（L252）/`all`（L288）/`all_disk`（L292）；`retention_ids`（L272）产物/job 行保留集合——快照仍在原处（含软删/自动收口）即保留，唯一回收路径是归档搬走（archive_moved）；`snapshot_stamp`（L195）。
   - **过程日志与索引**：`append_log`（L318）`<id>.log` JSONL 追加 `{ts,event,step,job_id,note}`；`reject_plan`（L345）计划写入失败留痕；`read_log`（L365）/`read_log_text`（L373）；`owner`（L377）读 `log/task/job/<job_id>`（缓存优先）；`link`（L389）写归属索引并同步缓存。
   - **变更订阅**：`WAITERS`（全局 OnceLock<Mutex<注册表>>，L409）＋`TaskChanges`（L411；`subscribe` L418 引用计数、`changed` L436 tokio watch await、Drop L444 减计数清理）；`notify_watchers`（L459）。
@@ -263,7 +263,7 @@
   - **交付收口**（`delivery_closure_tests` L1172）：提出人空结论人工结案（有交付即可、无验收项也可）、无当前回执也能人工结案、「全程只读」按写入事件判 pass/fail、无事件记录留 unverified。
   - **单一完成判据**（`single_completion_criterion_tests` L1290）：Done 卡残留 stale/repair 标记不推翻结案、旧协议 Done 缺结构化结论保住结案但不自动收口、干净 Done 自动收口、未结案 stale/补验卡仍被门禁挡、未约定依据不关门（读侧点名）、Done 卡复核交 fail 仍重开（挂结案确认，不再记补验标记）。
   - **计划落卡**（`plan_lands_steps_tests` L1411）：任务 lane 的 Plan 上报写进 steps/cursor/kind=Planned。
-  - **保存不变量**（L1464、L1484）：补 created_ms、拒非法 id（空/`../evil`/`a/b`）、已交付末行与 NotExecuted/Planned 矛盾拒落盘（合法过渡与无 job 行放行）。
+  - **保存不变量**（L1028、L1048、L1072）：补 created_ms、拒非法 id（空/`../evil`/`a/b`）、三态都可与已交付 job 行并存落盘（无 job 行同样放行）、`no_change` 缺登记/空理由/空依据拒落盘（`InvalidInput`）且盘上快照不被改写。
   - **目录迁移与链接**（L1514–1651、L1792–1843）：工具事件/侧车搬进类型目录并合并混版残留（旧内容在前）、轮次事件不进账本读侧按时间合并、笔记改名只改匹配的 note 链接。
   - **P1 侧车策略兼容**（L1653–1790，spill.rs 抽离回归）：超卡事件整条进侧车且「侧车＋窗口」回放与溢出前逐字节一致、移出的 Running 收 Done、二次溢出顺序保持、卡落盘 ≤48KB；窗口 ≤3 条即使超限也不溢出；save 过期快照合并不丢外链历史不重复（kind/ref 归一去重）、add_external_link 复用已有项且空 ref 拒收。
   - **完成定论**（L1848）：完成→complete+terminal；未执行/用户停止→未完成但 terminal；旧熔断标记不再构成终态；结案确认待决→未完成、等提出人拍板；依赖终态失败→给出解除依赖终止条件且 display_status="blocked"。

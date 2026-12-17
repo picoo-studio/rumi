@@ -82,7 +82,13 @@ pub(super) fn save_locked(data: &Path, mut rec: TaskRecord) -> std::io::Result<(
     save_snapshot(data, rec)
 }
 
-/// 落盘前不变量：卡号合法、创建时间非零。
+/// 落盘前不变量，任一不满足即拒绝写入：返回 `InvalidInput` 结构化错误
+/// （卡号＋违规点），由调用方记日志或透传，绝不静默改写数据凑通过。
+/// 1. 卡号合法（存储键即卡号）；
+/// 2. 创建时间非零（`save_locked` 已补齐，这里兜底）；
+/// 3. `no_change` 步骤必须带依据充分的登记（理由＋依据均非空），与计划/回执
+///    入口的降级口径一致，堵住绕过入口直接落盘的写路径。
+/// 三态取值由 `TaskStatus` 枚举本身保证（serde 读盘拒绝未知状态）；
 /// 三态下 todo/doing/done 都可由已交付的 job 合法到达（失败回 todo、崩溃停 doing、
 /// 收尾判 done），不再存在「已交付却声称未执行/计划」的矛盾组合。
 fn check_invariants(_data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
@@ -92,6 +98,19 @@ fn check_invariants(_data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     }
     if rec.created_ms == 0 {
         return Err(invalid(format!("任务 {} 缺少创建时间", rec.id)));
+    }
+    for step in &rec.steps {
+        if step.status == StepStatus::NoChange
+            && !step
+                .no_change
+                .as_ref()
+                .is_some_and(NoChangeNote::is_substantiated)
+        {
+            return Err(invalid(format!(
+                "任务 {} 第 {} 步声称 no_change 但缺少理由/依据登记，拒绝写入",
+                rec.id, step.n
+            )));
+        }
     }
     Ok(())
 }

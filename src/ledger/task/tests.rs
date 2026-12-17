@@ -1069,6 +1069,53 @@ fn save_accepts_all_three_states_alongside_delivered_job_rows() {
 }
 
 #[test]
+fn save_rejects_no_change_steps_without_substantiated_note() {
+    let dir =
+        std::env::temp_dir().join(format!("rumi-save-nochange-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut record = TaskRecord {
+        id: "nc-card".into(),
+        steps: vec![TaskStep {
+            n: 1,
+            title: "核对已有测试".into(),
+            status: StepStatus::NoChange,
+            no_change: Some(NoChangeNote {
+                reason: "测试已存在".into(),
+                evidence: "tests.rs:save_backfills_creation_time_and_rejects_invalid_ids".into(),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // 依据充分的 no_change 合法落盘。
+    save(&dir, &record).unwrap();
+    let baseline = std::fs::read(dir.join("log/task/nc-card.json")).unwrap();
+    // 缺登记／空理由／空依据都拒绝（InvalidInput），盘上快照不被改写。
+    for note in [
+        None,
+        Some(NoChangeNote {
+            reason: String::new(),
+            evidence: "tests.rs:1".into(),
+        }),
+        Some(NoChangeNote {
+            reason: "本轮无新改动".into(),
+            evidence: "  ".into(),
+        }),
+    ] {
+        record.steps[0].no_change = note;
+        let error = save(&dir, &record).expect_err("缺依据的 no_change 应被拒绝");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("nc-card"), "{error}");
+        assert_eq!(
+            std::fs::read(dir.join("log/task/nc-card.json")).unwrap(),
+            baseline,
+            "拒绝写入不得改写盘上快照"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn tool_events_move_to_typed_dir_and_merge_legacy_leftovers() {
     let dir = std::env::temp_dir().join(format!("rumi-tool-mig-{}", rumi_core::protocol::nid()));
     let _ = std::fs::remove_dir_all(&dir);
