@@ -34,7 +34,7 @@ pub(crate) mod reach {
     pub(crate) const TEXT: &str = "assign 必填：要这个目标做什么";
     pub(crate) const COMMAND: &str = "ssh 必填：在目标上执行的命令";
     pub(crate) const TIMEOUT_SECS: &str = "ssh 超时秒数，默认 60，上限 600";
-    pub(crate) const ACCEPTANCE: &str = "可选：核对参考，并入目标正文供收尾判断对照（不再是建卡门禁）";
+    pub(crate) const ACCEPTANCE: &str = "可选：核对参考，并入目标正文供交付对照（不再是建卡门禁）";
     pub(crate) const DISPATCH: &str =
         "assign 可选：input{reference,version} 与 output{reference,subject}，同 rumi_task create";
 }

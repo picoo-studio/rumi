@@ -471,7 +471,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let verb = action.spec().name;
             let mut text = require_create_text(&args, verb)?;
             if let Some(acceptance) = args.acceptance.as_ref().filter(|items| !items.is_empty()) {
-                // 旧验收项不再作结构化门禁：并入目标正文，收尾判断对照它判完成。
+                // 旧验收项不再作结构化门禁：并入目标正文，供交付对照。
                 text.push_str("\n\n核对参考（原验收项）：");
                 for item in acceptance {
                     text.push_str("\n- ");

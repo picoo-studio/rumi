@@ -42,7 +42,6 @@ fn scratch_inner(tag: &str) -> Inner {
         local_job_tx,
         local_job_cancels: HashMap::new(),
         mulling: HashMap::new(),
-        finalizing: HashSet::new(),
         loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data: dir,
@@ -1132,8 +1131,8 @@ async fn executor_process_cli_lifecycle_uses_task_receipts() {
     assert_eq!(phase, Phase::Done);
     assert_eq!(message, "hello; not a shell");
     let card = crate::ledger::task::load(&hub.data, id).unwrap();
-    // 执行 done 停 doing：无模型配置时收尾推理不会自动结案。
-    assert_eq!(card.status, crate::ledger::task::TaskStatus::Doing);
+    // 无独立收尾裁判：执行 done 即直接结案，不依赖模型配置。
+    assert_eq!(card.status, crate::ledger::task::TaskStatus::Done);
     assert!(
         card.result.contains("hello; not a shell"),
         "{}",
@@ -1227,10 +1226,6 @@ async def execute(task, report):
     tokio::time::timeout(Duration::from_secs(30), async {
         while terminal.len() < 25 {
             let event = rx.recv().await.unwrap();
-            // 收尾推理回灌不在本压测范围：跳过，避免无模型补差续派干扰隔离断言。
-            if matches!(event, LocalJobEvent::Finalize { .. }) {
-                continue;
-            }
             if let LocalJobEvent::Prog {
                 job_id,
                 phase: Phase::Done | Phase::Error,
@@ -1250,9 +1245,10 @@ async def execute(task, report):
     for (parent, child) in pairs {
         assert!(terminal.contains(&parent) && terminal.contains(&child));
         for id in [parent, child] {
+            // 无独立收尾裁判：执行 done 且无未了结 TODO 即直接结案。
             assert_eq!(
                 task::load(&hub.data, &id).unwrap().status,
-                task::TaskStatus::Doing
+                task::TaskStatus::Done
             );
         }
     }
@@ -3122,11 +3118,10 @@ fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-/// 断链端到端：执行器声明无新改动＋TODO 未全勾 → 收尾判断能发起（无模型时落「不可用」
-/// 备注，证明过了触发门，不再静默停 doing）；连续 gap 判定后收敛到待提出人拍板（todo），
-/// 停止自动续派。复现 1a283804d77-e7 的静默断链并核对修复。
+/// 断链端到端：执行器声明无新改动＋TODO 未全勾 → 直接结案（无模型也能收口），
+/// 不再有独立收尾裁判与补差续派回环，不静默停 doing。
 #[test]
-fn no_change_declaration_advances_finalize_and_converges_to_owner() {
+fn no_change_declaration_closes_directly_without_judge() {
     use crate::ledger::task::{self, TaskStatus};
     let mut inner = scratch_inner("no-change-chain");
     let created = create(&mut inner, "补完缺口", None);
@@ -3152,43 +3147,22 @@ fn no_change_declaration_advances_finalize_and_converges_to_owner() {
     job.life = Life::Inflight;
     let receipt = "核对完成，本轮无新改动。\nRUMI_SELFCHECK {\"tests_passed\":684,\"baseline_passed\":683,\"diff_note\":\"+1\",\"artifacts\":[\"src/hub/jobs.rs\"],\"commit\":\"abc1234\",\"command\":\"cargo test\",\"no_change\":{\"reason\":\"测试已存在\",\"evidence\":\"relay_record_tests.rs:2440\"}}";
     inner.finish_inflight("rumi", &id, Phase::Done, receipt.into(), None);
-    // 执行结束≠结案；触发门已过（无模型时落「不可用」备注，证明收尾判断被发起，非静默断链）。
+    // 结构化声明无事可做即直接结案：不依赖模型配置，不续派。
     let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Doing);
-    assert!(!task::todos_all_checked(&rec));
-    assert!(task::delivery_declares_no_change(&rec));
-    assert!(
-        rec.result.contains("停在 doing，可重派或人工处理"),
-        "应已发起收尾判断（过触发门）：{}",
-        rec.result
-    );
-    assert!(inner.jobs.is_empty(), "终态 job 已收口");
-
-    // 连续 gap 判定＋执行器一直声明无事可做 → 第 4 次收敛到待提出人拍板，停止续派。
-    let mut rec = task::load(&inner.data, &id).unwrap();
-    rec.finalize_failures = 3;
-    task::save(&inner.data, &rec).unwrap();
-    inner.on_local_job_event(LocalJobEvent::Finalize {
-        task_id: id.clone(),
-        output: Ok(r#"{"done":false,"gaps":["仍差 18:05 skipped 样例"]}"#.into()),
-    });
-    let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Todo, "收敛到待提出人拍板，不静默停 doing");
-    assert!(rec.result.contains("待提出人拍板"));
-    assert!(rec.result.contains("仍差 18:05 skipped 样例"));
-    assert!(inner.jobs.is_empty(), "停止自动续派，没有新 job");
+    assert_eq!(rec.status, TaskStatus::Done);
+    assert!(rec.result.contains("收尾：已完成。"));
+    assert!(inner.jobs.is_empty(), "终态 job 已收口，无补差续派");
     let log =
         std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
-    assert!(log.contains("finalize:await_owner"), "{log}");
+    assert!(log.contains("finalize:done"), "{log}");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
-/// B 收件人分流端到端：裁判首轮给出提出人决策类 gap（owner_gaps）→ 卡直接落
-/// todo＋owner_decision（finalize:await_owner），不续派执行器，不空转 4 轮。
+/// TODO 全勾完 → 执行 done 即直接结案，不再发起独立收尾推理（无模型配置也收口）。
 #[test]
-fn owner_gap_verdict_routes_to_owner_without_redispatch() {
+fn all_todos_checked_closes_without_judge_round() {
     use crate::ledger::task::{self, TaskStatus};
-    let mut inner = scratch_inner("owner-gap-route");
+    let mut inner = scratch_inner("direct-close");
     let created = create(&mut inner, "补完缺口", None);
     let id = created["task_id"].as_str().unwrap().to_string();
     let mut rec = task::load(&inner.data, &id).unwrap();
@@ -3203,24 +3177,13 @@ fn owner_gap_verdict_routes_to_owner_without_redispatch() {
     job.host = "rumi".into();
     job.life = Life::Inflight;
     inner.finish_inflight("rumi", &id, Phase::Done, "补死锁测试已完成。".into(), None);
-    // 执行结束≠结案：TODO 全勾，卡停 doing 等收尾判断。
     let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Doing);
-    assert!(inner.jobs.is_empty(), "终态 job 已收口");
-    inner.on_local_job_event(LocalJobEvent::Finalize {
-        task_id: id.clone(),
-        output: Ok(r#"{"done":false,"gaps":[],"owner_gaps":["拍板是否恢复旧门禁"]}"#.into()),
-    });
-    let rec = task::load(&inner.data, &id).unwrap();
-    assert_eq!(rec.status, TaskStatus::Todo, "决策类 gap 直接待拍板");
-    assert_eq!(rec.finalize_failures, 1, "首轮即收敛，不空转到第 4 次");
-    let decision = rec.owner_decision.as_ref().expect("待拍板标记应落卡");
-    assert_eq!(decision.gaps, vec!["拍板是否恢复旧门禁".to_string()]);
-    assert!(rec.steps.is_empty(), "决策类 gap 不转执行器 TODO（已完成步骤已折进 result）");
+    assert_eq!(rec.status, TaskStatus::Done, "TODO 全勾即直接结案");
+    assert!(rec.owner_decision.is_none());
     assert!(inner.jobs.is_empty(), "不续派执行器");
     let log =
         std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
-    assert!(log.contains("finalize:await_owner"), "{log}");
+    assert!(log.contains("finalize:done"), "{log}");
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -3278,8 +3241,8 @@ async fn restart_keeps_delivered_evidence_and_discards_stale_queue_entry() {
     delivered.dispatch_spec.as_mut().unwrap().executor = Some("retired-v1".into());
     task::save(&inner.data, &delivered).unwrap();
     let receipt = delivered.receipt_ref().unwrap();
-    // 执行 done 停 doing；回执已落盘可回读。
-    assert_eq!(delivered.status, TaskStatus::Doing);
+    // 执行 done 即直接结案；回执已落盘可回读。
+    assert_eq!(delivered.status, TaskStatus::Done);
     assert_eq!(delivered.current_delivery_result(), "样本第一行原文");
 
     std::fs::write(&queue_path, stale_queue).unwrap();
@@ -3717,19 +3680,13 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         .iter()
         .any(|t| t.id == blocked && t.status == "todo" && t.result.contains("等待依赖")));
 
-    // 收尾判断判完成才把卡置 done，依赖据此放行；这里直接回灌一次 done 判定。
-    let close = |inner: &mut Inner, id: &str| {
-        inner.on_local_job_event(LocalJobEvent::Finalize {
-            task_id: id.to_string(),
-            output: Ok(r#"{"done":true,"gaps":[]}"#.into()),
-        });
-    };
+    // 无独立收尾裁判：执行 done 即直接结案，依赖据此放行。
     inner.finish_inflight("workerone", &left, Phase::Done, "left-marker".into(), None);
-    // 执行 done 停 doing；资源席位释放后 exclusive 立即派发。
     assert_eq!(
         task::load(&inner.data, &left).unwrap().status,
-        task::TaskStatus::Doing
+        task::TaskStatus::Done
     );
+    // 资源席位释放后 exclusive 立即派发。
     assert_eq!(dispatched(&two), [exclusive]);
     assert!(dispatched(&three).is_empty());
     inner.finish_inflight(
@@ -3739,8 +3696,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "right-marker".into(),
         None,
     );
-    close(&mut inner, &left);
-    close(&mut inner, &right);
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&three), [join.clone()]);
@@ -3751,7 +3706,6 @@ async fn fanout_dispatch_publishes_final_state_and_joins_closed_branches() {
         "join-marker".into(),
         None,
     );
-    close(&mut inner, &join);
     inner.scheduling = false;
     inner.schedule();
     assert_eq!(dispatched(&one), [tail]);
@@ -3787,7 +3741,7 @@ async fn legacy_review_receipt_survives_reconnect_without_dispatch() {
     inner.finish_inflight(HUB_CHAT_HOST, id, Phase::Done, output.into(), None);
     let before = crate::ledger::task::load(&inner.data, id).unwrap();
     assert_eq!(before.delivery_result, output);
-    assert_eq!(before.status.as_str(), "doing");
+    assert_eq!(before.status.as_str(), "done");
 
     let history_path = inner.data.join("hist.json");
     let mut snapshot: Value =
@@ -4037,8 +3991,8 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
         // 执行回执不再另挂复核/验证 job：收口后 hub 里没有别的执行项。
         assert!(inner.jobs.is_empty());
         if phase == Phase::Done {
-            // 执行 done 停 doing，等收尾判断；回执原样落盘。
-            assert_eq!(card.status.as_str(), "doing");
+            // 执行 done 即直接结案；回执原样落盘。
+            assert_eq!(card.status.as_str(), "done");
             assert_eq!(card.delivery_job, id);
             assert_eq!(card.delivery_result, output);
         } else {

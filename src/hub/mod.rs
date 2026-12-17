@@ -90,8 +90,6 @@ pub(super) struct Inner {
     local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
     local_job_cancels: HashMap<String, watch::Sender<bool>>,
     mulling: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
-    /// 正在跑收尾推理的卡：同一张卡同时只判一次。
-    finalizing: HashSet<String>,
     loop_subscribers: HashSet<String>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
@@ -269,7 +267,6 @@ pub async fn start_hub(
         local_job_tx,
         local_job_cancels: HashMap::new(),
         mulling: HashMap::new(),
-        finalizing: HashSet::new(),
         loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data,

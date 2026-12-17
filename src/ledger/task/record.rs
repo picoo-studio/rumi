@@ -23,9 +23,9 @@ fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-/// 任务生命周期状态：卡 ＝ 目标 ＋ TODO ＋ 一次收尾判断，只有三态。
+/// 任务生命周期状态：卡 ＝ 目标 ＋ TODO，只有三态。
 ///
-/// `todo` 待派发／待处理，`doing` 执行中（含崩溃失联停留），`done` 收尾判断通过。
+/// `todo` 待派发／待处理，`doing` 执行中（含崩溃失联停留），`done` 已收尾结案。
 /// 旧 8 态按设计映射读入：planned/queued→todo，running→doing，done→done，
 /// paused/failed/not_executed/cancelled→todo 并附一行原因（见 [`parse_saved`]）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

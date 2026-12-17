@@ -1,16 +1,11 @@
-//! 卡的一次收尾判断（见 P-Rumi-任务机制极简化设计）。
+//! 卡的收尾落账（见 P-Rumi-任务机制极简化设计）。
 //!
-//! TODO 全部勾完后，Hub 发起一次独立推理调用，对照目标判断是否完成，
-//! 模型只回 `{"done": bool, "gaps": [...]}`。这里放纯逻辑：解析判定、
-//! 组装输入、把判定落回卡上。异步调用与重派由 Hub 负责。
+//! 独立收尾裁判轮次已砍掉：TODO 全部勾完（或回执结构化声明无事可做）时，
+//! Hub 直接把卡结案，不再另起一次推理复判 done/gaps。这里只留纯逻辑：
+//! 把结案判定落回卡上。异步执行与回执由 Hub 负责。
 //!
 //! - done：写 result 并置 done。
-//! - 有执行器类 gaps：转成新 TODO 回到 doing，不算失败。
-//! - 有提出人决策／环境类 owner_gaps：直接落 todo＋owner_decision 待拍板，不续派；
-//!   执行器类 gaps 仍落成 TODO，拍板继续后一并续派。
-//! - 防死循环：连续第 4 次仍判未完成时强制收尾，剩余差距写进 result；
-//!   若执行器连续声明无事可做（self_check.no_change），则收敛到待提出人拍板（todo），
-//!   停止自动续派，不静默停在 doing。
+//! - 存量卡的待拍板标记（owner_decision）仍由 ledger/control.rs 的 stop/start 收口。
 
 use rumi_core::protocol::{StepStatus, TaskStep};
 
@@ -26,109 +21,7 @@ pub struct FinalizeVerdict {
     /// 执行器工作类差距：续派为 TODO。
     pub gaps: Vec<String>,
     /// 提出人决策／环境部署类差距（收件人＝提出人）。
-    /// B 分流：替掉旧提示词「在 gaps 里逐条列出还需补做的具体事项」的单一收件人口径——
-    /// 执行器无权做的事不再混进 gaps 续派空转，直接落 todo＋owner_decision 待拍板。
     pub owner_gaps: Vec<String>,
-}
-
-/// 收尾推理的系统提示：只输出严格 JSON，不复用勾选步骤的那次输出。
-/// A：删掉「你要独立复核：依据可核对（文件:行/测试名/命令输出）……依据不足就判 gap」，
-/// 改回实质完成判断（执行器自评，账本只做可读工作清单，不做证据审计）。
-/// C：写明 requirement_updates＋实测 self_check 显式覆盖 goal 里的过期数字/旧门禁。
-/// 附带：机制类卡落 origin/main 即交付完成，部署核验归提出人，不因未部署判 gap。
-pub fn system_prompt() -> &'static str {
-    "你是任务收尾裁判。对照任务目标做实质完成判断：只问目标是否达成，不做证据审计。\
-     TODO 里 status=no_change 表示执行器核对后判断不需改动，附 reason/evidence；\
-     理由成立即接受，不逐条索要文件:行/测试名/命令输出，也不因依据格式不全判 gap。\
-     self_check 是执行器交付前自验的结构化结果，基线以其中实测的 baseline_passed 为准，\
-     不要采信历史报告里的测试总数。requirement_updates 是提出人追加的要求；\
-     它与实测 self_check 显式覆盖 goal 里的过期数字与旧门禁，冲突时以追加要求和实测结果为准，\
-     goal 里已作废的口径不作为判据。机制类卡代码落 origin/main 即交付完成，\
-     部署核验归提出人，不因「未部署/未重启」判 gap。\
-     只输出一个 JSON 对象，不要任何解释或代码围栏：\
-     {\"done\": true 或 false, \"gaps\": [\"执行器还需补做的工作\", ...], \
-     \"owner_gaps\": [\"需提出人拍板或环境/部署处理的事项\", ...]}。\
-     完成时 done=true 且两个数组都为空；未完成时 done=false，\
-     执行器能做的补差写进 gaps（每条一句话），执行器无权做的（提出人决策、改卡文本、部署环境等）\
-     写进 owner_gaps，不要混进 gaps。"
-}
-
-/// 组装收尾推理的输入：目标、原始请求、追加要求、TODO 清单（含无需改动登记）、
-/// 当前结果与交付前自验的结构化字段。
-pub fn build_input(rec: &TaskRecord) -> String {
-    let todos: Vec<serde_json::Value> = rec
-        .steps
-        .iter()
-        .map(|step| {
-            serde_json::json!({
-                "n": step.n,
-                "title": step.title,
-                "status": step.status,
-                "summary": step.summary,
-                "no_change": step.no_change,
-            })
-        })
-        .collect();
-    let requirements: Vec<&str> = rec
-        .requirement_updates
-        .iter()
-        .map(|update| update.text.as_str())
-        .collect();
-    serde_json::json!({
-        "goal": rec.goal,
-        "original_request": rec.original_request,
-        "requirement_updates": requirements,
-        "todos": todos,
-        "result": rec.result,
-        "self_check": rec.self_check,
-    })
-    .to_string()
-}
-
-/// 从模型输出里解析判定。容忍代码围栏与前后杂讯：取第一个 `{` 到最后一个 `}`。
-/// 缺少布尔 `done` 视为无效返回 None。gaps 去空白、去空条、去重。
-pub fn parse_verdict(text: &str) -> Option<FinalizeVerdict> {
-    let value = parse_json_object(text)?;
-    let done = value.get("done")?.as_bool()?;
-    let gaps = parse_gaps(value.get("gaps"));
-    // 旧格式没有 owner_gaps：缺省空，全部按执行器工作处理，行为与从前一致。
-    let owner_gaps = parse_gaps(value.get("owner_gaps"));
-    Some(FinalizeVerdict { done, gaps, owner_gaps })
-}
-
-/// gap 列表归一：去空白、去空条、去重；非字符串条目转 JSON 文本。
-fn parse_gaps(value: Option<&serde_json::Value>) -> Vec<String> {
-    let mut gaps: Vec<String> = Vec::new();
-    if let Some(items) = value.and_then(|v| v.as_array()) {
-        for item in items {
-            let line = match item {
-                serde_json::Value::String(text) => text.trim().to_string(),
-                other => other.to_string().trim().to_string(),
-            };
-            if line.is_empty() || gaps.contains(&line) {
-                continue;
-            }
-            gaps.push(line);
-        }
-    }
-    gaps
-}
-
-fn parse_json_object(text: &str) -> Option<serde_json::Value> {
-    let trimmed = text.trim();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if value.is_object() {
-            return Some(value);
-        }
-    }
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    let slice = &trimmed[start..=end];
-    let value = serde_json::from_str::<serde_json::Value>(slice).ok()?;
-    value.is_object().then_some(value)
 }
 
 /// 把判定落回卡上。返回 true 表示已收尾（done），false 表示带新 TODO 回到 doing。
@@ -267,27 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_plain_json() {
-        let verdict = parse_verdict(r#"{"done":true,"gaps":[]}"#).unwrap();
-        assert!(verdict.done);
-        assert!(verdict.gaps.is_empty());
-    }
-
-    #[test]
-    fn parses_fenced_json_with_prose() {
-        let text = "判断如下：\n```json\n{\"done\":false,\"gaps\":[\"补测试\",\" 补测试 \",\"\",\"改文档\"]}\n```\n完毕";
-        let verdict = parse_verdict(text).unwrap();
-        assert!(!verdict.done);
-        assert_eq!(verdict.gaps, vec!["补测试".to_string(), "改文档".to_string()]);
-    }
-
-    #[test]
-    fn missing_done_is_invalid() {
-        assert!(parse_verdict(r#"{"gaps":[]}"#).is_none());
-        assert!(parse_verdict("not json").is_none());
-    }
-
-    #[test]
     fn done_closes_and_writes_result() {
         let mut rec = record();
         rec.result = "本轮：做完了 X".into();
@@ -419,67 +291,6 @@ mod tests {
         assert!(closed);
         assert_eq!(rec.status, TaskStatus::Done);
         assert!(rec.result.contains("强制收尾"));
-    }
-
-    /// 收尾推理输入带上每条 TODO 的无需改动登记与交付前自验结构化字段，供实质完成判断读取。
-    #[test]
-    fn build_input_carries_no_change_and_self_check() {
-        let mut rec = record();
-        rec.steps.push(TaskStep {
-            n: 1,
-            title: "核对死锁测试".into(),
-            status: StepStatus::NoChange,
-            no_change: Some(rumi_core::protocol::NoChangeNote {
-                reason: "测试已存在".into(),
-                evidence: "relay_record_tests.rs:2440".into(),
-            }),
-            ..Default::default()
-        });
-        rec.self_check = Some(crate::ledger::task::DeliverySelfCheck {
-            tests_passed: 684,
-            baseline_passed: 683,
-            diff_note: "+1 新增测试，零回归".into(),
-            ..Default::default()
-        });
-        let input = build_input(&rec);
-        assert!(input.contains("no_change"));
-        assert!(input.contains("relay_record_tests.rs:2440"));
-        assert!(input.contains("baseline_passed"));
-        assert!(input.contains("683"));
-        assert!(input.contains("+1 新增测试，零回归"));
-    }
-
-    /// A 裁判定位：提示词是实质完成判断，证据审计口径已删；
-    /// C 过期口径覆盖与机制卡「落 origin/main 即交付」口径写明在提示词里。
-    #[test]
-    fn prompt_is_substantive_judgment_with_overrides() {
-        let prompt = system_prompt();
-        assert!(prompt.contains("实质完成判断"));
-        assert!(!prompt.contains("独立复核"), "证据审计口径不应回到提示词");
-        assert!(!prompt.contains("依据不足"));
-        assert!(prompt.contains("baseline_passed"), "实测基线口径保留");
-        assert!(prompt.contains("requirement_updates"));
-        assert!(prompt.contains("过期数字"));
-        assert!(prompt.contains("origin/main"));
-        assert!(prompt.contains("部署核验归提出人"));
-        assert!(prompt.contains("owner_gaps"), "B 收件人字段在输出契约里");
-    }
-
-    /// B 解析：owner_gaps 与 gaps 同样归一（去空白/空条/去重）；
-    /// 旧格式（无 owner_gaps）照旧可读，全部按执行器工作处理。
-    #[test]
-    fn parses_owner_gaps_and_legacy_format() {
-        let verdict = parse_verdict(
-            r#"{"done":false,"gaps":["补测试"],"owner_gaps":["拍板是否恢复旧门禁"," 拍板是否恢复旧门禁 ","","部署新二进制"]}"#,
-        )
-        .unwrap();
-        assert_eq!(verdict.gaps, vec!["补测试".to_string()]);
-        assert_eq!(
-            verdict.owner_gaps,
-            vec!["拍板是否恢复旧门禁".to_string(), "部署新二进制".to_string()]
-        );
-        let legacy = parse_verdict(r#"{"done":false,"gaps":["补测试"]}"#).unwrap();
-        assert!(legacy.owner_gaps.is_empty());
     }
 
     /// B 分流：提出人决策类 gap 第一轮就落 todo＋owner_decision（待拍板），

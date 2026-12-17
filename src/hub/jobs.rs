@@ -412,10 +412,8 @@ impl Inner {
                     continue;
                 }
             }
-            // 已交付待收尾判断、或收尾推理正在跑的卡不算失联：执行已收口，
-            // 结论在回执里，等收尾判定或补差续派，不盖失联说明。
+            // 已交付待收尾的卡不算失联：执行已收口，结论在回执里，不盖失联说明。
             if record.has_delivery()
-                || self.finalizing.contains(&record.id)
                 || !record.pending.is_empty()
                 || self.task_inflight_alive(&record.id, device)
             {
@@ -879,9 +877,6 @@ impl Inner {
                 result,
             } => {
                 self.on_task_event(HUB_CHAT_HOST, &job_id, &action, &target, &result);
-            }
-            LocalJobEvent::Finalize { task_id, output } => {
-                self.finish_finalize(&task_id, output);
             }
             LocalJobEvent::Client(msg) => {
                 self.on_client(HUB_CHAT_HOST, msg);
@@ -3342,7 +3337,7 @@ impl Inner {
             archive_detail.unwrap_or(&text),
             true,
         );
-        // 执行终态 done 不直接结案：TODO 全勾完后发起一次独立收尾推理定 done/gaps。
+        // 执行终态 done 且 TODO 全了结（或回执声明无事可做）即直接结案，不再独立收尾裁判。
         if phase == Phase::Done && !job.chat {
             if let Some(record) = record.as_ref() {
                 self.maybe_finalize(record);
@@ -3375,165 +3370,38 @@ impl Inner {
         phase
     }
 
-    /// TODO 全了结、或回执结构化声明无事可做的 doing 卡：发起一次独立收尾推理
-    /// （执行器自身可用的补全通道）。同一张卡同时只跑一次；异步结果经
-    /// LocalJobEvent::Finalize 回灌。
+    /// TODO 全了结、或回执结构化声明无事可做的 doing 卡：直接结案。
+    /// 独立收尾裁判轮次已砍掉——执行器交付回执与交付前自验就是实证底线，
+    /// Hub 不再另起一次推理复判 done/gaps，也不再有补差续派回环。
     fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) {
-        use crate::ledger::task::{finalize_ready, TaskStatus};
+        use crate::ledger::task::{finalize_ready, FinalizeVerdict, TaskStatus};
         if record.deleted
             || record.pause_req
             || record.status != TaskStatus::Doing
             || !finalize_ready(record)
-            || self.finalizing.contains(&record.id)
             || self.jobs.values().any(|job| {
                 card_owner(&self.data, job).as_deref() == Some(record.id.as_str())
             })
         {
             return;
         }
-        // 未配置模型：收尾推理不可用是持久状态，不进补差回环；卡停 doing，
-        // 原因一行写进 result，等配置后重派或人工处理。
-        let config = match crate::agent::model_gateway::config_from(&self.data) {
-            Ok(Some(config)) => config,
-            Ok(None) => {
-                self.note_finalize_unavailable(record, "Hub 未配置模型，收尾推理不可用");
-                return;
-            }
-            Err(error) => {
-                self.note_finalize_unavailable(record, &format!("读取模型配置失败：{error}"));
-                return;
-            }
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            crate::log_err(
-                &self.data,
-                &format!("收尾推理未启动 {}：当前线程没有异步运行时", record.id),
-            );
+        let Some(mut rec) = crate::ledger::task::load(&self.data, &record.id) else {
             return;
         };
-        self.finalizing.insert(record.id.clone());
-        let data = self.data.clone();
-        let task_id = record.id.clone();
-        let input = crate::ledger::task::build_input(record);
-        let event_tx = self.local_job_tx.clone();
-        handle.spawn(async move {
-            let output = crate::agent::rig_loop::complete_once(
-                &data,
-                &config,
-                crate::ledger::task::system_prompt(),
-                &input,
-            )
-            .await;
-            let _ = event_tx.send(LocalJobEvent::Finalize { task_id, output });
-        });
-    }
-
-    fn note_finalize_unavailable(&mut self, record: &crate::ledger::task::TaskRecord, reason: &str) {
-        crate::log_err(&self.data, &format!("收尾推理不可用 {}：{reason}", record.id));
-        if let Some(mut rec) = crate::ledger::task::load(&self.data, &record.id) {
-            let note = format!("收尾：{reason}，停在 doing，可重派或人工处理");
-            if !rec.result.contains(&note) {
-                if rec.result.trim().is_empty() {
-                    rec.result = note;
-                } else {
-                    rec.result.push('\n');
-                    rec.result.push_str(&note);
-                }
-                rec.updated_ms = now_ms();
-                let _ = crate::ledger::task::save(&self.data, &rec);
-            }
-        }
-    }
-
-    /// 收尾推理回灌：done 写 result 结案；执行器类 gaps 转新 TODO 回到 doing 并续派；
-    /// 提出人决策／环境类 owner_gaps 直接落 todo＋owner_decision 待拍板，不续派；
-    /// 连续第 4 次仍判未完成强制收尾，执行器连续声明无事可做则收敛到待提出人拍板（todo）。
-    /// 调用/解析失败按「补 TODO」回退，不新增状态。
-    fn finish_finalize(&mut self, task_id: &str, output: Result<String, String>) {
-        self.finalizing.remove(task_id);
-        let Some(mut record) = crate::ledger::task::load(&self.data, task_id) else {
-            return;
-        };
-        if record.deleted || record.pause_req || record.closed_off() {
+        if rec.deleted || rec.pause_req || rec.status != TaskStatus::Doing || !finalize_ready(&rec) {
             return;
         }
-        let verdict = match &output {
-            Ok(text) => crate::ledger::task::parse_verdict(text),
-            Err(_) => None,
-        }
-        .unwrap_or_else(|| {
-            let reason = match &output {
-                Ok(text) => format!("输出无法解析：{}", crate::clip_head(text, 200)),
-                Err(error) => error.clone(),
-            };
-            crate::ledger::task::FinalizeVerdict {
-                done: false,
-                gaps: vec![format!("收尾判断未能给出结论（{reason}），请对照目标补齐后重勾")],
-                owner_gaps: vec![],
-            }
-        });
-        let closed = crate::ledger::task::apply_verdict(&mut record, verdict);
-        record.updated_ms = now_ms();
-        if let Err(error) = crate::ledger::task::save(&self.data, &record) {
-            crate::log_err(&self.data, &format!("收尾判断保存失败 {task_id}: {error}"));
-            return;
-        }
-        let event = if record.status == crate::ledger::task::TaskStatus::Done {
-            "finalize:done"
-        } else if record.status == crate::ledger::task::TaskStatus::Todo {
-            "finalize:await_owner"
-        } else {
-            "finalize:gaps"
-        };
-        crate::ledger::task::append_log(&self.data, task_id, event, None, "", &record.result);
-        self.publish_tasks();
-        if !closed {
-            self.redispatch_for_gaps(&record);
-        }
-    }
-
-    /// 收尾判未完成：新 TODO 已回到卡上，按续跑口径再派一轮接着做。
-    /// 执行者不在线时停在 doing，等重派或人工处理。
-    fn redispatch_for_gaps(&mut self, record: &crate::ledger::task::TaskRecord) {
-        let runner = record.runner.clone();
-        if runner.trim().is_empty() {
-            return;
-        }
-        let who = record.source.from.clone();
-        let mut flags = AskFlags::task(None);
-        flags.task = true;
-        flags.managed = true;
-        flags.parent = record
-            .jobs
-            .last()
-            .cloned()
-            .unwrap_or_else(|| record.id.clone());
-        flags.goal = Some(record.goal.clone());
-        flags.priority = record.priority;
-        flags.resources = record.resources.clone();
-        flags.depends_on = record.depends_on.clone();
-        flags.edit = self.edit_granted(&who, &runner);
-        let scope = if record.scope == "dm" {
-            Scope::Dm
-        } else {
-            Scope::Room
-        };
-        let peer = (scope == Scope::Dm).then(|| runner.clone());
-        let text = crate::ledger::control::resume_prompt(
-            &record.id,
-            &record.goal,
-            &record.result,
-            Some(record),
+        crate::ledger::task::apply_verdict(
+            &mut rec,
+            FinalizeVerdict { done: true, gaps: vec![], owner_gaps: vec![] },
         );
-        if self
-            .assign(&runner, scope, &who, peer, text, flags)
-            .is_none()
-        {
-            crate::log_err(
-                &self.data,
-                &format!("收尾补差续派失败 {}：执行者未接通，停在 doing", record.id),
-            );
+        rec.updated_ms = now_ms();
+        if let Err(error) = crate::ledger::task::save(&self.data, &rec) {
+            crate::log_err(&self.data, &format!("收尾保存失败 {}: {error}", rec.id));
+            return;
         }
+        crate::ledger::task::append_log(&self.data, &rec.id, "finalize:done", None, "", &rec.result);
+        self.publish_tasks();
     }
 
     /// 回灌行的身份：任务类 job 的终态结论是系统提示，不是人发言。

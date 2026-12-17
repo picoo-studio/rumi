@@ -1,7 +1,7 @@
 //! Apply execution and plan events to a task.
 //!
-//! 卡 = 目标 + TODO + 一次收尾判断。执行终态（done）不直接结案：
-//! 卡片停在 doing，由 Hub 在 TODO 全勾完后发起一次独立收尾推理来定 done/gaps。
+//! 卡 = 目标 + TODO。账本层执行终态（done）不直接结案：卡片停在 doing，
+//! 由 Hub 在 TODO 全了结（或回执声明无事可做）时直接结案，无独立收尾裁判。
 
 use super::*;
 use crate::ledger;
@@ -133,7 +133,7 @@ fn written_status(phase: &str, _result: &str, rec: &TaskRecord) -> String {
     rec.status.as_str().to_string()
 }
 
-/// TODO 是否全部了结（done/skipped/无需改动）；零步骤视为平凡全勾。收尾判断的前置之一。
+/// TODO 是否全部了结（done/skipped/无需改动）；零步骤视为平凡全勾。直接收尾的前置之一。
 pub fn todos_all_checked(rec: &TaskRecord) -> bool {
     !rec.steps.iter().any(|step| {
         !matches!(
@@ -144,17 +144,17 @@ pub fn todos_all_checked(rec: &TaskRecord) -> bool {
 }
 
 /// 交付回执是否结构化声明本轮无事可做（RUMI_SELFCHECK.no_change）。
-/// 不要求依据充分——收尾判断只做实质完成判断（不做证据审计），
-/// 所以这里只看声明是否存在，让收尾判断能被发起而不是静默停在 doing。
+/// 不要求依据充分——收尾只做实质完成判断（不做证据审计），
+/// 所以这里只看声明是否存在，让收尾能被触发而不是静默停在 doing。
 pub fn delivery_declares_no_change(rec: &TaskRecord) -> bool {
     rec.self_check
         .as_ref()
         .is_some_and(|check| check.no_change.is_some())
 }
 
-/// 收尾判断触发前置：TODO 全了结，或回执结构化声明本轮无事可做。
-/// 不再以「TODO 全勾」为唯一硬前置——执行器声明无事可做时也要能发起收尾判断，
-/// 否则「声明无新改动 → TODO 未清 → 不发起收尾 → 静默停 doing」的断链会重现。
+/// 直接收尾触发前置：TODO 全了结，或回执结构化声明本轮无事可做。
+/// 不再以「TODO 全勾」为唯一硬前置——执行器声明无事可做时也要能收尾，
+/// 否则「声明无新改动 → TODO 未清 → 不收尾 → 静默停 doing」的断链会重现。
 pub fn finalize_ready(rec: &TaskRecord) -> bool {
     todos_all_checked(rec) || delivery_declares_no_change(rec)
 }
@@ -348,7 +348,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if let Some(status) = TaskStatus::from_phase(ev.phase, ev.result) {
         rec.status = match status {
-            // 执行终态 done 不直接结案：停在 doing 等一次独立收尾判断。
+            // 账本层执行终态 done 不直接结案：停在 doing，由 Hub 直接收尾。
             // 已结案卡不被重复终态事件重开。
             TaskStatus::Done if rec.status != TaskStatus::Done => TaskStatus::Doing,
             TaskStatus::Done if !rec.pending.is_empty() => TaskStatus::Todo,
