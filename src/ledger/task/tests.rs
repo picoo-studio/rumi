@@ -1541,6 +1541,25 @@ fn tool_events_move_to_typed_dir_and_merge_legacy_leftovers() {
 }
 
 #[test]
+fn turn_tool_events_stay_out_of_task_ledger_and_merge_on_read() {
+    let dir = std::env::temp_dir().join(format!("rumi-turn-event-{}", rumi_core::protocol::nid()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // 无归属卡的执行轮：事件进轮次目录，不进任务事件目录。
+    record_turn_tool_event(&dir, "turn-1", "执行", "t1", "完成").unwrap();
+    assert!(turn_tool_event_path(&dir, "turn-1").exists());
+    assert!(!tool_event_path(&dir, "turn-1").exists());
+    assert_eq!(tool_event_lines(&dir, "turn-1").len(), 1);
+    // 同一 job 建卡后落任务事件；读侧按时间合并两个目录，不丢早期轮次证据。
+    record_tool_event(&dir, "turn-1", "执行", "t2", "完成", "runner").unwrap();
+    assert!(tool_event_path(&dir, "turn-1").exists());
+    let lines = tool_event_lines(&dir, "turn-1");
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("t1"), "{lines:?}");
+    assert!(lines[1].contains("t2"), "{lines:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn sidecars_move_to_typed_dir_and_merge_legacy_leftovers() {
     let dir = std::env::temp_dir().join(format!("rumi-sidecar-mig-{}", rumi_core::protocol::nid()));
     let _ = std::fs::remove_dir_all(&dir);

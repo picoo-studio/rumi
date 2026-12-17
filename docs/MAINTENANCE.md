@@ -8,11 +8,12 @@
 |---|---|---|---|
 | `log/t/` | `src/agent/archive.rs:180-247`（一轮一个文件） | 每轮追加；**有自动轮转**：活动目录超 `turn_log_active_max_bytes`（默认 50 MiB）就把最旧文件 gz 进 `t-archive`（`:512-517`） | 可删（丢历史全文） |
 | `log/t-archive/` | `archive.rs:500-524` | **有自动轮转**：超 `turn_log_archive_max_bytes`（默认 200 MiB）删最旧（`:519-524`） | 可删 |
+| `log/t/event/` | `src/ledger/task/events.rs` 的 `record_turn_tool_event`（经 `hub/dispatch.rs` 的 `on_task_event` 路由） | 无归属卡的执行轮（对话/前台/定时等）一 job 一个 `.jsonl`；由 `prune.rs` 的 `cleanup_tool_events` 按引用回收 | 可删（丢轮次工具证据；读侧 `read_tool_events` 会合并此目录与任务事件目录） |
 | `log/out/` | `archive.rs:35`、`:53-77`（`SPILL_BYTES = 256 KiB`） | **无上限增长**，一个超长输出一个 `.txt` | 可删（日志里仍留头尾摘要） |
 | `log/chat` | `src/agent/archive.rs` 的 `append_chat`、`read_room_chat_tail`（一行一条） | 追加；**有自动轮转**：超 10 MiB 截断只留尾部（`src/hub/prune.rs` 的 `truncate_chat`） | 需保留（房间回放数据源） |
 | `log/room-results/` | 房间长回复全文，聊天预览引用 ID | 独立于 `log/chat`，不随该日志轮转；按 ID 分页读取 | 备份聊天时一并保留 |
 | `log/jobs` | `archive.rs`（TSV 一行一次状态变化） | 追加；**身份是执行历史，不是活跃索引**：每日 `prune_jobs` 保留所有快照仍在原处的卡（含软删除、自动收口）的行，只有归档清理搬走文件并校验摘录后才回收（`prune.rs` 的 `prune_jobs`、`ledger::task::retention_ids`） | 需保留（派发留档与执行历史） |
-| `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；每日清**已归档搬走**卡的 `.log`／`.event` 等，快照仍在原处（含软删除、自动收口）的卡产物保留，`<id>.json` 快照保留（`prune.rs` 的 `cleanup_task_artifacts`） | 需保留（任务卡本体） |
+| `log/task/` | `src/ledger/task/mod.rs` | 一张卡一组文件；`event/tool/<job>.jsonl` 只放**归属任务卡**的 job 工具事件（无卡轮次的事件在 `log/t/event/`）；每日清**已归档搬走**卡的 `.log`／`.event` 等，快照仍在原处（含软删除、自动收口）的卡产物保留，`<id>.json` 快照保留（`prune.rs` 的 `cleanup_task_artifacts`） | 需保留（任务卡本体） |
 | `log/cron/` | `src/integrations/cron/mod.rs` | **无上限增长**（＝定时任务数） | 需保留 |
 | `log/plan/` | `src/ledger/plan.rs` | **无上限增长**，一 job 一文件 | 可删，但丢步骤进度 |
 | `log/queue.json` | `src/hub/scheduler.rs:471-489`（tmp+rename） | 有界 | 需保留（队列快照） |

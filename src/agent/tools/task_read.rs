@@ -67,7 +67,11 @@ enum Action {
         query: Option<String>,
         statuses: Option<Vec<TaskStatus>>,
         needs_confirmation: Option<bool>,
-        acceptance: Option<String>,
+        // 读侧筛选键。历史上叫 acceptance，与 create 的验收项数组同名，
+        // 广告 schema 会把 create 的数组覆盖成 string enum，导致网关丢弃
+        // 建卡验收项。改名 acceptance_state 让两者共存；旧键保留别名。
+        #[serde(alias = "acceptance")]
+        acceptance_state: Option<String>,
         delivery: Option<String>,
         completion: Option<bool>,
         #[serde(default = "first_page")]
@@ -122,7 +126,7 @@ fn parameters() -> Value {
                 "query": {"type":"string", "description":prompt::QUERY},
                 "statuses": {"type":"array", "items":{"enum":status_enum}, "description":prompt::STATUSES},
                 "needs_confirmation": {"type":"boolean", "description":prompt::NEEDS_CONFIRMATION},
-                "acceptance": {"type":"string", "enum":["passed","failed","unverified","none"], "description":prompt::ACCEPTANCE},
+                "acceptance_state": {"type":"string", "enum":["passed","failed","unverified","none"], "description":prompt::ACCEPTANCE},
                 "delivery": {"type":"string", "enum":["delivered","awaiting","none"], "description":prompt::DELIVERY},
                 "completion": {"type":"boolean", "description":prompt::COMPLETION},
                 "channel": {"type":"string", "description":prompt::CHANNEL},
@@ -176,7 +180,7 @@ async fn execute(
             query,
             statuses,
             needs_confirmation,
-            acceptance,
+            acceptance_state,
             delivery,
             completion,
             page,
@@ -187,7 +191,7 @@ async fn execute(
             query.as_deref(),
             statuses.as_deref(),
             needs_confirmation,
-            acceptance.as_deref(),
+            acceptance_state.as_deref(),
             delivery.as_deref(),
             completion,
             page,
@@ -220,7 +224,7 @@ fn read_board(
     query: Option<&str>,
     statuses: Option<&[TaskStatus]>,
     needs_confirmation: Option<bool>,
-    acceptance: Option<&str>,
+    acceptance_state: Option<&str>,
     delivery: Option<&str>,
     completion: Option<bool>,
     page: u32,
@@ -233,9 +237,9 @@ fn read_board(
     if page == 0 || !(1..=100).contains(&size) || statuses.is_some_and(<[_]>::is_empty) {
         return Err("board 需要 page >= 1、size 在 1 到 100 之间，statuses 不能是空数组".into());
     }
-    if let Some(value) = acceptance {
+    if let Some(value) = acceptance_state {
         if !matches!(value, "passed" | "failed" | "unverified" | "none") {
-            return Err("board 的 acceptance 须为 passed/failed/unverified/none".into());
+            return Err("board 的 acceptance_state 须为 passed/failed/unverified/none".into());
         }
     }
     if let Some(value) = delivery {
@@ -268,7 +272,7 @@ fn read_board(
             continue;
         }
         let acceptance_label = task::acceptance_label(record);
-        if acceptance.is_some_and(|expected| expected != acceptance_label) {
+        if acceptance_state.is_some_and(|expected| expected != acceptance_label) {
             continue;
         }
         let delivery_label = record.delivery_label();
@@ -554,18 +558,33 @@ mod tests {
                 execute(&fixture.0, &Policy::AllowAll, room, &req).await.unwrap()
             }
         };
+        assert_eq!(ids(&run(json!({"acceptance_state":"passed"})).await), ["pass-done"]);
+        assert_eq!(ids(&run(json!({"acceptance_state":"failed"})).await), ["fail-card"]);
+        assert_eq!(ids(&run(json!({"acceptance_state":"none"})).await), ["noacc"]);
+        assert_eq!(ids(&run(json!({"acceptance_state":"unverified"})).await), ["await-card"]);
+        // 旧键 acceptance 仍兼容（serde alias）。
         assert_eq!(ids(&run(json!({"acceptance":"passed"})).await), ["pass-done"]);
-        assert_eq!(ids(&run(json!({"acceptance":"failed"})).await), ["fail-card"]);
-        assert_eq!(ids(&run(json!({"acceptance":"none"})).await), ["noacc"]);
-        assert_eq!(ids(&run(json!({"acceptance":"unverified"})).await), ["await-card"]);
         assert_eq!(ids(&run(json!({"delivery":"awaiting"})).await).len(), 2);
         assert_eq!(ids(&run(json!({"delivery":"none"})).await).len(), 2);
         assert_eq!(ids(&run(json!({"completion":true})).await), ["pass-done"]);
         assert_eq!(ids(&run(json!({"completion":false})).await).len(), 3);
-        let bad = json!({"action":"board","acceptance":"bogus"});
+        let bad = json!({"action":"board","acceptance_state":"bogus"});
         assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad).await.is_err());
         let bad = json!({"action":"board","delivery":"bogus"});
         assert!(execute(&fixture.0, &Policy::AllowAll, &room, &bad).await.is_err());
+    }
+
+    /// 回归：读侧筛选不得覆盖 create 的 acceptance 数组 schema。
+    /// 一旦 acceptance 被广告成 string enum，网关按 schema 丢弃建卡验收项，
+    /// 形成「带 acceptance 必挂、不带又报缺」的死锁。
+    #[test]
+    fn advertised_schema_keeps_create_acceptance_array_and_separate_read_filter() {
+        let params = parameters();
+        let props = &params["properties"];
+        assert_eq!(props["acceptance"]["type"], "array");
+        assert_eq!(props["acceptance"]["items"]["type"], "string");
+        assert_eq!(props["acceptance_state"]["type"], "string");
+        assert!(props["acceptance_state"]["enum"].as_array().unwrap().contains(&json!("passed")));
     }
 
     #[tokio::test]

@@ -34,6 +34,16 @@ pub(crate) fn legacy_tool_event_path(data: &Path, job_id: &str) -> PathBuf {
     event_dir(data).join(format!("{job_id}.jsonl"))
 }
 
+/// 轮次（无归属卡的对话/前台/定时等执行轮）自己的工具事件目录，住在 `log/t/event/`。
+/// 任务事件目录 `log/task/event/tool/` 只放归属任务卡的 job 证据，避免轮次 ID 混进账本。
+pub(crate) fn turn_tool_event_dir(data: &Path) -> PathBuf {
+    data.join("log/t/event")
+}
+
+pub(crate) fn turn_tool_event_path(data: &Path, job_id: &str) -> PathBuf {
+    turn_tool_event_dir(data).join(format!("{job_id}.jsonl"))
+}
+
 /// 旧平铺工具事件搬进 `tool/`：目标不存在就原子改名；两者并存（混版窗口）
 /// 就把旧内容并到新文件前面再移除旧文件。返回是否发生了搬迁。
 pub(crate) fn migrate_legacy_tool_event(data: &Path, job_id: &str) -> std::io::Result<bool> {
@@ -71,14 +81,13 @@ pub(super) fn next_event_ts() -> u64 {
     }
 }
 
-pub fn record_tool_event(
-    data: &Path,
+/// 校验并组装一条工具事件；任务与轮次共用同一套字段约束。
+fn build_tool_event(
     job_id: &str,
     action: &str,
     target: &str,
     result: &str,
-    runner: &str,
-) -> Result<(), String> {
+) -> Result<ToolEvent, String> {
     let action = action.trim();
     let target = target.trim();
     let result = result.trim();
@@ -90,23 +99,38 @@ pub fn record_tool_event(
     {
         return Err("任务工具事件字段不合法".into());
     }
-    let event = ToolEvent {
+    Ok(ToolEvent {
         job_id: job_id.to_string(),
         action: action.to_string(),
         target: target.to_string(),
         result: result.to_string(),
         ts: next_event_ts(),
-    };
+    })
+}
+
+fn append_tool_event(path: &Path, event: &ToolEvent) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    serde_json::to_writer(&mut file, event).map_err(std::io::Error::other)?;
+    file.write_all(b"\n")
+}
+
+pub fn record_tool_event(
+    data: &Path,
+    job_id: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    runner: &str,
+) -> Result<(), String> {
+    let event = build_tool_event(job_id, action, target, result)?;
     let path = tool_event_path(data, job_id);
     let write = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(path.parent().unwrap())?;
         migrate_legacy_tool_event(data, job_id)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        serde_json::to_writer(&mut file, &event).map_err(std::io::Error::other)?;
-        file.write_all(b"\n")
+        append_tool_event(&path, &event)
     })();
     if let Err(error) = write {
         return Err(format!("任务工具事件保存失败 {job_id}: {error}"));
@@ -160,6 +184,20 @@ pub fn record_tool_event(
     save(data, &rec).map_err(|error| format!("任务事件写入任务记录失败 {id}: {error}"))?;
     append_log(data, &id, "tool_event", step, job_id, &note);
     Ok(())
+}
+
+/// 记录一条无归属卡执行轮的工具事件到轮次自己的目录（`log/t/event/`）。
+/// 不做任务卡折叠——这类 job 没有卡；读侧 `read_tool_events` 会合并两个目录。
+pub fn record_turn_tool_event(
+    data: &Path,
+    job_id: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+) -> Result<(), String> {
+    let event = build_tool_event(job_id, action, target, result)?;
+    let path = turn_tool_event_path(data, job_id);
+    append_tool_event(&path, &event).map_err(|error| format!("轮次工具事件保存失败 {job_id}: {error}"))
 }
 
 pub(super) fn event_title(event: &ToolEvent) -> String {
@@ -781,6 +819,21 @@ pub(super) fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
     if !safe(job_id) {
         return Vec::new();
     }
+    let mut events = read_task_tool_events(data, job_id);
+    let turn = parse_tool_event_file(data, job_id, &turn_tool_event_path(data, job_id));
+    if !turn.is_empty() {
+        if events.is_empty() {
+            return turn;
+        }
+        // 同一 job 可能先以轮次身份落事件、建卡后再落任务事件；按时间合并。
+        events.extend(turn);
+        events.sort_by_key(|event| event.ts);
+    }
+    events
+}
+
+/// 任务事件目录（含旧平铺兼容位置）里该 job 的事件。
+fn read_task_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
     let path = tool_event_path(data, job_id);
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
@@ -800,6 +853,21 @@ pub(super) fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
             return Vec::new();
         }
     };
+    parse_tool_event_lines(data, job_id, &contents)
+}
+
+fn parse_tool_event_file(data: &Path, job_id: &str, path: &Path) -> Vec<ToolEvent> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => parse_tool_event_lines(data, job_id, &contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            crate::log_err(data, &format!("轮次工具事件读取失败 {job_id}: {error}"));
+            Vec::new()
+        }
+    }
+}
+
+fn parse_tool_event_lines(data: &Path, job_id: &str, contents: &str) -> Vec<ToolEvent> {
     contents
         .lines()
         .enumerate()

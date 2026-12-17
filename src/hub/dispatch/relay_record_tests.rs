@@ -5000,6 +5000,20 @@ fn code_worker_receipts_never_dispatch_another_execution_job() {
 }
 
 #[test]
+fn cardless_chat_tool_events_go_to_turn_dir_not_task_ledger() {
+    let mut inner = scratch_inner("turn-event-routing");
+    let id = active_chat(&mut inner);
+    let host = job_host(&inner.jobs[&id]).to_string();
+    inner.on_task_event(&host, &id, "管理笔记", "write sample", "完成");
+    // 轮次证据进自己的目录，不污染任务事件目录。
+    assert!(crate::ledger::task::turn_tool_event_path(&inner.data, &id).exists());
+    assert!(!crate::ledger::task::tool_event_path(&inner.data, &id).exists());
+    // 读侧（聊天回执核对/工具历史）仍能看到这条轮次证据。
+    assert_eq!(crate::ledger::task::tool_history(&inner.data, &id).len(), 1);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn chat_completion_preserves_original_text_and_tool_receipts() {
     let mut inner = scratch_inner("completion-receipt");
     let with_receipts = "已写入笔记，回读命中。";

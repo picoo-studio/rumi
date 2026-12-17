@@ -56,7 +56,7 @@ pub(crate) mod task_read {
         "仅 board；按账本状态筛选（planned/queued/running/paused/done/failed/not_executed/cancelled；blocked 是 paused 的兼容别名）。未指定 query/statuses 时不列已完成和已取消的卡。行内 display_status 把待决/补验/升级派生显示为 blocked";
     pub(crate) const NEEDS_CONFIRMATION: &str = "仅 board；按是否有未答且未撤回的确认项筛选";
     pub(crate) const ACCEPTANCE: &str =
-        "仅 board；按验收结果筛选：passed 逐条通过 / failed 有明确失败项 / unverified 有验收项但未全部通过 / none 无验收项";
+        "仅 board；按验收结果筛选（参数名 acceptance_state，旧键 acceptance 仍兼容）：passed 逐条通过 / failed 有明确失败项 / unverified 有验收项但未全部通过 / none 无验收项。create 的验收项清单仍用 acceptance 数组，两者不同";
     pub(crate) const DELIVERY: &str =
         "仅 board；按交付状态筛选：delivered 已有当前回执 / awaiting 已派单待回执 / none 未派单";
     pub(crate) const COMPLETION: &str =

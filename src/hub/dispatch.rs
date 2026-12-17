@@ -208,14 +208,21 @@ impl Inner {
             return name.to_string();
         }
         let cron_only = job.cron_only();
-        if let Err(error) = crate::ledger::task::record_tool_event(
-            &self.data,
-            job_id,
-            action,
-            target,
-            result,
-            &job.runner,
-        ) {
+        // 只写一本账：归属任务卡的 job 证据进任务事件目录并折叠到卡；
+        // 无卡的执行轮（对话/前台/定时等）事件进轮次自己的目录，不污染账本。
+        let recorded = if super::types::card_owner(&self.data, job).is_some() {
+            crate::ledger::task::record_tool_event(
+                &self.data,
+                job_id,
+                action,
+                target,
+                result,
+                &job.runner,
+            )
+        } else {
+            crate::ledger::task::record_turn_tool_event(&self.data, job_id, action, target, result)
+        };
+        if let Err(error) = recorded {
             crate::log_err(&self.data, &error);
         }
         if !cron_only {

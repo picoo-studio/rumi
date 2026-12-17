@@ -546,6 +546,7 @@ fn cleanup_tool_events(
     let flat = data.join("log/task/event");
     let mut candidates = jsonl_files(&flat);
     candidates.extend(jsonl_files(&task::tool_event_dir(data)));
+    candidates.extend(jsonl_files(&task::turn_tool_event_dir(data)));
     let before = candidates.len();
     let mut migrated = 0;
     let mut reclaim: Vec<(std::path::PathBuf, ReclaimEvidence)> = Vec::new();
@@ -606,7 +607,9 @@ fn cleanup_tool_events(
             removed += 1;
         }
     }
-    let after = jsonl_files(&flat).len() + jsonl_files(&task::tool_event_dir(data)).len();
+    let after = jsonl_files(&flat).len()
+        + jsonl_files(&task::tool_event_dir(data)).len()
+        + jsonl_files(&task::turn_tool_event_dir(data)).len();
     if !reclaim.is_empty() {
         let receipt = serde_json::json!({
             "ts": now_ms,
