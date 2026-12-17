@@ -617,7 +617,7 @@ async fn verify_room_mention_transport(rig: bool) {
             };
             assert!(matches!(hub.room.back(),
                 Some(Hist::Prog { job_id, runner, text, phase: Phase::Done, task_id, .. })
-                if job_id == &id && runner == "reviewer" && text == expected && task_id.is_empty()));
+                if job_id == &id && runner == RUMI && text == expected && task_id.is_empty()));
             assert!(sender.inner.lock().unwrap().q.iter().any(|item| {
                 matches!(serde_json::from_slice::<ServerMsg>(&item.frame[4..]),
                     Ok(ServerMsg::Prog { job_id, phase: Phase::Done, text, task_id, .. })
@@ -1338,7 +1338,7 @@ fn pinned_executor_job_stays_queued_and_dispatches_when_a_seat_connects() {
     assert_eq!(job.runner, runner);
     assert_eq!(
         inner.waiting_reason(job).as_deref(),
-        Some("等待执行席位，将自动派发")
+        Some("等待执行，将自动开始")
     );
     let card = task::load(&inner.data, &id).unwrap();
     assert_eq!(card.status, TaskStatus::Todo);
@@ -3985,7 +3985,7 @@ async fn code_worker_receipts_never_dispatch_another_execution_job() {
         assert!(
             inner.room.iter().any(|entry| matches!(entry,
                 Hist::Prog { job_id, runner, phase: reported, text, .. }
-                    if job_id == id && runner == "workerone" && text.contains(output)
+                    if job_id == id && runner == RUMI && text.contains(output)
                         && *reported == phase
             )),
             "missing report for {id}: {output}"

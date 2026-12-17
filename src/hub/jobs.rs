@@ -635,7 +635,7 @@ impl Inner {
             job_id: job.id.clone(),
             scope: job.scope,
             asker: job.asker.clone(),
-            runner: shown_runner(job),
+            runner: public_runner(job),
             to: job.to.clone(),
             phase: Phase::Thinking,
             text: job.status.clone(),
@@ -885,7 +885,7 @@ impl Inner {
         };
         let scope = job.scope;
         let asker = job.asker.clone();
-        let runner = shown_runner(job);
+        let runner = public_runner(job);
         let (from, to) = if scope == Scope::Dm {
             (job.to.clone().unwrap_or(runner), Some(asker.clone()))
         } else {
@@ -1003,7 +1003,7 @@ impl Inner {
                     job_id,
                     scope: job.scope,
                     asker: job.asker.clone(),
-                    runner: shown_runner(job),
+                    runner: public_runner(job),
                     to: job.to.clone(),
                     phase,
                     text: display_text,
@@ -1137,7 +1137,7 @@ impl Inner {
         let status = self
             .jobs
             .get(job_id)
-            .map(|job| format!("{}；{reason}", shown_runner(job)))
+            .map(|job| format!("{}；{reason}", public_runner(job)))
             .unwrap_or_else(|| reason.to_string());
         crate::ledger::task::on_progress(&self.data, job_id, reason);
         self.update_status(job_id, status);
@@ -1480,7 +1480,7 @@ impl Inner {
             job_id: job_id.into(),
             scope,
             asker: asker.clone(),
-            runner: shown_runner(job),
+            runner: public_runner(job),
             to: to.clone(),
             items,
         };
@@ -2648,7 +2648,7 @@ impl Inner {
     }
 
     pub(super) fn record_guard(&mut self, job: &Job, reason: &str) {
-        self.record_guard_notice(&job.id, &shown_runner(job), reason);
+        self.record_guard_notice(&job.id, &public_runner(job), reason);
     }
 
     fn record_guard_notice(&mut self, source: &str, runner: &str, reason: &str) {
@@ -2946,7 +2946,7 @@ impl Inner {
         } else {
             self.remember_job(&job_id, "queued", "");
         }
-        let runner = shown_runner(self.jobs.get(&job_id).unwrap());
+        let runner = public_runner(self.jobs.get(&job_id).unwrap());
         self.update_status(&job_id, format!("{runner} 已排队，等待调度"));
         // Cron must persist its run ID before anything can launch.
         if !flags.defer_schedule && !self.jobs[&job_id].cron_only() {
@@ -3020,7 +3020,7 @@ impl Inner {
             self.remember_job(id, "inflight", "");
         }
         {
-            let runner = shown_runner(&self.jobs[id]);
+            let runner = public_runner(&self.jobs[id]);
             let status = match &request {
                 Some(ServerMsg::Job { text, .. }) => {
                     format!("{runner} 正在接通（{}）", crate::agent::llm::one_line(text))
@@ -3129,7 +3129,7 @@ impl Inner {
         let voice = if let Some(voice) = local_voice.or_else(|| self.qualified_voice(&runner)) {
             voice
         } else if job.chat {
-            shown_runner(job)
+            public_runner(job)
         } else if host == runner || job.rumi {
             String::new()
         } else {
@@ -3341,7 +3341,7 @@ impl Inner {
                 job_id: job.id.clone(),
                 scope: job.scope,
                 asker: job.asker.clone(),
-                runner: shown_runner(job),
+                runner: public_runner(job),
                 to: job.to.clone(),
                 phase,
                 text: report,
@@ -3422,7 +3422,7 @@ impl Inner {
                 job_id: job.id.clone(),
                 scope: job.scope,
                 asker: job.asker.clone(),
-                runner: shown_runner(job),
+                runner: public_runner(job),
                 to: job.to.clone(),
                 phase: Phase::Error,
                 text: report,
@@ -3483,7 +3483,7 @@ impl Inner {
                     job_id: job.id.clone(),
                     scope: job.scope,
                     asker: job.asker.clone(),
-                    runner: shown_runner(&job),
+                    runner: public_runner(&job),
                     to: job.to.clone(),
                     phase,
                     text,
@@ -3774,7 +3774,7 @@ impl Inner {
                 job_id: job.id.clone(),
                 scope: job.scope,
                 asker: job.asker.clone(),
-                runner: shown_runner(job),
+                runner: public_runner(job),
                 to: job.to.clone(),
                 phase,
                 text: text.to_string(),

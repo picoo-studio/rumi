@@ -46,47 +46,10 @@ pub(super) fn online_label(ui: &UiState) -> String {
 }
 
 pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
-    let mine = name == ui.name;
-    let seats: Vec<&Device> = ui.devices.iter().filter(|d| d.name == name).collect();
-    if seats.is_empty() {
-        return if mine {
-            "自己".into()
-        } else {
-            "在线".into()
-        };
-    }
-    let body = seats
-        .iter()
-        .map(|d| {
-            let label = crate::client::device::presence_label(d.kind, &d.device);
-            let with_roles = if d.roles.is_empty() {
-                label
-            } else {
-                format!("{label} [{}]", d.roles.join(","))
-            };
-            let mut status = Vec::new();
-            if let Some(deployment) = &d.deployment {
-                status.push(deployment.summary());
-            } else if !d.sha.is_empty() {
-                status.push(format!("sha {}", d.sha));
-            }
-            if !d.update_state.is_empty() && d.update_state != "idle" {
-                status.push(format!("状态 {}", d.update_state));
-            }
-            if !d.update_error.is_empty() {
-                status.push(format!("失败 {}", d.update_error));
-            }
-            if status.is_empty() {
-                with_roles
-            } else {
-                format!("{with_roles} · {}", status.join(" · "))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("、");
-    if mine {
-        format!("自己 · {body}")
+    // 对外不露机器/席位/部署细节：只说是不是自己、在不在线。
+    if name == ui.name {
+        "自己".into()
     } else {
-        body
+        "在线".into()
     }
 }

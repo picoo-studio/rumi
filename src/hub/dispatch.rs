@@ -451,12 +451,7 @@ impl Inner {
                 },
             );
         }
-        let shown = if runner.trim().is_empty() {
-            job_id
-        } else {
-            &runner
-        };
-        let note = format!("这条消息已排入 {shown} 的当前会话：等下一次推理；若本轮结束则接续");
+        let note = "这条消息已排入当前会话：等下一次推理；若本轮结束则接续".to_string();
         // The reused job still belongs to the original submission.
         if let Some(id) = submission_id.filter(|id| !id.is_empty()) {
             self.send_person(
@@ -465,7 +460,7 @@ impl Inner {
                     job_id: id.into(),
                     scope,
                     asker: who.into(),
-                    runner,
+                    runner: rumi_core::protocol::RUMI.to_string(),
                     to,
                     phase: Phase::Accepted,
                     text: note.clone(),
@@ -1029,7 +1024,7 @@ impl Inner {
                     match validation {
                         Ok(()) if meta_only => {
                             if let Some(job) = self.jobs.get(&job_id) {
-                                let agent = super::util::shown_runner(job);
+                                let agent = super::util::public_runner(job);
                                 if crate::ledger::task::on_plan_update(
                                     &self.data,
                                     &job_id,
@@ -1064,7 +1059,7 @@ impl Inner {
                                 self.send_to(name, &ServerMsg::Err { message });
                             } else {
                                 if let Some(job) = self.jobs.get(&job_id) {
-                                    let agent = super::util::shown_runner(job);
+                                    let agent = super::util::public_runner(job);
                                     if crate::ledger::task::on_plan_update(
                                         &self.data,
                                         &job_id,
@@ -2104,7 +2099,7 @@ impl Inner {
             })
             .min()
             .map(|(_, name)| name)
-            .ok_or_else(|| "没有可用执行席位：无可用宿主、槽位已满或资源冲突".into())
+            .ok_or_else(|| "当前没有可用的执行能力，请稍后再试".into())
     }
 
     pub(super) fn resolve_qualified_runner(&self, target: &str) -> Result<String, String> {

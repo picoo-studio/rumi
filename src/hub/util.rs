@@ -65,6 +65,12 @@ pub(super) fn room_line(full: &str, fallback: &str) -> String {
     }
 }
 
+/// 对外投影的执行者名字：0.3 起用户只看到一个 rumi，机器/席位/执行器沉入后台。
+/// 内部匹配（让位、隐私、路由）仍用 shown_runner/runner 原值。
+pub(super) fn public_runner(_job: &Job) -> String {
+    RUMI.to_string()
+}
+
 pub(super) fn shown_runner(job: &Job) -> String {
     if job.rumi && !rumi_core::protocol::is_device_agent_target(&job.runner) {
         RUMI.to_string()

@@ -282,7 +282,7 @@ impl Inner {
                 job_id: job.id.clone(),
                 scope: job.scope,
                 asker: job.asker.clone(),
-                runner: shown_runner(job),
+                runner: public_runner(job),
                 to: job.to.clone(),
                 phase: Phase::Thinking,
                 text: job.status.clone(),

@@ -102,9 +102,9 @@ struct ActionSpec {
 }
 
 const ACTION_CATALOG: &[ActionSpec] = &[
-    ActionSpec { action: Action::Create, name: "create", label: "建卡", usage: "text/assignee" },
+    ActionSpec { action: Action::Create, name: "create", label: "建卡", usage: "text[/assignee]" },
     // 显性升卡入口：会话内一条计划直接升成卡，与 create 同一条建卡通道，不新增卡状态。
-    ActionSpec { action: Action::Promote, name: "promote", label: "升卡", usage: "text/assignee（会话内一条计划升成卡）" },
+    ActionSpec { action: Action::Promote, name: "promote", label: "升卡", usage: "text[/assignee]（会话内一条计划升成卡）" },
     ActionSpec { action: Action::List, name: "list", label: "列卡", usage: "可选 status/limit" },
     ActionSpec { action: Action::Board, name: "board", label: "看板", usage: "可选 done_limit" },
     ActionSpec { action: Action::Show, name: "show", label: "查卡", usage: "task_id" },
@@ -479,7 +479,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                 }
             }
             let dispatch = optional_dispatch(&args)?;
-            let runner = resolve_assignee(&args, verb)?;
+            let runner = resolve_assignee(&args)?;
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
@@ -597,7 +597,7 @@ fn require_create_text(args: &TaskArgs, verb: &str) -> Result<String, String> {
     Ok(text.to_string())
 }
 
-fn resolve_assignee(args: &TaskArgs, verb: &str) -> Result<String, String> {
+fn resolve_assignee(args: &TaskArgs) -> Result<String, String> {
     let raw = args
         .assignee
         .as_deref()
@@ -605,8 +605,9 @@ fn resolve_assignee(args: &TaskArgs, verb: &str) -> Result<String, String> {
         .unwrap_or_default()
         .trim()
         .to_string();
+    // 缺省交给 Hub 自动路由：对外只有一个 rumi，执行位置沉入后台。
     if raw.is_empty() {
-        return Err(format!("{verb} 缺 assignee：请显式指定执行器；本次未建卡"));
+        return Ok(raw);
     }
     if !(rumi_core::protocol::valid_runner(&raw)
         || rumi_core::protocol::is_device_agent_target(&raw))
@@ -1559,7 +1560,7 @@ mod tests {
     }
 
     #[test]
-    fn promote_requires_text_and_assignee_like_create() {
+    fn promote_requires_text_but_assignee_is_optional() {
         let data = temp_data("promote-validation");
         let error = prepare(
             &data,
@@ -1569,10 +1570,11 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.contains("promote 需要非空 text"), "{error}");
-        let error = prepare(&data, &json!({"action":"promote","text":"x"}), None)
-            .err()
-            .unwrap();
-        assert!(error.contains("promote 缺 assignee"), "{error}");
+        // 缺省 assignee 交给 Hub 自动路由，不再报错。
+        assert!(matches!(
+            prepare(&data, &json!({"action":"promote","text":"x"}), None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()
+        ));
         let error = prepare(
             &data,
             &json!({"action":"promote","text":"x","assignee":"workerone","await_result":true,"handoff":true}),
@@ -1592,7 +1594,7 @@ mod tests {
         assert!(schema["properties"]["action"]["description"]
             .as_str()
             .unwrap()
-            .contains("promote: text/assignee（会话内一条计划升成卡）"));
+            .contains("promote: text[/assignee]（会话内一条计划升成卡）"));
         assert_eq!(
             handoff_request(r#"{"action":"promote","handoff":true}"#),
             Some(true)
@@ -1872,16 +1874,17 @@ mod tests {
     }
 
     #[test]
-    fn delegated_create_requires_an_explicit_assignee() {
+    fn delegated_create_defaults_to_hub_auto_routing() {
         let data = temp_data("missing-assignee");
         let mut args = json!({
             "action": "create",
             "text": "生成清单"
         });
-        let Err(error) = prepare(&data, &args, None) else {
-            panic!("未显式指定执行器，不应建卡");
-        };
-        assert!(error.contains("缺 assignee"));
+        // 不显式指定执行器：runner 留空，由 Hub 按能力与在线状态自动路由。
+        assert!(matches!(
+            prepare(&data, &args, None),
+            Ok(PreparedTask::Mutate(TaskToolRequest::Create { runner, .. }, _)) if runner.is_empty()
+        ));
         args["assignee"] = json!("workerone");
         assert!(matches!(
             prepare(&data, &args, None),

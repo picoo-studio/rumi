@@ -8,7 +8,7 @@ pub(crate) const DETAIL: &str = "仅 show；省略返回摘要";
 pub(crate) const HANDOFF: &str = "只回卡号时 true";
 pub(crate) const AWAIT_RESULT: &str = "create 后等一次；不与 handoff 同用";
 pub(crate) const ASSIGNEE: &str =
-    "接这个任务的执行器 ID，或 owner/device/agent 设备目标；派单前核对职责，卡面只写其实际入口";
+    "可选：执行器 ID 或 owner/device/agent 设备目标；缺省由 rumi 按能力与在线状态自动选择执行位置，无需人工派单";
 pub(crate) const DEPENDS_ON: &str = "前置卡号";
 pub(crate) const OUTPUT_REFERENCE: &str = "worktree:相对路径（本卡 worktree 内的产物坐标）";
 pub(crate) const OFFSET: &str = "show 续页用 next_offset";
