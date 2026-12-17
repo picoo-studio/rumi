@@ -36,7 +36,6 @@ pub(super) fn command_down() -> bool {
 
 pub(super) struct RawTerm {
     pub(super) terminal: Terminal<CrosstermBackend<Stdout>>,
-    pub(super) iterm_key_releases: bool,
     links: Vec<Rect>,
     _modes: TerminalModes,
 }
@@ -50,16 +49,6 @@ fn keyboard_flags(term_program: Option<&std::ffi::OsStr>) -> KeyboardEnhancement
         flags |= KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
     }
     flags
-}
-
-fn iterm_key_releases(
-    term_program: Option<&std::ffi::OsStr>,
-    keyboard_enhancement: bool,
-    multiplexed_or_remote: bool,
-) -> bool {
-    keyboard_enhancement
-        && !multiplexed_or_remote
-        && term_program == Some(std::ffi::OsStr::new("iTerm.app"))
 }
 
 #[derive(Default)]
@@ -153,13 +142,6 @@ impl RawTerm {
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,
-            iterm_key_releases: iterm_key_releases(
-                term_program.as_deref(),
-                keyboard_enhancement.is_some(),
-                std::env::var_os("TMUX").is_some()
-                    || std::env::var_os("STY").is_some()
-                    || std::env::var_os("SSH_CONNECTION").is_some(),
-            ),
             links: Vec::new(),
             _modes: modes,
         })

@@ -36,11 +36,6 @@ pub(super) fn sanitize_name(raw: &str) -> String {
     }
 }
 
-pub(super) fn configured_executors() -> Vec<String> {
-    let data = crate::data_dir_or_default();
-    crate::executor::list_active_names(&data)
-}
-
 #[allow(dead_code)] // 在线人数还没做，先不画。
 pub(super) fn online_label(ui: &UiState) -> String {
     if ui.devices.len() > ui.peers.len() {

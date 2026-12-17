@@ -379,10 +379,6 @@ pub(crate) fn linked_devices_path(data: &Path) -> PathBuf {
     data.join("linked-devices.json")
 }
 
-pub(crate) fn linked_device_count(data: &Path) -> usize {
-    load_linked_devices(data).devices.len()
-}
-
 pub(crate) fn load_linked_devices(data: &Path) -> LinkedDevices {
     let path = linked_devices_path(data);
     let Ok(bytes) = std::fs::read(path) else {

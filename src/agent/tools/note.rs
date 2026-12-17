@@ -973,30 +973,6 @@ pub(crate) fn order_notes(left: (&str, i64, i64), right: (&str, i64, i64)) -> st
         .then_with(|| left_stem.cmp(right_stem))
 }
 
-/// frontmatter `links:` 的跳转登记：`<kind> <ref>`，多组用分号或逗号隔开。
-///
-/// kind 对齐任务外链的取值（note / task / url）；认不出的整条丢掉，
-/// 不因为一行写坏就把整篇笔记的入口藏起来。
-pub(crate) fn note_links(content: &str) -> Vec<(String, String)> {
-    let (fields, _body) = rule_notes::split_frontmatter(content);
-    let Some(raw) = fields.get("links") else {
-        return Vec::new();
-    };
-    let mut links = Vec::new();
-    for entry in raw.split(|ch: char| ch == ';' || ch == ',') {
-        let mut parts = entry.split_whitespace();
-        let Some(kind) = parts.next() else {
-            continue;
-        };
-        let target = parts.collect::<Vec<_>>().join(" ");
-        if target.is_empty() {
-            continue;
-        }
-        links.push((kind.to_ascii_lowercase(), target));
-    }
-    links
-}
-
 /// 读 frontmatter 的 `priority:`：认不出（无 frontmatter、写坏、文件读不了）一律 0，
 /// 排序退化回名字序，不因为坏字段把条目藏起来。
 fn note_priority(path: &Path) -> i64 {
@@ -1475,63 +1451,6 @@ pub(crate) fn execute_request_in(
         request.args["action"] = Value::String(request.action);
     }
     execute_action_in(&data.join("notes"), &request.args)
-}
-
-pub(crate) fn list_notes_for_ui(remote: bool) -> Result<(Vec<NoteEntry>, usize), String> {
-    if !remote {
-        return list_notes_with_total(&notes_dir());
-    }
-    let mut offset = 0;
-    let mut entries = Vec::new();
-    loop {
-        let out = execute_routed(&json!({"action":"list","offset":offset}), true)?;
-        let notes = out
-            .get("notes")
-            .and_then(Value::as_array)
-            .ok_or("远端笔记列表缺少 notes")?;
-        let total = out
-            .get("total")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(notes.len());
-        for item in notes {
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or("远端笔记列表字段无效：name")?;
-            let bytes = item
-                .get("bytes")
-                .and_then(Value::as_u64)
-                .ok_or("远端笔记列表字段无效：bytes")?;
-            let mtime = item
-                .get("mtime")
-                .and_then(Value::as_i64)
-                .ok_or("远端笔记列表字段无效：mtime")?;
-            let priority = item.get("priority").and_then(Value::as_i64).unwrap_or(0);
-            entries.push(NoteEntry {
-                name: name.to_string(),
-                bytes,
-                mtime,
-                priority,
-            });
-        }
-        match out["next_offset"].as_u64() {
-            Some(next) if next > offset => offset = next,
-            Some(_) => return Err("远端笔记列表的续读位置未前进".into()),
-            None => return Ok((entries, total)),
-        }
-    }
-}
-
-pub(crate) fn read_note_for_ui(remote: bool, name: &str) -> Result<String, String> {
-    if !remote {
-        return read_note(&notes_dir(), name).map(|(_, content)| content);
-    }
-    let out = execute_routed(&json!({"action":"get","name":name}), true)?;
-    out.get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "远端笔记回执缺少 content".to_string())
 }
 
 impl super::Tool for Note {

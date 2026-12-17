@@ -41,33 +41,26 @@ mod activity;
 mod attachments;
 mod clipboard;
 mod composer;
-mod detail;
 mod dictionary;
 mod frame;
 mod markdown;
-mod notes;
 mod outbound;
 mod paint;
 mod progress;
 mod status;
 mod suggest;
-mod task_followup;
-mod task_view;
-mod tasks;
 mod term_links;
 mod transcript;
 
 use frame::draw;
 
 const WHEEL: usize = 3;
-pub(super) const DETAIL_BOTTOM_PAD: usize = 5;
 const RECONNECT_MAX: u32 = 6;
 const RECONNECT_STABLE: Duration = Duration::from_secs(8);
 
 mod agents;
 mod commands;
 mod completion;
-mod cron;
 mod hub;
 mod input;
 mod jobs_queue;
@@ -143,7 +136,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         queued_items: Vec::new(),
         login,
         host_name,
-        linked_device_count: crate::client::device::linked_device_count(&opts.data),
         limits,
         busy: false,
         want_join: None,
@@ -166,7 +158,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         selectable_lines: Vec::new(),
         transcript_origin: (0, 0),
         input_cursor: None,
-        followup_cursor: None,
         transcript_size: (0, 0),
         selection_anchor: None,
         selection_end: None,
@@ -179,7 +170,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         notice_focus: None,
         dictionary: dictionary::Dictionary::default(),
         note_links: note_inline_links(),
-        tasks: tasks::State::default(),
+        task_records: Vec::new(),
         progress: progress::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
@@ -220,7 +211,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut input_hist = InputHist::default();
     input_hist.items = load_persisted_history(&opts.data);
     let mut input_hist_saved_len = input_hist.items.len();
-    input_hist.one_shot.track_releases = term.iterm_key_releases;
     // L2 候选链：主地址在链首，其后是 prefer-hub.json 的 fallback（老文件没有就是一条）。
     // 链本身可变：`/hub` 切过之后按新目标重算，重连从新链首重跑。
     ui.hub_chain =
@@ -274,40 +264,17 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             .map(|job| crate::agent::llm::one_line(&job.text))
             .collect();
         ui.queued = queue.len();
-        if ui.tasks.page == tasks::Page::Tasks
-            && ui
-                .tasks
-                .notes
-                .update_day((rumi_core::protocol::now_ms() / 1000) as i64)
-        {
-            dirty = true;
-        }
         if dirty && frame_due(drawn_at) {
             term.draw(&mut ui)?;
             dirty = false;
             drawn_at = Some(Instant::now());
         }
-        if ui.tasks.page == tasks::Page::Tasks {
-            let fetch_content = tasks::notes_detail_visible(&ui);
-            notes::request_visible(&mut ui.tasks.notes, fetch_content, &tx);
-            if let Some(net) = net_tx.as_ref() {
-                ui.tasks.request_detail(net);
-            }
-        }
         let thinking = ui
             .bubbles
             .iter()
             .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
-        // 到点就重绘的 deadline 取最近的一个：空闲 Ctrl-C 的待确认退出、
-        // 卡没在跑时攒着的追问静默窗口。
-        let confirmation_wait = [
-            exit_confirm_wait(&ui),
-            // 卡没在跑时攒着的追问：静默窗口到点就带上输入重启，连发只拉一次。
-            task_followup::restart_wait(&ui),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        // 到点就重绘的 deadline：空闲 Ctrl-C 的待确认退出。
+        let confirmation_wait = exit_confirm_wait(&ui);
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
@@ -370,7 +337,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             _ = tokio::time::sleep(confirmation_wait.unwrap_or_default()), if confirmation_wait.is_some() => {
                 expire_exit_confirm(&mut ui);
-                task_followup::flush_restart(&mut ui, net_tx.as_ref());
                 dirty = true;
                 continue;
             }
@@ -588,7 +554,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             sx.clone(),
                         ));
                         net_tx = Some(sx);
-                        ui.tasks.notes.set_remote(true);
                         let notes = tx.clone();
                         tokio::spawn(net_loop(read, write, sr, notes));
                         retain_replayable(&mut queue, &ui.name);
@@ -641,8 +606,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             if net.try_send(tasks_request(&ui)).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
                             }
-                            let _ = net.try_send(ClientMsg::Crons);
-                            let _ = net.try_send(ClientMsg::DeletedTasks);
                         }
                     }
                     Err(e) => {
@@ -854,7 +817,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Down(why) => {
                 ui.task_pool = None;
-                ui.tasks.notes.set_remote(false);
                 if ui.chat_epoch.is_empty() {
                     commands::restore_pending_sends(&mut ui);
                 }
@@ -913,9 +875,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         &why,
                     );
                 }
-            }
-            Note::Notes(loaded) => {
-                notes::apply_loaded(&mut ui.tasks.notes, loaded);
             }
             Note::Update(result) => {
                 update_running = false;

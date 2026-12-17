@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use super::task::{self, StepStatus, TaskRecord, TaskStatus};
+use super::task::{self, TaskRecord, TaskStatus};
 pub use rumi_core::protocol::same_requester_identity;
 use rumi_core::protocol::TaskAction;
 
@@ -66,18 +66,6 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
 /// 续跑 prompt。有步骤：已完成摘要 + 从第 N 步开始 + 来源引用；没有步骤：旧的「目标＋上次结果」。
 pub fn resume_prompt(_task_id: &str, goal: &str, last: &str, _rec: Option<&TaskRecord>) -> String {
     crate::prompts::task::resume_prompt(goal, last)
-}
-
-/// 步骤标记：✓ 完成 ● 运行中 ○ 待跑 ✗ 失败 – 跳过。
-pub fn mark(status: StepStatus) -> &'static str {
-    match status {
-        StepStatus::Done => "✓",
-        StepStatus::Running => "●",
-        StepStatus::Pending => "○",
-        StepStatus::Failed => "✗",
-        StepStatus::Skipped => "–",
-        StepStatus::NoChange => "≠",
-    }
 }
 
 pub fn verb(action: TaskAction) -> &'static str {

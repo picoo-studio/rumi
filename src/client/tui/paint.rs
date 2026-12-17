@@ -10,74 +10,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(super) const PROMPT: &str = "❯ ";
 /// 1 列内容间距 + 1 列滚动条（滚动条贴最右列，右边距归零）。
 pub(super) const SCROLLBAR_RESERVE: u16 = 2;
-/// 滚动条自身占的列数：贴整页最右列，不计入留白。
-const SCROLLBAR_COLS: u16 = 1;
-/// 详情正文左侧留白：整页左缘到正文首列的列数。
-pub(super) const DETAIL_PAD_LEFT: u16 = 10;
-/// 详情正文右侧留白：正文右边缘到滚动条之间的列数（滚动条另占最右 1 列）。
-pub(super) const DETAIL_PAD_RIGHT: u16 = 9;
-/// 详情正文的最小内容宽度（列）：窄终端先压留白，压到底仍不够才退化。
-pub(super) const DETAIL_MIN_CONTENT: u16 = 20;
-/// 笔记详情＋对话：对话正文到左侧笔记滚动条的距离（列）。
-pub(super) const NOTES_CHAT_PAD_LEFT: u16 = 3;
-/// 笔记详情＋对话：对话正文到右侧对话滚动条的距离（列），滚动条另占最右 1 列。
-pub(super) const NOTES_CHAT_PAD_RIGHT: u16 = 3;
-/// 笔记详情＋对话：对话正文右侧总预留（右留白 + 滚动条 1 列）。
-pub(super) const NOTES_CHAT_SCROLLBAR_RESERVE: u16 = NOTES_CHAT_PAD_RIGHT + 1;
 /// 补全列表内容区的阅读宽度上限（列）；实际宽度再与终端可用宽度取小。
 pub(super) const SUGGEST_MAX_WIDTH: usize = 72;
-
-/// 详情正文区：左边留 [`DETAIL_PAD_LEFT`]（10 列），右边留 [`DETAIL_PAD_RIGHT`]（9 列），
-/// 再往右 1 列才是滚动条，滚动条始终贴整页最右列（位置不由本函数决定，本函数只收缩正文）。
-/// 满宽时正文宽 = `area.width - (10 + 9 + 1)`。
-/// 窄终端按「先减右、再减左」让位，正文内容宽保底 [`DETAIL_MIN_CONTENT`]（20 列）：
-/// 右侧留白先压到 0，不够再压左侧；当 `area.width - 1 < 20`（连最小内容宽都放不下）时
-/// 退化为「左边距 0、右留白 0、只留最右 1 列滚动条」，返回宽度至少 1 列，不 panic。
-pub(super) fn detail_inner(area: Rect) -> Rect {
-    detail_inner_with_pads(area, DETAIL_PAD_LEFT, DETAIL_PAD_RIGHT)
-}
-
-fn detail_inner_with_pads(area: Rect, left_pad: u16, right_pad: u16) -> Rect {
-    let avail = area.width.saturating_sub(SCROLLBAR_COLS);
-    if avail < DETAIL_MIN_CONTENT {
-        return Rect {
-            width: avail.max(1),
-            ..area
-        };
-    }
-    let keep = avail.saturating_sub(DETAIL_MIN_CONTENT);
-    let over = left_pad.saturating_add(right_pad).saturating_sub(keep);
-    let right = right_pad.saturating_sub(over);
-    let left = left_pad.saturating_sub(over.saturating_sub(right_pad));
-    Rect {
-        x: area.x.saturating_add(left),
-        width: area
-            .width
-            .saturating_sub(left.saturating_add(right).saturating_add(SCROLLBAR_COLS)),
-        ..area
-    }
-}
-
-pub(super) fn scrollbar(
-    frame: &mut Frame,
-    area: Rect,
-    content_length: usize,
-    position: usize,
-    palette: &crate::client::theme::Palette,
-) {
-    let viewport = area.height as usize;
-    if area.is_empty() || area.width <= 1 || content_length <= viewport {
-        return;
-    }
-    render_scrollbar(
-        frame,
-        area,
-        content_length,
-        position,
-        palette,
-        palette.accent,
-    );
-}
 
 pub(super) fn scrollbar_always(
     frame: &mut Frame,
@@ -336,6 +270,22 @@ pub(super) fn span_width(spans: &[Span]) -> usize {
         .sum()
 }
 
+/// 折行行里可点链接的列区间：(起始列, 宽, 链接)，供点击命中换算。
+pub(super) fn link_cells<T: Clone>(row: &LinkedRow<T>) -> Vec<(u16, u16, T)> {
+    let mut cells = Vec::new();
+    let mut col = 0u16;
+    for (span, link) in row.spans.iter().zip(row.links.iter()) {
+        let span_width = span_width(std::slice::from_ref(span)) as u16;
+        if let Some(link) = link {
+            if span_width > 0 {
+                cells.push((col, span_width, link.clone()));
+            }
+        }
+        col = col.saturating_add(span_width);
+    }
+    cells
+}
+
 pub(super) fn pad_spans(spans: &mut Vec<Span<'static>>, width: usize) {
     let gap = width.saturating_sub(span_width(spans));
     if gap > 0 {
@@ -463,90 +413,4 @@ mod tests {
         assert_eq!(rows.concat(), word, "字符丢失或重排：{rows:?}");
     }
 
-    fn detail_area(x: u16, width: u16) -> Rect {
-        Rect {
-            x,
-            y: 0,
-            width,
-            height: 10,
-        }
-    }
-
-    /// 满宽：左 10、右 9、正文宽 = width - 20，滚动条列仍在最右。
-    #[test]
-    fn detail_inner_standard_width_uses_new_pads() {
-        let area = detail_area(0, 120);
-        let inner = detail_inner(area);
-        assert_eq!(inner.x, DETAIL_PAD_LEFT);
-        assert_eq!(inner.width, 120 - 10 - 9 - 1);
-        assert_eq!(inner.right() + DETAIL_PAD_RIGHT, area.right() - 1);
-
-        // 起点不平移时同样成立（area.x 参与饱和加法）
-        let shifted = detail_inner(detail_area(7, 120));
-        assert_eq!(shifted.x, 7 + DETAIL_PAD_LEFT);
-        assert_eq!(shifted.width, inner.width);
-    }
-
-    /// 正文右边缘 + 右留白 + 1 列滚动条 == area.right()：滚动条列没被侵占。
-    #[test]
-    fn detail_inner_leaves_scrollbar_column_untouched() {
-        for width in [120u16, 80, 44, 40] {
-            let area = detail_area(0, width);
-            let inner = detail_inner(area);
-            let right_gap = area.right() - inner.right() - 1;
-            assert_eq!(right_gap, DETAIL_PAD_RIGHT, "width={width}");
-            assert_eq!(inner.right() + right_gap + 1, area.right(), "width={width}");
-        }
-    }
-
-    /// 窄终端：先减右、再减左，内容宽保底 20 列；更窄时走退化分支，宽度仍 >= 1。
-    #[test]
-    fn detail_inner_narrow_terminal_degrades() {
-        // (width, 期望左留白, 期望右留白, 期望正文宽)：右留白先让位，减不够才减左
-        let cases = [
-            (44u16, 10u16, 9u16, 24u16),
-            (40, 10, 9, 20),
-            (30, 9, 0, 20),
-            (24, 3, 0, 20),
-            (22, 1, 0, 20),
-            (21, 0, 0, 20),
-        ];
-        for (width, left, right, content) in cases {
-            let area = detail_area(0, width);
-            let inner = detail_inner(area);
-            assert_eq!(inner.x, left, "width={width}");
-            assert_eq!(inner.width, content, "width={width}");
-            assert!(inner.width >= DETAIL_MIN_CONTENT, "width={width}");
-            // 正文右边缘 + 右留白 + 1 列滚动条 == 页右缘：滚动条列没被侵占
-            assert_eq!(inner.right() + right + 1, area.right(), "width={width}");
-        }
-
-        // 连 20 列都放不下：左边距 0、只留最右 1 列滚动条
-        for width in [20u16, 10, 3, 2] {
-            let area = detail_area(0, width);
-            let inner = detail_inner(area);
-            assert_eq!(inner.x, 0, "width={width}");
-            assert_eq!(inner.width, width - 1, "width={width}");
-            assert_eq!(inner.right() + 1, area.right(), "width={width}");
-        }
-    }
-
-    /// 全宽度扫描：不 panic、不返回 0 宽、正文不越界、不占滚动条列。
-    #[test]
-    fn detail_inner_never_zero_width_or_panic() {
-        for width in 0u16..=200 {
-            let area = detail_area(3, width);
-            let inner = detail_inner(area);
-            assert!(inner.width >= 1, "width={width} -> {}", inner.width);
-            assert_eq!(inner.y, area.y);
-            assert_eq!(inner.height, area.height);
-            if width >= 2 {
-                assert!(inner.x >= area.x, "width={width} 越到页左缘外");
-                assert!(inner.right() < area.right(), "width={width} 侵占了滚动条列");
-            }
-        }
-        // 退化分支与标准分支在 21 列处交接，内容宽不出现 0
-        assert_eq!(detail_inner(detail_area(0, 21)).width, 20);
-        assert_eq!(detail_inner(detail_area(0, 20)).width, 19);
-    }
 }

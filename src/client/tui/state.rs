@@ -58,7 +58,6 @@ pub(super) enum Note {
     SideIdle(u64),
     VoiceIdle(String, u64),
     Update(Result<String, String>),
-    Notes(super::notes::Loaded),
 }
 
 pub(super) struct UiState {
@@ -95,7 +94,6 @@ pub(super) struct UiState {
     pub(super) host_name: String,
     /// 本机执行位配置快照：开机读一次，之后只查内存；配置坏了 background 返回 0。
     pub(super) limits: crate::limits::LocalLimits,
-    pub(super) linked_device_count: usize,
     pub(super) busy: bool,
     pub(super) want_join: Option<String>,
     pub(super) view_h: u16,
@@ -126,8 +124,6 @@ pub(super) struct UiState {
     pub(super) transcript_origin: (u16, u16),
     /// 本帧输入光标的屏幕位置；画完后把终端光标停在这里，输入法候选框才跟着输入框。
     pub(super) input_cursor: Option<(u16, u16)>,
-    /// 本帧追问行光标的屏幕位置（追问行聚焦时使用）。
-    pub(super) followup_cursor: Option<(u16, u16)>,
     pub(super) transcript_size: (u16, u16),
     pub(super) selection_anchor: Option<(u16, u16)>,
     pub(super) selection_end: Option<(u16, u16)>,
@@ -145,7 +141,8 @@ pub(super) struct UiState {
     /// 开关 `notes.inline_links`：笔记阅读页把反引号里精确命中的笔记名挂成可点链接。
     /// 默认关；关着时渲染与旧版逐字节一致，要退就删这段或置 0。
     pub(super) note_links: bool,
-    pub(super) tasks: tasks::State,
+    /// Hub 下发的任务快照：只供对话流的通知折叠与在办状态条读，不再有任务面板。
+    pub(super) task_records: Vec<rumi_core::protocol::Task>,
     pub(super) progress: super::progress::State,
     /// 对话页的段落缓存：每段按内容签名记住折行结果，滚动不重算。
     pub(super) transcript_cache: super::transcript::Cache,
@@ -180,7 +177,6 @@ pub(super) fn bare(name: &str) -> UiState {
         login: Default::default(),
         host_name: Default::default(),
         limits: Default::default(),
-        linked_device_count: Default::default(),
         busy: Default::default(),
         want_join: Default::default(),
         view_h: Default::default(),
@@ -202,7 +198,6 @@ pub(super) fn bare(name: &str) -> UiState {
         selectable_lines: Default::default(),
         transcript_origin: Default::default(),
         input_cursor: Default::default(),
-        followup_cursor: Default::default(),
         transcript_size: Default::default(),
         selection_anchor: Default::default(),
         selection_end: Default::default(),
@@ -215,7 +210,7 @@ pub(super) fn bare(name: &str) -> UiState {
         notice_focus: Default::default(),
         dictionary: Default::default(),
         note_links: Default::default(),
-        tasks: Default::default(),
+        task_records: Default::default(),
         progress: Default::default(),
         transcript_cache: Default::default(),
     }

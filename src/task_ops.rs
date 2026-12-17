@@ -6,7 +6,6 @@
 use std::path::Path;
 
 use crate::ledger::task::{self, StepStatus};
-use rumi_core::protocol::ClientMsg;
 
 fn execution_label(rec: &task::TaskRecord) -> String {
     if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(&rec.runner) {
@@ -306,15 +305,6 @@ pub(crate) fn continue_request(
         text: text.to_string(),
         previous: record.result.clone(),
     })
-}
-
-pub(crate) fn continue_message(id: &str, from: &str, text: &str) -> ClientMsg {
-    ClientMsg::TaskEvent {
-        job_id: id.into(),
-        action: CONTINUE_ACTION.into(),
-        target: from.into(),
-        result: text.into(),
-    }
 }
 
 pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {

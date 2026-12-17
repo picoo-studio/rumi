@@ -495,8 +495,8 @@ pub(super) fn clear_cache(ui: &mut UiState) {
     ui.selection_end = None;
     ui.progress = Default::default();
     ui.transcript_cache = Default::default();
-    // 任务页／cron 页／笔记页的列表、选中项与详情缓存都是新 hub 的。
-    ui.tasks = Default::default();
+    // 任务快照是旧 hub 的，切完不留。
+    ui.task_records.clear();
     ui.scroll = 0;
     ui.follow = true;
 }
@@ -855,7 +855,7 @@ mod tests {
         clear_cache(&mut ui);
         assert!(ui.bubbles.is_empty(), "气泡已清");
         assert!(ui.peers.is_empty(), "在线名单已清");
-        assert!(ui.tasks.records().is_empty(), "任务页已清");
+        assert!(ui.task_records.is_empty(), "任务快照已清");
         assert!(ui.conn_error.is_none(), "旧错误已清");
         assert!(ui.hub_chain.len() == 1, "候选链不归清缓存管");
     }

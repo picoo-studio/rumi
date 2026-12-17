@@ -975,10 +975,6 @@ fn local_time(secs: i64) -> Option<Tm> {
     (!ptr.is_null()).then_some(tm)
 }
 
-pub(crate) fn local_day(secs: i64) -> Option<(i32, i32)> {
-    local_time(secs).map(|tm| (tm.tm_year, tm.tm_yday))
-}
-
 fn format_at(ts: u64, full: bool) -> String {
     let Some(tm) = local_time((ts / 1000) as i64) else {
         return ts.to_string();

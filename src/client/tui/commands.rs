@@ -84,26 +84,9 @@ pub(super) enum StopResult {
     Failed,
 }
 
-fn task_running(task: &rumi_core::protocol::Task) -> bool {
-    super::task_view::group(&task.status) == super::task_view::group("doing")
-}
-
-fn selected_stoppable_task(ui: &UiState) -> Option<String> {
-    let selected = ui.tasks.selected_id()?;
-    ui.tasks
-        .records()
-        .iter()
-        .find(|task| {
-            task.id == selected
-                && task.scope == Scope::Room
-                && (task_running(task) || task.status == "todo")
-        })
-        .map(|task| task.id.clone())
-}
-
 fn explicit_stop_target(ui: &UiState, id: &str) -> StopTarget {
     let task_hit =
-        ui.tasks.records().iter().any(|task| {
+        ui.task_records.iter().any(|task| {
             task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id)
         });
     if task_hit {
@@ -114,13 +97,7 @@ fn explicit_stop_target(ui: &UiState, id: &str) -> StopTarget {
 }
 
 fn current_stop_target(ui: &UiState) -> Option<StopTarget> {
-    super::activity::submission_job(ui)
-        .map(|id| StopTarget::Job(id.into()))
-        .or_else(|| {
-            (ui.progress.submission.is_none() && ui.tasks.page == tasks::Page::Tasks)
-                .then_some(())
-                .and_then(|_| selected_stoppable_task(ui).map(StopTarget::Task))
-        })
+    super::activity::submission_job(ui).map(|id| StopTarget::Job(id.into()))
 }
 
 fn send_stop(
@@ -386,13 +363,11 @@ fn send_chat(
     let intent = outbound::Intent {
         text,
         runner,
-        note: super::notes::selected_note_reference(ui),
+        note: None,
         mention: super::mentions::find_mention(ui, text),
     };
     let payload = outbound::compose_say(&intent);
-    if queue_chat(ui, &intent, &payload, net_tx) {
-        tasks::note_chat_sent(ui, net_tx);
-    }
+    queue_chat(ui, &intent, &payload, net_tx);
 }
 
 fn queue_chat(

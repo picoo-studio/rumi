@@ -140,6 +140,7 @@ fn write_sidecar(data: &Path, id: &str, fresh: &[TaskStep]) -> std::io::Result<(
 }
 
 /// 侧车里已移出的早期事件（按原顺序），接在卡内窗口之前。
+#[cfg(test)]
 pub fn archived_events(data: &Path, id: &str) -> Vec<TaskStep> {
     if !store::safe(id) {
         return Vec::new();

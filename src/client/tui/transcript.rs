@@ -1361,7 +1361,7 @@ fn render_bubble(
             // 右对齐：正文整块停在右缘，短行左侧补空格，链接列从整块左缘起算。
             let body_origin = cols.saturating_sub(block) + GAP;
             for row in rows {
-                let cells = super::notes::link_cells(&row);
+                let cells = super::paint::link_cells(&row);
                 let mut spans = vec![Span::raw(" ".repeat(GAP))];
                 spans.extend(row.spans);
                 pad_spans(&mut spans, block);
@@ -1409,7 +1409,7 @@ fn render_bubble(
             let mut rows = rows;
             let last_row = rows.pop();
             for (r, row) in rows.into_iter().enumerate() {
-                let cells = super::notes::link_cells(&row);
+                let cells = super::paint::link_cells(&row);
                 let mut spans = peer_lead(indent, link_glyph(merged, end && !linked.1, r), color);
                 let origin = span_width(&spans);
                 spans.extend(row.spans);
@@ -1419,7 +1419,7 @@ fn render_bubble(
             let r = n.saturating_sub(1);
             if end {
                 if let Some(row) = last_row {
-                    let cells = super::notes::link_cells(&row);
+                    let cells = super::paint::link_cells(&row);
                     let mut spans = peer_lead(indent, link_glyph(merged, !linked.1, r), color);
                     let origin = span_width(&spans);
                     spans.extend(row.spans);
@@ -1462,7 +1462,7 @@ fn render_bubble(
             let Some(row) = last_row else {
                 continue;
             };
-            let cells = super::notes::link_cells(&row);
+            let cells = super::paint::link_cells(&row);
             let mut spans = peer_lead(indent, link_glyph(merged, false, r), color);
             let origin = span_width(&spans);
             spans.extend(row.spans);
@@ -1923,7 +1923,7 @@ struct RefCheck<'a> {
 impl<'a> RefCheck<'a> {
     fn new(ui: &UiState) -> Self {
         let mut known_tasks = HashSet::new();
-        for task in ui.tasks.records() {
+        for task in &ui.task_records {
             let id = task.id.trim();
             if !id.is_empty() {
                 known_tasks.insert(id.to_string());
@@ -2796,7 +2796,7 @@ mod tests {
         let text = body_text(&rows);
         assert!(!text.contains("（查无此卡）"), "存在任务不该报查无：{text}");
         // 防止未来改动把 CARD 从默认任务集中移走，留一个显式断言。
-        assert!(ui.tasks.records().iter().any(|task| task.id == CARD));
+        assert!(ui.task_records.iter().any(|task| task.id == CARD));
     }
 
     fn paint_note_fixture(

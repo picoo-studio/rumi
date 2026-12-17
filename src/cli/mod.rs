@@ -928,7 +928,7 @@ HTTP 派发
   不等待时返回 202，有 job id 则带上；wait=true 等到完成、失败或超时（600 秒）。
 
 记录与恢复
-  任务卡用 rumi_task；通道维护用 Mulling 或 rumi channel
+  任务卡用 rumi_task；通道维护用 rumi channel
   log/jobs               内部执行留档
   log/chat             对话记录
   log/t/               每轮 LLM 全文
