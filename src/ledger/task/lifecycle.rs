@@ -415,9 +415,13 @@ pub(crate) fn on_job_with_acceptance(
         // 步骤全完成的续跑是收尾/复核，不是重做；此时清掉验收结论会让
         // 「先 verify 再续跑结案」永远走不通——卡片停在 paused，结论也没了。
         let redoing = rec.steps.iter().any(|step| step.status != StepStatus::Done);
-        if (redoing || rec.steps.is_empty()) && !keep_verification_repair_context(&rec) {
+        if redoing || rec.steps.is_empty() {
             rec.acceptance_result.clear();
             reset_verification_repair(&mut rec);
+            // 重新执行使上一轮结案确认失效：旧链接不再可答。
+            if is_closure_confirmation(&rec) {
+                rec.confirmation = None;
+            }
         }
     }
     let pause_receipt = rec.status == TaskStatus::Paused
@@ -459,8 +463,8 @@ pub(crate) fn on_job_with_acceptance(
                 rec.delivery_job = ev.id.to_string();
                 rec.delivery_dispatch_id = ev.dispatch_id.to_string();
             }
-            // 补验轮里卡还挂在 paused/blocked（旧回执待补验），但新执行已经在跑：
-            // 这一轮的终态回执同样要自动核对，否则补验永远等不到 Hub 核对。
+            // 续跑轮里卡还挂在 paused/blocked（旧回执待验收），但新执行已经在跑：
+            // 这一轮的终态回执同样要自动核对。
             if ev.phase == "done"
                 && matches!(ev.kind, "task" | "managed_task")
                 && matches!(rec.status, TaskStatus::Running | TaskStatus::Paused)
@@ -469,8 +473,7 @@ pub(crate) fn on_job_with_acceptance(
                     auto_verified = results.len();
                     rec.acceptance_result = results;
                 }
-                // 补验轮也照跑自动核对：一旦退回补验就永久停掉 Hub 核对，卡只能等
-                // 人工逐条 verify，这是「任务永远关不掉」的主因。
+                // 续跑轮也照跑自动核对：每轮终态回执都由 Hub 核对字面/只读判据。
                 let mut results = std::mem::take(&mut rec.acceptance_result);
                 auto_verified += fill_delivery_checks(&rec, &mut results).len();
                 fill_readonly_checks(data, &rec, &mut results);
@@ -494,39 +497,8 @@ pub(crate) fn on_job_with_acceptance(
             }
             TaskStatus::Done if !rec.pending.is_empty() => TaskStatus::Queued,
             TaskStatus::Done if completion_error(&rec).is_some() => match completion_error(&rec) {
-                Some(reason)
-                    if keep_verification_repair_context(&rec)
-                        || (!rec.dispatch_id.is_empty() && !rec.has_current_delivery())
-                        || (rec.acceptance_outdated() && !rec.acceptance.is_empty())
-                        || acceptance_error(&rec.acceptance, &rec.completion_evidence())
-                            .is_some() =>
-                {
-                    if rec.verification_repair_job == ev.id {
-                        rec.status
-                    } else {
-                        mark_verification_return(&mut rec, ev.id);
-                        seed_acceptance_draft(&mut rec);
-                        if rec.awaiting_receipt_review() {
-                            let note = verification_repair_note(&rec, reason);
-                            rec.result = ledger::task_fold::with_note(&rec.result, &note);
-                            append_log(data, &rec.id, "verify", None, ev.id, &note);
-                            TaskStatus::Paused
-                        } else if rec.verification_repair_failures < VERIFY_ESCALATE_THRESHOLD {
-                            rec.needs_orchestrator = false;
-                            let note = verification_repair_note(&rec, reason);
-                            rec.result = ledger::task_fold::with_note(&rec.result, &note);
-                            append_log(data, &rec.id, "verify", None, ev.id, &note);
-                            TaskStatus::Paused
-                        } else {
-                            rec.needs_orchestrator = true;
-                            let note = verification_escalation_note(&rec, reason);
-                            rec.result = ledger::task_fold::with_note(&rec.result, &note);
-                            append_log(data, &rec.id, "verify_escalated", None, ev.id, &note);
-                            TaskStatus::Paused
-                        }
-                    }
-                }
                 Some(reason) => {
+                    seed_acceptance_draft(&mut rec);
                     append_log(
                         data,
                         &rec.id,
@@ -542,9 +514,16 @@ pub(crate) fn on_job_with_acceptance(
             other => other,
         };
         let blocking = ev.phase == "blocked";
+        // 结案确认待决不随普通终态事件清除：它正是收口后等人拍板的入口，
+        // 只在重新执行（queued/inflight 重做）或回答后失效。
+        let closure_pending = is_closure_confirmation(&rec)
+            && rec
+                .confirmation
+                .as_ref()
+                .is_some_and(|confirmation| confirmation.answer.is_none());
         if rec.confirmation.as_ref().is_some_and(|confirmation| {
             (blocking && confirmation.question.id != ev.id)
-                || (!blocking && confirmation.answer.is_none())
+                || (!blocking && confirmation.answer.is_none() && !closure_pending)
         }) {
             archive_confirmation(&mut rec);
             rec.confirmation = None;

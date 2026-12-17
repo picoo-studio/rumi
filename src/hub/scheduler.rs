@@ -1401,7 +1401,6 @@ impl Inner {
         let released = self.release_yielded_cards();
         let traced = self.trace_stale_dependencies();
         self.activate_pending();
-        self.expire_verification_repairs(now_ms(), self.verification_repair_timeout_ms());
         self.queue_planned_tasks();
         let mut queue_write_failed = false;
         let mut ordered = self.queued_dispatch_order();

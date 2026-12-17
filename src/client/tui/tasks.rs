@@ -220,7 +220,7 @@ pub(super) enum Action {
     JumpCron(String),
     /// 笔记正文里的 AVG 式链接：按目标类型跳转或打开。
     DictLink(DictLink),
-    /// 笔记正文里跟着任务链接列出的待决选项：点了直接作答（危险项仍要 Enter 确认）。
+    /// 笔记正文与任务详情里列出的待决选项：点了直接作答（仍要 Enter 确认）。
     NoteAnswer(super::term_links::TermTarget),
     /// 定时详情 footer：停用/继续当前项。
     CronToggle,
@@ -2742,6 +2742,68 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ));
                 continue;
             }
+            if let Detail::AnswerOption {
+                index,
+                label,
+                cost,
+                is_default,
+            } = line
+            {
+                let start = all_lines.len();
+                let confirmation = task.confirmation.as_ref().filter(|c| c.is_pending());
+                let option = confirmation.and_then(|c| c.question.options.get(*index));
+                let selected =
+                    option.is_some_and(|option| draft.choice.as_deref() == Some(option.id.as_str()));
+                let marker = if selected {
+                    "● "
+                } else if *is_default {
+                    "▸ "
+                } else {
+                    "· "
+                };
+                let mut spans = Vec::new();
+                if in_steps {
+                    let lead = if current_step_last { "  " } else { "│ " };
+                    spans.push(Span::styled(
+                        format!("{lead}{}", " ".repeat(dot_column - 2)),
+                        Style::default().fg(ui.palette.dim),
+                    ));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    format!("{marker}{label}"),
+                    super::term_links::option_style(ui, false, *is_default),
+                ));
+                if !cost.is_empty() {
+                    spans.push(Span::styled(
+                        format!("（{cost}）"),
+                        Style::default().fg(ui.palette.dim),
+                    ));
+                }
+                all_lines.extend(
+                    paint::wrap_spans(spans, width.max(1))
+                        .into_iter()
+                        .map(Line::from),
+                );
+                if let (Some(confirmation), Some(option)) = (confirmation, option) {
+                    all_answer_hits.push((
+                        start,
+                        all_lines.len(),
+                        Action::NoteAnswer(super::term_links::TermTarget {
+                            task_id: task.id.clone(),
+                            question_id: confirmation.question.id.clone(),
+                            version: confirmation.question.version.clone(),
+                            kind: super::term_links::TermKind::Option,
+                            option_id: Some(option.id.clone()),
+                            explanation_id: None,
+                            task_title: task.title.clone(),
+                            question_title: confirmation.question.title.clone(),
+                        }),
+                    ));
+                }
+                continue;
+            }
             if let Detail::Goal(text) | Detail::Markdown(text) | Detail::Result(text) = line {
                 for line in super::markdown::paint_markdown(
                     ui,
@@ -2800,7 +2862,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 Detail::Goal(_)
                 | Detail::Markdown(_)
                 | Detail::Result(_)
-                | Detail::Addition { .. } => {
+                | Detail::Addition { .. }
+                | Detail::AnswerOption { .. } => {
                     unreachable!()
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),

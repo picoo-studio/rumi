@@ -226,8 +226,11 @@ fn current_receipt_review(
         !record.deleted
             && !record.closed_off()
             && record.status == TaskStatus::Paused
-            && record.confirmation.is_none()
-            && record.awaiting_receipt_review()
+            // 结案确认待决不挡复核：复核结论可能直接解决待决；
+            // 其他待决（预检问题等）仍挡。
+            && record.confirmation.as_ref().map_or(true, |confirmation| {
+                confirmation.is_pending() && task::is_closure_confirmation(record)
+            })
             && record.receipt_ref().as_ref() == Some(&review.receipt)
             && record.acceptance == review.checks
             && !readable_receipt_checks(record).is_empty()
@@ -238,79 +241,9 @@ fn readable_receipt_checks(record: &crate::ledger::task::TaskRecord) -> Vec<Stri
     record
         .current_acceptance_checks()
         .into_iter()
-        .filter(|result| {
-            result.result == "unverified" && independent_evidence_gap(&result.text).is_none()
-        })
+        .filter(|result| result.result == "unverified")
         .map(|result| result.text)
         .collect()
-}
-
-fn git_zero_match_checks(record: &crate::ledger::task::TaskRecord) -> Vec<(String, String)> {
-    if !record
-        .dispatch_spec
-        .as_ref()
-        .is_some_and(|spec| spec.output.reference.starts_with("worktree:"))
-    {
-        return Vec::new();
-    }
-    readable_receipt_checks(record)
-        .into_iter()
-        .filter_map(|check| {
-            if !explicit_worktree_search(&check) {
-                return None;
-            }
-            let literal = zero_match_literal(&check)?;
-            let literal = literal.to_owned();
-            Some((check, literal))
-        })
-        .collect()
-}
-
-async fn run_git_zero_match_checks(
-    output: &Path,
-    checks: Vec<(String, String)>,
-) -> Vec<rumi_core::protocol::AcceptanceResult> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut results = Vec::with_capacity(checks.len());
-    for (text, literal) in checks {
-        let mut git = tokio::process::Command::new("git");
-        git.current_dir(output).kill_on_drop(true).args([
-            "--no-pager",
-            "grep",
-            "--quiet",
-            "--fixed-strings",
-            "--no-textconv",
-            "--untracked",
-            "--no-exclude-standard",
-            "-e",
-            &literal,
-            "--",
-            ".",
-        ]);
-        let (result, evidence) = match tokio::time::timeout_at(deadline, git.output()).await {
-            Ok(Ok(run)) if run.status.success() => (
-                "fail",
-                format!("Hub 在本卡 worktree（含隐藏和忽略文件）找到 {literal:?}。"),
-            ),
-            Ok(Ok(run)) if run.status.code() == Some(1) && run.stderr.is_empty() => (
-                "pass",
-                format!("Hub 在本卡 worktree（含隐藏和忽略文件）检索 {literal:?}，零命中。"),
-            ),
-            Ok(Ok(run)) => (
-                "unverified",
-                format!("Git 全仓检索异常退出（{}）；不能判作零命中。", run.status),
-            ),
-            Ok(Err(error)) => ("unverified", format!("无法执行 Git 全仓检索：{error}。")),
-            Err(_) => ("unverified", "Git 全仓检索超时；不能判作零命中。".into()),
-        };
-        results.push(rumi_core::protocol::AcceptanceResult {
-            text,
-            result: result.into(),
-            evidence,
-            step: 0,
-        });
-    }
-    results
 }
 
 fn local_review_output(
@@ -318,25 +251,6 @@ fn local_review_output(
     record: &crate::ledger::task::TaskRecord,
 ) -> Result<PathBuf, String> {
     local_review_output_from(&crate::agent::llm::cwd(), data, record)
-}
-
-fn review_worktree(data: &Path, record: &crate::ledger::task::TaskRecord) -> Option<PathBuf> {
-    if !readable_receipt_checks(record)
-        .iter()
-        .any(|check| explicit_worktree_search(check))
-    {
-        return None;
-    }
-    record
-        .dispatch_spec
-        .as_ref()
-        .filter(|spec| spec.output.reference.starts_with("worktree:"))?;
-    crate::repo_policy::registered_worktree_output(
-        &crate::agent::llm::cwd(),
-        data,
-        &record.id,
-        Path::new("."),
-    )
 }
 
 fn ledger_review_targets(
@@ -776,6 +690,27 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     }
 }
 
+/// 启动一次性投影（方向 B）：已交付、验收未全通过、又没有待决问题的暂停卡，
+/// 挂结案确认待决。只读复核 job 不随重启恢复，存量补验回环卡也不再等机器，
+/// 直接交提出人拍板（结案／继续处理）。
+pub(super) fn project_closure_confirmations(data: &std::path::Path) {
+    let records = crate::ledger::task::matching(data, |record| {
+        !record.deleted
+            && record.awaiting_receipt_review()
+            && crate::ledger::control::pending_confirmation(record).is_none()
+    });
+    for mut record in records {
+        let reason = crate::ledger::task::completion_error(&record)
+            .unwrap_or("验收未全部通过")
+            .to_string();
+        crate::ledger::task::raise_closure_confirmation(&mut record, &reason);
+        record.updated_ms = now_ms();
+        if let Err(error) = crate::ledger::task::save(data, &record) {
+            crate::log_err(data, &format!("结案确认投影保存失败：{error}"));
+        }
+    }
+}
+
 impl Inner {
     pub(super) fn status_event(job: &Job) -> ServerMsg {
         ServerMsg::Prog {
@@ -821,7 +756,7 @@ impl Inner {
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         self.local_job_cancels.insert(job.id.clone(), cancel_tx);
         let asker = job.asker.clone();
         let runner = job.runner.clone();
@@ -867,8 +802,6 @@ impl Inner {
         let data = self.data.clone();
         tokio::spawn(async move {
             let text = if let Some(review) = &review {
-                use crate::security::perm::{self, Lane, PermissionPolicy};
-
                 let Some(record) = current_receipt_review(&data, review) else {
                     let _ = event_tx.send(LocalJobEvent::Prog {
                         job_id: id,
@@ -899,39 +832,7 @@ impl Inner {
                         return;
                     }
                 };
-                let mut checks = readable_receipt_checks(&record);
-                let worktree = review_worktree(&data, &record);
-                if let Some(root) = worktree
-                    .as_deref()
-                    .filter(|_| perm::load(Some(&data), Lane::Session).allow("search"))
-                {
-                    let git_checks = tokio::select! {
-                        biased;
-                        _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                            let _ = event_tx.send(LocalJobEvent::Prog {
-                                job_id: id,
-                                phase: Phase::Error,
-                                text: rumi_core::protocol::STOPPED.into(),
-                                gateway_diag: None,
-                            });
-                            return;
-                        },
-                        checked = run_git_zero_match_checks(root, git_zero_match_checks(&record)) => checked,
-                    };
-                    if !git_checks.is_empty() {
-                        checks
-                            .retain(|check| !git_checks.iter().any(|result| &result.text == check));
-                        if event_tx
-                            .send(LocalJobEvent::ReviewChecks {
-                                job_id: id.clone(),
-                                checks: git_checks,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
+                let checks = readable_receipt_checks(&record);
                 if checks.is_empty() {
                     let _ = event_tx.send(LocalJobEvent::Prog {
                         job_id: id,
@@ -943,7 +844,6 @@ impl Inner {
                 }
                 serde_json::json!({
                     "output": output,
-                    "worktree": worktree,
                     "acceptance": checks,
                     "receipt_excerpt": crate::clip_head(record.current_delivery_result(), 8_000),
                 })
@@ -1075,16 +975,6 @@ impl Inner {
                     .and_then(|job| job.receipt_review.as_mut())
                 {
                     review.evidence.push(receipt);
-                }
-            }
-            LocalJobEvent::ReviewChecks { job_id, checks } => {
-                if let Some(review) = self
-                    .jobs
-                    .get_mut(&job_id)
-                    .filter(|job| job_host(job) == HUB_CHAT_HOST && job.life == Life::Inflight)
-                    .and_then(|job| job.receipt_review.as_mut())
-                {
-                    review.checked = checks;
                 }
             }
             LocalJobEvent::Client(msg) => {
@@ -2198,6 +2088,14 @@ impl Inner {
         }) {
             return Err("原任务仍在执行或排队，不能回答".into());
         }
+        // 结案确认不进续跑队列：问题号不是 job，由 ledger 同步收口
+        // （close→confirm_owner_closure 即 Done，continue→保持 Paused）。
+        if task::is_closure_confirmation(&record) {
+            if control::answer(&self.data, who, answer, Default::default())? {
+                self.publish_tasks();
+            }
+            return Ok(());
+        }
         let rows = crate::ledger::query(
             &self.data,
             &crate::ledger::JobQuery {
@@ -2884,6 +2782,10 @@ impl Inner {
             let previous = record.runner.clone();
             record.runner = runner.to_string();
             record.begin_dispatch(nid());
+            // 重新派发使上一轮结案确认失效：新执行 supersede 旧待决。
+            if crate::ledger::task::is_closure_confirmation(record) {
+                record.confirmation = None;
+            }
             record.pause_req = false;
             record.needs_orchestrator = false;
             if record.status != crate::ledger::task::TaskStatus::Running {
@@ -3826,8 +3728,13 @@ impl Inner {
                         if let Some(receipt) = record.receipt_ref() {
                             self.note_receipt_review(&record.id, &receipt, &text);
                         }
+                        self.raise_closure_confirmation(&record.id, &reason);
                     }
                 }
+            } else if record.confirmation.is_none() {
+                // 复核不适用（已有明确失败项等）：不再等机器回环，直接交提出人拍板。
+                let reason = text.clone();
+                self.raise_closure_confirmation(&record.id, &reason);
             }
         }
         if card_phase.is_some()
@@ -3872,21 +3779,10 @@ impl Inner {
 
         let readable = readable_receipt_checks(record);
         if readable.is_empty() {
-            let manual: Vec<_> = record
-                .current_acceptance_checks()
-                .into_iter()
-                .filter(|item| item.result == "unverified")
-                .filter_map(|item| {
-                    independent_evidence_gap(&item.text)
-                        .map(|reason| format!("{} — {reason}", item.text))
-                })
-                .collect();
-            let notice = "没有可自动只读复核的验收项；请由独立验收方引用当前回执提交 rumi_task.verify，原执行不重跑。";
-            return Err(if manual.is_empty() {
-                notice.into()
-            } else {
-                format!("{notice}\n{}", manual.join("\n"))
-            });
+            return Err(
+                "没有可自动只读复核的验收项；请由独立验收方引用当前回执提交 rumi_task.verify，原执行不重跑。"
+                    .into(),
+            );
         }
         if let Some(ids) = ledger_review_targets(record)? {
             if crate::ledger::task::ledger_checks(&ids, &record.acceptance)?
@@ -3911,18 +3807,34 @@ impl Inner {
         if !policy.allow("read") && !policy.allow("search") {
             return Err("会话权限未放行 read 或 search。".into());
         }
-        if policy.allow("search")
-            && !git_zero_match_checks(record).is_empty()
-            && review_worktree(&self.data, record).is_some()
-        {
-            return Ok(());
-        }
         if !crate::agent::model_gateway::config_from(&self.data)?
             .is_some_and(|config| config.enable_rig_loop)
         {
             return Err("未配置或启用 Rig 只读复核。".into());
         }
         Ok(())
+    }
+
+    /// 挂结案确认待决（方向 B）：机器复核不再拦截结案，未全通过的卡
+    /// 交提出人一次拍板。已有待决或已收口的卡不覆盖。
+    fn raise_closure_confirmation(&mut self, task_id: &str, reason: &str) {
+        let Some(mut record) = crate::ledger::task::load(&self.data, task_id) else {
+            return;
+        };
+        if record.deleted
+            || record.closed_off()
+            || !matches!(record.status, crate::ledger::task::TaskStatus::Paused)
+            || crate::ledger::control::pending_confirmation(&record).is_some()
+        {
+            return;
+        }
+        crate::ledger::task::raise_closure_confirmation(&mut record, reason);
+        record.updated_ms = now_ms();
+        if let Err(error) = crate::ledger::task::save(&self.data, &record) {
+            crate::log_err(&self.data, &format!("结案确认保存失败：{error}"));
+            return;
+        }
+        self.publish_tasks();
     }
 
     fn note_receipt_review(
@@ -4371,13 +4283,10 @@ impl Inner {
                 }
             }
             let output = local_review_output(&self.data, &record).ok();
-            let worktree = review_worktree(&self.data, &record);
             let mut results = review_results(
                 &record,
                 reported.as_deref().unwrap_or(&[]),
                 &review.evidence,
-                output.as_deref(),
-                worktree.as_deref(),
             );
             if output.is_some() {
                 for result in &mut results {
@@ -4411,8 +4320,9 @@ impl Inner {
             }
             Err(reason) => {
                 let note =
-                    format!("独立只读复核未完成：{reason}；可重试 /verify，或由独立验收方补证。");
+                    format!("独立只读复核未完成：{reason}；已挂结案确认，由提出人拍板（结案或继续处理）。");
                 self.note_receipt_review(&record.id, &review.receipt, &note);
+                self.raise_closure_confirmation(&record.id, &reason);
                 note
             }
         };
@@ -4740,14 +4650,14 @@ struct ReviewResult {
     receipt_id: String,
 }
 
+/// 只读复核结论仅供参考（方向 B）：接受复核方回报的唯一逐项结果，
+/// 不再设回执归属／关键词分支门禁；能对上本轮回执就标注来源。
+/// 未核验项交提出人的结案确认拍板，不进补验回环。
 fn review_results(
     record: &crate::ledger::task::TaskRecord,
     reported: &[ReviewResult],
     receipts: &[crate::agent::llm::ReviewReceipt],
-    output: Option<&Path>,
-    worktree: Option<&Path>,
 ) -> Vec<rumi_core::protocol::AcceptanceResult> {
-    use crate::agent::llm::ReviewTool;
     use rumi_core::protocol::validate_acceptance_results;
 
     record
@@ -4761,9 +4671,6 @@ fn review_results(
             });
             let item = matching.next().filter(|_| matching.next().is_none());
             let result = (|| {
-                if let Some(reason) = independent_evidence_gap(&check.text) {
-                    return Err(reason.into());
-                }
                 let item = item.ok_or("没有唯一的逐项复核结果；请重新复核此项")?;
                 let result = &item.check;
                 if result.step != 0
@@ -4774,54 +4681,20 @@ fn review_results(
                 if result.result == "unverified" {
                     return Err(crate::clip_head(
                         if result.evidence.trim().is_empty() {
-                            "现有只读工具无法确认；由验收方补验"
+                            "现有只读工具无法确认；由提出人在结案确认中拍板"
                         } else {
                             result.evidence.trim()
                         },
                         300,
                     ));
                 }
-                let output = output.ok_or("Hub 无法定位本地交付物；由验收方核对原产物")?;
-                // 交付坐标指向单个报告文件时，复核范围按所在交付目录算：验收项常点名
-                // 报告同目录的兄弟交付物（如 AGENTS.md、docs/、archive/），只回读报告本身
-                // 无法逐项独立核对。目录坐标仍按原目录；越出交付树的回执照旧拒绝。
-                let output_scope = if output.is_file() {
-                    output.parent().unwrap_or(output)
-                } else {
-                    output
-                };
-                let whole_repo = whole_repo_check(&check.text);
-                let scope = if explicit_worktree_search(&check.text) {
-                    worktree.unwrap_or(output_scope)
-                } else {
-                    output_scope
-                };
+                let evidence = crate::clip_head(result.evidence.trim(), 300);
+                // 结构性底线：pass/fail 必须引用本轮登记的成功回执；
+                // 不限定回执路径，不按验收项措辞派生分支。
                 let receipt = receipts
                     .iter()
                     .find(|receipt| receipt.id == item.receipt_id)
-                    .ok_or("缺少本轮成功的 read/search 回执；请重新复核此项")?;
-                if !receipt.path.starts_with(scope) {
-                    return Err("工具回执不属于指定交付物；请重新核对交付路径".into());
-                }
-                if whole_repo && (receipt.tool != ReviewTool::Search || receipt.path != scope) {
-                    return Err("全仓验收需要覆盖交付根目录的 search 回执".into());
-                }
-                if zero_match_check(&check.text) {
-                    let literal = zero_match_literal(&check.text);
-                    if receipt.tool != ReviewTool::Search
-                        || literal.is_none()
-                        || receipt.search_pattern.as_deref() != literal
-                    {
-                        return Err("零匹配验收缺少与验收项指定词一致的 search 回执".into());
-                    }
-                    if result.result == "pass"
-                        && (!receipt.unfiltered_no_matches || receipt.path != scope)
-                    {
-                        return Err(
-                            "零匹配验收需要交付根目录无过滤、无读取错误的 search 回执".into()
-                        );
-                    }
-                }
+                    .ok_or("缺少本轮成功的 read/search 回执；由提出人在结案确认中拍板")?;
                 let path = receipt
                     .path
                     .strip_prefix(crate::agent::llm::cwd())
@@ -4833,7 +4706,7 @@ fn review_results(
                         receipt.tool.name(),
                         receipt.id,
                         path.display(),
-                        crate::clip_head(result.evidence.trim(), 300)
+                        evidence
                     ),
                 ))
             })();
@@ -4847,115 +4720,6 @@ fn review_results(
             check
         })
         .collect()
-}
-
-fn whole_repo_check(check: &str) -> bool {
-    ["全仓", "全库", "整个仓库"]
-        .iter()
-        .any(|hint| check.contains(hint))
-}
-
-fn explicit_worktree_search(check: &str) -> bool {
-    ["全仓库", "全仓", "全库", "整个仓库"]
-        .iter()
-        .find_map(|prefix| check.trim_start().strip_prefix(prefix))
-        .is_some_and(|tail| {
-            let tail = tail.trim_start();
-            tail.starts_with("搜索") || tail.starts_with("检索")
-        })
-}
-
-fn zero_match_check(check: &str) -> bool {
-    ["0 处", "0处", "零匹配", "零处", "零命中", "0 命中", "0命中"]
-        .iter()
-        .any(|hint| check.contains(hint))
-}
-
-fn zero_match_literal(check: &str) -> Option<&str> {
-    let target = ["搜索", "检索"]
-        .iter()
-        .find_map(|verb| check.split_once(verb))?
-        .1
-        .trim_start();
-    let (literal, rest) = if let Some(quoted) = target.strip_prefix('`') {
-        quoted.split_once('`')?
-    } else {
-        let boundary =
-            target.find(|ch: char| ch.is_whitespace() || matches!(ch, '(' | '（' | '，' | ','))?;
-        target.split_at(boundary)
-    };
-    if literal.is_empty()
-        || !literal
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '，' | ','));
-    let rest = ["（含隐藏文件）", "(含隐藏文件)"]
-        .iter()
-        .find_map(|hint| rest.strip_prefix(hint))
-        .unwrap_or(rest);
-    let tail: String = rest
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '。' | '.'))
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let predicate = tail.strip_prefix("结果为").unwrap_or(&tail);
-    matches!(predicate, "零命中" | "0命中" | "零匹配" | "0处" | "零处").then_some(literal)
-}
-
-fn independent_evidence_gap(check: &str) -> Option<&'static str> {
-    if requires_execution_evidence(check) {
-        return Some(
-            "需要独立构建或测试回执；请在本卡交付版本运行约定命令，记录版本、命令及退出结果后提交 verify",
-        );
-    }
-    if check.contains("worktree")
-        && check.contains("落地")
-        && check.contains("提交")
-        && ["哈希", "hash", "SHA", "改动文件清单"]
-            .iter()
-            .any(|hint| check.contains(hint))
-    {
-        return Some(
-            "请由独立验收方在本卡 worktree 核对 Git 提交和改动文件；仅回读方案或执行者自述不能证明",
-        );
-    }
-    if check.contains("未提交")
-        && ["保持", "保留", "不动", "未动", "不改变", "未改"]
-            .iter()
-            .any(|word| check.contains(word))
-    {
-        return Some("需要对照变更前基线和 Git 差异，当前只读内容不能证明其他未提交改动未变");
-    }
-    None
-}
-
-fn requires_execution_evidence(check: &str) -> bool {
-    let tokens: Vec<_> = check
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .filter(|token| !token.is_empty())
-        .collect();
-    tokens.windows(2).any(|pair| {
-        matches!(
-            pair,
-            ["cargo", "build" | "check" | "test" | "nextest" | "clippy"]
-                | ["npm" | "pnpm" | "yarn" | "go" | "make", "build" | "test"]
-        )
-    }) || tokens
-        .iter()
-        .any(|token| matches!(*token, "pytest" | "ctest"))
-        || [
-            "编译通过",
-            "编译成功",
-            "构建通过",
-            "构建成功",
-            "测试通过",
-            "测试成功",
-        ]
-        .iter()
-        .any(|hint| check.contains(hint))
 }
 
 fn parse_receipt_review_results(text: &str) -> Result<Vec<ReviewResult>, String> {
@@ -5132,243 +4896,51 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    #[tokio::test]
-    async fn whole_worktree_zero_hit_checks_include_hidden_ignored_files_and_fail_closed() {
-        let root = std::env::temp_dir().join(format!("rumi-zero-check-{}", nid()));
-        std::fs::create_dir(&root).unwrap();
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let fixture = Fixture(root);
-        let repo = fixture.0.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let run = std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                run.status.success(),
-                "{}",
-                String::from_utf8_lossy(&run.stderr)
-            );
-        };
-        git(&["init", "--quiet", "-b", "main"]);
-        git(&[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "fixture",
-        ]);
-        let data = fixture.0.join("data");
-        std::fs::create_dir(&data).unwrap();
-        let worktree =
-            crate::repo_policy::prepare_local_task_worktree(&repo, "workerone-card", &data)
-                .unwrap();
-        std::fs::write(worktree.join(".gitignore"), ".hidden-probe\n").unwrap();
-        std::fs::write(worktree.join(".hidden-probe"), "retired_api\n").unwrap();
-        std::fs::write(repo.join("report.md"), "absent_api\n").unwrap();
-        std::fs::write(worktree.join("report.md"), "task output\n").unwrap();
-        let check = |name| format!("全仓库搜索 {name}（含隐藏文件）零命中");
-        let mut record = crate::ledger::task::TaskRecord {
-            id: "workerone-card".into(),
-            runner: "workerone".into(),
-            acceptance: vec![
-                check("retired_api"),
-                check("absent_api"),
-                "cargo test 通过".into(),
-                "全仓搜索 first_api 和 second_api 均零命中".into(),
-            ],
-            dispatch_spec: Some(
-                serde_json::from_value(serde_json::json!({
-                    "input":{"reference":"worktree:.","version":"fixture"},
-                    "output":{"reference":"worktree:.","subject":"fixture"}
-                }))
-                .unwrap(),
-            ),
-            ..Default::default()
-        };
-        let resolved = local_review_output_from(&repo, &data, &record).unwrap();
-        assert_eq!(resolved, worktree);
-        let candidates = git_zero_match_checks(&record);
-        let results = run_git_zero_match_checks(&resolved, candidates.clone()).await;
-        assert_eq!(
-            results
-                .iter()
-                .map(|row| row.result.as_str())
-                .collect::<Vec<_>>(),
-            ["fail", "pass"]
-        );
-        let missing = run_git_zero_match_checks(&repo.join("missing"), candidates).await;
-        assert!(missing.iter().all(|row| row.result == "unverified"));
-        record.dispatch_spec.as_mut().unwrap().output.reference = "worktree:report.md".into();
-        assert_eq!(git_zero_match_checks(&record).len(), 2);
-        assert_eq!(
-            local_review_output_from(&repo, &data, &record),
-            Ok(worktree.join("report.md"))
-        );
-        // 非路径写法（描述、绝对路径不存在）回落到登记根，交付物按整棵树算。
-        for reference in [
-            "rumi 仓库 main 分支".to_string(),
-            "worktree:rumi 仓库 main 分支".to_string(),
-            repo.join("absent.md").display().to_string(),
-        ] {
-            record.dispatch_spec.as_mut().unwrap().output.reference = reference.clone();
-            assert_eq!(
-                local_review_output_from(&repo, &data, &record),
-                Ok(worktree.clone()),
-                "{reference}"
-            );
-        }
-        // 绝对路径产物真实存在时仍按原坐标精确读。
-        record.dispatch_spec.as_mut().unwrap().output.reference =
-            repo.join("report.md").display().to_string();
-        assert_eq!(
-            local_review_output_from(&repo, &data, &record),
-            Ok(repo.join("report.md").canonicalize().unwrap())
-        );
-        // 相对路径写法正确但产物缺失：报错明说缺失，与「坐标写法不对」区分。
-        record.dispatch_spec.as_mut().unwrap().output.reference = "missing.txt".into();
-        let missing = local_review_output_from(&repo, &data, &record).unwrap_err();
-        assert!(missing.contains("产物缺失"), "{missing}");
-        assert!(!missing.contains("回落"), "{missing}");
-        // 坐标写法不对且登记根不可用：报错列出回落后的根路径。
-        record.id = "different-card".into();
-        record.dispatch_spec.as_mut().unwrap().output.reference = "rumi 仓库 main 分支".into();
-        let fallback = local_review_output_from(&repo, &data, &record).unwrap_err();
-        assert!(fallback.contains("坐标不是可用路径写法"), "{fallback}");
-        assert!(fallback.contains("回落"), "{fallback}");
-        let expected_root = worktree.parent().unwrap().join("different-card");
-        assert!(
-            fallback.contains(&expected_root.display().to_string()),
-            "{fallback}"
-        );
-        record.dispatch_spec.as_mut().unwrap().output.reference = "worktree:report.md".into();
-        assert!(local_review_output_from(&repo, &data, &record).is_err());
-    }
-
+    /// 方向 B：复核结论仅供参考——回执不再限定交付目录，关键词不再派生
+    /// 门禁分支；无法确认的项保持 unverified，交提出人结案确认拍板。
     #[test]
-    fn worktree_review_keeps_artifact_scope_and_separates_independent_git_evidence() {
+    fn review_results_are_advisory_without_receipt_scope_or_keyword_gates() {
         use crate::agent::llm::{ReviewReceipt, ReviewTool};
-        let output = Path::new("/worktrees/card/docs/plan.md");
-        let root = Path::new("/worktrees/card");
         let checks = [
             "全仓搜索 old_api（含隐藏文件）零命中",
-            "方案文档列出全仓改动范围",
-            "高优先级改进在 worktree 落地，回传实际提交哈希与改动文件清单",
+            "新模块在 origin/main 上可读到",
             "worktree 内 cargo test --locked --workspace 通过",
         ];
         let record = crate::ledger::task::TaskRecord {
             acceptance: checks.map(str::to_string).to_vec(),
             ..Default::default()
         };
-        let reports = checks.map(|text| ReviewResult {
-            check: rumi_core::protocol::AcceptanceResult {
-                text: text.into(),
-                result: "pass".into(),
-                evidence: "独立核对".into(),
-                step: 0,
-            },
-            receipt_id: "root-search".into(),
-        });
-        let results = review_results(
-            &record,
-            &reports,
-            &[ReviewReceipt {
-                id: "root-search".into(),
-                tool: ReviewTool::Search,
-                path: root.to_owned(),
-                search_pattern: Some("old_api".into()),
-                unfiltered_no_matches: true,
-            }],
-            Some(output),
-            Some(root),
-        );
-        assert_eq!(results[0].result, "pass");
-        assert!(results[1].evidence.contains("指定交付物"));
-        assert!(results[2].evidence.contains("Git 提交和改动文件"));
-        assert!(results[3].evidence.contains("约定命令"));
-        assert!(results[1..].iter().all(|row| row.result == "unverified"));
-    }
-
-    #[test]
-    fn file_output_review_covers_sibling_deliverables_named_by_checks() {
-        use crate::agent::llm::{ReviewReceipt, ReviewTool};
-        let root = std::env::temp_dir().join(format!("rumi-file-scope-{}", nid()));
-        let docs = root.join("docs");
-        std::fs::create_dir_all(&docs).unwrap();
-        let report = root.join("docs-restructure-report.md");
-        std::fs::write(&report, "report\n").unwrap();
-        std::fs::write(root.join("AGENTS.md"), "agents\n").unwrap();
-        std::fs::write(docs.join("ARCHITECTURE.md"), "arch\n").unwrap();
-        // 交付树之外的同名文件：回执引用它仍须被拒。
-        let outside = std::env::temp_dir().join(format!("rumi-file-scope-out-{}", nid()));
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("AGENTS.md"), "elsewhere\n").unwrap();
-
-        let checks = [
-            "`AGENTS.md` 含三节且内容可读",
-            "`docs/ARCHITECTURE.md` 内容保持完整可读",
-            "`AGENTS.md` 含三节（引用交付树外回执）",
-        ];
-        let record = crate::ledger::task::TaskRecord {
-            acceptance: checks.map(str::to_string).to_vec(),
-            ..Default::default()
-        };
-        let receipts = [
-            ReviewReceipt {
-                id: "read-agents".into(),
-                tool: ReviewTool::Read,
-                path: root.join("AGENTS.md"),
-                search_pattern: None,
-                unfiltered_no_matches: false,
-            },
-            ReviewReceipt {
-                id: "read-arch".into(),
-                tool: ReviewTool::Read,
-                path: docs.join("ARCHITECTURE.md"),
-                search_pattern: None,
-                unfiltered_no_matches: false,
-            },
-            ReviewReceipt {
-                id: "read-outside".into(),
-                tool: ReviewTool::Read,
-                path: outside.join("AGENTS.md"),
-                search_pattern: None,
-                unfiltered_no_matches: false,
-            },
-        ];
+        let receipts = [ReviewReceipt {
+            id: "main-read".into(),
+            tool: ReviewTool::Read,
+            path: Path::new("/repo-main/src/hub/task_publication.rs").to_owned(),
+            search_pattern: None,
+            unfiltered_no_matches: false,
+        }];
         let reports = [
-            ("read-agents", checks[0]),
-            ("read-arch", checks[1]),
-            ("read-outside", checks[2]),
+            ("", checks[0], "unverified", "现有只读工具无法确认"),
+            ("main-read", checks[1], "pass", "origin/main 实读该模块"),
+            ("", checks[2], "pass", "复核方独立运行并记录退出码 0"),
         ]
-        .map(|(receipt_id, text)| ReviewResult {
+        .map(|(receipt_id, text, result, evidence)| ReviewResult {
             check: rumi_core::protocol::AcceptanceResult {
                 text: text.into(),
-                result: "pass".into(),
-                evidence: "独立核对".into(),
+                result: result.into(),
+                evidence: evidence.into(),
                 step: 0,
             },
             receipt_id: receipt_id.into(),
         });
-        let results = review_results(&record, &reports, &receipts, Some(&report), None);
-        assert_eq!(results[0].result, "pass", "{:?}", results[0]);
+        let results = review_results(&record, &reports, &receipts);
+        // 指向主干的回执同样采信，不再按交付归属拒绝。
         assert_eq!(results[1].result, "pass", "{:?}", results[1]);
+        assert!(results[1].evidence.contains("main-read"));
+        // unverified 原样保留，交提出人拍板。
+        assert_eq!(results[0].result, "unverified");
+        assert!(results[0].evidence.contains("无法确认"));
+        // 无回执引用的结论不采信为 pass/fail：保持 unverified，交提出人拍板。
         assert_eq!(results[2].result, "unverified");
-        assert!(results[2].evidence.contains("指定交付物"));
-        std::fs::remove_dir_all(&root).ok();
-        std::fs::remove_dir_all(&outside).ok();
+        assert!(results[2].evidence.contains("本轮成功"));
     }
 
     #[test]

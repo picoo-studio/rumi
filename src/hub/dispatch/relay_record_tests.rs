@@ -3957,20 +3957,14 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
         .evidence
         .contains("search [local-search]"));
     if partial {
-        assert_eq!(settled.acceptance_result[1].result, "unverified");
-        assert!(settled.acceptance_result[1]
-            .evidence
-            .contains("独立构建或测试回执"));
+        // 方向 B：复核不再按回执归属／措辞设门禁；有本轮登记回执即采信。
+        assert_eq!(settled.acceptance_result[1].result, "pass");
         assert_eq!(settled.acceptance_result[2].result, "unverified");
         assert!(settled.acceptance_result[2].evidence.contains("本轮成功"));
-        assert_eq!(settled.acceptance_result[3].result, "unverified");
-        assert!(settled.acceptance_result[3]
-            .evidence
-            .contains("不属于指定交付物"));
+        assert_eq!(settled.acceptance_result[3].result, "pass");
         assert_eq!(settled.acceptance_result[4].result, "pass");
         if automatic {
-            assert_eq!(settled.acceptance_result[5].result, "unverified");
-            assert!(settled.acceptance_result[5].evidence.contains("指定词"));
+            assert_eq!(settled.acceptance_result[5].result, "pass");
         } else {
             assert_eq!(settled.acceptance_result[5].result, "fail");
             assert_eq!(
@@ -3978,12 +3972,12 @@ fn run_receipt_review_without_reopening_delivery(automatic: bool, partial: bool)
                 "上轮独立检索仍有匹配"
             );
         }
-        assert!(settled.verification_gap_summary().contains("cargo test"));
+        assert!(settled.verification_gap_summary().contains("另一项待核对"));
         assert!(!settled.verification_gap_summary().contains("回读常量原文"));
-        assert_eq!(
-            settled.verification_return().unwrap()["details"][0]["text"],
-            "cargo test 通过"
-        );
+        // 不再进补验回环：挂结案确认，交提出人拍板。
+        let confirmation = settled.confirmation.as_ref().expect("结案确认");
+        assert!(confirmation.is_pending());
+        assert_eq!(confirmation.question.id, task::closure_question_id(&id));
 
         let receipt = settled.receipt_ref();
         let supply = |check: &str, evidence: &str| rumi_core::protocol::AcceptanceResult {
@@ -4120,9 +4114,8 @@ fn receipt_review_cannot_pass_without_readback_or_on_changed_checks() {
 }
 
 #[test]
-fn code_worker_receipt_keeps_independent_checks_when_the_reviewer_is_unavailable() {
+fn unavailable_reviewer_hands_the_card_to_owner_closure() {
     use crate::ledger::task::{self, TaskStatus};
-    use rumi_core::protocol::AcceptanceResult;
 
     let mut inner = scratch_inner("workerone-partial-review");
     inner
@@ -4136,12 +4129,9 @@ fn code_worker_receipt_keeps_independent_checks_when_the_reviewer_is_unavailable
     let output = inner.data.join("output");
     std::fs::create_dir(&output).unwrap();
     std::fs::write(inner.data.join("llm.json"), r#"{"enable_rig_loop":true}"#).unwrap();
-    let zero = "全仓库搜索 old_api（含隐藏文件）零命中";
-    let tests = "cargo test 全部通过";
-    let baseline = "工作区其他未提交改动保持原样";
     let mut task = task::load(&inner.data, &id).unwrap();
     task.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
-    task.acceptance = [zero, "核对两个文件的内容", tests, baseline]
+    task.acceptance = ["核对两个文件的内容", "cargo test 全部通过"]
         .map(str::to_owned)
         .to_vec();
     task::save(&inner.data, &task).unwrap();
@@ -4164,15 +4154,6 @@ fn code_worker_receipt_keeps_independent_checks_when_the_reviewer_is_unavailable
     review.host = HUB_CHAT_HOST.into();
     review.life = Life::Inflight;
     let review_id = review.id.clone();
-    inner.on_local_job_event(LocalJobEvent::ReviewChecks {
-        job_id: review_id.clone(),
-        checks: vec![AcceptanceResult {
-            text: zero.into(),
-            result: "pass".into(),
-            evidence: "独立 Git 检索无命中".into(),
-            step: 0,
-        }],
-    });
     inner.finish_inflight(
         HUB_CHAT_HOST,
         &review_id,
@@ -4185,12 +4166,26 @@ fn code_worker_receipt_keeps_independent_checks_when_the_reviewer_is_unavailable
     assert_eq!(card.receipt_ref(), delivered.receipt_ref());
     assert_eq!(card.jobs, delivered.jobs);
     assert_eq!(card.delivery_result, delivered.delivery_result);
-    let checks = card.current_acceptance_checks();
-    assert_eq!(checks[0].result, "pass");
-    assert_eq!(checks[1].result, "unverified");
-    assert!(checks[2].evidence.contains("独立构建或测试回执"));
-    assert!(checks[3].evidence.contains("变更前基线"));
+    // 方向 B：复核失败不再进补验回环，挂结案确认交提出人拍板。
+    let confirmation = card.confirmation.as_ref().expect("结案确认");
+    assert!(confirmation.is_pending());
+    assert_eq!(confirmation.question.id, task::closure_question_id(&id));
     assert!(card.result.contains("复核网关不可用"));
+    assert!(inner.jobs.is_empty());
+    // 回答「结案」即收口，不需要逐项证据。
+    let answer = rumi_core::protocol::TaskAnswer {
+        task_id: id.clone(),
+        question_id: confirmation.question.id.clone(),
+        version: confirmation.question.version.clone(),
+        submission_id: "close-answer-1".into(),
+        choice: Some(task::CLOSURE_OPTION_CLOSE.into()),
+        text: String::new(),
+    };
+    // 走 Hub 的 TaskAnswer 入口（TUI 点击同路）：结案确认不进续跑队列。
+    inner.answer_task("smc", &answer).unwrap();
+    let closed = task::load(&inner.data, &id).unwrap();
+    assert_eq!(closed.status, TaskStatus::Done);
+    assert!(closed.owner_closed);
     assert!(inner.jobs.is_empty());
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
@@ -4200,7 +4195,6 @@ fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
     use crate::ledger::task::{self, TaskStatus};
 
     for (case, expected) in [
-        ("execution", "cargo test 通过 — 需要独立构建或测试回执"),
         ("missing-output", "Hub 找不到本地交付物"),
         ("no-permission", "会话权限未放行 read 或 search"),
         ("no-rig", "未配置或启用 Rig"),
@@ -4230,9 +4224,6 @@ fn impossible_automatic_reviews_leave_the_delivery_unverified_without_a_job() {
         }
         let mut record = task::load(&inner.data, &id).unwrap();
         record.dispatch_spec.as_mut().unwrap().output.reference = output.display().to_string();
-        if case == "execution" {
-            record.acceptance = vec!["cargo test 通过".into()];
-        }
         task::save(&inner.data, &record).unwrap();
         inner
             .continue_task("smc", &id, "/reassign workerone")
@@ -4793,10 +4784,10 @@ fn reassignment_invalidates_receipt_and_replays_do_not_count_twice() {
         .verify_task("smc", id, failed, Some(current.clone()))
         .unwrap();
     assert_eq!(returned.status, TaskStatus::Paused);
-    assert_eq!(
-        returned.verification_return().unwrap()["checks"],
-        json!([check])
-    );
+    // 方向 B：失败复核不再进补验回环，挂结案确认交提出人拍板。
+    let confirmation = returned.confirmation.as_ref().expect("结案确认");
+    assert!(confirmation.is_pending());
+    assert!(confirmation.question.prompt.contains(check));
     let done = inner
         .verify_task("smc", id, pass.clone(), Some(current.clone()))
         .unwrap();
@@ -4900,10 +4891,9 @@ fn verification_cannot_override_a_failed_literal_receipt_check() {
         .unwrap();
     assert_eq!(after.status, TaskStatus::Paused);
     assert_eq!(after.acceptance_result[0].result, "fail");
-    assert_eq!(
-        after.verification_return().unwrap()["checks"],
-        json!([check])
-    );
+    let confirmation = after.confirmation.as_ref().expect("结案确认");
+    assert!(confirmation.is_pending());
+    assert!(confirmation.question.prompt.contains(check));
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -5551,10 +5541,9 @@ async fn rejected_card_accepts_hub_readback_in_cli_verify_receipt() {
         matches!(inner.room.back(), Some(Hist::Prog { phase: Phase::Error, text, .. })
         if text.contains("本轮未结案") && text.contains("blocked") && text.contains("Rumi 是原执行器"))
     );
-    assert_eq!(
-        record.verification_return().unwrap()["checks"],
-        json!(["回读常量原文"])
-    );
+    let confirmation = record.confirmation.as_ref().expect("结案确认");
+    assert!(confirmation.is_pending());
+    assert!(confirmation.question.prompt.contains("回读常量原文"));
     record.runner = "workerone".into();
     crate::ledger::task::save(&inner.data, &record).unwrap();
     let sample = inner.data.join("sample");
@@ -5595,86 +5584,6 @@ async fn rejected_card_accepts_hub_readback_in_cli_verify_receipt() {
         matches!(receipt, Ok(ServerMsg::Sys { tag, task_id: id, .. })
         if id == task_id && tag == format!("{}done", rumi_core::protocol::TASK_VERIFY_RECEIPT))
     );
-    let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-#[test]
-fn returned_paused_and_queued_tasks_stop_waiting_at_deadline() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    let mut inner = scratch_inner("verify-timeout");
-    let paused = create(&mut inner, "暂停补验", None);
-    let paused = paused["task_id"].as_str().unwrap();
-    let queued = create(&mut inner, "排队补验", None);
-    let queued = queued["task_id"].as_str().unwrap();
-    inner.jobs.remove(paused).unwrap();
-    for (id, status) in [(paused, TaskStatus::Paused), (queued, TaskStatus::Queued)] {
-        let mut card = task::load(&inner.data, id).unwrap();
-        card.status = status;
-        card.verification_repair_attempted = true;
-        card.verification_rejected_ms = 100;
-        card.updated_ms = 125;
-        task::save(&inner.data, &card).unwrap();
-    }
-    inner.expire_verification_repairs(174, 50);
-    assert!(inner.jobs.contains_key(queued));
-    assert_eq!(
-        task::load(&inner.data, paused).unwrap().status,
-        TaskStatus::Paused
-    );
-    inner.expire_verification_repairs(175, 50);
-    assert!(!inner.jobs.contains_key(queued));
-    for id in [paused, queued] {
-        let card = task::projected(&inner.data, id).unwrap();
-        assert_eq!(card.status, TaskStatus::Paused);
-        assert!(card.needs_orchestrator && card.result.contains("可重新指派"));
-    }
-    inner
-        .clients
-        .insert("workerone".into(), super::super::outbox::Outbox::new());
-    inner.agents.insert("workerone".into());
-    inner
-        .reassign_task("smc", queued, "workerone", None)
-        .unwrap();
-    assert_eq!(
-        task::load(&inner.data, queued).unwrap().status,
-        TaskStatus::Queued
-    );
-    assert!(inner
-        .jobs
-        .values()
-        .any(|job| job.runner == "workerone"
-            && card_owner(&inner.data, job).as_deref() == Some(queued)));
-    let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-/// 补验熔断升级后不再被超时循环反复升级：needs_orchestrator 卡跳过 expire，
-/// 结果与更新时间保持不变，不做无限 blocked 循环。
-#[test]
-fn escalated_repair_card_is_not_re_escalated_by_timeout_loop() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    let mut inner = scratch_inner("verify-no-loop");
-    let created = create(&mut inner, "已熔断补验", None);
-    let id = created["task_id"].as_str().unwrap();
-    inner.jobs.remove(id);
-    let mut card = task::load(&inner.data, id).unwrap();
-    card.status = TaskStatus::Paused;
-    card.verification_repair_attempted = true;
-    card.needs_orchestrator = true;
-    card.verification_rejected_ms = 100;
-    card.updated_ms = 125;
-    card.result = "已升级编排席".into();
-    task::save(&inner.data, &card).unwrap();
-    let before = task::load(&inner.data, id).unwrap();
-    for now in [200, 400, 800] {
-        inner.expire_verification_repairs(now, 50);
-        let after = task::load(&inner.data, id).unwrap();
-        assert_eq!(after.status, TaskStatus::Paused);
-        assert!(after.needs_orchestrator);
-        assert_eq!(after.result, before.result);
-        assert_eq!(after.updated_ms, before.updated_ms);
-    }
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
@@ -5845,83 +5754,6 @@ fn concluded_card_is_not_requeued_after_loss() {
     assert_eq!(after.status, TaskStatus::Paused);
     assert!(after.result.contains("卡上已有结论"), "{}", after.result);
     assert!(inner.jobs.is_empty(), "有结论的卡不该自动重跑");
-    let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-/// 场景矩阵·补验超时：补验 job 还在途时不熔断；收口后超时才升级编排席，
-/// 并留下 verify_timeout 卡日志与 blocked 的 job 归档行。
-#[test]
-fn inflight_repair_shields_card_from_verification_timeout() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    let mut inner = scratch_inner("verify-inflight-shield");
-    let created = create(&mut inner, "补验在跑样本", None);
-    let id = created["task_id"].as_str().unwrap();
-    inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
-    let mut card = task::load(&inner.data, id).unwrap();
-    card.status = TaskStatus::Paused;
-    card.verification_repair_attempted = true;
-    card.verification_rejected_ms = 100;
-    card.updated_ms = 125;
-    task::save(&inner.data, &card).unwrap();
-
-    inner.expire_verification_repairs(1000, 50);
-    let shielded = task::load(&inner.data, id).unwrap();
-    assert_eq!(shielded.status, TaskStatus::Paused);
-    assert!(!shielded.needs_orchestrator, "在途补验不该被熔断");
-    assert!(inner.jobs.contains_key(id));
-
-    inner.jobs.get_mut(id).unwrap().life = Life::Queued;
-    inner.expire_verification_repairs(1001, 50);
-    let escalated = task::load(&inner.data, id).unwrap();
-    assert_eq!(escalated.status, TaskStatus::Paused);
-    assert!(escalated.needs_orchestrator);
-    assert!(escalated.result.contains("可重新指派"));
-    assert!(inner.jobs.is_empty());
-    assert!(task::read_log(&inner.data, id)
-        .iter()
-        .any(|line| line["event"] == "verify_timeout"));
-    let row = crate::ledger::query(
-        &inner.data,
-        &crate::ledger::JobQuery {
-            id: Some(id.into()),
-            limit: 1,
-        },
-    )
-    .pop()
-    .expect("超时应归档一条 blocked job 行");
-    assert_eq!(row.phase, "blocked");
-    assert!(row.result.contains("补验超时"), "{}", row.result);
-    let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-/// 场景矩阵·补验超时：调度 tick 只熔断超时的补验卡，刚退回的补验不受影响。
-#[test]
-fn scheduler_tick_expires_only_overdue_repairs() {
-    use crate::ledger::task::{self, TaskStatus};
-
-    let mut inner = scratch_inner("verify-tick");
-    let overdue = create(&mut inner, "超时补验样本", None);
-    let overdue = overdue["task_id"].as_str().unwrap();
-    let fresh = create(&mut inner, "刚退回样本", None);
-    let fresh = fresh["task_id"].as_str().unwrap();
-    for (id, since) in [(overdue, 1_u64), (fresh, now_ms())] {
-        inner.jobs.remove(id);
-        let mut card = task::load(&inner.data, id).unwrap();
-        card.status = TaskStatus::Paused;
-        card.verification_repair_attempted = true;
-        card.verification_rejected_ms = since;
-        card.updated_ms = since;
-        task::save(&inner.data, &card).unwrap();
-    }
-    inner.scheduling = false;
-    inner.schedule();
-    let escalated = task::load(&inner.data, overdue).unwrap();
-    assert_eq!(escalated.status, TaskStatus::Paused);
-    assert!(escalated.needs_orchestrator);
-    assert!(escalated.result.contains("可重新指派"));
-    let waiting = task::load(&inner.data, fresh).unwrap();
-    assert!(!waiting.needs_orchestrator, "未超时的补验不该被熔断");
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 

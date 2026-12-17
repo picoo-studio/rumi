@@ -9,7 +9,6 @@ pub const RETIRED_ADAPTER: &str =
 
 pub const MISSING_ASSIGNEE: &str = "执行者已不存在，等待重新指派";
 pub(super) const VERIFY_MISSING_REASON: &str = "验收依据未逐条回报，不能标记完成";
-pub(super) const VERIFY_ESCALATE_THRESHOLD: u32 = 2;
 
 // Ignore retired data in saved records without accepting it on new requests.
 fn deserialize_saved_dispatch<'de, D: serde::Deserializer<'de>>(
@@ -503,10 +502,17 @@ impl TaskRecord {
         })
     }
 
+    /// 已交付、验收未全通过：等一轮只读复核（参考结论），或等提出人
+    /// 回答结案确认。纯由当前状态派生，不依赖补验回环标记；
+    /// 其他待决问题（预检等）不算此列。
     pub(crate) fn awaiting_receipt_review(&self) -> bool {
-        keep_verification_repair_context(self)
-            && !self.dispatch_id.is_empty()
+        !self.dispatch_id.is_empty()
             && self.has_current_delivery()
+            && !self.acceptance.is_empty()
+            && self.status == TaskStatus::Paused
+            && acceptance_error(&self.acceptance, &self.completion_evidence()).is_some()
+            && crate::ledger::control::pending_confirmation(self)
+                .map_or(true, |_| is_closure_confirmation(self))
     }
 
     pub(crate) fn receipt_review_notice(&self) -> String {

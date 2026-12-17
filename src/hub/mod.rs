@@ -359,9 +359,12 @@ pub async fn start_hub(
     });
     // 先开始接登录，再在阻塞线程做一次暂停任务投影，避免占满当前线程导致登录超时。
     let data = inner.lock().await.data.clone();
-    tokio::task::spawn_blocking(move || jobs::project_paused_task_jobs(&data))
-        .await
-        .map_err(std::io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        jobs::project_paused_task_jobs(&data);
+        jobs::project_closure_confirmations(&data);
+    })
+    .await
+    .map_err(std::io::Error::other)?;
     {
         let local = Arc::clone(&inner);
         crate::device_rpc::install_hub_dispatch(Arc::new(

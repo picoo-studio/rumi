@@ -21,7 +21,7 @@
 | `DELETED_TASKS_LIMIT` | `20` | 27 | 「最近删除」一屏条数 |
 | `MISSING_REVIEW_OUTPUT` | 文案 | 565 | 复核找不到本地交付物 |
 
-**局部数值（实测）**：发布合并循环空转 `75ms`（task_publication.rs:218）；`git grep` 零命中复核整批 deadline `10s`（487）；`dispatch_input_excerpt` 与回执摘录截断 `8_000` 字（652、1162）；本机 LLM 事件通道容量 `32`（1168）、外部执行器网络转发通道 `64`（3777）；去重窗口 `RECENT_MS = 60_000`（1480）；`failure_reason` 首行截 `200`（302 附近）；复核证据/错误摘录截 `300`（review_results、parse 等）；执行者 duty 摘要截 `600`（job_request）；chat 反思问题原文截 `900`（settle）；改派回执 runner 截 `96`、error 截 `256`（reassign_task）。同卡合并上限 **1 次**（`merge_similar_task`：`requirement_updates` 非空即 `Split`）。
+**局部数值（实测）**：发布合并循环空转 `75ms`（task_publication.rs:218）；`dispatch_input_excerpt` 与回执摘录截断 `8_000` 字（652、1162）；本机 LLM 事件通道容量 `32`（1168）、外部执行器网络转发通道 `64`（3777）；去重窗口 `RECENT_MS = 60_000`（1480）；`failure_reason` 首行截 `200`（302 附近）；复核证据/错误摘录截 `300`（review_results、parse 等）；执行者 duty 摘要截 `600`（job_request）；chat 反思问题原文截 `900`（settle）；改派回执 runner 截 `96`、error 截 `256`（reassign_task）。同卡合并上限 **1 次**（`merge_similar_task`：`requirement_updates` 非空即 `Split`）。
 
 **类型**：`MergeOutcome`（30，同主题合并五种结局：AwaitingVerification/Failed/NotMerged/Merged/Split）、`StartIndependentOutcome`（39，Created/Reused）、`TaskJobView`/`TaskPublication`（已下沉 task_publication.rs:12/21，任务列表快照）、`LaunchResult`（383 附近：Handled/Blocked/QueueWriteFailed）、`ReviewResult`（4952 附近，逐项复核 JSON + receipt_id）。`Job`/`Life`/`Inner`/`AskFlags` 等经 `use super::*`（28 行）来自 hub 模块。
 
@@ -48,22 +48,23 @@
 - `project_paused_task_jobs`（919）：**仅 hub 启动时一次**（`mod.rs:354` spawn_blocking 调用）。把 Paused 卡在 `log/jobs` 里仍是未完结 phase（running/continue/handoff 等，`is_unfinished_task_phase`）的行改写为 `paused`——即「重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对」的落盘半边；dm 卡只对原提出人可见的投影生效；done/scheduled 行不动（见测试 5330 附近）。
 - 任务列表发布：投影与节流已下沉 `task_publication.rs`（见下节）；jobs.rs 只留入口——`send_tasks`（1612）有 tokio runtime 走 `task_publication::queue_task_publication`、否则 `publish_now`；`task_publication`（1622）构造快照上下文（排队位置、依赖阻塞与等待原因仍由调度侧提供）；`publish_tasks`（1676）调度中只置 pending 标志，否则遍历订阅者合并发布；`send_task_detail`/`send_deleted_tasks`（1591/1606）详情与最近删除按需拉取。
 
-**验收流程（回执自动只读复核）**
-- `emit_terminal_as`（4000）：Done 但卡未结案 → phase 改 Error、文案 `unsettled_card_report`；若本 job 是 delivery_job 且卡在等回执复核、无待决、无已核实失败 → `queue_receipt_recheck`（定义在 `dispatch.rs:419`）自动排只读复核，不重跑原执行。
-- `check_receipt_review`（4086）：可复核项 = `readable_receipt_checks`（449，unverified 且无 `independent_evidence_gap`）；ledger 交付走账本核对；inline 交付无本地文件拒；`local_review_output`（534）/`local_review_output_from`（589）解析 worktree:/绝对/相对坐标（非法写法回落登记根，`review_output_error`(571) 区分「产物缺失」vs「坐标写法不对」）；需 Session 权限 read/search；全仓零命中项需 worktree + search 权限；其余需 `enable_rig_loop`。
-- 复核 job 即 `launch_local_chat` 的 review 分支：`current_receipt_review`（435）校验回执/验收项未变；`run_git_zero_match_checks`（483）Hub 亲自跑 `git grep --untracked --no-exclude-standard`（10s 总限，fail-closed：异常/超时判 unverified）；其余项交只读 LLM，prompt 携带 output/worktree/acceptance/8000 字回执摘录。
-- `settle_receipt_review`（4550）：`parse_receipt_review_results`（5172，裸 JSON/```围栏/前后缀文本均可）→ `review_results`（4962）逐项验证：唯一匹配、必须引用本轮成功 read/search 回执且路径在交付范围内；`whole_repo_check`/`explicit_worktree_search`/`zero_match_check`/`zero_match_literal`（5100–5140 附近）识别「全仓搜索 X 零命中」类措辞并核对 search pattern、无过滤零命中回执；`independent_evidence_gap`（5147 附近）把「cargo build/test 通过」「提交哈希」「未提交改动未动」类判为须独立构建/Git 证据，只读复核不采信 → `apply_task_verification`（定义在 `scheduler.rs:936`）回写；结果 note 写卡（`note_receipt_review`）+ `receipt_recheck` 日志。
+**验收流程（回执自动只读复核，方向 B：结论仅供参考）**
+- `emit_terminal_as`：Done 但卡未结案 → phase 改 Error、文案 `unsettled_card_report`；若本 job 是 delivery_job 且卡在等回执复核、无待决、无已核实失败 → `queue_receipt_recheck`（定义在 `dispatch.rs`）自动排只读复核，不重跑原执行；复核不适用或派发失败 → `raise_closure_confirmation` 挂结案确认待决，交提出人拍板。
+- `check_receipt_review`：可复核项 = `readable_receipt_checks`（全部 unverified 项，不按措辞排除）；ledger 交付走账本核对；inline 交付无本地文件拒；`local_review_output`/`local_review_output_from` 解析 worktree:/绝对/相对坐标（非法写法回落登记根，`review_output_error` 区分「产物缺失」vs「坐标写法不对」）；需 Session 权限 read/search 与 `enable_rig_loop`。
+- 复核 job 即 `launch_local_chat` 的 review 分支：`current_receipt_review` 校验回执/验收项未变（结案确认待决不挡复核，其他待决挡）；验收项交只读 LLM，prompt 携带 output/acceptance/8000 字回执摘录。Hub 亲自 `git grep` 的零匹配核对与关键词分支已随方向 B 移除。
+- `settle_receipt_review`：`parse_receipt_review_results`（裸 JSON/```围栏/前后缀文本均可）→ `review_results` 逐项采信：唯一匹配、pass/fail 须引用本轮登记的成功 read/search 回执（结构性底线）；不限定回执路径、不按验收项措辞派生门禁 → `apply_task_verification`（定义在 `scheduler.rs`）回写：全 pass 自动结案，未全通过由 `save_verification` 挂结案确认；复核失败同样挂结案确认。结果 note 写卡（`note_receipt_review`）+ `receipt_recheck` 日志。
+- `project_closure_confirmations`：启动一次性投影，给已交付、验收未全通过且无待决的暂停卡（含存量补验回环卡）挂结案确认。
 
 **失败/暂停/恢复/控制**
 - `finish_inflight`（4207）：终态收口总闸。isolated_stop 强制 Error/STOPPED；cron/复核直接 settle；`QUEUE_SKIPPED` 落 paused 不计失败；`EXECUTION_TOOLS_REQUIRED` → `reject_toolless_job`；`not_executed_report` 须 `check_not_executed` 且卡 Running、dispatch_id 匹配、独占批次才采纳为 not_executed，否则 failed；`unsupported_completion` 无成功工具回执的完成声明打回 Error；STOPPED 不进闭环；正常结束把未确认追问 `requeue_followups` 续跑。
 - `settle`（4365）：分流复核/cron/`manual-continue:`（结论回写卡 steps+`continue_result` 日志）/chat（`chat_task_report`、`reflect_on_chat` 反思）；`STARTUP_FAILED` 直接终态；Error 或空回执 → `mark_blocked`（4792，保留卡上「已做」段，pending 问题走 `pending_gate_notice`）+ `stop_chain_on_pending_gate`（4690 附近，仅卡真有待决才停同链）；成功且卡真 Done → `archive("accepted")` + `tell(Accepted)` + `retire_superseded_queued_jobs`（4652，清同卡更早 seq 的旧排队 job 防双答）。
 - `control_task`（2673）：Delete（软删+cleared 落盘）/Stop/Pause（排队 job pause 置 held、stop 移除；落盘失败回滚；在途发 Cancel）/Resume/Start（held 先释放；否则 `resume_prompt` 续派，reroute 交 RUMI，`pinned_runner_for_resume` 钉住原执行者；retired adapter、待回执复核拒绝）。
 - `cancel_job`（2588）：单 job 取消，仅发起人；唯一 job 时记 Stop；isolated_stop 不连坐卡。
-- `answer_task`（2402）/`withdraw_task_answer`（2496 附近）：待决问题作答（拼 resume_prompt+答案头/选项/正文/验收脚注，`control::answer` 落盘续派）与撤回（仅 Queued 未执行可撤，撤后无 pending 落 Paused）。
+- `answer_task`/`withdraw_task_answer`：待决问题作答（拼 resume_prompt+答案头/选项/正文/验收脚注，`control::answer` 落盘续派）与撤回（仅 Queued 未执行可撤，撤后无 pending 落 Paused）；结案确认例外——问题号不是 job，直接 `control::answer` 同步收口（close→Done、continue→Paused），不进续跑队列。
 - `reassign_task`/`apply_reassign`（2943/2966 附近）：仅主人/发起人/rumi；在途须先停；换 runner、`begin_dispatch(nid())` 新批次、note 入 requirement_updates、`control:reassign` 日志、resume_prompt 续派；改派回执截 96/256 存卡。
 - `release_yielded_cards`（3384）：让位交接卡等老 job 真收口才放行（Planned→Queued），用 `tool_event_lines` 重算事实清单防重复写操作；每次调度扫一遍即重启自愈。
 
-**其他**：`retag_msg`/`tag_assign_for_job`（3213/3236 附近）真建卡后把发起发言标 assign+卡号；`result_marker`（4152 附近）任务终态标 TAG_RESULT；`publish`（4841 附近）后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`；`terminal_report`（4933）Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要；`gateway_diag_archive_detail`（5578）网关诊断附进归档正文。文件内测试（5083 起）：启动 paused 投影、git 零命中 fail-closed、复核证据范围、JSON 解析四例；快照瘦身单测随投影下沉 task_publication。
+**其他**：`retag_msg`/`tag_assign_for_job`（3213/3236 附近）真建卡后把发起发言标 assign+卡号；`result_marker`（4152 附近）任务终态标 TAG_RESULT；`publish`（4841 附近）后台 lane 终态不进 hist.json（`report_hidden`/`hidden_report`），房间长回复走 `room_result::for_chat`；`terminal_report`（4933）Error 只剩「已停止/断线取消/空」时补卡号+80 字失败摘要；`gateway_diag_archive_detail`（5578）网关诊断附进归档正文。文件内测试：启动 paused 投影、复核结论仅供参考（无回执归属/关键词门禁）、JSON 解析四例；快照瘦身单测随投影下沉 task_publication。
 
 #### 上下游
 
@@ -72,7 +73,7 @@
 - **ledger**：`crate::ledger::{query, persist_meta, root, job_root_sender, load_plan, is_unfinished_task_phase}`；`ledger::task::{load, save, matching, owner, view, view_one, view_deleted, on_job_with_acceptance, on_progress, merge_requirement, append_log, read_log, mark_paused_with_reason, note_receipt_review, check_not_executed, unsupported_completion, tool_history, tool_event_lines, ledger_checks, review_ledger_delivery, paused_recovery_views, …}`；`ledger::control::{record, check, answer, resume_prompt, pending_confirmation, same_requester_identity}`；`ledger::context::task_state`。
 - **executor**：`crate::executor::{require_task_executor, is_archived_name, local_process, python_adapter, prompt_for, executor_prompt, read_duty, read_usage}`。
 - **archive/agent**：`crate::agent::archive::open_turn`（chat 归档）；`crate::agent::llm::{run, Opts, Ev, cwd, which_bin, RECEIPT_REVIEW, STARTUP_FAILED, EXECUTION_TOOLS_REQUIRED, ReviewReceipt, ReviewTool}`；`crate::client::execution::run_from_server_job`（本机 headless）；`super::external_executor::{run, Backend}`。
-- **dispatch**：`queue_receipt_recheck` 定义在 `dispatch.rs:419`，由 `emit_terminal_as` 调用；`start_independent`/`control_task`/`answer_task`/`reassign_task` 等被 `dispatch.rs`、`dispatch/workspace.rs` 调用；`session_route::visible_executor_tasks`、`lane_yield`、`room_result`、`link_mcp`、`util::pair` 为兄弟模块。
+- **dispatch**：`queue_receipt_recheck` 定义在 `dispatch.rs`，由 `emit_terminal_as` 调用；`start_independent`/`control_task`/`answer_task`/`reassign_task` 等被 `dispatch.rs`、`dispatch/workspace.rs` 调用；`session_route::visible_executor_tasks`、`lane_yield`、`room_result`、`link_mcp`、`util::pair` 为兄弟模块。
 - **task_publication**（`src/hub/task_publication.rs`）：`send_tasks`/`publish_tasks` 调 `queue_task_publication`/`publish_now`；`task_publication` 构造 `TaskPublication`/`TaskJobView` 并用 `queued_waiting_from_status`。投影只读 Hub 状态，调度权不动。
 - **调用点**：`mod.rs:287`（周期活性核对）、`mod.rs:354`（启动 `project_paused_task_jobs`）、`join.rs:246`（设备断线核对）；回归测试在 `dispatch/relay_record_tests.rs`。
 
@@ -105,10 +106,10 @@
 
 ## 本组要点 · 05a（供主文档）
 
-- **派单→执行→验收链路中 jobs.rs 的环节**：`start_independent`（校验/去重 `duplicate_submission`/合并 `merge_similar_task`）→ `assign_checked`（建 Job 入队+`save_queue`+带 acceptance 时 `archive_card` 建卡）→ scheduler.`schedule` 挑中后 `launch`/`launch_eligible` → `job_request` 组装 Job 消息 → 三路执行（`launch_local_chat` / `launch_local_job`（外部 `external_executor::run` 或本机 `run_from_server_job`）/ `send_to` 远端 runner）→ 进度 `on_job_prog`+`touch_job_progress`（log/jobs inflight 行）→ 终态 `finish_inflight` → `settle` → `emit_terminal_as`+`archive_card`（log/jobs 终态行+卡片投影）；卡未 Done 时自动 `queue_receipt_recheck` → 复核 job `settle_receipt_review` → `review_results` 验证回执 → `apply_task_verification` 结案。
+- **派单→执行→验收链路中 jobs.rs 的环节**：`start_independent`（校验/去重 `duplicate_submission`/合并 `merge_similar_task`）→ `assign_checked`（建 Job 入队+`save_queue`+带 acceptance 时 `archive_card` 建卡）→ scheduler.`schedule` 挑中后 `launch`/`launch_eligible` → `job_request` 组装 Job 消息 → 三路执行（`launch_local_chat` / `launch_local_job`（外部 `external_executor::run` 或本机 `run_from_server_job`）/ `send_to` 远端 runner）→ 进度 `on_job_prog`+`touch_job_progress`（log/jobs inflight 行）→ 终态 `finish_inflight` → `settle` → `emit_terminal_as`+`archive_card`（log/jobs 终态行+卡片投影）；卡未 Done 时自动 `queue_receipt_recheck` → 复核 job `settle_receipt_review` → `review_results` 采信回执 → `apply_task_verification` 回写：全 pass 自动结案，未全通过挂结案确认交提出人拍板。
 - **执行位置决策规则**：chat/复核 → Hub 本机 LLM 会话；host==HUB_CHAT_HOST 且非 chat：rumi 或有本地 turn manifest → 本机 headless 执行，否则外部执行器（先 local_process，再 Python adapter，未登记拒派）；其他 host → 远端 runner 客户端。execution_device 本机取 local_execution_device、远端取 seat.device。
 - **重启时在途记录的暂停语义**：启动仅一次 `project_paused_task_jobs`（mod.rs:354）把 Paused 卡在 log/jobs 中未完结 phase 的行改写为 paused（done/scheduled 不动）；运行期 `reconcile_running_task_liveness` 按 180s 租约（进度/心跳/受理取最大）判死，`settle_lost_task` 三分去向：手动暂停不动、已有结论（`card_concluded`）Paused 不重跑、否则自动回排队最多 2 次（`EXECUTION_LOST_REQUEUE_MAX`），超限或 runner 离线留 Paused；账本 Running 无活 job 无 pending 的卡 `mark_paused_with_reason` 等人工核对。
-- **关键数值实测**（jobs.rs 行号为评审基线快照）：判死租约 180_000ms（:16）、失联回排队上限 2（:18）、快照间隔 5s（task_publication.rs:10）、会话进度 2 条/12s（:8–9）、失败摘要 80 字（:14）、最近删除 20 条（:27）、去重窗口 60_000ms（:1480）、git 零命中复核 10s（:487）、输入/回执摘录 8_000 字（:652、:1162）、发布空转 75ms（task_publication.rs:218）、同卡合并上限 1 次（merge_similar_task :2208 起）。
+- **关键数值实测**（jobs.rs 行号为评审基线快照）：判死租约 180_000ms（:16）、失联回排队上限 2（:18）、快照间隔 5s（task_publication.rs:10）、会话进度 2 条/12s（:8–9）、失败摘要 80 字（:14）、最近删除 20 条（:27）、去重窗口 60_000ms（:1480）、输入/回执摘录 8_000 字（:652、:1162）、发布空转 75ms（task_publication.rs:218）、同卡合并上限 1 次（merge_similar_task :2208 起）。
 
 ---
 
@@ -180,7 +181,7 @@
 - 关键类型/函数/常量（按功能块）：
   - 常量/类型：`TRANSCRIPT_LINES: usize = 8`（L6）；`LegacyReviewReceipts = HashMap<String, Value>`（L5）；内存上限用 `mod.rs:35` 的 `HISTORY: usize = 80`；chat_receipts 保留窗 `elapsed < 120s`（L59）。
   - 收件与落盘：`accept_chat()`（L51，先 `persist_chat_item` 成功再插 `chat-v1-` 回执）；`persist_chat_item()`（L66，容量满先弹出队首，`try_save` 失败则回滚内存插入，成功后 `archive::keep` 追加 `log/chat`）；`reject_chat()`（L39，chat-v1 id 回 ChatRejected 否则 Err）。
-  - 发送底座：`send_task_notice()`（L9，任务状态 Sys 消息只发发起人在线 Desktop 席位，Paused 细分为待补验/遇到阻塞/已暂停）；`source_tag()`（L94，按注册执行器判 TAG_EXECUTOR，不按 agent 席位）；`send_person()`（L102）；`push_room()`/`push_dm()`（L113/L120，先 archive 后内存 trim+save）；`fanout()`/`send_to()`（L129/L146，投递失败按消息类型决定是否 drop_peer——Presence/DevicePing 失败不踢人，L389）。
+  - 发送底座：`send_task_notice()`（L9，任务状态 Sys 消息只发发起人在线 Desktop 席位，Paused 细分为待验收/遇到阻塞/已暂停）；`source_tag()`（L94，按注册执行器判 TAG_EXECUTOR，不按 agent 席位）；`send_person()`（L102）；`push_room()`/`push_dm()`（L113/L120，先 archive 后内存 trim+save）；`fanout()`/`send_to()`（L129/L146，投递失败按消息类型决定是否 drop_peer——Presence/DevicePing 失败不踢人，L389）。
   - 落盘与回放：`try_save()`（L163，序列化 `Disk{room,dms,contexts,reviews}` 写 `hist.json.tmp` 再 rename `hist.json`）；`transcript()`（L195，取最近 8 条已收口消息喂执行器）；`Disk`（L236，`legacy_review_receipts` serde rename 为 `reviews` 原样保留不重放）；`DmLog`（L250）；`load_for_startup()`（L269，先 `HistoryReplay::capture` 再收集 room+dms 全量进度——包括被欢迎历史裁掉的行）；`read_disk()`（L283，损坏时 `backups::Batch(Kind::CorruptHistory)` 备份到 `log/backups/history-corrupt` 后移走原件，备份失败则报错保留原文件）；`normalize_disk()`（L338，只留 settled、person_hint 归一、合并同 pair、trim）；`repair_assignment_tags()`（L363，TAG_ASSIGN 必须指向真卡：旧 job 号经归属索引换成卡号，无卡则去标记）。
   - 测试（L397–642）：clear 只清发起人私聊不回灌房间归档、任务通知只达发起人 Desktop、assign 标记修复、损坏历史逐事故备份不覆盖、备份失败原件保留。
 - 上下游：依赖 `crate::agent::archive`（keep/read_room_chat_tail）、`crate::ledger::HistoryReplay`、`crate::backups`、`crate::notify::TaskNotice`、`super::util::person_hint`。调用方：`mod.rs:216` 启动 `load_for_startup`；send_to/fanout/push_room 等被整个 hub 模块广泛使用；`jobs.rs`/`dispatch.rs` 的聊天收口经 accept_chat/persist_chat_item。

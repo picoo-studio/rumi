@@ -85,8 +85,8 @@ src/（rumi 应用）
 2. **调度**：`scheduler.rs::schedule`（1391）按执行位（`BACKGROUND_SLOTS = 8` 兜底、`CRON_SLOTS = 1`）、依赖、资源与 lane 让位挑 job → `jobs.rs::launch`（3646）组装 `ServerMsg::Job`（duty、transcript、任务状态、input 摘录 8000 字）→ 三路执行：Hub 本机 LLM 会话（`launch_local_chat`）／本机 headless 或外部执行器（`launch_local_job` → `external_executor::run` 或 `execution::run_from_server_job`）／远端 runner（`send_to`）。
 3. **在途**：执行端 `Prog`/`TurnStats` → `on_job_prog`（1369）→ `touch_job_progress` 写 `log/jobs` inflight 行；活性按 `RUNNER_HEARTBEAT_LEASE_MS = 180_000`（jobs.rs:16）判死，失联自动回排队上限 2 次（:18），超限留 Paused。
 4. **收口**：Done/Error → `finish_inflight`（4207）→ `settle`（4365）→ `archive_card` 写 `log/jobs` 终态行 + 卡片投影。**执行结束 ≠ 任务结案**：Done 后卡多为 Paused 待验收。
-5. **验收**：`TaskVerify` 逐项回写（pass/fail/unverified + evidence）；交付 job 收口且卡未结案时自动 `queue_receipt_recheck`（dispatch.rs:419）排**只读复核**（不重跑原执行）：字面判据 Hub 亲自 `git grep`（10s 总限、fail-closed），其余交只读 LLM（`RECEIPT_REVIEW` 轮只剩 read+search 工具）；构建/测试/基线类判据必须独立回执，否则 unverified 并给 `verification_return` 补验清单；复核结论经 `scheduler.rs::apply_task_verification`（936）回写结案。
-6. **重启恢复**：队列只恢复待派单；已落盘交付可继续验收不重派；启动仅一次 `project_paused_task_jobs`（jobs.rs:919，mod.rs:354 调用）把 Paused 卡的未完结在途行改写为 paused——仅有在途记录、没有可恢复队列项的卡暂停等人工核对。
+5. **验收**：`TaskVerify` 逐项回写（pass/fail/unverified + evidence）；交付 job 收口且卡未结案时自动 `queue_receipt_recheck`（dispatch.rs）排**只读复核**（不重跑原执行）：复核 LLM（`RECEIPT_REVIEW` 轮只剩 read+search 工具）逐项取证，pass/fail 须引用本轮登记的成功回执，不限定回执路径、不按验收项措辞派生门禁。**复核结论仅供参考，不拦截结案**：全 pass 自动结案；未全通过挂结案确认待决（`rules.rs::raise_closure_confirmation`，问题正文格式化列出未通过项），提出人一次拍板（结案／继续处理），回答「结案」走 `confirm_owner_closure`，不要求逐项证据。无补验回环、熔断或编排升级；复核经 `scheduler.rs::apply_task_verification` 回写。
+6. **重启恢复**：队列只恢复待派单；已落盘交付可继续验收不重派；启动仅一次 `project_paused_task_jobs`（jobs.rs，mod.rs 调用）把 Paused 卡的未完结在途行改写为 paused——仅有在途记录、没有可恢复队列项的卡暂停等人工核对；`project_closure_confirmations` 紧随其后，给已交付、验收未全通过且无待决的暂停卡（含存量补验回环卡）挂结案确认，直接交提出人拍板。
 
 ### 4.2 房间对话
 

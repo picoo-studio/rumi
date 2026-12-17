@@ -151,6 +151,13 @@ pub(super) enum Detail {
     StepsStart,
     Step(StepStatus, String),
     AnswerSubmit,
+    /// 待决选项行：颜色区分、点击直接作答（仍走 Enter 确认护栏）。
+    AnswerOption {
+        index: usize,
+        label: String,
+        cost: String,
+        is_default: bool,
+    },
     Blank,
 }
 
@@ -336,8 +343,22 @@ fn decision(out: &mut Vec<Detail>, confirmation: &rumi_core::protocol::TaskConfi
             out.push(Detail::Body(format!("  回答：{}", answer.text)));
         }
     } else {
-        out.push(Detail::Meta("  待决策".into()));
+        let title = confirmation.question.title.trim();
+        out.push(Detail::Meta(if title.is_empty() {
+            "  待决策".into()
+        } else {
+            format!("  待决策 · {title}")
+        }));
         out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
+        for (index, option) in confirmation.question.options.iter().enumerate() {
+            out.push(Detail::AnswerOption {
+                index,
+                label: option.label.trim().to_string(),
+                cost: option.cost.trim().to_string(),
+                is_default: confirmation.question.default_option.as_deref()
+                    == Some(option.id.as_str()),
+            });
+        }
         out.push(Detail::AnswerSubmit);
     }
 }
@@ -795,6 +816,12 @@ pub(super) fn detail(
                 }
             }
         }
+        // 无步骤的卡（简单卡）：待决直接渲染，不依赖步骤定位。
+        if steps.is_empty() {
+            if let Some(confirmation) = &task.confirmation {
+                decision(&mut out, confirmation);
+            }
+        }
     }
     if !target_visible {
         if let Some(confirmation) = &task.confirmation {
@@ -893,6 +920,66 @@ mod tests {
         assert_eq!(group(list_status(&task)), group("blocked"));
         task.confirmation.as_mut().unwrap().withdrawn = true;
         assert_ne!(group(list_status(&task)), group("blocked"));
+    }
+
+    /// 待决详情要列出可点选项：默认项带 ▸ 标记，cost 原样保留。
+    #[test]
+    fn pending_decision_lists_options_with_default_marked() {
+        let mut task = card("目标");
+        task.status = "blocked".into();
+        task.steps = vec![serde_json::from_value(serde_json::json!({
+            "n": 1, "title": "执行", "status": "done", "summary": ""
+        }))
+        .expect("step")];
+        task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
+            step: 1,
+            question: rumi_core::protocol::TaskQuestion {
+                id: "q1".into(),
+                version: "v1".into(),
+                title: "结案确认".into(),
+                prompt: "执行已收口，是否结案？".into(),
+                options: vec![
+                    rumi_core::protocol::TaskOption {
+                        id: "close".into(),
+                        label: "结案".into(),
+                        ..Default::default()
+                    },
+                    rumi_core::protocol::TaskOption {
+                        id: "continue".into(),
+                        label: "继续处理".into(),
+                        cost: "重新派单".into(),
+                        ..Default::default()
+                    },
+                ],
+                default_option: Some("close".into()),
+                ..Default::default()
+            },
+            answer: None,
+            withdrawn: false,
+        });
+        let out = detail(&task, &task.steps, None, "");
+        assert!(
+            out.iter()
+                .any(|row| matches!(row, Detail::Meta(text) if text == "  待决策 · 结案确认")),
+            "{out:?}"
+        );
+        let options: Vec<_> = out
+            .iter()
+            .filter_map(|row| match row {
+                Detail::AnswerOption {
+                    index,
+                    label,
+                    cost,
+                    is_default,
+                } => Some((*index, label.as_str(), cost.as_str(), *is_default)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            options,
+            vec![(0, "结案", "", true), (1, "继续处理", "重新派单", false)]
+        );
+        assert!(out.iter().any(|row| matches!(row, Detail::AnswerSubmit)));
     }
 
     #[test]

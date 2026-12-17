@@ -99,7 +99,7 @@
   - `Access`（L22）：`for_turn`（L29）要求 `allow_tools && kind∈{chat,foreground} && asker 非空 && history_key 为 room 或 dm-*`；`can_read`（L53）：`!deleted && (room ? scope=="room" : scope=="dm" && source.from==asker)`。
   - `Action`（L65，serde tag=action）：Board{query,statuses,needs_confirmation,acceptance_state(alias acceptance),delivery,completion,page,size}、Show{task_id,detail,offset}、Tasks{channel,task_id,page,size}；`first_page()=1`（L97）、`default_list_size()=20`（L101）。
   - `parameters()`（L105）：在 `task::Task.parameters()` 基础上把 board/tasks 加进 action enum，追加读侧筛选字段；statuses enum 为 `TaskStatus::all()` + 兼容别名 `blocked`（已并入 paused）；size 上限 100。**acceptance_state 与 create 的 acceptance 数组分离**（旧键 acceptance 作 serde alias），防读侧 string enum 覆盖建卡数组 schema（有专项回归测试）。
-  - `read_board`（L221）：query 1–120 字、按 id/title/goal 小写字面匹配；page≥1、size 1–100、statuses 非空数组；acceptance_state ∈ passed/failed/unverified/none，delivery ∈ delivered/awaiting/none；未指定 query/statuses 时不列已结案卡；行内 `display_status` 把待决/补验/升级派生为 blocked；返回 counts_by_status/confirmation_count/分页。
+  - `read_board`（L221）：query 1–120 字、按 id/title/goal 小写字面匹配；page≥1、size 1–100、statuses 非空数组；acceptance_state ∈ passed/failed/unverified/none，delivery ∈ delivered/awaiting/none；未指定 query/statuses 时不列已结案卡；行内 `display_status` 把待决/待复核派生为 blocked；返回 counts_by_status/confirmation_count/分页。
   - `call_if_read`（L144）：action 大小写不敏感命中 board/show/tasks 才接管；`resolve_task_record`：`task::projected_if` + `task_ops::resolve_task_alias`，精确新卡优先于缓存的 dispatch 别名（有测试）。
   - `rig(access, task_id)`（L342）：读 action 走本文件，其余回落 `invoke_builtin_async(NAME,…,Lane::Session)`。
 - 上下游：use `ledger::task`（投影/状态）、`ledger::control::pending_confirmation`、`prompts::task::task_read`、`security::perm`；子模块 `tasks`；被 mod.rs `advertised_rig_for_session` 与 `handle_event` 调用。
@@ -150,11 +150,10 @@
 - 关键类型/函数/常量：`RUMI_DUTY_PATH = "src/prompts/duties/rumi/duty.md"`（L4，仅 unix）；`EMBEDDED_RUMI_DUTY = include_str!("duties/rumi/duty.md")`（L5）；`attach_duty`（L7）：非空 duty 前置「执行器职责：\n…」；`prompt_for`（L16）：显式 duty 优先，rumi 执行器用内嵌，其余空；`executor_name`（L30）：rumi→RUMI，否则 voice→设备目标 agent 段→runner。
 - 上下游：use `rumi_core::protocol::{is_rumi, device_agent_parts, RUMI}`、`std::borrow::Cow`；被 prompts/system.rs（duty_body_in 兜底、executor_scope）与 Hub 执行侧调用。分层：装配属内核策略，duty.md 内容属数据。
 
-### `src/prompts/review.rs`（26 行）
-- 读取深度：全文读取（1–26 行）
-- 职责：验收复核相关的固定口径：交付后复核指引、验收退回修复指令、修复仍缺失时升级编排席的熔断通知。全部属内核策略层。
-- 关键类型/函数/常量：`VERIFY_REPAIR_INSTRUCTION`（L1）：「修复指令：退回后先用工具补验，再按卡上 acceptance 提交 verify；未通过的验收项必须提供新证据，不能只重抄验收原文」；`receipt_review_notice`（L4）：原执行不重跑，卡片 /verify 或独立验收方 show+verify，提出人 /close 或 `acceptance_result=[]` 结案；`verification_repair_instruction(has_dispatch)`（L11）：有派单时改为「逐项回读补证据，提交本轮回执」；`verification_escalation_note`（L21）：`needs_orchestrator=true` 自动续跑熔断。
-- 上下游：无 use；被 Hub 验收/续跑逻辑（jobs/lifecycle 侧）调用。
+### `src/prompts/review.rs`
+- 职责：验收复核的固定口径：交付后复核指引（方向 B：复核结论仅供参考，不拦截结案）。属内核策略层。补验修复指令与熔断通知已随补验回环移除。
+- 关键类型/函数/常量：`receipt_review_notice`：原执行不重跑，卡片 /verify 或独立验收方 show+verify；提出人回答卡上结案确认、/close 或 `acceptance_result=[]` 结案。
+- 上下游：无 use；被 record.rs（receipt_review_notice）与 Hub 验收逻辑调用。
 
 ### `src/prompts/runtime.rs`（66 行）
 - 读取深度：全文读取（1–66 行）
@@ -172,7 +171,7 @@
   - `ROOM_MENTION`（L26，协议＋内核策略）：决策 JSON 四 kind——`{"kind":"read","tool","arguments"}`（read_tools 直接完成，不建卡）、`{"kind":"write","action","arguments"}`（executor_actions 草稿需确认）、`{"kind":"reply","text"}`（普通答复/追问）、`{"kind":"task"}`（明确交办；工程交办附加 goal/context）；read 可附 table{rows,title,columns}；previous_exchange 只用于消解指代；他人历史不是授权。`room_mention_prompt()`（L39）＝ROOM_MENTION+PROCESS_EVIDENCE+REPLY_STYLE（仅 reply 的 text 内适用）。
   - `MULL_LINK`（L42，协议）：联想结论 JSON `{"label","insight","evidence":["依据reference"]}`；evidence 只能引用清单给出的 reference（卡号/笔记名/git sha），不足以支撑就留空明说。
   - `SESSION_FOLLOWUP`（L44，内核策略）：查进展有卡号 show、只有名称 board；tasks 只列在途不是全部；rumi_executor list 的 usage 只是参考不授权；会话能做的不建卡不重派。
-  - `receipt_review_system_prompt()`（L77，协议＋内核策略）：独立只读验收员，仅 read/search；仅返回 JSON 数组 `{"text","result":"pass|fail|unverified","receipt_id","evidence"}`；运行结果无独立回执标 unverified。
+  - `receipt_review_system_prompt()`（L77，协议＋内核策略）：独立只读验收员，仅 read/search，验收项指向哪里就到哪里核对（不限定交付目录）；结论仅供参考、不拦截结案；仅返回 JSON 数组 `{"text","result":"pass|fail|unverified","receipt_id","evidence"}`；运行结果无独立回执标 unverified。
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
   - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；文件按已知程度分流（已知路径 read/write/edit，未知或全仓 search，目录外/构建/一次性命令 shell）；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
@@ -190,7 +189,7 @@
 - 读取深度：全文读取（1–230 行）
 - 职责：task 相关提示词单一入口：工具描述/action 说明/字段提示、not_executed 出口、刹车出口、执行验收拼装、追问/续跑/确认回答包装、读侧（task_read）描述。action 名单不复制，由 tools/task.rs 的 ACTION_CATALOG 派生传入。
 - 关键类型/函数/常量：
-  - 字段提示常量（内核策略）：`DETAIL`（L7）、`HANDOFF`（L8「只回卡号时 true」）、`AWAIT_RESULT`（L9）、`ASSIGNEE`（L10）、`DEPENDS_ON`（L12）、`OUTPUT_REFERENCE`（L13「worktree:相对路径；ledger:卡1,卡2 → 逐卡验收…非依赖」）、`ACCEPTANCE`（L15）、`OFFSET`（L16）、`RECEIPT`（L17）、`ACCEPTANCE_RESULT`（L18「原样复制验收项 text…提出人结案可传 []」）。
+  - 字段提示常量（内核策略）：`DETAIL`（L7）、`HANDOFF`（L8「只回卡号时 true」）、`AWAIT_RESULT`（L9）、`ASSIGNEE`（L10）、`DEPENDS_ON`（L12）、`OUTPUT_REFERENCE`（L13「worktree:相对路径；ledger:卡1,卡2 → 逐卡验收…非依赖」）、`ACCEPTANCE`（L15）、`OFFSET`（L16）、`RECEIPT`（L17）、`ACCEPTANCE_RESULT`（L18「原样复制验收项 text…复核结论仅供参考，未全通过由提出人回答结案确认拍板；提出人结案可传 []」）。
   - `tool_description(labels, wait_included)`（L22）：标签拼接＋「wait 超时不判失败、不重派。」；`action_description(entries)`（L35）：同参数提示的动作合并成组（如 show/wait: task_id）。
   - `mod task_read`（L52）：读侧 DESCRIPTION/QUERY/STATUSES（8 状态+blocked 别名、display_status 派生 blocked）/NEEDS_CONFIRMATION/ACCEPTANCE（acceptance_state 四值，旧键兼容）/DELIVERY（delivered/awaiting/none）/COMPLETION/CHANNEL（不查询操作系统进程）。
   - `HANDOFF_CONTINUATION`（L68）：按原目标续交不从头重跑。
@@ -226,7 +225,7 @@
 
 **prompts 三层划界归属**
 - 协议（冻结）：system.rs 的 ROOM_MENTION 决策 JSON（read/write/reply/task）与 MULL_LINK；task.rs 的 NOT_EXECUTED_INSTRUCTION、task_acceptance_assemble 内 task_statuses 与 RUMI_COMMIT 契约；cron.rs 的 REPORT；system.rs 验收员 JSON 数组。
-- 内核策略与口径：system.rs 的 PROCESS_EVIDENCE/SESSION_FOLLOWUP/PREAMBLE_LINE/SKILLS_HEADER/SKILLS_HINT；review.rs 全部（修复指令/升级熔断）；runtime.rs 全部（会话进展/工具反馈/让位写拒）；task.rs 字段提示与刹车出口；tools.rs 全部工具描述；task_history.rs 回放格式；duty.rs/cron.rs 的装配逻辑。REPLY_STYLE 本体在 `src/presentation/reply.rs`，system.rs 仅对 chat/foreground 轮引用。
+- 内核策略与口径：system.rs 的 PROCESS_EVIDENCE/SESSION_FOLLOWUP/PREAMBLE_LINE/SKILLS_HEADER/SKILLS_HINT；review.rs（复核指引，仅供参考口径）；runtime.rs 全部（会话进展/工具反馈/让位写拒）；task.rs 字段提示与刹车出口；tools.rs 全部工具描述；task_history.rs 回放格式；duty.rs/cron.rs 的装配逻辑。REPLY_STYLE 本体在 `src/presentation/reply.rs`，system.rs 仅对 chat/foreground 轮引用。
 - 数据（不在 prompts 维护）：执行器 duty/usage/actions、链接规则、session_options、模型钉死、联想模板词条、规则笔记（notes）、技能目录（`{data}/skills`、`~/.agents/skills` 的 SKILL.md 与分册）、cron 卡内容——运行期可调，prompts 只负责引用与拼装。
 
 **关键限制数值速查**

@@ -158,6 +158,44 @@ pub fn answer(
             message: format!("原任务仍在执行或排队，不能回答（job_id={job_id}）"),
         });
     }
+    // 结案确认：由提出人拍板即收口，不进续跑队列。选「结案」走人工结案
+    // 权威入口；选「继续处理」保持暂停，留给人工跟进或重新指派。
+    if task::is_closure_confirmation(&rec) {
+        rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
+        task::archive_confirmation(&mut rec);
+        rec.updated_ms = rumi_core::protocol::now_ms();
+        let close = answer.choice.as_deref() == Some(task::CLOSURE_OPTION_CLOSE);
+        if !close {
+            rec.pending.clear();
+            rec.status = TaskStatus::Paused;
+            rec.result = super::task_fold::with_note(
+                &rec.result,
+                "提出人选择继续处理：暂不结案，卡片保持暂停，可人工跟进或重新指派。",
+            );
+        }
+        task::save(data, &rec).map_err(|error| {
+            let message = format!("确认回答保存失败：{error}");
+            crate::log_err(data, &message);
+            message
+        })?;
+        task::append_log(
+            data,
+            &rec.id,
+            "confirmation:answer",
+            None,
+            "",
+            &answer.submission_id,
+        );
+        if close {
+            task::confirm_owner_closure(data, &rec.id, who).map_err(|error| {
+                rumi_core::protocol::TaskAnswerError {
+                    kind: rumi_core::protocol::TaskAnswerRejection::Rejected,
+                    message: error,
+                }
+            })?;
+        }
+        return Ok(true);
+    }
     rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
     rec.pending.push(continuation);
     task::archive_confirmation(&mut rec);
@@ -192,6 +230,22 @@ pub(crate) fn settle_answered_confirmation(
             .is_some_and(TaskConfirmation::has_active_answer)
     {
         return Ok(false);
+    }
+    // 结案确认的回答在 answer() 里同步收口；这里只兜底两次保存之间崩溃的恢复。
+    if task::is_closure_confirmation(rec) {
+        let close = rec
+            .confirmation
+            .as_ref()
+            .and_then(|confirmation| confirmation.answer.as_ref())
+            .is_some_and(|answer| answer.choice.as_deref() == Some(task::CLOSURE_OPTION_CLOSE));
+        if close {
+            task::apply_owner_closure(rec, "提出人确认结案（待决回答恢复）：由人工拍板，不要求逐项证据。");
+        } else {
+            rec.pending.clear();
+            rec.status = TaskStatus::Paused;
+        }
+        rec.updated_ms = rumi_core::protocol::now_ms();
+        return Ok(true);
     }
     let last = rec
         .jobs
@@ -390,9 +444,11 @@ pub fn record(
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
-                if !task::keep_verification_repair_context(rec) {
-                    rec.acceptance_result.clear();
-                    task::reset_verification_repair(rec);
+                rec.acceptance_result.clear();
+                task::reset_verification_repair(rec);
+                // 重新执行使上一轮结案确认失效。
+                if task::is_closure_confirmation(rec) {
+                    rec.confirmation = None;
                 }
                 rec.needs_orchestrator = false;
                 if rec.status != TaskStatus::Running {

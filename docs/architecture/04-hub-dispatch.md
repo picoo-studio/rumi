@@ -22,8 +22,8 @@
 - 读取深度：全文读取（1–2448 行，分 1–485 / 486–960 / 961–1435 / 1436–1910 / 1911–2448 五段）。
 - 职责：Hub 消息路由中枢：`on_client` 处理房间连接全部 ClientMsg（Say/Dm/Task/Plan/TaskEvent/Retry/Mull/订阅等），`on_dispatch` 处理静默连接（只许派单/建卡/工作区 RPC），`dispatch` 是 `rumi send`/Assign 的派单入口；同时承载追问注入、runner 心跳、全文分片回放、执行器选择（@mention/设备/身份能力提示与回落）与断线重放。
 - 关键类型/函数/常量（按功能块）：
-  - 常量：`TURN_CHUNK_ACTION = "turn_chunk"`（L9）；`RUNNER_HEARTBEAT_ACTION = "job_heartbeat"`（L10）；`VERIFICATION_REPAIR_TIMEOUT_MS_DEFAULT: u64 = 60_000`（L11，可被环境 `RUMI_OFFLINE_QUEUE_REROUTE_MS` 覆盖，L21）。`TurnChunkMeta`（L14：seq/source/done）。
-  - 预检与补验超时：`preflight_issue_for_dispatch`（L29，身份能力校验）；`block_queued_job_with_confirmation`（L33，预检失败把卡改 Paused+待确认并移出队列）；`expire_verification_repairs`（L70，补验等待超时→Paused+needs_orchestrator，熔断不再循环升级）。
+  - 常量：`TURN_CHUNK_ACTION = "turn_chunk"`；`RUNNER_HEARTBEAT_ACTION = "job_heartbeat"`。`TurnChunkMeta`（seq/source/done）。
+  - 预检：`preflight_issue_for_dispatch`（身份能力校验）；`block_queued_job_with_confirmation`（预检失败把卡改 Paused+待确认并移出队列）。补验超时回环已随方向 B 移除：验收未全通过改挂结案确认待决，由提出人拍板。
   - 执行事件：`on_task_event`（L136）——continue/追问注入确认/心跳/turn_chunk/llm_session 外链，其余工具事件按「只写一本账」分流：有归属卡进任务事件目录并折叠，无卡进轮次目录（record_tool_event vs record_turn_tool_event）。`on_turn_chunk`（L743）按 seq 去重追加全文到 `agent::archive::open_turn`。
   - 追问链：`restart_action`（L238：paused→Resume，planned/queued→Start，其余 None）；`continue_task`（L249，权限=原提出人或代主人；卡命令 reassign/verify/close 短路；无运行体先 merge_requirement 再重启，重启失败且 held 则报错不开二份活；否则续跑一轮）；`queue_receipt_recheck`（L419，独立回执复核 job，`submission_id = receipt-recheck:{id}:{dispatch}:{receipt}`，Rumi 原执行器不能自验）；`follow_running`（L472，在跑投递 Followup / HUB_CHAT_HOST 进程内直投，落 followup_route 日志）；`followup_injected`（L556）；`attach_chat_followup`（L587）；`requeue_followups`（L668，未注入的按会话合并续接或按任务 continue_task）。
   - 计划：`reject_plan_with_receipt`（L781）；`seed_plan_requirement`（L804，双门槛：similar_request 同意图 + 步骤双字覆盖率 ≥ `STEP_OVERLAP_THRESHOLD`（rules.rs 实测 0.5），候选必须唯一才塞种子）。
@@ -65,7 +65,7 @@
   - 排序与更新：`sorted_queue`/`rank_queue`（L759/L767，优先级降序+seq FIFO+id 决胜）；`queue_positions`（L776）；`update_task`（L792，权限=提出人（空 from 放行）；同步改在队 job 的 priority/resources/depends_on，保存失败回滚）。
   - 验收权限：`verify_task`（L916）/`apply_task_verification`（L936，释放依赖时再 schedule）；`ensure_independent_verify_allowed`（L962，有派单批次的卡执行者不能自验）；`may_write_acceptance`（L989）；`is_designated_receipt_reviewer`（L1003）；`close_task_by_owner`（L1020，/close 绕过逐项证据门禁）；身份族 `is_workspace_owner_identity(_with)`（L1042/L1046，人名/设备短名/本机 OS 用户名等价）、`acts_for_owner`（L1068）、`is_workspace_owner`（L1073）、`session_mcp_granted`（L1082，主人或 editors.json 授权编辑者）、`is_task_assignee`（L1086）、`same_identity`（L1091）；`local_os_user`（L1487，USER/LOGNAME）。
   - 调度判定：`task_job`（L1101，唯一在跑优先，全 held 取最早，多待执行报错）；`conflicts`（L1129，同根卡/merge_sources/资源交集）；`runner_host_for_job`（L1145，排除 draining）；`eligible`（L1150）；`waiting_reason(_with_dependency)`（L1167/L1173）——依次判 held、待独立验收、lane-yield 老 job 未收口、合并来源未结、回答撤回、依赖、待决问题、席位缺失（区分已登记/无工具/assignee 缺失）、外部执行器同名单飞、交互 lane 同会话收口+按宿主分池限容、cron 专用槽、任务链/资源冲突、后台槽满。
-  - `schedule`（L1391）：scheduling 防重入→reconcile_running_task_liveness→settle_answered_confirmations→release_yielded_cards（先放行再派发）→trace_stale_dependencies→activate_pending→expire_verification_repairs→queue_planned_tasks→循环 launch_eligible（seq 变化重排序；队列写失败只继续 interactive）→刷新等待状态→publish_tasks。`queued_dispatch_order`（L1474）。
+  - `schedule`（L1391）：scheduling 防重入→reconcile_running_task_liveness→settle_answered_confirmations→release_yielded_cards（先放行再派发）→trace_stale_dependencies→activate_pending→queue_planned_tasks→循环 launch_eligible（seq 变化重排序；队列写失败只继续 interactive）→刷新等待状态→publish_tasks。`queued_dispatch_order`（L1474）。
   - 测试（L1495–1772）：排序决胜、缺失/删除依赖放行、未成终态依赖阻塞投影、验收补写各状态与脏项。
 - 上下游：依赖 `crate::limits`、`crate::ledger::{task,control,task_fold}`、`crate::integrations::cron`（经 load_queue）、`super::jobs::LaunchResult`、`super::lane_yield`。被 `mod.rs::start_hub`（load_queue/retire/settle）、dispatch/workspace（update/verify/close/normalize_resources）、jobs（schedule/eligible/waiting_reason/身份族）、task_pool/runner_seats（槽位计数）广泛调用。
 
@@ -204,7 +204,7 @@
 
 - **只写一本账**：任务卡快照是唯一权威——重启后陈旧队列项被丢弃而交付证据保留可继续验收（`restart_keeps_delivered_evidence_and_discards_stale_queue_entry`）；在途无队列项的卡暂停等人工核对（EXECUTION_LOST_NOTE）；复核 job 不写入卡 `jobs`/不改 `receipt_ref`；改派换 `dispatch_id` 使旧回执整体失效；重复终帧与重复验收幂等不重复记账。
 - **话术不是协议**：自然语言 @交接不改派、进度询问不改 lane、口头 pass 推翻不了字面 fail；声称建卡/派单/写入必须有本轮成功工具回执，否则替换为固定「任务回执」文案；疑问/否定措辞不误判（`chat_task_claim_publishes_only_verified_receipts` 的 12 组矩阵是这条原则的直接编码）。
-- **执行结束 ≠ 任务结案**：`finish_inflight(Done)` 后卡多为 Paused 待验收；字面判据可自动 pass，构建/测试/基线类判据必须独立回执，否则 unverified 并给出 `verification_return` 补验清单；补验超时有熔断（needs_orchestrator）防无限循环。
+- **执行结束 ≠ 任务结案**：`finish_inflight(Done)` 后卡多为 Paused 待验收；字面判据可自动 pass。只读复核结论仅供参考（pass/fail 须引用本轮登记回执，不限定路径、不按措辞派生门禁）：全 pass 自动结案，未全通过挂结案确认待决交提出人一次拍板；无补验回环、超时熔断或编排升级。
 - **权限以显式配置为准**：executor action 两阶段主人确认、MCP/编辑授权只覆盖主人与授权编辑者、cron 写入按创建人/主人门控、静默 RPC 必须 --from。
 - **退役路径不复活**：旧会话命令、promote_task、self_heal、旧复核队列、retired adapter 一律拒绝或暂停，保留历史不重放。
 - **隐私边界**：SessionUpdate/Loop 提案/终帧 details/Mull 结果只到请求者或主人，outsider outbox 恒空。

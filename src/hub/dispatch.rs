@@ -8,7 +8,6 @@ mod workspace;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
-const VERIFICATION_REPAIR_TIMEOUT_MS_DEFAULT: u64 = 60_000;
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {
@@ -18,14 +17,6 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
-    pub(super) fn verification_repair_timeout_ms(&self) -> u64 {
-        std::env::var("RUMI_OFFLINE_QUEUE_REROUTE_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(VERIFICATION_REPAIR_TIMEOUT_MS_DEFAULT)
-    }
-
     fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
         self.identity_runner_rejection(runner, text)
     }
@@ -65,72 +56,6 @@ impl Inner {
         }
         self.mark_blocked(&job, reason);
         self.publish_tasks();
-    }
-
-    pub(super) fn expire_verification_repairs(&mut self, now: u64, timeout_ms: u64) {
-        use crate::ledger::task::{self, TaskStatus};
-
-        let waiting = task::matching(&self.data, |record| {
-            !record.deleted
-                && record.verification_repair_attempted
-                && !record.awaiting_receipt_review()
-                && !record.needs_orchestrator
-                && !record.pause_req
-                && matches!(record.status, TaskStatus::Paused | TaskStatus::Queued)
-        });
-        let mut changed = false;
-        for mut record in waiting {
-            let waiting_since =
-                task::verification_return_ms(&self.data, &record).max(record.updated_ms);
-            if now.saturating_sub(waiting_since) < timeout_ms {
-                continue;
-            }
-            let jobs = self
-                .jobs
-                .values()
-                .filter(|job| card_owner(&self.data, job).as_deref() == Some(record.id.as_str()));
-            if jobs.clone().any(|job| job.life == Life::Inflight) {
-                continue;
-            }
-            let queued: Vec<_> = jobs.cloned().collect();
-            for job in &queued {
-                self.jobs.remove(&job.id);
-            }
-            if !queued.is_empty() {
-                if let Err(error) = self.save_queue() {
-                    for job in queued {
-                        self.jobs.insert(job.id.clone(), job);
-                    }
-                    crate::log_err(&self.data, &error);
-                    continue;
-                }
-            }
-            let note = "验收退回后等待执行器补验超时，已停止排队，可重新指派或由 Hub 补验";
-            record.status = TaskStatus::Paused;
-            record.needs_orchestrator = true;
-            record.result = crate::ledger::task_fold::with_note(&record.result, note);
-            record.updated_ms = now;
-            if let Err(error) = task::save(&self.data, &record) {
-                if !queued.is_empty() {
-                    for job in queued {
-                        self.jobs.insert(job.id.clone(), job);
-                    }
-                    if let Err(error) = self.save_queue() {
-                        crate::log_err(&self.data, &error);
-                    }
-                }
-                crate::log_err(&self.data, &format!("补验超时保存失败：{error}"));
-                continue;
-            }
-            for job in queued {
-                self.archive_card(&job, "blocked", note, false, None);
-            }
-            task::append_log(&self.data, &record.id, "verify_timeout", None, "", note);
-            changed = true;
-        }
-        if changed {
-            self.publish_tasks();
-        }
     }
 
     pub(super) fn on_task_event(
@@ -425,7 +350,6 @@ impl Inner {
         let id = &record.id;
         let receipt = record
             .receipt_ref()
-            .filter(|_| record.awaiting_receipt_review())
             .ok_or("本卡没有待独立复核的交付回执")?;
         self.ensure_independent_verify_allowed(who, record)?;
         if self.is_task_assignee(RUMI, &record.runner)

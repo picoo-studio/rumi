@@ -80,7 +80,7 @@ pub fn eligible(rec: &TaskRecord, phases: &HashMap<String, String>) -> Result<()
         TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::NotExecuted => {
         }
     }
-    if rec.status == TaskStatus::Done && !rec.acceptance.is_empty() {
+    if rec.status == TaskStatus::Done && !rec.acceptance.is_empty() && !rec.owner_closed {
         let last = rec
             .jobs
             .last()

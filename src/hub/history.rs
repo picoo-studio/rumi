@@ -10,7 +10,7 @@ impl Inner {
         use crate::ledger::task::TaskStatus;
 
         let status = match notice.status {
-            TaskStatus::Paused if notice.awaiting_verification => "已交付，待补验",
+            TaskStatus::Paused if notice.awaiting_verification => "已交付，待验收",
             TaskStatus::Paused if notice.needs_orchestrator => "遇到阻塞",
             TaskStatus::Paused => "已暂停",
             TaskStatus::Failed => "执行失败",

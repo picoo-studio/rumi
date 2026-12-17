@@ -592,7 +592,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             let dispatch = require_dispatch(&args)?;
             let runner = resolve_assignee(&args)?;
             let from = args.from.clone().unwrap_or_default();
-            let notes = create_receipt_notes(&acceptance, &dispatch.output.reference);
+            let notes = create_receipt_notes(&dispatch.output.reference);
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
                     text,
@@ -787,73 +787,9 @@ fn is_worktree_root_reference(reference: &str) -> bool {
             .all(|part| part == std::path::Component::CurDir)
 }
 
-/// create 侧提示镜像：与 hub/jobs.rs 复核侧 `independent_evidence_gap` 同款
-/// 规则。命中的验收项会被自动只读复核排除，建卡回执提示需独立验收方补验，
-/// 但不拒绝建卡。这里只提示、不参与判定；复核侧规则调整时同步本镜像。
-fn auto_review_excluded_reason(check: &str) -> Option<&'static str> {
-    if requires_execution_evidence(check) {
-        return Some("需要构建或测试回执：请在本卡交付版本运行约定命令，记录命令、退出码与输出");
-    }
-    if check.contains("worktree")
-        && check.contains("落地")
-        && check.contains("提交")
-        && ["哈希", "hash", "SHA", "改动文件清单"]
-            .iter()
-            .any(|hint| check.contains(hint))
-    {
-        return Some("需要独立验收方在本卡 worktree 核对 Git 提交和改动文件");
-    }
-    if check.contains("未提交")
-        && ["保持", "保留", "不动", "未动", "不改变", "未改"]
-            .iter()
-            .any(|word| check.contains(word))
-    {
-        return Some("需要对照变更前基线和 Git 差异");
-    }
-    None
-}
-
-/// 与 hub/jobs.rs 的 `requires_execution_evidence` 同构：命令词对
-/// （cargo test 等）、pytest/ctest 单词、「测试通过」类措辞。
-fn requires_execution_evidence(check: &str) -> bool {
-    let tokens: Vec<_> = check
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-        .filter(|token| !token.is_empty())
-        .collect();
-    tokens.windows(2).any(|pair| {
-        matches!(
-            pair,
-            ["cargo", "build" | "check" | "test" | "nextest" | "clippy"]
-                | ["npm" | "pnpm" | "yarn" | "go" | "make", "build" | "test"]
-        )
-    }) || tokens
-        .iter()
-        .any(|token| matches!(*token, "pytest" | "ctest"))
-        || [
-            "编译通过",
-            "编译成功",
-            "构建通过",
-            "构建成功",
-            "测试通过",
-            "测试成功",
-        ]
-        .iter()
-        .any(|hint| check.contains(hint))
-}
-
-/// 建卡回执附注：执行证据类验收项的排除提示＋整 worktree 根坐标的建议。
-fn create_receipt_notes(acceptance: &[String], output_reference: &str) -> Vec<String> {
+/// 建卡回执附注：整 worktree 根坐标的建议。
+fn create_receipt_notes(output_reference: &str) -> Vec<String> {
     let mut notes = Vec::new();
-    for (index, check) in acceptance.iter().enumerate() {
-        if let Some(reason) = auto_review_excluded_reason(check) {
-            notes.push(format!(
-                "验收项 {}「{}」：该项将被自动只读复核排除、需独立补验（{}）",
-                index + 1,
-                check,
-                reason
-            ));
-        }
-    }
     if is_worktree_root_reference(output_reference) {
         notes.push(
             "交付坐标为整 worktree 根（合法形态）；建议优先写具体产物相对路径，便于独立复核定位交付物"
@@ -2737,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn create_receipt_flags_execution_evidence_acceptance_without_rejecting() {
+    fn create_receipt_no_longer_flags_execution_evidence_wording() {
         let data = temp_data("create-evidence-hint");
         let args = create_args_with_output(
             "worktree:out/report.md",
@@ -2756,12 +2692,11 @@ mod tests {
         let receipt = reply.finish(json!({
             "phase": "created", "task_id": "t1", "dispatch_id": "d1"
         }));
-        let notes = receipt["create_notes"].as_array().expect("回执应带提示");
-        assert_eq!(notes.len(), 2, "{receipt}");
-        let first = notes[0].as_str().unwrap();
-        assert!(first.contains("验收项 1"), "{first}");
-        assert!(first.contains("该项将被自动只读复核排除、需独立补验"), "{first}");
-        assert!(notes[1].as_str().unwrap().contains("验收项 3"), "{receipt}");
+        // 方向 B：复核结论仅供参考，建卡不再按措辞排除验收项。
+        assert!(receipt
+            .get("create_notes")
+            .and_then(|notes| notes.as_array())
+            .map_or(true, |notes| notes.is_empty()), "{receipt}");
         assert_eq!(receipt["task_id"], json!("t1"));
         std::fs::remove_dir_all(&data).unwrap();
     }
