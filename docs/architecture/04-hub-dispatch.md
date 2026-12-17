@@ -206,7 +206,7 @@
 
 - **只写一本账**：任务卡快照是唯一权威——重启后陈旧队列项被丢弃而交付证据保留可继续验收（`restart_keeps_delivered_evidence_and_discards_stale_queue_entry`）；在途无队列项的卡暂停等人工核对（EXECUTION_LOST_NOTE）；复核 job 不写入卡 `jobs`/不改 `receipt_ref`；改派换 `dispatch_id` 使旧回执整体失效；重复终帧与重复验收幂等不重复记账。
 - **话术不是协议**：自然语言 @交接不改派、进度询问不改 lane、口头 pass 推翻不了字面 fail；声称建卡/派单/写入必须有本轮成功工具回执，否则替换为固定「任务回执」文案；疑问/否定措辞不误判（`chat_task_claim_publishes_only_verified_receipts` 的 12 组矩阵是这条原则的直接编码）。
-- **执行结束 ≠ 任务结案**：`finish_inflight(Done)` 后卡停 doing 等一次独立收尾判断（`maybe_finalize`/`finalize_ready`），非 Paused 待验收。裁判 done→Done 结案、gaps→新 TODO 续派；连续第 `FORCE_CLOSE_AFTER=4` 次判未完成强制收尾，执行器连续声明无事可做（`delivery_declares_no_change`）收敛到待提出人拍板（Todo＋note，不静默停 doing、不无限续派）。no_change 须带依据由裁判独立复核，依据不足判 gap。旧只读复核/补验回环/结案确认链路已随 d228bbc8 移除。
+- **执行结束 ≠ 任务结案**：`finish_inflight(Done)` 后卡停 doing 等一次独立收尾判断（`maybe_finalize`/`finalize_ready`），非 Paused 待验收。裁判 done→Done 结案、gaps→新 TODO 续派；连续第 `FORCE_CLOSE_AFTER=4` 次判未完成强制收尾，执行器连续声明无事可做（`delivery_declares_no_change`）收敛到待提出人拍板（Todo＋note＋可机读 `owner_decision`，不静默停 doing、不无限续派；提出人 stop＝结案、start/resume/改派/追加要求＝继续）。no_change 须带依据由裁判独立复核，依据不足判 gap。命令式执行器经回执 `RUMI_SELFCHECK.todos` 写回 TODO（`apply_receipt_todos`）。旧只读复核/补验回环/结案确认链路已随 d228bbc8 移除。
 - **权限以显式配置为准**：executor action 两阶段主人确认、MCP/编辑授权只覆盖主人与授权编辑者、cron 写入按创建人/主人门控、静默 RPC 必须 --from。
 - **退役路径不复活**：旧会话命令、promote_task、self_heal、旧复核队列、retired adapter 一律拒绝或暂停，保留历史不重放。
 - **隐私边界**：SessionUpdate/Loop 提案/终帧 details/Mull 结果只到请求者或主人，outsider outbox 恒空。

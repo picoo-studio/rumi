@@ -199,7 +199,7 @@
 ### `src/prompts/task.rs`（230 行）
 - 读取深度：全文读取（1–230 行）
 - 职责：task 相关提示词单一入口：工具描述/action 说明/字段提示、not_executed 出口、刹车出口、执行验收拼装、追问/续跑/确认回答包装、读侧（task_read）描述。action 名单不复制，由 tools/task.rs 的 ACTION_CATALOG 派生传入。
-- **本次改动（task 1a283a1d9d7-4f9）**：执行器收工提示固化两条协议——(1) TODO 写回二选一：勾选完成＋摘要，或登记 `no_change`＋具体理由＋依据（文件:行/测试名/命令输出），消除「自由文本说无新改动而 TODO 仍空」；(2) 交付前固定自验阶段（跑相关测试、`git stash` 实测基线、核对交付物在盘且与目标一致），结果以 `RUMI_SELFCHECK {json}` 结构化标记进入回执（tests_passed/baseline_passed/diff_note/artifacts/commit/command/no_change），供独立收尾判断直接读取，基线以实测为准、不引用历史报告数字。本册其余逐文件行号（230 行快照）与旧验收/确认链路描述为 d228bbc8 之前基线，尚待另行对账。
+- **本次改动（task 1a283a1d9d7-4f9）**：执行器收工提示固化两条协议——(1) TODO 写回二选一：勾选完成＋摘要，或登记 `no_change`＋具体理由＋依据（文件:行/测试名/命令输出），消除「自由文本说无新改动而 TODO 仍空」；写回通道有二：有计划上报工具走计划上报，**命令式执行器（无计划上报工具）走回执 `RUMI_SELFCHECK.todos` 字段**（按 n/title 匹配已有步骤，completed/skipped 须带 summary、no_change 须带依据，不新建不删除步骤）；(2) 交付前固定自验阶段（跑相关测试、`git stash` 实测基线、核对交付物在盘且与目标一致），结果以 `RUMI_SELFCHECK {json}` 结构化标记进入回执（tests_passed/baseline_passed/diff_note/artifacts/commit/command/no_change/todos），供独立收尾判断直接读取，基线以实测为准、不引用历史报告数字。本册其余逐文件行号（230 行快照）与旧验收/确认链路描述为 d228bbc8 之前基线，尚待另行对账。
 - 关键类型/函数/常量：
   - 字段提示常量（内核策略）：`DETAIL`（L7）、`HANDOFF`（L8「只回卡号时 true」）、`AWAIT_RESULT`（L9）、`ASSIGNEE`（L10）、`DEPENDS_ON`（L12）、`OUTPUT_REFERENCE`（L13「worktree:相对路径；ledger:卡1,卡2 → 逐卡验收…非依赖」）、`ACCEPTANCE`（L15）、`OFFSET`（L16）、`RECEIPT`（L17）、`ACCEPTANCE_RESULT`（L18「原样复制验收项 text…复核结论仅供参考，未全通过由提出人回答结案确认拍板；提出人结案可传 []」）。
   - `tool_description(labels, wait_included)`（L22）：标签拼接＋「wait 超时不判失败、不重派。」；`action_description(entries)`（L35）：同参数提示的动作合并成组（如 show/wait: task_id）。
@@ -208,7 +208,7 @@
   - `NOT_EXECUTED_INSTRUCTION`（L71，协议）：前置不成立/权限拒/动作不在 enum 且未修改时返回 `{"kind":"not_executed","reason","evidence"}`（无代码围栏）；不是交付或验收通过，核实一次即收口。
   - `TASK_CONTROL_EXIT`（L73，内核策略）：停本卡结束本轮由人工 /stop；停他卡仅当 enum 提供 stop/cancel。
   - `llm_prompt_for`（L75）：房间/私信频道+最近 8 条消息（from 截 32、text 截 180）+当前消息。
-  - `task_acceptance_assemble`（L116）：按 output 前缀分派——`ledger:` 交付回读目标卡返回 `{"task_statuses":[{"task_id","status"}]}`（协议）；有派单的文件交付要求变更前基线、worktree 相对坐标、可回读证据；`worktree:` 且有派单时附 RUMI_COMMIT 契约 `RUMI_COMMIT {"sha","files","message"}`（协议）＋隔离数据目录验证；末尾统一附 TASK_CONTROL_EXIT+NOT_EXECUTED_INSTRUCTION，再附 dispatch.input 正文。
+  - `task_acceptance_assemble`（L116）：按 output 前缀分派——`ledger:` 交付回读目标卡返回 `{"task_statuses":[{"task_id","status"}]}`（协议）；有派单的文件交付要求变更前基线、worktree 相对坐标、可回读证据、收工 TODO 二选一写回（计划上报或回执 `RUMI_SELFCHECK.todos`）；`worktree:` 且有派单时附交付前自验 `RUMI_SELFCHECK {tests_passed,baseline_passed,diff_note,artifacts,commit,command,todos,no_change}` 契约＋RUMI_COMMIT 契约 `RUMI_COMMIT {"sha","files","message"}`（协议）＋隔离数据目录验证；末尾统一附 TASK_CONTROL_EXIT+NOT_EXECUTED_INSTRUCTION，再附 dispatch.input 正文。
   - `resume_prompt`（L150）/`append_verification_return_reference`/`append_reopen_checks_reference`/`continue_request_prompt`/`confirmation_answer_header`（含 task_id/question_id/version/submission_id）/`confirmation_answer_footer`（原验收标准不变）/`merged_followup`/`confirmation_answer_option`。
 - 上下游：use `rumi_core::protocol::{Line,Scope}`；被 tools/task.rs、tools/task_read.rs、Hub jobs（验收拼装/续跑）、房间路由调用。
 

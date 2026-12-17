@@ -2422,6 +2422,8 @@ impl Inner {
             record.runner = runner.to_string();
             // 改派不再轮换 dispatch_id：旧回执保留可回读，收尾失败计数清零重来。
             record.finalize_failures = 0;
+            // 改派＝继续：清除待提出人拍板标记。
+            record.owner_decision = None;
             record.pause_req = false;
             record.status = crate::ledger::task::TaskStatus::Todo;
             if let Some(note) = note {

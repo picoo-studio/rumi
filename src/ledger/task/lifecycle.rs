@@ -316,6 +316,26 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
         apply_self_check_from_result(&mut rec, ev.result);
+        // 收工 TODO 写回：回执 todos 字段更新已有步骤（命令式执行器的写回通道）。
+        let receipt_todos = rec
+            .self_check
+            .as_ref()
+            .map(|check| check.todos.clone())
+            .unwrap_or_default();
+        if !receipt_todos.is_empty()
+            && apply_receipt_todos(&mut rec.steps, &receipt_todos, &ev.id, &ev.runner, ev.ts)
+        {
+            rec.cursor = rec
+                .steps
+                .iter()
+                .find(|step| {
+                    !matches!(
+                        step.status,
+                        StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+                    )
+                })
+                .map_or(0, |step| step.n);
+        }
     }
     if matches!(ev.phase, "done" | "accepted") {
         if rec.dispatch_id.is_empty() || !ev.result.trim().is_empty() {

@@ -1127,7 +1127,11 @@ impl NoChangeNote {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Todo {
+    /// 收工回执写回按 n/title 匹配已有步骤，id/title 可缺省（空串）；
+    /// 计划上报仍由 validate_plan_items 校验非空。
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub title: String,
     pub status: TodoStatus,
     /// 步骤序号，从 1 起；缺省按列表位置。

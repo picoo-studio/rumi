@@ -2,8 +2,10 @@
 //!
 //! 三态（todo/doing/done）下：
 //! - pause：取消当前 job，卡回 todo 并记 pause_req，cursor 不变，可续跑。
-//! - stop：取消当前 job，卡回 todo，清空续接待办，不自动续跑，可显式 start 重启。
-//! - start / resume：重新入队（todo），保留进度；resume 从 cursor 接着跑。
+//! - stop：取消当前 job，卡回 todo，清空续接待办，不自动续跑，可显式 start 重启；
+//!   若卡带待提出人拍板标记（owner_decision），stop 即结案（close）：卡置 done。
+//! - start / resume：重新入队（todo），保留进度；resume 从 cursor 接着跑；
+//!   对待拍板卡即「继续」（continue），清除 owner_decision 并清零收尾失败计数。
 //! - delete：软删，仅限不在执行中的任务。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
@@ -117,8 +119,16 @@ pub fn record(
             }
             TaskAction::Stop => {
                 rec.pause_req = false;
-                rec.status = TaskStatus::Todo;
                 rec.pending.clear();
+                if rec.owner_decision.is_some() {
+                    // 待提出人拍板的卡：stop＝结案（close，默认动作）。
+                    rec.owner_decision = None;
+                    rec.status = TaskStatus::Done;
+                    rec.result =
+                        super::task_fold::with_note(&rec.result, "提出人拍板结案（close）");
+                } else {
+                    rec.status = TaskStatus::Todo;
+                }
                 if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty()) {
                     rec.result = super::task_fold::with_note(&rec.result, note);
                 }
@@ -126,6 +136,8 @@ pub fn record(
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
                 rec.finalize_failures = 0;
+                // 待提出人拍板的卡：start/resume＝继续（continue）。
+                rec.owner_decision = None;
                 rec.status = TaskStatus::Todo;
             }
             TaskAction::Delete => {

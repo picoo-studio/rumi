@@ -12,7 +12,7 @@
 
 use rumi_core::protocol::{StepStatus, TaskStep};
 
-use super::record::{TaskRecord, TaskStatus};
+use super::record::{OwnerDecision, TaskRecord, TaskStatus};
 
 /// 连续判未完成达到这个次数就强制收尾，剩余差距写进 result。
 pub const FORCE_CLOSE_AFTER: u32 = 4;
@@ -112,6 +112,7 @@ pub fn apply_verdict(rec: &mut TaskRecord, verdict: FinalizeVerdict) -> bool {
     if verdict.done {
         rec.status = TaskStatus::Done;
         rec.finalize_failures = 0;
+        rec.owner_decision = None;
         append_result(rec, "收尾：已完成。");
         return true;
     }
@@ -126,6 +127,14 @@ pub fn apply_verdict(rec: &mut TaskRecord, verdict: FinalizeVerdict) -> bool {
         // 收敛到待提出人拍板（todo），剩余差距写进 result，停止自动续派。
         if super::delivery_declares_no_change(rec) {
             rec.status = TaskStatus::Todo;
+            // 可机读的待拍板标记：stop＝结案（默认 close），
+            // start/resume/改派/追加要求＝继续（continue）。
+            rec.owner_decision = Some(OwnerDecision {
+                reason: "收尾判断连续多次判未完成且执行器声明无事可做，停止自动续派".to_string(),
+                gaps: gaps.clone(),
+                default: "close".to_string(),
+                raised_ms: rumi_core::protocol::now_ms(),
+            });
             let mut note = String::from(
                 "收尾：连续多次判未完成且执行器声明无事可做，停止自动续派，待提出人拍板（结案或继续）。剩余差距：",
             );
@@ -137,6 +146,7 @@ pub fn apply_verdict(rec: &mut TaskRecord, verdict: FinalizeVerdict) -> bool {
             return true;
         }
         rec.status = TaskStatus::Done;
+        rec.owner_decision = None;
         let mut note = String::from("收尾：连续 4 次判未完成，强制收尾。剩余差距：");
         for gap in &gaps {
             note.push_str("\n- ");
@@ -309,6 +319,28 @@ mod tests {
         assert_eq!(rec.status, TaskStatus::Todo, "待提出人拍板，不是 doing 也不是自动 done");
         assert!(rec.result.contains("待提出人拍板"));
         assert!(rec.result.contains("仍差一点"));
+        // 可机读的待拍板标记：默认 close，剩余差距清单在案。
+        let decision = rec.owner_decision.as_ref().expect("待拍板标记应落卡");
+        assert_eq!(decision.default, "close");
+        assert_eq!(decision.gaps, vec!["仍差一点".to_string()]);
+        assert!(!decision.reason.is_empty());
+        assert!(decision.raised_ms > 0);
+    }
+
+    /// 收尾判 done 清除待拍板标记：已结案不再留 owner_decision。
+    #[test]
+    fn done_verdict_clears_owner_decision() {
+        let mut rec = record();
+        rec.owner_decision = Some(OwnerDecision {
+            reason: "旧收敛".into(),
+            gaps: vec!["旧差距".into()],
+            default: "close".into(),
+            raised_ms: 1,
+        });
+        let closed = apply_verdict(&mut rec, FinalizeVerdict { done: true, gaps: vec![] });
+        assert!(closed);
+        assert_eq!(rec.status, TaskStatus::Done);
+        assert!(rec.owner_decision.is_none());
     }
 
     /// 没有无事可做声明的普通补差回环，第 4 次仍按原口径强制收尾（done），不被新分支影响。

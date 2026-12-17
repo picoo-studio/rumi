@@ -387,6 +387,82 @@ fn start_requeues_card_and_resets_finalize_failures() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 待提出人拍板的卡：stop＝结案（close，默认动作），卡置 done、清除标记。
+#[test]
+fn stop_on_owner_decision_card_closes_to_done() {
+    let dir = std::env::temp_dir().join(format!("rumi-owner-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let id = "1a283a1d9d7-c1";
+    let rec = TaskRecord {
+        id: id.into(),
+        title: "待拍板".into(),
+        goal: "跑完并回报".into(),
+        status: TaskStatus::Todo,
+        finalize_failures: 4,
+        owner_decision: Some(crate::ledger::task::OwnerDecision {
+            reason: "连续判未完成且执行器无事可做".into(),
+            gaps: vec!["仍差一点".into()],
+            default: "close".into(),
+            raised_ms: 1,
+        }),
+        ..Default::default()
+    };
+    save(&dir, &rec).expect("写卡");
+    crate::ledger::control::record(
+        &dir,
+        id,
+        rumi_core::protocol::TaskAction::Stop,
+        "smc",
+        id,
+        None,
+    )
+    .expect("stop");
+    let after = load(&dir, id).expect("读 stop 后卡");
+    assert_eq!(after.status, TaskStatus::Done, "stop＝结案");
+    assert!(after.owner_decision.is_none(), "结案后清除标记");
+    assert!(after.result.contains("结案"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 待提出人拍板的卡：start/resume＝继续（continue），清除标记、清零失败计数、回 todo。
+#[test]
+fn start_on_owner_decision_card_continues() {
+    let dir = std::env::temp_dir().join(format!("rumi-owner-continue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let id = "1a283a1d9d7-c2";
+    let rec = TaskRecord {
+        id: id.into(),
+        title: "待拍板".into(),
+        goal: "跑完并回报".into(),
+        status: TaskStatus::Todo,
+        finalize_failures: 4,
+        owner_decision: Some(crate::ledger::task::OwnerDecision {
+            reason: "连续判未完成".into(),
+            gaps: vec!["仍差".into()],
+            default: "close".into(),
+            raised_ms: 1,
+        }),
+        ..Default::default()
+    };
+    save(&dir, &rec).expect("写卡");
+    crate::ledger::control::record(
+        &dir,
+        id,
+        rumi_core::protocol::TaskAction::Start,
+        "smc",
+        id,
+        None,
+    )
+    .expect("start");
+    let after = load(&dir, id).expect("读 start 后卡");
+    assert_eq!(after.status, TaskStatus::Todo);
+    assert_eq!(after.finalize_failures, 0);
+    assert!(after.owner_decision.is_none(), "继续后清除标记");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 执行终态与三态：done 停 doing 等收尾判断；失败回 todo；断线取消停 doing。
 #[cfg(test)]
 mod job_phase_three_state_tests {
@@ -742,6 +818,208 @@ mod no_change_protocol_tests {
         .unwrap();
         assert!(delivery_declares_no_change(&weak));
         assert!(finalize_ready(&weak));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn receipt_with_todos(todos: &[Todo]) -> String {
+        let check = serde_json::json!({
+            "tests_passed": 702,
+            "baseline_passed": 694,
+            "diff_note": "+8 新增测试，零回归",
+            "artifacts": ["src/ledger/task/rules.rs"],
+            "commit": "abc1234",
+            "command": "cargo test --locked --workspace",
+            "todos": todos,
+        });
+        format!(
+            "本轮收工。\nRUMI_SELFCHECK {}",
+            serde_json::to_string(&check).unwrap()
+        )
+    }
+
+    /// 命令式执行器无计划上报工具：经回执 todos 字段写回账本，按 n 匹配已有步骤，
+    /// completed 带摘要、no_change 带依据即算了结，收尾判断可发起。
+    #[test]
+    fn receipt_todos_writeback_updates_steps_and_triggers_finalize() {
+        let dir = scratch("receipt-writeback");
+        let id = "1a283a1d9d7-r1";
+        dispatched_card(&dir, id);
+        let todos = vec![
+            Todo {
+                n: Some(1),
+                status: TodoStatus::Completed,
+                summary: "死锁测试已补并实跑".into(),
+                ..Default::default()
+            },
+            Todo {
+                n: Some(2),
+                status: TodoStatus::NoChange,
+                no_change: Some(NoChangeNote {
+                    reason: "基线已实测".into(),
+                    evidence: "git stash 实测 694".into(),
+                }),
+                ..Default::default()
+            },
+        ];
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &receipt_with_todos(&todos),
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        // 折写把已了结步骤移进 result 清单，steps 只留没做的（既有口径）。
+        assert!(finished.steps.is_empty(), "两步均了结，折写后移出 steps");
+        assert!(finished.result.contains("死锁测试已补并实跑"));
+        assert!(todos_all_checked(&finished), "写回后应全了结");
+        assert!(finalize_ready(&finished));
+        assert_eq!(finished.cursor, 0, "无剩余待跑步骤");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 回执 todos 用提示词约定的最小格式（只有 n/status/summary，无 id/title）
+    /// 也必须能解析并写回：Todo 的 id/title 缺省为空串，按 n 匹配已有步骤。
+    #[test]
+    fn receipt_todos_minimal_documented_format_parses() {
+        let dir = scratch("receipt-minimal");
+        let id = "1a283a1d9d7-r0";
+        dispatched_card(&dir, id);
+        let result = "本轮收工。\nRUMI_SELFCHECK {\"tests_passed\":709,\"baseline_passed\":702,\
+             \"diff_note\":\"+7\",\"artifacts\":[\"src/ledger/task/rules.rs\"],\"commit\":\"abc1234\",\
+             \"command\":\"cargo test --locked --workspace\",\
+             \"todos\":[{\"n\":1,\"status\":\"completed\",\"summary\":\"已补并实跑\"},\
+             {\"n\":2,\"status\":\"no_change\",\"no_change\":{\"reason\":\"基线已实测\",\"evidence\":\"git stash 694\"}}]}";
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(finished.self_check.is_some(), "最小格式应解析成功");
+        assert!(finished.steps.is_empty(), "两步均了结，折写后移出 steps");
+        assert!(finished.result.contains("已补并实跑"));
+        assert!(todos_all_checked(&finished));
+        assert!(finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 回执写回的 no_change 缺依据：保持 pending，不当作已完成，交收尾判断判 gap。
+    #[test]
+    fn receipt_todos_no_change_without_evidence_stays_pending() {
+        let dir = scratch("receipt-weak");
+        let id = "1a283a1d9d7-r2";
+        dispatched_card(&dir, id);
+        let todos = vec![
+            Todo {
+                n: Some(1),
+                status: TodoStatus::Completed,
+                summary: "已补".into(),
+                ..Default::default()
+            },
+            Todo {
+                n: Some(2),
+                status: TodoStatus::NoChange,
+                no_change: Some(NoChangeNote {
+                    reason: "无需改动".into(),
+                    evidence: String::new(),
+                }),
+                ..Default::default()
+            },
+        ];
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &receipt_with_todos(&todos),
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        // step1 completed 折写移出；step2 缺依据保持 pending，留在 steps。
+        assert!(finished.result.contains("已补"));
+        assert_eq!(finished.steps.len(), 1);
+        assert_eq!(finished.steps[0].n, 2);
+        assert_eq!(finished.steps[0].status, StepStatus::Pending, "缺依据保持 pending");
+        assert!(!todos_all_checked(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 回执写回 completed 缺摘要：保持 pending（区分「没做」与「做了」）。
+    #[test]
+    fn receipt_todos_completed_without_summary_stays_pending() {
+        let dir = scratch("receipt-nosummary");
+        let id = "1a283a1d9d7-r3";
+        dispatched_card(&dir, id);
+        let todos = vec![Todo {
+            n: Some(1),
+            status: TodoStatus::Completed,
+            summary: String::new(),
+            ..Default::default()
+        }];
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &receipt_with_todos(&todos),
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(finished.steps[0].status, StepStatus::Pending);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 回执写回只更新已有步骤：未知 n/title 忽略，不新建、不删除步骤。
+    #[test]
+    fn receipt_todos_do_not_create_or_delete_steps() {
+        let dir = scratch("receipt-nocreate");
+        let id = "1a283a1d9d7-r4";
+        dispatched_card(&dir, id);
+        let todos = vec![
+            Todo {
+                n: Some(99),
+                status: TodoStatus::Completed,
+                summary: "不存在的序号".into(),
+                ..Default::default()
+            },
+            Todo {
+                title: "不存在的步骤".into(),
+                status: TodoStatus::Completed,
+                summary: "不存在的标题".into(),
+                ..Default::default()
+            },
+        ];
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: &receipt_with_todos(&todos),
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(finished.steps.len(), 2, "不新建步骤");
+        assert!(finished.steps.iter().all(|s| s.status == StepStatus::Pending));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

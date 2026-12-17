@@ -2482,6 +2482,29 @@ fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
         .iter()
         .any(|r| r.run_id == first.run_id && r.status == RunStatus::Started));
 
+    // 真跑落库样例：直接读盘上的 cron 定义文件，打印 skipped 运行记录原文
+    // （status=skipped、reason 全文、fail_streak 仍为 2），供 --nocapture 回读。
+    let raw_path = log.join("cron").join(format!("{}.json", def.id));
+    let raw_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&raw_path).unwrap()).unwrap();
+    let skipped_raw = raw_json["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"].as_str() == Some(second.run_id.as_str()))
+        .unwrap()
+        .clone();
+    assert_eq!(skipped_raw["status"].as_str(), Some("skipped"));
+    eprintln!(
+        "RUMI_SKIPPED_SAMPLE {}",
+        serde_json::json!({
+            "file": raw_path.display().to_string(),
+            "run": skipped_raw,
+            "fail_streak": raw_json["fail_streak"],
+            "enabled": raw_json["enabled"],
+        })
+    );
+
     // 上一轮收口（手动停止，不动 streak）后再撞活锁：仍按超时失败计连续失败，
     // 到 pause_after 自动暂停，现有口径不变。
     let job = inner.jobs.get_mut(&first.job_id).unwrap();

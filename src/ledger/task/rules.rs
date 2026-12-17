@@ -112,6 +112,8 @@ pub fn merge_requirement(
         rec.status = TaskStatus::Todo;
         rec.finalize_failures = 0;
     }
+    // 追加要求＝继续：清除待提出人拍板标记，让新要求重新执行与收尾判断。
+    rec.owner_decision = None;
     rec.requirement_updates.push(update);
     rec.updated_ms = rumi_core::protocol::now_ms();
     save(data, &rec).map_err(|error| format!("续派要求保存失败：{error}"))?;
@@ -439,6 +441,86 @@ pub fn steps_from_plan(
         .map_or(0, |s| s.n);
     (steps, cursor, kept)
 }
+
+/// 收工回执的 TODO 写回（RUMI_SELFCHECK 的 todos 字段）：没有计划上报工具的
+/// 命令式执行器经回执写回账本。只按序号/标题更新已有步骤，不新建、不删除。
+/// completed/skipped 必须带摘要（理由），no_change 必须依据充分（可沿用已登记的），
+/// 依据不足的条目保持原状，交收尾判断判 gap，而不是当作已完成。
+pub fn apply_receipt_todos(
+    steps: &mut [TaskStep],
+    items: &[Todo],
+    job_id: &str,
+    agent: &str,
+    now: u64,
+) -> bool {
+    let mut changed = false;
+    for item in items {
+        let status = step_status(item.status);
+        if !matches!(
+            status,
+            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+        ) {
+            continue;
+        }
+        let found = match item.n {
+            Some(n) => steps.iter().position(|s| s.n == n),
+            None if !item.title.trim().is_empty() => {
+                steps.iter().position(|s| s.title == item.title)
+            }
+            None => None,
+        };
+        let Some(index) = found else {
+            continue;
+        };
+        let step = &mut steps[index];
+        // 已了结的步骤不回退（除非明确 redo），重复回执幂等。
+        if !item.redo
+            && matches!(
+                step.status,
+                StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+            )
+        {
+            continue;
+        }
+        let summary_empty = item.summary.trim().is_empty() && step.summary.trim().is_empty();
+        let no_change = item
+            .no_change
+            .clone()
+            .or_else(|| step.no_change.clone());
+        let substantiated = matches!(status, StepStatus::Done | StepStatus::Skipped)
+            && !summary_empty
+            || matches!(status, StepStatus::NoChange)
+                && no_change.as_ref().is_some_and(NoChangeNote::is_substantiated);
+        if !substantiated {
+            continue;
+        }
+        step.status = status;
+        step.no_change = if status == StepStatus::NoChange {
+            no_change
+        } else {
+            None
+        };
+        if !item.summary.is_empty() && !step.summary.lines().any(|line| line == item.summary) {
+            if !step.summary.is_empty() {
+                step.summary.push('\n');
+            }
+            step.summary.push_str(&item.summary);
+        }
+        if step.started_ms == 0 {
+            step.started_ms = now;
+        }
+        if step.ended_ms == 0 {
+            step.ended_ms = now;
+        }
+        step.job_id = job_id.to_string();
+        if !agent.trim().is_empty() {
+            step.agent = agent.to_string();
+        }
+        changed = true;
+    }
+    changed
+}
+
 /// TODO 项数不设上限（设计第二节）；只校验 ID/序号/标题/摘要的格式。
 pub(crate) fn validate_plan_items(items: &[Todo]) -> Result<(), String> {
     let mut ids = HashSet::new();

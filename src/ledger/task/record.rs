@@ -291,6 +291,10 @@ pub struct TaskRecord {
     /// 连续收尾判断「未完成」次数：第 4 次仍判未完成时强制收尾，剩余差距写进 result。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub finalize_failures: u32,
+    /// 收尾收敛后的待提出人拍板标记（可机读）：close＝stop 结案，
+    /// continue＝start/resume/改派/追加要求续跑；默认 close。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_decision: Option<OwnerDecision>,
     pub refs: Vec<String>,
     /// Sources stay executable and readable; only their list projection is superseded.
     pub merged_from: Vec<String>,
@@ -358,6 +362,8 @@ impl TaskRecord {
             "receipt": self.receipt_ref(),
             "execution_delivered": self.has_delivery().then_some(&self.delivery_job),
             "self_check": self.self_check,
+            // 待提出人拍板（结案或继续）的结构化标记；无则 null。
+            "owner_decision": self.owner_decision,
             // 交付状态枚举（只读筛选口径）：none=未派单 / awaiting=已派单待回执 / delivered=已有回执。
             "delivery": self.delivery_label(),
             // 完成定论来自收尾判断：done 即完成，其余仍在 todo/doing。
@@ -400,6 +406,20 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+/// 待提出人拍板的结构化标记：收尾判断连续判未完成且执行器声明无事可做时落卡，
+/// 停止自动续派。提出人 stop＝结案（close），start/resume/改派/追加要求＝继续（continue）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnerDecision {
+    /// 收敛原因（为什么交提出人）。
+    pub reason: String,
+    /// 收敛时剩余的差距清单。
+    pub gaps: Vec<String>,
+    /// 提出人不明确选择时的默认动作：close。
+    pub default: String,
+    pub raised_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 struct CommitReceipt {
@@ -428,6 +448,10 @@ pub struct DeliverySelfCheck {
     /// 本轮无事可做的声明（理由＋依据）；存在即视为执行器声明无新改动。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChangeNote>,
+    /// 收工 TODO 写回（命令式执行器无计划上报工具时的写回通道）：
+    /// 只更新已有步骤的状态/摘要/no_change 登记，不新建、不删除步骤。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<rumi_core::protocol::Todo>,
 }
 
 fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
@@ -482,6 +506,13 @@ fn parse_self_check(result: &str) -> Option<DeliverySelfCheck> {
     if let Some(note) = check.no_change.as_mut() {
         note.reason = note.reason.trim().to_string();
         note.evidence = note.evidence.trim().to_string();
+    }
+    for todo in &mut check.todos {
+        todo.summary = todo.summary.trim().to_string();
+        if let Some(note) = todo.no_change.as_mut() {
+            note.reason = note.reason.trim().to_string();
+            note.evidence = note.evidence.trim().to_string();
+        }
     }
     Some(check)
 }
