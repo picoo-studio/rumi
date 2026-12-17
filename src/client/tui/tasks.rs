@@ -4430,6 +4430,18 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
     if ui.tasks.page != Page::Tasks {
         return;
     }
+    // 定时段翻页与 Home/End 共用 cron::key 的夹取口径，避免两套步长。
+    if ui.tasks.focus == ListFocus::Cron {
+        super::cron::key(
+            ui,
+            if back {
+                KeyCode::PageUp
+            } else {
+                KeyCode::PageDown
+            },
+        );
+        return;
+    }
     let (value, max, amount) = if ui.tasks.focus == ListFocus::Notes
         || (ui.tasks.focus == ListFocus::Tasks
             && ui.tasks.list.is_empty()
@@ -4439,12 +4451,6 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
             &mut ui.tasks.detail_scroll,
             ui.tasks.detail_max,
             (ui.tasks.detail.height.saturating_sub(2) as usize).max(1),
-        )
-    } else if ui.tasks.focus == ListFocus::Cron {
-        (
-            &mut ui.tasks.cron.detail_scroll,
-            ui.tasks.cron.detail_max,
-            (ui.tasks.cron.detail.height.saturating_sub(2) as usize).max(1),
         )
     } else {
         (
@@ -4471,6 +4477,66 @@ mod tests {
             "steps": steps
         }))
         .unwrap()
+    }
+
+    /// cron 焦点下：翻页与滚轮作用于详情滚动而非列表选中；上下键仍切换选中并把详情复位。
+    /// 改前 cron.detail_max 恒 0，翻页/滚轮都被夹在 0，详情滚不动。
+    #[test]
+    fn cron_scroll_events_move_detail_not_selection() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Cron;
+        ui.tasks.page_area = Rect::new(0, 0, 60, 20);
+        let goal = (0..60)
+            .map(|i| format!("目标行 {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.tasks.cron.sync(vec![
+            rumi_core::protocol::CronItem {
+                id: "c1".into(),
+                name: "定时一".into(),
+                owner: "tester".into(),
+                enabled: true,
+                goal,
+                ..Default::default()
+            },
+            rumi_core::protocol::CronItem {
+                id: "c2".into(),
+                name: "定时二".into(),
+                owner: "tester".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ]);
+        ui.tasks.cron.selected = Some("c1".into());
+        let detail_area = Rect::new(0, 0, 60, 12);
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal
+            .draw(|frame| super::super::cron::draw_detail(frame, &mut ui, detail_area))
+            .unwrap();
+        assert!(ui.tasks.cron.detail_max > 0, "长内容应可滚动");
+        let selected = ui.tasks.cron.selected.clone();
+
+        scroll_page(&mut ui, false);
+        assert!(ui.tasks.cron.detail_scroll > 0, "翻页应滚动详情");
+        assert_eq!(ui.tasks.cron.selected, selected, "翻页不改选中项");
+
+        ui.tasks.cron.detail_scroll = 0;
+        assert!(wheel(
+            &mut ui,
+            None,
+            detail_area.x + 1,
+            detail_area.y + 1,
+            MouseEventKind::ScrollDown
+        ));
+        assert!(ui.tasks.cron.detail_scroll > 0, "滚轮应滚动详情");
+        assert_eq!(ui.tasks.cron.selected, selected, "滚轮不改选中项");
+
+        move_selection(&mut ui, 1);
+        assert_ne!(ui.tasks.cron.selected, selected, "上下键仍切换选中项");
+        assert_eq!(ui.tasks.cron.detail_scroll, 0, "切换选中详情回顶部");
     }
 
     #[test]

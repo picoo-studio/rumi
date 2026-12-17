@@ -635,11 +635,13 @@ fn room_key_tracked(
                 tasks::leave_notes_chat(ui);
                 return false;
             }
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
-            KeyCode::Home | KeyCode::End if !note_chat && tasks::cron_focused(ui) => {
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+                if !note_chat && tasks::cron_focused(ui) =>
+            {
                 cron::key(ui, key.code);
                 return false;
             }
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
             _ if !tasks::task_focused(ui) && !note_chat => {
                 if tasks::cron_focused(ui) {
                     match key.code {

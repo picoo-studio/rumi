@@ -26,6 +26,8 @@ pub(super) struct State {
     pub(super) detail: Rect,
     pub(super) detail_scroll: usize,
     pub(super) detail_max: usize,
+    /// 正文滚动视口高度，取自实际绘制结果（不含 footer 与底部留白）。
+    pub(super) detail_view: u16,
     hits: Vec<(Rect, String)>,
 }
 
@@ -424,6 +426,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.tasks.cron.detail = area;
     ui.tasks.detail = area;
     if area.is_empty() {
+        ui.tasks.cron.detail_max = 0;
+        ui.tasks.cron.detail_view = 0;
         return;
     }
     let shell = super::detail::Shell::open(frame, area, true);
@@ -441,6 +445,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         if let Some(footer) = footer {
             super::detail::footer_controls(frame, ui, footer, controls);
         }
+        ui.tasks.cron.detail_max = 0;
+        ui.tasks.cron.detail_view = 0;
         return;
     }
     let Some(c) = ui.tasks.cron.current().cloned() else {
@@ -448,6 +454,8 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         if let Some(footer) = footer {
             super::detail::footer_controls(frame, ui, footer, controls);
         }
+        ui.tasks.cron.detail_max = 0;
+        ui.tasks.cron.detail_view = 0;
         return;
     };
     let detail_width = shell.body.width as usize;
@@ -586,6 +594,9 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let mut scroll = ui.tasks.cron.detail_scroll;
     let painted = shell.paint(frame, ui, &mut scroll, Vec::new(), out, None);
     ui.tasks.cron.detail_scroll = scroll;
+    // 滚动上限与视口高度都取自实际绘制结果，键鼠滚动据此夹取，不越界。
+    ui.tasks.cron.detail_max = painted.max_scroll;
+    ui.tasks.cron.detail_view = painted.body.height;
     if let Some(footer) = footer {
         super::detail::footer_controls(frame, ui, footer, controls);
     }
@@ -661,7 +672,7 @@ pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
         KeyCode::Down => move_selection(ui, 1),
         KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
             let st = &mut ui.tasks.cron;
-            super::detail::scroll_key(&mut st.detail_scroll, st.detail_max, st.detail.height, code);
+            super::detail::scroll_key(&mut st.detail_scroll, st.detail_max, st.detail_view, code);
         }
         _ => return false,
     }
@@ -708,6 +719,60 @@ mod tests {
             runs,
             ..Default::default()
         }
+    }
+
+    fn long_cron(id: &str, goal_lines: usize) -> CronItem {
+        let goal = (0..goal_lines)
+            .map(|i| format!("目标行 {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        CronItem {
+            id: id.into(),
+            name: format!("定时 {id}"),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "UTC".into(),
+            owner: "tester".into(),
+            enabled: true,
+            goal,
+            ..Default::default()
+        }
+    }
+
+    fn paint_cron(ui: &mut UiState, width: u16, height: u16) {
+        use ratatui::backend::TestBackend;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        let area = Rect::new(0, 0, width, height);
+        terminal
+            .draw(|frame| super::draw_detail(frame, ui, area))
+            .unwrap();
+    }
+
+    /// 滚动上限取自实际绘制：内容超出视口时 max>0，End/翻页都夹在 max 不越界；
+    /// 视口放得下全部内容时 max==0，怎么翻都停在顶部。改前 detail_max 恒 0，End 无效。
+    #[test]
+    fn detail_scroll_clamps_to_painted_content() {
+        use crossterm::event::KeyCode;
+        let mut ui = super::super::state::bare("tester");
+        super::super::tasks::set_page(&mut ui, super::super::tasks::Page::Tasks);
+        ui.tasks.focus = super::super::tasks::ListFocus::Cron;
+        ui.tasks.cron.sync(vec![long_cron("c1", 60)]);
+
+        paint_cron(&mut ui, 40, 12);
+        let max = ui.tasks.cron.detail_max;
+        let view = ui.tasks.cron.detail_view;
+        assert!(max > 0, "长内容必须超出视口：max={max}");
+        assert!(view > 0 && view < 12, "视口高度取自绘制：view={view}");
+        super::key(&mut ui, KeyCode::End);
+        assert_eq!(ui.tasks.cron.detail_scroll, max, "End 直达底部");
+        super::key(&mut ui, KeyCode::PageDown);
+        assert_eq!(ui.tasks.cron.detail_scroll, max, "到底后翻页不越界");
+
+        paint_cron(&mut ui, 40, 200);
+        assert_eq!(ui.tasks.cron.detail_max, 0, "视口放得下 => 无可滚动");
+        super::key(&mut ui, KeyCode::End);
+        super::key(&mut ui, KeyCode::PageDown);
+        assert_eq!(ui.tasks.cron.detail_scroll, 0, "放得下时停在顶部");
     }
 
     #[test]
