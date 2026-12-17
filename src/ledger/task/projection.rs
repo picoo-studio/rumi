@@ -163,6 +163,47 @@ pub fn view_one(
     })
 }
 
+/// 单卡详情的快捷投影：记录卡直接回读快照（O(1)），不整读 log/jobs。
+/// 只受理来源字段齐全的现代房间/DM 卡与软删卡；其余（旧对话行、缺来源字段）
+/// 返回 `None`，由调用方回落 [`view_one`] 全量路径，可见性语义不放宽。
+pub fn detail(data: &Path, person: &str, id: &str) -> Option<rumi_core::protocol::Task> {
+    let record = projected(data, id)?;
+    if record.deleted {
+        // 软删卡回落：与 view_with_deleted 一致，不按提出人过滤、不带 context_bytes。
+        return Some(task_from_record(record));
+    }
+    if record.dispatch_id.is_empty() || record.source.from.is_empty() || record.goal.is_empty() {
+        return None;
+    }
+    let visible = match record.scope.as_str() {
+        "room" => true,
+        "dm" => record.source.from == person || record.runner == person,
+        _ => false,
+    };
+    if !visible {
+        return None;
+    }
+    let merged = ledger::cache::with(data, |state| {
+        state
+            .records
+            .values()
+            .any(|record| record.merged_from.iter().any(|source| source == id))
+    })
+    .unwrap_or_else(|| {
+        !matching(data, |record| record.merged_from.iter().any(|source| source == id)).is_empty()
+    });
+    if merged {
+        return None;
+    }
+    let mut task = task_from_record(record.clone());
+    task.context_bytes = Some(
+        ledger::cache::with(data, |state| state.context_bytes(&record.id))
+            .flatten()
+            .unwrap_or_else(|| ledger::context::measured_bytes(&record)),
+    );
+    Some(task)
+}
+
 pub(crate) fn paused_recovery_views(
     data: &Path,
     rows: &[ledger::JobRecord],
@@ -188,6 +229,28 @@ pub(crate) fn dependencies_visible(
         {
             return !hidden;
         }
+    }
+    // 缓存命中且目标都是有完整来源字段的房间/DM 记录卡时，可见性只由记录决定：
+    // 用空 job 行＋目标过滤复用同一套 view 判定，省去整读 log/jobs 与全表投影。
+    // 任一目标缺记录或来源字段（旧对话行）则回落全量路径，可见性语义不放宽。
+    let records_only = ledger::cache::with(data, |state| {
+        ids.iter().all(|id| {
+            state.records.get(id).is_some_and(|record| {
+                !record.deleted
+                    && !record.source.from.is_empty()
+                    && !record.goal.is_empty()
+                    && matches!(record.scope.as_str(), "room" | "dm")
+            })
+        })
+    })
+    .unwrap_or(false);
+    if records_only {
+        let visible: std::collections::HashSet<_> =
+            view_in_repo(data, &[], Some(person), None, |id| ids.contains(id))
+                .into_iter()
+                .map(|task| task.id)
+                .collect();
+        return ids.is_subset(&visible);
     }
     let rows = ledger::query(
         data,
@@ -525,6 +588,50 @@ mod tests {
         save(&data, &record).unwrap();
 
         assert_eq!(projected(&data, "legacy-a").unwrap().status, TaskStatus::Doing);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// 单卡快捷投影须与全量 view_one 的可见性判定一致：detail 命中处 view_one 必命中
+    /// 且核心字段相同；detail 因可见性返回 None 处 view_one 也 None（不放宽）。
+    #[test]
+    fn detail_matches_view_one_visibility() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-detail-equiv-{}", rumi_core::protocol::nid()));
+        let put = |id: &str, scope: &str, from: &str, deleted: bool, merged_from: &[&str]| {
+            save(
+                &data,
+                &TaskRecord {
+                    id: id.into(),
+                    dispatch_id: id.into(),
+                    scope: scope.into(),
+                    runner: "workerone".into(),
+                    goal: format!("Goal {id}"),
+                    source: TaskSource { from: from.into(), ..Default::default() },
+                    deleted,
+                    merged_from: merged_from.iter().map(|s| (*s).into()).collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        put("room", "room", "owner", false, &[]);
+        put("dm-owner", "dm", "owner", false, &[]);
+        put("dm-guest", "dm", "guest", false, &[]);
+        put("gone", "room", "owner", true, &[]);
+        put("absorbed", "room", "owner", false, &[]);
+        put("merge", "room", "owner", false, &["absorbed"]);
+        ledger::cache::enable(&data);
+        let rows = ledger::query(&data, &ledger::JobQuery { id: None, limit: usize::MAX });
+        for person in ["owner", "guest"] {
+            for id in ["room", "dm-owner", "dm-guest", "gone", "absorbed", "merge", "missing"] {
+                let fast = detail(&data, person, id);
+                let full = view_one(&data, &rows, person, id);
+                assert_eq!(fast.is_some(), full.is_some(), "person={person} id={id}");
+                if let (Some(a), Some(b)) = (fast, full) {
+                    assert_eq!((a.id, a.status, a.goal, a.title), (b.id, b.status, b.goal, b.title));
+                }
+            }
+        }
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

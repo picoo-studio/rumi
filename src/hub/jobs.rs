@@ -1384,6 +1384,12 @@ impl Inner {
     /// 详情按需：列表快照对已结束的卡只带摘要，打开时补一次完整记录。
     pub(super) fn send_task_detail(&mut self, name: &str, id: &str) {
         let person = self.person_of(name);
+        // 记录卡优先走单卡快照投影，缓存命中时不必整读 log/jobs；
+        // 旧对话行等投影不了的回落全量 view_one，可见性语义不变。
+        if let Some(task) = crate::ledger::task::detail(&self.data, &person, id) {
+            self.send_to(name, &ServerMsg::TaskDetail { task });
+            return;
+        }
         let rows = crate::ledger::query(
             &self.data,
             &crate::ledger::JobQuery {

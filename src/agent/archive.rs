@@ -706,7 +706,122 @@ fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
         .and_then(|mut f| f.write_all(line.as_bytes()));
 }
 
+/// 房间聊天尾部：从文件尾按块倒扫，只读最后 N 条 room 行，O(尾部) 而非 O(文件)。
+/// 坏 UTF-8 行跳过（与 `last_job_phase_scan` 一致），不再让一条坏字节截断整段历史。
+/// id 沿用 `chat-{ts}-{slot}`，slot 为该 room 行在全文件中的序号（封顶 limit），
+/// 与旧顺读实现逐条对齐，保证客户端按 id 去重在刷新间稳定。
 pub(crate) fn read_room_chat_tail(dir: &Path, limit: usize) -> Vec<Hist> {
+    let Ok(mut file) = File::open(dir.join(CHAT_LOG_PATH)) else {
+        return Vec::new();
+    };
+    let cap = limit.max(1);
+    // 收满 2*cap 条 room 行即可确定尾部窗口 slot 全为 cap；不足则读到文件头按序号算。
+    let target = cap.saturating_mul(2);
+    let mut end = match file.seek(SeekFrom::End(0)) {
+        Ok(n) => n,
+        Err(_) => return Vec::new(),
+    };
+    let chunk: u64 = 64 * 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(chunk as usize);
+    let mut carry: Vec<u8> = Vec::new();
+    // collected：最新在前 (ts, from, text)。
+    let mut collected: Vec<(u64, String, String)> = Vec::new();
+    fn parse_room(line: &str, out: &mut Vec<(u64, String, String)>) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut parts = line.splitn(3, '\t');
+        let timestamp = parts.next().unwrap_or_default();
+        if parts.next() != Some("room") {
+            return;
+        }
+        let ts = timestamp.parse().unwrap_or_else(|_| now_ms());
+        let rest = parts.next().unwrap_or_default();
+        let mut fields = rest.splitn(2, '\t');
+        let from = fields.next().unwrap_or_default().to_string();
+        let text = decode_log_field(fields.next().unwrap_or_default());
+        out.push((ts, from, text));
+    }
+    while end > 0 {
+        let start = end.saturating_sub(chunk);
+        let len = (end - start) as usize;
+        buf.clear();
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        let mut take = (&mut file).take(len as u64);
+        let read = take.read_to_end(&mut buf).unwrap_or(0);
+        drop(take);
+        if read != len {
+            return Vec::new();
+        }
+        buf.extend_from_slice(&carry);
+        let full_start = match memchr::memchr(b'\n', &buf) {
+            Some(p) => {
+                carry.clear();
+                carry.extend_from_slice(&buf[..p]);
+                p + 1
+            }
+            None => {
+                carry.clear();
+                carry.extend_from_slice(&buf);
+                end = start;
+                continue;
+            }
+        };
+        let full = &buf[full_start..];
+        match job_log_utf8(full) {
+            Some(text) => {
+                for line in text.split('\n').rev() {
+                    parse_room(line, &mut collected);
+                }
+            }
+            None => {
+                for piece in full.split(|&b| b == b'\n').rev() {
+                    if let Ok(text) = std::str::from_utf8(piece) {
+                        parse_room(text, &mut collected);
+                    }
+                }
+            }
+        }
+        end = start;
+        if collected.len() >= target {
+            break;
+        }
+    }
+    let reached_start = end == 0;
+    if reached_start {
+        if let Ok(text) = std::str::from_utf8(&carry) {
+            parse_room(text, &mut collected);
+        }
+    }
+    let total = collected.len();
+    let kept = total.min(cap);
+    let mut out = Vec::with_capacity(kept);
+    for i in (0..kept).rev() {
+        let (ts, from, text) = &collected[i];
+        // collected[i] 的全文件 room 序号：读到文件头时 total 即总数，序号 total-1-i；
+        // 否则总数 >= 2*cap，尾部窗口序号必 >= cap，slot 封顶为 cap。
+        let slot = if reached_start {
+            (total - 1 - i).min(cap)
+        } else {
+            cap
+        };
+        out.push(Hist::Msg {
+            id: format!("chat-{ts}-{slot}"),
+            scope: Scope::Room,
+            from: from.clone(),
+            to: None,
+            text: text.clone(),
+            ts: *ts,
+            tag: String::new(),
+            task_id: String::new(),
+        });
+    }
+    out
+}
+
+/// 旧顺读实现（仅测试与基准对照用）：整文件顺读，遇坏 UTF-8 行即停。
+#[cfg(test)]
+pub(crate) fn read_room_chat_tail_forward(dir: &Path, limit: usize) -> Vec<Hist> {
     let Ok(file) = File::open(dir.join(CHAT_LOG_PATH)) else {
         return Vec::new();
     };
@@ -956,6 +1071,7 @@ mod tests {
                 ("chat-4-2".into(), "bob".into(), "last".into()),
             ]
         );
+        // 尾部化后坏 UTF-8 行被跳过而非截断整段：bob 在坏行之后仍被读到。
         std::fs::write(
             &path,
             b"1\troom\talice\tfirst\n\xff\n2\troom\tbob\tignored\n",
@@ -963,7 +1079,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             fields(read_room_chat_tail(&dir, 0)),
-            [("chat-1-0".into(), "alice".into(), "first".into())]
+            [("chat-2-1".into(), "bob".into(), "ignored".into())]
         );
         std::fs::write(&path, b"").unwrap();
         let text = "甲\t乙\n丙\r丁\\n";
@@ -972,6 +1088,40 @@ mod tests {
             fields(read_room_chat_tail(&dir, 2)),
             [("chat-5-0".into(), "bob".into(), text.into())]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 干净文件上尾部倒扫须与旧顺读逐条一致（含跨块、dm 穿插、slot 封顶）。
+    #[test]
+    fn room_chat_tail_matches_forward_on_clean_files() {
+        let dir = temp_dir("chat-tail-equiv");
+        std::fs::create_dir(dir.join("log")).unwrap();
+        let path = dir.join(CHAT_LOG_PATH);
+        let mut content = String::new();
+        // 远超 64KB 块与 2*cap，混入 dm 行与多字节文本，覆盖跨块半行拼接。
+        for i in 0..4000u64 {
+            if i % 7 == 0 {
+                content.push_str(&format!("{i}\tdm\tpeer\t私聊 {i}\n"));
+            } else {
+                content.push_str(&format!("{i}\troom\tuser{}\t房间消息 {} 甲乙丙\n", i % 5, i));
+            }
+        }
+        std::fs::write(&path, &content).unwrap();
+        let fields = |rows: Vec<Hist>| {
+            rows.into_iter()
+                .map(|row| match row {
+                    Hist::Msg { id, from, text, ts, .. } => (id, from, text, ts),
+                    _ => panic!("expected room message"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for limit in [0usize, 1, 2, 50, 80, 5000] {
+            assert_eq!(
+                fields(read_room_chat_tail(&dir, limit)),
+                fields(read_room_chat_tail_forward(&dir, limit)),
+                "limit={limit}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

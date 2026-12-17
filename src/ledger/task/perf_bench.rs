@@ -356,3 +356,111 @@ fn last_job_phase_ab_at_real_scale() {
     );
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// 改进 2/3/4 的同进程交错 A/B（10k 卡／100MB chat，同口径）。
+/// old = 改前链路（全量 query+view / query+view_one / 顺读整文件），
+/// new = 改后链路（记录投影短路 / 单卡 detail / 尾部倒扫）。同一进程同一份数据
+/// 交错计时，排除跨运行负载差异。运行：
+/// ```text
+/// RUMI_PERF_SHORTEST_PATH=1 cargo test --locked --lib ledger::task::perf_bench::shortest_path_234_ab_at_scale -- --nocapture --test-threads=1
+/// ```
+#[test]
+fn shortest_path_234_ab_at_scale() {
+    if !enabled() {
+        return;
+    }
+    const ROWS_234: usize = 10_000;
+    const ROUNDS_234: usize = 20;
+    let data = std::env::temp_dir().join(format!("rumi-perf-234-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    // 现代房间卡：来源字段齐全、有 dispatch_id，命中改后快捷路径。
+    for i in 0..ROWS_234 {
+        let id = format!("card-{i:05}");
+        let record = TaskRecord {
+            id: id.clone(),
+            goal: format!("Goal for {id}: 最短路径 2/3/4 样本卡 {i}"),
+            status: TaskStatus::Todo,
+            scope: "room".into(),
+            runner: "runner".into(),
+            dispatch_id: id.clone(),
+            source: TaskSource { from: "owner".into(), ..Default::default() },
+            depends_on: if i % 10 == 9 { vec![format!("card-{:05}", i - 1)] } else { Vec::new() },
+            ..Default::default()
+        };
+        save(&data, &record).unwrap();
+        ledger::persist_meta(
+            &data, &id, "owner", "runner", record.status.as_str(), &record.goal, "",
+            i as u64 + 1, "", "task", "room", "",
+        );
+    }
+    ledger::cache::enable(&data);
+    let ids = HashSet::from([TARGET.to_string()]);
+
+    // 路径 2：dependencies_visible（needs_board=true）。
+    let dep_old = || {
+        let rows = ledger::query(&data, &ledger::JobQuery { id: None, limit: usize::MAX });
+        let visible: HashSet<_> = view(&data, &rows, "owner").into_iter().map(|t| t.id).collect();
+        ids.is_subset(&visible)
+    };
+    let dep_new = || dependencies_visible(&data, "owner", &ids, true);
+    assert!(dep_old());
+    assert!(dep_new());
+
+    // 路径 3：Hub 单卡详情链。
+    let detail_old = || {
+        let rows = ledger::query(&data, &ledger::JobQuery { id: None, limit: usize::MAX });
+        view_one(&data, &rows, "owner", TARGET)
+    };
+    let detail_new = || detail(&data, "owner", TARGET);
+    assert!(detail_old().is_some());
+    assert!(detail_new().is_some());
+
+    let mut dep_old_ms = 0u128;
+    let mut dep_new_ms = 0u128;
+    let mut detail_old_ms = 0u128;
+    let mut detail_new_ms = 0u128;
+    for _ in 0..ROUNDS_234 {
+        let t = Instant::now(); let _ = dep_old(); dep_old_ms += t.elapsed().as_millis();
+        let t = Instant::now(); let _ = dep_new(); dep_new_ms += t.elapsed().as_millis();
+        let t = Instant::now(); let _ = detail_old(); detail_old_ms += t.elapsed().as_millis();
+        let t = Instant::now(); let _ = detail_new(); detail_new_ms += t.elapsed().as_millis();
+    }
+    println!(
+        "[perf] 234 cards rows={ROWS_234} rounds={ROUNDS_234} (interleaved, same process): \
+         dependencies_visible old={dep_old_ms}ms new={dep_new_ms}ms | \
+         single_card_detail old={detail_old_ms}ms new={detail_new_ms}ms"
+    );
+
+    // 路径 4：read_room_chat_tail（100MB 合成 room 聊天）。
+    std::fs::create_dir_all(data.join("log")).unwrap();
+    let chat = data.join("log/chat");
+    let mut text = String::new();
+    let mut i = 0u64;
+    while text.len() < 100_000_000 {
+        text.push_str(&format!("{i}\troom\towner\t房间消息 {i} 甲乙丙丁\n"));
+        i += 1;
+    }
+    std::fs::write(&chat, &text).unwrap();
+    drop(text);
+    let chat_bytes = std::fs::metadata(&chat).unwrap().len();
+    let tail_old = || crate::agent::archive::read_room_chat_tail_forward(&data, 50);
+    let tail_new = || crate::agent::archive::read_room_chat_tail(&data, 50);
+    assert_eq!(tail_old().len(), 50);
+    assert_eq!(tail_new().len(), 50);
+    // 干净文件上改后输出须与改前逐条一致。
+    let same = tail_old().iter().zip(tail_new().iter()).all(|(a, b)| {
+        matches!((a, b), (rumi_core::protocol::Hist::Msg { id: ia, .. }, rumi_core::protocol::Hist::Msg { id: ib, .. }) if ia == ib)
+    });
+    assert!(same, "chat tail output diverged");
+    let mut tail_old_ms = 0u128;
+    let mut tail_new_ms = 0u128;
+    for _ in 0..ROUNDS_234 {
+        let t = Instant::now(); let _ = tail_old(); tail_old_ms += t.elapsed().as_millis();
+        let t = Instant::now(); let _ = tail_new(); tail_new_ms += t.elapsed().as_millis();
+    }
+    println!(
+        "[perf] 234 chat chat_bytes={chat_bytes} rounds={ROUNDS_234} (interleaved, same process): \
+         read_room_chat_tail old={tail_old_ms}ms new={tail_new_ms}ms"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
