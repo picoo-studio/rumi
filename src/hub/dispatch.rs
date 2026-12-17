@@ -396,13 +396,7 @@ impl Inner {
         if list.is_empty() {
             self.followups.remove(job_id);
         }
-        if item.chat {
-            if let Some(job) = self.jobs.get_mut(job_id).filter(|job| {
-                job.chat && job.asker == item.who && !crate::agent::llm::secretish(&item.text)
-            }) {
-                job.reflection_followup = crate::clip_head(&item.text, 1400);
-            }
-        } else {
+        if !item.chat {
             crate::ledger::task::append_log(
                 &self.data,
                 &item.task_id,

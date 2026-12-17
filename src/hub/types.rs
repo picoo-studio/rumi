@@ -78,10 +78,6 @@ pub(super) enum LocalJobEvent {
         run: String,
         reply: ServerMsg,
     },
-    LoopReflection {
-        turn: super::loop_intents::Turn,
-        decision: Result<super::loop_intents::Decision, String>,
-    },
     SessionUpdate {
         job_id: String,
         text: String,
@@ -136,8 +132,6 @@ pub(super) struct Job {
     pub(super) room_context: Option<String>,
     #[serde(skip)]
     pub(super) sent_text: String,
-    #[serde(skip)]
-    pub(super) reflection_followup: String,
     pub(super) goal: String,
     pub(super) images: Vec<Image>,
     pub(super) answer: String,

@@ -92,8 +92,6 @@ pub(super) struct Inner {
     mulling: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
     /// 正在跑收尾推理的卡：同一张卡同时只判一次。
     finalizing: HashSet<String>,
-    loop_slots: Arc<tokio::sync::Semaphore>,
-    loop_backlog: Arc<tokio::sync::Semaphore>,
     loop_subscribers: HashSet<String>,
     /// 已投给在跑 job、尚未确认插入的追问，按 job id 归属。
     followups: HashMap<String, Vec<PendingFollowup>>,
@@ -272,8 +270,6 @@ pub async fn start_hub(
         local_job_cancels: HashMap::new(),
         mulling: HashMap::new(),
         finalizing: HashSet::new(),
-        loop_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-        loop_backlog: Arc::new(tokio::sync::Semaphore::new(64)),
         loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data,
