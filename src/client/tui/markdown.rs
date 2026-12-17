@@ -14,7 +14,7 @@ use crate::presentation::links::{
 };
 use crate::presentation::markdown::DisplayMarkdown;
 
-use super::paint::{span_width, wrap_spans};
+use super::paint::{span_width, wrap_spans_links_hanging};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
 
 pub(super) struct MdLine {
@@ -51,9 +51,11 @@ impl MdLine {
         }
     }
 
-    fn set_spans(&mut self, spans: Vec<Span<'static>>) {
-        self.links = vec![None; spans.len()];
+    fn set_linked(&mut self, spans: Vec<Span<'static>>, links: Vec<Option<DictLink>>) {
+        let mut links = links;
+        links.resize(spans.len(), None);
         self.spans = spans;
+        self.links = links;
     }
 
     fn dim_missing_notes(&mut self, dim: Color, missing_note: &mut dyn FnMut(&str) -> bool) {
@@ -368,7 +370,7 @@ pub(super) fn paint_markdown_with_note_check(
                     if table.is_none() {
                         ensure_newline(&mut lines, &mut at_line_start, 0);
                     } else if let Some(table) = table.as_mut() {
-                        table.current_cell.push(Span::raw("\n"));
+                        table.current_cell.push(Span::raw("\n"), None);
                     }
                 } else {
                     append_text(
@@ -390,7 +392,7 @@ pub(super) fn paint_markdown_with_note_check(
             Event::HardBreak => {
                 if table.is_some() {
                     if let Some(table) = table.as_mut() {
-                        table.current_cell.push(Span::raw("\n"));
+                        table.current_cell.push(Span::raw("\n"), None);
                     }
                 } else {
                     ensure_newline(&mut lines, &mut at_line_start, current_hang(&list_stack));
@@ -587,7 +589,11 @@ fn append_text(
 ) {
     let text = strip_emoji(text, collapse_spaces);
     if let Some(table) = table {
-        table.current_cell.extend(paint_mentions(ui, &text, style));
+        // 单元格与正文同规则着色；链接（词条自身或外层 markdown 链接）随段带出。
+        let pieces = paint_inline(ui, &text, style, false, false)
+            .into_iter()
+            .map(|(span, inner)| (span, inner.or_else(|| link.clone())));
+        table.current_cell.extend_linked(pieces);
         return;
     }
     if text.contains('\n') {
@@ -709,9 +715,7 @@ fn append_inline_code(
         spans.push((Span::styled(" ", style), None));
     }
     if let Some(table) = table {
-        table
-            .current_cell
-            .extend(spans.into_iter().map(|(span, _)| span));
+        table.current_cell.extend_linked(spans);
         return;
     }
     if *at_line_start {
@@ -932,13 +936,49 @@ struct TableBuild {
     alignments: Vec<Alignment>,
     rows: Vec<TableRow>,
     in_head: bool,
-    current_row: Vec<Vec<Span<'static>>>,
-    current_cell: Vec<Span<'static>>,
+    current_row: Vec<TableCell>,
+    current_cell: TableCell,
 }
 
 struct TableRow {
-    cells: Vec<Vec<Span<'static>>>,
+    cells: Vec<TableCell>,
     is_header: bool,
+}
+
+/// 表格单元格：spans 与 links 平行，单元格里的链接要一路带到 `MdLine.links`。
+#[derive(Clone, Default)]
+struct TableCell {
+    spans: Vec<Span<'static>>,
+    links: Vec<Option<DictLink>>,
+}
+
+impl TableCell {
+    fn push(&mut self, span: Span<'static>, link: Option<DictLink>) {
+        self.spans.push(span);
+        self.links.push(link);
+    }
+
+    fn extend_linked(
+        &mut self,
+        pieces: impl IntoIterator<Item = (Span<'static>, Option<DictLink>)>,
+    ) {
+        for (span, link) in pieces {
+            self.push(span, link);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.links.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    fn width(&self) -> usize {
+        span_width(&self.spans)
+    }
 }
 
 impl TableBuild {
@@ -948,7 +988,7 @@ impl TableBuild {
             rows: Vec::new(),
             in_head: false,
             current_row: Vec::new(),
-            current_cell: Vec::new(),
+            current_cell: TableCell::default(),
         }
     }
 
@@ -966,6 +1006,14 @@ impl TableBuild {
     }
 }
 
+/// 一行表格输出：spans 与 links 平行。
+type TableLine = (Vec<Span<'static>>, Vec<Option<DictLink>>);
+
+fn plain_line(spans: Vec<Span<'static>>) -> TableLine {
+    let links = vec![None; spans.len()];
+    (spans, links)
+}
+
 fn flush_table(
     ui: &UiState,
     lines: &mut Vec<MdLine>,
@@ -976,10 +1024,10 @@ fn flush_table(
 ) {
     table.push_row();
     let rendered = render_table(ui, table, width, missing_note);
-    for spans in rendered {
+    for (spans, links) in rendered {
         ensure_line_start(lines, at_line_start, 0);
         if let Some(line) = lines.last_mut() {
-            line.set_spans(spans);
+            line.set_linked(spans, links);
             line.hang = 0;
         }
         *at_line_start = false;
@@ -992,7 +1040,7 @@ fn render_table(
     table: TableBuild,
     width: usize,
     missing_note: &mut Option<&mut dyn FnMut(&str) -> bool>,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<TableLine> {
     let columns = table.alignments.len().max(
         table
             .rows
@@ -1007,57 +1055,81 @@ fn render_table(
     let mut desired = vec![1usize; columns];
     for row in &table.rows {
         for (index, cell) in row.cells.iter().enumerate() {
-            desired[index] = desired[index].max(span_width(cell).max(1));
+            desired[index] = desired[index].max(cell.width().max(1));
         }
     }
     let widths = fit_columns(&desired, columns, width.max(1));
     let border = Style::default().fg(ui.palette.dim);
     let mut out = Vec::new();
-    out.push(border_line(&widths, '┌', '┬', '┐', '─', border));
+    out.push(plain_line(border_line(
+        &widths, '┌', '┬', '┐', '─', border,
+    )));
     for (index, row) in table.rows.iter().enumerate() {
         let mut wrapped_cells = Vec::with_capacity(columns);
         let mut height = 1usize;
         for col in 0..columns {
             let mut cell = row.cells.get(col).cloned().unwrap_or_default();
             if row.is_header {
-                for span in &mut cell {
+                for span in &mut cell.spans {
                     span.style = span
                         .style
                         .fg(ui.palette.summary)
                         .add_modifier(Modifier::BOLD);
                 }
+                // 表头只做栏名，不挂链接。
+                cell.links = vec![None; cell.spans.len()];
             }
             if let Some(check) = missing_note.as_deref_mut() {
                 let mut line = MdLine::new(0);
-                line.set_spans(cell);
+                line.set_linked(cell.spans, cell.links);
                 line.dim_missing_notes(ui.palette.dim, check);
-                cell = line.spans;
+                cell.spans = line.spans;
+                cell.links = line.links;
             }
-            let wrapped = wrap_spans(cell, widths[col].max(1));
+            let wrapped = wrap_spans_links_hanging(
+                std::mem::take(&mut cell.spans),
+                std::mem::take(&mut cell.links),
+                widths[col].max(1),
+                0,
+            );
             height = height.max(wrapped.len().max(1));
             wrapped_cells.push(wrapped);
         }
         for line_no in 0..height {
             let mut line = vec![Span::styled("│", border)];
+            let mut line_links: Vec<Option<DictLink>> = vec![None];
             for col in 0..columns {
                 line.push(Span::styled(" ", border));
-                let content = wrapped_cells[col].get(line_no).cloned().unwrap_or_default();
+                line_links.push(None);
+                let (content, content_links) = wrapped_cells[col]
+                    .get(line_no)
+                    .map(|row| (row.spans.clone(), row.links.clone()))
+                    .unwrap_or_default();
                 let align = table
                     .alignments
                     .get(col)
                     .copied()
                     .unwrap_or(Alignment::None);
-                line.extend(align_cell(content, widths[col], align));
+                let (aligned, aligned_links) =
+                    align_cell(content, content_links, widths[col], align);
+                line.extend(aligned);
+                line_links.extend(aligned_links);
                 line.push(Span::styled(" ", border));
+                line_links.push(None);
                 line.push(Span::styled("│", border));
+                line_links.push(None);
             }
-            out.push(line);
+            out.push((line, line_links));
         }
         if row.is_header {
-            out.push(border_line(&widths, '├', '┼', '┤', '─', border));
+            out.push(plain_line(border_line(
+                &widths, '├', '┼', '┤', '─', border,
+            )));
         }
         if index + 1 == table.rows.len() {
-            out.push(border_line(&widths, '└', '┴', '┘', '─', border));
+            out.push(plain_line(border_line(
+                &widths, '└', '┴', '┘', '─', border,
+            )));
         }
     }
     out
@@ -1107,7 +1179,12 @@ fn border_line(
     vec![Span::styled(text, style)]
 }
 
-fn align_cell(spans: Vec<Span<'static>>, width: usize, align: Alignment) -> Vec<Span<'static>> {
+fn align_cell(
+    spans: Vec<Span<'static>>,
+    links: Vec<Option<DictLink>>,
+    width: usize,
+    align: Alignment,
+) -> TableLine {
     let used = span_width(&spans);
     let pad = width.saturating_sub(used);
     let (left, right) = match align {
@@ -1116,14 +1193,18 @@ fn align_cell(spans: Vec<Span<'static>>, width: usize, align: Alignment) -> Vec<
         Alignment::Left | Alignment::None => (0, pad),
     };
     let mut out = Vec::new();
+    let mut out_links: Vec<Option<DictLink>> = Vec::new();
     if left > 0 {
         out.push(Span::raw(" ".repeat(left)));
+        out_links.push(None);
     }
     out.extend(spans);
+    out_links.extend(links);
     if right > 0 {
         out.push(Span::raw(" ".repeat(right)));
+        out_links.push(None);
     }
-    out
+    (out, out_links)
 }
 
 pub(super) fn strip_emoji(input: &str, collapse_spaces: bool) -> String {
@@ -1248,6 +1329,112 @@ fn is_emoji_base(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table_ui() -> UiState {
+        super::super::state::bare("tester")
+    }
+
+    /// 表格行里链接文字与链接目标的一一对应：每行 spans 与 links 必须等长。
+    fn linked_pieces(lines: &[MdLine]) -> Vec<(String, Option<DictLink>)> {
+        for line in lines {
+            assert_eq!(
+                line.spans.len(),
+                line.links.len(),
+                "spans 与 links 不平行：{:?}",
+                line_plain(&line.spans)
+            );
+        }
+        lines
+            .iter()
+            .flat_map(|line| line.spans.iter().zip(line.links.iter()))
+            .map(|(span, link)| (span.content.to_string(), link.clone()))
+            .collect()
+    }
+
+    fn linked_text(lines: &[MdLine]) -> String {
+        linked_pieces(lines)
+            .into_iter()
+            .filter(|(_, link)| link.is_some())
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// 单元格里的 markdown 链接：链接文字整段挂在同一目标上，纯文本单元格不带链接。
+    #[test]
+    fn table_cell_keeps_markdown_link() {
+        let ui = table_ui();
+        let text = "| 会话 | 备注 |\n|---|---|\n| [下单](https://aide.maxiot.com/?a=1&sessionId=SES_000001) | 纯文本 |\n";
+        let lines = paint_markdown(&ui, text, Style::default(), 120);
+        let pieces = linked_pieces(&lines);
+        let hit = pieces
+            .iter()
+            .find(|(text, _)| text == "下单")
+            .expect("单元格里的链接文字");
+        assert_eq!(
+            hit.1,
+            Some(DictLink {
+                kind: LinkKind::Url,
+                target: "https://aide.maxiot.com/?a=1&sessionId=SES_000001".to_string(),
+            })
+        );
+        assert!(
+            pieces
+                .iter()
+                .filter(|(text, _)| text.contains("纯文本"))
+                .all(|(_, link)| link.is_none()),
+            "纯文本单元格不该带链接：{pieces:?}"
+        );
+        // 表头只是栏名，不挂链接。
+        assert!(
+            pieces
+                .iter()
+                .filter(|(text, _)| text.contains("会话") || text.contains("备注"))
+                .all(|(_, link)| link.is_none()),
+            "表头不该带链接：{pieces:?}"
+        );
+    }
+
+    /// 单元格被压窄折行：链接随文字段落到各行，仍与 spans 平行且不丢。
+    #[test]
+    fn table_cell_link_survives_wrapping() {
+        let ui = table_ui();
+        let text = "| 链接 | 备注 |\n|---|---|\n| [abcdefghijklmnopqrstuvwxyz](https://example.com/x) | ok |\n";
+        let lines = paint_markdown(&ui, text, Style::default(), 30);
+        linked_pieces(&lines);
+        assert_eq!(
+            linked_text(&lines),
+            "abcdefghijklmnopqrstuvwxyz",
+            "折行后链接文字不完整"
+        );
+        let urls: Vec<String> = lines
+            .iter()
+            .flat_map(|line| line.links.iter().flatten())
+            .map(|link| link.target.clone())
+            .collect();
+        assert!(
+            !urls.is_empty() && urls.iter().all(|url| url == "https://example.com/x"),
+            "折行后链接目标不对：{urls:?}"
+        );
+    }
+
+    /// 没有链接的表格逐字保持原样，links 全空。
+    #[test]
+    fn plain_table_cells_carry_no_links() {
+        let ui = table_ui();
+        let text = "| 名称 | 数量 |\n|---|---|\n| 苹果 | 3 |\n";
+        let lines = paint_markdown(&ui, text, Style::default(), 60);
+        let pieces = linked_pieces(&lines);
+        assert!(
+            pieces.iter().all(|(_, link)| link.is_none()),
+            "纯文本表格不该出现链接：{pieces:?}"
+        );
+        let plain = lines
+            .iter()
+            .map(|line| line_plain(&line.spans))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plain.contains("苹果") && plain.contains("数量"), "{plain}");
+    }
 
     #[test]
     fn note_names_are_complete_tokens() {
