@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::task::{self, TaskRecord, TaskStatus};
-use crate::integrations::cron::{CardTemplate, CreatedBy, CronDef, Schedule};
+use crate::integrations::cron::{CardStep, CardTemplate, CreatedBy, CronDef, Schedule};
 
 pub const BUILTIN_ID: &str = "c-daily-archive";
 pub const DEFAULT_LIMIT: usize = 10;
@@ -379,7 +379,8 @@ fn home(s: &str) -> String {
     out
 }
 
-/// 内置模板。默认 03:00、Studio；dry-run 只做 1、3、4。不自动安装。建好后按计划直接运行。
+/// 内置模板。默认 03:00；machine 留空即本机；dry-run 只做标 dry 的步骤。
+/// 不自动安装。建好后按计划直接运行。
 pub fn builtin(from: &str, now: i64) -> CronDef {
     CronDef {
         id: BUILTIN_ID.into(),
@@ -388,13 +389,69 @@ pub fn builtin(from: &str, now: i64) -> CronDef {
             expr: "0 3 * * *".into(),
             human: "每天 03:00".into(),
         },
-        machine: "Studio".into(),
+        // 留空即本机：不写死「Studio」这类对不上的名字，免得每天到点记 failed。
+        machine: String::new(),
         created_by: CreatedBy {
             kind: "builtin".into(),
             from: from.into(),
             at: now,
         },
-        card: CardTemplate::default(),
+        card: CardTemplate {
+            title: "每日归档清理+分析".into(),
+            goal: "把终态且已验收的任务归档到 log/archive/<日期>/ 并写索引，校验通过后再从活跃列表移除；最后给一份当日分析。".into(),
+            scope_note: "只动 log/archive 与被归档任务自己的 t/、out/；共享日志 log/jobs、log/chat 只摘录不改".into(),
+            no_go: vec![
+                "不归档运行中、暂停、卡住或未验收的任务".into(),
+                "校验不过不移除".into(),
+            ],
+            acceptance: vec![
+                "回执写明归档目录、条目数与索引校验结果".into(),
+                "移除的每一条都能在归档索引里按 sha256 复核".into(),
+            ],
+            steps: vec![
+                CardStep {
+                    n: 1,
+                    title: "出清单".into(),
+                    target: "用 rumi channel cron clean_plan 列出可归档任务".into(),
+                    check: "清单非空或明确写「今日无可归档」".into(),
+                    deps: vec![],
+                    dry: true,
+                },
+                CardStep {
+                    n: 2,
+                    title: "归档".into(),
+                    target: "clean_archive 复制 + 写索引 + 回读校验".into(),
+                    check: "索引条目数与清单一致".into(),
+                    deps: vec![1],
+                    dry: false,
+                },
+                CardStep {
+                    n: 3,
+                    title: "校验".into(),
+                    target: "clean_verify 逐条核对 sha256".into(),
+                    check: "全部通过；不过就停在移除之前".into(),
+                    deps: vec![2],
+                    dry: true,
+                },
+                CardStep {
+                    n: 4,
+                    title: "分析".into(),
+                    target: "汇总当日归档量与异常项".into(),
+                    check: "给出结论与异常清单".into(),
+                    deps: vec![3],
+                    dry: true,
+                },
+                CardStep {
+                    n: 5,
+                    title: "移除".into(),
+                    target: "clean_remove 按已校验索引移除活跃条目".into(),
+                    check: "移除条目数与索引一致".into(),
+                    deps: vec![3],
+                    dry: false,
+                },
+            ],
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -410,6 +467,17 @@ pub fn date_of(ms: i64, tz: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_template_defaults_to_local_machine_with_full_card() {
+        let def = builtin("smc", 0);
+        assert!(def.machine.is_empty(), "内置模板不写死机器名，缺省即本机");
+        assert!(!def.card.title.trim().is_empty());
+        assert!(!def.card.goal.trim().is_empty());
+        assert!(!def.card.acceptance.is_empty());
+        assert!(def.card.steps.iter().any(|step| step.dry));
+        assert!(def.card.steps.iter().any(|step| !step.dry));
+    }
 
     #[test]
     fn archive_selection_reads_the_actual_phase_after_an_escaped_tab() {
