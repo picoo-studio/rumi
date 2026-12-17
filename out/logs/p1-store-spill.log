@@ -42,3 +42,23 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 命令：cargo check --locked --all-targets
 退出码：0（Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.94s）
+## rumi worktree land（本卡 worktree 内执行）
+
+命令：rumi worktree land
+退出码：0
+原样输出：
+task/1a28203443e-4ce 已落地 origin/main：7b056828，2 个提交
+
+合入后提交号（origin/main == 本卡 worktree HEAD）：7b056828（完整 SHA 见下行）
+7b056828b0898170040fb494edf25b88c9a0bd86
+
+## 合入后全量套件（主 checkout）
+
+主 checkout：/Users/briefguo/Documents/GitHub/rumi（main，git pull --ff-only 到 7b056828b0898170040fb494edf25b88c9a0bd86，工作区干净）
+命令：cargo test --locked --workspace
+退出码：0
+计数：729 passed / 0 failed / 4 ignored（rumi lib 719 + rumi bin 0 + rumi-core lib 10）
+原始 test result 行：
+test result: ok. 719 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
