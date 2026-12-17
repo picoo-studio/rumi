@@ -1,0 +1,33 @@
+task/1a281a76f1a-342 已落地 origin/main：465c25e5，1 个提交
+
+[rumi worktree land exit code: 0]
+
+[合入后 origin/main]
+465c25e5 hub: log/ 总量上限——runtime.log_total_max_bytes（缺省 200MiB，0 回落缺省，llm.json 同名字段回落）；每日清理与 Hub 启动超限按类最旧优先回收可删数据（out→t-archive→archive→一天前的 t 整轮→plan），仍超截尾 index 保 1MiB；需保留数据永不按总量回收；附四例单测与一例 --ignored 的 272MiB→≤200MiB 实测，文档同步
+
+[git show origin/main:src/hub/prune.rs 关键符号]
+15:const LOG_TOTAL_MAX_BYTES: u64 = 200 * 1024 * 1024;
+125:    summary.log_cap_reclaimed += enforce_log_total_cap(data, now_ms);
+696:        .unwrap_or(LOG_TOTAL_MAX_BYTES)
+701:pub(super) fn enforce_log_total_cap(data: &Path, now_ms: u64) -> usize {
+702:    enforce_log_total_cap_with(data, log_total_cap(data), now_ms)
+705:fn enforce_log_total_cap_with(data: &Path, cap: u64, now_ms: u64) -> usize {
+1210:        assert_eq!(enforce_log_total_cap_with(&data, 24500, now), 1);
+1214:        assert_eq!(enforce_log_total_cap_with(&data, 12000, now), 4);
+1252:        assert_eq!(enforce_log_total_cap_with(&data, 100, now), 0);
+1263:        assert_eq!(log_total_cap(&data), LOG_TOTAL_MAX_BYTES);
+1287:        assert_eq!(enforce_log_total_cap(&data, 30 * DAY_MS), 1);
+1316:        assert!(before > LOG_TOTAL_MAX_BYTES);
+1317:        let removed = enforce_log_total_cap(&data, 30 * DAY_MS);
+1320:        assert!(after <= LOG_TOTAL_MAX_BYTES);
+1339:        assert_eq!(enforce_log_total_cap_with(&data, cap, 30 * DAY_MS), 1);
+
+[land 后测试：本卡 worktree task/1a281d370e0-587，已 fast-forward 到合入后 origin/main 465c25e5]
+$ cargo test --locked -p rumi
+exit code: 0
+test result: ok. 685 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.15s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+合计: 685 passed / 0 failed / 4 ignored
+
+[已知红项核对]
+test client::tui::transcript::tests::turn_details_stay_folded_and_separate_in_live_and_replayed_turns ... ok
