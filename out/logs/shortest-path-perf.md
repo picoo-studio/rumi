@@ -1,6 +1,9 @@
 # 最短路径与速度专项：三条链路量化 + 一项 P0 落地
 
-- 基线：`main@7b056828`；交付版本：本卡 worktree（`1a282127afb-de8`）提交。
+- 基线：`main@7b056828`；交付版本：本卡 worktree（`1a282127afb-de8`）提交，
+  经 `rumi worktree land` rebase 推远端。land 时 origin/main 已前进到 `7963e7bf`
+  （他卡「方向 B 结案口径」，非本卡改动），本卡提交 rebase 其上；基线前进部分
+  与本卡改动文件零重叠（store.rs / archive.rs / projection.rs / Cargo 均未被其触碰）。
 - 实测日期：2026-12-17（本机 Mac Studio，darwin）。所有数字均为本轮实测原始输出，
   原始日志见同目录 `bench-before-ledger.log`、`bench-before-hub.log`、
   `bench-after-ledger.log`、`bench-after-hub.log`、`bench-ab-last-job-phase.log`。
@@ -210,5 +213,5 @@ rounds=10，recent=尾部最新 id，absent=无命中全扫）：
 
 ## 全量测试
 
-交付版本 `cargo test --locked -p rumi` 原样输出见
+交付版本（land rebase 后的 worktree HEAD）`cargo test --locked -p rumi` 原样输出见
 `out/logs/shortest-path-perf-test.log`（退出码见文件末行）。
