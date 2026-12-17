@@ -825,7 +825,8 @@ fn relayed(b: &Bubble) -> bool {
 /// 常规回执：停止提示、只报建卡的短回执、后台只读复核已排队。失败与未结案不在此列，仍留在气泡里。
 fn routine_receipt(b: &Bubble) -> bool {
     let t = b.text.trim();
-    if t == rumi_core::protocol::STOPPED || t.starts_with("已停止：") {
+    // 只折裸「已停止」。「已停止：卡号｜失败摘要」是终态失败回报，留在气泡里标红。
+    if t == rumi_core::protocol::STOPPED {
         return true;
     }
     if t.starts_with("任务 ") && t.contains("已收到回执，自动只读复核已排队") {
