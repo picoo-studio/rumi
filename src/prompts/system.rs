@@ -165,7 +165,9 @@ pub(crate) fn system_prompt(config: &ChatConfig, opts: &Opts) -> String {
         &executor,
     )];
     if opts.allow_tools {
-        parts.push(crate::agent::skills::preamble_block());
+        let scope = opts.rules_scope.trim();
+        let scope = if scope.is_empty() { executor.as_str() } else { scope };
+        parts.push(crate::agent::skills::preamble_block(scope));
     }
     if for_chat_reply(opts.kind) {
         if executor == rumi_core::protocol::RUMI {

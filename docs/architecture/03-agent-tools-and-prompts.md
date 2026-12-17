@@ -186,7 +186,7 @@
   - `PRECEDENCE`（内核策略）：分区顺序即优先级——口径压过职责与资料；职责和资料只描述怎么做，不扩大工具与权限范围，也不推翻协议字段。
   - `sections`（装配契约）：分区按调用方给出的顺序拼接、逐段 trim、空区跳过、块间一个空行；新增分区必须带二级标题。`chat_tail`（两条桥共用）：`## 进程证据`→`## 回复口径`→本轮正文，rig 与 headless（`agent::llm::send_params`）同序。
   - `TOOL_ROUTING`（内核策略）：工具选择优先级——任务卡/派单/验收用 rumi_task，笔记用 rumi_note，定时用 rumi_cron，技能用 rumi_skill；文件按已知程度分流（已知路径 read/write/edit，未知或全仓 search，目录外/构建/一次性命令 shell）；专用工具能覆盖的不绕道 shell。只在 chat/foreground 且 `opts.allow_tools` 时进入系统提示词。
-  - `system_prompt`：RECEIPT_REVIEW 轮直接用验收员 prompt；否则 preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block()` 的可用技能清单；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`（use 见 L7），task/receipt_review 轮不附加**（测试 L163 起验证）。
+  - `system_prompt`：RECEIPT_REVIEW 轮直接用验收员 prompt；否则 preamble+优先级+duty+规则笔记，`opts.allow_tools` 时追加 `agent::skills::preamble_block(scope)` 的可用技能清单（scope 取 `opts.rules_scope` 非空否则 `executor_scope`，与规则笔记同口径，只收窄清单不改可读范围）；chat/foreground 轮追加（rumi 才加 SESSION_FOLLOWUP）+TOOL_ROUTING+`## 进程证据`+`## 回复口径`＋REPLY_STYLE。**REPLY_STYLE 本体在 `src/presentation/reply.rs:1`（use 见 L7），task/receipt_review 轮不附加**（测试 L163 起验证）。
   - `compose_prompt`（L87）/`rule_notes_block`（L105，cap=config.rule_notes_preamble_max_chars，scope 缺省执行器名）/`attach_rules`（L122）/`duty_body_in`（L53，opts.duty→盘上 duty→内嵌）/`executor_scope`（L68，rumi-tui 归一到 RUMI）/`for_chat_reply`（L22，kind∈{chat,foreground}）。
 - 上下游：use `agent::llm::Opts`、`agent::model_gateway::ChatConfig`、`agent::tools::note`、`crate::executor`、`presentation::REPLY_STYLE`、`prompts::duty`、`agent::rule_notes`、`agent::skills`（技能清单）；被 agent::llm 各轮与 Hub 房间路由/联想调用。
 

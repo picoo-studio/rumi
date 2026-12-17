@@ -3,6 +3,7 @@
 //! 技能是外部投放的数据：一个目录一篇 `SKILL.md`（YAML frontmatter 的 name/description
 //! 加正文），可带 references 分册。内核只发现目录、把名字与适用场景注入开场提示，
 //! 正文和分册由 `rumi_skill` 命中后现读，不常驻上下文，也不在内核固化产品语义。
+//! frontmatter 可选 `scope:`（与规则笔记同口径）只收窄开场清单，不改可读范围。
 //! 根目录两处：`{data}/skills`（本机自有，同名覆盖共享）与 `~/.agents/skills`（跨 agent 共享）。
 
 use std::collections::BTreeMap;
@@ -21,21 +22,37 @@ pub(crate) struct Skill {
     pub name: String,
     pub description: String,
     pub dir: PathBuf,
+    /// frontmatter `scope:` 的执行器集合；空＝对所有执行器可见。
+    scope: Vec<String>,
+}
+
+impl Skill {
+    /// 与规则笔记同一套 scope 口径：`global` 对所有执行器生效，其余须命中本轮执行器。
+    /// 技能是外部投放的数据，没声明 scope 时保持原样全列，不因新字段消失。
+    fn admits(&self, wanted: &[String]) -> bool {
+        self.scope.is_empty()
+            || self
+                .scope
+                .iter()
+                .any(|one| one == "global" || wanted.contains(one))
+    }
 }
 
 /// 开场提示里的技能清单；没发现技能时返回空串。
-pub(crate) fn preamble_block() -> String {
-    preamble_block_in(&roots())
+/// `scope` 是本轮执行器范围，只收窄清单，不改 `rumi_skill` 的可读范围。
+pub(crate) fn preamble_block(scope: &str) -> String {
+    preamble_block_in(&roots(), scope)
 }
 
-fn preamble_block_in(roots: &[PathBuf]) -> String {
-    let skills = discover_in(roots);
-    if skills.is_empty() {
+fn preamble_block_in(roots: &[PathBuf], scope: &str) -> String {
+    let all = discover_in(roots);
+    if all.is_empty() {
         return String::new();
     }
+    let wanted = crate::agent::rule_notes::scope_set(scope);
     let mut text = format!("{HEADER}{HINT}");
     let mut listed = 0;
-    for skill in &skills {
+    for skill in all.iter().filter(|skill| skill.admits(&wanted)) {
         let line = if skill.description.is_empty() {
             format!("- {}\n", skill.name)
         } else {
@@ -47,10 +64,10 @@ fn preamble_block_in(roots: &[PathBuf]) -> String {
         text.push_str(&line);
         listed += 1;
     }
-    if listed < skills.len() {
+    if listed < all.len() {
         text.push_str(&format!(
             "（另有 {} 个技能未列出，rumi_skill 不带 skill 参数可列全）\n",
-            skills.len() - listed
+            all.len() - listed
         ));
     }
     text
@@ -105,10 +122,15 @@ fn discover_in(roots: &[PathBuf]) -> Vec<Skill> {
                 continue;
             }
             let description = fields.get("description").cloned().unwrap_or_default();
+            let scope = fields
+                .get("scope")
+                .map(|value| crate::agent::rule_notes::scope_set(value))
+                .unwrap_or_default();
             out.push(Skill {
                 name,
                 description,
                 dir,
+                scope,
             });
         }
     }
@@ -301,9 +323,9 @@ mod tests {
     fn preamble_lists_names_and_descriptions_and_caps_the_block() {
         let base = std::env::temp_dir().join(format!("rumi-skill-block-{}", std::process::id()));
         let root = base.join("skills");
-        assert_eq!(preamble_block_in(&[root.clone()]), "");
+        assert_eq!(preamble_block_in(&[root.clone()], ""), "");
         write_skill(&root, "demo", "---\nname: demo\ndescription: 适用场景\n---\n正文");
-        let block = preamble_block_in(&[root.clone()]);
+        let block = preamble_block_in(&[root.clone()], "");
         assert!(block.starts_with(HEADER));
         assert!(block.contains(HINT));
         assert!(block.contains("- demo：适用场景\n"));
@@ -314,11 +336,56 @@ mod tests {
             "aaa",
             &format!("---\nname: aaa\ndescription: {}\n---\n正文", "x".repeat(fill)),
         );
-        let capped = preamble_block_in(&[root]);
+        let capped = preamble_block_in(&[root], "");
         assert!(capped.len() <= BLOCK_MAX_BYTES + 200, "{}", capped.len());
         assert!(capped.contains("- aaa："));
         assert!(capped.contains("另有 1 个技能未列出"));
         assert!(!capped.contains("- demo："));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// `scope:` 只收窄开场清单：命中的执行器才驮这条描述，未列出的仍点名可列全，
+    /// 且 `discover`/`find` 不受影响——发现与注入分离，能力不因 scope 丢失。
+    #[test]
+    fn scope_narrows_the_preamble_without_hiding_skills_from_reading() {
+        let base = std::env::temp_dir().join(format!("rumi-skill-scope-{}", std::process::id()));
+        let root = base.join("skills");
+        write_skill(&root, "any", "---\nname: any\ndescription: 无 scope\n---\n正文");
+        write_skill(
+            &root,
+            "dingtalk-chat",
+            "---\nname: dingtalk-chat\ndescription: 钉钉\nscope: dws\n---\n正文",
+        );
+        write_skill(
+            &root,
+            "shared",
+            "---\nname: shared\ndescription: 全局\nscope: worker-a, global\n---\n正文",
+        );
+        let roots = [root.clone()];
+        let mac = preamble_block_in(&roots, "mac");
+        assert!(mac.contains("- any：") && mac.contains("- shared："));
+        assert!(!mac.contains("dingtalk-chat"), "{mac}");
+        assert!(mac.contains("另有 1 个技能未列出"), "{mac}");
+        let dws = preamble_block_in(&roots, "dws");
+        assert!(dws.contains("- dingtalk-chat：钉钉"));
+        assert!(!dws.contains("另有"), "{dws}");
+        // 多值 scope 与大小写/空白归一，与规则笔记同口径。
+        assert!(preamble_block_in(&roots, " Worker-A ,mac ").contains("- shared："));
+        // 全被过滤时仍留清单头与「可列全」提示，不把能力藏死。
+        write_skill(
+            &root,
+            "any",
+            "---\nname: any\ndescription: 无 scope\nscope: dws\n---\n正文",
+        );
+        let none = preamble_block_in(&roots, "mac");
+        assert!(
+            none.starts_with(HEADER) && none.contains("另有 2 个技能未列出"),
+            "{none}"
+        );
+        // 读取侧不受 scope 影响。
+        let found = discover_in(&roots);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().any(|skill| skill.name == "dingtalk-chat"));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

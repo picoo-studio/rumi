@@ -176,18 +176,18 @@
 - 关键类型/函数/常量：`DEFAULT_SHELL_TIMEOUT_SECS: u64 = 60`（L10）；`DEFAULT_SHELL_TIMEOUT_MAX_SECS: u64 = 600`（L11）。`ShellTimeoutSettings{default_secs, max_secs}`（L14），Default 取上述常量；`from_config(ChatConfig)`（L28）读 `shell_timeout_secs`/`shell_timeout_max_secs` 后 `clamp()`（L37）：任一为 0 落默认；max < default 则两者一起回默认。
 - 上下游：use `crate::agent::model_gateway::ChatConfig`。调用方：`agent/tools/mod.rs`（shell 工具执行时限）、`client/tui`（展示/设置）。
 
-### `src/agent/skills.rs`（341 行）
-- 读取深度：全文读取（1–341 行）
-- 职责：本机技能的发现与按需读取。技能是外部投放的数据（一个目录一篇 `SKILL.md`，可带 references 分册），内核只发现目录、把名字与适用场景注入开场提示，正文与分册由 `rumi_skill` 命中后现读；不写盘、不经 Hub、不固化任何产品语义。
+### `src/agent/skills.rs`（405 行）
+- 读取深度：全文读取（1–405 行）
+- 职责：本机技能的发现与按需读取。技能是外部投放的数据（一个目录一篇 `SKILL.md`，可带 references 分册），内核只发现目录、把名字与适用场景注入开场提示，正文与分册由 `rumi_skill` 命中后现读；不写盘、不经 Hub、不固化任何产品语义。开场清单可按执行器 scope 收窄，读取范围不受影响。
 - 关键类型/函数/常量：
-  - 根目录 `roots()`（L74）：`{data}/skills`（本机自有）在前、`~/.agents/skills`（跨 agent 共享）在后；`discover_in`（L83）按根顺序收，同名先到先留（本机覆盖共享），末尾按名排序保证同输入同输出。
-  - `Skill{name,description,dir}`（L20）；`SKILL_FILE = "SKILL.md"`（L13）；`BLOCK_MAX_BYTES = 16 * 1024`（L15，清单块上限）；`MAX_READ_BYTES = 256 * 1024`（L17，单次读取上限，超限拒读不截断）；`MAX_LISTED_FILES = 200`（L18）。
-  - `preamble_block()`（L27）→ `preamble_block_in(roots)`（L31）：无技能返回空串；逐条 `- 名：描述`，超 16KiB 停止并追加「另有 N 个技能未列出，rumi_skill 不带 skill 参数可列全」。标题与口径取 `prompts::system::{SKILLS_HEADER,SKILLS_HINT}`。
-  - `discover()`（L59）/`find(name)`（L63，技能名或目录名都可命中）；`read_file(dir, rel)`（L121）：rel 空读 SKILL.md，拒绝对路径，`canonicalize` 后核对仍在技能目录内（拒 `..` 与符号链接逃逸），超 `MAX_READ_BYTES` 报错提示改读更小分册。
-  - `files(dir)`（L149）：递归列相对路径（不含 SKILL.md），不跟随符号链接目录，最多列 200 篇并返回总篇数；`body(text)`（L186）去掉 frontmatter。
-  - `frontmatter(content)`（L192）：只取顶层标量，支持 `>`／`|`（含 `-`/`+` 变体）折叠块续行，嵌套字段（metadata 等）不进清单；`block_scalar`（L222）按指示符选空格或换行拼接，`unquote`（L238）去成对引号。与 `rule_notes::split_frontmatter` 分开：后者逐行 trim，不认折叠块。
-  - 测试（L249 起）：折叠/字面块与嵌套字段解析、本机根覆盖同名共享技能、缺 frontmatter 回落目录名、清单渲染与 16KiB 上限提示、分册读取的越界/缺失拒绝。
-- 上下游：use `crate::data_dir_or_default`、`crate::prompts::system`；被 `prompts/system.rs`（L143 注入清单）与 `agent/tools/skill.rs`（列/读/分册）调用。
+  - 根目录 `roots()`（L91）：`{data}/skills`（本机自有）在前、`~/.agents/skills`（跨 agent 共享）在后；`discover_in`（L100）按根顺序收，同名先到先留（本机覆盖共享），末尾按名排序保证同输入同输出。
+  - `Skill{name,description,dir,scope}`（L21）；`Skill::admits`（L31）：scope 空＝对所有执行器可见（外部投放的技能不因新字段消失），`global` 同义，其余须命中本轮执行器；集合解析复用 `rule_notes::scope_set`（L131），与规则笔记同口径。`SKILL_FILE = "SKILL.md"`（L14）；`BLOCK_MAX_BYTES = 16 * 1024`（L16，清单块上限）；`MAX_READ_BYTES = 256 * 1024`（L18，单次读取上限，超限拒读不截断）；`MAX_LISTED_FILES = 200`（L19）。
+  - `preamble_block(scope)`（L43）→ `preamble_block_in(roots, scope)`（L47）：无技能返回空串；只列 `admits` 命中的条目，逐条 `- 名：描述`，超 16KiB 停止；未列出条数（scope 过滤掉的与超上限的合计）追加「另有 N 个技能未列出，rumi_skill 不带 skill 参数可列全」，全被过滤时仍留清单头与该提示。标题与口径取 `prompts::system::{SKILLS_HEADER,SKILLS_HINT}`。
+  - `discover()`（L76）/`find(name)`（L80，技能名或目录名都可命中）：均不按 scope 过滤，工具侧可列全、可读任意已发现技能；`read_file(dir, rel)`（L143）：rel 空读 SKILL.md，拒绝对路径，`canonicalize` 后核对仍在技能目录内（拒 `..` 与符号链接逃逸），超 `MAX_READ_BYTES` 报错提示改读更小分册。
+  - `files(dir)`（L171）：递归列相对路径（不含 SKILL.md），不跟随符号链接目录，最多列 200 篇并返回总篇数；`body(text)`（L208）去掉 frontmatter。
+  - `frontmatter(content)`（L214）：只取顶层标量，支持 `>`／`|`（含 `-`/`+` 变体）折叠块续行，嵌套字段（metadata 等）不进清单；`block_scalar`（L244）按指示符选空格或换行拼接，`unquote`（L260）去成对引号。与 `rule_notes::split_frontmatter` 分开：后者逐行 trim，不认折叠块。
+  - 测试（L272 起）：折叠/字面块与嵌套字段解析、本机根覆盖同名共享技能、缺 frontmatter 回落目录名、清单渲染与 16KiB 上限提示、scope 收窄与「可列全」提示且读取侧不受影响、分册读取的越界/缺失拒绝。
+- 上下游：use `crate::data_dir_or_default`、`crate::prompts::system`、`crate::agent::rule_notes::scope_set`；被 `prompts/system.rs`（L170 注入清单，scope 取 `opts.rules_scope` 非空否则执行器名）与 `agent/tools/skill.rs`（列/读/分册）调用。
 
 ### `src/agent/task_thread.rs`（492 行）
 - 读取深度：全文读取（1–492 行）

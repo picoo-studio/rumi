@@ -128,7 +128,7 @@ fn note_scope(stem: &str, fields: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 /// 逗号分隔的执行器名 → 集合，去空白、落小写、丢空项；仅空白即空集。
-fn scope_set(raw: &str) -> Vec<String> {
+pub(crate) fn scope_set(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|one| one.trim().to_ascii_lowercase())
         .filter(|one| !one.is_empty())
