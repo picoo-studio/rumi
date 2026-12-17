@@ -213,7 +213,7 @@ src/（rumi 应用）
 | `src/client/tui/term_links.rs` | 2135 | 09-tui.md §`src/client/tui/term_links.rs` | 全文读取（1–2135 行，分页读完） |
 | `src/client/tui/terminal.rs` | 234 | 09-tui.md §`src/client/tui/terminal.rs` | 全文读取（1–234 行；含 main@94d8963d 的 draw 借用修复，修复后全文重读核对）。 |
 | `src/client/tui/transcript.rs` | 2933 | 09-tui.md §`src/client/tui/transcript.rs` | 全文读取（1–2933 行，分页读完） |
-| `src/config.rs` | 431 | 01-core-and-foundation.md §`src/config.rs` | 全文读取（1–431 行，含测试） |
+| `src/config.rs` | 434 | 01-core-and-foundation.md §`src/config.rs` | 全文读取（1–434 行，含测试） |
 | `src/device_rpc.rs` | 119 | 01-core-and-foundation.md §`src/device_rpc.rs` | 全文读取（1–119 行） |
 | `src/device_state.rs` | 546 | 01-core-and-foundation.md §`src/device_state.rs` | 全文读取（1–546 行） |
 | `src/executor.rs` | 1091 | 01-core-and-foundation.md §`src/executor.rs` | 全文读取（1–1091 行） |
@@ -237,10 +237,10 @@ src/（rumi 应用）
 | `src/hub/lane_yield.rs` | 202 | 04-hub-dispatch.md §`src/hub/lane_yield.rs` | 全文读取（1–202 行）。 |
 | `src/hub/link_mcp.rs` | 245 | 05-hub-jobs-and-services.md §`src/hub/link_mcp.rs` | 全文读取（1–245 行，含 L206–245 测试）。 |
 | `src/hub/loop_intents.rs` | 458 | 05-hub-jobs-and-services.md §`src/hub/loop_intents.rs` | 全文读取（1–458 行，含 L378–458 测试）。 |
-| `src/hub/mod.rs` | 537 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（1–537 行）。 |
+| `src/hub/mod.rs` | 545 | 04-hub-dispatch.md §`src/hub/mod.rs` | 全文读取（1–545 行）。 |
 | `src/hub/outbox.rs` | 336 | 04-hub-dispatch.md §`src/hub/outbox.rs` | 全文读取（1–336 行）。 |
 | `src/hub/presence.rs` | 327 | 05-hub-jobs-and-services.md §`src/hub/presence.rs` | 全文读取（1–327 行）。 |
-| `src/hub/prune.rs` | 993 | 05-hub-jobs-and-services.md §`src/hub/prune.rs` | 全文读取（1–993 行，分两页 1–560、561–993；含 L671–993 测试）。 |
+| `src/hub/prune.rs` | 1352 | 05-hub-jobs-and-services.md §`src/hub/prune.rs` | 全文读取（1–1352 行；含 L844–1352 测试）。 |
 | `src/hub/room_result.rs` | 134 | 05-hub-jobs-and-services.md §`src/hub/room_result.rs` | 全文读取（1–134 行，含 L104–134 测试）。 |
 | `src/hub/runner_seats.rs` | 160 | 04-hub-dispatch.md §`src/hub/runner_seats.rs` | 全文读取（1–160 行）。 |
 | `src/hub/scheduler.rs` | 1772 | 04-hub-dispatch.md §`src/hub/scheduler.rs` | 全文读取（1–1772 行，分 1–475 / 476–950 / 951–1425 / 1426–1772 四段）。 |

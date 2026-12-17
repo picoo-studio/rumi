@@ -70,15 +70,15 @@
 - 关键类型/函数/常量：`fn main()`。
 - 上下游：依赖 `src/lib.rs::cli_main`。
 
-### `src/config.rs`（431 行）
-- 读取深度：全文读取（1–431 行，含测试）
+### `src/config.rs`（434 行）
+- 读取深度：全文读取（1–434 行，含测试）
 - 职责：rumi 自有配置与密钥的读取与回落：`{data}/rumi.config.json` 四节 + `{data}/rumi.key` 三密钥。三条约定：逐节独立解析（一节坏不连坐）、按需重读（不缓存，改完下轮生效）、新文件优先旧文件保留（双写提示一次）。报错只给键名与行列号，密钥值绝不外泄。
 - 关键类型/函数/常量：
   - `CONFIG_FILE: &str = "rumi.config.json"`（config.rs:L27）；`KEY_FILE: &str = "rumi.key"`（L29，建议 0600）
   - 密钥映射：`LLM_KEY=("llm","llm.key")`（L31）、`HUB_TOKEN=("hub_token","hub.token")`（L32）、`GITHUB_TOKEN=("github","llm.token")`（L33）、`KEY_SOURCES`（L34）
   - 节与旧文件回落：`PERMISSIONS=("permissions",None)`（L36）、`PREFER_HUB=("prefer_hub",Some("prefer-hub.json"))`（L37）、`NOTIFY=("notify",Some("notify.json"))`（L38）、`RUNTIME=("runtime",Some("llm.json"))`（L39）、`TOOL_ROOTS=("tool_roots",None)`（L40）、`SECTIONS`（L43，show/migrate 管的 4 节）
-  - `RUNTIME_FIELDS: [&str; 9]`（L47–57）：turn_log_active_max_bytes、turn_log_archive_max_bytes、card_goal_max_chars、rule_notes_preamble_max_chars、rule_notes_preamble_mode、rule_notes_section_lead_max_chars、rule_notes_scope、shell_timeout_secs、shell_timeout_max_secs
-  - 函数：`section(dir,(name,legacy))`（每次重读文件，整份坏也只该节回落）、`Runtime` struct（`deny_unknown_fields`，`apply` 盖到 `agent::model_gateway::ChatConfig`）、`runtime`/`runtime_with_legacy`（坏节整节回落 llm.json；`runtime_overlap` 报双写字段）、`secret`（缺失/空串/非对象一律 None 回落）、`hub_token`/`llm_key`（key_file 支持 `~/` 展开）/`github_token`、`read_legacy_key`、`describe_sources`（`rumi config show` 用）、`warn_once`（进程内同提示只出一次，写 stderr + error.log）。
+  - `RUNTIME_FIELDS: [&str; 10]`（L47–58）：turn_log_active_max_bytes、turn_log_archive_max_bytes、log_total_max_bytes、card_goal_max_chars、rule_notes_preamble_max_chars、rule_notes_preamble_mode、rule_notes_section_lead_max_chars、rule_notes_scope、shell_timeout_secs、shell_timeout_max_secs
+  - 函数：`section(dir,(name,legacy))`（每次重读文件，整份坏也只该节回落）、`Runtime` struct（`deny_unknown_fields`，`apply` 盖到 `agent::model_gateway::ChatConfig`；`log_total_max_bytes` 例外，由 `hub::prune::log_total_cap` 直接读本节并回落 `llm.json` 同名字段，不进 ChatConfig）、`runtime`/`runtime_with_legacy`（坏节整节回落 llm.json；`runtime_overlap` 报双写字段）、`secret`（缺失/空串/非对象一律 None 回落）、`hub_token`/`llm_key`（key_file 支持 `~/` 展开）/`github_token`、`read_legacy_key`、`describe_sources`（`rumi config show` 用）、`warn_once`（进程内同提示只出一次，写 stderr + error.log）。
   - 优先级实测：新文件节 > 旧文件（prefer-hub.json / notify.json / llm.json）> 内建默认；密钥 `rumi.key` > 旧密钥文件（hub.token / llm.key / llm.token）。`mcp.json`、`linked-devices.json`、`mcp-configs.json`、`hub.token` 明确不并入。
 - 上下游：依赖 serde_json、`crate::log_err_here`、`crate::agent::model_gateway::ChatConfig`；被 `src/cli/config.rs`（show/migrate）、hub/agent/notify/客户端配置读取方使用。
 

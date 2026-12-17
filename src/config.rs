@@ -44,9 +44,10 @@ pub(crate) const SECTIONS: [(&str, Option<&str>); 4] = [PERMISSIONS, PREFER_HUB,
 
 /// `runtime` 节能写的字段名。`llm.json` 里同名字段仍然认（旧文件回落），
 /// 但两边都写时以本文件为准。迁移与重叠判断都按这张表走。
-pub(crate) const RUNTIME_FIELDS: [&str; 9] = [
+pub(crate) const RUNTIME_FIELDS: [&str; 10] = [
     "turn_log_active_max_bytes",
     "turn_log_archive_max_bytes",
+    "log_total_max_bytes",
     "card_goal_max_chars",
     "rule_notes_preamble_max_chars",
     "rule_notes_preamble_mode",
@@ -149,6 +150,8 @@ pub(crate) fn section(dir: &Path, (name, legacy): (&str, Option<&str>)) -> Optio
 pub(crate) struct Runtime {
     pub turn_log_active_max_bytes: Option<u64>,
     pub turn_log_archive_max_bytes: Option<u64>,
+    /// `log/` 目录总量上限（字节）。Hub 清理直接读本节（`hub::prune`），不进 ChatConfig。
+    pub log_total_max_bytes: Option<u64>,
     pub card_goal_max_chars: Option<u64>,
     pub rule_notes_preamble_max_chars: Option<u64>,
     pub rule_notes_preamble_mode: Option<String>,

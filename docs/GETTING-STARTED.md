@@ -440,6 +440,7 @@ rumi notify status                                 # 看最近投递结果
 | `card_goal_max_chars` | 4000（`0` ＝ 关掉检查） | 建卡目标字数提醒线 |
 | `turn_log_active_max_bytes` | 50 MiB | 单轮日志活动目录上限，超了自动压缩轮转 |
 | `turn_log_archive_max_bytes` | 200 MiB（`:141`） | 归档上限，超了删最旧 |
+| `log_total_max_bytes` | 200 MiB（`src/hub/prune.rs:15`） | `log/` 目录总量上限，超了按类回收最旧可删数据（见[清理安全性](MAINTENANCE.md#一目录语义与清理安全性)）；`0` 视为无效回落缺省 |
 | `rule_notes_preamble_max_chars` | 5600 | 仅限制大纲、摘要；设为 `0` 则关闭所有模式的注入 |
 | `rule_notes_preamble_mode` | `full` | 正文完整注入，不含 frontmatter；也可显式选 `outline` 或 `summary` |
 | `rule_notes_section_lead_max_chars` | 0 ＝ 只留标题名 | 仅用于 `outline` |
@@ -447,19 +448,19 @@ rumi notify status                                 # 看最近投递结果
 | `shell_timeout_secs` | 60（`src/agent/shell_timeout.rs:9`） | shell 工具默认超时 |
 | `shell_timeout_max_secs` | 600（`:10`） | shell 工具超时上限 |
 
-来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`。
+来源：`src/config.rs`、`src/agent/model_gateway.rs`、`src/agent/shell_timeout.rs`、`src/hub/prune.rs`。
 
 `R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名前缀），用 `scope: global` 标记所有执行器共用的规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
 
 **`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs:131-136`）。
 
-磁盘吃紧时先改这两个：
+磁盘吃紧时先改这几个：
 
 ```json
-"runtime": { "turn_log_active_max_bytes": 20971520, "turn_log_archive_max_bytes": 104857600 }
+"runtime": { "turn_log_active_max_bytes": 20971520, "turn_log_archive_max_bytes": 104857600, "log_total_max_bytes": 209715200 }
 ```
 
-（20 MiB / 100 MiB。）
+（20 MiB / 100 MiB / 200 MiB。）
 
 ### 3.8 四个「不并进来」的独立文件
 
@@ -723,7 +724,7 @@ Rumi agent 没找到回合后端：若没有 `llm.json`，确认 `RUMI_LLM_BIN` 
 
 ### Q8 磁盘一直涨
 
-先看 `docs/MAINTENANCE.md` 的清理安全性表。两个可调上限在 `runtime` 节：`turn_log_active_max_bytes`、`turn_log_archive_max_bytes`。`log/out`、`log/plan`、`log/index`、`log/cron`、`log/archive` 属**无上限增长**，要靠人看。
+先看 `docs/MAINTENANCE.md` 的清理安全性表。`runtime` 节的 `log_total_max_bytes`（缺省 200 MiB）管 `log/` 总量：Hub 启动与每日清理时超限就按类回收最旧的可删数据（`log/out` → `log/t-archive` → `log/archive` → 一天前的 `log/t` 整轮 → `log/plan`，仍超再截尾 `log/index`）；任务、聊天、队列等需保留数据不回收。轮次级上限 `turn_log_active_max_bytes`、`turn_log_archive_max_bytes` 仍独立生效。`log/cron` 随定时任务数增长，要靠人看。
 
 ### Q9 `rumi.key` 里的 `github` 改完要不要重启
 

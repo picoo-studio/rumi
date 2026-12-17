@@ -3,8 +3,8 @@
 本册覆盖 Hub 派发与调度全部 13 个文件：消息路由 dispatch*、队列调度 scheduler、执行位/让位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
 本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、lane 让位交接卡（lane_yield）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、会话命令退役（session_route）与纯工具函数（util）。所有文件均以 view 分页真实读到 EOF，行数与任务清单一致（wc -l 实测合计 7512 行）。
 
-### `src/hub/mod.rs`（537 行）
-- 读取深度：全文读取（1–537 行）。
+### `src/hub/mod.rs`（545 行）
+- 读取深度：全文读取（1–545 行）。
 - 职责：Hub 会话事件循环与生命周期：绑定 TCP、逐连接读帧派发、维护全部共享状态 `Inner`（clients/seats/jobs/room/dms 等）、启动 cron tick 与保活、装载队列与账本恢复、向本进程工具（device_rpc / task / note / cron）安装 `install_hub_dispatch` 直投闭包。是 `hub` 模块的根，所有子模块经 `use ...::*` 共享 `Inner`。
 - 关键类型/函数/常量：
   - 常量：`TASK_FROM: &str = "[rumi task state]"`（L33）；`HISTORY: usize = 80`（L35）；`PROG_KEEP: usize = 4`（L36）；`OUT_SOFT: usize = 48`（L37）；`WRITE_TRIES: u32 = 3`（L38）；`SESSION_KEEPALIVE = Duration::from_secs(10)`（L41，注释说明旧 30s 静默会被中间设备断链）。
@@ -13,9 +13,9 @@
   - `Hub`（L109）+ `shutdown`（L117，先 clear 四个工具直投再 abort）+ `spawn_http`（L128，port=0 不启动；无白名单只绑 127.0.0.1）。
   - MCP 配置持久化：`load_mcp_configs`（L150，单条 raw ≤ 1 MiB，L161）、`save_mcp_configs`（L166，tmp+rename，unix 权限 0o600，L178）。
   - `spawn_session_keepalive`（L187）：每 10s 向所有 client 发 DevicePing。
-  - `start_hub`（L207）：history 装载→executor::sync_duties→scheduler::load_queue→事件目录迁移→ledger::enable_with_history→retire_offline_confirmations / settle_answered_confirmations / reconcile_running_task_liveness / run_data_prune→cron tick→本机 device_state 每 30s 刷新（L306）→主 select 循环（shutdown/local_job/task_notice/accept）→阻塞线程做 `jobs::project_paused_task_jobs`→安装四个工具直投闭包（各带 2s try_lock 截止 + 2ms 重试，L361–415）。
-  - `handle`（L427）：单连接循环，读帧→join/on_client，坏帧 `skippable_frame` 丢掉不断线，写端死亡经 watch 通知，退出时 leave。
-  - 尾部子模块声明（L497–537）：clear/cron/devices/dispatch/external_executor/execution_report/editors/history/jobs/loop_intents/join/lane_yield/link_mcp/outbox/presence/prune/room_result/scheduler/session_route/task_pool/types/util。
+  - `start_hub`（L207）：history 装载→executor::sync_duties→scheduler::load_queue→事件目录迁移→ledger::enable_with_history→retire_offline_confirmations / settle_answered_confirmations / reconcile_running_task_liveness / run_data_prune→`prune::enforce_log_total_cap` 启动即总量回收（L290，不等每日清理）→cron tick→本机 device_state 每 30s 刷新（L311）→主 select 循环（shutdown/local_job/task_notice/accept）→阻塞线程做 `jobs::project_paused_task_jobs`→安装四个工具直投闭包（各带 2s try_lock 截止 + 2ms 重试，L365–425）。
+  - `handle`（L435）：单连接循环，读帧→join/on_client，坏帧 `skippable_frame` 丢掉不断线，写端死亡经 watch 通知，退出时 leave。
+  - 尾部子模块声明（L517–545）：clear/cron/devices/dispatch/external_executor/execution_report/editors/history/jobs/loop_intents/join/lane_yield/link_mcp/outbox/presence/prune/room_result/scheduler/session_route/task_pool/types/util。
 - 上下游：依赖 `rumi_core::protocol`/`wire`/`tcp`、tokio、bytes、serde，crate 内 `ledger`、`executor`、`notify`、`device_rpc`、`device_state`、`agent::{archive,llm,rig_rmcp,tools}`、`client::{http,device}`。被 `cli`（启动 Hub）与各 hub 子模块（共享 `Inner`、常量）使用；`pub(crate) use session_route::{retired_command, RETIRED_COMMAND}` 对外转发。
 
 ### `src/hub/dispatch.rs`（2448 行）

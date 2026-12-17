@@ -286,6 +286,14 @@ pub async fn start_hub(
         state.settle_answered_confirmations();
         state.reconcile_running_task_liveness(None, now_ms());
         state.run_data_prune(now_ms() as i64);
+        // 总量上限不等每日清理：启动即回收，超上限的存量目录立刻回落。
+        let cap_reclaimed = prune::enforce_log_total_cap(&state.data, now_ms());
+        if cap_reclaimed > 0 {
+            let _ = crate::log_err(
+                &state.data,
+                &format!("日志总量上限回收：{cap_reclaimed} 个文件"),
+            );
+        }
     }
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
