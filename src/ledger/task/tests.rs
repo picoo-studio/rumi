@@ -1022,6 +1022,66 @@ mod verification_repair_loop_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 补验轮的新回执仍由 Hub 自动核对：核对通过就结案，不再永久停在补验等待。
+    #[test]
+    fn repair_round_rechecks_the_fresh_delivery() {
+        let dir = scratch("recheck");
+        let id = "1a25repair-recheck";
+        let mut card = base_card(id);
+        card.acceptance = vec!["执行器回执中包含字符串「OK」".into()];
+        card.begin_dispatch("d-recheck".into());
+        save(&dir, &card).expect("写卡");
+
+        let returned = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: "d-recheck",
+                phase: "done",
+                kind: "managed_task",
+                result: "本轮完成",
+                ts: 1,
+                ..JobEvent::default()
+            },
+        )
+        .expect("首轮 done");
+        assert_eq!(returned.status, TaskStatus::Paused);
+        assert!(returned.verification_repair_attempted);
+
+        super::link(&dir, "job2", id);
+        on_job(
+            &dir,
+            &JobEvent {
+                id: "job2",
+                parent: id,
+                dispatch_id: "d-recheck",
+                phase: "inflight",
+                kind: "managed_task",
+                ts: 2,
+                ..JobEvent::default()
+            },
+        )
+        .expect("补验轮开工");
+        let closed = on_job(
+            &dir,
+            &JobEvent {
+                id: "job2",
+                parent: id,
+                dispatch_id: "d-recheck",
+                phase: "done",
+                kind: "managed_task",
+                result: "OK 已落地",
+                ts: 3,
+                ..JobEvent::default()
+            },
+        )
+        .expect("补验轮 done");
+        assert_eq!(closed.status, TaskStatus::Done, "新回执核对通过就该结案");
+        assert_eq!(closed.acceptance_result[0].result, "pass");
+        assert!(!closed.needs_orchestrator);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn start_keeps_results_in_repair_round() {
         let dir = scratch("escalate");
@@ -1172,16 +1232,18 @@ mod delivery_closure_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回执为空的派单卡也能由提出人拍板结案：人工出口不再被回执前置卡死。
     #[test]
-    fn closure_requires_a_current_delivery() {
+    fn owner_closes_without_a_current_delivery() {
         let dir = scratch("no-delivery");
         let id = "1a27a30c38e-201";
         let mut card = delivered_card(id, vec!["甲项".into()]);
         card.delivery_result.clear();
         save(&dir, &card).unwrap();
-        assert!(confirm_owner_closure(&dir, id, "owner")
-            .unwrap_err()
-            .contains("有效回执"));
+        let closed = confirm_owner_closure(&dir, id, "owner").expect("无回执也该能人工结案");
+        assert_eq!(closed.status, TaskStatus::Done);
+        assert!(closed.owner_closed);
+        assert!(completion_error(&closed).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1359,9 +1421,9 @@ mod single_completion_criterion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 收敛到 completion_evidence 后，「未约定依据」检查仍在（非 Done 卡）。
+    /// 未约定依据只提示不关门：约定项齐了就能结案，多出来的项在读侧点名。
     #[test]
-    fn undeclared_result_still_rejected_for_open_card() {
+    fn undeclared_result_does_not_block_open_card() {
         let dir = scratch("undeclared");
         let id = "1a280ad6e0a-r6";
         let mut card = done_delivered_card(id, vec!["甲项".into()]);
@@ -1369,7 +1431,8 @@ mod single_completion_criterion_tests {
         card.acceptance_result = vec![pass("甲项"), pass("丙项")];
         save(&dir, &card).unwrap();
         let loaded = load(&dir, id).unwrap();
-        assert!(completion_error(&loaded).unwrap().contains("未约定依据"));
+        assert!(completion_error(&loaded).is_none());
+        assert_eq!(loaded.delivery_state()["undeclared_results"][0], "丙项");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -454,7 +454,7 @@ pub struct TaskRecord {
     /// [`crate::ledger::task::projection`] 在投影视图上置位，使派生显示归入 blocked。
     #[serde(skip)]
     pub(crate) dependency_blocked: bool,
-    /// 提出人人工确认结案：交付已收到，验收由人工拍板，不再卡在逐项证据门禁。
+    /// 提出人人工确认结案：由人工拍板，不再卡在逐项证据或当前回执门禁。
     #[serde(default)]
     pub owner_closed: bool,
     pub refs: Vec<String>,
@@ -646,6 +646,18 @@ impl TaskRecord {
                 .any(|check| !normalize_check(check).is_empty())
                 && verdict.complete,
             "gate_released": self.status == TaskStatus::Done && verdict.complete,
+            // 未约定依据只提示不关门：点名回报里多出来的项，供提出人核对或补写验收项。
+            "undeclared_results": self
+                .acceptance_result
+                .iter()
+                .filter(|result| {
+                    !self
+                        .acceptance
+                        .iter()
+                        .any(|check| normalize_check(check) == normalize_check(&result.text))
+                })
+                .map(|result| result.text.clone())
+                .collect::<Vec<_>>(),
         })
     }
 

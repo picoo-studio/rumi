@@ -459,20 +459,22 @@ pub(crate) fn on_job_with_acceptance(
                 rec.delivery_job = ev.id.to_string();
                 rec.delivery_dispatch_id = ev.dispatch_id.to_string();
             }
+            // 补验轮里卡还挂在 paused/blocked（旧回执待补验），但新执行已经在跑：
+            // 这一轮的终态回执同样要自动核对，否则补验永远等不到 Hub 核对。
             if ev.phase == "done"
                 && matches!(ev.kind, "task" | "managed_task")
-                && rec.status == TaskStatus::Running
+                && matches!(rec.status, TaskStatus::Running | TaskStatus::Paused)
             {
                 if let Some(results) = literal_delivery_results(&rec, ev) {
                     auto_verified = results.len();
                     rec.acceptance_result = results;
                 }
-                if !keep_verification_repair_context(&rec) {
-                    let mut results = std::mem::take(&mut rec.acceptance_result);
-                    auto_verified += fill_delivery_checks(&rec, &mut results).len();
-                    fill_readonly_checks(data, &rec, &mut results);
-                    rec.acceptance_result = results;
-                }
+                // 补验轮也照跑自动核对：一旦退回补验就永久停掉 Hub 核对，卡只能等
+                // 人工逐条 verify，这是「任务永远关不掉」的主因。
+                let mut results = std::mem::take(&mut rec.acceptance_result);
+                auto_verified += fill_delivery_checks(&rec, &mut results).len();
+                fill_readonly_checks(data, &rec, &mut results);
+                rec.acceptance_result = results;
             }
         }
         rec.pending.clear();

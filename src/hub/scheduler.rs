@@ -1016,7 +1016,7 @@ impl Inner {
         })
     }
 
-    /// 提出人人工确认结案（/close）：交付已收到即可收口，绕过逐项证据门禁。
+    /// 提出人人工确认结案（/close）：由人拍板即收口，绕过逐项证据与回执门禁。
     pub(super) fn close_task_by_owner(
         &mut self,
         who: &str,

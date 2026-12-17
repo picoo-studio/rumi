@@ -49,7 +49,6 @@ pub(super) fn literal_delivery_results(
     if rec.acceptance.is_empty()
         || !rec.acceptance_result.is_empty()
         || rec.acceptance_outdated()
-        || keep_verification_repair_context(rec)
         || ev.result.trim().is_empty()
         || if strict {
             !rec.has_current_delivery()
@@ -239,8 +238,8 @@ pub(crate) fn completion_gate_error(rec: &TaskRecord) -> Option<&'static str> {
     if !rec.pending.is_empty() || ledger::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
-    // 提出人人工确认结案：交付已收到即可收口，不再要求逐项证据或补验。
-    if rec.owner_closed && (rec.dispatch_id.is_empty() || rec.has_current_delivery()) {
+    // 提出人人工确认结案即收口：由人拍板，不再要求逐项证据、补验或当前回执。
+    if rec.owner_closed {
         return None;
     }
     if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
@@ -399,12 +398,8 @@ pub(super) fn acceptance_error(
             return Some(error);
         }
     }
-    if results
-        .iter()
-        .any(|result| !checks.contains(&normalize_check(&result.text)))
-    {
-        return Some("验收回报包含未约定依据，不能标记完成");
-    }
+    // 未约定依据只提示、不关门：回报多写一条不该让整张卡永远结不了案。
+    // 多出来的项留在 acceptance_result 里，读侧由 delivery_state 点名。
     None
 }
 
@@ -1103,7 +1098,7 @@ fn apply_receipt_verification(
     receipt: Option<&rumi_core::protocol::TaskReceiptRef>,
     hub_rechecker: Option<&str>,
 ) -> Result<TaskRecord, String> {
-    // 提出人提交空结论＝人工确认结案：交付已收到即可收口，不要求逐项证据。
+    // 提出人提交空结论＝人工确认结案：由人拍板即收口，不要求逐项证据或当前回执。
     if updates.is_empty() {
         if let Some(who) = hub_rechecker {
             return confirm_owner_closure(data, &rec.id, who);
@@ -1112,7 +1107,7 @@ fn apply_receipt_verification(
     }
     let current = rec.receipt_ref().ok_or_else(|| {
         format!(
-            "缺少当前派单批次的有效回执，不能验收；待核验原文：{}",
+            "缺少当前派单批次的有效回执，不能验收；待核验原文：{}\n可由提出人确认结案（verify 提交空结论）",
             rec.acceptance.join("；")
         )
     })?;
@@ -1157,8 +1152,8 @@ fn apply_receipt_verification(
     save_verification(data, rec, results, None)
 }
 
-/// 提出人人工确认结案：交付已收到即可收口。用于验收写不进、无人能独立复核，
-/// 或派单本就没有验收项的卡——不再退回暂停/阻塞，由人拍板。
+/// 提出人人工确认结案：由人拍板即收口。用于验收写不进、无人能独立复核、
+/// 回执为空，或派单本就没有验收项的卡——不再退回暂停/阻塞，也不要求当前回执。
 pub(crate) fn confirm_owner_closure(
     data: &Path,
     task_id: &str,
@@ -1171,16 +1166,13 @@ pub(crate) fn confirm_owner_closure(
     if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
         return Err("当前任务仍在排队或执行；请等本轮回执后再结案".into());
     }
-    if !rec.dispatch_id.is_empty() && !rec.has_current_delivery() {
-        return Err("缺少当前派单批次的有效回执，不能确认结案".into());
-    }
     rec.owner_closed = true;
     rec.acceptance_stale = false;
     reset_verification_repair(&mut rec);
     rec.pending.clear();
     rec.status = TaskStatus::Done;
     rec.cursor = 0;
-    let note = format!("提出人 {who} 确认结案：交付已收到，验收由人工确认。");
+    let note = format!("提出人 {who} 确认结案：由人工拍板，不要求逐项证据。");
     rec.result = ledger::task_fold::with_note(&rec.result, &note);
     rec.updated_ms = rumi_core::protocol::now_ms();
     save(data, &rec).map_err(|error| format!("结案保存失败：{error}"))?;
