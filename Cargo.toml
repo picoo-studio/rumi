@@ -64,3 +64,20 @@ panic = "abort"
 [profile.release.package.rumi]
 codegen-units = 16
 incremental = true
+
+# 依赖的完整调试信息占 target/debug 的大头（数十 GB），拖慢编译与链接。
+# 依赖关掉 debuginfo，工作区保留行表（backtrace 仍有函数名与行号）。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.rumi]
+debug = "line-tables-only"
+
+[profile.dev.package.rumi-core]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = false

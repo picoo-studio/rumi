@@ -27,10 +27,13 @@
 | `notes/` | `src/agent/tools/note.rs:43` | 按笔记数量增长 | 需保留（笔记与长期规则唯一真相） |
 | `rumi.key`、`rumi.config.json`、`hub.token`、`llm.key`、`secrets/` | 口令密钥与合并配置 | 不增长 | 需保留（删了要重配） |
 | `runtime/*.json` | 心跳 | 按进程存活清理 | 交给清理器 |
+| `runtime/cargo-target/<hash>/` | `src/repo_policy.rs`（任务 worktree 共享编译目录，按主仓 git common dir 哈希） | cargo 只增不删；**有自动清理**：每次 update 编译前 `prune_build_caches` 删除 7 天未写入的 `deps/build/.fingerprint/incremental` 产物条目 | 可删（纯编译缓存，cargo 按需重建） |
 | `log/backups/` | 配置迁移与损坏历史的恢复副本 | 按来源与批次写入，当前不自动删除 | 核对恢复需求后手动清理 |
 | `backup/`、`notes.bak.*` 等旧副本 | 历史备份或人工快照 | 不归当前备份写入或清理机制管理 | 先确认来源，不按文件名批量清理 |
 
 **维护边界**：诊断文件按各自的轮转规则处理；任务、队列、聊天回放等持久数据不能按日志目录整体清理。恢复副本与人工快照按各自来源核对后再处理。
+
+编译缓存分两处：主仓 `target/` 与 `runtime/cargo-target/<hash>/`（任务 worktree 共享）。dev profile 对依赖关闭 debuginfo、工作区保留行表（见 `Cargo.toml`），产物体积与编译耗时显著下降；release 配置不变。update 编译前自动清理两处缓存中 7 天未写入的产物条目（`repo_policy::prune_build_caches`），缺失产物由 cargo 按需重建，无需手工维护；旧布局的裸 `runtime/cargo-target/debug/` 已废弃，可直接删除。
 
 Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的提示字节数；`input_tokens` 和 `cache_read_tokens` 来自后端用量事件，未报告时为 `null`。新日志不再写入按正文估算的 `prompt_tokens` 和 `prompt_token_sections`，旧日志不改写。
 

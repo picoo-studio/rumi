@@ -268,6 +268,14 @@ fn build_and_install(
     if status.dirty {
         return Err("工作区不干净，跳过更新".into());
     }
+    // cargo 只增不删：编译前先清过期产物，避免 deps/incremental 无限膨胀拖慢构建。
+    let freed = crate::repo_policy::prune_build_caches(repo);
+    if options.progress && freed > 0 {
+        eprintln!(
+            "已清理过期编译产物 {:.1} GiB",
+            freed as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     // fetch 走网络（约数秒），与当前 HEAD 的预编译并行，把网络等待藏进编译里；
     // 预编译同时预热增量缓存，快进后只需增量重编改动部分。
     progress.stage(1, "拉取主线（与预编译并行）");
