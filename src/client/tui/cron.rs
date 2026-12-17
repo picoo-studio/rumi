@@ -162,17 +162,21 @@ fn status_text(c: &CronItem) -> String {
     }
 }
 
-/// 启用但最近一次运行失败或仍有连续失败：必须显示为有问题并带原因，不许绿色。
+/// 启用但最近一次运行失败／受阻，或仍有连续未推进：必须显示为有问题并带原因，不许绿色。
 fn problem_reason(c: &CronItem) -> Option<String> {
-    let reason = if let Some(run) = c.runs.last().filter(|r| r.status == "failed") {
+    let reason = if let Some(run) = c
+        .runs
+        .last()
+        .filter(|r| matches!(r.status.as_str(), "failed" | "blocked"))
+    {
         let reason = crate::first_line(&run.reason).to_string();
         if reason.is_empty() {
-            "最近一次运行失败".to_string()
+            "最近一次运行未推进".to_string()
         } else {
             reason
         }
     } else if c.fail_streak > 0 {
-        format!("连续失败 {} 次", c.fail_streak)
+        format!("连续 {} 轮未推进", c.fail_streak)
     } else {
         return None;
     };
@@ -501,7 +505,7 @@ pub(super) fn draw_detail(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     if c.fail_streak > 0 {
         out.push(Line::from(Span::styled(
-            format!("连续失败：{}", c.fail_streak),
+            format!("连续未推进：{}", c.fail_streak),
             Style::default().fg(ui.palette.err),
         )));
     }

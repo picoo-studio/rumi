@@ -546,17 +546,17 @@ impl Loaded {
                 continue;
             }
             let mut tool = tool.clone();
-            if lane == Lane::Session || ToolName::new(tool.name().to_string()).is_err() {
-                let name = unique_name(
-                    used_names,
-                    sanitize_name(server, mcp_name, false),
-                    |candidate| ToolName::new(candidate.to_string()).is_ok(),
-                );
-                if let Ok(valid) = ToolName::new(name.clone()) {
-                    tool = tool.with_name(valid);
-                } else {
-                    continue;
-                }
+            // 两条 lane 同一套名字：会话里写的 `mcp_<服务器>_<工具>` 在任务／cron lane 同样成立，
+            // 不再出现「会话有 mcp_aide_send、cron 只有 send」这种同能力两个名字。
+            let name = unique_name(
+                used_names,
+                sanitize_name(server, mcp_name, false),
+                |candidate| ToolName::new(candidate.to_string()).is_ok(),
+            );
+            if let Ok(valid) = ToolName::new(name.clone()) {
+                tool = tool.with_name(valid);
+            } else {
+                continue;
             }
             let dynamic = match DynamicTool::try_from(tool) {
                 Ok(tool) => tool,
@@ -1042,7 +1042,29 @@ mod tests {
             &cached.tools,
         );
         assert_eq!(restricted.tools.len(), 1);
-        assert_eq!(restricted.tools[0].name().as_str(), "allowed");
+        assert_eq!(restricted.tools[0].name().as_str(), "mcp_test_allowed");
+        // 同一个工具在会话 lane 与任务／cron lane 必须是同一个名字。
+        let mut session_side = Loaded::default();
+        session_side.admit(
+            "test",
+            &cfg,
+            &policy,
+            Lane::Session,
+            &mut HashSet::new(),
+            &cached.tools,
+        );
+        assert_eq!(
+            session_side
+                .tools
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect::<Vec<_>>(),
+            restricted
+                .tools
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect::<Vec<_>>()
+        );
 
         let mentions = select_mention_tools("test", &cfg, &policy, Arc::clone(&cached));
         assert_eq!(

@@ -151,6 +151,12 @@ impl RunStatus {
             Self::Ok | Self::Checked | Self::NoChange | Self::Progress | Self::Blocked
         )
     }
+
+    /// 本轮没把事做成：失败，或执行器报受阻。受阻仍算一次观察（输入基线照更），
+    /// 但要计入连续失败，否则结构性跑不通的 cron 会每轮受阻、永不自动暂停也不通知。
+    pub fn stalled(self) -> bool {
+        matches!(self, Self::Failed | Self::Blocked)
+    }
 }
 
 /// Explicit local inputs; outputs are never wake-up signals.
@@ -305,15 +311,16 @@ impl CronDef {
     /// 记一次运行：更新同 run_id 的摘要或追加，只留最近 RECENT_RUNS 条；按终态维护连续失败与自动暂停。
     pub fn record(&mut self, run: CronRun) {
         match run.status {
-            status if status.observed() => self.fail_streak = 0,
-            RunStatus::Failed => {
+            status if status.stalled() => {
                 self.fail_streak += 1;
                 let n = self.on_fail.pause_after;
                 if n > 0 && self.fail_streak >= n && self.enabled {
                     self.enabled = false;
-                    self.paused_reason = format!("连续失败 {} 次，已自动暂停", self.fail_streak);
+                    self.paused_reason =
+                        format!("连续 {} 轮未推进（失败或受阻），已自动暂停", self.fail_streak);
                 }
             }
+            status if status.observed() => self.fail_streak = 0,
             _ => {}
         }
         if let Some(old) = self.runs.iter_mut().find(|r| r.run_id == run.run_id) {
@@ -436,4 +443,37 @@ pub fn read_runs(log: &Path, cron_id: &str) -> std::io::Result<Vec<CronRun>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(run_id: &str, status: RunStatus) -> CronRun {
+        CronRun {
+            run_id: run_id.to_string(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn blocked_rounds_count_toward_auto_pause_and_progress_resets() {
+        let mut def = CronDef::default();
+        def.record(run("b0", RunStatus::Blocked));
+        def.record(run("b1", RunStatus::Blocked));
+        assert_eq!(def.fail_streak, 2);
+        assert!(def.enabled, "未到 pause_after 不暂停");
+        def.record(run("b2", RunStatus::Blocked));
+        assert!(!def.enabled, "连续受阻到 pause_after 必须自动暂停");
+        assert!(def.paused_reason.contains('3'), "{}", def.paused_reason);
+        // 受阻仍是一次观察：输入基线口径不变，只是不再清零连续未推进。
+        assert!(RunStatus::Blocked.observed());
+
+        let mut other = CronDef::default();
+        other.record(run("b0", RunStatus::Blocked));
+        other.record(run("p0", RunStatus::Progress));
+        assert_eq!(other.fail_streak, 0);
+        assert!(other.enabled);
+    }
 }

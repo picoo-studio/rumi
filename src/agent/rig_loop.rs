@@ -557,17 +557,21 @@ impl ToolFace {
         allow_local: impl FnOnce(&str) -> bool,
     ) -> ToolCorrection {
         use crate::prompts::runtime::{
-            denied_tool_feedback, missing_tool_feedback, tool_activated_feedback,
-            unavailable_tool_feedback,
+            denied_tool_feedback, missing_tool_feedback, renamed_tool_feedback,
+            tool_activated_feedback, unavailable_tool_feedback,
         };
 
-        if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
-            if !self.active.contains(name) {
-                self.active.insert(name.to_owned());
+        if let Some(canonical) = self.canonical_mcp_name(name) {
+            if !self.active.contains(&canonical) {
+                self.active.insert(canonical.clone());
                 self.prepared = None;
-                return ToolCorrection::Activated(tool_activated_feedback(name));
+                return ToolCorrection::Activated(tool_activated_feedback(&canonical));
             }
-            return ToolCorrection::Feedback(unavailable_tool_feedback(name));
+            if canonical != name {
+                // 名字写旧了但工具就在手边：告诉规范名让它重发，不说「不可用」。
+                return ToolCorrection::Feedback(renamed_tool_feedback(name, &canonical));
+            }
+            return ToolCorrection::Feedback(unavailable_tool_feedback(&canonical));
         }
         let feedback = if !crate::agent::tools::tool_exists_in_system(name) {
             missing_tool_feedback(name)
@@ -577,6 +581,25 @@ impl ToolFace {
             unavailable_tool_feedback(name)
         };
         ToolCorrection::Feedback(feedback)
+    }
+
+    /// 调用名 → 已装载的 MCP 工具名。先精确匹配；旧卡／旧提示词里的裸工具名
+    /// （`send` 而不是 `mcp_aide_send`）只在唯一命中时认，且不与本机工具抢名字。
+    fn canonical_mcp_name(&self, name: &str) -> Option<String> {
+        if self.mcp.iter().any(|tool| tool.name().as_str() == name) {
+            return Some(name.to_owned());
+        }
+        if crate::agent::tools::tool_exists_in_system(name) {
+            return None;
+        }
+        let suffix = format!("_{name}");
+        let mut hits = self
+            .mcp
+            .iter()
+            .map(|tool| tool.name().as_str())
+            .filter(|candidate| candidate.ends_with(&suffix));
+        let first = hits.next()?;
+        hits.next().is_none().then(|| first.to_owned())
     }
 }
 
@@ -735,6 +758,50 @@ mod tests {
         let (retry_tools, retry) = face.prepare().unwrap();
         assert_eq!(compose_tools_blob(&retry_tools).unwrap(), encoded);
         assert!(!retry.deferred_block.contains("fixture_mcp_0"));
+    }
+
+    #[test]
+    fn bare_mcp_tool_name_resolves_to_the_qualified_tool_only_when_unique() {
+        let fixture = |name: &str| {
+            DynamicTool::new(
+                ToolName::new(name.to_string()).unwrap(),
+                "fixture",
+                json!({"type":"object"}),
+                |_| Box::pin(async { unreachable!() }),
+            )
+        };
+        // cron／任务 lane 工具多时全部折叠：旧卡里的裸名 `send` 要能装载并按规范名重发。
+        let mut deferred: Vec<_> = (0..DEFER_MCP_TOOLS_MIN)
+            .map(|index| fixture(&format!("mcp_pad_tool{index}")))
+            .collect();
+        deferred.push(fixture("mcp_aide_send"));
+        let mut face = ToolFace::new(Vec::new(), deferred, Lane::Task);
+        assert!(face.prepare().unwrap().0.is_empty());
+        assert!(matches!(
+            face.correct_unknown("send", |_| panic!("MCP policy already checked")),
+            ToolCorrection::Activated(text)
+                if text == crate::prompts::runtime::tool_activated_feedback("mcp_aide_send")
+        ));
+        let (tools, _) = face.prepare().unwrap();
+        assert_eq!(tools[0].name().as_str(), "mcp_aide_send");
+        // 已装载后再用裸名：给规范名，不误报「不可用」。
+        assert!(matches!(
+            face.correct_unknown("send", |_| panic!("MCP policy already checked")),
+            ToolCorrection::Feedback(text)
+                if text == crate::prompts::runtime::renamed_tool_feedback("send", "mcp_aide_send")
+        ));
+
+        // 两个服务器都有同名工具时不猜，仍按缺失反馈。
+        let mut ambiguous = ToolFace::new(
+            Vec::new(),
+            vec![fixture("mcp_aide_send"), fixture("mcp_other_send")],
+            Lane::Task,
+        );
+        assert!(matches!(
+            ambiguous.correct_unknown("send", |_| panic!("no policy for missing tools")),
+            ToolCorrection::Feedback(text)
+                if text == crate::prompts::runtime::missing_tool_feedback("send")
+        ));
     }
 
     #[tokio::test]

@@ -168,8 +168,8 @@
 
 ### `src/prompts/runtime.rs`（66 行）
 - 读取深度：全文读取（1–66 行）
-- 职责：运行期会话反馈的固定文案：会话进展播报口径、MCP 链接读取提示、任务结果历史行、让位写拒、追问包装，以及按需工具装载/拒绝/缺失/不可用四类工具反馈。全部属内核策略层。
-- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L7）；`task_result_history_line`（L16，标题截 40、首行截 80）；`write_denial`（L29）：「写入权已转任务 X（这一轮让位后只读）」；`followup_message_text`（L33）；`tool_activated_feedback`（L40）/`deferred_tools_block`（L44，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L54）/`missing_tool_feedback`（L60）/`unavailable_tool_feedback`（L64）。
+- 职责：运行期会话反馈的固定文案：会话进展播报口径、MCP 链接读取提示、任务结果历史行、让位写拒、追问包装，以及按需工具装载/旧名纠正/拒绝/缺失/不可用五类工具反馈。全部属内核策略层。
+- 关键类型/函数/常量：`IMAGE_ONLY_REQUEST = "请识别图片内容"`（L1）；`SESSION_PROGRESS`（L3）：只在有新证据/实质阻塞/重要变化时说一句，不播报每个工具、不暴露内部推理；`link_mcp_hint`（L7）；`task_result_history_line`（L16，标题截 40、首行截 80）；`write_denial`（L29）：「写入权已转任务 X（这一轮让位后只读）」；`followup_message_text`（L33）；`tool_activated_feedback`（L40）/`renamed_tool_feedback`（L45，调用名是旧名／裸名但工具在，给规范名让模型重发）/`deferred_tools_block`（L49，按需工具只列名字 schema 未展开，直接按名调用自动装载重试）/`denied_tool_feedback`（L59）/`missing_tool_feedback`（L65）/`unavailable_tool_feedback`（L69）。
 - 上下游：use `crate::clip_head`；被 agent::llm、followup、工具装载层调用；`write_denial` 与 mod.rs 写锁拒绝配套。
 
 ### `src/prompts/system.rs`（248 行）

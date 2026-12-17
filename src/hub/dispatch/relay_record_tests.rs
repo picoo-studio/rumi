@@ -2645,7 +2645,7 @@ fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
     assert_eq!(saved.last().unwrap().status, RunStatus::Failed);
     assert_eq!(saved.fail_streak, 3);
     assert!(!saved.enabled);
-    assert!(saved.paused_reason.contains("连续失败"));
+    assert!(saved.paused_reason.contains("未推进"));
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
@@ -2732,6 +2732,8 @@ fn cron_follows_latest_task_and_resumes_after_closure() {
         follow_latest_task: true,
         ..Default::default()
     });
+    // 本例只验观察门槛与跟进对象；受阻现在计入连续未推进，别让夹具的 pause_after=1 提前暂停。
+    def.on_fail.pause_after = 0;
     def.next_run = def.created_by.at + 3_600_000;
     cron::save(&log, &def).unwrap();
     let tick = |inner: &mut Inner| {

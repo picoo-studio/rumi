@@ -7,7 +7,7 @@
 //! 后续轮次不再被永久 skip；活轮靠本地/远端执行的 30s 心跳续租，不受影响。
 //! 新建或更新后按计划直接运行，不再先放行。执行者是 rumi 或本地执行器 时由本进程拉起，
 //! 不要求其以在线设备连着；一时派不出去不记 skipped，等能跑时再补。
-//! 失败不重试，连续失败到 `on_fail.pause_after` 次自动暂停；用户手动终止不计入。
+//! 失败不重试，失败或受阻连续到 `on_fail.pause_after` 轮自动暂停；用户手动终止不计入。
 //!
 //! 机器归属：`machine` 缺省（空）即本机，不需要用户填名字；显式填写时与本机机器名
 //! 精确比对（忽略首尾空白和大小写），本机机器名取环境变量 `RUMI_MACHINE`、
@@ -193,12 +193,12 @@ impl Inner {
                 &format!("定时任务 {} 运行记录失败：{error}", def.id),
             );
         }
-        let failed = run.status == RunStatus::Failed;
+        let stalled = run.status.stalled();
         def.record(run);
-        if failed && def.on_fail.notify {
+        if stalled && def.on_fail.notify {
             // 定时属于后台 lane：系统消息只广播，不进房间历史。
             self.note_live(&format!(
-                "定时任务「{}」本次运行失败（连续 {} 次），不自动重试",
+                "定时任务「{}」本次运行未推进（连续 {} 轮），不自动重试",
                 def.name, def.fail_streak
             ));
         }

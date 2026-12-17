@@ -41,6 +41,11 @@ pub(crate) fn tool_activated_feedback(tool_name: &str) -> String {
     format!("【系统】工具 `{tool_name}` 已按需装载，现在可以直接调用它；请重新发起这次调用。")
 }
 
+/// 调用名是旧名／裸名，工具本身在：给出规范名让模型重发，别误报「不可用」。
+pub(crate) fn renamed_tool_feedback(used: &str, canonical: &str) -> String {
+    format!("【系统】工具 `{used}` 的规范名是 `{canonical}`，请改用该名字重新发起这次调用。")
+}
+
 pub(crate) fn deferred_tools_block(names: &[String]) -> String {
     if names.is_empty() {
         return String::new();

@@ -278,9 +278,9 @@
   - 常量：`BOOKING_WINDOW_MS: i64 = 24 * 3600 * 1000`（L16，预约窗口 24 小时）；`BOOKING_PREFIX = "cron:"`（L17，预约行 id 前缀）。
   - 状态：`State { items, selected, offset, list, list_max, detail, detail_scroll, detail_max, hits }`（L20）；`sync()`（L33，按状态组→名字→id 排序，选中项失效则回首条）；`name_of()`（L53）、`current()`（L60）。
   - 预约行：`bookings()`（L81，启用且 `next_run` 在 now+24h 内、过期宽限 60_000ms（L88），合成 status="scheduled"、source="cron" 的只读 Task）；`is_booking()`（L136）；`due_in()`（L71，分钟/小时倒计时，60_000ms 换算（L72））；`hhmm()`（L66，走 `ledger::format_ts`）。
-  - 状态口径：`status_text()`（L150，已暂停（原因）/运行中/有问题（原因）/启用）；`problem_reason()`（L167，最近一次 failed 或 fail_streak>0 必须显示有问题，原因截 60 字符（L180））；`status_style()`（L188，问题红、暂停金、await_confirm 金、started accent）；`list_status()`（L206，映射 paused/blocked/running/scheduled 供分组）。
+  - 状态口径：`status_text()`（L150，已暂停（原因）/运行中/有问题（原因）/启用）；`problem_reason()`（L166，最近一次 failed/blocked 或 fail_streak>0 必须显示有问题，原因截 60 字符（L183））；`status_style()`（L188，问题红、暂停金、await_confirm 金、started accent）；`list_status()`（L206，映射 paused/blocked/running/scheduled 供分组）。
   - 运行历史：`run_rows()`（L220，相邻同因 no_change 且无卡号的 schedule/catchup 合并计数 ×N）；`run_label()`（L241，ok/checked/no_change/progress/blocked/failed/started/skipped/stopped/await_confirm 的中文标签）。
-  - 绘制：`list_row_count()`（L257）；`append_markdown()`（L265）/`append_markdown_indented()`（L283，缩进折行）；`draw_list()`（L307，分组头 sticky、滚动跟随选中、行点击登记 `Action::JumpCron`、滚动条）；`draw_detail()`（L423，头部元信息＋试跑/连续失败提示＋「链接」节（关联卡带卡名）＋目标/步骤 Markdown＋最近运行；运行行与链接行按可见行号登记 `Action::JumpTask`；footer 仅「停用/继续」）。
+  - 绘制：`list_row_count()`（L257）；`append_markdown()`（L265）/`append_markdown_indented()`（L283，缩进折行）；`draw_list()`（L307，分组头 sticky、滚动跟随选中、行点击登记 `Action::JumpCron`、滚动条）；`draw_detail()`（L423，头部元信息＋试跑/连续未推进提示＋「链接」节（关联卡带卡名）＋目标/步骤 Markdown＋最近运行；运行行与链接行按可见行号登记 `Action::JumpTask`；footer 仅「停用/继续」）。
   - 交互：`open()`（L141，切到 Tasks 页 Cron 焦点并可选选中某条）；`move_selection()`（L615，环形）；`toggle_key()`（L632，owner 校验后发 `ClientMsg::CronControl` Pause/Resume）；`key()`（L657，↑↓ 选择、PageUp/Down/Home/End 滚详情）。
   - 链接节：`link_row()`（L673，`› 卡名 · 卡 卡号`，卡名空白回退只卡号）；`linked_task_ids()`（L681，runs 逆序去重）。
   - 测试（L693–768）：关联卡新→旧且唯一、无卡号不出链接、卡名优先/空白回退、trim 口径。
@@ -303,7 +303,7 @@
 - **网络落地（net_apply.rs）**：所有 ServerMsg 与历史 Hist 共用一条 apply 路径；消息按 id 幂等（重投只改原气泡），终态气泡 park 到活动气泡之前保持「历史在上、活动在下」；Prog 相位驱动流式追加/替换/收口，断线取消与用户停止保留已有正文转 Done；旧记录靠协议级 legacy 前缀回退归类，不在 TUI 侧另造话术协议。
 - **活动与进度（activity.rs＋work_status）**：一次提交的状态机以 TaskPool turns 的 submission_id↔job_id 对账收口，未关联 job 时显示「正在理解请求」避免假卡死；过程气泡只对最新对话露出，未知关联不复活历史工作。执行池按设备身份 `owner/device` 分组防同机多 agent 串位，旧 hub 回退单行槽位；活动行扫光按真实时钟 80ms 一格，重绘不加速。
 - **琢磨面板（mull.rs＋starfield.rs）**：纯 UI 状态机＋mpsc 请求/回执对账（乱序回执忽略）；「反思」常驻词与 Loop 意图连线发起 Mull，结果区分「已挂可回读依据（账本卡/笔记/git）」与「推断」；审批必须先开详情且等 Hub 确认。星图布局由数据 hash 决定、结果到达不挪星，Braille canvas 画星点/轨道/弧线流光（1050ms 周期）。
-- **定时面板（cron.rs）**：数据只来自 `ServerMsg::Crons`；启用但最近失败或连续失败必须红色「有问题」带原因；24 小时内的下次运行合成 `cron:` 前缀只读预约行混入任务待开始组；详情「链接」节与运行历史行都可点击跳任务卡；停用/继续仅限创建者，经 `ClientMsg::CronControl` 发往 Hub。
+- **定时面板（cron.rs）**：数据只来自 `ServerMsg::Crons`；启用但最近失败／受阻或连续未推进必须红色「有问题」带原因；24 小时内的下次运行合成 `cron:` 前缀只读预约行混入任务待开始组；详情「链接」节与运行历史行都可点击跳任务卡；停用/继续仅限创建者，经 `ClientMsg::CronControl` 发往 Hub。
 - **补全（completion.rs）**：`/`、`@`、`#`、name 参数四类槽位统一 Hit 模型；`@` 触发边界与发送侧路由完全一致（中文紧贴触发、邮箱形态不触发）；`#` 合并词条与笔记两路、同篇去重、mtime 新→旧，全部在本地词典/COMMANDS 表上做，不发网络请求。
 
 ---
