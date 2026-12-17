@@ -696,6 +696,8 @@ fn system_action(text: &str) -> bool {
         || t.starts_with("已收回 ")
         || t == "rumi 的工作空间不在线"
         || t.starts_with("连接断了")
+        || t.starts_with("hub 重启（")
+        || t.starts_with("本机 hub 未在运行")
         || t.starts_with("断线任务")
         || t.starts_with("已重连")
         || t.contains("两段都在跑，这句先排队")

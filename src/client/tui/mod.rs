@@ -201,6 +201,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     };
     let mut recon_fails: u32 = 0;
     let mut up_at: Option<Instant> = None;
+    // 连接建立时的本机 hub 身份与断线现场：Down 据此区分重启与真断链，重连成功配一条恢复提示。
+    let mut hub_identity: Option<HubIdentity> = None;
+    let mut down_at: Option<Instant> = None;
+    let mut down_cause: Option<DownCause> = None;
     let recon_gen = Arc::new(AtomicU64::new(0));
     let mut job_gen = 0u64;
     let mut reissue_wait: u32 = 0;
@@ -572,6 +576,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             None => None,
                         };
                         ui.hub_connected_index = Some(connected_index);
+                        hub_identity =
+                            snapshot_hub_identity(&opts.data, ui.hub_chain.get(connected_index));
                         let again = recon_fails > 0;
                         ui.conn_error = None;
                         apply_server(&mut ui, welcome);
@@ -619,6 +625,15 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         );
                         ui.queued = queue.len();
                         note_pump(&mut ui, &pump, again, true);
+                        // 与「断了」配对的恢复提示；重连失败原因优先留在 toast。
+                        if let Some(note) =
+                            recovery_note(down_cause.take(), down_at.take().map(|t| t.elapsed()))
+                        {
+                            if pump.failed.is_none() {
+                                ui.toast = note.clone();
+                            }
+                            ui.bubbles.push(sys_bubble(note));
+                        }
                         if let Some(note) = switch_toast {
                             ui.toast = note;
                         } else if let Some(note) = crate::cli::take_hub_note() {
@@ -859,32 +874,25 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
                 retain_replayable(&mut queue, &ui.name);
                 ui.queued = queue.len();
-                let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
-                let shown = format!("连接断了: {why}");
-                for b in &mut ui.bubbles {
-                    if matches!(b.phase, Phase::Thinking | Phase::Streaming) {
-                        b.phase = Phase::Error;
-                        if b.text.is_empty() {
-                            b.text = shown.clone();
-                        }
-                        b.status.clear();
+                // 按连接建立时记下的 hub 身份区分：重启／未运行／未知不报故障，
+                // 只有同一 pid、started_at 未变的真断链才写 log/service/error.log。
+                let connected = ui.hub_connected_index.and_then(|i| ui.hub_chain.get(i));
+                let cause = classify_down(&opts.data, connected, hub_identity.as_ref());
+                let line = down_line(&cause, &why);
+                let shown = match cause {
+                    DownCause::SameHub => {
+                        let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
+                        format!("{line} · {path}")
                     }
-                }
-                ui.bubbles.push(Bubble {
-                    job_id: None,
-                    scope: Scope::Room,
-                    peer: None,
-                    kind: Kind::Sys,
-                    from: RUMI.into(),
-                    text: format!("{shown} · {path}"),
-                    details: None,
-                    status: String::new(),
-                    phase: Phase::Done,
-                    ts: rumi_core::protocol::now_ms(),
-                    tag: String::new(),
-                    task_id: String::new(),
-                });
-                ui.toast = format!("{shown} · {path}");
+                    DownCause::Restarted { .. } => format!("{line} · 重连中"),
+                    _ => line.clone(),
+                };
+                mark_inflight_down(&mut ui.bubbles, &cause, &line);
+                ui.bubbles.push(sys_bubble(shown.clone()));
+                ui.toast = shown;
+                down_at = Some(Instant::now());
+                down_cause = Some(cause);
+                hub_identity = None;
                 net_tx = None;
                 ui.hub_connected_index = None;
                 ui.mull.disconnected();
@@ -893,7 +901,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     if reset_fail_streak(up_for) {
                         recon_fails = 0;
                     }
-                    let why = ui.toast.clone();
+                    // 真断链沿用带日志路径的 toast；其余用原始描述，避免「重连中」重复。
+                    let why = if matches!(cause, DownCause::SameHub) {
+                        ui.toast.clone()
+                    } else {
+                        line.clone()
+                    };
                     let chain = ui.hub_chain.clone();
                     schedule_reconnect(
                         &mut ui,
