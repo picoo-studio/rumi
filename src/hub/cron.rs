@@ -566,6 +566,21 @@ impl Inner {
             (RunStatus::Stopped, text.to_string())
         } else if phase == Phase::Error && text.starts_with(QUEUE_SKIPPED) {
             (RunStatus::Skipped, text.to_string())
+        } else if phase == Phase::Error
+            && text.starts_with(rumi_core::protocol::CRON_WORKTREE_PREP_FAILED)
+            && def.runs.iter().any(|other| {
+                other.run_id != run.run_id
+                    && !other.job_id.is_empty()
+                    && other.status == RunStatus::Started
+            })
+        {
+            // 撞 worktree 管理锁且上一轮 job 仍在跑（started 未 end）：本轮跳过，
+            // 不计 fail_streak、不触发自动暂停；原文保留供核对。上一轮已结束时
+            // 不落入此分支，仍按 Failed 走 on_fail（死锁接管在 repo_policy 内完成）。
+            (
+                RunStatus::Skipped,
+                format!("{text}；上一轮运行未结束，本轮跳过，不计入连续失败"),
+            )
         } else if phase != Phase::Done {
             (RunStatus::Failed, text.to_string())
         } else if let Some(reason) = execution_report::guard_reason(text) {

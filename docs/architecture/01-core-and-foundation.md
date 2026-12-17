@@ -22,6 +22,7 @@
     - `BACKGROUND_SLOTS: usize = 8`（L1731，后台执行位缺省兜底，配置优先）
     - `CRON_QUEUE_GRACE_MS: u64 = 30_000`（L1734，cron 卡本地队列等候上限 30s）
     - `QUEUE_SKIPPED: &str = "排队超时已跳过"`（L1737，hub 据此落 paused 而非 error）
+    - `CRON_WORKTREE_PREP_FAILED: &str = "定时运行 worktree 准备失败"`（L1302，cron 执行端准备失败前缀；hub 据上一轮是否仍在跑判 Skipped/Failed）
     - `SESSION_CALL_BUDGET: u32 = 2`（L1855，会话 lane 每轮工具调用预算，超线只观测不中断）
     - 历史行 tag 常量（L2017–2036）：`TAG_EXECUTOR="executor"`、`TAG_EXECUTOR_SESSION="executor_session"`、`TAG_EXECUTOR_ACTION_CONFIRM="session_write_confirm:"`、`TAG_SESSION_UPDATE="session_update"`、`TAG_SESSION_PROGRESS="session_progress"`、`TAG_TASK_STATUS="task_status"`、`TAG_DISPATCH="dispatch"`、`TAG_ASSIGN="assign"`、`TAG_RELAY="relay"`、`TAG_RESULT="result"`、`TASK_VERIFY_RECEIPT="task_verify:"`、`TAG_FOLLOWUP="followup"`
     - `DEFAULT_SOURCE: &str = "External"`（L2218，`rumi send` 缺省 --from）

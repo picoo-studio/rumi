@@ -2437,6 +2437,77 @@ fn cron_only_runs_write_results_in_cron_without_task_cards() {
 }
 
 #[test]
+fn cron_worktree_lock_busy_skips_while_previous_run_still_running() {
+    use crate::integrations::cron::{self, OnOverlap, RunStatus};
+    use rumi_core::protocol::{CronAction, CRON_WORKTREE_PREP_FAILED};
+
+    let mut inner = scratch_inner("cron-lock-busy");
+    let mut def = cron_for_test(&mut inner, "lock-busy");
+    def.on_overlap = OnOverlap::Queue;
+    def.on_fail.pause_after = 3;
+    def.fail_streak = 2;
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+
+    // 上一轮仍在 running（Started 未 end），持有 worktree 管理锁。
+    inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+    let first = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    assert_eq!(first.status, RunStatus::Started);
+
+    // Queue 语义下本轮照常派发；执行端撞活锁超时，带显式前缀回报。
+    inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+    let second = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    assert_ne!(second.run_id, first.run_id);
+    let job = inner.jobs.get_mut(&second.job_id).unwrap();
+    job.life = Life::Inflight;
+    job.host = "test-runner".into();
+    let error = format!(
+        "{CRON_WORKTREE_PREP_FAILED}：worktree 管理锁不可用（不自动移除已有锁）：等待 60.0s 后仍被占用：File exists (os error 17)"
+    );
+    inner.finish_inflight("test-runner", &second.job_id, Phase::Error, error, None);
+    let saved = cron::load(&log, &def.id).unwrap();
+    let recorded = saved.last().unwrap();
+    assert_eq!(recorded.status, RunStatus::Skipped);
+    assert!(recorded.reason.contains("仍被占用"), "{}", recorded.reason);
+    assert!(
+        recorded.reason.contains("上一轮运行未结束"),
+        "{}",
+        recorded.reason
+    );
+    // 不计 fail_streak、不触发自动暂停；上一轮记录不受影响。
+    assert_eq!(saved.fail_streak, 2);
+    assert!(saved.enabled);
+    assert!(saved
+        .runs
+        .iter()
+        .any(|r| r.run_id == first.run_id && r.status == RunStatus::Started));
+
+    // 上一轮收口（手动停止，不动 streak）后再撞活锁：仍按超时失败计连续失败，
+    // 到 pause_after 自动暂停，现有口径不变。
+    let job = inner.jobs.get_mut(&first.job_id).unwrap();
+    job.life = Life::Inflight;
+    job.host = "test-runner".into();
+    inner.finish_inflight("test-runner", &first.job_id, Phase::Error, STOPPED.into(), None);
+    let saved = cron::load(&log, &def.id).unwrap();
+    assert_eq!(saved.fail_streak, 2);
+    inner.cron_control("smc", &def.id, CronAction::Run).unwrap();
+    let third = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    let job = inner.jobs.get_mut(&third.job_id).unwrap();
+    job.life = Life::Inflight;
+    job.host = "test-runner".into();
+    let error = format!(
+        "{CRON_WORKTREE_PREP_FAILED}：worktree 管理锁不可用（不自动移除已有锁）：等待 60.0s 后仍被占用：File exists (os error 17)"
+    );
+    inner.finish_inflight("test-runner", &third.job_id, Phase::Error, error, None);
+    let saved = cron::load(&log, &def.id).unwrap();
+    assert_eq!(saved.last().unwrap().status, RunStatus::Failed);
+    assert_eq!(saved.fail_streak, 3);
+    assert!(!saved.enabled);
+    assert!(saved.paused_reason.contains("连续失败"));
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+#[test]
 fn cron_watch_skips_unchanged_inputs_after_restart_and_surfaces_a_missing_source() {
     use crate::integrations::cron::{self, RunStatus, Watch};
     use rumi_core::protocol::CronAction;

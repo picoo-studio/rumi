@@ -1296,6 +1296,11 @@ pub const CRON_QUEUE_GRACE_MS: u64 = 30_000;
 /// 客户端跳过 cron 卡的终态前缀；hub 据它把卡落成 paused，不记 error。
 pub const QUEUE_SKIPPED: &str = "排队超时已跳过";
 
+/// cron 执行端 worktree 准备失败（含撞管理锁超时）的终态前缀，由执行端在
+/// 准备失败处显式加上；hub 据上一轮是否仍在跑收口：在跑记 Skipped 不计
+/// 连续失败，已结束仍按 Failed 走 on_fail。
+pub const CRON_WORKTREE_PREP_FAILED: &str = "定时运行 worktree 准备失败";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ExecutionState {
