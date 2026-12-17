@@ -3183,7 +3183,12 @@ impl Rpc {
                 if requested["data"]["toolName"]
                     .as_str()
                     .is_some_and(crate::agent::tools::task::is_task_tool)
-                    && requested["data"]["arguments"]["action"] == "create"
+                    && requested["data"]["arguments"]["action"]
+                        .as_str()
+                        .is_some_and(|action| {
+                            action.eq_ignore_ascii_case("create")
+                                || action.eq_ignore_ascii_case("promote")
+                        })
                     && result["resultType"] == "success"
                 {
                     if let Some(id) = result["textResultForLlm"]

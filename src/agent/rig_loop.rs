@@ -37,7 +37,7 @@ const RIG_MAX_TURNS: usize = usize::MAX;
 /// 任务线（后台）不受影响。超限即收口，并把「该转任务」的提示交给用户。
 const FOREGROUND_MAX_TURNS: usize = 12;
 const FOREGROUND_MAX_SECS: u64 = 180;
-const FOREGROUND_BUDGET_HINT: &str = "交互线到了单轮预算上限，已收口（对话线互斥，继续拖会卡住后面的对话）。这件事建议转成任务跑：rumi_task create，或在输入框直接说「转成任务」。";
+const FOREGROUND_BUDGET_HINT: &str = "交互线到了单轮预算上限，已收口（对话线互斥，继续拖会卡住后面的对话）。这件事建议升卡跑：rumi_task promote（把当前计划直接升成卡）或 rumi_task create。";
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     json!({

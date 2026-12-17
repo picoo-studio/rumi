@@ -1316,7 +1316,7 @@ mod tool_description_budget_tests {
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
     const BUDGET: [(&str, usize, usize); 6] = [
-        ("rumi_task", 200, 216),
+        ("rumi_task", 188, 216),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
         ("rumi_cron", 202, 208),

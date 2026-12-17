@@ -76,6 +76,7 @@ pub(crate) enum TaskToolRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Create,
+    Promote,
     List,
     Board,
     Show,
@@ -102,6 +103,8 @@ struct ActionSpec {
 
 const ACTION_CATALOG: &[ActionSpec] = &[
     ActionSpec { action: Action::Create, name: "create", label: "建卡", usage: "text/assignee" },
+    // 显性升卡入口：会话内一条计划直接升成卡，与 create 同一条建卡通道，不新增卡状态。
+    ActionSpec { action: Action::Promote, name: "promote", label: "升卡", usage: "text/assignee（会话内一条计划升成卡）" },
     ActionSpec { action: Action::List, name: "list", label: "列卡", usage: "可选 status/limit" },
     ActionSpec { action: Action::Board, name: "board", label: "看板", usage: "可选 done_limit" },
     ActionSpec { action: Action::Show, name: "show", label: "查卡", usage: "task_id" },
@@ -334,8 +337,12 @@ fn created_task_id(value: &Value) -> Option<&str> {
 
 pub(crate) fn handoff_request(args: &str) -> Option<bool> {
     let args: TaskArgs = serde_json::from_str(args).ok()?;
-    (!args.await_result && Action::parse(&args.action).ok()? == Action::Create)
-        .then_some(args.handoff)
+    (!args.await_result
+        && matches!(
+            Action::parse(&args.action).ok()?,
+            Action::Create | Action::Promote
+        ))
+    .then_some(args.handoff)
 }
 
 pub(super) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
@@ -446,8 +453,8 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
             surface.names().join("/")
         ));
     }
-    if args.await_result && (action != Action::Create || args.handoff) {
-        return Err("await_result 只能用于 create，不能和 handoff 同用".into());
+    if args.await_result && (!matches!(action, Action::Create | Action::Promote) || args.handoff) {
+        return Err("await_result 只能用于 create/promote，不能和 handoff 同用".into());
     }
     match action {
         Action::List => list_tasks(
@@ -460,8 +467,9 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
         Action::Board => board_tasks(data, args.done_limit).map(PreparedTask::Ready),
         Action::Show => show_task(data, &args).map(PreparedTask::Ready),
         Action::Wait => wait_target(data, &args, task_ctx).map(PreparedTask::Wait),
-        Action::Create => {
-            let mut text = require_create_text(&args)?;
+        Action::Create | Action::Promote => {
+            let verb = action.spec().name;
+            let mut text = require_create_text(&args, verb)?;
             if let Some(acceptance) = args.acceptance.as_ref().filter(|items| !items.is_empty()) {
                 // 旧验收项不再作结构化门禁：并入目标正文，收尾判断对照它判完成。
                 text.push_str("\n\n核对参考（原验收项）：");
@@ -471,7 +479,7 @@ fn prepare(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Prepared
                 }
             }
             let dispatch = optional_dispatch(&args)?;
-            let runner = resolve_assignee(&args)?;
+            let runner = resolve_assignee(&args, verb)?;
             let from = args.from.clone().unwrap_or_default();
             Ok(PreparedTask::Mutate(
                 TaskToolRequest::Create {
@@ -579,17 +587,17 @@ fn require_task_id(args: &TaskArgs) -> Result<&str, String> {
     Ok(id)
 }
 
-fn require_create_text(args: &TaskArgs) -> Result<String, String> {
+fn require_create_text(args: &TaskArgs, verb: &str) -> Result<String, String> {
     let text = args
         .text
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .ok_or("create 需要非空 text")?;
+        .ok_or_else(|| format!("{verb} 需要非空 text"))?;
     Ok(text.to_string())
 }
 
-fn resolve_assignee(args: &TaskArgs) -> Result<String, String> {
+fn resolve_assignee(args: &TaskArgs, verb: &str) -> Result<String, String> {
     let raw = args
         .assignee
         .as_deref()
@@ -598,7 +606,7 @@ fn resolve_assignee(args: &TaskArgs) -> Result<String, String> {
         .trim()
         .to_string();
     if raw.is_empty() {
-        return Err("create 缺 assignee：请显式指定执行器；本次未建卡".into());
+        return Err(format!("{verb} 缺 assignee：请显式指定执行器；本次未建卡"));
     }
     if !(rumi_core::protocol::valid_runner(&raw)
         || rumi_core::protocol::is_device_agent_target(&raw))
@@ -1494,6 +1502,122 @@ mod tests {
             handoff_request(r#"{"action":"create","await_result":true}"#),
             None
         );
+    }
+
+    /// 升卡是显性入口，不是新通道：promote 与 create 同参时产出同一个 Create 请求。
+    #[test]
+    fn promote_shares_the_create_channel() {
+        let data = temp_data("promote-create-channel");
+        let plan = "计划一条：核对只读取证链路并落报告";
+        let args = json!({
+            "action": "promote",
+            "text": plan,
+            "assignee": "workerone",
+            "depends_on": ["1a2843f5443-1de"],
+        });
+        let PreparedTask::Mutate(req, reply) = prepare(&data, &args, None).unwrap() else {
+            panic!("promote 应走建卡通道");
+        };
+        assert!(matches!(reply, TaskReply::Create { await_result: false }));
+        let create_args = json!({
+            "action": "create",
+            "text": plan,
+            "assignee": "workerone",
+            "depends_on": ["1a2843f5443-1de"],
+        });
+        let PreparedTask::Mutate(create_req, _) = prepare(&data, &create_args, None).unwrap()
+        else {
+            panic!("create 应走建卡通道");
+        };
+        let promote_fields = match req {
+            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch } => {
+                (text, runner, to, priority, resources, depends_on, from, dispatch)
+            }
+            _ => panic!("promote 应复用 Create 请求"),
+        };
+        let create_fields = match create_req {
+            TaskToolRequest::Create { text, runner, to, priority, resources, depends_on, from, dispatch } => {
+                (text, runner, to, priority, resources, depends_on, from, dispatch)
+            }
+            _ => panic!("create 应产出 Create 请求"),
+        };
+        assert_eq!(promote_fields, create_fields);
+        assert_eq!(promote_fields.0, plan);
+        assert_eq!(promote_fields.1, "workerone");
+        // await_result 与 create 同口径。
+        let awaited = json!({
+            "action": "promote",
+            "text": plan,
+            "assignee": "workerone",
+            "await_result": true,
+        });
+        let PreparedTask::Mutate(_, reply) = prepare(&data, &awaited, None).unwrap() else {
+            panic!("promote 应走建卡通道");
+        };
+        assert!(matches!(reply, TaskReply::Create { await_result: true }));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn promote_requires_text_and_assignee_like_create() {
+        let data = temp_data("promote-validation");
+        let error = prepare(
+            &data,
+            &json!({"action":"promote","assignee":"workerone"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("promote 需要非空 text"), "{error}");
+        let error = prepare(&data, &json!({"action":"promote","text":"x"}), None)
+            .err()
+            .unwrap();
+        assert!(error.contains("promote 缺 assignee"), "{error}");
+        let error = prepare(
+            &data,
+            &json!({"action":"promote","text":"x","assignee":"workerone","await_result":true,"handoff":true}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("await_result"), "{error}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn promote_is_advertised_gated_and_handoff_aware() {
+        let schema = Task::parameters_for(None);
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "promote"));
+        assert!(schema["properties"]["action"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("promote: text/assignee（会话内一条计划升成卡）"));
+        assert_eq!(
+            handoff_request(r#"{"action":"promote","handoff":true}"#),
+            Some(true)
+        );
+        assert_eq!(handoff_request(r#"{"action":"promote"}"#), Some(false));
+        assert_eq!(
+            handoff_request(r#"{"action":"promote","await_result":true}"#),
+            None
+        );
+        // allow 名单只开 create 时，promote 在动作面被拒，不发任何建卡请求。
+        let data = temp_data("promote-gated");
+        std::fs::write(
+            data.join(crate::config::CONFIG_FILE),
+            r#"{"permissions":{"task":{"allow":["rumi_task/create"]}}}"#,
+        )
+        .unwrap();
+        let error = prepare(
+            &data,
+            &json!({"action":"promote","text":"x","assignee":"workerone"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("permissions.task.allow"), "{error}");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

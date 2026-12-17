@@ -263,7 +263,11 @@ impl AgentHook for ObservabilityHook {
                 };
                 let created_id = if !failed
                     && super::tools::task::is_task_tool(name)
-                    && parsed.is_ok_and(|args| tool_arg_action(args).eq_ignore_ascii_case("create"))
+                    && parsed.is_ok_and(|args| {
+                        let action = tool_arg_action(args);
+                        action.eq_ignore_ascii_case("create")
+                            || action.eq_ignore_ascii_case("promote")
+                    })
                 {
                     super::tools::task::created_id(raw())
                 } else {
