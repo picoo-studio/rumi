@@ -464,3 +464,76 @@ fn shortest_path_234_ab_at_scale() {
     );
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// 改进 5 的同进程交错 A/B（合成 log/jobs ≥100MB、约 6 万行，rounds=20）。
+/// old = 改前顺读（全量整读 / ids 逐行过滤），new = 改后版本缓存索引读。
+/// 同一进程同一份数据交错计时，每轮断言 old/new 输出逐行一致。运行：
+/// ```text
+/// RUMI_PERF_SHORTEST_PATH=1 cargo test --locked --lib ledger::task::perf_bench::shortest_path_5_ab_at_scale -- --nocapture --test-threads=1
+/// ```
+#[test]
+fn shortest_path_5_ab_at_scale() {
+    if !enabled() {
+        return;
+    }
+    const ROUNDS_5: usize = 20;
+    let data = std::env::temp_dir().join(format!("rumi-perf-5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(data.join("log")).unwrap();
+    // 与 perf-1 基线同量级：100MB / ~6 万行（行均 ~1.7KB，含多字节）。
+    let pad = "最短路径回放样本甲乙丙丁戊己庚辛壬癸".repeat(30);
+    let mut text = String::new();
+    let mut i = 0u64;
+    while text.len() < 100_000_000 {
+        text.push_str(&format!(
+            "{i}\tjob-{i:07}\towner\trunner\tdone\tGoal {i}\tResult {i} {pad}\t\ttask\troom\t\n"
+        ));
+        i += 1;
+    }
+    std::fs::write(data.join("log/jobs"), &text).unwrap();
+    drop(text);
+    let bytes = std::fs::metadata(data.join("log/jobs")).unwrap().len();
+    let last_id = format!("job-{:07}", i - 1);
+    let ids = HashSet::from([last_id.as_str()]);
+    let old_full = || crate::agent::archive::read_job_lines_full_forward(&data);
+    let new_full = || crate::agent::archive::read_job_lines(&data, None);
+    let old_ids = || crate::agent::archive::read_job_lines_selected_forward(&data, &ids);
+    let new_ids = || crate::agent::archive::read_job_lines(&data, Some(&ids));
+    let (mut full_old_ms, mut full_new_ms) = (0u128, 0u128);
+    let (mut ids_old_ms, mut ids_new_ms) = (0u128, 0u128);
+    let (mut full_old_cold, mut full_new_cold) = (0u128, 0u128);
+    let (mut ids_old_cold, mut ids_new_cold) = (0u128, 0u128);
+    for round in 0..ROUNDS_5 {
+        let t = Instant::now();
+        let of = old_full();
+        let d = t.elapsed().as_millis();
+        full_old_ms += d;
+        let t = Instant::now();
+        let nf = new_full();
+        let e = t.elapsed().as_millis();
+        full_new_ms += e;
+        assert_eq!(of, nf, "full output diverged at round {round}");
+        let t = Instant::now();
+        let os = old_ids();
+        let d = t.elapsed().as_millis();
+        ids_old_ms += d;
+        let t = Instant::now();
+        let ns = new_ids();
+        let e = t.elapsed().as_millis();
+        ids_new_ms += e;
+        assert_eq!(os, ns, "selected output diverged at round {round}");
+        assert!(!of.is_empty());
+        assert!(!os.is_empty());
+        if round == 0 {
+            (full_old_cold, full_new_cold, ids_old_cold, ids_new_cold) = (
+                full_old_ms, full_new_ms, ids_old_ms, ids_new_ms,
+            );
+        }
+    }
+    println!(
+        "[perf] 5 jobs bytes={bytes} rows={i} rounds={ROUNDS_5} (interleaved, same process): \
+         full old={full_old_ms}ms new={full_new_ms}ms (cold old={full_old_cold}ms new={full_new_cold}ms) | \
+         selected old={ids_old_ms}ms new={ids_new_ms}ms (cold old={ids_old_cold}ms new={ids_new_cold}ms)"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}

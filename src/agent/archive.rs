@@ -339,8 +339,14 @@ pub(crate) fn append_job_submission(
         let stale = stores
             .get(&path)
             .is_none_or(|store| store.version != version);
+        if stale {
+            stores.remove(&path);
+        }
         // Only an inflight append needs earlier rows for duplicate detection.
-        if stale && phase == "inflight" {
+        // A read-side cache entry carries no `latest`, so build it on first need.
+        if phase == "inflight"
+            && stores.get(&path).is_none_or(|store| store.latest.is_none())
+        {
             let mut latest = HashMap::new();
             for raw in BufReader::new(&file).split(b'\n') {
                 let raw = raw?;
@@ -350,18 +356,19 @@ pub(crate) fn append_job_submission(
                     latest.insert(row.id.clone(), row);
                 }
             }
-            stores.insert(path.clone(), JobSnapshots { version, latest });
-        } else if stale {
-            stores.remove(&path);
+            fresh_job_store(&mut stores, &path, version).latest = Some(latest);
         }
         let cached = stores.get_mut(&path).map(|store| {
             let row = parse_job_line(line.trim_end_matches('\n')).unwrap();
             (store, row)
         });
         if phase == "inflight"
-            && cached
-                .as_ref()
-                .is_some_and(|(store, row)| store.latest.get(id) == Some(row))
+            && cached.as_ref().is_some_and(|(store, row)| {
+                store
+                    .latest
+                    .as_ref()
+                    .is_some_and(|latest| latest.get(id) == Some(row))
+            })
         {
             return Ok(());
         }
@@ -370,7 +377,31 @@ pub(crate) fn append_job_submission(
         if let Some((store, row)) = cached {
             let metadata = file.metadata()?;
             store.version = (metadata.len(), metadata.modified().ok());
-            store.latest.insert(id.into(), row);
+            // Read caches stay valid only if the file grew by exactly this line
+            // onto a line boundary; an external writer racing the append or a
+            // missing trailing newline (lines would merge) invalidates them.
+            let indexed = store.rows.is_some() || store.offsets.is_some();
+            let mut clean = metadata.len() == version.0 + line.len() as u64;
+            if clean && indexed && version.0 > 0 {
+                let mut byte = [0u8; 1];
+                clean = file.seek(SeekFrom::Start(version.0 - 1)).is_ok()
+                    && file.read_exact(&mut byte).is_ok()
+                    && byte[0] == b'\n';
+            }
+            if clean {
+                if let Some(offsets) = &mut store.offsets {
+                    offsets.entry(row.id.clone()).or_default().push(version.0);
+                }
+                if let Some(rows) = &mut store.rows {
+                    rows.push(row.clone());
+                }
+            } else if indexed {
+                store.rows = None;
+                store.offsets = None;
+            }
+            if let Some(latest) = &mut store.latest {
+                latest.insert(id.into(), row);
+            }
         }
         Ok(())
     };
@@ -378,19 +409,55 @@ pub(crate) fn append_job_submission(
 }
 
 /// 读 `log/jobs`。缺文件或坏行跳过，不改别的文件。
+/// 按 `(文件长度, mtime)` 版本缓存读侧索引（与 inflight 查重同一套判据）：
+/// 全量路径缓存解析后的行；ids 路径缓存 id→行首字节偏移，命中时只读目标行。
+/// 冷读仍顺读一次建索引；外部改写使版本失配、缓存作废重建。
 pub(crate) fn read_job_lines(dir: &Path, ids: Option<&HashSet<&str>>) -> Vec<JobLine> {
-    let _g = jobs_mu().lock().unwrap();
+    let mut stores = jobs_mu().lock().unwrap();
     let path = dir.join("log/jobs");
-    let result = if let Some(ids) = ids {
-        File::open(&path).and_then(|file| read_selected_job_lines(BufReader::new(file), ids))
-    } else {
-        std::fs::read(&path).map(|bytes| {
-            String::from_utf8_lossy(&bytes)
+    let result = (|| -> std::io::Result<Vec<JobLine>> {
+        let mut file = File::open(&path)?;
+        let version = job_file_version(&file)?;
+        if let Some(store) = stores.get(&path).filter(|store| store.version == version) {
+            match ids {
+                Some(ids) => {
+                    if let Some(offsets) = &store.offsets {
+                        return read_job_lines_at_offsets(&mut file, offsets, ids);
+                    }
+                    if let Some(rows) = &store.rows {
+                        return Ok(rows
+                            .iter()
+                            .filter(|row| ids.contains(row.id.as_str()))
+                            .cloned()
+                            .collect());
+                    }
+                }
+                None => {
+                    if let Some(rows) = &store.rows {
+                        return Ok(rows.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ids) = ids {
+            let (rows, offsets) = scan_job_offsets(BufReader::new(&mut file), ids)?;
+            if job_file_version(&file)? == version {
+                fresh_job_store(&mut stores, &path, version).offsets = Some(offsets);
+            }
+            Ok(rows)
+        } else {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let rows: Vec<JobLine> = String::from_utf8_lossy(&bytes)
                 .lines()
                 .filter_map(parse_job_line)
-                .collect()
-        })
-    };
+                .collect();
+            if job_file_version(&file)? == version {
+                fresh_job_store(&mut stores, &path, version).rows = Some(rows.clone());
+            }
+            Ok(rows)
+        }
+    })();
     match result {
         Ok(rows) => rows,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -404,6 +471,115 @@ pub(crate) fn read_job_lines(dir: &Path, ids: Option<&HashSet<&str>>) -> Vec<Job
     }
 }
 
+fn job_file_version(file: &File) -> std::io::Result<(u64, Option<std::time::SystemTime>)> {
+    let metadata = file.metadata()?;
+    Ok((metadata.len(), metadata.modified().ok()))
+}
+
+/// 取（或按当前版本重建）该文件的缓存槽；版本失配时整槽作废，不留旧索引。
+fn fresh_job_store<'a>(
+    stores: &'a mut HashMap<PathBuf, JobSnapshots>,
+    path: &Path,
+    version: (u64, Option<std::time::SystemTime>),
+) -> &'a mut JobSnapshots {
+    let empty = || JobSnapshots {
+        version,
+        latest: None,
+        rows: None,
+        offsets: None,
+    };
+    let store = stores.entry(path.to_path_buf()).or_insert_with(empty);
+    if store.version != version {
+        *store = empty();
+    }
+    store
+}
+
+/// 冷读 ids 路径：与旧顺读逐行同语义（lossy、首行、转义 id 解码后比对），
+/// 顺带记下每个 id 的行首字节偏移供热读直达。不可解析但 id 命中的行同样记偏移，
+/// 热读重解析仍得 None，输出不变。
+fn scan_job_offsets(
+    mut reader: impl BufRead,
+    ids: &HashSet<&str>,
+) -> std::io::Result<(Vec<JobLine>, HashMap<String, Vec<u64>>)> {
+    let mut raw = Vec::new();
+    let mut rows = Vec::new();
+    let mut offsets: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut start = 0u64;
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(line) = text.lines().next() {
+            if let Some(id) = job_log_id(line) {
+                let key = if id.contains('\\') {
+                    decode_log_field(id)
+                } else {
+                    id.to_owned()
+                };
+                if ids.contains(key.as_str()) {
+                    rows.extend(parse_job_line(line));
+                }
+                offsets.entry(key).or_default().push(start);
+            }
+        }
+        start += n as u64;
+    }
+    Ok((rows, offsets))
+}
+
+/// 热读 ids 路径：按偏移直达目标行，文件序输出，解析口径与顺读一致。
+fn read_job_lines_at_offsets(
+    file: &mut File,
+    offsets: &HashMap<String, Vec<u64>>,
+    ids: &HashSet<&str>,
+) -> std::io::Result<Vec<JobLine>> {
+    let mut wanted: Vec<u64> = ids
+        .iter()
+        .filter_map(|id| offsets.get(*id))
+        .flatten()
+        .copied()
+        .collect();
+    wanted.sort_unstable();
+    let mut rows = Vec::new();
+    let mut raw = Vec::new();
+    for offset in wanted {
+        file.seek(SeekFrom::Start(offset))?;
+        raw.clear();
+        BufReader::new(&mut *file).read_until(b'\n', &mut raw)?;
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(line) = text.lines().next() {
+            rows.extend(parse_job_line(line));
+        }
+    }
+    Ok(rows)
+}
+
+/// 旧全量顺读实现（仅测试与基准对照用）。
+#[cfg(test)]
+pub(crate) fn read_job_lines_full_forward(dir: &Path) -> Vec<JobLine> {
+    std::fs::read(dir.join("log/jobs"))
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(parse_job_line)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 旧 ids 过滤顺读实现（仅测试与基准对照用）。
+#[cfg(test)]
+pub(crate) fn read_job_lines_selected_forward(dir: &Path, ids: &HashSet<&str>) -> Vec<JobLine> {
+    File::open(dir.join("log/jobs"))
+        .and_then(|file| read_selected_job_lines(BufReader::new(file), ids))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
 fn read_selected_job_lines(
     mut reader: impl BufRead,
     ids: &HashSet<&str>,
@@ -446,7 +622,12 @@ pub(crate) struct JobLine {
 
 struct JobSnapshots {
     version: (u64, Option<std::time::SystemTime>),
-    latest: HashMap<String, JobLine>,
+    /// inflight 查重用的每 id 最新行；None = 尚未构建（仅有读侧缓存）。
+    latest: Option<HashMap<String, JobLine>>,
+    /// 全量解析行（文件序），read_job_lines 无 ids 路径的缓存。
+    rows: Option<Vec<JobLine>>,
+    /// 解码后 id → 行首字节偏移（文件序），read_job_lines ids 路径的缓存。
+    offsets: Option<HashMap<String, Vec<u64>>>,
 }
 
 fn jobs_mu() -> &'static Mutex<HashMap<PathBuf, JobSnapshots>> {
@@ -1145,6 +1326,91 @@ mod tests {
             read_selected_job_lines(BufReader::with_capacity(7, bytes.as_slice()), &ids).unwrap();
         assert_eq!(rows, expected);
         assert_eq!(rows.len(), 2);
+    }
+
+    /// 改进 5：索引/缓存化的 read_job_lines 两条路径须与旧顺读逐行一致
+    /// （缺文件、坏行、多字节与转义 id、\r\n、无尾换行、重复 id、旧迭代列），
+    /// 且追加与外部改写后缓存与文件保持一致。
+    #[test]
+    fn job_lines_cache_matches_forward_replay() {
+        let dir = temp_dir("job-cache-equiv");
+        let path = dir.join("log/jobs");
+        assert!(read_job_lines(&dir, None).is_empty());
+        assert!(read_job_lines(&dir, Some(&HashSet::from(["x"]))).is_empty());
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let bytes: &[u8] = b"1\told\\\\id\towner\trunner\tdone\trequest\tfirst\xff\r\n\
+                              2\tunrelated\towner\trunner\tdone\tdiscard\tanswer\n\
+                              malformed\n\
+                              \n\
+                              x\told\\\\id\towner\trunner\tdone\tbadts\trow\n\
+                              4\t\xe5\xa4\x9a\xe5\xad\x97\xe8\x8a\x82\towner\trunner\tdone\ttask\tresult\n\
+                              5\tjob\towner\trunner\tdone\tDo it\tOK\tprevious\t0\ttask\tdm\tlegacy-id\n\
+                              6\tunrelated\towner\trunner\tdone\tdiscard\tsecond\n\
+                              3\told\\\\id\towner\trunner\tdone\trequest\tlast\r";
+        std::fs::write(&path, bytes).unwrap();
+        let id_sets: Vec<HashSet<&str>> = vec![
+            HashSet::new(),
+            HashSet::from(["old\\id"]),
+            HashSet::from(["多字节"]),
+            HashSet::from(["unrelated", "absent"]),
+            HashSet::from(["old\\id", "多字节", "unrelated", "job"]),
+        ];
+        // 冷 ids（建偏移）→ 热 ids（直达目标行）。
+        for ids in &id_sets {
+            let expected = read_selected_job_lines(BufReader::new(bytes), ids).unwrap();
+            assert_eq!(read_job_lines(&dir, Some(ids)), expected, "cold ids={ids:?}");
+            assert_eq!(read_job_lines(&dir, Some(ids)), expected, "warm ids={ids:?}");
+        }
+        // 冷全量（建行缓存）→ 热全量；随后 ids 仍须与顺读一致。
+        let full_expected = read_job_lines_full_forward(&dir);
+        assert_eq!(read_job_lines(&dir, None), full_expected);
+        assert_eq!(read_job_lines(&dir, None), full_expected);
+        for ids in &id_sets {
+            let expected = read_selected_job_lines(BufReader::new(bytes), ids).unwrap();
+            assert_eq!(read_job_lines(&dir, Some(ids)), expected, "mixed ids={ids:?}");
+        }
+        // 追加须同步更新行缓存与偏移索引。
+        append_job_submission(
+            &dir, 7, "new-card", "owner", "runner", "done", "Do it", "OK", "", "task", "room",
+            "sub-7",
+        )
+        .unwrap();
+        assert_eq!(read_job_lines(&dir, None), read_job_lines_full_forward(&dir));
+        for ids in [
+            HashSet::from(["new-card"]),
+            HashSet::from(["old\\id", "new-card"]),
+        ] {
+            assert_eq!(
+                read_job_lines(&dir, Some(&ids)),
+                read_job_lines_selected_forward(&dir, &ids)
+            );
+        }
+        // 仅有读缓存（latest 未建）时，inflight 查重仍须生效。
+        let append_inflight = || {
+            append_job_submission(
+                &dir, 8, "dup-card", "owner", "runner", "inflight", "Do it", "", "", "task",
+                "room", "",
+            )
+            .unwrap();
+        };
+        append_inflight();
+        append_inflight();
+        let forward = read_job_lines_full_forward(&dir);
+        assert_eq!(forward.iter().filter(|row| row.id == "dup-card").count(), 1);
+        assert_eq!(read_job_lines(&dir, None), forward);
+        assert_eq!(
+            read_job_lines(&dir, Some(&HashSet::from(["dup-card"]))),
+            read_job_lines_selected_forward(&dir, &HashSet::from(["dup-card"]))
+        );
+        // 外部改写（prune 式）使版本失配，缓存作废重建。
+        std::fs::write(&path, "9\texternal\towner\trunner\tdone\ttask\tresult\n").unwrap();
+        assert_eq!(read_job_lines(&dir, None), read_job_lines_full_forward(&dir));
+        assert!(read_job_lines(&dir, Some(&HashSet::from(["old\\id"]))).is_empty());
+        assert_eq!(
+            read_job_lines(&dir, Some(&HashSet::from(["external"]))),
+            read_job_lines_selected_forward(&dir, &HashSet::from(["external"]))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
