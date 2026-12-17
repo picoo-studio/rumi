@@ -2820,6 +2820,126 @@ fn cron_only_interrupted_run_is_not_replayed_after_restart() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 僵尸轮兜底：started 未 end 且执行已丢失（Inflight 超失联租约无心跳/痕迹）时，
+/// 本轮按 Failed 收口、僵尸 job 移除，到点的下一轮恢复派发，不再被永久 skip。
+#[test]
+fn cron_zombie_started_round_is_reaped_and_next_round_fires() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-zombie-reap");
+    let mut def = cron_for_test(&mut inner, "zombie");
+    def.schedule.expr = "@every 1m".into();
+    def.on_fail.pause_after = 3;
+    let t0: i64 = 1_797_514_800_000;
+    def.created_by.at = t0 - 3_600_000;
+    def.next_run = t0;
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+
+    inner.cron_tick(t0);
+    let first = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    assert_eq!(first.status, RunStatus::Started);
+    {
+        let job = inner.jobs.get_mut(&first.job_id).unwrap();
+        job.life = Life::Inflight;
+        job.accepted_ms = t0 as u64;
+    }
+
+    // 租约内到点：上一轮仍视为在跑，本轮照旧 skip（复现断裂形态）。
+    inner.cron_tick(t0 + 60_000);
+    let saved = cron::load(&log, &def.id).unwrap();
+    assert_eq!(saved.last().unwrap().status, RunStatus::Skipped);
+    assert!(saved.last().unwrap().reason.contains("上次运行未结束"));
+
+    // 超租约仍无心跳/执行痕迹：僵尸轮按 Failed 收口，job 移除，
+    // 同一次 tick 到点的轮次恢复派发，不再被 skip。
+    inner.cron_tick(t0 + 240_000);
+    let saved = cron::load(&log, &def.id).unwrap();
+    let reaped = saved.runs.iter().find(|r| r.run_id == first.run_id).unwrap();
+    assert_eq!(reaped.status, RunStatus::Failed);
+    assert!(reaped.reason.starts_with(cron::CRON_ZOMBIE_REAPED));
+    assert!(reaped.ended_at > 0);
+    assert!(!inner.jobs.contains_key(&first.job_id));
+    let last = saved.last().unwrap();
+    assert_eq!(last.status, RunStatus::Started);
+    assert_ne!(last.run_id, first.run_id);
+    assert_eq!(saved.fail_streak, 1);
+    assert!(saved.enabled);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+/// 活轮保护：仍在跑（心跳续租）的长轮次超租约也不判僵尸，overlap skip 语义不变。
+#[test]
+fn cron_live_round_with_heartbeat_is_not_reaped() {
+    use crate::integrations::cron::{self, RunStatus};
+
+    let mut inner = scratch_inner("cron-live-heartbeat");
+    let mut def = cron_for_test(&mut inner, "live");
+    def.schedule.expr = "@every 1m".into();
+    def.on_fail.pause_after = 3;
+    let t0: i64 = 1_797_514_800_000;
+    def.created_by.at = t0 - 3_600_000;
+    def.next_run = t0;
+    let log = inner.data.join("log");
+    cron::save(&log, &def).unwrap();
+
+    inner.cron_tick(t0);
+    let first = cron::load(&log, &def.id).unwrap().last().unwrap().clone();
+    assert_eq!(first.status, RunStatus::Started);
+    let now = t0 + 240_000;
+    {
+        let job = inner.jobs.get_mut(&first.job_id).unwrap();
+        job.life = Life::Inflight;
+        job.accepted_ms = t0 as u64;
+        job.heartbeat_ms = (now - 10_000) as u64;
+    }
+
+    inner.cron_tick(now);
+    let saved = cron::load(&log, &def.id).unwrap();
+    let still = saved.runs.iter().find(|r| r.run_id == first.run_id).unwrap();
+    assert_eq!(still.status, RunStatus::Started);
+    assert!(inner.jobs.contains_key(&first.job_id));
+    assert_eq!(saved.last().unwrap().status, RunStatus::Skipped);
+    assert_eq!(saved.fail_streak, 0);
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+/// 本地执行心跳：执行期间按节拍发 job_heartbeat，执行结束后停止。
+#[tokio::test]
+async fn local_job_heartbeat_beats_until_work_finishes() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let work = async move {
+        let _ = done_rx.await;
+    };
+    let handle = tokio::spawn(super::super::jobs::with_local_heartbeat(
+        "job-hb".into(),
+        tx,
+        work,
+        std::time::Duration::from_millis(20),
+    ));
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .expect("应及时收到心跳")
+        .unwrap();
+    match event {
+        LocalJobEvent::TaskEvent { job_id, action, .. } => {
+            assert_eq!(job_id, "job-hb");
+            assert_eq!(action, "job_heartbeat");
+        }
+        _ => panic!("期望心跳 TaskEvent"),
+    }
+    done_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("执行结束后心跳任务应退出")
+        .unwrap();
+    while rx.try_recv().is_ok() {}
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    // 心跳任务退出后 sender 已 drop：不会再有新心跳（Empty 或 Disconnected）。
+    assert!(rx.try_recv().is_err());
+}
+
 fn test_dispatch() -> Option<rumi_core::protocol::TaskDispatchSpec> {
     Some(
         serde_json::from_value(json!({

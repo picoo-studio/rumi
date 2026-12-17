@@ -7,7 +7,7 @@ pub(super) mod mention;
 mod workspace;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
-const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
+pub(super) const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {

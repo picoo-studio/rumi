@@ -9,8 +9,9 @@ const MAX_SESSION_UPDATES: usize = 2;
 const SESSION_UPDATE_GAP: std::time::Duration = std::time::Duration::from_secs(12);
 /// 终态回报里的失败摘要限长：一行看完，不把执行日志搬进聊天历史。
 const REPORT_REASON_CHARS: usize = 80;
-/// 判死租约。心跳通道没有发送方，活性只能靠进度行与受理时间，所以按同一个租约判。
-const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
+/// 判死租约。远端 runner 与本地执行都按 30s 发 job_heartbeat 续租；
+/// 超过租约仍无心跳、进度行与受理痕迹即判执行已丢失。
+pub(super) const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 /// 同一张卡因执行端失联自动回排队的上限：超过就停在 doing，避免反复失联反复烧。
 const EXECUTION_LOST_REQUEUE_MAX: usize = 2;
 /// 失联回收后自动回排队的说明。
@@ -200,6 +201,37 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
     }
 }
 
+/// 本地执行没有 runner 连接 loop 的 job_heartbeat：在执行期间按同一节拍补心跳，
+/// 让失联租约（RUNNER_HEARTBEAT_LEASE_MS）对本地 job 同样成立；执行结束心跳即停。
+/// Hub 事件通道关闭后不再发心跳，但仍等执行本身收尾，不中途取消。
+pub(super) async fn with_local_heartbeat<F: std::future::Future<Output = ()>>(
+    job_id: String,
+    tx: mpsc::UnboundedSender<LocalJobEvent>,
+    work: F,
+    period: std::time::Duration,
+) {
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(period);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = &mut work => return,
+            _ = tick.tick() => {
+                let beat = LocalJobEvent::TaskEvent {
+                    job_id: job_id.clone(),
+                    action: super::dispatch::RUNNER_HEARTBEAT_ACTION.into(),
+                    target: String::new(),
+                    result: String::new(),
+                };
+                if tx.send(beat).is_err() {
+                    (&mut work).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn forward_local_chat(
     job_id: &str,
     mut events: mpsc::Receiver<crate::agent::llm::Ev>,
@@ -315,7 +347,7 @@ impl Inner {
         .map(|row| row.updated_ms)
     }
 
-    fn latest_liveness_ts(&self, job: &Job) -> u64 {
+    pub(super) fn latest_liveness_ts(&self, job: &Job) -> u64 {
         let progress = self.latest_row_ts(&job.id).unwrap_or(0);
         progress.max(job.heartbeat_ms).max(job.accepted_ms)
     }
@@ -3058,34 +3090,38 @@ impl Inner {
         let edit = job.edit;
         if self.uses_external_executor(&runner) {
             let backend = self.external_backend(&runner);
-            tokio::spawn(super::external_executor::run(
+            tokio::spawn(with_local_heartbeat(
                 id.into(),
-                backend,
-                request,
-                cancel_rx,
-                event_tx,
+                event_tx.clone(),
+                super::external_executor::run(id.into(), backend, request, cancel_rx, event_tx),
+                std::time::Duration::from_secs(30),
             ));
             return;
         }
-        tokio::spawn(async move {
-            let (net_tx, mut net_rx) = mpsc::channel(64);
-            let forward = async {
-                while let Some(msg) = net_rx.recv().await {
-                    if event_tx.send(LocalJobEvent::Client(msg)).is_err() {
-                        break;
+        tokio::spawn(with_local_heartbeat(
+            id.into(),
+            event_tx.clone(),
+            async move {
+                let (net_tx, mut net_rx) = mpsc::channel(64);
+                let forward = async {
+                    while let Some(msg) = net_rx.recv().await {
+                        if event_tx.send(LocalJobEvent::Client(msg)).is_err() {
+                            break;
+                        }
                     }
-                }
-            };
-            let work = crate::client::execution::run_from_server_job(
-                request,
-                &runner,
-                execution_device,
-                cancel_rx,
-                net_tx,
-                edit,
-            );
-            tokio::join!(work, forward);
-        });
+                };
+                let work = crate::client::execution::run_from_server_job(
+                    request,
+                    &runner,
+                    execution_device,
+                    cancel_rx,
+                    net_tx,
+                    edit,
+                );
+                tokio::join!(work, forward);
+            },
+            std::time::Duration::from_secs(30),
+        ));
     }
 
     /// Direct session actions need a host but no executor message.

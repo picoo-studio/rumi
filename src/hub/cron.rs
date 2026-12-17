@@ -3,6 +3,8 @@
 //! 每 30 秒读一遍 `log/cron/*.json`：到点走现有执行队列，运行和结果只记在 Cron。
 //! 错过多个周期只补最近一次；触发前先原子写 `last_due`，
 //! 同一应运行时刻跨重启也只触发一次。上次运行未结束本次跳过并记录。
+//! started 轮次的 job 仍在内存但超失联租约无心跳/执行痕迹时按僵尸轮收口（Failed），
+//! 后续轮次不再被永久 skip；活轮靠本地/远端执行的 30s 心跳续租，不受影响。
 //! 新建或更新后按计划直接运行，不再先放行。执行者是 rumi 或本地执行器 时由本进程拉起，
 //! 不要求其以在线设备连着；一时派不出去不记 skipped，等能跑时再补。
 //! 失败不重试，连续失败到 `on_fail.pause_after` 次自动暂停；用户手动终止不计入。
@@ -217,7 +219,27 @@ impl Inner {
         let mut ledger = None;
         for mut run in pending {
             if !run.job_id.is_empty() {
-                if self.jobs.contains_key(&run.job_id) {
+                if let Some(job) = self.jobs.get(&run.job_id) {
+                    // 僵尸轮兜底：job 还挂在内存里，但 Inflight 超过失联租约仍无
+                    // 心跳/进度/受理痕迹——执行已丢失。不收口会永远 busy，后续每轮
+                    // 被 on_overlap: skip 挡掉。活轮靠 30s 心跳续租，不受影响。
+                    let stale = job.life == Life::Inflight
+                        && (now as u64).saturating_sub(self.latest_liveness_ts(job))
+                            > super::jobs::RUNNER_HEARTBEAT_LEASE_MS;
+                    if stale {
+                        let job = job.clone();
+                        self.jobs.remove(&job.id);
+                        self.local_job_cancels.remove(&job.id);
+                        run.status = RunStatus::Failed;
+                        run.reason = format!(
+                            "{}：started 超过 {}s 失联租约无心跳与执行痕迹，执行已丢失，按失败收口，不自动重跑本轮",
+                            cron::CRON_ZOMBIE_REAPED,
+                            super::jobs::RUNNER_HEARTBEAT_LEASE_MS / 1000,
+                        );
+                        run.ended_at = now;
+                        self.cron_record(def, run);
+                        changed = true;
+                    }
                     continue;
                 }
                 let entries = ledger.get_or_insert_with(|| cron::load_runs(&self.cron_log(), &def.id));

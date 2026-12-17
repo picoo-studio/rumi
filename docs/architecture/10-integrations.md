@@ -13,7 +13,7 @@
 - 读取深度：全文读取（1–437 行）。
 - 职责：定时任务定义与运行记录的数据层。定义存 `log/cron/<id>.json`（写 `.{id}.json.tmp` 再 rename 原子落盘），运行记录追加 `log/cron/runs/<id>.jsonl`；字段全带 serde 默认，旧文件缺字段也能读。本模块只管数据，不调度。
 - 关键类型/函数/常量：
-  - 常量：`SELF_HEAL_RETIRED`（L13，self_heal 已下线的提示文案）；`RECENT_RUNS = 20`（L17，定义内只留最近 20 条运行摘要，全量在 jsonl）。
+  - 常量：`SELF_HEAL_RETIRED`（L13，self_heal 已下线的提示文案）；`CRON_ZOMBIE_REAPED`（L17，僵尸轮兜底收口的结构化 reason 前缀，hub/cron.rs `cron_refresh` 写入）；`RECENT_RUNS = 20`（L20，定义内只留最近 20 条运行摘要，全量在 jsonl）。
   - 定义侧类型：`Schedule`（L21，默认 expr `"0 3 * * *"`、human「每天 03:00」，L30–31）；`OnMiss`（L39，Skip/RunOnce，默认 RunOnce 只补一次）；`OnOverlap`（L48，Skip/Queue，默认 Skip）；`OnFail`（L57，默认 `notify: true`、`pause_after: 3`，L65–66，连续失败 3 次自动暂停，0 = 不暂停）；`Decision`（L74）、`CardStep`（L82，含 `dry` 试跑标记）、`CardTemplate`（L95，执行说明含 `text` 正文原样透传卡面）、`CreatedBy`（L110）。
   - 运行侧类型：`Trigger`（L119，Schedule/Catchup/Manual/Dry）；`RunStatus`（L129，Skipped/Started/Ok/Checked/NoChange/Progress/Blocked/Failed/AwaitConfirm(仅读旧)/Stopped）；`RunStatus::observed()`（L146，Ok/Checked/NoChange/Progress/Blocked 算「有观察结果」，清零失败计数）；`Watch`（L157，显式本地输入：task_ids、follow_latest_task、notes、output_notes、recheck_minutes）；`LessonCandidate`/`LessonVerdict`/`LessonRecheck`（L169/L178/L185，历史 self_heal 遗留字段，仅保可读）；`CronRun`（L194，run_id/due_at/fired_at/trigger/task_id/job_id/status/input_version/output_versions 等）。
   - `CronDef`（L225）：id/name/schedule/tz（默认 `"Asia/Shanghai"`，L264）/machine/runner/card/on_miss/on_overlap/on_fail/`defer_when_busy`（默认 false，任务线忙时延后重试而非记 skipped）/enabled/dry_run/next_run（ms 缓存）/last_due（跨重启去重）/fail_streak/paused_reason/`legacy_self_heal`（保留旧标记防旧门控定义变无门控）/watch/runs。

@@ -12,6 +12,9 @@ pub(crate) mod expr;
 pub(crate) mod progress;
 pub(crate) const SELF_HEAL_RETIRED: &str =
     "self_heal 已下线；旧定义已停用，如需巡检请另建普通 Cron 或 watch Cron";
+/// 僵尸轮兜底的结构化前缀：started 超失联租约且无执行痕迹，Hub 按失败收口，
+/// 让后续轮次不再被 on_overlap: skip 永久挡掉。
+pub const CRON_ZOMBIE_REAPED: &str = "定时运行僵尸轮已收口";
 
 /// 定义里只留最近这么多条运行摘要，全量在 jsonl。
 pub const RECENT_RUNS: usize = 20;
