@@ -2239,17 +2239,15 @@ fn pos_words(excerpt: &str) -> Vec<PosWord> {
     out
 }
 
-/// 思考摘录里用词性标注库找动词或动宾：「正在」后面只留第一个带动词宾语的动词加它的宾语；
-/// 没有宾语时留最后一个动词；整段摘录都参与，不按标点断句。找不到动词才显示「正在思考中」。
-/// 摘录变了，这个动词或动宾也跟着变。
+/// 思考摘录里用词性标注库找动宾：「正在」后面只留第一个带动词宾语的动词加它的宾语。
+/// 只找到光杆动词、没有宾语时不拿它凑数（例如英文系动词会被显示成「正在 is」），显示「正在思考中」。
+/// 整段摘录都参与，不按标点断句。摘录变了，这个动宾也跟着变。
 fn thinking_action(excerpt: &str) -> String {
     let words = pos_words(excerpt.trim());
-    let mut fallback: Option<usize> = None;
     for (i, w) in words.iter().enumerate() {
         if !w.verb || trim_tail_punct(&w.text).is_empty() {
             continue;
         }
-        fallback = Some(i);
         // 动词之后跳过限定词、介词等，找宾语名词；中途遇到另一个动词就说明这个动词没有宾语。
         let mut j = i + 1;
         while j < words.len() && !words[j].noun && !words[j].verb && words[j].skippable {
@@ -2278,10 +2276,7 @@ fn thinking_action(excerpt: &str) -> String {
             }
         }
     }
-    match fallback {
-        Some(i) => with_zhengzai(trim_tail_punct(&words[i].text)),
-        None => "正在思考中".into(),
-    }
+    "正在思考中".into()
 }
 
 /// 前面加「正在」；英文开头的原文前留一个空格，形成中英混搭。
