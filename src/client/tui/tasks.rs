@@ -2549,8 +2549,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut meta = if events_open {
         format!("{} · 更新 {updated} · {}", task.from, task.id)
     } else {
-        let priority = super::task_view::priority_meta(task.priority);
-        format!("{priority}· {} 更新 {updated} · {}", task.from, task.id)
+        format!("{} 更新 {updated} · {}", task.from, task.id)
     };
     let context = crate::ledger::context::label(task.context_bytes);
     if !context.is_empty() {
@@ -3658,10 +3657,10 @@ mod tests {
 
             let rows = &ui.selectable_lines;
             let updated = crate::ledger::format_ts(task.updated_ms);
-            let metadata = format!("P2（体验优化）· smc 更新 {updated} · 1a2742c67a5-18{badge}");
+            let metadata = format!("smc 更新 {updated} · 1a2742c67a5-18{badge}");
             let meta = rows
                 .iter()
-                .position(|row| row.starts_with("P2（体验优化）· smc 更新 "))
+                .position(|row| row.starts_with("smc 更新 "))
                 .unwrap_or_else(|| panic!("missing {metadata:?}: {rows:?}"));
             assert_eq!(rows[meta..meta + meta_rows].concat(), metadata);
             if width == 65 {

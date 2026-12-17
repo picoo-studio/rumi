@@ -492,7 +492,7 @@ rumi notify status                                 # 看最近投递结果
 |---|---|
 | `mcp.json` | Hub 本机的会话 MCP 服务器清单；设备侧同名文件用于任务运行环境。文件权限 `0600` |
 | `linked-devices.json` | `rumi device sync` 的写入目标（`src/client/device.rs:685`、`:716`） |
-| `mcp-configs.json` | Hub 按人缓存的任务执行 MCP 配置，不用于会话 |
+| `mcp-configs.json` | Hub 按人缓存的任务执行 MCP 配置；本机任务在该快照缺失或为空时回落 Hub 的 `mcp.json`，远端任务用执行设备自己的 `mcp.json`，不用于会话 |
 | `hub.token` | 旧口令文件，`--token-file`／service／客户端候选链仍在读，保留回落 |
 
 Peer → SSH 用户名映射首选 `~/.rumi/runtime/config/tailscale.json`，找不到时读取旧根层 `tailscale.json`，缺省不猜本机用户名。笔记同步脚本同样首选 `~/.rumi/runtime/config/peer.json`，兼容旧根层 `peer.json`。
@@ -685,7 +685,7 @@ frontmatter 可选 `scope:`，与 `R-` 规则同一套口径：`scope: dws,mac` 
 
 - 只认两类设备：Mac 存 rumi 自身，非 Mac 存业务。
 - 本机和跨机执行器走同一套握手：认领→执行→回执→验收→记分。
-- 会话里到另一台机器用 `rumi_reach`：先 `list` 取 `agents` 的 `target`，再 `probe`／`ssh`；派单用 `rumi_task create`（`assignee` 填该 target，带 acceptance 与 dispatch），`rumi_reach assign` 只是同一建卡的转交。人工维护探活入口是 `rumi channel reach`，先走 Hub，Hub 不可达才回落 ssh。
+- 会话里到另一台机器用 `rumi_reach`：先 `list` 取 `agents` 的 `target`，再 `probe`／`ssh`；派单用 `rumi_task create`（`assignee` 填该 target，带 acceptance 与 dispatch），`rumi_reach assign` 只是同一建卡的转交。人工维护探活入口是 `rumi channel reach`，先走 Hub，Hub 不可达才回落 ssh。目标没开 Tailscale SSH、`tailscale ssh` 报 host key 严格校验失败时，会自动回落普通 `ssh`（`StrictHostKeyChecking=accept-new`）；用户名仍需显式 `user@host` 或在 `ssh_users` 里配置。
 - hub 不是 HTTP，判端口用 `nc -z`，不要 `curl`。
 - 设备表在 `linked-devices.json`，由 `rumi device sync` 从 Tailscale 写入。
 

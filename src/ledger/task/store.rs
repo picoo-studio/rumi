@@ -65,10 +65,6 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
         // A stale hub snapshot must not undo a CLI correction or completed model filing.
         rec.filing = previous.filing;
         rec.historical_fields = previous.historical_fields;
-        // 旧优先级留底是历史事实，新快照没带就沿用盘上的，不因为一次保存丢掉。
-        if rec.legacy_priority.is_none() {
-            rec.legacy_priority = previous.legacy_priority;
-        }
         spill::merge_external_links(&mut rec, previous.external_links);
     }
     save_locked(data, rec)

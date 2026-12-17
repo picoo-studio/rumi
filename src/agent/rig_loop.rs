@@ -1,5 +1,6 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -179,8 +180,12 @@ pub(crate) async fn run(
         opts.history_key.clone()
     };
     let lane = Lane::for_turn(opts.kind);
-    let mcp_data = opts.session_mcp_data.as_deref();
-    let policy = crate::security::perm::load(mcp_data.or(crate::data_dir()), lane);
+    // 会话从 Hub 的 mcp.json 装载；任务没有派发配置时用执行设备自己的 mcp.json。
+    let mcp_data: Option<&Path> = opts
+        .session_mcp_data
+        .as_deref()
+        .or_else(|| crate::data_dir());
+    let policy = crate::security::perm::load(mcp_data, lane);
     let rmcp = if opts.allow_tools {
         crate::agent::rig_rmcp::load(mcp_data, opts.mcp_config.as_deref(), &policy, lane).await
     } else {

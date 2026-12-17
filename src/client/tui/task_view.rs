@@ -89,11 +89,6 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
     (rows, at)
 }
 
-pub(super) fn priority_meta(priority: i32) -> String {
-    let tier = crate::ledger::task::tier_from_priority(priority);
-    format!("{}（{}）", tier.code(), tier.note())
-}
-
 fn flat_title(raw: &str) -> String {
     let mut parts = raw
         .lines()

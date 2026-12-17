@@ -94,80 +94,6 @@ impl TaskStatus {
 /// 客户端未显式指定优先级时使用的线协议哨兵值。
 pub const AUTO_PRIORITY: i32 = i32::MIN;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PriorityTier {
-    /// 阻塞问题，需优先处理。
-    P0,
-    /// 功能问题，影响业务能力。
-    P1,
-    /// 体验优化，非阻塞改进。
-    P2,
-}
-
-impl PriorityTier {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::P0 => "P0",
-            Self::P1 => "P1",
-            Self::P2 => "P2",
-        }
-    }
-
-    pub fn note(self) -> &'static str {
-        match self {
-            Self::P0 => "阻塞问题",
-            Self::P1 => "功能问题",
-            Self::P2 => "体验优化",
-        }
-    }
-
-    /// Internal scheduler rank; the user-facing number is the tier suffix.
-    pub fn scheduler_value(self) -> i32 {
-        match self {
-            Self::P0 => 2,
-            Self::P1 => 1,
-            Self::P2 => 0,
-        }
-    }
-}
-
-pub fn tier_from_priority(priority: i32) -> PriorityTier {
-    if priority >= PriorityTier::P0.scheduler_value() {
-        PriorityTier::P0
-    } else if priority == PriorityTier::P1.scheduler_value() {
-        PriorityTier::P1
-    } else {
-        PriorityTier::P2
-    }
-}
-
-pub fn infer_priority(text: &str) -> i32 {
-    let lower = text.to_lowercase();
-    let blocker = [
-        "阻塞",
-        "blocker",
-        "无法继续",
-        "不能继续",
-        "中断发布",
-        "中断上线",
-        "服务不可用",
-        "宕机",
-        "崩溃",
-        "panic",
-        "卡住",
-    ];
-    if blocker.iter().any(|token| lower.contains(token)) {
-        return PriorityTier::P0.scheduler_value();
-    }
-    let optimize = [
-        "体验", "优化", "文案", "样式", "ui", "交互", "易用", "排版", "美化",
-    ];
-    if optimize.iter().any(|token| lower.contains(token)) {
-        return PriorityTier::P2.scheduler_value();
-    }
-    PriorityTier::P1.scheduler_value()
-}
-
 fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
     let mut links = Vec::new();
     for token in text.split_whitespace() {
@@ -332,9 +258,6 @@ pub struct TaskRecord {
     pub(crate) last_reassign: Option<ReassignReceipt>,
     pub execution_device: String,
     pub priority: i32,
-    /// 旧自由整数优先级的原值。迁移到合法档位后留底备查，不再静默塌成 P0。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_priority: Option<i32>,
     pub resources: Vec<String>,
     pub depends_on: Vec<String>,
     pub result: String,
@@ -601,34 +524,15 @@ const RETIRED_KERNEL_FIELDS: [&str; 4] = [
     "technical_continue_error",
 ];
 
-/// 旧自由整数 `priority` 是否已经「不再排期」：已删除、已收口/归档搬走，或执行已终态。
-///
-/// 只有这种卡才做归一：调度器按原始整数值排序，活跃卡（planned/queued/running/paused）
-/// 的自由整数仍是有意义的排队权重，改写会动到真实调度顺序。
-fn priority_at_rest(rec: &TaskRecord) -> bool {
-    rec.deleted || rec.closed_off() || rec.status.is_execution_terminal()
-}
-
 /// 读盘/落盘边界的一次性收口迁移（幂等）。存量卡不批量改写，下一次读写自然收口：
 ///
 /// 1. `archived` 里的自动收口标记（auto/done、auto/cancelled）搬进独立的 `auto_closed`
 ///    布尔，`archived` 从此只存归档目录路径。`deleted` 与终态一律不动，可见状态不变。
-/// 2. 已不再排期的卡（[`priority_at_rest`]）若 `priority` 是不在 {0,1,2} 且非
-///    [`AUTO_PRIORITY`] 哨兵的旧自由整数，显式归一到 P1，原值存 `legacy_priority` 备查，
-///    不再静默塌成 P0。活跃卡的自由整数照旧保留，调度顺序不受影响。
-/// 3. 清掉 [`RETIRED_KERNEL_FIELDS`] 这 4 个只写内核键。
+/// 2. 清掉 [`RETIRED_KERNEL_FIELDS`] 这 4 个只写内核键。
 pub(crate) fn migrate_legacy(rec: &mut TaskRecord) {
     if is_auto_marker(&rec.archived) {
         rec.auto_closed = true;
         rec.archived.clear();
-    }
-    if priority_at_rest(rec)
-        && rec.priority != AUTO_PRIORITY
-        && !matches!(rec.priority, 0 | 1 | 2)
-    {
-        // 幂等：已归一过的卡 priority 已合法，不会再进来覆盖原值。
-        rec.legacy_priority.get_or_insert(rec.priority);
-        rec.priority = PriorityTier::P1.scheduler_value();
     }
     for key in RETIRED_KERNEL_FIELDS {
         rec.historical_fields.remove(key);

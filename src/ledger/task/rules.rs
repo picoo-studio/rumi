@@ -107,7 +107,6 @@ pub fn merge_requirement(
         ));
     }
     rec.goal.push_str(&addition);
-    rec.priority = rec.priority.max(infer_priority(&update.text));
     // 追加要求后已结案的卡回到 todo：新要求要重新执行与收尾判断。
     if rec.status == TaskStatus::Done {
         rec.status = TaskStatus::Todo;

@@ -62,9 +62,8 @@ Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的�
 
 **旧数据迁移**（`ledger::task::migrate_legacy`，在读盘 `load_disk`/`cron_input` 与落盘 `save_snapshot` 边界幂等执行，存量卡不批量改写，下一次读写自然收口）：`archived` 里的 `auto/done`、`auto/cancelled` 搬进 `auto_closed=true` 并清空 `archived`。`deleted` 与终态一律不动，**不静默改变任何既有卡的可见状态**；收口判定（`closed_off`）对迁移前后的卡给出相同结果。
 
-### 旧数值优先级与历史遗留字段
+### 历史遗留字段
 
-- **旧自由整数 `priority`**：合法档位是 P0=2 / P1=1 / P2=0，另有哨兵 `AUTO_PRIORITY=i32::MIN`。旧卡里超出 {0,1,2} 的自由整数（如 50、99）过去被 `tier_from_priority` 静默显示成 P0。现在 `migrate_legacy` 对**已不再排期**的卡（`deleted`、已收口/归档搬走、或执行已终态）把它们显式归一到 P1，原值存入 `legacy_priority` 备查，不再静默塌成 P0。**仍会排期的活跃卡（planned/queued/running/paused）不改写**：调度器按原始整数排序，那里的自由整数是有意义的排队权重，改写会动到真实调度顺序。实测受影响卡全是终态或已删除，无调度副作用；逐条对照见 P- 笔记 `P-Rumi-账本身份定案-20261217`（`~/.rumi/notes/`，历史定案记录，不进仓库）。
 - **`historical_fields`**：上一轮字段清理 retired 的 4 个只写内核键 `queue_seq`、`empty_continue_streak`、`technical_continue_streak`、`technical_continue_error` 由 `migrate_legacy` 清除，不再随保存原样保留。执行器注入的业务键（`aide_sessions`、`workflow_id`、`iteration`、`aide_execution_session` 等）**保留**：内核不固化也不删除执行器业务字段（见「执行器外部注入」原则）。
 
 ### 恢复副本
@@ -103,7 +102,7 @@ Rumi 启动时读取当前数据目录下的清单（包括归档执行器，便
 
 把这段字段合并进现有清单，不替换 `process`。房间点名时，Hub 把 `usage` 交给模型理解意图；`rumi_executor` 的 `list` / `get` 也返回它（最多 1,000 字）。它不是指令，不注册操作、不改写 argv、不授予权限。不要写凭据、命令参数或私有数据。
 
-会话 MCP 只从 Hub 本机的 `mcp.json` 加载。若旧配置只存在设备上传的 `mcp-configs.json`，请由 Hub 管理者核对并把需要的服务器登记到 Hub 的 `mcp.json`，再在 `permissions.session.allow` 授予 `mcp/<名称>/<tool>` 精确项或 `mcp/<名称>/**` 整组通配。不会自动把设备上的命令、环境变量或凭据搬到 Hub。任务执行位置和任务侧 MCP 配置不变。
+会话 MCP 只从 Hub 本机的 `mcp.json` 加载。若旧配置只存在设备上传的 `mcp-configs.json`，请由 Hub 管理者核对并把需要的服务器登记到 Hub 的 `mcp.json`，再在 `permissions.session.allow` 授予 `mcp/<名称>/<tool>` 精确项或 `mcp/<名称>/**` 整组通配。不会自动把设备上的命令、环境变量或凭据搬到 Hub。任务仍优先用发单人上传的 MCP 快照；本机任务在该快照缺失或为空时才回落到 Hub 的 `mcp.json`，远端任务改用执行设备自己的 `mcp.json`。
 
 ### 任务运行方式
 

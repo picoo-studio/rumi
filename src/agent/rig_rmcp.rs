@@ -77,6 +77,14 @@ fn session_config(data: &Path) -> Result<Option<Arc<McpConfigSnapshot>>, String>
     Ok(Some(snapshot))
 }
 
+/// Hub 本机的会话 MCP 原文；任务方没有可用快照时用它兜底。
+pub(crate) fn session_mcp_config_raw(data: &Path) -> Option<String> {
+    session_config(data)
+        .ok()
+        .flatten()
+        .map(|snapshot| snapshot.raw().to_owned())
+}
+
 pub(crate) fn session_server_names(data: &Path, policy: &Policy) -> Result<Vec<String>, String> {
     let Some(config) = session_config(data)? else {
         return Ok(Vec::new());
@@ -112,6 +120,12 @@ impl McpConfigSnapshot {
 
     pub(crate) fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// 有实际 server 的配置才算数；空对象由调用方决定回落来源。
+    pub(crate) fn has_servers(&self) -> bool {
+        self.decoded()
+            .is_ok_and(|config| !config.servers.is_empty())
     }
 
     fn decoded(&self) -> Result<&McpConfig, &'static str> {
@@ -388,11 +402,19 @@ pub(crate) async fn load(
             }
         }
         Lane::Task => {
-            let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
-                return loaded;
+            let snapshot = match config.filter(|value| !value.trim().is_empty()) {
+                Some(raw) => Arc::new(McpConfigSnapshot::new(raw.to_string())),
+                None => match data.map(session_config) {
+                    Some(Ok(Some(snapshot))) => snapshot,
+                    Some(Ok(None)) | None => return loaded,
+                    Some(Err(error)) => {
+                        loaded.warnings.push(error);
+                        return loaded;
+                    }
+                },
             };
-            task = serde_json::from_str(config);
-            task.as_ref().map_err(|_| "任务 MCP 配置无法解析".into())
+            task = snapshot;
+            task.decoded().map_err(str::to_owned)
         }
     };
     let parsed = match parsed {
@@ -769,6 +791,17 @@ mod tests {
     };
 
     #[test]
+    fn empty_mcp_snapshot_reports_no_servers() {
+        assert!(!McpConfigSnapshot::new(r#"{"mcpServers":{}}"#.into()).has_servers());
+        assert!(!McpConfigSnapshot::new(r#"{"servers":{}}"#.into()).has_servers());
+        assert!(!McpConfigSnapshot::new("{".into()).has_servers());
+        assert!(McpConfigSnapshot::new(
+            r#"{"mcpServers":{"mind":{"url":"https://example.test/mcp"}}}"#.into()
+        )
+        .has_servers());
+    }
+
+    #[test]
     fn structured_receipts_only_reuse_json_when_redaction_leaves_it_unchanged() {
         let intent: crate::presentation::TableIntent = serde_json::from_value(serde_json::json!({
             "title": "会话", "rows": "items", "columns": [{"key":"name","label":"标题"}]
@@ -856,6 +889,13 @@ mod tests {
         let updated = session_config(&data).unwrap().unwrap();
         assert!(!Arc::ptr_eq(&invalid, &updated));
         assert!(updated.decoded().unwrap().servers.is_empty());
+        // 任务 lane 没有派发配置时读执行设备自己的 mcp.json；坏配置要出警告，空清单静默。
+        let task = load(Some(&data), None, &policy, Lane::Task).await;
+        assert!(task.tools.is_empty() && task.warnings.is_empty());
+        std::fs::write(&file, "{}").unwrap();
+        let task = load(Some(&data), None, &policy, Lane::Task).await;
+        assert!(task.tools.is_empty() && !task.warnings.is_empty());
+        std::fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
         std::fs::remove_file(file).unwrap();
         assert!(session_config(&data).unwrap().is_none());
         std::fs::remove_dir(&data).unwrap();

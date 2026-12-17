@@ -50,8 +50,15 @@ fn run_ssh_bounded(
     timeout: Option<Duration>,
 ) -> Result<Value, String> {
     let destination = resolve_destination(target)?;
-    let (output, timed_out) = execute_ssh(&mut ssh_command(&destination, command), timeout)
+    let (mut output, mut timed_out) = execute_ssh(&mut ssh_command(&destination, command), timeout)
         .map_err(|e| format!("[ssh_failed] 执行 tailscale ssh 失败: {e}"))?;
+    // tailscale ssh 强制校验协调服务器通告的 host key；目标没开 Tailscale SSH 就没有
+    // 可校验的 key，只能回落普通 ssh（首次连接按 accept-new 记账）。
+    if !timed_out && output.status.code() == Some(255) && host_key_unknown(&output.stderr) {
+        (output, timed_out) =
+            execute_ssh(&mut plain_ssh_command(&destination, command, timeout), timeout)
+                .map_err(|e| format!("[ssh_failed] 执行普通 ssh 失败: {e}"))?;
+    }
     if timed_out {
         return Err(format!(
             "[ssh_timeout] 远端命令超过 {}s 未结束，已终止：{destination}",
@@ -260,6 +267,35 @@ fn ssh_command(target: &str, command: &str) -> Command {
     // OpenSSH joins remote arguments with spaces; preserve the sh -lc argument.
     let quoted = format!("'{}'", command.replace('\'', "'\\''"));
     process.args(["ssh", target, "sh", "-lc", &quoted]);
+    process
+}
+
+/// 目标没开 Tailscale SSH 时，协调服务器没有 host key 可供 `tailscale ssh` 校验。
+fn host_key_unknown(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_lowercase();
+    text.contains("host key verification failed")
+        || (text.contains("host key is known") && text.contains("strict checking"))
+}
+
+/// 普通 ssh 回落：不写交互提示，首次连接记录 host key。
+fn plain_ssh_command(destination: &str, command: &str, timeout: Option<Duration>) -> Command {
+    let quoted = format!("'{}'", command.replace('\'', "'\\''"));
+    let connect = timeout
+        .map(|limit| limit.as_secs().clamp(1, 15))
+        .unwrap_or(10);
+    let mut process = Command::new("ssh");
+    process.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        &format!("ConnectTimeout={connect}"),
+        destination,
+        "sh",
+        "-lc",
+        &quoted,
+    ]);
     process
 }
 
@@ -550,6 +586,46 @@ mod tests {
             .unwrap_err()
             .contains(current.to_string_lossy().as_ref()));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// `tailscale ssh` 的 host key 严格校验失败才回落普通 ssh。
+    #[test]
+    fn host_key_failure_triggers_plain_ssh_fallback() {
+        assert!(host_key_unknown(
+            b"No ED25519 host key is known for mac-studio.tail.ts.net. and you have requested strict checking.\nHost key verification failed.\n"
+        ));
+        assert!(host_key_unknown(b"Host key verification failed."));
+        assert!(!host_key_unknown(b"Permission denied (publickey)."));
+        assert!(!host_key_unknown(b"Connection timed out"));
+
+        let command = plain_ssh_command(
+            "briefguo@100.83.197.97",
+            "true",
+            Some(Duration::from_secs(60)),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=15",
+                "briefguo@100.83.197.97",
+                "sh",
+                "-lc",
+                "'true'",
+            ]
+        );
+        let quick = plain_ssh_command("user@host", "true", None);
+        assert!(quick
+            .get_args()
+            .any(|arg| arg == "ConnectTimeout=10"));
     }
 
     fn peer(host: &str, dns: &str, online: bool, ips: &[&str]) -> PeerNode {
