@@ -459,7 +459,7 @@ pub(super) fn layout(ui: &UiState, width: u16) -> Transcript {
         {
             j += 1;
         }
-        let mine = shown[i].kind == Kind::Human && same_agent(&shown[i].from, &ui.name);
+        let mine = user_side(ui, shown[i]);
         let cap = if mine {
             bubble_cap(cols)
         } else {
@@ -656,6 +656,22 @@ fn same_turn(a: &Bubble, b: &Bubble) -> bool {
         && a.ts.abs_diff(b.ts) <= CLUSTER
 }
 
+/// 用户侧的话：本机这席，或同一用户从别的设备（别的席位名，如 `smc`）发来的人话。
+/// 别席发来的只有不带标记、且发送者不是执行器时才算用户；执行器通知与 rumi 不算。
+fn user_side(ui: &UiState, b: &Bubble) -> bool {
+    if b.kind != Kind::Human {
+        return false;
+    }
+    if same_agent(&b.from, &ui.name) {
+        return true;
+    }
+    if !b.tag.is_empty() || rumi_core::protocol::is_rumi(&b.from) {
+        return false;
+    }
+    let agent = b.from.rsplit('/').next().unwrap_or(&b.from);
+    !ui.agents.iter().any(|known| same_agent(known, agent))
+}
+
 /// 系统行为不进气泡。对话，包括存在 Sys 里的 rumi 回话，仍是气泡。
 fn is_record(b: &Bubble) -> bool {
     b.kind == Kind::Sys
@@ -683,6 +699,19 @@ fn system_action(text: &str) -> bool {
         || t.starts_with("断线任务")
         || t.starts_with("已重连")
         || t.contains("两段都在跑，这句先排队")
+        // 排队提示与席位合并：常规系统事件，按单行灰字记，不当对话气泡。
+        || t.starts_with("这条消息已排入 ")
+        || merged_seat(t)
+}
+
+/// `{旧名} 已合并到 {新名}`：单行、名字里没有空白。
+fn merged_seat(text: &str) -> bool {
+    text.split_once(" 已合并到 ").is_some_and(|(old, new)| {
+        !old.is_empty()
+            && !new.is_empty()
+            && !old.contains(char::is_whitespace)
+            && !new.contains(char::is_whitespace)
+    })
 }
 
 fn presence_tail(text: &str) -> bool {
@@ -752,7 +781,7 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
     }
     // 任务结果回灌：卡上的结论进通知，不占对话气泡。聊天 lane 的原话不是通知。
     if b.kind == Kind::Llm {
-        return task_result(index, b);
+        return task_result(index, b) || routine_receipt(b);
     }
     // 事件特征优先于身份：带设备路由头的自动化消息剥掉前缀就认得出事件，
     // 直接画事件行，不再过 `is_rumi` 的人机二分（`from` 落在「人」侧也一样）。
@@ -773,6 +802,9 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
     if !ui.name.is_empty() && same_agent(&b.from, &ui.name) {
         return false;
     }
+    if user_side(ui, b) {
+        return false;
+    }
     // 指派只在真建了卡（有卡号）时折；卡号还挂着 job 号的旧记录不折。
     if b.tag == rumi_core::protocol::TAG_ASSIGN {
         return !b.task_id.is_empty();
@@ -788,6 +820,18 @@ pub(super) fn is_notice(ui: &UiState, index: &TaskIndex<'_>, b: &Bubble) -> bool
 /// 用户手打、正文里恰好含 `*/` 的话剥不动。
 fn relayed(b: &Bubble) -> bool {
     rumi_core::protocol::strip_relay_prefix(&b.text).len() != b.text.trim().len()
+}
+
+/// 常规回执：停止提示、只报建卡的短回执、后台只读复核已排队。失败与未结案不在此列，仍留在气泡里。
+fn routine_receipt(b: &Bubble) -> bool {
+    let t = b.text.trim();
+    if t == rumi_core::protocol::STOPPED || t.starts_with("已停止：") {
+        return true;
+    }
+    if t.starts_with("任务 ") && t.contains("已收到回执，自动只读复核已排队") {
+        return true;
+    }
+    t.starts_with("任务回执：本轮建卡 ") && !t.contains('\n')
 }
 
 /// 这一条是不是某张卡的回灌结论：认得出卡、且这轮不是聊天 lane。
@@ -1203,7 +1247,7 @@ fn render_bubble(
         };
     };
     let color = speaker_color(&ui.palette);
-    let own = same_agent(&head.from, &ui.name);
+    let own = same_agent(&head.from, &ui.name) || user_side(ui, head);
     let name = if rumi_core::protocol::is_rumi(&head.from) {
         RUMI.to_string()
     } else if head.kind == Kind::Llm && own {
