@@ -167,7 +167,9 @@ impl RawTerm {
 
     pub(super) fn draw(&mut self, ui: &mut UiState) -> io::Result<()> {
         let completed = self.terminal.draw(|frame| draw(frame, ui))?;
-        let links = term_links::screen_links(ui, completed.area);
+        // area 是 Copy，先取出来；completed 借用缓冲，不能活到下面的 backend_mut。
+        let area = completed.area;
+        let links = term_links::screen_links(ui, area);
         let mut runs = self
             .links
             .iter()
@@ -184,7 +186,6 @@ impl RawTerm {
         // ratatui 画完后光标停在最后改动的格子上；进行中加载行每 80 毫秒重画，
         // 光标就落在加载行，输入法文字跟着跑到那里。这里把它放回输入光标处。
         if let Some((x, y)) = ui.input_cursor {
-            let area = completed.area;
             if area.width > 0 && area.height > 0 {
                 let x = x.min(area.right() - 1);
                 let y = y.min(area.bottom() - 1);
