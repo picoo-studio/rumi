@@ -185,9 +185,17 @@ fn default_for_lane(lane: Lane) -> Policy {
     match lane {
         Lane::Task => default_policy(),
         Lane::Session => Policy::AllowList {
-            patterns: ["read", "search", "rumi_task", "rumi_executor", "rumi_cron", "rumi_skill"]
-                .map(str::to_owned)
-                .into(),
+            patterns: [
+                "read",
+                "search",
+                "rumi_task",
+                "rumi_executor",
+                "rumi_cron",
+                "rumi_skill",
+                "rumi_reach",
+            ]
+            .map(str::to_owned)
+            .into(),
             shell: Vec::new(),
         },
     }

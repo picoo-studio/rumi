@@ -12,6 +12,7 @@ pub(crate) mod skill;
 pub(crate) mod task_read;
 pub(crate) mod note;
 pub(crate) mod cron;
+pub(crate) mod reach;
 mod search;
 pub(crate) mod task;
 
@@ -120,6 +121,7 @@ fn core_builtin() -> Registry {
     reg.register(note::Note);
     reg.register(cron::Cron);
     reg.register(skill::Skill);
+    reg.register(reach::Reach);
     reg
 }
 
@@ -331,7 +333,13 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
         None,
         None,
     );
-    let common = ["rumi_task", "rumi_note", "rumi_cron", "rumi_skill"];
+    let common = [
+        "rumi_task",
+        "rumi_note",
+        "rumi_cron",
+        "rumi_skill",
+        "rumi_reach",
+    ];
     assert_eq!(workerone.len(), common.len());
     for name in common {
         assert!(workerone.iter().any(|tool| tool["name"] == name), "{name}");
@@ -344,7 +352,6 @@ fn channel_tools_are_not_advertised_or_callable_as_builtins() {
     for name in [
         "list",
         "rumi_plan",
-        "rumi_reach",
         "rumi_task_find",
         "rumi_task_control",
         "rumi_task_store",
@@ -1225,15 +1232,16 @@ mod tool_description_budget_tests {
 
     /// (工具名, 本轮基线字节数, 单篇上限)。上限只留一小截余量，加一句就撞线。
     /// rumi_task 动作面默认全开，描述列出整个动作目录的标签，基线随之增大。
-    const BUDGET: [(&str, usize, usize); 5] = [
+    const BUDGET: [(&str, usize, usize); 6] = [
         ("rumi_task", 200, 216),
         ("rumi_note", 271, 288),
         ("rumi_executor", 256, 272),
         ("rumi_cron", 202, 208),
         ("rumi_skill", 179, 192),
+        ("rumi_reach", 157, 176),
     ];
 
-    const TOTAL_BUDGET: usize = 1120;
+    const TOTAL_BUDGET: usize = 1290;
 
     fn measured() -> Vec<(&'static str, usize)> {
         vec![
@@ -1242,6 +1250,7 @@ mod tool_description_budget_tests {
             ("rumi_executor", executor::Executor.description().len()),
             ("rumi_cron", cron::Cron.description().len()),
             ("rumi_skill", skill::Skill.description().len()),
+            ("rumi_reach", reach::Reach.description().len()),
         ]
     }
 

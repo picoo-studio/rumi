@@ -8,6 +8,9 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::process_util::clip_output;
@@ -33,9 +36,28 @@ fn run_status() -> Result<Value, String> {
 }
 
 fn run_ssh(target: &str, command: &str) -> Result<Value, String> {
+    run_ssh_bounded(target, command, None)
+}
+
+/// 远端命令执行（`rumi_reach ssh`）：必须带硬超时，超时杀进程并按失败回报。
+pub(crate) fn ssh_exec(target: &str, command: &str, timeout: Duration) -> Result<Value, String> {
+    run_ssh_bounded(target, command, Some(timeout))
+}
+
+fn run_ssh_bounded(
+    target: &str,
+    command: &str,
+    timeout: Option<Duration>,
+) -> Result<Value, String> {
     let destination = resolve_destination(target)?;
-    let output = execute_ssh(&mut ssh_command(&destination, command))
+    let (output, timed_out) = execute_ssh(&mut ssh_command(&destination, command), timeout)
         .map_err(|e| format!("[ssh_failed] 执行 tailscale ssh 失败: {e}"))?;
+    if timed_out {
+        return Err(format!(
+            "[ssh_timeout] 远端命令超过 {}s 未结束，已终止：{destination}",
+            timeout.unwrap_or_default().as_secs()
+        ));
+    }
     ssh_result(&destination, output)
 }
 
@@ -241,7 +263,7 @@ fn ssh_command(target: &str, command: &str) -> Command {
     process
 }
 
-fn execute_ssh(process: &mut Command) -> io::Result<Output> {
+fn execute_ssh(process: &mut Command, timeout: Option<Duration>) -> io::Result<(Output, bool)> {
     let mut child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -249,53 +271,64 @@ fn execute_ssh(process: &mut Command) -> io::Result<Output> {
         .spawn()?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let start = Instant::now();
     std::thread::scope(|scope| {
         let stdout_reader = scope.spawn(move || {
             let mut bytes = Vec::new();
             stdout.read_to_end(&mut bytes).map(|_| bytes)
         });
-        let mut bytes = Vec::new();
-        let stderr_result = (|| -> io::Result<()> {
+        // stderr 单独读：check 横幅先于 SSH 退出到达，不能把链接藏进等待里。
+        let (check_tx, check_rx) = mpsc::channel::<()>();
+        let stderr_reader = scope.spawn(move || -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            let mut checked = false;
             loop {
                 let mut line = Vec::new();
                 if stderr.read_until(b'\n', &mut line)? == 0 {
-                    return Ok(());
+                    return Ok(bytes);
                 }
                 let has_url = line
                     .windows(b"https://".len())
                     .any(|part| part.eq_ignore_ascii_case(b"https://"));
                 bytes.extend(line);
-                // Check banners arrive before SSH exits; do not hide the link while it waits.
-                if has_url
+                if !checked
+                    && has_url
                     && ssh_error_category(&String::from_utf8_lossy(&bytes)).0
                         == "tailscale_check_required"
                 {
-                    return Ok(());
+                    checked = true;
+                    let _ = check_tx.send(());
                 }
             }
-        })();
-        let stop_result = if stderr_result.is_err()
-            || ssh_error_category(&String::from_utf8_lossy(&bytes)).0 == "tailscale_check_required"
-        {
-            match child.kill() {
-                Err(e) if e.kind() != ErrorKind::InvalidInput => Err(e),
-                _ => Ok(()),
+        });
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
             }
-        } else {
-            Ok(())
+            if check_rx.try_recv().is_ok() {
+                let _ = child.kill();
+            }
+            if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                timed_out = true;
+                let _ = child.kill();
+            }
+            thread::sleep(Duration::from_millis(50));
         };
-        let status = child.wait();
         let stdout = stdout_reader
             .join()
             .map_err(|_| io::Error::other("SSH stdout reader panicked"))?;
-        stderr_result?;
-        stop_result?;
-        stderr.read_to_end(&mut bytes)?;
-        Ok(Output {
-            status: status?,
-            stdout: stdout?,
-            stderr: bytes,
-        })
+        let stderr = stderr_reader
+            .join()
+            .map_err(|_| io::Error::other("SSH stderr reader panicked"))?;
+        Ok((
+            Output {
+                status,
+                stdout: stdout?,
+                stderr: stderr?,
+            },
+            timed_out,
+        ))
     })
 }
 

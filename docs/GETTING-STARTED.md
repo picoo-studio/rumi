@@ -222,7 +222,7 @@ rumi config show
 
 `session` 管聊天和前台，`task` 管任务、续跑和后台执行。各自的 `allow` **替换**共享 `permissions.allow`，不做合并。没写某个 lane 就读共享名单；节已配置但该 lane 和共享都没名单，或该 lane 自己配错，则该 lane 拒绝工具。`[]` 明确关闭该 lane 的工具。配置修改在新一轮生效，无需重启已运行此版本的进程。
 
-普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
+普通会话和前台不再叠加一份写死的工具名单。将 `rumi_note` 加入 `session.allow` 就可直接读写笔记，不需要建卡。完全未配置时，会话默认开放 `read`、`search`、`rumi_task`、`rumi_executor`、`rumi_cron`、`rumi_skill`、`rumi_reach`，任务默认放行。Rig 会话也可显式授权文件写入、`shell` 和已配置的 MCP；无界面执行进程仅下发配置放行的 Rumi 自定义工具，原生工具仍由执行器承载。会话 MCP 可用 `mcp/<名称>/**` 按服务器整组放行，也可用 `mcp/<名称>/read_*` 这类工具段通配；其余工具不要用 `*` 代替精确授权。独立验收只读，不跟随普通会话权限开放写入。每份名单上限 **64 条**，单条 **128 字符**、最多 **8 个 `*`**。
 
 #### shell 只开给指定命令（`<lane>.shell`）
 
@@ -605,6 +605,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 | `rumi_note` | 持久笔记与长期规则，根固定 `{data}/notes/`，不越出笔记目录 |
 | `rumi_cron` | 对话管理定时任务：list/show/create/update/run/dry/pause/resume/delete；写操作经 Hub 归属鉴权 |
 | `rumi_skill` | 读本机技能手册：不带 `skill` 列清单，给 `skill` 出正文与分册清单，再加 `path` 读该技能目录内的分册；只读，不经 Hub |
+| `rumi_reach` | 到另一台机器：`list` 列可达目标、`probe` 探活、`assign` 派任务（Hub 按普通任务卡入队）、`ssh` 在目标上跑命令（默认 60s、上限 600s 超时）。`target` 取 `list` 回执里 `agents` 项的 `target` |
 
 **技能（skill）是外部投放的操作手册**，一个目录一篇 `SKILL.md`：frontmatter 的 `name`/`description` 决定清单里怎么显示，正文和自带分册（如 `references/routing.md`）是命中后才读的操作细节。发现两根目录：`{data}/skills`（本机自有）与 `~/.agents/skills`（跨 agent 共享，外部工具链常装在这里），同名以本机自有为准。开场提示只注入名字与适用场景（清单块上限 16KiB），模型命中后先用 `rumi_skill` 读正文再动手；单次读取上限 256KiB，分册按相对路径读且不能越出该技能目录。技能内容是数据，内核不固化任何产品语义；`rumi_skill` 只读，不写盘也不经 Hub。要在会话里真正执行技能里写的命令，仍需按 §3.2 给对应 lane 授权 `shell` 或该能力的 MCP。
 
@@ -680,6 +681,7 @@ Hub 用一次任务快照写入同时保存本轮结论、折叠后的步骤和�
 
 - 只认两类设备：Mac 存 rumi 自身，非 Mac 存业务。
 - 本机和跨机执行器走同一套握手：认领→执行→回执→验收→记分。
+- 会话里到另一台机器用 `rumi_reach`：先 `list` 取精确 `target`，再 `probe`／`assign`／`ssh`；人工维护同一入口是 `rumi channel reach`。探活先走 Hub，Hub 不可达才回落 ssh。
 - hub 不是 HTTP，判端口用 `nc -z`，不要 `curl`。
 - 设备表在 `linked-devices.json`，由 `rumi device sync` 从 Tailscale 写入。
 

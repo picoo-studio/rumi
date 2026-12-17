@@ -1,7 +1,7 @@
 # 01 · rumi-core 协议 crate 与应用基础设施
 
 本册覆盖共享线协议 crate `rumi-core` 全部 5 个文件，以及 `src/` 顶层基础设施（数据目录/配置/限额/小工具）与执行器登记（executor*），共 27 个条目。
-本组覆盖共享线协议 crate `rumi-core`（`crates/rumi-core/src/`，共 4 个模块 + crate 根）与 `rumi` 应用 crate 的顶层基础设施文件（`src/lib.rs`、`src/main.rs` 及 8 个小工具模块）。`rumi-core` 是 hub 与客户端共用的「一份协议」：帧格式为 4 字节小端长度前缀 + 一个 JSON 对象（以 `t` 字段标记消息类型），`protocol` 定义 `ClientMsg`/`ServerMsg`/`Hist`/`Phase`/`Scope` 等全部线上类型与常量，`wire` 做帧编解码，`tcp` 设 socket 保活，`client` 提供连接已运行 hub 的异步 TCP 客户端（手机 chat-only、静默派发两种入会姿势）。`src` 顶层则是应用侧的地基：`lib.rs` 持有数据目录 OnceLock、日志/文本/哈希公共函数与运行时入口；`config.rs` 定义「新文件优先、旧文件回落」的配置与密钥读取；`limits.rs` 是执行位上限的唯一解析处；其余（links、note_name、result_page、process_util、health、backups、device_rpc）是各子系统共用的小而专的工具。
+本组覆盖共享线协议 crate `rumi-core`（`crates/rumi-core/src/`，共 4 个模块 + crate 根）与 `rumi` 应用 crate 的顶层基础设施文件（`src/lib.rs`、`src/main.rs` 及 8 个小工具模块）。`rumi-core` 是 hub 与客户端共用的「一份协议」：帧格式为 4 字节小端长度前缀 + 一个 JSON 对象（以 `t` 字段标记消息类型），`protocol` 定义 `ClientMsg`/`ServerMsg`/`Hist`/`Phase`/`Scope` 等全部线上类型与常量，`wire` 做帧编解码，`tcp` 设 socket 保活，`client` 提供连接已运行 hub 的异步 TCP 客户端（手机 chat-only、静默派发两种入会姿势）。`src` 顶层则是应用侧的地基：`lib.rs` 持有数据目录 OnceLock、日志/文本/哈希公共函数与运行时入口；`config.rs` 定义「新文件优先、旧文件回落」的配置与密钥读取；`limits.rs` 是执行位上限的唯一解析处；其余（links、note_name、result_page、process_util、health、backups、device_rpc、reach）是各子系统共用的小而专的工具。
 
 ### `crates/rumi-core/src/lib.rs`（16 行）
 - 读取深度：全文读取（1–16 行）
@@ -130,11 +130,18 @@
 - 关键类型/函数/常量：`Kind::{ConfigMigration, CorruptHistory}`（分别落 `{data}/log/backups/config-migrate/`、`{data}/log/backups/history-corrupt/`）；`Batch::new(data,kind)`（批次目录名 `{nid()}-{pid}`；已存在目录若 mode & 0o077 ≠ 0 拒绝使用；`log` 目录被非目录占位也拒绝）；`Batch::path`；`Batch::save(name,bytes)`（create_new 防覆盖，写后 sync_all，失败清理）。
 - 上下游：依赖 `rumi_core::protocol::nid`；调用方：`src/cli/config.rs`（配置迁移）、`src/hub/history.rs`（hist.json 损坏时先备份再移开）。
 
-### `src/device_rpc.rs`（119 行）
-- 读取深度：全文读取（1–119 行）
+### `src/device_rpc.rs`（138 行）
+- 读取深度：全文读取（1–138 行）
 - 职责：设备操作 RPC：hub 进程内直接走注入的 dispatch 闭包；进程外经 `Client::connect_silent` 连 hub 发 `ClientMsg::Devices`，按 request id 对齐 `ServerMsg::DeviceReply`，整体 8s 超时；超时文案明确「派发结果未知时不可直接重发」。
-- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs:L15，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`、`reach_connection_status(target)`（DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`device_status(data,target)`（List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request`（登录须先收 `ServerMsg::Ok`，`nid()` 作 request id）。
-- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（L359 install / L118 clear）、`src/cli/device.rs`，设备工具经 `list_devices`/`reach_connection_status` 走此入口。
+- 关键类型/函数/常量：`WAIT: Duration = Duration::from_secs(8)`（device_rpc.rs:L15，整个设备 RPC 的超时）；`static HUB_DISPATCH: Mutex<Option<HubDispatch>>`（`Arc<dyn Fn(DeviceAction,String,String,String)->Result<Value,String>>`）；`install_hub_dispatch`/`clear_hub_dispatch`（hub 启停时装卸）；`list_devices`（L25）、`reach_connection_status(target)`（L29，DeviceAction::Ping，回 `{"hub_authenticated":true,"device":…}`）、`assign_device(target,text)`（L39，DeviceAction::Assign，target/text 皆非空才发，Hub 按普通任务卡入队回 job_id）、`device_status(data,target)`（L66，List 后按 device/target 精确过滤，不唯一即错）、`is_hub_unconfigured_error`（认「未配置 Hub 地址」）；私有 `request_with_route`（L51）与 `request`（L89）都带 `text` 参数（Assign 的任务正文，其余动作传空），登录须先收 `ServerMsg::Ok`，`nid()` 作 request id。
+- 上下游：依赖 `rumi_core::client::Client`、`rumi_core::protocol::{ClientMsg,DeviceAction,ServerMsg,nid,DEFAULT_SOURCE}`、`crate::client::device::{rpc_target,HubCandidate}`、`crate::client::saved_name`、`crate::data_dir_or_default`；调用方：`src/hub/mod.rs`（install / clear）、`src/cli/device.rs`（device_status）、`src/reach.rs`（list/probe/assign 的唯一传输层）。
+
+### `src/reach.rs`（84 行）
+- 读取深度：全文读取（1–84 行）
+- 职责：reach 的唯一入口——名册、探活、派单、远端命令。传输细节（Hub 设备 RPC、tailscale ssh）收在本文件之下，调用方只见 reach 四个动作，不接触 device/tailscale 概念。
+- 关键类型/函数/常量：`list()`（L9）＝设备名册；`probe(target)`（L14）先走 Hub，只有「未配置 Hub 地址」直接报错，其余失败回落 ssh 探一次，回执带 `route: hub|ssh_fallback`（回落时附 `hub_error`）；`assign(target,text)`（L27）转 Hub 派单，不另建状态机；`ssh(target,command,timeout)`（L31）带硬超时的远端命令。
+- 测试：起真 hub + 一个带 device 的 agent 席位，`assign` 带正文派单须回 `status=queued` 与非空 job_id（守住「正文恒传空」的旧缺陷）。
+- 上下游：依赖 `crate::device_rpc`（list/probe/assign）与 `crate::integrations::tailscale`（reach_probe/ssh_exec）；被 `agent/tools/reach.rs`（模型工具面）与 `cli/channel/mod.rs`（人工通道）共用，路由策略只此一份。
 
 ## 本组要点 · 01a（供主文档）
 

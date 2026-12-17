@@ -1,14 +1,14 @@
 mod cron;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::io::IsTerminal;
 
 const HELP: &str = "\
 rumi channel <cron|reach> [--data DIR]  # 人工通道维护，从标准输入读一个 JSON 对象
   cron: {\"action\":\"list\"}；也支持 show/create/update/run/dry/pause/resume/delete/builtin
         归档维护：clean_plan/clean_archive/clean_verify/clean_remove
-  reach: {}（设备列表）或 {\"target\":\"设备名\"}
+  reach: {}（列可达目标）或 {\"target\":\"目标名\"}
   日常操作优先使用 Mulling；模型和任务执行进程不能调用此入口。";
 
 pub(super) async fn entry(args: &[String]) -> Result<(), String> {
@@ -52,7 +52,6 @@ async fn reach(args: Value) -> Result<Value, String> {
         target: Option<String>,
     }
 
-    use crate::device_rpc;
     let args: Args =
         serde_json::from_value(args).map_err(|error| format!("到机参数无效：{error}"))?;
     let Some(target) = args
@@ -61,15 +60,7 @@ async fn reach(args: Value) -> Result<Value, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return device_rpc::list_devices().await;
+        return crate::reach::list().await;
     };
-    match device_rpc::reach_connection_status(target).await {
-        Ok(result) => Ok(json!({"route":"hub","result":result})),
-        Err(error) if device_rpc::is_hub_unconfigured_error(&error) => Err(error),
-        Err(hub_error) => Ok(json!({
-            "route":"ssh_fallback",
-            "hub_error":hub_error,
-            "result":crate::integrations::tailscale::reach_probe(target)?
-        })),
-    }
+    crate::reach::probe(target).await
 }

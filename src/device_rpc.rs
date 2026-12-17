@@ -23,7 +23,7 @@ pub(crate) fn clear_hub_dispatch() {
 }
 
 pub(crate) async fn list_devices() -> Result<Value, String> {
-    request_with_route(DeviceAction::List, String::new()).await
+    request_with_route(DeviceAction::List, String::new(), String::new()).await
 }
 
 pub(crate) async fn reach_connection_status(target: &str) -> Result<Value, String> {
@@ -31,19 +31,36 @@ pub(crate) async fn reach_connection_status(target: &str) -> Result<Value, Strin
     if target.is_empty() {
         return Err("连接状态需要从设备列表取得精确 target".into());
     }
-    let result = request_with_route(DeviceAction::Ping, target.to_string()).await?;
+    let result = request_with_route(DeviceAction::Ping, target.to_string(), String::new()).await?;
     Ok(json!({"hub_authenticated":true,"device":result}))
 }
 
-async fn request_with_route(action: DeviceAction, target: String) -> Result<Value, String> {
+/// 把任务派给设备目标：Hub 按普通任务卡入队，回执里的 job_id 才是真实凭据。
+pub(crate) async fn assign_device(target: &str, text: &str) -> Result<Value, String> {
+    let target = target.trim();
+    let text = text.trim();
+    if target.is_empty() {
+        return Err("设备派发需要从设备列表取得精确 target".into());
+    }
+    if text.is_empty() {
+        return Err("设备派发需要任务正文".into());
+    }
+    request_with_route(DeviceAction::Assign, target.to_string(), text.to_string()).await
+}
+
+async fn request_with_route(
+    action: DeviceAction,
+    target: String,
+    text: String,
+) -> Result<Value, String> {
     let owner = crate::client::saved_name()
         .unwrap_or_else(|| rumi_core::protocol::DEFAULT_SOURCE.to_string());
     let dispatch = HUB_DISPATCH.lock().unwrap().clone();
     if let Some(dispatch) = dispatch {
-        return dispatch(action, target, String::new(), owner);
+        return dispatch(action, target, text, owner);
     }
     let route = rpc_target(&crate::data_dir_or_default(), "设备工具不可用")?;
-    request(route, owner, action, target).await
+    request(route, owner, action, target, text).await
 }
 
 pub(crate) async fn device_status(data: &Path, target: &str) -> Result<Value, String> {
@@ -51,6 +68,7 @@ pub(crate) async fn device_status(data: &Path, target: &str) -> Result<Value, St
         rpc_target(data, "设备工具不可用")?,
         String::new(),
         DeviceAction::List,
+        String::new(),
         String::new(),
     )
     .await?;
@@ -73,6 +91,7 @@ async fn request(
     from: String,
     action: DeviceAction,
     target: String,
+    text: String,
 ) -> Result<Value, String> {
     tokio::time::timeout(WAIT, async {
         let mut client = Client::connect_silent(&hub.host, hub.port, &hub.token)
@@ -96,7 +115,7 @@ async fn request(
                 id: request_id.clone(),
                 action,
                 target,
-                text: String::new(),
+                text,
                 from,
             })
             .await

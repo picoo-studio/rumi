@@ -1,15 +1,15 @@
 # 03 · Agent 工具与提示词
 
-本组覆盖 rumi 的模型工具面与固定提示词层。工具侧由 `src/agent/tools/` 提供内置工具：headless 桥（LLM CLI `session.create`）广告 `rumi_task`/`rumi_note`/`rumi_cron`/`rumi_skill` 四件核心工具，rig 会话桥另加 `rumi_executor` 与工作区五件编码工具 `read`/`write`/`edit`/`search`/`shell`（search 为本地扩展版）。每次调用先过 `crate::security::perm::PermissionPolicy`（`rumi.config.json` 的 `permissions` 节，按 session/task lane 区分）；写操作统一路由到 Hub（进程内 dispatch 闭包或 TCP 回落），不自建第二本账。提示词侧 `src/prompts/` 按 mod.rs 头注释明确三层划界：**协议**（决策 JSON、机器标记，冻结）、**内核策略与口径**（路由判据、进程证据、修复指令等内核固定持有）、**数据**（duty/usage、链接规则、规则笔记、cron 卡内容等运行期可调，不在 prompts 维护）。回复口径常量 `REPLY_STYLE` 定义在 `src/presentation/reply.rs:1`，prompts/system.rs 仅引用拼装。
+本组覆盖 rumi 的模型工具面与固定提示词层。工具侧由 `src/agent/tools/` 提供内置工具：headless 桥（LLM CLI `session.create`）广告 `rumi_task`/`rumi_note`/`rumi_cron`/`rumi_skill`/`rumi_reach` 五件核心工具，rig 会话桥另加 `rumi_executor` 与工作区五件编码工具 `read`/`write`/`edit`/`search`/`shell`（search 为本地扩展版）。每次调用先过 `crate::security::perm::PermissionPolicy`（`rumi.config.json` 的 `permissions` 节，按 session/task lane 区分）；写操作统一路由到 Hub（进程内 dispatch 闭包或 TCP 回落），不自建第二本账。提示词侧 `src/prompts/` 按 mod.rs 头注释明确三层划界：**协议**（决策 JSON、机器标记，冻结）、**内核策略与口径**（路由判据、进程证据、修复指令等内核固定持有）、**数据**（duty/usage、链接规则、规则笔记、cron 卡内容等运行期可调，不在 prompts 维护）。回复口径常量 `REPLY_STYLE` 定义在 `src/presentation/reply.rs:1`，prompts/system.rs 仅引用拼装。
 
-### `src/agent/tools/mod.rs`（1235 行）
-- 读取深度：全文读取（1–1231 行）
+### `src/agent/tools/mod.rs`（1282 行）
+- 读取深度：部分读取（注册表、广告面与描述预算段；其余沿用上一轮）
 - 职责：本地工具注册与两条执行桥（headless CLI 协议 v3 与 rig 会话）的公共入口；负责权限门、lane 选择、工作区根目录约束、shell 参数归一与超时、让位后写锁拒绝，以及工具描述字节预算测试。
 - 关键类型/函数/常量：
   - `trait Tool`（L33）：`name/description/parameters/call`，另有 `call_task(args, task_ctx)` 默认转发；工具名须过 CLI 校验 `^[a-zA-Z0-9_-]+$`（`cli_name_ok` L931）。
   - `SESSION_TASK`（L48）：会话 sid→任务 id 进程内绑定（`register_session_task` L54 / `unregister_session_task` / `session_task`），查不到 fail open。
   - `Registry`（L70）：先注册的同名工具保留；`definitions(policy)` 只导出 `cli_name_ok && policy.allow` 的工具。
-  - `core_builtin()`（L117）：注册 `task::Task`、`note::Note`、`cron::Cron`、`skill::Skill` 四件；`advertised_for(policy)`（L202）生成 headless `session.create` 的 tools 数组。
+  - `core_builtin()`（L118）：注册 `task::Task`、`note::Note`、`cron::Cron`、`skill::Skill`、`reach::Reach` 五件；`advertised_for(policy)`（L202）生成 headless `session.create` 的 tools 数组。
   - `CODING_TOOL_NAMES: [&str; 5] = ["read","write","edit","search","shell"]`（L128）；`tool_exists_in_system` 另认 `executor::NAME`。
   - `advertised_rig_for_session`（L139）：会话桥工具面；`task_read::Access::for_turn` 成立时按 policy 追加 `executor::rig()` 并用 `task_read::rig()` 替换同名 `rumi_task`（读侧优先）。`advertised_rig_for_session_with_policy`（L222）：`allow_tools=false` 返回空；`RECEIPT_REVIEW` 轮只保留 `read`/`search`。
   - 权限门三处：广告过滤（`rig_tools_for` L402、`push_coding_tool` L679、`push_multi_root_coding_tool` L576 均 `policy.allow`）；执行入口 `invoke`（L939，先 `policy.allow` 再查注册表，未知/拒绝均不 `call`）；shell 每次执行前再问 `perm::reply(&current_policy(lane), …)` 拿黑名单 denial。`invoke_builtin_async`（L962）对 `rumi_task` 走 `task::call_async_task`。
@@ -18,7 +18,7 @@
   - `normalize_shell_args`（L833）：只认字符串 `command`，兼容 cmd/script 与 argv 数组；`apply_shell_timeout`（L865）：`timeout_secs` 缺省 default、上限 max。
   - `handle_event`（L1127）：协议 v3 `external_tool.requested`→`session.tools.handlePendingToolCall`；校验 sid/requestId/toolName；`read_access` 命中时 executor/task_read 走会话读路径，否则按 lane `invoke_builtin`；无 lane 报 `HEADLESS_TOOLS_DISABLED = "当前执行会话未启用该工具"`（L1125）。
   - `ToolReply`（L880 附近）：`result_type` "success"/"failure"，`wire()` 输出 `textResultForLlm/resultType/isError/content[/error]`（rmcp 格式）。
-  - 描述预算测试（L1185）：`BUDGET = [("rumi_task",200,216),("rumi_note",271,288),("rumi_executor",256,272),("rumi_cron",202,208),("rumi_skill",179,192)]`（L1190），`TOTAL_BUDGET = 1120`（L1198）；task schema 测试上限 2800 字节（L347 附近）。
+  - 描述预算测试（L1222）：`BUDGET = [("rumi_task",200,216),("rumi_note",271,288),("rumi_executor",256,272),("rumi_cron",202,208),("rumi_skill",179,192),("rumi_reach",157,176)]`（L1229），`TOTAL_BUDGET = 1290`（L1238）；task schema 测试上限 2800 字节（L347 附近）。
 - 上下游：use `rig_core`（DynamicTool/ToolAdapter）、`rig_tools`（Read/Write/Edit/Shell/Seen/Root）、`rmcp`、`security::perm`、`prompts::tools::workspace`、`agent::shell_timeout`、`agent::followup`；被 `agent::llm`（会话工具面）、headless 执行协议（handle_event）、`hub`（install dispatch）调用。
 
 ### `src/agent/tools/cron.rs`（246 行）
@@ -90,6 +90,17 @@
   - `call`（L44）：空 skill → `{"skills":[{name,description}]}`；命中 skill 无 path → `{"skill","dir","content"(去 frontmatter 正文),"files"[,"files_truncated"]}`；带 path → `{"skill","path","content"}`。未命中报「没有技能 X；不带 skill 参数调用可列全」，路径越界与超限由 `skills::read_file` 拒。
   - 测试：未知技能与未知字段都拒且不读盘；schema 只广告 skill/path 两字段。
 - 上下游：use `agent::skills`（discover/find/read_file/files/body）、`prompts::tools::skill`；被 mod.rs `core_builtin` 注册（两条桥都广告，会话 lane 默认放行）。
+
+### `src/agent/tools/reach.rs`（192 行）
+- 读取深度：全文读取（1–192 行）
+- 职责：`rumi_reach` 工具：名册（list）、探活（probe）、派单（assign）、远端命令（ssh）。本文件只管参数面与校验，怎么走由 `crate::reach` 决定；人工通道 `rumi channel reach` 共用同一入口。
+- 关键类型/函数/常量：
+  - `NAME = "rumi_reach"`（L13）；`SSH_DEFAULT_SECS = 60`、`SSH_MAX_SECS = 600`（L14–15）；描述取 `prompts::tools::reach::DESCRIPTION`。
+  - `Action{List,Probe,Assign,Ssh}`（L19，serde lowercase）；`Args`（L27，`deny_unknown_fields`）：必填 `action`，可选 `target`/`text`/`command`/`timeout_secs`；schema `additionalProperties=false`、`required=["action"]`。
+  - `Request`（L45）：校验后的调用；`prepare`（L96）在进线程前定死参数——probe/assign/ssh 缺 target、assign 缺 text、ssh 缺 command 都直接拒，不碰 Hub 也不起进程；ssh 超时 `clamp(1,600)`，缺省 60s。
+  - `call`（L69）：`run_async_in_new_thread` 里按 Request 转 `crate::reach::{list,probe,assign,ssh}`。
+  - 测试：缺参先拒、ssh 超时缺省与上下限、未知动作/未知字段拒、schema 只广告四个动作。
+- 上下游：use `crate::reach`、`prompts::tools::reach`、`super::run_async_in_new_thread`；被 mod.rs `core_builtin` 注册（两条桥都广告，会话 lane 默认放行）。
 
 ### `src/agent/tools/task_read.rs`（800 行）
 - 读取深度：全文读取（1–800 行）
@@ -200,15 +211,16 @@
   - `resume_prompt`（L150）/`append_verification_return_reference`/`append_reopen_checks_reference`/`continue_request_prompt`/`confirmation_answer_header`（含 task_id/question_id/version/submission_id）/`confirmation_answer_footer`（原验收标准不变）/`merged_followup`/`confirmation_answer_option`。
 - 上下游：use `rumi_core::protocol::{Line,Scope}`；被 tools/task.rs、tools/task_read.rs、Hub jobs（验收拼装/续跑）、房间路由调用。
 
-### `src/prompts/tools.rs`（61 行）
-- 读取深度：全文读取（1–61 行）
-- 职责：工具描述与参数说明的固定文案库，按工具分四个子模块：note、cron、skill、workspace。属内核策略层（描述是内核固定的工具契约口径）。
+### `src/prompts/tools.rs`（70 行）
+- 读取深度：全文读取（1–70 行）
+- 职责：工具描述与参数说明的固定文案库，按工具分五个子模块：note、cron、skill、reach、workspace。属内核策略层（描述是内核固定的工具契约口径）。
 - 关键类型/函数/常量：
   - `mod note`（L1）：DESCRIPTION（L2）＝「管理持久笔记和长期规则；一篇到 5KB 就按概念拆篇（禁开「名-续」），写入过 5KB 回执里告警，32KB 硬拒。名字只从 `R-`/`P-`/`A-`/`Archive-` 起头；`P-`/`A-`/`Archive-` 正文写「管什么／现在到哪／下一步」三行。」＋ACTION/NAME/NEW_NAME/SOURCES/TARGET/CONTENT/OLD_TEXT/EXPECTED_SHA256（「edit 必填：先 get，原样传入该次回执的 sha256」）/NEW_TEXT。
   - `mod cron`（L14）：DESCRIPTION（list/show 查，create/update 建改，run/dry 运行试跑，pause/resume/delete 启停删；仅发起人或主人可改删；machine 缺省本机；dry 只出清单分析不改数据）＋ACTION/ID/FROM/DEF/PATCH。
   - `mod skill`（L23）：DESCRIPTION（L24「读本机技能手册：不带 skill 列清单；给 skill 出正文与分册清单；再加 path 读该技能目录内的分册。命中清单里的技能先读正文再动手。」179 字节）＋SKILL（技能名，省略列全部）/PATH（技能目录内相对路径，省略读 SKILL.md 正文）。
-  - `mod workspace`（L30）：`NOTES_PATH_HINT`（L33「~/.rumi/notes 下路径请改用 rumi_note get/write。」）、`OUTSIDE_ROOT_HINT`（L34「其余目录外路径请改用 shell。」）、`SHELL_OBJECT_REQUIRED`/`SHELL_COMMAND_REQUIRED`（L35–38）；`scoped_description(base, roots)`（L39）：根目录写进描述＋「此限制不是安全边界」；`shell(default_secs, max_secs, session)`（L52）：sh -c 执行、默认/最大超时，session lane 注明同受 allow 名单与黑名单约束。
-- 上下游：workspace 子模块 use `std::path::PathBuf`；被 tools/note.rs、tools/cron.rs、tools/skill.rs、tools/mod.rs（编码工具描述与 shell 报错）引用。
+  - `mod reach`（L30）：DESCRIPTION（L31「reach：list 列可达目标，probe 探活，assign 派任务，ssh 在目标上跑命令。target 取 list 回执里的精确值；ssh 默认 60s 超时。」157 字节）＋ACTION/TARGET/TEXT/COMMAND/TIMEOUT_SECS；文案只说 reach，不出现 device/tailscale。
+  - `mod workspace`（L39）：`NOTES_PATH_HINT`（L42「~/.rumi/notes 下路径请改用 rumi_note get/write。」）、`OUTSIDE_ROOT_HINT`（L34「其余目录外路径请改用 shell。」）、`SHELL_OBJECT_REQUIRED`/`SHELL_COMMAND_REQUIRED`（L44–47）；`scoped_description(base, roots)`（L48）：根目录写进描述＋「此限制不是安全边界」；`shell(default_secs, max_secs, session)`（L61）：sh -c 执行、默认/最大超时，session lane 注明同受 allow 名单与黑名单约束。
+- 上下游：workspace 子模块 use `std::path::PathBuf`；被 tools/note.rs、tools/cron.rs、tools/skill.rs、tools/reach.rs、tools/mod.rs（编码工具描述与 shell 报错）引用。
 
 ## 本组要点（供主文档）
 

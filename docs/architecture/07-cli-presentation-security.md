@@ -42,11 +42,11 @@
 - 关键类型/函数/常量：`entry()`（L7，唯一函数；默认 host 127.0.0.1、port 8787；连接与每页请求均 10s 超时（`Duration::from_secs(10)`，L37、L43）；`next_offset` 未前进报错，`None` 结束）。
 - 上下游：依赖 `rumi_core::client::Client`（connect_silent）与 `rumi_core::protocol::{ClientMsg, ServerMsg}`；被 `cli/mod.rs` 的 `Result` 分流调用；host/port/token 由 `client_args_with_preferred_hub` 预先注入偏好。
 
-### `src/cli/channel/mod.rs`（75 行）
-- 读取深度：全文读取（1–75 行）。
-- 职责：`rumi channel <cron|reach>` 人工通道维护入口：从 stdin 读一个 JSON 对象（TTY 直接拒绝），cron 转 `cron::call`，reach 查设备可达性。模型与任务执行进程被 `security/perm.rs` 硬拒调用此入口。
-- 关键类型/函数/常量：`HELP`（L7，列出 cron 的 list/show/create/update/run/dry/pause/resume/delete/builtin 与归档 clean_* 动作）、`entry()`（L14，仅接受 `[channel]` 或 `[channel, --data, dir]`）、`reach()`（L48，`deny_unknown_fields` 的 Args{target}；无 target 列设备；有 target 先走 hub RPC，hub 失败且非未配置错误时回落 `integrations::tailscale::reach_probe`，返回 `route: ssh_fallback`）。
-- 上下游：依赖 `crate::device_rpc`、`crate::integrations::tailscale`、`super::data_dir`、`crate::set_data`；被 `cli/mod.rs` 的 `Channel` 分流调用；`perm.rs::command_denial` 对 `rumi channel` 一律拒绝（人工专用）。
+### `src/cli/channel/mod.rs`（66 行）
+- 读取深度：全文读取（1–66 行）。
+- 职责：`rumi channel <cron|reach>` 人工通道维护入口：从 stdin 读一个 JSON 对象（TTY 直接拒绝），cron 转 `cron::call`，reach 转 `crate::reach` 查可达性。模型与任务执行进程被 `security/perm.rs` 硬拒调用此入口（模型侧走 `rumi_reach` 工具）。
+- 关键类型/函数/常量：`HELP`（L7，列出 cron 的 list/show/create/update/run/dry/pause/resume/delete/builtin 与归档 clean_* 动作）、`entry()`（L14，仅接受 `[channel]` 或 `[channel, --data, dir]`）、`reach()`（L48，`deny_unknown_fields` 的 Args{target}；无 target 转 `crate::reach::list`，有 target 转 `crate::reach::probe`；hub→ssh 回落策略已收进 `src/reach.rs`，本文件不再自持路由）。
+- 上下游：依赖 `crate::reach`、`super::data_dir`、`crate::set_data`；被 `cli/mod.rs` 的 `Channel` 分流调用；`perm.rs::command_denial` 对 `rumi channel` 一律拒绝（人工专用）。
 
 ### `src/cli/channel/cron.rs`（262 行）
 - 读取深度：全文读取（1–262 行）。
@@ -102,12 +102,12 @@
 - 关键类型/函数/常量：`HEADERS`（L3，authorization:/proxy-authorization:/cookie:/set-cookie:/x-api-key:/api-key:/x-rumi-token: 共 7 项）、`KEYS`（L12，api_key=/apikey=/token=/password=/secret= 共 5 项）、`PREFIXES`（L13，Bearer /bearer /sk-/ghp_/github_pat_/xoxb-/xoxp- 共 7 项）、`LogKind`（L24）；`gateway_log()`（L29）、`tool_log()`（L33）、`tool_log_owned()`（L37，无改动复用原 String，测试断言指针）、`tool_log_view()`（L44）、`redact()`（L48，逐行）、`redact_line()`（L62）、边界函数 `gateway_key_end`/`gateway_prefix_end`/`tool_prefix_end`（L117/L121/L125，gateway 的 sk- 值可含 `/`，tool 的到 `/` 即止等差异）、`redact_value()`（L129，循环替换全部出现）、`redact_urls()`（L154，http/https/ws/wss 大小写不敏感）。测试（L191 起）覆盖两档边界差异、借用零拷贝、CRLF 归一。
 - 上下游：无 crate 内依赖（纯 std）；被 `agent/llm.rs`（gateway_log）、`agent/rig_hook.rs`、`agent/rig_rmcp.rs`、`hub/dispatch/mention.rs`（tool_log*）使用。
 
-### `src/security/perm.rs`（1804 行）
-- 读取深度：全文读取（1–1804 行）。
+### `src/security/perm.rs`（1811 行）
+- 读取深度：部分读取（L184–202 默认名单；其余沿用上一轮）。
 - 职责：工具权限判定中心。执行端每次工具调用（`permission.request`/`permission.requested`）由 `reply()` 决定放行/拒绝：先过硬拒黑名单（shell 命令解析），再按 lane（Task/Session）的 allow 名单 glob 匹配，最后按 lane 的 `shell` 命令前缀规则核对每个子命令。白名单只读 `{data}/rumi.config.json` 的 `permissions` 节；无配置时任务 AllowAll、会话用安全默认名单；配置写坏（含节顶层旧 `shell` 字段）一律 Broken 全拒。另提供任务进程标识与 CLI 拒绝、MCP 服务器门、读路径额外根目录。
 - 关键类型/函数/常量（按功能块）：
   - 常量与任务标识：`TOOL_ROOTS_SECTION`（L12，取 `config::TOOL_ROOTS.0`）、`TASK_ENV: &str = "RUMI_TASK_EXECUTION"`（L13）、`MAX_RULES: usize = 64`（L26）、`MAX_RULE_CHARS: usize = 128`（L27）、`MAX_STARS: usize = 8`（L28）、shell 嵌套深度上限 `depth > 8`（L417、L1025）、请求对象递归深度上限 `depth > 3`（L1143）。
-  - lane 与策略：`in_task_process()`（L15）、`task_cli_denial()`（L19）、`Lane{Task,Session}`（L32）与 `for_turn()`（L38，chat/foreground/RECEIPT_REVIEW 为 Session）、`PermissionPolicy` trait（L58）、`Policy{AllowAll,AllowList{patterns,shell},Broken}`（L64；`allow()` 在 `shell` 规则非空时放行 shell/bash 名字）、`default_for_lane()`（L184，Session 默认 `["read","search","rumi_task","rumi_executor","rumi_cron","rumi_skill"]`）、`describe()`（L197，附 shell 命令规则）、`load()`（L217，只读 `config::section(PERMISSIONS)`）、`coding_tool_extra_roots()`（L229，`tool_roots` 节写坏只忽略该项不影响权限）。
+  - lane 与策略：`in_task_process()`（L15）、`task_cli_denial()`（L19）、`Lane{Task,Session}`（L32）与 `for_turn()`（L38，chat/foreground/RECEIPT_REVIEW 为 Session）、`PermissionPolicy` trait（L58）、`Policy{AllowAll,AllowList{patterns,shell},Broken}`（L64；`allow()` 在 `shell` 规则非空时放行 shell/bash 名字）、`default_for_lane()`（L184，Session 默认 `["read","search","rumi_task","rumi_executor","rumi_cron","rumi_skill","rumi_reach"]`）、`describe()`（L197，附 shell 命令规则）、`load()`（L217，只读 `config::section(PERMISSIONS)`）、`coding_tool_extra_roots()`（L229，`tool_roots` 节写坏只忽略该项不影响权限）。
   - MCP 门：`explicitly_allows_mcp_server()`（L113，服务器须字面点名或非空前缀+`*`；`mcp`/`mcp/*`/`mcp/**` 不开门）、`allows_mcp_tool()`（L146）、`may_allow_mcp_server()`（L154，目录查询前的粗筛）、`explicitly_allows()`（L101）。
   - 配置解析：`section_policy()`（L270）、`resolve_lane_policy()`（L283，lane 节只认 allow 数组与可选 shell 数组；未知字段 Broken；缺 lane 节回落共享 allow，两者皆无 Broken）、`parse_shell_rules()`（L340，命令前缀字符串数组，沿用 64/128/8 上限）、`parse_value()`（L942，`{"allow":[...]}` 或裸数组）、`obsolete_shell_policy()`（L972，节顶层旧 shell 字段 fail-closed 给迁移指引）、`parse_allow()`/`parse_allow_with()`（L978/L982）。
   - 判定与硬拒：`Reply{result,denial}`（L369，approve-once/reject JSON）、`reply()`（L376）、`hard_denial()`（L408）、`shell_denial()`（L417，引号/转义不完整拒绝；sh/bash/zsh/dash/ksh 的 `-c` 脚本递归核对）、`command_denial()`（L446，rumi channel/config/executor/notify 人工专用（--help 除外）；禁拉 TUI；禁 hub 重启类；pkill/killall 拒绝；kill 仅确定性单 PID 且核对非本地 hub）、`shell_rule_denial()`（L1016）、`command_rule_denial()`（L1025，lane `shell` 规则非空时逐子命令核对，`sh -c` 递归 ≤8 层，拒绝语带允许规则）、`rule_matches()`（L1066，按空白切 token 前缀匹配，首 token 比命令名，逐 token `*` 通配）、`kill_targets()`（L510，拒 pid 0/进程组/非数字）、`launches_rumi_tui()`（L592）、`touches_local_hub_restart()`（L610，kill*+rumi、HUB_LABEL、__reload-hub、/reload、/restart、update、service 非 status、serve）、`first_rumi_subcommand()`（L653，跳过带值选项）、`rumi_option_takes_value()`（L679）、`rumi_help_flag()`（L694）、`unwrapped_command()`（L710，剥 env/command/exec/nohup/VAR= 前缀）、`shell_tokens()`（L723，按 `;&|()` 与空白切分多命令；识别 heredoc：`<<[-] ['"]定界符['"]` 的正文是数据不按 shell 引号分词，未终止拒；未引号定界符正文里的 `$(…)`/反引号命令替换片段仍递归过硬约束）。

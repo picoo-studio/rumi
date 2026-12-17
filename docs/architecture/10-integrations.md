@@ -54,14 +54,14 @@
   - 测试（L240–306）：fenced JSON 结论、缺 task_id 时的唯一建卡回执补全与各种拒绝路径。
 - 上下游：依赖 `crate::agent::tools::note`、`crate::ledger::task`（cron_input/cron_created_tasks/cron_note_write_receipt）、`crate::sha256_hex`、`crate::parse_model_report`、`crate::prompts::cron`；被 `src/hub/cron.rs` 使用（validate/watched_tasks/input_version/should_review/output_versions/settle，L442–575）。
 
-### `src/integrations/tailscale.rs`（617 行）
-- 读取深度：全文读取（1–617 行）。
-- 职责：Tailscale CLI 适配器：跑 `tailscale status --json` 做设备发现与目标解析，跑 `tailscale ssh` 做连通探测；把 CLI 的原始 JSON/报错收敛成结构化快照与分类错误，外层不直接碰原始输出。
+### `src/integrations/tailscale.rs`（650 行）
+- 读取深度：部分读取（SSH 执行段；其余沿用上一轮）。
+- 职责：Tailscale CLI 适配器：跑 `tailscale status --json` 做设备发现与目标解析，跑 `tailscale ssh` 做连通探测与远端命令执行；把 CLI 的原始 JSON/报错收敛成结构化快照与分类错误，外层不直接碰原始输出。调用方只见 `crate::reach`。
 - 关键类型/函数/常量（按功能块）：
-  - CLI 调用：`run_status`（L15，`tailscale status --json`，私有）；`run_ssh`（L35）；`reach_probe`（L42，`ssh target true` 连通探测，返回 target/exit_code/stdout/stderr）。
+  - CLI 调用：`run_status`（L15，`tailscale status --json`，私有）；`run_ssh`（L38，无超时，探活用）；`ssh_exec(target,command,timeout)`（L43，`rumi_reach ssh` 用，必带硬超时）；两者共用私有 `run_ssh_bounded`（L47，超时杀进程并回 `[ssh_timeout]`）；`reach_probe`（L64，`ssh target true` 连通探测，返回 target/exit_code/stdout/stderr）。
   - 目标解析：`resolve_destination`（L52，user@host → `user@IP`）；`parse_target`（L63，拒 `-` 开头、控制字符等注入形态）；`valid_user`（L82）；`normalize_host`（L89，小写、去尾点与 `.local`）；`peer_names`/`peer_ips`（L94/L101）；`resolve_peer`（L109，IP 精确匹配或名字前缀匹配，0 个报 target_resolution_failed、多个报 target_ambiguous 并附排序候选）；`peer_address`（L149，优先 Tailscale IP，再 DNSName）。
   - SSH 用户配置：`SshConfig`（L168，deny_unknown_fields，仅 `ssh_users` 映射）；`load_ssh_config`（L173，优先 `~/.rumi/runtime/config/tailscale.json`，NotFound 回落旧位置 `~/.rumi/tailscale.json`，坏 JSON 不掩盖）；`resolve_user`（L193，显式 user 优先，其次配置唯一匹配；冲突或缺失报 ssh_user_required，绝不尝试本机用户名）。
-  - SSH 执行与错误分类：`ssh_command`（L236，`tailscale ssh target sh -lc '<quoted>'`，单引号转义保参数完整）；`execute_ssh`（L244，线程分读 stdout/stderr，stderr 出现 check 授权链接即刻 kill 子进程，不等 SSH 自己退出而藏住链接）；`ssh_error_category`（L302，四类：tailscale_check_required（login.tailscale.com 或 https+check/authenticate 等）、ssh_user_denied（permission denied 等策略拒绝，不换用户重试）、network_unreachable（timeout/no route 等）、ssh_failed 兜底）；`ssh_result`（L358，失败 stdout 截 4000 字符；exit=255 或 check 类才保留分类；成功 stdout 截 12000、stderr 截 4000，均 `clip_output`）。
+  - SSH 执行与错误分类：`ssh_command`（L258，`tailscale ssh target sh -lc '<quoted>'`，单引号转义保参数完整）；`execute_ssh(process,timeout)`（L266，stdout/stderr 各一线程读，主线程 50ms 轮询 `try_wait`：stderr 出现 check 授权链接即刻 kill 子进程而不藏住链接，带 timeout 时到点 kill 并回 timed_out）；`ssh_error_category`（L335，四类：tailscale_check_required（login.tailscale.com 或 https+check/authenticate 等）、ssh_user_denied（permission denied 等策略拒绝，不换用户重试）、network_unreachable（timeout/no route 等）、ssh_failed 兜底）；`ssh_result`（L391，失败 stdout 截 4000 字符；exit=255 或 check 类才保留分类；成功 stdout 截 12000、stderr 截 4000，均 `clip_output`）。
   - Peer 快照：`PeerNode`（L388，key/host/dns_name/online/ips）；`from_summary`（L398）；`display_name`（约 L424，HostName → DNSName 去尾点 → 首个 IP → key 兜底，不留空不写「—」）；`probe_host`（约 L436，IP 优先，再 DNSName、HostName）；`primary_ip`（约 L445）；`matches`（约 L452，主机名/MagicDNS 全名或首段/IP 任一命中）；`peer_nodes`（L470，只读快照入口，run_status 保持私有）；`node_summary`（L482，收敛为 host/dns_name/online/os/user/tailscale_ips）。
   - 测试（L493–617）：配置迁移优先级与坏 JSON 报错、快照字段同源、display_name 兜底链、matches 命中面、probe_host 优先级。
 - 上下游：依赖 `crate::process_util::clip_output` 与外部 `tailscale` CLI；被 `src/cli/channel/mod.rs`（reach_probe）、`src/hub_tunnel.rs`（resolve_destination）、`src/client/tui/hub.rs`（peer_nodes/PeerNode，`/hub` 设备发现段与候选链比对）使用。

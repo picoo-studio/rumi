@@ -27,6 +27,15 @@ pub(crate) mod skill {
         "技能目录内的相对路径（如 references/routing.md）；省略读 SKILL.md 正文";
 }
 
+pub(crate) mod reach {
+    pub(crate) const DESCRIPTION: &str = "reach：list 列可达目标，probe 探活，assign 派任务，ssh 在目标上跑命令。target 取 list 回执里的精确值；ssh 默认 60s 超时。";
+    pub(crate) const ACTION: &str = "list 名册；probe 探活；assign 派单；ssh 远端命令";
+    pub(crate) const TARGET: &str = "除 list 外必填：list 回执里 agents 项的 target";
+    pub(crate) const TEXT: &str = "assign 必填：要这个目标做什么";
+    pub(crate) const COMMAND: &str = "ssh 必填：在目标上执行的命令";
+    pub(crate) const TIMEOUT_SECS: &str = "ssh 超时秒数，默认 60，上限 600";
+}
+
 pub(crate) mod workspace {
     use std::path::PathBuf;
 
