@@ -2360,6 +2360,7 @@ dependencies = [
  "bytes",
  "crossterm",
  "flate2",
+ "memchr",
  "png 0.17.16",
  "pulldown-cmark",
  "ratatui",

@@ -120,16 +120,85 @@ fn check_invariants(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
 /// 最新 job 在 `log/jobs` 里的末行 phase；没有记录返回 None，不做矛盾判断。
 fn last_job_phase(data: &Path, rec: &TaskRecord) -> Option<(String, String)> {
     let job = rec.jobs.last().map(String::as_str).unwrap_or(&rec.id);
-    let bytes = std::fs::read(data.join("log/jobs")).ok()?;
-    let text = crate::agent::archive::job_log_utf8(&bytes)?;
-    for line in text.lines().rev() {
-        if let Some((id, phase)) = crate::agent::archive::job_log_id_and_phase(line) {
-            if id == job {
-                return Some((job.to_string(), phase.to_string()));
+    let file = std::fs::File::open(data.join("log/jobs")).ok()?;
+    last_job_phase_scan(file, job, 4 * 1024 * 1024)
+}
+
+/// 从文件尾部按块倒扫，找到第一条 id 匹配的行即停：活跃卡的最新 job 行就在尾部，
+/// 不必每次落卡都整读 `log/jobs`。按块做 UTF-8 校验，坏块退回逐行校验、坏行跳过；
+/// 语义上只会比整文件校验更严（坏字节不再让整段检查失效），不会放过原本矛盾的快照。
+/// 复用同一块缓冲（`read_to_end` 写入未初始化 spare capacity，不做整块 memset），
+/// 全文件无命中时的开销接近一次顺序整读。
+pub(crate) fn last_job_phase_scan(
+    mut file: impl std::io::Read + std::io::Seek,
+    job: &str,
+    chunk: u64,
+) -> Option<(String, String)> {
+    let mut end = file.seek(std::io::SeekFrom::End(0)).ok()?;
+    let chunk = chunk.max(1);
+    let mut buf: Vec<u8> = Vec::with_capacity(chunk as usize);
+    // carry 是上一块上方被截断的半行（到上一个 '\n' 为止），拼到本块前面补全。
+    let mut carry: Vec<u8> = Vec::new();
+    let parse_line = |text: &str| -> Option<(String, String)> {
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let (id, phase) = crate::agent::archive::job_log_id_and_phase(text)?;
+        (id == job).then(|| (job.to_string(), phase.to_string()))
+    };
+    // 仅供坏块慢路径与 EOF 收尾半行使用；快路径的整块已校验，不再逐行重复校验。
+    let match_line = |line: &[u8]| -> Option<(String, String)> {
+        parse_line(std::str::from_utf8(line).ok()?)
+    };
+    while end > 0 {
+        let start = end.saturating_sub(chunk);
+        let len = (end - start) as usize;
+        buf.clear();
+        file.seek(std::io::SeekFrom::Start(start)).ok()?;
+        // take + read_to_end：读进 spare capacity，避免 vec![0; len] 的整块清零。
+        let mut take = std::io::Read::take(&mut file, len as u64);
+        let read = std::io::Read::read_to_end(&mut take, &mut buf).ok()?;
+        drop(take);
+        if read != len {
+            return None;
+        }
+        buf.extend_from_slice(&carry);
+        // 首段（到第一个 '\n'）是本块下方被截断的半行，留到下一轮拼接；其余是
+        // 完整行，转 &str 后用 lines()（memchr 快路径）倒序匹配，避免逐字节 split
+        // 扫整块。carry 不含 '\n'，故第一个 '\n' 必落在本块读出的字节里。
+        let full_start = match memchr::memchr(b'\n', &buf) {
+            Some(p) => {
+                carry.clear();
+                carry.extend_from_slice(&buf[..p]);
+                p + 1
+            }
+            None => {
+                // 整块没有换行（超长行或收尾半行）：全部留到下一轮 / EOF 收尾。
+                carry.clear();
+                carry.extend_from_slice(&buf);
+                end = start;
+                continue;
+            }
+        };
+        let full = &buf[full_start..];
+        match crate::agent::archive::job_log_utf8(full) {
+            Some(text) => {
+                for line in text.lines().rev() {
+                    if let Some(found) = parse_line(line) {
+                        return Some(found);
+                    }
+                }
+            }
+            None => {
+                // 块内有坏字节：逐行校验、坏行跳过（慢路径，仅坏块触发）。
+                for piece in full.split(|&b| b == b'\n').rev() {
+                    if let Some(found) = match_line(piece) {
+                        return Some(found);
+                    }
+                }
             }
         }
+        end = start;
     }
-    None
+    match_line(&carry)
 }
 
 pub(crate) fn note_receipt_review(
@@ -463,5 +532,73 @@ fn notify_watchers(data: &Path, id: &str) {
     let registry = registry.lock().unwrap();
     if let Some(entry) = registry.get(data).and_then(|tasks| tasks.get(id)) {
         entry.sender.send_replace(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_job_phase_scan;
+    use std::io::Cursor;
+
+    fn scan(text: &[u8], job: &str, chunk: u64) -> Option<(String, String)> {
+        last_job_phase_scan(Cursor::new(text.to_vec()), job, chunk)
+    }
+
+    #[test]
+    fn tail_scan_returns_latest_matching_line() {
+        let log = b"1\tjob-a\ta\tb\tinflight\n2\tjob-b\ta\tb\tdone\n3\tjob-a\ta\tb\tdone\n";
+        for chunk in [1, 3, 8, 64, 4096] {
+            assert_eq!(
+                scan(log, "job-a", chunk),
+                Some(("job-a".into(), "done".into())),
+                "chunk={chunk}"
+            );
+            assert_eq!(
+                scan(log, "job-b", chunk),
+                Some(("job-b".into(), "done".into())),
+                "chunk={chunk}"
+            );
+            assert_eq!(scan(log, "job-absent", chunk), None, "chunk={chunk}");
+        }
+    }
+
+    #[test]
+    fn tail_scan_handles_eof_crlf_and_first_line_matches() {
+        // 末行无换行、CRLF、首行才命中（倒扫整文件）都要与旧整读语义一致。
+        assert_eq!(
+            scan(b"1\tjob-a\ta\tb\tdone", "job-a", 4),
+            Some(("job-a".into(), "done".into()))
+        );
+        assert_eq!(
+            scan(b"1\tjob-a\ta\tb\tdone\r\n2\tjob-b\ta\tb\terror\r\n", "job-a", 4),
+            Some(("job-a".into(), "done".into()))
+        );
+        assert_eq!(scan(b"", "job-a", 4), None);
+        assert_eq!(scan(b"\n\n", "job-a", 4), None);
+    }
+
+    #[test]
+    fn tail_scan_reassembles_multibyte_lines_split_across_chunks() {
+        let log = "1\tjob-a\ta\tb\tdone\t中文结果\t其余\t\ttask\troom\t\n".as_bytes();
+        for chunk in [1, 2, 3, 5, 7] {
+            assert_eq!(
+                scan(log, "job-a", chunk),
+                Some(("job-a".into(), "done".into())),
+                "chunk={chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_scan_skips_invalid_utf8_lines_without_losing_valid_matches() {
+        // 坏字节行跳过；其下方（更新）的合法命中仍要找到——只会比整文件校验更严。
+        let mut log = b"1\tjob-a\ta\tb\tdone\n".to_vec();
+        log.extend_from_slice(b"2\tjob-b\ta\tb\t\xff\xfe\tbad\n");
+        log.extend_from_slice(b"3\tjob-a\ta\tb\terror\n");
+        assert_eq!(
+            scan(&log, "job-a", 8),
+            Some(("job-a".into(), "error".into()))
+        );
+        assert_eq!(scan(&log, "job-b", 8), None);
     }
 }

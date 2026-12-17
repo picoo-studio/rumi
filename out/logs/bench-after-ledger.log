@@ -1,0 +1,15 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.27s
+     Running unittests src/lib.rs (/tmp/rumi-target-1a282127afb-de8/debug/deps/rumi-f993d83d9b670a64)
+
+running 4 tests
+test ledger::task::perf_bench::archive_replay_at_real_scale ... [perf] archive source=copy-of-real-~/.rumi/log jobs_bytes=100327409 chat_bytes=5662677 job_rows=60131 : read_job_lines_full rounds=3 =1253ms read_job_lines_selected rounds=3 =316ms read_room_chat_tail rounds=20 =242ms save_recent_job rounds=20 =71ms save_no_job rounds=20 =2411ms
+ok
+test ledger::task::perf_bench::last_job_phase_ab_at_real_scale ... [perf] last_job_phase A/B jobs_bytes=100335285 rounds=10 (interleaved, same process): recent old=594ms new=21ms | absent old=864ms new=886ms
+ok
+test ledger::task::perf_bench::matching_paths_at_scale ... [perf] matching rows=4000 rounds=20 (cold rounds=3): cold_matching=541ms cold_all_disk=501ms warm_matching=161ms list=177ms list_open=200ms recovery_predicate=3ms dependencies_visible=1670ms
+ok
+test ledger::task::perf_bench::single_card_chains_at_scale ... [perf] single-card rows=4000 rounds=20: projected=0ms show_tool=1ms legacy_query_view_one=892ms followup_merge_requirement=55ms
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 728 filtered out; finished in 24.24s
+

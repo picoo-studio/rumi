@@ -6270,3 +6270,120 @@ fn chat_mention_mcp_target_accepts_editors_not_strangers() {
     assert!(hub.resolve_chat_mention_target("mac", "not-a-server").is_err());
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
+
+/// 路径 3（hub 段）：list_sessions 只读往返链，rows=4000、rounds=20。
+/// 环境门控（RUMI_PERF_SHORTEST_PATH=1）；LLM 语义路由与 MCP 服务用进程内 mock
+/// 即时应答，量的是 Hub 侧开销（提及路由 + 工具清单 + MCP 往返 + 房间落账），
+/// 不含真实 LLM 推理与外网时延。
+#[tokio::test]
+async fn list_sessions_round_trip_at_scale() {
+    if !crate::ledger::task::perf_bench::perf_enabled() {
+        return;
+    }
+    let mut hub = scratch_inner("perf-list-sessions");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.local_job_tx = tx;
+    let sender = Outbox::new();
+    hub.clients.insert("smc".into(), sender.clone());
+    let rows = crate::ledger::task::perf_bench::fixture_rows();
+    crate::ledger::task::perf_bench::seed(&hub.data, rows);
+
+    let dir = hub.data.join("executors/reviewer");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("executor.json"), r#"{"id":"reviewer","local":true}"#).unwrap();
+    std::fs::write(dir.join("duty.md"), "维护评审会话，按页查询。").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let key = hub.data.join("test.key");
+    std::fs::write(&key, "mock-key").unwrap();
+    std::fs::write(
+        hub.data.join("llm.json"),
+        json!({"url":format!("{base}/v1/chat/completions"),"key_file":key,"enable_rig_loop":false})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(hub.data.join("rumi.key"), r#"{"llm":"hub-scoped-key"}"#).unwrap();
+    std::fs::write(
+        hub.data.join("rumi.config.json"),
+        r#"{"permissions":{"allow":["mcp/reviewer/list_sessions"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        hub.data.join("mcp.json"),
+        json!({"mcpServers":{"reviewer":{"url":format!("{base}/mcp/reviewer")}}}).to_string(),
+    )
+    .unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "id":"test","object":"chat.completion","created":1,"model":"session-model",
+                    "choices":[{"index":0,"finish_reason":"stop",
+                        "message":{"role":"assistant","content":
+                            r#"{"kind":"read","tool":"list_sessions","arguments":{"page":1}}"#}}]
+                }))
+            }),
+        )
+        .route(
+            "/mcp/:server",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                use axum::response::IntoResponse;
+                let result = match body["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({
+                        "protocolVersion":body["params"]["protocolVersion"],
+                        "capabilities":{"tools":{}}, "serverInfo":{"name":"fixture","version":"1"}
+                    }),
+                    "notifications/initialized" => {
+                        return axum::http::StatusCode::ACCEPTED.into_response()
+                    }
+                    "tools/list" => json!({"tools":[
+                        {"name":"list_sessions","description":"按页查询评审会话",
+                         "annotations":{"readOnlyHint":true,"destructiveHint":false},
+                         "inputSchema":{"type":"object","properties":{"page":{"type":"integer"}}}}
+                    ]}),
+                    "tools/call" => json!({
+                        "content":[{"type":"text","text":"第 1 页：评审会话甲"}],"isError":false
+                    }),
+                    _ => panic!("unexpected MCP method"),
+                };
+                axum::Json(json!({"jsonrpc":"2.0","id":body["id"],"result":result})).into_response()
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let rounds = 20usize;
+    let mut total = std::time::Duration::ZERO;
+    let mut first = std::time::Duration::ZERO;
+    for round in 0..rounds {
+        let id = format!("chat-v1-test-epoch-perf-{round}");
+        let start = std::time::Instant::now();
+        hub.on_client("smc", room_ask(&id, "@reviewer list1"));
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("room mention event within 10s")
+                .unwrap();
+            hub.on_local_job_event(event);
+            if matches!(hub.room.back(),
+                Some(Hist::Prog { job_id, phase: Phase::Done, text, .. })
+                if job_id == &id && text.contains("第 1 页：评审会话甲"))
+            {
+                break;
+            }
+        }
+        let elapsed = start.elapsed();
+        if round == 0 {
+            first = elapsed;
+        }
+        total += elapsed;
+    }
+    println!(
+        "[perf] list_sessions rows={rows} rounds={rounds}: hub_round_trip_total={}ms \
+         first_round={}ms (in-process mock LLM + mock MCP; no real LLM/network latency)",
+        total.as_millis(),
+        first.as_millis()
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(&hub.data);
+}

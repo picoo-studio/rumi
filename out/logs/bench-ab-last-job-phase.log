@@ -1,0 +1,14 @@
+   Compiling rumi v0.2.1 (/Users/briefguo/Documents/GitHub/rumi/.worktrees/1a282127afb-de8)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.70s
+     Running unittests src/lib.rs (/tmp/rumi-target-1a282127afb-de8/debug/deps/rumi-f993d83d9b670a64)
+
+running 5 tests
+test ledger::task::perf_bench::last_job_phase_ab_at_real_scale ... [perf] last_job_phase A/B jobs_bytes=100294814 rounds=10 (interleaved, same process): recent old=798ms new=29ms | absent old=1049ms new=1089ms
+ok
+test ledger::task::store::tests::tail_scan_handles_eof_crlf_and_first_line_matches ... ok
+test ledger::task::store::tests::tail_scan_reassembles_multibyte_lines_split_across_chunks ... ok
+test ledger::task::store::tests::tail_scan_returns_latest_matching_line ... ok
+test ledger::task::store::tests::tail_scan_skips_invalid_utf8_lines_without_losing_valid_matches ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 727 filtered out; finished in 3.44s
+

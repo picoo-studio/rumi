@@ -39,4 +39,6 @@ mod store;
 pub use store::*;
 
 #[cfg(test)]
+pub(crate) mod perf_bench;
+#[cfg(test)]
 mod tests;
