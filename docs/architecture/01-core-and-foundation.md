@@ -283,7 +283,7 @@
 - 职责：执行器职责文件（duty.md）的读写与提示词组装：职责路径可由清单 `extra.duty` 指定但必须在实例目录内；内置 Rumi 职责优先软链到源码仓文件，否则写内嵌文本。
 - 关键类型/函数/常量：
   - `normalized()`（L10）：`rumi-tui` 与 is_rumi 变体归一为 `RUMI`；`path()`（L17）缺省 `executors/<id>/duty.md`，extra.duty 相对路径须全 Normal 组件且 canonicalize 后不逃逸实例目录。
-  - `load()`（L45）/`read_duty()`（L51）：空白内容视为无；`write()`（L66）逐级 ensure_directory（拒绝非目录 symlink），目标非普通文件不覆盖。
+  - `load()`（L45）/`read_duty()`（L51）：空白内容视为无；只按 id 读文件，不要求 `executor.json` 存在，未登记的设备座位（如 `mac`）同名目录一样生效。`write()`（L66）逐级 ensure_directory（拒绝非目录 symlink），目标非普通文件不覆盖。
   - `sync_duties()`（L81）：Rumi 无职责时，Unix 下先试软链 `<repo>/prompts duty 路径（duty::RUMI_DUTY_PATH）`（仓库根经 `primary_repo(CARGO_MANIFEST_DIR)` 或 cwd 解析，须含该文件且 Cargo.toml 有 `name = "rumi"`），失败回落写 `EMBEDDED_RUMI_DUTY`。
   - `prompt_for()`（L126）/`executor_prompt()`（L131）：组合 `(duty 正文, rules_scope)` 交给 `prompts::duty::prompt_for`；rules_scope 取未归档清单字段。
 - 上下游：依赖 `crate::prompts::duty`（EMBEDDED_RUMI_DUTY/RUMI_DUTY_PATH/executor_name/prompt_for）、`crate::client::device`（primary_repo/resolved_update_repo）；被父模块 re-export（read_duty/sync_duties/prompt_for/executor_prompt）供 Hub 与执行端组提示词。

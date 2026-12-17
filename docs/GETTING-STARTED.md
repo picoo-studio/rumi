@@ -472,6 +472,8 @@ rumi notify status                                 # 看最近投递结果
 
 `R-` 规则只注入当前执行器匹配的笔记和显式全局规则。用 frontmatter `scope: worker-a,worker-b` 指定执行器（优先于文件名前缀），用 `scope: global` 标记所有执行器共用的规则。没有归属的旧笔记不再自动注入，仍可查询和阅读。
 
+**座位的常驻口径有两个来源**：`executors/<id>/duty.md`（职责正文，每轮前置注入）和匹配 scope 的 `R-` 规则。`id` 是本轮执行器名，私信与房间座位名就是它（`mac`、`dws`），不一定是 `rumi`——`R-Rumi-xxx` 默认 scope 是 `rumi`，对 `mac` 座位不生效。duty 只读文件、不需要 `executor.json`（`src/executor/duty.rs` 的 `load`／`executor_prompt`），所以未登记的设备座位也能靠同名目录拿到职责。两者都没有时这个座位没有任何常驻口径，每次都要现查身份与手册，轮次自然多。外部 CLI 的固定配方放 duty（例如 `executors/dws/duty.md`），长期结论与事项才写笔记。
+
 **`deny_unknown_fields` 只作用在自己身上**：字段名打错只让 `runtime` 整节回落，不会把连接参数一起判死（`src/config.rs:131-136`）。
 
 磁盘吃紧时先改这几个：
