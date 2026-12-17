@@ -2140,7 +2140,7 @@ fn readable_line(line: String) -> String {
     }
 }
 
-/// 加载行去掉转圈；agent 侧短推理已把思考收成「正在…」动宾短语，这里只做展示清理。
+/// 加载行去掉转圈；agent 侧思考阶段只推静态「正在思考中」，这里只做展示清理。
 /// 旧 Hub 若仍推「正在思考：原文」，收成「正在思考中」。只去掉轮次和工具英文名。
 fn quiet_progress(current: &str) -> String {
     let text = current.trim();

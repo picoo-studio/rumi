@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,6 @@ use tokio::sync::mpsc;
 
 use crate::agent::archive::Rec;
 use crate::agent::llm::{Ev, ReviewReceipt, ReviewTool};
-use crate::agent::model_gateway;
 use crate::presentation::split_reasoning;
 use crate::security::log_redaction::tool_log as sanitize_log_text;
 use rumi_core::protocol::{now_ms, ExecutionState};
@@ -69,21 +67,8 @@ pub(super) struct ObservabilityHook {
     session_progress: bool,
     pending: Mutex<HashMap<u64, Pending>>,
     inflight_tools: Mutex<HashMap<u64, String>>,
-    /// 流式思考加载行：短推理节流、并发与最新摘录。
-    reasoning_progress: Arc<Mutex<ReasoningProgress>>,
-}
-
-struct ReasoningProgress {
-    /// 最近一次往房间吐占位/短语的时刻。
-    last_emit: Option<Instant>,
-    /// 已展示的动宾短语（不含「正在」）。
-    phrase: Option<String>,
-    /// 待短推理的最新摘录。
-    pending: Option<String>,
-    /// 是否已有短推理任务在飞。
-    inflight: bool,
-    /// 单调序号：结果回来时对不上就丢弃。
-    generation: u64,
+    /// 流式思考进度节流：最近一次往会话吐「正在思考中」的时刻。
+    reasoning_emit: Mutex<Option<Instant>>,
 }
 
 impl ObservabilityHook {
@@ -102,13 +87,7 @@ impl ObservabilityHook {
             session_progress,
             pending: Mutex::new(HashMap::new()),
             inflight_tools: Mutex::new(HashMap::new()),
-            reasoning_progress: Arc::new(Mutex::new(ReasoningProgress {
-                last_emit: None,
-                phrase: None,
-                pending: None,
-                inflight: false,
-                generation: 0,
-            })),
+            reasoning_emit: Mutex::new(None),
         }
     }
 
@@ -458,187 +437,19 @@ impl AgentHook for ObservabilityHook {
         if !self.session_progress || self.receipt_review {
             return ObservationAction::Continue;
         }
-        let Some(excerpt) = reasoning_excerpt(event.aggregated) else {
+        if reasoning_excerpt(event.aggregated).is_none() {
             return ObservationAction::Continue;
-        };
+        }
         let now = Instant::now();
-        let start = {
-            let mut progress = self.reasoning_progress.lock().unwrap();
-            progress.pending = Some(excerpt);
-            let emit_placeholder = progress.phrase.is_none()
-                && progress
-                    .last_emit
-                    .map_or(true, |at| now.duration_since(at) >= Duration::from_millis(400));
-            if emit_placeholder {
-                progress.last_emit = Some(now);
+        {
+            let mut last = self.reasoning_emit.lock().unwrap();
+            if last.is_some_and(|at| now.duration_since(at) < Duration::from_millis(400)) {
+                return ObservationAction::Continue;
             }
-            let start = !progress.inflight;
-            if start {
-                progress.inflight = true;
-                progress.generation = progress.generation.wrapping_add(1);
-            }
-            (start, emit_placeholder, progress.generation)
-        };
-        let (start, emit_placeholder, generation) = start;
-        if emit_placeholder {
-            self.emit(Ev::Status("正在思考中".into())).await;
+            *last = Some(now);
         }
-        if start {
-            self.spawn_reasoning_phrase(generation);
-        }
+        self.emit(Ev::Status("正在思考中".into())).await;
         ObservationAction::Continue
-    }
-}
-
-impl ObservabilityHook {
-    fn spawn_reasoning_phrase(&self, generation: u64) {
-        let progress = Arc::clone(&self.reasoning_progress);
-        let tx = self.tx.clone();
-        let data = crate::data_dir().map(PathBuf::from);
-        tokio::spawn(async move {
-            let Some(data) = data else {
-                let mut progress = progress.lock().unwrap();
-                progress.inflight = false;
-                return;
-            };
-            drain_reasoning_phrases(progress, tx, data, generation).await;
-        });
-    }
-}
-
-async fn drain_reasoning_phrases(
-    progress: Arc<Mutex<ReasoningProgress>>,
-    tx: mpsc::Sender<Ev>,
-    data: PathBuf,
-    mut generation: u64,
-) {
-    loop {
-        let excerpt = {
-            let mut progress = progress.lock().unwrap();
-            if progress.generation != generation {
-                progress.inflight = false;
-                return;
-            }
-            match progress.pending.take() {
-                Some(excerpt) => excerpt,
-                None => {
-                    progress.inflight = false;
-                    return;
-                }
-            }
-        };
-        let phrase = short_action_phrase(&data, &excerpt).await.ok().flatten();
-        if let Some(phrase) = phrase {
-            let should_emit = {
-                let mut progress = progress.lock().unwrap();
-                if progress.generation != generation {
-                    progress.inflight = false;
-                    return;
-                }
-                if progress.phrase.as_deref() != Some(phrase.as_str()) {
-                    progress.phrase = Some(phrase.clone());
-                    progress.last_emit = Some(Instant::now());
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_emit {
-                let _ = tx.send(Ev::Status(with_zhengzai_status(&phrase))).await;
-            }
-        } else {
-            let mut progress = progress.lock().unwrap();
-            if progress.generation != generation {
-                progress.inflight = false;
-                return;
-            }
-        }
-        let mut progress = progress.lock().unwrap();
-        if progress.generation != generation {
-            progress.inflight = false;
-            return;
-        }
-        if progress.pending.is_some() {
-            generation = progress.generation.wrapping_add(1);
-            progress.generation = generation;
-            continue;
-        }
-        progress.inflight = false;
-        return;
-    }
-}
-
-const SHORT_ACTION_SYSTEM: &str = "把下面整段思考摘录收成一句极简动宾短语，风格类似：查看 transcript.rs、排查加载行光标、核对 git 状态。
-要求：
-- 只输出短语本身，不要加「正在」，不要标点，不要引号，不要解释，不要换行；
-- 优先动宾完整：动词 + 对象；
-- 摘录里若出现关键文件名、路径核心名或命令名，放进宾语里透出（如 transcript.rs、task.rs、git status）；
-- 保持短而清楚，大约一行内读完。";
-
-const SHORT_ACTION_TIMEOUT: Duration = Duration::from_secs(4);
-const SHORT_ACTION_MAX_TOKENS: u64 = 48;
-
-async fn short_action_phrase(data: &std::path::Path, excerpt: &str) -> Result<Option<String>, String> {
-    let Some(config) = model_gateway::config_from(data)? else {
-        return Ok(None);
-    };
-    let raw = match tokio::time::timeout(
-        SHORT_ACTION_TIMEOUT,
-        crate::agent::rig_loop::complete_short(
-            data,
-            &config,
-            SHORT_ACTION_SYSTEM,
-            excerpt,
-            SHORT_ACTION_MAX_TOKENS,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(raw)) => raw,
-        Ok(Err(_)) | Err(_) => return Ok(None),
-    };
-    Ok(sanitize_action_phrase(&raw))
-}
-
-fn sanitize_action_phrase(raw: &str) -> Option<String> {
-    let mut line = raw
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '\u{0022}' | '\u{0027}' | '\u{0060}' | '“' | '”' | '‘' | '’' | '「' | '」'
-            )
-        });
-    for prefix in ["正在 ", "正在"] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            line = rest.trim();
-            break;
-        }
-    }
-    let line = line.trim_end_matches(|c: char| {
-        matches!(c, '。' | '！' | '？' | '!' | '?' | ',' | '，' | ';' | '；' | ':' | '：')
-    });
-    let line = line.trim();
-    if line.is_empty() || line == "思考中" || line == "思考" {
-        return None;
-    }
-    let clipped = crate::clip_head(line, 24);
-    let clipped = clipped.trim();
-    (!clipped.is_empty()).then(|| clipped.to_string())
-}
-fn with_zhengzai_status(phrase: &str) -> String {
-    if phrase.is_empty() {
-        "正在思考中".into()
-    } else if phrase.starts_with("正在") {
-        phrase.to_string()
-    } else if phrase.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        format!("正在 {phrase}")
-    } else {
-        format!("正在{phrase}")
     }
 }
 

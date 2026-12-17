@@ -90,29 +90,6 @@ pub(crate) async fn complete_once(
         .await
 }
 
-/// 极短一次性补全：关闭 thinking，压低 max_tokens；调用方再包超时。
-pub(crate) async fn complete_short(
-    data: &std::path::Path,
-    config: &ChatConfig,
-    system: &str,
-    prompt: &str,
-    max_tokens: u64,
-) -> Result<String, String> {
-    let mut config = config.clone();
-    config.enable_thinking = false;
-    if let Some(model) = config.model_routing.session.take() {
-        config.model = model;
-    }
-    OneShotGateway::load(data, &config)?
-        .complete_limited(
-            &config,
-            system,
-            rig_core::message::Message::user(prompt),
-            max_tokens,
-        )
-        .await
-}
-
 pub(super) struct OneShotGateway {
     base_url: String,
     key: String,
@@ -999,7 +976,7 @@ mod tests {
         out
     }
 
-    /// 流式驱动把推理 delta 实时吐成思考状态（占位「正在思考中」，短语由异步短调用补），
+    /// 流式驱动把推理 delta 实时吐成思考状态「正在思考中」，
     /// 不必等整轮模型调用结束。
     #[tokio::test]
     async fn streaming_reasoning_reaches_the_session_before_the_final_answer() {
