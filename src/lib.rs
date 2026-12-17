@@ -13,7 +13,6 @@ mod integrations;
 mod ledger;
 mod limits;
 mod links;
-mod mulling;
 mod note_name;
 mod notify;
 mod presentation;

@@ -875,19 +875,32 @@ impl Inner {
             ClientMsg::TurnStats { job_id, stats } => {
                 self.note_turn_stats(name, &job_id, stats);
             }
-            ClientMsg::Mull {
-                id,
-                prompt_template,
-                pair,
-            } => {
-                self.mull(name, id, prompt_template, *pair);
+            // 琢磨已退役：保留线上变体兼容旧客户端，一律拒绝，不重放历史。
+            ClientMsg::Mull { id, .. } => {
+                self.send_to(
+                    name,
+                    &ServerMsg::MullResult {
+                        id,
+                        result: Err("琢磨已退役".into()),
+                    },
+                );
             }
             ClientMsg::LoopIntents => {
-                self.loop_subscribers.insert(name.into());
-                self.send_loop_intents(name, &who);
+                self.send_to(
+                    name,
+                    &ServerMsg::LoopIntents {
+                        result: Err("琢磨已退役".into()),
+                    },
+                );
             }
-            ClientMsg::ReviewLoopIntent { id, approve } => {
-                self.review_loop_intent(name, &who, &id, approve);
+            ClientMsg::ReviewLoopIntent { id, .. } => {
+                self.send_to(
+                    name,
+                    &ServerMsg::LoopIntentReviewed {
+                        id,
+                        result: Err("琢磨已退役".into()),
+                    },
+                );
             }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
@@ -1623,66 +1636,6 @@ impl Inner {
         }
         self.note(text);
         who.to_string()
-    }
-
-    fn mull(
-        &mut self,
-        name: &str,
-        id: String,
-        prompt_template: String,
-        pair: [rumi_core::protocol::MullTerm; 2],
-    ) {
-        if id.is_empty() || id.len() > 128 {
-            self.send_to(
-                name,
-                &ServerMsg::Err {
-                    message: "无效的琢磨请求 ID".into(),
-                },
-            );
-            return;
-        }
-        let accepted = crate::mulling::prompt(&prompt_template, pair).and_then(|payload| {
-            if self.mulling.contains_key(name) {
-                return Err("琢磨中…请等待当前结果".into());
-            }
-            let host = super::types::HUB_CHAT_HOST;
-            if self.node_task_count(host) >= self.node_background_limit(host)? {
-                return Err("Hub 后台槽位已满，请稍后再琢磨".into());
-            }
-            Ok(payload)
-        });
-        let payload = match accepted {
-            Ok(payload) => payload,
-            Err(error) => {
-                self.send_to(
-                    name,
-                    &ServerMsg::MullResult {
-                        id,
-                        result: Err(error),
-                    },
-                );
-                return;
-            }
-        };
-        let seat = name.to_string();
-        let run = rumi_core::protocol::nid();
-        let event_run = run.clone();
-        let events = self.local_job_tx.clone();
-        let data = self.data.clone();
-        let job = tokio::spawn(async move {
-            let result = crate::mulling::mull(&data, &payload).await;
-            if events
-                .send(super::types::LocalJobEvent::Mull {
-                    seat,
-                    run: event_run,
-                    reply: ServerMsg::MullResult { id, result },
-                })
-                .is_err()
-            {
-                crate::log_err(&data, "琢磨结果未送达：Hub 已退出");
-            }
-        });
-        self.mulling.insert(name.to_string(), (run, job));
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {

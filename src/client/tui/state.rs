@@ -142,7 +142,6 @@ pub(super) struct UiState {
     /// 刚点过的通知：选中行后按 `t` 跳它的卡。
     pub(super) notice_focus: Option<u64>,
     pub(super) dictionary: super::dictionary::Dictionary,
-    pub(super) mull: super::mull::State,
     /// 开关 `notes.inline_links`：笔记阅读页把反引号里精确命中的笔记名挂成可点链接。
     /// 默认关；关着时渲染与旧版逐字节一致，要退就删这段或置 0。
     pub(super) note_links: bool,
@@ -215,7 +214,6 @@ pub(super) fn bare(name: &str) -> UiState {
         notice_open: Default::default(),
         notice_focus: Default::default(),
         dictionary: Default::default(),
-        mull: Default::default(),
         note_links: Default::default(),
         tasks: Default::default(),
         progress: Default::default(),

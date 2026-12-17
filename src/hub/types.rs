@@ -73,11 +73,6 @@ pub(super) enum LocalJobEvent {
         mention: super::dispatch::mention::RoomMention,
         route: Result<crate::agent::llm::RoomMentionRoute, String>,
     },
-    Mull {
-        seat: String,
-        run: String,
-        reply: ServerMsg,
-    },
     SessionUpdate {
         job_id: String,
         text: String,

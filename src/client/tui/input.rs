@@ -143,9 +143,6 @@ fn chat_input_active(ui: &UiState) -> bool {
 }
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
-    if ui.mull.open {
-        return;
-    }
     if super::progress::open(ui) {
         ui.toast = match content {
             Err(error) => error,
@@ -279,17 +276,6 @@ pub(super) fn handle_key(
             false
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('r')
-                && key.modifiers == KeyModifiers::CONTROL
-            {
-                super::mull::toggle(ui, net_tx);
-                return false;
-            }
-            if ui.mull.open {
-                super::mull::key(&mut ui.mull, key, net_tx);
-                return false;
-            }
             if is_ctrl_c(&key) {
                 match super::commands::request_stop(
                     ui,
@@ -329,10 +315,6 @@ pub(super) fn handle_key(
                 inflight,
                 &mut hist.one_shot,
             )
-        }
-        Event::Mouse(mouse) if ui.mull.open => {
-            super::mull::mouse(&mut ui.mull, mouse, net_tx);
-            false
         }
         Event::Mouse(mouse) if super::progress::open(ui) => {
             if matches!(
@@ -400,9 +382,7 @@ pub(super) fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text)
-            if ui.mull.open || super::progress::open(ui) =>
-        {
+        Event::Paste(text) if super::progress::open(ui) => {
             apply_paste(ui, Ok(clipboard::Content::Text(text)));
             false
         }
@@ -1134,7 +1114,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mull_shortcuts_toggle_without_taking_over_composer_letters() {
+    fn plain_letters_reach_composer_and_ctrl_r_is_inert() {
         let mut ui = bare("tester");
         let mut history = InputHist::default();
         let mut inflight = None;
@@ -1146,28 +1126,13 @@ mod tests {
                 None,
                 &mut inflight,
             );
-            (ui.mull.open, ui.input.clone())
+            ui.input.clone()
         };
-        assert_eq!(
-            press(KeyCode::Char('m'), KeyModifiers::NONE),
-            (false, "m".into())
-        );
-        assert_eq!(
-            press(KeyCode::Char('r'), KeyModifiers::NONE),
-            (false, "mr".into())
-        );
-        assert_eq!(
-            press(KeyCode::F(6), KeyModifiers::NONE),
-            (false, "mr".into())
-        );
-        assert_eq!(
-            press(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            (true, "mr".into())
-        );
-        assert_eq!(
-            press(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            (false, "mr".into())
-        );
+        assert_eq!(press(KeyCode::Char('m'), KeyModifiers::NONE), "m");
+        assert_eq!(press(KeyCode::Char('r'), KeyModifiers::NONE), "mr");
+        assert_eq!(press(KeyCode::F(6), KeyModifiers::NONE), "mr");
+        // 琢磨已退役：Ctrl-R 不再打开任何面板，也不吞输入。
+        assert_eq!(press(KeyCode::Char('r'), KeyModifiers::CONTROL), "mr");
     }
 
     fn note_chat_ui() -> UiState {

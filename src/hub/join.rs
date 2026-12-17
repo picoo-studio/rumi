@@ -353,9 +353,6 @@ impl Inner {
     }
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
-        if let Some((_, job)) = self.mulling.remove(name) {
-            job.abort();
-        }
         self.draining_runners.remove(name);
         let runner_pair = self.has_runner_pair(name);
         if runner_pair {
@@ -371,7 +368,6 @@ impl Inner {
         let present = self.clients.remove(name).is_some();
         self.task_subscribers.remove(name);
         self.packed_task_subscribers.remove(name);
-        self.loop_subscribers.remove(name);
         self.cron_subscribers.remove(name);
         if silent {
             return;

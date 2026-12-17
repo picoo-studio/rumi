@@ -41,8 +41,6 @@ fn scratch_inner(tag: &str) -> Inner {
         turn_chunk_seq: HashMap::new(),
         local_job_tx,
         local_job_cancels: HashMap::new(),
-        mulling: HashMap::new(),
-        loop_subscribers: HashSet::new(),
         followups: HashMap::new(),
         data: dir,
         seq: 1,
@@ -1378,67 +1376,53 @@ fn active_chat(inner: &mut Inner) -> String {
 }
 
 #[test]
-fn loop_intents_are_private_to_their_owner_and_review_requires_the_owner() {
-    let mut hub = scratch_inner("loop-cloud");
+fn retired_mulling_requests_are_rejected_without_replay() {
+    let mut hub = scratch_inner("retired-mull");
     let owner = Outbox::new();
-    let other = Outbox::new();
     hub.clients.insert("smc".into(), owner.clone());
-    hub.clients.insert("guest".into(), other.clone());
-    let dir = hub.data.join("ruminations/loop-intents");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.json", crate::sha256_hex(b"smc")));
-    std::fs::write(
-        &path,
-        json!({
-            "pending":[{
-                "id":"proposal","title":"检查追问回执","trigger":"用户报告追问状态卡住",
-                "goal":"生成回执链的最小回归测试","source_id":"chat-start",
-                "evidence":"追问后状态卡在已收件"
-            }],
-            "active":[], "rejected":[]
-        })
-        .to_string(),
-    )
-    .unwrap();
     let latest = |outbox: &Outbox| {
         let queue = outbox.inner.lock().unwrap();
         serde_json::from_slice::<ServerMsg>(&queue.q.back().unwrap().frame[4..]).unwrap()
     };
-
+    hub.on_client(
+        "smc",
+        ClientMsg::Mull {
+            id: "request".into(),
+            prompt_template: String::new(),
+            pair: Box::new([
+                rumi_core::protocol::MullTerm {
+                    label: "甲".into(),
+                    source: String::new(),
+                    excerpt: String::new(),
+                    kind: rumi_core::protocol::MullKind::Keyword,
+                },
+                rumi_core::protocol::MullTerm {
+                    label: "乙".into(),
+                    source: String::new(),
+                    excerpt: String::new(),
+                    kind: rumi_core::protocol::MullKind::Keyword,
+                },
+            ]),
+        },
+    );
+    assert!(matches!(
+        latest(&owner),
+        ServerMsg::MullResult { id, result: Err(error) } if id == "request" && error.contains("退役")
+    ));
     hub.on_client("smc", ClientMsg::LoopIntents);
     assert!(matches!(
         latest(&owner),
-        ServerMsg::LoopIntents { result: Ok(items) }
-            if items.len() == 1 && items[0].id == "proposal"
-    ));
-    hub.on_client("guest", ClientMsg::LoopIntents);
-    assert!(
-        matches!(latest(&other), ServerMsg::LoopIntents { result: Ok(items) } if items.is_empty())
-    );
-    hub.on_client(
-        "guest",
-        ClientMsg::ReviewLoopIntent {
-            id: "proposal".into(),
-            approve: true,
-        },
-    );
-    assert!(matches!(
-        latest(&other),
-        ServerMsg::LoopIntentReviewed { result: Err(_), .. }
+        ServerMsg::LoopIntents { result: Err(error) } if error.contains("退役")
     ));
     hub.on_client(
         "smc",
-        ClientMsg::ReviewLoopIntent {
-            id: "proposal".into(),
-            approve: true,
-        },
+        ClientMsg::ReviewLoopIntent { id: "proposal".into(), approve: true },
     );
-    assert!(
-        matches!(latest(&owner), ServerMsg::LoopIntentReviewed { result: Ok(items), .. } if items.is_empty())
-    );
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["active"][0]["item"]["id"], "proposal");
-    assert!(crate::ledger::task::list(&hub.data).is_empty());
+    assert!(matches!(
+        latest(&owner),
+        ServerMsg::LoopIntentReviewed { id, result: Err(error) } if id == "proposal" && error.contains("退役")
+    ));
+    assert!(hub.jobs.is_empty());
     std::fs::remove_dir_all(&hub.data).unwrap();
 }
 
@@ -4318,169 +4302,6 @@ async fn task_completion_rejects_claim_without_current_receipt() {
         inner.room
     );
     let _ = std::fs::remove_dir_all(&inner.data);
-}
-
-#[tokio::test]
-async fn mull_uses_a_background_slot_and_replies_only_to_the_requesting_socket() {
-    verify_mull_transport(false).await;
-}
-
-#[tokio::test]
-async fn mull_uses_the_configured_rig_transport_without_tools_or_history() {
-    verify_mull_transport(true).await;
-}
-
-async fn verify_mull_transport(rig: bool) {
-    use rumi_core::protocol::{MullKind, MullTerm};
-
-    let mut inner = scratch_inner(if rig { "rig-mull" } else { "direct-mull" });
-    let requester = super::super::outbox::Outbox::new();
-    let outsider = super::super::outbox::Outbox::new();
-    inner.clients.insert("smc".into(), requester.clone());
-    inner.clients.insert("other".into(), outsider.clone());
-    let (events, mut replies) = tokio::sync::mpsc::unbounded_channel();
-    inner.local_job_tx = events;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
-    );
-    let key = inner.data.join("test.key");
-    std::fs::write(&key, "mock-key").unwrap();
-    std::fs::write(
-        inner.data.join("llm.json"),
-        json!({"url":url,"key_file":key,"enable_rig_loop":rig,"model_routing":{"background":"background-model"}}).to_string(),
-    )
-    .unwrap();
-    let app = axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
-            let messages = body["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 2);
-            assert!(body.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
-            assert_eq!(body["model"], "background-model");
-            assert_eq!(body["max_tokens"].as_u64(), rig.then_some(4096));
-            let input: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
-            assert!(input["evidence"].as_array().is_some_and(|items| !items.is_empty()));
-            if rig {
-                assert_eq!(input["instruction"], "用一句话概括只传所选笔记摘要");
-                assert_eq!(input["terms"][1]["excerpt"], "只传所选笔记摘要");
-                assert!(!input.to_string().contains("未选中的笔记正文"));
-            } else {
-                assert_eq!(input["instruction"], "比较甲和乙");
-                assert_eq!(input["terms"][0]["excerpt"], "只传所选词材料");
-            }
-            let evidence_ref = if rig { "选中" } else { "甲" };
-            let content = format!(
-                "{{\"label\":\"联结\",\"insight\":\"新想法\",\"evidence\":[\"{evidence_ref}\"]}}"
-            );
-            axum::Json(json!({
-                "id":"mock-completion", "object":"chat.completion", "model":"background-model",
-                "choices":[{
-                    "index":0, "finish_reason":"stop",
-                    "message":{"role":"assistant","content":content}
-                }]
-            }))
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let notes = inner.data.join("notes");
-    let (prompt_template, pair) = if rig {
-        for (name, body) in [("选中", "所选笔记当前正文"), ("未选中", "未选中的笔记正文")]
-        {
-            crate::agent::tools::note::create_note_once(&notes, name, body).unwrap();
-        }
-        (
-            "用一句话概括{{描述B}}".into(),
-            [
-                MullTerm {
-                    label: "反思".into(),
-                    source: "常驻词".into(),
-                    excerpt: String::new(),
-                    kind: MullKind::Reflection,
-                },
-                MullTerm {
-                    label: "笔记 · 选中".into(),
-                    source: "选中".into(),
-                    excerpt: "只传所选笔记摘要".into(),
-                    kind: MullKind::Note,
-                },
-            ],
-        )
-    } else {
-        crate::agent::tools::note::create_note_once(&notes, "甲", "甲的依据正文").unwrap();
-        (
-            "比较{{词A}}和{{词B}}".into(),
-            ["甲", "乙"].map(|label| MullTerm {
-                label: label.into(),
-                source: "测试词典".into(),
-                excerpt: "只传所选词材料".into(),
-                kind: MullKind::Keyword,
-            }),
-        )
-    };
-    inner.on_client(
-        "smc",
-        ClientMsg::Mull {
-            id: "empty".into(),
-            prompt_template: String::new(),
-            pair: Box::new(pair.clone()),
-        },
-    );
-    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
-    {
-        let queue = requester.inner.lock().unwrap();
-        let message: ServerMsg =
-            serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap();
-        assert!(
-            matches!(message, ServerMsg::MullResult { id, result: Err(error) }
-            if id == "empty" && error.contains("提示词为空"))
-        );
-    }
-    inner.on_client(
-        "smc",
-        ClientMsg::Mull {
-            id: "request".into(),
-            prompt_template,
-            pair: Box::new(pair),
-        },
-    );
-    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 1);
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), replies.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    inner.on_local_job_event(event);
-    let message: ServerMsg = {
-        let queue = requester.inner.lock().unwrap();
-        serde_json::from_slice(&queue.q.back().unwrap().frame[4..]).unwrap()
-    };
-    assert!(
-        matches!(&message, ServerMsg::MullResult { id, result: Ok(link) } if id == "request" && link.label == "联结"),
-        "{message:?}"
-    );
-    if let ServerMsg::MullResult {
-        result: Ok(link), ..
-    } = &message
-    {
-        assert_eq!(link.evidence.len(), 1, "{message:?}");
-        assert_eq!(
-            link.evidence[0].kind,
-            rumi_core::protocol::MullEvidenceKind::Note
-        );
-        assert_eq!(link.evidence[0].reference, if rig { "选中" } else { "甲" });
-    }
-    assert!(outsider.inner.lock().unwrap().q.is_empty());
-    assert!(inner.jobs.is_empty() && inner.room.is_empty() && inner.dms.is_empty());
-    assert_eq!(
-        crate::agent::tools::note::list_notes_with_total(&notes)
-            .unwrap()
-            .1,
-        if rig { 2 } else { 1 }
-    );
-    assert_eq!(inner.node_task_count(HUB_CHAT_HOST), 0);
-    server.abort();
-    std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
 #[tokio::test]

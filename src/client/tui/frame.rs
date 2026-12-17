@@ -55,7 +55,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     if ui.tasks.page == tasks::Page::Current || tasks::notes_chat_mode(ui) {
         super::progress::draw_drawer(frame, ui);
     }
-    super::mull::draw(frame, &mut ui.mull, ui.palette);
     // 追问行聚焦时键盘进追问行，终端光标也跟过去。
     if super::task_followup::focused(ui) {
         ui.input_cursor = ui.followup_cursor;

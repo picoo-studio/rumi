@@ -823,17 +823,6 @@ impl Inner {
             } => {
                 self.finish_room_mention(&decision_id, mention, route);
             }
-            LocalJobEvent::Mull { seat, run, reply } => {
-                if self
-                    .mulling
-                    .get(&seat)
-                    .is_some_and(|(id, _)| id == &run)
-                {
-                    self.mulling.remove(&seat);
-                    self.send_to(&seat, &reply);
-                    self.schedule();
-                }
-            }
             LocalJobEvent::SessionUpdate { job_id, text } => {
                 self.publish_session_update(&job_id, text);
             }

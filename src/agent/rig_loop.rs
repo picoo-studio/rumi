@@ -80,17 +80,6 @@ fn is_gateway_5xx(message: &str) -> bool {
     })
 }
 
-pub(crate) async fn complete_once(
-    data: &std::path::Path,
-    config: &ChatConfig,
-    system: &str,
-    prompt: &str,
-) -> Result<String, String> {
-    OneShotGateway::load(data, config)?
-        .complete(config, system, rig_core::message::Message::user(prompt))
-        .await
-}
-
 pub(super) struct OneShotGateway {
     base_url: String,
     key: String,

@@ -49,7 +49,6 @@ mod notes;
 mod outbound;
 mod paint;
 mod progress;
-mod mull;
 mod status;
 mod suggest;
 mod task_followup;
@@ -182,7 +181,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         note_links: note_inline_links(),
         tasks: tasks::State::default(),
         progress: progress::State::default(),
-        mull: mull::State::default(),
         transcript_cache: transcript::Cache::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
@@ -296,11 +294,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.tasks.request_detail(net);
             }
         }
-        let thinking = ui.mull.animating()
-            || ui
-                .bubbles
-                .iter()
-                .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+        let thinking = ui
+            .bubbles
+            .iter()
+            .any(|b| visible(b) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         // 到点就重绘的 deadline 取最近的一个：空闲 Ctrl-C 的待确认退出、
         // 卡没在跑时攒着的追问静默窗口。
         let confirmation_wait = [
@@ -640,7 +637,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.toast = note;
                         }
                         commands::replay_pending_sends(&mut ui, net_tx.as_ref());
-                        mull::request(&mut ui.mull, net_tx.as_ref());
                         if let Some(net) = &net_tx {
                             if net.try_send(tasks_request(&ui)).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
@@ -895,7 +891,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 hub_identity = None;
                 net_tx = None;
                 ui.hub_connected_index = None;
-                ui.mull.disconnected();
                 if !ui.want_restart {
                     let up_for = up_at.take().map(|t| t.elapsed());
                     if reset_fail_streak(up_for) {

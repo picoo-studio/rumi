@@ -202,7 +202,6 @@ impl Inner {
                     && self.execution_node(&job.host) == node
             })
             .count()
-            + self.node_mull_count(&node)
     }
 
     /// 用户任务占的槽：后台且不是定时任务派发的卡。
@@ -217,15 +216,6 @@ impl Inner {
                     && self.execution_node(&job.host) == node
             })
             .count()
-            + self.node_mull_count(&node)
-    }
-
-    fn node_mull_count(&self, node: &str) -> usize {
-        if self.execution_node(HUB_CHAT_HOST) == node {
-            self.mulling.len()
-        } else {
-            0
-        }
     }
 
     /// 定时任务占的专用槽。
