@@ -66,7 +66,10 @@ fn settle_step_endings(steps: &mut [TaskStep], task_terminal: bool, ts: u64) {
             && (task_terminal
                 || matches!(
                     step.status,
-                    StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+                    StepStatus::Done
+                        | StepStatus::Failed
+                        | StepStatus::Skipped
+                        | StepStatus::NoChange
                 ))
         {
             step.ended_ms = ts;
@@ -130,12 +133,30 @@ fn written_status(phase: &str, _result: &str, rec: &TaskRecord) -> String {
     rec.status.as_str().to_string()
 }
 
-/// TODO 是否全部勾完（done/skipped）；零步骤视为平凡全勾。收尾判断的前置条件。
+/// TODO 是否全部了结（done/skipped/无需改动）；零步骤视为平凡全勾。收尾判断的前置之一。
 pub fn todos_all_checked(rec: &TaskRecord) -> bool {
-    !rec
-        .steps
-        .iter()
-        .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+    !rec.steps.iter().any(|step| {
+        !matches!(
+            step.status,
+            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+        )
+    })
+}
+
+/// 交付回执是否结构化声明本轮无事可做（RUMI_SELFCHECK.no_change）。
+/// 不要求依据充分——依据不足正是要交给收尾判断独立复核、判 gap 的情形，
+/// 所以这里只看声明是否存在，让收尾判断能被发起而不是静默停在 doing。
+pub fn delivery_declares_no_change(rec: &TaskRecord) -> bool {
+    rec.self_check
+        .as_ref()
+        .is_some_and(|check| check.no_change.is_some())
+}
+
+/// 收尾判断触发前置：TODO 全了结，或回执结构化声明本轮无事可做。
+/// 不再以「TODO 全勾」为唯一硬前置——执行器声明无事可做时也要能发起独立复核，
+/// 否则「声明无新改动 → TODO 未清 → 不发起收尾 → 静默停 doing」的断链会重现。
+pub fn finalize_ready(rec: &TaskRecord) -> bool {
+    todos_all_checked(rec) || delivery_declares_no_change(rec)
 }
 
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
@@ -273,7 +294,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         if let Some(last_finished) = rec.events.iter().rposition(|step| {
             matches!(
                 step.status,
-                StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+                StepStatus::Done | StepStatus::Failed | StepStatus::Skipped | StepStatus::NoChange
             )
         }) {
             let settle_ts = rec.events[last_finished].started_ms.max(ev.ts);
@@ -294,6 +315,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     if !ev.result.is_empty() && !late_failure {
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
+        apply_self_check_from_result(&mut rec, ev.result);
     }
     if matches!(ev.phase, "done" | "accepted") {
         if rec.dispatch_id.is_empty() || !ev.result.trim().is_empty() {

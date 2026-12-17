@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 pub use rumi_core::protocol::{StepStatus, TaskStep};
-use rumi_core::protocol::{Todo, TodoStatus};
+use rumi_core::protocol::{NoChangeNote, Todo, TodoStatus};
 
 mod dependency;
 pub(crate) use dependency::*;

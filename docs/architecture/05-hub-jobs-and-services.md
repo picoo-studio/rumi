@@ -1,10 +1,12 @@
 # 05 · Hub 执行收口（jobs）与服务面
 
 本册覆盖 Hub 执行收口 jobs.rs、任务发布投影 task_publication.rs 与服务面全部 15 个文件：入会/在场/历史回放/cron 到点判定/清理裁剪/外部执行器接入/房间结果分页。
+
+> **对账状态（task 1a283a1d9d7-4f9）**：本册「收尾判断（finalize）」节与 05 要点「派单→执行→验收链路中 jobs.rs 的环节」已按现行代码同步（`maybe_finalize` 3343 / `finish_finalize` 3413 / `redispatch_for_gaps` 3457 / `note_finalize_unavailable` 3393 / `card_concluded` 503）。jobs.rs 现 4134 行、scheduler.rs 现 1202 行；旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已随 d228bbc8 移除。其余逐文件行号（评审基线 5611 行快照）与旧复核测试清单尚待另行对账（见交付回执）。
 ### `src/hub/jobs.rs`（5443 行）
 
 - 读取深度：全文读取（评审基线 1–5611 行，view 分页至 EOF，含文件尾部测试模块与 `gateway_diag_archive_detail`）；P1 发布投影下沉轮复核发布入口与调用点，其余行号为评审基线快照
-- 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与回执自动只读复核。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
+- 职责：Hub 侧 job 的执行与收口——把已入队的 job 派到正确执行位置（本机 LLM 会话 / 本机任务执行 / 外部执行器 / 远端 runner），跟踪在途进度与活性，把终态落盘 `log/jobs` 并投影到任务卡，驱动失败/暂停/恢复/失联回排队与一次独立收尾判断（finalize）。文件头自述：「Continue 仅更新任务状态并续派，不向房间发布终态正文」「派发留档、查询与任务模型在 ledger」。
 
 #### 关键类型/函数/常量（按功能块）
 
@@ -48,12 +50,11 @@
 - `project_paused_task_jobs`（919）：**仅 hub 启动时一次**（`mod.rs:354` spawn_blocking 调用）。把 Paused 卡在 `log/jobs` 里仍是未完结 phase（running/continue/handoff 等，`is_unfinished_task_phase`）的行改写为 `paused`——即「重启时仅有在途记录、没有可恢复队列项的卡暂停等待人工核对」的落盘半边；dm 卡只对原提出人可见的投影生效；done/scheduled 行不动（见测试 5330 附近）。
 - 任务列表发布：投影与节流已下沉 `task_publication.rs`（见下节）；jobs.rs 只留入口——`send_tasks`（1612）有 tokio runtime 走 `task_publication::queue_task_publication`、否则 `publish_now`；`task_publication`（1622）构造快照上下文（排队位置、依赖阻塞与等待原因仍由调度侧提供）；`publish_tasks`（1676）调度中只置 pending 标志，否则遍历订阅者合并发布；`send_task_detail`/`send_deleted_tasks`（1591/1606）详情与最近删除按需拉取。
 
-**验收流程（回执自动只读复核，方向 B：结论仅供参考）**
-- `emit_terminal_as`：Done 但卡未结案 → phase 改 Error、文案 `unsettled_card_report`；若本 job 是 delivery_job 且卡在等回执复核、无待决、无已核实失败 → `queue_receipt_recheck`（定义在 `dispatch.rs`）自动排只读复核，不重跑原执行；复核不适用或派发失败 → `raise_closure_confirmation` 挂结案确认待决，交提出人拍板。
-- `check_receipt_review`：可复核项 = `readable_receipt_checks`（全部 unverified 项，不按措辞排除）；ledger 交付走账本核对；inline 交付无本地文件拒；`local_review_output`/`local_review_output_from` 解析 worktree:/绝对/相对坐标（非法写法回落登记根，`review_output_error` 区分「产物缺失」vs「坐标写法不对」）；需 Session 权限 read/search 与 `enable_rig_loop`。
-- 复核 job 即 `launch_local_chat` 的 review 分支：`current_receipt_review` 校验回执/验收项未变（结案确认待决不挡复核，其他待决挡）；验收项交只读 LLM，prompt 携带 output/acceptance/8000 字回执摘录。Hub 亲自 `git grep` 的零匹配核对与关键词分支已随方向 B 移除。
-- `settle_receipt_review`：`parse_receipt_review_results`（裸 JSON/```围栏/前后缀文本均可）→ `review_results` 逐项采信：唯一匹配、pass/fail 须引用本轮登记的成功 read/search 回执（结构性底线）；不限定回执路径、不按验收项措辞派生门禁 → `apply_task_verification`（定义在 `scheduler.rs`）回写：全 pass 自动结案，未全通过由 `save_verification` 挂结案确认；复核失败同样挂结案确认。结果 note 写卡（`note_receipt_review`）+ `receipt_recheck` 日志。
-- `project_closure_confirmations`：启动一次性投影，给已交付、验收未全通过且无待决的暂停卡（含存量补验回环卡）挂结案确认。
+**收尾判断（finalize：一次独立推理收口；d228bbc8 极简化后取代旧逐项验收/只读复核链路）**
+- 触发 `maybe_finalize`（3343）：job 终态经 `emit_terminal_as`（3289）→`archive_card`→`on_job` 投影到卡后调用。门控＝卡 doing、未删/未暂停、`finalize_ready`（TODO 全了结 **或** 回执结构化声明无事可做）、不在 `finalizing` 集合、无本卡活 job。未配模型→`note_finalize_unavailable`（3393）写「收尾：…停在 doing，可重派或人工处理」一行（这行证明已过触发门，非静默断链）；有模型→spawn `rig_loop::complete_once`（系统提示 `finalize::system_prompt`、输入 `build_input` 含每条 TODO 的 no_change 登记与 self_check 实测基线），结果经 `LocalJobEvent::Finalize`（851）回灌。
+- 回灌 `finish_finalize`（3413）：`parse_verdict`（调用/解析失败按「补 TODO」兜底，不新增状态）→`apply_verdict`→save→按卡状态写日志（Done=`finalize:done`、Todo=`finalize:await_owner`、Doing=`finalize:gaps`）→`publish_tasks`；未收尾（closed=false）则 `redispatch_for_gaps`。
+- 续派 `redispatch_for_gaps`（3457）：新 TODO 已回卡，按续跑口径 `control::resume_prompt`+`assign` 再派一轮（managed/task、parent 取上一 job、edit 按 `edit_granted`）；执行者不在线停 doing 等重派或人工处理。
+- 防无限回环：`apply_verdict` 连续第 `FORCE_CLOSE_AFTER=4` 次判未完成强制收尾；执行器连续声明无事可做（`delivery_declares_no_change`）者**收敛到待提出人拍板**（Todo＋note「待提出人拍板（结案或继续）」，停止续派、不静默停 doing），其余强制 Done。裁判对 no_change 独立复核（依据不足判 gap）。旧 `queue_receipt_recheck`/`settle_receipt_review`/`apply_task_verification`/`raise_closure_confirmation`/`project_closure_confirmations` 验收链路已整体移除（详见 06-ledger finalize.rs/lifecycle.rs 分册）。
 
 **失败/暂停/恢复/控制**
 - `finish_inflight`（4207）：终态收口总闸。isolated_stop 强制 Error/STOPPED；cron/复核直接 settle；`QUEUE_SKIPPED` 落 paused 不计失败；`EXECUTION_TOOLS_REQUIRED` → `reject_toolless_job`；`not_executed_report` 须 `check_not_executed` 且卡 Running、dispatch_id 匹配、独占批次才采纳为 not_executed，否则 failed；`unsupported_completion` 无成功工具回执的完成声明打回 Error；STOPPED 不进闭环；正常结束把未确认追问 `requeue_followups` 续跑。
@@ -106,7 +107,7 @@
 
 ## 本组要点 · 05a（供主文档）
 
-- **派单→执行→验收链路中 jobs.rs 的环节**：`start_independent`（校验/去重 `duplicate_submission`/合并 `merge_similar_task`）→ `assign_checked`（建 Job 入队+`save_queue`+带 acceptance 时 `archive_card` 建卡）→ scheduler.`schedule` 挑中后 `launch`/`launch_eligible` → `job_request` 组装 Job 消息 → 三路执行（`launch_local_chat` / `launch_local_job`（外部 `external_executor::run` 或本机 `run_from_server_job`）/ `send_to` 远端 runner）→ 进度 `on_job_prog`+`touch_job_progress`（log/jobs inflight 行）→ 终态 `finish_inflight` → `settle` → `emit_terminal_as`+`archive_card`（log/jobs 终态行+卡片投影）；卡未 Done 时自动 `queue_receipt_recheck` → 复核 job `settle_receipt_review` → `review_results` 采信回执 → `apply_task_verification` 回写：全 pass 自动结案，未全通过挂结案确认交提出人拍板。
+- **派单→执行→验收链路中 jobs.rs 的环节**：`start_independent`（校验/去重 `duplicate_submission`/合并 `merge_similar_task`）→ `assign_checked`（建 Job 入队+`save_queue`+带 acceptance 时 `archive_card` 建卡）→ scheduler.`schedule` 挑中后 `launch`/`launch_eligible` → `job_request` 组装 Job 消息 → 三路执行（`launch_local_chat` / `launch_local_job`（外部 `external_executor::run` 或本机 `run_from_server_job`）/ `send_to` 远端 runner）→ 进度 `on_job_prog`+`touch_job_progress`（log/jobs inflight 行）→ 终态 `finish_inflight` → `settle` → `emit_terminal_as`+`archive_card`（log/jobs 终态行+卡片投影）；卡未结案时 `maybe_finalize`（按 `finalize_ready`）发起独立收尾判断 → `finish_finalize`：`parse_verdict`→`apply_verdict`，done 结案 / gaps 转新 TODO 经 `redispatch_for_gaps` 续派 / 执行器连续声明无事可做收敛到待提出人拍板（详见上节「收尾判断」）。
 - **执行位置决策规则**：chat/复核 → Hub 本机 LLM 会话；host==HUB_CHAT_HOST 且非 chat：rumi 或有本地 turn manifest → 本机 headless 执行，否则外部执行器（先 local_process，再 Python adapter，未登记拒派）；其他 host → 远端 runner 客户端。execution_device 本机取 local_execution_device、远端取 seat.device。
 - **重启时在途记录的暂停语义**：启动仅一次 `project_paused_task_jobs`（mod.rs:354）把 Paused 卡在 log/jobs 中未完结 phase 的行改写为 paused（done/scheduled 不动）；运行期 `reconcile_running_task_liveness` 按 180s 租约（进度/心跳/受理取最大）判死，`settle_lost_task` 三分去向：手动暂停不动、已有结论（`card_concluded`）Paused 不重跑、否则自动回排队最多 2 次（`EXECUTION_LOST_REQUEUE_MAX`），超限或 runner 离线留 Paused；账本 Running 无活 job 无 pending 的卡 `mark_paused_with_reason` 等人工核对。
 - **关键数值实测**（jobs.rs 行号为评审基线快照）：判死租约 180_000ms（:16）、失联回排队上限 2（:18）、快照间隔 5s（task_publication.rs:10）、会话进度 2 条/12s（:8–9）、失败摘要 80 字（:14）、最近删除 20 条（:27）、去重窗口 60_000ms（:1480）、输入/回执摘录 8_000 字（:652、:1162）、发布空转 75ms（task_publication.rs:218）、同卡合并上限 1 次（merge_similar_task :2208 起）。

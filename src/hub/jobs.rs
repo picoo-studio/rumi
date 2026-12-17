@@ -506,7 +506,12 @@ fn card_concluded(rec: &crate::ledger::task::TaskRecord) -> bool {
         && rec
             .steps
             .iter()
-            .all(|step| matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+            .all(|step| {
+                matches!(
+                    step.status,
+                    StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+                )
+            })
     {
         return true;
     }
@@ -3332,14 +3337,15 @@ impl Inner {
         phase
     }
 
-    /// TODO 全勾完的 doing 卡：发起一次独立收尾推理（执行器自身可用的补全通道）。
-    /// 同一张卡同时只跑一次；异步结果经 LocalJobEvent::Finalize 回灌。
+    /// TODO 全了结、或回执结构化声明无事可做的 doing 卡：发起一次独立收尾推理
+    /// （执行器自身可用的补全通道）。同一张卡同时只跑一次；异步结果经
+    /// LocalJobEvent::Finalize 回灌。
     fn maybe_finalize(&mut self, record: &crate::ledger::task::TaskRecord) {
-        use crate::ledger::task::{todos_all_checked, TaskStatus};
+        use crate::ledger::task::{finalize_ready, TaskStatus};
         if record.deleted
             || record.pause_req
             || record.status != TaskStatus::Doing
-            || !todos_all_checked(record)
+            || !finalize_ready(record)
             || self.finalizing.contains(&record.id)
             || self.jobs.values().any(|job| {
                 card_owner(&self.data, job).as_deref() == Some(record.id.as_str())
@@ -3402,7 +3408,8 @@ impl Inner {
     }
 
     /// 收尾推理回灌：done 写 result 结案；gaps 转新 TODO 回到 doing 并续派；
-    /// 连续第 4 次仍判未完成强制收尾。调用/解析失败按「补 TODO」回退，不新增状态。
+    /// 连续第 4 次仍判未完成强制收尾，执行器连续声明无事可做则收敛到待提出人拍板（todo）。
+    /// 调用/解析失败按「补 TODO」回退，不新增状态。
     fn finish_finalize(&mut self, task_id: &str, output: Result<String, String>) {
         self.finalizing.remove(task_id);
         let Some(mut record) = crate::ledger::task::load(&self.data, task_id) else {
@@ -3431,14 +3438,14 @@ impl Inner {
             crate::log_err(&self.data, &format!("收尾判断保存失败 {task_id}: {error}"));
             return;
         }
-        crate::ledger::task::append_log(
-            &self.data,
-            task_id,
-            if closed { "finalize:done" } else { "finalize:gaps" },
-            None,
-            "",
-            &record.result,
-        );
+        let event = if record.status == crate::ledger::task::TaskStatus::Done {
+            "finalize:done"
+        } else if record.status == crate::ledger::task::TaskStatus::Todo {
+            "finalize:await_owner"
+        } else {
+            "finalize:gaps"
+        };
+        crate::ledger::task::append_log(&self.data, task_id, event, None, "", &record.result);
         self.publish_tasks();
         if !closed {
             self.redispatch_for_gaps(&record);

@@ -920,7 +920,12 @@ fn step_preview(record: &crate::ledger::task::TaskRecord, budget: usize) -> Valu
         .or_else(|| {
             steps
                 .iter()
-                .position(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+                .position(|step| {
+                    !matches!(
+                        step.status,
+                        StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+                    )
+                })
         })
         .unwrap_or(steps.len().saturating_sub(1));
     let mut items = Vec::new();

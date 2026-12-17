@@ -91,7 +91,10 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
     let mut kept: Vec<TaskStep> = Vec::new();
     let mut moved: Vec<u32> = Vec::new();
     for step in std::mem::take(&mut rec.steps) {
-        let settled = matches!(step.status, StepStatus::Done | StepStatus::Skipped);
+        let settled = matches!(
+            step.status,
+            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+        );
         if !settled {
             kept.push(step);
             continue;
@@ -106,7 +109,12 @@ pub fn fold(rec: &mut TaskRecord, previous: &str) -> FoldReport {
         rec.cursor = rec
             .steps
             .iter()
-            .find(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+            .find(|step| {
+                !matches!(
+                    step.status,
+                    StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+                )
+            })
             .map_or(0, |step| step.n);
     }
 

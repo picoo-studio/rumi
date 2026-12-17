@@ -68,7 +68,12 @@ fn context_goal(rec: &TaskRecord) -> &str {
 
 /// 「现在到哪」与「下一步」：0 不再同时表示「没开工」和「已收工」。
 fn progress_state(rec: &TaskRecord) -> serde_json::Value {
-    let settled = |step: &TaskStep| matches!(step.status, StepStatus::Done | StepStatus::Skipped);
+    let settled = |step: &TaskStep| {
+        matches!(
+            step.status,
+            StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+        )
+    };
     let done = rec.steps.iter().filter(|step| settled(step)).count();
     let next = rec.steps.iter().find(|step| !settled(step));
     serde_json::json!({

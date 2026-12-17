@@ -548,6 +548,204 @@ mod plan_lands_steps_tests {
     }
 }
 
+/// TODO 勾选协议＋收尾触发＋交付前自验：复现 1a283804d77-e7 的断链并核对修复。
+#[cfg(test)]
+mod no_change_protocol_tests {
+    use super::*;
+    use rumi_core::protocol::{NoChangeNote, StepStatus, TaskStep, Todo, TodoStatus};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rumi-no-change-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn dispatched_card(dir: &PathBuf, id: &str) -> TaskRecord {
+        let mut card = TaskRecord {
+            id: id.into(),
+            title: "断链复现".into(),
+            goal: "把缺口补完".into(),
+            ..Default::default()
+        };
+        card.dispatch_id = id.into();
+        card.status = TaskStatus::Doing;
+        card.steps = vec![
+            TaskStep {
+                n: 1,
+                title: "补死锁测试".into(),
+                status: StepStatus::Pending,
+                ..Default::default()
+            },
+            TaskStep {
+                n: 2,
+                title: "核对基线".into(),
+                status: StepStatus::Pending,
+                ..Default::default()
+            },
+        ];
+        save(dir, &card).unwrap();
+        card
+    }
+
+    const NO_CHANGE_RECEIPT: &str = "核对完成，本轮无新改动。\nRUMI_SELFCHECK {\"tests_passed\":684,\"baseline_passed\":683,\"diff_note\":\"+1 新增测试，零回归\",\"artifacts\":[\"src/hub/jobs.rs\"],\"commit\":\"abc1234\",\"command\":\"cargo test --locked --workspace\",\"no_change\":{\"reason\":\"两条测试已存在，基线已实测\",\"evidence\":\"relay_record_tests.rs:2440；git stash 实测 683+10\"}}";
+
+    /// 断链修复：执行器声明「本轮无新改动」且 TODO 未全勾时，收尾判断仍能被发起，
+    /// 不再静默停在 doing。旧口径以 todos_all_checked 为唯一前置，这里会返回 false。
+    #[test]
+    fn no_change_receipt_triggers_finalize_with_unchecked_todos() {
+        let dir = scratch("trigger");
+        let id = "1a283a1d9d7-t1";
+        dispatched_card(&dir, id);
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: NO_CHANGE_RECEIPT,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        // 执行结束≠结案：停 doing 等独立收尾判断。
+        assert_eq!(finished.status, TaskStatus::Doing);
+        assert!(!todos_all_checked(&finished), "TODO 仍未勾");
+        assert!(delivery_declares_no_change(&finished));
+        assert!(finalize_ready(&finished), "声明无事可做应能发起收尾判断");
+        let check = finished.self_check.as_ref().expect("自验结构化字段");
+        assert_eq!(check.baseline_passed, 683);
+        assert_eq!(check.tests_passed, 684);
+        assert!(check.no_change.as_ref().unwrap().is_substantiated());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 没有声明、TODO 又未勾：不发起收尾（保持原口径），与上一条对照证明触发条件被放宽。
+    #[test]
+    fn unchecked_todos_without_declaration_do_not_trigger() {
+        let dir = scratch("no-trigger");
+        let id = "1a283a1d9d7-t2";
+        dispatched_card(&dir, id);
+        let finished = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: "做了一半，还剩两条",
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(!todos_all_checked(&finished));
+        assert!(!delivery_declares_no_change(&finished));
+        assert!(!finalize_ready(&finished));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 「不需改动」是一等状态：有依据保留为 no_change 并算全了结；缺依据降级回 pending。
+    #[test]
+    fn no_change_todo_requires_evidence_else_demoted() {
+        let dir = scratch("writeback");
+        let id = "1a283a1d9d7-t3";
+        let rec = TaskRecord {
+            id: id.into(),
+            goal: "核对".into(),
+            status: TaskStatus::Doing,
+            ..Default::default()
+        };
+        save(&dir, &rec).unwrap();
+        link(&dir, id, id);
+        let substantiated = vec![Todo {
+            id: "s1".into(),
+            title: "核对死锁测试".into(),
+            status: TodoStatus::NoChange,
+            no_change: Some(NoChangeNote {
+                reason: "测试已存在".into(),
+                evidence: "relay_record_tests.rs:2440".into(),
+            }),
+            ..Default::default()
+        }];
+        let after = on_plan_update(&dir, id, "smc", Some(&substantiated), None).unwrap();
+        assert_eq!(after.steps[0].status, StepStatus::NoChange);
+        assert!(after.steps[0].no_change.as_ref().unwrap().is_substantiated());
+        assert!(todos_all_checked(&after), "no_change 算全了结");
+        assert!(finalize_ready(&after));
+
+        let weak = vec![Todo {
+            id: "s1".into(),
+            title: "核对死锁测试".into(),
+            status: TodoStatus::NoChange,
+            no_change: Some(NoChangeNote {
+                reason: "无需改动".into(),
+                evidence: String::new(),
+            }),
+            ..Default::default()
+        }];
+        let after2 = on_plan_update(&dir, id, "smc", Some(&weak), None).unwrap();
+        assert_eq!(after2.steps[0].status, StepStatus::Pending, "缺依据降级回 pending");
+        assert!(!todos_all_checked(&after2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 自验结构化字段每轮回执覆盖：上一轮的「无事可做」声明不带到做了新改动的一轮；
+    /// 依据不足的声明仍保留（交给收尾判断判 gap），不静默丢弃。
+    #[test]
+    fn self_check_resets_each_round_and_keeps_weak_declaration() {
+        let dir = scratch("selfcheck-reset");
+        let id = "1a283a1d9d7-t4";
+        dispatched_card(&dir, id);
+        let first = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: NO_CHANGE_RECEIPT,
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(delivery_declares_no_change(&first));
+        // 下一轮做了新改动、无 marker：声明清空，不再据此触发。
+        let next = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: "本轮补了测试并提交",
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(next.self_check.is_none());
+        assert!(!delivery_declares_no_change(&next));
+        // 依据不足的声明仍保留，让收尾判断能发起并判 gap。
+        let weak = on_job(
+            &dir,
+            &JobEvent {
+                id,
+                dispatch_id: id,
+                phase: "done",
+                kind: "managed_task",
+                result: "RUMI_SELFCHECK {\"no_change\":{\"reason\":\"无事可做\",\"evidence\":\"\"}}",
+                ..JobEvent::default()
+            },
+        )
+        .unwrap();
+        assert!(delivery_declares_no_change(&weak));
+        assert!(finalize_ready(&weak));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[test]
 fn save_backfills_creation_time_and_rejects_invalid_ids() {
     let dir = std::env::temp_dir().join(format!("rumi-save-invariants-{}", rumi_core::protocol::nid()));

@@ -154,7 +154,7 @@ pub fn progress_text(text: &str) -> String {
 pub fn normalize(summary: &str, status: StepStatus) -> String {
     let terminal = matches!(
         status,
-        StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+        StepStatus::Done | StepStatus::Failed | StepStatus::Skipped | StepStatus::NoChange
     );
     let mut rows: Vec<Result<Action, String>> = Vec::new();
     for line in summary.lines() {
@@ -302,6 +302,7 @@ pub fn outcome(status: StepStatus) -> &'static str {
         StepStatus::Done => " · 过",
         StepStatus::Failed => " · 失败",
         StepStatus::Skipped => " · 已跳过",
+        StepStatus::NoChange => " · 无需改动",
         _ => "",
     }
 }

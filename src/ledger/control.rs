@@ -74,6 +74,7 @@ pub fn mark(status: StepStatus) -> &'static str {
         StepStatus::Pending => "○",
         StepStatus::Failed => "✗",
         StepStatus::Skipped => "–",
+        StepStatus::NoChange => "≠",
     }
 }
 

@@ -199,6 +199,7 @@
 ### `src/prompts/task.rs`（230 行）
 - 读取深度：全文读取（1–230 行）
 - 职责：task 相关提示词单一入口：工具描述/action 说明/字段提示、not_executed 出口、刹车出口、执行验收拼装、追问/续跑/确认回答包装、读侧（task_read）描述。action 名单不复制，由 tools/task.rs 的 ACTION_CATALOG 派生传入。
+- **本次改动（task 1a283a1d9d7-4f9）**：执行器收工提示固化两条协议——(1) TODO 写回二选一：勾选完成＋摘要，或登记 `no_change`＋具体理由＋依据（文件:行/测试名/命令输出），消除「自由文本说无新改动而 TODO 仍空」；(2) 交付前固定自验阶段（跑相关测试、`git stash` 实测基线、核对交付物在盘且与目标一致），结果以 `RUMI_SELFCHECK {json}` 结构化标记进入回执（tests_passed/baseline_passed/diff_note/artifacts/commit/command/no_change），供独立收尾判断直接读取，基线以实测为准、不引用历史报告数字。本册其余逐文件行号（230 行快照）与旧验收/确认链路描述为 d228bbc8 之前基线，尚待另行对账。
 - 关键类型/函数/常量：
   - 字段提示常量（内核策略）：`DETAIL`（L7）、`HANDOFF`（L8「只回卡号时 true」）、`AWAIT_RESULT`（L9）、`ASSIGNEE`（L10）、`DEPENDS_ON`（L12）、`OUTPUT_REFERENCE`（L13「worktree:相对路径；ledger:卡1,卡2 → 逐卡验收…非依赖」）、`ACCEPTANCE`（L15）、`OFFSET`（L16）、`RECEIPT`（L17）、`ACCEPTANCE_RESULT`（L18「原样复制验收项 text…复核结论仅供参考，未全通过由提出人回答结案确认拍板；提出人结案可传 []」）。
   - `tool_description(labels, wait_included)`（L22）：标签拼接＋「wait 超时不判失败、不重派。」；`action_description(entries)`（L35）：同参数提示的动作合并成组（如 show/wait: task_id）。

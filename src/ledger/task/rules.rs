@@ -273,6 +273,7 @@ fn step_status(s: TodoStatus) -> StepStatus {
         TodoStatus::Completed => StepStatus::Done,
         TodoStatus::Failed => StepStatus::Failed,
         TodoStatus::Skipped => StepStatus::Skipped,
+        TodoStatus::NoChange => StepStatus::NoChange,
     }
 }
 
@@ -331,13 +332,30 @@ pub fn steps_from_plan(
             {
                 status = StepStatus::Pending;
             }
-            if !item.redo
-                && status == StepStatus::Pending
-                && prev.is_some_and(|p| p.status == StepStatus::Done)
-            {
-                status = StepStatus::Done;
-                kept.push(n);
+            if !item.redo && status == StepStatus::Pending {
+                if let Some(p) = prev {
+                    if matches!(p.status, StepStatus::Done | StepStatus::NoChange) {
+                        status = p.status;
+                        kept.push(n);
+                    }
+                }
             }
+            // 「不需改动」是一等了结态，但必须带具体理由＋依据；缺依据降级回 pending，
+            // 交给收尾判断判 gap，而不是当作已完成。依据可沿用上一轮已登记的。
+            let no_change = item
+                .no_change
+                .clone()
+                .or_else(|| prev.and_then(|p| p.no_change.clone()));
+            if status == StepStatus::NoChange
+                && !no_change.as_ref().is_some_and(NoChangeNote::is_substantiated)
+            {
+                status = StepStatus::Pending;
+            }
+            let no_change = if status == StepStatus::NoChange {
+                no_change
+            } else {
+                None
+            };
             let started_ms = prev.map_or(0, |s| s.started_ms);
             let started_ms = if started_ms == 0 && status != StepStatus::Pending {
                 now
@@ -345,11 +363,24 @@ pub fn steps_from_plan(
                 started_ms
             };
             let ended_ms = match (status, prev.map_or(0, |s| s.ended_ms)) {
-                (StepStatus::Done | StepStatus::Failed | StepStatus::Skipped, 0) => now,
-                (StepStatus::Done | StepStatus::Failed | StepStatus::Skipped, t) => t,
+                (
+                    StepStatus::Done
+                    | StepStatus::Failed
+                    | StepStatus::Skipped
+                    | StepStatus::NoChange,
+                    0,
+                ) => now,
+                (
+                    StepStatus::Done
+                    | StepStatus::Failed
+                    | StepStatus::Skipped
+                    | StepStatus::NoChange,
+                    t,
+                ) => t,
                 _ => 0,
             };
-            let keep_prev = status == StepStatus::Done && kept.last() == Some(&n);
+            let keep_prev =
+                matches!(status, StepStatus::Done | StepStatus::NoChange) && kept.last() == Some(&n);
             TaskStep {
                 n,
                 title: item.title.clone(),
@@ -379,16 +410,16 @@ pub fn steps_from_plan(
                 } else {
                     job_id.to_string()
                 },
+                no_change,
             }
         })
         .collect();
     for prev in old {
-        if prev.status == StepStatus::Done && !steps.iter().any(|s| s.n == prev.n)
+        if matches!(prev.status, StepStatus::Done | StepStatus::NoChange)
+            && !steps.iter().any(|s| s.n == prev.n)
         {
             steps.push(prev.clone());
-            if prev.status == StepStatus::Done {
-                kept.push(prev.n);
-            }
+            kept.push(prev.n);
         }
     }
     settle_previous_running_steps(&mut steps, now);
@@ -399,6 +430,7 @@ pub fn steps_from_plan(
         .find(|s| {
             s.status != StepStatus::Done
                 && s.status != StepStatus::Skipped
+                && s.status != StepStatus::NoChange
                 && items
                     .iter()
                     .enumerate()

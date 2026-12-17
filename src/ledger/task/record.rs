@@ -284,6 +284,10 @@ pub struct TaskRecord {
     pub commit_files: Vec<String>,
     /// Commit message/title reported with the commit marker.
     pub commit_message: String,
+    /// 交付前自验的结构化结果（RUMI_SELFCHECK marker）：实测测试/基线、差异、交付物。
+    /// 每轮回执覆盖；no_change 存在即执行器结构化声明本轮无事可做。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_check: Option<DeliverySelfCheck>,
     /// 连续收尾判断「未完成」次数：第 4 次仍判未完成时强制收尾，剩余差距写进 result。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub finalize_failures: u32,
@@ -353,6 +357,7 @@ impl TaskRecord {
             "dispatch_id": (!self.dispatch_id.is_empty()).then_some(&self.dispatch_id),
             "receipt": self.receipt_ref(),
             "execution_delivered": self.has_delivery().then_some(&self.delivery_job),
+            "self_check": self.self_check,
             // 交付状态枚举（只读筛选口径）：none=未派单 / awaiting=已派单待回执 / delivered=已有回执。
             "delivery": self.delivery_label(),
             // 完成定论来自收尾判断：done 即完成，其余仍在 todo/doing。
@@ -403,6 +408,28 @@ struct CommitReceipt {
     message: String,
 }
 
+/// 交付前自验的结构化回执（RUMI_SELFCHECK marker）。基线以实测为准，
+/// 不引用历史报告里的测试总数。no_change 是本轮无事可做的一等声明（理由＋依据）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeliverySelfCheck {
+    /// 本轮相关测试通过数（实测）。
+    pub tests_passed: u32,
+    /// 实测基线通过数（git stash 或等价方式当场测得）。
+    pub baseline_passed: u32,
+    /// 改后与基线的差异说明（新增/回归）。
+    pub diff_note: String,
+    /// 交付物路径（相对 worktree）。
+    pub artifacts: Vec<String>,
+    /// 交付 commit。
+    pub commit: String,
+    /// 可复跑的验证命令。
+    pub command: String,
+    /// 本轮无事可做的声明（理由＋依据）；存在即视为执行器声明无新改动。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_change: Option<NoChangeNote>,
+}
+
 fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
     let marker = result
         .lines()
@@ -435,6 +462,33 @@ pub(crate) fn apply_commit_receipt_from_result(rec: &mut TaskRecord, result: &st
         rec.commit_files = receipt.files;
         rec.commit_message = receipt.message;
     }
+}
+
+fn parse_self_check(result: &str) -> Option<DeliverySelfCheck> {
+    let marker = result
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("RUMI_SELFCHECK "))?;
+    let mut check: DeliverySelfCheck = serde_json::from_str(marker).ok()?;
+    check.diff_note = check.diff_note.trim().to_string();
+    check.commit = check.commit.trim().to_string();
+    check.command = check.command.trim().to_string();
+    check.artifacts = check
+        .artifacts
+        .iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if let Some(note) = check.no_change.as_mut() {
+        note.reason = note.reason.trim().to_string();
+        note.evidence = note.evidence.trim().to_string();
+    }
+    Some(check)
+}
+
+pub(crate) fn apply_self_check_from_result(rec: &mut TaskRecord, result: &str) {
+    // 每轮回执覆盖：上一轮的「无事可做」声明不带到做了新改动的一轮。
+    rec.self_check = parse_self_check(result);
 }
 
 /// 当前活动步骤序号：cursor 指向的步骤，或第一个运行中／待跑步骤，兜底最后一步。
@@ -489,13 +543,15 @@ impl TaskRecord {
     }
 }
 
-/// 「确实没活干」：收尾判断通过（Done）且步骤全 done/skipped。
+/// 「确实没活干」：收尾判断通过（Done）且步骤全 done/skipped/无需改动。
 fn done_no_work_left(rec: &TaskRecord) -> bool {
     rec.status == TaskStatus::Done
-        && !rec
-            .steps
-            .iter()
-            .any(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+        && !rec.steps.iter().any(|step| {
+            !matches!(
+                step.status,
+                StepStatus::Done | StepStatus::Skipped | StepStatus::NoChange
+            )
+        })
 }
 
 /// 是否该自动收口：完成且确实没活干。todo/doing 仍要人看，一律不收口。

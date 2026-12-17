@@ -166,7 +166,7 @@ fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
     let has_finished_after = steps[index + 1..].iter().any(|step| {
         matches!(
             step.status,
-            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped | StepStatus::NoChange
         )
     });
     (!has_finished_after).then_some(index)

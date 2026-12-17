@@ -1102,6 +1102,25 @@ pub enum TodoStatus {
     Completed,
     Failed,
     Skipped,
+    /// 做了核对、判断不需要改：一等状态，区别于「没做」(pending) 与「跳过」(skipped)。
+    /// 须随 [`Todo::no_change`] 给出具体理由与依据，否则 hub 降级回 pending。
+    NoChange,
+}
+
+/// 「不需改动」的一等登记：理由 + 依据。依据要可核对（文件:行 / 测试名 / 命令输出），
+/// 不是复述目标。收尾判断会独立复核；理由或依据为空视为未登记。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoChangeNote {
+    pub reason: String,
+    pub evidence: String,
+}
+
+impl NoChangeNote {
+    /// 理由与依据都非空才算「已登记」，否则不算了结。
+    pub fn is_substantiated(&self) -> bool {
+        !self.reason.trim().is_empty() && !self.evidence.trim().is_empty()
+    }
 }
 
 /// 执行端计划的一步。后四个字段可选，旧格式（id/title/status）照常解析。
@@ -1121,6 +1140,9 @@ pub struct Todo {
     /// 明确要求重做已完成的这一步；否则 hub 不让 done 回退。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redo: bool,
+    /// 「不需改动」登记（status=no_change 时必填）：具体理由 + 依据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_change: Option<NoChangeNote>,
 }
 
 /// 执行端计划可同时设置的任务内容。全部可选，空的不覆盖。
@@ -1156,6 +1178,8 @@ pub enum StepStatus {
     Done,
     Failed,
     Skipped,
+    /// 做了核对、判断不需要改（与 [`TodoStatus::NoChange`] 对应）；了结态，须有依据。
+    NoChange,
 }
 
 fn is_pending_step(value: &StepStatus) -> bool {
@@ -1180,6 +1204,9 @@ pub struct TaskStep {
     pub summary: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub job_id: String,
+    /// 「不需改动」登记（status=no_change 时携带）：具体理由 + 依据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_change: Option<NoChangeNote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

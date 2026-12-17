@@ -1,6 +1,8 @@
 # 04 · Hub 派发与调度（dispatch / scheduler / 队列）
 
 本册覆盖 Hub 派发与调度全部 13 个文件：消息路由 dispatch*、队列调度 scheduler、执行位/让位/席位/Outbox，以及派发回归测试集 relay_record_tests.rs。
+
+> **对账状态（task 1a283a1d9d7-4f9）**：本册 finalize/续派相关链路要点（04a「派单→执行→验收链路」「工作区 RPC 与权限」、04b「执行结束≠任务结案」）已按现行代码同步——终态收口后由 `jobs::maybe_finalize`/`finalize_ready` 发起一次独立收尾判断（done 结案 / gaps 续派 / 收敛待提出人拍板）。旧 `verify_task`/`queue_receipt_recheck`/逐项验收门禁/补验回环已随祖先提交 d228bbc8「任务卡机制极简化」整体移除。其余逐文件细节（dispatch.rs/scheduler.rs 行号、`queue_receipt_recheck` L419、relay_record_tests 旧验收测试清单等）仍为 d228bbc8 之前的评审基线快照，尚待另行对账（见交付回执）；现行收尾机制权威见 06-ledger 的 finalize.rs/lifecycle.rs 分册与 05「收尾判断」节。
 本组覆盖 Hub 的核心骨架：`mod.rs` 的事件循环与共享状态 `Inner`，`dispatch.rs` 的客户端消息路由与派单入口，`scheduler.rs` 的队列、槽位与调度循环，以及围绕它们的类型（types）、席位选择（runner_seats）、任务池视图（task_pool）、出站队列（outbox）、lane 让位交接卡（lane_yield）、静默 RPC 与工作区操作（workspace）、房间 @mention 语义路由（mention）、会话命令退役（session_route）与纯工具函数（util）。所有文件均以 view 分页真实读到 EOF，行数与任务清单一致（wc -l 实测合计 7513 行）。
 
 ### `src/hub/mod.rs`（546 行）
@@ -126,11 +128,11 @@
 
 ## 本组要点 · 04a（供主文档）
 
-- **派单→执行→验收链路**：入口有三——房间/CLI `Assign`→`dispatch.rs::dispatch`（L1932，managed job）、@mention 语义路由判 Task→`assign_checked`（mention.rs L536 分支）、工具/静默 RPC 建卡→`workspace.rs::create_task_from_silent`/`task_tool_local`→`jobs::start_independent`。全部落为 `Job`（types.rs L128，Life::Queued）进 `Inner.jobs`；`scheduler::schedule`（L1391）按优先级降序+seq FIFO（`AUTO_PRIORITY = i32::MIN`，record.rs L136）逐个 `waiting_reason` 过滤后交 `jobs::launch_eligible` 发 Say/派单帧给执行端；执行端经 `TaskEvent`（dispatch.rs::on_task_event L136）回工具事件——有卡进任务事件目录折叠、无卡进轮次目录（单账本）；终态由 jobs 收口写 `log/jobs`，交付后 `verify_task`/`queue_receipt_recheck`（独立复核，Rumi 不能自验）写验收，验收 Done 释放下游依赖再 schedule。队列只持久化待派单（`log/queue.json`，load_queue L122 跳过已收口/已交付/退役批次），重启在途无队列项的卡由 jobs 对账改 Paused。
+- **派单→执行→验收链路**：入口有三——房间/CLI `Assign`→`dispatch.rs::dispatch`（L1932，managed job）、@mention 语义路由判 Task→`assign_checked`（mention.rs L536 分支）、工具/静默 RPC 建卡→`workspace.rs::create_task_from_silent`/`task_tool_local`→`jobs::start_independent`。全部落为 `Job`（types.rs L128，Life::Queued）进 `Inner.jobs`；`scheduler::schedule`（L1391）按优先级降序+seq FIFO（`AUTO_PRIORITY = i32::MIN`，record.rs L136）逐个 `waiting_reason` 过滤后交 `jobs::launch_eligible` 发 Say/派单帧给执行端；执行端经 `TaskEvent`（dispatch.rs::on_task_event L136）回工具事件——有卡进任务事件目录折叠、无卡进轮次目录（单账本）；终态由 jobs 收口写 `log/jobs` 并投影到卡（`on_job`），随后 `maybe_finalize` 按 `finalize_ready`（TODO 全了结 **或** 回执结构化声明无事可做）发起一次独立收尾判断：done 结案释放下游依赖再 schedule、gaps 转新 TODO 续派、执行器连续声明无事可做收敛到待提出人拍板（详见 05/06 分册）。队列只持久化待派单（`log/queue.json`，load_queue 跳过已收口/已交付/退役批次），重启在途无队列项的卡停 doing 等人工核对（EXECUTION_LOST_NOTE）。
 - **队列与执行位（按节点分池，非抢占）**：执行节点=席位 `owner/device`（scheduler::execution_node L332）。后台任务槽、对话槽同容量：`execution-nodes.json` 节点名>default>`BACKGROUND_SLOTS: usize = 8`（rumi-core protocol.rs L1731）；配 0/非法直接报错不派发。定时任务走专用 cron 槽（node_cron_limit）；「琢磨」占 Hub 后台槽（node_mull_count）。冲突判定=同根卡/merge_sources/资源交集（conflicts L1129）。lane 归属看有没有卡而非渠道：`interactive = (chat||foreground) && 无回执复核 && !carded`（types.rs L264），建了卡的对话必须去后台槽。
 - **lane 让位**：对话 job 建卡让位生成交接卡，提交号 `lane-yield:{老job id}`（lane_yield.rs L6）；scheduler 在 waiting_reason 里拦住交接卡直到老 job 收口（工具边界停一步，防同一件事跑两遍），schedule 先 `release_yielded_cards` 再派发；释放时 `refresh_facts` 按最新工具事件重写「已完成事实」段——落点只认路径/提交号（7–40 位 hex）/卡号（≥10 位 hex 头+1–8 位尾）/笔记名（R-/P-/A-/Archive-），上限 `MAX_FACTS=12`（L19），每行裁 200 字。
 - **静默派发与房间 @mention**：静默连接（silent 集合）只许 TaskEvent/Assign/TaskCreate/工作区 RPC（on_dispatch L1870）；TaskCreate 提出人记工作区主人，无主人拒绝。房间 @执行器 分流：**注册执行器**的点名是正常对话的增强——`assign` 对话 job（`flags.mention`）走 `launch_local_chat` rig 循环，注入被点名者 duty/usage，沿用全量会话工具与持久历史；写动作由会话内 `rumi_executor` 的 prepare_action 交回 `prepare_executor_action_from_session` 准备草稿。**会话 MCP 名目标与确认码**仍走一次性语义路由 `route_room_mention`（mention.rs）异步 LLM 决策（上下文 `TRANSCRIPT_LINES=8` 行、每行裁 1500 字），Reply/ReadResult 归档 room_result（内联上限 24 KiB）后 fanout；Task 决策 `require_new_card+defer_schedule` 建卡（MCP 名非注册执行器，建卡被拒收口为错误）；Write 决策走执行器动作 prepare（preview≤8192B）→主人 `confirm-{36位}`（TTL 300s、`MAX_PENDING_ACTIONS=32`）→commit（外部命令 env_clear、1 MiB 进出限、190s 超时），失败统一「先核对外部状态，勿重试」。执行器选择优先级：@显式 > 链接设备 > 身份能力（MCP server）设备 > 发送者本机（离线/满槽回落并留理由）> 负载最小 agent；`*/device/agent` 目标校验设备存在与唯一性。
-- **工作区 RPC 与权限**：`handle_workspace_request`（workspace.rs L278）三路共用（房间已认证身份 / 静默 --from / 本进程工具直投）；本进程工具经 start_hub 安装的闭包 try_lock 2s 截止+2ms 重试进 Hub 锁。验收权限：有派单批次须独立验收方（执行者只交回执）；主人/代主人 rumi/指定复核者可写；`/close` 主人结案绕过逐项门禁；主人身份等价人名/设备短名/本机 OS 用户名（USER/LOGNAME）。
+- **工作区 RPC 与权限**：`handle_workspace_request`（workspace.rs L278）三路共用（房间已认证身份 / 静默 --from / 本进程工具直投）；本进程工具经 start_hub 安装的闭包 try_lock 2s 截止+2ms 重试进 Hub 锁。收尾判断由 Hub 独立推理（执行者只交回执、不自验）；主人身份等价人名/设备短名/本机 OS 用户名（USER/LOGNAME）。（旧逐项验收门禁与 `/close` 绕过已随 d228bbc8 极简化移除，见 06 分册。）
 - **出站与慢客户端**：Outbox 有界——进度按 job 合并 `PROG_KEEP=4`、可丢帧软上限 `OUT_SOFT=48`、写重试 `WRITE_TRIES=3`（20/40/60ms）、保活 `SESSION_KEEPALIVE=10s`；整表任务快照单槽只留最新、同指纹不重发、bulk 让对话先走，超限只裁线缆帧折半丢旧记录，持久账本不动。
 - **席位与断线**：同人+设备+能力共享席位取最早 gen（runner_seats.rs L112）；无工具席位按 gen 记黑名单回池等带工具连接（L42）；执行端断线其在跑 job 发 Cancel 后回 Queued 持久化（L131）；续跑/resume 用 `pinned_runner_parts` 钉原设备防同名 agent 漂移（util.rs L81）。
 
@@ -204,7 +206,7 @@
 
 - **只写一本账**：任务卡快照是唯一权威——重启后陈旧队列项被丢弃而交付证据保留可继续验收（`restart_keeps_delivered_evidence_and_discards_stale_queue_entry`）；在途无队列项的卡暂停等人工核对（EXECUTION_LOST_NOTE）；复核 job 不写入卡 `jobs`/不改 `receipt_ref`；改派换 `dispatch_id` 使旧回执整体失效；重复终帧与重复验收幂等不重复记账。
 - **话术不是协议**：自然语言 @交接不改派、进度询问不改 lane、口头 pass 推翻不了字面 fail；声称建卡/派单/写入必须有本轮成功工具回执，否则替换为固定「任务回执」文案；疑问/否定措辞不误判（`chat_task_claim_publishes_only_verified_receipts` 的 12 组矩阵是这条原则的直接编码）。
-- **执行结束 ≠ 任务结案**：`finish_inflight(Done)` 后卡多为 Paused 待验收；字面判据可自动 pass。只读复核结论仅供参考（pass/fail 须引用本轮登记回执，不限定路径、不按措辞派生门禁）：全 pass 自动结案，未全通过挂结案确认待决交提出人一次拍板；无补验回环、超时熔断或编排升级。
+- **执行结束 ≠ 任务结案**：`finish_inflight(Done)` 后卡停 doing 等一次独立收尾判断（`maybe_finalize`/`finalize_ready`），非 Paused 待验收。裁判 done→Done 结案、gaps→新 TODO 续派；连续第 `FORCE_CLOSE_AFTER=4` 次判未完成强制收尾，执行器连续声明无事可做（`delivery_declares_no_change`）收敛到待提出人拍板（Todo＋note，不静默停 doing、不无限续派）。no_change 须带依据由裁判独立复核，依据不足判 gap。旧只读复核/补验回环/结案确认链路已随 d228bbc8 移除。
 - **权限以显式配置为准**：executor action 两阶段主人确认、MCP/编辑授权只覆盖主人与授权编辑者、cron 写入按创建人/主人门控、静默 RPC 必须 --from。
 - **退役路径不复活**：旧会话命令、promote_task、self_heal、旧复核队列、retired adapter 一律拒绝或暂停，保留历史不重放。
 - **隐私边界**：SessionUpdate/Loop 提案/终帧 details/Mull 结果只到请求者或主人，outsider outbox 恒空。

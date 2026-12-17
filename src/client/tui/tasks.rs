@@ -2314,6 +2314,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         StepStatus::Done | StepStatus::Skipped => {
                             Style::default().fg(ui.palette.dim)
                         }
+                        StepStatus::NoChange => Style::default().fg(ui.palette.dim),
                         StepStatus::Running => Style::default(),
                         StepStatus::Pending => Style::default().fg(ui.palette.mist),
                         StepStatus::Failed => Style::default().fg(ui.palette.err),

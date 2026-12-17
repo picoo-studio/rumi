@@ -2858,6 +2858,67 @@ fn external_plan_reports_update_existing_steps_and_reject_duplicate_ids() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 断链端到端：执行器声明无新改动＋TODO 未全勾 → 收尾判断能发起（无模型时落「不可用」
+/// 备注，证明过了触发门，不再静默停 doing）；连续 gap 判定后收敛到待提出人拍板（todo），
+/// 停止自动续派。复现 1a283804d77-e7 的静默断链并核对修复。
+#[test]
+fn no_change_declaration_advances_finalize_and_converges_to_owner() {
+    use crate::ledger::task::{self, TaskStatus};
+    let mut inner = scratch_inner("no-change-chain");
+    let created = create(&mut inner, "补完缺口", None);
+    let id = created["task_id"].as_str().unwrap().to_string();
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.steps = vec![
+        rumi_core::protocol::TaskStep {
+            n: 1,
+            title: "补死锁测试".into(),
+            status: rumi_core::protocol::StepStatus::Pending,
+            ..Default::default()
+        },
+        rumi_core::protocol::TaskStep {
+            n: 2,
+            title: "核对基线".into(),
+            status: rumi_core::protocol::StepStatus::Pending,
+            ..Default::default()
+        },
+    ];
+    task::save(&inner.data, &rec).unwrap();
+    let job = inner.jobs.get_mut(&id).unwrap();
+    job.host = "rumi".into();
+    job.life = Life::Inflight;
+    let receipt = "核对完成，本轮无新改动。\nRUMI_SELFCHECK {\"tests_passed\":684,\"baseline_passed\":683,\"diff_note\":\"+1\",\"artifacts\":[\"src/hub/jobs.rs\"],\"commit\":\"abc1234\",\"command\":\"cargo test\",\"no_change\":{\"reason\":\"测试已存在\",\"evidence\":\"relay_record_tests.rs:2440\"}}";
+    inner.finish_inflight("rumi", &id, Phase::Done, receipt.into(), None);
+    // 执行结束≠结案；触发门已过（无模型时落「不可用」备注，证明收尾判断被发起，非静默断链）。
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_eq!(rec.status, TaskStatus::Doing);
+    assert!(!task::todos_all_checked(&rec));
+    assert!(task::delivery_declares_no_change(&rec));
+    assert!(
+        rec.result.contains("停在 doing，可重派或人工处理"),
+        "应已发起收尾判断（过触发门）：{}",
+        rec.result
+    );
+    assert!(inner.jobs.is_empty(), "终态 job 已收口");
+
+    // 连续 gap 判定＋执行器一直声明无事可做 → 第 4 次收敛到待提出人拍板，停止续派。
+    let mut rec = task::load(&inner.data, &id).unwrap();
+    rec.finalize_failures = 3;
+    task::save(&inner.data, &rec).unwrap();
+    inner.on_local_job_event(LocalJobEvent::Finalize {
+        task_id: id.clone(),
+        output: Ok(r#"{"done":false,"gaps":["仍差 18:05 skipped 样例"]}"#.into()),
+    });
+    let rec = task::load(&inner.data, &id).unwrap();
+    assert_eq!(rec.status, TaskStatus::Todo, "收敛到待提出人拍板，不静默停 doing");
+    assert!(rec.result.contains("待提出人拍板"));
+    assert!(rec.result.contains("仍差 18:05 skipped 样例"));
+    assert!(inner.jobs.is_empty(), "停止自动续派，没有新 job");
+    let log =
+        std::fs::read_to_string(inner.data.join("log/task").join(format!("{id}.log"))).unwrap();
+    assert!(log.contains("finalize:await_owner"), "{log}");
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[test]
 fn restart_keeps_interrupted_dispatch_doing_without_replaying_it() {
     use crate::ledger::task::{self, TaskStatus};
