@@ -1,7 +1,8 @@
 P2 场景测试矩阵交付日志（卡 1a281eb86b6-b43）
 输入：/Users/briefguo/Documents/GitHub/rumi origin/main@cf2ddbdf
-交付提交（land 前 worktree HEAD）：8656dd68
-改动文件：src/hub/dispatch/relay_record_tests.rs（+315 行，只新增测试，无产线行为改动）
+交付提交（land 前 worktree HEAD）：048d154a（测试提交 6ef86d86）
+版本说明：建卡输入 origin/main@cf2ddbdf；执行期间 origin/main 前进到 8c641e6e，本卡已 rebase 到 8c641e6e（rebase 前旧 HEAD 8656dd68 → 测试提交 6ef86d86 ＋ 日志提交 048d154a）。交付版本以 rebase 后 HEAD 为准，全量套件在其上重跑（见下）。
+改动文件：src/hub/dispatch/relay_record_tests.rs（+315 行，只新增测试，无产线行为改动；src/ 下无任何删改行）
 
 新增场景测试（7 条，全部位于 src/hub/dispatch/relay_record_tests.rs，可按测试名搜到）：
 [断线回排]（入口 src/hub/jobs.rs reconcile_running_task_liveness → settle_lost_task）
@@ -20,11 +21,30 @@ P2 场景测试矩阵交付日志（卡 1a281eb86b6-b43）
 命令：cargo test --locked --lib -- lost_inflight_card_requeues lost_card_stays_paused manually_paused_card_keeps concluded_card_is_not_requeued inflight_repair_shields scheduler_tick_expires failed_dependency_blocks
 结果：7 passed; 0 failed; 0 ignored（exit 0）
 
-== 合入前全量套件（本卡 worktree HEAD 8656dd68）==
+== 合入前全量套件（rebase 前旧 HEAD 8656dd68，基于 cf2ddbdf；历史记录，交付版本重跑见下）==
 命令：cargo test --locked --workspace
 退出码：0
 计数：712 passed / 0 failed / 4 ignored（rumi lib 702 passed + rumi bin 0 + rumi-core 10）
 各套件原样汇总行：
 test result: ok. 702 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== 合入前全量套件（交付版本：rebase 后 worktree HEAD 048d154a，基于 origin/main 8c641e6e）==
+命令：cargo test --locked --workspace
+第 1 次运行：退出码 101，709 passed / 1 failed / 4 ignored（rumi lib）。
+  失败用例：agent::rig_loop::tests::streaming_reasoning_reaches_the_session_before_the_final_answer
+  失败输出（原样）：
+    thread '...' panicked at src/agent/rig_loop.rs:1033:9:
+    assertion `left == right` failed
+      left: None
+     right: Some("完成")
+  判定：该用例为上游既有的本地 mock TCP 流式测试，与本卡新增测试无关（本卡只在
+  src/hub/dispatch/relay_record_tests.rs 追加测试，无产线改动、无全局状态/环境变量副作用）。
+  单独重跑该用例：cargo test --locked --lib streaming_reasoning_reaches_the_session_before_the_final_answer
+  → 1 passed; 0 failed（exit 0），属并行负载下的偶发失败（flake），未修改该上游测试。
+第 2 次运行（最终交付口径）：退出码 0
+计数：720 passed / 0 failed / 4 ignored（rumi lib 710 passed + rumi bin 0 + rumi-core 10）
+各套件原样汇总行：
+test result: ok. 710 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.14s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
