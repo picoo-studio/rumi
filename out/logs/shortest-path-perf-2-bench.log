@@ -1,0 +1,11 @@
+   Compiling rumi v0.2.1 (/Users/briefguo/Documents/GitHub/rumi/.worktrees/1a28562aa87-499)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.61s
+     Running unittests src/lib.rs (/Users/briefguo/.rumi/runtime/cargo-target/7affce0899d10e3199f7b7abebccd9628b7c5b62384cdff4229015c51eadeb45/debug/deps/rumi-f993d83d9b670a64)
+
+running 1 test
+test ledger::task::perf_bench::shortest_path_234_ab_at_scale ... [perf] 234 cards rows=10000 rounds=20 (interleaved, same process): dependencies_visible old=2508ms new=720ms | single_card_detail old=1479ms new=0ms
+[perf] 234 chat chat_bytes=100000046 rounds=20 (interleaved, same process): read_room_chat_tail old=9765ms new=0ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 739 filtered out; finished in 19.69s
+
