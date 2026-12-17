@@ -23,7 +23,7 @@
   - `with_local_tools`（L2903）：会话参数 `requestPermission:true`、`streaming:true`、`hooks:true`、`infiniteSessions.enabled:false`；非 native 工具时 `availableTools` 只广告 `custom:<name>` 放行名单。
   - 常量：`STARTUP_FAILED = "llm 未就绪，任务未发送："`（L29）；`EXECUTION_TOOLS_REQUIRED = "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力"`（L1630–1631）；`ACT_W = 32`（L1498，公开动作显示宽度）；帧缓冲上限 `8 * 1024 * 1024`（L3266）；stderr tail 800/600 字节（L3300 附近）。
   - 展示卫生：`secretish`（L1520，sk-/ghp_/token= 等）、`safe_report_path`（≤96 字符、禁绝对路径/`..`/隐藏目录）、`safe_tool_name`（≤96 ASCII）、display label ≤24 字符、keyword ≤32 显示宽。
-  - 引擎池：`pool()`/`key_lock()`（L2103/L2109），key = bin+full/chat+mcp 指纹（`bin_key`），voice 加 cwd，command_args 再加 argv 哈希；`resolve_spawn_bin`（L3352）PATH→缓存→登录 shell→常见安装目录逐级找 llm 可执行文件；`RUMI_LLM_BIN` 可覆盖。
+  - 引擎池：`pool()`/`key_lock()`（L2103/L2109），key = bin+full/chat+mcp 指纹（`bin_key`），voice 加仓库身份（`repo_policy::voice_engine_anchor`：同仓主 checkout 与全部 worktree 共用一个热进程，进程锚定主 checkout，会话目录由 `session.create` 的 `workingDirectory` 逐会话下发；非仓库目录回落原 cwd），command_args 再加 argv 哈希；`resolve_spawn_bin`（L3352）PATH→缓存→登录 shell→常见安装目录逐级找 llm 可执行文件；`RUMI_LLM_BIN` 可覆盖。
 - 上下游：use `model_gateway`（ChatConfig/chat_completion_with_http/HttpRecord/probe_public_ip 等）、`rig_loop::OneShotGateway`、`rig_rmcp::MentionTools`、`rig_hook::{tool_action_name,tool_event_target}`、`tools::{task_read,handle_event,advertised_for}`、`archive::Rec`、`security::perm`、`prompts::{system,duty,task}`、`rumi_core::protocol`。调用方为 Hub 的 jobs/dispatch（run/resume/run_side/run_voice）与会话路由（SessionCompletion/resolve_room_mention）；`warm`（L1583）预热引擎。
 
 ### `src/agent/model_gateway.rs`（1146 行）

@@ -381,6 +381,41 @@ pub(crate) fn shared_cargo_target(repo: &Path) -> Option<PathBuf> {
     Some(cargo_target_dir(Path::new(&home), &common))
 }
 
+/// voice 引擎锚点：同一仓库的主 checkout 与全部 worktree 共用一个热执行器进程。
+/// 返回（进程启动目录，池键身份）：仓库内锚定主 checkout，池键用规范化 common dir；
+/// 不在仓库里或解析失败时回落原目录，保持原有按目录隔离的行为。
+pub(crate) fn voice_engine_anchor(cwd: &Path) -> (PathBuf, PathBuf) {
+    let Ok(common) = common_dir(cwd) else {
+        return (cwd.to_path_buf(), cwd.to_path_buf());
+    };
+    let spawn = main_worktree_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    (spawn, common)
+}
+
+fn main_worktree_root(repo: &Path) -> Option<PathBuf> {
+    let out = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let text = std::str::from_utf8(&out).ok()?;
+    let mut lines = text.lines();
+    let root = PathBuf::from(lines.next()?.strip_prefix("worktree ")?);
+    // bare 仓库的首条 worktree 是 bare 目录本身，不能当工作目录。
+    if lines.next() == Some("bare") {
+        return None;
+    }
+    root.is_dir().then_some(root)
+}
+
+/// voice 引擎进程的编译目录。进程按仓库复用后环境变量只在首次启动钉死，
+/// 同仓所有 linked worktree（不限 task/ 分支）必须解析到同一个共享目录。
+pub(crate) fn engine_cargo_target(requested: &Path) -> Result<Option<PathBuf>, String> {
+    if let Some(value) = std::env::var_os("CARGO_TARGET_DIR") {
+        return Ok(Some(value.into()));
+    }
+    if is_linked_worktree(requested).unwrap_or(false) {
+        return Ok(shared_cargo_target(requested));
+    }
+    llm_cargo_target(requested)
+}
+
 /// cargo 只增不删：deps/incremental 随任务分支与特征组合无限膨胀。
 /// 删除最近一次写入早于 max_age 的产物条目；缺失的产物 cargo 会按需重建。
 /// 只动 debug/release 下的四类产物子目录，不碰最终二进制和其他文件。返回释放的字节数。
@@ -1340,5 +1375,79 @@ mod fetch_retry_tests {
         ] {
             assert!(!is_transient_network_error(error), "不应重试：{error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod voice_anchor_tests {
+    use super::*;
+
+    fn fixture_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture",
+            ],
+        )
+        .unwrap();
+        repo
+    }
+
+    #[test]
+    fn anchor_pins_main_checkout_and_shared_identity_for_all_worktrees() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-voice-anchor-policy-{}",
+            rumi_core::protocol::nid()
+        ));
+        let repo = fixture_repo(&root, "repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let tree_a = prepare_local_task_worktree(&repo, "card-a", &data).unwrap();
+        let tree_b = prepare_local_task_worktree(&repo, "card-b", &data).unwrap();
+
+        let (spawn_a, id_a) = voice_engine_anchor(&tree_a);
+        let (spawn_b, id_b) = voice_engine_anchor(&tree_b);
+        let (spawn_main, id_main) = voice_engine_anchor(&repo);
+        assert_eq!(id_a, id_b);
+        assert_eq!(id_a, id_main);
+        assert_eq!(spawn_a.canonicalize().unwrap(), repo.canonicalize().unwrap());
+        assert_eq!(spawn_b.canonicalize().unwrap(), repo.canonicalize().unwrap());
+        assert_eq!(spawn_main.canonicalize().unwrap(), repo.canonicalize().unwrap());
+
+        // 同仓所有 linked worktree 的编译目录一致，且与主仓共享目录同哈希。
+        let target_a = engine_cargo_target(&tree_a).unwrap();
+        let target_b = engine_cargo_target(&tree_b).unwrap();
+        assert_eq!(target_a, target_b);
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(target_a, shared_cargo_target(&repo));
+        }
+
+        // 非仓库目录回落原目录，不锚定、不共享。
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let (spawn_out, id_out) = voice_engine_anchor(&outside);
+        assert_eq!(spawn_out, outside);
+        assert_eq!(id_out, outside);
+        assert_ne!(id_out, id_a);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn anchor_falls_back_to_cwd_for_bare_repo() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-voice-anchor-bare-{}",
+            rumi_core::protocol::nid()
+        ));
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]).unwrap();
+        let (spawn, identity) = voice_engine_anchor(&bare);
+        assert_eq!(spawn, bare);
+        assert_eq!(identity.canonicalize().unwrap(), bare.canonicalize().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

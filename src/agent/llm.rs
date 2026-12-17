@@ -1729,6 +1729,8 @@ struct HeadlessLaunch<'a> {
     args: Option<&'a [String]>,
     mcp_config: Option<&'a str>,
     skip_mcp: bool,
+    /// 会话实际工作目录。进程可能锚定主 checkout，编译目录按它解析。
+    cargo_cwd: Option<&'a Path>,
 }
 
 impl<'a> From<&'a Opts> for HeadlessLaunch<'a> {
@@ -1738,6 +1740,7 @@ impl<'a> From<&'a Opts> for HeadlessLaunch<'a> {
             args: opts.command_args.as_deref(),
             mcp_config: headless_mcp_config(opts),
             skip_mcp: opts.command_args.is_some() && opts.omit_rumi_mcp,
+            cargo_cwd: Some(opts.cwd.as_path()),
         }
     }
 }
@@ -1787,7 +1790,7 @@ pub async fn run_side(
     drive_turn(Entry::Side, opts, tx, cancel).await
 }
 
-/// One llm process per mounted agent. Does not share the chat engine.
+/// One llm process per mounted agent per repo. Does not share the chat engine.
 pub async fn run_voice(
     voice: &str,
     opts: Opts,
@@ -1806,7 +1809,7 @@ enum Entry<'a> {
 }
 
 impl Entry<'_> {
-    fn engine_route(self, opts: &Opts) -> (String, Option<&Path>) {
+    fn engine_route(self, opts: &Opts) -> (String, Option<PathBuf>) {
         let (mut key, cwd) = match self {
             Self::Side => (format!("side\0{}", opts.bin.display()), None),
             Self::Default | Self::Resume { voice: "", .. } => (
@@ -1818,7 +1821,10 @@ impl Entry<'_> {
                 None,
             ),
             Self::Voice(voice) | Self::Resume { voice, .. } => {
-                (headless_voice_key(voice, opts), Some(opts.cwd.as_path()))
+                // 同仓全部 worktree 共用一个热进程；会话目录仍由 session.create
+                // 的 workingDirectory 逐会话下发。
+                let (spawn, identity) = crate::repo_policy::voice_engine_anchor(&opts.cwd);
+                (headless_voice_key(voice, opts, &identity), Some(spawn))
             }
         };
         if let Some(args) = &opts.command_args {
@@ -1857,7 +1863,7 @@ async fn drive_turn(
     }
     let started = Instant::now();
     let (key, cwd) = entry.engine_route(&opts);
-    let engine = engine_for_key(&key, &opts.bin, cwd, HeadlessLaunch::from(&opts))
+    let engine = engine_for_key(&key, &opts.bin, cwd.as_deref(), HeadlessLaunch::from(&opts))
         .await
         .map_err(|error| {
             if session.is_some() {
@@ -1878,8 +1884,8 @@ async fn drive_turn(
         .await
 }
 
-fn headless_voice_key(voice: &str, opts: &Opts) -> String {
-    let key = voice_key(voice, &opts.bin, &opts.cwd, headless_mcp_config(opts));
+fn headless_voice_key(voice: &str, opts: &Opts, identity: &Path) -> String {
+    let key = voice_key(voice, &opts.bin, identity, headless_mcp_config(opts));
     if headless_tools_enabled(opts) {
         key
     } else {
@@ -2149,11 +2155,11 @@ fn record_gateway_outcome(
     }
 }
 
-fn voice_key(voice: &str, bin: &Path, cwd: &Path, mcp_config: Option<&str>) -> String {
+fn voice_key(voice: &str, bin: &Path, identity: &Path, mcp_config: Option<&str>) -> String {
     format!(
         "voice\0{voice}\0{}\0{}\0{}",
         bin.display(),
-        cwd.display(),
+        identity.display(),
         mcp_fingerprint(mcp_config)
     )
 }
@@ -2375,7 +2381,8 @@ impl Engine {
         if let Some(dir) = cwd {
             validate_spawn_cwd(dir)?;
             cmd.current_dir(dir);
-            if let Some(target) = crate::repo_policy::llm_cargo_target(dir)? {
+            let requested = launch.cargo_cwd.unwrap_or(dir);
+            if let Some(target) = crate::repo_policy::engine_cargo_target(requested)? {
                 cmd.env("CARGO_TARGET_DIR", target);
             }
         }
@@ -4032,16 +4039,23 @@ mod tests {
 
     #[test]
     fn driver_keeps_side_voice_and_resume_engine_isolation() {
+        let outside = std::env::temp_dir().join(format!(
+            "rumi-engine-route-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
         let mut opts = Opts::for_test();
         opts.kind = "task";
         opts.allow_tools = true;
+        opts.cwd = outside.clone();
         let default = Entry::Default.engine_route(&opts);
         let side = Entry::Side.engine_route(&opts);
         let voice = Entry::Voice("example").engine_route(&opts);
         assert_ne!(side.0, default.0);
         assert_ne!(side.0, voice.0);
         assert_eq!(side.1, None);
-        assert_eq!(voice.1, Some(opts.cwd.as_path()));
+        // 不在仓库里：保持按原目录启动与隔离。
+        assert_eq!(voice.1, Some(outside.clone()));
         assert_eq!(
             Entry::Resume {
                 voice: "",
@@ -4070,6 +4084,66 @@ mod tests {
         assert_ne!(configured_key, full_voice_key);
         opts.command_args = Some(vec!["other-mode".into()]);
         assert_ne!(Entry::Voice("example").engine_route(&opts).0, configured_key);
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn voice_engine_is_shared_across_worktrees_of_one_repo() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-voice-anchor-{}",
+            rumi_core::protocol::nid()
+        ));
+        let repo = root.join("repo");
+        let data = root.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&[
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture",
+        ]);
+        let tree_a = crate::repo_policy::prepare_local_task_worktree(&repo, "card-a", &data).unwrap();
+        let tree_b = crate::repo_policy::prepare_local_task_worktree(&repo, "card-b", &data).unwrap();
+
+        let mut opts = Opts::for_test();
+        opts.kind = "task";
+        opts.allow_tools = true;
+        opts.cwd = tree_a;
+        let a = Entry::Voice("example").engine_route(&opts);
+        opts.cwd = tree_b;
+        let b = Entry::Voice("example").engine_route(&opts);
+        assert_eq!(a.0, b.0, "同仓两个任务 worktree 必须共用引擎键");
+        let spawn = a.1.clone().unwrap();
+        assert_eq!(spawn.canonicalize().unwrap(), repo.canonicalize().unwrap(), "进程锚定主 checkout");
+        assert_eq!(b.1, a.1);
+
+        // 主 checkout 本身与 worktree 同键；续接走同一引擎。
+        opts.cwd = repo.clone();
+        let main = Entry::Voice("example").engine_route(&opts);
+        assert_eq!(main.0, a.0);
+        assert_eq!(
+            Entry::Resume { voice: "example", session: "s" }.engine_route(&opts).0,
+            a.0
+        );
+
+        // 另一个仓库不共用。
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C").arg(&other).args(["init", "-b", "main"]).output().unwrap();
+        assert!(out.status.success());
+        opts.cwd = other;
+        assert_ne!(Entry::Voice("example").engine_route(&opts).0, a.0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
