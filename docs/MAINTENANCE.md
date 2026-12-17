@@ -33,7 +33,7 @@
 
 **维护边界**：诊断文件按各自的轮转规则处理；任务、队列、聊天回放等持久数据不能按日志目录整体清理。恢复副本与人工快照按各自来源核对后再处理。
 
-编译缓存分两处：主仓 `target/` 与 `runtime/cargo-target/<hash>/`（任务 worktree 共享）。dev profile 对依赖关闭 debuginfo、工作区保留行表（见 `Cargo.toml`），产物体积与编译耗时显著下降；release 配置不变。update 编译前自动清理两处缓存中 7 天未写入的产物条目（`repo_policy::prune_build_caches`），缺失产物由 cargo 按需重建，无需手工维护；旧布局的裸 `runtime/cargo-target/debug/` 已废弃，可直接删除。
+编译缓存分两处：主仓 `target/` 与 `runtime/cargo-target/<hash>/`（任务 worktree 共享）。dev profile 对依赖关闭 debuginfo、工作区保留行表（见 `Cargo.toml`），产物体积与编译耗时显著下降；release 另加 `strip = "symbols"`，发布二进制去掉符号表（调试走 dev）。update 编译前自动清理两处缓存中 7 天未写入的产物条目（`repo_policy::prune_build_caches`），缺失产物由 cargo 按需重建，无需手工维护；旧布局的裸 `runtime/cargo-target/debug/` 已废弃，可直接删除。
 
 Headless 轮次计时的 `prompt_bytes` 是追加职责、规则和附件前的提示字节数；`input_tokens` 和 `cache_read_tokens` 来自后端用量事件，未报告时为 `null`。新日志不再写入按正文估算的 `prompt_tokens` 和 `prompt_token_sections`，旧日志不改写。
 

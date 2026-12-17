@@ -60,10 +60,14 @@ lto = false
 codegen-units = 1
 opt-level = 3
 panic = "abort"
+# 发布二进制不需要符号表（约省 5 MiB）；调试走 dev profile（保留行表）。
+strip = "symbols"
 
 [profile.release.package.rumi]
 codegen-units = 16
 incremental = true
+# 包级覆盖不继承基 profile 的 strip，需显式重申。
+strip = "symbols"
 
 # 依赖的完整调试信息占 target/debug 的大头（数十 GB），拖慢编译与链接。
 # 依赖关掉 debuginfo，工作区保留行表（backtrace 仍有函数名与行号）。
