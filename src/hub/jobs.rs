@@ -3068,7 +3068,7 @@ impl Inner {
         !rumi_core::protocol::is_rumi(executor) && !self.has_local_turn_manifest(executor)
     }
 
-    fn external_backend(&self, runner: &str) -> Result<super::external_executor::Backend, String> {
+    pub(super) fn external_backend(&self, runner: &str) -> Result<super::external_executor::Backend, String> {
         use super::external_executor::Backend;
         if let Some((directory, process)) = crate::executor::local_process(&self.data, runner)? {
             return Ok(Backend::Process(directory, process));

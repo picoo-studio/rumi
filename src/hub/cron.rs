@@ -19,7 +19,7 @@ use std::sync::Weak;
 
 use crate::integrations::cron::expr as cron_expr;
 use crate::integrations::cron::{
-    self, progress, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger,
+    self, edit, progress, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger,
 };
 use crate::ledger::task::TaskStatus;
 use rumi_core::protocol::CronAction;
@@ -740,6 +740,48 @@ impl Inner {
             || (rumi_core::protocol::is_rumi(who) && self.editor.is_some())
     }
 
+    /// 创建期干跑校验：只做静态可运行性核对（字段、步骤、机器、执行器登记与后端配置），
+    /// 不派发、不写盘、不执行任何步骤，因此没有真实副作用。不通过就不落盘，
+    /// 不留「建了但永远跑不动」的定时任务。执行器会话内的工具面无法静态证明，
+    /// 这里核到「后端可拉起」为止（process 模板按派发同款 argv 校验）。
+    fn cron_create_check(&self, def: &CronDef) -> Result<(), String> {
+        edit::validate_def(def).map_err(|error| format!("创建校验失败：{error}"))?;
+        edit::validate_steps(&def.card.steps)
+            .map_err(|error| format!("创建校验失败：{error}"))?;
+        if !machine_ok(&self.machine, &def.machine) {
+            return Err(format!(
+                "创建校验失败：定义要求机器「{}」，本机是「{}」，到点只会记失败；machine 留空即本机，跨机请到目标机器的 Hub 上创建",
+                def.machine,
+                self.machine.join("、")
+            ));
+        }
+        let runner = if def.runner.trim().is_empty() {
+            RUMI.to_string()
+        } else {
+            def.runner.trim().to_string()
+        };
+        crate::executor::require_task_executor(&self.data, &runner)
+            .map_err(|error| format!("创建校验失败：{error}"))?;
+        if let Some(why) = self.assignee_rejection(&runner) {
+            return Err(format!("创建校验失败：{why}"));
+        }
+        // 与 assign_checked 同款：本进程拉起的外部执行器，后端配置必须可解析。
+        if self.runner_host(&runner).as_deref() == Some(HUB_CHAT_HOST)
+            && self.uses_external_executor(&runner)
+        {
+            let backend = self.external_backend(&runner).map_err(|error| {
+                format!("创建校验失败：执行器 {runner} 后端不可用：{error}")
+            })?;
+            if let super::external_executor::Backend::Process(_, process) = backend {
+                let text = crate::prompts::cron::render_run(def, &CronRun::default(), false);
+                process.argv(&text).map_err(|error| {
+                    format!("创建校验失败：执行器 {runner} 无法接收定时正文：{error}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// 新建或覆盖（`ClientMsg::CronSave`）。发起人固定为 who；校验表达式与时区，算好下次运行。
     pub(super) fn cron_put(&mut self, who: &str, json: &str) -> Result<String, String> {
         let value = serde_json::from_str(json).map_err(|e| format!("定时任务格式不对：{e}"))?;
@@ -772,6 +814,11 @@ impl Inner {
         } else {
             false
         };
+        // 创建先干跑校验再落盘：不可运行就创建失败，盘上不留定义。
+        // 更新（覆盖已有 id）沿用原校验，不改动存量定义的行为。
+        if !updating {
+            self.cron_create_check(&def)?;
+        }
         let now = now_ms() as i64;
         // 更新保留原创建人：rumi 代主人改详情不改归属。
         if !updating {

@@ -16,7 +16,7 @@ pub(crate) mod cron {
     pub(crate) const ACTION: &str = "操作类型";
     pub(crate) const ID: &str = "定时任务 ID；除 list/create 外必填";
     pub(crate) const FROM: &str = "代操作人姓名；通常省略，默认本机身份";
-    pub(crate) const DEF: &str = "create 的完整定义（name/schedule/card 等）；machine 可省略，缺省本机，跨机才填机器名";
+    pub(crate) const DEF: &str = "create 的完整定义（name/schedule/card 等）；machine 可省略，缺省本机，跨机才填机器名。创建先做静态可运行性校验（字段/步骤/机器/执行器登记与后端配置），不通过即创建失败、不落盘，校验不派发执行";
     pub(crate) const PATCH: &str = "update 的改动；card 字段可写顶层或 card 下";
 }
 

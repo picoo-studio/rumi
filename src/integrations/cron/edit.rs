@@ -21,7 +21,7 @@ pub(crate) fn parse_def(value: Value) -> Result<CronDef, String> {
 }
 
 /// 建卡前置校验：空标题/空目标的任务卡历史上能建出来，跑起来就是一张没有目标的空卡。
-fn validate_def(def: &CronDef) -> Result<(), String> {
+pub(crate) fn validate_def(def: &CronDef) -> Result<(), String> {
     let title = def.card.title.trim();
     let goal = def.card.goal.trim();
     if title.is_empty() && goal.is_empty() {
@@ -221,7 +221,7 @@ fn inspect_card_patch(card: &serde_json::Map<String, Value>) -> Result<Value, St
 }
 
 /// 步骤自洽：n 从 1 起连续唯一，deps 只指向存在的 n、不许自依赖，标题/目标/核对不能全空。
-fn validate_steps(steps: &[CardStep]) -> Result<(), String> {
+pub(crate) fn validate_steps(steps: &[CardStep]) -> Result<(), String> {
     let mut numbers: Vec<u32> = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         if step.n == 0 {

@@ -2363,6 +2363,125 @@ fn cron_tool_local_gates_writes_by_owner_and_merges_patch() {
     std::fs::remove_dir_all(&inner.data).unwrap();
 }
 
+/// 创建期干跑校验：不可运行的定义创建失败、不落盘、不启用，也不派发任何执行。
+#[test]
+fn cron_create_rejects_unrunnable_defs_without_persisting() {
+    use crate::agent::tools::cron::CronToolRequest;
+    use crate::integrations::cron;
+
+    let mut inner = scratch_inner("cron-create-check");
+    inner.machine.push("test-machine".into());
+    let log = inner.data.join("log");
+    let base = json!({"name":"探针","schedule":{"expr":"@every 1h"},"tz":"UTC"});
+    let mut bad_runner = base.clone();
+    bad_runner["runner"] = json!("ghost-executor");
+    let mut bad_machine = base.clone();
+    bad_machine["machine"] = json!("other-machine");
+    let mut bad_steps = base.clone();
+    bad_steps["card"] =
+        json!({"title":"探针卡","goal":"验证","steps":[{"n":2,"title":"第二步"}]});
+    let mut empty_goal = base.clone();
+    empty_goal["card"] = json!({"title":"探针卡","goal":"  "});
+    for (input, expected) in [
+        (bad_runner.clone(), "未知执行器"),
+        (bad_machine, "要求机器"),
+        (bad_steps, "必须从 1 起连续"),
+        (empty_goal, "card.goal 不能为空"),
+    ] {
+        let error = inner.cron_put("smc", &input.to_string()).unwrap_err();
+        assert!(error.contains("创建校验失败"), "{error}");
+        assert!(error.contains(expected), "{error}");
+        // 失败不落盘、不启用、不派发。
+        assert!(cron::load_all(&log).is_empty());
+        assert!(inner.jobs.is_empty());
+    }
+    // 对话工具入口（rumi_cron create → Put）走同一套校验。
+    let error = inner
+        .cron_tool_local(CronToolRequest::Put {
+            def: bad_runner.to_string(),
+            from: None,
+        })
+        .unwrap_err();
+    assert!(error.contains("创建校验失败"), "{error}");
+    assert!(cron::load_all(&log).is_empty());
+    assert!(inner.jobs.is_empty());
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
+/// 创建期核对执行器登记与后端配置：会话专用/后端缺文件/process 模板拒收定时正文都创建失败；
+/// 已登记执行器不要求当前在线，创建本身不派发。覆盖已有 id 的更新沿用原行为。
+#[test]
+fn cron_create_checks_executor_registry_and_backend() {
+    use crate::integrations::cron;
+
+    let mut inner = scratch_inner("cron-create-executor");
+    let log = inner.data.join("log");
+    let data = inner.data.clone();
+    let register = |id: &str, manifest: Value| {
+        let dir = data.join("executors").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("executor.json"), manifest.to_string()).unwrap();
+    };
+    let def = |runner: &str, title: &str| {
+        json!({
+            "name":"探针","runner":runner,
+            "schedule":{"expr":"@every 1h"},"tz":"UTC",
+            "card":{"title":title,"goal":"验证"}
+        })
+    };
+    // 会话专用执行器不能接定时任务。
+    register("sess", json!({"id":"sess","session_only":true}));
+    let error = inner
+        .cron_put("smc", &def("sess", "探针卡").to_string())
+        .unwrap_err();
+    assert!(error.contains("仅用于会话操作"), "{error}");
+    assert!(cron::load_all(&log).is_empty());
+    // 外部执行器已登记但 adapter 文件缺失：创建期就失败，不留跑不动的定义。
+    register("aide", json!({"id":"aide","adapter":"adapter.py"}));
+    let error = inner
+        .cron_put("smc", &def("aide", "探针卡").to_string())
+        .unwrap_err();
+    assert!(error.contains("后端不可用"), "{error}");
+    assert!(cron::load_all(&log).is_empty());
+    // process 执行器：派发时按正文首词取操作名，标题不是登记操作就创建失败。
+    register(
+        "proc",
+        json!({"id":"proc","process":{"program":"/bin/echo","operations":{"check":["{@}"]}}}),
+    );
+    let error = inner
+        .cron_put("smc", &def("proc", "探针卡").to_string())
+        .unwrap_err();
+    assert!(error.contains("无法接收定时正文"), "{error}");
+    assert!(error.contains("未登记的操作"), "{error}");
+    assert!(cron::load_all(&log).is_empty());
+    inner
+        .cron_put("smc", &def("proc", "check").to_string())
+        .expect("首词是登记操作即可创建");
+    // 已登记的本地执行器：不要求当前在线也能创建；创建不派发、不记运行。
+    register("beta", json!({"id":"beta","local":true}));
+    inner
+        .cron_put("smc", &def("beta", "探针卡").to_string())
+        .expect("已登记执行器可创建");
+    let saved = cron::load_all(&log);
+    assert_eq!(saved.len(), 2);
+    for def in &saved {
+        assert!(def.enabled);
+        assert!(def.runs.is_empty());
+    }
+    assert!(inner.jobs.is_empty());
+    // 覆盖已有 id 走更新路径：存量行为不受创建期校验影响。
+    let mut overwrite = def("ghost-executor", "探针卡");
+    overwrite["id"] = json!(saved[0].id);
+    inner
+        .cron_put("smc", &overwrite.to_string())
+        .expect("更新路径照旧");
+    assert_eq!(
+        cron::load(&log, &saved[0].id).unwrap().runner,
+        "ghost-executor"
+    );
+    std::fs::remove_dir_all(&inner.data).unwrap();
+}
+
 #[test]
 fn cron_only_runs_write_results_in_cron_without_task_cards() {
     use crate::integrations::cron::{self, RunStatus};
