@@ -999,7 +999,8 @@ mod tests {
         out
     }
 
-    /// 流式驱动把推理 delta 实时吐成「正在思考：…」状态，不必等整轮模型调用结束。
+    /// 流式驱动把推理 delta 实时吐成思考状态（占位「正在思考中」，短语由异步短调用补），
+    /// 不必等整轮模型调用结束。
     #[tokio::test]
     async fn streaming_reasoning_reaches_the_session_before_the_final_answer() {
         let data = std::env::temp_dir().join(format!(
@@ -1055,7 +1056,7 @@ mod tests {
         assert_eq!(outcome.as_deref().ok(), Some("完成"));
         let thinking: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
             .filter_map(|event| match event {
-                Ev::Status(text) if text.starts_with("正在思考：") => Some(text),
+                Ev::Status(text) if text == "正在思考中" => Some(text),
                 _ => None,
             })
             .collect();
