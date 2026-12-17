@@ -601,6 +601,9 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
     {
         return false;
     }
+    // 尾部重定向不是子命令/参数；管道段已由 shell_tokens 拆开，不会出现在这里。
+    let tokens = without_redirections(tokens);
+    let tokens = tokens.as_slice();
     if rumi_help_flag(tokens)
         || (tokens.len() == 2 && matches!(tokens[1].as_str(), "-V" | "--version"))
     {
@@ -610,6 +613,29 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
         let name = tokens[index].as_str();
         !matches!(name, "serve" | "runner") && crate::cli::entry_command(name).is_none()
     })
+}
+
+/// 去掉重定向操作符及其目标，保留命令本体：`2>`、`> file`、`2>/dev/null`
+/// 整体丢弃；`--version>out` 这类粘连形式保留重定向前的前缀。
+fn without_redirections(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = tokens.iter();
+    while let Some(token) = iter.next() {
+        let Some(pos) = token.find(['>', '<']) else {
+            out.push(token.clone());
+            continue;
+        };
+        let (prefix, op) = token.split_at(pos);
+        // 前缀为空或纯 fd 数字（如 `2>`）时整个 token 都是重定向的一部分。
+        if !prefix.is_empty() && !prefix.chars().all(|c| c.is_ascii_digit()) {
+            out.push(prefix.to_string());
+        }
+        // 操作符后未粘连目标（如 `>` 或 `2>`）：下一个 token 是目标，跳过。
+        if op.trim_matches(['>', '<', '&']).is_empty() {
+            iter.next();
+        }
+    }
+    out
 }
 
 fn touches_local_hub_restart(tokens: &[String]) -> bool {
@@ -1500,6 +1526,31 @@ mod tests {
                 .denial
                 .unwrap();
             assert!(denial.contains(reason), "{command}: {denial}");
+        }
+    }
+
+    /// 只读版本查询带尾部重定向/管道不是 TUI 启动：判定只看命令本体。
+    #[test]
+    fn version_query_with_redirection_or_pipe_is_not_tui_launch() {
+        for command in [
+            "rumi --version 2>&1 | head -3",
+            "rumi -V 2>&1 | head -3",
+            "rumi --version > /tmp/rumi-version.txt",
+            "rumi --version 2>/dev/null",
+        ] {
+            assert!(
+                session_denial(&Policy::AllowAll, command).is_none(),
+                "{command}"
+            );
+        }
+    }
+
+    /// 裸 rumi（含带重定向/管道的裸 rumi）仍须按 TUI 启动拦截。
+    #[test]
+    fn bare_rumi_with_redirection_or_pipe_still_launches_tui() {
+        for command in ["rumi", "rumi 2>&1 | head -3", "rumi > /tmp/rumi-out.txt"] {
+            let denial = session_denial(&Policy::AllowAll, command).unwrap();
+            assert!(denial.contains("不得拉起 TUI"), "{command}: {denial}");
         }
     }
 
