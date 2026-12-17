@@ -68,6 +68,7 @@ pub(crate) mod workspace {
         if session {
             text.push_str("会话 lane 同样受权限 allow 名单与黑名单约束。");
         }
+        text.push_str("等外部结果（构建、别的设备、远端会话）不要 sleep 反复短轮询：一次等到位，或结束本回合稍后再查；超时后同一命令不要立刻重试。");
         text
     }
 }
