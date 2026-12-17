@@ -5678,6 +5678,321 @@ fn escalated_repair_card_is_not_re_escalated_by_timeout_loop() {
     let _ = std::fs::remove_dir_all(&inner.data);
 }
 
+/// 场景矩阵·断线回排：执行者接通时，失联的在途卡自动回排队、留 requeue_lost 痕，
+/// 新 job 还在排队时下一轮活性核对不再动这张卡。
+#[test]
+fn lost_inflight_card_requeues_to_connected_runner() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("lost-requeue");
+    inner
+        .clients
+        .insert("workerone".into(), super::super::outbox::Outbox::new());
+    inner.agents.insert("workerone".into());
+    let created = create(&mut inner, "失联回排样本", None);
+    let id = created["task_id"].as_str().unwrap();
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.runner = "workerone".into();
+    task::save(&inner.data, &card).unwrap();
+    let job = inner.jobs.get_mut(id).unwrap();
+    job.runner = "workerone".into();
+    job.host = "workerone".into();
+    job.rumi = false;
+    job.life = Life::Inflight;
+    let job = job.clone();
+    inner.save_queue().unwrap();
+    inner.archive(&job, "inflight", "");
+    assert_eq!(
+        task::load(&inner.data, id).unwrap().status,
+        TaskStatus::Running
+    );
+
+    assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
+    let requeued = task::load(&inner.data, id).unwrap();
+    assert_eq!(requeued.status, TaskStatus::Queued);
+    assert!(
+        requeued.result.contains("已自动回到排队"),
+        "{}",
+        requeued.result
+    );
+    assert!(!inner.jobs.contains_key(id), "失联的旧 job 应被回收");
+    let next = inner
+        .jobs
+        .values()
+        .find(|job| card_owner(&inner.data, job).as_deref() == Some(id))
+        .expect("回排应留下一路新 job");
+    assert_eq!(next.runner, "workerone");
+    assert!(next.life == Life::Queued);
+    assert_eq!(
+        task::read_log(&inner.data, id)
+            .iter()
+            .filter(|line| line["event"] == "requeue_lost")
+            .count(),
+        1
+    );
+    assert!(!inner.reconcile_running_task_liveness(None, now_ms() + 400_000));
+    assert_eq!(
+        task::load(&inner.data, id).unwrap().status,
+        TaskStatus::Queued
+    );
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 场景矩阵·断线回排：已回排队 2 次的卡再失联就留在暂停，不再自动烧第三轮。
+#[test]
+fn lost_card_stays_paused_after_two_requeues() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("lost-requeue-cap");
+    inner
+        .clients
+        .insert("workerone".into(), super::super::outbox::Outbox::new());
+    inner.agents.insert("workerone".into());
+    let created = create(&mut inner, "反复失联样本", None);
+    let id = created["task_id"].as_str().unwrap();
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.runner = "workerone".into();
+    task::save(&inner.data, &card).unwrap();
+    let job = inner.jobs.get_mut(id).unwrap();
+    job.runner = "workerone".into();
+    job.host = "workerone".into();
+    job.rumi = false;
+    job.life = Life::Inflight;
+    let job = job.clone();
+    inner.save_queue().unwrap();
+    inner.archive(&job, "inflight", "");
+    for _ in 0..2 {
+        task::append_log(&inner.data, id, "requeue_lost", None, "old-job", "回排");
+    }
+
+    assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
+    let stayed = task::load(&inner.data, id).unwrap();
+    assert_eq!(stayed.status, TaskStatus::Paused);
+    assert!(stayed.result.contains("未自动排队"), "{}", stayed.result);
+    assert!(inner.jobs.is_empty(), "到上限后不该再派新 job");
+    assert_eq!(
+        task::read_log(&inner.data, id)
+            .iter()
+            .filter(|line| line["event"] == "requeue_lost")
+            .count(),
+        2
+    );
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 场景矩阵·断线回排：用户手动暂停的卡失联后文案不被盖成「执行端失联」。
+#[test]
+fn manually_paused_card_keeps_its_pause_note_when_lost() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("lost-manual-pause");
+    let created = create(&mut inner, "手动暂停样本", None);
+    let id = created["task_id"].as_str().unwrap();
+    inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
+    inner.save_queue().unwrap();
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.status = TaskStatus::Paused;
+    card.pause_req = true;
+    card.result = "手动暂停：等我回来".into();
+    task::save(&inner.data, &card).unwrap();
+
+    assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
+    let after = task::load(&inner.data, id).unwrap();
+    assert_eq!(after.status, TaskStatus::Paused);
+    assert_eq!(after.result, "手动暂停：等我回来");
+    assert!(after.pause_req);
+    assert!(inner.jobs.is_empty());
+    assert!(task::read_log(&inner.data, id)
+        .iter()
+        .all(|line| line["event"] != "requeue_lost"));
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 场景矩阵·断线回排：卡上已有可核对结论时失联不重跑，只写清下一步。
+#[test]
+fn concluded_card_is_not_requeued_after_loss() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("lost-concluded");
+    inner
+        .clients
+        .insert("workerone".into(), super::super::outbox::Outbox::new());
+    inner.agents.insert("workerone".into());
+    let created = create(&mut inner, "已有结论样本", None);
+    let id = created["task_id"].as_str().unwrap();
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.runner = "workerone".into();
+    task::save(&inner.data, &card).unwrap();
+    let job = inner.jobs.get_mut(id).unwrap();
+    job.runner = "workerone".into();
+    job.host = "workerone".into();
+    job.rumi = false;
+    job.life = Life::Inflight;
+    let job = job.clone();
+    inner.save_queue().unwrap();
+    inner.archive(&job, "inflight", "");
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.acceptance_result = vec![rumi_core::protocol::AcceptanceResult {
+        text: "回读常量原文".into(),
+        result: "pass".into(),
+        evidence: "独立回读一致".into(),
+        step: 0,
+    }];
+    task::save(&inner.data, &card).unwrap();
+
+    assert!(inner.reconcile_running_task_liveness(None, now_ms() + 200_000));
+    let after = task::load(&inner.data, id).unwrap();
+    assert_eq!(after.status, TaskStatus::Paused);
+    assert!(after.result.contains("卡上已有结论"), "{}", after.result);
+    assert!(inner.jobs.is_empty(), "有结论的卡不该自动重跑");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 场景矩阵·补验超时：补验 job 还在途时不熔断；收口后超时才升级编排席，
+/// 并留下 verify_timeout 卡日志与 blocked 的 job 归档行。
+#[test]
+fn inflight_repair_shields_card_from_verification_timeout() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("verify-inflight-shield");
+    let created = create(&mut inner, "补验在跑样本", None);
+    let id = created["task_id"].as_str().unwrap();
+    inner.jobs.get_mut(id).unwrap().life = Life::Inflight;
+    let mut card = task::load(&inner.data, id).unwrap();
+    card.status = TaskStatus::Paused;
+    card.verification_repair_attempted = true;
+    card.verification_rejected_ms = 100;
+    card.updated_ms = 125;
+    task::save(&inner.data, &card).unwrap();
+
+    inner.expire_verification_repairs(1000, 50);
+    let shielded = task::load(&inner.data, id).unwrap();
+    assert_eq!(shielded.status, TaskStatus::Paused);
+    assert!(!shielded.needs_orchestrator, "在途补验不该被熔断");
+    assert!(inner.jobs.contains_key(id));
+
+    inner.jobs.get_mut(id).unwrap().life = Life::Queued;
+    inner.expire_verification_repairs(1001, 50);
+    let escalated = task::load(&inner.data, id).unwrap();
+    assert_eq!(escalated.status, TaskStatus::Paused);
+    assert!(escalated.needs_orchestrator);
+    assert!(escalated.result.contains("可重新指派"));
+    assert!(inner.jobs.is_empty());
+    assert!(task::read_log(&inner.data, id)
+        .iter()
+        .any(|line| line["event"] == "verify_timeout"));
+    let row = crate::ledger::query(
+        &inner.data,
+        &crate::ledger::JobQuery {
+            id: Some(id.into()),
+            limit: 1,
+        },
+    )
+    .pop()
+    .expect("超时应归档一条 blocked job 行");
+    assert_eq!(row.phase, "blocked");
+    assert!(row.result.contains("补验超时"), "{}", row.result);
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 场景矩阵·补验超时：调度 tick 只熔断超时的补验卡，刚退回的补验不受影响。
+#[test]
+fn scheduler_tick_expires_only_overdue_repairs() {
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("verify-tick");
+    let overdue = create(&mut inner, "超时补验样本", None);
+    let overdue = overdue["task_id"].as_str().unwrap();
+    let fresh = create(&mut inner, "刚退回样本", None);
+    let fresh = fresh["task_id"].as_str().unwrap();
+    for (id, since) in [(overdue, 1_u64), (fresh, now_ms())] {
+        inner.jobs.remove(id);
+        let mut card = task::load(&inner.data, id).unwrap();
+        card.status = TaskStatus::Paused;
+        card.verification_repair_attempted = true;
+        card.verification_rejected_ms = since;
+        card.updated_ms = since;
+        task::save(&inner.data, &card).unwrap();
+    }
+    inner.scheduling = false;
+    inner.schedule();
+    let escalated = task::load(&inner.data, overdue).unwrap();
+    assert_eq!(escalated.status, TaskStatus::Paused);
+    assert!(escalated.needs_orchestrator);
+    assert!(escalated.result.contains("可重新指派"));
+    let waiting = task::load(&inner.data, fresh).unwrap();
+    assert!(!waiting.needs_orchestrator, "未超时的补验不该被熔断");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
+/// 场景矩阵·依赖阻塞：前置失败时排队 job 不派发、卡投影为阻塞；重启重载队列后
+/// 闸门仍在；显式清空依赖后卡与 job 同步放行并立即派发。
+#[test]
+fn failed_dependency_blocks_dispatch_until_update_clears_it() {
+    use crate::agent::tools::task::TaskToolRequest;
+    use crate::ledger::task::{self, TaskStatus};
+
+    let mut inner = scratch_inner("dep-block-dispatch");
+    let outbox = super::super::outbox::Outbox::new();
+    inner.clients.insert("workerone".into(), outbox.clone());
+    inner.agents.insert("workerone".into());
+    let parent = create(&mut inner, "前置失败样本", None);
+    let parent = parent["task_id"].as_str().unwrap();
+    inner.jobs.remove(parent);
+    let mut record = task::load(&inner.data, parent).unwrap();
+    record.status = TaskStatus::Failed;
+    task::save(&inner.data, &record).unwrap();
+    let child = inner
+        .task_tool_local(TaskToolRequest::Create {
+            text: "依赖失败后不得开跑".into(),
+            runner: "workerone".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: vec![parent.into()],
+            from: "smc".into(),
+            acceptance: vec!["回读常量原文".into()],
+            dispatch: test_dispatch(),
+        })
+        .unwrap();
+    let child = child["task_id"].as_str().unwrap();
+    let dispatched = |out: &super::super::outbox::Outbox| {
+        out.inner.lock().unwrap().q.iter().any(|item| {
+            matches!(
+                serde_json::from_slice(&item.frame[4..]),
+                Ok(ServerMsg::Job { job_id, .. }) if job_id == child
+            )
+        })
+    };
+
+    inner.scheduling = false;
+    inner.schedule();
+    assert!(inner.jobs[child].life == Life::Queued);
+    assert!(
+        inner.jobs[child].status.contains("已阻塞"),
+        "{}",
+        inner.jobs[child].status
+    );
+    assert!(inner.jobs[child].status.contains(parent));
+    let shown = task::projected(&inner.data, child).unwrap();
+    assert_eq!(shown.status, TaskStatus::Paused);
+    assert!(shown.result.contains("未成功结束"), "{}", shown.result);
+    assert!(!dispatched(&outbox));
+
+    inner.jobs = super::super::scheduler::load_queue(&inner.data).unwrap();
+    inner.schedule();
+    assert!(inner.jobs[child].life == Life::Queued);
+    assert!(!dispatched(&outbox), "重启后依赖闸门不能失效");
+
+    inner
+        .update_task("smc", child, None, None, Some(Vec::new()), None)
+        .unwrap();
+    inner.schedule();
+    assert!(inner.jobs[child].life == Life::Inflight);
+    assert!(dispatched(&outbox), "清空依赖后应立即派发");
+    let _ = std::fs::remove_dir_all(&inner.data);
+}
+
 /// 工具建卡（房间）不再往会话记录里写 `@runner` 派发行，卡本身照建、submission_id 照旧有值。
 #[test]
 fn tool_create_writes_no_relay_line_in_room() {
