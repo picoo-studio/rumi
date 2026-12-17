@@ -650,42 +650,133 @@ fn unwrapped_command(mut tokens: &[String]) -> &[String] {
 }
 
 fn shell_tokens(command: &str) -> Option<Vec<Vec<String>>> {
-    let mut commands = Vec::new();
-    let mut tokens = Vec::new();
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
     let mut token = String::new();
-    let mut quote = None;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut started = false;
-    for ch in command.chars() {
-        if escaped {
-            if ch != '\n' {
+    // 本行登记的 heredoc：(定界符, 定界符带引号, <<- 去制表符)。
+    let mut pending: Vec<(String, bool, bool)> = Vec::new();
+    let mut lines = command.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if escaped {
+                if ch != '\n' {
+                    token.push(ch);
+                }
+                escaped = false;
+            } else if ch == '\\' && quote != Some('\'') {
+                escaped = true;
+                started = true;
+            } else if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_some() {
                 token.push(ch);
+            } else if matches!(ch, '\'' | '"') {
+                quote = Some(ch);
+                started = true;
+            } else if ch == '<'
+                && chars.get(i + 1) == Some(&'<')
+                && chars.get(i + 2) != Some(&'<')
+            {
+                // heredoc 操作符：正文是喂给命令的数据，不是 shell 源码，
+                // 不按 shell 引号分词（否则写文件的 heredoc 会被误判引号不完整）。
+                i += 2;
+                let mut strip_tabs = false;
+                if chars.get(i) == Some(&'-') {
+                    strip_tabs = true;
+                    i += 1;
+                }
+                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    i += 1;
+                }
+                let mut delim = String::new();
+                let mut quoted = false;
+                let mut dquote: Option<char> = None;
+                while let Some(&c) = chars.get(i) {
+                    if c == '\n' {
+                        break;
+                    }
+                    if let Some(q) = dquote {
+                        if c == q {
+                            dquote = None;
+                        } else {
+                            delim.push(c);
+                        }
+                    } else if matches!(c, '\'' | '"') {
+                        dquote = Some(c);
+                        quoted = true;
+                    } else if c == '\\' {
+                        match chars.get(i + 1) {
+                            Some(&n) if n != '\n' => {
+                                delim.push(n);
+                                i += 1;
+                                quoted = true;
+                            }
+                            _ => return None,
+                        }
+                    } else if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+                    {
+                        break;
+                    } else {
+                        delim.push(c);
+                    }
+                    i += 1;
+                }
+                if delim.is_empty() || dquote.is_some() {
+                    return None;
+                }
+                pending.push((delim, quoted, strip_tabs));
+                started = true;
+                continue;
+            } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')') {
+                if started {
+                    tokens.push(std::mem::take(&mut token));
+                    started = false;
+                }
+                if matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')') && !tokens.is_empty() {
+                    commands.push(std::mem::take(&mut tokens));
+                }
+            } else {
+                token.push(ch);
+                started = true;
             }
-            escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-            started = true;
-        } else if quote == Some(ch) {
-            quote = None;
-        } else if quote.is_some() {
-            token.push(ch);
-        } else if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-            started = true;
-        } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')') {
-            if started {
-                tokens.push(std::mem::take(&mut token));
-                started = false;
+            i += 1;
+        }
+        // 行尾消化 heredoc 正文：直到定界符行。未终止＝不完整的命令，拒。
+        if !pending.is_empty() && quote.is_none() && !escaped {
+            for (delim, quoted, strip_tabs) in pending.drain(..) {
+                let mut body = String::new();
+                let mut terminated = false;
+                for body_line in lines.by_ref() {
+                    let candidate = if strip_tabs {
+                        body_line.trim_start_matches('\t')
+                    } else {
+                        body_line
+                    };
+                    if candidate.trim_end_matches(['\n', '\r']) == delim {
+                        terminated = true;
+                        break;
+                    }
+                    body.push_str(body_line);
+                }
+                if !terminated {
+                    return None;
+                }
+                if !quoted {
+                    // 未引号定界符的正文仍做命令替换：替换片段照过硬约束。
+                    for fragment in substitution_fragments(&body)? {
+                        commands.extend(shell_tokens(&fragment)?);
+                    }
+                }
             }
-            if matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')') && !tokens.is_empty() {
-                commands.push(std::mem::take(&mut tokens));
-            }
-        } else {
-            token.push(ch);
-            started = true;
         }
     }
-    if escaped || quote.is_some() {
+    if escaped || quote.is_some() || !pending.is_empty() {
         return None;
     }
     if started {
@@ -695,6 +786,51 @@ fn shell_tokens(command: &str) -> Option<Vec<Vec<String>>> {
         commands.push(tokens);
     }
     Some(commands)
+}
+
+/// 提取 heredoc 正文里的命令替换片段（`$(…)` 配平括号、反引号对）。
+/// 提取不了（不配平）就返回 None，由调用方 fail-closed。
+fn substitution_fragments(body: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+            let start = i + 2;
+            let mut depth = 1;
+            let mut j = start;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            out.push(chars[start..j - 1].iter().collect());
+            i = j;
+        } else if chars[i] == '`' {
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j] != '`' {
+                if chars[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j >= chars.len() {
+                return None;
+            }
+            out.push(chars[start..j].iter().collect());
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Some(out)
 }
 
 impl Reply {
@@ -1223,6 +1359,60 @@ mod tests {
                 .unwrap();
             assert!(denial.contains(reason), "{command}: {denial}");
         }
+    }
+
+    /// heredoc 正文是喂给命令的数据，不是 shell 源码：写整份 Rust 文件
+    /// （含生命周期 `'a`、字符字面量、中文引号）不再被误判「引号不完整」。
+    #[test]
+    fn quoted_heredoc_body_is_data_not_shell() {
+        let command = "cd /tmp/worktree && cat > src/ledger/task/record.rs <<'EOF'\n\
+             fn keep<'a>(s: &'a str) -> &'a str { s }\n\
+             let tick = '`';\n\
+             pub const NOTE: &str = \"证据回写失败：\";\n\
+             // it's fine, quotes are data here\n\
+             EOF\n\
+             echo written; wc -l src/ledger/task/record.rs";
+        assert!(session_denial(&Policy::AllowAll, command).is_none(), "{command}");
+    }
+
+    /// heredoc 正文里出现 TUI 拉起字样也只是数据，不执行。
+    #[test]
+    fn heredoc_body_hiding_tui_launch_is_still_data() {
+        let command = "cat <<'EOF'\nrumi --data /tmp\nrumi channel cron\nEOF";
+        assert!(session_denial(&Policy::AllowAll, command).is_none());
+    }
+
+    /// 未引号定界符的正文会做命令替换：替换片段仍须过硬约束。
+    #[test]
+    fn unquoted_heredoc_substitution_still_checked() {
+        let command = "cat <<EOF\n$(rumi --data /tmp)\nEOF";
+        assert!(session_denial(&Policy::AllowAll, command)
+            .unwrap()
+            .contains("不得拉起 TUI"));
+        let command = "cat <<EOF\n`rumi channel cron`\nEOF";
+        assert!(session_denial(&Policy::AllowAll, command)
+            .unwrap()
+            .contains("仅供人工"));
+        // 无替换的未引号 heredoc 照常放行。
+        let command = "cat <<EOF\nplain $VAR text\nEOF";
+        assert!(session_denial(&Policy::AllowAll, command).is_none());
+    }
+
+    #[test]
+    fn heredoc_strip_tabs_and_termination() {
+        // <<- 允许制表符缩进的定界符。
+        let command = "cat <<-EOF\n\tbody 'a\n\tEOF";
+        assert!(session_denial(&Policy::AllowAll, command).is_none());
+        // 未终止的 heredoc 仍按不完整拒绝。
+        let command = "cat <<'EOF'\nbody without terminator";
+        assert!(session_denial(&Policy::AllowAll, command)
+            .unwrap()
+            .contains("引号或转义不完整"));
+        // heredoc 之后的命令照常核对。
+        let command = "cat <<'EOF'\nx\nEOF\nrumi --data /tmp";
+        assert!(session_denial(&Policy::AllowAll, command)
+            .unwrap()
+            .contains("不得拉起 TUI"));
     }
 
     /// 会话 lane 有 shell 权限时，命令不再按 permissions.shell 的 commands/scripts 白名单逐条校验。
