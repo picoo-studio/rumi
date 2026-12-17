@@ -394,6 +394,12 @@ struct ManagedWorktree {
 #[derive(Debug)]
 struct WorktreeGuard(PathBuf);
 
+/// 持锁者登记：撞锁时据此区分活锁与死进程残留锁。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LockHolder {
+    pid: u32,
+}
+
 impl WorktreeGuard {
     fn acquire(repo: &Path) -> Result<Self, String> {
         let path = common_dir(repo)?.join("rumi-worktree-lock");
@@ -401,13 +407,38 @@ impl WorktreeGuard {
     }
 
     // 撞锁多是并发的建卡/清理短暂持锁：短间隔重试等它释放，总等待到上限仍撞锁才显式失败。
-    // 非撞锁错误（权限、路径等）重试无意义，立即失败；任何情况下都不自动移除已有锁。
+    // 非撞锁错误（权限、路径等）重试无意义，立即失败。活锁绝不自动移除；
+    // 持锁进程已死的残留锁（重启/被杀时 Drop 没跑）立即接管，任务不被死锁卡住。
     fn acquire_at(path: &Path, timeout: Duration, interval: Duration) -> Result<Self, String> {
         let start = Instant::now();
+        let mut next_stale_check = Instant::now();
         loop {
             match std::fs::create_dir(path) {
-                Ok(()) => return Ok(Self(path.to_path_buf())),
+                Ok(()) => {
+                    // 取锁后立即登记持锁者；登记失败就释放并报错，
+                    // 保证活锁必有元数据，无元数据的锁才能按年龄兜底判残留。
+                    let holder = LockHolder {
+                        pid: std::process::id(),
+                    };
+                    let registered = serde_json::to_vec(&holder)
+                        .ok()
+                        .and_then(|raw| std::fs::write(path.join("holder.json"), raw).ok());
+                    if registered.is_none() {
+                        let _ = std::fs::remove_dir(path);
+                        return Err("worktree 管理锁不可用：持锁者登记失败".into());
+                    }
+                    return Ok(Self(path.to_path_buf()));
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= next_stale_check {
+                        next_stale_check = Instant::now() + Duration::from_secs(5);
+                        if stale_lock(path) {
+                            // 持锁者已死或遗留无主锁：接管重试；
+                            // 两个等待者同时接管时由接下来的 mkdir 决出唯一胜者。
+                            let _ = std::fs::remove_dir_all(path);
+                            continue;
+                        }
+                    }
                     let waited = start.elapsed();
                     if waited >= timeout {
                         return Err(format!(
@@ -427,8 +458,51 @@ impl WorktreeGuard {
     }
 }
 
+/// 残留锁判定：有持锁者元数据按进程生死判；无元数据（旧版本锁，或持锁者
+/// 登记前崩溃）按目录年龄兜底——新目录可能是活持锁者正在登记，宽限期内不动。
+fn stale_lock(path: &Path) -> bool {
+    stale_lock_with_grace(path, Duration::from_secs(30))
+}
+
+fn stale_lock_with_grace(path: &Path, grace: Duration) -> bool {
+    if let Ok(raw) = std::fs::read(path.join("holder.json")) {
+        if let Ok(holder) = serde_json::from_slice::<LockHolder>(&raw) {
+            return !process_alive(holder.pid);
+        }
+    }
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > grace)
+}
+
+/// 进程探活：查不到就按活处理，绝不冒删活锁。PID 复用只会把死锁误判为活
+/// （等到超时，不劣于旧行为），不会把活锁误判为死。
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let output = if cfg!(windows) {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+    } else {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output()
+    };
+    match output {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|token| token == pid.to_string()),
+        Err(_) => true,
+    }
+}
+
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("holder.json"));
         let _ = std::fs::remove_dir(&self.0);
     }
 }
@@ -787,6 +861,86 @@ mod worktree_guard_tests {
                 .unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(1));
         assert!(error.contains("不自动移除已有锁"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 持锁进程已死的残留锁：立即接管，任务不被死锁卡满 60s。
+    #[test]
+    fn dead_holder_lock_is_taken_over_immediately() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-worktree-lock-dead-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("rumi-worktree-lock");
+        std::fs::create_dir(&lock).unwrap();
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
+            .args(if cfg!(windows) {
+                vec!["/C", "ping -n 30 127.0.0.1 >NUL"]
+            } else {
+                vec!["30"]
+            })
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::write(
+            lock.join("holder.json"),
+            serde_json::to_vec(&LockHolder { pid: dead_pid }).unwrap(),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let guard =
+            WorktreeGuard::acquire_at(&lock, Duration::from_secs(5), Duration::from_millis(20))
+                .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(lock.exists());
+        drop(guard);
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 活持锁者的锁绝不被接管：等到超时显式失败，锁原样保留。
+    #[test]
+    fn live_holder_lock_is_never_taken_over() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-worktree-lock-live-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("rumi-worktree-lock");
+        std::fs::create_dir(&lock).unwrap();
+        std::fs::write(
+            lock.join("holder.json"),
+            serde_json::to_vec(&LockHolder {
+                pid: std::process::id(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let error =
+            WorktreeGuard::acquire_at(&lock, Duration::from_millis(200), Duration::from_millis(20))
+                .unwrap_err();
+        assert!(error.contains("仍被占用"), "{error}");
+        assert!(lock.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 无元数据的遗留锁按目录年龄兜底：宽限期内不动（可能是活持锁者正在登记），
+    /// 超过宽限期判残留。
+    #[test]
+    fn legacy_empty_lock_respects_grace() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-worktree-lock-legacy-{}",
+            rumi_core::protocol::nid()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("rumi-worktree-lock");
+        std::fs::create_dir(&lock).unwrap();
+        assert!(!stale_lock(&lock));
+        assert!(!stale_lock_with_grace(&lock, Duration::from_secs(30)));
+        assert!(stale_lock_with_grace(&lock, Duration::ZERO));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

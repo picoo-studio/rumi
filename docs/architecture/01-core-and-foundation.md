@@ -210,7 +210,7 @@
   - `preflight()`（L140）：仓库卡必须在 linked worktree 的 `task/<id>` 分支上执行；`prepare_task_worktree()`（L154）要求主仓在 main（主仓只 pull+build），fetch --prune 后从 `origin/task/<id>`（存在时）或 `origin/main` 建 worktree，新分支 `push -u origin`；`prepare_local_task_worktree()`（L159）允许已在 worktree 内直接复用。
   - **共享编译目录 `cargo_target_dir()`（L279）= `$HOME/.rumi/runtime/cargo-target/<sha256_hex(git-common-dir)>`**；`llm_cargo_target()`（L284）仅在 linked worktree 且 `task/` 分支时启用（`CARGO_TARGET_DIR` 环境变量优先），`shared_cargo_target()`（L303）不要求分支，主仓与全部任务 worktree 共用同一哈希目录。
   - **`prune_build_caches()`（L365）：`MAX_AGE = 7*24*60*60 秒（7 天，L366）`**，对本地 target（env 或 `repo/target`）与共享目录各跑 `prune_stale_build_artifacts()`（L312）：只动 `debug|release` 下 `deps/build/.fingerprint/incremental` 四类子目录，按条目内最新写入时间判过期（`newest_write` L340，符号链接不跟随），返回释放字节数；最终二进制不碰。
-  - `WorktreeGuard`（L395）：`<git-common-dir>/rumi-worktree-lock` 目录锁，**等待上限 60s、重试间隔 250ms（L400）**，撞锁重试、非撞锁立即失败、绝不自动移除已有锁。
+  - `WorktreeGuard`：`<git-common-dir>/rumi-worktree-lock` 目录锁，**等待上限 60s、重试间隔 250ms**，撞锁重试、非撞锁立即失败。取锁即在锁内登记 `holder.json`（持锁 PID，登记失败即释放报错）；撞锁时每 5s 探活一次（`ps`/`tasklist`，查不到按活处理）：持锁进程已死的残留锁立即接管（重启/被杀不再卡死任务），活锁绝不自动移除；无元数据的遗留锁按目录年龄兜底（30s 宽限，防误删正在登记的活锁）。
   - 登记 `register_worktree()`（L436）：`<git-common-dir>/rumi-worktrees/<task>.json` 存 `ManagedWorktree{task,repo,path,data}`（全 canonicalize），归属冲突保留目录报错。
   - 交付物读侧：`registered_worktree_output()`（L471）严格校验登记+preflight+canonicalize 后路径不逃逸；`registered_worktree_output_lenient()`（L544）对非路径写法（绝对路径/含空白/含「仓库」「分支」字样，判定函数 L529）回落登记根，错误分 `FallbackRootUnavailable{root}` / `MissingOutput` 两类。
   - `land()`（L874）：只能在任务 worktree 内、非 main、工作区干净；fetch 后 `rebase origin/main`（冲突自动 abort）再 `push origin HEAD:main`；主 checkout 不做 merge。
@@ -313,7 +313,7 @@
 **关键数值实测**
 - 通知：最多 6 次尝试、HTTP 超时 10s、退避 1s×2^(n-1)、status 只列最近 20 条、sending 崩溃恢复为 uncertain 不重放。
 - process 通道：回执 ≤64 KiB、超时 60s、参数 ≤32 个/2048 字节。
-- 编译产物清理：7 天阈值（`7*24*60*60`s），只清 debug/release 的 deps/build/.fingerprint/incremental；worktree 管理锁等待 60s、重试 250ms。
+- 编译产物清理：7 天阈值（`7*24*60*60`s），只清 debug/release 的 deps/build/.fingerprint/incremental；worktree 管理锁等待 60s、重试 250ms，死持锁者残留锁立即接管（活锁不动）。
 - 自更新：18787 端口 hub 受保护跳过；延后重载最长等 24h（86400s）、每秒轮询空闲；二进制比较 32 KiB 分块；ff-only 到已 fetch 的精确 sha，源码 HEAD 与 release sha 双校验。
 - 琢磨：模板 ≤2000 字、词 ≤48 字、摘要 320 字、依据 ≤12 条、标题检索截 6 条、insight ≤2000 字；无检索依据拒绝生成，引用清单外 reference 整条拒收；线协议 `ruminate` / `rumination_result`（定义在 rumi-core protocol.rs L420/L943）。
 - 设备状态上报周期 30s；隧道 ssh ConnectTimeout=10 / ServerAliveInterval=30 / CountMax=3；executors 目录浏览上限 200 项；看板 done 组硬上限 20。
