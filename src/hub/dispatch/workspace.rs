@@ -266,6 +266,25 @@ impl Inner {
                     .and_then(|who| self.reassign_task(who, &id, &runner, note.as_deref()))
                     .map(|()| Some(sys_reply(format!("任务 {id} 已改派给 {runner}"))))
             }
+            ClientMsg::TaskLink {
+                id,
+                kind,
+                reference,
+                open,
+                label,
+                from,
+            } => {
+                refresh_on_error = !silent;
+                // 链接是卡面注解，沿用本地挂链接的口径：不另设提出人门禁。
+                request_actor(connected, from.as_deref())
+                    .and_then(|_| {
+                        crate::task_ops::link_task(&self.data, &id, &kind, &reference, open, label)
+                            .map(|_| ())
+                    })
+                    .map(|()| {
+                        silent.then(|| sys_reply(format!("任务 {id} 已挂链接 {kind}:{reference}")))
+                    })
+            }
             ClientMsg::CronControl { id, action, from } => {
                 request_actor(connected, from.as_deref())
                     .and_then(|who| self.cron_control(who, &id, action))

@@ -51,7 +51,7 @@
 
 ### `src/hub/dispatch/workspace.rs`（397 行）
 - 读取深度：全文读取（1–397 行）。
-- 职责：房间客户端、静默 RPC 与本进程工具三路共用的工作区操作：`handle_workspace_request` 统一处理 RoomResult/TaskAnswer/Note/TaskUpdate/TaskVerify/JobCancel/TaskControl/TaskReassign/CronControl/CronSave；`task_tool_local`/`note_tool_local` 是 install_hub_dispatch 的本机工具入口；`create_task_from_silent` 让任务执行中的 rumi_task 工具建卡（提出人记工作区主人）。
+- 职责：房间客户端、静默 RPC 与本进程工具三路共用的工作区操作：`handle_workspace_request` 统一处理 RoomResult/TaskAnswer/Note/TaskUpdate/TaskVerify/JobCancel/TaskControl/TaskReassign/TaskLink/CronControl/CronSave；`task_tool_local`/`note_tool_local` 是 install_hub_dispatch 的本机工具入口；`create_task_from_silent` 让任务执行中的 rumi_task 工具建卡（提出人记工作区主人）。
 - 关键类型/函数/常量：无数值常量。`verify_receipt`（L8，验收回执 Sys，tag=`TASK_VERIFY_RECEIPT`+状态）；`sys_reply`（L25）；`request_actor`（L34，房间用已认证身份、静默 RPC 才认 --from）；`submit_task_answer`（L41，回 TaskAnswerReceipt）；`task_tool_local`（L61，Create→resolve_delegated_runner+start_independent，Created 回执注明「建卡成功不代表接单」，Reused 回 duplicate_of；Reassign/Answer/Update/Control/Verify 各分支）；`note_tool_local`（L197，直转 `agent::tools::note::execute_request_in`）；`reused_create_receipt`（L204）；`resolve_delegated_runner`（L215，create 必须显式 assignee）；`create_task_from_silent`（L229，无主人拒绝；normalize_resources+身份预检）；`handle_workspace_request`（L278，返回 bool 表示是否已处理；TaskControl/TaskReassign 失败时房间连接补发 send_tasks 刷新）。
 - 上下游：依赖 `crate::hub::{jobs::StartIndependentOutcome, scheduler::normalize_resources, types::HUB_CHAT_HOST, Inner}`、`crate::agent::tools::{task,note}`、`crate::ledger::control`、rumi_core protocol。被 `dispatch.rs`（on_client/on_dispatch 兜底分支）、`mod.rs::start_hub`（task/note 工具直投闭包）调用；实际业务落在 scheduler（update/verify/control）与 jobs（start_independent/answer_task/reassign_task）。
 

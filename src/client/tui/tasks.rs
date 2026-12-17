@@ -1408,7 +1408,8 @@ pub(super) fn matches_link_target(task: &Task, target: &str) -> bool {
 
 /// 笔记里点开任务时，把这条关系登记成任务卡上的 kind=note 链接：
 /// 任务卡随后出现「相关笔记」，笔记里这条链接也变成「已关联」的颜色。
-/// 写盘失败只提示，不挡跳转。
+/// 有所连 Hub 时路由到 Hub 账本（跨机时卡不在本进程本地盘，本地写会落空）；
+/// 离线无连接才回落本地盘。写盘失败只提示，不挡跳转。
 fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, task_id: &str) {
     let Some(note) = super::notes::active_note(ui) else {
         return;
@@ -1422,13 +1423,26 @@ fn remember_note_link(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, t
     {
         return;
     }
-    match super::notes::link_note_to_task(&crate::data_dir_or_default(), task_id, &note) {
-        Ok(()) => {
+    if let Some(net) = net {
+        let msg = ClientMsg::TaskLink {
+            id: task_id.to_string(),
+            kind: "note".into(),
+            reference: note.clone(),
+            open: None,
+            label: Some(format!("note:{note}")),
+            from: None,
+        };
+        if net.try_send(msg).is_ok() {
+            // 即时反馈：先本地挂链接，再请 Hub 回推核对（Hub 拒绝时回推会纠正）。
             super::notes::attach_note_link(&mut ui.tasks.records, task_id, &note);
-            if let Some(net) = net {
-                let _ = net.try_send(super::net_apply::tasks_request(ui));
-            }
+            let _ = net.try_send(super::net_apply::tasks_request(ui));
+        } else {
+            ui.toast = "关联笔记未写入：没发出去，请检查连接".into();
         }
+        return;
+    }
+    match super::notes::link_note_to_task(&crate::data_dir_or_default(), task_id, &note) {
+        Ok(()) => super::notes::attach_note_link(&mut ui.tasks.records, task_id, &note),
         Err(error) => ui.toast = format!("关联笔记未写入：{error}"),
     }
 }
@@ -3697,6 +3711,56 @@ mod tests {
         assert!(ui.tasks.selected_task().is_some());
         ui.tasks.sync(Vec::new());
         assert!(ui.tasks.records().is_empty());
+    }
+
+    /// 笔记关联有所连 Hub 时路由到 Hub（发 TaskLink），不在本进程本地盘写：
+    /// 跨机时卡在远端账本，本地写会落空成「关联笔记未写入：没有任务」。
+    #[test]
+    fn note_link_routes_to_connected_hub() {
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Notes;
+        ui.tasks.notes.selected = Some("demo-note.md".into());
+        ui.tasks.sync(vec![card("t1", "doing", vec![])]);
+        let (tx, mut rx) = mpsc::channel(8);
+        remember_note_link(&mut ui, Some(&tx), "t1");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::TaskLink { id, kind, reference, label, .. }
+                if id == "t1" && kind == "note" && reference == "demo-note"
+                    && label.as_deref() == Some("note:demo-note")
+        ));
+        // 随后请 Hub 回推核对。
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Tasks | ClientMsg::TasksPacked
+        ));
+        // 即时反馈：本地先挂上链接。
+        assert!(ui
+            .tasks
+            .records
+            .iter()
+            .any(|t| t.id == "t1" && super::super::notes::has_note_link(t, "demo-note")));
+    }
+
+    /// 发送失败（队列满/断连）只提示，不回落本地盘、不假装挂上链接。
+    #[test]
+    fn note_link_send_failure_toasts_without_attaching() {
+        let mut ui = super::super::state::bare("tester");
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.focus = ListFocus::Notes;
+        ui.tasks.notes.selected = Some("demo-note.md".into());
+        ui.tasks.sync(vec![card("t1", "doing", vec![])]);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(ClientMsg::Tasks).unwrap(); // 占满队列
+        remember_note_link(&mut ui, Some(&tx), "t1");
+        assert!(ui.toast.starts_with("关联笔记未写入"));
+        assert!(!ui
+            .tasks
+            .records
+            .iter()
+            .any(|t| t.id == "t1" && super::super::notes::has_note_link(t, "demo-note")));
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::Tasks));
     }
 
     /// 「新增要求」正文加粗，`<< 来源` 前缀仍 dim：加粗只落在追问原文上，不整行。

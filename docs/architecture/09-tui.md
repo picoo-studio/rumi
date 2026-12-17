@@ -62,7 +62,7 @@
 - `Action`（L203）：全部可点动作枚举（筛选、选中、作答、改派、跳转、外链、`DictLink`、`NoteAnswer`、`CronToggle` 等），`hits: Vec<(Rect, Action)>` 登记命中区。
 - `click`（L4080）/ `wheel`（L4189，滚轮 3 行步进；筛选条上滚动切档）/ `move_selection`（L4257，段内循环、边界跨段 Notes→Tasks→Cron）/ `next_focus`（L4349）/ `enter_focus`（L4366）/ `ensure_task_visible`（L4400）/ `scroll_page`（L4429）。
 - 栏模式：`horizontal_pane_key`（L848）/ `cycle_pane_key`（L882）/ `set_page`（L830）/ `toggle`（L893）/ `toggle_back`（L904）/ `leave_notes_chat`（L1644）；Notes 段两态幂等（←DetailChat、→Split），谓词 `task_focused/cron_focused/note_focused/notes_chat_mode/notes_detail_chat/detail_chat_input_active`（L1607–1642）。
-- 跳转与笔记联动：`select_task_row`（L1811）/ `select_note`（L1656）/ `select_cron`（L1684）/ `reconcile_mulling`（L1834，选中/焦点失效时回落）；`follow_dict_link`（L1696，URL→浏览器、Task/Note→选中、ExecutorActionConfirm→发 `ClientMsg::ExecutorActionConfirm`，L1718）/ `follow_note_or_task`（L1734）/ `matches_link_target`（L1766）/ `remember_note_link`（L1774，写 kind=note 链接后发 `net_apply::tasks_request` 刷新，L1791）/ `note_chat_sent`（L1798）。
+- 跳转与笔记联动：`select_task_row`（L1811）/ `select_note`（L1656）/ `select_cron`（L1684）/ `reconcile_mulling`（L1834，选中/焦点失效时回落）；`follow_dict_link`（L1696，URL→浏览器、Task/Note→选中、ExecutorActionConfirm→发 `ClientMsg::ExecutorActionConfirm`，L1718）/ `follow_note_or_task`（L1734）/ `matches_link_target`（L1766）/ `remember_note_link`（有所连 Hub 时发 `ClientMsg::TaskLink` 路由到 Hub 账本——跨机时卡不在本进程本地盘，本地写会落空；离线无连接才回落 `link_note_to_task` 本地写；成功后本地即时挂链接并发 `net_apply::tasks_request` 刷新）/ `note_chat_sent`。
 - Notes 筛选/搜索：`set_note_filter`（L3894）/ `set_note_group`（L3908）/ `notes_group_key`（L3919，g/G）/ `notes_filter_key`（L3942，f/F）/ `notes_search_key`（L3958，`/` 即时搜索）。
 - 外链：`screen_links`（L82）/ `mark_external_spans`（L96）/ `external_link_style`（L78）。
 - 空态：`empty_hint`（L1173）/ `empty_detail`（L1182）：区分「没数据」与「没连上 hub」。
@@ -78,10 +78,10 @@
 ## 本组要点 · 09a（供主文档）
 
 - **任务面板是纯投影，不做状态机。** 任务列表、状态、排队号全部来自 Hub 推送（`ServerMsg::Tasks`/`TasksPacked` 压缩包），本地 `State` 只存选中、筛选、栏模式、草稿与渲染缓存；删除/暂停等操作发出后不本地改状态，等 Hub 回推快照（有测试 `delete_waits_for_the_hubs_task_list` 钉住此口径）。操作合法性只做前置提示（`ledger::control::check`、`task_view::toggle_action`），权威判定在 Hub。
-- **出站 ClientMsg**：`TaskControl`（暂停/继续/删除等，L3651）、`TaskReassign`（L1396）、`TaskAnswer`（L3417）、`TaskAnswerWithdraw`（L3475）、`TaskDetail`（按需补已结束卡全量，L435）、`DeletedTasks`（翻到「最近删除」档才拉，L4042）、`ExecutorActionConfirm`（笔记词条确认，L1718）、`Tasks`/`TasksPacked`（经 `net_apply::tasks_request` 主动刷新，L1791）。
+- **出站 ClientMsg**：`TaskControl`（暂停/继续/删除等，L3651）、`TaskReassign`（L1396）、`TaskLink`（笔记关联挂 kind=note 链接，路由到所连 Hub）、`TaskAnswer`（L3417）、`TaskAnswerWithdraw`（L3475）、`TaskDetail`（按需补已结束卡全量，L435）、`DeletedTasks`（翻到「最近删除」档才拉，L4042）、`ExecutorActionConfirm`（笔记词条确认，L1718）、`Tasks`/`TasksPacked`（经 `net_apply::tasks_request` 主动刷新，L1791）。
 - **入站 ServerMsg**（经 `net_apply.rs` 回放）：`Tasks`/`TasksPacked` → `sync`；`DeletedTasks` → `set_deleted`；`TaskDetail` → `apply_detail`；`Crons` → `sync_crons`；`TaskAnswerReceipt` → `answer_receipt`（按 `submission_id` 幂等，成功回执不可被旧失败撤销）；`TaskAnswerWithdrawReceipt` → `withdraw_receipt`。
 - **回执等待是 UI 语义不是协议状态**：回答草稿 15 秒（`ANSWER_WAIT_MS`）内显示「提交中」，超时保留同一 `submission_id` 供重试；「已提交」明确标注不代表任务完成——执行结束与任务结案分离的口径在 UI 文案层落地。
-- **两个例外走本地**：事件只读面板直接读本机账本（`ledger::task::projected` + 侧车归档拼回），注释明确「不进协议也不进 rumi_task」；笔记读本地盘，笔记↔任务关联写盘后再发任务快照请求同步。断线空态文案区分「没数据」与「没连上 hub」。
+- **两个例外走本地**：事件只读面板直接读本机账本（`ledger::task::projected` + 侧车归档拼回），注释明确「不进协议也不进 rumi_task」；笔记读本地盘；笔记↔任务关联有所连 Hub 时发 `TaskLink` 路由到 Hub 账本（跨机卡不在本地盘），离线无连接才回落本地写，随后发任务快照请求同步。断线空态文案区分「没数据」与「没连上 hub」。
 
 ---
 
@@ -135,7 +135,7 @@
   - **分类与搜索判据**：`same_note`（420，按 stem 比）、`group_key`（428，去前缀后的域词）、`group_matches`（447）、`note_group`（451，R-→规则、Archive-→归档、其余按本地日期今天/以前）、`search_matches`（470，忽略大小写、空格分词**任一命中**、文件名+正文）、`sort_entries`（483，复用 `note::order_notes`）。
   - **格式化**：`format_local`（492）、`format_list_time`（501）、`format_bytes`（510，字节/KB/MB）。
   - **刷新与异步加载**：常量 **`SCAN_INTERVAL = Duration::from_secs(1)`（522 行）**、`scan_due`（525）、`refresh`（532）、`apply_list`（546）、`Loaded`（562，List/Content 带请求 id）、`request_id`（570，原子自增）、`request_visible`（576，`spawn_blocking` 列目录/读正文）、`apply_loaded`（610，按请求 id 与源校验丢弃陈旧结果）、`refresh_now`（635，跳过节流）。
-  - **笔记↔任务链接**：`linked_notes`（640）、`related_tasks`（647）、`note_label`（658）、`active_note`（667）、`selected_note_reference`（671）、`has_note_link`（687）、`link_note_to_task`（694，走 `task_ops::link_task` 写盘）、`attach_note_link`（711，写盘成功后本地记录同步，不等 Hub 回推）。
+  - **笔记↔任务链接**：`linked_notes`（640）、`related_tasks`（647）、`note_label`（658）、`active_note`（667）、`selected_note_reference`（671）、`has_note_link`（687）、`link_note_to_task`（694，走 `task_ops::link_task` 写本地盘，仅离线无 Hub 连接时的回落路径）、`attach_note_link`（711，挂链接后本地记录同步，不等 Hub 回推）。
   - **列表绘制**：`cached_content`（726）、`draw_filters`（736）、`draw_scope_hint`（753）、`draw_truncated_hint`（768）、`draw_groups`（789）、`draw_search_bar`（816）、`draw_list`（849，头部行让位规则 + 选中滚动 + 每行登记 `Action::JumpNote` + 滚动条）。
   - **详情绘制与命中**：`draw_detail`（1019，frontmatter 链接区 + Markdown 正文 + 待决选项插行 + 相关任务，换算 `Action::DictLink/NoteAnswer/JumpTask`）、`dict_link_label`（1223）、`OptionRow`（1235）、`linked_task_ids`（1243）、`link_task_id`（1251）、`recolor_links`（1262，已登记链接换金色）、`pending_options`（1283，`indent = 2`，危险选项仍走 Enter 确认）、`link_cells`（1339，折行后各段链接列区间，供 transcript/tasks 复用）、`fit_plain`（1354）。
   - **测试**（约 1367–1728）：本地午夜分类迁移、链接打开旧笔记、换源丢弃陈旧结果、正文搜索（含真盘夹具）、OR 分词、头部行数、笔记+对话分栏留白与输入框通栏等。
@@ -145,7 +145,7 @@
 
 - **聊天转录渲染（transcript.rs）**：核心是「段级缓存 + 行高前缀和 + 二分视口」——`Cache` 以内容签名（正文/宽度/调色板/词条库/已知卡集/链接开关）为键，双预算 `CACHE_LIMIT=8192`、`CACHE_LINES=100_000` 淘汰；`Transcript::window` 只克隆视口内行段，滚动不重排长历史。内容分三态：气泡（仅 Done/Error 定稿出正文，本人右对齐 2/3 宽、他人左对齐 8/10 宽、连发 5 分钟一段或按任务归属连接）、单行系统记录（`✓/X/?`）、按卡归组的折叠通知（`←/↳/<</→` 方向箭头，追问不接展开）。产出五类热区：`NameMark`（点名字补 @）、`ReplyMark`（↩ 引用进输入框）、`AskMark`（⚠ 报错转交 rumi）、`LinkMark`（正文词条）、`NoticeMark`（通知展开）；`RefCheck` 对查无此卡标红、缺失笔记只灰化。
 - **词条/链接点击动作（term_links.rs + notes.rs + transcript.rs 协同）**：transcript/notes 产出的热区由 frame/input 换算成屏幕命中；term_links 专管待决 confirmation 词条，URI 形如 `rumi://term/v1/{kind}?task=&question=&version=`（OSC8 下发附 `&source=`），`ACTIVE_QUESTIONS=2` 之前可答、其余排队，`DRAWER_DEPTH=2` 限说明抽屉层数。选项点击先 `confirm_option` 进入 `CONFIRM_WAIT=5s` 二次确认（Enter 提交/Esc 取消/超时撤销），校验「原提出人 + blocked + 未答 + 版本一致」后经 `ClientMsg::TaskAnswer` 发往 Hub；说明/异常/相关位置只查看不执行。外部链接经协议白名单与控制字符校验后交系统浏览器或新终端。notes 详情把词条、待决选项（`Action::NoteAnswer`）、相关任务（`Action::JumpTask`）登记成命中，已登记链接换金色。任务详情的待决选项行（`Detail::AnswerOption`）同样登记 `Action::NoteAnswer` 命中：选项按 `option_style` 着色（默认项加粗、cost 灰字），点击走同一条二次确认作答通道。
-- **笔记编辑与 Hub 的交互（notes.rs）**：本模块是**只读**列表 + 详情渲染，不做笔记正文编辑；与 Hub 的交互体现在三处——① 远端/本机双源：`set_remote` 换源清缓存，`request_visible`/`apply_loaded` 用请求 id + 源校验异步列目录/读正文，丢弃陈旧结果；② 笔记↔任务关系：`link_note_to_task` 走 CLI 同一条 `task_ops::link_task` 写盘，`attach_note_link` 本地即时同步不等 Hub 回推；③ 待决作答统一复用 term_links 的 `ClientMsg::TaskAnswer` 通道。节流 `SCAN_INTERVAL=1s` 避免逐帧扫盘，搜索按 mtime 增量建正文索引、OR 分词且搜索时忽略分类收窄。真正的笔记写入由 agent 笔记工具/Hub 承担，TUI 不另造状态机。
+- **笔记编辑与 Hub 的交互（notes.rs）**：本模块是**只读**列表 + 详情渲染，不做笔记正文编辑；与 Hub 的交互体现在三处——① 远端/本机双源：`set_remote` 换源清缓存，`request_visible`/`apply_loaded` 用请求 id + 源校验异步列目录/读正文，丢弃陈旧结果；② 笔记↔任务关系：有所连 Hub 时 `remember_note_link` 发 `ClientMsg::TaskLink` 路由到 Hub 账本（跨机时卡不在本进程本地盘），离线无连接才回落 `link_note_to_task`（CLI 同一条 `task_ops::link_task`）本地写，`attach_note_link` 本地即时同步不等 Hub 回推；③ 待决作答统一复用 term_links 的 `ClientMsg::TaskAnswer` 通道。节流 `SCAN_INTERVAL=1s` 避免逐帧扫盘，搜索按 mtime 增量建正文索引、OR 分词且搜索时忽略分类收窄。真正的笔记写入由 agent 笔记工具/Hub 承担，TUI 不另造状态机。
 
 ---
 

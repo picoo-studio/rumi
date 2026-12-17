@@ -502,6 +502,20 @@ pub enum ClientMsg {
         #[serde(default)]
         from: Option<String>,
     },
+    /// 给任务卡挂一条外部链接（笔记关联走这里）。路由到所连 Hub 的账本，
+    /// 与 TaskControl/TaskReassign 一致；跨机时卡在本进程本地盘上没有，不能本地写。
+    TaskLink {
+        id: String,
+        kind: String,
+        reference: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// 只给静默连接（`rumi task`）用：以谁的身份操作。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     Plan {
         job_id: String,
         items: Vec<Todo>,

@@ -5128,3 +5128,37 @@ async fn list_sessions_round_trip_at_scale() {
     server.abort();
     let _ = std::fs::remove_dir_all(&hub.data);
 }
+
+/// TaskLink 路由到 Hub 自己的账本：笔记关联跨机时也能落到卡上，
+/// 不再写本进程本地盘落空成「关联笔记未写入：没有任务」。
+#[test]
+fn task_link_writes_note_link_to_hub_ledger() {
+    let mut hub = scratch_inner("task-link");
+    crate::ledger::task::save(
+        &hub.data,
+        &crate::ledger::task::TaskRecord {
+            id: "link-card".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handled = hub.handle_workspace_request(
+        "tester",
+        Some("tester"),
+        ClientMsg::TaskLink {
+            id: "link-card".into(),
+            kind: "note".into(),
+            reference: "demo-note".into(),
+            open: None,
+            label: Some("note:demo-note".into()),
+            from: None,
+        },
+    );
+    assert!(handled);
+    let rec = crate::ledger::task::load(&hub.data, "link-card").unwrap();
+    assert!(rec
+        .external_links
+        .iter()
+        .any(|link| link.kind == "note" && link.r#ref == "demo-note"));
+    let _ = std::fs::remove_dir_all(&hub.data);
+}
